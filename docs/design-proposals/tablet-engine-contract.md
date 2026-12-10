@@ -2,7 +2,7 @@
 
 **状态：定稿（2026-11-30 · 门禁 `M1-G1` 权威契约）。** 本文档把 [集群架构决策文档（D1–D12）](cluster-architecture-decisions.md)、[RouteKey 隔离、自适应块管理与高基数规格](product-partitioning-and-adaptive-compaction.md) 及 [定稿架构复审](../reviews/architecture-final-review-2026-11-30.md)（H1–H4、M1–M6）要求的 **10 项核心契约 + 确定性仿真边界** 固化为无歧义工程规格，并与零循环依赖契约包 [`hourwing-tablet-contract`](../../engine/crates/hourwing-tablet-contract/src/lib.rs) 一一映射。**轨道 1（分布式控制面与 PacificA 复制骨架）** 与 **轨道 2（Tablet 存储与流式算子内核）** 共同依赖该 crate，按本契约解耦并行演进。
 
-相关材料：[集群架构决策（D1–D12）](cluster-architecture-decisions.md) · [RouteKey 与自适应块规格](product-partitioning-and-adaptive-compaction.md) · [M1-G2 TLA+ 形式化规约与 TLC 检验](../../specs/tla/README.md) · [定稿架构复审](../reviews/architecture-final-review-2026-11-30.md) · [路线图 M1–M3](../../ROADMAP.md#分阶段产品里程碑-m1m32026-11-30-双文档定稿收口) · [引擎设计](../../engine/DESIGN.md) · [项目规则](../../CLAUDE.md)
+相关材料：[集群架构决策（D1–D12）](cluster-architecture-decisions.md) · [RouteKey 与自适应块规格](product-partitioning-and-adaptive-compaction.md) · [M1-G2 TLA+ 形式化规约与 TLC 检验](../../specs/tla/README.md) · [定稿架构复审](../reviews/architecture-final-review-2026-11-30.md) · [路线图 M1–M3](../../ROADMAP.md) · [引擎设计](../../engine/DESIGN.md) · [贡献与工程原则](../../CONTRIBUTING.md)
 
 ---
 

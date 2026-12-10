@@ -1,4 +1,4 @@
-# Hourwing (Hourwing) engine (phase 1)
+# Hourwing Engine
 
 Single-node storage engine and server. Design: `DESIGN.md` (revision 3); every review finding
 and its resolution: `DESIGN-REVIEW.md`; benchmark harness: `bench/README.md`.
@@ -73,7 +73,6 @@ original batch to repair the secondary before submitting another sequence.
 The operational fixture uses `hourwing-rf2-pair` with an inherited Unix socket.
 `append` takes uncompressed RW1 and `append-v2` takes uncompressed RW2. Starting
 `hourwing --data-dir …` selects the single-node server.
-[Fixed-pair commands and tests](../rf2-successor/README.md#现行固定副本对的样本写入)
 
 ## Three-process Tablet regression
 
@@ -251,7 +250,7 @@ hourwing --cluster-config ./member.json --cluster-node "$NODE" --cluster-dir "$S
 
 The command holds the regular member lock and verifies enrollment, native receipts and any existing C history projection. For each eligible committed request it checks a single zstd frame against the original protobuf and the batch digest, syncs the replacement and its directory, and then removes the loose copy. It keeps a loose original if the replacement saves no allocated disk blocks. C can also compact the old requests its history store has already applied. An unfinished batch retains its input. The JSON report gives original logical bytes, file lengths and allocated bytes before and after compaction. Re-running it on the same disks is supported.
 
-A compacted disk needs a binary that reads this format. Earlier binaries expect loose originals on disk. A stop may interrupt reads or double-replica acknowledgments depending on which other members are available. Exact retries and B-to-C history transfer use the original bytes recovered from the archive. Admission and C's history repair still check a 1 GiB budget in decoded bytes. Physical space saved by this operation is available to the filesystem. [End-to-end compaction checks](../rf2-successor/verify-cluster-archive.py)
+A compacted disk needs a binary that reads this format. Earlier binaries expect loose originals on disk. A stop may interrupt reads or double-replica acknowledgments depending on which other members are available. Exact retries and B-to-C history transfer use the original bytes recovered from the archive. Admission and C's history repair still check a 1 GiB budget in decoded bytes. Physical space saved by this operation is available to the filesystem.
 
 ### Online history repair on C
 
@@ -341,20 +340,18 @@ window to actual samples, including histogram samples. A window between samples
 returns an empty list. The two replicas contribute one logical result. A positive
 `limit` applies to the combined distinct results and produces a warning when it
 truncates them. Incomplete coverage returns HTTP 503 for the whole discovery request.
-[Discovery verification](../rf2-successor/README.md#双分片标签与序列发现)
 
 This local mode runs the four stores in one process. It accepts up to 1 MiB of
 decoded protobuf per request, and retains up to 1,024 distinct write receipts
 per shard. At capacity the pair continues to recognize previously recorded
 requests. Independent fault domains and automatic failover remain cluster milestones.
-[Four-store HTTP verification](../rf2-successor/README.md#本机双分片-rf2-的普通-http-验收)
 
 ### Metric descriptions after restart
 
 When a Remote Write sender advertises a metric family, Hourwing stores its admitted
 type, help text and unit. Restart the server on the same directories to retrieve them.
 For example, if the sender advertises `hw_room_temperature_celsius` as a gauge
-with help text `机房温度（摄氏）` and unit `celsius`, this request returns all three fields.
+with help text `Server room temperature (Celsius)` and unit `celsius`, this request returns all three fields.
 
 ```sh
 curl -fsSG http://127.0.0.1:9201/api/v1/metadata \
@@ -372,7 +369,6 @@ Each store that has accepted a description keeps a checksummed `METRIC_METADATA`
 file bound to its store ID. Keep the entire store directory when moving an offline
 copy. When upgrading from a memory-only catalog, have the sender advertise its
 descriptions once more. Opening the updated store with the earlier binary is unsupported.
-[Restart and sender verification](../rf2-successor/README.md#指标说明重启保留)
 
 ### Reading a replacement replica
 
@@ -400,7 +396,6 @@ inspector binds to loopback, holds the source disk lock and returns 403 to write
 checkpoint and merge. Allow temporary space for one copy of the generation during
 startup. A hard stop during that copy can leave a temporary directory. Upon reaching
 the listening state the inspector has removed the temporary file names.
-[Seed and cold-read verification](../rf2-successor/README.md#新副本读回指标说明)
 
 ### Changing one local shard pair
 
@@ -432,8 +427,7 @@ between preparation and activation, queries requiring the fenced shard return
 503. After activation, a new batch must reach both new replicas before the server
 returns 204. Replaying an identical pre-cut batch uses the old pair's signed
 receipt history. The ordinary query and Remote Read endpoints cover samples from
-both epochs. The default procedure copies the complete seed to both stores
-before writes resume. [Operator and verification commands](../rf2-successor/README.md#本机换成员后继续用原采集地址)
+both epochs. The default procedure copies the complete seed to both stores before writes resume.
 
 ### Resuming writes while copying history
 
@@ -469,7 +463,6 @@ includes copying and verifying the full local seed on B. Both new members keep
 inherited blocks individually verifiable across restarts. Compaction applies
 to the new generation's writes. This local mode supports one change of generation
 per shard. Recovery across independent machines and its timing remain open.
-[Reproduce the history gap](../rf2-successor/README.md#边采集边补历史)
 
 ### Two-shard database status
 
@@ -498,7 +491,6 @@ in each replica's own manifest. Their sum, `physicalSizeBytes`, covers persisted
 part files. WAL, catalogs and temporary merge files have separate storage costs.
 Both APIs return HTTP 503 if a partially written request still needs recovery or
 a required replica is unavailable.
-[HTTP and browser verification](../rf2-successor/README.md#双分片数据库状态与持久块)
 
 ## Prometheus query API
 
@@ -602,7 +594,7 @@ requests on the UI origin to standalone Hourwing.
 From `engine/`, build the single-node executable with
 `cargo build --locked --release -p hourwing --bin hourwing`. Pass the absolute
 path to `target/release/hourwing` as `--engine-bin` in the
-[Hourwing UI offline preview](https://github.com/hourwing/hourwing-ui/blob/main/README.md#本机离线预览).
+[Hourwing UI repository](https://github.com/hourwing/hourwing-ui).
 The UI checkout or its Git archive includes the upstream Prometheus 3.16.0
 static assets and the benchmark pages. The preview runs one Hourwing engine,
 the benchmark service, and a loopback Nginx proxy.
@@ -679,8 +671,7 @@ remote_read:
   are accepted. A name with only samples is discoverable through
   `/api/v1/label/__name__/values`. Its metadata lookup returns an empty `data` object.
   For Prometheus 3.16.0, enable RW1 `metadata_config.send`, or start the RW2 sender
-  with `--enable-feature=metadata-wal-records` as in the
-  [real sender verification](../rf2-successor/README.md#指标说明重启保留).
+  with `--enable-feature=metadata-wal-records`.
 
 Standalone Remote Read uses the same storage snapshot and duplicate resolution as the raw export API.
 

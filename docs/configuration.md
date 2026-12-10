@@ -1,0 +1,239 @@
+# Hourwing Configuration Reference
+
+This document is the authoritative reference for configuring Hourwing in single-binary distributed cluster mode (`--tablet-config`), standalone mode (`--data-dir`), stateless gateway mode (`--role gateway`), and Docker containers.
+
+---
+
+## 1. CLI Modes & Flags
+
+Hourwing ships as a single binary (`hourwing`) supporting multiple runtime roles and an operator CLI subcommand.
+
+### Distributed Storage / All-in-One Node
+
+```bash
+hourwing \
+  --tablet-cluster-dir /var/lib/hourwing \
+  --tablet-config /etc/hourwing/cluster.json \
+  --tablet-peer-key-file /etc/hourwing/peer.key \
+  --tablet-node 1 \
+  --role all \
+  --listen 0.0.0.0:9201 \
+  --threads 4 \
+  --tablet-bootstrap
+```
+
+### Stateless Compute / Query Gateway
+
+Zero local disk, zero Raft voting, zero node ID — scale horizontally behind a load balancer:
+
+```bash
+hourwing \
+  --role gateway \
+  --tablet-config /etc/hourwing/cluster.json \
+  --tablet-peer-key-file /etc/hourwing/peer.key \
+  --listen 0.0.0.0:9200 \
+  --threads 4
+```
+
+### Single-Node Local Store (Development / Standalone)
+
+```bash
+hourwing --data-dir /var/lib/hourwing-local --listen 127.0.0.1:9201 --threads 4
+```
+
+### Operator Inspection CLI
+
+```bash
+hourwing status [--url http://127.0.0.1:9201] [--json] [--bearer-token-file /etc/hourwing/admin.token]
+```
+
+> **Note**: `hourwing status` connects over plain HTTP to the node's local listener and returns a non-zero exit code if the cluster reports unhealthy or fail-stop poisoned storage.
+
+### Complete CLI Flag Reference
+
+| Flag | Values / Format | Default | Scope | Description |
+| --- | --- | --- | --- | --- |
+| `--role` | `all` \| `storage` \| `gateway` | `all` | Cluster | `all`: storage + Raft voter + client HTTP; `storage`: dedicated storage + Raft voter; `gateway`: stateless HTTP/PromQL compute gateway (no disk, no `--tablet-node`, no `--retention-period`). |
+| `--tablet-cluster-dir` | Path | — | `all`, `storage` | Persistent data directory for WAL, L0/L1 parts, catalogs, manifests, and Raft state. |
+| `--tablet-config` | Path (`cluster.json`) | — | Cluster | Path to the JSON cluster manifest shared across all nodes and gateways. |
+| `--tablet-node` | `1` \| `2` \| `3` | — | `all`, `storage` | Local storage node ID; must match a key in `cluster.json` `peers`. |
+| `--tablet-peer-key-file` | Path (`peer.key`) | — | Cluster | File containing a 256-bit shared secret (64 hex chars, non-zero). Recommend `chmod 0600`. |
+| `--tablet-bootstrap` | Boolean flag | `false` | `all`, `storage` | Required **only on first boot** of an empty `--tablet-cluster-dir` to initialize disk identity and Raft genesis. Omit on restarts. |
+| `--retention-period` | Duration (`ms`/`s`/`m`/`h`/`d`/`w`) | From `cluster.json` (none = infinite) | `all`, `storage` | Overrides `retention_period` in `cluster.json`. Safe to change across restarts; expires parts atomically via manifest publication. |
+| `--self-monitoring` | Boolean flag | From `cluster.json` (`false`) | Cluster | Enables built-in self-monitoring emission into the isolated `hourwing-internal` RouteKey. |
+| `--self-monitoring-interval` | Duration (`>= 500ms`) | `15s` | Cluster | Overrides `self_monitoring_interval` in `cluster.json`. Minimum `500ms`. |
+| `--listen` | `IP:PORT` | `127.0.0.1:9201` | All | HTTP listener address for Remote Write, PromQL, status, and `/metrics`. |
+| `--threads` | Positive integer | Available CPU cores (fallback `4`) | All | Tokio multi-thread worker count. |
+| `--data-dir` | Path | — | Standalone | Starts Hourwing in single-node non-replicated mode (mutually exclusive with `--tablet-*`). |
+
+---
+
+## 2. Cluster Manifest (`cluster.json`)
+
+Every storage node and stateless gateway loads the same `cluster.json`. Unknown JSON keys are rejected (`deny_unknown_fields`) to catch configuration typos early.
+
+### Full Annotated Example
+
+```json
+{
+  "cluster": "prod-tsdb",
+  "tablets": 32,
+  "peers": {
+    "1": "10.0.1.11:9301",
+    "2": "10.0.1.12:9302",
+    "3": "10.0.1.13:9303"
+  },
+  "retention_period": "30d",
+  "self_monitoring": true,
+  "self_monitoring_interval": "15s",
+  "require_route_key": true,
+  "auth_tokens_file": "tokens.json",
+  "route_key_shared_k": {
+    "prod:high-volume": 32
+  },
+  "cardinality_quotas": {
+    "scopes": {
+      "checkout:staging": {
+        "max_active_series": 100000,
+        "max_new_series_per_hour": 500000,
+        "new_series_burst": 20000
+      }
+    },
+    "tenants": {
+      "checkout": {
+        "max_active_series": 1000000,
+        "max_new_series_per_hour": 2000000,
+        "new_series_burst": 100000
+      }
+    }
+  }
+}
+```
+
+### Field Reference & Mutability Rules
+
+Hourwing persists topology identity in `tablet-identity.json` on first boot to prevent accidental cross-cluster disk mixing. Operational policies are stripped before identity checks so operators can tune them cleanly across restarts.
+
+| Field | Required | Type | Mutable on Restart? | Validation & Behavior |
+| --- | :---: | --- | :---: | --- |
+| `cluster` | Yes | String | **Immutable** | Non-empty cluster name recorded in disk identity and status APIs. |
+| `tablets` | Yes | Integer (`u16`) | **Immutable** | Power of two in `2..=4096` (e.g. `16`, `32`, `64`). `32` is recommended for 3-node clusters. |
+| `peers` | Yes | Map `{"1".."3": "IP:PORT"}` | **Immutable** | Exactly three distinct private or loopback IPv4/IPv6 socket addresses (`port != 0`) for nodes `1`, `2`, and `3`. |
+| `route_key_shared_k` | No | Map `RouteKey -> u16` | **Immutable** | Number of shared macro-segments (`1..=32`) assigned to a newly created user RouteKey. Default is `4`. Set to `32` for high-throughput keys that should stripe across all 32 tablets. |
+| `retention_period` | No | Duration string | **Mutable** | Human-readable TTL (`ms`, `s`, `m`, `h`, `d`, `w`; e.g. `"7d"`, `"30d"`, `"15m"`). Omitting disables TTL expiration. Overridden by `--retention-period`. |
+| `self_monitoring` | No | Boolean | **Mutable** | Default `false`. When `true`, nodes periodically emit runtime & storage metrics into `hourwing-internal`. Overridden by `--self-monitoring`. |
+| `self_monitoring_interval` | No | Duration string | **Mutable** | Default `"15s"`, minimum `"500ms"`. Overridden by `--self-monitoring-interval`. |
+| `require_route_key` | No | Boolean | **Mutable** | Default `false` (relaxed mode). When `true`, strict multi-tenant mode requires a valid RouteKey and Bearer token on every tenant API call (`auth_tokens_file` becomes mandatory). |
+| `auth_tokens_file` | When strict | Path string | **Mutable** | Path to Bearer token credentials JSON (resolved relative to `cluster.json`'s parent directory). Rejected if `require_route_key` is `false`. |
+| `cardinality_quotas` | No | Object (`scopes`, `tenants`) | **Mutable** | Per-RouteKey (`scopes`) and per-namespace (`tenants`) cardinality caps enforced on the storage primary. |
+
+> **Security & Network Note**: `peer.key` authenticates inter-node RPCs on a trusted private network, while peer traffic itself is cleartext. Always deploy peer sockets on an isolated private VPC/VLAN or encrypted tunnel (WireGuard / IPsec / SSH port-forwarding) and generate the key with:
+> ```bash
+> (umask 077 && openssl rand -hex 32 > /etc/hourwing/peer.key)
+> ```
+
+---
+
+## 3. Multi-Tenant Routing (`RouteKey`) & Strict Authentication
+
+### RouteKey Extraction Precedence
+
+Clients specify their tenant scope using any of three standard mechanisms (evaluated in order):
+
+1. URL path prefix: `/r/<route_key>/api/v1/...` (e.g. `POST /r/checkout:prod/api/v1/write`)
+2. HTTP header: `X-Hourwing-Route-Key: <route_key>`
+3. Prometheus/Mimir-compatible header: `X-Scope-OrgID: <route_key>`
+
+A user `RouteKey` takes the form `<namespace>` or `<namespace>:<subkey>` (for example, `checkout` or `checkout:staging`). In relaxed mode (`require_route_key: false`), requests without an explicit RouteKey map to the `default` scope.
+
+### Strict Mode (`require_route_key: true`) & `tokens.json`
+
+When `require_route_key` is `true`, every client request must present `Authorization: Bearer <token>` matching an entry in `auth_tokens_file`:
+
+```json
+[
+  {
+    "bearer": "hw_live_admin_replace_with_random_secret",
+    "principal": "platform-ops",
+    "grants": [
+      { "route": "*", "access": "read_write" }
+    ]
+  },
+  {
+    "bearer": "hw_live_checkout_writer_secret",
+    "principal": "checkout-prom-agent",
+    "grants": [
+      { "route": "checkout:*", "access": "write" }
+    ]
+  },
+  {
+    "bearer": "hw_live_checkout_reader_secret",
+    "principal": "checkout-grafana",
+    "grants": [
+      { "route": "checkout:prod", "access": "read" }
+    ]
+  }
+]
+```
+
+- **`route` patterns**:
+  - `"*"` — platform administrator grant across all scopes (also authorizes `/api/v1/status/cluster` and `hourwing status --bearer-token-file`).
+  - `"<namespace>:*"` — wildcard grant matching `<namespace>` and `<namespace>:<subkey>` strictly on namespace boundaries (`acme:*` never matches `acme_corp`).
+  - `"<namespace>"` or `"<namespace>:<subkey>"` — exact RouteKey grant.
+- **`access` levels**: `"read"`, `"write"`, or `"read_write"`.
+- Unauthorized or out-of-scope requests fail closed with HTTP `401` / `403` before topology lookup, preventing cross-tenant enumeration.
+
+---
+
+## 4. Cardinality Quotas
+
+Each storage primary enforces cardinality limits per exact RouteKey (`scopes`) and per namespace (`tenants`):
+
+- `max_active_series` — maximum concurrent active series (an identity remains active until 2 hours after its latest sample timestamp, rounded up to the next minute).
+- `max_new_series_per_hour` — sustained token-bucket refill rate for newly created series.
+- `new_series_burst` — maximum burst of newly created series.
+
+**Product Defaults (per scope / tenant per storage node when omitted):**
+- `max_active_series`: `2,000,000`
+- `max_new_series_per_hour`: `10,000,000`
+- `new_series_burst`: `2,000,000`
+
+Exceeding any configured limit rejects the write batch with HTTP `429 Too Many Requests` without impacting other RouteKeys on the same node.
+
+---
+
+## 5. Durability & Fail-Closed Contract
+
+- **Synchronous RF=2 Write ACK**: Every Remote Write returns HTTP `204 No Content` only after both the tablet primary and secondary durably append and `fdatasync` their shared group-commit WAL.
+- **Under-Replicated Fail-Closed Behavior**: If a tablet lacks a second durable replica (for example, two nodes are down or a replacement replica is unreachable), writes touching that tablet fail closed (HTTP `503`) rather than silently downgrading to RF=1.
+- **Physical Fault Domains**: Deploying three processes or Docker volumes on one physical machine verifies protocol logic and process-crash recovery (`SIGKILL`/`SIGTERM`), not physical disk or host failure. Production RF=2 durability requires placing nodes `1`, `2`, and `3` on three independent hosts with separate physical disks.
+
+---
+
+## 6. Docker Container Environment Variables
+
+The official container entrypoint ([`deploy/docker-compose/entrypoint.sh`](../deploy/docker-compose/entrypoint.sh)) maps environment variables directly to `hourwing` CLI flags and automatically passes `--tablet-bootstrap` only when `$HOURWING_DATA_DIR/tablet-enrolled` does not yet exist:
+
+| Environment Variable | Default | Maps To |
+| --- | --- | --- |
+| `HOURWING_ROLE` | `all` | `--role` (`all`, `storage`, or `gateway`) |
+| `HOURWING_NODE_ID` | *(required for `all`/`storage`)* | `--tablet-node` (`1`, `2`, or `3`) |
+| `HOURWING_DATA_DIR` | `/var/lib/hourwing` | `--tablet-cluster-dir` |
+| `HOURWING_CONFIG` | `/etc/hourwing/cluster.json` | `--tablet-config` |
+| `HOURWING_PEER_KEY_FILE` | `/etc/hourwing/peer.key` | `--tablet-peer-key-file` |
+| `HOURWING_LISTEN` | `0.0.0.0:9201` | `--listen` |
+| `HOURWING_THREADS` | `2` | `--threads` |
+| `HOURWING_RETENTION_PERIOD` | *(unset — uses `cluster.json`)* | `--retention-period` |
+| `HOURWING_SELF_MONITORING` | *(unset — uses `cluster.json`)* | `--self-monitoring` (`true` or `1`) |
+| `HOURWING_SELF_MONITORING_INTERVAL` | *(unset — uses `cluster.json`)* | `--self-monitoring-interval` |
+
+---
+
+## 7. Build-Time Allocator Configuration
+
+On Linux, `hourwing` enables `jemalloc` by default (`default = ["jemalloc"]` in `engine/crates/hourwing/Cargo.toml`), which reduced peak RSS by ~28–30% at 10M active series in `M1-P1` scale probes. To build with the system allocator instead:
+
+```bash
+cd engine
+cargo build --release --locked --no-default-features -p hourwing --bin hourwing
+```

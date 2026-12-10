@@ -414,7 +414,7 @@ persist the committed ranges it can serve and the gaps still awaiting verified i
 A query pins its per-slot read positions and must obtain complete coverage from eligible
 replicas, including any lookback its expression requires. An uncovered range returns a query
 error with the affected scope. The production protocol and its three-node acceptance are pending.
-[First-release coverage and query contract](../ROADMAP.md#缺失范围与查询完整性)
+[Product roadmap and M1 gates](../ROADMAP.md)
 
 | Need | Provision in phase 1 |
 |---|---|

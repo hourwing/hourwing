@@ -4,7 +4,7 @@ Use a Linux checkout and the existing single build slot. The benchmarks start th
 
 ## R-02 size baseline
 
-The launcher requires Python 3.11+, the repository's Rust toolchain, Git, GNU `tar` and `du`, and systemd scope permissions. Run it on the fixed builder with the [documented Cargo environment](../../docs/fixed-build-machine.md#更新和构建). Set `BUILD_WORK_DIR` to the existing build directory that owns `.g7-build-slot.lock`.
+The launcher requires Python 3.11+, the repository's pinned Rust toolchain (`engine/rust-toolchain.toml`), Git, GNU `tar` and `du`, and systemd scope permissions. Set `BUILD_WORK_DIR` to the build directory that owns `.g7-build-slot.lock`.
 
 ```sh
 python3 -B bench/product-path/run-fixed-baseline.py \
@@ -65,3 +65,7 @@ flock -w 1200 "$BUILD_WORK_DIR/.g7-build-slot.lock" \
 ```
 
 The two RouteKeys share a primary node. The probe compares B's write p99 with and without A sending writes rejected by its active-series quota. `isolation.json` records three paired windows, HTTP status counts, per-request latencies and observed placement. The probe checks A's query result and WAL advances. See the [original R-01 results](../../docs/evidence/2026-12-05-m1-g7-routekey-cardinality.md).
+
+## 30-Minute Soak & Live Retention TTL (`soak_30m.py`)
+
+`soak_30m.py` drives a 3-node RF=2 cluster (32 tablets, `--retention-period 15m`) under continuous 100k-series writes, concurrent PromQL/label queries, `SIGTERM` and `SIGKILL` original-disk restart faults, and exact client-ledger vs retention-window reconciliation. See the [30-minute soak report](../../docs/evidence/2026-12-08-m1-g7-v9-retention-ttl-and-30m-soak.md) for parameters and sealed receipts.

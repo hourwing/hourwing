@@ -1,202 +1,45 @@
-# Hourwing Hourwing 首版产品路线图
+# Hourwing Product Roadmap
 
-## 当前计划（2026-12-01）
+Hourwing is developed in milestone phases governed by verifiable engineering gates rather than calendar estimates. Each gate has explicit pass/fail criteria and machine-readable verification records tracked in [`docs/gates.json`](docs/gates.json) and [`docs/evidence/`](docs/evidence/).
 
-M1 直接交付统一分布式 Tablet 架构，规模先限定在 1000 万活跃序列。实现按门禁逐道推进，前一道不过不进入下一道。门禁的产物和通过条件以[集群架构决策第 15 节](docs/design-proposals/cluster-architecture-decisions.md#15-推进门禁2026-11-30-复审修订以门禁替代周次)为准，数值阈值与最新状态见 [docs/gates.json](docs/gates.json) 与 [docs/evidence/](docs/evidence/)。
+---
 
-| 门禁 | 内容 | 状态 |
-| --- | --- | --- |
-| M1-G0 | 架构决策 D1–D12 与 RouteKey 规格定稿 | 已通过 |
-| M1-G1 | Tablet 引擎接口契约与契约包 | 已通过 |
-| M1-G2 | TLA+ 规约与 TLC 检验 | 已通过 |
-| M1-G3 | 共享 WAL 微基准 | 已通过（2026-12-02 确认阈值，纯 WAL 基线，固定 Linux 主机） |
-| M1-G4 | 单 tablet 确定性仿真 | 已通过 |
-| M1-G5 | 多 tablet 单机 | 已通过 |
-| M1-G6 | 三节点仿真与控制面 | 已通过（2026-12-03，G6-1 2,434/2,434；G6-2 独立复验 PASS @ `c6bf93e`；G6-3 千种子 CI + 23,000 种子封存 0/0） |
-| M1-G7 | 物理机故障与 1000 万序列规模对照 | 下一道门禁（未开始，待购机与正式压测授权） |
-| M1-P1 | 单节点规模探针 | 固定 Linux 主机测到 1,000 万活跃序列。两种顺序下 jemalloc 的峰值内存分别下降 28.358% 和 29.695%，采用为 Linux 默认分配器。[分配器对照](docs/evidence/2026-12-02-m1-p1-allocator.md) · [完整编号复验](docs/evidence/2026-12-03-m1-p1-allocator-builds.md) |
+## Current Milestone: M1 — 10M-Series Distributed Tablet Core
 
-M2、M3 与 S 阶段见[分阶段产品里程碑](#分阶段产品里程碑-m1m32026-11-30-双文档定稿收口)。
+M1 delivers the unified single-binary distributed tablet architecture (embedded OpenRaft control plane + PacificA RF=2 dual-disk `fdatasync` replication + `RouteKey` multi-tenant isolation + Prometheus 3.16.0 PromQL compatibility).
 
-### 后续工程待办（2026-12-10）
+| Gate | Scope | Status | Evidence |
+| --- | --- | --- | --- |
+| **M1-G0** | Architecture decisions `D1–D12` and `RouteKey` multi-tenant isolation spec | **Passed** | [`docs/gates.json`](docs/gates.json) |
+| **M1-G1** | Tablet storage engine contract (`hourwing-tablet-contract`, 0 Clippy warnings) | **Passed** | [`docs/evidence/2026-11-30-m1-g1-g2-acceptance.md`](docs/evidence/2026-11-30-m1-g1-g2-acceptance.md) |
+| **M1-G2** | TLA+ protocol specification and bounded TLC exhaustive BFS + 6 anti-vacuity mutations | **Passed** | [`specs/tla/README.md`](specs/tla/README.md) |
+| **M1-G3** | Node-level shared group-commit WAL microbenchmark (16 & 32 tablets, Linux) | **Passed** | [`docs/evidence/2026-12-01-m1-g3-shared-wal-bench.md`](docs/evidence/2026-12-01-m1-g3-shared-wal-bench.md) |
+| **M1-G4** | Single-tablet deterministic fault simulation (`hourwing-pacifica`, 1,000 seeds, 0 violations) | **Passed** | [`docs/evidence/2026-12-01-m1-g4-pacifica-sim-acceptance.md`](docs/evidence/2026-12-01-m1-g4-pacifica-sim-acceptance.md) |
+| **M1-G5** | Multi-tablet single-node store (`hourwing-tablet-store`: FaultFs/CrashFs + zero cross-scope reads) | **Passed** | [`docs/evidence/2026-12-01-m1-g5-tablet-store-acceptance.md`](docs/evidence/2026-12-01-m1-g5-tablet-store-acceptance.md) |
+| **M1-G6** | Three-node simulation & control plane: PromQL `2,434/2,434` (`G6-1`), 6-round adversarial review (`G6-2`), 23,000-seed / 820k-step matrix with 0 violations (`G6-3`) | **Passed** | [`docs/gates.json`](docs/gates.json) |
+| **M1-P1** | Single-node 10M-series scale & allocator probe (`jemalloc` reduces peak RSS by 28.4–29.7%, enabled as Linux default) | **Passed** | [`docs/evidence/2026-12-02-m1-p1-allocator.md`](docs/evidence/2026-12-02-m1-p1-allocator.md) |
+| **M1-G7 (Preflight)** | Fixed-host 3-process 2M-series benchmark vs VictoriaMetrics `v1.158.0-cluster`, 10× tenant isolation, and 30m soak + live Retention TTL | **Measured** | [`v8 Report`](docs/evidence/2026-12-08-m1-g7-v8-compaction-throughput-and-cvm-readiness.md) · [`v9 30m Soak`](docs/evidence/2026-12-08-m1-g7-v9-retention-ttl-and-30m-soak.md) |
+| **M1-G7 (Formal)** | **Three independent physical hosts / disks**, 10M active series scale comparison vs VictoriaMetrics Cluster, power-loss cold replay, and independent-host failover RTO/RPO | **Next Gate** | Pending 3-host cluster validation |
 
-- [ ] **租户路由晋升（`Shared` → `Dedicated`）运维入口与自动晋升策略**：当前控制面与路由层已实现 `promote_scope_to_dedicated` 与按 `T_switch` 无缝切换协议（不阻塞写入、不搬迁历史块），但尚未提供对外触发方式。后续需分两步补齐：① 提供显式运维入口（如 `hourwing scope promote <route_key>` CLI 与管理 HTTP 接口），支持操作者按需为大租户创建独占分片组并执行晋升；② 在控制面 Leader 上补齐可开关的自动晋升控制器（结合活跃序列阈值、滞回窗口、集群容量余量与节点负载均衡决策，或先以“自动建议 + 人工确认”模式运行）。
+---
 
-### M1-G7 前置短测（2026-12-03）
+## Upcoming M1 Engineering Backlog
 
-三进程从独立目录启动并通过真实 RPC 跨入口读写后，先在现有环境做一轮 30–45 分钟的可用性短测。三节点使用 RF=2。短测通过后再准备 V5 正式对照。[正式门禁](docs/gates.json)
+- [ ] **Formal 3-Host `M1-G7` Validation**: Run the full 10M-series ingest/churn/isolation comparison, hard machine power-loss cold-read reconciliation against an external ACK ledger, and node-replacement recovery timings across three independent physical hosts and disks.
+- [ ] **Dedicated-Group Tenant Promotion (`Shared` → `Dedicated`)**: The control plane and router already implement `promote_scope_to_dedicated` and seamless `T_switch` cutover without blocking writes or migrating historical blocks. Remaining work:
+  1. Add an explicit operator entry point (`hourwing scope promote <route_key>` CLI and admin HTTP endpoint) to allocate a dedicated tablet group for high-volume tenants on demand.
+  2. Add an optional automated promotion controller on the control-plane leader (configurable active-series threshold, hysteresis window, cluster headroom checks, or recommend-and-confirm mode).
+- [ ] **Expanded PromQL Range & Operator Benchmark Suite**: Publish matched single-host and 3-host benchmarks covering `query_range`, `rate()` over multi-hour windows, vector matching, and native histogram aggregations alongside the existing 5k-series instant `sum()` isolation benchmark.
+- [ ] **Backup, Restore & Rolling Upgrade Runbooks**: Ship reproducible end-to-end operator runbooks and automated verification for offline/online backup restore and rolling cluster upgrades.
 
-**查询负载。** 持续写入时，同时发看板 PromQL、标签查询、告警和录制规则查询。看板按同时打开的页面数、可见面板数、每面板实际发到数据库的查询数及刷新间隔估算，另计打开页面、切换变量或时间窗触发的额外请求。规则按「规则数 × 每次求值实际查询数 × 执行求值的副本数 ÷ 求值间隔」分组求和，只计到达数据库的请求。测试保留规则组的求值顺序和时间分布，峰值阶段让一组规则到期与多页看板刷新重合。
+---
 
-下表是首轮配流初值。看板按每面板 1.5 条查询、每次额外交互 6 条标签查询、面板 PromQL 中 5% 为宽查估算。规则按 900 条告警每 30 秒、100 条告警每 15 秒、300 条录制规则每 30 秒估算，每次求值发一条查询，由一个副本执行。V5 正式对照前用实际看板配置、规则清单及数据库入口日志校准，Hourwing 和 VictoriaMetrics 使用同一份输入和发包时序。
+## Post-M1 Phases (Design-Only Until M1 Closes)
 
-| 档位 | 同时打开的看板与交互 | 普通 PromQL／宽查／标签（QPS） | 规则（平均 QPS） | 合计（平均 QPS） | 压测端在途上限 |
-| --- | --- | --- | ---: | ---: | --- |
-| 常态 | 10 页，每页 12 面板，30 秒刷新，每分钟 3 次额外交互 | 6.55／0.35／0.30 | 46.7 | 53.9 | 48（规则 32，看板和标签 16） |
-| 峰值 | 30 页，每页 16 面板，15 秒刷新，每分钟 15 次额外交互 | 51.3／2.7／1.5 | 46.7，叠加同刻到期突发 | 102.2 | 96（规则 32，看板和标签 64） |
+| Phase | Entry Condition | Scope | Out of Scope |
+| --- | --- | --- | --- |
+| **Scale (S) — 50M–100M Series & Online Tablet Split** | M1 passed | Online dynamic tablet splitting, tiered cold-index compaction, and formal 50M–100M active-series benchmarks against VictoriaMetrics Cluster. | — |
+| **M2 — Bounded Cross-Signal Correlation** | M1 passed & stable `RouteKey` boundaries | Exemplar ingestion and lookup (`trace_id` excluded from `SeriesID`), federated metric → trace → log correlation with existing backends, strict per-tenant authorization and bounded fanout budgets so correlation load causes `≤ 5%` metric p99 impact. | Native trace/log storage; unbounded cross-signal table joins. |
+| **M3 — Bounded Temporal Topology Queries** | M2 passed | Time-bounded entity/edge tables (`[valid_from, valid_until)` half-open validity intervals), bounded multi-hop topology + telemetry queries with cycle/depth/fanout caps and per-lookup tenant checks. | Automated causal inference from topology or time-window overlap alone. |
 
-**首轮执行。** 用固定种子的 10 万活跃序列，每 15 秒采样一次，约 6,700 样本/秒。通过产品入口持续写入，查询侧使用一个真实 Grafana 看板、一小组真实求值规则和查询回放。真实规则至少包含普通告警、宽窗口告警和一组先录制写回、再由告警读取的依赖。查询回放按表补齐压力，宽查的扫描规模随短测数据量缩放。通知指向测试接收端。
-
-1. 装载并预热 5–10 分钟，核对跨入口写查和规则求值。
-2. 常态混跑 15–20 分钟，再跑 5–10 分钟峰值，记录 1 秒和 5 秒到达峰值、写入积压、看板 p99、求值延误、超期轮次和错误。按预定时刻发包，触及在途上限时记录等候时间和未按时发出的请求。
-3. 回到常态，用原盘重启一个 Raft 投票成员，留 5 分钟观察恢复。核对客户端确认账本、跨入口查询以及规则求值和录制写回。
-
-**通过条件。** 跨入口查回与写入账本一致，已确认样本在重启后零缺失、零错值、零重复。正常阶段告警和录制规则按期求值，录制结果可被后续规则读到。峰值结束后积压在恢复观察期内消退，重启后跨入口读写和规则求值恢复。超时、覆盖缺口或请求失败要在回执中可见，不能当作正常空结果。保留候选提交、负载参数、确认账本、故障时间线和查询／规则回执，供独立验收复跑。
-
-下文从“首版产品范围”起保留 11 月 25 日评审稿的范围与验收条件。涉及固定 A/B/C 三成员、本机双分片及其排期的内容，均为 11 月 30 日冻结前的历史记录。
-
-## 首版产品范围（11 月 25 日评审稿）
-
-**评审稿 · 2026-11-25。** 产品范围已于 2026-11-30 随 M1–M3 定稿，下文保留原文。面向已经用 Prometheus 采集指标的运维团队。团队应能把现有发送端接到一个 Hourwing 集群，用现有看板查数据，并在一台机器故障时查清哪些写入已保存、何时恢复服务。首个对外交付物是一套可独立部署的分布式指标数据库。单机进程作为其中的存储节点，也供开发者独立复现问题。[项目目标](README.md) · [首版发布设计](engine/DESIGN.md#103-first-public-release-and-external-evaluation-roadmap)
-
-11 月 26 日已确认先做 PromQL 兼容与原生直方图。完整兼容目标为 100%，首版门槛是承诺清单全部通过。另对 Prometheus 3.16.0 的整套官方求值指令披露通过、差异、输入阻塞和实验功能的范围。两类原生直方图均用真实固定版本发送端验收，指数桶验证 RW1 和 RW2，自定义桶验证 RW2。接管、运维和规模对照各按原评审进度推进。
-
-## 什么时候可以体验分布式版本
-
-> **历史排期。** 本节是 11 月 27 日按固定 A/B/C 方向做的估算，已随该方向于 11 月 30 日冻结，不再适用。新的体验时间待 M1-G6 通过后另行估算。
-
-以下是 2026 年 11 月 27 日的开发估算，假设开发持续、沿用现有三台 Linux 虚拟机，并优先把部署和故障恢复交给使用者亲自操作。每个窗口以右侧的实际操作验收。
-
-| 目标时间 | 可以亲自做什么 | 验收条件 |
-| --- | --- | --- |
-| 11 月 27 日 · 工程预览 | 从同一构建启动 A、B、C，向一个节点写入、从另一个节点查回。可用本机三个进程试用，也可分别部署到三台私网主机。 | 用普通 Remote Write 写入 `42`，核对两份持久回执，从另一入口用 PromQL 读回；用原盘重启再写。[试用步骤](rf2-successor/README.md#三节点开发预览) |
-| 12 月 2–4 日 · 自助内测目标 | 操作者按文档在自己的三节点环境接入 Prometheus 和 Grafana，从同一客户端地址观察 A 故障、补历史和切换后的看板。 | 用一份可安装的构建，从空目录部署服务、配置地址移交、定位补历史进度并按步骤恢复。由未参与实现的操作者复演，记录手工步骤及失败时的回退。 |
-| 12 月 18 日–2027 年 1 月 8 日 · 完整功能候选估算 | 轮换第一台故障机器，包括当前负责写入排序的 B。自动移交原地址，在空盘接入后重新取得两份可校验副本；操作者能升级和从备份还原。 | 每种故障都从客户端的 204 账本对到冷盘和查询，半写拒绝确认。备份要能在空集群恢复并核对。剩余工期主要取决于 C 先故障后的恢复、原地址自动移交和空盘重建。 |
-
-11 月 27 日已实测 B 首先硬停。原地址在两轮演练中都读全旧数据，A、C 各自的持久回执与客户端收到的每一笔新写 204 对齐。256 点这一轮，PromQL 首次查全用时 8.810–9.344 秒，Remote Read 用时 8.813–9.347 秒，首笔双盘 204 用时 9.864–10.398 秒，均包含外部控制器移交 IP 的时间。[两轮三机计时](docs/history/handoff-2026-11.md#b-先停后的原地址接管)
-
-独立物理故障域、恢复时限和 1,000 万至 1 亿活跃序列的正式对照仍按里程碑 5 单独验收，发布日期待这些结果齐备后确定。
-
-## 从已有能力出发
-
-> **历史快照。** 本节记录 11 月 27 日已验证的能力，其中的固定三成员与本机双分片路径已冻结。新架构的能力以各门禁的验收结果为准。
-
-| 能力 | 目前能证明的事 | 首版还缺什么 |
-| --- | --- | --- |
-| 存储节点 | 广州冻结版 `66eafd7` 验证过真实进程浮点写入、重开和查询。11 月 26 日本机候选用真实发送端的 RW1、RW2 原包验证了浮点、指数桶和自定义桶的 WAL 强杀恢复、持久块合并及重开，旧浮点库也通过升级复验。 | 独立物理掉电、备份恢复和降级边界仍待验收。旧 W 云机硬重启因初代夹具拦截合法后台 WAL 轮转且未先封存原库而无首冷读回结果；修复后的 v2 夹具已在本机 Linux VZ 复验 40/40 通过，独立云机真机门禁待 M1 收口复验。[根因与复验记录](docs/evidence/2026-11-25-w-hard-cold-replay-root-cause.md) |
-| 接入与查询 | 本机单节点通过首版 13 组承诺 121/121。固定 Prometheus 3.16.0 的全量 2,434/2,434，差异 0、阻塞 0，共 23,312 次比较。稳定组 2,019 条、实验组 415 条全过。并发成对写入时，本轮 19,502 次求差全部为零。当前窗口有一条活跃序列、十万条退役序列时可正常查询。[查询复跑方法](engine/README.md#prometheus-query-api) · [上游语料生成与回放](engine/bench/promql/compatibility.md#corpus-and-reproduction) | 完整兼容目标为 100%。全量回放覆盖固定版本、相应实验开关和单机入口。大规模查询的耗时和内存待测。[逐条回放](.hourwing/history-repair-20261127.lnvxRveT/verified-v2/audit.json) |
-| 看板找指标与标签 | 本机双分片的标签名、标签值和序列发现通过 118/118 项 HTTP 验收，涵盖跨片去重、截断提示、采样空窗、重开和缺副本。原版 Prometheus 3.16.0 网页可以点选跨片指标、筛选站点并执行查询。[可复跑用例](rf2-successor/README.md#双分片标签与序列发现) · [浏览器回执](.hourwing/shard-discovery-20261126.Uq2a2j/browser/receipt.json) | 三成员本机部署已用 Grafana OSS 12.3.0 的真实网页验证看板查询。B、C 均在线时和仅由 C 应答时，看板都显示 `42`。Grafana 变量、不同面板和独立故障域接管期间的索引覆盖待验。[网页验收](.hourwing/cluster-experience-20261127.r1k3scv4/grafana-test/final-candidate/receipt.json) |
-| 重启后查指标说明 | 单节点和本机双分片在原盘重开后都保留已接纳的类型、说明与单位。真实 Prometheus 3.16.0 发送 RW1 和 RW2，写后及停发送端、强停重开后共 48/48 项对照通过。写入只完成一份说明时，全局查询返回 503，重发原包后恢复。[复跑方法](rf2-successor/README.md#指标说明重启保留) · [发送端回执](.hourwing/metric-metadata-20261126.pNDEPY/sender-final/receipt.json) 换盘后，普通入口和官方 Go 客户端也能读回已接纳的说明。[换盘回执](.hourwing/shard-handoff-20261127.szin9_56/sender/receipt.json) | 跨主机历史修复期间的说明覆盖仍待验证。 |
-| 看数据库状态与各副本的块占用 | 本机双分片 `/tsdb-status` 可查看全局排名和已落盘的块。64/64 项 HTTP 验收通过，96 次并发状态查询均读到完整写入批次。浏览器用 54 个主盘块核对翻页与四份副本的实际用量，也验证了半写时隐藏旧数字、原包重试后刷新恢复。[复跑方法](rf2-successor/README.md#双分片数据库状态与持久块) · [浏览器回执](.hourwing/shard-tsdb-20261126.w4q3J3/browser-disks/receipt.json) | 当前验证限于本机双分片。大规模排名的资源开销及跨主机接管时的状态与块清单待验证。 |
-| 双副本与接管 | 本机双分片支持按窗口读取已覆盖的历史。[补块与复跑](rf2-successor/README.md#边采集边补历史) 三客体普通入口已实测 B 给 C 在线补旧历史，同时 B、C 为新批次双盘确认。补齐后再硬停 B，原地址从 C 查全故障前后 790 个点。[三机实测](docs/history/handoff-2026-11.md#三机在线补历史与-c-单独读取) 分段日志版本再验了 1,027 批旧历史和 132 批新写，停 B 后从 C 查全 1,558 点。[当前三机计时](docs/history/handoff-2026-11.md#三成员跨过-1024-笔写入边界) | C 单独运行时只读。C 若也重启，须与所选的协调者再核对当前提交位置。把新节点加入为写副本、多物理故障域与自动接管地址仍待验收。[运行方式](engine/README.md#online-history-repair-on-c) |
-| 当前开发现场 | 现行源码在 `main`。三成员分段日志的 macOS 与 Linux ARM64 候选使用相同的 221 项构建输入。单节点与修复后只有 C 负责查询的本地部署，各自通过固定 Prometheus 3.16.0 的完整 2,434 项求值回放和首版 121 项承诺。[单节点回放](.hourwing/cluster-continuous-20261127.Dp0WPpMB/verified/audit.json) · [仅 C 回放](.hourwing/cluster-continuous-20261127.Dp0WPpMB/sole-promql/replay.json) | 旧单机部署在 A 停机后 300 秒内无法从原地址读回已确认的 256 点。已保留前一版跨机入口的完整回放与 A 停机的计时，当前 C 单独读回的结果另行核账。[旧部署对照](docs/history/handoff-2026-11.md#普通采集地址的三节点断机实测) · [前一版跨机回放](.hourwing/distributed-entry-20261127.pFLHO3ZO/accepted-cluster-full.json) · [本轮三客体验收](docs/history/handoff-2026-11.md#三机在线补历史与-c-单独读取) |
-
-11 月 26 日，里程碑 2 的 Linux 首批 16 点已在本机 ARM64 虚拟机验证。候选的两个进程各出一份持久回执，两库重开和原批重试后各为 16/16。来自已隔离副本的 12 点混合样本也已在 Linux 上完成离线安装和新代写入。此轮经单批验收桥接，两份数据共用一个物理故障域。较早的 Linux 8/8 冷读与修复前首批 0 点作为历史记录保留。随后已在 macOS 上从普通客户端完成双分片读写、半提交重试与四份数据核对。[产品入口](engine/README.md#local-two-shard-server) · [Linux 验收](.hourwing/rf2-typed-20261126/linux-local/README.md)
-
-浮点、直方图和分布式接管各有独立证据。功能基线用提交与输入标识，线上版本、开发提交和未提交工作树分别记账。[存储与 API](engine/README.md) · [上游回放方法](engine/bench/promql/README.md) · [副本验收快照](docs/validation-snapshot.json) · [三机接管夹具](rf2-successor/README.md)
-
-复核还采用了分布式与查询设计原稿。仓内 Git 对象 `074ba889e4bcafb5d4e2297e92bd8c8043170ebb` 的 `docs/design-inputs/results/memos/` 保存 `phase2-distributed.md` 和 `phase3-query.md`。两份原稿提出分片、读水位和跨片查询设计，后续的副本夹具限定了实际验证范围。
-
-## 建议签收的首版能力
-
-| 使用者要做的事 | 建议的首版承诺 | 可复验的通过条件 |
-| --- | --- | --- |
-| 接入现有采集器 | Remote Write 1.x、固定协议版本的 RW2 和 sampled Remote Read。浮点、经典直方图、原生指数桶和自定义桶、UTF-8 名称、指标类型／说明／单位均写明支持范围。 | 记录真实发送端的版本、配置、协议和样本类型。用独立的整数及浮点桶 wire 样本逐字段远读，另核错引用、坏数据和超限的响应。RW2 的请求内符号表逐请求解释，分类 Written 响应头与实际接收量相符。含未支持字段的处理可在发送前查阅。 |
-| 查服务的错误率、延迟和历史趋势 | Rust 原生执行瞬时及范围 PromQL。首批清单含四种标签匹配、算术与向量匹配、分组聚合和 topk、rate／increase／irate、常用 over_time、offset、经典与原生直方图函数。现有 @、子查询等按逐项回放登记支持级别。 | 固定数据对照 Prometheus 3.16.0，按步核对标签、时间、结果值、排序及诊断。覆盖计数器重置、陈旧标记、缺点、空标签、窗口边界和多片聚合。所有声明支持的用例通过，完整上游回放另附支持、差异、阻塞和实验项清单。 |
-| 在多个节点上可靠保存数据 | 完整序列身份稳定分片，按设计使用 4,096 个逻辑槽和三个元数据投票成员。默认每片两份数据放在独立故障域。写请求涉及的每个分片都取得同批、同代次的双盘持久回执后，客户端才收到成功。 | 至少两片的一个写请求，分别注入半落盘、重复提交、过期代次和迟到回执。半提交时客户端可重试，内部同批重试幂等。已同步且达到提交水位的内容可由合格副本查询。跨片请求只要有一片未取得双盘回执，整请求就没有成功，即使其他片已提交。客户端失去响应后可重发。明确内部幂等身份和外部同时间戳冲突规则。 |
-| 一台机器坏了仍能使用 | 只触及健康分片的请求继续读写。受影响分片隔离旧写入方并完成切换后，新批次在两台持久化即可确认。后台补齐旧历史。查询按已验证的覆盖范围选副本。 | 三个独立故障域。隔离并强停一台，用同一客户端连续读写。从故障注入起，分别记录首次完整读、首笔新的双盘写成功、全量历史恢复双副本的时刻，并保留其后的连续请求结果。幸存原盘按所承诺的覆盖范围分别冷开，合并结果与机外确认账本核对，要求零缺失、零错值、零重复。历史双副本恢复后，两份均须逐条对账。轮换故障角色，覆盖存储、客户端入口和元数据节点。网络分区、换盘、迟到请求有明确结果。 |
-| 找指标、填看板变量、看数据库状态 | 集群提供 query、query_range、labels、label_values、series、metadata、TSDB Status 与块信息。按分片提交水位读取，跨副本去重，区分逻辑序列和物理副本占用。原版 Prometheus UI 与 Grafana 数据源均可联验。指标类型、说明及单位已在本机原盘重开验证。建议首版也覆盖接管后的查询。 | 跨两片核对 `sum(rate(...))`、标签全量集合、按时间发现和基数排名。查询所需数据或索引有缺口时，从合格副本补读。仍读不全就返回含缺失范围的错误。核对副本切换期间的去重、真实空窗与不可读窗口。 |
-| 长期运行、升级和恢复 | 建议首版提供租户身份隔离、受控读写与管理入口、保留期、过载保护、备份恢复及升级步骤。运维能看到写入拒绝、WAL／磁盘、慢查询、分片归属、复制欠缺和修复进度。 | 独立操作者按文档完成三节点安装、接入、诊断、替换节点、升级及备份还原。两个租户写入相同标签，互查无结果。过期数据在修复及恢复后仍按保留期处理。保留期限、容量与恢复时间在验收配置中记录。 |
-
-Prometheus 对 RW2 的规范仍标为实验，首版拟锁定与 Prometheus 3.16.0 互操作的版本。RW1 验收浮点、经典桶和该发送端启用的原生指数桶。自定义原生桶由 RW2 验收。3.16.0 的 RW1 protobuf 将自定义边界字段标为协议外扩展。真实发送端覆盖的组合逐项列入兼容表，手工构包另记。经典与原生直方图逐项核对承诺的查询函数。Hourwing Live 继续提供原版查询页和独立的 `/bench/`，后者只用于查看有日期的报告或在隔离库配置序列数、上报周期、时长、写查并发并观察实测。产品运行时只需 Hourwing 后端和静态查询页。[Remote Write 2.0 规范](https://prometheus.io/docs/specs/prw/remote_write_spec_2_0/) · [原生直方图规范](https://prometheus.io/docs/specs/native_histograms/) · [Prometheus 3.16 HTTP API](https://github.com/prometheus/prometheus/blob/v3.16.0/docs/querying/api.md) · [RW1 消息定义](https://github.com/prometheus/prometheus/blob/v3.16.0/prompb/types.proto) · [RW2 消息定义](https://github.com/prometheus/prometheus/blob/v3.16.0/prompb/io/prometheus/write/v2/types.proto)
-
-建议采用可直接演练的三机拓扑。每台部署一个元数据投票成员和存储节点，客户端可到达至少两个故障域的读写入口。按数据均匀分布估算，若一份逻辑数据量为 D，正常时每台约存 2D/3，失去一台并补齐第二份后，每台幸存机约需容纳 D，较正常多 50%。容量评估还要留出 WAL、合并和修复临时空间。查询建议采用每片已提交前缀，在请求内固定各片读取水位。跨片全局事务快照另行评估。隔离少数派、故障后仍有多数票、旧节点追平再加入均须在通用成员管理入口验证。[分片与双副本设计](engine/DESIGN.md#9-phase-2-hooks) · [现有成员接管范围](rf2-successor/membership/README.md)
-
-## 一台存储节点故障时，何时可以恢复写入
-
-项目把默认两副本、一次节点故障时保存全部已确认数据、故障期间集群继续读写列为正确性目标。单机负责把本地数据写稳，分布式层决定由哪两台机器负责同一批数据，以及换机器后从哪里读。集群有三台机器时，每批数据仍可只占其中两台。[项目正确性目标](CLAUDE.md) · [引擎复制设计](engine/DESIGN.md#9-phase-2-hooks)
-
-例如某个分片原来由 A 和 B 保存。A 损坏，B 留有完整历史，C 可以接替 A。完整安装模式等 C 从 B 拷完并校验旧数据，再启用 B、C 这一对。早期协议曾允许 C 先接新写，下一次接管又把 C 当成完整副本，导致先前已经确认的数据在查询中消失。先补齐历史使每次接管都能从一份完整历史开始。协议模型和固定接管夹具之外，本机普通入口也已验证完整拷贝后的成员切换、旧包重试及跨切换点读取。普通跨机入口在 A 先停时选择 B、C，在 B 先停时选择 A、C。幸存者与 C 核对旧批次的提交位置，C 在盘上记录本次选择。三台独立物理机的故障接管仍待验收。[成员投票](rf2-successor/membership/README.md) · [本机切换复跑](rf2-successor/README.md#本机换成员后继续用原采集地址)
-
-| 同类系统 | 客户端收到成功的条件与故障行为 |
-| --- | --- |
-| VictoriaMetrics Cluster | 默认应用层存一份，底层可使用有冗余的持久盘。配置 `-replicationFactor=2` 后，写入端尝试向两个不同的 `vmstorage` 发数据，维持一台故障后新数据仍有两份需要至少三个存储节点。在 `v1.155.0-cluster`，入口可先接纳到发送缓冲区。后台若已发送一份、遍试其余节点仍失败，则记录欠副本并结束这批发送。做对照时分别记录入口 HTTP 成功、节点接收和磁盘持久化。[官方复制说明](https://docs.victoriametrics.com/victoriametrics/cluster-victoriametrics/#replication-and-data-safety) · [该版本发送实现](https://raw.githubusercontent.com/VictoriaMetrics/VictoriaMetrics/v1.155.0-cluster/app/vminsert/netstorage/netstorage.go) |
-| Grafana Mimir | 经典架构默认把每条序列发给三个写入节点，请求内每条序列都获至少两个节点成功才给客户端回成功。一台故障时，另两台仍可满足条件。重启节点可能缺少离线期间的数据，查询近期数据也需要读多数。这里计数的是节点回执。另一种 ingest storage 架构以 Kafka 提交作为写成功边界，读取节点随后消费日志追平。[官方写入与读取路径](https://grafana.com/docs/mimir/latest/references/architecture/components/ingester/#series-ingestion-and-querying) |
-
-| Hourwing 候选 | 受影响分片何时能确认新写 | 代价及验收重点 |
-| --- | --- | --- |
-| 两副本，补齐历史再启用（保留的完整安装方式） | C 安装并校验 B 的完整历史，B、C 启用后确认新写。 | 历史越多，恢复新写前须复制的数据越多。准备和启用期间接收端停机。[完整切换验收](.hourwing/shard-handoff-20261127.szin9_56/acceptance.json) |
-| 两副本，新写与历史修复分开（首版方向已确认） | 隔离旧写入方并核对旧代最后一笔提交后，幸存的原数据成员和 C 两份均持久化才确认新写。C 可随后从该成员补旧历史。 | 同宿主三客体已验证修复时从 B 读全，C 补齐并追上新写后可独立读全。复制中产生的 204 可逐笔与两份原生 WAL 回执核对。独立物理故障域和再次恢复双盘写入仍待验。 |
-| 预置三副本，任意合格两份持久后确认（可选） | 每个分片已有三位成员，一台故障后，只要另两台能在有效任期内提交，便可确认新写。 | 需要多数提交和一致的读取规则。稳态目标副本数据量从 2D 到 3D，增加约 50%，另计日志和临时空间。选用此布局还需重定同配置性能对照。 |
-
-首版选择第二项。一次节点故障后，客户端已收到成功的数据允许丢失量为零（RPO）。受影响分片恢复完整读和新写的时限（读、写 RTO）待定，历史恢复两份另行计时。网络隔离时，能取得元数据多数且满足存储确认条件的一侧才具备写入资格。11 月 27 日在同一物理宿主的三个 Linux 客体上，用普通 Remote Write 和 Remote Read 分别计时查全旧点、新批次双盘确认。随后另测在线补齐 259 个旧批次，C 用 67.038 秒完成安装，含同时到达的新写在内，首次追平可独立读取用时约 84.12–84.16 秒。原 IP 由演练控制器移交。生产负载下的恢复时限和独立物理故障域仍待验收。[三机实测](docs/history/handoff-2026-11.md#三机在线补历史与-c-单独读取)
-
-最终功能演练中，A 硬停后，原地址首次读全 272 个旧点用时约 1.12–1.70 秒，首次收到 B、C 双盘的新写 204 用时约 4.15–4.73 秒。两项均包含外部切址，随后连续 300.06 秒探测成功。三台虚拟机共用同一台物理主机。[演练范围与读写回执](docs/history/handoff-2026-11.md#普通入口跨机复制与同址接管)
-
-### 缺失范围与查询完整性
-
-一个副本缺一段数据时，其他副本仍可能提供完整答案。首版要求持久记录每个副本能证明自己拥有哪些数据，也要求每次成功查询读全它实际需要的数据。
-
-- **怎样记缺口。** 按租户、逻辑分片、接管代次和副本身份，将应有的已提交批次与本地已验证的数据块、日志和索引比对。切换边界须包含旧代已取得双盘凭据、回信仍在途的批次。分片归属记录引用带版本的历史清单，原节点离线后仍可从存活侧查到应有范围。持久保存覆盖区间与中间缺口，包括批次起止、可能影响的样本时间范围、修复状态。样本可迟到，首尾时间或最大的批次号都不足以证明中间完整。时间范围无法可靠缩小时，把该分片可能受影响的范围标为未知。
-- **何时可用。** 数据、序列定义及相关索引均落盘、校验并可查询后，用一次持久变更发布覆盖范围并清除对应缺口。重启按持久清单恢复，换盘后以新的副本身份重新核验。运维可看到哪个副本缺哪段，以及是否还有其他副本能提供完整读取。
-- **怎样查询。** 一次请求固定各分片的已提交读取位置，覆盖判断包括保留期内的迟到写入和表达式真正需要的输入窗口。先从合格副本补读缺段，跨副本、跨批次去重后再求值。只有所需数据和索引都完整时才返回成功，此时空结果也是有效答案。若仍有缺口，整个请求返回错误，列出调用方范围内的分片和受影响时间范围，修复中可重试。这条规则也适用于 Remote Read、标签发现、序列枚举和全局基数统计。
-- **怎样验收。** 让 C 保有前后两段，但缺 `10:05–10:10` 的中段。在 `10:12` 求 `rate(x[5m])` 会用到缺口。B 可读时，结果必须与同一读水位的完整库逐点相同。B 不可读且 C 仍有缺口时，返回缺口错误。与缺口无交集的查询仍成功。再覆盖 `absent(x)`、跨片求和、P95、标签发现、真实空窗、迟到样本和传输中断后的读重试。中途重启、换盘或二次接管后重做，核对缺口仍在、已修复部分可见、重叠部分只计一次。
-
-## 开发和验收顺序
-
-> 里程碑 0–5 已归入 M1，实现顺序以本页顶部的门禁表为准。下表保留各里程碑应拿到的证据，供门禁验收时对照。
-
-| 里程碑 | 开始条件 | 结束时应拿到的证据 |
-| --- | --- | --- |
-| 0 · 确认产品合同 | 本稿评审 | 确认首版能力清单、兼容范围、单节点故障下的读写承诺及性能门槛。旧版测量封存。 |
-| 1 · 数据能完整往返 | 产品范围确认 | 在同一可构建候选上，从公开 HTTP 写入浮点与两类原生直方图。即时查询、Remote Read、checkpoint、合并、强杀后的 WAL 恢复和旧库升级逐点一致。同步核对 RF2 的样本格式及批次身份。独立临时 Linux 节点真实断电后，先封存原盘，再首次冷读并与机外确认账本逐项比对。 |
-| 2 · 真正的集群读写入口 | 样本格式与确认边界已定 | 首版候选自己的 Linux 二进制在首批 16 点取得双盘持久回执。随后经普通客户端向两片写入、重试、读取。持久的分片归属、成员版本、读取水位共同生效。 |
-| 3 · 故障和集群查询 | 两片的持久确认及读取水位可验证 | 三机故障前后各确认至少 256 点，单列故障前已持久而隔离后才送达回执的 16 点。重开的原盘按登记范围逐条对账，混合样本另核标签、时间、浮点位及桶结构。运行上述缺口用例，验收跨片 PromQL、标签发现、元数据和 TSDB 去重。每个成功结果与完整基线一致，每次覆盖不足的错误指向正确范围。 |
-| 4 · 可运维的候选版 | 正常、过载和故障路径均能走通 | 陌生操作者完成安装到恢复演练。补齐保留期、资源限额、升级与还原、兼容矩阵。固定候选提交、二进制摘要、配置以及复验输入。 |
-| 5 · 正式性能与发布评审 | 候选冻结，前述正确性及运维验收通过 | 与 VM 集群用相同硬件、保留期、逻辑输入和 RF=2 对照。每格三轮取中位数并独立复核。列出所有未达标格、确认差异与实际故障恢复时间，再评审发布。 |
-
-### 11 月 27 日交叉评审后确认的开发顺序（已冻结归档）
-
-> **2026-11-30 已冻结退役。** 本节基于固定 A/B/C 三成员协议（`cluster_store`），已按拍板生效的 [集群架构决策文档（D1–D11）](docs/design-proposals/cluster-architecture-decisions.md) 正式冻结退役，以下文字仅作历史演进对照保留。
-
-先完成里程碑 3 的三机回归。沿用原采集地址，用客户端收到的 204 建账。C 从 B 补齐旧数据的同时继续接新写，逐笔核对 B、C 的持久回执。补齐后停 B，从原地址逐点核对 C 上的故障前后数据。后续优先处理跨机持续写入，继续用这项验收检查已确认的数据。查询、冷目录和写入长尾的相对优先级由针对性测量决定。[三机验收工具](rf2-successor/rto/repair_lab.py)
-
-| 已核实的问题 | 后续开发的验收依据 |
-| --- | --- |
-| **先解决跨机持续写入。** 在 `cb70d77`，B 串行排序并获取已提交的读快照。第一代的一笔普通新批次通常串行发起 6 次成员调用，分别建连握手。旧提交链在第 1,025 笔返回 503。现行三成员入口已分段保存证书和原生 WAL 回执，可在原盘上继续写入。停掉成员可压缩已提交原包，精确重试和补历史会校验还原出来的完整字节。每成员的 1 GiB 仍按解码后原包累计；冷开时会重读历史，内存索引随批次数增长。4,096 个逻辑槽仍固定映射到两片。[满盘升级验收](rf2-successor/README.md#三成员提交日志与满盘升级) | 2026-11-30 已决定不再在 `cluster_store` 原包归档模型上扩建留存预算，直接按 [集群架构决策 D1–D9](docs/design-proposals/cluster-architecture-decisions.md) 转向基于 `(产品组, 连续槽区间)` 的多 tablet PacificA 主备复制、连接复用并行下发与逻辑范围修复。[历史跨机入口](engine/README.md#three-host-remote-write-and-queries) |
-| **宽查询会占用较多内存。** 读取层展开标签和样本，范围求值逐步计算。每个入口进程有两个 PromQL 名额，单请求预算为十万条序列、两百万行。 | 以内部 `u32` 符号 ID 与紧凑分组键流式累加替代全量展开 `Labels(BTreeMap)` 和 `Vec<InstantSample>`，消除范围求值每步深拷贝与 `BTreeSet` 去重（`eval.rs` `unique()`），并在 tablet 侧做部分聚合下推；与固定 Prometheus 3.16.0 逐项核对类型、浮点及桶、warning/info。[读取层](engine/crates/hourwing/src/http/promql/source.rs) · [求值器](engine/crates/hourwing-promql/src/eval.rs) |
-| **反复换新序列时的内存回收和冷目录查回仍待验收。** 32,768 条合成序列分布在 64 个目录文件时，每批查 16 个键，两种候选结构在已有键组和混合组各有 17/18 批全扫，新键组分别为 10/18 和 9/18。 | 固定活跃数量，反复换出旧身份并使其返回，落地按 `(产品, 时间窗)` 分代的 `Head` 与持久化分区身份索引，核对内存稳定及完整标签查回 p99。[冷目录实验](engine/bench/CATALOG-LOOKUP-COST.md) |
-| **长序列密集写入已有负结果。** 单节点 25 万条序列、每条 1,440 点的确认吞吐比当时的 VM 低约 7.4%–14.5%。C32、C64 写入 p99 分别约 321、598 毫秒，最长请求分别为 8.66、8.11 秒。 | 区分 `seal`/`checkpoint` 单线程背压等待、WAL 同步与后台合并 I/O，用全局与产品级令牌预算隔离合并写放大对前台 WAL `fdatasync` 的干扰。[单节点原始表与确认口径](engine/bench/RESULTS-STAGE1-LINUX.md) |
-
-### 11 月 30 日外部评审（`main@cb70d77`）复核去重增补项
-
-对照 `main@8fe36e8` 代码与 `.hourwing/` 原始回执复核后，`C::Witness`、`Fence`、`ReconcileAb` 先完成分段与状态文件 `sync_all` + 原子 `rename` + 父目录 `sync_dir` 再回包的持久契约已核实成立；除上表已覆盖及已随 `cluster_store` 退役的条目外，去重补入以下首版工程与架构门禁：
-
-- **持续集成与可移植测试门禁（F8）**：2026-12-01 已启用只跑 Linux 的 CI（[check.yml](.github/workflows/check.yml)）：`cargo fmt --all --check`（同日全仓格式化一次后默认开启，该提交记在 `.git-blame-ignore-revs`）、`cargo clippy --workspace --all-targets --locked -D warnings`、全工作区测试（首次运行 502 项通过、7 项默认忽略）和有界 TLC；M1-G3 Linux 微基准另有手动触发的 [g3-bench.yml](.github/workflows/g3-bench.yml)。尚未完成：确定性仿真种子进 CI；把 14 个绑定本机 `127.0.0.1` 回环网络的测试单独分组，或在沙箱里失败时输出明确诊断。macOS 暂不进 CI。
-- **随仓可复核的轻量证据清单（F9）**：每个里程碑在仓内提交小体积 JSON 摘要与 SHA-256 指纹（持续更新 [validation-snapshot.json](docs/validation-snapshot.json) 与 `docs/evidence/`），使核心结论不再依赖本地忽略的 `.hourwing/` 目录。
-- **请求与求值路径无 Panic 门禁（F12）**：Release 构建配置 `panic = "abort"`；须清理在线请求路径（`http`、`promql`、`remote` 等，当前全仓生产代码共 172 处 `unwrap`、97 处 `expect`）的潜在恐慌点，按模块开启 `clippy::unwrap_used` 并补异常输入回归，确保单请求错误只返回受控 HTTP 状态码。
-- **用户快速开始与仓库边界清理（F10 / F11）**：统一 [README.md](README.md) 语言结构，补齐单机与集群快速开始及当前版本明确限制表。拆仓部分已于 2026-12-01 完成：`ops/` 飞书桥接、自动派工和 `bench/cloud/` 云预算护栏连同历史移入私有仓 [<private-ops-repo>](<private-ops-repo>)；公开前仍需另行清理本仓历史中的运维内容。
-
-开发阶段用能说明语义的小样。优先保留四类来自生产的回归场景。
-
-- **延迟桶放大。** 同一万组业务标签和观测，10 个有限桶加 `+Inf`、sum、count 对应 13 万条经典序列，原生输入对应 1 万条直方图序列。保留经典 `_bucket{le="0.3"}` 与 `le` 发现。自定义桶保留 300 ms 边界，阈值内请求数按输入精确核对。当 300 ms 落在标准指数桶内部时，用同版 Prometheus 的插值结果核对估算数量。分别计算三种形态的 P95，同版本 Prometheus 给出每种形态的预期。跨请求分批到达的经典桶保持其原有序列身份。[原生自定义桶与经典桶](https://prometheus.io/docs/specs/native_histograms/#scraping-classic-histograms-as-nhcbs)
-- **深历史找标签。** 时间窗覆盖两样本之间的空隙、恰好落在端点、只有定义没有样本及并发写入。对照期望序列集，记录读页数和值解码数。
-- **看板滑窗。** 同一小时、15 秒步长计算 `rate(x[5m])`。用缺点、reset 和 stale 标记逐步比较结果，记录重叠窗口的重复遍历和分配。
-- **短命序列与标签共享。** 固定 1,000 个活跃槽和写入速率，以固定种子换新 Pod，再让旧身份返回。核对驻留、历史和冷开衔接。RW2 另用共享 job、cluster、namespace 以及连续请求复用编号，核对数据身份与解码分配。
-
-正式对照按 1,000 万、5,000 万、1 亿活跃序列及受控换新负载展开，保持写查并发。主要指标为持续确认写入吞吐、每活跃序列的驻留内存（RSS）、每保留逻辑样本占盘、高基数 PromQL p99、标签检索 p99。项目交付目标已于 2026-11-30 调整：在持久化更强的前提下，写入吞吐、每活跃序列内存、每样本磁盘三项与同配置 VM 集群打平或小胜（容差 5%）；两项 p99 逐格对照并报告；同时须通过高基数与按产品隔离验收。[调整后的目标](CLAUDE.md) · [按产品隔离提案](docs/design-proposals/product-partitioning-and-adaptive-compaction.md)。逐格记录差距，未达标项都保留在首版验收单上。另列写入 p99、运行静置／重启后占盘、两份副本及缓存、查询正确性和错误率。浮点与原生直方图混合输入各自报告，混合输入保留直方图占比和桶数分布。变更样本格式、持久确认或跨片求值时，开发人员只复验受影响的功能路径。既有结果按原提交继续引用。最后用于产品比较的所有格统一绑定同一候选、硬件、配置和输入。正式云资源届时按批询价。[比较目标](CLAUDE.md) · [验收设计](engine/DESIGN.md#11-correctness-gates)
-
-## 分阶段产品里程碑 M1–M3（2026-11-30 双文档定稿收口）
-
-负责人已确认按阶段推进，直接面向统一分布式 Tablet 产品交付（砍掉独立的“单机版产品外壳”和单独的“单机对 VM 单机”云端正式压测，`hourwing-engine` 专职作为分布式节点内部的 Tablet 内核演进）。上面的里程碑 0–5 归入 **M1**，先固定一页 **Tablet 引擎接口契约**，内部按 **“轨道 1：分布式控制面与 PacificA 复制骨架” + “轨道 2：Tablet 存储与流式算子内核”双线并行**推进，规模先限定在 1000 万活跃序列。跨信号关联（[DESIGN §10.2](engine/DESIGN.md#102-prospective-cross-signal-correlation-roadmap)）和时序图关联（[DESIGN §10.1](engine/DESIGN.md#101-prospective-high-cardinality-topology-query-benchmark)）分别排在 M2、M3。**M1 通过之前，M2、M3 只做设计，不启动实现。** 5000 万和 1 亿序列及在线动态 tablet 拆分单列为 S，仍是 [CLAUDE.md](CLAUDE.md) 最终完成标准的一部分。
-
-依据：在 VM 擅长的资源指标上，Hourwing 以打平为目标；双盘落盘零丢失、基于 `RouteKey`（`<namespace>[:<subkey>]` → `scope_id: u32`）的产品／多租户一等隔离、跨信号证据链和带有效期的拓扑关联形成核心差异化。联合定稿 [集群架构决策（D1–D11）](docs/design-proposals/cluster-architecture-decisions.md) 与 [RouteKey 隔离及高基数规格](docs/design-proposals/product-partitioning-and-adaptive-compaction.md)、砍掉小规模打包块与独立单机版外壳后，M1 参考达成概率约为 `50–60%`（2026-11-30 [定稿架构复审](docs/reviews/architecture-final-review-2026-11-30.md) 估计为 `40–45%`：复制与覆盖层几乎全部新写，引擎还需多流共享 WAL 与只见已提交两项新能力，整体约 45–55% 的 Rust 代码可沿用；两种估计并列保留）（所有概率仅作风险评估参考，不作为交付承诺）。
-
-| 阶段 | 开始条件 | 范围 | 验收标准 | 不包含 | 风险评估参考 |
-| --- | --- | --- | --- | --- | --- |
-| **M1 · 千万级分布式核心（双线并行）** | **M1-G0～M1-G6 已全部通过（2026-12-03），下一道门禁 `M1-G7 物理机故障与 1000 万序列规模对照`**：① [集群架构决策 D1–D12](docs/design-proposals/cluster-architecture-decisions.md) 与 [RouteKey 隔离高基数规格](docs/design-proposals/product-partitioning-and-adaptive-compaction.md) 已拍板定稿；② [旧 W 云机首冷退出根因](docs/evidence/2026-11-25-w-hard-cold-replay-root-cause.md) 已查明并修复夹具（**已解释，待真机确认**：M1 收口须在云盘或物理盘真机冷读中确认）；③ M1-G1～G5（契约包、TLA+/TLC、共享 WAL 微基准、单 tablet 仿真、多 tablet 单机）与 M1-G6（分布式 PromQL 2,434/2,434、G6-2 六轮独立对抗复验 PASS @ `c6bf93e`、G6-3 23,000 种子规模矩阵封存 0/0）均已通过，详见顶部当前计划表与 [docs/gates.json](docs/gates.json) | **轨道 1（分布式骨架）**：TLA+/TLC 规格、内嵌 `openraft` 控制面、PacificA 主备 tablet（主分配 `SeriesID`、备升主前滚、单调时钟租约、宏段 Shuffle Sharding）、无状态路由（兼容 `/r/<route_key>/...`、`X-Hourwing-Route-Key`、`X-Scope-OrgID`）、整 tablet 副本迁移、逻辑坐标覆盖与补历史、`Transport/Clock/FaultFs` 确定性仿真千级种子；<br>**轨道 2（Tablet 内核）**：扁平不可变 `scope_id: u32` 硬隔离与配额、独立块并集合并（`U`/`a`）与超限哈希拆分、块内每序列 `[min_ts, max_ts]` 时间裁剪、分代 `Head` 回收、切块落盘倒排、基于 `u32` 符号 ID 的流式扫描与局部部分聚合下推 | ① TLA+ 规格过 TLC 检验且单进程确定性仿真通过，随后三台独立物理机坏一台零确认丢失、持续读写，并补跑一次 v2 真机 HARD 重启冷读；② 规格 V1–V4（含性能隔离与 `require_route_key` 多租户安全隔离）全部通过，V5 在 1000 万序列集群下通过；③ 在 1000 万稳定、churn、多 `RouteKey` 三类负载下，写入吞吐 ≥ VM 集群的 95%（标注双方确认语义）、内存和磁盘 ≤ VM 集群的 105%，两项 p99 逐格报告；④ 陌生操作者完成安装、故障替换、整 tablet 迁移、升级和备份还原演练 | 独立单机版产品外壳与单机云压测；小规模打包块；在线动态拆分 tablet；5000 万和 1 亿序列；跨信号；时序图 | 约 50–60%（复审估计 40–45%） |
-| **M2 · 有边界的跨信号** | M1 通过，`RouteKey`（`scope_id`）多租户边界稳定 | exemplar 写入与检索（trace ID 不参与 `SeriesID`）；指标 → trace → 日志，**先对接现有后端**做联邦查询（可直接透传 `X-Scope-OrgID` / `RouteKey`）；跨信号集合查询严格限制为“Hourwing 内先收敛有界小候选集再批量下推”；统一查询 API | ① 在固定夹具上，与分别单独查询的结果逐项一致，并保留来源引用；② 找到、确认不存在、后端不可用、trace 未采样、数据已过期五种结果各有用例，并显式返回，不混为“无数据”；③ 每个请求都有 `RouteKey` 范围、时间范围、候选集扇出上界、结果大小和截止时间上限，租户校验覆盖每次查找；④ 关联查询满载或后端故障时，指标写入和查询的 p99 劣化 ≤ 5%，写入确认路径上没有后端 I/O；⑤ 测量选择性事故和高扇出两类查询的端到端 p99、扫描行数和后端请求数，首次实测后再定门槛 | 原生 trace 和日志存储；无界跨信号大表全量 Join | M1 达成后约 55–65% |
-| **M3 · 有边界的时序图** | M2 通过 | 先做 DESIGN §10.1 的蓝鲸 CMDB 固定路径（Node → Pod → ReplicaSet → Deployment），用 PromQL 作为基线；再做带有效期的实体和边表、只读 SQL（优先评估轻量嵌入式 SQL 前端接入时序图表函数，避免从零手写通用 SQL 优化器）、`WITH RECURSIVE` 参考实现，以及一条查询同时覆盖拓扑和遥测 | ① 固定路径在相同输入下与 VM 逐步结果一致，覆盖缺边和重复匹配键；② 时间语义参照 DESIGN §10.2：有效期按半开区间 `[valid_from, valid_until)` 处理，有效期不重叠的边不产生“同时存在”的路径，有效期未知不被当作无限；③ 深度、扇出、时间窗环路都有上限，超限时报明确错误；每次查找都校验租户；④ 与递归参考实现及 GreptimeDB 对照正确性、多跳和宽窗口 p99、资源成本，再决定物化边还是建邻接索引 | 从拓扑或时间窗推断因果和同一请求 | M2 达成后约 45–60% |
-| **S · 全规模对照与动态拆分** | M1 通过；可与 M2 并行，须另行审批专项压测云预算（超出日常 300 元月上限） | 在线动态 tablet 拆分（`tablet split`）；5000 万、1 亿活跃序列和 churn 下与 VM 集群正式对照；1 亿序列所需的分层索引和内存极致压缩 | 按 CLAUDE.md 完成标准逐格判定：三轮中位数、独立复核、标注确认语义 | — | 1 亿档资源打平约 20–25% |
-
-## 评审时需要定下的边界
-
-1. **语言与协议。** 建议以 Prometheus 3.16.0 作为正确性参照，承诺列入清单的稳定 PromQL 能力，执行整套上游回放并披露其余覆盖。清单逐项写明适用的样本类型、瞬时或范围查询及上游用例。每个承诺项都要能从产品入口写入所需数据并完成求值核对。RW1、固定版本的 RW2、两种原生桶都走集群入口。Exemplar 的存储与检索建议随跨信号查询排期。首版文档给出发送配置及遇到此字段的响应。
-2. **已确认写入何时可读。** 建议明确客户端收到写成功后才发起的查询，涉及该批数据的分片读取位置至少包含该批提交。验收让客户端写完立即经另一个入口查询，并分别在第二份落盘前、两份已落盘且 HTTP 回信仍在途、客户端已收到成功后三个时间点注入故障。核对切换后仍能识别应保留的批次，已确认数据在第一个成功查询中可见，响应丢失后的重试只计一次。读取仍不完整时按缺口规则报错。
-3. **故障窗口。** 首版已确定双盘确认、接管后恢复新写、后台补齐历史和完整查询。从注入故障开始，持续探测受影响分片，分别记录完整查询恢复、新写恢复双盘确认、旧历史重新拥有两份校验副本的时刻。首个成功后继续探测，保留后续失败。评审还需确定三个时限，以及适用的写入速率、查询窗口、待修复历史量和修复带宽。
-
-   先按里程碑 3 核清故障前后各至少 256 个确认点，再测恢复时限。建议复用 10 万活跃序列、每 15 秒上报一次的输入。供评审的目标是看板在 **30 秒内**重新查全最近 5 分钟的数据，采集端在 **60 秒内**拿到故障后新批次的双盘确认。两者分别相当于两个和四个采集周期。读写分别以随后连续 5 分钟均成功的首笔请求为恢复时刻。历史补齐另计，按待复制字节数、持续写入下可用的修复带宽及校验耗时确定目标。[既有 10 万序列输入](engine/bench/RESULTS-STAGE1-LINUX.md)
-
-4. **部署形态。** 建议首版交付一条自托管 Linux 路径，带静态查询 UI、基本租户隔离、可配保留期和经过还原演练的备份。还原验收在独立集群核对备份标明的时间边界、样本与索引、租户归属和保留期效果。采集、告警规则和通知继续对接现有 Prometheus 生态。自动弹性扩缩、托管计费、完整权限管理控制台可后续立项。
-
-后续设计保留摄入 exemplar、按 trace ID 关联日志与链路、带有效期的实体拓扑，以及通过一条 SQL／API 查询多种遥测证据。先用现有遥测后端验证关联语义和查询成本，再决定原生存储。公开演示域名的备案与 HTTPS 发布单独跟踪。[跨信号与时序拓扑设计](engine/DESIGN.md#102-prospective-cross-signal-correlation-roadmap)
+See [`engine/DESIGN.md`](engine/DESIGN.md) for the underlying storage architecture and prospective M2/M3 design sketches, and [`CHANGELOG.md`](CHANGELOG.md) for shipped capabilities.

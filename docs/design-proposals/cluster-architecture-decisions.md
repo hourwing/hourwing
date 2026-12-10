@@ -1,8 +1,8 @@
 # 集群架构决策文档
 
-**状态：已定稿（2026-11-30 负责人拍板生效）。** 本文确定的 D1–D11 与第 12 节不变量已同步写入 [CLAUDE.md](../../CLAUDE.md)，作为后续分布式与存储演进的硬约束；固定 A/B/C（`cluster_store`）方向正式冻结退役。**同日复审修订**（见 [定稿架构复审](../reviews/architecture-final-review-2026-11-30.md)）：补充 D2 第 5–7 条、D3 控制面租约规则、新增 D12 节点存储模型、不变量 8–10，并以门禁替代周次计划（第 15 节）。
+**状态：已定稿（2026-11-30 负责人拍板生效）。** 本文确定的 D1–D11 与第 12 节不变量作为后续分布式与存储演进的硬约束；固定 A/B/C（`cluster_store`）方向正式冻结退役。**同日复审修订**（见 [定稿架构复审](../reviews/architecture-final-review-2026-11-30.md)）：补充 D2 第 5–7 条、D3 控制面租约规则、新增 D12 节点存储模型、不变量 8–10，并以门禁替代周次计划（第 15 节）。
 
-相关材料：[产品隔离、自适应块管理与高基数规格](product-partitioning-and-adaptive-compaction.md) · [Tablet 引擎接口契约（M1-G1）](tablet-engine-contract.md) · [M1-G2 TLA+ 规约与 TLC 报告](../../specs/tla/README.md) · [路线图 M1–M3](../../ROADMAP.md#分阶段产品里程碑-m1m32026-11-30-双文档定稿收口) · [存储设计](../../engine/DESIGN.md) · [旧 W 云机首冷退出根因核实](../evidence/2026-11-25-w-hard-cold-replay-root-cause.md) · [评审材料包](../../../REVIEW-PACKET-2026-11-30.md)
+相关材料：[产品隔离、自适应块管理与高基数规格](product-partitioning-and-adaptive-compaction.md) · [Tablet 引擎接口契约（M1-G1）](tablet-engine-contract.md) · [M1-G2 TLA+ 规约与 TLC 报告](../../specs/tla/README.md) · [路线图 M1–M3](../../ROADMAP.md) · [存储设计](../../engine/DESIGN.md) · [旧 W 云机首冷退出根因核实](../evidence/2026-11-25-w-hard-cold-replay-root-cause.md)
 
 ---
 

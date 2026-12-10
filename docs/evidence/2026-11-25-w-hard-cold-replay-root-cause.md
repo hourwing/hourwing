@@ -1,7 +1,7 @@
 # 阶段一广州云机 W（`hw-s1-write-306b`）HARD 重启首次冷读退出根因核实
 
 - **归档日期**：2026-11-30（依据 2026-11-25 原始收证与修复记录整理入仓，供跨会话与外部评审直接复核）
-- **关联议题**：[REVIEW-PACKET-2026-11-30.md](../../../REVIEW-PACKET-2026-11-30.md) 发现 **F7**、[ROADMAP.md](../../ROADMAP.md) M1 开始条件 ②、[RESULTS-STAGE1-LINUX.md](../../engine/bench/RESULTS-STAGE1-LINUX.md) 第 1 段
+- **关联议题**：`REVIEW-PACKET-2026-11-30.md` 发现 **F7**、[ROADMAP.md](../../ROADMAP.md) M1 门禁、[RESULTS-STAGE1-LINUX.md](../../engine/bench/RESULTS-STAGE1-LINUX.md) 第 1 段
 
 ## 1. 原始现象
 

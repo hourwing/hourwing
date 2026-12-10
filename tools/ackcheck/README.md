@@ -20,4 +20,4 @@ go build -mod=readonly -buildvcs=false -o "$NEW_BIN/ackcheck" .
   --ledger "$NEW_LEDGER" --require-acked-samples 16
 ```
 
-`--require-first-ack` 要求首批收到 HTTP 204，首批无法确认时停止扩大写入。`--require-acked-samples` 为每个封账阶段设置最少实际确认数；在故障前和接管后分别使用各自账本以及预定的 256 样本门槛。独立客户端能检验值、缺失和多余样本，并报告相同数据的重复条数。RF2 最终验收另由两侧落盘凭证证明回执归属，由独立核对器拒绝重复的原盘样本。 [三机验收](../../rf2-acceptance/README.md)
+`--require-first-ack` 要求首批收到 HTTP 204，首批无法确认时停止扩大写入。`--require-acked-samples` 为每个封账阶段设置最少实际确认数；在故障前和接管后分别使用各自账本以及预定的 256 样本门槛。独立客户端能检验值、缺失和多余样本，并报告相同数据的重复条数。RF2 最终验收另由两侧落盘凭证证明回执归属，由独立核对器拒绝重复的原盘样本。

@@ -1,16 +1,16 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <link rel="icon" href="data:,">
-  <title>数据库状态 · Hourwing</title>
+  <title>Database Status · Hourwing</title>
   <style>
     :root {
       --bg: #f6f7f7; --panel: #fff; --ink: #1b3031; --muted: #526663;
       --line: #d8e0df; --accent: #08645d;
-      font: 16px/1.5 Inter, "PingFang SC", "Microsoft YaHei", sans-serif;
+      font: 16px/1.5 Inter, system-ui, -apple-system, sans-serif;
       background: var(--bg); color: var(--ink);
     }
     @media (prefers-color-scheme: dark) {
@@ -54,35 +54,35 @@
   </style>
 </head>
 <body>
-  <header><div><p class="brand">Hourwing</p><h1>数据库状态</h1></div><button id="refresh" type="button">刷新</button></header>
-  <p id="notice" role="status" aria-live="polite">正在读取两个分片的数据…</p>
-  <noscript>请启用 JavaScript 或直接查看<a href="/api/v1/status/tsdb">序列排名</a>和<a href="/api/v1/status/tsdb/blocks">持久块清单</a>。</noscript>
+  <header><div><p class="brand">Hourwing</p><h1>Database Status</h1></div><button id="refresh" type="button">Refresh</button></header>
+  <p id="notice" role="status" aria-live="polite">Loading status across shards…</p>
+  <noscript>Enable JavaScript or inspect <a href="/api/v1/status/tsdb">series rankings</a> and <a href="/api/v1/status/tsdb/blocks">persisted blocks</a> directly.</noscript>
   <main id="dashboard" hidden>
     <dl>
-      <div><dt>驻留序列</dt><dd id="series-total"></dd></div>
-      <div><dt>主盘持久块</dt><dd id="block-total"></dd></div>
-      <div><dt>四个副本的持久块字节数</dt><dd id="physical-bytes"></dd></div>
+      <div><dt>Resident Series</dt><dd id="series-total"></dd></div>
+      <div><dt>Primary Persisted Blocks</dt><dd id="block-total"></dd></div>
+      <div><dt>Replica Persisted Bytes (4 Stores)</dt><dd id="physical-bytes"></dd></div>
     </dl>
     <div class="grid">
       <section aria-labelledby="rank-title">
-        <div class="section-head"><h2 id="rank-title">序列数最多的指标</h2><a href="/api/v1/status/tsdb">排名 JSON</a></div>
-        <div class="scroll"><table><thead><tr><th>指标名</th><th class="numeric">序列数</th></tr></thead><tbody id="rank-rows"></tbody></table></div>
+        <div class="section-head"><h2 id="rank-title">Top Metrics by Series Count</h2><a href="/api/v1/status/tsdb">Rankings JSON</a></div>
+        <div class="scroll"><table><thead><tr><th>Metric</th><th class="numeric">Series</th></tr></thead><tbody id="rank-rows"></tbody></table></div>
       </section>
       <section aria-labelledby="replica-title">
-        <h2 id="replica-title">各副本的持久块占用</h2>
-        <div class="scroll"><table><thead><tr><th>分片</th><th>副本</th><th class="numeric">块数</th><th class="numeric">字节数</th></tr></thead><tbody id="replica-rows"></tbody></table></div>
+        <h2 id="replica-title">Persisted Block Usage per Replica</h2>
+        <div class="scroll"><table><thead><tr><th>Shard</th><th>Replica</th><th class="numeric">Blocks</th><th class="numeric">Bytes</th></tr></thead><tbody id="replica-rows"></tbody></table></div>
       </section>
     </div>
     <section class="wide" aria-labelledby="block-title">
-      <div class="section-head"><h2 id="block-title">主盘持久块清单</h2><a href="/api/v1/status/tsdb/blocks">块清单 JSON</a></div>
-      <div class="scroll"><table><thead><tr><th>分片</th><th>块 ID</th><th>起始时间（UTC）</th><th>截止时间（UTC，不含）</th><th class="numeric">样本数</th><th class="numeric">字节数</th></tr></thead><tbody id="block-rows"></tbody></table></div>
-      <nav id="pages" aria-label="块清单翻页" hidden><span id="page-range" aria-live="polite"></span><button id="previous" type="button">上一页</button><button id="next" type="button">下一页</button></nav>
+      <div class="section-head"><h2 id="block-title">Primary Persisted Blocks</h2><a href="/api/v1/status/tsdb/blocks">Blocks JSON</a></div>
+      <div class="scroll"><table><thead><tr><th>Shard</th><th>Block ID</th><th>Start Time (UTC)</th><th>End Time (UTC, excl.)</th><th class="numeric">Samples</th><th class="numeric">Bytes</th></tr></thead><tbody id="block-rows"></tbody></table></div>
+      <nav id="pages" aria-label="Block pagination" hidden><span id="page-range" aria-live="polite"></span><button id="previous" type="button">Previous</button><button id="next" type="button">Next</button></nav>
     </section>
   </main>
   <script>
     'use strict';
     const byId = id => document.getElementById(id);
-    const number = new Intl.NumberFormat('zh-CN');
+    const number = new Intl.NumberFormat('en-US');
     const pageSize = 50;
     let blocks = [];
     let page = 0;
@@ -96,7 +96,7 @@
       const cell = row.insertCell();
       const date = new Date(millis);
       if (Number.isNaN(date.getTime())) {
-        cell.textContent = '超出浏览器日期范围';
+        cell.textContent = 'Out of browser date range';
         return;
       }
       const time = document.createElement('time');
@@ -117,13 +117,13 @@
       const response = await fetch(path, {cache: 'no-store'});
       if (!response.ok) throw new Error('HTTP ' + response.status);
       const json = await response.json();
-      if (json.status !== 'success') throw new Error(json.error || '响应无效');
+      if (json.status !== 'success') throw new Error(json.error || 'Invalid response');
       return json.data;
     }
     function showBlocks() {
       const start = page * pageSize;
       const end = Math.min(start + pageSize, blocks.length);
-      table('block-rows', blocks.slice(start, end), 6, '尚未发布持久块', (row, block) => {
+      table('block-rows', blocks.slice(start, end), 6, 'No persisted blocks published yet', (row, block) => {
         addCell(row, block.shard);
         addCell(row, block.id, 'block');
         timeCell(row, block.minTime);
@@ -144,7 +144,7 @@
       const notice = byId('notice');
       button.disabled = true;
       dashboard.hidden = true;
-      notice.textContent = '正在读取两个分片的数据…';
+      notice.textContent = 'Loading status across shards…';
       try {
         const [status, inventory] = await Promise.all([
           read('/api/v1/status/tsdb'), read('/api/v1/status/tsdb/blocks')
@@ -152,11 +152,11 @@
         byId('series-total').textContent = number.format(status.headStats.numSeries);
         byId('block-total').textContent = number.format(inventory.blocks.length);
         byId('physical-bytes').textContent = number.format(inventory.hourwing.physicalSizeBytes);
-        table('rank-rows', status.seriesCountByMetricName, 2, '暂无驻留序列', (row, item) => {
+        table('rank-rows', status.seriesCountByMetricName, 2, 'No resident series', (row, item) => {
           addCell(row, item.name, 'metric'); addCell(row, number.format(item.value), 'numeric');
         });
         table('replica-rows', inventory.hourwing.replicas, 4, '', (row, replica) => {
-          addCell(row, replica.shard); addCell(row, replica.role === 'primary' ? '主盘' : '副盘');
+          addCell(row, replica.shard); addCell(row, replica.role === 'primary' ? 'Primary' : 'Secondary');
           addCell(row, number.format(replica.blockCount), 'numeric'); addCell(row, number.format(replica.sizeBytes), 'numeric');
         });
         blocks = inventory.blocks;
@@ -165,7 +165,7 @@
         dashboard.hidden = false;
         notice.textContent = '';
       } catch (error) {
-        notice.textContent = '无法读取完整状态（' + error.message + '）。请在分片恢复后刷新。';
+        notice.textContent = 'Unable to read complete status (' + error.message + '). Refresh once shards recover.';
       } finally {
         button.disabled = false;
       }
