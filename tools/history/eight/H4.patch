@@ -1,0 +1,7 @@
+--- a/engine/crates/hourwing/src/lib.rs
++++ b/engine/crates/hourwing/src/lib.rs
+@@ -78,3 +78,3 @@
+         .checked_add(series_rows)
+-        .filter(|total| *total <= MAX_SAMPLES_PER_REQUEST)
++        .filter(|total| *total < MAX_SAMPLES_PER_REQUEST)
+         .ok_or(hourwing_remote::ProtoError(

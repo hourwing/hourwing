@@ -1,0 +1,1055 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Bounded idempotency ledger (`RetryLedger`) with TTL window, chronological/byte dual eviction,
+//! and clock-skew-safe relative `age_ms` snapshot export/import (Contract Item 5, D6, M6, DEF-4).
+
+use crate::error::{ContractError, PayloadDigestMismatchError, Result};
+use crate::ids::{Epoch, ScopeId, SubBatchId, TabletSeq};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
+use std::sync::Arc;
+
+/// Default retry ledger validity window: 10 minutes (`600,000 ms`, D6 / M6).
+pub const DEFAULT_RETRY_LEDGER_TTL_MS: u64 = 600_000;
+/// Default maximum active entries per tablet retry ledger.
+pub const DEFAULT_RETRY_LEDGER_MAX_ENTRIES: usize = 65_536;
+/// Default maximum memory/snapshot byte budget per tablet retry ledger (`8 MiB`).
+pub const DEFAULT_RETRY_LEDGER_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Deterministic accounted byte footprint of one [`RetryLedgerEntry`] (`80` bytes).
+pub const RETRY_LEDGER_ENTRY_BYTES: usize = 80;
+
+/// Monotonic clock instant in nanoseconds (never derived from `std::time::SystemTime` or uninjected `Instant::now`).
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub struct MonoInstant(pub u64);
+
+impl MonoInstant {
+    pub const ZERO: Self = Self(0);
+
+    #[inline]
+    pub const fn from_nanos(ns: u64) -> Self {
+        Self(ns)
+    }
+
+    #[inline]
+    pub const fn from_millis(ms: u64) -> Self {
+        Self(ms.saturating_mul(1_000_000))
+    }
+
+    #[inline]
+    pub const fn as_nanos(self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn to_millis(self) -> MonoMillis {
+        MonoMillis(self.0 / 1_000_000)
+    }
+
+    #[inline]
+    pub const fn saturating_add_ns(self, delta_ns: u64) -> Self {
+        Self(self.0.saturating_add(delta_ns))
+    }
+}
+
+/// Monotonic timestamp in milliseconds used by [`RetryLedger`] TTL accounting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MonoMillis(pub u64);
+
+impl MonoMillis {
+    #[inline]
+    pub const fn saturating_sub(self, earlier: Self) -> u64 {
+        self.0.saturating_sub(earlier.0)
+    }
+}
+
+/// Composite key `(scope_id, sub_batch_id)` isolating tenant/product retry namespaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RetryLedgerKey {
+    pub scope_id: ScopeId,
+    pub sub_batch_id: SubBatchId,
+}
+
+impl RetryLedgerKey {
+    #[inline]
+    pub const fn new(scope_id: ScopeId, sub_batch_id: SubBatchId) -> Self {
+        Self {
+            scope_id,
+            sub_batch_id,
+        }
+    }
+}
+
+/// Durable receipt returned for an acknowledged tablet sub-batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SubBatchReceipt {
+    pub epoch: Epoch,
+    pub tablet_seq: TabletSeq,
+}
+
+/// Configuration for [`RetryLedger`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetryLedgerConfig {
+    /// Active validity window `[recorded_at, recorded_at + ttl_ms)`.
+    pub ttl_ms: u64,
+    /// Hard upper bound on live entries before oldest-first eviction.
+    pub max_entries: usize,
+    /// Hard upper bound on accounted bytes (`len * RETRY_LEDGER_ENTRY_BYTES`) before oldest-first eviction.
+    pub max_bytes: usize,
+}
+
+impl Default for RetryLedgerConfig {
+    fn default() -> Self {
+        Self {
+            ttl_ms: DEFAULT_RETRY_LEDGER_TTL_MS,
+            max_entries: DEFAULT_RETRY_LEDGER_MAX_ENTRIES,
+            max_bytes: DEFAULT_RETRY_LEDGER_MAX_BYTES,
+        }
+    }
+}
+
+impl RetryLedgerConfig {
+    pub fn validate(self) -> Result<()> {
+        if self.ttl_ms == 0 {
+            return Err(ContractError::InvalidArgument(
+                "retry_ledger ttl_ms must be >= 1",
+            ));
+        }
+        if self.max_entries == 0 {
+            return Err(ContractError::InvalidArgument(
+                "retry_ledger max_entries must be >= 1",
+            ));
+        }
+        if self.max_bytes < RETRY_LEDGER_ENTRY_BYTES {
+            return Err(ContractError::InvalidArgument(
+                "retry_ledger max_bytes must fit at least one entry",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Outcome of probing [`RetryLedger::check`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LedgerLookup {
+    /// Key is not present in the active window (never seen, or evicted by TTL/capacity); execute as a normal write.
+    Fresh,
+    /// Key is active with an identical `payload_sha256`; return the original receipt without advancing `tablet_seq`.
+    DuplicateHit(SubBatchReceipt),
+}
+
+/// Node-local ledger entry (for local checkpoint inspection). Cross-node snapshots MUST use [`ExportedRetryLedgerEntry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RetryLedgerEntry {
+    pub key: RetryLedgerKey,
+    pub payload_sha256: [u8; 32],
+    pub receipt: SubBatchReceipt,
+    pub recorded_at: MonoMillis,
+}
+
+/// Clock-independent cross-node snapshot entry carrying relative `age_ms` instead of raw `MonoMillis` (DEF-4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExportedRetryLedgerEntry {
+    pub key: RetryLedgerKey,
+    pub payload_sha256: [u8; 32],
+    pub receipt: SubBatchReceipt,
+    /// Elapsed age `source_now_ms - recorded_at_ms` (`< ttl_ms`) at export time.
+    pub age_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IndexedEntry {
+    /// Exact local monotonic expiration timestamp `recorded_at + ttl_ms` (or `target_now + (ttl_ms - age_ms)`).
+    /// Ordering by `expires_at` preserves exact chronological age even when `target_now < age_ms` on a freshly booted peer!
+    expires_at: MonoMillis,
+    insert_seq: u64,
+    entry: RetryLedgerEntry,
+}
+
+/// Bounded chronological + TTL idempotency ledger for one tablet replica.
+///
+#[derive(Clone, Debug, Default)]
+struct RetryLedgerBase {
+    chronological: BTreeSet<(MonoMillis, u64, RetryLedgerKey)>,
+    by_key: BTreeMap<RetryLedgerKey, IndexedEntry>,
+}
+
+/// Orders entries by `(expires_at, insert_seq, key)` so
+/// out-of-order historical backfill entries installed after newer foreground writes are always evicted
+/// strictly oldest-first by both TTL and capacity (DEF-4).
+///
+/// Uses an `Arc<RetryLedgerBase>` plus a small copy-on-write overlay for staged clones so WAL staging
+/// never clones the full index while avoiding third-party `unsafe` persistent collections.
+#[derive(Clone, Debug)]
+pub struct RetryLedger {
+    config: RetryLedgerConfig,
+    next_insert_seq: u64,
+    base: Arc<RetryLedgerBase>,
+    added_chronological: BTreeSet<(MonoMillis, u64, RetryLedgerKey)>,
+    added_by_key: BTreeMap<RetryLedgerKey, IndexedEntry>,
+    removed_base: BTreeMap<RetryLedgerKey, (MonoMillis, u64)>,
+    base_min_cursor: Option<(MonoMillis, u64, RetryLedgerKey)>,
+    live_len: usize,
+}
+
+impl RetryLedger {
+    pub fn new(config: RetryLedgerConfig) -> Result<Self> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            next_insert_seq: 1,
+            base: Arc::new(RetryLedgerBase::default()),
+            added_chronological: BTreeSet::new(),
+            added_by_key: BTreeMap::new(),
+            removed_base: BTreeMap::new(),
+            base_min_cursor: None,
+            live_len: 0,
+        })
+    }
+
+    #[inline]
+    pub const fn config(&self) -> RetryLedgerConfig {
+        self.config
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.live_len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.live_len == 0
+    }
+
+    #[inline]
+    pub fn used_bytes(&self) -> usize {
+        self.live_len * RETRY_LEDGER_ENTRY_BYTES
+    }
+
+    /// Merges any staged overlay mutations back into `base` in place once no other clone shares `base`.
+    pub fn flush_if_unique(&mut self) {
+        if self.added_by_key.is_empty() && self.removed_base.is_empty() {
+            self.base_min_cursor = None;
+            return;
+        }
+        if let Some(base) = Arc::get_mut(&mut self.base) {
+            if !self.removed_base.is_empty() {
+                for (key, (exp, seq)) in std::mem::take(&mut self.removed_base) {
+                    base.chronological.remove(&(exp, seq, key));
+                    base.by_key.remove(&key);
+                }
+            }
+            if !self.added_by_key.is_empty() {
+                for (key, entry) in std::mem::take(&mut self.added_by_key) {
+                    base.by_key.insert(key, entry);
+                }
+                for item in std::mem::take(&mut self.added_chronological) {
+                    base.chronological.insert(item);
+                }
+            }
+            self.base_min_cursor = None;
+            self.live_len = base.by_key.len();
+        }
+    }
+
+    #[inline]
+    fn get_live(&self, key: &RetryLedgerKey) -> Option<&IndexedEntry> {
+        if let Some(entry) = self.added_by_key.get(key) {
+            return Some(entry);
+        }
+        if self.removed_base.contains_key(key) {
+            return None;
+        }
+        self.base.by_key.get(key)
+    }
+
+    fn peek_base_min(&self) -> Option<(MonoMillis, u64, RetryLedgerKey)> {
+        let mut iter = match self.base_min_cursor {
+            Some(cursor) => self
+                .base
+                .chronological
+                .range((Bound::Excluded(cursor), Bound::Unbounded)),
+            None => self.base.chronological.range(..),
+        };
+        for &item in &mut iter {
+            let (_, seq, key) = item;
+            if let Some(&(_, rem_seq)) = self.removed_base.get(&key) {
+                if rem_seq == seq {
+                    continue;
+                }
+            }
+            if let Some(cur) = self.base.by_key.get(&key) {
+                if cur.insert_seq == seq {
+                    return Some(item);
+                }
+            }
+        }
+        None
+    }
+
+    fn peek_min_live(&self) -> Option<(MonoMillis, u64, RetryLedgerKey)> {
+        let base_min = self.peek_base_min();
+        let added_min = self.added_chronological.first().copied();
+        match (base_min, added_min) {
+            (Some(b), Some(a)) => Some(if b <= a { b } else { a }),
+            (Some(b), None) => Some(b),
+            (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
+    fn pop_min_live(&mut self) -> Option<(MonoMillis, u64, RetryLedgerKey)> {
+        self.flush_if_unique();
+        if self.added_by_key.is_empty() && self.removed_base.is_empty() {
+            if let Some(base) = Arc::get_mut(&mut self.base) {
+                while let Some(item) = base.chronological.pop_first() {
+                    let (_, seq, key) = item;
+                    if let Some(cur) = base.by_key.get(&key) {
+                        if cur.insert_seq == seq {
+                            base.by_key.remove(&key);
+                            self.live_len = base.by_key.len();
+                            return Some(item);
+                        }
+                    }
+                }
+                return None;
+            }
+        }
+
+        let base_min = self.peek_base_min();
+        let added_min = self.added_chronological.first().copied();
+        let take_added = match (base_min, added_min) {
+            (Some(b), Some(a)) => a < b,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if take_added {
+            while let Some(item) = self.added_chronological.pop_first() {
+                let (_, seq, key) = item;
+                if let Some(cur) = self.added_by_key.get(&key) {
+                    if cur.insert_seq == seq {
+                        self.added_by_key.remove(&key);
+                        self.live_len = self.live_len.saturating_sub(1);
+                        return Some(item);
+                    }
+                }
+            }
+            return None;
+        }
+        if let Some(item) = base_min {
+            let (exp, seq, key) = item;
+            self.base_min_cursor = Some(item);
+            if self.removed_base.insert(key, (exp, seq)).is_none() {
+                self.live_len = self.live_len.saturating_sub(1);
+            }
+            return Some(item);
+        }
+        None
+    }
+
+    fn remove_live_key(&mut self, key: RetryLedgerKey, exp: MonoMillis, seq: u64) {
+        self.flush_if_unique();
+        if self.added_by_key.is_empty() && self.removed_base.is_empty() {
+            if let Some(base) = Arc::get_mut(&mut self.base) {
+                base.chronological.remove(&(exp, seq, key));
+                if base.by_key.remove(&key).is_some() {
+                    self.live_len = base.by_key.len();
+                }
+                return;
+            }
+        }
+        if self.added_by_key.remove(&key).is_some() {
+            self.added_chronological.remove(&(exp, seq, key));
+            self.live_len = self.live_len.saturating_sub(1);
+        } else if self.base.by_key.contains_key(&key)
+            && self.removed_base.insert(key, (exp, seq)).is_none()
+        {
+            self.live_len = self.live_len.saturating_sub(1);
+        }
+    }
+
+    /// Purges all entries whose TTL window has elapsed (`now >= expires_at`) in strict chronological order.
+    pub fn evict_expired(&mut self, now: MonoMillis) -> usize {
+        let mut evicted = 0usize;
+        while let Some((expires_at, _, _)) = self.peek_min_live() {
+            if expires_at > now {
+                break;
+            }
+            if self.pop_min_live().is_some() {
+                evicted += 1;
+            } else {
+                break;
+            }
+        }
+        evicted
+    }
+
+    /// Checks whether `key` is already committed within the active window at `now`.
+    ///
+    /// Evicts all expired entries BEFORE comparing `payload_sha256` so an expired entry re-sent
+    /// with a repacked digest returns [`LedgerLookup::Fresh`] rather than `PayloadDigestMismatch` (DEF-4).
+    pub fn check(
+        &mut self,
+        key: RetryLedgerKey,
+        payload_sha256: &[u8; 32],
+        now: MonoMillis,
+    ) -> Result<LedgerLookup> {
+        self.evict_expired(now);
+        let Some(indexed) = self.get_live(&key).copied() else {
+            return Ok(LedgerLookup::Fresh);
+        };
+        if now >= indexed.expires_at {
+            self.remove_live_key(key, indexed.expires_at, indexed.insert_seq);
+            return Ok(LedgerLookup::Fresh);
+        }
+        if &indexed.entry.payload_sha256 == payload_sha256 {
+            Ok(LedgerLookup::DuplicateHit(indexed.entry.receipt))
+        } else {
+            Err(ContractError::PayloadDigestMismatch(Box::new(
+                PayloadDigestMismatchError {
+                    scope_id: key.scope_id,
+                    sub_batch_id: key.sub_batch_id,
+                    expected_sha256: indexed.entry.payload_sha256,
+                    actual_sha256: *payload_sha256,
+                },
+            )))
+        }
+    }
+
+    fn insert_with_expiry(
+        &mut self,
+        key: RetryLedgerKey,
+        payload_sha256: [u8; 32],
+        receipt: SubBatchReceipt,
+        recorded_at: MonoMillis,
+        expires_at: MonoMillis,
+        evict_now: MonoMillis,
+    ) -> Result<()> {
+        self.evict_expired(evict_now);
+        if evict_now >= expires_at {
+            return Ok(());
+        }
+
+        if let Some(existing) = self.get_live(&key) {
+            if existing.entry.payload_sha256 != payload_sha256 {
+                return Err(ContractError::PayloadDigestMismatch(Box::new(
+                    PayloadDigestMismatchError {
+                        scope_id: key.scope_id,
+                        sub_batch_id: key.sub_batch_id,
+                        expected_sha256: existing.entry.payload_sha256,
+                        actual_sha256: payload_sha256,
+                    },
+                )));
+            }
+            return Ok(());
+        }
+
+        while self.live_len >= self.config.max_entries
+            || self.used_bytes() + RETRY_LEDGER_ENTRY_BYTES > self.config.max_bytes
+        {
+            if self.pop_min_live().is_none() {
+                break;
+            }
+        }
+
+        let seq = self.next_insert_seq;
+        self.next_insert_seq = self.next_insert_seq.saturating_add(1);
+        let entry = RetryLedgerEntry {
+            key,
+            payload_sha256,
+            receipt,
+            recorded_at,
+        };
+        let indexed = IndexedEntry {
+            expires_at,
+            insert_seq: seq,
+            entry,
+        };
+        self.flush_if_unique();
+        if self.added_by_key.is_empty() && self.removed_base.is_empty() {
+            if let Some(base) = Arc::get_mut(&mut self.base) {
+                base.chronological.insert((expires_at, seq, key));
+                base.by_key.insert(key, indexed);
+                self.live_len = base.by_key.len();
+                return Ok(());
+            }
+        }
+        self.added_chronological.insert((expires_at, seq, key));
+        self.added_by_key.insert(key, indexed);
+        self.live_len += 1;
+        Ok(())
+    }
+
+    /// Records a newly assigned `receipt` for `key` at `now`, evicting oldest entries on TTL or capacity limits.
+    pub fn record(
+        &mut self,
+        key: RetryLedgerKey,
+        payload_sha256: [u8; 32],
+        receipt: SubBatchReceipt,
+        now: MonoMillis,
+    ) -> Result<()> {
+        let expires_at = MonoMillis(now.0.saturating_add(self.config.ttl_ms));
+        self.insert_with_expiry(key, payload_sha256, receipt, now, expires_at, now)
+    }
+
+    fn for_each_live_in_order(&self, mut f: impl FnMut(&IndexedEntry)) {
+        let mut base_iter = match self.base_min_cursor {
+            Some(cursor) => self
+                .base
+                .chronological
+                .range((Bound::Excluded(cursor), Bound::Unbounded)),
+            None => self.base.chronological.range(..),
+        }
+        .copied()
+        .filter(|&(_, seq, key)| {
+            if let Some(&(_, rem_seq)) = self.removed_base.get(&key) {
+                if rem_seq == seq {
+                    return false;
+                }
+            }
+            self.base
+                .by_key
+                .get(&key)
+                .is_some_and(|e| e.insert_seq == seq)
+        })
+        .peekable();
+
+        let mut added_iter = self
+            .added_chronological
+            .iter()
+            .copied()
+            .filter(|&(_, seq, key)| {
+                self.added_by_key
+                    .get(&key)
+                    .is_some_and(|e| e.insert_seq == seq)
+            })
+            .peekable();
+
+        loop {
+            match (base_iter.peek().copied(), added_iter.peek().copied()) {
+                (Some(b), Some(a)) => {
+                    if b <= a {
+                        base_iter.next();
+                        if let Some(indexed) = self.base.by_key.get(&b.2) {
+                            f(indexed);
+                        }
+                    } else {
+                        added_iter.next();
+                        if let Some(indexed) = self.added_by_key.get(&a.2) {
+                            f(indexed);
+                        }
+                    }
+                }
+                (Some(b), None) => {
+                    base_iter.next();
+                    if let Some(indexed) = self.base.by_key.get(&b.2) {
+                        f(indexed);
+                    }
+                }
+                (None, Some(a)) => {
+                    added_iter.next();
+                    if let Some(indexed) = self.added_by_key.get(&a.2) {
+                        f(indexed);
+                    }
+                }
+                (None, None) => break,
+            }
+        }
+    }
+
+    /// Exports active local entries in chronological order (for local single-node inspection/recovery).
+    pub fn export_entries(&self) -> Vec<RetryLedgerEntry> {
+        let mut out = Vec::with_capacity(self.live_len);
+        self.for_each_live_in_order(|indexed| out.push(indexed.entry));
+        out
+    }
+
+    /// Installs local-clock entries at `now` (supports out-of-order `recorded_at <= now` properly!).
+    pub fn install_entries(&mut self, entries: &[RetryLedgerEntry], now: MonoMillis) -> Result<()> {
+        self.evict_expired(now);
+        for item in entries {
+            let age_ms = now.saturating_sub(item.recorded_at);
+            if age_ms < self.config.ttl_ms {
+                let remaining = self.config.ttl_ms - age_ms;
+                let expires_at = MonoMillis(now.0.saturating_add(remaining));
+                self.insert_with_expiry(
+                    item.key,
+                    item.payload_sha256,
+                    item.receipt,
+                    item.recorded_at,
+                    expires_at,
+                    now,
+                )?;
+            }
+        }
+        self.evict_expired(now);
+        Ok(())
+    }
+
+    /// Exports active entries with clock-independent relative `age_ms` for cross-node snapshots (DEF-4).
+    pub fn export_portable_entries(&self, source_now: MonoMillis) -> Vec<ExportedRetryLedgerEntry> {
+        let mut out = Vec::with_capacity(self.live_len);
+        self.for_each_live_in_order(|indexed| {
+            if source_now >= indexed.expires_at {
+                return;
+            }
+            let remaining_ms = indexed.expires_at.0 - source_now.0;
+            let age_ms = self.config.ttl_ms.saturating_sub(remaining_ms);
+            if age_ms < self.config.ttl_ms {
+                out.push(ExportedRetryLedgerEntry {
+                    key: indexed.entry.key,
+                    payload_sha256: indexed.entry.payload_sha256,
+                    receipt: indexed.entry.receipt,
+                    age_ms,
+                });
+            }
+        });
+        out
+    }
+
+    /// Installs cross-node portable entries onto a target node with arbitrary local `target_now` (DEF-4).
+    pub fn install_portable_entries(
+        &mut self,
+        entries: &[ExportedRetryLedgerEntry],
+        target_now: MonoMillis,
+    ) -> Result<()> {
+        self.evict_expired(target_now);
+        for item in entries {
+            if item.age_ms >= self.config.ttl_ms {
+                continue;
+            }
+            let remaining_ms = self.config.ttl_ms - item.age_ms;
+            let expires_at = MonoMillis(target_now.0.saturating_add(remaining_ms));
+            let target_recorded_at = MonoMillis(
+                target_now
+                    .0
+                    .saturating_sub(item.age_ms.min(self.config.ttl_ms)),
+            );
+            self.insert_with_expiry(
+                item.key,
+                item.payload_sha256,
+                item.receipt,
+                target_recorded_at,
+                expires_at,
+                target_now,
+            )?;
+        }
+        self.evict_expired(target_now);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn digest(tag: u8) -> [u8; 32] {
+        [tag; 32]
+    }
+
+    #[test]
+    fn staged_ledger_shares_indexes_and_keeps_snapshot_order_after_eviction() {
+        let mut ledger = RetryLedger::new(RetryLedgerConfig {
+            ttl_ms: 10,
+            max_entries: 3,
+            max_bytes: 2 * RETRY_LEDGER_ENTRY_BYTES,
+        })
+        .unwrap();
+        let first = RetryLedgerKey::new(ScopeId(2), SubBatchId(2));
+        let second = RetryLedgerKey::new(ScopeId(2), SubBatchId(1));
+        let new = RetryLedgerKey::new(ScopeId(2), SubBatchId(3));
+        let receipt = SubBatchReceipt {
+            epoch: Epoch(1),
+            tablet_seq: TabletSeq(7),
+        };
+        // Same expiry, reversed key order: insertion order breaks the tie.
+        ledger
+            .record(first, digest(1), receipt, MonoMillis(100))
+            .unwrap();
+        ledger
+            .record(second, digest(2), receipt, MonoMillis(100))
+            .unwrap();
+        let mut staged = ledger.clone();
+        assert!(Arc::ptr_eq(&ledger.base, &staged.base));
+
+        assert_eq!(
+            staged.check(first, &digest(1), MonoMillis(101)).unwrap(),
+            LedgerLookup::DuplicateHit(receipt)
+        );
+        assert!(Arc::ptr_eq(&ledger.base, &staged.base));
+
+        staged
+            .record(new, digest(3), receipt, MonoMillis(101))
+            .unwrap();
+        assert!(Arc::ptr_eq(&ledger.base, &staged.base));
+        assert!(staged
+            .export_entries()
+            .iter()
+            .map(|entry| entry.key)
+            .eq([second, new]));
+        assert_eq!(staged.used_bytes(), 2 * RETRY_LEDGER_ENTRY_BYTES);
+        assert_eq!(staged.evict_expired(MonoMillis(110)), 1);
+        assert!(staged
+            .export_entries()
+            .iter()
+            .map(|entry| entry.key)
+            .eq([new]));
+        assert!(ledger
+            .export_portable_entries(MonoMillis(109))
+            .iter()
+            .map(|entry| (entry.key, entry.age_ms))
+            .eq([(first, 9), (second, 9)]));
+        // Dropping original snapshot lets `staged.flush_if_unique()` merge overlay into `base` in place.
+        drop(ledger);
+        staged.flush_if_unique();
+        assert!(staged.added_by_key.is_empty());
+        assert!(staged.removed_base.is_empty());
+        assert!(staged
+            .export_entries()
+            .iter()
+            .map(|entry| entry.key)
+            .eq([new]));
+    }
+
+    #[test]
+    fn duplicate_within_ttl_returns_original_receipt_and_mismatched_digest_fails() {
+        let mut ledger = RetryLedger::new(RetryLedgerConfig::default()).expect("ledger");
+        let key = RetryLedgerKey::new(ScopeId(2), SubBatchId(1001));
+        let receipt = SubBatchReceipt {
+            epoch: Epoch(1),
+            tablet_seq: TabletSeq(7),
+        };
+
+        assert_eq!(
+            ledger.check(key, &digest(0xaa), MonoMillis(1_000)),
+            Ok(LedgerLookup::Fresh)
+        );
+        ledger
+            .record(key, digest(0xaa), receipt, MonoMillis(1_000))
+            .expect("record");
+
+        // Same digest right before 600_000ms TTL boundary -> DuplicateHit
+        assert_eq!(
+            ledger.check(key, &digest(0xaa), MonoMillis(600_999)),
+            Ok(LedgerLookup::DuplicateHit(receipt))
+        );
+
+        // Same key with different payload digest inside window -> PayloadDigestMismatch
+        assert_eq!(
+            ledger.check(key, &digest(0xbb), MonoMillis(200_000)),
+            Err(ContractError::PayloadDigestMismatch(Box::new(
+                PayloadDigestMismatchError {
+                    scope_id: ScopeId(2),
+                    sub_batch_id: SubBatchId(1001),
+                    expected_sha256: digest(0xaa),
+                    actual_sha256: digest(0xbb),
+                }
+            )))
+        );
+
+        // At 1_000 + 600_000 = 601_000ms -> expired, evicted, allowed to re-write as Fresh (LWW)
+        assert_eq!(
+            ledger.check(key, &digest(0xbb), MonoMillis(601_000)),
+            Ok(LedgerLookup::Fresh)
+        );
+        assert!(ledger.is_empty());
+    }
+
+    #[test]
+    fn fifo_eviction_enforces_both_max_entries_and_max_bytes_without_rejecting_new_writes() {
+        let cfg = RetryLedgerConfig {
+            ttl_ms: DEFAULT_RETRY_LEDGER_TTL_MS,
+            max_entries: 3,
+            max_bytes: 2 * RETRY_LEDGER_ENTRY_BYTES,
+        };
+        let mut ledger = RetryLedger::new(cfg).expect("ledger");
+
+        let k1 = RetryLedgerKey::new(ScopeId(1), SubBatchId(1));
+        let k2 = RetryLedgerKey::new(ScopeId(1), SubBatchId(2));
+        let k3 = RetryLedgerKey::new(ScopeId(1), SubBatchId(3));
+
+        ledger
+            .record(
+                k1,
+                digest(1),
+                SubBatchReceipt {
+                    epoch: Epoch(1),
+                    tablet_seq: TabletSeq(1),
+                },
+                MonoMillis(10),
+            )
+            .expect("k1");
+        ledger
+            .record(
+                k2,
+                digest(2),
+                SubBatchReceipt {
+                    epoch: Epoch(1),
+                    tablet_seq: TabletSeq(2),
+                },
+                MonoMillis(20),
+            )
+            .expect("k2");
+        assert_eq!(ledger.len(), 2);
+
+        ledger
+            .record(
+                k3,
+                digest(3),
+                SubBatchReceipt {
+                    epoch: Epoch(1),
+                    tablet_seq: TabletSeq(3),
+                },
+                MonoMillis(30),
+            )
+            .expect("k3");
+        assert_eq!(ledger.len(), 2);
+        assert_eq!(
+            ledger.check(k1, &digest(1), MonoMillis(40)),
+            Ok(LedgerLookup::Fresh)
+        );
+        assert_eq!(
+            ledger.check(k2, &digest(2), MonoMillis(40)),
+            Ok(LedgerLookup::DuplicateHit(SubBatchReceipt {
+                epoch: Epoch(1),
+                tablet_seq: TabletSeq(2),
+            }))
+        );
+        assert_eq!(
+            ledger.check(k3, &digest(3), MonoMillis(40)),
+            Ok(LedgerLookup::DuplicateHit(SubBatchReceipt {
+                epoch: Epoch(1),
+                tablet_seq: TabletSeq(3),
+            }))
+        );
+    }
+
+    #[test]
+    fn portable_snapshot_handles_large_bidirectional_monotonic_clock_offsets() {
+        // Direction A: Source clock = 5_000ms -> Target clock = 1_000_000ms (must NOT prematurely evict!)
+        let mut src_a = RetryLedger::new(RetryLedgerConfig::default()).expect("src_a");
+        let k_a = RetryLedgerKey::new(ScopeId(2), SubBatchId(77));
+        let r_a = SubBatchReceipt {
+            epoch: Epoch(1),
+            tablet_seq: TabletSeq(12),
+        };
+        src_a
+            .record(k_a, digest(0x11), r_a, MonoMillis(2_000))
+            .expect("rec_a");
+        let exported_a = src_a.export_portable_entries(MonoMillis(5_000));
+        assert_eq!(exported_a.len(), 1);
+        assert_eq!(exported_a[0].age_ms, 3_000);
+
+        let mut dst_a = RetryLedger::new(RetryLedgerConfig::default()).expect("dst_a");
+        dst_a
+            .install_portable_entries(&exported_a, MonoMillis(1_000_000))
+            .expect("install_a");
+        // Remaining TTL is 600_000 - 3_000 = 597_000ms -> active at 1_596_999ms, expires at 1_597_000ms!
+        assert_eq!(
+            dst_a.check(k_a, &digest(0x11), MonoMillis(1_596_999)),
+            Ok(LedgerLookup::DuplicateHit(r_a))
+        );
+        assert_eq!(
+            dst_a.check(k_a, &digest(0x11), MonoMillis(1_597_000)),
+            Ok(LedgerLookup::Fresh)
+        );
+
+        // Direction B: Source clock = 10 days (864_000_000ms) -> Target freshly booted at 10_000ms
+        // (must NOT stay stuck for 10 days!)
+        let ten_days_ms = 10 * 86_400_000;
+        let mut src_b = RetryLedger::new(RetryLedgerConfig::default()).expect("src_b");
+        let k_b = RetryLedgerKey::new(ScopeId(2), SubBatchId(88));
+        let r_b = SubBatchReceipt {
+            epoch: Epoch(3),
+            tablet_seq: TabletSeq(99),
+        };
+        // Entry recorded 50_000ms before export -> remaining TTL = 550_000ms
+        src_b
+            .record(k_b, digest(0x22), r_b, MonoMillis(ten_days_ms - 50_000))
+            .expect("rec_b");
+        let exported_b = src_b.export_portable_entries(MonoMillis(ten_days_ms));
+        assert_eq!(exported_b.len(), 1);
+        assert_eq!(exported_b[0].age_ms, 50_000);
+
+        let mut dst_b = RetryLedger::new(RetryLedgerConfig::default()).expect("dst_b");
+        dst_b
+            .install_portable_entries(&exported_b, MonoMillis(10_000))
+            .expect("install_b");
+        // Expires at exact 10_000 + 550_000 = 560_000ms!
+        assert_eq!(
+            dst_b.check(k_b, &digest(0x22), MonoMillis(559_999)),
+            Ok(LedgerLookup::DuplicateHit(r_b))
+        );
+        assert_eq!(
+            dst_b.check(k_b, &digest(0x99), MonoMillis(560_000)),
+            Ok(LedgerLookup::Fresh)
+        );
+    }
+
+    #[test]
+    fn out_of_order_backfill_install_evicts_older_entry_first_and_returns_fresh_on_mismatched_expired_digest(
+    ) {
+        let mut ledger = RetryLedger::new(RetryLedgerConfig {
+            ttl_ms: 600_000,
+            max_entries: 2,
+            max_bytes: 10 * RETRY_LEDGER_ENTRY_BYTES,
+        })
+        .expect("ledger");
+
+        let k_fg = RetryLedgerKey::new(ScopeId(2), SubBatchId(200));
+        let k_hist = RetryLedgerKey::new(ScopeId(2), SubBatchId(100));
+        let k_third = RetryLedgerKey::new(ScopeId(2), SubBatchId(300));
+
+        // 1) Foreground write recorded FIRST at t = 100_000ms (expires at 700_000ms)
+        ledger
+            .record(
+                k_fg,
+                digest(0xaa),
+                SubBatchReceipt {
+                    epoch: Epoch(2),
+                    tablet_seq: TabletSeq(51),
+                },
+                MonoMillis(100_000),
+            )
+            .expect("fg");
+
+        // 2) Historical backfill slice installed SECOND at t = 100_000ms carrying older entry from t = 50_000ms (age = 50_000ms, expires at 650_000ms)
+        ledger
+            .install_portable_entries(
+                &[ExportedRetryLedgerEntry {
+                    key: k_hist,
+                    payload_sha256: digest(0xbb),
+                    receipt: SubBatchReceipt {
+                        epoch: Epoch(1),
+                        tablet_seq: TabletSeq(10),
+                    },
+                    age_ms: 50_000,
+                }],
+                MonoMillis(100_000),
+            )
+            .expect("install hist");
+
+        // 3) At t = 650_000ms, k_hist has expired while k_fg is still alive (700_000ms).
+        // Re-sending k_hist with a REPACKED DIFFERENT digest MUST return Fresh, NOT PayloadDigestMismatch!
+        assert_eq!(
+            ledger.check(k_hist, &digest(0xff), MonoMillis(650_000)),
+            Ok(LedgerLookup::Fresh)
+        );
+        assert_eq!(
+            ledger.check(k_fg, &digest(0xaa), MonoMillis(650_000)),
+            Ok(LedgerLookup::DuplicateHit(SubBatchReceipt {
+                epoch: Epoch(2),
+                tablet_seq: TabletSeq(51),
+            }))
+        );
+
+        // 4) Re-install another older entry (age = 400_000ms at t = 650_000ms -> expires at 850_000ms? No: 650k + 200k = 850k > 700k;
+        // test capacity eviction: k_older has age = 580_000ms at t = 650_000ms -> expires at 670_000ms < k_fg's 700_000ms!)
+        let k_older = RetryLedgerKey::new(ScopeId(2), SubBatchId(90));
+        ledger
+            .install_portable_entries(
+                &[ExportedRetryLedgerEntry {
+                    key: k_older,
+                    payload_sha256: digest(0xcc),
+                    receipt: SubBatchReceipt {
+                        epoch: Epoch(1),
+                        tablet_seq: TabletSeq(9),
+                    },
+                    age_ms: 580_000,
+                }],
+                MonoMillis(650_000),
+            )
+            .expect("install k_older");
+        assert_eq!(ledger.len(), 2);
+
+        // Inserting k_third at t = 655_000ms hits max_entries=2 -> MUST evict k_older (670_000ms) rather than k_fg (700_000ms)!
+        ledger
+            .record(
+                k_third,
+                digest(0xdd),
+                SubBatchReceipt {
+                    epoch: Epoch(2),
+                    tablet_seq: TabletSeq(52),
+                },
+                MonoMillis(655_000),
+            )
+            .expect("k_third");
+        assert_eq!(
+            ledger.check(k_older, &digest(0xcc), MonoMillis(655_000)),
+            Ok(LedgerLookup::Fresh)
+        );
+        assert_eq!(
+            ledger.check(k_fg, &digest(0xaa), MonoMillis(655_000)),
+            Ok(LedgerLookup::DuplicateHit(SubBatchReceipt {
+                epoch: Epoch(2),
+                tablet_seq: TabletSeq(51),
+            }))
+        );
+    }
+
+    #[test]
+    fn shared_overlay_eviction_reinsert_and_flush_matches_unshared_oracle() {
+        let cfg = RetryLedgerConfig {
+            ttl_ms: 50,
+            max_entries: 16,
+            max_bytes: 16 * RETRY_LEDGER_ENTRY_BYTES,
+        };
+        let mut shared = RetryLedger::new(cfg).expect("shared");
+        let mut oracle = RetryLedger::new(cfg).expect("oracle");
+
+        for step in 0..200u64 {
+            let now = MonoMillis(1_000 + step * 5);
+            let key = RetryLedgerKey::new(ScopeId(1), SubBatchId(u128::from((step % 24) + 1)));
+            let d = digest((step % 251) as u8);
+            let receipt = SubBatchReceipt {
+                epoch: Epoch(1),
+                tablet_seq: TabletSeq(step + 1),
+            };
+
+            // Keep an immutable snapshot alive on alternate steps to force overlay sharing.
+            let snap = if step % 2 == 0 {
+                Some(shared.clone())
+            } else {
+                None
+            };
+            let snap_before = snap.as_ref().map(|s| s.export_entries());
+
+            let r_shared = shared.check(key, &d, now);
+            let r_oracle = oracle.check(key, &d, now);
+            assert_eq!(r_shared.is_ok(), r_oracle.is_ok());
+            if let (Ok(LedgerLookup::Fresh), Ok(LedgerLookup::Fresh)) = (r_shared, r_oracle) {
+                shared.record(key, d, receipt, now).expect("shared record");
+                oracle.record(key, d, receipt, now).expect("oracle record");
+            }
+
+            if let (Some(s), Some(before)) = (&snap, &snap_before) {
+                // Immutable snapshot must remain untouched while `shared` mutates its overlay.
+                assert_eq!(s.export_entries(), *before);
+            }
+            drop(snap);
+            if step % 5 == 0 {
+                shared.flush_if_unique();
+                assert!(shared.added_by_key.is_empty());
+                assert!(shared.removed_base.is_empty());
+            }
+
+            assert_eq!(shared.len(), oracle.len());
+            assert_eq!(shared.export_entries(), oracle.export_entries());
+            assert_eq!(
+                shared.export_portable_entries(now),
+                oracle.export_portable_entries(now)
+            );
+        }
+    }
+}

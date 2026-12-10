@@ -1,0 +1,31 @@
+{
+  "args": [
+    "--worker-threads",
+    "4",
+    "--max-active-series",
+    "10000000",
+    "--scale-points",
+    "1000000,2000000,4000000,6000000,8000000,10000000",
+    "--json-out",
+    "receipt.json"
+  ],
+  "arm": "system",
+  "binary_sha256": "37d1c852096173361f8fea3fe4076bb828f24bd188a792e3b6d63ac7f6db5cd8",
+  "common_lock_sha256": "17f3b7b5da1c35855ea752badd3b757edd652d88fca33b11df427a70ee6eb45a",
+  "exit_code": 0,
+  "finished_utc": "2026-12-02T14:31:25.379187+00:00",
+  "libc": "glibc 2.39",
+  "limits": {
+    "affinity_cpus": 4,
+    "cpu_weight": 50,
+    "io_weight": 50,
+    "memory_max_bytes": 12884901888
+  },
+  "os_release": {
+    "ID": "ubuntu",
+    "VERSION_ID": "24.04"
+  },
+  "receipt_bytes": 13485,
+  "receipt_sha256": "7ea2b2e0171082e82fb0427f165244130ccbade4e6753b685aebeb7d08336d6a",
+  "started_utc": "2026-12-02T14:18:42.048971+00:00"
+}

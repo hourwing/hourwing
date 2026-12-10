@@ -1,0 +1,199 @@
+{
+  "generated_at": "20261107T065228",
+  "command": [
+    "bench/medians.py",
+    "ingest",
+    "--systems",
+    "vm,cdb",
+    "--datasets",
+    "s250k-r80",
+    "--concurrency",
+    "32",
+    "--runs",
+    "3",
+    "--first-run",
+    "41"
+  ],
+  "groups": [
+    {
+      "kind": "ingest",
+      "system": "cdb",
+      "dataset": "s250k-r80",
+      "concurrency": 32,
+      "valid_runs": 3,
+      "excluded_runs": [],
+      "medians": {
+        "acked_samples_per_s": {
+          "median": 6284612.0,
+          "values": [
+            6284612.0,
+            6349909.0,
+            6088451.0
+          ]
+        },
+        "bytes_per_sample_after_restart": {
+          "median": 0.7596,
+          "values": [
+            0.7596,
+            0.7559,
+            0.7602
+          ]
+        },
+        "bytes_per_sample_after_force_merge": {
+          "median": 0.7596,
+          "values": [
+            0.7596,
+            0.7559,
+            0.7602
+          ]
+        },
+        "rss_peak_replay_kib": {
+          "median": 330736.0,
+          "values": [
+            256848.0,
+            334240.0,
+            330736.0
+          ]
+        },
+        "rss_end_settle_kib": {
+          "median": 339456.0,
+          "values": [
+            296928.0,
+            342816.0,
+            339456.0
+          ]
+        },
+        "rss_peak_replay_bytes_per_active_series": {
+          "median": 1354.7,
+          "values": [
+            1052.0,
+            1369.0,
+            1354.7
+          ]
+        },
+        "rss_end_settle_bytes_per_active_series": {
+          "median": 1390.4,
+          "values": [
+            1216.2,
+            1404.2,
+            1390.4
+          ]
+        },
+        "phys_footprint_peak_replay_bytes": {
+          "median": 337363688.0,
+          "values": [
+            261653152.0,
+            340935376.0,
+            337363688.0
+          ]
+        },
+        "phys_footprint_end_settle_bytes": {
+          "median": 346129104.0,
+          "values": [
+            243598008.0,
+            349553336.0,
+            346129104.0
+          ]
+        },
+        "replay_wall_s": {
+          "median": 3.182,
+          "values": [
+            3.182,
+            3.15,
+            3.285
+          ]
+        }
+      }
+    },
+    {
+      "kind": "ingest",
+      "system": "vm",
+      "dataset": "s250k-r80",
+      "concurrency": 32,
+      "valid_runs": 3,
+      "excluded_runs": [],
+      "medians": {
+        "acked_samples_per_s": {
+          "median": 6027887.0,
+          "values": [
+            5801977.0,
+            6027887.0,
+            6434540.0
+          ]
+        },
+        "bytes_per_sample_after_restart": {
+          "median": 3.5391,
+          "values": [
+            3.3958,
+            3.5416,
+            3.5391
+          ]
+        },
+        "bytes_per_sample_after_force_merge": {
+          "median": 3.3974,
+          "values": [
+            3.3958,
+            3.4013,
+            3.3974
+          ]
+        },
+        "rss_peak_replay_kib": {
+          "median": 2369040.0,
+          "values": [
+            2369040.0,
+            2409312.0,
+            2288816.0
+          ]
+        },
+        "rss_end_settle_kib": {
+          "median": 2161024.0,
+          "values": [
+            2348688.0,
+            2161024.0,
+            2148128.0
+          ]
+        },
+        "rss_peak_replay_bytes_per_active_series": {
+          "median": 9703.6,
+          "values": [
+            9703.6,
+            9868.5,
+            9375.0
+          ]
+        },
+        "rss_end_settle_bytes_per_active_series": {
+          "median": 8851.6,
+          "values": [
+            9620.2,
+            8851.6,
+            8798.7
+          ]
+        },
+        "phys_footprint_peak_replay_bytes": {
+          "median": 2414512408.0,
+          "values": [
+            2414512408.0,
+            2456930680.0,
+            2343684352.0
+          ]
+        },
+        "phys_footprint_end_settle_bytes": {
+          "median": 1754810744.0,
+          "values": [
+            1793575240.0,
+            1754810744.0,
+            849643848.0
+          ]
+        },
+        "replay_wall_s": {
+          "median": 3.318,
+          "values": [
+            3.447,
+            3.318,
+            3.108
+          ]
+        }
+      }
+    }
+  ]
+}

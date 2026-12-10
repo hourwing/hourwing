@@ -1,0 +1,106 @@
+{
+  "acked_samples": 40000000,
+  "acked_samples_per_s": 99550994.0,
+  "client_cpu_seconds": {
+    "sys": 0.883,
+    "user": 2.541
+  },
+  "client_max_rss_bytes": 1392295936,
+  "client_threads": 4,
+  "command": [
+    "./phase1/engine/target/release/cdb-loadgen",
+    "replay",
+    "--url",
+    "http://127.0.0.1:9301/api/v1/write",
+    "--dir",
+    "/tmp/cdb-bench/datasets/s1m-r40",
+    "--concurrency",
+    "32",
+    "--threads",
+    "4",
+    "--preload",
+    "auto",
+    "--result",
+    "./phase1/engine/bench/results/2026-11-07/sink-s1m-r40-c32.json",
+    "--progress",
+    "/tmp/cdb-bench/runs/2026-11-07/sink-s1m-r40/progress-c32.csv",
+    "--progress-interval",
+    "1"
+  ],
+  "complete": true,
+  "concurrency": 32,
+  "dataset": {
+    "active_series": 1000000,
+    "batch": 2000,
+    "end_ms": 1793994539250,
+    "payload_file_bytes": 1386504638,
+    "requests": 20000,
+    "rounds": 40,
+    "start_ms": 1793993940000,
+    "total_samples": 40000000,
+    "unique_series": 1000000
+  },
+  "dir": "/tmp/cdb-bench/datasets/s1m-r40",
+  "disk_checks": {
+    "nonresident_pages_at_send": 0,
+    "readahead_fell_behind": 0,
+    "readahead_window_mib": 256,
+    "requests_with_nonresident_pages_at_send": 0
+  },
+  "duration_limit_s": null,
+  "finished_at_unix_ms": 1793996254186,
+  "first_errors": [],
+  "first_request": 0,
+  "kind": "replay",
+  "latency_ms": {
+    "count": 20000,
+    "max": 3.572,
+    "mean": 0.637,
+    "p50": 0.612,
+    "p90": 0.741,
+    "p99": 1.382
+  },
+  "manifest_sha256": "7f53ae9ef1d36a6652305825a188e4fd7ebf2c9228609bd898890b67013e52f2",
+  "max_pacing_lag_ms": 0.0,
+  "order": "series",
+  "order_lag_requests": 500,
+  "order_wait_total_s": 0.0,
+  "order_waits": 0,
+  "preload": {
+    "done": true,
+    "mb_per_s": 572.0,
+    "seconds": 2.425,
+    "sha256_ok": true
+  },
+  "rate_target_samples_per_s": null,
+  "requests_dropped_4xx": 0,
+  "requests_err": 0,
+  "requests_failed_after_retries": 0,
+  "requests_ok": 20000,
+  "requests_planned": 20000,
+  "retries": 0,
+  "samples_planned": 40000000,
+  "started_at_unix_ms": 1793996253755,
+  "status_counts": {
+    "204": 20000
+  },
+  "stopped_by_duration": false,
+  "url": "http://127.0.0.1:9301/api/v1/write",
+  "wall_seconds": 0.402,
+  "sink_command": [
+    "./phase1/engine/target/release/cdb-loadgen",
+    "sink",
+    "--listen",
+    "127.0.0.1:9301",
+    "--threads",
+    "14"
+  ],
+  "host": {
+    "cpu": "Apple M4 Pro",
+    "cores": 14,
+    "mem_bytes": 51539607552,
+    "os": "macOS 26.6.2",
+    "kernel": "25.6.0",
+    "hostname_hash": "c3e42e00a262"
+  }
+}

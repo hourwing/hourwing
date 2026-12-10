@@ -1,0 +1,15 @@
+Previous fix, observed before background repair
+thread 'second_failover_preserves_the_returned_donors_history' panicked at crates/hourwing-cluster/tests/openraft_cp_and_migration.rs:1425:14:
+returning donor retains the acknowledged prefix across enrollment: CoverageGap(CoverageGap { scope_group: ScopeGroupId(0), tablet_id: TabletId(2), epoch: Epoch(3), missing_seq_ranges: [SeqRange { start: TabletSeq(1), end_inclusive: TabletSeq(1) }], missing_time_ranges: [TimeRange { min_ts: 0, max_ts: 2000 }], disposition: RepairInProgressCanFallback { source_node: NodeId(1) } })
+test second_failover_preserves_the_returned_donors_history ... FAILED
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.03s
+
+Retained-disk snapshot, same assertion and original suites
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.18s
+test g6_disk_full_fails_closed_and_recovers ... ok
+G6-3 v2: seeds 10..11 steps 20 violations 0 harness_errors 0 acked_samples 6 attempted_samples 7 max_disk_bytes 8313 max_disk_inodes 24 in 0.4s
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.19s
+test interrupted_secondary_install_keeps_the_donor_readable_and_can_resume ... ok
+test replacing_an_unrepaired_secondary_still_preserves_history_on_the_next_failover ... ok
+test second_failover_preserves_the_returned_donors_history ... ok
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.02s

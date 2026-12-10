@@ -1,0 +1,67 @@
+{
+  "order": [
+    "jemalloc",
+    "system"
+  ],
+  "arms": {
+    "jemalloc": {
+      "sampled_peak_rss_bytes": 8262438912,
+      "reported_samples_reproduce_peak": true,
+      "last_ingest_samples_per_second": "845059.258350229",
+      "query_round_p99_ms": [
+        "874.554144",
+        "876.046802",
+        "876.44321"
+      ],
+      "median_query_p99_ms": "876.046802",
+      "post_churn_query_p99_ms": "877.931099",
+      "cold_lookup_p99_us": "15033.601",
+      "historical_series_probed": 1000,
+      "cold_recovered_with_expected_slot": 1000,
+      "tablet_evaluator_max_relative_error": "0.0",
+      "full_node_analytical_max_relative_error": "4.086025760561442E-13",
+      "oracle_tablet_series": 624264,
+      "oracle_tablet_samples": 3745584,
+      "oracle_full_node_groups": 64,
+      "probe_wall_seconds": "688.732795649",
+      "correctness_checks_pass": true
+    },
+    "system": {
+      "sampled_peak_rss_bytes": 11752235008,
+      "reported_samples_reproduce_peak": true,
+      "last_ingest_samples_per_second": "872306.620083828",
+      "query_round_p99_ms": [
+        "846.2131400000001",
+        "832.322706",
+        "835.205508"
+      ],
+      "median_query_p99_ms": "835.205508",
+      "post_churn_query_p99_ms": "855.24458",
+      "cold_lookup_p99_us": "16034.33",
+      "historical_series_probed": 1000,
+      "cold_recovered_with_expected_slot": 1000,
+      "tablet_evaluator_max_relative_error": "0.0",
+      "full_node_analytical_max_relative_error": "4.086025760561442E-13",
+      "oracle_tablet_series": 624264,
+      "oracle_tablet_samples": 3745584,
+      "oracle_full_node_groups": 64,
+      "probe_wall_seconds": "762.629842023",
+      "correctness_checks_pass": true
+    }
+  },
+  "comparison": {
+    "rss_reduction_pct": "29.69474396678096109086929518",
+    "rss_reduction_at_least_25pct": true,
+    "ingest_change_pct": "-3.123599099933524446542401010",
+    "ingest_degradation_at_most_5pct": true,
+    "query_p99_change_pct": "4.889969427739932960308015600",
+    "query_p99_degradation_at_most_5pct": true,
+    "all_performance_gates_pass": true,
+    "query_p99_margin_percentage_points": "0.110030572260067039691984400"
+  },
+  "supplemental_latency": {
+    "post_churn_query_p99_ms_change_pct": "2.652635226288133857568556600",
+    "cold_lookup_p99_us_change_pct": "-6.241165050239080772317895420"
+  },
+  "both_correctness_checks_pass": true
+}

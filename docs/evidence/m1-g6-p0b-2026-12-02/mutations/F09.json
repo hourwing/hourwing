@@ -1,0 +1,70 @@
+{
+  "after_test_sha256": "4d6f8fdd06a08d0529848f8b9c76199dc4fcba70c529f21cd0938d24fd032baa",
+  "assertion_line": 212,
+  "baseline_outcomes": {
+    "g6_review_regressions::rejected_bootstrap_preserves_catalog": "green"
+  },
+  "before_test_sha256": "4d6f8fdd06a08d0529848f8b9c76199dc4fcba70c529f21cd0938d24fd032baa",
+  "clean_tree_sha256": "542864b84478f1dd984cbd1eeecb6c6a7c3ca87bf2d69ae9fc792721f97d477d",
+  "controls": [
+    "g6_review_regressions::rejected_bootstrap_preserves_catalog"
+  ],
+  "id": "F09",
+  "injection_layout": "reviewed",
+  "legacy_test_sha256": null,
+  "matched_edits": 1,
+  "mutant_sha256": "4d6f8fdd06a08d0529848f8b9c76199dc4fcba70c529f21cd0938d24fd032baa",
+  "mutated_tree_verified_on_readback": true,
+  "mutation": {
+    "duration_s": 65.733,
+    "exit": 101,
+    "ledger_readback": null,
+    "matched_excerpt": "same version and member map, rejected bootstrap changed k from 1 to 2",
+    "named_result": "FAILED",
+    "outcome": "expected_assertion_red",
+    "panic_at_expected_assertion": true,
+    "ran_one": true,
+    "rebuilt_expected": true,
+    "safe_lines": [
+      "running 1 test(s)",
+      "test rejected_bootstrap_preserves_catalog ... FAILED",
+      "panic g6_review_regressions.rs:212",
+      "left: (2, 2,",
+      "right: (2, 1,"
+    ],
+    "stream_bytes": 191684,
+    "stream_sha256": "9241e8d14d9db182ec1f674a404270fea2d11b5bf09e1cb5b3a6df830e6f3d86",
+    "target": "g6_review_regressions",
+    "test": "rejected_bootstrap_preserves_catalog"
+  },
+  "original_sha256": "82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9",
+  "restored_control": {
+    "duration_s": 66.512,
+    "exit": 0,
+    "ledger_readback": null,
+    "matched_excerpt": null,
+    "named_result": "ok",
+    "outcome": "green",
+    "panic_at_expected_assertion": false,
+    "ran_one": true,
+    "rebuilt_expected": true,
+    "safe_lines": [
+      "running 1 test(s)",
+      "test rejected_bootstrap_preserves_catalog ... ok"
+    ],
+    "stream_bytes": 191073,
+    "stream_sha256": "205199573f4a71db86886c6d4db5c04f3ffaec0cc918d15a9af70c1502813ba1",
+    "target": "g6_review_regressions",
+    "test": "rejected_bootstrap_preserves_catalog"
+  },
+  "restored_sha256": "82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9",
+  "restored_tree_verified": true,
+  "source": "engine/crates/hourwing-cluster/src/control_plane.rs",
+  "state": "expected_assertion_red",
+  "target": "g6_review_regressions",
+  "test": "rejected_bootstrap_preserves_catalog",
+  "test_file": "engine/crates/hourwing-cluster/tests/g6_review_regressions.rs",
+  "test_sha256": "690531ed75c2e6c832224e296fba52d6d92b4f09c6fb421dab7c642ec5a86be0",
+  "test_sha256_after": "690531ed75c2e6c832224e296fba52d6d92b4f09c6fb421dab7c642ec5a86be0",
+  "test_sha256_restored": "690531ed75c2e6c832224e296fba52d6d92b4f09c6fb421dab7c642ec5a86be0"
+}

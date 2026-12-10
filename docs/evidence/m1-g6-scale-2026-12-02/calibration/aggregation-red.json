@@ -1,0 +1,71 @@
+{
+  "tool_sha256": "f8a3cf8f7b96b246850b9684f517ec1345b5bfe5c8ce8b5a473d1471e388db5f",
+  "cases": [
+    {
+      "case": "positive",
+      "outcome": "accepted",
+      "acks": 8911
+    },
+    {
+      "case": "failure",
+      "outcome": "rejected",
+      "reason": "raw.json: contains a failed seed"
+    },
+    {
+      "case": "gap",
+      "outcome": "rejected",
+      "reason": "raw.json: interval must start at 0 and be nonempty"
+    },
+    {
+      "case": "incomplete",
+      "outcome": "rejected",
+      "reason": "raw.json: profile or step count differs"
+    },
+    {
+      "case": "unaccounted",
+      "outcome": "rejected",
+      "reason": "raw.json: selected operations have unaccounted outcomes"
+    },
+    {
+      "case": "negative size",
+      "outcome": "rejected",
+      "reason": "raw.json: invalid client or disk counts"
+    },
+    {
+      "case": "non-integer count",
+      "outcome": "rejected",
+      "reason": "raw.json: invalid count in ops"
+    },
+    {
+      "case": "overlap",
+      "outcome": "rejected",
+      "reason": "raw.json: interval must start at 1000 and be nonempty"
+    },
+    {
+      "case": "start boolean",
+      "outcome": "accepted",
+      "acks": 8911
+    },
+    {
+      "case": "fractional steps type",
+      "outcome": "accepted",
+      "acks": 8911
+    },
+    {
+      "case": "string failures",
+      "outcome": "accepted",
+      "acks": 8911
+    },
+    {
+      "case": "null invariant count",
+      "outcome": "accepted",
+      "acks": 8911
+    },
+    {
+      "case": "missing operation map",
+      "outcome": "unexpected_exception",
+      "type": "AttributeError"
+    }
+  ],
+  "passed": false
+}

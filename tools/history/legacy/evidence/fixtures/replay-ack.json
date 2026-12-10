@@ -1,0 +1,113 @@
+{
+  "boundary": "固定 5/7 点请求、一次失败及每个可观察的提交前缀；操作分组来自原读写函数。未调度真实线程。",
+  "case": "replay-ack",
+  "category": "已修·夹具",
+  "historical_test": {
+    "commit": "9a690e59d293540a82ef7f9d38c050b6f7a0f0b2",
+    "path": "engine/crates/hourwing-loadgen/src/replay.rs",
+    "sha256": "e41bf8dcaf119b6ff28e784b83a331053235a7d2fa0b7e9aaac4cf08e875f920",
+    "symbol": "progress_reaches_the_selected_end_in_shards_and_series"
+  },
+  "id": "replay-ack",
+  "ledger_sha256": "fb758cd7cedc52192c0e6f675ba1a5a9a021602239235bca7dd5ed5d977879f4",
+  "method": "Rust 源码投影",
+  "original": {
+    "commit": "9a690e59d293540a82ef7f9d38c050b6f7a0f0b2",
+    "path": "engine/crates/hourwing-loadgen/src/replay.rs",
+    "sha256": "e41bf8dcaf119b6ff28e784b83a331053235a7d2fa0b7e9aaac4cf08e875f920",
+    "symbol": "note_outcome"
+  },
+  "phases": [
+    {
+      "checks": {
+        "final_counts": [
+          113,
+          17,
+          1
+        ],
+        "torn_snapshots": 0
+      },
+      "exit": 0,
+      "historical_unit_methods": [],
+      "inputs": {
+        "9a690e5:engine/crates/hourwing-loadgen/src/replay.rs": "e41bf8dcaf119b6ff28e784b83a331053235a7d2fa0b7e9aaac4cf08e875f920"
+      },
+      "metrics": {
+        "errors": 1,
+        "requests_ok": 17,
+        "samples": 113,
+        "snapshots": 19,
+        "torn": 0
+      },
+      "mode": "clean",
+      "overlay": [],
+      "status": "GREEN"
+    },
+    {
+      "actual": 17,
+      "assertion": "torn_snapshots",
+      "checks": {
+        "final_counts": [
+          113,
+          17,
+          1
+        ],
+        "torn_snapshots": 17
+      },
+      "control": "使用父版的分开计数与读取，插入中间读点",
+      "exit": 1,
+      "expected": 0,
+      "expected_assertion": "torn_snapshots",
+      "historical_unit_methods": [],
+      "inputs": {
+        "9a690e5:engine/crates/hourwing-loadgen/src/replay.rs": "e41bf8dcaf119b6ff28e784b83a331053235a7d2fa0b7e9aaac4cf08e875f920",
+        "9a690e5^:engine/crates/hourwing-loadgen/src/replay.rs": "3860a08366c183e2dd6a3b8a6d8f9d10ff362e4ae96c8589742d73e5ad3ed41b"
+      },
+      "matched": true,
+      "metrics": {
+        "errors": 1,
+        "requests_ok": 17,
+        "samples": 113,
+        "snapshots": 36,
+        "torn": 17
+      },
+      "mode": "parent",
+      "overlay": [
+        {
+          "after_sha256": "3860a08366c183e2dd6a3b8a6d8f9d10ff362e4ae96c8589742d73e5ad3ed41b",
+          "before_sha256": "e41bf8dcaf119b6ff28e784b83a331053235a7d2fa0b7e9aaac4cf08e875f920"
+        }
+      ],
+      "status": "RED"
+    },
+    {
+      "checks": {
+        "final_counts": [
+          113,
+          17,
+          1
+        ],
+        "torn_snapshots": 0
+      },
+      "equals_clean": true,
+      "exit": 0,
+      "historical_unit_methods": [],
+      "inputs": {
+        "9a690e5:engine/crates/hourwing-loadgen/src/replay.rs": "e41bf8dcaf119b6ff28e784b83a331053235a7d2fa0b7e9aaac4cf08e875f920"
+      },
+      "metrics": {
+        "errors": 1,
+        "requests_ok": 17,
+        "samples": 113,
+        "snapshots": 19,
+        "torn": 0
+      },
+      "mode": "restore",
+      "overlay": [],
+      "status": "GREEN"
+    }
+  ],
+  "row": 132,
+  "runner_sha256": "0d32e24eb003442662ffbc0bb6f7832ea66888cecbefef461fb5369253ec7756",
+  "status": "SOURCE_PROPERTY"
+}

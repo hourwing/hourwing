@@ -1,0 +1,68 @@
+{
+  "baseline": "754f41f",
+  "input_manifest": "inputs.sha256",
+  "special": {
+    "exit_code": 0,
+    "count": 85,
+    "results": {
+      "exhausted": 41,
+      "reachability": 33,
+      "mutation": 11
+    },
+    "full_next": [
+      {
+        "mode": "generation-history",
+        "distinct_states": 165514,
+        "queue_left": 0
+      },
+      {
+        "mode": "same-label",
+        "distinct_states": 165514,
+        "queue_left": 0
+      },
+      {
+        "mode": "full-next",
+        "distinct_states": 171793,
+        "queue_left": 0
+      }
+    ],
+    "mutation_counts": {
+      "drop-history": 1,
+      "id-conflict": 1,
+      "wrong-winner": 1,
+      "drop-snapshot": 4,
+      "skip-copy": 4
+    },
+    "step_11_checks": "All four retained-donor schedules reached role replacement with b0/seq1 on both online disks before repair. Removing only the installation erased it from the returning disk in each corresponding step-11 trace.",
+    "limits": {
+      "snapshot": "Atomic role replacement of a retained disk with a nonempty authorized prefix; inspected before background repair.",
+      "idle_disk": "Ordinary empty secondary may enter Backfilling.",
+      "safety": "Only exhausted configurations are full bounded safety checks. Reachability and mutation stop at first specified violation. Each case embeds its actual configuration.",
+      "storage": "Abstract durable rows and definitions, one sample per sequence; no failure inside atomic snapshot installation."
+    }
+  },
+  "official": {
+    "exit_code": 0,
+    "positive_exhaustive_models": 4,
+    "negative_mutations_caught": 6,
+    "positive_distinct_sum": 716900,
+    "nonzero_actions": 34,
+    "multi_generation_action_firings": {
+      "TabletFailoverReuseRetained": 354,
+      "BackfillHistoricalSlice": 47754,
+      "CompactLocalBlocks": 320382
+    },
+    "audit_isolation_and_ledger_mutation": "passed"
+  },
+  "prior_official_attempt": {
+    "suite_exit_code": 1,
+    "cause": "Legacy promotion TLC action count was attributed to shared helper PromoteSecondaryWith. The unchanged nonempty-secondary guard is now at both callers; final suites rerun on identical inputs.",
+    "receipt": "official-first-attempt.json",
+    "input_manifest": "first-attempt-inputs.sha256"
+  },
+  "evidence_files": {
+    "special.json": "0b99486da9de0209a5148d18253d4db74cf9df23886d142efdf9eefb96e6753a",
+    "official.json": "7ec39fc31ba78e50f53cc66a38589800801870550d94900616bd5ba0914d0ef4",
+    "inputs.sha256": "2a1182f7d26821e2aebd93292b91b4434afb0c252783b41cd476f4e0716a1690"
+  }
+}

@@ -1,0 +1,24 @@
+[package]
+name = "hourwing-tablet-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Disk-backed L0 multi-scope segmented parts, L1+ per-scope time-indexed parts, adaptive union compaction, and committed-only read views (M1-G5)"
+
+[dependencies]
+hourwing-tablet-contract = { path = "../hourwing-tablet-contract" }
+hourwing-faultfs = { path = "../hourwing-faultfs" }
+hourwing-encoding = { path = "../hourwing-encoding" }
+crc32c = { workspace = true }
+zstd = { workspace = true }
+roaring = { workspace = true }
+xxhash-rust = { workspace = true }
+hashbrown = { workspace = true }
+parking_lot = { workspace = true }
+sha2 = "0.10.9"
+
+[dev-dependencies]
+tempfile = { workspace = true }
+proptest = { workspace = true }
+rand = { workspace = true }

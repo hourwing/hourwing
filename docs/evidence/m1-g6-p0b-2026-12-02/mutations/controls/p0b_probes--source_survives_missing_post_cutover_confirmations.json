@@ -1,0 +1,19 @@
+{
+  "duration_s": 0.195,
+  "exit": 0,
+  "ledger_readback": null,
+  "matched_excerpt": null,
+  "named_result": "ok",
+  "outcome": "green",
+  "panic_at_expected_assertion": false,
+  "ran_one": true,
+  "rebuilt_expected": null,
+  "safe_lines": [
+    "running 1 test(s)",
+    "test source_survives_missing_post_cutover_confirmations ... ok"
+  ],
+  "stream_bytes": 190855,
+  "stream_sha256": "4112960e010fed7478d806077d216802938dfdfe61e5d399524e3c1589f03448",
+  "target": "p0b_probes",
+  "test": "source_survives_missing_post_cutover_confirmations"
+}

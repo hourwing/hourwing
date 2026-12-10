@@ -1,0 +1,377 @@
+{
+  "batch": "storage-bc57702-01",
+  "commit": "bc577026f3ffd7035d27d4d82c3b9a34e661295f",
+  "inputs": {
+    "prepare_sha256": "5ba5096e58b9f22cc03e3e4d78d3f7b4e09b02d09b56e1b1f14113ea46f204fd",
+    "receipt_sha256": "fb20c877537019842088f6cdf878463eb3bf00cdf88cdb1fc6c51b3f6534eb2d",
+    "receipt_bytes": 58740,
+    "receipt_lines": 82,
+    "targets_sha256": "2b1105fffc3a65145f79856eecd3cbb42b9118db20fe60bb5dc630b6883bd7ec"
+  },
+  "protocol_reference_sha256": {
+    "tools/history/storage/cases.json": "af77b5d77aaef666351f15dc0cba9e76ab6c3648e17e97f538c205519681d6cb",
+    "tools/history/history_runner.py": "b9d67728802ad71968cb0efd56cc3d6b74e94cf11c49a0005042582e5920452e",
+    "tools/history/storage/normal-tests.patch": "0c6b192032470f77d4cb806b120d03ebfeaf85b20c7278ac6b85b6452c5b8651"
+  },
+  "prepared_fixtures": {
+    "normal_patch": "added",
+    "p1_valid_rw2_series_is_counted_after_append": "installed",
+    "p1_known_fields_decode_one_standard_sample": "installed"
+  },
+  "tree_sha256": {
+    "candidate": "e5d90ffccbf78a56849641950367fc58f0ddb6e578afaa2d8c9efb237402d24a",
+    "prepared": "d4942ebe1cf0ba1c2ae67eb8d6787516df063058636553e3dc088c781f0d1486",
+    "restored": "d4942ebe1cf0ba1c2ae67eb8d6787516df063058636553e3dc088c781f0d1486"
+  },
+  "counts": {
+    "source_changes": 14,
+    "tests": 15,
+    "source_restores": 14,
+    "original_passes": 15,
+    "specified_failures": 15,
+    "restored_passes": 15,
+    "original_test_invocations": 3,
+    "test_definitions": {
+      "existing": 11,
+      "added": 3,
+      "extended": 1
+    }
+  },
+  "result_line_order": [
+    "original",
+    "specified_red",
+    "restored"
+  ],
+  "test_exit_codes": [
+    0,
+    101,
+    0
+  ],
+  "rows": [
+    {
+      "row": 54,
+      "id": "HW-16 SharedWal",
+      "source": "engine/crates/hourwing-engine/src/shared_wal.rs",
+      "historical_symbol": "groups_counted_before_durable_waiters_wake",
+      "prepared_mutant_sha256": "4860204f2893cb7b77ebb2c12e7e534d625bc36f360408eb018b6ae51c797a92",
+      "restored_source_sha256": "83d65b3c41ae6a1b106c4abf0ff568854c66912200f7402cd61707c4a6fc5fe2",
+      "source_restore_line": 10,
+      "tests": [
+        {
+          "name": "shared_wal::tests::groups_counted_before_durable_waiters_wake",
+          "definition": "existing",
+          "role": "historical-symbol",
+          "result_lines": [
+            3,
+            9,
+            12
+          ],
+          "red_site": "engine/crates/hourwing-engine/src/shared_wal/tests.rs:74"
+        }
+      ]
+    },
+    {
+      "row": 73,
+      "id": "WAL T",
+      "source": "engine/crates/hourwing-engine/src/wal.rs",
+      "historical_symbol": "contract_failstop_completes_every_waiter",
+      "prepared_mutant_sha256": "9f60cb4c5ce7750e04afd9a0a38511ab40e89314e42b1c230db899aa5e006bc6",
+      "restored_source_sha256": "f33a16de570cd2adda58c58496f82d5bb08ed9a3aeadccedd63dc3cf5ac155d3",
+      "source_restore_line": 15,
+      "tests": [
+        {
+          "name": "wal::tests::roundtrip_with_rotation_and_both_append_apis",
+          "definition": "existing",
+          "role": "alternate-normal",
+          "result_lines": [
+            3,
+            14,
+            17
+          ],
+          "red_site": "engine/crates/hourwing-engine/src/wal/tests.rs:52"
+        }
+      ]
+    },
+    {
+      "row": 74,
+      "id": "R2-1",
+      "source": "engine/crates/hourwing-engine/src/wal.rs",
+      "historical_symbol": "active_segment_is_never_reclaimed",
+      "prepared_mutant_sha256": "ed7910b6bf2d6b3378ca2c6ec63e3dab84aeabf63b72734acbe6f1f84c39c56f",
+      "restored_source_sha256": "f33a16de570cd2adda58c58496f82d5bb08ed9a3aeadccedd63dc3cf5ac155d3",
+      "source_restore_line": 20,
+      "tests": [
+        {
+          "name": "wal::tests::active_segment_is_never_reclaimed",
+          "definition": "existing",
+          "role": "historical-symbol",
+          "result_lines": [
+            3,
+            19,
+            22
+          ],
+          "red_site": "engine/crates/hourwing-engine/src/wal/tests.rs:887"
+        }
+      ]
+    },
+    {
+      "row": 84,
+      "id": "S9",
+      "source": "engine/crates/hourwing-engine/src/store.rs",
+      "historical_symbol": "crash_images_never_lose_acknowledged_samples",
+      "prepared_mutant_sha256": "949f2c4eccec1cf095f53b207e87f33f2719059f0af40338a74c8ba68e190800",
+      "restored_source_sha256": "32939ff8df8540b62e4be4bf45d1814b6e84f1390fc876765c652ec8f769d6fe",
+      "source_restore_line": 25,
+      "tests": [
+        {
+          "name": "store::tests::crash_images_never_lose_acknowledged_samples",
+          "definition": "existing",
+          "role": "historical-symbol",
+          "result_lines": [
+            3,
+            24,
+            27
+          ],
+          "red_site": "engine/crates/hourwing-engine/src/store/tests.rs:155"
+        }
+      ]
+    },
+    {
+      "row": 85,
+      "id": "S10",
+      "source": "engine/crates/hourwing-engine/src/store.rs",
+      "historical_symbol": "paused_lower_lsn_writer_does_not_win",
+      "prepared_mutant_sha256": "84bd75658d01e60ff9f7ed0dfe3ce99c4ce1e05a891a7e8c0c7dd4bfe2cae19a",
+      "restored_source_sha256": "32939ff8df8540b62e4be4bf45d1814b6e84f1390fc876765c652ec8f769d6fe",
+      "source_restore_line": 30,
+      "tests": [
+        {
+          "name": "store::tests::paused_lower_lsn_writer_does_not_win",
+          "definition": "existing",
+          "role": "historical-symbol",
+          "result_lines": [
+            3,
+            29,
+            32
+          ],
+          "red_site": "engine/crates/hourwing-engine/src/store/tests.rs:608"
+        }
+      ]
+    },
+    {
+      "row": 98,
+      "id": "head-postings",
+      "source": "engine/crates/hourwing-engine/src/query.rs",
+      "historical_symbol": "select_matches_oracle",
+      "prepared_mutant_sha256": "eddfafdb6c4053f8c418e9f895b8bff74942e74e6525ea32ac841c1e826a998a",
+      "restored_source_sha256": "fe8f0640cffed1e8ffd816466c61221fd3f37f351266008c7604dcd3ddcf05d8",
+      "source_restore_line": 35,
+      "tests": [
+        {
+          "name": "query::tests::positive_regex_unions_both_postings",
+          "definition": "added",
+          "role": "alternate-normal",
+          "result_lines": [
+            3,
+            34,
+            37
+          ],
+          "red_site": "engine/crates/hourwing-engine/src/query.rs:413"
+        }
+      ]
+    },
+    {
+      "row": 99,
+      "id": "catalog-block",
+      "source": "engine/crates/hourwing-engine/src/catalog.rs",
+      "historical_symbol": "roundtrip_and_corruption",
+      "prepared_mutant_sha256": "98fc196cffcb5d5d6d0fc603d533215e31cee68b561196a348eb75c736019743",
+      "restored_source_sha256": "865688bc2f7336dc444e1db0e10133b01c09585ca619ee0cfc5892b8b8dd883f",
+      "source_restore_line": 40,
+      "tests": [
+        {
+          "name": "catalog::tests::catalog_splits_on_bytes_before_series_limit",
+          "definition": "added",
+          "role": "alternate-normal",
+          "result_lines": [
+            3,
+            39,
+            42
+          ],
+          "red_site": "engine/crates/hourwing-engine/src/catalog.rs:226"
+        }
+      ]
+    },
+    {
+      "row": 100,
+      "id": "checkpoint-owner",
+      "source": "engine/crates/hourwing-engine/src/store.rs",
+      "historical_symbol": "checkpoint_resolves_each_generations_offsets_through_its_owner",
+      "prepared_mutant_sha256": "fe4136eedc8b3b43e2d6663b0ce416ea85eccfca8bb4c1d85392e131db95418e",
+      "restored_source_sha256": "32939ff8df8540b62e4be4bf45d1814b6e84f1390fc876765c652ec8f769d6fe",
+      "source_restore_line": 45,
+      "tests": [
+        {
+          "name": "store::tests::checkpoint_resolves_each_generations_offsets_through_its_owner",
+          "definition": "existing",
+          "role": "historical-symbol",
+          "result_lines": [
+            3,
+            44,
+            47
+          ],
+          "red_site": "engine/crates/hourwing-engine/src/store/tests.rs:965"
+        }
+      ]
+    },
+    {
+      "row": 101,
+      "id": "cold-id",
+      "source": "engine/crates/hourwing-engine/src/store.rs",
+      "historical_symbol": "concurrent_cold_reentry_keeps_one_durable_definition",
+      "prepared_mutant_sha256": "7d80e28ad66dcd89a956d44b1e57705afc6936684a0d412b50dbb7e9a3c1db03",
+      "restored_source_sha256": "32939ff8df8540b62e4be4bf45d1814b6e84f1390fc876765c652ec8f769d6fe",
+      "source_restore_line": 50,
+      "tests": [
+        {
+          "name": "store::tests::read_views::pinned_read_view_uses_the_captured_retired_catalog_prefix",
+          "definition": "extended",
+          "role": "alternate-normal",
+          "result_lines": [
+            3,
+            49,
+            52
+          ],
+          "red_site": "engine/crates/hourwing-engine/src/store/tests/read_views.rs:257"
+        }
+      ]
+    },
+    {
+      "row": 106,
+      "id": "live-WAL-reclaim",
+      "source": "engine/crates/hourwing-engine/src/wal.rs",
+      "historical_symbol": "checkpoint_rotation_keeps_live_suffix_and_accepts_new_writes",
+      "prepared_mutant_sha256": "060af45224df1c2281c380e0ede62d9f5bd2374ea3319649a9f4dfea5b762926",
+      "restored_source_sha256": "f33a16de570cd2adda58c58496f82d5bb08ed9a3aeadccedd63dc3cf5ac155d3",
+      "source_restore_line": 55,
+      "tests": [
+        {
+          "name": "wal::tests::checkpoint_rotation_keeps_live_suffix_and_accepts_new_writes",
+          "definition": "existing",
+          "role": "historical-symbol",
+          "result_lines": [
+            3,
+            54,
+            57
+          ],
+          "red_site": "engine/crates/hourwing-engine/src/wal/tests.rs:909"
+        }
+      ]
+    },
+    {
+      "row": 107,
+      "id": "rw-media",
+      "source": "engine/crates/hourwing/src/http.rs",
+      "historical_symbol": "remote_write_negotiates_schema_and_encoding_before_append",
+      "prepared_mutant_sha256": "29e7fcf252973ead3de6e72d32a224bd24baef86ad704b5957b314a474a43bad",
+      "restored_source_sha256": "eedb6bfd1af9af42baf2804f9d852ed662c05f5778bf33b9bea95bb108ec2ba8",
+      "source_restore_line": 60,
+      "tests": [
+        {
+          "name": "http::storage_routes::p1_valid_rw2_series_is_counted_after_append",
+          "definition": "existing",
+          "role": "alternate-normal",
+          "result_lines": [
+            5,
+            59,
+            62
+          ],
+          "red_site": "engine/crates/hourwing/src/http/storage_routes.rs:1035",
+          "previous_named_pass": "H2"
+        }
+      ]
+    },
+    {
+      "row": 108,
+      "id": "proto-field",
+      "source": "engine/crates/hourwing-remote/src/lib.rs",
+      "historical_symbol": "rejects_oversized_field_numbers",
+      "prepared_mutant_sha256": "c08d7523ffc8de29b72515ab474ee9c10ba07cf8085ddb9864768c784cc8ef9a",
+      "restored_source_sha256": "cc62fb93d9055db6d10c5e54386791f2ddd7bd7d06e2313be58b0aa355927ee4",
+      "source_restore_line": 65,
+      "tests": [
+        {
+          "name": "tests::p1_known_fields_decode_one_standard_sample",
+          "definition": "existing",
+          "role": "alternate-normal",
+          "result_lines": [
+            7,
+            64,
+            67
+          ],
+          "red_site": "engine/crates/hourwing-remote/src/lib.rs:698",
+          "previous_named_pass": "H7"
+        }
+      ]
+    },
+    {
+      "row": 109,
+      "id": "read-snapshot",
+      "source": "engine/crates/hourwing-engine/src/store/read_view.rs",
+      "historical_symbol": "planned_disjoint_selectors_and_lazy_info_share_the_same_view",
+      "prepared_mutant_sha256": "923f05a20265d21ed6ca796dab8d21919a969154de74d39afd2099b2a6f26328",
+      "restored_source_sha256": "3110d6ddc1098722b8f47a804a84f702b9f3746ba1f577701c33f213b3760234",
+      "source_restore_line": 72,
+      "tests": [
+        {
+          "name": "http::promql::source::tests::planned_disjoint_selectors_and_lazy_info_share_the_same_view",
+          "definition": "existing",
+          "role": "historical-symbol",
+          "result_lines": [
+            5,
+            69,
+            74
+          ],
+          "red_site": "engine/crates/hourwing/src/http/promql/source.rs:423"
+        },
+        {
+          "name": "store::tests::read_views::successive_read_views_pin_their_own_winner",
+          "definition": "added",
+          "role": "companion",
+          "result_lines": [
+            3,
+            71,
+            76
+          ],
+          "red_site": "engine/crates/hourwing-engine/src/store/tests/read_views.rs:43"
+        }
+      ],
+      "red_results_before_one_source_restore": [
+        69,
+        71
+      ]
+    },
+    {
+      "row": 127,
+      "id": "metadata-reopen",
+      "source": "engine/crates/hourwing-engine/src/metric_metadata.rs",
+      "historical_symbol": "replica_snapshot",
+      "prepared_mutant_sha256": "e8b35dee49c6b80a1b292b96c54b65232e2f5a57bc9b504b31b31f5cbc7c7ad7",
+      "restored_source_sha256": "4b4dd0b7dcfd9c7baa0104b7b8e5f2def8507074af97164aabb86f099485fecb",
+      "source_restore_line": 79,
+      "tests": [
+        {
+          "name": "store::tests::metric_metadata::standalone_reopen_keeps_order_and_retries_do_not_write",
+          "definition": "existing",
+          "role": "alternate-normal",
+          "result_lines": [
+            3,
+            78,
+            81
+          ],
+          "red_site": "engine/crates/hourwing-engine/src/store/tests/metric_metadata.rs:79"
+        }
+      ]
+    }
+  ]
+}

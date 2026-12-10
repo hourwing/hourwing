@@ -1,0 +1,72 @@
+{
+  "after_test_sha256": "9181af4a5daf9295315fc83a206a269b047ef6c021c947d20fb0955e74f29ffa",
+  "assertion_line": 286,
+  "baseline_outcomes": {
+    "p0b_probes::retained_role_observations_agree_with_the_owners_public_view": "green"
+  },
+  "before_test_sha256": "9181af4a5daf9295315fc83a206a269b047ef6c021c947d20fb0955e74f29ffa",
+  "clean_tree_sha256": "542864b84478f1dd984cbd1eeecb6c6a7c3ca87bf2d69ae9fc792721f97d477d",
+  "controls": [
+    "p0b_probes::retained_role_observations_agree_with_the_owners_public_view"
+  ],
+  "historical_original_targets": "expected_and_other_failures",
+  "historical_reference_observed": true,
+  "id": "M07",
+  "injection_layout": "same_scope_simulated_observation",
+  "legacy_test_sha256": null,
+  "matched_edits": 1,
+  "mutant_sha256": "9181af4a5daf9295315fc83a206a269b047ef6c021c947d20fb0955e74f29ffa",
+  "mutated_tree_verified_on_readback": true,
+  "mutation": {
+    "duration_s": 46.992,
+    "exit": 101,
+    "ledger_readback": null,
+    "matched_excerpt": "real same-scope public view empty, modeled observation counted 1, Inv8 fired",
+    "named_result": "FAILED",
+    "outcome": "expected_assertion_red",
+    "panic_at_expected_assertion": true,
+    "ran_one": true,
+    "rebuilt_expected": true,
+    "safe_lines": [
+      "running 1 test(s)",
+      "test retained_role_observations_agree_with_the_owners_public_view ... FAILED",
+      "panic p0b_probes.rs:286",
+      "M07 actual_empty=true check=Err(InvariantViolation { invariant: \"Inv8CommittedOnlyVisibility\", details: \"NodeId(2) TabletId(1) in role RetainedSource exposed 1 series on public ReadView"
+    ],
+    "stream_bytes": 191750,
+    "stream_sha256": "1306b5b25e475268e242d1b38992ef43b5d4b005774ff977d0ce00ba5afd4feb",
+    "target": "p0b_probes",
+    "test": "retained_role_observations_agree_with_the_owners_public_view"
+  },
+  "original_sha256": "6fb2207250942d35c9417304566711a53d2e897e43c62c616f3190615dc60811",
+  "restored_control": {
+    "duration_s": 45.604,
+    "exit": 0,
+    "ledger_readback": null,
+    "matched_excerpt": null,
+    "named_result": "ok",
+    "outcome": "green",
+    "panic_at_expected_assertion": false,
+    "ran_one": true,
+    "rebuilt_expected": true,
+    "safe_lines": [
+      "running 1 test(s)",
+      "test retained_role_observations_agree_with_the_owners_public_view ... ok"
+    ],
+    "stream_bytes": 191031,
+    "stream_sha256": "420615525bfee9a0700a360a88ebebef941b312a5defea625eb51978ed8d5d91",
+    "target": "p0b_probes",
+    "test": "retained_role_observations_agree_with_the_owners_public_view"
+  },
+  "restored_sha256": "6fb2207250942d35c9417304566711a53d2e897e43c62c616f3190615dc60811",
+  "restored_tree_verified": true,
+  "source": "engine/crates/hourwing-cluster/src/sim_harness.rs",
+  "state": "expected_assertion_red",
+  "supplementary_fixed_replays": "expected_assertion_red",
+  "target": "p0b_probes",
+  "test": "retained_role_observations_agree_with_the_owners_public_view",
+  "test_file": "engine/crates/hourwing-cluster/tests/p0b_probes.rs",
+  "test_sha256": "a8d6eb49e85a9bc4113d921be50287d4db64d4b385ffac6e40677318e9cb0b3b",
+  "test_sha256_after": "a8d6eb49e85a9bc4113d921be50287d4db64d4b385ffac6e40677318e9cb0b3b",
+  "test_sha256_restored": "a8d6eb49e85a9bc4113d921be50287d4db64d4b385ffac6e40677318e9cb0b3b"
+}

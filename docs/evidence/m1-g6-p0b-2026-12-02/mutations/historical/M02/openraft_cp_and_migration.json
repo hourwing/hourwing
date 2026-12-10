@@ -1,0 +1,46 @@
+{
+  "build_confirmed": true,
+  "exact": null,
+  "exit": 101,
+  "expected_assertions": [
+    "test_single_node_crashfs_power_cut_failover_backfilling_and_retained_source_recovery"
+  ],
+  "harness_status": "tests_failed",
+  "matrix": null,
+  "other_failed_tests": [],
+  "output_bytes": 192340,
+  "output_sha256": "27b1d44719ba12d9455472f15e2ec714815adcbd4eda6dcb5caee8adb6966ede",
+  "panic_lines": {
+    "test_single_node_crashfs_power_cut_failover_backfilling_and_retained_source_recovery": 1215
+  },
+  "rebuilt": false,
+  "results": {
+    "interrupted_secondary_install_keeps_the_donor_readable_and_can_resume": "ok",
+    "replacing_an_unrepaired_secondary_still_preserves_history_on_the_next_failover": "ok",
+    "second_failover_preserves_the_returned_donors_history": "ok",
+    "test_d5_five_step_whole_tablet_learner_migration_primary_and_secondary": "ok",
+    "test_multi_seed_disk_cluster_fault_and_migration_matrix": "ok",
+    "test_openraft_bootstrap_snapshot_install_and_d1_zero_raft_write_steady_state": "ok",
+    "test_openraft_control_plane_safe_inside_tokio_async_caller_context": "ok",
+    "test_partitioned_openraft_leader_quorum_lease_stop_and_d3_silence_window": "ok",
+    "test_single_node_crashfs_power_cut_failover_backfilling_and_retained_source_recovery": "FAILED",
+    "test_three_node_crashfs_multitenant_shuffle_sharding_and_t_switch_promotion": "ok"
+  },
+  "runtime_s": 0.887,
+  "safe_excerpts": {
+    "test_single_node_crashfs_power_cut_failover_backfilling_and_retained_source_recovery": "openraft must forbid retiring RetainedSource donor before active pair is dual-covered"
+  },
+  "state": "tests_failed",
+  "summary": [
+    [
+      "FAILED",
+      9,
+      1,
+      0,
+      0,
+      0
+    ]
+  ],
+  "target": "openraft_cp_and_migration",
+  "test_sha256": "cba22d093d7c2a437d89e3989532e3097bc33b9fc0f7b34351709fa8d8e5cde0"
+}

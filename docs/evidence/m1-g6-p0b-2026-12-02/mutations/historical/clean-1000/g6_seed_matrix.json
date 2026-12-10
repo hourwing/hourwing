@@ -1,0 +1,56 @@
+{
+  "exact": null,
+  "exit": 0,
+  "expected_assertions": [],
+  "harness_status": "green",
+  "matrix": {
+    "bytes": 1017,
+    "file": "g6_seed_matrix.raw.json",
+    "first_matched": null,
+    "harness_errors": 0,
+    "implicit_v1": false,
+    "matched_count": 0,
+    "matched_seed_excerpt": [],
+    "operations": 20000,
+    "original_reason_matches": 0,
+    "other_seed_failures": 0,
+    "profile": "v1",
+    "seed_start": 0,
+    "seeds": 1000,
+    "sha256": "f28699a9fe963bb36c67e7d356e1de5c44b463807bd9056507cdbe43aa789773",
+    "state": "valid",
+    "steps": 20,
+    "violations": 0
+  },
+  "other_failed_tests": [],
+  "output_bytes": 192269,
+  "output_sha256": "c9cb1a72bc2fb34b3a80b15019d49e99bb19535aa99b00b12c27b5de58e2b022",
+  "panic_lines": {},
+  "rebuilt": false,
+  "results": {
+    "client_invariants::a_first_strong_read_cannot_drop_below_a_client_receipt_even_in_an_empty_window": "ok",
+    "client_invariants::client_samples_match_the_window_lww_and_switch_or_the_query_returns_a_gap": "ok",
+    "client_invariants::each_disk_matches_client_input_at_ack_and_after_history_repair": "ok",
+    "client_invariants::shared_tablet_history_is_scoped_to_the_observing_tenant": "ok",
+    "client_invariants::successful_reads_share_component_floors_and_failed_fanout_does_not_publish": "ok",
+    "client_invariants::v2_strong_read_checks_the_same_successful_observation_as_the_range_entry_point": "ok",
+    "g6_disk_full_fails_closed_and_recovers": "ok",
+    "g6_rejoined_member_is_not_a_retained_donor": "ok",
+    "g6_three_node_seeded_fault_matrix": "ok"
+  },
+  "runtime_s": 286.069,
+  "safe_excerpts": {},
+  "state": "green",
+  "summary": [
+    [
+      "ok",
+      9,
+      0,
+      0,
+      0,
+      0
+    ]
+  ],
+  "target": "g6_seed_matrix",
+  "test_sha256": "90d83e9260fed2a284bc52fd778d92b1a6095a085614845a7074c0128d7074fa"
+}

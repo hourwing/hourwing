@@ -1,0 +1,174 @@
+{
+  "archived_input_sha256": [
+    "886c1a96953508dad2b476d6f7797d7d96123019b25b8eb889489f449e7377ff",
+    "c1b6e816fa31565479190c7b4bfe6bb50275a31e26c45841b4a7c5f4f7c04053"
+  ],
+  "baseline": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+  "baseline_source": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "engine/crates/hourwing/src/http/cluster/failover.rs",
+    "sha256": "cc75bf70bb812ff6d93940caa4154ca8a1ab6d4f0826e3b221f481879f1056d9",
+    "symbol": "reconcile_ab"
+  },
+  "baseline_test": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "engine/crates/hourwing/src/http/cluster/routes/tests.rs",
+    "sha256": "4cf90f6745c0aa31e5b146b1156e716d7f913c6f51b5fa78e76f01e987ce10c1",
+    "symbol": "restarted_a_finishes_the_witnessed_fence_and_reuses_the_pending_sequence"
+  },
+  "boundary": "同一修复的两个归档切点，核对见证序号和读回记录。",
+  "category": "已修·冻结",
+  "check_sha256": "9e1c8bacba6ab7053115e906640bf6383849fa85ee823039e768a9f369d2d07b",
+  "historical_test_evidence": {
+    "input_sha256": [
+      "886c1a96953508dad2b476d6f7797d7d96123019b25b8eb889489f449e7377ff",
+      "e9de3642edf75dcfaff4e758bb35c1b6331fed2e6f99c7dd2c4a77ff138a9038",
+      "f042e8d536e12a7d0f8da5efb317abb00df313328d0952c23bc651adc3628454"
+    ],
+    "passed_names": [
+      "http::cluster::routes::tests::restarted_a_finishes_the_witnessed_fence_and_reuses_the_pending_sequence"
+    ],
+    "source_commit": "5ac38f42db1fa9c2a49ea8b6a01cf575054b45db"
+  },
+  "id": "冻结 B-first",
+  "key": "frozen-b-first",
+  "ledger_sha256": "fb758cd7cedc52192c0e6f675ba1a5a9a021602239235bca7dd5ed5d977879f4",
+  "level": "archived-observation",
+  "negative_control": "将一条已见证切点的下一次提交序号多记一。",
+  "original_receipt_sha256": "63c0f24888af3de8ccef03150d1ada170b295c89a813e5003f265d180f395834",
+  "original_test": {
+    "commit": "5ac38f42db1fa9c2a49ea8b6a01cf575054b45db",
+    "path": "engine/crates/hourwing/src/http/cluster/routes/tests.rs",
+    "sha256": "4cf90f6745c0aa31e5b146b1156e716d7f913c6f51b5fa78e76f01e987ce10c1",
+    "symbol": "restarted_a_finishes_the_witnessed_fence_and_reuses_the_pending_sequence"
+  },
+  "phases": {
+    "clean": {
+      "actual": [
+        [
+          1,
+          1,
+          3,
+          true,
+          6
+        ],
+        [
+          1,
+          3,
+          3,
+          true,
+          6
+        ]
+      ],
+      "assertion": "two_cuts_adopt_then_advance_once",
+      "exit": 0,
+      "expected": [
+        [
+          1,
+          1,
+          3,
+          true,
+          6
+        ],
+        [
+          1,
+          3,
+          3,
+          true,
+          6
+        ]
+      ],
+      "metrics": {
+        "cuts": 2
+      }
+    },
+    "negative": {
+      "actual": [
+        [
+          1,
+          1,
+          3,
+          true,
+          6
+        ],
+        [
+          1,
+          3,
+          4,
+          true,
+          6
+        ]
+      ],
+      "assertion": "two_cuts_adopt_then_advance_once",
+      "exit": 1,
+      "expected": [
+        [
+          1,
+          1,
+          3,
+          true,
+          6
+        ],
+        [
+          1,
+          3,
+          3,
+          true,
+          6
+        ]
+      ],
+      "metrics": {
+        "cuts": 2
+      }
+    },
+    "restored": {
+      "actual": [
+        [
+          1,
+          1,
+          3,
+          true,
+          6
+        ],
+        [
+          1,
+          3,
+          3,
+          true,
+          6
+        ]
+      ],
+      "assertion": "two_cuts_adopt_then_advance_once",
+      "exit": 0,
+      "expected": [
+        [
+          1,
+          1,
+          3,
+          true,
+          6
+        ],
+        [
+          1,
+          3,
+          3,
+          true,
+          6
+        ]
+      ],
+      "metrics": {
+        "cuts": 2
+      }
+    }
+  },
+  "projected_data_sha256": "a4c31fb4f77f4e0836f217962b1f4474ba3c73fc921300fad123f6bd1d659003",
+  "property": "协调者 B 首失后普通读写不可用；恢复须选唯一见证切点，重试复用未完成序号",
+  "row": 59,
+  "runner_sha256": "51c081e7aafe7fddd0b510c748074a902049488b3059cdcd37ef587c2e378d00",
+  "source": {
+    "commit": "5ac38f42db1fa9c2a49ea8b6a01cf575054b45db",
+    "path": "engine/crates/hourwing/src/http/cluster/failover.rs",
+    "sha256": "cc75bf70bb812ff6d93940caa4154ca8a1ab6d4f0826e3b221f481879f1056d9",
+    "symbol": "reconcile_ab"
+  }
+}

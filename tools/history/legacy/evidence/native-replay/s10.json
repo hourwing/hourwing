@@ -1,0 +1,45 @@
+{
+  "binary_sha256": "c2d8db9bd3ed127a77a475897521a0e78a4f044e49c2f75cc1ad7973e18747a7",
+  "case": "s10",
+  "mode": "existing-named",
+  "original_receipt_sha256": "c527d938c58592c9270bdc25350be24f7d1c49825ec3b323a91bf8e36508093e",
+  "phases": {
+    "clean": {
+      "exit": 0,
+      "observed": [
+        2,
+        2,
+        2
+      ],
+      "rejection_count": 0,
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stdout_sha256": "8ca978d45aa0d8f93adaaf78c134ddb26ec81cdd67a8042cbd23eef7211f4adc"
+    },
+    "negative": {
+      "exit": 101,
+      "observed": [
+        2,
+        2,
+        3
+      ],
+      "rejection_count": 1,
+      "stderr_sha256": "9fccfccbb81b24c4383ebc08cab84d402fb67a4d39a71d871d3283dc0bb4de35",
+      "stdout_sha256": "9609674908c05259ad7137d5c28ffbdcb123c19cf3afb6f8b7fc4c07be236248"
+    },
+    "restored": {
+      "exit": 0,
+      "observed": [
+        2,
+        2,
+        2
+      ],
+      "rejection_count": 0,
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stdout_sha256": "68179ddb89e7650df96259a343f249bc39b9c78ad75d9cc80e8c2b55fcf30f71"
+    }
+  },
+  "row": 85,
+  "source": "b22440bd85f5fc88ebd2dd60573f819ab207315e:engine/crates/hourwing-engine/src/store/tests.rs",
+  "source_sha256": "34ee52437b14435865294dacdfdcfcfd5b4ad2e34bd00b8c16d5836922302716",
+  "test": "store::tests::paused_lower_lsn_writer_does_not_win"
+}

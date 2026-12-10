@@ -1,0 +1,19 @@
+{
+  "duration_s": 0.103,
+  "exit": 0,
+  "ledger_readback": null,
+  "matched_excerpt": null,
+  "named_result": "ok",
+  "outcome": "green",
+  "panic_at_expected_assertion": false,
+  "ran_one": true,
+  "rebuilt_expected": null,
+  "safe_lines": [
+    "running 1 test(s)",
+    "test replacement_advances_the_allocated_epoch ... ok"
+  ],
+  "stream_bytes": 190845,
+  "stream_sha256": "a38af0c5b5e2e869e27383549afd0060ee9fc9aaa13771f6d0efd6c12ba27ec3",
+  "target": "p0b_probes",
+  "test": "replacement_advances_the_allocated_epoch"
+}

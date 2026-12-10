@@ -1,0 +1,72 @@
+{
+  "after_test_sha256": "f41c5826fa6c1f8db17baaa27147bfad05768315800d6fc98d04555d370237e0",
+  "assertion_line": 1215,
+  "baseline_outcomes": {
+    "openraft_cp_and_migration::test_single_node_crashfs_power_cut_failover_backfilling_and_retained_source_recovery": "green"
+  },
+  "before_test_sha256": "f41c5826fa6c1f8db17baaa27147bfad05768315800d6fc98d04555d370237e0",
+  "clean_tree_sha256": "542864b84478f1dd984cbd1eeecb6c6a7c3ca87bf2d69ae9fc792721f97d477d",
+  "controls": [
+    "openraft_cp_and_migration::test_single_node_crashfs_power_cut_failover_backfilling_and_retained_source_recovery"
+  ],
+  "historical_original_targets": "expected_assertion_red",
+  "historical_reference_observed": true,
+  "id": "M02",
+  "injection_layout": "reviewed",
+  "legacy_test_sha256": null,
+  "matched_edits": 1,
+  "mutant_sha256": "f41c5826fa6c1f8db17baaa27147bfad05768315800d6fc98d04555d370237e0",
+  "mutated_tree_verified_on_readback": true,
+  "mutation": {
+    "duration_s": 49.814,
+    "exit": 101,
+    "ledger_readback": null,
+    "matched_excerpt": "premature donor retirement returned success",
+    "named_result": "FAILED",
+    "outcome": "expected_assertion_red",
+    "panic_at_expected_assertion": true,
+    "ran_one": true,
+    "rebuilt_expected": true,
+    "safe_lines": [
+      "running 1 test(s)",
+      "test test_single_node_crashfs_power_cut_failover_backfilling_and_retained_source_recovery ... FAILED",
+      "panic openraft_cp_and_migration.rs:1215",
+      "openraft must forbid retiring RetainedSource donor before active pair is dual-covered"
+    ],
+    "stream_bytes": 191877,
+    "stream_sha256": "96f0cc8af9544b1c50711023142e7f7abf709fedb2b1bf14b246c2e077d273a6",
+    "target": "openraft_cp_and_migration",
+    "test": "test_single_node_crashfs_power_cut_failover_backfilling_and_retained_source_recovery"
+  },
+  "original_sha256": "82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9",
+  "restored_control": {
+    "duration_s": 49.341,
+    "exit": 0,
+    "ledger_readback": null,
+    "matched_excerpt": null,
+    "named_result": "ok",
+    "outcome": "green",
+    "panic_at_expected_assertion": false,
+    "ran_one": true,
+    "rebuilt_expected": true,
+    "safe_lines": [
+      "running 1 test(s)",
+      "test test_single_node_crashfs_power_cut_failover_backfilling_and_retained_source_recovery ... ok"
+    ],
+    "stream_bytes": 191144,
+    "stream_sha256": "81824d29877cba7d703a1cb819b0995644ac5427f671f21446cf2ef974fc6b9e",
+    "target": "openraft_cp_and_migration",
+    "test": "test_single_node_crashfs_power_cut_failover_backfilling_and_retained_source_recovery"
+  },
+  "restored_sha256": "82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9",
+  "restored_tree_verified": true,
+  "source": "engine/crates/hourwing-cluster/src/control_plane.rs",
+  "state": "expected_assertion_red",
+  "supplementary_fixed_replays": "green",
+  "target": "openraft_cp_and_migration",
+  "test": "test_single_node_crashfs_power_cut_failover_backfilling_and_retained_source_recovery",
+  "test_file": "engine/crates/hourwing-cluster/tests/openraft_cp_and_migration.rs",
+  "test_sha256": "cba22d093d7c2a437d89e3989532e3097bc33b9fc0f7b34351709fa8d8e5cde0",
+  "test_sha256_after": "cba22d093d7c2a437d89e3989532e3097bc33b9fc0f7b34351709fa8d8e5cde0",
+  "test_sha256_restored": "cba22d093d7c2a437d89e3989532e3097bc33b9fc0f7b34351709fa8d8e5cde0"
+}

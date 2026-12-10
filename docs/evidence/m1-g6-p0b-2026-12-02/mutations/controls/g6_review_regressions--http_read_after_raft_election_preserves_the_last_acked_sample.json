@@ -1,0 +1,19 @@
+{
+  "duration_s": 0.662,
+  "exit": 0,
+  "ledger_readback": null,
+  "matched_excerpt": null,
+  "named_result": "ok",
+  "outcome": "green",
+  "panic_at_expected_assertion": false,
+  "ran_one": true,
+  "rebuilt_expected": null,
+  "safe_lines": [
+    "running 1 test(s)",
+    "test http_read_after_raft_election_preserves_the_last_acked_sample ... ok"
+  ],
+  "stream_bytes": 190932,
+  "stream_sha256": "1ed3b1a8383e5f9cca624b97387160b7972c20939bf92c55d791ae1145e1cbaa",
+  "target": "g6_review_regressions",
+  "test": "http_read_after_raft_election_preserves_the_last_acked_sample"
+}

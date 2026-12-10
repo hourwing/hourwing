@@ -1,0 +1,19 @@
+{
+  "duration_s": 0.102,
+  "exit": 0,
+  "ledger_readback": null,
+  "matched_excerpt": null,
+  "named_result": "ok",
+  "outcome": "green",
+  "panic_at_expected_assertion": false,
+  "ran_one": true,
+  "rebuilt_expected": null,
+  "safe_lines": [
+    "running 1 test(s)",
+    "test empty_replica_nomination_cannot_report_a_new_primary ... ok"
+  ],
+  "stream_bytes": 190857,
+  "stream_sha256": "b7f922b34016f8b53256d1b477148b5c73482af4a258df1ad669f23e0b7d5d28",
+  "target": "p0b_probes",
+  "test": "empty_replica_nomination_cannot_report_a_new_primary"
+}

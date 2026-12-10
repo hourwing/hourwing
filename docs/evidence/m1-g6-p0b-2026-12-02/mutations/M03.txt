@@ -1,0 +1,12 @@
+M03
+source sha256 82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9
+state expected_assertion_red
+mutation p0b_probes::source_survives_missing_post_cutover_confirmations exit=101 expected_assertion_red
+running 1 test(s)
+test source_survives_missing_post_cutover_confirmations ... FAILED
+panic p0b_probes.rs:133
+M03 reclaim=Ok(()) kept=false
+reclaim succeeded and source disappeared
+restored_control p0b_probes::source_survives_missing_post_cutover_confirmations exit=0 green
+running 1 test(s)
+test source_survives_missing_post_cutover_confirmations ... ok

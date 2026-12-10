@@ -1,0 +1,45 @@
+{
+  "binary_sha256": "c2d8db9bd3ed127a77a475897521a0e78a4f044e49c2f75cc1ad7973e18747a7",
+  "case": "checkpoint-owner",
+  "mode": "existing-named",
+  "original_receipt_sha256": "c091888652dad0245b77c8417edb656723e246e49a4d40a3745cdc120b1f0df2",
+  "phases": {
+    "clean": {
+      "exit": 0,
+      "observed": [
+        11,
+        11,
+        11
+      ],
+      "rejection_count": 0,
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stdout_sha256": "8a59e0938d289dfdc924f813a868d9bbf437bbd392b902fb6fd7484e78f6efd1"
+    },
+    "negative": {
+      "exit": 101,
+      "observed": [
+        11,
+        11,
+        12
+      ],
+      "rejection_count": 1,
+      "stderr_sha256": "deb53df477e42b3fbf45ae036637e9d406eadc82b1452145eec2afcfc7d4ced4",
+      "stdout_sha256": "e9a001f4b281d5957498c65732473aa6c89522291462833d0d61b7f3eb254241"
+    },
+    "restored": {
+      "exit": 0,
+      "observed": [
+        11,
+        11,
+        11
+      ],
+      "rejection_count": 0,
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stdout_sha256": "8a59e0938d289dfdc924f813a868d9bbf437bbd392b902fb6fd7484e78f6efd1"
+    }
+  },
+  "row": 100,
+  "source": "b22440bd85f5fc88ebd2dd60573f819ab207315e:engine/crates/hourwing-engine/src/store/tests.rs",
+  "source_sha256": "34ee52437b14435865294dacdfdcfcfd5b4ad2e34bd00b8c16d5836922302716",
+  "test": "store::tests::checkpoint_resolves_each_generations_offsets_through_its_owner"
+}

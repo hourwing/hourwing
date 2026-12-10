@@ -1,0 +1,106 @@
+{
+  "archived_input_sha256": [],
+  "baseline": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+  "baseline_source": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "engine/crates/hourwing-remote/src/lib.rs",
+    "sha256": "a3102a7979d4733509755c0d9fcf004a3e38f12c99d5c1cafc4d59572447885b",
+    "symbol": "key"
+  },
+  "baseline_test": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "engine/crates/hourwing-remote/src/lib.rs",
+    "sha256": "a3102a7979d4733509755c0d9fcf004a3e38f12c99d5c1cafc4d59572447885b",
+    "symbol": "rejects_oversized_field_numbers"
+  },
+  "boundary": "仅合法字段号的类型域，不构造越界字段、序列化攻击输入或解析非法报文。",
+  "category": "已修",
+  "check_sha256": "9e1c8bacba6ab7053115e906640bf6383849fa85ee823039e768a9f369d2d07b",
+  "historical_test_evidence": {
+    "input_sha256": [
+      "886c1a96953508dad2b476d6f7797d7d96123019b25b8eb889489f449e7377ff",
+      "e9de3642edf75dcfaff4e758bb35c1b6331fed2e6f99c7dd2c4a77ff138a9038",
+      "f042e8d536e12a7d0f8da5efb317abb00df313328d0952c23bc651adc3628454"
+    ],
+    "passed_names": [
+      "tests::rejects_oversized_field_numbers"
+    ],
+    "source_commit": "5ac38f42db1fa9c2a49ea8b6a01cf575054b45db"
+  },
+  "id": "proto-field",
+  "key": "proto-field",
+  "ledger_sha256": "fb758cd7cedc52192c0e6f675ba1a5a9a021602239235bca7dd5ed5d977879f4",
+  "level": "synthetic-record",
+  "negative_control": "把合法的最大字段号也排除在合成类型范围外。",
+  "original_receipt_sha256": "cde1c17cedbcd9acefde1471df8ac4edf3126ab53e2e7b47c3b0c42a3b5fff27",
+  "original_test": {
+    "commit": "b3f09a0fd8ccb1ebe71738b8185c48b198100dab",
+    "path": "engine/crates/hourwing-remote/src/lib.rs",
+    "sha256": "29eba04e88ef4e60d488b287d8a5c461a908dbed0bd29bb513d18e9c4ce44d06",
+    "symbol": "rejects_oversized_field_numbers"
+  },
+  "phases": {
+    "clean": {
+      "actual": [
+        1,
+        17,
+        536870911
+      ],
+      "assertion": "legal_field_domain",
+      "exit": 0,
+      "expected": [
+        1,
+        17,
+        536870911
+      ],
+      "metrics": {
+        "legal_fields": 3,
+        "wire_bytes_constructed": 0
+      }
+    },
+    "negative": {
+      "actual": [
+        1,
+        17
+      ],
+      "assertion": "legal_field_domain",
+      "exit": 1,
+      "expected": [
+        1,
+        17,
+        536870911
+      ],
+      "metrics": {
+        "legal_fields": 3,
+        "wire_bytes_constructed": 0
+      }
+    },
+    "restored": {
+      "actual": [
+        1,
+        17,
+        536870911
+      ],
+      "assertion": "legal_field_domain",
+      "exit": 0,
+      "expected": [
+        1,
+        17,
+        536870911
+      ],
+      "metrics": {
+        "legal_fields": 3,
+        "wire_bytes_constructed": 0
+      }
+    }
+  },
+  "property": "超大 protobuf 字段号截断后可能混同已知字段",
+  "row": 108,
+  "runner_sha256": "51c081e7aafe7fddd0b510c748074a902049488b3059cdcd37ef587c2e378d00",
+  "source": {
+    "commit": "b3f09a0fd8ccb1ebe71738b8185c48b198100dab",
+    "path": "engine/crates/hourwing-remote/src/lib.rs",
+    "sha256": "29eba04e88ef4e60d488b287d8a5c461a908dbed0bd29bb513d18e9c4ce44d06",
+    "symbol": "key"
+  }
+}

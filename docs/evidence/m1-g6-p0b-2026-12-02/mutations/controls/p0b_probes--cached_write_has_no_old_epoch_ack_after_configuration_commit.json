@@ -1,0 +1,19 @@
+{
+  "duration_s": 0.101,
+  "exit": 0,
+  "ledger_readback": null,
+  "matched_excerpt": null,
+  "named_result": "ok",
+  "outcome": "green",
+  "panic_at_expected_assertion": false,
+  "ran_one": true,
+  "rebuilt_expected": null,
+  "safe_lines": [
+    "running 1 test(s)",
+    "test cached_write_has_no_old_epoch_ack_after_configuration_commit ... ok"
+  ],
+  "stream_bytes": 190865,
+  "stream_sha256": "85d2144adc3b4c40292c5e5f3ae375e6e6ce8431c017ad42914ece2b75cf140d",
+  "target": "p0b_probes",
+  "test": "cached_write_has_no_old_epoch_ack_after_configuration_commit"
+}

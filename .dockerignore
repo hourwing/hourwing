@@ -1,0 +1,18 @@
+# Exclude local build artifacts, git metadata, private receipts, and archived fixtures
+# from Docker build contexts (`deploy/docker-compose/Dockerfile` only needs `engine/` and `deploy/`).
+.git
+.github
+.cache
+.hourwing
+.DS_Store
+**/target
+engine/target
+engine/bench/results
+docs
+bench
+specs
+tools
+rf2-acceptance
+rf2-successor
+cloud-quote-20261120
+*.log

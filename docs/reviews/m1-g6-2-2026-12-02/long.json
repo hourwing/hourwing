@@ -1,0 +1,375 @@
+{
+  "acked_samples": 9695,
+  "criterion": "G6-3",
+  "elapsed_seconds": 181.305539458,
+  "failures": [
+    {
+      "failure": "harness error at step 188 (reboot_backfill): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873541
+    },
+    {
+      "failure": "harness error at step 166 (compact): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873542
+    },
+    {
+      "failure": "harness error at step 169 (reboot_backfill): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873543
+    },
+    {
+      "failure": "harness error at step 169 (reboot_backfill): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873547
+    },
+    {
+      "failure": "harness error at step 171 (reclaim_donors): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873548
+    },
+    {
+      "failure": "harness error at step 169 (crash_failover): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873549
+    },
+    {
+      "failure": "harness error at step 164 (reclaim_donors): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873550
+    },
+    {
+      "failure": "harness error at step 159 (reboot_backfill): storage/contract error: storage I/O error: open L1 part /store/l1-000000000000006a.part: No space left on device (os error 28)",
+      "seed": 873551
+    },
+    {
+      "failure": "harness error at step 164 (reclaim_donors): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873552
+    },
+    {
+      "failure": "harness error at step 172 (reboot_backfill): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873553
+    },
+    {
+      "failure": "harness error at step 200 (reboot_backfill): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873554
+    },
+    {
+      "failure": "harness error at step 186 (crash_failover): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873555
+    },
+    {
+      "failure": "harness error at step 171 (compact): storage/contract error: storage I/O error: open L0 part /store/l0-0000000000000074.part: No space left on device (os error 28)",
+      "seed": 873556
+    },
+    {
+      "failure": "harness error at step 177 (crash_failover): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873557
+    },
+    {
+      "failure": "harness error at step 157 (compact): storage/contract error: storage I/O error: open L0 part /store/l0-000000000000007c.part: No space left on device (os error 28)",
+      "seed": 873558
+    },
+    {
+      "failure": "harness error at step 191 (compact): storage/contract error: storage I/O error: open L0 part /store/l0-0000000000000067.part: No space left on device (os error 28)",
+      "seed": 873560
+    },
+    {
+      "failure": "harness error at step 177 (migrate): storage/contract error: storage I/O error: open L1 part /store/l1-000000000000006c.part: No space left on device (os error 28)",
+      "seed": 873561
+    },
+    {
+      "failure": "harness error at step 194 (compact): storage/contract error: storage I/O error: create rotated WAL: No space left on device (os error 28)",
+      "seed": 873562
+    },
+    {
+      "failure": "harness error at step 175 (compact): storage/contract error: storage I/O error: open L1 part /store/l1-000000000000006f.part: No space left on device (os error 28)",
+      "seed": 873563
+    },
+    {
+      "failure": "harness error at step 172 (reboot_backfill): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873564
+    },
+    {
+      "failure": "harness error at step 195 (reboot_backfill): storage/contract error: storage I/O error: open L1 part /store/l1-000000000000007f.part: No space left on device (os error 28)",
+      "seed": 873565
+    },
+    {
+      "failure": "harness error at step 166 (reclaim_donors): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873566
+    },
+    {
+      "failure": "harness error at step 195 (compact): storage/contract error: storage I/O error: open L0 part /store/l0-000000000000006f.part: No space left on device (os error 28)",
+      "seed": 873567
+    },
+    {
+      "failure": "harness error at step 173 (compact): storage/contract error: storage I/O error: open L0 part /store/l0-0000000000000073.part: No space left on device (os error 28)",
+      "seed": 873569
+    },
+    {
+      "failure": "harness error at step 170 (reboot_backfill): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873570
+    },
+    {
+      "failure": "harness error at step 176 (migrate): storage/contract error: storage I/O error: open L1 part /store/l1-0000000000000079.part: No space left on device (os error 28)",
+      "seed": 873571
+    },
+    {
+      "failure": "harness error at step 176 (compact): storage/contract error: storage I/O error: open L0 part /store/l0-0000000000000068.part: No space left on device (os error 28)",
+      "seed": 873572
+    },
+    {
+      "failure": "harness error at step 159 (compact): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873573
+    },
+    {
+      "failure": "harness error at step 188 (compact): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873574
+    },
+    {
+      "failure": "harness error at step 198 (compact): storage/contract error: storage I/O error: open L1 part /store/l1-0000000000000078.part: No space left on device (os error 28)",
+      "seed": 873575
+    },
+    {
+      "failure": "harness error at step 150 (reboot_backfill): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873576
+    },
+    {
+      "failure": "harness error at step 167 (compact): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873577
+    },
+    {
+      "failure": "harness error at step 181 (compact): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873578
+    },
+    {
+      "failure": "harness error at step 155 (reboot_backfill): storage/contract error: storage I/O error: open L1 part /store/l1-0000000000000071.part: No space left on device (os error 28)",
+      "seed": 873579
+    },
+    {
+      "failure": "harness error at step 171 (compact): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873580
+    },
+    {
+      "failure": "harness error at step 191 (reboot_backfill): storage/contract error: storage I/O error: open L1 part /store/l1-0000000000000075.part: No space left on device (os error 28)",
+      "seed": 873581
+    },
+    {
+      "failure": "harness error at step 148 (reboot_backfill): storage/contract error: storage I/O error: open L1 part /store/l1-0000000000000067.part: No space left on device (os error 28)",
+      "seed": 873582
+    },
+    {
+      "failure": "harness error at step 173 (compact): storage/contract error: storage I/O error: open L1 part /store/l1-000000000000006f.part: No space left on device (os error 28)",
+      "seed": 873583
+    },
+    {
+      "failure": "harness error at step 164 (compact): storage/contract error: storage I/O error: open L1 part /store/l1-0000000000000077.part: No space left on device (os error 28)",
+      "seed": 873584
+    },
+    {
+      "failure": "harness error at step 177 (reboot_backfill): storage/contract error: storage I/O error: open L1 part /store/l1-000000000000005c.part: No space left on device (os error 28)",
+      "seed": 873585
+    },
+    {
+      "failure": "harness error at step 180 (compact): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873587
+    },
+    {
+      "failure": "harness error at step 163 (compact): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873588
+    },
+    {
+      "failure": "harness error at step 166 (compact): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873589
+    },
+    {
+      "failure": "harness error at step 125 (compact): storage/contract error: storage I/O error: create rotated WAL: No space left on device (os error 28)",
+      "seed": 873590
+    },
+    {
+      "failure": "harness error at step 190 (reboot_backfill): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873591
+    },
+    {
+      "failure": "harness error at step 192 (compact): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873592
+    },
+    {
+      "failure": "harness error at step 163 (compact): storage/contract error: storage I/O error: open L0 part /store/l0-0000000000000067.part: No space left on device (os error 28)",
+      "seed": 873593
+    },
+    {
+      "failure": "harness error at step 153 (reboot_backfill): storage/contract error: storage I/O error: open L1 part /store/l1-000000000000005a.part: No space left on device (os error 28)",
+      "seed": 873594
+    },
+    {
+      "failure": "harness error at step 189 (compact): storage/contract error: storage I/O error: open L1 part /store/l1-0000000000000075.part: No space left on device (os error 28)",
+      "seed": 873596
+    },
+    {
+      "failure": "harness error at step 158 (compact): storage/contract error: storage I/O error: open L0 part /store/l0-0000000000000062.part: No space left on device (os error 28)",
+      "seed": 873597
+    },
+    {
+      "failure": "harness error at step 162 (compact): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873598
+    },
+    {
+      "failure": "harness error at step 145 (compact): storage/contract error: storage I/O error: open L1 part /store/l1-000000000000007c.part: No space left on device (os error 28)",
+      "seed": 873599
+    },
+    {
+      "failure": "harness error at step 184 (reboot_backfill): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873601
+    },
+    {
+      "failure": "harness error at step 169 (reboot_backfill): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873602
+    },
+    {
+      "failure": "harness error at step 196 (compact): storage/contract error: storage I/O error: create rotated WAL: No space left on device (os error 28)",
+      "seed": 873603
+    },
+    {
+      "failure": "harness error at step 189 (compact): storage/contract error: storage I/O error: open L0 part /store/l0-000000000000007c.part: No space left on device (os error 28)",
+      "seed": 873605
+    },
+    {
+      "failure": "harness error at step 150 (compact): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873606
+    },
+    {
+      "failure": "harness error at step 149 (reclaim_donors): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873607
+    },
+    {
+      "failure": "harness error at step 180 (compact): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873608
+    },
+    {
+      "failure": "harness error at step 145 (compact): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873609
+    },
+    {
+      "failure": "harness error at step 170 (compact): storage/contract error: storage I/O error: open L1 part /store/l1-0000000000000078.part: No space left on device (os error 28)",
+      "seed": 873610
+    },
+    {
+      "failure": "harness error at step 180 (reboot_backfill): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873611
+    },
+    {
+      "failure": "harness error at step 155 (compact): storage/contract error: storage I/O error: open L1 part /store/l1-0000000000000073.part: No space left on device (os error 28)",
+      "seed": 873612
+    },
+    {
+      "failure": "harness error at step 173 (migrate): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873613
+    },
+    {
+      "failure": "harness error at step 199 (reboot_backfill): storage/contract error: storage I/O error: open L1 part /store/l1-0000000000000063.part: No space left on device (os error 28)",
+      "seed": 873614
+    },
+    {
+      "failure": "harness error at step 200 (reboot_backfill): storage/contract error: storage I/O error: open L1 part /store/l1-0000000000000074.part: No space left on device (os error 28)",
+      "seed": 873615
+    },
+    {
+      "failure": "harness error at step 158 (compact): storage/contract error: storage I/O error: open L1 part /store/l1-0000000000000066.part: No space left on device (os error 28)",
+      "seed": 873616
+    },
+    {
+      "failure": "harness error at step 174 (reboot_backfill): storage/contract error: storage I/O error: open L1 part /store/l1-0000000000000061.part: No space left on device (os error 28)",
+      "seed": 873617
+    },
+    {
+      "failure": "harness error at step 166 (compact): storage/contract error: storage I/O error: open L1 part /store/l1-000000000000006c.part: No space left on device (os error 28)",
+      "seed": 873618
+    },
+    {
+      "failure": "harness error at step 174 (compact): storage/contract error: storage I/O error: open L1 part /store/l1-000000000000007d.part: No space left on device (os error 28)",
+      "seed": 873619
+    },
+    {
+      "failure": "harness error at step 158 (compact): storage/contract error: storage I/O error: open L1 part /store/l1-000000000000006a.part: No space left on device (os error 28)",
+      "seed": 873620
+    },
+    {
+      "failure": "harness error at step 188 (compact): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873621
+    },
+    {
+      "failure": "harness error at step 165 (compact): storage/contract error: storage I/O error: open L0 part /store/l0-0000000000000058.part: No space left on device (os error 28)",
+      "seed": 873622
+    },
+    {
+      "failure": "harness error at step 143 (compact): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873623
+    },
+    {
+      "failure": "harness error at step 173 (compact): storage/contract error: storage I/O error: open L1 part /store/l1-0000000000000079.part: No space left on device (os error 28)",
+      "seed": 873624
+    },
+    {
+      "failure": "harness error at step 146 (migrate): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873626
+    },
+    {
+      "failure": "harness error at step 169 (compact): storage/contract error: storage I/O error: open L1 part /store/l1-000000000000006d.part: No space left on device (os error 28)",
+      "seed": 873627
+    },
+    {
+      "failure": "harness error at step 177 (migrate): storage/contract error: storage I/O error: open L1 part /store/l1-0000000000000060.part: No space left on device (os error 28)",
+      "seed": 873628
+    },
+    {
+      "failure": "harness error at step 172 (compact): storage/contract error: storage I/O error: open L1 part /store/l1-000000000000006e.part: No space left on device (os error 28)",
+      "seed": 873630
+    },
+    {
+      "failure": "harness error at step 170 (reboot_backfill): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873631
+    },
+    {
+      "failure": "harness error at step 195 (compact): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873632
+    },
+    {
+      "failure": "harness error at step 155 (compact): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873633
+    },
+    {
+      "failure": "harness error at step 157 (compact): storage/contract error: storage I/O error: atomic_replace MANIFEST: No space left on device (os error 28)",
+      "seed": 873635
+    },
+    {
+      "failure": "harness error at step 171 (compact): storage/contract error: storage I/O error: create rotated WAL: No space left on device (os error 28)",
+      "seed": 873636
+    },
+    {
+      "failure": "harness error at step 195 (compact): storage/contract error: storage I/O error: open L0 part /store/l0-0000000000000075.part: No space left on device (os error 28)",
+      "seed": 873637
+    },
+    {
+      "failure": "harness error at step 170 (reboot_backfill): storage/contract error: storage I/O error: open L1 part /store/l1-0000000000000067.part: No space left on device (os error 28)",
+      "seed": 873639
+    },
+    {
+      "failure": "harness error at step 183 (compact): storage/contract error: storage I/O error: open L0 part /store/l0-000000000000007a.part: No space left on device (os error 28)",
+      "seed": 873640
+    }
+  ],
+  "gate": "M1-G6",
+  "harness_errors": 87,
+  "invariant_violations": 0,
+  "ops": {
+    "compact": 1916,
+    "crash_failover": 1014,
+    "cut_leader_link": 220,
+    "heal": 830,
+    "isolate_follower": 285,
+    "isolate_leader": 389,
+    "migrate": 1029,
+    "promote": 290,
+    "reboot_backfill": 981,
+    "reclaim_donors": 984,
+    "write": 9695
+  },
+  "passed": false,
+  "seed_start": 873541,
+  "seeds": 100,
+  "steps_per_seed": 200
+}

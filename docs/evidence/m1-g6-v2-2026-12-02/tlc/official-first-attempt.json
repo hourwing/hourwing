@@ -1,0 +1,10 @@
+{
+  "all_passed": false,
+  "last_message": [
+    "AssertionError: Positive config PacificACpLeaseRead had zero trigger count for required actions: ['TabletFailoverPromoteSecondary']"
+  ],
+  "suite_exit_code": 1,
+  "command": "python3 -B specs/tla/run_tlc.py --json-out <receipt.json>",
+  "heap_limit_mib": 2048,
+  "inputs_sha256": "1ff4e9fed7915ae162a509cd731899a17c6ac59bf2ceaa48fc77fb97efd0ae03"
+}

@@ -1,0 +1,1336 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Unified distributed Prometheus HTTP server entry point (M1-G6).
+
+use crate::runtime::{
+    first_param, parse_duration_nanos_param, percent_decode, ClusterHttpError, ClusterRuntime,
+    DiscoveryEndpoint, WriteProtocol,
+};
+use bytes::Bytes;
+use hourwing_engine::Error as EngineError;
+use hourwing_remote::snappy_decoded_len;
+use hourwing_router::{extract_http_route, ViewerPrivilege};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use serde_json::json;
+use std::convert::Infallible;
+use std::fmt::Write as _;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::net::TcpListener;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+/// Maximum compressed Remote Write request body (`32 MiB`).
+pub const MAX_WRITE_BODY_BYTES: usize = 32 << 20;
+/// Maximum decompressed Remote Write request body (`64 MiB`).
+pub const MAX_WRITE_DECODED_BYTES: usize = 64 << 20;
+const MAX_REMOTE_READ_BODY_BYTES: usize = 1 << 20;
+const MAX_FORM_BYTES: usize = 64 << 10;
+const MAX_EXPORT_FORM_BYTES: usize = 1 << 20;
+const MAX_INFLIGHT_WRITES: usize = 256;
+const MAX_INFLIGHT_QUERIES: usize = 32;
+const MAX_INFLIGHT_INSPECTIONS: usize = 16;
+const MAX_INFLIGHT_READS: usize = 16;
+const MAX_CONNECTIONS: usize = 4096;
+const CREDIT_BYTES: usize = 1 << 30;
+const WRITE_ADMISSION_DEADLINE: Duration = Duration::from_secs(8);
+const BODY_DEADLINE: Duration = Duration::from_secs(60);
+const MAX_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Trait alias for HTTP request bodies accepted by [`ClusterHttpApp`].
+pub trait ClusterRequestBody:
+    hyper::body::Body<Data = Bytes, Error: Into<Box<dyn std::error::Error + Send + Sync>>>
+    + Send
+    + 'static
+{
+}
+
+impl<B> ClusterRequestBody for B where
+    B: hyper::body::Body<Data = Bytes, Error: Into<Box<dyn std::error::Error + Send + Sync>>>
+        + Send
+        + 'static
+{
+}
+
+struct PermittedBytes {
+    bytes: Vec<u8>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for PermittedBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+fn attach_permit(bytes: Vec<u8>, permit: OwnedSemaphorePermit) -> Bytes {
+    Bytes::from_owner(PermittedBytes {
+        bytes,
+        _permit: permit,
+    })
+}
+
+/// Shared state and admission semaphores for the unified distributed HTTP server.
+pub struct ClusterHttpApp {
+    runtime: Arc<ClusterRuntime>,
+    write_inflight: Arc<Semaphore>,
+    write_credits: Arc<Semaphore>,
+    query_slots: Arc<Semaphore>,
+    inspection_slots: Arc<Semaphore>,
+    read_slots: Arc<Semaphore>,
+    listen_addr: Option<SocketAddr>,
+}
+
+impl ClusterHttpApp {
+    pub fn new(runtime: Arc<ClusterRuntime>) -> Arc<Self> {
+        Self::with_listen_addr(runtime, None)
+    }
+
+    async fn health(&self) -> Response<Full<Bytes>> {
+        let runtime = self.runtime.clone();
+        match tokio::task::spawn_blocking(move || runtime.health_check()).await {
+            Ok(Ok(())) => plain_reply(StatusCode::OK, "OK"),
+            Ok(Err(msg)) => plain_reply(StatusCode::SERVICE_UNAVAILABLE, msg),
+            Err(err) => plain_reply(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        }
+    }
+
+    async fn readiness(&self) -> Response<Full<Bytes>> {
+        let runtime = self.runtime.clone();
+        match tokio::task::spawn_blocking(move || runtime.readiness_check()).await {
+            Ok(Ok(())) => plain_reply(StatusCode::OK, "OK"),
+            Ok(Err(msg)) => plain_reply(StatusCode::SERVICE_UNAVAILABLE, msg),
+            Err(err) => plain_reply(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        }
+    }
+
+    async fn cluster_status(&self) -> Response<Full<Bytes>> {
+        let Ok(permit) = Arc::clone(&self.inspection_slots).try_acquire_owned() else {
+            return api_error_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "too many concurrent inspection requests",
+            );
+        };
+        let runtime = self.runtime.clone();
+        match tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            serde_json::to_vec(&runtime.cluster_status_json())
+                .map_err(|e| format!("encode cluster status: {e}"))
+        })
+        .await
+        {
+            Ok(Ok(bytes)) => json_ok_response(bytes),
+            Ok(Err(msg)) => api_error_json(StatusCode::INTERNAL_SERVER_ERROR, "internal", &msg),
+            Err(err) => api_error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                &format!("cluster status task: {err}"),
+            ),
+        }
+    }
+
+    pub fn with_listen_addr(
+        runtime: Arc<ClusterRuntime>,
+        listen_addr: Option<SocketAddr>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            runtime,
+            write_inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_WRITES)),
+            write_credits: Arc::new(Semaphore::new(CREDIT_BYTES)),
+            query_slots: Arc::new(Semaphore::new(MAX_INFLIGHT_QUERIES)),
+            inspection_slots: Arc::new(Semaphore::new(MAX_INFLIGHT_INSPECTIONS)),
+            read_slots: Arc::new(Semaphore::new(MAX_INFLIGHT_READS)),
+            listen_addr,
+        })
+    }
+
+    #[inline]
+    pub fn runtime(&self) -> &Arc<ClusterRuntime> {
+        &self.runtime
+    }
+
+    #[inline]
+    pub const fn listen_addr(&self) -> Option<SocketAddr> {
+        self.listen_addr
+    }
+
+    /// Handles a single HTTP request in-process (usable directly in tests without TCP sockets or via hyper TCP server).
+    pub async fn handle<B: ClusterRequestBody>(
+        self: Arc<Self>,
+        req: Request<B>,
+    ) -> Response<Full<Bytes>> {
+        let raw_uri = req
+            .uri()
+            .path_and_query()
+            .map_or_else(|| req.uri().path().to_owned(), |pq| pq.as_str().to_owned());
+        let method = req.method().clone();
+
+        // Liveness and readiness are available to unauthenticated probes.
+        if method == Method::GET && (raw_uri == "/health" || raw_uri == "/-/healthy") {
+            return self.health().await;
+        }
+        if method == Method::GET && raw_uri == "/-/ready" {
+            return self.readiness().await;
+        }
+        // Normalize `/r/<route_key>/...` prefix (if present) to determine target API path while
+        // keeping `raw_uri` intact for downstream 3-channel extraction & conflict checks.
+        let has_route_prefix = req.uri().path() == "/r" || req.uri().path().starts_with("/r/");
+        let dispatch_path = if has_route_prefix {
+            let hdr_pairs = collect_raw_headers(req.headers());
+            let borrowed: Vec<(&[u8], &[u8])> = hdr_pairs
+                .iter()
+                .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                .collect();
+            match extract_http_route(&raw_uri, borrowed) {
+                Ok(ext) => ext.canonical_path,
+                Err(err) => {
+                    let anon = ViewerPrivilege::Tenant {
+                        authorized_scopes: &[],
+                    };
+                    let c_err = ClusterHttpError::new(
+                        err.to_client_response(anon).status.code(),
+                        "bad_data",
+                        err.to_client_response(anon).message,
+                        true,
+                    );
+                    if raw_uri.contains("/api/v1/write") || raw_uri.contains("/api/v1/push") {
+                        self.runtime.record_write_request();
+                        self.runtime.record_write_rejected();
+                        let is_v2 = single_header(req.headers(), header::CONTENT_TYPE)
+                            .ok()
+                            .and_then(|v| parse_write_protocol(v).ok())
+                            == Some(WriteProtocol::V2);
+                        let mut r = plain_reply(status_from_u16(c_err.status_code), c_err.message);
+                        if is_v2 && r.status().is_client_error() {
+                            add_v2_written_headers(&mut r, 0, 0);
+                        }
+                        return r;
+                    }
+                    return json_error_response(&c_err);
+                }
+            }
+        } else {
+            req.uri().path().to_owned()
+        };
+
+        // Node-global health, readiness, telemetry, cluster status, and local admin endpoints
+        // must never be exposed under tenant-scoped `/r/<tenant>/...` paths.
+        if has_route_prefix
+            && matches!(
+                dispatch_path.as_str(),
+                "/health"
+                    | "/-/healthy"
+                    | "/-/ready"
+                    | "/metrics"
+                    | "/api/v1/status/cluster"
+                    | "/internal/checkpoint"
+                    | "/internal/force_merge"
+            )
+        {
+            return plain_reply(StatusCode::NOT_FOUND, "not found");
+        }
+
+        if method == Method::GET
+            && matches!(
+                dispatch_path.as_str(),
+                "/metrics" | "/api/v1/status/cluster"
+            )
+        {
+            if let Err(error) = self.runtime.authorize_diagnostics(req.headers()) {
+                return json_error_response(&error);
+            }
+            return if dispatch_path == "/metrics" {
+                self.render_metrics()
+            } else {
+                self.cluster_status().await
+            };
+        }
+
+        if !self.runtime.node_role().accepts_client_data() {
+            let allowed_on_storage = matches!(
+                dispatch_path.as_str(),
+                "/health"
+                    | "/-/healthy"
+                    | "/-/ready"
+                    | "/metrics"
+                    | "/api/v1/status/cluster"
+                    | "/api/v1/status/tsdb"
+                    | "/api/v1/notifications"
+                    | "/api/v1/notifications/live"
+            );
+            if !allowed_on_storage {
+                const MSG: &str = "node is running in storage-only role; send client writes and queries to a gateway or all-in-one node";
+                if matches!(dispatch_path.as_str(), "/api/v1/write" | "/api/v1/push") {
+                    let is_v2 = single_header(req.headers(), header::CONTENT_TYPE)
+                        .ok()
+                        .and_then(|v| parse_write_protocol(v).ok())
+                        == Some(WriteProtocol::V2);
+                    let mut resp = plain_reply(StatusCode::FORBIDDEN, MSG);
+                    if is_v2 {
+                        add_v2_written_headers(&mut resp, 0, 0);
+                    }
+                    return resp;
+                }
+                return api_error_json(StatusCode::FORBIDDEN, "forbidden", MSG);
+            }
+        }
+
+        if let Some(discovery_ep) = parse_discovery_endpoint(&dispatch_path) {
+            return self.handle_discovery(req, raw_uri, discovery_ep).await;
+        }
+
+        match (method, dispatch_path.as_str()) {
+            (Method::POST, "/api/v1/write" | "/api/v1/push") => {
+                self.handle_write(req, raw_uri).await
+            }
+            (_, "/api/v1/write" | "/api/v1/push") => method_not_allowed("POST"),
+            (Method::GET | Method::POST, "/api/v1/query") => {
+                self.handle_promql(req, raw_uri, false).await
+            }
+            (Method::GET | Method::POST, "/api/v1/query_range") => {
+                self.handle_promql(req, raw_uri, true).await
+            }
+            (_, "/api/v1/query" | "/api/v1/query_range") => method_not_allowed("GET, POST"),
+            (Method::GET, "/api/v1/metadata") => self.handle_metadata(req, raw_uri).await,
+            (_, "/api/v1/metadata") => method_not_allowed("GET"),
+            (Method::POST, "/api/v1/read") => self.handle_remote_read(req, raw_uri).await,
+            (_, "/api/v1/read") => method_not_allowed("POST"),
+            (Method::GET, "/api/v1/status/tsdb") => self.handle_tsdb_status(req, raw_uri).await,
+            (_, "/api/v1/status/tsdb") => method_not_allowed("GET"),
+            (Method::GET, "/api/v1/series/count") => self.handle_series_count(req, raw_uri).await,
+            (Method::GET | Method::POST, "/api/v1/export") => {
+                self.handle_export(req, raw_uri).await
+            }
+            (Method::GET, "/health" | "/-/healthy") => self.health().await,
+            (Method::GET, "/-/ready") => self.readiness().await,
+            (_, "/internal/checkpoint") if self.runtime.has_local_admin_routes() => {
+                let rt = Arc::clone(&self.runtime);
+                match tokio::task::spawn_blocking(move || rt.checkpoint_all()).await {
+                    Ok(Ok(_)) => plain_reply(StatusCode::OK, "ok"),
+                    Ok(Err(e)) => plain_reply(StatusCode::SERVICE_UNAVAILABLE, e),
+                    Err(e) => plain_reply(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                }
+            }
+            (_, "/internal/force_merge") if self.runtime.has_local_admin_routes() => {
+                let rt = Arc::clone(&self.runtime);
+                match tokio::task::spawn_blocking(move || rt.force_merge_all()).await {
+                    Ok(Ok(n)) => plain_reply(StatusCode::OK, format!("merged {n}")),
+                    Ok(Err(e)) => plain_reply(StatusCode::SERVICE_UNAVAILABLE, e),
+                    Err(e) => plain_reply(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                }
+            }
+            (Method::GET, "/api/v1/notifications/live") => {
+                plain_reply(StatusCode::NO_CONTENT, Bytes::new())
+            }
+            (Method::GET, "/api/v1/notifications") => {
+                json_ok_response(b"{\"status\":\"success\",\"data\":[]}".to_vec())
+            }
+            _ => plain_reply(StatusCode::NOT_FOUND, "not found"),
+        }
+    }
+
+    fn render_metrics(&self) -> Response<Full<Bytes>> {
+        let m = self.runtime.metrics_snapshot();
+        let mut out = String::new();
+        let role = self.runtime.node_role().as_str();
+        let node_id = self.runtime.product_node_id().unwrap_or(0);
+        let _ = writeln!(out, "# TYPE hourwing_node_info gauge");
+        let _ = writeln!(
+            out,
+            "hourwing_node_info{{role=\"{role}\",allocator=\"{}\",node=\"{node_id}\"}} 1",
+            crate::ALLOCATOR_NAME
+        );
+        let _ = writeln!(out, "# TYPE hourwing_uptime_seconds gauge");
+        let _ = writeln!(
+            out,
+            "hourwing_uptime_seconds {}",
+            self.runtime.uptime_seconds()
+        );
+        let _ = writeln!(out, "# TYPE hourwing_self_monitoring_enabled gauge");
+        let _ = writeln!(
+            out,
+            "hourwing_self_monitoring_enabled {}",
+            u8::from(self.runtime.self_monitoring_config().enabled)
+        );
+        if let Some(bytes) = ClusterRuntime::process_resident_memory_bytes() {
+            let _ = writeln!(out, "# TYPE process_resident_memory_bytes gauge");
+            let _ = writeln!(out, "process_resident_memory_bytes {bytes}");
+        }
+        let _ = writeln!(out, "# TYPE hourwing_host_vcpus gauge");
+        let _ = writeln!(out, "hourwing_host_vcpus {}", ClusterRuntime::host_vcpus());
+        if let Some(mem) = ClusterRuntime::host_memory_total_bytes() {
+            let _ = writeln!(out, "# TYPE hourwing_host_memory_total_bytes gauge");
+            let _ = writeln!(out, "hourwing_host_memory_total_bytes {mem}");
+        }
+        for (name, val) in [
+            ("write_requests", m.write_requests),
+            ("write_errors", m.write_errors),
+            ("write_rejected", m.write_rejected),
+            ("samples_ingested", m.samples_ingested),
+            ("query_requests", m.query_requests),
+            ("query_errors", m.query_errors),
+            ("pushdown_queries_executed", m.pushdown_queries_executed),
+            ("fallback_queries_executed", m.fallback_queries_executed),
+            ("cluster_nodes", self.runtime.node_count() as u64),
+            ("cluster_tablets", u64::from(self.runtime.tablet_count())),
+        ] {
+            let _ = writeln!(out, "hourwing_{name} {val}\ncdb_{name} {val}");
+        }
+        let _ = writeln!(out, "# TYPE hourwing_storage_poisoned gauge");
+        let _ = writeln!(
+            out,
+            "hourwing_storage_poisoned {}",
+            u8::from(self.runtime.is_storage_poisoned())
+        );
+        self.runtime.append_product_maintenance_metrics(&mut out);
+        let mut resp = plain_reply(StatusCode::OK, out);
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+        );
+        resp
+    }
+
+    async fn handle_write<B: ClusterRequestBody>(
+        &self,
+        req: Request<B>,
+        raw_uri: String,
+    ) -> Response<Full<Bytes>> {
+        self.runtime.record_write_request();
+        let headers = req.headers();
+        if !single_header(headers, header::CONTENT_ENCODING)
+            .is_ok_and(|val| val.is_none_or(|v| v.trim().eq_ignore_ascii_case("snappy")))
+        {
+            self.runtime.record_write_rejected();
+            let mut resp = plain_reply(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "remote write requires Snappy block encoding",
+            );
+            resp.headers_mut()
+                .insert(header::ACCEPT_ENCODING, HeaderValue::from_static("snappy"));
+            return resp;
+        }
+
+        let protocol = match single_header(headers, header::CONTENT_TYPE)
+            .map_err(|()| "remote write requires a single valid Content-Type")
+            .and_then(parse_write_protocol)
+        {
+            Ok(p) => p,
+            Err(msg) => {
+                self.runtime.record_write_rejected();
+                let mut resp = plain_reply(StatusCode::UNSUPPORTED_MEDIA_TYPE, msg);
+                resp.headers_mut().insert(
+                    header::ACCEPT,
+                    HeaderValue::from_static(
+                        "application/x-protobuf, application/x-protobuf;proto=prometheus.WriteRequest, application/x-protobuf;proto=io.prometheus.write.v2.Request",
+                    ),
+                );
+                return resp;
+            }
+        };
+
+        let mut resp = self.handle_write_body(req, raw_uri, protocol).await;
+        if protocol == WriteProtocol::V2 && resp.status().is_client_error() {
+            add_v2_written_headers(&mut resp, 0, 0);
+        }
+        resp
+    }
+
+    async fn handle_write_body<B: ClusterRequestBody>(
+        &self,
+        req: Request<B>,
+        raw_uri: String,
+        protocol: WriteProtocol,
+    ) -> Response<Full<Bytes>> {
+        let declared = req
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<usize>().ok());
+        if declared.is_some_and(|n| n > MAX_WRITE_BODY_BYTES) {
+            self.runtime.record_write_rejected();
+            return plain_reply(StatusCode::PAYLOAD_TOO_LARGE, "body too large");
+        }
+
+        let want = declared.unwrap_or(MAX_WRITE_BODY_BYTES).max(1);
+        let cost = (want
+            + MAX_WRITE_DECODED_BYTES.min(want.saturating_mul(16).max(1 << 20))
+            + want.saturating_mul(4))
+        .min(CREDIT_BYTES);
+        let admission = tokio::time::timeout(WRITE_ADMISSION_DEADLINE, async {
+            let slot = self.write_inflight.clone().acquire_owned().await?;
+            let credits = self
+                .write_credits
+                .clone()
+                .acquire_many_owned(cost as u32)
+                .await?;
+            Ok::<_, tokio::sync::AcquireError>((slot, credits))
+        })
+        .await;
+        let permits = match admission {
+            Ok(Ok(permits)) => permits,
+            Ok(Err(_)) => return plain_reply(StatusCode::SERVICE_UNAVAILABLE, "shutting down"),
+            Err(_) => {
+                self.runtime.record_write_error();
+                return plain_reply(StatusCode::SERVICE_UNAVAILABLE, "write admission timed out");
+            }
+        };
+
+        let raw_headers = collect_raw_headers(req.headers());
+        let body = match tokio::time::timeout(
+            BODY_DEADLINE,
+            Limited::new(req.into_body(), MAX_WRITE_BODY_BYTES).collect(),
+        )
+        .await
+        {
+            Ok(Ok(collected)) => collected.to_bytes(),
+            Ok(Err(e)) => {
+                self.runtime.record_write_rejected();
+                return plain_reply(StatusCode::BAD_REQUEST, format!("read body: {e}"));
+            }
+            Err(_) => {
+                self.runtime.record_write_rejected();
+                return plain_reply(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "request body not received in time",
+                );
+            }
+        };
+
+        let decoded_len = match snappy_decoded_len(&body) {
+            Ok(n) if n <= MAX_WRITE_DECODED_BYTES => n,
+            Ok(_) => {
+                self.runtime.record_write_rejected();
+                return plain_reply(StatusCode::PAYLOAD_TOO_LARGE, "decoded body too large");
+            }
+            Err(e) => {
+                self.runtime.record_write_rejected();
+                return plain_reply(StatusCode::BAD_REQUEST, e.to_string());
+            }
+        };
+
+        let reserved_decoded = cost.saturating_sub(want);
+        if decoded_len > reserved_decoded {
+            self.runtime.record_write_rejected();
+            return plain_reply(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "decoded body larger than 16x its compressed size",
+            );
+        }
+
+        let rt = Arc::clone(&self.runtime);
+        let task_res = tokio::task::spawn_blocking(
+            move || -> Result<(usize, usize, Option<String>), ClusterHttpError> {
+                // The blocking job can outlive its HTTP connection.
+                let _permits = permits;
+                let mut decompressed = Vec::new();
+                hourwing_remote::snappy_decompress(
+                    &body,
+                    MAX_WRITE_DECODED_BYTES,
+                    &mut decompressed,
+                )
+                .map_err(|e| ClusterHttpError::bad_data(e.to_string()))?;
+                let borrowed_hdrs: Vec<(&[u8], &[u8])> = raw_headers
+                    .iter()
+                    .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                    .collect();
+                rt.ingest_remote_write(&raw_uri, &borrowed_hdrs, protocol, &body, &decompressed)
+            },
+        )
+        .await;
+
+        match task_res {
+            Ok(Ok((floats, histograms, _passthrough))) => {
+                let mut resp = plain_reply(StatusCode::NO_CONTENT, Bytes::new());
+                if protocol == WriteProtocol::V2 {
+                    add_v2_written_headers(&mut resp, floats, histograms);
+                }
+                resp
+            }
+            Ok(Err(err)) => {
+                if err.is_client_rejection {
+                    self.runtime.record_write_rejected();
+                } else {
+                    self.runtime.record_write_error();
+                }
+                plain_reply(status_from_u16(err.status_code), err.message)
+            }
+            Err(join_err) => {
+                self.runtime.record_write_error();
+                plain_reply(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("ingest task: {join_err}"),
+                )
+            }
+        }
+    }
+
+    async fn handle_promql<B: ClusterRequestBody>(
+        &self,
+        req: Request<B>,
+        raw_uri: String,
+        is_range: bool,
+    ) -> Response<Full<Bytes>> {
+        self.runtime.record_query_request();
+        let Ok(permit) = Arc::clone(&self.query_slots).try_acquire_owned() else {
+            self.runtime.record_query_error();
+            return api_error_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "too many concurrent PromQL queries",
+            );
+        };
+
+        let use_start_timestamps = match req
+            .headers()
+            .get("x-prometheus-use-start-timestamps")
+            .map(|h| h.as_bytes())
+        {
+            None | Some(b"" | b"1" | b"t" | b"T" | b"true" | b"True" | b"TRUE") => true,
+            Some(b"0" | b"f" | b"F" | b"false" | b"False" | b"FALSE") => false,
+            Some(raw) => {
+                let raw_str = String::from_utf8_lossy(raw);
+                return api_error_json(
+                    StatusCode::BAD_REQUEST,
+                    "bad_data",
+                    &format!(
+                        "error parsing X-Prometheus-Use-Start-Timestamps header: strconv.ParseBool: parsing {raw_str:?}: invalid syntax"
+                    ),
+                );
+            }
+        };
+
+        let raw_headers = collect_raw_headers(req.headers());
+        let params = match read_urlencoded_form(req).await {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
+
+        let timeout = match parse_duration_nanos_param(&params, "timeout") {
+            Ok(Some(ns)) if ns > 0 => Duration::from_nanos(ns as u64).min(MAX_QUERY_TIMEOUT),
+            Ok(Some(_)) => {
+                return json_error_response(&ClusterHttpError::parameter(
+                    "timeout",
+                    "timeout must be positive",
+                ))
+            }
+            Ok(None) => MAX_QUERY_TIMEOUT,
+            Err(e) => return json_error_response(&e),
+        };
+
+        let started = Instant::now();
+        let deadline = started + timeout;
+        let rt = Arc::clone(&self.runtime);
+
+        let worker = tokio::task::spawn_blocking(move || {
+            let borrowed_hdrs: Vec<(&[u8], &[u8])> = raw_headers
+                .iter()
+                .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                .collect();
+            rt.execute_promql(
+                &raw_uri,
+                &borrowed_hdrs,
+                &params,
+                is_range,
+                use_start_timestamps,
+                started,
+                deadline,
+            )
+            .map(|(bytes, _)| attach_permit(bytes, permit))
+        });
+
+        match tokio::time::timeout_at(deadline.into(), worker).await {
+            Ok(Ok(Ok(bytes))) => json_bytes_response(StatusCode::OK, bytes),
+            Ok(Ok(Err(err))) => {
+                if !err.is_client_rejection {
+                    self.runtime.record_query_error();
+                }
+                json_error_response(&err)
+            }
+            Ok(Err(join_err)) => {
+                self.runtime.record_query_error();
+                api_error_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    &format!("query task: {join_err}"),
+                )
+            }
+            Err(_) => {
+                self.runtime.record_query_error();
+                json_error_response(&ClusterHttpError::timeout())
+            }
+        }
+    }
+
+    async fn handle_discovery<B: ClusterRequestBody>(
+        &self,
+        req: Request<B>,
+        raw_uri: String,
+        endpoint: DiscoveryEndpoint,
+    ) -> Response<Full<Bytes>> {
+        if !matches!(*req.method(), Method::GET | Method::POST) {
+            return method_not_allowed("GET, POST");
+        }
+        let Ok(permit) = Arc::clone(&self.inspection_slots).try_acquire_owned() else {
+            return api_error_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "too many concurrent inspection requests",
+            );
+        };
+        let raw_headers = collect_raw_headers(req.headers());
+        let params = match read_urlencoded_form(req).await {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
+        let rt = Arc::clone(&self.runtime);
+        let res = tokio::task::spawn_blocking(move || {
+            let borrowed_hdrs: Vec<(&[u8], &[u8])> = raw_headers
+                .iter()
+                .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                .collect();
+            rt.execute_discovery(&raw_uri, &borrowed_hdrs, &params, endpoint)
+                .map(|(bytes, _)| attach_permit(bytes, permit))
+        })
+        .await;
+
+        match res {
+            Ok(Ok(bytes)) => json_bytes_response(StatusCode::OK, bytes),
+            Ok(Err(err)) => json_error_response(&err),
+            Err(join_err) => api_error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                &format!("inspection task: {join_err}"),
+            ),
+        }
+    }
+
+    async fn handle_metadata<B: ClusterRequestBody>(
+        &self,
+        req: Request<B>,
+        raw_uri: String,
+    ) -> Response<Full<Bytes>> {
+        let Ok(permit) = Arc::clone(&self.read_slots).try_acquire_owned() else {
+            return api_error_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "too many concurrent read requests",
+            );
+        };
+        let raw_headers = collect_raw_headers(req.headers());
+        let query_params: Vec<(String, String)> = req
+            .uri()
+            .query()
+            .map(|q| form_urlencoded::parse(q.as_bytes()).into_owned().collect())
+            .unwrap_or_default();
+        let rt = Arc::clone(&self.runtime);
+        let res = tokio::task::spawn_blocking(move || {
+            let borrowed_hdrs: Vec<(&[u8], &[u8])> = raw_headers
+                .iter()
+                .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                .collect();
+            rt.execute_metadata(&raw_uri, &borrowed_hdrs, &query_params)
+                .map(|(bytes, _)| attach_permit(bytes, permit))
+        })
+        .await;
+
+        match res {
+            Ok(Ok(bytes)) => json_bytes_response(StatusCode::OK, bytes),
+            Ok(Err(err)) => json_error_response(&err),
+            Err(join_err) => api_error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                &format!("metadata task: {join_err}"),
+            ),
+        }
+    }
+
+    async fn handle_remote_read<B: ClusterRequestBody>(
+        &self,
+        req: Request<B>,
+        raw_uri: String,
+    ) -> Response<Full<Bytes>> {
+        let headers = req.headers();
+        if headers.get(header::CONTENT_ENCODING).is_some_and(|v| {
+            !v.to_str()
+                .is_ok_and(|s| s.trim().eq_ignore_ascii_case("snappy"))
+        }) {
+            return plain_text_error(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "remote read requires Snappy block encoding",
+            );
+        }
+        if headers.get(header::CONTENT_TYPE).is_some_and(|v| {
+            !v.to_str().is_ok_and(|s| {
+                s.split(';')
+                    .next()
+                    .unwrap_or_default()
+                    .trim()
+                    .eq_ignore_ascii_case("application/x-protobuf")
+            })
+        }) {
+            return plain_text_error(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "remote read requires application/x-protobuf",
+            );
+        }
+
+        let Ok(permit) = Arc::clone(&self.read_slots).try_acquire_owned() else {
+            return plain_text_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "too many concurrent read requests",
+            );
+        };
+        let raw_headers = collect_raw_headers(headers);
+        let body = match tokio::time::timeout(
+            BODY_DEADLINE,
+            Limited::new(req.into_body(), MAX_REMOTE_READ_BODY_BYTES).collect(),
+        )
+        .await
+        {
+            Ok(Ok(collected)) => collected.to_bytes(),
+            Ok(Err(e)) if e.is::<LengthLimitError>() => {
+                return plain_text_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "remote read compressed body exceeds 1 MiB",
+                );
+            }
+            Ok(Err(e)) => {
+                return plain_text_error(StatusCode::BAD_REQUEST, format!("read body: {e}"))
+            }
+            Err(_) => {
+                return plain_text_error(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "request body not received in time",
+                )
+            }
+        };
+
+        let rt = Arc::clone(&self.runtime);
+        let res = tokio::task::spawn_blocking(move || {
+            let borrowed_hdrs: Vec<(&[u8], &[u8])> = raw_headers
+                .iter()
+                .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                .collect();
+            rt.execute_remote_read(&raw_uri, &borrowed_hdrs, &body)
+                .map(|(bytes, _)| attach_permit(bytes, permit))
+        })
+        .await;
+
+        match res {
+            Ok(Ok(bytes)) => {
+                let mut resp = plain_reply(StatusCode::OK, bytes);
+                let hdrs = resp.headers_mut();
+                hdrs.insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/x-protobuf"),
+                );
+                hdrs.insert(header::CONTENT_ENCODING, HeaderValue::from_static("snappy"));
+                hdrs.insert(
+                    "x-prometheus-remote-read-version",
+                    HeaderValue::from_static("0.1.0"),
+                );
+                resp
+            }
+            Ok(Err(err)) => plain_text_error(status_from_u16(err.status_code), err.message),
+            Err(join_err) => plain_text_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("remote read task: {join_err}"),
+            ),
+        }
+    }
+
+    async fn handle_tsdb_status<B: ClusterRequestBody>(
+        &self,
+        req: Request<B>,
+        raw_uri: String,
+    ) -> Response<Full<Bytes>> {
+        let Ok(permit) = Arc::clone(&self.inspection_slots).try_acquire_owned() else {
+            return api_error_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "too many concurrent inspection requests",
+            );
+        };
+        let raw_headers = collect_raw_headers(req.headers());
+        let params = match read_urlencoded_form(req).await {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
+        let rt = Arc::clone(&self.runtime);
+        let res = tokio::task::spawn_blocking(move || {
+            let borrowed_hdrs: Vec<(&[u8], &[u8])> = raw_headers
+                .iter()
+                .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                .collect();
+            rt.execute_tsdb_status(&raw_uri, &borrowed_hdrs, &params)
+                .map(|(bytes, _)| attach_permit(bytes, permit))
+        })
+        .await;
+
+        match res {
+            Ok(Ok(bytes)) => json_bytes_response(StatusCode::OK, bytes),
+            Ok(Err(err)) => json_error_response(&err),
+            Err(join_err) => api_error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                &format!("status task: {join_err}"),
+            ),
+        }
+    }
+
+    async fn handle_series_count<B: ClusterRequestBody>(
+        &self,
+        req: Request<B>,
+        raw_uri: String,
+    ) -> Response<Full<Bytes>> {
+        let Ok(permit) = Arc::clone(&self.inspection_slots).try_acquire_owned() else {
+            return api_error_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "too many concurrent inspection requests",
+            );
+        };
+        let raw_headers = collect_raw_headers(req.headers());
+        let rt = Arc::clone(&self.runtime);
+        let worker = tokio::task::spawn_blocking(move || {
+            let borrowed_hdrs: Vec<(&[u8], &[u8])> = raw_headers
+                .iter()
+                .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                .collect();
+            rt.execute_series_count(&raw_uri, &borrowed_hdrs)
+                .map(|(bytes, _)| attach_permit(bytes, permit))
+        });
+
+        match tokio::time::timeout(MAX_QUERY_TIMEOUT, worker).await {
+            Ok(Ok(Ok(bytes))) => json_bytes_response(StatusCode::OK, bytes),
+            Ok(Ok(Err(err))) => json_error_response(&err),
+            Ok(Err(join_err)) => api_error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                &format!("series count task: {join_err}"),
+            ),
+            Err(_) => json_error_response(&ClusterHttpError::timeout()),
+        }
+    }
+
+    async fn handle_export<B: ClusterRequestBody>(
+        &self,
+        req: Request<B>,
+        raw_uri: String,
+    ) -> Response<Full<Bytes>> {
+        let Ok(permit) = Arc::clone(&self.read_slots).try_acquire_owned() else {
+            return plain_reply(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "too many concurrent read requests",
+            );
+        };
+        let raw_headers = collect_raw_headers(req.headers());
+        let mut params: Vec<(String, String)> = req
+            .uri()
+            .query()
+            .map(|q| form_urlencoded::parse(q.as_bytes()).into_owned().collect())
+            .unwrap_or_default();
+        if req.method() == Method::POST {
+            match tokio::time::timeout(
+                BODY_DEADLINE,
+                Limited::new(req.into_body(), MAX_EXPORT_FORM_BYTES).collect(),
+            )
+            .await
+            {
+                Ok(Ok(collected)) => {
+                    let b = collected.to_bytes();
+                    params.extend(form_urlencoded::parse(&b).into_owned());
+                }
+                Ok(Err(e)) if e.is::<LengthLimitError>() => {
+                    return plain_reply(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "export form body exceeds 1 MiB",
+                    );
+                }
+                Ok(Err(e)) => {
+                    return plain_reply(StatusCode::BAD_REQUEST, format!("read body: {e}"));
+                }
+                Err(_) => {
+                    return plain_reply(
+                        StatusCode::REQUEST_TIMEOUT,
+                        "request body not received in time",
+                    );
+                }
+            }
+        }
+        let rt = Arc::clone(&self.runtime);
+        let worker = tokio::task::spawn_blocking(move || {
+            let borrowed_hdrs: Vec<(&[u8], &[u8])> = raw_headers
+                .iter()
+                .map(|(k, v)| (k.as_slice(), v.as_slice()))
+                .collect();
+            rt.execute_export(&raw_uri, &borrowed_hdrs, &params)
+                .map(|(bytes, _)| attach_permit(bytes, permit))
+        });
+
+        match tokio::time::timeout(MAX_QUERY_TIMEOUT, worker).await {
+            Ok(Ok(Ok(bytes))) => json_bytes_response(StatusCode::OK, bytes),
+            Ok(Ok(Err(err))) => plain_reply(status_from_u16(err.status_code), err.message),
+            Ok(Err(join_err)) => {
+                plain_reply(StatusCode::INTERNAL_SERVER_ERROR, join_err.to_string())
+            }
+            Err(_) => plain_reply(StatusCode::SERVICE_UNAVAILABLE, "export timed out"),
+        }
+    }
+}
+
+/// Convenience in-process request router for integration tests and embedded harnesses.
+pub async fn handle_http_request<B: ClusterRequestBody>(
+    runtime: Arc<ClusterRuntime>,
+    req: Request<B>,
+) -> Response<Full<Bytes>> {
+    ClusterHttpApp::new(runtime).handle(req).await
+}
+
+/// Binds `listen`, prints `hourwing: listening on <local_addr>` on stderr, serves HTTP/1.1 keep-alive
+/// requests across the distributed `ClusterRuntime`, and exits cleanly on `SIGTERM` or `SIGINT`.
+pub async fn serve_cluster_http(runtime: Arc<ClusterRuntime>, listen: &str) -> Result<(), String> {
+    let listener = TcpListener::bind(listen)
+        .await
+        .map_err(|e| format!("bind {listen}: {e}"))?;
+    let local_addr = listener
+        .local_addr()
+        .map_err(|e| format!("local address for {listen}: {e}"))?;
+    let app = ClusterHttpApp::with_listen_addr(runtime, Some(local_addr));
+
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|e| e.to_string())?;
+
+    eprintln!("hourwing: listening on {local_addr}");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut conns = tokio::task::JoinSet::new();
+
+    loop {
+        while conns.try_join_next().is_some() {}
+
+        #[cfg(unix)]
+        tokio::select! {
+            Some(_) = conns.join_next(), if conns.len() >= MAX_CONNECTIONS => {}
+            acc = listener.accept(), if conns.len() < MAX_CONNECTIONS => {
+                let (stream, _) = match acc {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        eprintln!("hourwing: accept: {e}");
+                        continue;
+                    }
+                };
+                let _ = stream.set_nodelay(true);
+                let conn_app = Arc::clone(&app);
+                let mut conn_shutdown = shutdown_rx.clone();
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let a = Arc::clone(&conn_app);
+                    async move { Ok::<_, Infallible>(a.handle(req).await) }
+                });
+                conns.spawn(async move {
+                    let conn = http1::Builder::new()
+                        .keep_alive(true)
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(Duration::from_secs(30))
+                        .serve_connection(TokioIo::new(stream), svc);
+                    tokio::pin!(conn);
+                    tokio::select! {
+                        _ = &mut conn => {}
+                        _ = conn_shutdown.changed() => {
+                            conn.as_mut().graceful_shutdown();
+                            let _ = conn.await;
+                        }
+                    }
+                });
+            }
+            _ = sigterm.recv() => break,
+            _ = tokio::signal::ctrl_c() => break,
+        }
+
+        #[cfg(not(unix))]
+        tokio::select! {
+            Some(_) = conns.join_next(), if conns.len() >= MAX_CONNECTIONS => {}
+            acc = listener.accept(), if conns.len() < MAX_CONNECTIONS => {
+                let (stream, _) = match acc {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        eprintln!("hourwing: accept: {e}");
+                        continue;
+                    }
+                };
+                let _ = stream.set_nodelay(true);
+                let conn_app = Arc::clone(&app);
+                let mut conn_shutdown = shutdown_rx.clone();
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let a = Arc::clone(&conn_app);
+                    async move { Ok::<_, Infallible>(a.handle(req).await) }
+                });
+                conns.spawn(async move {
+                    let conn = http1::Builder::new()
+                        .keep_alive(true)
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(Duration::from_secs(30))
+                        .serve_connection(TokioIo::new(stream), svc);
+                    tokio::pin!(conn);
+                    tokio::select! {
+                        _ = &mut conn => {}
+                        _ = conn_shutdown.changed() => {
+                            conn.as_mut().graceful_shutdown();
+                            let _ = conn.await;
+                        }
+                    }
+                });
+            }
+            _ = tokio::signal::ctrl_c() => break,
+        }
+    }
+
+    eprintln!("hourwing: stopping");
+    app.write_inflight.close();
+    app.write_credits.close();
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
+        while conns.join_next().await.is_some() {}
+    })
+    .await;
+    conns.abort_all();
+    let _ = first_param(&[], "");
+    Ok(())
+}
+
+// ===========================================================================
+// HTTP Framing, Form Decoding, and Media-Type Helpers
+// ===========================================================================
+
+fn parse_discovery_endpoint(path: &str) -> Option<DiscoveryEndpoint> {
+    match path {
+        "/api/v1/series" => Some(DiscoveryEndpoint::Series),
+        "/api/v1/labels" => Some(DiscoveryEndpoint::LabelNames),
+        _ => path
+            .strip_prefix("/api/v1/label/")?
+            .strip_suffix("/values")
+            .map(|seg| DiscoveryEndpoint::LabelValues(seg.to_owned())),
+    }
+}
+
+fn collect_raw_headers(headers: &HeaderMap) -> Vec<(Vec<u8>, Vec<u8>)> {
+    headers
+        .iter()
+        .map(|(k, v)| (k.as_str().as_bytes().to_vec(), v.as_bytes().to_vec()))
+        .collect()
+}
+
+fn single_header(headers: &HeaderMap, name: HeaderName) -> Result<Option<&str>, ()> {
+    let mut iter = headers.get_all(name).iter();
+    let first = iter.next();
+    if iter.next().is_some() {
+        return Err(());
+    }
+    first.map(|v| v.to_str().map_err(|_| ())).transpose()
+}
+
+fn parse_write_protocol(value: Option<&str>) -> Result<WriteProtocol, &'static str> {
+    let Some(value) = value else {
+        return Ok(WriteProtocol::V1);
+    };
+    let mut parts = value.split(';').map(str::trim);
+    if !parts
+        .next()
+        .is_some_and(|v| v.eq_ignore_ascii_case("application/x-protobuf"))
+    {
+        return Err("remote write requires application/x-protobuf");
+    }
+    let mut params = parts.filter(|p| !p.is_empty());
+    let Some(param) = params.next() else {
+        return Ok(WriteProtocol::V1);
+    };
+    let (name, proto) = param
+        .split_once('=')
+        .ok_or("invalid remote write media type parameter")?;
+    if !name.eq_ignore_ascii_case("proto") || params.next().is_some() {
+        return Err("unsupported or ambiguous remote write media type parameters");
+    }
+    if matches_proto_name(proto, "prometheus.WriteRequest") {
+        Ok(WriteProtocol::V1)
+    } else if matches_proto_name(proto, "io.prometheus.write.v2.Request") {
+        Ok(WriteProtocol::V2)
+    } else {
+        Err("unsupported remote write protobuf message")
+    }
+}
+
+fn matches_proto_name(value: &str, expected_name: &str) -> bool {
+    let Some(quoted) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) else {
+        return value == expected_name;
+    };
+    let mut bytes = quoted.bytes();
+    expected_name.bytes().all(|expected| match bytes.next() {
+        Some(b'\\') => bytes.next() == Some(expected),
+        actual => actual == Some(expected),
+    }) && bytes.next().is_none()
+}
+
+fn add_v2_written_headers(response: &mut Response<Full<Bytes>>, floats: usize, histograms: usize) {
+    let headers = response.headers_mut();
+    headers.insert(
+        "x-prometheus-remote-write-samples-written",
+        HeaderValue::from(floats),
+    );
+    headers.insert(
+        "x-prometheus-remote-write-histograms-written",
+        HeaderValue::from(histograms),
+    );
+    headers.insert(
+        "x-prometheus-remote-write-exemplars-written",
+        HeaderValue::from_static("0"),
+    );
+}
+
+async fn read_urlencoded_form<B: ClusterRequestBody>(
+    req: Request<B>,
+) -> Result<Vec<(String, String)>, Response<Full<Bytes>>> {
+    let (parts, body) = req.into_parts();
+    let query = parts.uri.query().unwrap_or_default().as_bytes();
+    let too_large = || {
+        api_error_json(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "bad_data",
+            "form exceeds 64 KiB",
+        )
+    };
+    let Some(remaining) = MAX_FORM_BYTES.checked_sub(query.len()) else {
+        return Err(too_large());
+    };
+    let mut params = Vec::new();
+    let bad_data =
+        |e: EngineError| api_error_json(StatusCode::BAD_REQUEST, "bad_data", &e.to_string());
+
+    if parts.method == Method::POST {
+        let collected = match tokio::time::timeout(
+            BODY_DEADLINE,
+            Limited::new(body, remaining).collect(),
+        )
+        .await
+        {
+            Ok(Ok(b)) => b.to_bytes(),
+            Ok(Err(e)) if e.is::<LengthLimitError>() => return Err(too_large()),
+            Ok(Err(e)) => {
+                return Err(api_error_json(
+                    StatusCode::BAD_REQUEST,
+                    "bad_data",
+                    &format!("read form: {e}"),
+                ))
+            }
+            Err(_) => {
+                return Err(api_error_json(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "timeout",
+                    "form body not received in time",
+                ))
+            }
+        };
+        if !collected.is_empty() {
+            let is_form = parts
+                .headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split(';').next())
+                .is_some_and(|v| {
+                    v.trim()
+                        .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+                });
+            if !is_form {
+                return Err(api_error_json(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "bad_data",
+                    "expected application/x-www-form-urlencoded",
+                ));
+            }
+            append_strict_form(&mut params, &collected).map_err(bad_data)?;
+        }
+    }
+    append_strict_form(&mut params, query).map_err(bad_data)?;
+    Ok(params)
+}
+
+fn append_strict_form(
+    params: &mut Vec<(String, String)>,
+    encoded: &[u8],
+) -> Result<(), EngineError> {
+    for pair in encoded.split(|&b| b == b'&').filter(|p| !p.is_empty()) {
+        if pair.contains(&b';') {
+            return Err(EngineError::invalid("unescaped semicolon in form"));
+        }
+        let mut fields = pair.splitn(2, |&b| b == b'=');
+        let key_raw = fields.next().unwrap_or_default();
+        let val_raw = fields.next().unwrap_or_default();
+        let key = percent_decode(key_raw, true)?;
+        let val = percent_decode(val_raw, true)?;
+        params.push((key, val));
+    }
+    Ok(())
+}
+
+fn status_from_u16(code: u16) -> StatusCode {
+    StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+fn plain_reply(code: StatusCode, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
+    let mut r = Response::new(Full::new(body.into()));
+    *r.status_mut() = code;
+    r
+}
+
+fn plain_text_error(code: StatusCode, message: impl Into<Bytes>) -> Response<Full<Bytes>> {
+    let mut r = plain_reply(code, message);
+    r.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    r
+}
+
+fn json_bytes_response(code: StatusCode, bytes: impl Into<Bytes>) -> Response<Full<Bytes>> {
+    let mut r = plain_reply(code, bytes);
+    r.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    r
+}
+
+fn json_ok_response(bytes: Vec<u8>) -> Response<Full<Bytes>> {
+    json_bytes_response(StatusCode::OK, bytes)
+}
+
+fn api_error_json(code: StatusCode, kind: &str, message: &str) -> Response<Full<Bytes>> {
+    let body = json!({
+        "status": "error",
+        "errorType": kind,
+        "error": message,
+    })
+    .to_string();
+    json_bytes_response(code, body)
+}
+
+fn json_error_response(err: &ClusterHttpError) -> Response<Full<Bytes>> {
+    api_error_json(
+        status_from_u16(err.status_code),
+        err.error_type,
+        &err.message,
+    )
+}
+
+fn method_not_allowed(allow: &'static str) -> Response<Full<Bytes>> {
+    let mut r = plain_reply(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    r.headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static(allow));
+    r
+}

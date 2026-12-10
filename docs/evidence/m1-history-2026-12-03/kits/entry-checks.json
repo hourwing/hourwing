@@ -1,0 +1,97 @@
+{
+  "base_commit": "7bcfe95e192d493f24d0ac990a44ade624ef3840",
+  "table_sha256": "1d65057d73c225cb5aed6b0e46b8e9ba0c97173807d123c5ac5ebf9d2fc92080",
+  "steps": [
+    {
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "hourwing-engine",
+        "--lib",
+        "--",
+        "--test-threads=1",
+        "--exact",
+        "shared_wal::tests::groups_counted_before_durable_waiters_wake",
+        "wal::tests::roundtrip_with_rotation_and_both_append_apis",
+        "wal::tests::active_segment_is_never_reclaimed",
+        "store::tests::crash_images_never_lose_acknowledged_samples",
+        "store::tests::paused_lower_lsn_writer_does_not_win",
+        "query::tests::positive_regex_unions_both_postings",
+        "catalog::tests::catalog_splits_on_bytes_before_series_limit",
+        "store::tests::checkpoint_resolves_each_generations_offsets_through_its_owner",
+        "store::tests::read_views::pinned_read_view_uses_the_captured_retired_catalog_prefix",
+        "wal::tests::checkpoint_rotation_keeps_live_suffix_and_accepts_new_writes",
+        "store::tests::read_views::successive_read_views_pin_their_own_winner",
+        "store::tests::metric_metadata::standalone_reopen_keeps_order_and_retries_do_not_write"
+      ],
+      "exit": 0,
+      "passed": [
+        "catalog::tests::catalog_splits_on_bytes_before_series_limit",
+        "query::tests::positive_regex_unions_both_postings",
+        "shared_wal::tests::groups_counted_before_durable_waiters_wake",
+        "store::tests::checkpoint_resolves_each_generations_offsets_through_its_owner",
+        "store::tests::crash_images_never_lose_acknowledged_samples",
+        "store::tests::metric_metadata::standalone_reopen_keeps_order_and_retries_do_not_write",
+        "store::tests::paused_lower_lsn_writer_does_not_win",
+        "store::tests::read_views::pinned_read_view_uses_the_captured_retired_catalog_prefix",
+        "store::tests::read_views::successive_read_views_pin_their_own_winner",
+        "wal::tests::active_segment_is_never_reclaimed",
+        "wal::tests::checkpoint_rotation_keeps_live_suffix_and_accepts_new_writes",
+        "wal::tests::roundtrip_with_rotation_and_both_append_apis"
+      ],
+      "exact": true,
+      "log_sha256": "03280755953e1ed652e2104be5f39402a04905798aab34fca15326be60563a1d"
+    },
+    {
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "hourwing",
+        "--bin",
+        "hourwing",
+        "--",
+        "--test-threads=1",
+        "--exact",
+        "http::storage_routes::p1_valid_rw2_series_is_counted_after_append",
+        "http::promql::source::tests::planned_disjoint_selectors_and_lazy_info_share_the_same_view"
+      ],
+      "exit": 0,
+      "passed": [
+        "http::promql::source::tests::planned_disjoint_selectors_and_lazy_info_share_the_same_view",
+        "http::storage_routes::p1_valid_rw2_series_is_counted_after_append"
+      ],
+      "exact": true,
+      "log_sha256": "cfe4a475cb46729e58d72965a58c7f907fd096e3e41c4f4349a4900959ef7e39"
+    },
+    {
+      "command": [
+        "cargo",
+        "test",
+        "--locked",
+        "--offline",
+        "-j1",
+        "-p",
+        "hourwing-remote",
+        "--lib",
+        "--",
+        "--test-threads=1",
+        "--exact",
+        "tests::p1_known_fields_decode_one_standard_sample"
+      ],
+      "exit": 0,
+      "passed": [
+        "tests::p1_known_fields_decode_one_standard_sample"
+      ],
+      "exact": true,
+      "log_sha256": "faabe49853998f156ceb0debaae709b785eea61409c26a9fea8222810ccf5676"
+    }
+  ]
+}

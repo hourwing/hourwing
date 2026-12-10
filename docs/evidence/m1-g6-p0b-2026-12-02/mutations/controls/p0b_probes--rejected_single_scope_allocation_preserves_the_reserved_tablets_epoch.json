@@ -1,0 +1,19 @@
+{
+  "duration_s": 0.108,
+  "exit": 0,
+  "ledger_readback": null,
+  "matched_excerpt": null,
+  "named_result": "ok",
+  "outcome": "green",
+  "panic_at_expected_assertion": false,
+  "ran_one": true,
+  "rebuilt_expected": null,
+  "safe_lines": [
+    "running 1 test(s)",
+    "test rejected_single_scope_allocation_preserves_the_reserved_tablets_epoch ... ok"
+  ],
+  "stream_bytes": 190874,
+  "stream_sha256": "e8205b3da8ea40be4e998be708c15386955cef546b515bdbc2b07c957bfdd18a",
+  "target": "p0b_probes",
+  "test": "rejected_single_scope_allocation_preserves_the_reserved_tablets_epoch"
+}

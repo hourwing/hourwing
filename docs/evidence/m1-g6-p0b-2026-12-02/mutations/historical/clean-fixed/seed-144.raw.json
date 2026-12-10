@@ -1,0 +1,37 @@
+{
+  "acked_samples": 11,
+  "attempted_samples": 11,
+  "criterion": "G6-3",
+  "effective_ops": {
+    "crash_failover": 1,
+    "cut_leader_link": 1,
+    "migrate": 3,
+    "promote": 2,
+    "reboot_backfill": 1,
+    "reclaim_donors": 1,
+    "write": 11
+  },
+  "elapsed_seconds": 0.063454417,
+  "failures": [],
+  "gate": "M1-G6",
+  "harness_errors": 0,
+  "invariant_violations": 0,
+  "max_disk_bytes": 11246,
+  "max_disk_inodes": 22,
+  "noop_ops": {},
+  "ops": {
+    "crash_failover": 1,
+    "cut_leader_link": 1,
+    "migrate": 3,
+    "promote": 2,
+    "reboot_backfill": 1,
+    "reclaim_donors": 1,
+    "write": 11
+  },
+  "passed": true,
+  "profile": "v1",
+  "rejected_ops": {},
+  "seed_start": 144,
+  "seeds": 1,
+  "steps_per_seed": 20
+}

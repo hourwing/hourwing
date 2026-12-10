@@ -1,0 +1,19 @@
+{
+  "duration_s": 0.636,
+  "exit": 0,
+  "ledger_readback": null,
+  "matched_excerpt": null,
+  "named_result": "ok",
+  "outcome": "green",
+  "panic_at_expected_assertion": false,
+  "ran_one": true,
+  "rebuilt_expected": null,
+  "safe_lines": [
+    "running 1 test(s)",
+    "test test_partitioned_openraft_leader_quorum_lease_stop_and_d3_silence_window ... ok"
+  ],
+  "stream_bytes": 190966,
+  "stream_sha256": "f0cda8717c55f5fb6f03fffe4016a5b910bc83928ada4457014f6899953814c3",
+  "target": "openraft_cp_and_migration",
+  "test": "test_partitioned_openraft_leader_quorum_lease_stop_and_d3_silence_window"
+}

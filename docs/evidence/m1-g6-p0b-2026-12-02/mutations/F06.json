@@ -1,0 +1,71 @@
+{
+  "after_test_sha256": "012de2ee0160758f51fb2857da4ffa9320bab56294da92239eff1bde5bd82815",
+  "assertion_line": 416,
+  "baseline_outcomes": {
+    "g6_review_regressions::stale_router_cannot_ack_after_raft_commit_before_fences_arrive": "green",
+    "p0b_probes::cached_write_has_no_old_epoch_ack_after_configuration_commit": "green"
+  },
+  "before_test_sha256": "012de2ee0160758f51fb2857da4ffa9320bab56294da92239eff1bde5bd82815",
+  "clean_tree_sha256": "542864b84478f1dd984cbd1eeecb6c6a7c3ca87bf2d69ae9fc792721f97d477d",
+  "controls": [
+    "p0b_probes::cached_write_has_no_old_epoch_ack_after_configuration_commit",
+    "g6_review_regressions::stale_router_cannot_ack_after_raft_commit_before_fences_arrive"
+  ],
+  "id": "F06",
+  "injection_layout": "reviewed",
+  "legacy_test_sha256": null,
+  "matched_edits": 1,
+  "mutant_sha256": "012de2ee0160758f51fb2857da4ffa9320bab56294da92239eff1bde5bd82815",
+  "mutated_tree_verified_on_readback": true,
+  "mutation": {
+    "duration_s": 45.514,
+    "exit": 101,
+    "ledger_readback": null,
+    "matched_excerpt": "delivery reused a same-scope epoch 1 receipt after epoch 2, old disk stayed at seq 1",
+    "named_result": "FAILED",
+    "outcome": "expected_assertion_red",
+    "panic_at_expected_assertion": true,
+    "ran_one": true,
+    "rebuilt_expected": true,
+    "safe_lines": [
+      "running 1 test(s)",
+      "test cached_write_has_no_old_epoch_ack_after_configuration_commit ... FAILED",
+      "panic p0b_probes.rs:416",
+      "F06 observed=Some(Epoch(1)) active=Epoch(2) old_disk=TabletSeq(1)"
+    ],
+    "stream_bytes": 191626,
+    "stream_sha256": "8469c0a1a9a961495615b77fbc51c9cb4fd8533e78a54aba39eb91749c0dfefd",
+    "target": "p0b_probes",
+    "test": "cached_write_has_no_old_epoch_ack_after_configuration_commit"
+  },
+  "original_sha256": "6fb2207250942d35c9417304566711a53d2e897e43c62c616f3190615dc60811",
+  "restored_control": {
+    "duration_s": 45.741,
+    "exit": 0,
+    "ledger_readback": null,
+    "matched_excerpt": null,
+    "named_result": "ok",
+    "outcome": "green",
+    "panic_at_expected_assertion": false,
+    "ran_one": true,
+    "rebuilt_expected": true,
+    "safe_lines": [
+      "running 1 test(s)",
+      "test cached_write_has_no_old_epoch_ack_after_configuration_commit ... ok"
+    ],
+    "stream_bytes": 191031,
+    "stream_sha256": "57c56c03815953edd4a7bd321e8863cb903903688908b9e0fa6987c36ed2a895",
+    "target": "p0b_probes",
+    "test": "cached_write_has_no_old_epoch_ack_after_configuration_commit"
+  },
+  "restored_sha256": "6fb2207250942d35c9417304566711a53d2e897e43c62c616f3190615dc60811",
+  "restored_tree_verified": true,
+  "source": "engine/crates/hourwing-cluster/src/sim_harness.rs",
+  "state": "expected_assertion_red",
+  "target": "p0b_probes",
+  "test": "cached_write_has_no_old_epoch_ack_after_configuration_commit",
+  "test_file": "engine/crates/hourwing-cluster/tests/p0b_probes.rs",
+  "test_sha256": "a8d6eb49e85a9bc4113d921be50287d4db64d4b385ffac6e40677318e9cb0b3b",
+  "test_sha256_after": "a8d6eb49e85a9bc4113d921be50287d4db64d4b385ffac6e40677318e9cb0b3b",
+  "test_sha256_restored": "a8d6eb49e85a9bc4113d921be50287d4db64d4b385ffac6e40677318e9cb0b3b"
+}

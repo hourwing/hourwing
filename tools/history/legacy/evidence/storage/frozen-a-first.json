@@ -1,0 +1,106 @@
+{
+  "archived_input_sha256": [
+    "9fea016551a9282b69baa246aff094b105c8aeb4d5794f569fe435b5b9600565",
+    "e7fa6d821fefea736b02aca79f8c65f5542ba30467262c672e52f5de83dbda28"
+  ],
+  "baseline": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+  "baseline_source": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "engine/crates/hourwing/src/http/cluster/protocol.rs",
+    "sha256": "52ccbc9aea012cacd13aa011dd91f905ad9eda6683036c70dcacd8ebb3287aa2",
+    "symbol": ""
+  },
+  "baseline_test": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "rf2-successor/verify-distributed-promql.py",
+    "sha256": "d91ec3374e9a6af5994c482118f2b94370fc574a437923cfe08a2088d0db215d",
+    "symbol": ""
+  },
+  "boundary": "核对 B、C 原始冷盘点数及差异。未执行故障切换。",
+  "category": "已修·冻结",
+  "check_sha256": "9e1c8bacba6ab7053115e906640bf6383849fa85ee823039e768a9f369d2d07b",
+  "id": "冻结 A-first",
+  "key": "frozen-a-first",
+  "ledger_sha256": "fb758cd7cedc52192c0e6f675ba1a5a9a021602239235bca7dd5ed5d977879f4",
+  "level": "archived-observation",
+  "negative_control": "把归档中接管后 B 盘第一次读到的点数减一。",
+  "original_receipt_sha256": "bb679be706643810a22c8e544cc3463ba3eb1513f1f925c52082892d1a337e2c",
+  "original_test": {
+    "commit": "cb70d7778aca5e65ed449167073bc1f1ce8aa9f2",
+    "path": "rf2-successor/verify-distributed-promql.py",
+    "sha256": "487aedaf81b7a6b43dfbfc39041a97f939ab0df96427a8110a9719c016129f99",
+    "symbol": ""
+  },
+  "phases": {
+    "clean": {
+      "actual": [
+        256,
+        288,
+        650,
+        378
+      ],
+      "assertion": "survivor_points_match_independent_ledger",
+      "exit": 0,
+      "expected": [
+        256,
+        288,
+        650,
+        378
+      ],
+      "metrics": {
+        "disk_observations": 4,
+        "distinct_roles": 2
+      }
+    },
+    "negative": {
+      "actual": [
+        256,
+        287,
+        650,
+        378
+      ],
+      "assertion": "survivor_points_match_independent_ledger",
+      "exit": 1,
+      "expected": [
+        256,
+        288,
+        650,
+        378
+      ],
+      "metrics": {
+        "disk_observations": 4,
+        "distinct_roles": 2
+      }
+    },
+    "restored": {
+      "actual": [
+        256,
+        288,
+        650,
+        378
+      ],
+      "assertion": "survivor_points_match_independent_ledger",
+      "exit": 0,
+      "expected": [
+        256,
+        288,
+        650,
+        378
+      ],
+      "metrics": {
+        "disk_observations": 4,
+        "distinct_roles": 2
+      }
+    }
+  },
+  "projected_data_sha256": "c947939e8af5383912361eac6e22f4923b0c43bf7ce21a68290d166c0e92f52f",
+  "property": "普通入口同机双盘确认，A 故障后他机读不到历史",
+  "row": 124,
+  "runner_sha256": "51c081e7aafe7fddd0b510c748074a902049488b3059cdcd37ef587c2e378d00",
+  "source": {
+    "commit": "cb70d7778aca5e65ed449167073bc1f1ce8aa9f2",
+    "path": "engine/crates/hourwing/src/http/cluster/protocol.rs",
+    "sha256": "8a030ccba5b5fbcf232b321694587c1435122035bd7551ae747bdac7f9761fd6",
+    "symbol": ""
+  }
+}

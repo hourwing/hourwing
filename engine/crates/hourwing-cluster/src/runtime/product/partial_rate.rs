@@ -1,0 +1,709 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! First product partial RPC. Restrict the operation to one exact counter,
+//! plain instant rate over five minutes, and sum by namespace in one scope.
+
+use super::*;
+use hourwing_promql::pushdown::{PartialAggOp, PartialStepState, SymbolResolver};
+use hourwing_tablet_contract::ReplicaSeriesDirectory;
+use hourwing_tablet_store::store_pool::{RateReadError, RateReadScan};
+use std::mem::size_of;
+
+const RATE_WINDOW_MS: i64 = 300_000;
+const GROUP_LABEL: &str = "namespace";
+const MAX_PLAN_BYTES: usize = 16 << 10;
+const MAX_PARTIAL_BYTES: usize = 1 << 20;
+const PEER_RATE_NS: u64 = 3_500_000_000;
+
+pub(in crate::runtime) enum ProductRateOutcome {
+    Ineligible,
+    UseRawEvaluator,
+    Complete(Value, Vec<PinnedReadTicket>),
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct RateRequest {
+    expression: String,
+    ts: i64,
+    lookback: i64,
+    subquery_step: i64,
+    use_start_timestamps: bool,
+    group: ScopeGroupId,
+    tablet: TabletId,
+    scope: ScopeId,
+    minimum: ReadWatermark,
+    range: TimeRange,
+    remaining_ns: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+enum RateReply {
+    UseRawEvaluator,
+    CostLimit(String),
+    Timeout,
+    Partial { lease: TicketLease, batch: Vec<u8> },
+}
+
+fn classify(expr: &parser::Expr, grid: QueryGrid) -> Option<(Box<PushdownSpec>, String)> {
+    if grid.step != 0 {
+        return None;
+    }
+    let Ok(AstPushdownPlan::PartialAgg(spec)) = analyze_pushdown(expr, grid, false) else {
+        return None;
+    };
+    if spec.agg_op != PartialAggOp::Sum
+        || spec.grouping.without
+        || !matches!(spec.grouping.labels.as_slice(), [label] if label == GROUP_LABEL)
+        || !matches!(
+            spec.operand,
+            SeriesLocalOperand::RangeFunction {
+                func: SeriesLocalRangeFn::Rate,
+                ..
+            }
+        )
+    {
+        return None;
+    }
+    let selector = spec.operand.selector();
+    if selector.range != Some(RATE_WINDOW_MS)
+        || selector.offset != 0
+        || selector.at.is_some()
+        || selector.range_modifier.is_some()
+    {
+        return None;
+    }
+    // With one exact name the storage test and the ordinary executor's matcher
+    // agree, and dropping the metric name cannot collapse different metrics.
+    let [name] = spec.matchers() else { return None };
+    if name.name != "__name__" || name.op != MatchOp::Eq || !name.value.ends_with("_total") {
+        return None;
+    }
+    let metric = name.value.clone();
+    Some((spec, metric))
+}
+
+fn plain_scope(snapshot: &RoutingTableSnapshot, scope: ScopeId) -> bool {
+    matches!(
+        snapshot.scope_placement(scope),
+        Ok(ScopePlacement::Shared { .. } | ScopePlacement::Dedicated { .. })
+    )
+}
+
+type PartialResult = (ScopeGroupId, TabletId, TabletPartialBatch, PinnedReadTicket);
+
+fn check_group_payload(batch: &TabletPartialBatch) -> Result<(), ClusterHttpError> {
+    let valid = batch.groups.iter().all(|group| {
+        let grouping = match group.key_labels.as_slice() {
+            [] => true,
+            [(name, _)] => batch
+                .exported_symbols
+                .get(*name as usize)
+                .is_some_and(|s| s == GROUP_LABEL),
+            _ => false,
+        };
+        grouping && matches!(group.steps.as_slice(), [(0, PartialStepState::FloatAgg(_))])
+    });
+    if valid {
+        Ok(())
+    } else {
+        Err(ClusterHttpError::unavailable(
+            "unexpected rate partial group or state",
+        ))
+    }
+}
+
+impl ClusterRuntime {
+    pub(in crate::runtime) fn try_product_rate_partials(
+        &self,
+        auth: &AuthorizedReadContext,
+        snapshot: &RoutingTableSnapshot,
+        expression: &str,
+        expr: &parser::Expr,
+        grid: QueryGrid,
+        deadline: Instant,
+    ) -> Result<ProductRateOutcome, ClusterHttpError> {
+        if self.product.is_none() || expression.len() > MAX_PLAN_BYTES {
+            return Ok(ProductRateOutcome::Ineligible);
+        }
+        let [scope] = auth.authorized_scopes.as_slice() else {
+            return Ok(ProductRateOutcome::Ineligible);
+        };
+        let scope = *scope;
+        if !plain_scope(snapshot, scope) {
+            return Ok(ProductRateOutcome::Ineligible);
+        }
+        let Some((spec, _)) = classify(expr, grid) else {
+            return Ok(ProductRateOutcome::Ineligible);
+        };
+        let range = TimeRange::inclusive(*spec.read_window.start(), *spec.read_window.end())
+            .map_err(|e| ClusterHttpError::bad_data(e.to_string()))?;
+        let fanout = hourwing_router::plan_query_fanout(
+            auth,
+            range.min_ts,
+            range.max_ts,
+            0,
+            None,
+            &QueryAstSummary::raw_selector(),
+            PROMQL_PUSHDOWN_BUDGET_BYTES,
+            snapshot,
+        )
+        .map_err(|e| {
+            ClusterHttpError::from_client_error(e.to_client_response(auth.viewer_privilege()))
+        })?;
+        if fanout.spans_promotion_switch
+            || fanout.tablet_reads.iter().any(|planned| {
+                planned.role != SelectedReadRole::PrimaryLease
+                    || planned.historical_fallback.is_some()
+                    || planned.target_scopes != [scope]
+                    || planned.effective_time_range != range
+            })
+        {
+            return Ok(ProductRateOutcome::Ineligible);
+        }
+
+        let product = self.product()?;
+        let budget = QueryMemoryBudget::new(PROMQL_PUSHDOWN_BUDGET_BYTES);
+        // Product placement has at most one worker per physical member. Each
+        // worker has just one outstanding tablet read and no raw peer payload.
+        let node_results = std::thread::scope(|threads| {
+            let mut workers = Vec::new();
+            for node in fanout.node_plans {
+                let budget = &budget;
+                workers.push(threads.spawn(move || {
+                    let mut results = Vec::new();
+                    for planned in node.tablet_reads {
+                        check_deadline(deadline)?;
+                        let route = product_route(
+                            snapshot,
+                            planned.scope_group,
+                            planned.tablet_id,
+                            planned.watermark.epoch,
+                        )?;
+                        let minimum = route.secondary.as_ref().map_or(
+                            planned.watermark.committed_seq,
+                            |secondary| {
+                                secondary.committed_seq.max(planned.watermark.committed_seq)
+                            },
+                        );
+                        let minimum = ReadWatermark::new(planned.watermark.epoch, minimum);
+                        let sent = Instant::now();
+                        let remaining_ns = deadline
+                            .saturating_duration_since(sent)
+                            .as_nanos()
+                            .min(u128::from(PEER_RATE_NS))
+                            as u64;
+                        let request = RateRequest {
+                            expression: expression.to_owned(),
+                            ts: grid.start,
+                            lookback: grid.lookback,
+                            subquery_step: grid.subquery_step,
+                            use_start_timestamps: grid.use_start_timestamps,
+                            group: planned.scope_group,
+                            tablet: planned.tablet_id,
+                            scope,
+                            minimum,
+                            range,
+                            remaining_ns,
+                        };
+                        let reply = if planned.target_node.0 == product.rpc.id {
+                            self.rate_partial(request)?
+                        } else {
+                            match product.rpc.call(
+                                planned.target_node.0,
+                                peer_rpc::READ_PARTIAL_RATE,
+                                &request,
+                            ) {
+                                Ok(reply) => reply,
+                                // A newer coordinator can still use the prior raw path during upgrade.
+                                Err(error) if error.to_string() == "unknown data-plane RPC" => {
+                                    RateReply::UseRawEvaluator
+                                }
+                                Err(error) => {
+                                    return Err(ClusterHttpError::unavailable(format!(
+                                        "rate partial RPC: {error}"
+                                    )))
+                                }
+                            }
+                        };
+                        match reply {
+                            RateReply::UseRawEvaluator => return Ok(None),
+                            RateReply::CostLimit(message) => {
+                                return Err(ClusterHttpError::cost_limit(message))
+                            }
+                            RateReply::Timeout => return Err(ClusterHttpError::timeout()),
+                            RateReply::Partial { lease, batch } => {
+                                if batch.len() > MAX_PARTIAL_BYTES
+                                    || lease.ticket.group != planned.scope_group
+                                    || lease.ticket.rate_scope != Some((scope, range))
+                                    || lease.ticket.ticket.tablet_id != planned.tablet_id
+                                    || lease.ticket.ticket.watermark.epoch != minimum.epoch
+                                    || lease.ticket.ticket.watermark.committed_seq
+                                        < minimum.committed_seq
+                                {
+                                    return Err(ClusterHttpError::unavailable(
+                                        "rate partial does not match the planned read",
+                                    ));
+                                }
+                                let batch =
+                                    TabletPartialBatch::decode_bytes_bounded(&batch, budget)
+                                        .map_err(map_pushdown_error)?;
+                                check_group_payload(&batch)?;
+                                results.push((
+                                    planned.scope_group,
+                                    planned.tablet_id,
+                                    batch,
+                                    lease.at_coordinator(planned.target_node, sent),
+                                ));
+                            }
+                        }
+                    }
+                    Ok(Some(results))
+                }));
+            }
+            workers
+                .into_iter()
+                .map(|worker| {
+                    worker.join().unwrap_or_else(|_| {
+                        Err(ClusterHttpError::internal("rate partial worker stopped"))
+                    })
+                })
+                .collect::<Vec<Result<Option<Vec<PartialResult>>, ClusterHttpError>>>()
+        });
+        let mut results = Vec::new();
+        let mut needs_evaluator = false;
+        let mut exceeds_partial_budget = false;
+        for node in node_results {
+            match node {
+                Ok(Some(node_results)) => results.extend(node_results),
+                Ok(None) => needs_evaluator = true,
+                Err(error) if error.error_type == "cost_limit" => exceeds_partial_budget = true,
+                Err(error) => return Err(error),
+            }
+        }
+        if needs_evaluator {
+            return Ok(ProductRateOutcome::UseRawEvaluator);
+        }
+        if exceeds_partial_budget {
+            // A small selection can still fit the existing read path when a
+            // tablet's broader physical scan would exceed the partial budget.
+            return Ok(ProductRateOutcome::Ineligible);
+        }
+        check_deadline(deadline)?;
+        results.sort_unstable_by_key(|(group, tablet, _, _)| (*group, *tablet));
+        let (batches, tickets): (Vec<_>, Vec<_>) = results
+            .into_iter()
+            .map(|(_, _, batch, ticket)| (batch, ticket))
+            .unzip();
+        let merged = match try_merge_tablet_partials(&spec, &batches, &budget) {
+            Ok(value) => value,
+            Err(PushdownError::MemoryBudgetExceeded { .. }) => {
+                return Ok(ProductRateOutcome::Ineligible)
+            }
+            Err(error) => return Err(map_pushdown_error(error)),
+        };
+        if !matches!(&merged, Value::Vector(values) if values.len() <= PROMQL_MAX_POINTS) {
+            return Err(ClusterHttpError::cost_limit("point budget exceeded"));
+        }
+        Ok(ProductRateOutcome::Complete(merged, tickets))
+    }
+
+    pub(super) fn reply_rate_partial(&self, request: RateRequest) -> std::io::Result<Vec<u8>> {
+        let response = self.rate_partial(request).map_or_else(
+            |error| match error.error_type {
+                "cost_limit" => Ok(RateReply::CostLimit(error.message)),
+                "timeout" => Ok(RateReply::Timeout),
+                _ => Err(error.message),
+            },
+            Ok,
+        );
+        peer_rpc::reply(response)
+    }
+
+    pub(super) fn verify_rate_scope(
+        &self,
+        snapshot: &RoutingTableSnapshot,
+        pool: &PersistentTabletPool<RealFs, SystemMonoClock>,
+        ticket: &ProductReadTicket,
+        scope: ScopeId,
+        range: TimeRange,
+    ) -> Result<(), ClusterHttpError> {
+        let tablet = ticket.ticket.tablet_id;
+        let coverage = pool.tablet_coverage(tablet).map_err(rate_storage_error)?;
+        if !plain_scope(snapshot, scope)
+            || snapshot.owned_time_ranges_for_tablet(ticket.group, tablet, &[scope], range)
+                != [range]
+            || coverage.evaluate_query(ticket.ticket.watermark.committed_seq, range)
+                != CoverageCheck::Complete
+        {
+            return Err(ClusterHttpError::unavailable(
+                "rate partial scope placement or coverage changed",
+            ));
+        }
+        Ok(())
+    }
+
+    fn rate_partial(&self, request: RateRequest) -> Result<RateReply, ClusterHttpError> {
+        if request.expression.len() > MAX_PLAN_BYTES {
+            return Ok(RateReply::UseRawEvaluator);
+        }
+        let grid = QueryGrid::new(
+            request.ts,
+            request.ts,
+            0,
+            request.lookback,
+            request.subquery_step,
+        )
+        .with_start_timestamps(request.use_start_timestamps)
+        .with_max_steps(PROMQL_MAX_STEPS);
+        let parsed =
+            parser::parse_query(&request.expression).map_err(ClusterHttpError::execution)?;
+        let Some((mut spec, metric)) = classify(parsed.expr(), grid) else {
+            return Ok(RateReply::UseRawEvaluator);
+        };
+        let range = TimeRange::inclusive(*spec.read_window.start(), *spec.read_window.end())
+            .map_err(|e| ClusterHttpError::bad_data(e.to_string()))?;
+        if request.range != range {
+            return Err(ClusterHttpError::bad_data("rate partial window mismatch"));
+        }
+        let deadline =
+            Instant::now() + Duration::from_nanos(request.remaining_ns.min(PEER_RATE_NS));
+        check_deadline(deadline)?;
+        let (id, node) = self.product_node()?;
+        let snapshot = self.refresh_snapshot()?;
+        if !plain_scope(&snapshot, request.scope) {
+            return Err(ClusterHttpError::unavailable(
+                "rate partial scope placement changed",
+            ));
+        }
+        if snapshot.owned_time_ranges_for_tablet(
+            request.group,
+            request.tablet,
+            &[request.scope],
+            range,
+        ) != [range]
+        {
+            return Err(ClusterHttpError::unavailable(
+                "rate partial scope placement changed",
+            ));
+        }
+
+        const IN_FLIGHT_COMMIT_WAIT: Duration = Duration::from_millis(250);
+        enum RatePinOutcome<T> {
+            Ready(T),
+            Ineligible,
+            WaitInFlightCommit,
+        }
+
+        let commit_wait_deadline = deadline.min(Instant::now() + IN_FLIGHT_COMMIT_WAIT);
+        let (ticket, disk) = loop {
+            let commit_gen = node.commit_notify.current();
+            let outcome = {
+                let pool = node.pool.read();
+                check_product_storage_health(&pool)?;
+                let fence = pool
+                    .tablet_fence_state(request.tablet)
+                    .map_err(rate_storage_error)?;
+                let route =
+                    active_primary(&snapshot, request.group, id, fence).ok_or_else(|| {
+                        ClusterHttpError::unavailable("rate partial primary placement changed")
+                    })?;
+                let minimum = route
+                    .secondary
+                    .as_ref()
+                    .map_or(request.minimum.committed_seq, |secondary| {
+                        secondary.committed_seq.max(request.minimum.committed_seq)
+                    });
+                let coverage = pool
+                    .tablet_coverage(request.tablet)
+                    .map_err(rate_storage_error)?;
+                if fence.installed_epoch != request.minimum.epoch
+                    || fence.committed_seq < minimum
+                    || coverage.evaluate_query(fence.committed_seq, range)
+                        != CoverageCheck::Complete
+                {
+                    if fence.installed_epoch == request.minimum.epoch
+                        && fence.committed_seq < minimum
+                        && fence.durable_seq >= minimum
+                        && Instant::now() < commit_wait_deadline
+                    {
+                        RatePinOutcome::WaitInFlightCommit
+                    } else {
+                        return Err(ClusterHttpError::unavailable(
+                            "rate partial committed coverage unavailable",
+                        ));
+                    }
+                } else {
+                    let ticket = node
+                        .leases
+                        .read()
+                        .get(&request.tablet)
+                        .ok_or_else(|| ClusterHttpError::unavailable("rate partial lease missing"))?
+                        .check_before_read(
+                            request.minimum.epoch,
+                            fence.committed_seq,
+                            Some(minimum),
+                            self.clock.as_ref(),
+                        )
+                        .map_err(rate_storage_error)?;
+                    match pool.pin_rate_read(request.tablet, request.scope, ticket.watermark, range)
+                    {
+                        Ok(disk) => RatePinOutcome::Ready((ticket, disk)),
+                        Err(RateReadError::Ineligible) => RatePinOutcome::Ineligible,
+                        Err(error) => return Err(map_rate_read_error(error)),
+                    }
+                }
+            };
+            match outcome {
+                RatePinOutcome::Ready(pinned) => break pinned,
+                RatePinOutcome::Ineligible => return Ok(RateReply::UseRawEvaluator),
+                RatePinOutcome::WaitInFlightCommit => {
+                    let _ = node
+                        .commit_notify
+                        .wait_until(commit_gen, commit_wait_deadline);
+                }
+            }
+        };
+
+        let expired = || Instant::now() >= deadline || self.clock.now() >= ticket.deadline;
+        let directory = disk.directory();
+        let scan = match disk.prepare(metric, request.use_start_timestamps, &expired) {
+            Ok(scan) => scan,
+            Err(RateReadError::Ineligible) => return Ok(RateReply::UseRawEvaluator),
+            Err(error) => return Err(map_rate_read_error(error)),
+        };
+
+        // Storage already checked the only matcher. The streaming executor is
+        // given just the grouping label and therefore must not match it again.
+        let SeriesLocalOperand::RangeFunction { selector, .. } = &mut spec.operand else {
+            return Ok(RateReply::UseRawEvaluator);
+        };
+        selector.matchers.clear();
+        let budget = QueryMemoryBudget::new(PROMQL_PUSHDOWN_BUDGET_BYTES);
+        let symbols = GroupSymbols::new(&budget);
+        let mut cursor = RateCursor {
+            scan,
+            directory: &directory,
+            symbols: &symbols,
+            expired,
+            points: Vec::new(),
+            samples: Vec::new(),
+            labels: Vec::with_capacity(1),
+            refusal: None,
+        };
+        let result = execute_tablet_partial(&spec, &symbols, &mut cursor, &budget);
+        if let Some(refusal) = cursor.refusal {
+            return match refusal {
+                RateReadError::Ineligible => Ok(RateReply::UseRawEvaluator),
+                error => Err(map_rate_read_error(error)),
+            };
+        }
+        let partial = result.map_err(map_pushdown_error)?;
+        if partial.heap_bytes() > MAX_PARTIAL_BYTES {
+            return Err(ClusterHttpError::cost_limit(
+                "rate partial wire budget exceeded",
+            ));
+        }
+        let batch = partial.encode_bytes();
+        if batch.len() > MAX_PARTIAL_BYTES {
+            return Err(ClusterHttpError::cost_limit(
+                "rate partial wire budget exceeded",
+            ));
+        }
+        let mut lease = self.ticket_lease(request.group, ticket, self.product()?);
+        lease.ticket.rate_scope = Some((request.scope, range));
+        self.receive_verify(&lease.ticket)?;
+        check_deadline(deadline)?;
+        Ok(RateReply::Partial { lease, batch })
+    }
+}
+
+fn rate_storage_error(error: ContractError) -> ClusterHttpError {
+    ClusterHttpError::unavailable(error.to_string())
+}
+
+fn map_rate_read_error(error: RateReadError) -> ClusterHttpError {
+    match error {
+        RateReadError::Storage(error) => rate_storage_error(error),
+        RateReadError::Budget => {
+            ClusterHttpError::cost_limit("rate partial scan memory budget exceeded")
+        }
+        RateReadError::Timeout => ClusterHttpError::timeout(),
+        RateReadError::Ineligible => ClusterHttpError::internal("unhandled rate partial refusal"),
+    }
+}
+
+struct GroupSymbols<'a> {
+    values: RefCell<(Vec<&'a str>, BTreeMap<&'a str, SymbolId>)>,
+    budget: &'a QueryMemoryBudget,
+}
+
+impl<'a> GroupSymbols<'a> {
+    fn new(budget: &'a QueryMemoryBudget) -> Self {
+        Self {
+            values: RefCell::new((
+                vec![GROUP_LABEL],
+                BTreeMap::from([(GROUP_LABEL, SymbolId(0))]),
+            )),
+            budget,
+        }
+    }
+
+    fn intern(&self, text: &'a str) -> Result<SymbolId, PushdownError> {
+        let mut values = self.values.borrow_mut();
+        if let Some(&id) = values.1.get(text) {
+            return Ok(id);
+        }
+        self.budget.charge(64 + text.len() + size_of::<&str>())?;
+        let id = SymbolId(
+            u32::try_from(values.0.len())
+                .map_err(|_| PushdownError::Codec("rate group symbol overflow".into()))?,
+        );
+        values.0.push(text);
+        values.1.insert(text, id);
+        Ok(id)
+    }
+}
+
+impl SymbolResolver for GroupSymbols<'_> {
+    fn resolve(&self, id: SymbolId) -> Option<&str> {
+        self.values.borrow().0.get(id.0 as usize).copied()
+    }
+}
+
+struct RateCursor<'a, T> {
+    scan: RateReadScan<RealFs>,
+    directory: &'a ReplicaSeriesDirectory,
+    symbols: &'a GroupSymbols<'a>,
+    expired: T,
+    points: Vec<(i64, f64)>,
+    samples: Vec<PromSample>,
+    labels: Vec<(SymbolId, SymbolId)>,
+    refusal: Option<RateReadError>,
+}
+
+impl<'a, T: Fn() -> bool> InternedSeriesCursor for RateCursor<'a, T> {
+    fn next_series(&mut self) -> Result<Option<InternedSeries<'_>>, PushdownError> {
+        let id = match self.scan.next_series(&mut self.points, &self.expired) {
+            Ok(Some(id)) => id,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                self.refusal = Some(error);
+                return Err(PushdownError::Eval(EvalError::new("rate scan interrupted")));
+            }
+        };
+        // Preserve a winning stale marker through origin arbitration so the
+        // ordinary rate executor discards it at the matrix window boundary.
+        if self.points.iter().any(|&(_, value)| {
+            (!value.is_finite() || value < 0.0) && value.to_bits() != hourwing_promql::STALE_NAN
+        }) {
+            self.refusal = Some(RateReadError::Ineligible);
+            return Err(PushdownError::Eval(EvalError::new(
+                "counter float requires raw evaluation",
+            )));
+        }
+        let directory: &'a ReplicaSeriesDirectory = self.directory;
+        self.labels.clear();
+        let mut push_err: Option<PushdownError> = None;
+        let mut ineligible = false;
+        let found = directory.visit_labels(id, |name, value| match name {
+            GROUP_LABEL => match self.symbols.intern(value) {
+                Ok(sym) => {
+                    self.labels.push((SymbolId(0), sym));
+                    true
+                }
+                Err(err) => {
+                    push_err = Some(err);
+                    false
+                }
+            },
+            // Dropping these labels could collapse two inputs in rate().
+            "__type__" | "__unit__" => {
+                ineligible = true;
+                false
+            }
+            _ => true,
+        });
+        if !found {
+            return Err(PushdownError::Codec(
+                "missing rate series definition".into(),
+            ));
+        }
+        if let Some(err) = push_err {
+            return Err(err);
+        }
+        if ineligible {
+            self.refusal = Some(RateReadError::Ineligible);
+            return Err(PushdownError::Eval(EvalError::new(
+                "rate metadata labels require raw evaluation",
+            )));
+        }
+        self.samples.clear();
+        self.samples
+            .extend(self.points.iter().map(|&(timestamp, value)| PromSample {
+                timestamp,
+                start_timestamp: 0,
+                value: SampleValue::Float(value),
+            }));
+        Ok(Some(InternedSeries {
+            labels: &self.labels,
+            samples: &self.samples,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hourwing_promql::pushdown::{ExportedGroupPartial, FloatPartial};
+
+    #[test]
+    fn accepts_just_the_plain_instant_grouped_rate() {
+        let instant = QueryGrid::new(600_000, 600_000, 0, 300_000, 60_000);
+        let expression = parser::parse("sum by (namespace) (rate(requests_total[5m]))").unwrap();
+        let (spec, metric) = classify(&expression, instant).unwrap();
+        assert_eq!(metric, "requests_total");
+        assert_eq!(spec.read_window, 300_000..=600_000);
+        assert!(classify(&expression, instant.with_start_timestamps(true)).is_some());
+        let range = QueryGrid::new(600_000, 660_000, 60_000, 300_000, 60_000);
+        assert!(classify(&expression, range).is_none());
+
+        for raw in [
+            "sum by (namespace) (rate(requests[5m]))",
+            "sum by (namespace) (rate(requests_total[5m] offset 1m))",
+            "sum by (namespace) (rate(requests_total[5m] @ 500))",
+            "sum by (namespace) (rate({__name__=~\"requests_total|errors_total\"}[5m]))",
+            "sum without (namespace) (rate(requests_total[5m]))",
+            "sum by (instance) (rate(requests_total[5m]))",
+            "count by (namespace) (rate(requests_total[5m]))",
+        ] {
+            assert!(
+                classify(&parser::parse(raw).unwrap(), instant).is_none(),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_valid_wire_shapes_with_other_group_labels_or_state_types() {
+        let budget = QueryMemoryBudget::new(PROMQL_PUSHDOWN_BUDGET_BYTES);
+        let mut batch = TabletPartialBatch::empty(PartialAggOp::Sum, 1, false);
+        check_group_payload(&batch).unwrap();
+        batch.exported_symbols = vec!["other".into(), "api".into()];
+        let mut sum = FloatPartial::new();
+        sum.push(1.0);
+        batch.groups.push(ExportedGroupPartial {
+            key_labels: vec![(0, 1)],
+            steps: vec![(0, PartialStepState::FloatAgg(sum))],
+        });
+        let decoded =
+            TabletPartialBatch::decode_bytes_bounded(&batch.encode_bytes(), &budget).unwrap();
+        assert!(check_group_payload(&decoded).is_err());
+
+        batch.agg_op = PartialAggOp::Count;
+        batch.exported_symbols[0] = GROUP_LABEL.to_owned();
+        batch.groups[0].steps[0].1 = PartialStepState::Count(1);
+        let decoded =
+            TabletPartialBatch::decode_bytes_bounded(&batch.encode_bytes(), &budget).unwrap();
+        assert!(check_group_payload(&decoded).is_err());
+    }
+}

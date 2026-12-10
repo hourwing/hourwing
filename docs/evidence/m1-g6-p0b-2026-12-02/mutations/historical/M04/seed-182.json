@@ -1,0 +1,60 @@
+{
+  "build_confirmed": true,
+  "exact": "g6_three_node_seeded_fault_matrix",
+  "exit": 101,
+  "expected_assertions": [
+    "g6_three_node_seeded_fault_matrix"
+  ],
+  "harness_status": "tests_failed",
+  "matrix": {
+    "bytes": 669,
+    "file": "seed-182.raw.json",
+    "first_matched": {
+      "failure": "harness error at step 3 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 182
+    },
+    "harness_errors": 1,
+    "implicit_v1": false,
+    "matched_count": 1,
+    "matched_seed_excerpt": [
+      182
+    ],
+    "operations": 4,
+    "original_reason_matches": 1,
+    "other_seed_failures": 0,
+    "profile": "v1",
+    "seed_start": 182,
+    "seeds": 1,
+    "sha256": "7864bd714037f6907559045ec6270514f4b5f1339eccdda699af8c948a45fed5",
+    "state": "valid",
+    "steps": 20,
+    "violations": 0
+  },
+  "other_failed_tests": [],
+  "output_bytes": 191711,
+  "output_sha256": "40b5fb2df43ee209c1ab751a82b58ca0f4a6f8360fa6fb3c242ec47a59c032db",
+  "panic_lines": {
+    "g6_three_node_seeded_fault_matrix": 1038
+  },
+  "rebuilt": false,
+  "results": {
+    "g6_three_node_seeded_fault_matrix": "FAILED"
+  },
+  "runtime_s": 0.109,
+  "safe_excerpts": {
+    "g6_three_node_seeded_fault_matrix": "0 invariant violations and 1 harness errors over 1 seeds"
+  },
+  "state": "tests_failed",
+  "summary": [
+    [
+      "FAILED",
+      0,
+      1,
+      0,
+      0,
+      8
+    ]
+  ],
+  "target": "g6_seed_matrix",
+  "test_sha256": "90d83e9260fed2a284bc52fd778d92b1a6095a085614845a7074c0128d7074fa"
+}

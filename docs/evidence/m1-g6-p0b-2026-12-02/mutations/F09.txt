@@ -1,0 +1,13 @@
+F09
+source sha256 82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9
+state expected_assertion_red
+mutation g6_review_regressions::rejected_bootstrap_preserves_catalog exit=101 expected_assertion_red
+running 1 test(s)
+test rejected_bootstrap_preserves_catalog ... FAILED
+panic g6_review_regressions.rs:212
+left: (2, 2,
+right: (2, 1,
+same version and member map, rejected bootstrap changed k from 1 to 2
+restored_control g6_review_regressions::rejected_bootstrap_preserves_catalog exit=0 green
+running 1 test(s)
+test rejected_bootstrap_preserves_catalog ... ok

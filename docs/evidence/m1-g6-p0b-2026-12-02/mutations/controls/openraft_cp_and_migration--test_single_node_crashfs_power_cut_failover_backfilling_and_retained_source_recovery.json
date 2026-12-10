@@ -1,0 +1,19 @@
+{
+  "duration_s": 33.143,
+  "exit": 0,
+  "ledger_readback": null,
+  "matched_excerpt": null,
+  "named_result": "ok",
+  "outcome": "green",
+  "panic_at_expected_assertion": false,
+  "ran_one": true,
+  "rebuilt_expected": null,
+  "safe_lines": [
+    "running 1 test(s)",
+    "test test_single_node_crashfs_power_cut_failover_backfilling_and_retained_source_recovery ... ok"
+  ],
+  "stream_bytes": 191143,
+  "stream_sha256": "b1d854383dac018b76bebe7ec08887fd6e817b248a63c7741b6aed5188c6d72f",
+  "target": "openraft_cp_and_migration",
+  "test": "test_single_node_crashfs_power_cut_failover_backfilling_and_retained_source_recovery"
+}

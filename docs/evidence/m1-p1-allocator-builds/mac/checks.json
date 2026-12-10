@@ -1,0 +1,105 @@
+{
+  "mac": {
+    "old_slot": {
+      "original_id": "1970324836974603",
+      "returned_id": "1970324836974604",
+      "old_slot_count": 1,
+      "full_id_equal": false
+    },
+    "tests": [
+      "historical_sample_preserves_the_original_gids",
+      "same_slot_different_local_id_is_not_an_exact_cold_return"
+    ],
+    "passed_stages": [
+      "prepare",
+      "old-slot-false-green",
+      "historical_sample_preserves_the_original_gids",
+      "same_slot_different_local_id_is_not_an_exact_cold_return",
+      "default-services",
+      "default-probe-build",
+      "default-probe-run",
+      "no-default-services",
+      "no-default-probe-build",
+      "no-default-probe-run",
+      "fmt",
+      "clippy-no-default",
+      "workspace-check"
+    ],
+    "probes": {
+      "default": {
+        "os": "macos",
+        "arch": "aarch64",
+        "allocator": "system",
+        "raw_sha256": "5b2e26eb68b0c0f3f5a73712d94d8e9a45732197b8472cde59c373c7dc72fc3f",
+        "churn_windows": 3,
+        "identity_basis": "first_active_full_series_id",
+        "probed_historical_series": 1000,
+        "cold_recovered": 1000,
+        "recovered_exact_series_id": 1000,
+        "cross_window_sample": {
+          "gid": 2049,
+          "original_id": "316096398846066690",
+          "returned_id": "316096398846066690",
+          "cold_recovered": true
+        }
+      },
+      "no-default": {
+        "os": "macos",
+        "arch": "aarch64",
+        "allocator": "system",
+        "raw_sha256": "587e519c1c82355cc861f3492c0f6a9f521fa4aedef7c621a432f49eff91e601",
+        "churn_windows": 3,
+        "identity_basis": "first_active_full_series_id",
+        "probed_historical_series": 1000,
+        "cold_recovered": 1000,
+        "recovered_exact_series_id": 1000,
+        "cross_window_sample": {
+          "gid": 2049,
+          "original_id": "316096398846066690",
+          "returned_id": "316096398846066690",
+          "cold_recovered": true
+        }
+      }
+    }
+  },
+  "workspace": {
+    "passed": 709,
+    "failed": 0,
+    "ignored": 6,
+    "targets": 68,
+    "log_sha256": "d3d86f47efbe9d82695a010eda551a05a5c0067baaa76125fd968266e9e0042f"
+  },
+  "input": {
+    "archive_commit": "0f23097b90ac400d1433d266c20af765e2b2d03c",
+    "delivery_patch_sha256": "50fb44fc34cfff01c83dde1a693d4eb9d8e53ba97edd56dafa8f403a71416f8d",
+    "archive_matches_worktree_on": "all tracked engine files, tools/check.sh and .github/workflows/check.yml including executable bits",
+    "inputs": 415,
+    "input_manifest_sha256": "e399ecc8d8508c178795d2bdf5bc384e9f63b7e72ae764642377c5bc92dc0ebe",
+    "changed_files": {
+      ".github/workflows/check.yml": "85e022f07a1b5d300701502a30069e97c15271442665373514ac9bf7f3d602e9",
+      "engine/Cargo.lock": "47879ba01d2aa2965315f8f2815a2f3de0c3ef6363fd00f8d94054a639d8e7e9",
+      "engine/crates/hourwing-cluster/Cargo.toml": "1dd442696f037ee38715c3b3bd0509d4396afba7037a34c2bdd2163fcde10561",
+      "engine/crates/hourwing-cluster/examples/m1_p1_scale_probe.rs": "facdd414fb4d0e1b0ccea878137d9f5105565ebba9bf884cb983bccb747f15c1",
+      "engine/crates/hourwing-cluster/src/lib.rs": "0891330462e6790158366ee4393e3d896dd4e786d4b823ded713bcfffa23856c",
+      "engine/crates/hourwing/Cargo.toml": "b5ad58db0c733ff0791201c9f4001b1855109364bde768539b11dfba1b5b88c5",
+      "engine/crates/hourwing/src/bin/hourwing_tablet_cluster.rs": "50d127d81ec3b8040bbde48b9e6e34f2436010d5d231e38ee0b8b3a04a586c0c",
+      "engine/crates/hourwing/src/main.rs": "8aef346dd5c79d79f3d4ece2ff213deeade33d7c66185ff5aaaad834a9a3ae64"
+    },
+    "old_probe_sha256": "3dd932b17a8a1876bde2a100bdcbe82f5253107fe4726c83d2b19b46a434791c"
+  },
+  "stage_logs_sha256": {
+    "prepare": "ac20190db36a607d6173f3377a818898a2927557a539de170e03f440847f2708",
+    "old-slot-false-green": "d99c4db7b52e6fd4f6878f01bf8f96d707cc2719d80d6b60d5f4ad4cd7a16281",
+    "historical_sample_preserves_the_original_gids": "87db6cff7a8b70a974610924d022a76a80feda92aa1403bfb113fdfc390d5862",
+    "same_slot_different_local_id_is_not_an_exact_cold_return": "1c301f518d00a75a1661f80b421b97b0afb8cd919a16fb2281e3ce47142e20f8",
+    "default-services": "18044266895c56845278e977c6c2de87439b7b2f05468fb5ad6d63876e284557",
+    "default-probe-build": "94a64e6204de0fa84050df33134b5c36afde3a83fe90c2172f787df3e8402d89",
+    "default-probe-run": "ecdf91c935336a3cee8423ae31874d4e64a46fc32defe6740bcb36661bdd1f8e",
+    "no-default-services": "64bcc87da288877a70d1d28e261dc2199545a9946887769e91943d1d3ee0f4d2",
+    "no-default-probe-build": "ffacb08c26e13d7f2e5775d11f822d9146b629282f6cc4f83f995ea07aef2816",
+    "no-default-probe-run": "3e45d1bac5c0e38dd41f841c9f2e31080928af57efd4d3d4060bd20e0ee80726",
+    "fmt": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "clippy-no-default": "c965a8fb8f93c153490d3f20eda2b2af7c2af3d92dd815c90d06360f298576e2",
+    "workspace-check": "d3d86f47efbe9d82695a010eda551a05a5c0067baaa76125fd968266e9e0042f"
+  }
+}

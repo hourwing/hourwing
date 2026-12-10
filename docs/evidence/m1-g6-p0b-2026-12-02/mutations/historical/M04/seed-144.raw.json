@@ -1,0 +1,35 @@
+{
+  "acked_samples": 3,
+  "attempted_samples": 3,
+  "criterion": "G6-3",
+  "effective_ops": {
+    "cut_leader_link": 1,
+    "promote": 1,
+    "write": 3
+  },
+  "elapsed_seconds": 0.024093583,
+  "failures": [
+    {
+      "failure": "harness error at step 5 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 144
+    }
+  ],
+  "gate": "M1-G6",
+  "harness_errors": 1,
+  "invariant_violations": 0,
+  "max_disk_bytes": 1420,
+  "max_disk_inodes": 9,
+  "noop_ops": {},
+  "ops": {
+    "crash_failover": 1,
+    "cut_leader_link": 1,
+    "promote": 1,
+    "write": 3
+  },
+  "passed": false,
+  "profile": "v1",
+  "rejected_ops": {},
+  "seed_start": 144,
+  "seeds": 1,
+  "steps_per_seed": 20
+}

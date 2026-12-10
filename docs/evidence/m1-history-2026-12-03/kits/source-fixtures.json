@@ -1,0 +1,24 @@
+{
+  "source_fixture": {
+    "worktree_root_and_engine": "matched",
+    "tracked_ignore_rule_and_execute_bit": "preserved",
+    "unstaged_and_staged_deletions": "absent",
+    "directory_replacement_and_nonignored_new": "preserved",
+    "gitignore_negation_and_info_exclude": "matched",
+    "plain_archive_local_files": "preserved",
+    "target_and_git_metadata": "excluded",
+    "file_link_directory_link_fifo": "rejected"
+  },
+  "patch_fixture": {
+    "patches_checked": 11,
+    "pinned_archives": {
+      "tools/history/eight/H6.patch": "16bd9a01b3baf34760e103cd9d612bf8b5cdb16d23af4f331e6bf3315c6482ed",
+      "tools/history/eight/fixed-tests.patch": "b6094b10197d8b39e93edf344b43f9acb451db79edc132b06fa02980f85079c2",
+      "tools/history/engine/fixed-tests.patch": "ae4c9319f8d1b1bb03a6a480348837931793643a2b1f32f06f695b24de51f200",
+      "tools/history/storage/normal-tests.patch": "0c6b192032470f77d4cb806b120d03ebfeaf85b20c7278ac6b85b6452c5b8651"
+    },
+    "full_kit_vanilla_check_exit": 0,
+    "rust_trailing_space_exit": 2,
+    "corrected_rust_exit": 0
+  }
+}

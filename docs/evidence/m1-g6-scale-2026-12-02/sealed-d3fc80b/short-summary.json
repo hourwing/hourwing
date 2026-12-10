@@ -1,0 +1,412 @@
+{
+  "acked_samples": 194330,
+  "attempted_samples": 200552,
+  "harness_errors": 0,
+  "invariant_violations": 0,
+  "max_disk_bytes": 28492,
+  "max_disk_inodes": 55,
+  "operations": {
+    "backfill": {
+      "effective": 1851,
+      "effective_pct": 57.307,
+      "noop": 1379,
+      "noop_pct": 42.693,
+      "rejected": 0,
+      "rejected_pct": 0.0,
+      "selected": 3230
+    },
+    "compact": {
+      "effective": 27068,
+      "effective_pct": 77.887,
+      "noop": 7685,
+      "noop_pct": 22.113,
+      "rejected": 0,
+      "rejected_pct": 0.0,
+      "selected": 34753
+    },
+    "crash_failover": {
+      "effective": 20102,
+      "effective_pct": 100.0,
+      "noop": 0,
+      "noop_pct": 0.0,
+      "rejected": 0,
+      "rejected_pct": 0.0,
+      "selected": 20102
+    },
+    "crash_with_voter": {
+      "effective": 5293,
+      "effective_pct": 100.0,
+      "noop": 0,
+      "noop_pct": 0.0,
+      "rejected": 0,
+      "rejected_pct": 0.0,
+      "selected": 5293
+    },
+    "cut_leader_link": {
+      "effective": 8494,
+      "effective_pct": 100.0,
+      "noop": 0,
+      "noop_pct": 0.0,
+      "rejected": 0,
+      "rejected_pct": 0.0,
+      "selected": 8494
+    },
+    "heal": {
+      "effective": 20920,
+      "effective_pct": 100.0,
+      "noop": 0,
+      "noop_pct": 0.0,
+      "rejected": 0,
+      "rejected_pct": 0.0,
+      "selected": 20920
+    },
+    "isolate_follower": {
+      "effective": 8416,
+      "effective_pct": 100.0,
+      "noop": 0,
+      "noop_pct": 0.0,
+      "rejected": 0,
+      "rejected_pct": 0.0,
+      "selected": 8416
+    },
+    "isolate_leader": {
+      "effective": 11493,
+      "effective_pct": 100.0,
+      "noop": 0,
+      "noop_pct": 0.0,
+      "rejected": 0,
+      "rejected_pct": 0.0,
+      "selected": 11493
+    },
+    "migrate": {
+      "effective": 23482,
+      "effective_pct": 99.894,
+      "noop": 25,
+      "noop_pct": 0.106,
+      "rejected": 0,
+      "rejected_pct": 0.0,
+      "selected": 23507
+    },
+    "promote": {
+      "effective": 9995,
+      "effective_pct": 100.0,
+      "noop": 0,
+      "noop_pct": 0.0,
+      "rejected": 0,
+      "rejected_pct": 0.0,
+      "selected": 9995
+    },
+    "reboot": {
+      "effective": 15103,
+      "effective_pct": 100.0,
+      "noop": 0,
+      "noop_pct": 0.0,
+      "rejected": 0,
+      "rejected_pct": 0.0,
+      "selected": 15103
+    },
+    "reclaim_donors": {
+      "effective": 563,
+      "effective_pct": 100.0,
+      "noop": 0,
+      "noop_pct": 0.0,
+      "rejected": 0,
+      "rejected_pct": 0.0,
+      "selected": 563
+    },
+    "retry_write": {
+      "effective": 31673,
+      "effective_pct": 90.52,
+      "noop": 3317,
+      "noop_pct": 9.48,
+      "rejected": 0,
+      "rejected_pct": 0.0,
+      "selected": 34990
+    },
+    "stale_router_write": {
+      "effective": 17435,
+      "effective_pct": 71.35,
+      "noop": 0,
+      "noop_pct": 0.0,
+      "rejected": 7001,
+      "rejected_pct": 28.65,
+      "selected": 24436
+    },
+    "strong_read": {
+      "effective": 42498,
+      "effective_pct": 90.373,
+      "noop": 4527,
+      "noop_pct": 9.627,
+      "rejected": 0,
+      "rejected_pct": 0.0,
+      "selected": 47025
+    },
+    "write": {
+      "effective": 176116,
+      "effective_pct": 100.0,
+      "noop": 0,
+      "noop_pct": 0.0,
+      "rejected": 0,
+      "rejected_pct": 0.0,
+      "selected": 176116
+    }
+  },
+  "profile": "v2",
+  "receipts": [
+    {
+      "file": "seeds-5300000-5300499.json",
+      "seed_start": 5300000,
+      "seeds": 500,
+      "sha256": "a1661a0fe94f43a956f7a628f660d8725c815803670ce4eae259e5ee43897fb9"
+    },
+    {
+      "file": "seeds-5300500-5300999.json",
+      "seed_start": 5300500,
+      "seeds": 500,
+      "sha256": "07b05537b0529eb433971e9e762f8812c36badffeab5a2503e0df49180f6b12f"
+    },
+    {
+      "file": "seeds-5301000-5301499.json",
+      "seed_start": 5301000,
+      "seeds": 500,
+      "sha256": "8de8c61ceea558d409ee487b9b5c4acf61fde5e38a4675179ed0a84dcad679b0"
+    },
+    {
+      "file": "seeds-5301500-5301999.json",
+      "seed_start": 5301500,
+      "seeds": 500,
+      "sha256": "53e3fc5c891adf2e62528f1a70874aa9b027480b37bc336fff1f43dd200366bd"
+    },
+    {
+      "file": "seeds-5302000-5302499.json",
+      "seed_start": 5302000,
+      "seeds": 500,
+      "sha256": "134efe3e2abed4281e62724eb5664bd153be4f80ce1956624588af0bb8a425f1"
+    },
+    {
+      "file": "seeds-5302500-5302999.json",
+      "seed_start": 5302500,
+      "seeds": 500,
+      "sha256": "7d5c536b1206146821acbd82294359f562329244841eaf482d599555fa355c3c"
+    },
+    {
+      "file": "seeds-5303000-5303499.json",
+      "seed_start": 5303000,
+      "seeds": 500,
+      "sha256": "604ecf318c4a68d86d6716deb266a89dfd931eb1ad779e9c02293b4cf6ba60d6"
+    },
+    {
+      "file": "seeds-5303500-5303999.json",
+      "seed_start": 5303500,
+      "seeds": 500,
+      "sha256": "700c3f17304135085b33d11c472aad867ffb559d95588e28a47aee519185a2ad"
+    },
+    {
+      "file": "seeds-5304000-5304499.json",
+      "seed_start": 5304000,
+      "seeds": 500,
+      "sha256": "8e5c4c9e2968270c005e8944f19abf8dce6a7b18bd6f34f82f25a3ea899754cb"
+    },
+    {
+      "file": "seeds-5304500-5304999.json",
+      "seed_start": 5304500,
+      "seeds": 500,
+      "sha256": "ec53dc9f3f2dba7ac1e1fdf632a17c99c919169b3bafeb062b4032075a65a959"
+    },
+    {
+      "file": "seeds-5305000-5305499.json",
+      "seed_start": 5305000,
+      "seeds": 500,
+      "sha256": "ccf4f7bc2c7adc319b5881efdb2bf1f2e7e95282cea564af7a39e12a633e494c"
+    },
+    {
+      "file": "seeds-5305500-5305999.json",
+      "seed_start": 5305500,
+      "seeds": 500,
+      "sha256": "94856f93403aa945eb7c01569ac054c342251189efbfa82ab64d82e9d5f8adbc"
+    },
+    {
+      "file": "seeds-5306000-5306499.json",
+      "seed_start": 5306000,
+      "seeds": 500,
+      "sha256": "40ee0cd36129ada7d6dcc1d4c985f3b92cd98003e86e9bcef8e4d60e2865d756"
+    },
+    {
+      "file": "seeds-5306500-5306999.json",
+      "seed_start": 5306500,
+      "seeds": 500,
+      "sha256": "5d9a0118478c93d2284b31f19238022e26733ec627480b0248e60e67f43aef93"
+    },
+    {
+      "file": "seeds-5307000-5307499.json",
+      "seed_start": 5307000,
+      "seeds": 500,
+      "sha256": "1ad0713a047bbad99772401ba5a8fd53652e20052fc200f0c57c07c4857fb262"
+    },
+    {
+      "file": "seeds-5307500-5307999.json",
+      "seed_start": 5307500,
+      "seeds": 500,
+      "sha256": "dd54240bc79636a4617f147de8cc01f25052e01e4c535971b4be364a41bad8dc"
+    },
+    {
+      "file": "seeds-5308000-5308499.json",
+      "seed_start": 5308000,
+      "seeds": 500,
+      "sha256": "fd474c1c968445edef99b460c231a2a050471bef2cc664de2693314a069f824c"
+    },
+    {
+      "file": "seeds-5308500-5308999.json",
+      "seed_start": 5308500,
+      "seeds": 500,
+      "sha256": "23800363f37a865c62f2a0f18b1b00111d2cfd4bd914a57b31abbb9bfc751071"
+    },
+    {
+      "file": "seeds-5309000-5309499.json",
+      "seed_start": 5309000,
+      "seeds": 500,
+      "sha256": "79cab8e23d5ae85e28f5bfc50bf595fc70724a03364a27a1b81247c8d75f3885"
+    },
+    {
+      "file": "seeds-5309500-5309999.json",
+      "seed_start": 5309500,
+      "seeds": 500,
+      "sha256": "56ad4b22c33595358cba63396c29f266a1392709c27e9ef5336cde8ed3b986a3"
+    },
+    {
+      "file": "seeds-5310000-5310499.json",
+      "seed_start": 5310000,
+      "seeds": 500,
+      "sha256": "60ad4a023e83a218e7f2f172b4778b1bc1ed232f57ee36ea3d62d690b174fd91"
+    },
+    {
+      "file": "seeds-5310500-5310999.json",
+      "seed_start": 5310500,
+      "seeds": 500,
+      "sha256": "ea4bf8929fa81ce01715e44b1a29dbebc208d07282b810a2ddd00d35e835221f"
+    },
+    {
+      "file": "seeds-5311000-5311499.json",
+      "seed_start": 5311000,
+      "seeds": 500,
+      "sha256": "b0cda8fd7f0a1308407deb5dd6454c86d448d6e6c2ed0ac8e04b8bbe4afff00c"
+    },
+    {
+      "file": "seeds-5311500-5311999.json",
+      "seed_start": 5311500,
+      "seeds": 500,
+      "sha256": "8e92728575a246aca2b6ba07e72b70553ede5f58a220d5fbec9efac4ed30aca6"
+    },
+    {
+      "file": "seeds-5312000-5312499.json",
+      "seed_start": 5312000,
+      "seeds": 500,
+      "sha256": "24c3311f2395318c1130f4d6fc6c955868e827febde0f7e58badf85c4487c13b"
+    },
+    {
+      "file": "seeds-5312500-5312999.json",
+      "seed_start": 5312500,
+      "seeds": 500,
+      "sha256": "9a9ee22738c7343dbbfe7a4a2c085ebd26b7a7b1adee084494d7af367aa86e39"
+    },
+    {
+      "file": "seeds-5313000-5313499.json",
+      "seed_start": 5313000,
+      "seeds": 500,
+      "sha256": "e11a63e89e9ff29f882a0f70afd38f2174b9dcb0e954cc73528ca5461697911b"
+    },
+    {
+      "file": "seeds-5313500-5313999.json",
+      "seed_start": 5313500,
+      "seeds": 500,
+      "sha256": "5f5848e8137ccf18a98e8357c38269354f7d3cc8051641f84ac4da6d68e97fcf"
+    },
+    {
+      "file": "seeds-5314000-5314499.json",
+      "seed_start": 5314000,
+      "seeds": 500,
+      "sha256": "75004f3e87b8bab8d029f45d82923616577bc3ab391b6ae716b1ac720790dec9"
+    },
+    {
+      "file": "seeds-5314500-5314999.json",
+      "seed_start": 5314500,
+      "seeds": 500,
+      "sha256": "079e62f5683b6ed30678d0ed3cca9c3e8852f301c469110cfa2e217712db733c"
+    },
+    {
+      "file": "seeds-5315000-5315499.json",
+      "seed_start": 5315000,
+      "seeds": 500,
+      "sha256": "d8cfe718aab491871bfb95f9ea8f471c7b05fd25ba9ad39bb617295636183ddd"
+    },
+    {
+      "file": "seeds-5315500-5315999.json",
+      "seed_start": 5315500,
+      "seeds": 500,
+      "sha256": "a097d8dbd97c3746460f407a8f0aedd55de3e07220bd44f40459e61193123d93"
+    },
+    {
+      "file": "seeds-5316000-5316499.json",
+      "seed_start": 5316000,
+      "seeds": 500,
+      "sha256": "ffc4a6f64d0b6d9c2d15060c490842d0807040d661aa819a9c7f52bb4e5d4245"
+    },
+    {
+      "file": "seeds-5316500-5316999.json",
+      "seed_start": 5316500,
+      "seeds": 500,
+      "sha256": "f4e7bdc6326df1cf62205c2bac068ae197a10c5a16c9b6d72148dc1f96f3811c"
+    },
+    {
+      "file": "seeds-5317000-5317499.json",
+      "seed_start": 5317000,
+      "seeds": 500,
+      "sha256": "192e9f721de3815e765cf98d21aae03739bbabd0469edc45f6d091f2e3ae85ce"
+    },
+    {
+      "file": "seeds-5317500-5317999.json",
+      "seed_start": 5317500,
+      "seeds": 500,
+      "sha256": "82d889cfcae3fd00680545ae3afc4c6813b1dfcbae60d19e39c2e12eb9951457"
+    },
+    {
+      "file": "seeds-5318000-5318499.json",
+      "seed_start": 5318000,
+      "seeds": 500,
+      "sha256": "e8e9259e0d877f9863479e436b930c77126eda8455db234c7bd14dc978ebd24b"
+    },
+    {
+      "file": "seeds-5318500-5318999.json",
+      "seed_start": 5318500,
+      "seeds": 500,
+      "sha256": "53614039ce37c102980f026b1eb60b0ae4fdca9ac6222e2f1ad997da922d4d44"
+    },
+    {
+      "file": "seeds-5319000-5319499.json",
+      "seed_start": 5319000,
+      "seeds": 500,
+      "sha256": "05361fd588583ff818fa3c54ace2a0352c323f19d10e1bb314ef2342a368307c"
+    },
+    {
+      "file": "seeds-5319500-5319999.json",
+      "seed_start": 5319500,
+      "seeds": 500,
+      "sha256": "982e3bd4c9ad57449bb7cb064b0d5886a89255b8de549d91c318c43eb1efc2c4"
+    },
+    {
+      "file": "seeds-5320000-5320499.json",
+      "seed_start": 5320000,
+      "seeds": 500,
+      "sha256": "0d371cce069e529de4fddcdb2bdc88799b978405ee0829e091c4c11468c71b61"
+    },
+    {
+      "file": "seeds-5320500-5320999.json",
+      "seed_start": 5320500,
+      "seeds": 500,
+      "sha256": "2df7fcb3feced9afa47882891d3e98c2674c90b0d78eddec6fdc8bfebbbe13de"
+    }
+  ],
+  "seed_start": 5300000,
+  "seeds": 21000,
+  "steps_per_seed": 20
+}

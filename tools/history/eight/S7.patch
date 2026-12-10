@@ -1,0 +1,11 @@
+--- a/engine/crates/hourwing-engine/src/appendvec.rs
++++ b/engine/crates/hourwing-engine/src/appendvec.rs
+@@ -175,7 +175,7 @@
+     /// to readers of the returned reference once the reference itself has been published with
+     /// release ordering (e.g. through an AppendVec push or a mutex).
+     pub fn push(&self, b: &[u8]) -> u64 {
+-        assert!(b.len() <= MAX_ITEM);
++        assert!(b.len() < MAX_ITEM);
+         let mut s = self.state.lock();
+         if s.used + b.len() > CHUNK || s.cur.is_null() {
+             let layout = Layout::array::<u8>(CHUNK).unwrap();

@@ -1,0 +1,12 @@
+F07
+source sha256 82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9
+state expected_assertion_red
+mutation p0b_probes::empty_replica_nomination_cannot_report_a_new_primary exit=101 expected_assertion_red
+running 1 test(s)
+test empty_replica_nomination_cannot_report_a_new_primary ... FAILED
+panic p0b_probes.rs:458
+F07 reported=Some(NodeId(3)) catalog_primary=1
+nomination returned success for empty node 3, actual primary stayed 1
+restored_control p0b_probes::empty_replica_nomination_cannot_report_a_new_primary exit=0 green
+running 1 test(s)
+test empty_replica_nomination_cannot_report_a_new_primary ... ok

@@ -1,0 +1,4 @@
+# The frozen Python CSV has RFC 4180 CRLF and a published SHA-256.
+bitmap64-expected.csv -text whitespace=cr-at-eol
+# A single space is the unified-diff context marker for an unchanged blank line.
+bitmap64.patch text eol=lf whitespace=-blank-at-eol

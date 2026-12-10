@@ -1,0 +1,840 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Disk-backed `HWTBL0P1` L0 multi-scope segmented part writer and zero-cross-tenant reader
+//! (Contract Item 7, Spec §5.1 / §5.4 / H4).
+//!
+//! Binary file layout:
+//! ```text
+//! [Scope 0 Data Pages]       sec[0].page_offset  .. +sec[0].page_len
+//! [Scope 0 Section Index]    sec[0].index_offset .. +sec[0].index_len
+//! [Scope 1 Data Pages]       sec[1].page_offset  .. +sec[1].page_len
+//! [Scope 1 Section Index]    sec[1].index_offset .. +sec[1].index_len
+//! ...
+//! [L0 Section Directory]     dir_offset          .. +dir_len
+//! [32B Footer]               file_size - 32      .. file_size
+//!   0..8:   dir_offset: u64 LE
+//!   8..12:  dir_len: u32 LE
+//!   12..16: dir_crc32c: u32 LE
+//!   16..24: L0_PART_MAGIC = b"HWTBL0P1"
+//!   24..28: reserved = 0u32 LE
+//!   28..32: footer_crc32c = crc32c(0..28): u32 LE
+//! ```
+
+use crate::codec::{
+    build_encoded_sample_section, compress_framed_block, decode_origin_seq, decode_samples_page,
+    decode_samples_page_into, decode_series_bitmap, decode_series_time_bounds,
+    decompress_framed_block, encode_origin_seq, encode_series_bitmap, encode_series_time_bounds,
+    upsert_lww, PageIndexEntry,
+};
+use hourwing_encoding::varint::{put_uvarint, put_varint, Reader};
+use hourwing_faultfs::{read_exact_at, write_all_at, File, Fs, Open};
+use hourwing_tablet_contract::coverage::TimeRange;
+use hourwing_tablet_contract::engine::TimedSample;
+use hourwing_tablet_contract::error::{ContractError, Result};
+use hourwing_tablet_contract::format::L0_PART_MAGIC;
+use hourwing_tablet_contract::ids::{OriginSeq, ReadWatermark, ScopeId, SeriesId, TabletId};
+use hourwing_tablet_contract::parts::{
+    L0PartMeta, L0ScopeSection, SeriesIdBitmap, SeriesTimeBounds,
+};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// Fixed byte length of the `HWTBL0P1` trailing footer.
+pub const L0_FOOTER_LEN: usize = 32;
+const L0_FORMAT_VERSION: u32 = 1;
+
+/// Error returned when a windowed query's active series in `[start - lookback, end]` exceeds `max_series_quota` (§5.4 / V2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WindowQueryError {
+    SeriesQuotaExceeded {
+        scope_id: ScopeId,
+        query_window: TimeRange,
+        active_series: usize,
+        max_series_quota: usize,
+    },
+    Contract(ContractError),
+}
+
+impl From<ContractError> for WindowQueryError {
+    fn from(err: ContractError) -> Self {
+        Self::Contract(err)
+    }
+}
+
+impl std::fmt::Display for WindowQueryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SeriesQuotaExceeded {
+                scope_id,
+                query_window,
+                active_series,
+                max_series_quota,
+            } => write!(
+                f,
+                "active series {} in window [{}..={}] for scope {} exceeds max_series_quota {}",
+                active_series,
+                query_window.min_ts,
+                query_window.max_ts,
+                scope_id.0,
+                max_series_quota
+            ),
+            Self::Contract(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for WindowQueryError {}
+
+/// Result of a §5.4 window-pruned query against a part or tablet pool.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowQueryOutcome {
+    /// Count of series with samples overlapping `query_window` (the ONLY series billed against `max_series_quota`).
+    pub active_series_in_window: usize,
+    /// Number of physical part files whose index/data were touched by this query (for V3 verification).
+    pub touched_parts: usize,
+    /// Number of data pages decoded.
+    pub decoded_pages: usize,
+    /// LWW-deduplicated visible samples per active series, sorted by ascending `timestamp_ms`.
+    pub series_samples: BTreeMap<SeriesId, Vec<TimedSample>>,
+}
+
+/// Lightweight per-scope directory entry stored in the shared L0 footer directory (excludes heavy bitmaps/bounds).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct L0SectionSummary {
+    pub scope_id: ScopeId,
+    pub page_offset: u64,
+    pub page_len: u64,
+    pub index_offset: u64,
+    pub index_len: u64,
+    pub section_time_range: TimeRange,
+    pub sample_count: u64,
+    pub min_origin: OriginSeq,
+    pub max_origin: OriginSeq,
+}
+
+impl L0SectionSummary {
+    #[inline]
+    pub const fn is_fully_visible_at(&self, watermark: ReadWatermark) -> bool {
+        self.max_origin.is_visible_at(watermark)
+    }
+}
+
+/// Decoded per-scope isolated index block (`[sec.index_offset .. sec.index_offset + sec.index_len)`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct L0DecodedSectionIndex {
+    pub series_bitmap: SeriesIdBitmap,
+    pub series_time_bounds: Vec<SeriesTimeBounds>,
+    pub pages: Vec<PageIndexEntry>,
+}
+
+fn encode_section_index(
+    bitmap: &SeriesIdBitmap,
+    base_ts: i64,
+    bounds: &[SeriesTimeBounds],
+    pages: &[PageIndexEntry],
+    zstd_level: i32,
+) -> Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    encode_series_bitmap(&mut raw, bitmap)?;
+    encode_series_time_bounds(&mut raw, base_ts, bounds)?;
+    put_uvarint(&mut raw, pages.len() as u64);
+    for p in pages {
+        p.encode(&mut raw);
+    }
+    compress_framed_block(&raw, zstd_level)
+}
+
+fn decode_section_index(
+    framed: &[u8],
+    base_ts: i64,
+    page_len: u64,
+) -> Result<L0DecodedSectionIndex> {
+    let raw = decompress_framed_block(framed)?;
+    let mut r = Reader::new(&raw);
+    let series_bitmap = decode_series_bitmap(&mut r)?;
+    let series_time_bounds = decode_series_time_bounds(&mut r, base_ts)?;
+    if series_bitmap.len() != series_time_bounds.len() as u64 {
+        return Err(ContractError::CorruptFormat(
+            "L0 section series_bitmap len != series_time_bounds len",
+        ));
+    }
+    let page_count = usize::try_from(
+        r.uvarint()
+            .map_err(|_| ContractError::CorruptFormat("L0 section page_count"))?,
+    )
+    .map_err(|_| ContractError::CorruptFormat("L0 section page_count overflow"))?;
+    if page_count == 0 || page_count > (1 << 20) {
+        return Err(ContractError::CorruptFormat(
+            "L0 section page_count out of bounds",
+        ));
+    }
+    let mut pages = Vec::with_capacity(page_count.min(1024));
+    for _ in 0..page_count {
+        let p = PageIndexEntry::decode(&mut r)?;
+        let end = p
+            .rel_offset
+            .checked_add(u64::from(p.byte_len))
+            .ok_or(ContractError::CorruptFormat("L0 page rel_offset overflow"))?;
+        if end > page_len {
+            return Err(ContractError::CorruptFormat(
+                "L0 page entry exceeds section page_len",
+            ));
+        }
+        pages.push(p);
+    }
+    if !r.is_empty() {
+        return Err(ContractError::CorruptFormat(
+            "trailing bytes in L0 section index",
+        ));
+    }
+    Ok(L0DecodedSectionIndex {
+        series_bitmap,
+        series_time_bounds,
+        pages,
+    })
+}
+
+/// Encodes a complete `HWTBL0P1` L0 multi-scope part into memory bytes and returns `(bytes, L0PartMeta)`.
+pub fn encode_l0_part_bytes(
+    part_id: u64,
+    tablet_id: TabletId,
+    scopes: BTreeMap<ScopeId, Vec<TimedSample>>,
+    zstd_level: i32,
+) -> Result<(Vec<u8>, L0PartMeta)> {
+    if !tablet_id.is_valid() || scopes.is_empty() {
+        return Err(ContractError::CrossScopePartViolation(
+            "L0 part requires valid tablet_id and at least one non-empty scope",
+        ));
+    }
+
+    let mut file_bytes = Vec::new();
+    let mut sections = Vec::with_capacity(scopes.len());
+
+    // `BTreeMap<ScopeId, _>` iterates in strictly ascending `ScopeId` order.
+    for (scope_id, samples) in scopes {
+        if samples.is_empty() {
+            return Err(ContractError::CrossScopePartViolation(
+                "L0ScopeSection cannot be empty",
+            ));
+        }
+        let encoded = build_encoded_sample_section(samples, zstd_level)?;
+        let index_bytes = encode_section_index(
+            &encoded.series_bitmap,
+            encoded.time_range.min_ts,
+            &encoded.series_time_bounds,
+            &encoded.page_entries,
+            zstd_level,
+        )?;
+
+        let page_offset = file_bytes.len() as u64;
+        let page_len = encoded.page_bytes.len() as u64;
+        file_bytes.extend_from_slice(&encoded.page_bytes);
+
+        let index_offset = file_bytes.len() as u64;
+        let index_len = index_bytes.len() as u64;
+        file_bytes.extend_from_slice(&index_bytes);
+
+        sections.push(L0ScopeSection {
+            scope_id,
+            page_offset,
+            page_len,
+            index_offset,
+            index_len,
+            series_bitmap: encoded.series_bitmap,
+            series_time_bounds: encoded.series_time_bounds,
+            section_time_range: encoded.time_range,
+            sample_count: encoded.sample_count,
+            min_origin: encoded.min_origin,
+            max_origin: encoded.max_origin,
+        });
+    }
+
+    let meta = L0PartMeta::new(part_id, tablet_id, sections)?;
+
+    // Encode lightweight section directory after all isolated scope spans.
+    let dir_offset = file_bytes.len() as u64;
+    let mut dir_buf = Vec::new();
+    dir_buf.extend_from_slice(&L0_FORMAT_VERSION.to_le_bytes());
+    put_uvarint(&mut dir_buf, part_id);
+    put_uvarint(&mut dir_buf, tablet_id.0);
+    put_uvarint(&mut dir_buf, meta.sections.len() as u64);
+    for sec in &meta.sections {
+        put_uvarint(&mut dir_buf, u64::from(sec.scope_id.0));
+        put_uvarint(&mut dir_buf, sec.page_offset);
+        put_uvarint(&mut dir_buf, sec.page_len);
+        put_uvarint(&mut dir_buf, sec.index_offset);
+        put_uvarint(&mut dir_buf, sec.index_len);
+        put_varint(&mut dir_buf, sec.section_time_range.min_ts);
+        put_varint(&mut dir_buf, sec.section_time_range.max_ts);
+        put_uvarint(&mut dir_buf, sec.sample_count);
+        encode_origin_seq(&mut dir_buf, sec.min_origin);
+        encode_origin_seq(&mut dir_buf, sec.max_origin);
+    }
+
+    let dir_len = u32::try_from(dir_buf.len())
+        .map_err(|_| ContractError::InvalidArgument("L0 directory exceeds u32"))?;
+    let dir_crc = crc32c::crc32c(&dir_buf);
+    file_bytes.extend_from_slice(&dir_buf);
+
+    let mut footer = [0u8; L0_FOOTER_LEN];
+    footer[0..8].copy_from_slice(&dir_offset.to_le_bytes());
+    footer[8..12].copy_from_slice(&dir_len.to_le_bytes());
+    footer[12..16].copy_from_slice(&dir_crc.to_le_bytes());
+    footer[16..24].copy_from_slice(L0_PART_MAGIC);
+    footer[24..28].copy_from_slice(&0u32.to_le_bytes());
+    let footer_crc = crc32c::crc32c(&footer[0..28]);
+    footer[28..32].copy_from_slice(&footer_crc.to_le_bytes());
+    file_bytes.extend_from_slice(&footer);
+
+    Ok((file_bytes, meta))
+}
+
+/// Writes and durably `sync_all`s a new `HWTBL0P1` L0 multi-scope part file at `path`.
+pub fn write_l0_part_file<F: Fs>(
+    fs: &F,
+    path: &Path,
+    part_id: u64,
+    tablet_id: TabletId,
+    scopes: BTreeMap<ScopeId, Vec<TimedSample>>,
+    zstd_level: i32,
+) -> Result<L0PartMeta> {
+    let (bytes, meta) = encode_l0_part_bytes(part_id, tablet_id, scopes, zstd_level)?;
+    let file = fs
+        .open(path, Open::NEW)
+        .map_err(|e| ContractError::StorageIo(format!("open L0 part {}: {e}", path.display())))?;
+    write_all_at(&file, &bytes, 0)
+        .map_err(|e| ContractError::StorageIo(format!("write L0 part {}: {e}", path.display())))?;
+    file.sync_all()
+        .map_err(|e| ContractError::StorageIo(format!("sync L0 part {}: {e}", path.display())))?;
+    Ok(meta)
+}
+
+/// Zero-cross-tenant reader for an immutable `HWTBL0P1` L0 part file.
+///
+/// `open` reads ONLY the 32-byte footer and the trailing section directory, touching **0 bytes**
+/// of any `ScopeId`'s `[index_offset..+index_len)` or `[page_offset..+page_len)`.
+pub struct L0PartReader<Fl: File> {
+    file: Fl,
+    file_size: u64,
+    part_id: u64,
+    tablet_id: TabletId,
+    sections: Vec<L0SectionSummary>,
+}
+
+impl<Fl: File> L0PartReader<Fl> {
+    pub fn open(file: Fl) -> Result<Self> {
+        let file_size = file
+            .metadata()
+            .map_err(|e| ContractError::StorageIo(format!("stat L0 part: {e}")))?
+            .len;
+        if file_size < L0_FOOTER_LEN as u64 {
+            return Err(ContractError::CorruptFormat(
+                "L0 part shorter than 32B footer",
+            ));
+        }
+
+        let mut footer = [0u8; L0_FOOTER_LEN];
+        read_exact_at(&file, &mut footer, file_size - L0_FOOTER_LEN as u64)
+            .map_err(|e| ContractError::StorageIo(format!("read L0 footer: {e}")))?;
+
+        if &footer[16..24] != L0_PART_MAGIC {
+            return Err(ContractError::CorruptFormat("L0 footer magic != HWTBL0P1"));
+        }
+        if footer[24..28] != [0u8; 4] {
+            return Err(ContractError::CorruptFormat(
+                "non-zero reserved bytes in L0 footer",
+            ));
+        }
+        let expected_footer_crc =
+            u32::from_le_bytes([footer[28], footer[29], footer[30], footer[31]]);
+        if crc32c::crc32c(&footer[0..28]) != expected_footer_crc {
+            return Err(ContractError::CorruptFormat("L0 footer CRC32C mismatch"));
+        }
+
+        let dir_offset = u64::from_le_bytes([
+            footer[0], footer[1], footer[2], footer[3], footer[4], footer[5], footer[6], footer[7],
+        ]);
+        let dir_len = u32::from_le_bytes([footer[8], footer[9], footer[10], footer[11]]) as usize;
+        let expected_dir_crc = u32::from_le_bytes([footer[12], footer[13], footer[14], footer[15]]);
+
+        if dir_offset.checked_add(dir_len as u64) != file_size.checked_sub(L0_FOOTER_LEN as u64) {
+            return Err(ContractError::CorruptFormat(
+                "L0 section directory offset/len out of range",
+            ));
+        }
+
+        let mut dir_buf = vec![0u8; dir_len];
+        read_exact_at(&file, &mut dir_buf, dir_offset)
+            .map_err(|e| ContractError::StorageIo(format!("read L0 directory: {e}")))?;
+        if crc32c::crc32c(&dir_buf) != expected_dir_crc {
+            return Err(ContractError::CorruptFormat(
+                "L0 section directory CRC32C mismatch",
+            ));
+        }
+
+        let mut r = Reader::new(&dir_buf);
+        let version = r
+            .u32_le()
+            .map_err(|_| ContractError::CorruptFormat("L0 directory version"))?;
+        if version != L0_FORMAT_VERSION {
+            return Err(ContractError::CorruptFormat(
+                "unsupported L0 format version",
+            ));
+        }
+        let part_id = r
+            .uvarint()
+            .map_err(|_| ContractError::CorruptFormat("L0 directory part_id"))?;
+        let tablet_id = TabletId(
+            r.uvarint()
+                .map_err(|_| ContractError::CorruptFormat("L0 directory tablet_id"))?,
+        );
+        if !tablet_id.is_valid() {
+            return Err(ContractError::CrossScopePartViolation(
+                "invalid tablet_id in L0 directory",
+            ));
+        }
+        let section_count = usize::try_from(
+            r.uvarint()
+                .map_err(|_| ContractError::CorruptFormat("L0 directory section_count"))?,
+        )
+        .map_err(|_| ContractError::CorruptFormat("L0 directory section_count overflow"))?;
+        if section_count == 0 || section_count > (1 << 16) {
+            return Err(ContractError::CrossScopePartViolation(
+                "L0 part requires at least one section",
+            ));
+        }
+
+        let mut sections: Vec<L0SectionSummary> = Vec::with_capacity(section_count.min(256));
+        let mut spans: Vec<(u64, u64)> = Vec::with_capacity(section_count * 2);
+        for i in 0..section_count {
+            let scope_raw = u32::try_from(
+                r.uvarint()
+                    .map_err(|_| ContractError::CorruptFormat("L0 sec scope_id"))?,
+            )
+            .map_err(|_| ContractError::CorruptFormat("L0 sec scope_id overflow"))?;
+            let scope_id = ScopeId(scope_raw);
+            if i > 0 && sections[i - 1].scope_id >= scope_id {
+                return Err(ContractError::CrossScopePartViolation(
+                    "L0 directory sections not strictly ascending by scope_id",
+                ));
+            }
+            let page_offset = r
+                .uvarint()
+                .map_err(|_| ContractError::CorruptFormat("L0 sec page_offset"))?;
+            let page_len = r
+                .uvarint()
+                .map_err(|_| ContractError::CorruptFormat("L0 sec page_len"))?;
+            let index_offset = r
+                .uvarint()
+                .map_err(|_| ContractError::CorruptFormat("L0 sec index_offset"))?;
+            let index_len = r
+                .uvarint()
+                .map_err(|_| ContractError::CorruptFormat("L0 sec index_len"))?;
+            let min_ts = r
+                .varint()
+                .map_err(|_| ContractError::CorruptFormat("L0 sec min_ts"))?;
+            let max_ts = r
+                .varint()
+                .map_err(|_| ContractError::CorruptFormat("L0 sec max_ts"))?;
+            let section_time_range = TimeRange::inclusive(min_ts, max_ts)?;
+            let sample_count = r
+                .uvarint()
+                .map_err(|_| ContractError::CorruptFormat("L0 sec sample_count"))?;
+            let min_origin = decode_origin_seq(&mut r)?;
+            let max_origin = decode_origin_seq(&mut r)?;
+
+            if page_len == 0 || index_len == 0 || sample_count == 0 {
+                return Err(ContractError::CrossScopePartViolation(
+                    "L0 section must have non-zero pages, index, and samples",
+                ));
+            }
+            if min_origin > max_origin {
+                return Err(ContractError::CorruptFormat(
+                    "L0 section min_origin > max_origin",
+                ));
+            }
+            let page_end = page_offset
+                .checked_add(page_len)
+                .ok_or(ContractError::CorruptFormat("L0 page_end overflow"))?;
+            let index_end = index_offset
+                .checked_add(index_len)
+                .ok_or(ContractError::CorruptFormat("L0 index_end overflow"))?;
+            if page_end > dir_offset || index_end > dir_offset {
+                return Err(ContractError::CorruptFormat(
+                    "L0 section byte span intrudes into directory/footer",
+                ));
+            }
+            spans.push((page_offset, page_end));
+            spans.push((index_offset, index_end));
+
+            sections.push(L0SectionSummary {
+                scope_id,
+                page_offset,
+                page_len,
+                index_offset,
+                index_len,
+                section_time_range,
+                sample_count,
+                min_origin,
+                max_origin,
+            });
+        }
+        if !r.is_empty() {
+            return Err(ContractError::CorruptFormat(
+                "trailing bytes in L0 section directory",
+            ));
+        }
+
+        spans.sort_unstable_by_key(|&(s, _)| s);
+        for pair in spans.windows(2) {
+            if pair[0].1 > pair[1].0 {
+                return Err(ContractError::CrossScopePartViolation(
+                    "L0 section byte ranges overlap",
+                ));
+            }
+        }
+
+        Ok(Self {
+            file,
+            file_size,
+            part_id,
+            tablet_id,
+            sections,
+        })
+    }
+
+    #[inline]
+    pub const fn part_id(&self) -> u64 {
+        self.part_id
+    }
+
+    #[inline]
+    pub const fn tablet_id(&self) -> TabletId {
+        self.tablet_id
+    }
+
+    #[inline]
+    pub const fn file_size(&self) -> u64 {
+        self.file_size
+    }
+
+    #[inline]
+    pub fn section_summaries(&self) -> &[L0SectionSummary] {
+        &self.sections
+    }
+
+    pub fn summary_for_scope(&self, scope_id: ScopeId) -> Option<&L0SectionSummary> {
+        self.sections
+            .binary_search_by_key(&scope_id, |s| s.scope_id)
+            .ok()
+            .map(|idx| &self.sections[idx])
+    }
+
+    /// Reads ONLY `scope_id`'s isolated section index `[index_offset .. +index_len)`.
+    pub fn read_section_index(&self, scope_id: ScopeId) -> Result<Option<L0DecodedSectionIndex>> {
+        let Some(sec) = self.summary_for_scope(scope_id) else {
+            return Ok(None);
+        };
+        let len = usize::try_from(sec.index_len)
+            .map_err(|_| ContractError::CorruptFormat("L0 index_len overflow"))?;
+        let mut buf = vec![0u8; len];
+        read_exact_at(&self.file, &mut buf, sec.index_offset)
+            .map_err(|e| ContractError::StorageIo(format!("read L0 section index: {e}")))?;
+        let decoded = decode_section_index(&buf, sec.section_time_range.min_ts, sec.page_len)?;
+        Ok(Some(decoded))
+    }
+
+    pub(crate) fn read_page(
+        &self,
+        sec: &L0SectionSummary,
+        page: &PageIndexEntry,
+        scratch: &mut Vec<u8>,
+    ) -> Result<Vec<TimedSample>> {
+        let abs_offset = sec
+            .page_offset
+            .checked_add(page.rel_offset)
+            .ok_or(ContractError::CorruptFormat("L0 page abs_offset overflow"))?;
+        scratch.resize(page.byte_len as usize, 0);
+        read_exact_at(&self.file, scratch, abs_offset)
+            .map_err(|e| ContractError::StorageIo(format!("read L0 data page: {e}")))?;
+        decode_samples_page(page, scratch)
+    }
+
+    fn read_page_into(
+        &self,
+        sec: &L0SectionSummary,
+        page: &PageIndexEntry,
+        scratch: &mut Vec<u8>,
+        raw_buf: &mut Vec<u8>,
+        out: &mut Vec<TimedSample>,
+    ) -> Result<()> {
+        let abs_offset = sec
+            .page_offset
+            .checked_add(page.rel_offset)
+            .ok_or(ContractError::CorruptFormat("L0 page abs_offset overflow"))?;
+        scratch.resize(page.byte_len as usize, 0);
+        read_exact_at(&self.file, scratch, abs_offset)
+            .map_err(|e| ContractError::StorageIo(format!("read L0 data page: {e}")))?;
+        decode_samples_page_into(page, scratch, raw_buf, out)
+    }
+
+    /// Reconstructs and validates the full [`L0PartMeta`] (used for full part verification or compaction).
+    pub fn read_full_meta(&self) -> Result<L0PartMeta> {
+        let mut full_sections = Vec::with_capacity(self.sections.len());
+        for sec in &self.sections {
+            let idx = self
+                .read_section_index(sec.scope_id)?
+                .ok_or(ContractError::CorruptFormat("missing L0 section index"))?;
+            full_sections.push(L0ScopeSection {
+                scope_id: sec.scope_id,
+                page_offset: sec.page_offset,
+                page_len: sec.page_len,
+                index_offset: sec.index_offset,
+                index_len: sec.index_len,
+                series_bitmap: idx.series_bitmap,
+                series_time_bounds: idx.series_time_bounds,
+                section_time_range: sec.section_time_range,
+                sample_count: sec.sample_count,
+                min_origin: sec.min_origin,
+                max_origin: sec.max_origin,
+            });
+        }
+        L0PartMeta::new(self.part_id, self.tablet_id, full_sections)
+    }
+
+    /// Reads ALL raw [`TimedSample`] rows belonging to `scope_id` (used by `L0 -> L1` split),
+    /// touching 0 bytes of any other scope's index or data pages.
+    pub fn read_all_scope_samples(&self, scope_id: ScopeId) -> Result<Vec<TimedSample>> {
+        let Some(&sec) = self.summary_for_scope(scope_id) else {
+            return Ok(Vec::new());
+        };
+        let Some(idx) = self.read_section_index(scope_id)? else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::with_capacity(sec.sample_count as usize);
+        let mut scratch = Vec::new();
+        let mut raw_buf = Vec::new();
+        for page in &idx.pages {
+            self.read_page_into(&sec, page, &mut scratch, &mut raw_buf, &mut out)?;
+        }
+        if out.len() as u64 != sec.sample_count {
+            return Err(ContractError::CorruptFormat(
+                "L0 decoded sample count mismatches section header",
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Queries a single `(scope_id, series_id, range)` at `watermark`, touching ONLY `scope_id`'s
+    /// index and matching pages.
+    pub fn query_scope_series(
+        &self,
+        scope_id: ScopeId,
+        series_id: SeriesId,
+        watermark: ReadWatermark,
+        range: TimeRange,
+    ) -> Result<Vec<TimedSample>> {
+        let Some(&sec) = self.summary_for_scope(scope_id) else {
+            return Ok(Vec::new());
+        };
+        if sec.section_time_range.intersect(range).is_none() {
+            return Ok(Vec::new());
+        }
+        let Some(idx) = self.read_section_index(scope_id)? else {
+            return Ok(Vec::new());
+        };
+        self.query_indexed_series(&sec, &idx, series_id, watermark, range)
+    }
+
+    pub(crate) fn query_indexed_series(
+        &self,
+        sec: &L0SectionSummary,
+        idx: &L0DecodedSectionIndex,
+        series_id: SeriesId,
+        watermark: ReadWatermark,
+        range: TimeRange,
+    ) -> Result<Vec<TimedSample>> {
+        if sec.section_time_range.intersect(range).is_none() {
+            return Ok(Vec::new());
+        }
+        if !idx.series_bitmap.contains(series_id) {
+            return Ok(Vec::new());
+        }
+        if let Ok(pos) = idx
+            .series_time_bounds
+            .binary_search_by_key(&series_id, |b| b.series_id)
+        {
+            if idx.series_time_bounds[pos]
+                .time_range
+                .intersect(range)
+                .is_none()
+            {
+                return Ok(Vec::new());
+            }
+        }
+
+        let whole_sec_visible = sec.is_fully_visible_at(watermark);
+        let mut lww: BTreeMap<(SeriesId, i64), TimedSample> = BTreeMap::new();
+        let mut scratch = Vec::new();
+
+        for page in &idx.pages {
+            if !page.contains_sid(series_id) || !page.overlaps_time(range) {
+                continue;
+            }
+            let page_visible = whole_sec_visible || page.is_fully_visible_at(watermark);
+            let rows = self.read_page(sec, page, &mut scratch)?;
+            for s in rows {
+                if s.series_id == series_id
+                    && s.timestamp_ms >= range.min_ts
+                    && s.timestamp_ms <= range.max_ts
+                    && (page_visible || s.origin.is_visible_at(watermark))
+                {
+                    upsert_lww(&mut lww, s);
+                }
+            }
+        }
+
+        Ok(lww.into_values().collect())
+    }
+
+    /// Executes a §5.4 window-pruned query for `(scope_id, watermark, query_window)` with `max_series_quota`.
+    ///
+    /// Guarantees:
+    /// 1. **Zero cross-tenant reads**: bytes read from other `ScopeId`s' index & data pages are strictly `0`.
+    /// 2. **O(1) whole-section visibility fast path**: skips per-row `OriginSeq` checks when `sec.is_fully_visible_at(watermark)`.
+    /// 3. **Intra-part `[min_ts, max_ts]` quota pruning**: only series overlapping `query_window` count toward `max_series_quota`.
+    pub fn query_scope_window(
+        &self,
+        scope_id: ScopeId,
+        watermark: ReadWatermark,
+        query_window: TimeRange,
+        max_series_quota: usize,
+    ) -> std::result::Result<WindowQueryOutcome, WindowQueryError> {
+        let Some(&sec) = self.summary_for_scope(scope_id) else {
+            return Ok(WindowQueryOutcome {
+                active_series_in_window: 0,
+                touched_parts: 0,
+                decoded_pages: 0,
+                series_samples: BTreeMap::new(),
+            });
+        };
+        if sec.section_time_range.intersect(query_window).is_none() {
+            return Ok(WindowQueryOutcome {
+                active_series_in_window: 0,
+                touched_parts: 0,
+                decoded_pages: 0,
+                series_samples: BTreeMap::new(),
+            });
+        }
+
+        let idx = self
+            .read_section_index(scope_id)?
+            .ok_or(ContractError::CorruptFormat("missing L0 section index"))?;
+
+        let candidate_sids: Vec<SeriesId> = idx
+            .series_time_bounds
+            .iter()
+            .filter(|b| b.time_range.intersect(query_window).is_some())
+            .map(|b| b.series_id)
+            .collect();
+
+        if candidate_sids.is_empty() {
+            return Ok(WindowQueryOutcome {
+                active_series_in_window: 0,
+                touched_parts: 1,
+                decoded_pages: 0,
+                series_samples: BTreeMap::new(),
+            });
+        }
+
+        let whole_sec_visible = sec.is_fully_visible_at(watermark);
+        let mut lww: BTreeMap<(SeriesId, i64), TimedSample> = BTreeMap::new();
+        let mut active_sids = roaring::RoaringTreemap::new();
+        let mut scratch = Vec::new();
+        let mut decoded_pages = 0usize;
+
+        for page in &idx.pages {
+            if !page.overlaps_time(query_window) {
+                continue;
+            }
+            let pos = candidate_sids.partition_point(|&sid| sid < page.first_sid);
+            if pos >= candidate_sids.len() || candidate_sids[pos] > page.last_sid {
+                continue;
+            }
+
+            decoded_pages += 1;
+            let page_visible = whole_sec_visible || page.is_fully_visible_at(watermark);
+            let rows = self.read_page(&sec, page, &mut scratch)?;
+            for s in rows {
+                if s.timestamp_ms >= query_window.min_ts
+                    && s.timestamp_ms <= query_window.max_ts
+                    && (page_visible || s.origin.is_visible_at(watermark))
+                    && candidate_sids.binary_search(&s.series_id).is_ok()
+                {
+                    active_sids.insert(s.series_id.0);
+                    if active_sids.len() as usize > max_series_quota {
+                        return Err(WindowQueryError::SeriesQuotaExceeded {
+                            scope_id,
+                            query_window,
+                            active_series: active_sids.len() as usize,
+                            max_series_quota,
+                        });
+                    }
+                    upsert_lww(&mut lww, s);
+                }
+            }
+        }
+
+        let mut series_samples: BTreeMap<SeriesId, Vec<TimedSample>> = BTreeMap::new();
+        for ((sid, _), sample) in lww {
+            series_samples.entry(sid).or_default().push(sample);
+        }
+        let active_series = series_samples.len();
+
+        Ok(WindowQueryOutcome {
+            active_series_in_window: active_series,
+            touched_parts: 1,
+            decoded_pages,
+            series_samples,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hourwing_faultfs::CrashFs;
+    use hourwing_tablet_contract::ids::{Epoch, SlotId, TabletSeq};
+    use hourwing_tablet_contract::SampleValue;
+
+    #[test]
+    fn l0_part_rejects_empty_scopes_and_corrupt_footer_or_directory() {
+        assert!(encode_l0_part_bytes(1, TabletId(1), BTreeMap::new(), 1).is_err());
+
+        let fs = CrashFs::new();
+        let path = Path::new("/bad-l0.part");
+        let sid = SeriesId::encode(SlotId(1), 1).expect("sid");
+        let mut scopes = BTreeMap::new();
+        scopes.insert(
+            ScopeId(2),
+            vec![TimedSample {
+                series_id: sid,
+                timestamp_ms: 100,
+                start_timestamp_ms: 0,
+                value: SampleValue::Float(1.0),
+                origin: OriginSeq::new(Epoch(1), TabletSeq(1), 0),
+            }],
+        );
+        let (mut bytes, meta) = encode_l0_part_bytes(1, TabletId(1), scopes, 1).expect("encode");
+        assert_eq!(meta.part_id, 1);
+
+        // Corrupt directory CRC
+        let dir_pos = bytes.len() - L0_FOOTER_LEN - 2;
+        bytes[dir_pos] ^= 0x80;
+        let f = fs.open(path, Open::NEW).expect("open");
+        write_all_at(&f, &bytes, 0).expect("write");
+        assert!(matches!(
+            L0PartReader::open(fs.open(path, Open::READ).expect("r")),
+            Err(ContractError::CorruptFormat(_))
+        ));
+    }
+}

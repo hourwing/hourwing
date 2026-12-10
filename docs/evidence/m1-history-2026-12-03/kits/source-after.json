@@ -1,0 +1,18 @@
+{
+  "command": "python3 -B tools/history/storage/matrix.py check --source .",
+  "cwd": "product worktree root",
+  "head": "7bcfe95e192d493f24d0ac990a44ade624ef3840",
+  "source_sha256": "d4942ebe1cf0ba1c2ae67eb8d6787516df063058636553e3dc088c781f0d1486",
+  "prepared_sha256": "d4942ebe1cf0ba1c2ae67eb8d6787516df063058636553e3dc088c781f0d1486",
+  "compared_to": "installed-final.json",
+  "compared_receipt_sha256": "7e3e37049ff1c3322ff6c08df3b1b95fc3e8dce5aa98d077e278c088156a9e95",
+  "rows": 14,
+  "exact_tests": 15,
+  "all_files_and_row_proofs_identical": true,
+  "fixtures": {
+    "normal_patch": "installed",
+    "p1_valid_rw2_series_is_counted_after_append": "installed",
+    "p1_known_fields_decode_one_standard_sample": "installed"
+  },
+  "candidate_py_sha256": "e4aa0b00e5dec1fa14e6fda822143714d3139cef178aa5ab85f10c2b6dfae9cf"
+}

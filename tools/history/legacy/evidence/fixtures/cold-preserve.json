@@ -1,0 +1,256 @@
+{
+  "boundary": "封存包中的 cold 入口在固定布局异常处停止，实测异常前已有归档和清单；另验目录及成员字节。启动与磁盘身份为固定输入。",
+  "case": "cold-preserve",
+  "category": "已修·夹具",
+  "historical_test": {
+    "commit": "da217e3a2f532048229e82c6513b167e1f4f7fe2",
+    "path": "engine/bench/powerloss/test_cold_replay.py",
+    "sha256": "5a9ac1ef8da7cf2cf14b2e87bd92ae95cb001595c9c7e6cff6db85dc8f124a97",
+    "symbol": "test_round_trip_empty_directory_bad_header_and_changed_archive"
+  },
+  "id": "cold-preserve",
+  "ledger_sha256": "fb758cd7cedc52192c0e6f675ba1a5a9a021602239235bca7dd5ed5d977879f4",
+  "method": "历史 Python 函数及原用例",
+  "original": {
+    "commit": "da217e3a2f532048229e82c6513b167e1f4f7fe2",
+    "path": "tools/powerloss/cold_replay.py",
+    "sha256": "e7adb5a1e4ddb0dfb803d9f54efa4224063de855122e812361ab50db8ca37334",
+    "symbol": "preserve"
+  },
+  "phases": [
+    {
+      "checks": {
+        "archive_published_before_failed_layout": true,
+        "archive_round_trip": {
+          "archive": "cold-store.tar.gz",
+          "archive_sha256": "5a1b3b3a551430b6ace73b6c46dac51b911dee1d1480870d5f63a64e8c610ea0",
+          "manifest": "cold-disk.json",
+          "manifest_sha256": "9557900fbd06b936f406fadc875636acc4fc442d75a8f282c5e8956e0847cb3e"
+        },
+        "empty_directory_restored": true,
+        "injected_layout_stopped_witness": [
+          1,
+          "fixed layout stop",
+          0
+        ],
+        "layout_after_seal": "unreadable",
+        "rechecked_archive": {
+          "archive": "cold-store.tar.gz",
+          "archive_sha256": "5a1b3b3a551430b6ace73b6c46dac51b911dee1d1480870d5f63a64e8c610ea0",
+          "manifest": "cold-disk.json",
+          "manifest_sha256": "9557900fbd06b936f406fadc875636acc4fc442d75a8f282c5e8956e0847cb3e"
+        },
+        "restored_sha_0000000000000001.wal": "109806d45a88e9d56a748fb592699f585674613e0f1c15ef27a7a401492900e0",
+        "restored_sha_MANIFEST": "05b3abf2579a5eb66403cd78be557fd860633a1fe2103c7642030defe32c657f",
+        "sealed_digest_rejects_same_size_change": true,
+        "witness_order": [
+          "preserve",
+          "inspect",
+          "layout"
+        ]
+      },
+      "exit": 0,
+      "historical_unit_methods": [
+        "SnapshotChecks.test_round_trip_empty_directory_bad_header_and_changed_archive"
+      ],
+      "inputs": {
+        "da217e3:bench/scale-oracle/reconcile.py": "a604721ecb405ffea745c0a43cbe2c8e4954b04c0d9f95e34e0ae839f64740aa",
+        "da217e3:engine/bench/powerloss/test_cold_replay.py": "5a9ac1ef8da7cf2cf14b2e87bd92ae95cb001595c9c7e6cff6db85dc8f124a97",
+        "da217e3:tools/powerloss/cold_replay.py": "e7adb5a1e4ddb0dfb803d9f54efa4224063de855122e812361ab50db8ca37334",
+        "inputs/cold/binding.json": "efb1ff45018d027e4634c932e04753ce68768202adec4e20a41e483ba2cad4b9",
+        "inputs/cold/witness_cold.txt": "38f2b68b1c5d8924605a0b8799c8bedbea26d6c6ff44e76608106e6c45723a9c"
+      },
+      "metrics": {
+        "archive_bytes": 295,
+        "archive_sha256": "5a1b3b3a551430b6ace73b6c46dac51b911dee1d1480870d5f63a64e8c610ea0",
+        "files": 2,
+        "members": 5,
+        "modified_sha256": "76209c59a7ca69cf2dea2195ca8f6c11cdad93737fb5adbabcb777dd86ccdff2",
+        "precheck_exit": 1,
+        "precheck_order": [
+          "preserve",
+          "inspect",
+          "layout"
+        ],
+        "same_size_change_rejected": 1,
+        "seal_at_precheck": 1,
+        "witness_original_sha256": "62c6a68292e8eca947b78651ebc369c45d035787322fff5fb9f1ee3a3d99d095"
+      },
+      "mode": "clean",
+      "overlay": [],
+      "status": "GREEN"
+    },
+    {
+      "actual": false,
+      "assertion": "archive_published_before_failed_layout",
+      "checks": {
+        "archive_published_before_failed_layout": false,
+        "injected_layout_stopped_witness": [
+          1,
+          "fixed layout stop",
+          0
+        ]
+      },
+      "control": "在首次封存前重新引入布局预检，观察失败边界上是否已留证",
+      "exit": 1,
+      "expected": true,
+      "expected_assertion": "archive_published_before_failed_layout",
+      "historical_unit_methods": [],
+      "inputs": {
+        "da217e3:bench/scale-oracle/reconcile.py": "a604721ecb405ffea745c0a43cbe2c8e4954b04c0d9f95e34e0ae839f64740aa",
+        "da217e3:engine/bench/powerloss/test_cold_replay.py": "5a9ac1ef8da7cf2cf14b2e87bd92ae95cb001595c9c7e6cff6db85dc8f124a97",
+        "da217e3:tools/powerloss/cold_replay.py": "e7adb5a1e4ddb0dfb803d9f54efa4224063de855122e812361ab50db8ca37334",
+        "inputs/cold/binding.json": "efb1ff45018d027e4634c932e04753ce68768202adec4e20a41e483ba2cad4b9",
+        "inputs/cold/witness_cold.txt": "38f2b68b1c5d8924605a0b8799c8bedbea26d6c6ff44e76608106e6c45723a9c"
+      },
+      "matched": true,
+      "metrics": {
+        "precheck_exit": 1,
+        "precheck_order": [
+          "layout"
+        ],
+        "seal_at_precheck": 0,
+        "witness_original_sha256": "62c6a68292e8eca947b78651ebc369c45d035787322fff5fb9f1ee3a3d99d095"
+      },
+      "mode": "ordering",
+      "overlay": [
+        {
+          "after_sha256": "429630f36b3c3f27a681f1f5b139a73335e47e4d1153f1f08d375a238ea8cf39",
+          "before_sha256": "38f2b68b1c5d8924605a0b8799c8bedbea26d6c6ff44e76608106e6c45723a9c"
+        }
+      ],
+      "status": "RED"
+    },
+    {
+      "actual": false,
+      "assertion": "sealed_digest_rejects_same_size_change",
+      "checks": {
+        "archive_published_before_failed_layout": true,
+        "archive_round_trip": {
+          "archive": "cold-store.tar.gz",
+          "archive_sha256": "5a1b3b3a551430b6ace73b6c46dac51b911dee1d1480870d5f63a64e8c610ea0",
+          "manifest": "cold-disk.json",
+          "manifest_sha256": "9557900fbd06b936f406fadc875636acc4fc442d75a8f282c5e8956e0847cb3e"
+        },
+        "empty_directory_restored": true,
+        "injected_layout_stopped_witness": [
+          1,
+          "fixed layout stop",
+          0
+        ],
+        "layout_after_seal": "unreadable",
+        "restored_sha_0000000000000001.wal": "109806d45a88e9d56a748fb592699f585674613e0f1c15ef27a7a401492900e0",
+        "restored_sha_MANIFEST": "05b3abf2579a5eb66403cd78be557fd860633a1fe2103c7642030defe32c657f",
+        "sealed_digest_rejects_same_size_change": false,
+        "witness_order": [
+          "preserve",
+          "inspect",
+          "layout"
+        ]
+      },
+      "control": "撤去归档 SHA 比较，再对 gzip 时间字段做等长改动",
+      "exit": 1,
+      "expected": true,
+      "expected_assertion": "sealed_digest_rejects_same_size_change",
+      "historical_unit_methods": [],
+      "inputs": {
+        "da217e3:bench/scale-oracle/reconcile.py": "a604721ecb405ffea745c0a43cbe2c8e4954b04c0d9f95e34e0ae839f64740aa",
+        "da217e3:engine/bench/powerloss/test_cold_replay.py": "5a9ac1ef8da7cf2cf14b2e87bd92ae95cb001595c9c7e6cff6db85dc8f124a97",
+        "da217e3:tools/powerloss/cold_replay.py": "e7adb5a1e4ddb0dfb803d9f54efa4224063de855122e812361ab50db8ca37334",
+        "inputs/cold/binding.json": "efb1ff45018d027e4634c932e04753ce68768202adec4e20a41e483ba2cad4b9",
+        "inputs/cold/witness_cold.txt": "38f2b68b1c5d8924605a0b8799c8bedbea26d6c6ff44e76608106e6c45723a9c"
+      },
+      "matched": true,
+      "metrics": {
+        "archive_bytes": 295,
+        "archive_sha256": "5a1b3b3a551430b6ace73b6c46dac51b911dee1d1480870d5f63a64e8c610ea0",
+        "files": 2,
+        "members": 5,
+        "modified_sha256": "76209c59a7ca69cf2dea2195ca8f6c11cdad93737fb5adbabcb777dd86ccdff2",
+        "precheck_exit": 1,
+        "precheck_order": [
+          "preserve",
+          "inspect",
+          "layout"
+        ],
+        "same_size_change_rejected": 0,
+        "seal_at_precheck": 1,
+        "witness_original_sha256": "62c6a68292e8eca947b78651ebc369c45d035787322fff5fb9f1ee3a3d99d095"
+      },
+      "mode": "digest",
+      "overlay": [
+        {
+          "after_sha256": "6de8304f66c5005a782893b5b7c9f3a0533352c218880245f8e18f768e26ad20",
+          "before_sha256": "e7adb5a1e4ddb0dfb803d9f54efa4224063de855122e812361ab50db8ca37334"
+        }
+      ],
+      "status": "RED"
+    },
+    {
+      "checks": {
+        "archive_published_before_failed_layout": true,
+        "archive_round_trip": {
+          "archive": "cold-store.tar.gz",
+          "archive_sha256": "5a1b3b3a551430b6ace73b6c46dac51b911dee1d1480870d5f63a64e8c610ea0",
+          "manifest": "cold-disk.json",
+          "manifest_sha256": "9557900fbd06b936f406fadc875636acc4fc442d75a8f282c5e8956e0847cb3e"
+        },
+        "empty_directory_restored": true,
+        "injected_layout_stopped_witness": [
+          1,
+          "fixed layout stop",
+          0
+        ],
+        "layout_after_seal": "unreadable",
+        "rechecked_archive": {
+          "archive": "cold-store.tar.gz",
+          "archive_sha256": "5a1b3b3a551430b6ace73b6c46dac51b911dee1d1480870d5f63a64e8c610ea0",
+          "manifest": "cold-disk.json",
+          "manifest_sha256": "9557900fbd06b936f406fadc875636acc4fc442d75a8f282c5e8956e0847cb3e"
+        },
+        "restored_sha_0000000000000001.wal": "109806d45a88e9d56a748fb592699f585674613e0f1c15ef27a7a401492900e0",
+        "restored_sha_MANIFEST": "05b3abf2579a5eb66403cd78be557fd860633a1fe2103c7642030defe32c657f",
+        "sealed_digest_rejects_same_size_change": true,
+        "witness_order": [
+          "preserve",
+          "inspect",
+          "layout"
+        ]
+      },
+      "equals_clean": true,
+      "exit": 0,
+      "historical_unit_methods": [
+        "SnapshotChecks.test_round_trip_empty_directory_bad_header_and_changed_archive"
+      ],
+      "inputs": {
+        "da217e3:bench/scale-oracle/reconcile.py": "a604721ecb405ffea745c0a43cbe2c8e4954b04c0d9f95e34e0ae839f64740aa",
+        "da217e3:engine/bench/powerloss/test_cold_replay.py": "5a9ac1ef8da7cf2cf14b2e87bd92ae95cb001595c9c7e6cff6db85dc8f124a97",
+        "da217e3:tools/powerloss/cold_replay.py": "e7adb5a1e4ddb0dfb803d9f54efa4224063de855122e812361ab50db8ca37334",
+        "inputs/cold/binding.json": "efb1ff45018d027e4634c932e04753ce68768202adec4e20a41e483ba2cad4b9",
+        "inputs/cold/witness_cold.txt": "38f2b68b1c5d8924605a0b8799c8bedbea26d6c6ff44e76608106e6c45723a9c"
+      },
+      "metrics": {
+        "archive_bytes": 295,
+        "archive_sha256": "5a1b3b3a551430b6ace73b6c46dac51b911dee1d1480870d5f63a64e8c610ea0",
+        "files": 2,
+        "members": 5,
+        "modified_sha256": "76209c59a7ca69cf2dea2195ca8f6c11cdad93737fb5adbabcb777dd86ccdff2",
+        "precheck_exit": 1,
+        "precheck_order": [
+          "preserve",
+          "inspect",
+          "layout"
+        ],
+        "same_size_change_rejected": 1,
+        "seal_at_precheck": 1,
+        "witness_original_sha256": "62c6a68292e8eca947b78651ebc369c45d035787322fff5fb9f1ee3a3d99d095"
+      },
+      "mode": "restore",
+      "overlay": [],
+      "status": "GREEN"
+    }
+  ],
+  "row": 131,
+  "runner_sha256": "0d32e24eb003442662ffbc0bb6f7832ea66888cecbefef461fb5369253ec7756",
+  "status": "DIRECT"
+}

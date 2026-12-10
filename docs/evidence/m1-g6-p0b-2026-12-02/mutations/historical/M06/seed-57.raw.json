@@ -1,0 +1,41 @@
+{
+  "acked_samples": 6,
+  "attempted_samples": 6,
+  "criterion": "G6-3",
+  "effective_ops": {
+    "crash_failover": 1,
+    "heal": 1,
+    "isolate_leader": 1,
+    "migrate": 1,
+    "promote": 1,
+    "write": 6
+  },
+  "elapsed_seconds": 0.477747709,
+  "failures": [
+    {
+      "failure": "harness error at step 11 (reboot_backfill): storage/contract error: invalid argument: disk coverage does not certify the current tablet history",
+      "seed": 57
+    }
+  ],
+  "gate": "M1-G6",
+  "harness_errors": 1,
+  "invariant_violations": 0,
+  "max_disk_bytes": 4315,
+  "max_disk_inodes": 13,
+  "noop_ops": {},
+  "ops": {
+    "crash_failover": 1,
+    "heal": 1,
+    "isolate_leader": 1,
+    "migrate": 1,
+    "promote": 1,
+    "reboot_backfill": 1,
+    "write": 6
+  },
+  "passed": false,
+  "profile": "v1",
+  "rejected_ops": {},
+  "seed_start": 57,
+  "seeds": 1,
+  "steps_per_seed": 20
+}

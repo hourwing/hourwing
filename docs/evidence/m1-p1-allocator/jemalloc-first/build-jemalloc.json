@@ -1,0 +1,38 @@
+{
+  "arm": "jemalloc",
+  "binary_sha256": "d0fc4da88eca590bc353ef6875e5fff48059cb58f17bed275e2d8f2e9342105b",
+  "build_args": [
+    "cargo",
+    "build",
+    "--offline",
+    "--locked",
+    "--release",
+    "--jobs",
+    "4",
+    "-p",
+    "hourwing-cluster",
+    "--example",
+    "m1_p1_scale_probe",
+    "--features",
+    "tikv-jemallocator"
+  ],
+  "build_seconds": 139.405,
+  "common_lock_sha256": "17f3b7b5da1c35855ea752badd3b757edd652d88fca33b11df427a70ee6eb45a",
+  "configured_probe_sha256": "4b93e689f3577189a968ca74e731384103a2618590aceed0d013dc4df2d8b016",
+  "glibc_malloc_import": false,
+  "limits": {
+    "affinity_cpus": 4,
+    "cpu_weight": 50,
+    "io_weight": 50,
+    "memory_max_bytes": 12884901888
+  },
+  "shared_jemalloc_needed": false,
+  "static_jemalloc_symbols": [
+    "_rjem_calloc",
+    "_rjem_malloc",
+    "_rjem_mallocx",
+    "_rjem_rallocx",
+    "_rjem_realloc",
+    "_rjem_sdallocx"
+  ]
+}

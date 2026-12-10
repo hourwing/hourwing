@@ -1,0 +1,19 @@
+{
+  "duration_s": 0.15,
+  "exit": 0,
+  "ledger_readback": null,
+  "matched_excerpt": null,
+  "named_result": "ok",
+  "outcome": "green",
+  "panic_at_expected_assertion": false,
+  "ran_one": true,
+  "rebuilt_expected": null,
+  "safe_lines": [
+    "running 1 test(s)",
+    "test http_gap_with_a_healthy_donor_returns_complete_data_or_an_error ... ok"
+  ],
+  "stream_bytes": 190934,
+  "stream_sha256": "d484f9cf18434502407d092b9f71057a2e58cd157e9d4b6174680668b48b51ca",
+  "target": "g6_review_regressions",
+  "test": "http_gap_with_a_healthy_donor_returns_complete_data_or_an_error"
+}

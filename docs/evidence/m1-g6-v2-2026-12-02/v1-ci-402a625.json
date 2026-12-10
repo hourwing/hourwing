@@ -1,0 +1,26 @@
+{
+  "acked_samples": 338,
+  "criterion": "G6-3",
+  "elapsed_seconds": 8.529894667,
+  "failures": [],
+  "gate": "M1-G6",
+  "harness_errors": 0,
+  "invariant_violations": 0,
+  "ops": {
+    "compact": 72,
+    "crash_failover": 39,
+    "cut_leader_link": 12,
+    "heal": 20,
+    "isolate_follower": 12,
+    "isolate_leader": 17,
+    "migrate": 47,
+    "promote": 27,
+    "reboot_backfill": 22,
+    "reclaim_donors": 34,
+    "write": 338
+  },
+  "passed": true,
+  "seed_start": 0,
+  "seeds": 32,
+  "steps_per_seed": 20
+}

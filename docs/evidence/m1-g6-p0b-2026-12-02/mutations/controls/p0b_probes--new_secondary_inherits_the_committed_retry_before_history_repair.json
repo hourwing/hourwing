@@ -1,0 +1,34 @@
+{
+  "duration_s": 0.115,
+  "exit": 0,
+  "ledger_readback": {
+    "client_tag": 9,
+    "matching_entries": 1,
+    "observed_receipt": [
+      1,
+      1
+    ],
+    "original_receipt": [
+      1,
+      1
+    ],
+    "same_payload": true,
+    "scope": 2,
+    "secondary": 3,
+    "tablet": 1
+  },
+  "matched_excerpt": null,
+  "named_result": "ok",
+  "outcome": "green",
+  "panic_at_expected_assertion": false,
+  "ran_one": true,
+  "rebuilt_expected": null,
+  "safe_lines": [
+    "running 1 test(s)",
+    "test new_secondary_inherits_the_committed_retry_before_history_repair ... ok"
+  ],
+  "stream_bytes": 191148,
+  "stream_sha256": "6cd5deb18d1e5087ef61ef0c97b7794384dacb08a68569619839c785b0cea650",
+  "target": "p0b_probes",
+  "test": "new_secondary_inherits_the_committed_retry_before_history_repair"
+}

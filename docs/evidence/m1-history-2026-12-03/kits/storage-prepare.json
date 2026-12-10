@@ -1,0 +1,645 @@
+{
+  "commit": "bc577026f3ffd7035d27d4d82c3b9a34e661295f",
+  "source_sha256": "e5d90ffccbf78a56849641950367fc58f0ddb6e578afaa2d8c9efb237402d24a",
+  "prepared_sha256": "d4942ebe1cf0ba1c2ae67eb8d6787516df063058636553e3dc088c781f0d1486",
+  "fixtures": {
+    "normal_patch": "added",
+    "p1_valid_rw2_series_is_counted_after_append": "installed",
+    "p1_known_fields_decode_one_standard_sample": "installed"
+  },
+  "files_sha256": {
+    "engine/crates/hourwing-engine/src/catalog.rs": "865688bc2f7336dc444e1db0e10133b01c09585ca619ee0cfc5892b8b8dd883f",
+    "engine/crates/hourwing-engine/src/metric_metadata.rs": "4b4dd0b7dcfd9c7baa0104b7b8e5f2def8507074af97164aabb86f099485fecb",
+    "engine/crates/hourwing-engine/src/query.rs": "fe8f0640cffed1e8ffd816466c61221fd3f37f351266008c7604dcd3ddcf05d8",
+    "engine/crates/hourwing-engine/src/shared_wal.rs": "83d65b3c41ae6a1b106c4abf0ff568854c66912200f7402cd61707c4a6fc5fe2",
+    "engine/crates/hourwing-engine/src/shared_wal/tests.rs": "cd1f5c50929687c6967871e61b65e5f675e9bc418d198a2541e47bb587a2929d",
+    "engine/crates/hourwing-engine/src/store.rs": "32939ff8df8540b62e4be4bf45d1814b6e84f1390fc876765c652ec8f769d6fe",
+    "engine/crates/hourwing-engine/src/store/read_view.rs": "3110d6ddc1098722b8f47a804a84f702b9f3746ba1f577701c33f213b3760234",
+    "engine/crates/hourwing-engine/src/store/tests.rs": "2c9a53418d3e49e09cf5b37339cbd750adf6d0245a224607eddd8bb0366f0a76",
+    "engine/crates/hourwing-engine/src/store/tests/metric_metadata.rs": "bc18e3e79f6d740020f971e5137c52f441b374d0f2be360cca5687c37098340a",
+    "engine/crates/hourwing-engine/src/store/tests/read_views.rs": "b6dc52ca8bbbaa65f5d0efc99671c5fec9edbc9d107c40f07ce40432b090be4f",
+    "engine/crates/hourwing-engine/src/wal.rs": "f33a16de570cd2adda58c58496f82d5bb08ed9a3aeadccedd63dc3cf5ac155d3",
+    "engine/crates/hourwing-engine/src/wal/tests.rs": "d3fb8d26527df492897bf7315905445b8da33cd25761d5c78ea69eeb56756036",
+    "engine/crates/hourwing-remote/src/lib.rs": "cc62fb93d9055db6d10c5e54386791f2ddd7bd7d06e2313be58b0aa355927ee4",
+    "engine/crates/hourwing/src/http.rs": "eedb6bfd1af9af42baf2804f9d852ed662c05f5778bf33b9bea95bb108ec2ba8",
+    "engine/crates/hourwing/src/http/promql/source.rs": "c3493b8c2e910e6f6a90cc808d1c248fcaf6b6ba88d06fcc39be235c747ddb38",
+    "engine/crates/hourwing/src/http/storage_routes.rs": "10cd13bdc3fe8699b94dcd01dad9c9348e5d7438c7a7c37edb2fee5fd065607a"
+  },
+  "rows": [
+    {
+      "row": 54,
+      "id": "HW-16 SharedWal",
+      "source": "crates/hourwing-engine/src/shared_wal.rs",
+      "function": "flush_taken_group",
+      "original_sha256": "83d65b3c41ae6a1b106c4abf0ff568854c66912200f7402cd61707c4a6fc5fe2",
+      "mutant_sha256": "4860204f2893cb7b77ebb2c12e7e534d625bc36f360408eb018b6ae51c797a92",
+      "restored_sha256": "83d65b3c41ae6a1b106c4abf0ff568854c66912200f7402cd61707c4a6fc5fe2",
+      "original": [
+        {
+          "test": "shared_wal::tests::groups_counted_before_durable_waiters_wake",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/shared_wal/tests.rs",
+          "test_sha256": "429b9d6e2670bdc6c13498df631550bc85a097affcb479f133c2b1895c8bf680",
+          "assertion_function_sha256": "429b9d6e2670bdc6c13498df631550bc85a097affcb479f133c2b1895c8bf680",
+          "line": 74
+        }
+      ],
+      "red": [
+        {
+          "test": "shared_wal::tests::groups_counted_before_durable_waiters_wake",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/shared_wal/tests.rs",
+          "test_sha256": "429b9d6e2670bdc6c13498df631550bc85a097affcb479f133c2b1895c8bf680",
+          "assertion_function_sha256": "429b9d6e2670bdc6c13498df631550bc85a097affcb479f133c2b1895c8bf680",
+          "line": 74
+        }
+      ],
+      "restored": [
+        {
+          "test": "shared_wal::tests::groups_counted_before_durable_waiters_wake",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/shared_wal/tests.rs",
+          "test_sha256": "429b9d6e2670bdc6c13498df631550bc85a097affcb479f133c2b1895c8bf680",
+          "assertion_function_sha256": "429b9d6e2670bdc6c13498df631550bc85a097affcb479f133c2b1895c8bf680",
+          "line": 74
+        }
+      ]
+    },
+    {
+      "row": 73,
+      "id": "WAL T",
+      "source": "crates/hourwing-engine/src/wal.rs",
+      "function": "open",
+      "original_sha256": "f33a16de570cd2adda58c58496f82d5bb08ed9a3aeadccedd63dc3cf5ac155d3",
+      "mutant_sha256": "9f60cb4c5ce7750e04afd9a0a38511ab40e89314e42b1c230db899aa5e006bc6",
+      "restored_sha256": "f33a16de570cd2adda58c58496f82d5bb08ed9a3aeadccedd63dc3cf5ac155d3",
+      "original": [
+        {
+          "test": "wal::tests::roundtrip_with_rotation_and_both_append_apis",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/wal/tests.rs",
+          "test_sha256": "85922bbde85dd1a3dbcb7a1390e3344240a479f41d7c89a14bb1ed0c698fab82",
+          "assertion_function_sha256": "1dffd2ef0e512bb34e9b7ff4fa5561865675953e501ef6f2cac65f4574fef013",
+          "line": 52
+        }
+      ],
+      "red": [
+        {
+          "test": "wal::tests::roundtrip_with_rotation_and_both_append_apis",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/wal/tests.rs",
+          "test_sha256": "85922bbde85dd1a3dbcb7a1390e3344240a479f41d7c89a14bb1ed0c698fab82",
+          "assertion_function_sha256": "1dffd2ef0e512bb34e9b7ff4fa5561865675953e501ef6f2cac65f4574fef013",
+          "line": 52
+        }
+      ],
+      "restored": [
+        {
+          "test": "wal::tests::roundtrip_with_rotation_and_both_append_apis",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/wal/tests.rs",
+          "test_sha256": "85922bbde85dd1a3dbcb7a1390e3344240a479f41d7c89a14bb1ed0c698fab82",
+          "assertion_function_sha256": "1dffd2ef0e512bb34e9b7ff4fa5561865675953e501ef6f2cac65f4574fef013",
+          "line": 52
+        }
+      ]
+    },
+    {
+      "row": 74,
+      "id": "R2-1",
+      "source": "crates/hourwing-engine/src/wal.rs",
+      "function": "remove_segments_below",
+      "original_sha256": "f33a16de570cd2adda58c58496f82d5bb08ed9a3aeadccedd63dc3cf5ac155d3",
+      "mutant_sha256": "ed7910b6bf2d6b3378ca2c6ec63e3dab84aeabf63b72734acbe6f1f84c39c56f",
+      "restored_sha256": "f33a16de570cd2adda58c58496f82d5bb08ed9a3aeadccedd63dc3cf5ac155d3",
+      "original": [
+        {
+          "test": "wal::tests::active_segment_is_never_reclaimed",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/wal/tests.rs",
+          "test_sha256": "83f27a3485daf7be3aed78d863ab11fceb22cf3963c582eda7084f7bf4ed3158",
+          "assertion_function_sha256": "83f27a3485daf7be3aed78d863ab11fceb22cf3963c582eda7084f7bf4ed3158",
+          "line": 887
+        }
+      ],
+      "red": [
+        {
+          "test": "wal::tests::active_segment_is_never_reclaimed",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/wal/tests.rs",
+          "test_sha256": "83f27a3485daf7be3aed78d863ab11fceb22cf3963c582eda7084f7bf4ed3158",
+          "assertion_function_sha256": "83f27a3485daf7be3aed78d863ab11fceb22cf3963c582eda7084f7bf4ed3158",
+          "line": 887
+        }
+      ],
+      "restored": [
+        {
+          "test": "wal::tests::active_segment_is_never_reclaimed",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/wal/tests.rs",
+          "test_sha256": "83f27a3485daf7be3aed78d863ab11fceb22cf3963c582eda7084f7bf4ed3158",
+          "assertion_function_sha256": "83f27a3485daf7be3aed78d863ab11fceb22cf3963c582eda7084f7bf4ed3158",
+          "line": 887
+        }
+      ]
+    },
+    {
+      "row": 84,
+      "id": "S9",
+      "source": "crates/hourwing-engine/src/store.rs",
+      "function": "open_scoped",
+      "original_sha256": "32939ff8df8540b62e4be4bf45d1814b6e84f1390fc876765c652ec8f769d6fe",
+      "mutant_sha256": "949f2c4eccec1cf095f53b207e87f33f2719059f0af40338a74c8ba68e190800",
+      "restored_sha256": "32939ff8df8540b62e4be4bf45d1814b6e84f1390fc876765c652ec8f769d6fe",
+      "original": [
+        {
+          "test": "store::tests::crash_images_never_lose_acknowledged_samples",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/store/tests.rs",
+          "test_sha256": "4c4bfa69ec1273ff462ffe3d7da4ea12aa6b2bdfded1cbaf1dac70ab91bf88f4",
+          "assertion_function_sha256": "46bc63f1fca17c768d31b30b68784b2087bdc97f9c97cebe92631c39633cffab",
+          "line": 155
+        }
+      ],
+      "red": [
+        {
+          "test": "store::tests::crash_images_never_lose_acknowledged_samples",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/store/tests.rs",
+          "test_sha256": "4c4bfa69ec1273ff462ffe3d7da4ea12aa6b2bdfded1cbaf1dac70ab91bf88f4",
+          "assertion_function_sha256": "46bc63f1fca17c768d31b30b68784b2087bdc97f9c97cebe92631c39633cffab",
+          "line": 155
+        }
+      ],
+      "restored": [
+        {
+          "test": "store::tests::crash_images_never_lose_acknowledged_samples",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/store/tests.rs",
+          "test_sha256": "4c4bfa69ec1273ff462ffe3d7da4ea12aa6b2bdfded1cbaf1dac70ab91bf88f4",
+          "assertion_function_sha256": "46bc63f1fca17c768d31b30b68784b2087bdc97f9c97cebe92631c39633cffab",
+          "line": 155
+        }
+      ]
+    },
+    {
+      "row": 85,
+      "id": "S10",
+      "source": "crates/hourwing-engine/src/store.rs",
+      "function": "build_gen_parts",
+      "original_sha256": "32939ff8df8540b62e4be4bf45d1814b6e84f1390fc876765c652ec8f769d6fe",
+      "mutant_sha256": "84bd75658d01e60ff9f7ed0dfe3ce99c4ce1e05a891a7e8c0c7dd4bfe2cae19a",
+      "restored_sha256": "32939ff8df8540b62e4be4bf45d1814b6e84f1390fc876765c652ec8f769d6fe",
+      "original": [
+        {
+          "test": "store::tests::paused_lower_lsn_writer_does_not_win",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/store/tests.rs",
+          "test_sha256": "413b1547d3816661377f0834bce2eab9b13dc542e055b48897d4de14490d6b4c",
+          "assertion_function_sha256": "413b1547d3816661377f0834bce2eab9b13dc542e055b48897d4de14490d6b4c",
+          "line": 608
+        }
+      ],
+      "red": [
+        {
+          "test": "store::tests::paused_lower_lsn_writer_does_not_win",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/store/tests.rs",
+          "test_sha256": "413b1547d3816661377f0834bce2eab9b13dc542e055b48897d4de14490d6b4c",
+          "assertion_function_sha256": "413b1547d3816661377f0834bce2eab9b13dc542e055b48897d4de14490d6b4c",
+          "line": 608
+        }
+      ],
+      "restored": [
+        {
+          "test": "store::tests::paused_lower_lsn_writer_does_not_win",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/store/tests.rs",
+          "test_sha256": "413b1547d3816661377f0834bce2eab9b13dc542e055b48897d4de14490d6b4c",
+          "assertion_function_sha256": "413b1547d3816661377f0834bce2eab9b13dc542e055b48897d4de14490d6b4c",
+          "line": 608
+        }
+      ]
+    },
+    {
+      "row": 98,
+      "id": "head-postings",
+      "source": "crates/hourwing-engine/src/query.rs",
+      "function": "select_matching",
+      "original_sha256": "fe8f0640cffed1e8ffd816466c61221fd3f37f351266008c7604dcd3ddcf05d8",
+      "mutant_sha256": "eddfafdb6c4053f8c418e9f895b8bff74942e74e6525ea32ac841c1e826a998a",
+      "restored_sha256": "fe8f0640cffed1e8ffd816466c61221fd3f37f351266008c7604dcd3ddcf05d8",
+      "original": [
+        {
+          "test": "query::tests::positive_regex_unions_both_postings",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/query.rs",
+          "test_sha256": "a1a45dafaf9a00bde6291b960f108ce7934f8e030dba1cc0b527ebb6fa1b863f",
+          "assertion_function_sha256": "a1a45dafaf9a00bde6291b960f108ce7934f8e030dba1cc0b527ebb6fa1b863f",
+          "line": 413
+        }
+      ],
+      "red": [
+        {
+          "test": "query::tests::positive_regex_unions_both_postings",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/query.rs",
+          "test_sha256": "a1a45dafaf9a00bde6291b960f108ce7934f8e030dba1cc0b527ebb6fa1b863f",
+          "assertion_function_sha256": "a1a45dafaf9a00bde6291b960f108ce7934f8e030dba1cc0b527ebb6fa1b863f",
+          "line": 413
+        }
+      ],
+      "restored": [
+        {
+          "test": "query::tests::positive_regex_unions_both_postings",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/query.rs",
+          "test_sha256": "a1a45dafaf9a00bde6291b960f108ce7934f8e030dba1cc0b527ebb6fa1b863f",
+          "assertion_function_sha256": "a1a45dafaf9a00bde6291b960f108ce7934f8e030dba1cc0b527ebb6fa1b863f",
+          "line": 413
+        }
+      ]
+    },
+    {
+      "row": 99,
+      "id": "catalog-block",
+      "source": "crates/hourwing-engine/src/catalog.rs",
+      "function": "add",
+      "original_sha256": "865688bc2f7336dc444e1db0e10133b01c09585ca619ee0cfc5892b8b8dd883f",
+      "mutant_sha256": "98fc196cffcb5d5d6d0fc603d533215e31cee68b561196a348eb75c736019743",
+      "restored_sha256": "865688bc2f7336dc444e1db0e10133b01c09585ca619ee0cfc5892b8b8dd883f",
+      "original": [
+        {
+          "test": "catalog::tests::catalog_splits_on_bytes_before_series_limit",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/catalog.rs",
+          "test_sha256": "d07b227f06d71bab25292a5c961ee6c5262d6e98ccd91b85c8c995e9481b2e76",
+          "assertion_function_sha256": "d07b227f06d71bab25292a5c961ee6c5262d6e98ccd91b85c8c995e9481b2e76",
+          "line": 226
+        }
+      ],
+      "red": [
+        {
+          "test": "catalog::tests::catalog_splits_on_bytes_before_series_limit",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/catalog.rs",
+          "test_sha256": "d07b227f06d71bab25292a5c961ee6c5262d6e98ccd91b85c8c995e9481b2e76",
+          "assertion_function_sha256": "d07b227f06d71bab25292a5c961ee6c5262d6e98ccd91b85c8c995e9481b2e76",
+          "line": 226
+        }
+      ],
+      "restored": [
+        {
+          "test": "catalog::tests::catalog_splits_on_bytes_before_series_limit",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/catalog.rs",
+          "test_sha256": "d07b227f06d71bab25292a5c961ee6c5262d6e98ccd91b85c8c995e9481b2e76",
+          "assertion_function_sha256": "d07b227f06d71bab25292a5c961ee6c5262d6e98ccd91b85c8c995e9481b2e76",
+          "line": 226
+        }
+      ]
+    },
+    {
+      "row": 100,
+      "id": "checkpoint-owner",
+      "source": "crates/hourwing-engine/src/store.rs",
+      "function": "checkpoint_locked",
+      "original_sha256": "32939ff8df8540b62e4be4bf45d1814b6e84f1390fc876765c652ec8f769d6fe",
+      "mutant_sha256": "fe4136eedc8b3b43e2d6663b0ce416ea85eccfca8bb4c1d85392e131db95418e",
+      "restored_sha256": "32939ff8df8540b62e4be4bf45d1814b6e84f1390fc876765c652ec8f769d6fe",
+      "original": [
+        {
+          "test": "store::tests::checkpoint_resolves_each_generations_offsets_through_its_owner",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/store/tests.rs",
+          "test_sha256": "fd888741797efb5adb24c6108617383c2ff823dbf63460f1d84b1c913394b253",
+          "assertion_function_sha256": "fd888741797efb5adb24c6108617383c2ff823dbf63460f1d84b1c913394b253",
+          "line": 965
+        }
+      ],
+      "red": [
+        {
+          "test": "store::tests::checkpoint_resolves_each_generations_offsets_through_its_owner",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/store/tests.rs",
+          "test_sha256": "fd888741797efb5adb24c6108617383c2ff823dbf63460f1d84b1c913394b253",
+          "assertion_function_sha256": "fd888741797efb5adb24c6108617383c2ff823dbf63460f1d84b1c913394b253",
+          "line": 965
+        }
+      ],
+      "restored": [
+        {
+          "test": "store::tests::checkpoint_resolves_each_generations_offsets_through_its_owner",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/store/tests.rs",
+          "test_sha256": "fd888741797efb5adb24c6108617383c2ff823dbf63460f1d84b1c913394b253",
+          "assertion_function_sha256": "fd888741797efb5adb24c6108617383c2ff823dbf63460f1d84b1c913394b253",
+          "line": 965
+        }
+      ]
+    },
+    {
+      "row": 101,
+      "id": "cold-id",
+      "source": "crates/hourwing-engine/src/store.rs",
+      "function": "lookup_cold_series",
+      "original_sha256": "32939ff8df8540b62e4be4bf45d1814b6e84f1390fc876765c652ec8f769d6fe",
+      "mutant_sha256": "7d80e28ad66dcd89a956d44b1e57705afc6936684a0d412b50dbb7e9a3c1db03",
+      "restored_sha256": "32939ff8df8540b62e4be4bf45d1814b6e84f1390fc876765c652ec8f769d6fe",
+      "original": [
+        {
+          "test": "store::tests::read_views::pinned_read_view_uses_the_captured_retired_catalog_prefix",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/store/tests/read_views.rs",
+          "test_sha256": "f8bd39127c5bf01c8f214061c9e7caa0ff111f92e5ef48fdba293e83381090eb",
+          "assertion_function_sha256": "f8bd39127c5bf01c8f214061c9e7caa0ff111f92e5ef48fdba293e83381090eb",
+          "line": 257
+        }
+      ],
+      "red": [
+        {
+          "test": "store::tests::read_views::pinned_read_view_uses_the_captured_retired_catalog_prefix",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/store/tests/read_views.rs",
+          "test_sha256": "f8bd39127c5bf01c8f214061c9e7caa0ff111f92e5ef48fdba293e83381090eb",
+          "assertion_function_sha256": "f8bd39127c5bf01c8f214061c9e7caa0ff111f92e5ef48fdba293e83381090eb",
+          "line": 257
+        }
+      ],
+      "restored": [
+        {
+          "test": "store::tests::read_views::pinned_read_view_uses_the_captured_retired_catalog_prefix",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/store/tests/read_views.rs",
+          "test_sha256": "f8bd39127c5bf01c8f214061c9e7caa0ff111f92e5ef48fdba293e83381090eb",
+          "assertion_function_sha256": "f8bd39127c5bf01c8f214061c9e7caa0ff111f92e5ef48fdba293e83381090eb",
+          "line": 257
+        }
+      ]
+    },
+    {
+      "row": 106,
+      "id": "live-WAL-reclaim",
+      "source": "crates/hourwing-engine/src/wal.rs",
+      "function": "reclaim_checkpointed_segments",
+      "original_sha256": "f33a16de570cd2adda58c58496f82d5bb08ed9a3aeadccedd63dc3cf5ac155d3",
+      "mutant_sha256": "060af45224df1c2281c380e0ede62d9f5bd2374ea3319649a9f4dfea5b762926",
+      "restored_sha256": "f33a16de570cd2adda58c58496f82d5bb08ed9a3aeadccedd63dc3cf5ac155d3",
+      "original": [
+        {
+          "test": "wal::tests::checkpoint_rotation_keeps_live_suffix_and_accepts_new_writes",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/wal/tests.rs",
+          "test_sha256": "97084f9a1b104caa9942c36f6078312a6b5253ff0f2d0da4cd749c8c286ed1a1",
+          "assertion_function_sha256": "97084f9a1b104caa9942c36f6078312a6b5253ff0f2d0da4cd749c8c286ed1a1",
+          "line": 909
+        }
+      ],
+      "red": [
+        {
+          "test": "wal::tests::checkpoint_rotation_keeps_live_suffix_and_accepts_new_writes",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/wal/tests.rs",
+          "test_sha256": "97084f9a1b104caa9942c36f6078312a6b5253ff0f2d0da4cd749c8c286ed1a1",
+          "assertion_function_sha256": "97084f9a1b104caa9942c36f6078312a6b5253ff0f2d0da4cd749c8c286ed1a1",
+          "line": 909
+        }
+      ],
+      "restored": [
+        {
+          "test": "wal::tests::checkpoint_rotation_keeps_live_suffix_and_accepts_new_writes",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/wal/tests.rs",
+          "test_sha256": "97084f9a1b104caa9942c36f6078312a6b5253ff0f2d0da4cd749c8c286ed1a1",
+          "assertion_function_sha256": "97084f9a1b104caa9942c36f6078312a6b5253ff0f2d0da4cd749c8c286ed1a1",
+          "line": 909
+        }
+      ]
+    },
+    {
+      "row": 107,
+      "id": "rw-media",
+      "source": "crates/hourwing/src/http.rs",
+      "function": "write_protocol",
+      "original_sha256": "eedb6bfd1af9af42baf2804f9d852ed662c05f5778bf33b9bea95bb108ec2ba8",
+      "mutant_sha256": "29e7fcf252973ead3de6e72d32a224bd24baef86ad704b5957b314a474a43bad",
+      "restored_sha256": "eedb6bfd1af9af42baf2804f9d852ed662c05f5778bf33b9bea95bb108ec2ba8",
+      "original": [
+        {
+          "test": "http::storage_routes::p1_valid_rw2_series_is_counted_after_append",
+          "crate": "hourwing",
+          "target": "bin:hourwing",
+          "file": "crates/hourwing/src/http/storage_routes.rs",
+          "test_sha256": "ff5eff7aeb9865fe0ca145e6b1130e0d6275334f1faa1436c21a6250cd5f70be",
+          "assertion_function_sha256": "ff5eff7aeb9865fe0ca145e6b1130e0d6275334f1faa1436c21a6250cd5f70be",
+          "line": 1035
+        }
+      ],
+      "red": [
+        {
+          "test": "http::storage_routes::p1_valid_rw2_series_is_counted_after_append",
+          "crate": "hourwing",
+          "target": "bin:hourwing",
+          "file": "crates/hourwing/src/http/storage_routes.rs",
+          "test_sha256": "ff5eff7aeb9865fe0ca145e6b1130e0d6275334f1faa1436c21a6250cd5f70be",
+          "assertion_function_sha256": "ff5eff7aeb9865fe0ca145e6b1130e0d6275334f1faa1436c21a6250cd5f70be",
+          "line": 1035
+        }
+      ],
+      "restored": [
+        {
+          "test": "http::storage_routes::p1_valid_rw2_series_is_counted_after_append",
+          "crate": "hourwing",
+          "target": "bin:hourwing",
+          "file": "crates/hourwing/src/http/storage_routes.rs",
+          "test_sha256": "ff5eff7aeb9865fe0ca145e6b1130e0d6275334f1faa1436c21a6250cd5f70be",
+          "assertion_function_sha256": "ff5eff7aeb9865fe0ca145e6b1130e0d6275334f1faa1436c21a6250cd5f70be",
+          "line": 1035
+        }
+      ]
+    },
+    {
+      "row": 108,
+      "id": "proto-field",
+      "source": "crates/hourwing-remote/src/lib.rs",
+      "function": "key",
+      "original_sha256": "cc62fb93d9055db6d10c5e54386791f2ddd7bd7d06e2313be58b0aa355927ee4",
+      "mutant_sha256": "c08d7523ffc8de29b72515ab474ee9c10ba07cf8085ddb9864768c784cc8ef9a",
+      "restored_sha256": "cc62fb93d9055db6d10c5e54386791f2ddd7bd7d06e2313be58b0aa355927ee4",
+      "original": [
+        {
+          "test": "tests::p1_known_fields_decode_one_standard_sample",
+          "crate": "hourwing-remote",
+          "target": "lib",
+          "file": "crates/hourwing-remote/src/lib.rs",
+          "test_sha256": "ced712c368c06d37c90eea98b33f659399b9068c388f65c1a1905779cdba2b42",
+          "assertion_function_sha256": "ced712c368c06d37c90eea98b33f659399b9068c388f65c1a1905779cdba2b42",
+          "line": 695
+        }
+      ],
+      "red": [
+        {
+          "test": "tests::p1_known_fields_decode_one_standard_sample",
+          "crate": "hourwing-remote",
+          "target": "lib",
+          "file": "crates/hourwing-remote/src/lib.rs",
+          "test_sha256": "ced712c368c06d37c90eea98b33f659399b9068c388f65c1a1905779cdba2b42",
+          "assertion_function_sha256": "ced712c368c06d37c90eea98b33f659399b9068c388f65c1a1905779cdba2b42",
+          "line": 698
+        }
+      ],
+      "restored": [
+        {
+          "test": "tests::p1_known_fields_decode_one_standard_sample",
+          "crate": "hourwing-remote",
+          "target": "lib",
+          "file": "crates/hourwing-remote/src/lib.rs",
+          "test_sha256": "ced712c368c06d37c90eea98b33f659399b9068c388f65c1a1905779cdba2b42",
+          "assertion_function_sha256": "ced712c368c06d37c90eea98b33f659399b9068c388f65c1a1905779cdba2b42",
+          "line": 695
+        }
+      ]
+    },
+    {
+      "row": 109,
+      "id": "read-snapshot",
+      "source": "crates/hourwing-engine/src/store/read_view.rs",
+      "function": "read_view",
+      "original_sha256": "3110d6ddc1098722b8f47a804a84f702b9f3746ba1f577701c33f213b3760234",
+      "mutant_sha256": "923f05a20265d21ed6ca796dab8d21919a969154de74d39afd2099b2a6f26328",
+      "restored_sha256": "3110d6ddc1098722b8f47a804a84f702b9f3746ba1f577701c33f213b3760234",
+      "original": [
+        {
+          "test": "http::promql::source::tests::planned_disjoint_selectors_and_lazy_info_share_the_same_view",
+          "crate": "hourwing",
+          "target": "bin:hourwing",
+          "file": "crates/hourwing/src/http/promql/source.rs",
+          "test_sha256": "3842368b884c705aa28fe17ff71d8e3fec7adf28e8a9c43e09948b42ded4a56d",
+          "assertion_function_sha256": "3842368b884c705aa28fe17ff71d8e3fec7adf28e8a9c43e09948b42ded4a56d",
+          "line": 423
+        },
+        {
+          "test": "store::tests::read_views::successive_read_views_pin_their_own_winner",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/store/tests/read_views.rs",
+          "test_sha256": "e92d05d58e0f7e6c32697e9c9bc1e5f0e1e3def581c17ab4f2b22175302150ba",
+          "assertion_function_sha256": "e92d05d58e0f7e6c32697e9c9bc1e5f0e1e3def581c17ab4f2b22175302150ba",
+          "line": 43
+        }
+      ],
+      "red": [
+        {
+          "test": "http::promql::source::tests::planned_disjoint_selectors_and_lazy_info_share_the_same_view",
+          "crate": "hourwing",
+          "target": "bin:hourwing",
+          "file": "crates/hourwing/src/http/promql/source.rs",
+          "test_sha256": "3842368b884c705aa28fe17ff71d8e3fec7adf28e8a9c43e09948b42ded4a56d",
+          "assertion_function_sha256": "3842368b884c705aa28fe17ff71d8e3fec7adf28e8a9c43e09948b42ded4a56d",
+          "line": 423
+        },
+        {
+          "test": "store::tests::read_views::successive_read_views_pin_their_own_winner",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/store/tests/read_views.rs",
+          "test_sha256": "e92d05d58e0f7e6c32697e9c9bc1e5f0e1e3def581c17ab4f2b22175302150ba",
+          "assertion_function_sha256": "e92d05d58e0f7e6c32697e9c9bc1e5f0e1e3def581c17ab4f2b22175302150ba",
+          "line": 43
+        }
+      ],
+      "restored": [
+        {
+          "test": "http::promql::source::tests::planned_disjoint_selectors_and_lazy_info_share_the_same_view",
+          "crate": "hourwing",
+          "target": "bin:hourwing",
+          "file": "crates/hourwing/src/http/promql/source.rs",
+          "test_sha256": "3842368b884c705aa28fe17ff71d8e3fec7adf28e8a9c43e09948b42ded4a56d",
+          "assertion_function_sha256": "3842368b884c705aa28fe17ff71d8e3fec7adf28e8a9c43e09948b42ded4a56d",
+          "line": 423
+        },
+        {
+          "test": "store::tests::read_views::successive_read_views_pin_their_own_winner",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/store/tests/read_views.rs",
+          "test_sha256": "e92d05d58e0f7e6c32697e9c9bc1e5f0e1e3def581c17ab4f2b22175302150ba",
+          "assertion_function_sha256": "e92d05d58e0f7e6c32697e9c9bc1e5f0e1e3def581c17ab4f2b22175302150ba",
+          "line": 43
+        }
+      ]
+    },
+    {
+      "row": 127,
+      "id": "metadata-reopen",
+      "source": "crates/hourwing-engine/src/metric_metadata.rs",
+      "function": "decode",
+      "original_sha256": "4b4dd0b7dcfd9c7baa0104b7b8e5f2def8507074af97164aabb86f099485fecb",
+      "mutant_sha256": "e8b35dee49c6b80a1b292b96c54b65232e2f5a57bc9b504b31b31f5cbc7c7ad7",
+      "restored_sha256": "4b4dd0b7dcfd9c7baa0104b7b8e5f2def8507074af97164aabb86f099485fecb",
+      "original": [
+        {
+          "test": "store::tests::metric_metadata::standalone_reopen_keeps_order_and_retries_do_not_write",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/store/tests/metric_metadata.rs",
+          "test_sha256": "9eb36850c332fb6bb66927addd25ab14672b5371f6d5da7a31a66d843454bc55",
+          "assertion_function_sha256": "9eb36850c332fb6bb66927addd25ab14672b5371f6d5da7a31a66d843454bc55",
+          "line": 79
+        }
+      ],
+      "red": [
+        {
+          "test": "store::tests::metric_metadata::standalone_reopen_keeps_order_and_retries_do_not_write",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/store/tests/metric_metadata.rs",
+          "test_sha256": "9eb36850c332fb6bb66927addd25ab14672b5371f6d5da7a31a66d843454bc55",
+          "assertion_function_sha256": "9eb36850c332fb6bb66927addd25ab14672b5371f6d5da7a31a66d843454bc55",
+          "line": 79
+        }
+      ],
+      "restored": [
+        {
+          "test": "store::tests::metric_metadata::standalone_reopen_keeps_order_and_retries_do_not_write",
+          "crate": "hourwing-engine",
+          "target": "lib",
+          "file": "crates/hourwing-engine/src/store/tests/metric_metadata.rs",
+          "test_sha256": "9eb36850c332fb6bb66927addd25ab14672b5371f6d5da7a31a66d843454bc55",
+          "assertion_function_sha256": "9eb36850c332fb6bb66927addd25ab14672b5371f6d5da7a31a66d843454bc55",
+          "line": 79
+        }
+      ]
+    }
+  ]
+}

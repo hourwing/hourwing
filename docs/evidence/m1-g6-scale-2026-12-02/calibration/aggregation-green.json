@@ -1,0 +1,71 @@
+{
+  "tool_sha256": "250d81bcb0dd103dc978d9a47cc7eeae2da6a7e659ea718af41843d09790eccc",
+  "cases": [
+    {
+      "case": "positive",
+      "outcome": "accepted",
+      "acks": 8911
+    },
+    {
+      "case": "failure",
+      "outcome": "rejected",
+      "reason": "raw.json: contains a failed seed"
+    },
+    {
+      "case": "gap",
+      "outcome": "rejected",
+      "reason": "raw.json: interval must start at 0 and be nonempty"
+    },
+    {
+      "case": "incomplete",
+      "outcome": "rejected",
+      "reason": "raw.json: profile or step count differs"
+    },
+    {
+      "case": "unaccounted",
+      "outcome": "rejected",
+      "reason": "raw.json: selected operations have unaccounted outcomes"
+    },
+    {
+      "case": "negative size",
+      "outcome": "rejected",
+      "reason": "raw.json: invalid client or disk counts"
+    },
+    {
+      "case": "non-integer count",
+      "outcome": "rejected",
+      "reason": "raw.json: invalid count in ops"
+    },
+    {
+      "case": "overlap",
+      "outcome": "rejected",
+      "reason": "raw.json: interval must start at 1000 and be nonempty"
+    },
+    {
+      "case": "start boolean",
+      "outcome": "rejected",
+      "reason": "raw.json: invalid seed start"
+    },
+    {
+      "case": "fractional steps type",
+      "outcome": "rejected",
+      "reason": "raw.json: profile or step count differs"
+    },
+    {
+      "case": "string failures",
+      "outcome": "rejected",
+      "reason": "raw.json: contains a failed seed"
+    },
+    {
+      "case": "null invariant count",
+      "outcome": "rejected",
+      "reason": "raw.json: contains a failed seed"
+    },
+    {
+      "case": "missing operation map",
+      "outcome": "rejected",
+      "reason": "raw.json: invalid count in effective_ops"
+    }
+  ],
+  "passed": true
+}

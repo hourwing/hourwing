@@ -1,0 +1,167 @@
+{
+  "archived_input_sha256": [],
+  "baseline": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+  "baseline_source": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "engine/crates/hourwing-engine/src/store.rs",
+    "sha256": "32939ff8df8540b62e4be4bf45d1814b6e84f1390fc876765c652ec8f769d6fe",
+    "symbol": "Inner"
+  },
+  "baseline_test": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "engine/crates/hourwing-engine/src/store/tests/lock_lifecycle.rs",
+    "sha256": "03b90650a2f14f46172f489e6470532fe5203166c0caa56c1e5df9bbc426fe94",
+    "symbol": "standalone_reopen_requires_complete_wal_teardown"
+  },
+  "boundary": "Rust 字段析构顺序的状态投影。",
+  "category": "已修",
+  "check_sha256": "9e1c8bacba6ab7053115e906640bf6383849fa85ee823039e768a9f369d2d07b",
+  "historical_test_evidence": {
+    "input_sha256": [
+      "886c1a96953508dad2b476d6f7797d7d96123019b25b8eb889489f449e7377ff",
+      "e9de3642edf75dcfaff4e758bb35c1b6331fed2e6f99c7dd2c4a77ff138a9038",
+      "f042e8d536e12a7d0f8da5efb317abb00df313328d0952c23bc651adc3628454"
+    ],
+    "passed_names": [
+      "store::tests::lock_lifecycle::standalone_reopen_requires_complete_wal_teardown"
+    ],
+    "source_commit": "5ac38f42db1fa9c2a49ea8b6a01cf575054b45db"
+  },
+  "id": "store-lock-teardown",
+  "key": "store-lock-teardown",
+  "ledger_sha256": "fb758cd7cedc52192c0e6f675ba1a5a9a021602239235bca7dd5ed5d977879f4",
+  "level": "synthetic-record",
+  "negative_control": "在最终返回记录里让锁仍处于持有状态。",
+  "original_receipt_sha256": "4bf802a2949d6fc11a28b2a3cb4a599e07a1805b9fca85bec6a66fd1b1605ec7",
+  "original_test": {
+    "commit": "bf20028fe769bb1973b19bf6483bc7223ad1ab7c",
+    "path": "engine/crates/hourwing-engine/src/store/tests/lock_lifecycle.rs",
+    "sha256": "03b90650a2f14f46172f489e6470532fe5203166c0caa56c1e5df9bbc426fe94",
+    "symbol": "standalone_reopen_requires_complete_wal_teardown"
+  },
+  "phases": {
+    "clean": {
+      "actual": [
+        [
+          1,
+          1
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          0,
+          0
+        ]
+      ],
+      "assertion": "lock_outlives_wal_then_releases",
+      "exit": 0,
+      "expected": [
+        [
+          1,
+          1
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          0,
+          0
+        ]
+      ],
+      "metrics": {
+        "fields": [
+          "wal",
+          "_lock"
+        ]
+      }
+    },
+    "negative": {
+      "actual": [
+        [
+          1,
+          1
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          0,
+          1
+        ]
+      ],
+      "assertion": "lock_outlives_wal_then_releases",
+      "exit": 1,
+      "expected": [
+        [
+          1,
+          1
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          0,
+          0
+        ]
+      ],
+      "metrics": {
+        "fields": [
+          "wal",
+          "_lock"
+        ]
+      }
+    },
+    "restored": {
+      "actual": [
+        [
+          1,
+          1
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          0,
+          0
+        ]
+      ],
+      "assertion": "lock_outlives_wal_then_releases",
+      "exit": 0,
+      "expected": [
+        [
+          1,
+          1
+        ],
+        [
+          0,
+          1
+        ],
+        [
+          0,
+          0
+        ]
+      ],
+      "metrics": {
+        "fields": [
+          "wal",
+          "_lock"
+        ]
+      }
+    }
+  },
+  "property": "WAL 尚在销毁就释放目录锁",
+  "row": 102,
+  "runner_sha256": "51c081e7aafe7fddd0b510c748074a902049488b3059cdcd37ef587c2e378d00",
+  "source": {
+    "commit": "bf20028fe769bb1973b19bf6483bc7223ad1ab7c",
+    "path": "engine/crates/hourwing-engine/src/store.rs",
+    "sha256": "fee0e80a3bfd5182f49e1446f1bd2ce6f7ebace6c0ce942437ee4c1bfc73e72f",
+    "symbol": "Inner"
+  }
+}

@@ -1,0 +1,60 @@
+{
+  "build_confirmed": true,
+  "exact": "g6_three_node_seeded_fault_matrix",
+  "exit": 101,
+  "expected_assertions": [
+    "g6_three_node_seeded_fault_matrix"
+  ],
+  "harness_status": "tests_failed",
+  "matrix": {
+    "bytes": 809,
+    "file": "seed-182.raw.json",
+    "first_matched": {
+      "failure": "invariant violation at step 8 (crash_failover): Inv2DualDiskDurabilityZeroLoss: active member NodeId(3) of TabletId(2) is also a retained donor",
+      "seed": 182
+    },
+    "harness_errors": 0,
+    "implicit_v1": false,
+    "matched_count": 1,
+    "matched_seed_excerpt": [
+      182
+    ],
+    "operations": 9,
+    "original_reason_matches": 1,
+    "other_seed_failures": 0,
+    "profile": "v1",
+    "seed_start": 182,
+    "seeds": 1,
+    "sha256": "33b97c66f0a16af3bdc16e35d32599b39d43e4599964be651ce4b4e025c3088c",
+    "state": "valid",
+    "steps": 20,
+    "violations": 1
+  },
+  "other_failed_tests": [],
+  "output_bytes": 191825,
+  "output_sha256": "8721001ccfc5d9fc3b7b223419eca1852be6600f8f45d90c70ddd2de7bc8fc29",
+  "panic_lines": {
+    "g6_three_node_seeded_fault_matrix": 1038
+  },
+  "rebuilt": false,
+  "results": {
+    "g6_three_node_seeded_fault_matrix": "FAILED"
+  },
+  "runtime_s": 0.108,
+  "safe_excerpts": {
+    "g6_three_node_seeded_fault_matrix": "1 invariant violations and 0 harness errors over 1 seeds"
+  },
+  "state": "tests_failed",
+  "summary": [
+    [
+      "FAILED",
+      0,
+      1,
+      0,
+      0,
+      8
+    ]
+  ],
+  "target": "g6_seed_matrix",
+  "test_sha256": "90d83e9260fed2a284bc52fd778d92b1a6095a085614845a7074c0128d7074fa"
+}

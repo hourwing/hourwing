@@ -1,0 +1,41 @@
+{
+  "acked_samples": 2,
+  "attempted_samples": 3,
+  "criterion": "G6-3",
+  "effective_ops": {
+    "crash_failover": 2,
+    "reboot": 1,
+    "retry_write": 2,
+    "strong_read": 2,
+    "write": 2
+  },
+  "elapsed_seconds": 0.02339925,
+  "failures": [
+    {
+      "failure": "invariant violation at step 8 (crash_failover): Inv2DualDiskDurabilityZeroLoss: committed (TabletId(2), seq=1) lost from all online nodes!",
+      "seed": 10
+    }
+  ],
+  "gate": "M1-G6",
+  "harness_errors": 0,
+  "invariant_violations": 1,
+  "max_disk_bytes": 1097,
+  "max_disk_inodes": 7,
+  "noop_ops": {},
+  "ops": {
+    "crash_failover": 2,
+    "reboot": 1,
+    "retry_write": 2,
+    "stale_router_write": 1,
+    "strong_read": 2,
+    "write": 2
+  },
+  "passed": false,
+  "profile": "v2",
+  "rejected_ops": {
+    "stale_router_write": 1
+  },
+  "seed_start": 10,
+  "seeds": 1,
+  "steps_per_seed": 20
+}

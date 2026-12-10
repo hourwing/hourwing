@@ -1,0 +1,7 @@
+--- a/engine/crates/hourwing/src/http.rs
++++ b/engine/crates/hourwing/src/http.rs
+@@ -155,3 +155,3 @@
+     } else {
+-        out.push_str("\"-Infinity\"");
++        out.push_str("null");
+     }

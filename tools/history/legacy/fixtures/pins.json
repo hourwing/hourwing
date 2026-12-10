@@ -1,0 +1,621 @@
+{
+  "archive_members": {
+    "assets.json": "c13b7e85d8ed739fc5eb018cef5267197bf793cbab69b3efb0c427244b827cbc",
+    "cold/acks.ndjson": "bad25d966557e7f59dec6ca769c5178dec170440e12d37a1fbd95b6c9db65ad8",
+    "cold/binding.json": "efb1ff45018d027e4634c932e04753ce68768202adec4e20a41e483ba2cad4b9",
+    "cold/export.body": "a92b403cd11b415e0ad8761b782a8832fb5125a360362de4464c1e683b9914b5",
+    "cold/witness_cold.txt": "38f2b68b1c5d8924605a0b8799c8bedbea26d6c6ff44e76608106e6c45723a9c",
+    "pairs/binding.json": "d95439f2e2361d94c8907e6e3ad3d1a53b68ce9b97639a29dc1439b232b49d9c",
+    "pairs/datasets/s100000-r120.json": "92576d0f5c2b4848553da44933c73818e2dc9796474fa9190fa53bf739d8d6ff",
+    "pairs/original-sha256.json": "42879e83bc7f4d0686140c3770cbe17cf55aa390e4c7edce49befbac5d571403",
+    "pairs/s100000-r120-rss-run1/hourwing-s100000-r120-rss-run1/hourwing-s100000-r120-rss-run1.json": "35f77b00368d50ffe5e010721eecff7f1c4d777dce3bf5f8a820570cc6a9b71e",
+    "pairs/s100000-r120-rss-run1/hourwing-s100000-r120-rss-run1/raw/archive/hourwing-s100000-r120-rss-run1/memory.csv": "d0bcbc45c28bf01e46e9931002f9ce8865fe7f742fa1e60b4eba343d44102766",
+    "pairs/s100000-r120-rss-run1/hourwing-s100000-r120-rss-run1/raw/archive/hourwing-s100000-r120-rss-run1/replay.json": "3e16dff6a42e32def67d84872da1453e90c1faedd9f87b3835422d6965c6fe87",
+    "pairs/s100000-r120-rss-run1/hourwing-s100000-r120-rss-run1/raw/archive/hourwing-s100000-r120-rss-run1/rss-window.json": "535b10cbd2672e8b9a0908d5af019bea144de60162e9491ae6a16aa697fef50e",
+    "pairs/s100000-r120-rss-run1/hourwing-s100000-r120-rss-run1/raw/archive/hourwing-s100000-r120-rss-run1/verify.json": "e9a9e329dd7ba5a2b00b0384ad6e396381163c7116f0e017c25f2c67dac108fe",
+    "pairs/s100000-r120-rss-run1/hourwing-s100000-r120-rss-run1/run-binding.json": "0dc60a3c027e4b8e24e8832d06785b071bd9a1d4ee557428c9a7a5d276296448",
+    "pairs/s100000-r120-rss-run1/vm-s100000-r120-rss-run1/raw/archive/vm-s100000-r120-rss-run1/memory.csv": "701c65deab52eb7d161da391d55e678ee7c5ac8d520f6fd7d5854eb207111e92",
+    "pairs/s100000-r120-rss-run1/vm-s100000-r120-rss-run1/raw/archive/vm-s100000-r120-rss-run1/replay.json": "2289379e4a3c7c22aeafd58b6b48b27787e2f86638fd97909bbe349e157f4d41",
+    "pairs/s100000-r120-rss-run1/vm-s100000-r120-rss-run1/raw/archive/vm-s100000-r120-rss-run1/rss-window.json": "dcd3cbf64ccebcdea04fe7b91c28209bbcc9396958d34df53e9ae9b0a0407fc2",
+    "pairs/s100000-r120-rss-run1/vm-s100000-r120-rss-run1/raw/archive/vm-s100000-r120-rss-run1/verify.json": "6d17cb1eb6a035d98b2f70e6f17f70e0663abfd5583fc9a9ac53c649e0c8c3be",
+    "pairs/s100000-r120-rss-run1/vm-s100000-r120-rss-run1/run-binding.json": "562173d66ba55de27d5a43cecca338450cff163f080de09f0bbb303f4a62fc7d",
+    "pairs/s100000-r120-rss-run1/vm-s100000-r120-rss-run1/vm-s100000-r120-rss-run1.json": "94c152605fa33a451fa332e712297fc4f674215bf5951be5ccf8ad8cc70c0957",
+    "pairs/s100000-r120-rss-run2/hourwing-s100000-r120-rss-run2/hourwing-s100000-r120-rss-run2.json": "32bbbf47d690355f6dc553b46e64827fde6f62c0de53387f2339b66bcc09d169",
+    "pairs/s100000-r120-rss-run2/hourwing-s100000-r120-rss-run2/raw/archive/hourwing-s100000-r120-rss-run2/memory.csv": "467b82f09100d57107f46e23d530bfc5443ff8f5f83088df0337ba0903b82647",
+    "pairs/s100000-r120-rss-run2/hourwing-s100000-r120-rss-run2/raw/archive/hourwing-s100000-r120-rss-run2/replay.json": "c4be7b6130128205878cfd4e9981d6bd830a68d5a447ddf6bc6220b9fee01ab2",
+    "pairs/s100000-r120-rss-run2/hourwing-s100000-r120-rss-run2/raw/archive/hourwing-s100000-r120-rss-run2/rss-window.json": "96490eb209788f2d2eeeb4aa3889dbb8a631dccd7bef9424fb197f856db6856a",
+    "pairs/s100000-r120-rss-run2/hourwing-s100000-r120-rss-run2/raw/archive/hourwing-s100000-r120-rss-run2/verify.json": "7167cf9286552677aacfce4e3c907d53e205f7bf13bee5e81e2f551a8daae9ab",
+    "pairs/s100000-r120-rss-run2/hourwing-s100000-r120-rss-run2/run-binding.json": "0dc60a3c027e4b8e24e8832d06785b071bd9a1d4ee557428c9a7a5d276296448",
+    "pairs/s100000-r120-rss-run2/vm-s100000-r120-rss-run2/raw/archive/vm-s100000-r120-rss-run2/memory.csv": "dc88c6ed3e1dbef256d446b31ca3d1be5d0d8aa59872fa7d8a45b2b9c0b44592",
+    "pairs/s100000-r120-rss-run2/vm-s100000-r120-rss-run2/raw/archive/vm-s100000-r120-rss-run2/replay.json": "043b7f5423ef08ba770a6b30b656ad6b9d621b301d3e39cbcc51f53340964a5d",
+    "pairs/s100000-r120-rss-run2/vm-s100000-r120-rss-run2/raw/archive/vm-s100000-r120-rss-run2/rss-window.json": "fc8822c63f7f666d4f67bb29fe4b9af3aefaa7dc51f3291909b831c480eff83e",
+    "pairs/s100000-r120-rss-run2/vm-s100000-r120-rss-run2/raw/archive/vm-s100000-r120-rss-run2/verify.json": "3c9850b0ef7964668f1ccbf9aed11607509699f541c5c01cb81f0c250737eef5",
+    "pairs/s100000-r120-rss-run2/vm-s100000-r120-rss-run2/run-binding.json": "562173d66ba55de27d5a43cecca338450cff163f080de09f0bbb303f4a62fc7d",
+    "pairs/s100000-r120-rss-run2/vm-s100000-r120-rss-run2/vm-s100000-r120-rss-run2.json": "e13d3468078e3e836a2b95cf2c7b53ae35695a413c5da45a8166ee2206d1dbf6",
+    "pairs/s100000-r120-rss-run3/hourwing-s100000-r120-rss-run3/hourwing-s100000-r120-rss-run3.json": "1135831c8ba4886b5112e6e07b52ded9d3cbe147b963725832956d14a02e777c",
+    "pairs/s100000-r120-rss-run3/hourwing-s100000-r120-rss-run3/raw/archive/hourwing-s100000-r120-rss-run3/memory.csv": "36f8e0da346659e2d9fbbde6224ce86d0c6c039d304834df314044ec8ae85a12",
+    "pairs/s100000-r120-rss-run3/hourwing-s100000-r120-rss-run3/raw/archive/hourwing-s100000-r120-rss-run3/replay.json": "4c50e3716c24b95bb025ab55f5b53cfde8fdf57a01a4a07015be487950a763c3",
+    "pairs/s100000-r120-rss-run3/hourwing-s100000-r120-rss-run3/raw/archive/hourwing-s100000-r120-rss-run3/rss-window.json": "c94add72ebea9cacd85dd7539d33f999fd557f0d6ecd7d43a31f2f82066c2140",
+    "pairs/s100000-r120-rss-run3/hourwing-s100000-r120-rss-run3/raw/archive/hourwing-s100000-r120-rss-run3/verify.json": "c17e290b0f89bcf569777c5c6e222925cf23583429a61ad7194af1bd6eb0ad16",
+    "pairs/s100000-r120-rss-run3/hourwing-s100000-r120-rss-run3/run-binding.json": "0dc60a3c027e4b8e24e8832d06785b071bd9a1d4ee557428c9a7a5d276296448",
+    "pairs/s100000-r120-rss-run3/vm-s100000-r120-rss-run3/raw/archive/vm-s100000-r120-rss-run3/memory.csv": "ae62f87e8b6fec146e4166b0d410fa1289b39ec8361f2dbb7f8a105573a5c52b",
+    "pairs/s100000-r120-rss-run3/vm-s100000-r120-rss-run3/raw/archive/vm-s100000-r120-rss-run3/replay.json": "87aecc0ef242e749dd1bb7a40a9cdf5c9ea16b6495b4dc3b7db9f17349aced10",
+    "pairs/s100000-r120-rss-run3/vm-s100000-r120-rss-run3/raw/archive/vm-s100000-r120-rss-run3/rss-window.json": "b7199fa73f775096910023799e8c6831c77fe379307873b760cd45b6725d720f",
+    "pairs/s100000-r120-rss-run3/vm-s100000-r120-rss-run3/raw/archive/vm-s100000-r120-rss-run3/verify.json": "31f84a80e3f289113e443704b47fb647402d0bfa9fa26e0ee3d1189c66355ab5",
+    "pairs/s100000-r120-rss-run3/vm-s100000-r120-rss-run3/run-binding.json": "562173d66ba55de27d5a43cecca338450cff163f080de09f0bbb303f4a62fc7d",
+    "pairs/s100000-r120-rss-run3/vm-s100000-r120-rss-run3/vm-s100000-r120-rss-run3.json": "20a242dbc03a4d75bc568a551c9ce24947edd9014d837489b04bd6c3c8340077"
+  },
+  "corpus_sha256": "126c74ea6bbbbf64182c7fab4b87926f6ef67f6004e2fc8eb0b0a176d7cbdba6",
+  "git_sources": {
+    "cases": {
+      "HW-06b": {
+        "category": "已修·夹具",
+        "id": "HW-06b",
+        "problem": "连续副本回执测试未等每笔落盘，慢提交时单组超过模拟文件限制",
+        "rev": "38cffcb",
+        "row": 55,
+        "source": "38cffcb:engine/crates/hourwing-engine/src/store/tests/replica/continuous.rs",
+        "symbol": "write_receipt",
+        "test": "38cffcb:engine/crates/hourwing-engine/src/store/tests/replica/continuous.rs",
+        "test_symbol": "continuous_upgrades_a_full_fixed_disk_and_preserves_every_receipt"
+      },
+      "R2-1": {
+        "category": "已修·检查器",
+        "id": "R2-1",
+        "problem": "活动段禁止回收；审查确认旧实现已有保护",
+        "rev": "01c7dc8",
+        "row": 74,
+        "source": "01c7dc8:engine/crates/cdb-engine/src/wal.rs",
+        "symbol": "remove_segments_below",
+        "test": "01c7dc8:engine/crates/cdb-engine/src/wal/tests.rs",
+        "test_symbol": "active_segment_is_never_reclaimed"
+      },
+      "S10": {
+        "category": "已修·检查器",
+        "id": "S10",
+        "problem": "两写者与 seal 交错时缺独立 LSN 胜者对照",
+        "rev": "1760c94",
+        "row": 85,
+        "source": "1760c94:engine/crates/cdb-engine/src/store/tests.rs",
+        "symbol": "paused_lower_lsn_writer_does_not_win",
+        "test": "1760c94:engine/crates/cdb-engine/src/store/tests.rs",
+        "test_symbol": "paused_lower_lsn_writer_does_not_win"
+      },
+      "S9": {
+        "category": "已修·检查器",
+        "id": "S9",
+        "problem": "崩溃核账漏验每次 ACK 后的边界",
+        "rev": "1760c94",
+        "row": 84,
+        "source": "1760c94:engine/crates/cdb-engine/src/store/tests.rs",
+        "symbol": "crash_images_never_lose_acknowledged_samples",
+        "test": "1760c94:engine/crates/cdb-engine/src/store/tests.rs",
+        "test_symbol": "crash_images_never_lose_acknowledged_samples"
+      },
+      "WAL T": {
+        "category": "已修·检查器",
+        "id": "WAL T",
+        "problem": "回收、填充、等待者及单一持久切点的测试曾空过",
+        "rev": "93c891e",
+        "row": 73,
+        "source": "93c891e:engine/crates/cdb-engine/src/wal/tests.rs",
+        "symbol": "crash_images_never_lose_acknowledged_frames",
+        "test": "93c891e:engine/crates/cdb-engine/src/wal/tests.rs",
+        "test_symbol": "contract_failstop_completes_every_waiter"
+      },
+      "ci-input": {
+        "category": "已修·夹具",
+        "id": "CI 输入重放",
+        "problem": "CI 重放须能取得固定语料和模型工具；早期下载不稳定",
+        "rev": "045ccb8",
+        "row": 182,
+        "source": "045ccb8:.github/workflows/check.yml",
+        "symbol": "SHA-256 pins for corpus and model tool",
+        "test": "045ccb8:engine/bench/promql/replay_test.py",
+        "test_symbol": "test_frozen_corrected_gzip_is_accepted_only_as_the_same_historical_corpus"
+      },
+      "cold-preserve": {
+        "category": "已修·夹具",
+        "id": "cold-preserve",
+        "problem": "预检失败前未封存原盘，无法再审计",
+        "rev": "da217e3",
+        "row": 131,
+        "source": "da217e3:tools/powerloss/cold_replay.py",
+        "symbol": "preserve",
+        "test": "da217e3:engine/bench/powerloss/test_cold_replay.py",
+        "test_symbol": "test_round_trip_empty_directory_bad_header_and_changed_archive"
+      },
+      "cold-rotation": {
+        "category": "已修·夹具",
+        "id": "cold-rotation",
+        "problem": "合法轮转被首冷预检误判；判定应来自逐点账本",
+        "rev": "da217e3",
+        "row": 130,
+        "source": "da217e3:tools/powerloss/cold_replay.py",
+        "symbol": "layout",
+        "test": "da217e3:engine/bench/powerloss/test_cold_replay.py",
+        "test_symbol": "test_rotated_layout_still_recovers_40"
+      },
+      "corpus-bounds": {
+        "category": "已修·夹具",
+        "id": "corpus custom bounds",
+        "problem": "定制桶负载误用 RW1 扩展，导出器应选择标准 RW2 字段",
+        "rev": "8929052",
+        "row": 185,
+        "source": "8929052:engine/bench/promql/export_test.go",
+        "symbol": "captureAppender.packet",
+        "test": "8929052:engine/bench/promql/export_test.go",
+        "test_symbol": "TestHourwingCustomHistogramPacket"
+      },
+      "corpus-rounding": {
+        "category": "已修·夹具",
+        "id": "corpus rounding",
+        "problem": "聚合顺序使重新生成的历史数字串漂移，先比坐标和容差再恢复原值",
+        "rev": "7b81f05",
+        "row": 186,
+        "source": "7b81f05:engine/bench/promql/export.py",
+        "symbol": "pin_rounding",
+        "test": "7b81f05:engine/bench/promql/export_test.py",
+        "test_symbol": "test_rejects_values_beyond_rounding_or_with_invalid_encoding"
+      },
+      "darwin-cpu": {
+        "category": "已修·夹具",
+        "id": "darwin-cpu",
+        "problem": "原始 CPU tick 被当成时间，旧回执无 timebase 也可能被汇总",
+        "rev": "8b6a6be",
+        "row": 142,
+        "source": "8b6a6be:engine/bench/stage1-replay/churn-macos/pilot.py",
+        "symbol": "cpu_seconds",
+        "test": "8b6a6be:engine/bench/stage1-replay/churn-macos/test_cpu.py",
+        "test_symbol": "test_current_audit_uses_the_recorded_timebase_and_raw_integer_delta"
+      },
+      "ingest-count": {
+        "category": "已修·夹具",
+        "id": "ingest-count",
+        "problem": "重开后的系列数不匹配仍可能接纳吞吐",
+        "rev": "029d7b0",
+        "row": 140,
+        "source": "029d7b0:engine/bench/g2_acceptance.py",
+        "symbol": "run_problems",
+        "test": "029d7b0:engine/bench/test-g2-acceptance.py",
+        "test_symbol": "test_reopened_ingest_requires_measured_count_and_export"
+      },
+      "lazy-config": {
+        "category": "已修·夹具",
+        "id": "lazy-config",
+        "problem": "临时路径含 -o 时错误选择配置",
+        "rev": "ca87636",
+        "row": 138,
+        "source": "ca87636:tools/powerloss/powerloss.py",
+        "symbol": "lazy_driver",
+        "test": "ca87636:engine/bench/powerloss/test_service.py",
+        "test_symbol": "test_lazyfs_loads_config_from_a_scratch_path_containing_dash_o"
+      },
+      "paired-rss": {
+        "category": "已修·夹具",
+        "id": "paired-rss",
+        "problem": "配对稳态结果需从原始采样重新计算",
+        "rev": "abe23f3",
+        "row": 144,
+        "source": "abe23f3:engine/bench/stage1-replay/rss_pairs.py",
+        "symbol": "read_arm",
+        "test": "abe23f3:engine/bench/stage1-replay/rss_pairs.py",
+        "test_symbol": "dataset_result"
+      },
+      "relay-close": {
+        "category": "已修·夹具",
+        "id": "relay-close",
+        "problem": "对端已关闭时清理中二次 shutdown 导致假失败",
+        "rev": "38a9be6",
+        "row": 137,
+        "source": "38a9be6:engine/crates/cardinaldb/src/http/write_ack/process_tests/order/windows.rs",
+        "symbol": "deny_receipt",
+        "test": "38a9be6:engine/crates/cardinaldb/src/http/write_ack/process_tests/order/windows.rs",
+        "test_symbol": "wire_ready_cannot_authorize_an_append_after_durable_epoch_fence"
+      },
+      "replay-ack": {
+        "category": "已修·夹具",
+        "id": "replay-ack",
+        "problem": "ACK 样本与请求数须在同一快照统计",
+        "rev": "9a690e5",
+        "row": 132,
+        "source": "9a690e5:engine/crates/hourwing-loadgen/src/replay.rs",
+        "symbol": "note_outcome",
+        "test": "9a690e5:engine/crates/hourwing-loadgen/src/replay.rs",
+        "test_symbol": "progress_reaches_the_selected_end_in_shards_and_series"
+      },
+      "replay-preload": {
+        "category": "已修·夹具",
+        "id": "replay-preload",
+        "problem": "限速开始前首个预加载窗口未触页",
+        "rev": "dd52838",
+        "row": 134,
+        "source": "dd52838:engine/crates/hourwing-loadgen/src/replay.rs",
+        "symbol": "touch_window",
+        "test": "dd52838:engine/crates/hourwing-loadgen/src/replay.rs",
+        "test_symbol": "preloaded_first_window_ends_at_the_next_untouched_page"
+      },
+      "replay-refusal": {
+        "category": "已修·夹具",
+        "id": "replay-refusal",
+        "problem": "用暂时空闲的端口产生连接失败有竞态",
+        "rev": "2f5d1dd",
+        "row": 135,
+        "source": "2f5d1dd:engine/crates/hourwing-loadgen/src/replay.rs",
+        "symbol": "cancelled_body_releases_in_flight_slot_and_connect_failure_uses_none",
+        "test": "2f5d1dd:engine/crates/hourwing-loadgen/src/replay.rs",
+        "test_symbol": "cancelled_body_releases_in_flight_slot_and_connect_failure_uses_none"
+      },
+      "replay-shard": {
+        "category": "已修·夹具",
+        "id": "replay-shard",
+        "problem": "高位或空闲分片不能令预读进度超前或倒退",
+        "rev": "9a690e5",
+        "row": 133,
+        "source": "9a690e5:engine/crates/hourwing-loadgen/src/replay.rs",
+        "symbol": "try_claim_shard",
+        "test": "9a690e5:engine/crates/hourwing-loadgen/src/replay.rs",
+        "test_symbol": "sharded_readahead_front_moves_only_on_a_real_claim"
+      },
+      "rss-count": {
+        "category": "已修·夹具",
+        "id": "rss-count",
+        "problem": "RSS 验收未核验实测序列数",
+        "rev": "40fa48b",
+        "row": 139,
+        "source": "40fa48b:engine/bench/g2_acceptance.py",
+        "symbol": "validate_rss",
+        "test": "40fa48b:engine/bench/test-g2-acceptance.py",
+        "test_symbol": "test_formal_rss_requires_database_count_to_match_manifest"
+      },
+      "sampler-phase": {
+        "category": "已修·夹具",
+        "id": "sampler-phase",
+        "problem": "采样后读阶段、漂移时钟与按行折半使稳态数据归错",
+        "rev": "7ce1e5a",
+        "row": 143,
+        "source": "7ce1e5a:engine/bench/benchutil.py",
+        "symbol": "cmd_rss_stats",
+        "test": "7ce1e5a:engine/bench/benchutil.py",
+        "test_symbol": "cmd_rss_stats.summarize"
+      },
+      "server-identity": {
+        "category": "已修·夹具",
+        "id": "server-identity",
+        "problem": "只认进程名不足以确认被测二进制",
+        "rev": "31d43ba",
+        "row": 141,
+        "source": "31d43ba:engine/bench/lib.sh",
+        "symbol": "sys_start",
+        "test": "fa0a78a:engine/bench/test-split-loadgen.py",
+        "test_symbol": "test_linux_rejects_unexpected_process_image_before_replay"
+      },
+      "sigkill-http": {
+        "category": "已修·夹具",
+        "id": "sigkill-http",
+        "problem": "崩溃夹具 HTTP 客户端须按实际分帧读完响应",
+        "rev": "658db95",
+        "row": 136,
+        "source": "658db95:engine/crates/cardinaldb/tests/sigkill.rs",
+        "symbol": "read_http_response",
+        "test": "658db95:engine/crates/cardinaldb/tests/sigkill.rs",
+        "test_symbol": "http_response_rejects_truncation"
+      }
+    },
+    "files": {
+      "01c7dc8:engine/crates/cdb-engine/src/wal.rs": {
+        "commit": "01c7dc8d2a46bd9c6134f81c4a0e85d0aa433407",
+        "path": "engine/crates/cdb-engine/src/wal.rs",
+        "sha256": "d85977f4fd6da6e5de4866531e3637279dc0bb6c2e368889c92d9d1fd5b2f392"
+      },
+      "01c7dc8:engine/crates/cdb-engine/src/wal/tests.rs": {
+        "commit": "01c7dc8d2a46bd9c6134f81c4a0e85d0aa433407",
+        "path": "engine/crates/cdb-engine/src/wal/tests.rs",
+        "sha256": "eb9e880a51965ff9ae2b7721459fffd6cef686f5fb6cef55ed56e8f93dba8016"
+      },
+      "029d7b0:engine/bench/benchutil.py": {
+        "commit": "029d7b0e01e2d529a1975a5dc7917dbe263d752b",
+        "path": "engine/bench/benchutil.py",
+        "sha256": "4672f06c0429dd8dfaf89654446fb7b55dbe13a282777ba2f672194989f0792b"
+      },
+      "029d7b0:engine/bench/g2_acceptance.py": {
+        "commit": "029d7b0e01e2d529a1975a5dc7917dbe263d752b",
+        "path": "engine/bench/g2_acceptance.py",
+        "sha256": "9f253f0bf3aaa22d0675823ecfb6b39e88e65fe75043d1852a8ea02b207e8024"
+      },
+      "029d7b0:engine/bench/medians.py": {
+        "commit": "029d7b0e01e2d529a1975a5dc7917dbe263d752b",
+        "path": "engine/bench/medians.py",
+        "sha256": "bd49cf5ce33a01449cdfcf39488afa91b47d200eb2ce43f592aaaf9471ba75da"
+      },
+      "029d7b0:engine/bench/test-g2-acceptance.py": {
+        "commit": "029d7b0e01e2d529a1975a5dc7917dbe263d752b",
+        "path": "engine/bench/test-g2-acceptance.py",
+        "sha256": "b84468302120b04c492ee0a5849d11a38cd51c63025abf9a6931365792123629"
+      },
+      "029d7b0^:engine/bench/g2_acceptance.py": {
+        "commit": "40fa48b9254bb928d2961333c20e114fd478c93c",
+        "path": "engine/bench/g2_acceptance.py",
+        "sha256": "f1e86cfe602388fbce6a1ec5e294a689069378342c59c6c605a8f1dc09050fc2"
+      },
+      "045ccb8:.github/workflows/check.yml": {
+        "commit": "045ccb8ed823851348a8cdace54ed8f3f4825e8a",
+        "path": ".github/workflows/check.yml",
+        "sha256": "9fd59d5d703dfa588c8a22570789e83d39108d3c1822aaa5b96a99dfc4df9752"
+      },
+      "045ccb8:engine/bench/promql/compatibility.py": {
+        "commit": "045ccb8ed823851348a8cdace54ed8f3f4825e8a",
+        "path": "engine/bench/promql/compatibility.py",
+        "sha256": "dd26deacddabdba72fc8f6878abeec1cbccb729aed17919582176b65fffbc09b"
+      },
+      "045ccb8:engine/bench/promql/replay.py": {
+        "commit": "045ccb8ed823851348a8cdace54ed8f3f4825e8a",
+        "path": "engine/bench/promql/replay.py",
+        "sha256": "fea032040976dbbe940ed073814faae0a95def28790b776c97dd20c38e489c53"
+      },
+      "045ccb8:engine/bench/promql/replay_test.py": {
+        "commit": "045ccb8ed823851348a8cdace54ed8f3f4825e8a",
+        "path": "engine/bench/promql/replay_test.py",
+        "sha256": "67ad447b4560e54296036087263db0d17a2bf824a92fc763452e81adff98263c"
+      },
+      "1760c94:engine/crates/cdb-engine/src/store/tests.rs": {
+        "commit": "1760c945a67cdb76d5514a0775878c23f2f47925",
+        "path": "engine/crates/cdb-engine/src/store/tests.rs",
+        "sha256": "481e25335f70fa905043a54cc85d4e8735f0e2a3fc14297d2d6ea059cf486128"
+      },
+      "2f5d1dd:engine/crates/hourwing-loadgen/src/replay.rs": {
+        "commit": "2f5d1dd27e5f7b6079d861bcc3b367939405f5b9",
+        "path": "engine/crates/hourwing-loadgen/src/replay.rs",
+        "sha256": "0546c66b8eec1ed0cb14d2110a3b8f5b0dde9c52574e99eafad57576c899eed0"
+      },
+      "2f5d1dd^:engine/crates/hourwing-loadgen/src/replay.rs": {
+        "commit": "c179173003f335c7c4f363ebb26988d5d588c113",
+        "path": "engine/crates/hourwing-loadgen/src/replay.rs",
+        "sha256": "318ce9dae5285e3c8aa5a41fb93a31e1bb10a12e744a67e5ed0e25367da63ee0"
+      },
+      "31d43ba:engine/bench/lib.sh": {
+        "commit": "31d43baddd5afeb94e35a8cf5b168aa75b6779ba",
+        "path": "engine/bench/lib.sh",
+        "sha256": "2a062fa2f9b9c4f50a336a3282db84db026d22583ffe1a10b359cb9d6ba80558"
+      },
+      "38a9be6:engine/crates/cardinaldb/src/http/write_ack/process_tests/order/windows.rs": {
+        "commit": "38a9be6265fc4b344aebe1dc0ba3e39c588c7471",
+        "path": "engine/crates/cardinaldb/src/http/write_ack/process_tests/order/windows.rs",
+        "sha256": "c957d772637f06a6241e7658d64aa296f24530dcc506607e38824dcd27aaa5e9"
+      },
+      "38a9be6^:engine/crates/cardinaldb/src/http/write_ack/process_tests/order/windows.rs": {
+        "commit": "ca876364a1f186ec6ce3eb7cdc8966debdc6ce44",
+        "path": "engine/crates/cardinaldb/src/http/write_ack/process_tests/order/windows.rs",
+        "sha256": "a1796014c9d134eff82d129a7e67dd170c40f0ebe9c9cf655efff9a21aa84676"
+      },
+      "38cffcb:engine/crates/hourwing-engine/src/store/tests/replica/continuous.rs": {
+        "commit": "38cffcb1d17a1a18ef4a9ce27dcc10eafdeb96f8",
+        "path": "engine/crates/hourwing-engine/src/store/tests/replica/continuous.rs",
+        "sha256": "a73273ae221c03c6c5ccf70d01c740763fa6d5e6cb7bdd9b217e0166def60b6f"
+      },
+      "38cffcb^:engine/crates/hourwing-engine/src/store/tests/replica/continuous.rs": {
+        "commit": "7451023536a4ea95387ae9378b44d4e9f7c70a7e",
+        "path": "engine/crates/hourwing-engine/src/store/tests/replica/continuous.rs",
+        "sha256": "ab536ee4e50227abcb946c3ff743c255cf6cfda2ffe438d06c1e8fd88fdbaf0b"
+      },
+      "40fa48b:engine/bench/g2_acceptance.py": {
+        "commit": "40fa48b9254bb928d2961333c20e114fd478c93c",
+        "path": "engine/bench/g2_acceptance.py",
+        "sha256": "f1e86cfe602388fbce6a1ec5e294a689069378342c59c6c605a8f1dc09050fc2"
+      },
+      "40fa48b:engine/bench/medians.py": {
+        "commit": "40fa48b9254bb928d2961333c20e114fd478c93c",
+        "path": "engine/bench/medians.py",
+        "sha256": "bd49cf5ce33a01449cdfcf39488afa91b47d200eb2ce43f592aaaf9471ba75da"
+      },
+      "40fa48b:engine/bench/test-g2-acceptance.py": {
+        "commit": "40fa48b9254bb928d2961333c20e114fd478c93c",
+        "path": "engine/bench/test-g2-acceptance.py",
+        "sha256": "e1f46e0c6f291b55485d68c662dbea93e76a502e8a4e982286f75de83b99b628"
+      },
+      "40fa48b^:engine/bench/g2_acceptance.py": {
+        "commit": "658db956d103cca48ed0ca7ed5f2a71a263a8ff7",
+        "path": "engine/bench/g2_acceptance.py",
+        "sha256": "a6ed36f4ca0a5bc1b63616ae0248a65a6da124191ae466cbf4e4cb9e4d64e1bb"
+      },
+      "658db95:engine/crates/cardinaldb/tests/sigkill.rs": {
+        "commit": "658db956d103cca48ed0ca7ed5f2a71a263a8ff7",
+        "path": "engine/crates/cardinaldb/tests/sigkill.rs",
+        "sha256": "b39e3d112373f0dcb1e298b393a9c8bf232c30cc54987ff87972b1a1b04a6ac1"
+      },
+      "7b81f05:engine/bench/promql/compatibility.py": {
+        "commit": "7b81f054554ca5b5caf190b43a08f16042012914",
+        "path": "engine/bench/promql/compatibility.py",
+        "sha256": "dd26deacddabdba72fc8f6878abeec1cbccb729aed17919582176b65fffbc09b"
+      },
+      "7b81f05:engine/bench/promql/export.py": {
+        "commit": "7b81f054554ca5b5caf190b43a08f16042012914",
+        "path": "engine/bench/promql/export.py",
+        "sha256": "b337bf42055a137c933a5da3e46d3c82c4582596a13560deffed6fc78235d3d3"
+      },
+      "7b81f05:engine/bench/promql/export_rounding.json": {
+        "commit": "7b81f054554ca5b5caf190b43a08f16042012914",
+        "path": "engine/bench/promql/export_rounding.json",
+        "sha256": "141685821c6b0c44984a1997467522deb4865ba431a76bd6308d87d944b1a332"
+      },
+      "7b81f05:engine/bench/promql/export_test.py": {
+        "commit": "7b81f054554ca5b5caf190b43a08f16042012914",
+        "path": "engine/bench/promql/export_test.py",
+        "sha256": "490300fe61773d90166d4c159eb138e2a0af0b6ef4cfc7ffa73ded9ed1e43bb4"
+      },
+      "7ce1e5a:engine/bench/benchutil.py": {
+        "commit": "7ce1e5a6416fd62dd7472f61a6db55de1fa323b7",
+        "path": "engine/bench/benchutil.py",
+        "sha256": "39d22d6919c2e62534d2847bcaaae2a53fb4ac26762b72658590094645155669"
+      },
+      "7ce1e5a:engine/bench/lib.sh": {
+        "commit": "7ce1e5a6416fd62dd7472f61a6db55de1fa323b7",
+        "path": "engine/bench/lib.sh",
+        "sha256": "d90ae6869e2659764e59de3e833f4d72a3d76106f7362c7c24a34a001022d092"
+      },
+      "7ce1e5a^:engine/bench/benchutil.py": {
+        "commit": "b9647899036d3653846ff3f095604ac1864987c8",
+        "path": "engine/bench/benchutil.py",
+        "sha256": "5757bd60b2c09e2883b83cea8fd27206bd05ffa1fb4f37bd46af00c44bd5b3f0"
+      },
+      "8929052:engine/bench/promql/export.py": {
+        "commit": "89290529403990c2b408e0d8d609a5ea32c56465",
+        "path": "engine/bench/promql/export.py",
+        "sha256": "88b270690e6d2d7f5142f6fc54b41320df4311087443c5e6fb27c2ad07f6ce6d"
+      },
+      "8929052:engine/bench/promql/export_test.go": {
+        "commit": "89290529403990c2b408e0d8d609a5ea32c56465",
+        "path": "engine/bench/promql/export_test.go",
+        "sha256": "d79f0d1223980ad0561245d326ee72709bf34abc2748495c63a10d951792ada7"
+      },
+      "8929052:engine/bench/promql/native_histogram_wire.py": {
+        "commit": "89290529403990c2b408e0d8d609a5ea32c56465",
+        "path": "engine/bench/promql/native_histogram_wire.py",
+        "sha256": "9b0ed5007ab8234287999235691e40b667baf9c1693463bf63c7d7bfaca64757"
+      },
+      "8b6a6be:engine/bench/stage1-replay/churn-macos/audit.py": {
+        "commit": "8b6a6beb067e3e9429b9b665ee07ee8ea627b820",
+        "path": "engine/bench/stage1-replay/churn-macos/audit.py",
+        "sha256": "9f8ef3ead3344ee9a9b2d37f6ffd65128d9bbe926200fc8a30049e9f3bf12299"
+      },
+      "8b6a6be:engine/bench/stage1-replay/churn-macos/matrix.py": {
+        "commit": "8b6a6beb067e3e9429b9b665ee07ee8ea627b820",
+        "path": "engine/bench/stage1-replay/churn-macos/matrix.py",
+        "sha256": "6ea1123ad9f18b92ec4cc647be07a25c6519734307c51e324c709d12556d91b0"
+      },
+      "8b6a6be:engine/bench/stage1-replay/churn-macos/pilot.py": {
+        "commit": "8b6a6beb067e3e9429b9b665ee07ee8ea627b820",
+        "path": "engine/bench/stage1-replay/churn-macos/pilot.py",
+        "sha256": "f0cc52e3cba6eea009962ef479115a5b22142d3106feefb4f94a97e579b408cd"
+      },
+      "8b6a6be:engine/bench/stage1-replay/churn-macos/test_cpu.py": {
+        "commit": "8b6a6beb067e3e9429b9b665ee07ee8ea627b820",
+        "path": "engine/bench/stage1-replay/churn-macos/test_cpu.py",
+        "sha256": "4074028804d96a85833ebc1b1705b2cc9aa612c94f1396a992df2c509abf2dce"
+      },
+      "93c891e:engine/crates/cdb-engine/src/wal/tests.rs": {
+        "commit": "93c891e6291e0209b666f6390ddae63146cdb556",
+        "path": "engine/crates/cdb-engine/src/wal/tests.rs",
+        "sha256": "3feac3901c0f7b106dac265c2ca4312731ffaf4333dc978bbe2eb956b9558ce9"
+      },
+      "9a690e5:engine/crates/hourwing-loadgen/src/replay.rs": {
+        "commit": "9a690e59d293540a82ef7f9d38c050b6f7a0f0b2",
+        "path": "engine/crates/hourwing-loadgen/src/replay.rs",
+        "sha256": "e41bf8dcaf119b6ff28e784b83a331053235a7d2fa0b7e9aaac4cf08e875f920"
+      },
+      "9a690e5^:engine/crates/hourwing-loadgen/src/replay.rs": {
+        "commit": "ad0f9a856f8f8c2122663c8b419692c5ebcab851",
+        "path": "engine/crates/hourwing-loadgen/src/replay.rs",
+        "sha256": "3860a08366c183e2dd6a3b8a6d8f9d10ff362e4ae96c8589742d73e5ad3ed41b"
+      },
+      "abe23f3:engine/bench/g2_acceptance.py": {
+        "commit": "abe23f3159380847ca740052fc89cceb2fb41643",
+        "path": "engine/bench/g2_acceptance.py",
+        "sha256": "68b3f875ec58d353fa1588cf204ef93d6143f459ed00a266498340c28a1cfaa2"
+      },
+      "abe23f3:engine/bench/medians.py": {
+        "commit": "abe23f3159380847ca740052fc89cceb2fb41643",
+        "path": "engine/bench/medians.py",
+        "sha256": "ec3dea725ada1f727b48bdbdf069e20041207cab1de464db401256eb70124a68"
+      },
+      "abe23f3:engine/bench/stage1-replay/rss_pairs.py": {
+        "commit": "abe23f3159380847ca740052fc89cceb2fb41643",
+        "path": "engine/bench/stage1-replay/rss_pairs.py",
+        "sha256": "6caa49cb1c89cea3f8e9795a6ccf2cc3185057fd6539e082994a5a21d10810b9"
+      },
+      "ca87636:engine/bench/powerloss/test_service.py": {
+        "commit": "ca876364a1f186ec6ce3eb7cdc8966debdc6ce44",
+        "path": "engine/bench/powerloss/test_service.py",
+        "sha256": "6a6d0a51e7a15ad6337b89b5229dcd3fc5a2fc9eeb3fc3909e02e47ede6673c8"
+      },
+      "ca87636:tools/powerloss/powerloss.py": {
+        "commit": "ca876364a1f186ec6ce3eb7cdc8966debdc6ce44",
+        "path": "tools/powerloss/powerloss.py",
+        "sha256": "0f9024e8190de9d27c8c4260959d5af3ceebc4979b43bca22b16192d270733e8"
+      },
+      "ca87636^:tools/powerloss/powerloss.py": {
+        "commit": "b381956e57b6949aaa4d09e928732d4c498c2389",
+        "path": "tools/powerloss/powerloss.py",
+        "sha256": "8c9d21771970d166468315349442c026d481e5a41908408813ee5b0d80ec7e99"
+      },
+      "da217e3:bench/scale-oracle/frozen/churn.ndjson": {
+        "commit": "da217e3a2f532048229e82c6513b167e1f4f7fe2",
+        "path": "bench/scale-oracle/frozen/churn.ndjson",
+        "sha256": "488f4c5589e70b00da8d01a33939ba8a2986a14e38f98981e349e04c430894fd"
+      },
+      "da217e3:bench/scale-oracle/normalize_export.py": {
+        "commit": "da217e3a2f532048229e82c6513b167e1f4f7fe2",
+        "path": "bench/scale-oracle/normalize_export.py",
+        "sha256": "45e1671eab6abcf01f5f40f205200249893575f5df264345e0c141fa1b3cfa53"
+      },
+      "da217e3:bench/scale-oracle/reconcile.py": {
+        "commit": "da217e3a2f532048229e82c6513b167e1f4f7fe2",
+        "path": "bench/scale-oracle/reconcile.py",
+        "sha256": "a604721ecb405ffea745c0a43cbe2c8e4954b04c0d9f95e34e0ae839f64740aa"
+      },
+      "da217e3:engine/bench/powerloss/test_cold_replay.py": {
+        "commit": "da217e3a2f532048229e82c6513b167e1f4f7fe2",
+        "path": "engine/bench/powerloss/test_cold_replay.py",
+        "sha256": "5a9ac1ef8da7cf2cf14b2e87bd92ae95cb001595c9c7e6cff6db85dc8f124a97"
+      },
+      "da217e3:tools/powerloss/cold_replay.py": {
+        "commit": "da217e3a2f532048229e82c6513b167e1f4f7fe2",
+        "path": "tools/powerloss/cold_replay.py",
+        "sha256": "e7adb5a1e4ddb0dfb803d9f54efa4224063de855122e812361ab50db8ca37334"
+      },
+      "da217e3:tools/powerloss/service.py": {
+        "commit": "da217e3a2f532048229e82c6513b167e1f4f7fe2",
+        "path": "tools/powerloss/service.py",
+        "sha256": "64005e1b55a289f11c990f269ae062faa41f3e7623d848b7a3f681a97ac43187"
+      },
+      "dd52838:engine/crates/hourwing-loadgen/src/replay.rs": {
+        "commit": "dd528385a80a86a077872c560654a4c603998b65",
+        "path": "engine/crates/hourwing-loadgen/src/replay.rs",
+        "sha256": "b43c41bc1d9eaefd0a0984eab7247137a2af2e3cd6e75c07e29e3193d27a755b"
+      },
+      "fa0a78a:engine/bench/test-split-loadgen.py": {
+        "commit": "fa0a78a130a64e63c9f6cf103923c311b647916e",
+        "path": "engine/bench/test-split-loadgen.py",
+        "sha256": "b57365816a6fdef46dc5951054167772317b89ca02e3a081ca63b72b0510bae5"
+      }
+    },
+    "ledger_sha256": "fb758cd7cedc52192c0e6f675ba1a5a9a021602239235bca7dd5ed5d977879f4"
+  },
+  "original_receipts": {
+    "ci-input.json": "1bdc9bb5680e7b5496db1fcb5a6127b3228dd25573f8f80a4de597e71f7f339c",
+    "cold-preserve.json": "88f805c2bc681b77c5a5e8ff2508bb1febec99743073110eb7a433f9edd36260",
+    "cold-rotation.json": "71517a5a5f0715b01b459d74854bd0145f0e3714421cb95e50792bde117340c1",
+    "corpus-bounds.json": "d59980602bc8ea07130658a90e58c55f05cd429931dc865f64aec3085eec813f",
+    "corpus-rounding.json": "c6546a157c5410fad4f254deb60b395442a9d188b3a44088eab2c62018a73765",
+    "darwin-cpu.json": "f07bb80dec5af22ef93a23a80fd997a19b00a062e59841baaf2cf19a38438de5",
+    "hw-06b.json": "0ac4219cf36bea503e8423150e0cffd8de4cc8e3330120260971ff75e6e726a7",
+    "ingest-count.json": "39c3cda7fc0e2b1e56bb0ccece2bb64553962bbc91231e176e2b4fb4a8467081",
+    "lazy-config.json": "6fa6f924a10c53fd8672d2ad1ff1081223994ba2a3576dbfa0fb94aeb481d2ba",
+    "paired-rss.json": "7b01f411e97ab0fdb8e7416eefa193f66ef4ea6b8e61ac5d288f146accbdba56",
+    "r2-1.json": "0ad2282b58e8ec8b445e15857dee98bb9ba96af49a542e477aa53be91aef7fd2",
+    "relay-close.json": "b62f7725075932580942a92b7c9cf89b56328ecc34e0378f8c3decad7dea88c1",
+    "replay-ack.json": "3601af80d30c424164e5b02682fadd3c3949a37ba468ec7276a21206138cca8d",
+    "replay-preload.json": "e3de33da23ae1e2a5e1c65a1f5682bfdc5bb6fc51f174711763c1991aba23da9",
+    "replay-refusal.json": "d195827bf9cc9d074ac2b8ce054f89e56568ce1fdb0aa56e8771eb1343d768c8",
+    "replay-shard.json": "d8d8aec43ac129fe9253666192a6db9c0faaccc68b3404642c0b0b2226837204",
+    "rss-count.json": "a94c9d0bb4549ee1d3729e034e02064cf2296a9c50e776d33bc53e925aad61a5",
+    "s10.json": "86925d962b38e435939bb66eb9c006f2f35197ef4c0befab06267dff0d3e25f6",
+    "s9.json": "a0a66b0368c42a6f95c287970658783fea202bfe4172f4648a43605d836d0464",
+    "sampler-phase.json": "1b8e396dd4bfcc7e4e0db3fd2bf00ee84d0b5d7fac9f48610abd9edd19fbc867",
+    "server-identity.json": "a970829a0a97fb9d22892993be2a64a5a920b1bd2dc5a3a8e6f869be4b439f7b",
+    "sigkill-http.json": "f35b0c60bc7a33c69f428574a7bca0bd0fc52e82917d011a06d9812f5b43e83d",
+    "wal-t.json": "b999743f46ab59960b239b117f93b0e91c37ff7062db40abe7c884a642158f1b"
+  },
+  "original_runner_sha256": "0d32e24eb003442662ffbc0bb6f7832ea66888cecbefef461fb5369253ec7756",
+  "original_table_sha256": "97ebd20c31a2c993f163a463ca92a5ad9e1b2d1486a850c0118425436f6e1689",
+  "projection_archive_sha256": "cc1b7707ba13755c5976cfd90ffc0e2d9f0ea8491924de99e8e4c65c3eba0555",
+  "runner": {
+    "bench_checks.py": "9311d16170179a6458fe840451a48af094d305b6130aeb1e9b4a88fcddef8405",
+    "cold_checks.py": "1bd1416e4223f7f9755597198d23aa61179f5684b150b2035b399d0aa88ab96a",
+    "common.py": "2ba2833be784a0d985b3d4bc6d7c4d052be1cce9da48395bf400522873666cd4",
+    "corpus_checks.py": "4728b1f7c8a37ab98f8e442b22d369808a6599e4cbd15c75640084721b15d9a8",
+    "replay_checks.py": "ae5d3a5b9077f0b357c862038ffa4f574ef74f083f6e7c54c6826eda0686a085",
+    "run.py": "478acbbd0b88c87b74e4c1ea1c1dd50e8f4223dd472a278c98676698a17b3ebb",
+    "suite.py": "88a9eb468bc1fb011e3a0267e92b85ba5dd9a8726bc3b0695ff45d1c7f917864"
+  }
+}

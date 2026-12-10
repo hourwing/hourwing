@@ -1,0 +1,460 @@
+--- a/crates/hourwing-encoding/src/page.rs
++++ b/crates/hourwing-encoding/src/page.rs
+@@ -772,4 +772,44 @@
+             roundtrip(&runs, 1);
+         }
+     }
+-}
++
++    #[test]
++    fn p1_common_exponent_and_raw_fallback_keep_bits() {
++        let mut encoder = PageEncoder::new(1);
++        let decimal = [10.0, 0.5];
++        assert_eq!(
++            encoder.decimal_run(&decimal),
++            Some(-1),
++            "lossless common exponent"
++        );
++        let fallback = [-0.0, f64::from_bits(0x7ff8_0000_0000_0042)];
++        assert_eq!(encoder.decimal_run(&fallback), None);
++        let ts = [10, 20];
++        let runs = [
++            RunRef {
++                sid: 1,
++                ts: &ts,
++                vals: &decimal,
++            },
++            RunRef {
++                sid: 2,
++                ts: &ts,
++                vals: &fallback,
++            },
++        ];
++        let mut data = Vec::new();
++        let header = encoder.encode(&runs, &mut data);
++        let mut page = DecodedPage::default();
++        PageDecoder::new()
++            .decode(&header, &data, &mut page)
++            .unwrap();
++        assert_eq!(
++            page.vals.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
++            decimal
++                .into_iter()
++                .chain(fallback)
++                .map(f64::to_bits)
++                .collect::<Vec<_>>()
++        );
++    }
++}
+--- a/crates/hourwing-engine/src/query.rs
++++ b/crates/hourwing-engine/src/query.rs
+@@ -442,4 +442,32 @@
+             }
+         }
+     }
+-}
++
++    #[test]
++    fn p1_visible_label_is_in_exact_and_regex_postings() {
++        let head = build(&[vec![("job", "api".into())], vec![("job", "db".into())]]);
++        let exact = parse_selector(r#"{job="api"}"#).unwrap();
++        let regex = parse_selector(r#"{job=~"a.+"}"#).unwrap();
++        let expected = oracle(&head, &exact);
++        assert_eq!(expected.len(), 1);
++        assert_eq!(select(&head, &exact).unwrap(), expected);
++        assert_eq!(
++            select(&head, &regex).unwrap(),
++            expected,
++            "regex sees published series"
++        );
++    }
++
++    #[test]
++    fn p1_dot_matches_line_break_in_label() {
++        let m = Matcher::new(b"job", Op::Re, b"a.b").unwrap();
++        assert!(m.matches(b"a\nb"), "dot matches newline");
++        assert!(!m.matches(b"ab"));
++    }
++
++    #[test]
++    fn p1_selector_escapes_retain_unicode_value() {
++        let m = parse_selector(r#"{job="\x61\u00e9\101"}"#).expect("Go string escapes");
++        assert_eq!(m[0].value, "aéA".as_bytes());
++    }
++}
+--- a/crates/hourwing-engine/src/store/tests.rs
++++ b/crates/hourwing-engine/src/store/tests.rs
+@@ -643,6 +643,8 @@
+         }
+     }
+     assert!(failed, "fault must hit a checkpoint");
++    let installed = s.inner.state.lock().manifest.checkpoint;
++    assert!(installed > 0, "fixture requires an installed checkpoint");
+     let parts_before = std::fs::read_dir(root.join("data")).unwrap().count();
+     assert!(s.merge(true).is_err());
+     assert!(s.checkpoint().is_err());
+@@ -654,6 +656,10 @@
+     drop(s);
+     let s = Store::open(RealFs::default(), &root, cfg_manual()).unwrap();
+     assert_contains(&read_all(&s), &oracle, "after fail-stop");
++    assert!(
++        s.stats().checkpoints >= installed,
++        "recovered store reports its installed checkpoint"
++    );
+ }
+ 
+ #[test]
+@@ -1452,3 +1458,45 @@
+ }
+ 
+ mod replica;
++
++#[test]
++fn p1_export_keeps_one_cut_for_two_existing_series() {
++    let td = tempfile::tempdir().unwrap();
++    let db = Store::open(RealFs::default(), td.path(), cfg_manual()).unwrap();
++    let mut oracle = Oracle::new();
++    // Choose two ordinary writer routes on short-lived threads; ingest and wait normally.
++    for (shard, row) in [(0, (0, T0, 11.0)), (1, (1, T0, 12.0))] {
++        std::thread::scope(|scope| {
++            scope
++                .spawn(|| {
++                    SHARD_HINT.with(|hint| hint.set(shard));
++                    write(&db, &[row], &mut oracle)
++                })
++                .join()
++                .unwrap()
++                .unwrap();
++        });
++    }
++    let before = oracle.clone();
++    let mut rows = Oracle::new();
++    let selector = parse_selector(r#"{job="j"}"#).unwrap();
++    db.export(&selector, i64::MIN, i64::MAX, |series, ts, values| {
++        if rows.is_empty() {
++            write(&db, &[(0, T0 + 1, 21.0), (1, T0 + 1, 22.0)], &mut oracle)?;
++        }
++        let mut labels = Vec::new();
++        series.labels(&mut labels);
++        let key = labels
++            .into_iter()
++            .map(|(name, value)| (name.to_vec(), value.to_vec()))
++            .collect();
++        let entries = rows.entry(key).or_default();
++        for (&t, &v) in ts.iter().zip(values) {
++            assert!(entries.insert(t, v.to_bits()).is_none());
++        }
++        Ok(())
++    })
++    .expect("export across a later write");
++    assert_eq!(rows, before, "snapshot cut by series");
++    assert_eq!(read_all(&db), oracle);
++}
+--- a/crates/hourwing-engine/src/wal/tests.rs
++++ b/crates/hourwing-engine/src/wal/tests.rs
+@@ -257,10 +257,14 @@
+         wal.wait_durable(queued).is_err(),
+         "queued frame must not be acknowledged"
+     );
+-    assert!(matches!(
+-        rt.block_on(async_waiter).unwrap(),
+-        Err(Error::Failed(_))
+-    ));
++    let async_result = rt.block_on(async_waiter).unwrap();
++    assert!(matches!(async_result, Err(Error::Failed(_))));
++    let group_failure = wal.wait_durable(first).unwrap_err().to_string();
++    assert_eq!(
++        async_result.unwrap_err().to_string(),
++        group_failure,
++        "queued wait reports the original group failure"
++    );
+     for h in hs {
+         let r = h.join().unwrap();
+         assert!(
+@@ -285,12 +289,14 @@
+     let dir = td.path().join("wal");
+     let (wal, _) = open_collect(RealFs::default(), &dir, cfg_small(), 0).unwrap();
+     write_n(&wal, 0, 3);
+-    wal.poison("test");
+-    assert!(wal.wait_durable(0).is_err());
+     let rt = tokio::runtime::Builder::new_current_thread()
+         .enable_all()
+         .build()
+         .unwrap();
++    rt.block_on(wal.wait_durable_async(0))
++        .expect("repeat wait before poison");
++    wal.poison("test");
++    assert!(wal.wait_durable(0).is_err());
+     assert!(rt.block_on(wal.wait_durable_async(2)).is_err());
+     assert!(wal.append_payload(KIND_SAMPLES, 0, 0, b"x").is_err());
+ }
+@@ -312,6 +318,11 @@
+     let lsn = wal.append_payload(KIND_SAMPLES, 0, 0, &payload(0)).unwrap();
+     assert!(wal.wait_durable(lsn).is_err());
+     assert!(wal.append_payload(KIND_SAMPLES, 0, 0, &payload(1)).is_err());
++    let report = wal.durable();
++    assert!(
++        report.failed.as_deref().unwrap().contains("short WAL write"),
++        "terminal snapshot identifies the short group write"
++    );
+ }
+ 
+ #[test]
+@@ -421,7 +432,8 @@
+             .collect();
+         assert_eq!(before, after);
+     }
+-    let (_w, got) = open_collect(RealFs::default(), &dir, cfg_small(), 0).unwrap();
++    let (_w, got) = open_collect(RealFs::default(), &dir, cfg_small(), 0)
++        .expect("readable headers after EIO");
+     check_frames(&got, 0, 10);
+ }
+ 
+@@ -453,7 +465,8 @@
+     let rules = vec![Rule::once(Op::ReadDir, PathMatch::Any, Action::Eio)];
+     let fs = FaultFs::new(RealFs::default(), 5, rules).unwrap();
+     assert!(open_collect(fs, &dir, cfg_small(), 0).is_err());
+-    let (_w, got) = open_collect(RealFs::default(), &dir, cfg_small(), 0).unwrap();
++    let (_w, got) = open_collect(RealFs::default(), &dir, cfg_small(), 0)
++        .expect("complete directory after EIO");
+     check_frames(&got, 0, 30);
+ }
+ 
+@@ -534,7 +547,8 @@
+     assert!(open_collect(fs, &dir, cfg_small(), 0).is_err());
+     // New session over the same live state (process restart): the directory already exists.
+     let restarted = crash.process_restart();
+-    let (wal, _) = open_collect(restarted.clone(), &dir, cfg_small(), 0).unwrap();
++    let (wal, _) = open_collect(restarted.clone(), &dir, cfg_small(), 0)
++        .expect("retry existing empty WAL directory");
+     write_n(&wal, 0, 3);
+     // Power loss now: every acknowledged frame must be recoverable.
+     let image = restarted.crash_image();
+@@ -948,3 +962,88 @@
+     let (_wal, got) = open_collect(RealFs::default(), &dir, cfg_small(), 0).unwrap();
+     check_frames(&got, 0, 25);
+ }
++
++#[test]
++fn p1_short_zero_suffix_keeps_acknowledged_frame() {
++    let td = tmpdir();
++    let dir = td.path().join("wal");
++    let (wal, _) = open_collect(RealFs::default(), &dir, cfg_small(), 0).unwrap();
++    write_n(&wal, 0, 1);
++    wal.close().unwrap();
++    drop(wal);
++    let file = segment_files(&dir).pop().unwrap();
++    let original = std::fs::read(&file).unwrap();
++    let mut padded = original.clone();
++    padded.extend_from_slice(&[0; 3]);
++    std::fs::write(&file, padded).unwrap();
++    let (_wal, frames) =
++        open_collect(RealFs::default(), &dir, cfg_small(), 0).expect("legal WAL padding");
++    check_frames(&frames, 0, 1);
++    assert_eq!(std::fs::read(file).unwrap(), original);
++}
++
++#[test]
++fn p1_interrupted_append_keeps_only_complete_predecessor() {
++    let td = tmpdir();
++    let dir = td.path().join("wal");
++    let (wal, _) = open_collect(RealFs::default(), &dir, cfg_small(), 0).unwrap();
++    write_n(&wal, 0, 1);
++    wal.close().unwrap();
++    drop(wal);
++    let file = segment_files(&dir).pop().unwrap();
++    let original = std::fs::read(&file).unwrap();
++    // Only the length's first two bytes reached disk for the next ordinary frame.
++    let next_len = (BODY_HEADER_LEN + payload(1).len()) as u32;
++    let mut interrupted = original.clone();
++    interrupted.extend_from_slice(&next_len.to_le_bytes()[..2]);
++    std::fs::write(&file, interrupted).unwrap();
++    let (_wal, frames) =
++        open_collect(RealFs::default(), &dir, cfg_small(), 0).expect("recover interrupted append");
++    check_frames(&frames, 0, 1);
++    assert_eq!(std::fs::read(file).unwrap(), original);
++}
++
++#[test]
++fn p1_terminal_writer_preserves_last_published_cut() {
++    let td = tmpdir();
++    let dir = td.path().join("wal");
++    let (wal, _) = open_collect(RealFs::default(), &dir, cfg_small(), 0).unwrap();
++    write_n(&wal, 0, 1);
++    let writer = wal.shared.writer.lock();
++    let next = wal.append_payload(KIND_SAMPLES, 0, 0, b"two").unwrap();
++    let start = Instant::now();
++    while !wal.shared.inner.lock().buf.is_empty() {
++        assert!(
++            start.elapsed() < Duration::from_secs(5),
++            "committer must take the group"
++        );
++        std::thread::yield_now();
++    }
++    wal.poison("stop before next group");
++    drop(writer);
++    assert!(wal.wait_durable(next).is_err());
++    assert!(wal.close().is_err()); // joins the committer
++    assert_eq!(wal.durable().durable_lsn, 1, "last acknowledged prefix");
++}
++
++#[test]
++fn p1_recovery_uses_format_limit_for_preexisting_frames() {
++    let td = tmpdir();
++    let dir = td.path().join("wal");
++    let (wal, _) = open_collect(RealFs::default(), &dir, cfg_small(), 0).unwrap();
++    let body = vec![17; 200];
++    let lsn = wal.append_payload(KIND_SAMPLES, 0, 0, &body).unwrap();
++    wal.wait_durable(lsn).unwrap();
++    drop(wal);
++    let small = WalConfig {
++        max_body_bytes: 64,
++        ..cfg_small()
++    };
++    let (wal, recovered) =
++        open_collect(RealFs::default(), &dir, small, 0).expect("previous format-valid frame");
++    assert_eq!(recovered, vec![(lsn, KIND_SAMPLES, body.clone())]);
++    assert!(wal
++        .append_payload(KIND_SAMPLES, 0, 0, &body)
++        .unwrap_err()
++        .is_invalid());
++}
+--- a/crates/hourwing-remote/src/lib.rs
++++ b/crates/hourwing-remote/src/lib.rs
+@@ -643,4 +643,45 @@
+         assert_eq!(result, Err(ProtoError("field number 0")));
+         assert_eq!(staged, [(1, 1, 0), (0, 0, 1)]);
+     }
+-}
++
++    #[test]
++    fn p1_known_fields_decode_one_standard_sample() {
++        let sample = Sample {
++            timestamp: 1000,
++            value: 42.0,
++        };
++        let mut bytes = Vec::new();
++        encode_series(&mut bytes, &[("job", "edge")], &[sample]);
++        let mut observed = Vec::new();
++        for_each_series(&bytes, &mut SeriesBuf::default(), |s| {
++            assert_eq!(
++                s.labels,
++                [Label {
++                    name: b"job",
++                    value: b"edge"
++                }]
++            );
++            observed.extend_from_slice(&s.samples);
++            Ok(())
++        })
++        .expect("standard protobuf fields");
++        assert_eq!(observed, [sample]);
++    }
++
++    #[test]
++    fn p1_valid_signed_timestamp_uses_ten_byte_varint() {
++        let sample = Sample {
++            timestamp: -1,
++            value: 3.5,
++        };
++        let mut bytes = Vec::new();
++        encode_series(&mut bytes, &[("job", "edge")], &[sample]);
++        let mut observed = Vec::new();
++        for_each_series(&bytes, &mut SeriesBuf::default(), |s| {
++            observed.extend_from_slice(&s.samples);
++            Ok(())
++        })
++        .expect("signed timestamp");
++        assert_eq!(observed, [sample]);
++    }
++}
+--- a/crates/hourwing/src/http/storage_routes.rs
++++ b/crates/hourwing/src/http/storage_routes.rs
+@@ -974,3 +974,63 @@
+         discovery
+     );
+ }
++
++#[tokio::test]
++async fn p1_supported_samples_and_unsupported_exemplars_are_atomic() {
++    let dir = tempfile::tempdir().unwrap();
++    let app = app(dir.path());
++    let sample = Sample {
++        timestamp: 1000,
++        value: 42.0,
++    };
++    let mut raw = Vec::new();
++    encode_series(&mut raw, &[("__name__", "temperature")], &[sample]);
++    let mut mixed = raw.clone();
++    let mut label = Vec::new();
++    message(&mut label, 1, b"__name__");
++    message(&mut label, 2, b"temperature");
++    let mut series = Vec::new();
++    message(&mut series, 1, &label);
++    let mut exemplar = vec![0x11];
++    exemplar.extend(1.0_f64.to_le_bytes());
++    exemplar.extend([0x18, 0x01]);
++    message(&mut series, 3, &exemplar);
++    message(&mut mixed, 1, &series);
++    let (status, body) = request(&app, proto_post("/api/v1/write", snappy_compress(&mixed))).await;
++    assert_eq!(status, StatusCode::BAD_REQUEST);
++    assert!(std::str::from_utf8(&body).unwrap().contains("exemplars"));
++    assert_eq!(app.store.stats().series, 0);
++    let (status, body) = request(&app, proto_post("/api/v1/write", snappy_compress(&raw))).await;
++    assert_eq!(
++        status, StatusCode::NO_CONTENT,
++        "ordinary sample accepted: {}", String::from_utf8_lossy(&body)
++    );
++    assert_eq!(app.store.stats().series, 1);
++}
++
++#[tokio::test]
++async fn p1_valid_rw2_series_is_counted_after_append() {
++    let dir = tempfile::tempdir().unwrap();
++    let app = app(dir.path());
++    let mut raw = Vec::new();
++    for symbol in ["", "__name__", "temperature"] {
++        message(&mut raw, 4, symbol.as_bytes());
++    }
++    let mut series = Vec::new();
++    message(&mut series, 1, &[1, 2]);
++    message(&mut series, 2, &[16, 10]);
++    message(&mut raw, 5, &series);
++    let req = Request::post("/api/v1/write")
++        .header("host", "hourwing")
++        .header(
++            "content-type",
++            "application/x-protobuf;proto=io.prometheus.write.v2.Request",
++        )
++        .header("content-encoding", "snappy")
++        .body(Full::new(Bytes::from(snappy_compress(&raw))))
++        .unwrap();
++    let (code, headers, _) = request_with_headers(&app, req).await;
++    assert_eq!(code, StatusCode::NO_CONTENT, "valid RW2 schema");
++    assert_eq!(headers["x-prometheus-remote-write-samples-written"], "1");
++    assert_eq!(app.store.stats().series, 1);
++}
+--- a/crates/hourwing/src/lib.rs
++++ b/crates/hourwing/src/lib.rs
+@@ -218,4 +218,20 @@
+             .expect("invalid retained suffix");
+         assert!(error.to_string().contains("valid UTF-8"));
+     }
+-}
++
++    #[test]
++    fn p1_retained_unicode_label_is_byte_exact() {
++        let mut raw = Vec::new();
++        let sample = Sample {
++            timestamp: 42,
++            value: 7.0,
++        };
++        encode_series(&mut raw, &[("city", "广州")], &[sample]);
++        let batch = decode_batch(&raw).expect("valid UTF-8 labels");
++        assert_eq!(
++            batch.labels.as_slice(),
++            [(b"city".as_slice(), "广州".as_bytes())]
++        );
++        assert_eq!(batch.n_samples(), 1);
++    }
++}

@@ -1,0 +1,129 @@
+{
+  "boundary": "求值原 argv 和 cwd，再执行原有 Mock 用例核实生成的 TOML。挂载器和启动调用均使用替身。",
+  "case": "lazy-config",
+  "category": "已修·夹具",
+  "historical_test": {
+    "commit": "ca876364a1f186ec6ce3eb7cdc8966debdc6ce44",
+    "path": "engine/bench/powerloss/test_service.py",
+    "sha256": "6a6d0a51e7a15ad6337b89b5229dcd3fc5a2fc9eeb3fc3909e02e47ede6673c8",
+    "symbol": "test_lazyfs_loads_config_from_a_scratch_path_containing_dash_o"
+  },
+  "id": "lazy-config",
+  "ledger_sha256": "fb758cd7cedc52192c0e6f675ba1a5a9a021602239235bca7dd5ed5d977879f4",
+  "method": "历史 Python 表达式及原用例",
+  "original": {
+    "commit": "ca876364a1f186ec6ce3eb7cdc8966debdc6ce44",
+    "path": "tools/powerloss/powerloss.py",
+    "sha256": "0f9024e8190de9d27c8c4260959d5af3ceebc4979b43bca22b16192d270733e8",
+    "symbol": "lazy_driver"
+  },
+  "phases": [
+    {
+      "checks": {
+        "cwd_resolves_each_config": [
+          true,
+          true,
+          true
+        ],
+        "unambiguous_config_names": [
+          true,
+          true,
+          true
+        ]
+      },
+      "exit": 0,
+      "historical_unit_methods": [
+        "ServiceChecks.test_lazyfs_loads_config_from_a_scratch_path_containing_dash_o"
+      ],
+      "inputs": {
+        "ca87636:engine/bench/powerloss/test_service.py": "6a6d0a51e7a15ad6337b89b5229dcd3fc5a2fc9eeb3fc3909e02e47ede6673c8",
+        "ca87636:tools/powerloss/powerloss.py": "0f9024e8190de9d27c8c4260959d5af3ceebc4979b43bca22b16192d270733e8"
+      },
+      "metrics": {
+        "paths": 3,
+        "resolve_to_config": 3,
+        "unambiguous": 3
+      },
+      "mode": "clean",
+      "overlay": [],
+      "status": "GREEN"
+    },
+    {
+      "actual": [
+        false,
+        false,
+        true
+      ],
+      "assertion": "unambiguous_config_names",
+      "checks": {
+        "unambiguous_config_names": [
+          false,
+          false,
+          true
+        ]
+      },
+      "control": "求值父版的完整路径参数与默认工作目录",
+      "exit": 1,
+      "expected": [
+        true,
+        true,
+        true
+      ],
+      "expected_assertion": "unambiguous_config_names",
+      "historical_unit_methods": [],
+      "inputs": {
+        "ca87636:engine/bench/powerloss/test_service.py": "6a6d0a51e7a15ad6337b89b5229dcd3fc5a2fc9eeb3fc3909e02e47ede6673c8",
+        "ca87636:tools/powerloss/powerloss.py": "0f9024e8190de9d27c8c4260959d5af3ceebc4979b43bca22b16192d270733e8",
+        "ca87636^:tools/powerloss/powerloss.py": "8c9d21771970d166468315349442c026d481e5a41908408813ee5b0d80ec7e99"
+      },
+      "matched": true,
+      "metrics": {
+        "paths": 3,
+        "resolve_to_config": 3,
+        "unambiguous": 1
+      },
+      "mode": "parent",
+      "overlay": [
+        {
+          "after_sha256": "8c9d21771970d166468315349442c026d481e5a41908408813ee5b0d80ec7e99",
+          "before_sha256": "0f9024e8190de9d27c8c4260959d5af3ceebc4979b43bca22b16192d270733e8"
+        }
+      ],
+      "status": "RED"
+    },
+    {
+      "checks": {
+        "cwd_resolves_each_config": [
+          true,
+          true,
+          true
+        ],
+        "unambiguous_config_names": [
+          true,
+          true,
+          true
+        ]
+      },
+      "equals_clean": true,
+      "exit": 0,
+      "historical_unit_methods": [
+        "ServiceChecks.test_lazyfs_loads_config_from_a_scratch_path_containing_dash_o"
+      ],
+      "inputs": {
+        "ca87636:engine/bench/powerloss/test_service.py": "6a6d0a51e7a15ad6337b89b5229dcd3fc5a2fc9eeb3fc3909e02e47ede6673c8",
+        "ca87636:tools/powerloss/powerloss.py": "0f9024e8190de9d27c8c4260959d5af3ceebc4979b43bca22b16192d270733e8"
+      },
+      "metrics": {
+        "paths": 3,
+        "resolve_to_config": 3,
+        "unambiguous": 3
+      },
+      "mode": "restore",
+      "overlay": [],
+      "status": "GREEN"
+    }
+  ],
+  "row": 138,
+  "runner_sha256": "0d32e24eb003442662ffbc0bb6f7832ea66888cecbefef461fb5369253ec7756",
+  "status": "DIRECT"
+}

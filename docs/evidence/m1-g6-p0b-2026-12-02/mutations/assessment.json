@@ -1,0 +1,149 @@
+{
+  "additional_failure_count": 16,
+  "candidate": "fd32152a4a7da041cbce3567006c339b41f4c37e",
+  "cases": {
+    "F01": {
+      "additional_failure_count": 0,
+      "additional_failures": [],
+      "directed": "expected_assertion_red",
+      "errors": []
+    },
+    "F02": {
+      "additional_failure_count": 0,
+      "additional_failures": [],
+      "directed": "expected_assertion_red",
+      "errors": []
+    },
+    "F03": {
+      "additional_failure_count": 0,
+      "additional_failures": [],
+      "directed": "expected_assertion_red",
+      "errors": []
+    },
+    "F04": {
+      "additional_failure_count": 0,
+      "additional_failures": [],
+      "directed": "expected_assertion_red",
+      "errors": []
+    },
+    "F05": {
+      "additional_failure_count": 0,
+      "additional_failures": [],
+      "directed": "expected_assertion_red",
+      "errors": []
+    },
+    "F06": {
+      "additional_failure_count": 0,
+      "additional_failures": [],
+      "directed": "expected_assertion_red",
+      "errors": []
+    },
+    "F07": {
+      "additional_failure_count": 0,
+      "additional_failures": [],
+      "directed": "expected_assertion_red",
+      "errors": []
+    },
+    "F08": {
+      "additional_failure_count": 0,
+      "additional_failures": [],
+      "directed": "expected_assertion_red",
+      "errors": []
+    },
+    "F09": {
+      "additional_failure_count": 0,
+      "additional_failures": [],
+      "directed": "expected_assertion_red",
+      "errors": []
+    },
+    "M01": {
+      "additional_failure_count": 3,
+      "additional_failures": [
+        "openraft_cp_and_migration::interrupted_secondary_install_keeps_the_donor_readable_and_can_resume",
+        "openraft_cp_and_migration::replacing_an_unrepaired_secondary_still_preserves_history_on_the_next_failover",
+        "openraft_cp_and_migration::second_failover_preserves_the_returned_donors_history"
+      ],
+      "directed": "expected_assertion_red",
+      "errors": [],
+      "historical": "expected_and_other_failures",
+      "reference_detector": "g6_seed_matrix::g6_three_node_seeded_fault_matrix"
+    },
+    "M02": {
+      "additional_failure_count": 0,
+      "additional_failures": [],
+      "directed": "expected_assertion_red",
+      "errors": [],
+      "historical": "expected_assertion_red",
+      "reference_detector": "openraft_cp_and_migration::test_single_node_crashfs_power_cut_failover_backfilling_and_retained_source_recovery"
+    },
+    "M03": {
+      "additional_failure_count": 0,
+      "additional_failures": [],
+      "directed": "expected_assertion_red",
+      "errors": [],
+      "historical": "expected_assertion_red",
+      "reference_detector": "openraft_cp_and_migration::test_d5_five_step_whole_tablet_learner_migration_primary_and_secondary"
+    },
+    "M04": {
+      "additional_failure_count": 7,
+      "additional_failures": [
+        "g6_seed_matrix::client_invariants::each_disk_matches_client_input_at_ack_and_after_history_repair",
+        "openraft_cp_and_migration::interrupted_secondary_install_keeps_the_donor_readable_and_can_resume",
+        "openraft_cp_and_migration::replacing_an_unrepaired_secondary_still_preserves_history_on_the_next_failover",
+        "openraft_cp_and_migration::second_failover_preserves_the_returned_donors_history",
+        "openraft_cp_and_migration::test_multi_seed_disk_cluster_fault_and_migration_matrix",
+        "openraft_cp_and_migration::test_partitioned_openraft_leader_quorum_lease_stop_and_d3_silence_window",
+        "openraft_cp_and_migration::test_single_node_crashfs_power_cut_failover_backfilling_and_retained_source_recovery"
+      ],
+      "directed": "expected_assertion_red",
+      "errors": [],
+      "historical": "expected_and_other_failures",
+      "reference_detector": "g6_seed_matrix::g6_three_node_seeded_fault_matrix"
+    },
+    "M05": {
+      "additional_failure_count": 0,
+      "additional_failures": [],
+      "directed": "expected_assertion_red",
+      "errors": [],
+      "historical": "green",
+      "reference_detector": "historically_survived",
+      "second_successor": "green"
+    },
+    "M06": {
+      "additional_failure_count": 5,
+      "additional_failures": [
+        "g6_seed_matrix::client_invariants::each_disk_matches_client_input_at_ack_and_after_history_repair",
+        "openraft_cp_and_migration::replacing_an_unrepaired_secondary_still_preserves_history_on_the_next_failover",
+        "openraft_cp_and_migration::second_failover_preserves_the_returned_donors_history",
+        "openraft_cp_and_migration::test_multi_seed_disk_cluster_fault_and_migration_matrix",
+        "openraft_cp_and_migration::test_single_node_crashfs_power_cut_failover_backfilling_and_retained_source_recovery"
+      ],
+      "directed": "expected_assertion_red",
+      "errors": [],
+      "historical": "expected_and_other_failures",
+      "reference_detector": "g6_seed_matrix::g6_three_node_seeded_fault_matrix"
+    },
+    "M07": {
+      "additional_failure_count": 1,
+      "additional_failures": [
+        "openraft_cp_and_migration::test_multi_seed_disk_cluster_fault_and_migration_matrix"
+      ],
+      "directed": "expected_assertion_red",
+      "errors": [],
+      "historical": "expected_and_other_failures",
+      "reference_detector": "g6_seed_matrix::g6_three_node_seeded_fault_matrix"
+    },
+    "M08": {
+      "additional_failure_count": 0,
+      "additional_failures": [],
+      "directed": "expected_assertion_red",
+      "errors": [],
+      "historical": "expected_assertion_red",
+      "reference_detector": "openraft_cp_and_migration::test_partitioned_openraft_leader_quorum_lease_stop_and_d3_silence_window"
+    }
+  },
+  "errors": [],
+  "exit_code": 0,
+  "producer_exit_code": 1,
+  "producer_kit_sha256": "060dfb72c868fceb0a4f0b065be14cc5bcef247bc1352d4968b37ed73661a85d"
+}

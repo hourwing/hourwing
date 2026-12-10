@@ -1,0 +1,591 @@
+{
+  "kind": "ingest",
+  "system": "cdb",
+  "run_id": "1",
+  "dataset": "s250k-r80",
+  "dataset_dir": "/tmp/cdb-bench/datasets/s250k-r80",
+  "concurrency": 32,
+  "client_threads": 4,
+  "dataset_manifest": {
+    "active_series": 250000,
+    "batch": 2000,
+    "churn": null,
+    "command": [
+      "./target/release/cdb-loadgen",
+      "gen",
+      "--series",
+      "250000",
+      "--rounds",
+      "80",
+      "--seed",
+      "1",
+      "--threads",
+      "4",
+      "--out",
+      "/tmp/cdb-bench/datasets/s250k-r80"
+    ],
+    "counters": 100,
+    "crosses_utc_day": false,
+    "end_ms": 1794001542000,
+    "format": "cdb-loadgen/1",
+    "gauges": 400,
+    "generated_at_unix_ms": 1794001548291,
+    "generation_cpu_seconds": 5.555,
+    "generation_max_rss_bytes": 86130688,
+    "generation_seconds": 1.407,
+    "generation_threads": 4,
+    "generator": {
+      "crate": "cdb-loadgen",
+      "git_dirty": false,
+      "git_rev": "30f89bfd9f9d5d8e0ca2a8d52cb9d228c343ab6a",
+      "version": "0.1.0"
+    },
+    "label_count": 10,
+    "labels_per_series": 15,
+    "payload_bytes_per_sample": 34.667,
+    "payload_file_bytes": 693339691,
+    "payload_format": "payloads.bin: [u32 LE len][snappy(WriteRequest)]*; index.bin: [u64 LE offset][u32 LE len][u32 LE samples]* per request",
+    "payload_raw_protobuf_bytes": 11001200000,
+    "payloads_sha256": "f31aeee2286f069264e88bfe11f43fd4a32e94fc61a3d6a09fced2285627af55",
+    "requests": 10000,
+    "requests_per_round": 125,
+    "rounds": 80,
+    "scrape_interval_ms": 15000,
+    "seed": 1,
+    "series_per_metric": 100,
+    "start_ms": 1794000345000,
+    "target_offset_step_ms": 3000,
+    "targets": 5,
+    "total_samples": 20000000,
+    "unique_series": 250000,
+    "workload": "avalanche-v0.7.0-scraped"
+  },
+  "system_command": [
+    "./phase1/engine/target/release/cardinaldb",
+    "--data-dir",
+    "/tmp/cdb-bench/data/cdb-ingest",
+    "--listen",
+    "127.0.0.1:9201"
+  ],
+  "system_version": "cardinaldb git:7092ca8b360ba1c633b28f9c5f30efb7ad2d360b (dirty tree) bin-sha256:d5747ebed9b3202c501bfecf9ba4f21e1251fd204adf6914e842e6bf95f31b66",
+  "host": {
+    "cpu": "Apple M4 Pro",
+    "cores": 14,
+    "mem_bytes": 51539607552,
+    "os": "macOS 26.6.2",
+    "kernel": "25.6.0",
+    "hostname_hash": "c3e42e00a262"
+  },
+  "host_memory_at_start": {
+    "swap_used_mib": 30735.19,
+    "page_size": 16384,
+    "free_mib": 308,
+    "compressor_stored_mib": 80860,
+    "compressor_occupied_mib": 16672,
+    "wired_mib": 5600
+  },
+  "started_at": "2026-11-06T21:47:16Z",
+  "settle_s": 20,
+  "sample_interval_s": 1,
+  "raw_dir": "/tmp/cdb-bench/runs/2026-11-07/cdb-s250k-r80-c32-run1",
+  "harness_command": [
+    "bench/ingest.sh",
+    "cdb",
+    "s250k-r80",
+    "32",
+    "1"
+  ],
+  "harness_git_rev": "7092ca8b360ba1c633b28f9c5f30efb7ad2d360b",
+  "first_start": {
+    "ready_s": 0.692,
+    "pid": 15147
+  },
+  "replay": {
+    "acked_samples": 20000000,
+    "acked_samples_per_s": 4171578.0,
+    "client_cpu_seconds": {
+      "sys": 0.57,
+      "user": 1.227
+    },
+    "client_max_rss_bytes": 699056128,
+    "client_threads": 4,
+    "command": [
+      "./phase1/engine/target/release/cdb-loadgen",
+      "replay",
+      "--url",
+      "http://127.0.0.1:9201/api/v1/write",
+      "--dir",
+      "/tmp/cdb-bench/datasets/s250k-r80",
+      "--concurrency",
+      "32",
+      "--threads",
+      "4",
+      "--preload",
+      "auto",
+      "--result",
+      "/tmp/cdb-bench/runs/2026-11-07/cdb-s250k-r80-c32-run1/replay.json",
+      "--progress",
+      "/tmp/cdb-bench/runs/2026-11-07/cdb-s250k-r80-c32-run1/replay-progress.csv"
+    ],
+    "complete": true,
+    "concurrency": 32,
+    "dataset": {
+      "active_series": 250000,
+      "batch": 2000,
+      "end_ms": 1794001542000,
+      "payload_file_bytes": 693339691,
+      "requests": 10000,
+      "rounds": 80,
+      "start_ms": 1794000345000,
+      "total_samples": 20000000,
+      "unique_series": 250000
+    },
+    "dir": "/tmp/cdb-bench/datasets/s250k-r80",
+    "disk_checks": {
+      "nonresident_pages_at_send": 0,
+      "readahead_fell_behind": 0,
+      "readahead_window_mib": 256,
+      "requests_with_nonresident_pages_at_send": 0
+    },
+    "duration_limit_s": null,
+    "finished_at_unix_ms": 1794001646630,
+    "first_errors": [],
+    "first_request": 0,
+    "kind": "replay",
+    "latency_ms": {
+      "count": 10000,
+      "max": 656.055,
+      "mean": 15.239,
+      "p50": 8.96,
+      "p90": 10.908,
+      "p99": 441.166
+    },
+    "manifest_sha256": "f31aeee2286f069264e88bfe11f43fd4a32e94fc61a3d6a09fced2285627af55",
+    "max_pacing_lag_ms": 0.0,
+    "order": "series",
+    "order_lag_requests": 125,
+    "order_wait_total_s": 0.882,
+    "order_waits": 13,
+    "preload": {
+      "done": true,
+      "mb_per_s": 371.0,
+      "seconds": 1.87,
+      "sha256_ok": true
+    },
+    "rate_target_samples_per_s": null,
+    "requests_dropped_4xx": 0,
+    "requests_err": 0,
+    "requests_failed_after_retries": 0,
+    "requests_ok": 10000,
+    "requests_planned": 10000,
+    "retries": 0,
+    "samples_planned": 20000000,
+    "started_at_unix_ms": 1794001641804,
+    "status_counts": {
+      "204": 10000
+    },
+    "stopped_by_duration": false,
+    "url": "http://127.0.0.1:9201/api/v1/write",
+    "wall_seconds": 4.794
+  },
+  "host_memory_after_replay": {
+    "swap_used_mib": 30735.19,
+    "page_size": 16384,
+    "free_mib": 64,
+    "compressor_stored_mib": 82337,
+    "compressor_occupied_mib": 17365,
+    "wired_mib": 5599
+  },
+  "system_cpu_time_after_replay": "0:20.08",
+  "idle_wait_s": null,
+  "du": {
+    "before_stop_kib": 73472,
+    "after_stop_kib": 73472,
+    "after_restart_kib": 14276,
+    "after_restart_apparent_bytes": 14607542,
+    "after_restart_breakdown_kib": {
+      "MANIFEST": 4,
+      "data": 14268,
+      "wal": 4
+    },
+    "after_force_merge_kib": 14276,
+    "after_force_merge_apparent_bytes": 14607542,
+    "after_force_merge_breakdown_kib": {
+      "MANIFEST": 4,
+      "data": 14268,
+      "wal": 4
+    }
+  },
+  "first_stop": {
+    "seconds": 0.235,
+    "forced_kill": 0,
+    "exit_code": 0
+  },
+  "restart": {
+    "ready_s": 0.394,
+    "pid": 17041
+  },
+  "verify": {
+    "series_count": 250000,
+    "series_count_expected": 250000,
+    "series_count_ok": true,
+    "export_ok": true,
+    "export": {
+      "checks": [
+        {
+          "expected_samples": 80,
+          "first_ts": 1794000345000,
+          "got_samples": 80,
+          "last_ts": 1794001530000,
+          "ok": true,
+          "problem": null,
+          "selector": "{__name__=\"avalanche_gauge_metric_mmmmm_0_0\",cycle_id=\"0\",instance=\"avalanche-0:9001\",job=\"avalanche\",label_key_kkkkk_0=\"label_val_vvvvv_0\",label_key_kkkkk_1=\"label_val_vvvvv_1\",label_key_kkkkk_2=\"label_val_vvvvv_2\",label_key_kkkkk_3=\"label_val_vvvvv_3\",label_key_kkkkk_4=\"label_val_vvvvv_4\",label_key_kkkkk_5=\"label_val_vvvvv_5\",label_key_kkkkk_6=\"label_val_vvvvv_6\",label_key_kkkkk_7=\"label_val_vvvvv_7\",label_key_kkkkk_8=\"label_val_vvvvv_8\",label_key_kkkkk_9=\"label_val_vvvvv_9\",series_id=\"0\"}"
+        },
+        {
+          "expected_samples": 80,
+          "first_ts": 1794000357000,
+          "got_samples": 80,
+          "last_ts": 1794001542000,
+          "ok": true,
+          "problem": null,
+          "selector": "{__name__=\"avalanche_counter_metric_mmmmm_0_99_total\",cycle_id=\"0\",instance=\"avalanche-4:9001\",job=\"avalanche\",label_key_kkkkk_0=\"label_val_vvvvv_0\",label_key_kkkkk_1=\"label_val_vvvvv_1\",label_key_kkkkk_2=\"label_val_vvvvv_2\",label_key_kkkkk_3=\"label_val_vvvvv_3\",label_key_kkkkk_4=\"label_val_vvvvv_4\",label_key_kkkkk_5=\"label_val_vvvvv_5\",label_key_kkkkk_6=\"label_val_vvvvv_6\",label_key_kkkkk_7=\"label_val_vvvvv_7\",label_key_kkkkk_8=\"label_val_vvvvv_8\",label_key_kkkkk_9=\"label_val_vvvvv_9\",series_id=\"99\"}"
+        },
+        {
+          "expected_samples": 80,
+          "first_ts": 1794000357000,
+          "got_samples": 80,
+          "last_ts": 1794001542000,
+          "ok": true,
+          "problem": null,
+          "selector": "{__name__=\"avalanche_gauge_metric_mmmmm_0_87\",cycle_id=\"0\",instance=\"avalanche-4:9001\",job=\"avalanche\",label_key_kkkkk_0=\"label_val_vvvvv_0\",label_key_kkkkk_1=\"label_val_vvvvv_1\",label_key_kkkkk_2=\"label_val_vvvvv_2\",label_key_kkkkk_3=\"label_val_vvvvv_3\",label_key_kkkkk_4=\"label_val_vvvvv_4\",label_key_kkkkk_5=\"label_val_vvvvv_5\",label_key_kkkkk_6=\"label_val_vvvvv_6\",label_key_kkkkk_7=\"label_val_vvvvv_7\",label_key_kkkkk_8=\"label_val_vvvvv_8\",label_key_kkkkk_9=\"label_val_vvvvv_9\",series_id=\"67\"}"
+        },
+        {
+          "expected_samples": 80,
+          "first_ts": 1794000348000,
+          "got_samples": 80,
+          "last_ts": 1794001533000,
+          "ok": true,
+          "problem": null,
+          "selector": "{__name__=\"avalanche_gauge_metric_mmmmm_0_280\",cycle_id=\"0\",instance=\"avalanche-1:9001\",job=\"avalanche\",label_key_kkkkk_0=\"label_val_vvvvv_0\",label_key_kkkkk_1=\"label_val_vvvvv_1\",label_key_kkkkk_2=\"label_val_vvvvv_2\",label_key_kkkkk_3=\"label_val_vvvvv_3\",label_key_kkkkk_4=\"label_val_vvvvv_4\",label_key_kkkkk_5=\"label_val_vvvvv_5\",label_key_kkkkk_6=\"label_val_vvvvv_6\",label_key_kkkkk_7=\"label_val_vvvvv_7\",label_key_kkkkk_8=\"label_val_vvvvv_8\",label_key_kkkkk_9=\"label_val_vvvvv_9\",series_id=\"58\"}"
+        },
+        {
+          "expected_samples": 80,
+          "first_ts": 1794000354000,
+          "got_samples": 80,
+          "last_ts": 1794001539000,
+          "ok": true,
+          "problem": null,
+          "selector": "{__name__=\"avalanche_gauge_metric_mmmmm_0_385\",cycle_id=\"0\",instance=\"avalanche-3:9001\",job=\"avalanche\",label_key_kkkkk_0=\"label_val_vvvvv_0\",label_key_kkkkk_1=\"label_val_vvvvv_1\",label_key_kkkkk_2=\"label_val_vvvvv_2\",label_key_kkkkk_3=\"label_val_vvvvv_3\",label_key_kkkkk_4=\"label_val_vvvvv_4\",label_key_kkkkk_5=\"label_val_vvvvv_5\",label_key_kkkkk_6=\"label_val_vvvvv_6\",label_key_kkkkk_7=\"label_val_vvvvv_7\",label_key_kkkkk_8=\"label_val_vvvvv_8\",label_key_kkkkk_9=\"label_val_vvvvv_9\",series_id=\"49\"}"
+        },
+        {
+          "expected_samples": 80,
+          "first_ts": 1794000345000,
+          "got_samples": 80,
+          "last_ts": 1794001530000,
+          "ok": true,
+          "problem": null,
+          "selector": "{__name__=\"avalanche_gauge_metric_mmmmm_0_28\",cycle_id=\"0\",instance=\"avalanche-0:9001\",job=\"avalanche\",label_key_kkkkk_0=\"label_val_vvvvv_0\",label_key_kkkkk_1=\"label_val_vvvvv_1\",label_key_kkkkk_2=\"label_val_vvvvv_2\",label_key_kkkkk_3=\"label_val_vvvvv_3\",label_key_kkkkk_4=\"label_val_vvvvv_4\",label_key_kkkkk_5=\"label_val_vvvvv_5\",label_key_kkkkk_6=\"label_val_vvvvv_6\",label_key_kkkkk_7=\"label_val_vvvvv_7\",label_key_kkkkk_8=\"label_val_vvvvv_8\",label_key_kkkkk_9=\"label_val_vvvvv_9\",series_id=\"12\"}"
+        },
+        {
+          "expected_samples": 80,
+          "first_ts": 1794000351000,
+          "got_samples": 80,
+          "last_ts": 1794001536000,
+          "ok": true,
+          "problem": null,
+          "selector": "{__name__=\"avalanche_counter_metric_mmmmm_0_20_total\",cycle_id=\"0\",instance=\"avalanche-2:9001\",job=\"avalanche\",label_key_kkkkk_0=\"label_val_vvvvv_0\",label_key_kkkkk_1=\"label_val_vvvvv_1\",label_key_kkkkk_2=\"label_val_vvvvv_2\",label_key_kkkkk_3=\"label_val_vvvvv_3\",label_key_kkkkk_4=\"label_val_vvvvv_4\",label_key_kkkkk_5=\"label_val_vvvvv_5\",label_key_kkkkk_6=\"label_val_vvvvv_6\",label_key_kkkkk_7=\"label_val_vvvvv_7\",label_key_kkkkk_8=\"label_val_vvvvv_8\",label_key_kkkkk_9=\"label_val_vvvvv_9\",series_id=\"5\"}"
+        },
+        {
+          "expected_samples": 80,
+          "first_ts": 1794000357000,
+          "got_samples": 80,
+          "last_ts": 1794001542000,
+          "ok": true,
+          "problem": null,
+          "selector": "{__name__=\"avalanche_gauge_metric_mmmmm_0_346\",cycle_id=\"0\",instance=\"avalanche-4:9001\",job=\"avalanche\",label_key_kkkkk_0=\"label_val_vvvvv_0\",label_key_kkkkk_1=\"label_val_vvvvv_1\",label_key_kkkkk_2=\"label_val_vvvvv_2\",label_key_kkkkk_3=\"label_val_vvvvv_3\",label_key_kkkkk_4=\"label_val_vvvvv_4\",label_key_kkkkk_5=\"label_val_vvvvv_5\",label_key_kkkkk_6=\"label_val_vvvvv_6\",label_key_kkkkk_7=\"label_val_vvvvv_7\",label_key_kkkkk_8=\"label_val_vvvvv_8\",label_key_kkkkk_9=\"label_val_vvvvv_9\",series_id=\"82\"}"
+        },
+        {
+          "expected_samples": 80,
+          "first_ts": 1794000348000,
+          "got_samples": 80,
+          "last_ts": 1794001533000,
+          "ok": true,
+          "problem": null,
+          "selector": "{__name__=\"avalanche_counter_metric_mmmmm_0_73_total\",cycle_id=\"0\",instance=\"avalanche-1:9001\",job=\"avalanche\",label_key_kkkkk_0=\"label_val_vvvvv_0\",label_key_kkkkk_1=\"label_val_vvvvv_1\",label_key_kkkkk_2=\"label_val_vvvvv_2\",label_key_kkkkk_3=\"label_val_vvvvv_3\",label_key_kkkkk_4=\"label_val_vvvvv_4\",label_key_kkkkk_5=\"label_val_vvvvv_5\",label_key_kkkkk_6=\"label_val_vvvvv_6\",label_key_kkkkk_7=\"label_val_vvvvv_7\",label_key_kkkkk_8=\"label_val_vvvvv_8\",label_key_kkkkk_9=\"label_val_vvvvv_9\",series_id=\"94\"}"
+        },
+        {
+          "expected_samples": 80,
+          "first_ts": 1794000351000,
+          "got_samples": 80,
+          "last_ts": 1794001536000,
+          "ok": true,
+          "problem": null,
+          "selector": "{__name__=\"avalanche_gauge_metric_mmmmm_0_201\",cycle_id=\"0\",instance=\"avalanche-2:9001\",job=\"avalanche\",label_key_kkkkk_0=\"label_val_vvvvv_0\",label_key_kkkkk_1=\"label_val_vvvvv_1\",label_key_kkkkk_2=\"label_val_vvvvv_2\",label_key_kkkkk_3=\"label_val_vvvvv_3\",label_key_kkkkk_4=\"label_val_vvvvv_4\",label_key_kkkkk_5=\"label_val_vvvvv_5\",label_key_kkkkk_6=\"label_val_vvvvv_6\",label_key_kkkkk_7=\"label_val_vvvvv_7\",label_key_kkkkk_8=\"label_val_vvvvv_8\",label_key_kkkkk_9=\"label_val_vvvvv_9\",series_id=\"40\"}"
+        },
+        {
+          "expected_samples": 80,
+          "first_ts": 1794000354000,
+          "got_samples": 80,
+          "last_ts": 1794001539000,
+          "ok": true,
+          "problem": null,
+          "selector": "{__name__=\"avalanche_gauge_metric_mmmmm_0_176\",cycle_id=\"0\",instance=\"avalanche-3:9001\",job=\"avalanche\",label_key_kkkkk_0=\"label_val_vvvvv_0\",label_key_kkkkk_1=\"label_val_vvvvv_1\",label_key_kkkkk_2=\"label_val_vvvvv_2\",label_key_kkkkk_3=\"label_val_vvvvv_3\",label_key_kkkkk_4=\"label_val_vvvvv_4\",label_key_kkkkk_5=\"label_val_vvvvv_5\",label_key_kkkkk_6=\"label_val_vvvvv_6\",label_key_kkkkk_7=\"label_val_vvvvv_7\",label_key_kkkkk_8=\"label_val_vvvvv_8\",label_key_kkkkk_9=\"label_val_vvvvv_9\",series_id=\"78\"}"
+        },
+        {
+          "expected_samples": 80,
+          "first_ts": 1794000357000,
+          "got_samples": 80,
+          "last_ts": 1794001542000,
+          "ok": true,
+          "problem": null,
+          "selector": "{__name__=\"avalanche_gauge_metric_mmmmm_0_393\",cycle_id=\"0\",instance=\"avalanche-4:9001\",job=\"avalanche\",label_key_kkkkk_0=\"label_val_vvvvv_0\",label_key_kkkkk_1=\"label_val_vvvvv_1\",label_key_kkkkk_2=\"label_val_vvvvv_2\",label_key_kkkkk_3=\"label_val_vvvvv_3\",label_key_kkkkk_4=\"label_val_vvvvv_4\",label_key_kkkkk_5=\"label_val_vvvvv_5\",label_key_kkkkk_6=\"label_val_vvvvv_6\",label_key_kkkkk_7=\"label_val_vvvvv_7\",label_key_kkkkk_8=\"label_val_vvvvv_8\",label_key_kkkkk_9=\"label_val_vvvvv_9\",series_id=\"23\"}"
+        },
+        {
+          "expected_samples": 80,
+          "first_ts": 1794000351000,
+          "got_samples": 80,
+          "last_ts": 1794001536000,
+          "ok": true,
+          "problem": null,
+          "selector": "{__name__=\"avalanche_gauge_metric_mmmmm_0_48\",cycle_id=\"0\",instance=\"avalanche-2:9001\",job=\"avalanche\",label_key_kkkkk_0=\"label_val_vvvvv_0\",label_key_kkkkk_1=\"label_val_vvvvv_1\",label_key_kkkkk_2=\"label_val_vvvvv_2\",label_key_kkkkk_3=\"label_val_vvvvv_3\",label_key_kkkkk_4=\"label_val_vvvvv_4\",label_key_kkkkk_5=\"label_val_vvvvv_5\",label_key_kkkkk_6=\"label_val_vvvvv_6\",label_key_kkkkk_7=\"label_val_vvvvv_7\",label_key_kkkkk_8=\"label_val_vvvvv_8\",label_key_kkkkk_9=\"label_val_vvvvv_9\",series_id=\"25\"}"
+        },
+        {
+          "expected_samples": 80,
+          "first_ts": 1794000345000,
+          "got_samples": 80,
+          "last_ts": 1794001530000,
+          "ok": true,
+          "problem": null,
+          "selector": "{__name__=\"avalanche_gauge_metric_mmmmm_0_349\",cycle_id=\"0\",instance=\"avalanche-0:9001\",job=\"avalanche\",label_key_kkkkk_0=\"label_val_vvvvv_0\",label_key_kkkkk_1=\"label_val_vvvvv_1\",label_key_kkkkk_2=\"label_val_vvvvv_2\",label_key_kkkkk_3=\"label_val_vvvvv_3\",label_key_kkkkk_4=\"label_val_vvvvv_4\",label_key_kkkkk_5=\"label_val_vvvvv_5\",label_key_kkkkk_6=\"label_val_vvvvv_6\",label_key_kkkkk_7=\"label_val_vvvvv_7\",label_key_kkkkk_8=\"label_val_vvvvv_8\",label_key_kkkkk_9=\"label_val_vvvvv_9\",series_id=\"28\"}"
+        },
+        {
+          "expected_samples": 80,
+          "first_ts": 1794000354000,
+          "got_samples": 80,
+          "last_ts": 1794001539000,
+          "ok": true,
+          "problem": null,
+          "selector": "{__name__=\"avalanche_gauge_metric_mmmmm_0_44\",cycle_id=\"0\",instance=\"avalanche-3:9001\",job=\"avalanche\",label_key_kkkkk_0=\"label_val_vvvvv_0\",label_key_kkkkk_1=\"label_val_vvvvv_1\",label_key_kkkkk_2=\"label_val_vvvvv_2\",label_key_kkkkk_3=\"label_val_vvvvv_3\",label_key_kkkkk_4=\"label_val_vvvvv_4\",label_key_kkkkk_5=\"label_val_vvvvv_5\",label_key_kkkkk_6=\"label_val_vvvvv_6\",label_key_kkkkk_7=\"label_val_vvvvv_7\",label_key_kkkkk_8=\"label_val_vvvvv_8\",label_key_kkkkk_9=\"label_val_vvvvv_9\",series_id=\"1\"}"
+        },
+        {
+          "expected_samples": 80,
+          "first_ts": 1794000351000,
+          "got_samples": 80,
+          "last_ts": 1794001536000,
+          "ok": true,
+          "problem": null,
+          "selector": "{__name__=\"avalanche_gauge_metric_mmmmm_0_354\",cycle_id=\"0\",instance=\"avalanche-2:9001\",job=\"avalanche\",label_key_kkkkk_0=\"label_val_vvvvv_0\",label_key_kkkkk_1=\"label_val_vvvvv_1\",label_key_kkkkk_2=\"label_val_vvvvv_2\",label_key_kkkkk_3=\"label_val_vvvvv_3\",label_key_kkkkk_4=\"label_val_vvvvv_4\",label_key_kkkkk_5=\"label_val_vvvvv_5\",label_key_kkkkk_6=\"label_val_vvvvv_6\",label_key_kkkkk_7=\"label_val_vvvvv_7\",label_key_kkkkk_8=\"label_val_vvvvv_8\",label_key_kkkkk_9=\"label_val_vvvvv_9\",series_id=\"10\"}"
+        },
+        {
+          "expected_samples": 80,
+          "first_ts": 1794000357000,
+          "got_samples": 80,
+          "last_ts": 1794001542000,
+          "ok": true,
+          "problem": null,
+          "selector": "{__name__=\"avalanche_gauge_metric_mmmmm_0_269\",cycle_id=\"0\",instance=\"avalanche-4:9001\",job=\"avalanche\",label_key_kkkkk_0=\"label_val_vvvvv_0\",label_key_kkkkk_1=\"label_val_vvvvv_1\",label_key_kkkkk_2=\"label_val_vvvvv_2\",label_key_kkkkk_3=\"label_val_vvvvv_3\",label_key_kkkkk_4=\"label_val_vvvvv_4\",label_key_kkkkk_5=\"label_val_vvvvv_5\",label_key_kkkkk_6=\"label_val_vvvvv_6\",label_key_kkkkk_7=\"label_val_vvvvv_7\",label_key_kkkkk_8=\"label_val_vvvvv_8\",label_key_kkkkk_9=\"label_val_vvvvv_9\",series_id=\"77\"}"
+        },
+        {
+          "expected_samples": 80,
+          "first_ts": 1794000354000,
+          "got_samples": 80,
+          "last_ts": 1794001539000,
+          "ok": true,
+          "problem": null,
+          "selector": "{__name__=\"avalanche_gauge_metric_mmmmm_0_345\",cycle_id=\"0\",instance=\"avalanche-3:9001\",job=\"avalanche\",label_key_kkkkk_0=\"label_val_vvvvv_0\",label_key_kkkkk_1=\"label_val_vvvvv_1\",label_key_kkkkk_2=\"label_val_vvvvv_2\",label_key_kkkkk_3=\"label_val_vvvvv_3\",label_key_kkkkk_4=\"label_val_vvvvv_4\",label_key_kkkkk_5=\"label_val_vvvvv_5\",label_key_kkkkk_6=\"label_val_vvvvv_6\",label_key_kkkkk_7=\"label_val_vvvvv_7\",label_key_kkkkk_8=\"label_val_vvvvv_8\",label_key_kkkkk_9=\"label_val_vvvvv_9\",series_id=\"22\"}"
+        },
+        {
+          "expected_samples": 80,
+          "first_ts": 1794000345000,
+          "got_samples": 80,
+          "last_ts": 1794001530000,
+          "ok": true,
+          "problem": null,
+          "selector": "{__name__=\"avalanche_gauge_metric_mmmmm_0_62\",cycle_id=\"0\",instance=\"avalanche-0:9001\",job=\"avalanche\",label_key_kkkkk_0=\"label_val_vvvvv_0\",label_key_kkkkk_1=\"label_val_vvvvv_1\",label_key_kkkkk_2=\"label_val_vvvvv_2\",label_key_kkkkk_3=\"label_val_vvvvv_3\",label_key_kkkkk_4=\"label_val_vvvvv_4\",label_key_kkkkk_5=\"label_val_vvvvv_5\",label_key_kkkkk_6=\"label_val_vvvvv_6\",label_key_kkkkk_7=\"label_val_vvvvv_7\",label_key_kkkkk_8=\"label_val_vvvvv_8\",label_key_kkkkk_9=\"label_val_vvvvv_9\",series_id=\"23\"}"
+        },
+        {
+          "expected_samples": 80,
+          "first_ts": 1794000351000,
+          "got_samples": 80,
+          "last_ts": 1794001536000,
+          "ok": true,
+          "problem": null,
+          "selector": "{__name__=\"avalanche_gauge_metric_mmmmm_0_120\",cycle_id=\"0\",instance=\"avalanche-2:9001\",job=\"avalanche\",label_key_kkkkk_0=\"label_val_vvvvv_0\",label_key_kkkkk_1=\"label_val_vvvvv_1\",label_key_kkkkk_2=\"label_val_vvvvv_2\",label_key_kkkkk_3=\"label_val_vvvvv_3\",label_key_kkkkk_4=\"label_val_vvvvv_4\",label_key_kkkkk_5=\"label_val_vvvvv_5\",label_key_kkkkk_6=\"label_val_vvvvv_6\",label_key_kkkkk_7=\"label_val_vvvvv_7\",label_key_kkkkk_8=\"label_val_vvvvv_8\",label_key_kkkkk_9=\"label_val_vvvvv_9\",series_id=\"25\"}"
+        }
+      ],
+      "dir": "/tmp/cdb-bench/datasets/s250k-r80",
+      "kind": "verify",
+      "ok": true,
+      "seed": 1,
+      "series_checked": 20,
+      "series_ok": 20,
+      "url": "http://127.0.0.1:9201"
+    }
+  },
+  "force_merge": {
+    "status": "merged 0",
+    "seconds": 0.014
+  },
+  "final_stop": {
+    "seconds": 0.015,
+    "forced_kill": 0,
+    "exit_code": 0
+  },
+  "memory": {
+    "csv": "/tmp/cdb-bench/runs/2026-11-07/cdb-s250k-r80-c32-run1/memory.csv",
+    "all": {
+      "samples": 30,
+      "from_unix_ms": 1794001637244,
+      "to_unix_ms": 1794001668082,
+      "rss_kib": {
+        "count": 30,
+        "min": 3280.0,
+        "max": 385376.0,
+        "median": 384880.0,
+        "first": 3280.0,
+        "last": 102288.0
+      },
+      "phys_footprint_bytes": {
+        "count": 30,
+        "min": 2015568.0,
+        "max": 393216792.0,
+        "median": 392692480.0,
+        "first": 2015568.0,
+        "last": 103285192.0
+      },
+      "last_half": {
+        "samples": 15,
+        "rss_kib_median": 384880.0,
+        "phys_footprint_bytes_median": 392692480.0
+      }
+    },
+    "phases": {
+      "startup": {
+        "samples": 2,
+        "from_unix_ms": 1794001637244,
+        "to_unix_ms": 1794001638294,
+        "rss_kib": {
+          "count": 2,
+          "min": 3280.0,
+          "max": 3280.0,
+          "median": 3280.0,
+          "first": 3280.0,
+          "last": 3280.0
+        },
+        "phys_footprint_bytes": {
+          "count": 2,
+          "min": 2015568.0,
+          "max": 2015568.0,
+          "median": 2015568.0,
+          "first": 2015568.0,
+          "last": 2015568.0
+        },
+        "last_half": {
+          "samples": 1,
+          "rss_kib_median": 3280.0,
+          "phys_footprint_bytes_median": 2015568.0
+        }
+      },
+      "replay": {
+        "samples": 8,
+        "from_unix_ms": 1794001639348,
+        "to_unix_ms": 1794001646761,
+        "rss_kib": {
+          "count": 8,
+          "min": 3280.0,
+          "max": 376928.0,
+          "median": 138360.0,
+          "first": 3280.0,
+          "last": 376928.0
+        },
+        "phys_footprint_bytes": {
+          "count": 8,
+          "min": 2015568.0,
+          "max": 384697088.0,
+          "median": 140304936.0,
+          "first": 2015568.0,
+          "last": 384697088.0
+        },
+        "last_half": {
+          "samples": 4,
+          "rss_kib_median": 342496.0,
+          "phys_footprint_bytes_median": 349422312.0
+        }
+      },
+      "settle": {
+        "samples": 19,
+        "from_unix_ms": 1794001647806,
+        "to_unix_ms": 1794001667027,
+        "rss_kib": {
+          "count": 19,
+          "min": 381984.0,
+          "max": 385376.0,
+          "median": 384880.0,
+          "first": 381984.0,
+          "last": 384880.0
+        },
+        "phys_footprint_bytes": {
+          "count": 19,
+          "min": 389759768.0,
+          "max": 393216792.0,
+          "median": 392692480.0,
+          "first": 389759768.0,
+          "last": 392692480.0
+        },
+        "last_half": {
+          "samples": 10,
+          "rss_kib_median": 384880.0,
+          "phys_footprint_bytes_median": 392692480.0
+        }
+      },
+      "restart": {
+        "samples": 1,
+        "from_unix_ms": 1794001668082,
+        "to_unix_ms": 1794001668082,
+        "rss_kib": {
+          "count": 1,
+          "min": 102288.0,
+          "max": 102288.0,
+          "median": 102288.0,
+          "first": 102288.0,
+          "last": 102288.0
+        },
+        "phys_footprint_bytes": {
+          "count": 1,
+          "min": 103285192.0,
+          "max": 103285192.0,
+          "median": 103285192.0,
+          "first": 103285192.0,
+          "last": 103285192.0
+        },
+        "last_half": {
+          "samples": 1,
+          "rss_kib_median": 102288.0,
+          "phys_footprint_bytes_median": 103285192.0
+        }
+      }
+    }
+  },
+  "summary": {
+    "acked_samples": 20000000,
+    "acked_samples_per_s": 4171578.0,
+    "replay_complete": true,
+    "replay_wall_s": 4.794,
+    "requests_err": 0,
+    "rss_peak_replay_kib": 376928.0,
+    "rss_end_replay_kib": 376928.0,
+    "rss_end_settle_kib": 384880.0,
+    "phys_footprint_peak_replay_bytes": 384697088.0,
+    "phys_footprint_end_settle_bytes": 392692480.0,
+    "rss_peak_replay_bytes_per_active_series": 1543.9,
+    "rss_end_settle_bytes_per_active_series": 1576.5,
+    "bytes_per_sample_before_stop": 3.7618,
+    "bytes_per_sample_after_stop": 3.7618,
+    "bytes_per_sample_after_restart": 0.7309,
+    "bytes_per_sample_after_force_merge": 0.7309,
+    "series_count_checked": true,
+    "verify_ok": true,
+    "host_swap_used_mib_at_start": 30735.19,
+    "host_compressor_mib_at_start": 16672
+  }
+}

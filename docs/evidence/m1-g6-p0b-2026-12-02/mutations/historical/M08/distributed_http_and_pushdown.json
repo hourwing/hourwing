@@ -1,0 +1,34 @@
+{
+  "build_confirmed": true,
+  "exact": null,
+  "exit": 0,
+  "expected_assertions": [],
+  "harness_status": "green",
+  "matrix": null,
+  "other_failed_tests": [],
+  "output_bytes": 191406,
+  "output_sha256": "e8cefa4581854df27cda5f6f810423a7b17dbe16880924f25f679a5422910ddc",
+  "panic_lines": {},
+  "rebuilt": false,
+  "results": {
+    "distributed_pushdown_bit_equivalence_across_32_tablets_and_automatic_m4_fallback": "ok",
+    "fail_closed_503_on_unrecovered_coverage_gap_with_tenant_redaction": "ok",
+    "multi_tenant_3_channel_isolation_across_32_tablets_on_3_nodes": "ok",
+    "rf2_dual_disk_persistence_across_close_and_reopen_with_rw1_rw2_and_compaction": "ok"
+  },
+  "runtime_s": 42.769,
+  "safe_excerpts": {},
+  "state": "green",
+  "summary": [
+    [
+      "ok",
+      4,
+      0,
+      0,
+      0,
+      0
+    ]
+  ],
+  "target": "distributed_http_and_pushdown",
+  "test_sha256": "cb5637211a661166cdbeaf5d693825d11a31d85dad3f49d8c17a0e1a0711f5e6"
+}

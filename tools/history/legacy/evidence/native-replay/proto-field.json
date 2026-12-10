@@ -1,0 +1,45 @@
+{
+  "binary_sha256": "3926b24ef628ac1d663674d490fb3aa2fadfe6fc325e3342edfb51d5bdab3bfb",
+  "case": "proto-field",
+  "mode": "legal-function",
+  "original_receipt_sha256": "4624e5879fb03297deb273e403c8bf4959c90fe766f49bf177dbe3a503c3a7c5",
+  "phases": {
+    "clean": {
+      "exit": 0,
+      "observed": [
+        1,
+        1,
+        1
+      ],
+      "rejection_count": 0,
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stdout_sha256": "03f041051b70d80f5996d705ce5634f27de47624a38793ae549fa728fb7b95eb"
+    },
+    "negative": {
+      "exit": 101,
+      "observed": [
+        1,
+        1,
+        2
+      ],
+      "rejection_count": 1,
+      "stderr_sha256": "86c9c24ab5d68677fa312b1067e17208bb6035f0c909b7856283b698b7ba5dad",
+      "stdout_sha256": "7fc7228a6f404a9785560dc9b7ff5c208582eb95a96c437c492e8e99a3f55a1f"
+    },
+    "restored": {
+      "exit": 0,
+      "observed": [
+        1,
+        1,
+        1
+      ],
+      "rejection_count": 0,
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stdout_sha256": "03f041051b70d80f5996d705ce5634f27de47624a38793ae549fa728fb7b95eb"
+    }
+  },
+  "row": 108,
+  "source": "b22440bd85f5fc88ebd2dd60573f819ab207315e:engine/crates/hourwing-remote/src/lib.rs",
+  "source_sha256": "a3102a7979d4733509755c0d9fcf004a3e38f12c99d5c1cafc4d59572447885b",
+  "test": "p1_canonical_series_fields"
+}

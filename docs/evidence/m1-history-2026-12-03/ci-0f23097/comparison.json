@@ -1,0 +1,68 @@
+{
+  "scope": "ci",
+  "checks": {
+    "v2": {
+      "profile": "v2",
+      "start": 0,
+      "seeds": 1000,
+      "steps": 20,
+      "file": "v2.json",
+      "reference": {
+        "raw_sha256": "e038d5dd928b314742ee8d840aa2fe6f2f3e0c0c931e5b3856e5e99abc13ad29",
+        "elapsed_seconds": 308.847498625
+      },
+      "candidate": {
+        "raw_sha256": "08e3e358e2c4594b8e4334a03fd08b069d4c1e523fcb07993fbc5cc3a5e947cd",
+        "elapsed_seconds": 293.820975202
+      },
+      "fields": 18,
+      "equal_fields": 18,
+      "status": "matched",
+      "stable_sha256": "079ffda25e2fe9329a4bebdb4fc69e50e5f8e1688a9587bd9bd4e84eb0bafe37"
+    },
+    "v1": {
+      "profile": "v1",
+      "start": 0,
+      "seeds": 32,
+      "steps": 20,
+      "file": "v1.json",
+      "reference": {
+        "raw_sha256": "84f5b376159ad27576d2a66407a4f9c85f87e1ad54e4559adc2648c4822357bf",
+        "elapsed_seconds": 8.529894667
+      },
+      "candidate": {
+        "raw_sha256": "02f0423a00e6944a761abedca52486a16d52e298ee9c033a2821488af64a7e98",
+        "elapsed_seconds": 9.047223225
+      },
+      "fields": 11,
+      "equal_fields": 11,
+      "status": "matched",
+      "stable_sha256": "83d5b21787ef5efb70c4b6b84a9ed64b0aa2b3d3f64f0bf78c128c4f1b33f71f"
+    },
+    "capacity": {
+      "profile": "v1",
+      "start": 873541,
+      "seeds": 1,
+      "steps": 200,
+      "file": "v1-capacity.json",
+      "reference": {
+        "raw_sha256": "9f624e9f6fe355b7b591b4d504b342058986abbc97794cbeb926591aeab3ee27",
+        "elapsed_seconds": 1.991916459
+      },
+      "candidate": {
+        "raw_sha256": "c7b676bfd11ada4f9b35ef4691c549395975f9dd6fe51d22b8af2c769485c25d",
+        "elapsed_seconds": 2.014138045
+      },
+      "fields": 18,
+      "equal_fields": 18,
+      "status": "matched",
+      "stable_sha256": "62edac96c5e24bfd78b7e514585822195c61b21ecb43afe8c15ad921ff015ea3"
+    }
+  },
+  "frozen_matrix_commit": "d3fc80b65657e2ac8968127f95659db74c7702fb",
+  "product_commit": "0f23097b90ac400d1433d266c20af765e2b2d03c",
+  "artifact_name": "g6-seed-matrix",
+  "watch_sha256": "a1c9a9d458c2df82ab0fac40e1a08b9da2038a20290ed739cb8945a1536e34c9",
+  "run_id": 46935575427,
+  "status": "matched"
+}

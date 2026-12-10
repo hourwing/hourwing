@@ -1,0 +1,23 @@
+{
+  "case": "M05",
+  "fixed_state": "green",
+  "injection_layout": "enrollment_with_snapshot",
+  "mutant_sha256": "b2eacdf4c55e0c5cfdbaafcfa0f981e07fb84fe834fa9faaba323563b17339b7",
+  "original_sha256": "6fb2207250942d35c9417304566711a53d2e897e43c62c616f3190615dc60811",
+  "original_targets": {
+    "distributed_http_and_pushdown": "green",
+    "g6_seed_matrix": "green",
+    "openraft_cp_and_migration": "green"
+  },
+  "readback_sha256": "b2eacdf4c55e0c5cfdbaafcfa0f981e07fb84fe834fa9faaba323563b17339b7",
+  "rebuilt": true,
+  "reference_detector": "historically_survived",
+  "reference_observed": true,
+  "restored_sha256": "6fb2207250942d35c9417304566711a53d2e897e43c62c616f3190615dc60811",
+  "state": "green",
+  "supplementary_fixed": {
+    "144": "green",
+    "182": "green",
+    "57": "green"
+  }
+}

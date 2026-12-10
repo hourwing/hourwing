@@ -1,0 +1,407 @@
+--- a/engine/crates/hourwing-engine/src/appendvec.rs
++++ b/engine/crates/hourwing-engine/src/appendvec.rs
+@@ -281,6 +281,7 @@
+     }
+ 
+     #[test]
++    #[deny(unused_unsafe)] // Reading an arena reference must require the caller's safety proof.
+     fn arena_roundtrip() {
+         let a = ByteArena::new();
+         let mut refs = Vec::new();
+--- a/engine/crates/hourwing-engine/src/lib.rs
++++ b/engine/crates/hourwing-engine/src/lib.rs
+@@ -1,4 +1,10 @@
+ //! Hourwing single-node storage engine. See `engine/DESIGN.md`.
++//!
++//! The byte arena is internal. Downstream crates use the owning head to read labels.
++//!
++//! ```compile_fail,E0603
++//! use hourwing_engine::appendvec::ByteArena;
++//! ```
+ 
+ pub(crate) mod appendvec;
+ pub mod error;
+--- a/engine/crates/hourwing-engine/src/store/tests.rs
++++ b/engine/crates/hourwing-engine/src/store/tests.rs
+@@ -79,6 +79,28 @@
+     })
+     .unwrap();
+     out
++}
++
++#[test]
++fn store_rejects_zero_thresholds_before_creating_files_and_accepts_one() {
++    for (seal_rows, checkpoint_bytes) in [(0, 1), (1, 0), (0, 0), (1, 1)] {
++        let td = tempfile::tempdir().unwrap();
++        let root = td.path().join("db");
++        let cfg = StoreConfig {
++            seal_rows,
++            checkpoint_bytes,
++            ..cfg_manual()
++        };
++        let result = Store::open(RealFs::default(), &root, cfg);
++        if seal_rows == 0 || checkpoint_bytes == 0 {
++            assert!(matches!(result, Err(Error::Invalid(_))));
++            assert!(!root.exists());
++        } else {
++            let store = result.unwrap();
++            assert!(root.join("MANIFEST").is_file());
++            drop(store);
++        }
++    }
+ }
+ 
+ #[test]
+--- a/engine/crates/hourwing-engine/src/wal/tests.rs
++++ b/engine/crates/hourwing-engine/src/wal/tests.rs
+@@ -315,4 +315,36 @@
+ }
+ 
++#[test]
++fn reopen_checks_lsn_and_segment_number_boundaries() {
++    let limit = u64::MAX / 2;
++    for (seq, first_lsn, expected_error) in [
++        (u64::MAX - 1, limit, None),
++        (u64::MAX, 0, Some("WAL segment sequence exhausted")),
++        (0, limit + 1, Some("WAL LSN space exhausted")),
++    ] {
++        let td = tmpdir();
++        let dir = td.path();
++        let fs = RealFs::default();
++        drop(create_segment(&fs, dir, seq, first_lsn).unwrap());
++        let header = dir.join(seg_name(seq));
++        let original = std::fs::read(&header).unwrap();
++        let result = open_collect(fs, dir, cfg_small(), first_lsn);
++        match expected_error {
++            None => {
++                let (wal, frames) = result.unwrap();
++                assert!(frames.is_empty());
++                assert_eq!(wal.next_lsn(), first_lsn);
++                assert!(dir.join(seg_name(u64::MAX)).is_file());
++                wal.close().unwrap();
++            }
++            Some(expected) => {
++                assert!(matches!(result, Err(Error::Corrupt(message)) if message == expected));
++                assert_eq!(segment_files(dir), vec![header.clone()]);
++                assert_eq!(std::fs::read(header).unwrap(), original);
++            }
++        }
++    }
++}
++
+ #[test]
+ fn invalid_config_is_rejected() {
+--- a/engine/crates/hourwing-remote/src/lib.rs
++++ b/engine/crates/hourwing-remote/src/lib.rs
+@@ -560,6 +560,34 @@
+             Ok(())
+         })?;
+         Ok((n, ex))
++    }
++
++    #[test]
++    fn rw1_series_limit_accepts_exactly_one_label_and_one_sample() {
++        let limits = Limits {
++            max_labels: 1,
++            max_samples: 1,
++        };
++        // A valid label x=v followed by a sample at t=1.
++        let accepted = [0x0a, 6, 0x0a, 1, b'x', 0x12, 1, b'v', 0x12, 2, 0x10, 1];
++        let mut scratch = SeriesBuf::default();
++        parse_series(&accepted, &mut scratch, limits).unwrap();
++        assert_eq!((scratch.labels.len(), scratch.samples.len()), (1, 1));
++
++        for (extra, error) in [
++            (
++                &[0x0a, 6, 0x0a, 1, b'y', 0x12, 1, b'v'][..],
++                "too many labels in one series",
++            ),
++            (&[0x12, 2, 0x10, 2][..], "too many samples in one request"),
++        ] {
++            let series = [&accepted[..], extra].concat();
++            let mut scratch = SeriesBuf::default();
++            assert_eq!(
++                parse_series(&series, &mut scratch, limits),
++                Err(ProtoError(error))
++            );
++        }
+     }
+ 
+     #[test]
+--- a/engine/crates/hourwing/Cargo.toml
++++ b/engine/crates/hourwing/Cargo.toml
+@@ -32,3 +32,6 @@
+ serde_json = { workspace = true, features = ["raw_value"] }
+ tempfile = { workspace = true }
+ zstd = { workspace = true }
++
++[dev-dependencies]
++tokio = { workspace = true, features = ["test-util"] }
+--- a/engine/crates/hourwing/src/http.rs
++++ b/engine/crates/hourwing/src/http.rs
+@@ -28,6 +28,16 @@
+ /// A request body must arrive within this time.
+ const BODY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+ 
++const HEADER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
++
++fn write_body_timeout<F: std::future::Future>(body: F) -> tokio::time::Timeout<F> {
++    tokio::time::timeout(BODY_DEADLINE, body)
++}
++
++fn has_connection_slot(active: usize) -> bool {
++    active < MAX_CONNECTIONS
++}
++
+ #[cfg(unix)]
+ pub(crate) mod cluster;
+ pub(crate) mod inspection;
+@@ -290,6 +300,18 @@
+         Some(b'\\') => bytes.next() == Some(expected),
+         actual => actual == Some(expected),
+     }) && bytes.next().is_none()
++}
++
++async fn reserve_write_credits(
++    credits: &Semaphore,
++    want: usize,
++    max_decoded: usize,
++) -> Result<(usize, tokio::sync::SemaphorePermit<'_>), tokio::sync::AcquireError> {
++    let cost =
++        (want + max_decoded.min(want.saturating_mul(16).max(1 << 20)) + want.saturating_mul(4))
++            .min(CREDIT_BYTES);
++    let permit = credits.acquire_many(cost as u32).await?;
++    Ok((cost, permit))
+ }
+ 
+ impl<W: WritePath> App<W> {
+@@ -385,18 +407,12 @@
+         // materialized batch), taken atomically, so concurrent requests can never each hold part
+         // of the budget while waiting for the rest.
+         let want = declared.unwrap_or(MAX_BODY).max(1);
+-        let cost = (want
+-            + W::MAX_DECODED_BYTES.min(want.saturating_mul(16).max(1 << 20))
+-            + (want.saturating_mul(4)))
+-        .min(CREDIT_BYTES);
+-        let Ok(_credits) = self.credits.acquire_many(cost as u32).await else {
++        let Ok((cost, _credits)) =
++            reserve_write_credits(&self.credits, want, W::MAX_DECODED_BYTES).await
++        else {
+             return reply(StatusCode::SERVICE_UNAVAILABLE, "shutting down");
+         };
+-        let body = match tokio::time::timeout(
+-            BODY_DEADLINE,
+-            Limited::new(req.into_body(), MAX_BODY).collect(),
+-        )
+-        .await
++        let body = match write_body_timeout(Limited::new(req.into_body(), MAX_BODY).collect()).await
+         {
+             Ok(Ok(b)) => b.to_bytes(),
+             Ok(Err(e)) => {
+@@ -706,6 +722,12 @@
+     }
+ }
+ 
++fn reap_finished_connections(conns: &mut tokio::task::JoinSet<()>) -> usize {
++    let before = conns.len();
++    while conns.try_join_next().is_some() {}
++    before - conns.len()
++}
++
+ async fn serve_routes<F, Fut>(listener: TcpListener, route: F) -> Result<(), String>
+ where
+     F: Fn(Request<hyper::body::Incoming>) -> Fut + Clone + Send + Sync + 'static,
+@@ -717,10 +739,10 @@
+     eprintln!("hourwing: listening on {local_addr}");
+     let mut conns = tokio::task::JoinSet::new();
+     loop {
+-        while conns.try_join_next().is_some() {}
++        reap_finished_connections(&mut conns);
+         tokio::select! {
+-            Some(_) = conns.join_next(), if conns.len() >= MAX_CONNECTIONS => {}
+-            acc = listener.accept(), if conns.len() < MAX_CONNECTIONS => {
++            Some(_) = conns.join_next(), if !has_connection_slot(conns.len()) => {}
++            acc = listener.accept(), if has_connection_slot(conns.len()) => {
+                 let (stream, _) = match acc {
+                     Ok(x) => x,
+                     Err(e) => { eprintln!("hourwing: accept: {e}"); continue; }
+@@ -731,7 +753,7 @@
+                     let _ = http1::Builder::new()
+                         .keep_alive(true)
+                         .timer(hyper_util::rt::TokioTimer::new())
+-                        .header_read_timeout(std::time::Duration::from_secs(30))
++                        .header_read_timeout(HEADER_DEADLINE)
+                         .serve_connection(TokioIo::new(stream), svc)
+                         .await;
+                 });
+@@ -747,8 +769,55 @@
+ }
+ 
+ #[cfg(test)]
++mod write_admission_tests {
++    use super::*;
++    use std::future::Future;
++    use std::task::{Context, Poll, Waker};
++
++    #[test]
++    fn one_grant_completes_one_whole_request_and_release_serves_the_next() {
++        let credits = Semaphore::new(0);
++        let mut first = std::pin::pin!(reserve_write_credits(&credits, 1, 2));
++        let mut next = std::pin::pin!(reserve_write_credits(&credits, 1, 2));
++        let mut cx = Context::from_waker(Waker::noop());
++        assert!(first.as_mut().poll(&mut cx).is_pending());
++        assert!(next.as_mut().poll(&mut cx).is_pending());
++
++        // Body 1 + decoded 2 + batch 4. Poll explicitly so a stalled waiter fails immediately.
++        credits.add_permits(7);
++        let Poll::Ready(Ok((7, held))) = first.as_mut().poll(&mut cx) else {
++            panic!("the first request should own all seven credits");
++        };
++        assert!(next.as_mut().poll(&mut cx).is_pending());
++        assert_eq!(credits.available_permits(), 0);
++        drop(held);
++        let Poll::Ready(Ok((7, held))) = next.as_mut().poll(&mut cx) else {
++            panic!("releasing the first request should admit the second");
++        };
++        drop(held);
++        assert_eq!(credits.available_permits(), 7);
++    }
++}
++
++#[cfg(test)]
+ mod tests {
+     use super::*;
++
++    #[test]
++    fn export_nonfinite_values_have_exact_json_tokens() {
++        for (value, token) in [
++            (f64::NEG_INFINITY, r#""-Infinity""#),
++            (f64::INFINITY, r#""Infinity""#),
++            (f64::from_bits(0x7ff8_0000_0000_0001), "null"),
++            (f64::from_bits(0xfff8_0000_0000_0002), "null"),
++            (-0.0, "-0"),
++        ] {
++            let mut text = String::from("[");
++            json_f64(&mut text, value);
++            text.push(']');
++            assert_eq!(text, format!("[{token}]"));
++        }
++    }
+ 
+     #[test]
+     fn json_helpers() {
+@@ -769,7 +838,60 @@
+ }
+ 
+ #[cfg(test)]
++mod connection_policy_tests {
++    use super::*;
++    use std::future::pending;
++    use std::time::Duration;
++    use tokio::time::{sleep, timeout, Instant};
++
++    #[tokio::test(start_paused = true)]
++    async fn write_deadline_and_connection_slot_boundaries() {
++        assert_eq!(HEADER_DEADLINE, Duration::from_secs(30));
++        assert!(has_connection_slot(4095));
++        assert!(!has_connection_slot(4096));
++
++        let ready_in_time = async {
++            sleep(Duration::from_secs(59)).await;
++            42
++        };
++        assert_eq!(write_body_timeout(ready_in_time).await.unwrap(), 42);
++        let start = Instant::now();
++        let result = timeout(Duration::from_secs(61), write_body_timeout(pending::<()>()))
++            .await
++            .expect("the body deadline must fire before the independent watchdog");
++        assert!(result.is_err());
++        assert!((Duration::from_secs(60)..Duration::from_secs(61)).contains(&start.elapsed()));
++    }
++}
++
++#[cfg(test)]
+ mod storage_routes;
++
++#[cfg(test)]
++mod connection_reap_tests {
++    use super::*;
++    use tokio::sync::oneshot;
++
++    #[tokio::test(flavor = "current_thread")]
++    async fn one_accept_turn_reaps_all_finished_tasks_and_keeps_the_live_one() {
++        let mut conns = tokio::task::JoinSet::new();
++        let (release, wait) = oneshot::channel();
++        conns.spawn(async move { wait.await.unwrap() });
++        for _ in 0..2 {
++            let (done, finished) = oneshot::channel();
++            conns.spawn(async move { done.send(()).unwrap() });
++            // On the single-thread executor the sender returns from its task in the same poll.
++            finished.await.unwrap();
++        }
++        assert_eq!(conns.len(), 3);
++        let reaped = reap_finished_connections(&mut conns);
++        assert_eq!(conns.len(), 1);
++        assert_eq!(reaped, 2, "both finished tasks must be counted");
++        release.send(()).unwrap();
++        conns.join_next().await.unwrap().unwrap();
++        assert!(conns.is_empty());
++    }
++}
+ 
+ #[cfg(test)]
+ mod owned_query_routes {
+--- a/engine/crates/hourwing/src/lib.rs
++++ b/engine/crates/hourwing/src/lib.rs
+@@ -70,6 +70,18 @@
+     Ok(batch)
+ }
+ 
++fn count_request_rows(
++    current: usize,
++    series_rows: usize,
++) -> Result<usize, hourwing_remote::ProtoError> {
++    current
++        .checked_add(series_rows)
++        .filter(|total| *total <= MAX_SAMPLES_PER_REQUEST)
++        .ok_or(hourwing_remote::ProtoError(
++            "too many samples in one request",
++        ))
++}
++
+ fn visit_write_request<'a>(
+     protocol: WriteProtocol,
+     raw: &'a [u8],
+@@ -92,10 +104,7 @@
+         {
+             return Err(ProtoError("custom native buckets require remote write 2.0"));
+         }
+-        rows += s.samples.len() + s.histograms.len();
+-        if rows > MAX_SAMPLES_PER_REQUEST {
+-            return Err(ProtoError("too many samples in one request"));
+-        }
++        rows = count_request_rows(rows, s.samples.len() + s.histograms.len())?;
+         visit(s, prefix)
+     };
+     match protocol {
+@@ -144,6 +153,20 @@
+     use hourwing_remote::{encode_series, Sample};
+ 
+     #[test]
++    fn cumulative_request_row_count_accepts_the_last_slot() {
++        let almost_full = count_request_rows(0, MAX_SAMPLES_PER_REQUEST - 1).unwrap();
++        let full = count_request_rows(almost_full, 1).unwrap();
++        assert_eq!(full, MAX_SAMPLES_PER_REQUEST);
++        assert_eq!(count_request_rows(full, 0), Ok(full));
++        assert_eq!(
++            count_request_rows(full, 1),
++            Err(hourwing_remote::ProtoError(
++                "too many samples in one request"
++            ))
++        );
++    }
++
++    #[test]
+     fn checks_only_retained_label_strings() {
+         let mut request = Vec::new();
+         let sample = Sample {

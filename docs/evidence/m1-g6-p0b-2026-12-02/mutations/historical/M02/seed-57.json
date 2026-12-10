@@ -1,0 +1,49 @@
+{
+  "build_confirmed": true,
+  "exact": "g6_three_node_seeded_fault_matrix",
+  "exit": 0,
+  "expected_assertions": [],
+  "harness_status": "green",
+  "matrix": {
+    "bytes": 792,
+    "file": "seed-57.raw.json",
+    "first_matched": null,
+    "harness_errors": 0,
+    "implicit_v1": false,
+    "matched_count": 0,
+    "matched_seed_excerpt": [],
+    "operations": 20,
+    "original_reason_matches": 0,
+    "other_seed_failures": 0,
+    "profile": "v1",
+    "seed_start": 57,
+    "seeds": 1,
+    "sha256": "755358042af4470c1c30cdc9514a2265b75971a6d67e1f8f182c721f9e439267",
+    "state": "valid",
+    "steps": 20,
+    "violations": 0
+  },
+  "other_failed_tests": [],
+  "output_bytes": 191355,
+  "output_sha256": "486b1097a60f135bb7e4c0b9e1e9861033f1e4a1bacfe5833a71986d63e0be09",
+  "panic_lines": {},
+  "rebuilt": false,
+  "results": {
+    "g6_three_node_seeded_fault_matrix": "ok"
+  },
+  "runtime_s": 1.005,
+  "safe_excerpts": {},
+  "state": "green",
+  "summary": [
+    [
+      "ok",
+      1,
+      0,
+      0,
+      0,
+      8
+    ]
+  ],
+  "target": "g6_seed_matrix",
+  "test_sha256": "90d83e9260fed2a284bc52fd778d92b1a6095a085614845a7074c0128d7074fa"
+}

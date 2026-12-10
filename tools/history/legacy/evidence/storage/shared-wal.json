@@ -1,0 +1,149 @@
+{
+  "baseline": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+  "baseline_source": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "engine/crates/hourwing-engine/src/shared_wal.rs",
+    "sha256": "83d65b3c41ae6a1b106c4abf0ff568854c66912200f7402cd61707c4a6fc5fe2",
+    "symbol": "flush_taken_group"
+  },
+  "baseline_test": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "engine/crates/hourwing-engine/src/shared_wal/tests.rs",
+    "sha256": "cd1f5c50929687c6967871e61b65e5f675e9bc418d198a2541e47bb587a2929d",
+    "symbol": "groups_counted_before_durable_waiters_wake"
+  },
+  "boundary": "发布顺序投影。并发读者和线程可见性另见原生用例。",
+  "category": "已修",
+  "check_sha256": "9e1c8bacba6ab7053115e906640bf6383849fa85ee823039e768a9f369d2d07b",
+  "id": "HW-16 SharedWal",
+  "key": "shared-wal",
+  "ledger_sha256": "fb758cd7cedc52192c0e6f675ba1a5a9a021602239235bca7dd5ed5d977879f4",
+  "level": "synthetic-record",
+  "negative_control": "在最后一组的合成事件记录中，将完成计数移到发布之后。",
+  "original_data_sha256": {},
+  "original_test": {
+    "commit": "c98deb821ebcbd5d02f390de33ece56eba70811e",
+    "path": "engine/crates/hourwing-engine/src/shared_wal/tests.rs",
+    "sha256": "cd1f5c50929687c6967871e61b65e5f675e9bc418d198a2541e47bb587a2929d",
+    "symbol": "groups_counted_before_durable_waiters_wake"
+  },
+  "phases": {
+    "clean": {
+      "actual": [
+        1,
+        1,
+        1,
+        2,
+        2,
+        2,
+        3,
+        3,
+        3,
+        4,
+        4,
+        4
+      ],
+      "assertion": "group_at_each_publication",
+      "exit": 0,
+      "expected": [
+        1,
+        1,
+        1,
+        2,
+        2,
+        2,
+        3,
+        3,
+        3,
+        4,
+        4,
+        4
+      ],
+      "metrics": {
+        "groups": 4,
+        "schedule_events": 12
+      }
+    },
+    "negative": {
+      "actual": [
+        1,
+        1,
+        1,
+        2,
+        2,
+        2,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3
+      ],
+      "assertion": "group_at_each_publication",
+      "exit": 1,
+      "expected": [
+        1,
+        1,
+        1,
+        2,
+        2,
+        2,
+        3,
+        3,
+        3,
+        4,
+        4,
+        4
+      ],
+      "metrics": {
+        "groups": 4,
+        "schedule_events": 12
+      }
+    },
+    "restored": {
+      "actual": [
+        1,
+        1,
+        1,
+        2,
+        2,
+        2,
+        3,
+        3,
+        3,
+        4,
+        4,
+        4
+      ],
+      "assertion": "group_at_each_publication",
+      "exit": 0,
+      "expected": [
+        1,
+        1,
+        1,
+        2,
+        2,
+        2,
+        3,
+        3,
+        3,
+        4,
+        4,
+        4
+      ],
+      "metrics": {
+        "groups": 4,
+        "schedule_events": 12
+      }
+    }
+  },
+  "property": "持久等待者先醒，读到的完成组数少一",
+  "row": 54,
+  "runner_sha256": "51c081e7aafe7fddd0b510c748074a902049488b3059cdcd37ef587c2e378d00",
+  "source": {
+    "commit": "38a7e9f6ad24f014c752cdb0fa88ef20c27011a6",
+    "path": "engine/crates/hourwing-engine/src/shared_wal.rs",
+    "sha256": "83d65b3c41ae6a1b106c4abf0ff568854c66912200f7402cd61707c4a6fc5fe2",
+    "symbol": "flush_taken_group"
+  }
+}

@@ -1,0 +1,12 @@
+M07
+source sha256 6fb2207250942d35c9417304566711a53d2e897e43c62c616f3190615dc60811
+state expected_assertion_red
+mutation p0b_probes::retained_role_observations_agree_with_the_owners_public_view exit=101 expected_assertion_red
+running 1 test(s)
+test retained_role_observations_agree_with_the_owners_public_view ... FAILED
+panic p0b_probes.rs:286
+M07 actual_empty=true check=Err(InvariantViolation { invariant: "Inv8CommittedOnlyVisibility", details: "NodeId(2) TabletId(1) in role RetainedSource exposed 1 series on public ReadView
+real same-scope public view empty, modeled observation counted 1, Inv8 fired
+restored_control p0b_probes::retained_role_observations_agree_with_the_owners_public_view exit=0 green
+running 1 test(s)
+test retained_role_observations_agree_with_the_owners_public_view ... ok

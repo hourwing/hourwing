@@ -1,0 +1,1428 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Three ordinary product processes on real loopback sockets.
+
+use hourwing_remote::{encode_series, snappy_compress, Sample};
+use hourwing_tablet_contract::{
+    encode_canonical_label_bytes, route_shared_slot, select_shared_macro_subset, CanonicalLabel,
+    ScopeId,
+};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const TIME_MS: i64 = 1_700_000_000_000;
+const STALE: f64 = f64::from_bits(0x7ff0_0000_0000_0002);
+
+struct Node {
+    id: u64,
+    external: SocketAddr,
+    peer: SocketAddr,
+    dir: PathBuf,
+    child: Option<Child>,
+}
+
+impl Node {
+    fn start(&mut self, key_file: &Path, config: &Path, bootstrap: bool) {
+        let log = File::create(self.dir.join(if bootstrap {
+            "first.log"
+        } else {
+            "restart.log"
+        }))
+        .unwrap();
+        let mut cmd = Command::new(config.with_file_name("hourwing-test-server"));
+        cmd.arg("--tablet-cluster-dir")
+            .arg(self.dir.join("disk"))
+            .arg("--tablet-config")
+            .arg(config)
+            .arg("--tablet-peer-key-file")
+            .arg(key_file)
+            .arg("--tablet-node")
+            .arg(self.id.to_string())
+            .arg("--listen")
+            .arg(self.external.to_string())
+            .args(["--threads", "2"])
+            .stdout(Stdio::null())
+            .stderr(log);
+        if bootstrap {
+            cmd.arg("--tablet-bootstrap");
+        }
+        self.child = Some(cmd.spawn().unwrap());
+    }
+
+    fn kill(&mut self) -> u32 {
+        let mut child = self.child.take().unwrap();
+        let pid = child.id();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        pid
+    }
+
+    fn http(&self, method: &str, path: &str, body: &[u8]) -> std::io::Result<(u16, Vec<u8>)> {
+        self.request(method, path, body, None)
+    }
+
+    fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: &[u8],
+        token: Option<&str>,
+    ) -> std::io::Result<(u16, Vec<u8>)> {
+        let mut stream = TcpStream::connect_timeout(&self.external, Duration::from_millis(300))?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let authorization = token
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        write!(stream, "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{authorization}Connection: close\r\nContent-Encoding: snappy\r\nContent-Type: application/x-protobuf\r\nContent-Length: {}\r\n\r\n", body.len())?;
+        stream.write_all(body)?;
+        let mut out = Vec::new();
+        stream.read_to_end(&mut out)?;
+        let sep = out
+            .windows(4)
+            .position(|x| x == b"\r\n\r\n")
+            .expect("HTTP headers");
+        let header = std::str::from_utf8(&out[..sep]).unwrap();
+        let status = header.split_whitespace().nth(1).unwrap().parse().unwrap();
+        Ok((status, out[sep + 4..].to_vec()))
+    }
+
+    fn pool_dir(&self) -> PathBuf {
+        self.dir.join("disk").join(format!("node-{}", self.id))
+    }
+
+    fn status(&self, key: &[u8; 32]) -> std::io::Result<Value> {
+        let mut stream = TcpStream::connect_timeout(&self.peer, Duration::from_millis(300))?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+        stream.write_all(b"HWPEER01")?;
+        stream.write_all(key)?;
+        stream.write_all(&self.id.to_be_bytes())?;
+        stream.write_all(&self.id.to_be_bytes())?;
+        stream.write_all(&[11, 0, 0, 0, 4])?;
+        stream.write_all(b"null")?;
+        let mut len = [0; 4];
+        stream.read_exact(&mut len)?;
+        let mut data = vec![0; u32::from_be_bytes(len) as usize];
+        stream.read_exact(&mut data)?;
+        let reply: Value = serde_json::from_slice(&data)?;
+        Ok(reply["Ok"].clone())
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn eventually<T>(label: &str, mut check: impl FnMut() -> Option<T>) -> T {
+    let limit = Instant::now() + Duration::from_secs(35);
+    loop {
+        if let Some(result) = check() {
+            return result;
+        }
+        assert!(Instant::now() < limit, "timed out waiting for {label}");
+        thread::sleep(Duration::from_millis(125));
+    }
+}
+
+fn push(
+    node: &Node,
+    scope: &str,
+    samples: &[(&str, &str, i64, f64)],
+) -> std::io::Result<(u16, Vec<u8>)> {
+    let mut raw = Vec::new();
+    for &(metric, label, timestamp, value) in samples {
+        encode_series(
+            &mut raw,
+            &[("__name__", metric), ("id", label)],
+            &[Sample { timestamp, value }],
+        );
+    }
+    node.http(
+        "POST",
+        &format!("{scope}/api/v1/write"),
+        &snappy_compress(&raw),
+    )
+}
+
+fn query(
+    node: &Node,
+    scope: &str,
+    expression: &str,
+    seconds: i64,
+) -> std::io::Result<(u16, Vec<u8>)> {
+    let query = form_urlencoded::Serializer::new(String::new())
+        .append_pair("query", expression)
+        .append_pair("time", &seconds.to_string())
+        .finish();
+    node.http("GET", &format!("{scope}/api/v1/query?{query}"), &[])
+}
+
+fn query_values(
+    node: &Node,
+    scope: &str,
+    expression: &str,
+    seconds: i64,
+    (status, body): (u16, Vec<u8>),
+) -> Vec<String> {
+    assert_eq!(
+        status,
+        200,
+        "query ingress={} route={scope}: {}",
+        node.id,
+        String::from_utf8_lossy(&body)
+    );
+    let result: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(result["status"], "success");
+    assert_eq!(result["data"]["resultType"], "vector");
+    let mut values: Vec<_> = result["data"]["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["value"][1].as_str().unwrap().to_owned())
+        .collect();
+    values.sort();
+    eprintln!(
+        "query ingress={} route={scope} expression={expression} time={seconds} values={values:?}",
+        node.id
+    );
+    values
+}
+
+fn values(node: &Node, scope: &str, expression: &str, seconds: i64) -> Vec<String> {
+    query_values(
+        node,
+        scope,
+        expression,
+        seconds,
+        query(node, scope, expression, seconds).unwrap(),
+    )
+}
+
+fn wait_for_query_readiness(node: &Node, scope: &str, expression: &str, expected: &[&str]) {
+    let seconds = TIME_MS / 1000;
+    let label = format!(
+        "query readiness on node {} at {scope}/api/v1/query",
+        node.id
+    );
+    eventually(&label, || {
+        let reply = match query(node, scope, expression, seconds) {
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => return None,
+            other => other.expect("readiness query transport"),
+        };
+        if reply.0 == 503 {
+            let error: Value = serde_json::from_slice(&reply.1).expect("PromQL error response");
+            let message = error["error"].as_str().expect("PromQL error message");
+            let shard_waiting = message
+                .strip_prefix("storage partition shard-")
+                .and_then(|rest| rest.split_once(' '))
+                .is_some_and(|(_, reason)| {
+                    matches!(
+                        reason,
+                        "is temporarily unavailable" | "read lease is refreshing; retry shortly"
+                    )
+                });
+            // A heartbeat grant reaches the router before the primary finishes installing it.
+            let local_message = message
+                .strip_prefix("committed read RPC: ")
+                .unwrap_or(message);
+            if error["errorType"] == "unavailable"
+                && (shard_waiting
+                    || local_message == "read lease missing"
+                    || local_message.starts_with("read lease unavailable on tablet ")
+                    || message.starts_with("control plane node is not leader")
+                    || message
+                        == "control plane quorum unavailable: routing requires a current majority")
+            {
+                eprintln!("{label}: waiting after HTTP 503 {message}");
+                return None;
+            }
+        }
+        assert_eq!(
+            query_values(node, scope, expression, seconds, reply),
+            expected,
+            "{label}"
+        );
+        Some(())
+    });
+}
+
+fn tablet(scope: ScopeId, metric: &str, id: &str) -> u64 {
+    let subset = select_shared_macro_subset(scope, 32, 4).unwrap();
+    let labels = [
+        CanonicalLabel::new("__name__", metric).unwrap(),
+        CanonicalLabel::new("id", id).unwrap(),
+    ];
+    u64::from(
+        route_shared_slot(scope, &encode_canonical_label_bytes(&labels), &subset, 128)
+            .unwrap()
+            .0
+            / 128,
+    ) + 1
+}
+
+fn pair(tablet: u64) -> (u64, u64) {
+    ((tablet - 1) % 3 + 1, tablet % 3 + 1)
+}
+
+fn register(node: &Node, route: &str) {
+    let (status, body) = push(node, route, &[]).unwrap();
+    assert_eq!(status, 204, "{route}: {}", String::from_utf8_lossy(&body));
+}
+
+fn start_nodes(root: &Path, mut manifest: Value) -> (Vec<Node>, PathBuf, PathBuf) {
+    // Cargo may replace its binary while another test builds in the same
+    // target directory. Start and restart this cluster from one executable.
+    fs::copy(
+        env!("CARGO_BIN_EXE_hourwing"),
+        root.join("hourwing-test-server"),
+    )
+    .unwrap();
+    let key_file = root.join("peer-key");
+    fs::write(&key_file, "79".repeat(32)).unwrap();
+    let config = root.join("manifest.json");
+    let sockets: Vec<_> = (0..6)
+        .map(|_| TcpListener::bind("127.0.0.1:0").expect("real loopback listen"))
+        .collect();
+    let mut nodes: Vec<_> = (1..=3)
+        .map(|id| {
+            let dir = root.join(format!("process-{id}"));
+            fs::create_dir(&dir).unwrap();
+            Node {
+                id,
+                external: sockets[2 * (id as usize - 1)].local_addr().unwrap(),
+                peer: sockets[2 * (id as usize - 1) + 1].local_addr().unwrap(),
+                dir,
+                child: None,
+            }
+        })
+        .collect();
+    manifest["peers"] = json!(nodes
+        .iter()
+        .map(|n| (n.id, n.peer))
+        .collect::<BTreeMap<_, _>>());
+    manifest["tablets"] = json!(32);
+    fs::write(&config, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    drop(sockets);
+    for node in &mut nodes {
+        node.start(&key_file, &config, true);
+    }
+    (nodes, key_file, config)
+}
+
+fn assert_receipts(
+    nodes: &[Node],
+    key: &[u8; 32],
+    tablets: &BTreeSet<u64>,
+    min_seq: u64,
+    stage: &str,
+) {
+    for &tid in tablets {
+        let (p, s) = pair(tid);
+        for (id, role) in [(p, "Primary"), (s, "Secondary")] {
+            let node = &nodes[(id - 1) as usize];
+            let status = node.status(key).unwrap();
+            let storage = &status["storage"];
+            let replica = storage["tablets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["tablet"] == tid)
+                .unwrap();
+            assert_eq!(
+                replica["role"].as_str().unwrap().to_ascii_lowercase(),
+                role.to_ascii_lowercase()
+            );
+            assert!(replica["durable"].as_u64().unwrap() >= min_seq, "{replica}");
+            assert!(
+                replica["committed"].as_u64().unwrap() >= min_seq,
+                "{replica}"
+            );
+            let pool = node.pool_dir();
+            let mut wal = fs::read_dir(pool)
+                .unwrap()
+                .map(|f| f.unwrap().path())
+                .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("wal-"))
+                .map(|p| {
+                    (
+                        p.file_name().unwrap().to_string_lossy().into_owned(),
+                        fs::metadata(&p).unwrap().len(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            wal.sort_unstable();
+            eprintln!(
+                "{stage} node={id} pid={} disk={} replica={replica} wal={wal:?}",
+                storage["pid"], storage["directory"]
+            );
+        }
+    }
+}
+
+#[test]
+fn tablet_product_inspection_agrees_across_ingresses() {
+    let temp = tempfile::tempdir().unwrap();
+    let (nodes, _, _) = start_nodes(temp.path(), json!({"cluster": "inspection"}));
+    let route = "/r/inspection";
+    eventually("catalog installed on every inspection ingress", || {
+        nodes
+            .iter()
+            .all(|node| {
+                node.status(&[0x79; 32])
+                    .ok()
+                    .and_then(|s| s["raft"]["catalog_version"].as_u64())
+                    .is_some_and(|v| v >= 2)
+            })
+            .then_some(())
+    });
+    wait_for_query_readiness(&nodes[0], "", "sum(inspection_probe)", &[]);
+    register(&nodes[0], route);
+    wait_for_query_readiness(&nodes[2], route, "sum(inspection_probe)", &[]);
+    let samples = [
+        ("inspection_probe", "a", TIME_MS - 1000, 3.0),
+        ("inspection_probe", "a", TIME_MS, 4.0),
+        ("inspection_probe", "b", TIME_MS + 1000, 5.0),
+    ];
+    let (status, body) = push(&nodes[1], route, &samples).unwrap();
+    assert_eq!(status, 204, "{}", String::from_utf8_lossy(&body));
+    for node in &nodes {
+        let get = |endpoint| {
+            let path = format!("{route}/api/v1/{endpoint}");
+            let (status, body) = after_takeover(&path, || node.http("GET", &path, &[]));
+            assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+            serde_json::from_slice::<Value>(&body).unwrap()["data"].clone()
+        };
+        assert_eq!(get("series/count"), json!([2]));
+        assert_eq!(
+            get("status/tsdb")["headStats"],
+            json!({
+                "numSeries": 2, "numLabelPairs": 3, "chunkCount": 2,
+                "minTime": TIME_MS - 1000, "maxTime": TIME_MS + 1000
+            })
+        );
+    }
+}
+
+#[test]
+fn tablet_product_honors_per_route_shared_width() {
+    let temp = tempfile::tempdir().unwrap();
+    let key = [0x79; 32];
+    let (mut nodes, key_file, config) = start_nodes(
+        temp.path(),
+        json!({
+            "cluster": "shared-width",
+            "route_key_shared_k": {"wide": 32}
+        }),
+    );
+    let wait_for_catalog = |nodes: &[Node]| {
+        eventually("shared placement voters ready", || {
+            let states = nodes
+                .iter()
+                .map(|node| node.status(&key).ok())
+                .collect::<Option<Vec<_>>>()?;
+            let leader = states.first()?["raft"]["leader"].as_u64()?;
+            let term = states.first()?["raft"]["term"].as_u64()?;
+            states
+                .iter()
+                .all(|state| {
+                    state["raft"]["leader"] == leader
+                        && state["raft"]["term"] == term
+                        && state["raft"]["catalog_version"].as_u64().unwrap_or(0) >= 2
+                })
+                .then_some(())
+        });
+    };
+    let watermarks = |nodes: &[Node]| {
+        nodes
+            .iter()
+            .flat_map(|node| {
+                let status = node.status(&key).unwrap();
+                status["storage"]["tablets"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|row| row["role"] == "Primary")
+                    .map(|row| {
+                        (
+                            row["tablet"].as_u64().unwrap(),
+                            row["committed"].as_u64().unwrap(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let ids = (0..512).map(|id| id.to_string()).collect::<Vec<_>>();
+    let samples = ids
+        .iter()
+        .map(|id| ("shared_width_probe", id.as_str(), TIME_MS, 1.0))
+        .collect::<Vec<_>>();
+    let expression = "sum(shared_width_probe)";
+    wait_for_catalog(&nodes);
+    wait_for_query_readiness(&nodes[0], "", expression, &[]);
+    for (route, width) in [("/r/narrow", 4), ("/r/wide", 32)] {
+        register(&nodes[1], route);
+        wait_for_query_readiness(&nodes[2], route, expression, &[]);
+        let before = watermarks(&nodes);
+        let (status, body) = push(&nodes[1], route, &samples).unwrap();
+        assert_eq!(status, 204, "{route}: {}", String::from_utf8_lossy(&body));
+        let after = watermarks(&nodes);
+        let touched = after
+            .into_iter()
+            .filter_map(|(tablet, committed)| (committed > before[&tablet]).then_some(tablet))
+            .collect::<BTreeSet<_>>();
+        assert_eq!(touched.len(), width, "{route}: {touched:?}");
+        assert_receipts(&nodes, &key, &touched, 1, route);
+        wait_for_query_readiness(&nodes[2], route, expression, &["512"]);
+    }
+    nodes[2].kill();
+    nodes[2].start(&key_file, &config, false);
+    wait_for_catalog(&nodes);
+    wait_for_query_readiness(&nodes[2], "/r/wide", expression, &["512"]);
+}
+
+#[test]
+fn tablet_product_cardinality_quotas_follow_the_primary() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut nodes, key_file, config) = start_nodes(
+        temp.path(),
+        json!({
+            "cluster": "cardinality-quotas",
+            "cardinality_quotas": {
+                "scopes": {
+                    "limited-a": {"max_active_series": 1},
+                    "limited-rate": {"max_active_series": 20, "new_series_burst": 1, "max_new_series_per_hour": 0}
+                },
+                "tenants": {"limited-tenant": {"max_active_series": 1}}
+            }
+        }),
+    );
+    let routes = [
+        "/r/limited-a",
+        "/r/serving-b",
+        "/r/limited-rate",
+        "/r/limited-tenant:one",
+        "/r/limited-tenant:two",
+    ];
+    let metric = "quota_probe";
+    for route in routes {
+        eventually("RouteKey registration", || {
+            match push(&nodes[0], route, &[]) {
+                Ok((503, _)) | Err(_) => None,
+                Ok((status, body)) => {
+                    assert_eq!(status, 204, "{route}: {}", String::from_utf8_lossy(&body));
+                    Some(())
+                }
+            }
+        });
+    }
+    let [a, b, rate, tenant_one, tenant_two] = routes;
+    for route in routes {
+        wait_for_query_readiness(&nodes[0], route, metric, &[]);
+    }
+
+    let labels = |scope| {
+        let mut by_tablet = BTreeMap::new();
+        for i in 0..256 {
+            let label = i.to_string();
+            by_tablet
+                .entry(tablet(ScopeId(scope), metric, &label))
+                .or_insert(label);
+        }
+        by_tablet
+    };
+    let a_labels = labels(2);
+    let b_labels = labels(3);
+    let primary = (1..=3)
+        .find(|&id| {
+            a_labels.keys().filter(|&&tid| pair(tid).0 == id).count() >= 2
+                && b_labels.keys().any(|&tid| pair(tid).0 == id)
+        })
+        .expect("fixture must span two A tablets and a B tablet on one primary");
+    let mut choices = a_labels.iter().filter(|&(&tid, _)| pair(tid).0 == primary);
+    let (&a1_tablet, a1) = choices.next().unwrap();
+    let (&a2_tablet, a2) = choices.next().unwrap();
+    let (_, b_label) = b_labels
+        .iter()
+        .find(|&(&tid, _)| pair(tid).0 == primary)
+        .unwrap();
+    let p = (primary - 1) as usize;
+    let alternate = (p + 1) % 3;
+    let now = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let one = [(metric, a1.as_str(), now, 1.0)];
+    let two = [(metric, a2.as_str(), now, 2.0)];
+    let serving = [(metric, b_label.as_str(), now, 7.0)];
+    let barrier = std::sync::Barrier::new(3);
+
+    // Race two cold writes on different tablets of the same primary. B also uses that primary.
+    let (first, second) = thread::scope(|scope| {
+        let first = scope.spawn(|| {
+            barrier.wait();
+            push(&nodes[p], a, &one).unwrap()
+        });
+        let second = scope.spawn(|| {
+            barrier.wait();
+            push(&nodes[alternate], a, &two).unwrap()
+        });
+        barrier.wait();
+        let (status, body) = push(&nodes[(p + 2) % 3], b, &serving).unwrap();
+        assert_eq!(
+            status,
+            204,
+            "B concurrent write: {}",
+            String::from_utf8_lossy(&body)
+        );
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    let (winner, winner_tablet, loser, rejection) = if first.0 == 204 {
+        (one, a1_tablet, two, second)
+    } else {
+        assert_eq!(second.0, 204, "{}", String::from_utf8_lossy(&second.1));
+        (two, a2_tablet, one, first)
+    };
+    let assert_quota = |(status, body): (u16, Vec<u8>), dimension| {
+        let message = String::from_utf8_lossy(&body);
+        assert_eq!(status, 429, "{message}");
+        assert!(message.contains(dimension), "{message}");
+    };
+    assert_quota(rejection, "active_series");
+    for node in [&nodes[p], &nodes[alternate]] {
+        assert_quota(push(node, a, &loser).unwrap(), "active_series");
+        assert_eq!(push(node, a, &winner).unwrap().0, 204, "exact retry at cap");
+    }
+    let (_, label, _, _) = winner[0];
+    assert_eq!(
+        push(&nodes[alternate], a, &[(metric, label, now + 1, 3.0)])
+            .unwrap()
+            .0,
+        204
+    );
+    assert_eq!(
+        values(&nodes[alternate], b, metric, (now + 999) / 1000),
+        ["7"]
+    );
+
+    let rate_tablet = *labels(4).keys().next().unwrap();
+    let mut rate_labels = (256..)
+        .map(|i| i.to_string())
+        .filter(|label| tablet(ScopeId(4), metric, label) == rate_tablet);
+    let rate_first = rate_labels.next().unwrap();
+    let rate_later = rate_labels.next().unwrap();
+    let rate_p = (pair(rate_tablet).0 - 1) as usize;
+    // One token covers repeated labels within the same protobuf request. This
+    // older backfill still consumes a new-series token without using active slots.
+    let repeated = [
+        (metric, rate_first.as_str(), TIME_MS, 1.0),
+        (metric, rate_first.as_str(), TIME_MS + 1, 2.0),
+    ];
+    assert_eq!(push(&nodes[rate_p], rate, &repeated).unwrap().0, 204);
+    assert_eq!(
+        push(&nodes[(rate_p + 1) % 3], rate, &repeated).unwrap().0,
+        204
+    );
+    assert_eq!(
+        push(
+            &nodes[rate_p],
+            rate,
+            &[(metric, rate_first.as_str(), now, 3.0)]
+        )
+        .unwrap()
+        .0,
+        204,
+        "reactivating a known identity uses no new-series token"
+    );
+    assert_quota(
+        push(
+            &nodes[(rate_p + 1) % 3],
+            rate,
+            &[(metric, rate_later.as_str(), now, 1.0)],
+        )
+        .unwrap(),
+        "new_series_rate",
+    );
+
+    let tenant_a = labels(5);
+    let tenant_b = labels(6);
+    let (tenant_primary, left, right) = tenant_a
+        .iter()
+        .find_map(|(&tablet, left)| {
+            let primary = pair(tablet).0;
+            tenant_b
+                .iter()
+                .find(|&(&tid, _)| pair(tid).0 == primary)
+                .map(|(_, right)| (primary, left, right))
+        })
+        .expect("fixture subkeys must share one primary");
+    assert_eq!(
+        push(&nodes[0], tenant_one, &[(metric, left.as_str(), now, 1.0)])
+            .unwrap()
+            .0,
+        204
+    );
+    assert_quota(
+        push(
+            &nodes[tenant_primary as usize % 3],
+            tenant_two,
+            &[(metric, right.as_str(), now, 1.0)],
+        )
+        .unwrap(),
+        "active_series",
+    );
+
+    // Force the restart check to account for checkpointed data, even when the
+    // live WAL no longer contains the winning series' first writes.
+    eventually("active quota data checkpoint", || {
+        let status = nodes[p].status(&[0x79; 32]).ok()?;
+        status["storage"]["tablets"]
+            .as_array()?
+            .iter()
+            .any(|replica| {
+                replica["tablet"] == winner_tablet
+                    && replica["checkpoint_cut"]
+                        .as_u64()
+                        .is_some_and(|cut| cut >= 2)
+            })
+            .then_some(())
+    });
+    nodes[p].kill();
+    nodes[p].start(&key_file, &config, false);
+    eventually("on-disk active quota after primary restart", || {
+        let reply = push(&nodes[alternate], a, &loser).ok()?;
+        if reply.0 == 503 {
+            return None;
+        }
+        assert_quota(reply, "active_series");
+        Some(())
+    });
+    assert_eq!(push(&nodes[alternate], a, &winner).unwrap().0, 204);
+}
+
+// Leases and placements can converge at different times. Retry an unavailable
+// response, but check the first successful response (including partial vectors).
+fn after_takeover(
+    label: &str,
+    mut request: impl FnMut() -> std::io::Result<(u16, Vec<u8>)>,
+) -> (u16, Vec<u8>) {
+    let deadline = Instant::now() + Duration::from_secs(35);
+    loop {
+        let (status, body) = request().expect(label);
+        if status != 503 {
+            return (status, body);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{label}: still HTTP 503: {}",
+            String::from_utf8_lossy(&body)
+        );
+        thread::sleep(Duration::from_millis(125));
+    }
+}
+
+fn check_probe_pair(node: &Node, ids: [&str; 2], offset: i64, expected: [&str; 2]) {
+    let label = format!("cross_probe on node {} at +{offset}s", node.id);
+    let (status, body) = after_takeover(&label, || {
+        query(node, "", "cross_probe", TIME_MS / 1000 + offset)
+    });
+    assert_eq!(status, 200, "{label}: {}", String::from_utf8_lossy(&body));
+    let response: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(response["status"], "success");
+    assert_eq!(response["data"]["resultType"], "vector");
+    let rows = response["data"]["result"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{label}: {rows:?}");
+    for (id, value) in ids.into_iter().zip(expected) {
+        assert!(
+            rows.iter()
+                .any(|r| r["metric"]["id"] == id && r["value"][1] == value),
+            "{label}: expected {id}={value}, got {rows:?}"
+        );
+    }
+    eprintln!("{label}: ids={ids:?} values={expected:?}");
+}
+
+fn write_probe_pair(node: &Node, ids: [&str; 2], offset: i64, values: [f64; 2]) {
+    let samples: [_; 2] =
+        std::array::from_fn(|i| ("cross_probe", ids[i], TIME_MS + offset * 1000, values[i]));
+    let label = format!("write cross_probe through node {} at +{offset}s", node.id);
+    let (status, body) = after_takeover(&label, || push(node, "", &samples));
+    assert_eq!(status, 204, "{label}: {}", String::from_utf8_lossy(&body));
+    eprintln!("{label}: HTTP {status} ids={ids:?} values={values:?}");
+}
+
+fn raft_disk_state(node: &Node) -> Value {
+    serde_json::from_slice(&fs::read(node.dir.join("disk/raft-state.json")).unwrap()).unwrap()
+}
+
+fn placement(state: &Value, tablet: u64) -> &Value {
+    state["catalog"]["tablets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["tablet_id"] == tablet)
+        .unwrap()
+}
+
+// Correlate the public write ACK with both live processes' own durable and
+// committed prefixes and the placement persisted by a live Raft voter.
+fn check_live_receipts(
+    live: [&Node; 2],
+    key: &[u8; 32],
+    tablets: [u64; 2],
+    previous: [u64; 2],
+) -> [u64; 2] {
+    let states = live.map(|n| n.status(key).unwrap());
+    let raft = raft_disk_state(live[0]);
+    std::array::from_fn(|i| {
+        let tid = tablets[i];
+        let t = placement(&raft, tid);
+        let committed = [0, 1].map(|j| {
+            let node = live[j];
+            let state = &states[j];
+            let role = if t["primary"] == node.id {
+                "Primary"
+            } else {
+                assert_eq!(t["secondary"], node.id, "tablet placement {t}");
+                "Secondary"
+            };
+            let replica = state["storage"]["tablets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["tablet"] == tid)
+                .expect("live replica");
+            assert_eq!(replica["role"], role, "node {}: {replica}", node.id);
+            assert_eq!(replica["epoch"], t["epoch"], "node {}: {replica}", node.id);
+            let seq = replica["committed"].as_u64().unwrap();
+            assert!(
+                seq > previous[i] && replica["durable"].as_u64().unwrap() >= seq,
+                "node {}: {replica}, prior committed {}",
+                node.id,
+                previous[i]
+            );
+            eprintln!("write receipt node={} tablet={replica}", node.id);
+            seq
+        });
+        assert_eq!(
+            committed[0], committed[1],
+            "different committed prefixes for tablet {tid}"
+        );
+        committed[0]
+    })
+}
+
+// The two active probes each belong to one primary. Read metrics first so a
+// status request cannot mask a stale maintenance gauge by refreshing it.
+fn check_active_primaries(nodes: &[Node], ingress: usize, tablets: [u64; 2]) {
+    eventually("active counts follow current primaries", || {
+        let raft = raft_disk_state(&nodes[ingress]);
+        for node in nodes.iter().filter(|n| n.child.is_some()) {
+            let expected = tablets
+                .iter()
+                .filter(|&&t| placement(&raft, t)["primary"] == node.id)
+                .count();
+            let (code, body) = node.http("GET", "/metrics", &[]).unwrap();
+            assert_eq!(code, 200);
+            let gauge = format!("hourwing_active_series {expected}");
+            if !std::str::from_utf8(&body)
+                .unwrap()
+                .lines()
+                .any(|l| l == gauge)
+            {
+                return None;
+            }
+        }
+        let (code, body) = nodes[ingress]
+            .http("GET", "/api/v1/status/cluster", &[])
+            .unwrap();
+        assert_eq!(code, 200);
+        let response: Value = serde_json::from_slice(&body).unwrap();
+        let summary = &response["data"]["summary"];
+        (summary["total_active_series"] == 2
+            && summary["active_series_by_route"]
+                .as_array()?
+                .iter()
+                .any(|r| r["scope_id"] == ScopeId::DEFAULT.0 && r["active_series"] == 2))
+        .then_some(())
+    });
+}
+
+#[test]
+fn tablet_product_three_processes() {
+    let parent = std::env::var_os("HOURWING_PRODUCT_TEST_DIR").map(PathBuf::from);
+    let temporary = parent.is_none().then(|| tempfile::tempdir().unwrap());
+    let root = parent
+        .as_deref()
+        .unwrap_or_else(|| temporary.as_ref().unwrap().path());
+    fs::create_dir_all(root).unwrap();
+    assert!(
+        fs::read_dir(root).unwrap().next().is_none(),
+        "test root must be empty"
+    );
+    eprintln!("three-process evidence at {}", root.display());
+    let key = [0x79; 32]; // Fixture key, used only with loopback listeners owned by this test.
+    let (mut nodes, key_file, config) = start_nodes(root, json!({"cluster":"local-three-process"}));
+    let (leader, original_term) = eventually("initial catalog and three voters", || {
+        let states: Vec<_> = nodes
+            .iter()
+            .map(|n| n.status(&key).ok())
+            .collect::<Option<_>>()?;
+        let lead = states[0]["raft"]["leader"].as_u64()?;
+        let term = states[0]["raft"]["term"].as_u64()?;
+        states
+            .iter()
+            .all(|s| {
+                s["raft"]["leader"] == lead
+                    && s["raft"]["term"] == term
+                    && s["raft"]["catalog_version"] == 2
+                    && s["raft"]["members"] == json!([1, 2, 3])
+            })
+            .then_some((lead, term))
+    });
+    for node in &nodes {
+        let status = node.status(&key).unwrap();
+        assert_eq!(status["storage"]["pid"], node.child.as_ref().unwrap().id());
+        assert_eq!(status["storage"]["node"], node.id);
+        assert_eq!(
+            status["storage"]["directory"].as_str().unwrap(),
+            node.dir
+                .join("disk")
+                .canonicalize()
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+        let local_dirs: Vec<_> = fs::read_dir(node.dir.join("disk"))
+            .unwrap()
+            .map(|d| d.unwrap())
+            .filter(|d| d.file_type().unwrap().is_dir())
+            .map(|d| d.file_name())
+            .collect();
+        assert_eq!(local_dirs, [format!("node-{}", node.id).as_str()]);
+        assert!(node.status(&[0; 32]).is_err());
+        eventually(
+            &format!("client listener on node {}", node.id),
+            || match node.http("POST", "/internal/checkpoint", &[]) {
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => None,
+                reply => {
+                    assert_eq!(reply.unwrap().0, 404);
+                    Some(())
+                }
+            },
+        );
+        for path in [
+            "/internal/force_merge",
+            "/r/maintenance-probe/internal/checkpoint",
+            "/r/maintenance-probe/internal/force_merge",
+        ] {
+            assert_eq!(node.http("POST", path, &[]).unwrap().0, 404, "{path}");
+        }
+        eprintln!(
+            "initial pid={} node={} leader={leader} term={original_term} entry={} peer={} disk={}",
+            status["storage"]["pid"],
+            node.id,
+            node.external,
+            node.peer,
+            status["storage"]["directory"]
+        );
+    }
+
+    // Choose an allocated scope whose four macro tablets all have their two replicas on the survivors.
+    // Other scopes keep the full three-process placement. Fill Raft with real RouteKey registrations.
+    let survivor_scope = (2..20_000_u32)
+        .map(ScopeId)
+        .find(|&scope| {
+            select_shared_macro_subset(scope, 32, 4)
+                .unwrap()
+                .into_iter()
+                .all(|m| {
+                    let (p, s) = pair(u64::from(m) + 1);
+                    p != leader && s != leader
+                })
+        })
+        .unwrap();
+    let survivor_route = format!("/r/survive-{}", survivor_scope.0);
+    let survivors: Vec<_> = (1..=3)
+        .filter(|id| *id != leader)
+        .map(|id| (id - 1) as usize)
+        .collect();
+    let ingress = survivors[0];
+    let query_node = survivors[1];
+
+    let original_wals: BTreeMap<_, _> = nodes
+        .iter()
+        .map(|node| {
+            let active = node.status(&key).unwrap()["storage"]["active_wal_segment"]
+                .as_u64()
+                .unwrap();
+            let path = node.pool_dir().join(format!("wal-{active:016x}.log"));
+            assert!(path.is_file(), "initial active WAL {}", path.display());
+            (node.id, path)
+        })
+        .collect();
+
+    // Seed one tablet that will lose its primary and one that will lose its secondary.
+    let mut cross_labels = BTreeMap::new();
+    for ix in 0..1000 {
+        let label = ix.to_string();
+        let tid = tablet(ScopeId::DEFAULT, "cross_probe", &label);
+        cross_labels.entry(pair(tid).0).or_insert((tid, label));
+    }
+    let (a_tablet, a) = cross_labels.remove(&leader).unwrap();
+    let (b_tablet, b) = cross_labels
+        .into_values()
+        .find(|(t, _)| pair(*t).1 == leader)
+        .unwrap();
+    let tablets = [a_tablet, b_tablet];
+    let ids = [a.as_str(), b.as_str()];
+    let samples = [
+        ("cross_probe", a.as_str(), TIME_MS, 42.0),
+        ("cross_probe", b.as_str(), TIME_MS, 7.0),
+    ];
+    // The default-scope selector fans out to tablets on all three primaries, even when empty.
+    // Raft catalog and membership readiness can precede the first storage lease on a primary.
+    wait_for_query_readiness(&nodes[query_node], "", "sum(cross_probe)", &[]);
+    let (status, body) = push(&nodes[ingress], "", &samples).unwrap();
+    assert_eq!(
+        status,
+        204,
+        "initial write: {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(
+        values(&nodes[query_node], "", "sum(cross_probe)", TIME_MS / 1000),
+        ["49"]
+    );
+    assert_receipts(
+        &nodes,
+        &key,
+        &BTreeSet::from([a_tablet, b_tablet]),
+        1,
+        "initial",
+    );
+
+    // Prove the read path preserved the stale NaN marker across process boundaries.
+    let stale = [("cross_probe", a.as_str(), TIME_MS + 1_000, STALE)];
+    let (status, body) = push(&nodes[ingress], "", &stale).unwrap();
+    assert_eq!(status, 204, "stale: {}", String::from_utf8_lossy(&body));
+    assert_eq!(
+        values(
+            &nodes[query_node],
+            "",
+            "sum(cross_probe)",
+            TIME_MS / 1000 + 1
+        ),
+        ["7"]
+    );
+
+    // Automatic maintenance must run on both replicas through the ordinary server path.
+    let required: BTreeMap<_, _> = [(a_tablet, 2), (b_tablet, 1)].into_iter().collect();
+    for node in &nodes {
+        let local: Vec<_> = required
+            .iter()
+            .filter(|&(&tablet, _)| {
+                let (primary, secondary) = pair(tablet);
+                node.id == primary || node.id == secondary
+            })
+            .collect();
+        if local.is_empty() {
+            continue;
+        }
+        let (done, inspect_us) =
+            eventually("checkpoint, compaction and physical WAL reclaim", || {
+                let status = node.status(&key).ok()?;
+                let storage = &status["storage"];
+                let maintenance = &storage["maintenance"];
+                assert_eq!(storage["poisoned"], false, "{storage}");
+                assert_eq!(maintenance["failed"], false, "{maintenance}");
+                let cuts = storage["tablets"].as_array()?;
+                let checkpointed = local.iter().all(|&(&tablet, &seq)| {
+                    cuts.iter().any(|r| {
+                        r["tablet"] == tablet
+                            && r["checkpoint_cut"].as_u64().is_some_and(|cut| cut >= seq)
+                    })
+                });
+                let parts: Vec<_> = fs::read_dir(node.pool_dir())
+                    .ok()?
+                    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect();
+                let has_l1 = parts
+                    .iter()
+                    .any(|name| name.starts_with("l1-") && name.ends_with(".part"));
+                (checkpointed
+                    && has_l1
+                    && maintenance["checkpoint_parts"].as_u64()? > 0
+                    && maintenance["compactions"].as_u64()? > 0
+                    && maintenance["wal_segments_unlinked"].as_u64()? > 0
+                    && !original_wals[&node.id].try_exists().unwrap())
+                .then(|| (maintenance.clone(), storage["inspect_pool_lock_us"].clone()))
+            });
+        let (status, scrape) = node.http("GET", "/metrics", &[]).unwrap();
+        assert_eq!(status, 200);
+        let scrape = String::from_utf8(scrape).unwrap();
+        assert!(scrape
+            .lines()
+            .any(|line| line.starts_with("hourwing_write_requests ")));
+        assert!(scrape
+            .lines()
+            .any(|line| line.starts_with("cdb_write_requests ")));
+        for name in [
+            "checkpoint_rows_total",
+            "checkpoint_parts_total",
+            "compactions_total",
+            "l0_splits_total",
+            "wal_segments_unlinked_total",
+        ] {
+            let metric = format!("hourwing_tablet_maintenance_{name} ");
+            let value = scrape
+                .lines()
+                .find_map(|line| line.strip_prefix(&metric))
+                .unwrap();
+            assert!(value.parse::<u64>().unwrap() > 0, "{metric}{value}");
+        }
+        for name in [
+            "l1_merges_total",
+            "pending_durable_staging_rows",
+            "closed_wal_segments",
+        ] {
+            let metric = format!("hourwing_tablet_maintenance_{name} ");
+            let value = scrape
+                .lines()
+                .find_map(|line| line.strip_prefix(&metric))
+                .unwrap();
+            assert!(value.parse::<u64>().is_ok(), "{metric}{value}");
+        }
+        for name in ["step", "manifest", "pool_lock"] {
+            let metric = format!("hourwing_tablet_maintenance_{name}_duration_seconds_max ");
+            let value = scrape
+                .lines()
+                .find_map(|line| line.strip_prefix(&metric))
+                .unwrap();
+            assert!(value.parse::<f64>().unwrap() > 0.0, "{metric}{value}");
+        }
+        assert!(scrape
+            .lines()
+            .any(|line| line == "hourwing_tablet_maintenance_failed 0"));
+        assert!(scrape
+            .lines()
+            .any(|line| line == "hourwing_storage_poisoned 0"));
+        for metric in [
+            "hourwing_query_requests ",
+            "hourwing_query_errors ",
+            "hourwing_tablet_maintenance_manifest_publications_total ",
+            "hourwing_primary_write_groups_total ",
+            "hourwing_primary_write_wal_groups_total ",
+            "hourwing_primary_write_replica_calls_total ",
+            "hourwing_primary_write_commit_groups_total ",
+            "hourwing_primary_write_queue_bytes ",
+        ] {
+            let value = scrape
+                .lines()
+                .find_map(|line| line.strip_prefix(metric))
+                .unwrap_or_else(|| panic!("missing metric {metric}"));
+            assert!(value.parse::<u64>().is_ok(), "{metric}{value}");
+        }
+        let (healthy_status, healthy_body) = node.http("GET", "/-/healthy", &[]).unwrap();
+        assert_eq!(healthy_status, 200);
+        assert_eq!(healthy_body, b"OK");
+        let (ready_status, ready_body) = node.http("GET", "/-/ready", &[]).unwrap();
+        assert_eq!(ready_status, 200);
+        assert_eq!(ready_body, b"OK");
+        let examined = done["max_tablets_examined"].as_u64().unwrap();
+        assert!((1..=8).contains(&examined), "{done}");
+        eprintln!(
+            "node {} inspect_pool_lock_us={inspect_us} automatic maintenance {done}",
+            node.id
+        );
+    }
+    assert_eq!(
+        values(&nodes[query_node], "", "sum(cross_probe)", TIME_MS / 1000),
+        ["49"]
+    );
+    assert_eq!(
+        values(
+            &nodes[query_node],
+            "",
+            "sum(cross_probe)",
+            TIME_MS / 1000 + 1
+        ),
+        ["7"]
+    );
+
+    for sid in 2..=survivor_scope.0 {
+        register(&nodes[ingress], &format!("/r/survive-{sid}"));
+    }
+    assert_eq!(
+        nodes[(leader - 1) as usize].status(&key).unwrap()["raft"]["routes"]
+            [format!("survive-{}", survivor_scope.0)],
+        survivor_scope.0
+    );
+    let old = (leader - 1) as usize;
+    // The historical probes are outside the active window. Add one current
+    // series on each affected tablet to detect loss and double counting.
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let active_ids = tablets.map(|tid| {
+        (0..1000)
+            .map(|i| i.to_string())
+            .find(|id| tablet(ScopeId::DEFAULT, "active_probe", id) == tid)
+            .unwrap()
+    });
+    let active_samples = active_ids
+        .each_ref()
+        .map(|id| ("active_probe", id.as_str(), now, 1.0));
+    assert_eq!(push(&nodes[ingress], "", &active_samples).unwrap().0, 204);
+    check_active_primaries(&nodes, ingress, tablets);
+    let original = nodes[old].status(&key).unwrap();
+    let old_pid = nodes[old].kill();
+    let (replacement, new_term) = eventually("two survivors elect a new Raft leader", || {
+        let a = nodes[ingress].status(&key).ok()?;
+        let b = nodes[query_node].status(&key).ok()?;
+        let replacement = a["raft"]["leader"].as_u64()?;
+        let term = a["raft"]["term"].as_u64()?;
+        (replacement != leader && term > original_term && b["raft"]["leader"] == replacement)
+            .then_some((replacement, term))
+    });
+    eprintln!("killed old leader={leader} pid={old_pid}; new leader={replacement} term={new_term}; old applied={}", original["raft"]["applied"]);
+    let mut survivor_labels = BTreeMap::new();
+    for ix in 0..100 {
+        let label = ix.to_string();
+        survivor_labels
+            .entry(tablet(survivor_scope, "survivor_probe", &label))
+            .or_insert(label);
+    }
+    let picked: Vec<_> = survivor_labels.iter().take(2).collect();
+    assert_eq!(picked.len(), 2);
+    let live_samples: Vec<_> = picked
+        .iter()
+        .map(|(_, label)| ("survivor_probe", label.as_str(), TIME_MS, 11.0))
+        .collect();
+    wait_for_query_readiness(
+        &nodes[query_node],
+        &survivor_route,
+        "sum(survivor_probe)",
+        &[],
+    );
+    let (status, body) = push(&nodes[ingress], &survivor_route, &live_samples).unwrap();
+    assert_eq!(
+        status,
+        204,
+        "leader-down write: {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(
+        values(
+            &nodes[query_node],
+            &survivor_route,
+            "sum(survivor_probe)",
+            TIME_MS / 1000
+        ),
+        ["22"]
+    );
+    assert_receipts(
+        &nodes,
+        &key,
+        &picked.iter().map(|(t, _)| **t).collect(),
+        1,
+        "leader-down",
+    );
+
+    // The original voter stays dead through old-data reads, new writes, both
+    // storage receipts and a Raft snapshot beyond the old disk's log.
+    for i in [ingress, query_node] {
+        check_probe_pair(&nodes[i], ids, 0, ["42", "7"]);
+    }
+    write_probe_pair(&nodes[ingress], ids, 2, [55., 90.]);
+    check_probe_pair(&nodes[query_node], ids, 2, ["55", "90"]);
+    let live = [&nodes[ingress], &nodes[query_node]];
+    let first_seq = check_live_receipts(live, &key, tablets, [3, 2]);
+    check_active_primaries(&nodes, ingress, tablets);
+
+    // Make the old leader too far behind the retained log for append-only catch-up.
+    for n in 0..42 {
+        register(&nodes[ingress], &format!("/r/post-election-{n}"));
+    }
+    let current = (replacement - 1) as usize;
+    eventually(
+        "new leader compacted beyond the stopped voter's log",
+        || {
+            let s = nodes[current].status(&key).ok()?;
+            let snapshot_index = s["raft"]["snapshot"]["last_log_id"]["index"].as_u64()?;
+            let old_index = original["raft"]["applied"]["index"].as_u64()?;
+            (snapshot_index > old_index + 16).then_some(())
+        },
+    );
+
+    nodes[old].start(&key_file, &config, false);
+    let (restored, persisted) = eventually(
+        "old leader restarts from its disk and installs the missing snapshot",
+        || {
+            let s = nodes[old].status(&key).ok()?;
+            let l = nodes[current].status(&key).ok()?;
+            // Rejoining can commit a membership update between the status RPC
+            // and the disk read. Compare the two at the same applied position.
+            let disk = raft_disk_state(&nodes[old]);
+            (disk["last_applied_log"] == s["raft"]["applied"]
+                && disk["committed"] == s["raft"]["applied"]
+                && disk["current_snapshot"][0] == s["raft"]["snapshot"]
+                && s["raft"]["leader"] == replacement
+                && s["raft"]["term"] == new_term
+                && s["raft"]["applied"] == l["raft"]["applied"]
+                && s["raft"]["catalog_version"] == l["raft"]["catalog_version"]
+                && s["raft"]["snapshot_installs"].as_u64()?
+                    > original["raft"]["snapshot_installs"].as_u64()?
+                && s["raft"]["routes"]["post-election-41"].is_number())
+            .then_some((s, disk))
+        },
+    );
+    assert_ne!(restored["storage"]["pid"], old_pid);
+    assert_eq!(restored["storage"]["node"], original["storage"]["node"]);
+    assert_eq!(
+        restored["storage"]["directory"],
+        original["storage"]["directory"]
+    );
+    assert_eq!(restored["raft"]["members"], json!([1, 2, 3]));
+    assert_eq!(
+        restored["raft"]["routes"][format!("survive-{}", survivor_scope.0)],
+        survivor_scope.0
+    );
+    assert_eq!(persisted["vote"], restored["raft"]["vote"]);
+    assert_eq!(
+        persisted["catalog"]["route_key_to_scope"],
+        restored["raft"]["routes"]
+    );
+    assert!(persisted["current_snapshot"][1]
+        .as_array()
+        .is_some_and(|bytes| !bytes.is_empty()));
+    let applied_index = persisted["last_applied_log"]["index"].as_u64().unwrap();
+    let log = persisted["log"].as_object().unwrap();
+    assert!(
+        log.contains_key(&applied_index.to_string())
+            || persisted["current_snapshot"][0]["last_log_id"]["index"] == applied_index
+    );
+    assert_eq!(
+        persisted["catalog"]["catalog_version"],
+        restored["raft"]["catalog_version"]
+    );
+    for tid in tablets {
+        let t = placement(&persisted, tid);
+        assert_ne!(t["primary"], leader, "{t}");
+        assert_ne!(t["secondary"], leader, "{t}");
+    }
+    eprintln!(
+        "restarted old leader node={leader} pid={} applied={} installed={} snapshot={}",
+        restored["storage"]["pid"],
+        restored["raft"]["applied"],
+        restored["raft"]["snapshot_installs"],
+        restored["raft"]["snapshot"]
+    );
+    wait_for_query_readiness(&nodes[old], "", "sum(cross_probe)", &["49"]);
+    assert_eq!(
+        values(
+            &nodes[query_node],
+            "",
+            "sum(cross_probe)",
+            TIME_MS / 1000 + 1
+        ),
+        ["7"]
+    );
+    check_probe_pair(&nodes[old], ids, 2, ["55", "90"]);
+    write_probe_pair(&nodes[old], ids, 3, [63., 3.]);
+    check_probe_pair(&nodes[query_node], ids, 3, ["63", "3"]);
+    let second_seq = check_live_receipts(
+        [&nodes[ingress], &nodes[query_node]],
+        &key,
+        tablets,
+        first_seq,
+    );
+    let (status, body) = push(&nodes[query_node], &survivor_route, &live_samples).unwrap();
+    assert_eq!(
+        status,
+        204,
+        "new ingress: {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(
+        values(
+            &nodes[old],
+            &survivor_route,
+            "sum(survivor_probe)",
+            TIME_MS / 1000
+        ),
+        ["22"]
+    );
+    // A different voter now fails. Both tablets must reuse the first voter's
+    // stale disk, preserving the writes it missed while it was offline.
+    check_active_primaries(&nodes, old, tablets);
+    nodes[query_node].kill();
+    check_probe_pair(&nodes[old], ids, 0, ["42", "7"]);
+    check_probe_pair(&nodes[old], ids, 2, ["55", "90"]);
+    check_probe_pair(&nodes[old], ids, 3, ["63", "3"]);
+    write_probe_pair(&nodes[ingress], ids, 4, [85., 12.]);
+    for i in [old, ingress] {
+        check_probe_pair(&nodes[i], ids, 4, ["85", "12"]);
+    }
+    let third_seq = check_live_receipts([&nodes[old], &nodes[ingress]], &key, tablets, second_seq);
+
+    // Remove the last continuously running process. The first node's rebuilt
+    // disk is now the only live disk that acknowledged the +4s samples.
+    nodes[query_node].start(&key_file, &config, false);
+    wait_for_query_readiness(&nodes[query_node], "", "sum(cross_probe)", &["49"]);
+    check_probe_pair(&nodes[query_node], ids, 4, ["85", "12"]);
+    nodes[ingress].kill();
+    for (offset, expected) in [
+        (0, ["42", "7"]),
+        (2, ["55", "90"]),
+        (3, ["63", "3"]),
+        (4, ["85", "12"]),
+    ] {
+        check_probe_pair(&nodes[query_node], ids, offset, expected);
+    }
+    write_probe_pair(&nodes[query_node], ids, 5, [51., 26.]);
+    check_probe_pair(&nodes[old], ids, 5, ["51", "26"]);
+    check_live_receipts([&nodes[old], &nodes[query_node]], &key, tablets, third_seq);
+
+    // Keep the actual primary up and hard-stop its current secondary. Even a
+    // write routed directly to that primary cannot obtain a one-disk ACK.
+    let raft = raft_disk_state(&nodes[old]);
+    let t = placement(&raft, a_tablet);
+    let primary = t["primary"].as_u64().unwrap() as usize - 1;
+    let secondary = t["secondary"].as_u64().unwrap() as usize - 1;
+    nodes[secondary].kill();
+    let (status, body) = push(
+        &nodes[primary],
+        "",
+        &[("cross_probe", ids[0], TIME_MS + 6_000, 99.)],
+    )
+    .unwrap();
+    assert_eq!(
+        status,
+        503,
+        "single surviving primary: {}",
+        String::from_utf8_lossy(&body)
+    );
+    eprintln!(
+        "single surviving primary={} tablet={a_tablet}: HTTP {status}",
+        nodes[primary].id
+    );
+}
+
+#[path = "tablet_product/strict_metadata.rs"]
+mod strict_metadata;

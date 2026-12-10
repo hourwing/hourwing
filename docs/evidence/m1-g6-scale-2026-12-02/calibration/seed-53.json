@@ -1,0 +1,18 @@
+{
+  "seed": 53,
+  "test": "g6_reclaim_selection_reflects_the_disk_state_in_v2",
+  "before": {
+    "test_result": "FAILED",
+    "expected_empty_donor_picks": 0,
+    "observed_empty_donor_picks": 1,
+    "log_sha256": "6422c4d9eca4c1100a303c59b7593bed56ee9e6aab20b5c7524b39589dc496ad"
+  },
+  "after": {
+    "test_result": "ok",
+    "empty_donor_picks_v2": 0,
+    "empty_donor_picks_v1": 1,
+    "retired_after_reboot_and_backfill_v2": 1,
+    "log_sha256": "dfdf68dbb02ee34c4c00cd4a2f48077ee49198159aecb9a335302061d4b1335c"
+  },
+  "matrix_source_sha256": "c5a56f2f64a41c87a4c75e5c723a1afc54ac1b6c22ba8215cd1115462605b2c5"
+}

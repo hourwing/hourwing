@@ -1,0 +1,42 @@
+{
+  "base_commit": "7bcfe95e192d493f24d0ac990a44ade624ef3840",
+  "pressure_exit": 0,
+  "steps": {
+    "fmt": {
+      "command": [
+        "cargo",
+        "fmt",
+        "--all"
+      ],
+      "exit": 0,
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "clippy": {
+      "command": [
+        "cargo",
+        "clippy",
+        "--locked",
+        "--workspace",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit": 0,
+      "log_sha256": "9294d0ecc4ecb88424786a50d09089478e43985fad79c3aae19eb588fd466de2"
+    },
+    "workspace": {
+      "command": [
+        "tools/check.sh"
+      ],
+      "exit": 0,
+      "log_sha256": "2854919c356778cb0c2ad8c4fe10fbe9d9c70a7295f0373978a6beacf31a2870"
+    }
+  },
+  "targets": 68,
+  "workspace": {
+    "passed": 709,
+    "failed": 0,
+    "ignored": 6
+  }
+}

@@ -1,0 +1,389 @@
+diff --git a/engine/crates/cdb-engine/examples/catalog_lookup_cost.rs b/engine/crates/cdb-engine/examples/catalog_lookup_cost.rs
+index a0df90c998b834999ff4bfedae6ec8ab7d05c7a8..b93a0b9407c46482eca03d310633ecfc024bc253 100644
+--- a/engine/crates/cdb-engine/examples/catalog_lookup_cost.rs
++++ b/engine/crates/cdb-engine/examples/catalog_lookup_cost.rs
+@@ -1,6 +1,8 @@
+ //! Offline CDBCAT01 routing experiment. Run with cargo run -p cdb-engine --example catalog_lookup_cost.
+ #[path = "catalog_lookup_cost/batch.rs"]
+ mod batch;
++#[path = "catalog_lookup_cost/bitmap64.rs"]
++mod bitmap64;
+ #[path = "catalog_lookup_cost/overflow.rs"]
+ mod overflow;
+ 
+@@ -139,8 +141,8 @@ struct Block {
+     file: u16,
+     offset: u64,
+ }
+-struct Index {
+-    buckets: Box<[Bucket]>,
++struct Index<B = Bucket> {
++    buckets: Box<[B]>,
+     blocks: Box<[Block]>,
+ }
+ 
+@@ -185,8 +187,20 @@ impl Index {
+         Self::build_with(catalogs, overflow::Policy::Scan)
+     }
+     fn build_with(catalogs: &[Catalog], policy: overflow::Policy) -> (Self, Cost) {
++        Self::build_buckets(catalogs, [EMPTY; 4], |bucket, block| {
++            policy.insert(bucket, block)
++        })
++    }
++}
++
++impl<B: Copy> Index<B> {
++    fn build_buckets(
++        catalogs: &[Catalog],
++        empty: B,
++        mut insert: impl FnMut(&mut B, u16),
++    ) -> (Self, Cost) {
+         let mut blocks = Vec::new();
+-        let mut buckets = vec![[EMPTY; 4]; BUCKETS].into_boxed_slice();
++        let mut buckets = vec![empty; BUCKETS].into_boxed_slice();
+         let mut cost = Cost::default();
+         for (i, cat) in catalogs.iter().enumerate() {
+             let mut f = File::open(&cat.path).unwrap();
+@@ -204,6 +218,7 @@ impl Index {
+             );
+             let count =
+                 usize::try_from(u64::from_le_bytes(footer[8..16].try_into().unwrap())).unwrap();
++            assert_eq!(count, cat.blocks);
+             assert!(count <= OVERFLOW as usize - blocks.len());
+             blocks.reserve_exact(count);
+             let mut offset = 8;
+@@ -215,7 +230,7 @@ impl Index {
+                 });
+                 offset = visit(&mut f, offset, &mut cost, |_, labels| {
+                     let b = &mut buckets[slot(labels)];
+-                    policy.insert(b, block);
++                    insert(b, block);
+                 });
+             }
+             assert_eq!(offset + 32, cat.size);
+@@ -229,21 +244,6 @@ impl Index {
+         )
+     }
+ 
+-    fn probe(&self, catalogs: &[Catalog], target: &[Label<'_>]) -> (Option<u64>, Cost) {
+-        let bucket = &self.buckets[slot(target)];
+-        if bucket[0] == OVERFLOW {
+-            return scan(catalogs, target);
+-        }
+-        let mut found = None;
+-        let ids = bucket.iter().copied().take_while(|&id| id != EMPTY);
+-        let cost = self.read_blocks(catalogs, ids, |id, stored| {
+-            if stored == target {
+-                assert!(found.replace(id).is_none());
+-            }
+-        });
+-        (found, cost)
+-    }
+-
+     // Block ordinals must be unique and sorted in build order (file, then offset).
+     fn read_blocks(
+         &self,
+@@ -271,6 +271,23 @@ impl Index {
+         }
+         cost
+     }
++}
++
++impl Index {
++    fn probe(&self, catalogs: &[Catalog], target: &[Label<'_>]) -> (Option<u64>, Cost) {
++        let bucket = &self.buckets[slot(target)];
++        if bucket[0] == OVERFLOW {
++            return scan(catalogs, target);
++        }
++        let mut found = None;
++        let ids = bucket.iter().copied().take_while(|&id| id != EMPTY);
++        let cost = self.read_blocks(catalogs, ids, |id, stored| {
++            if stored == target {
++                assert!(found.replace(id).is_none());
++            }
++        });
++        (found, cost)
++    }
+ 
+     fn class(&self, id: usize) -> &'static str {
+         let bucket = self.buckets[slot(&tags(&metric(id)))];
+@@ -290,8 +307,8 @@ impl Index {
+ 
+ fn main() {
+     if let Some(arg) = std::env::args().nth(1) {
+-        if arg == "--overflow" {
+-            return overflow::run();
++        if arg == "--overflow" || arg == "--bitmap64" {
++            return overflow::run(arg == "--bitmap64");
+         }
+         assert_eq!(arg, "--batch");
+         return batch::run();
+diff --git a/engine/crates/cdb-engine/examples/catalog_lookup_cost/bitmap64.rs b/engine/crates/cdb-engine/examples/catalog_lookup_cost/bitmap64.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..f1b791a87a1fdc9bd081c54b3860bb3f5a4be297
+--- /dev/null
++++ b/engine/crates/cdb-engine/examples/catalog_lookup_cost/bitmap64.rs
+@@ -0,0 +1,80 @@
++//! Exact block masks for offline fixtures whose entire catalog prefix fits in 64 blocks.
++use super::batch::{Key, Matches};
++use super::*;
++
++pub(super) fn build(cats: &[Catalog]) -> Option<(Index<u64>, Cost)> {
++    // Catalog.blocks comes from each generated footer. The shared builder verifies it
++    // against the footer again before inserting any rows from that file.
++    let blocks = cats
++        .iter()
++        .try_fold(0usize, |n, c| n.checked_add(c.blocks))?;
++    if blocks > u64::BITS as usize {
++        return None;
++    }
++    Some(Index::build_buckets(cats, 0u64, |bits, block| {
++        *bits |= 1u64 << block;
++    }))
++}
++
++pub(super) fn probe(
++    cats: &[Catalog],
++    index: &Index<u64>,
++    keys: &[Key],
++) -> (Cost, bool, Vec<Option<u64>>) {
++    let mut matches = Matches::new(keys);
++    let mut mask = keys.iter().fold(0, |bits, key| {
++        bits | index.buckets[key.hash as usize % BUCKETS]
++    });
++    let blocks = std::iter::from_fn(move || {
++        if mask == 0 {
++            return None;
++        }
++        let block = mask.trailing_zeros() as u16;
++        mask &= mask - 1;
++        Some(block)
++    });
++    let cost = index.read_blocks(cats, blocks, |id, row| matches.observe(id, row));
++    (cost, false, matches.ids)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::super::overflow::sensor;
++    use super::*;
++
++    #[test]
++    fn last_block_and_collision_match_full_labels() {
++        let dir = tempfile::tempdir().unwrap();
++        let cats = generate_with(dir.path(), 64, sensor);
++        let (index, build_cost) = build(&cats).unwrap();
++        assert_eq!(build_cost.blocks, 64);
++        assert_eq!(size_of_val(&*index.buckets), BUCKETS * 8);
++        let id = SERIES - 1;
++        let present = Key::from_sensor(id, sensor(id));
++        let mask = index.buckets[present.hash as usize % BUCKETS];
++        assert_ne!(mask & (1u64 << 63), 0);
++        let mut absent = Key::from_sensor(SERIES, sensor(SERIES));
++        absent.hash = present.hash;
++        let (cost, fallback, ids) = probe(&cats, &index, &[present, absent]);
++        assert!(!fallback);
++        assert_eq!(ids, [Some(id as u64), None]);
++        assert_eq!(cost.blocks, mask.count_ones() as usize);
++        assert_eq!(cost.files, cost.blocks);
++    }
++
++    #[test]
++    fn rejects_more_than_64_blocks() {
++        let dir = tempfile::tempdir().unwrap();
++        let cats = generate_with(dir.path(), 128, sensor);
++        assert!(cats.iter().all(|c| c.blocks == 1));
++        assert!(build(&cats[..65]).is_none());
++        // Eligibility counts blocks rather than catalogs. One real catalog with
++        // multiple blocks combined with enough single-block catalogs must also fail.
++        let other = tempfile::tempdir().unwrap();
++        let mut multi = generate_with(other.path(), 1, sensor);
++        assert!(multi[0].blocks > 1);
++        multi.extend(cats.into_iter().take(63));
++        assert_eq!(multi.len(), 64);
++        assert!(build(&multi).is_none());
++    }
++}
+diff --git a/engine/crates/cdb-engine/examples/catalog_lookup_cost/overflow.rs b/engine/crates/cdb-engine/examples/catalog_lookup_cost/overflow.rs
+index 37dd9f770f6c73523d0ad73547697d190e897180..fff6ec16dde4276663fcdf389e8212225953affd 100644
+--- a/engine/crates/cdb-engine/examples/catalog_lookup_cost/overflow.rs
++++ b/engine/crates/cdb-engine/examples/catalog_lookup_cost/overflow.rs
+@@ -65,7 +65,7 @@ fn collect(bucket: &Bucket, blocks: &mut BTreeSet<u16>) -> bool {
+ }
+ 
+ // Four deterministic SplitMix64 words, printed as 64 lowercase hex characters.
+-fn sensor(id: usize) -> String {
++pub(super) fn sensor(id: usize) -> String {
+     let mut state = id as u64;
+     let mut out = String::with_capacity(64);
+     for _ in 0..4 {
+@@ -82,32 +82,50 @@ fn build(cats: &[Catalog], policy: Policy, name: &str, rep: usize) -> Index {
+     let start = Instant::now();
+     let (index, cost) = Index::build_with(cats, policy);
+     let us = start.elapsed().as_micros();
+-    let owned = size_of_val(&*index.buckets) + size_of_val(&*index.blocks) + size_of::<Index>();
++    let overflow = index.buckets.iter().filter(|b| b[0] == OVERFLOW).count();
++    let exhausted = index
++        .buckets
++        .iter()
++        .filter(|b| b[0] == OVERFLOW && b[3] == EMPTY)
++        .count();
++    report_build(
++        &index,
++        cats.len(),
++        name,
++        rep,
++        us,
++        cost,
++        (overflow, exhausted),
++    );
++    index
++}
++
++fn report_build<B>(
++    index: &Index<B>,
++    files: usize,
++    name: &str,
++    rep: usize,
++    us: u128,
++    cost: Cost,
++    counts: (usize, usize),
++) {
++    let (overflow, exhausted) = counts;
++    let owned = size_of_val(&*index.buckets) + size_of_val(&*index.blocks) + size_of_val(index);
+     #[cfg(target_os = "macos")]
+     let resident = {
+         // SAFETY: both nonempty boxes are live allocations from System.
+         unsafe {
+             libc::malloc_size(index.buckets.as_ptr().cast())
+                 + libc::malloc_size(index.blocks.as_ptr().cast())
+-                + size_of::<Index>()
++                + size_of_val(index)
+         }
+     };
+     #[cfg(not(target_os = "macos"))]
+     let resident = owned; // allocation payload plus owner; allocator rounding unknown
+-    let overflow = index.buckets.iter().filter(|b| b[0] == OVERFLOW).count();
+-    let exhausted = index
+-        .buckets
+-        .iter()
+-        .filter(|b| b[0] == OVERFLOW && b[3] == EMPTY)
+-        .count();
+     eprintln!(
+-        "build,{},{name},{rep},{us},{},{},{},{owned},{resident},{overflow},{exhausted}",
+-        cats.len(),
+-        cost.bytes,
+-        cost.blocks,
+-        cost.files
++        "build,{files},{name},{rep},{us},{},{},{},{owned},{resident},{overflow},{exhausted}",
++        cost.bytes, cost.blocks, cost.files
+     );
+-    index
+ }
+ 
+ fn probe(cats: &[Catalog], index: Option<&Index>, keys: &[Key]) -> (Cost, bool, Vec<Option<u64>>) {
+@@ -147,7 +165,32 @@ fn compression(cats: &[Catalog], fixture: &str) -> (u64, u64) {
+     (compressed, raw)
+ }
+ 
+-pub(super) fn run() {
++#[derive(Clone, Copy)]
++enum Query<'a> {
++    Directory(Option<&'a Index>),
++    Bitmap(&'a Index<u64>),
++}
++
++enum Comparison {
++    Four(Index),
++    Bitmap(Index<u64>),
++}
++
++impl Comparison {
++    fn build(cats: &[Catalog], rep: usize, bitmap: bool) -> Self {
++        if !bitmap {
++            return Self::Four(build(cats, Policy::Scan, "four", rep));
++        }
++        let start = Instant::now();
++        let (index, cost) = bitmap64::build(cats).expect("fixture exceeds 64 blocks");
++        let us = start.elapsed().as_micros();
++        let overflow = index.buckets.iter().filter(|b| b.count_ones() > 4).count();
++        report_build(&index, cats.len(), "bitmap64", rep, us, cost, (overflow, 0));
++        Self::Bitmap(index)
++    }
++}
++
++pub(super) fn run(bitmap: bool) {
+     println!("files,cohort,batch,rep,method,overflow_old,overflow_new,fallback,bytes,blocks,opens,elapsed_ns");
+     for files in [32, 64] {
+         let dir = tempfile::tempdir().unwrap();
+@@ -167,24 +210,36 @@ pub(super) fn run() {
+             drop(last.take());
+             let (basic, span) = if rep % 2 == 0 {
+                 (
+-                    build(&cats, Policy::Scan, "four", rep),
++                    Comparison::build(&cats, rep, bitmap),
+                     build(&cats, Policy::Span32, "span", rep),
+                 )
+             } else {
+                 let span = build(&cats, Policy::Span32, "span", rep);
+-                (build(&cats, Policy::Scan, "four", rep), span)
++                (Comparison::build(&cats, rep, bitmap), span)
+             };
+             last = Some((basic, span));
+         }
+         let (basic, span) = last.unwrap();
+-        for (i, b) in basic.buckets.iter().enumerate() {
+-            assert_eq!(b[0] == OVERFLOW, span.buckets[i][0] == OVERFLOW);
+-        }
+-        let methods = [
+-            ("scan", None),
+-            ("four", Some(&basic)),
+-            ("span", Some(&span)),
+-        ];
++        let scan_method = ("scan", Query::Directory(None));
++        let span_method = ("span", Query::Directory(Some(&span)));
++        let methods = match &basic {
++            Comparison::Four(index) => {
++                for (b, s) in index.buckets.iter().zip(span.buckets.iter()) {
++                    assert_eq!(b[0] == OVERFLOW, s[0] == OVERFLOW);
++                }
++                [
++                    scan_method,
++                    ("four", Query::Directory(Some(index))),
++                    span_method,
++                ]
++            }
++            Comparison::Bitmap(index) => {
++                for (bits, s) in index.buckets.iter().zip(span.buckets.iter()) {
++                    assert_eq!(bits.count_ones() > 4, s[0] == OVERFLOW);
++                }
++                [scan_method, span_method, ("bitmap64", Query::Bitmap(index))]
++            }
++        };
+         // Force a full hash collision in a bucket represented by the bounded span.
+         // Both keys must route to it, but only the complete stored labels can match.
+         let present = (0..SERIES)
+@@ -215,7 +270,7 @@ pub(super) fn run() {
+                 let mut overflow_old = 0;
+                 let mut overflow_new = 0;
+                 for key in &keys {
+-                    if basic.buckets[key.hash as usize % BUCKETS][0] == OVERFLOW {
++                    if span.buckets[key.hash as usize % BUCKETS][0] == OVERFLOW {
+                         if key.expected.is_some() {
+                             overflow_old += 1;
+                         } else {
+@@ -225,9 +280,12 @@ pub(super) fn run() {
+                 }
+                 for rep in 0..3 {
+                     for turn in 0..3 {
+-                        let (name, index) = methods[(turn + rep + batch + c) % 3];
++                        let (name, method) = methods[(turn + rep + batch + c) % 3];
+                         let start = Instant::now();
+-                        let (cost, fallback, ids) = probe(&cats, index, &keys);
++                        let (cost, fallback, ids) = match method {
++                            Query::Directory(index) => probe(&cats, index, &keys),
++                            Query::Bitmap(index) => bitmap64::probe(&cats, index, &keys),
++                        };
+                         let ns = start.elapsed().as_nanos();
+                         assert_eq!(ids, expected);
+                         if name == "four" {

@@ -1,0 +1,29 @@
+{
+  "arm": "system",
+  "binary_sha256": "37d1c852096173361f8fea3fe4076bb828f24bd188a792e3b6d63ac7f6db5cd8",
+  "build_args": [
+    "cargo",
+    "build",
+    "--offline",
+    "--locked",
+    "--release",
+    "--jobs",
+    "4",
+    "-p",
+    "hourwing-cluster",
+    "--example",
+    "m1_p1_scale_probe"
+  ],
+  "build_seconds": 102.411,
+  "common_lock_sha256": "17f3b7b5da1c35855ea752badd3b757edd652d88fca33b11df427a70ee6eb45a",
+  "configured_probe_sha256": "4b93e689f3577189a968ca74e731384103a2618590aceed0d013dc4df2d8b016",
+  "glibc_malloc_import": true,
+  "limits": {
+    "affinity_cpus": 4,
+    "cpu_weight": 50,
+    "io_weight": 50,
+    "memory_max_bytes": 12884901888
+  },
+  "shared_jemalloc_needed": false,
+  "static_jemalloc_symbols": []
+}

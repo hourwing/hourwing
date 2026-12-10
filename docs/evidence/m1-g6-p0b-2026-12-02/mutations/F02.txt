@@ -1,0 +1,14 @@
+F02
+source sha256 66d25ca9554f9521a9c01deb4d56da680ef63c95319987d60b2518baeaeeb33f
+state expected_assertion_red
+mutation g6_review_regressions::http_gap_with_a_healthy_donor_returns_complete_data_or_an_error exit=101 expected_assertion_red
+running 1 test(s)
+test http_gap_with_a_healthy_donor_returns_complete_data_or_an_error ... FAILED
+panic g6_review_regressions.rs:463
+"42"
+after=200 OK
+"result":[]
+authorized donor view opened, known 42 absent from HTTP 200 result
+restored_control g6_review_regressions::http_gap_with_a_healthy_donor_returns_complete_data_or_an_error exit=0 green
+running 1 test(s)
+test http_gap_with_a_healthy_donor_returns_complete_data_or_an_error ... ok

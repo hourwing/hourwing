@@ -1,0 +1,19 @@
+{
+  "duration_s": 0.219,
+  "exit": 0,
+  "ledger_readback": null,
+  "matched_excerpt": null,
+  "named_result": "ok",
+  "outcome": "green",
+  "panic_at_expected_assertion": false,
+  "ran_one": true,
+  "rebuilt_expected": null,
+  "safe_lines": [
+    "running 1 test(s)",
+    "test completed_backfill_contains_the_acknowledged_point_on_the_secondary ... ok"
+  ],
+  "stream_bytes": 190872,
+  "stream_sha256": "b79469b7fdc058c2c729b072137494d91e00c4af0ece59eb2b6f91e493106609",
+  "target": "p0b_probes",
+  "test": "completed_backfill_contains_the_acknowledged_point_on_the_secondary"
+}

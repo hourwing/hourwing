@@ -1,0 +1,19 @@
+{
+  "duration_s": 0.536,
+  "exit": 0,
+  "ledger_readback": null,
+  "matched_excerpt": null,
+  "named_result": "ok",
+  "outcome": "green",
+  "panic_at_expected_assertion": false,
+  "ran_one": true,
+  "rebuilt_expected": null,
+  "safe_lines": [
+    "running 1 test(s)",
+    "test planned_cutover_observes_silence_after_a_control_plane_election ... ok"
+  ],
+  "stream_bytes": 190934,
+  "stream_sha256": "04f086e3a9048f5874fe0f32034567889e4ee131bccb3121dc51590c88f3dc3d",
+  "target": "g6_review_regressions",
+  "test": "planned_cutover_observes_silence_after_a_control_plane_election"
+}

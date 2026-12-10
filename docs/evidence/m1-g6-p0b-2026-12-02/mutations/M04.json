@@ -1,0 +1,72 @@
+{
+  "after_test_sha256": "fd1559574743304d20a0a86ab8248f345db1eb7d7967bd62ed3c0ac7314ce2e0",
+  "assertion_line": 147,
+  "baseline_outcomes": {
+    "p0b_probes::replacement_advances_the_allocated_epoch": "green"
+  },
+  "before_test_sha256": "fd1559574743304d20a0a86ab8248f345db1eb7d7967bd62ed3c0ac7314ce2e0",
+  "clean_tree_sha256": "542864b84478f1dd984cbd1eeecb6c6a7c3ca87bf2d69ae9fc792721f97d477d",
+  "controls": [
+    "p0b_probes::replacement_advances_the_allocated_epoch"
+  ],
+  "historical_original_targets": "expected_and_other_failures",
+  "historical_reference_observed": true,
+  "id": "M04",
+  "injection_layout": "reviewed",
+  "legacy_test_sha256": null,
+  "matched_edits": 1,
+  "mutant_sha256": "fd1559574743304d20a0a86ab8248f345db1eb7d7967bd62ed3c0ac7314ce2e0",
+  "mutated_tree_verified_on_readback": true,
+  "mutation": {
+    "duration_s": 46.276,
+    "exit": 101,
+    "ledger_readback": null,
+    "matched_excerpt": "proposal reused epoch 1 and Raft refused it",
+    "named_result": "FAILED",
+    "outcome": "expected_assertion_red",
+    "panic_at_expected_assertion": true,
+    "ran_one": true,
+    "rebuilt_expected": true,
+    "safe_lines": [
+      "running 1 test(s)",
+      "test replacement_advances_the_allocated_epoch ... FAILED",
+      "panic p0b_probes.rs:147",
+      "M04 replacement=Err(ControlPlane(InvalidMutation(\"new_epoch 1 must exceed allocated_epoch 1\")))"
+    ],
+    "stream_bytes": 191576,
+    "stream_sha256": "38534146d7670b990e19a742dab9c8ab9e7f995d5a7bf04ee1c2810d318b3c6a",
+    "target": "p0b_probes",
+    "test": "replacement_advances_the_allocated_epoch"
+  },
+  "original_sha256": "82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9",
+  "restored_control": {
+    "duration_s": 46.056,
+    "exit": 0,
+    "ledger_readback": null,
+    "matched_excerpt": null,
+    "named_result": "ok",
+    "outcome": "green",
+    "panic_at_expected_assertion": false,
+    "ran_one": true,
+    "rebuilt_expected": true,
+    "safe_lines": [
+      "running 1 test(s)",
+      "test replacement_advances_the_allocated_epoch ... ok"
+    ],
+    "stream_bytes": 191011,
+    "stream_sha256": "49a9146912defc6778281d17d8c0cfb8d07a2b315292be72866994ab80d162bc",
+    "target": "p0b_probes",
+    "test": "replacement_advances_the_allocated_epoch"
+  },
+  "restored_sha256": "82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9",
+  "restored_tree_verified": true,
+  "source": "engine/crates/hourwing-cluster/src/control_plane.rs",
+  "state": "expected_assertion_red",
+  "supplementary_fixed_replays": "expected_assertion_red",
+  "target": "p0b_probes",
+  "test": "replacement_advances_the_allocated_epoch",
+  "test_file": "engine/crates/hourwing-cluster/tests/p0b_probes.rs",
+  "test_sha256": "a8d6eb49e85a9bc4113d921be50287d4db64d4b385ffac6e40677318e9cb0b3b",
+  "test_sha256_after": "a8d6eb49e85a9bc4113d921be50287d4db64d4b385ffac6e40677318e9cb0b3b",
+  "test_sha256_restored": "a8d6eb49e85a9bc4113d921be50287d4db64d4b385ffac6e40677318e9cb0b3b"
+}

@@ -1,0 +1,13 @@
+[package]
+name = "hourwing-promql"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "PromQL evaluator for Hourwing"
+
+[dependencies]
+hourwing-remote = { path = "../hourwing-remote" }
+regex.workspace = true
+serde_json.workspace = true
+xxhash-rust = { workspace = true, features = ["xxh64"] }

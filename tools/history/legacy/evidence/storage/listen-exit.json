@@ -1,0 +1,110 @@
+{
+  "archived_input_sha256": [],
+  "baseline": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+  "baseline_source": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "engine/crates/hourwing/src/main.rs",
+    "sha256": "8bb19cca8be9a938b68c4466711f6e2c2fb5eec59e1c7aa0b35ce976e01bc64b",
+    "symbol": "main"
+  },
+  "baseline_test": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "engine/crates/hourwing/tests/sigkill.rs",
+    "sha256": "644266ee611d375a3b2a84fc64f417ea66608ddd1fb5ff988a002ed281bee211",
+    "symbol": "occupied_listener_exits_with_failure_after_close"
+  },
+  "boundary": "serve / close 的四种返回状态。未监听、占用端口或停止进程。",
+  "category": "已修",
+  "check_sha256": "9e1c8bacba6ab7053115e906640bf6383849fa85ee823039e768a9f369d2d07b",
+  "historical_test_evidence": {
+    "input_sha256": [
+      "886c1a96953508dad2b476d6f7797d7d96123019b25b8eb889489f449e7377ff",
+      "e9de3642edf75dcfaff4e758bb35c1b6331fed2e6f99c7dd2c4a77ff138a9038",
+      "f042e8d536e12a7d0f8da5efb317abb00df313328d0952c23bc651adc3628454"
+    ],
+    "passed_names": [
+      "occupied_listener_exits_with_failure_after_close"
+    ],
+    "source_commit": "5ac38f42db1fa9c2a49ea8b6a01cf575054b45db"
+  },
+  "id": "listen-exit",
+  "key": "listen-exit",
+  "ledger_sha256": "fb758cd7cedc52192c0e6f675ba1a5a9a021602239235bca7dd5ed5d977879f4",
+  "level": "synthetic-record",
+  "negative_control": "在纯状态表中把双成功的返回值收紧为失败。",
+  "original_receipt_sha256": "aff808ac3e2d6b856244cf339b5a03f3231a76b9e661597f51ab8c2b6fdebe87",
+  "original_test": {
+    "commit": "61a90338eec60c5b35722448c76cd6999a1b3365",
+    "path": "engine/crates/hourwing/tests/sigkill.rs",
+    "sha256": "530c3fd1cc6c1791ae77848a317bcb48a0eb70acecfc4238717d102660f94817",
+    "symbol": "occupied_listener_exits_with_failure_after_close"
+  },
+  "phases": {
+    "clean": {
+      "actual": [
+        0,
+        1,
+        1,
+        1
+      ],
+      "assertion": "exit_projection",
+      "exit": 0,
+      "expected": [
+        0,
+        1,
+        1,
+        1
+      ],
+      "metrics": {
+        "synthetic_outcomes": 4
+      }
+    },
+    "negative": {
+      "actual": [
+        1,
+        1,
+        1,
+        1
+      ],
+      "assertion": "exit_projection",
+      "exit": 1,
+      "expected": [
+        0,
+        1,
+        1,
+        1
+      ],
+      "metrics": {
+        "synthetic_outcomes": 4
+      }
+    },
+    "restored": {
+      "actual": [
+        0,
+        1,
+        1,
+        1
+      ],
+      "assertion": "exit_projection",
+      "exit": 0,
+      "expected": [
+        0,
+        1,
+        1,
+        1
+      ],
+      "metrics": {
+        "synthetic_outcomes": 4
+      }
+    }
+  },
+  "property": "监听失败后进程仍可能以成功退出",
+  "row": 105,
+  "runner_sha256": "51c081e7aafe7fddd0b510c748074a902049488b3059cdcd37ef587c2e378d00",
+  "source": {
+    "commit": "61a90338eec60c5b35722448c76cd6999a1b3365",
+    "path": "engine/crates/hourwing/src/main.rs",
+    "sha256": "2f60174f5837a87f297794abd5611ae78e1e18ef0f8540911dd29d03de9e3bf8",
+    "symbol": "main"
+  }
+}

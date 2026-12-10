@@ -1,0 +1,116 @@
+{
+  "manifest": [
+    {
+      "name": "label-values-broad",
+      "kind": "values",
+      "path": "/api/v1/label/entity_id/values",
+      "params": {
+        "match[]": [
+          "avalanche_gauge_metric_mmmmm_0_0"
+        ],
+        "start": [
+          "1795132920"
+        ],
+        "end": [
+          "1795133220"
+        ]
+      }
+    },
+    {
+      "name": "label-values-filtered",
+      "kind": "values",
+      "path": "/api/v1/label/entity_id/values",
+      "params": {
+        "match[]": [
+          "avalanche_gauge_metric_mmmmm_0_0{instance=\"instance-0\"}"
+        ],
+        "start": [
+          "1795132920"
+        ],
+        "end": [
+          "1795133220"
+        ]
+      }
+    },
+    {
+      "name": "label-names",
+      "kind": "labels",
+      "path": "/api/v1/labels",
+      "params": {
+        "match[]": [
+          "avalanche_gauge_metric_mmmmm_0_0"
+        ],
+        "start": [
+          "1795132920"
+        ],
+        "end": [
+          "1795133220"
+        ]
+      }
+    },
+    {
+      "name": "series-exact",
+      "kind": "series",
+      "path": "/api/v1/series",
+      "params": {
+        "match[]": [
+          "avalanche_gauge_metric_mmmmm_0_0{instance=\"instance-0\",series_id=\"0\",revision=\"r1\"}"
+        ],
+        "start": [
+          "1795133210"
+        ],
+        "end": [
+          "1795133220"
+        ]
+      }
+    },
+    {
+      "name": "diag-series-any-revision",
+      "kind": "series",
+      "path": "/api/v1/series",
+      "params": {
+        "match[]": [
+          "avalanche_gauge_metric_mmmmm_0_0{instance=\"instance-0\",series_id=\"0\"}"
+        ],
+        "start": [
+          "1795132920"
+        ],
+        "end": [
+          "1795133220"
+        ]
+      }
+    },
+    {
+      "name": "diag-series-retired-r0",
+      "kind": "series",
+      "path": "/api/v1/series",
+      "params": {
+        "match[]": [
+          "avalanche_gauge_metric_mmmmm_0_0{instance=\"instance-0\",series_id=\"0\",revision=\"r0\"}"
+        ],
+        "start": [
+          "1795133210"
+        ],
+        "end": [
+          "1795133220"
+        ]
+      }
+    },
+    {
+      "name": "diag-revision-values",
+      "kind": "values",
+      "path": "/api/v1/label/revision/values",
+      "params": {
+        "match[]": [
+          "avalanche_gauge_metric_mmmmm_0_0{instance=\"instance-0\",series_id=\"0\"}"
+        ],
+        "start": [
+          "1795132920"
+        ],
+        "end": [
+          "1795133220"
+        ]
+      }
+    }
+  ]
+}

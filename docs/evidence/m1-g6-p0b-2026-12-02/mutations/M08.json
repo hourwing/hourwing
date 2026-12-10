@@ -1,0 +1,72 @@
+{
+  "after_test_sha256": "44c17868b701ac81f2c76f7d8514e1bab34c23d1429195e22f73ad4b3b636ebc",
+  "assertion_line": 348,
+  "baseline_outcomes": {
+    "openraft_cp_and_migration::test_partitioned_openraft_leader_quorum_lease_stop_and_d3_silence_window": "green"
+  },
+  "before_test_sha256": "44c17868b701ac81f2c76f7d8514e1bab34c23d1429195e22f73ad4b3b636ebc",
+  "clean_tree_sha256": "542864b84478f1dd984cbd1eeecb6c6a7c3ca87bf2d69ae9fc792721f97d477d",
+  "controls": [
+    "openraft_cp_and_migration::test_partitioned_openraft_leader_quorum_lease_stop_and_d3_silence_window"
+  ],
+  "historical_original_targets": "expected_assertion_red",
+  "historical_reference_observed": true,
+  "id": "M08",
+  "injection_layout": "reviewed",
+  "legacy_test_sha256": null,
+  "matched_edits": 1,
+  "mutant_sha256": "44c17868b701ac81f2c76f7d8514e1bab34c23d1429195e22f73ad4b3b636ebc",
+  "mutated_tree_verified_on_readback": true,
+  "mutation": {
+    "duration_s": 49.496,
+    "exit": 101,
+    "ledger_readback": null,
+    "matched_excerpt": "observed D3 181818182 ns, expected 9181818182 ns",
+    "named_result": "FAILED",
+    "outcome": "expected_assertion_red",
+    "panic_at_expected_assertion": true,
+    "ran_one": true,
+    "rebuilt_expected": true,
+    "safe_lines": [
+      "running 1 test(s)",
+      "test test_partitioned_openraft_leader_quorum_lease_stop_and_d3_silence_window ... FAILED",
+      "panic openraft_cp_and_migration.rs:348",
+      "newly elected L2 in term 4 must start full D3 crystal-drift silence window (9181818182 ns) left: 181818182 right: 9181818182"
+    ],
+    "stream_bytes": 191904,
+    "stream_sha256": "bcdc73fb13863b8c51d5ae8fa608b36193e1f7d01608fdd09633c87868112c37",
+    "target": "openraft_cp_and_migration",
+    "test": "test_partitioned_openraft_leader_quorum_lease_stop_and_d3_silence_window"
+  },
+  "original_sha256": "82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9",
+  "restored_control": {
+    "duration_s": 50.621,
+    "exit": 0,
+    "ledger_readback": null,
+    "matched_excerpt": null,
+    "named_result": "ok",
+    "outcome": "green",
+    "panic_at_expected_assertion": false,
+    "ran_one": true,
+    "rebuilt_expected": true,
+    "safe_lines": [
+      "running 1 test(s)",
+      "test test_partitioned_openraft_leader_quorum_lease_stop_and_d3_silence_window ... ok"
+    ],
+    "stream_bytes": 191132,
+    "stream_sha256": "d339d9c75141be694c45310cfd343db1fda4592cdf8b9de9909ea9a9cd33fa61",
+    "target": "openraft_cp_and_migration",
+    "test": "test_partitioned_openraft_leader_quorum_lease_stop_and_d3_silence_window"
+  },
+  "restored_sha256": "82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9",
+  "restored_tree_verified": true,
+  "source": "engine/crates/hourwing-cluster/src/control_plane.rs",
+  "state": "expected_assertion_red",
+  "supplementary_fixed_replays": "green",
+  "target": "openraft_cp_and_migration",
+  "test": "test_partitioned_openraft_leader_quorum_lease_stop_and_d3_silence_window",
+  "test_file": "engine/crates/hourwing-cluster/tests/openraft_cp_and_migration.rs",
+  "test_sha256": "cba22d093d7c2a437d89e3989532e3097bc33b9fc0f7b34351709fa8d8e5cde0",
+  "test_sha256_after": "cba22d093d7c2a437d89e3989532e3097bc33b9fc0f7b34351709fa8d8e5cde0",
+  "test_sha256_restored": "cba22d093d7c2a437d89e3989532e3097bc33b9fc0f7b34351709fa8d8e5cde0"
+}

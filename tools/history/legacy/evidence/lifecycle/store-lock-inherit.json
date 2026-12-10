@@ -1,0 +1,65 @@
+{
+  "binary_role": "file-libtest",
+  "binary_sha256": "8ff706101cd585b0c7f7098c4087d9b73915848d61319f8b9c1d0ffec6c94ded",
+  "key": "store-lock-inherit",
+  "observed": {
+    "exact_passes": 1,
+    "process_exit": 0
+  },
+  "plan_sha256": "b5e2476ba4903f2170415d1402e3c25a2bd94251460ba3886aac76df6be1424e",
+  "real_processes": [
+    {
+      "exit": 0,
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stdout_sha256": "163e5b27569fcaf70f312a3c28f9bb6ad4e7a12bdadd466f815a98483b3bf76e",
+      "step": "list"
+    },
+    {
+      "exit": 0,
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stdout_sha256": "f4aec92a80ccc412f22f3f696b951ca52794bf2abb41a491cbaaf32d1047bb8d",
+      "step": "exact-test"
+    }
+  ],
+  "receipt_checker_phases": {
+    "clean": {
+      "actual": {
+        "exact_passes": 1,
+        "process_exit": 0
+      },
+      "assertion": "store-lock-inherit.normal_lifecycle",
+      "exit": 0,
+      "expected": {
+        "exact_passes": 1,
+        "process_exit": 0
+      }
+    },
+    "negative": {
+      "actual": {
+        "exact_passes": 0,
+        "process_exit": 0
+      },
+      "assertion": "store-lock-inherit.normal_lifecycle",
+      "exit": 1,
+      "expected": {
+        "exact_passes": 1,
+        "process_exit": 0
+      }
+    },
+    "restored": {
+      "actual": {
+        "exact_passes": 1,
+        "process_exit": 0
+      },
+      "assertion": "store-lock-inherit.normal_lifecycle",
+      "exit": 0,
+      "expected": {
+        "exact_passes": 1,
+        "process_exit": 0
+      }
+    }
+  },
+  "row": 103,
+  "scope": "真实文件和描述符副本位于同一个测试进程，合法所有者释放后重新获得锁。跨进程继承语义只引用历史证据。",
+  "supplied_build_ref": "b22440bd85f5fc88ebd2dd60573f819ab207315e"
+}

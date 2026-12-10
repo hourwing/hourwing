@@ -1,0 +1,3659 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Embedded 3-voter `openraft` (`v0.9.26`) consensus control plane and [`ControlPlaneService`]
+//! implementation (Decisions D1, D3, D5, D8; Gate `M1-G6`).
+//!
+//! ### D1 Write-Amplification Boundary
+//! - **Persisted in `openraft` log & snapshots**:
+//!   - Cluster bootstrap & storage node `UP <-> DOWN` membership transitions,
+//!   - `RouteKey -> ScopeId` allocations & zero-copy renames,
+//!   - `T_switch` `SHARED -> Dedicated` scope promotions,
+//!   - Tablet replica-group configurations, `Epoch` / `allocated_epoch` advances,
+//!   - D5 5-step whole-tablet `Learner` migration state transitions (`RegisterMigration`,
+//!     `CutoverMigration`, `CompleteMigrationReclaim`),
+//!   - D8 logical coverage milestones & per-scope [`QuotaLimits`].
+//! - **Strictly in Raft Leader volatile memory (`0` Raft log entries)**:
+//!   - 1-second storage-node heartbeats (`process_heartbeat_in_memory`),
+//!   - Monotonic primary read-lease grants/renewals (`T_lease * (1 - epsilon)`),
+//!   - Planned lease revocation acknowledgements (`confirm_lease_revoked`),
+//!   - Steady-state `committed_seq` watermark observations.
+
+pub(crate) mod rebuild;
+pub(crate) mod socket;
+
+use crate::types::{
+    ControlPlaneError, ControlPlaneService, HeartbeatLeaseGrant, InitialTabletSpec,
+};
+use hourwing_router::{
+    PromotedScopePlacement, QuotaLimits, ReplicaRouteState, RouteKey, RoutingTableBuilder,
+    RoutingTableSnapshot, ScopeGroupTopology, ScopePlacement, TabletRouteEntry,
+    DEFAULT_SHARED_SHUFFLE_K,
+};
+use hourwing_tablet_contract::{
+    BackfillSourceState, Clock, ControlPlaneEpochGate, CoverageManifest, CoverageMilestone, Epoch,
+    LeaseTimingConfig, MonoInstant, NodeId, ScopeGroupId, ScopeId, SeqRange, SimClock, SlotRange,
+    TabletId, TabletSeq, TimeRange,
+};
+use openraft::error::{
+    CheckIsLeaderError, ClientWriteError, Fatal, InstallSnapshotError, RPCError, RaftError,
+    RemoteError, Unreachable,
+};
+use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
+use openraft::raft::{
+    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
+    VoteRequest, VoteResponse,
+};
+use openraft::storage::{Adaptor, LogState, RaftLogReader, RaftSnapshotBuilder, Snapshot};
+use openraft::{
+    BasicNode, Config, Entry, EntryPayload, ErrorSubject, ErrorVerb, LogId, Raft, RaftMetrics,
+    RaftStorage, ServerState, SnapshotMeta, StorageError, StorageIOError, StoredMembership, Vote,
+};
+use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Cursor;
+use std::ops::RangeBounds;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::time::Duration;
+
+openraft::declare_raft_types!(
+    pub CpTypeConfig:
+        D            = CpRequest,
+        R            = CpResponse,
+        NodeId       = u64,
+        Node         = BasicNode,
+        Entry        = Entry<CpTypeConfig>,
+        SnapshotData = Cursor<Vec<u8>>,
+        AsyncRuntime = openraft::TokioRuntime,
+);
+
+/// Serializable tablet placement descriptor persisted in `openraft` log entries and snapshots.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SerTabletSpec {
+    pub scope_group: u32,
+    pub tablet_id: u64,
+    pub slot_start: u16,
+    pub slot_end_inclusive: u16,
+    pub epoch: u64,
+    pub primary: u64,
+    pub secondary: Option<u64>,
+}
+
+impl From<&InitialTabletSpec> for SerTabletSpec {
+    fn from(spec: &InitialTabletSpec) -> Self {
+        Self {
+            scope_group: spec.scope_group.0,
+            tablet_id: spec.tablet_id.0,
+            slot_start: spec.slot_range.start,
+            slot_end_inclusive: spec.slot_range.end_inclusive,
+            epoch: spec.epoch.0,
+            primary: spec.primary.0,
+            secondary: spec.secondary.map(|n| n.0),
+        }
+    }
+}
+
+/// Serializable per-scope [`QuotaLimits`] persisted in `openraft`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SerQuotaLimits {
+    pub max_active_series: u64,
+    pub max_new_series_per_hour: u64,
+    pub new_series_burst: u64,
+    pub max_write_samples_per_sec: u64,
+    pub write_samples_burst: u64,
+    pub max_write_bytes_per_sec: u64,
+    pub write_bytes_burst: u64,
+    pub max_concurrent_queries: u32,
+    pub max_query_scanned_series: u64,
+    pub max_query_memory_bytes: usize,
+}
+
+impl From<QuotaLimits> for SerQuotaLimits {
+    fn from(q: QuotaLimits) -> Self {
+        Self {
+            max_active_series: q.max_active_series,
+            max_new_series_per_hour: q.max_new_series_per_hour,
+            new_series_burst: q.new_series_burst,
+            max_write_samples_per_sec: q.max_write_samples_per_sec,
+            write_samples_burst: q.write_samples_burst,
+            max_write_bytes_per_sec: q.max_write_bytes_per_sec,
+            write_bytes_burst: q.write_bytes_burst,
+            max_concurrent_queries: q.max_concurrent_queries,
+            max_query_scanned_series: q.max_query_scanned_series,
+            max_query_memory_bytes: q.max_query_memory_bytes,
+        }
+    }
+}
+
+impl From<SerQuotaLimits> for QuotaLimits {
+    fn from(q: SerQuotaLimits) -> Self {
+        Self {
+            max_active_series: q.max_active_series,
+            max_new_series_per_hour: q.max_new_series_per_hour,
+            new_series_burst: q.new_series_burst,
+            max_write_samples_per_sec: q.max_write_samples_per_sec,
+            write_samples_burst: q.write_samples_burst,
+            max_write_bytes_per_sec: q.max_write_bytes_per_sec,
+            write_bytes_burst: q.write_bytes_burst,
+            max_concurrent_queries: q.max_concurrent_queries,
+            max_query_scanned_series: q.max_query_scanned_series,
+            max_query_memory_bytes: q.max_query_memory_bytes,
+        }
+    }
+}
+
+/// Serializable D8 logical coverage milestone persisted in `openraft`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SerCoverageMilestone {
+    pub replica_node: Option<u64>,
+    pub scope_group: u32,
+    pub tablet_id: u64,
+    pub epoch: u64,
+    pub committed_seq: u64,
+    pub remaining_pending_time_ranges: Vec<(i64, i64)>,
+    pub fully_caught_up: bool,
+}
+
+impl SerCoverageMilestone {
+    pub fn from_contract(replica_node: Option<NodeId>, ms: &CoverageMilestone) -> Self {
+        Self {
+            replica_node: replica_node.map(|n| n.0),
+            scope_group: ms.scope_group.0,
+            tablet_id: ms.tablet_id.0,
+            epoch: ms.epoch.0,
+            committed_seq: ms.committed_seq.0,
+            remaining_pending_time_ranges: ms
+                .remaining_pending_time_ranges
+                .iter()
+                .map(|r| (r.min_ts, r.max_ts))
+                .collect(),
+            fully_caught_up: ms.fully_caught_up,
+        }
+    }
+}
+
+/// Persisted D5 migration phase for one tablet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CpMigrationPhase {
+    /// Steps 1–3: Target enrolled as `Learner`, pulling snapshot `1..=snapshot_cut_seq` + WAL tail.
+    LearnerCatchingUp { snapshot_cut_seq: u64 },
+    /// Step 4 committed: `target_node` promoted in `cutover_epoch`; `source_node` held as `RetainedSource`
+    /// awaiting dual-replica logical coverage verification before physical disk deletion (Step 5 / `Inv7`).
+    CutoverAwaitingDualCoverage {
+        cutover_epoch: u64,
+        cutover_seq: u64,
+        #[serde(default)]
+        primary_verified_seq: Option<u64>,
+        #[serde(default)]
+        secondary_verified_seq: Option<u64>,
+    },
+}
+
+/// Persisted D5 whole-tablet migration descriptor inside [`CpTabletRecord`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpMigrationRecord {
+    pub source_node: u64,
+    pub target_node: u64,
+    pub companion_node: u64,
+    pub migrating_primary: bool,
+    pub start_epoch: u64,
+    pub phase: CpMigrationPhase,
+}
+
+/// Persisted `RetainedSource` donor descriptor inside [`CpTabletRecord`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpRetainedDonor {
+    pub node_id: u64,
+    pub max_donatable_seq: u64,
+    pub covered_time_bounds: Option<(i64, i64)>,
+    pub is_migration_source: bool,
+}
+
+/// Persisted scope placement inside [`CpReplicatedCatalog`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SerScopePlacement {
+    Shared {
+        k: u16,
+    },
+    Dedicated {
+        group_id: u32,
+    },
+    Promoted {
+        old_shared_k: u16,
+        new_group: u32,
+        switch_ts_ms: i64,
+    },
+}
+
+impl From<SerScopePlacement> for ScopePlacement {
+    fn from(s: SerScopePlacement) -> Self {
+        match s {
+            SerScopePlacement::Shared { k } => Self::Shared { k },
+            SerScopePlacement::Dedicated { group_id } => Self::Dedicated {
+                group_id: ScopeGroupId(group_id),
+            },
+            SerScopePlacement::Promoted {
+                old_shared_k,
+                new_group,
+                switch_ts_ms,
+            } => Self::Promoted(PromotedScopePlacement {
+                old_shared_k,
+                new_group: ScopeGroupId(new_group),
+                switch_ts_ms,
+            }),
+        }
+    }
+}
+
+/// Persisted tablet metadata record inside [`CpReplicatedCatalog`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpTabletRecord {
+    pub scope_group: u32,
+    pub tablet_id: u64,
+    pub slot_start: u16,
+    pub slot_end_inclusive: u16,
+    pub epoch: u64,
+    pub allocated_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebuild: Option<rebuild::TabletRebuild>,
+    pub primary: u64,
+    pub secondary: Option<u64>,
+    pub primary_caught_up: bool,
+    pub secondary_caught_up: bool,
+    #[serde(default)]
+    pub primary_verified_seq: Option<u64>,
+    #[serde(default)]
+    pub secondary_verified_seq: Option<u64>,
+    pub committed_seq: u64,
+    pub primary_pending_time_ranges: Vec<(i64, i64)>,
+    pub secondary_backfill_cut_seq: u64,
+    pub secondary_pending_time_ranges: Vec<(i64, i64)>,
+    pub backfill_donor_node: Option<u64>,
+    pub covered_time_bounds: Option<(i64, i64)>,
+    pub retained_donors: BTreeMap<u64, CpRetainedDonor>,
+    pub active_migration: Option<CpMigrationRecord>,
+}
+
+impl CpTabletRecord {
+    pub fn primary_is_verified_through_committed(&self) -> bool {
+        self.primary_caught_up
+            && self
+                .primary_verified_seq
+                .is_some_and(|s| s >= self.committed_seq)
+    }
+
+    pub fn secondary_is_verified_through_committed(&self) -> bool {
+        self.secondary.is_some()
+            && self.secondary_caught_up
+            && self
+                .secondary_verified_seq
+                .is_some_and(|s| s >= self.committed_seq)
+    }
+
+    fn member_is_verified_through_committed(&self, node: u64) -> Option<bool> {
+        if node == self.primary {
+            Some(self.primary_is_verified_through_committed())
+        } else if self.secondary == Some(node) {
+            Some(self.secondary_is_verified_through_committed())
+        } else {
+            None
+        }
+    }
+
+    fn validate_failover_members(
+        &self,
+        new_primary: u64,
+        new_secondary: Option<u64>,
+        backfill_cut: u64,
+    ) -> Result<(), String> {
+        let Some(caught_up) = self.member_is_verified_through_committed(new_primary) else {
+            return Err(format!(
+                "new_primary {new_primary} holds no active replica of tablet {}",
+                self.tablet_id
+            ));
+        };
+        if new_secondary.is_some() && backfill_cut < self.committed_seq {
+            return Err(format!(
+                "tablet {} replacement cut {backfill_cut} is below committed seq {}",
+                self.tablet_id, self.committed_seq
+            ));
+        }
+        if !caught_up && new_secondary.is_some_and(|sec| self.retained_donors.contains_key(&sec)) {
+            return Err(format!(
+                "tablet {} requires a coverage milestone for {new_primary} before reusing its retained donor",
+                self.tablet_id
+            ));
+        }
+        Ok(())
+    }
+}
+
+mod serde_tablet_map {
+    use super::{BTreeMap, CpTabletRecord};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S>(
+        map: &BTreeMap<(u32, u64), CpTabletRecord>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let values: Vec<&CpTabletRecord> = map.values().collect();
+        values.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<BTreeMap<(u32, u64), CpTabletRecord>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let values = Vec::<CpTabletRecord>::deserialize(deserializer)?;
+        let mut map = BTreeMap::new();
+        for rec in values {
+            map.insert((rec.scope_group, rec.tablet_id), rec);
+        }
+        Ok(map)
+    }
+}
+
+/// Complete deterministic Raft-replicated catalog state machine (`D1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpReplicatedCatalog {
+    pub catalog_version: u64,
+    pub next_scope_id: u32,
+    pub default_shared_k: u16,
+    pub storage_nodes: BTreeMap<u64, bool>,
+    pub route_key_to_scope: BTreeMap<String, u32>,
+    pub scope_to_route_key: BTreeMap<u32, String>,
+    pub scope_placements: BTreeMap<u32, SerScopePlacement>,
+    pub scope_quotas: BTreeMap<u32, SerQuotaLimits>,
+    #[serde(with = "serde_tablet_map")]
+    pub tablets: BTreeMap<(u32, u64), CpTabletRecord>,
+    pub migrations_completed: u64,
+    pub failovers_completed: u64,
+    pub committed_client_mutations: u64,
+}
+
+impl Default for CpReplicatedCatalog {
+    fn default() -> Self {
+        let mut scope_placements = BTreeMap::new();
+        scope_placements.insert(
+            ScopeId::DEFAULT.0,
+            SerScopePlacement::Shared {
+                k: DEFAULT_SHARED_SHUFFLE_K,
+            },
+        );
+        scope_placements.insert(
+            ScopeId::PLATFORM.0,
+            SerScopePlacement::Shared {
+                k: DEFAULT_SHARED_SHUFFLE_K,
+            },
+        );
+        Self {
+            catalog_version: 1,
+            next_scope_id: ScopeId::FIRST_ALLOCATABLE.0,
+            default_shared_k: DEFAULT_SHARED_SHUFFLE_K,
+            storage_nodes: BTreeMap::new(),
+            route_key_to_scope: BTreeMap::new(),
+            scope_to_route_key: BTreeMap::new(),
+            scope_placements,
+            scope_quotas: BTreeMap::new(),
+            tablets: BTreeMap::new(),
+            migrations_completed: 0,
+            failovers_completed: 0,
+            committed_client_mutations: 0,
+        }
+    }
+}
+
+/// Low-frequency consensus commands persisted in `openraft` log entries (`D1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CpRequest {
+    BootstrapCluster {
+        storage_nodes: Vec<u64>,
+        shared_shuffle_k: u16,
+        initial_tablets: Vec<SerTabletSpec>,
+    },
+    SetNodeMembership {
+        node_id: u64,
+        healthy: bool,
+    },
+    EnsureRouteKey {
+        route_key: String,
+        shared_k: Option<u16>,
+    },
+    RenameRouteKey {
+        old_key: String,
+        new_key: String,
+    },
+    SetScopeQuota {
+        scope_id: u32,
+        limits: SerQuotaLimits,
+    },
+    PromoteScopeToDedicated {
+        scope_id: u32,
+        dedicated_group: u32,
+        switch_ts_ms: i64,
+        dedicated_tablets: Vec<SerTabletSpec>,
+    },
+    RegisterMigration {
+        scope_group: u32,
+        tablet_id: u64,
+        source_node: u64,
+        target_node: u64,
+        snapshot_cut_seq: u64,
+    },
+    CutoverMigration {
+        scope_group: u32,
+        tablet_id: u64,
+        expected_start_epoch: u64,
+        new_epoch: u64,
+        cutover_seq: u64,
+    },
+    CompleteMigrationReclaim {
+        scope_group: u32,
+        tablet_id: u64,
+        source_node: u64,
+    },
+    FailoverTablet {
+        scope_group: u32,
+        tablet_id: u64,
+        new_epoch: u64,
+        new_primary: u64,
+        new_secondary: Option<u64>,
+        backfill_cut_seq: u64,
+        backfill_time_range: Option<(i64, i64)>,
+        donor_node: Option<u64>,
+        retain_old_donor: Option<CpRetainedDonor>,
+    },
+    ProductRebuild(rebuild::RebuildCommand),
+    RecordCoverageMilestone(SerCoverageMilestone),
+    RetireRetainedDonor {
+        scope_group: u32,
+        tablet_id: u64,
+        donor_node: u64,
+    },
+}
+
+/// Deterministic application response returned by `CpRaftStore::apply_to_state_machine`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CpResponse {
+    CatalogVersion(u64),
+    ScopeAllocated { scope_id: u32, catalog_version: u64 },
+    EpochTransition { epoch: u64, catalog_version: u64 },
+    Rejected(String),
+}
+
+impl CpReplicatedCatalog {
+    fn insert_tablet_spec(&mut self, spec: &SerTabletSpec) -> Result<(), String> {
+        let sr = SlotRange::new(spec.slot_start, spec.slot_end_inclusive)
+            .map_err(|e| format!("invalid slot_range: {e}"))?;
+        if spec.tablet_id == 0 || spec.epoch == 0 || spec.primary == 0 {
+            return Err("tablet_id, epoch, and primary must be >= 1".to_string());
+        }
+        if spec.secondary == Some(spec.primary) {
+            return Err("secondary cannot equal primary".to_string());
+        }
+        if self
+            .tablets
+            .contains_key(&(spec.scope_group, spec.tablet_id))
+        {
+            return Err(format!(
+                "tablet ({}, {}) already exists",
+                spec.scope_group, spec.tablet_id
+            ));
+        }
+        self.storage_nodes.entry(spec.primary).or_insert(true);
+        if let Some(sec) = spec.secondary {
+            if sec == 0 {
+                return Err("secondary node_id must be >= 1".to_string());
+            }
+            self.storage_nodes.entry(sec).or_insert(true);
+        }
+        self.tablets.insert(
+            (spec.scope_group, spec.tablet_id),
+            CpTabletRecord {
+                scope_group: spec.scope_group,
+                tablet_id: spec.tablet_id,
+                slot_start: sr.start,
+                slot_end_inclusive: sr.end_inclusive,
+                epoch: spec.epoch,
+                allocated_epoch: spec.epoch,
+                rebuild: None,
+                primary: spec.primary,
+                secondary: spec.secondary,
+                primary_caught_up: true,
+                secondary_caught_up: spec.secondary.is_some(),
+                primary_verified_seq: Some(0),
+                secondary_verified_seq: spec.secondary.map(|_| 0),
+                committed_seq: 0,
+                primary_pending_time_ranges: Vec::new(),
+                secondary_backfill_cut_seq: 0,
+                secondary_pending_time_ranges: Vec::new(),
+                backfill_donor_node: None,
+                covered_time_bounds: None,
+                retained_donors: BTreeMap::new(),
+                active_migration: None,
+            },
+        );
+        Ok(())
+    }
+
+    fn apply_request(&mut self, req: CpRequest) -> CpResponse {
+        self.committed_client_mutations = self.committed_client_mutations.saturating_add(1);
+
+        match req {
+            CpRequest::ProductRebuild(command) => self.apply_product_rebuild(command),
+            CpRequest::BootstrapCluster {
+                storage_nodes,
+                shared_shuffle_k,
+                initial_tablets,
+            } => {
+                if shared_shuffle_k == 0 || shared_shuffle_k > 32 {
+                    return CpResponse::Rejected("shared_shuffle_k must be in 1..=32".to_string());
+                }
+                if !self.storage_nodes.is_empty() || !self.tablets.is_empty() {
+                    return CpResponse::Rejected("cluster is already bootstrapped".to_string());
+                }
+                let mut trial = self.clone();
+                trial.default_shared_k = shared_shuffle_k;
+                trial.scope_placements.insert(
+                    ScopeId::DEFAULT.0,
+                    SerScopePlacement::Shared {
+                        k: shared_shuffle_k,
+                    },
+                );
+                trial.scope_placements.insert(
+                    ScopeId::PLATFORM.0,
+                    SerScopePlacement::Shared {
+                        k: shared_shuffle_k,
+                    },
+                );
+                for nid in storage_nodes {
+                    if nid == 0 {
+                        return CpResponse::Rejected("storage node_id must be >= 1".to_string());
+                    }
+                    trial.storage_nodes.insert(nid, true);
+                }
+                for spec in &initial_tablets {
+                    if let Err(msg) = trial.insert_tablet_spec(spec) {
+                        return CpResponse::Rejected(msg);
+                    }
+                }
+                if let Err(e) = trial.build_routing_snapshot(&VolatileLeaderOverlay::default()) {
+                    return CpResponse::Rejected(format!("invalid bootstrap topology: {e}"));
+                }
+                *self = trial;
+                self.catalog_version = self.catalog_version.saturating_add(1);
+                CpResponse::CatalogVersion(self.catalog_version)
+            }
+            CpRequest::SetNodeMembership { node_id, healthy } => {
+                if node_id == 0 {
+                    return CpResponse::Rejected("node_id must be >= 1".to_string());
+                }
+                self.storage_nodes.insert(node_id, healthy);
+                self.catalog_version = self.catalog_version.saturating_add(1);
+                CpResponse::CatalogVersion(self.catalog_version)
+            }
+            CpRequest::EnsureRouteKey {
+                route_key,
+                shared_k,
+            } => {
+                let parsed = match RouteKey::parse(&route_key) {
+                    Ok(rk) => rk,
+                    Err(e) => return CpResponse::Rejected(format!("invalid RouteKey: {e}")),
+                };
+                if parsed.as_str() == hourwing_router::RESERVED_PLATFORM_KEY {
+                    return CpResponse::ScopeAllocated {
+                        scope_id: ScopeId::PLATFORM.0,
+                        catalog_version: self.catalog_version,
+                    };
+                }
+                if parsed.is_reserved_system_namespace() {
+                    return CpResponse::Rejected(format!(
+                        "reserved system RouteKey '{}' cannot be dynamically allocated",
+                        parsed.as_str()
+                    ));
+                }
+                if let Some(&existing) = self.route_key_to_scope.get(parsed.as_str()) {
+                    return CpResponse::ScopeAllocated {
+                        scope_id: existing,
+                        catalog_version: self.catalog_version,
+                    };
+                }
+                let k = shared_k.unwrap_or(self.default_shared_k);
+                if k == 0 || k > 32 {
+                    return CpResponse::Rejected("shared_k must be in 1..=32".to_string());
+                }
+                let sid = self.next_scope_id;
+                self.next_scope_id = self.next_scope_id.saturating_add(1);
+                self.route_key_to_scope
+                    .insert(parsed.as_str().to_owned(), sid);
+                self.scope_to_route_key
+                    .insert(sid, parsed.as_str().to_owned());
+                self.scope_placements
+                    .insert(sid, SerScopePlacement::Shared { k });
+                self.catalog_version = self.catalog_version.saturating_add(1);
+                CpResponse::ScopeAllocated {
+                    scope_id: sid,
+                    catalog_version: self.catalog_version,
+                }
+            }
+            CpRequest::RenameRouteKey { old_key, new_key } => {
+                let (Ok(old_rk), Ok(new_rk)) =
+                    (RouteKey::parse(&old_key), RouteKey::parse(&new_key))
+                else {
+                    return CpResponse::Rejected("invalid RouteKey in rename".to_string());
+                };
+                if old_rk.is_reserved_system_namespace() || new_rk.is_reserved_system_namespace() {
+                    return CpResponse::Rejected(
+                        "reserved system RouteKey cannot be renamed".to_string(),
+                    );
+                }
+                let Some(&sid) = self.route_key_to_scope.get(old_rk.as_str()) else {
+                    return CpResponse::Rejected(format!("unknown RouteKey '{}'", old_rk.as_str()));
+                };
+                if old_rk == new_rk {
+                    return CpResponse::ScopeAllocated {
+                        scope_id: sid,
+                        catalog_version: self.catalog_version,
+                    };
+                }
+                if self.route_key_to_scope.contains_key(new_rk.as_str()) {
+                    return CpResponse::Rejected(format!(
+                        "target RouteKey '{}' is already bound",
+                        new_rk.as_str()
+                    ));
+                }
+                self.route_key_to_scope.remove(old_rk.as_str());
+                self.route_key_to_scope
+                    .insert(new_rk.as_str().to_owned(), sid);
+                self.scope_to_route_key
+                    .insert(sid, new_rk.as_str().to_owned());
+                self.catalog_version = self.catalog_version.saturating_add(1);
+                CpResponse::ScopeAllocated {
+                    scope_id: sid,
+                    catalog_version: self.catalog_version,
+                }
+            }
+            CpRequest::SetScopeQuota { scope_id, limits } => {
+                if !self.scope_placements.contains_key(&scope_id) {
+                    return CpResponse::Rejected(format!("unknown ScopeId({scope_id})"));
+                }
+                self.scope_quotas.insert(scope_id, limits);
+                self.catalog_version = self.catalog_version.saturating_add(1);
+                CpResponse::CatalogVersion(self.catalog_version)
+            }
+            CpRequest::PromoteScopeToDedicated {
+                scope_id,
+                dedicated_group,
+                switch_ts_ms,
+                dedicated_tablets,
+            } => {
+                if dedicated_group == ScopeGroupId::SHARED.0 {
+                    return CpResponse::Rejected(
+                        "dedicated_group cannot be ScopeGroupId::SHARED (0)".to_string(),
+                    );
+                }
+                let Some(&cur_placement) = self.scope_placements.get(&scope_id) else {
+                    return CpResponse::Rejected(format!("unknown ScopeId({scope_id})"));
+                };
+                let old_k = match cur_placement {
+                    SerScopePlacement::Shared { k } => k,
+                    _ => {
+                        return CpResponse::Rejected(
+                            "only a Shared scope can be promoted to Dedicated".to_string(),
+                        )
+                    }
+                };
+                if dedicated_tablets.is_empty() {
+                    return CpResponse::Rejected(
+                        "dedicated_tablets must partition 0..=4095".to_string(),
+                    );
+                }
+                for spec in &dedicated_tablets {
+                    if spec.scope_group != dedicated_group {
+                        return CpResponse::Rejected(
+                            "dedicated tablet spec scope_group mismatch".to_string(),
+                        );
+                    }
+                }
+                let mut trial = self.clone();
+                for spec in &dedicated_tablets {
+                    if let Err(msg) = trial.insert_tablet_spec(spec) {
+                        return CpResponse::Rejected(msg);
+                    }
+                }
+                trial.scope_placements.insert(
+                    scope_id,
+                    SerScopePlacement::Promoted {
+                        old_shared_k: old_k,
+                        new_group: dedicated_group,
+                        switch_ts_ms,
+                    },
+                );
+                if let Err(e) = trial.build_routing_snapshot(&VolatileLeaderOverlay::default()) {
+                    return CpResponse::Rejected(format!("invalid dedicated group topology: {e}"));
+                }
+                *self = trial;
+                self.catalog_version = self.catalog_version.saturating_add(1);
+                CpResponse::CatalogVersion(self.catalog_version)
+            }
+            CpRequest::RegisterMigration {
+                scope_group,
+                tablet_id,
+                source_node,
+                target_node,
+                snapshot_cut_seq,
+            } => {
+                let Some(t) = self.tablets.get_mut(&(scope_group, tablet_id)) else {
+                    return CpResponse::Rejected(format!(
+                        "unknown tablet ({scope_group}, {tablet_id})"
+                    ));
+                };
+                if t.active_migration.is_some() {
+                    return CpResponse::Rejected("tablet already has an active migration".into());
+                }
+                if !t.primary_is_verified_through_committed()
+                    || !t.secondary_is_verified_through_committed()
+                {
+                    return CpResponse::Rejected(format!(
+                        "tablet must have both active members verified through committed_seq {} before starting D5 migration (primary={:?}, secondary={:?})",
+                        t.committed_seq, t.primary_verified_seq, t.secondary_verified_seq
+                    ));
+                }
+                if snapshot_cut_seq < t.committed_seq {
+                    return CpResponse::Rejected(format!(
+                        "snapshot_cut_seq {snapshot_cut_seq} must be >= tablet committed_seq {}",
+                        t.committed_seq
+                    ));
+                }
+                let Some(sec_node) = t.secondary else {
+                    return CpResponse::Rejected("D5 migration requires RF=2 active pair".into());
+                };
+                if target_node == 0 || target_node == t.primary || target_node == sec_node {
+                    return CpResponse::Rejected(
+                        "migration target_node must be valid and distinct from active pair".into(),
+                    );
+                }
+                let (migrating_primary, companion_node) = if source_node == t.primary {
+                    (true, sec_node)
+                } else if source_node == sec_node {
+                    (false, t.primary)
+                } else {
+                    return CpResponse::Rejected(
+                        "migration source_node is not an active member of tablet".into(),
+                    );
+                };
+                self.storage_nodes.entry(target_node).or_insert(true);
+                let start_epoch = t.epoch;
+                t.active_migration = Some(CpMigrationRecord {
+                    source_node,
+                    target_node,
+                    companion_node,
+                    migrating_primary,
+                    start_epoch,
+                    phase: CpMigrationPhase::LearnerCatchingUp { snapshot_cut_seq },
+                });
+                self.catalog_version = self.catalog_version.saturating_add(1);
+                CpResponse::EpochTransition {
+                    epoch: start_epoch,
+                    catalog_version: self.catalog_version,
+                }
+            }
+            CpRequest::CutoverMigration {
+                scope_group,
+                tablet_id,
+                expected_start_epoch,
+                new_epoch,
+                cutover_seq,
+            } => {
+                let Some(t) = self.tablets.get_mut(&(scope_group, tablet_id)) else {
+                    return CpResponse::Rejected(format!(
+                        "unknown tablet ({scope_group}, {tablet_id})"
+                    ));
+                };
+                let Some(mig) = t.active_migration else {
+                    return CpResponse::Rejected("no active migration on tablet".into());
+                };
+                let CpMigrationPhase::LearnerCatchingUp { snapshot_cut_seq } = mig.phase else {
+                    return CpResponse::Rejected(
+                        "migration is not in LearnerCatchingUp phase".into(),
+                    );
+                };
+                if t.epoch != expected_start_epoch || mig.start_epoch != expected_start_epoch {
+                    return CpResponse::Rejected("migration start_epoch mismatch".into());
+                }
+                if new_epoch <= t.allocated_epoch {
+                    return CpResponse::Rejected(format!(
+                        "new_epoch {new_epoch} must exceed allocated_epoch {}",
+                        t.allocated_epoch
+                    ));
+                }
+                let min_cutover_seq = snapshot_cut_seq.max(t.committed_seq);
+                if cutover_seq < min_cutover_seq {
+                    return CpResponse::Rejected(format!(
+                        "cutover_seq {cutover_seq} must be >= required cut {min_cutover_seq}"
+                    ));
+                }
+                let (new_p, new_s) = if mig.migrating_primary {
+                    (mig.target_node, mig.companion_node)
+                } else {
+                    (mig.companion_node, mig.target_node)
+                };
+                let prev_bounds = t.covered_time_bounds;
+                t.epoch = new_epoch;
+                t.allocated_epoch = new_epoch;
+                t.primary = new_p;
+                t.secondary = Some(new_s);
+                // Require explicit post-cutover dual-coverage verification before Step 5 physical drop (`Inv7`).
+                // Never fabricate a higher verified_seq for either member on cutover.
+                if mig.migrating_primary {
+                    let companion_verified = t.secondary_verified_seq;
+                    t.primary_caught_up = false;
+                    t.secondary_caught_up = true;
+                    t.primary_verified_seq = None;
+                    t.secondary_verified_seq = companion_verified;
+                } else {
+                    let companion_verified = t.primary_verified_seq;
+                    t.primary_caught_up = true;
+                    t.secondary_caught_up = false;
+                    t.primary_verified_seq = companion_verified;
+                    t.secondary_verified_seq = None;
+                }
+                t.committed_seq = t.committed_seq.max(cutover_seq);
+                // A node rejoining the active pair supersedes any `RetainedSource` copy it held, so
+                // its donor entry must go: retiring it later would delete a live replica.
+                t.retained_donors.remove(&new_p);
+                t.retained_donors.remove(&new_s);
+                t.retained_donors.insert(
+                    mig.source_node,
+                    CpRetainedDonor {
+                        node_id: mig.source_node,
+                        max_donatable_seq: cutover_seq,
+                        covered_time_bounds: prev_bounds,
+                        is_migration_source: true,
+                    },
+                );
+                t.active_migration = Some(CpMigrationRecord {
+                    phase: CpMigrationPhase::CutoverAwaitingDualCoverage {
+                        cutover_epoch: new_epoch,
+                        cutover_seq,
+                        primary_verified_seq: None,
+                        secondary_verified_seq: None,
+                    },
+                    ..mig
+                });
+                self.catalog_version = self.catalog_version.saturating_add(1);
+                CpResponse::EpochTransition {
+                    epoch: new_epoch,
+                    catalog_version: self.catalog_version,
+                }
+            }
+            CpRequest::CompleteMigrationReclaim {
+                scope_group,
+                tablet_id,
+                source_node,
+            } => {
+                let Some(t) = self.tablets.get_mut(&(scope_group, tablet_id)) else {
+                    return CpResponse::Rejected(format!(
+                        "unknown tablet ({scope_group}, {tablet_id})"
+                    ));
+                };
+                let Some(mig) = t.active_migration else {
+                    return CpResponse::Rejected("no active migration awaiting reclaim".into());
+                };
+                let CpMigrationPhase::CutoverAwaitingDualCoverage {
+                    cutover_seq,
+                    primary_verified_seq,
+                    secondary_verified_seq,
+                    ..
+                } = mig.phase
+                else {
+                    return CpResponse::Rejected(
+                        "migration has not completed Step 4 cutover yet".into(),
+                    );
+                };
+                if mig.source_node != source_node {
+                    return CpResponse::Rejected("migration source_node mismatch".into());
+                }
+                // Inv7 Hard Barrier: NEVER permit Step 5 physical source deletion until BOTH active
+                // replicas in the new epoch have verified full logical coverage!
+                if !t.primary_caught_up || !t.secondary_caught_up || t.committed_seq < cutover_seq {
+                    return CpResponse::Rejected(format!(
+                        "Inv7 dual-coverage barrier unsatisfied for tablet {}: primary_caught_up={}, secondary_caught_up={}, committed_seq={} (need >= {})",
+                        tablet_id, t.primary_caught_up, t.secondary_caught_up, t.committed_seq, cutover_seq
+                    ));
+                }
+                let required_seq = cutover_seq.max(t.committed_seq);
+                if primary_verified_seq.is_none_or(|s| s < required_seq)
+                    || secondary_verified_seq.is_none_or(|s| s < required_seq)
+                {
+                    return CpResponse::Rejected(format!(
+                        "Inv7 dual-member migration coverage unsatisfied for tablet {tablet_id}: primary_verified_seq={primary_verified_seq:?}, secondary_verified_seq={secondary_verified_seq:?} (need >= {required_seq})"
+                    ));
+                }
+                t.retained_donors.remove(&source_node);
+                t.active_migration = None;
+                self.migrations_completed = self.migrations_completed.saturating_add(1);
+                self.catalog_version = self.catalog_version.saturating_add(1);
+                CpResponse::CatalogVersion(self.catalog_version)
+            }
+            CpRequest::FailoverTablet {
+                scope_group,
+                tablet_id,
+                new_epoch,
+                new_primary,
+                new_secondary,
+                backfill_cut_seq,
+                backfill_time_range,
+                donor_node,
+                retain_old_donor,
+            } => {
+                let Some(t) = self.tablets.get_mut(&(scope_group, tablet_id)) else {
+                    return CpResponse::Rejected(format!(
+                        "unknown tablet ({scope_group}, {tablet_id})"
+                    ));
+                };
+                if new_epoch <= t.allocated_epoch {
+                    return CpResponse::Rejected(format!(
+                        "new_epoch {new_epoch} must exceed allocated_epoch {}",
+                        t.allocated_epoch
+                    ));
+                }
+                if new_primary == 0
+                    || new_secondary == Some(new_primary)
+                    || new_secondary == Some(0)
+                {
+                    return CpResponse::Rejected("invalid new_primary / new_secondary".into());
+                }
+                if let Err(reason) =
+                    t.validate_failover_members(new_primary, new_secondary, backfill_cut_seq)
+                {
+                    return CpResponse::Rejected(reason);
+                }
+                if let Some(donor) = retain_old_donor {
+                    if donor.node_id == 0
+                        || donor.node_id == new_primary
+                        || new_secondary == Some(donor.node_id)
+                    {
+                        return CpResponse::Rejected(
+                            "retain_old_donor must be a valid node distinct from new_primary and new_secondary"
+                                .into(),
+                        );
+                    }
+                    let max_committed = t.committed_seq.max(backfill_cut_seq);
+                    if donor.max_donatable_seq > max_committed {
+                        return CpResponse::Rejected(format!(
+                            "retain_old_donor max_donatable_seq {} exceeds committed cut {max_committed}",
+                            donor.max_donatable_seq
+                        ));
+                    }
+                    if new_secondary.is_some() && backfill_cut_seq < donor.max_donatable_seq {
+                        return CpResponse::Rejected(format!(
+                            "backfill_cut_seq {backfill_cut_seq} must be >= retain_old_donor max_donatable_seq {}",
+                            donor.max_donatable_seq
+                        ));
+                    }
+                }
+                let (prior_verified_full, prior_verified_seq, prior_pending_ranges) =
+                    if new_primary == t.primary {
+                        (
+                            t.primary_is_verified_through_committed(),
+                            t.primary_verified_seq,
+                            t.primary_pending_time_ranges.clone(),
+                        )
+                    } else {
+                        (
+                            t.secondary_is_verified_through_committed(),
+                            t.secondary_verified_seq,
+                            t.secondary_pending_time_ranges.clone(),
+                        )
+                    };
+                let new_committed = t.committed_seq.max(backfill_cut_seq);
+                if !prior_verified_full {
+                    t.primary_caught_up = false;
+                    t.primary_verified_seq = None;
+                    t.primary_pending_time_ranges = prior_pending_ranges;
+                } else {
+                    // Never fabricate a higher verified_seq on failover; carry over only
+                    // what new_primary actually verified prior to this transition.
+                    t.primary_caught_up = true;
+                    t.primary_verified_seq = prior_verified_seq;
+                    t.primary_pending_time_ranges.clear();
+                }
+
+                t.epoch = new_epoch;
+                t.allocated_epoch = new_epoch;
+                t.primary = new_primary;
+                t.secondary = new_secondary;
+                t.committed_seq = new_committed;
+                t.active_migration = None;
+                for donor in t.retained_donors.values_mut() {
+                    donor.is_migration_source = false;
+                }
+                if let Some(mut donor) = retain_old_donor {
+                    donor.is_migration_source = false;
+                    t.retained_donors.insert(donor.node_id, donor);
+                }
+                t.retained_donors.remove(&new_primary);
+                if let Some(sec) = new_secondary {
+                    t.retained_donors.remove(&sec);
+                }
+
+                if let Some(sec) = new_secondary {
+                    self.storage_nodes.entry(sec).or_insert(true);
+                    let has_retained_donors = !t.retained_donors.is_empty();
+                    if backfill_cut_seq == 0 && new_committed == 0 && !has_retained_donors {
+                        t.secondary_caught_up = true;
+                        t.secondary_verified_seq = Some(0);
+                        t.secondary_backfill_cut_seq = 0;
+                        t.secondary_pending_time_ranges.clear();
+                        t.backfill_donor_node = None;
+                    } else {
+                        t.secondary_caught_up = false;
+                        t.secondary_verified_seq = None;
+                        t.secondary_backfill_cut_seq = backfill_cut_seq;
+                        t.secondary_pending_time_ranges = if backfill_cut_seq > 0 {
+                            backfill_time_range
+                                .or(t.covered_time_bounds)
+                                .into_iter()
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        t.backfill_donor_node = Some(donor_node.unwrap_or(new_primary));
+                    }
+                } else {
+                    t.secondary_caught_up = false;
+                    t.secondary_verified_seq = None;
+                    t.secondary_backfill_cut_seq = 0;
+                    t.secondary_pending_time_ranges.clear();
+                }
+                self.failovers_completed = self.failovers_completed.saturating_add(1);
+                self.catalog_version = self.catalog_version.saturating_add(1);
+                CpResponse::EpochTransition {
+                    epoch: new_epoch,
+                    catalog_version: self.catalog_version,
+                }
+            }
+            CpRequest::RecordCoverageMilestone(ms) => {
+                let Some(t) = self.tablets.get_mut(&(ms.scope_group, ms.tablet_id)) else {
+                    return CpResponse::Rejected(format!(
+                        "unknown tablet ({}, {})",
+                        ms.scope_group, ms.tablet_id
+                    ));
+                };
+                if ms.epoch < t.epoch {
+                    return CpResponse::CatalogVersion(self.catalog_version);
+                }
+                if ms.epoch > t.epoch {
+                    return CpResponse::Rejected(format!(
+                        "coverage milestone epoch {} is ahead of tablet epoch {}",
+                        ms.epoch, t.epoch
+                    ));
+                }
+                let Some(reporting_node) = ms.replica_node else {
+                    return CpResponse::Rejected(format!(
+                        "coverage milestone for tablet {} must identify the reporting active member",
+                        ms.tablet_id
+                    ));
+                };
+                if reporting_node != t.primary && t.secondary != Some(reporting_node) {
+                    return CpResponse::Rejected(format!(
+                        "node {reporting_node} is not an active member of tablet {}",
+                        ms.tablet_id
+                    ));
+                }
+                let targets_primary = reporting_node == t.primary;
+                let targets_secondary = t.secondary == Some(reporting_node);
+                if ms.fully_caught_up {
+                    let mut required = 0;
+                    if let Some(CpMigrationRecord {
+                        phase: CpMigrationPhase::CutoverAwaitingDualCoverage { cutover_seq, .. },
+                        ..
+                    }) = t.active_migration
+                    {
+                        required = cutover_seq.max(t.committed_seq);
+                    }
+                    if targets_primary && !t.primary_is_verified_through_committed() {
+                        required = required.max(t.committed_seq);
+                    }
+                    if targets_secondary && !t.secondary_is_verified_through_committed() {
+                        required = required
+                            .max(t.secondary_backfill_cut_seq)
+                            .max(t.committed_seq);
+                    }
+                    if ms.committed_seq < required {
+                        return CpResponse::Rejected(format!(
+                            "replica reports full coverage at seq {} but tablet {} needs {}",
+                            ms.committed_seq, ms.tablet_id, required
+                        ));
+                    }
+                }
+                t.committed_seq = t.committed_seq.max(ms.committed_seq);
+
+                if targets_primary {
+                    if ms.fully_caught_up {
+                        t.primary_caught_up = true;
+                        t.primary_verified_seq = Some(
+                            t.primary_verified_seq
+                                .map_or(ms.committed_seq, |prev| prev.max(ms.committed_seq)),
+                        );
+                        t.primary_pending_time_ranges.clear();
+                    } else {
+                        t.primary_caught_up = false;
+                        t.primary_verified_seq = None;
+                        t.primary_pending_time_ranges = ms.remaining_pending_time_ranges.clone();
+                    }
+                }
+                if targets_secondary {
+                    if ms.fully_caught_up {
+                        t.secondary_caught_up = true;
+                        t.secondary_verified_seq = Some(
+                            t.secondary_verified_seq
+                                .map_or(ms.committed_seq, |prev| prev.max(ms.committed_seq)),
+                        );
+                        t.secondary_backfill_cut_seq = 0;
+                        t.secondary_pending_time_ranges.clear();
+                    } else {
+                        t.secondary_caught_up = false;
+                        t.secondary_verified_seq = None;
+                        t.secondary_pending_time_ranges = ms.remaining_pending_time_ranges;
+                    }
+                }
+                if let Some(CpMigrationRecord {
+                    phase:
+                        CpMigrationPhase::CutoverAwaitingDualCoverage {
+                            cutover_epoch,
+                            cutover_seq,
+                            primary_verified_seq,
+                            secondary_verified_seq,
+                        },
+                    ..
+                }) = t.active_migration.as_mut()
+                {
+                    if ms.epoch == *cutover_epoch
+                        && ms.fully_caught_up
+                        && ms.committed_seq >= *cutover_seq
+                    {
+                        if targets_primary {
+                            *primary_verified_seq = Some(
+                                primary_verified_seq
+                                    .map_or(ms.committed_seq, |prev| prev.max(ms.committed_seq)),
+                            );
+                        }
+                        if targets_secondary {
+                            *secondary_verified_seq = Some(
+                                secondary_verified_seq
+                                    .map_or(ms.committed_seq, |prev| prev.max(ms.committed_seq)),
+                            );
+                        }
+                    } else if ms.epoch == *cutover_epoch && !ms.fully_caught_up {
+                        if targets_primary {
+                            *primary_verified_seq = None;
+                        }
+                        if targets_secondary {
+                            *secondary_verified_seq = None;
+                        }
+                    }
+                }
+                self.catalog_version = self.catalog_version.saturating_add(1);
+                CpResponse::CatalogVersion(self.catalog_version)
+            }
+            CpRequest::RetireRetainedDonor {
+                scope_group,
+                tablet_id,
+                donor_node,
+            } => {
+                let Some(t) = self.tablets.get_mut(&(scope_group, tablet_id)) else {
+                    return CpResponse::Rejected(format!(
+                        "unknown tablet ({scope_group}, {tablet_id})"
+                    ));
+                };
+                if !t.primary_is_verified_through_committed()
+                    || !t.secondary_is_verified_through_committed()
+                {
+                    return CpResponse::Rejected(
+                        "cannot retire RetainedSource donor before active pair is dual-covered"
+                            .into(),
+                    );
+                }
+                let is_active_member = donor_node == t.primary
+                    || t.secondary == Some(donor_node)
+                    || t.active_migration
+                        .is_some_and(|m| m.target_node == donor_node);
+                if is_active_member {
+                    return CpResponse::Rejected(format!(
+                        "node {donor_node} is an active member of tablet {tablet_id}; refusing to retire it as a donor"
+                    ));
+                }
+                let Some(donor) = t.retained_donors.get(&donor_node) else {
+                    return CpResponse::Rejected(format!(
+                        "node {donor_node} is not a retained donor of tablet {tablet_id}"
+                    ));
+                };
+                if donor.is_migration_source {
+                    return CpResponse::Rejected(format!(
+                        "node {donor_node} is an active D5 migration source for tablet {tablet_id}; use CompleteMigrationReclaim"
+                    ));
+                }
+                let donor_required_seq = t.committed_seq.max(donor.max_donatable_seq);
+                if t.primary_verified_seq
+                    .is_none_or(|s| s < donor_required_seq)
+                    || t.secondary_verified_seq
+                        .is_none_or(|s| s < donor_required_seq)
+                {
+                    return CpResponse::Rejected(format!(
+                        "cannot retire donor {donor_node} until both active members verify seq >= {donor_required_seq}: primary={:?}, secondary={:?}",
+                        t.primary_verified_seq, t.secondary_verified_seq
+                    ));
+                }
+                if let Some(CpMigrationRecord {
+                    phase:
+                        CpMigrationPhase::CutoverAwaitingDualCoverage {
+                            cutover_seq,
+                            primary_verified_seq,
+                            secondary_verified_seq,
+                            ..
+                        },
+                    ..
+                }) = t.active_migration
+                {
+                    let required_seq = cutover_seq.max(t.committed_seq);
+                    if primary_verified_seq.is_none_or(|s| s < required_seq)
+                        || secondary_verified_seq.is_none_or(|s| s < required_seq)
+                    {
+                        return CpResponse::Rejected(format!(
+                            "cannot retire donor {donor_node} while migration dual-member coverage is unsatisfied for tablet {tablet_id}"
+                        ));
+                    }
+                }
+                t.retained_donors.remove(&donor_node);
+                self.catalog_version = self.catalog_version.saturating_add(1);
+                CpResponse::CatalogVersion(self.catalog_version)
+            }
+        }
+    }
+
+    fn build_routing_snapshot(
+        &self,
+        overlay: &VolatileLeaderOverlay,
+    ) -> Result<RoutingTableSnapshot, ControlPlaneError> {
+        let mut builder = RoutingTableBuilder::new(self.catalog_version);
+
+        for (&sid_raw, &ser_p) in &self.scope_placements {
+            let sid = ScopeId(sid_raw);
+            let placement: ScopePlacement = ser_p.into();
+            if sid.is_reserved() {
+                builder
+                    .set_builtin_placement(sid, placement)
+                    .map_err(|e| ControlPlaneError::InvalidMutation(e.to_string()))?;
+            } else if let Some(rk_str) = self.scope_to_route_key.get(&sid_raw) {
+                let rk = RouteKey::parse(rk_str)
+                    .map_err(|e| ControlPlaneError::InvalidMutation(e.to_string()))?;
+                builder
+                    .register_scope(rk, sid, placement)
+                    .map_err(|e| ControlPlaneError::InvalidMutation(e.to_string()))?;
+            }
+        }
+
+        let mut by_group: BTreeMap<ScopeGroupId, Vec<TabletRouteEntry>> = BTreeMap::new();
+        for t in self.tablets.values() {
+            let sg = ScopeGroupId(t.scope_group);
+            let tid = TabletId(t.tablet_id);
+            let sr = SlotRange::new(t.slot_start, t.slot_end_inclusive)
+                .map_err(|e| ControlPlaneError::InvalidMutation(e.to_string()))?;
+            let epoch = Epoch(t.epoch);
+
+            let p_node = NodeId(t.primary);
+            let p_healthy = self.is_node_healthy(t.primary, overlay);
+            let live_wm = overlay
+                .watermarks
+                .get(&(sg, tid, p_node))
+                .copied()
+                .unwrap_or(t.committed_seq)
+                .max(t.committed_seq);
+            let p_comm = TabletSeq(live_wm);
+            let p_lease_ok = t.epoch == t.allocated_epoch
+                && p_healthy
+                && overlay
+                    .primary_lease_valid
+                    .get(&(tid, epoch, p_node))
+                    .copied()
+                    .unwrap_or(overlay.default_genesis_lease_valid && t.epoch == 1);
+
+            let p_cov = Self::build_replica_coverage(
+                sg,
+                tid,
+                sr,
+                epoch,
+                p_comm,
+                t.primary_caught_up,
+                t.secondary_backfill_cut_seq.max(1),
+                &t.primary_pending_time_ranges,
+                t.covered_time_bounds,
+                t.backfill_donor_node.map(NodeId),
+                self,
+                overlay,
+            )?;
+
+            let primary_state = ReplicaRouteState {
+                node_id: p_node,
+                healthy: p_healthy,
+                read_lease_valid: p_lease_ok,
+                committed_seq: p_comm,
+                coverage: p_cov,
+            };
+
+            let secondary_state = if let Some(sec_raw) = t.secondary {
+                let s_node = NodeId(sec_raw);
+                let s_healthy = self.is_node_healthy(sec_raw, overlay);
+                let s_wm = overlay
+                    .watermarks
+                    .get(&(sg, tid, s_node))
+                    .copied()
+                    .unwrap_or(t.committed_seq);
+                let s_comm = TabletSeq(s_wm);
+                let donor = t.backfill_donor_node.unwrap_or(t.primary);
+                let s_cov = Self::build_replica_coverage(
+                    sg,
+                    tid,
+                    sr,
+                    epoch,
+                    s_comm,
+                    t.secondary_caught_up,
+                    t.secondary_backfill_cut_seq.max(1),
+                    &t.secondary_pending_time_ranges,
+                    t.covered_time_bounds,
+                    Some(NodeId(donor)),
+                    self,
+                    overlay,
+                )?;
+                Some(ReplicaRouteState {
+                    node_id: s_node,
+                    healthy: s_healthy,
+                    read_lease_valid: false,
+                    committed_seq: s_comm,
+                    coverage: s_cov,
+                })
+            } else {
+                None
+            };
+
+            let mut retained_donors = Vec::new();
+            for d in t.retained_donors.values() {
+                let d_node = NodeId(d.node_id);
+                let d_healthy = self.is_node_healthy(d.node_id, overlay);
+                let mut d_cov = CoverageManifest::new_full(sg, tid, sr, epoch);
+                let d_seq = TabletSeq(d.max_donatable_seq);
+                if d_seq > TabletSeq::ZERO {
+                    let tr = d
+                        .covered_time_bounds
+                        .and_then(|(lo, hi)| TimeRange::inclusive(lo, hi).ok());
+                    if let Ok(seq_r) = SeqRange::new(TabletSeq::FIRST, d_seq) {
+                        let _ = d_cov.record_committed_write(seq_r, tr);
+                    }
+                }
+                retained_donors.push(ReplicaRouteState {
+                    node_id: d_node,
+                    healthy: d_healthy,
+                    read_lease_valid: false,
+                    committed_seq: d_seq,
+                    coverage: d_cov,
+                });
+            }
+
+            by_group.entry(sg).or_default().push(TabletRouteEntry {
+                scope_group: sg,
+                tablet_id: tid,
+                slot_range: sr,
+                epoch,
+                primary: primary_state,
+                secondary: secondary_state,
+                retained_donors,
+            });
+        }
+
+        for (sg, entries) in by_group {
+            let topo = ScopeGroupTopology::new(sg, entries)
+                .map_err(|e| ControlPlaneError::InvalidMutation(e.to_string()))?;
+            builder.add_scope_group(topo);
+        }
+
+        builder
+            .build()
+            .map_err(|e| ControlPlaneError::InvalidMutation(e.to_string()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_replica_coverage(
+        sg: ScopeGroupId,
+        tid: TabletId,
+        sr: SlotRange,
+        epoch: Epoch,
+        committed_seq: TabletSeq,
+        caught_up: bool,
+        backfill_cut_raw: u64,
+        pending_time_ranges: &[(i64, i64)],
+        covered_bounds: Option<(i64, i64)>,
+        donor_opt: Option<NodeId>,
+        catalog: &Self,
+        overlay: &VolatileLeaderOverlay,
+    ) -> Result<CoverageManifest, ControlPlaneError> {
+        if caught_up {
+            let mut cov = CoverageManifest::new_full(sg, tid, sr, epoch);
+            if committed_seq > TabletSeq::ZERO {
+                let tr = covered_bounds.and_then(|(lo, hi)| TimeRange::inclusive(lo, hi).ok());
+                if let Ok(seq_r) = SeqRange::new(TabletSeq::FIRST, committed_seq) {
+                    let _ = cov.record_committed_write(seq_r, tr);
+                }
+            }
+            return Ok(cov);
+        }
+
+        let donor = donor_opt.unwrap_or(NodeId(1));
+        let hist_tr = pending_time_ranges
+            .first()
+            .and_then(|&(lo, hi)| TimeRange::inclusive(lo, hi).ok())
+            .or_else(|| TimeRange::inclusive(i64::MIN / 4, i64::MAX / 4).ok());
+        let cut = TabletSeq(backfill_cut_raw.max(1));
+        let mut cov =
+            CoverageManifest::new_enrolling_with_backfill(sg, tid, sr, epoch, cut, hist_tr, donor)
+                .map_err(|e| ControlPlaneError::Internal(e.to_string()))?;
+        if committed_seq > cut {
+            if let Ok(fg_range) = SeqRange::new(TabletSeq(cut.0 + 1), committed_seq) {
+                let _ = cov.record_committed_write(fg_range, None);
+            }
+        }
+        if !catalog.is_node_healthy(donor.0, overlay) {
+            cov.set_backfill_source_state(BackfillSourceState::PeerTemporarilyOffline {
+                source_node: donor,
+            });
+        }
+        Ok(cov)
+    }
+
+    fn is_node_healthy(&self, node_raw: u64, overlay: &VolatileLeaderOverlay) -> bool {
+        let raft_up = self.storage_nodes.get(&node_raw).copied().unwrap_or(true);
+        let mem_up = overlay
+            .heartbeat_healthy_override
+            .get(&NodeId(node_raw))
+            .copied()
+            .unwrap_or(true);
+        raft_up && mem_up
+    }
+}
+
+#[derive(Default)]
+struct VolatileLeaderOverlay {
+    default_genesis_lease_valid: bool,
+    heartbeat_healthy_override: BTreeMap<NodeId, bool>,
+    watermarks: BTreeMap<(ScopeGroupId, TabletId, NodeId), u64>,
+    primary_lease_valid: BTreeMap<(TabletId, Epoch, NodeId), bool>,
+}
+
+// ===========================================================================
+// OpenRaft Storage (`RaftStorage` + `openraft::storage::Adaptor`)
+// ===========================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedSnapshotImage {
+    meta: SnapshotMeta<u64, BasicNode>,
+    catalog: CpReplicatedCatalog,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct CpStoreInner {
+    vote: Option<Vote<u64>>,
+    committed: Option<LogId<u64>>,
+    last_purged_log_id: Option<LogId<u64>>,
+    log: BTreeMap<u64, Entry<CpTypeConfig>>,
+    last_applied_log: Option<LogId<u64>>,
+    last_membership: StoredMembership<u64, BasicNode>,
+    catalog: CpReplicatedCatalog,
+    snapshot_idx: u64,
+    current_snapshot: Option<(SnapshotMeta<u64, BasicNode>, Vec<u8>)>,
+    snapshots_built: u64,
+    snapshots_installed: u64,
+}
+
+/// Thread-safe embedded `openraft` log + state-machine store for one Control-Plane voter.
+#[derive(Clone, Default)]
+pub struct CpRaftStore {
+    inner: Arc<RwLock<CpStoreInner>>,
+    committed_mutations_atomic: Arc<AtomicU64>,
+    disk: Option<Arc<socket::RaftDisk>>,
+}
+
+impl std::fmt::Debug for CpRaftStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CpRaftStore")
+            .field(
+                "committed_mutations",
+                &self.committed_mutations_atomic.load(Ordering::Relaxed),
+            )
+            .finish()
+    }
+}
+
+impl CpRaftStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    // OpenRaft's storage trait carries this error type by value.
+    #[allow(clippy::result_large_err)]
+    fn update<T>(
+        &self,
+        f: impl FnOnce(&mut CpStoreInner) -> Result<T, StorageError<u64>>,
+    ) -> Result<T, StorageError<u64>> {
+        let mut guard = self.inner.write();
+        let out = if let Some(disk) = &self.disk {
+            let mut next = guard.clone();
+            let out = f(&mut next)?;
+            disk.persist(&next).map_err(|error| StorageError::IO {
+                source: StorageIOError::new(
+                    ErrorSubject::Store,
+                    ErrorVerb::Write,
+                    openraft::AnyError::new(&error),
+                ),
+            })?;
+            *guard = next;
+            out
+        } else {
+            f(&mut guard)?
+        };
+        self.committed_mutations_atomic
+            .store(guard.catalog.committed_client_mutations, Ordering::SeqCst);
+        Ok(out)
+    }
+
+    #[inline]
+    pub fn committed_mutation_count(&self) -> u64 {
+        self.committed_mutations_atomic.load(Ordering::SeqCst)
+    }
+
+    pub fn catalog_snapshot(&self) -> CpReplicatedCatalog {
+        self.inner.read().catalog.clone()
+    }
+
+    pub fn snapshots_built(&self) -> u64 {
+        self.inner.read().snapshots_built
+    }
+
+    pub fn snapshots_installed(&self) -> u64 {
+        self.inner.read().snapshots_installed
+    }
+
+    pub fn current_snapshot_meta(&self) -> Option<SnapshotMeta<u64, BasicNode>> {
+        self.inner
+            .read()
+            .current_snapshot
+            .as_ref()
+            .map(|(m, _)| m.clone())
+    }
+}
+
+impl RaftLogReader<CpTypeConfig> for CpRaftStore {
+    async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + std::fmt::Debug + Send>(
+        &mut self,
+        range: RB,
+    ) -> Result<Vec<Entry<CpTypeConfig>>, StorageError<u64>> {
+        let guard = self.inner.read();
+        Ok(guard
+            .log
+            .range(range)
+            .map(|(_, entry)| entry.clone())
+            .collect())
+    }
+}
+
+impl RaftSnapshotBuilder<CpTypeConfig> for CpRaftStore {
+    async fn build_snapshot(&mut self) -> Result<Snapshot<CpTypeConfig>, StorageError<u64>> {
+        let (meta, bytes) = self.update(|guard| {
+            guard.snapshot_idx = guard.snapshot_idx.saturating_add(1);
+            let last_applied = guard.last_applied_log;
+            let last_membership = guard.last_membership.clone();
+            let snap_id = format!(
+                "cp-snap-{}-{}-{}",
+                last_applied.map_or(0, |id| id.leader_id.term),
+                last_applied.map_or(0, |id| id.index),
+                guard.snapshot_idx
+            );
+            let meta = SnapshotMeta {
+                last_log_id: last_applied,
+                last_membership,
+                snapshot_id: snap_id,
+            };
+            let img = PersistedSnapshotImage {
+                meta: meta.clone(),
+                catalog: guard.catalog.clone(),
+            };
+            let bytes = serde_json::to_vec(&img).map_err(|e| StorageError::IO {
+                source: StorageIOError::new(
+                    ErrorSubject::StateMachine,
+                    ErrorVerb::Read,
+                    openraft::AnyError::new(&e),
+                ),
+            })?;
+            guard.current_snapshot = Some((meta.clone(), bytes.clone()));
+            guard.snapshots_built = guard.snapshots_built.saturating_add(1);
+            Ok((meta, bytes))
+        })?;
+
+        Ok(Snapshot {
+            meta,
+            snapshot: Box::new(Cursor::new(bytes)),
+        })
+    }
+}
+
+impl RaftStorage<CpTypeConfig> for CpRaftStore {
+    type LogReader = Self;
+    type SnapshotBuilder = Self;
+
+    async fn save_vote(&mut self, vote: &Vote<u64>) -> Result<(), StorageError<u64>> {
+        if self.inner.read().vote == Some(*vote) {
+            return Ok(());
+        }
+        self.update(|state| {
+            state.vote = Some(*vote);
+            Ok(())
+        })
+    }
+
+    async fn read_vote(&mut self) -> Result<Option<Vote<u64>>, StorageError<u64>> {
+        Ok(self.inner.read().vote)
+    }
+
+    async fn save_committed(
+        &mut self,
+        committed: Option<LogId<u64>>,
+    ) -> Result<(), StorageError<u64>> {
+        if self.inner.read().committed == committed {
+            return Ok(());
+        }
+        self.update(|state| {
+            state.committed = committed;
+            Ok(())
+        })
+    }
+
+    async fn read_committed(&mut self) -> Result<Option<LogId<u64>>, StorageError<u64>> {
+        Ok(self.inner.read().committed)
+    }
+
+    async fn get_log_state(&mut self) -> Result<LogState<CpTypeConfig>, StorageError<u64>> {
+        let guard = self.inner.read();
+        let last_purged = guard.last_purged_log_id;
+        let last_log = guard
+            .log
+            .iter()
+            .next_back()
+            .map(|(_, e)| e.log_id)
+            .or(last_purged);
+        Ok(LogState {
+            last_purged_log_id: last_purged,
+            last_log_id: last_log,
+        })
+    }
+
+    async fn get_log_reader(&mut self) -> Self::LogReader {
+        self.clone()
+    }
+
+    async fn append_to_log<I>(&mut self, entries: I) -> Result<(), StorageError<u64>>
+    where
+        I: IntoIterator<Item = Entry<CpTypeConfig>> + Send,
+    {
+        let mut entries = entries.into_iter().peekable();
+        if entries.peek().is_none() {
+            return Ok(());
+        }
+        self.update(|guard| {
+            for entry in entries {
+                guard.log.insert(entry.log_id.index, entry);
+            }
+            Ok(())
+        })
+    }
+
+    async fn delete_conflict_logs_since(
+        &mut self,
+        log_id: LogId<u64>,
+    ) -> Result<(), StorageError<u64>> {
+        self.update(|guard| {
+            guard.log.split_off(&log_id.index);
+            Ok(())
+        })
+    }
+
+    async fn purge_logs_upto(&mut self, log_id: LogId<u64>) -> Result<(), StorageError<u64>> {
+        self.update(|guard| {
+            guard.last_purged_log_id = Some(log_id);
+            guard.log.retain(|&index, _| index > log_id.index);
+            Ok(())
+        })
+    }
+
+    async fn last_applied_state(
+        &mut self,
+    ) -> Result<(Option<LogId<u64>>, StoredMembership<u64, BasicNode>), StorageError<u64>> {
+        let guard = self.inner.read();
+        Ok((guard.last_applied_log, guard.last_membership.clone()))
+    }
+
+    async fn apply_to_state_machine(
+        &mut self,
+        entries: &[Entry<CpTypeConfig>],
+    ) -> Result<Vec<CpResponse>, StorageError<u64>> {
+        self.update(|guard| {
+            let mut responses = Vec::with_capacity(entries.len());
+            for entry in entries {
+                guard.last_applied_log = Some(entry.log_id);
+                match &entry.payload {
+                    EntryPayload::Blank => {
+                        responses.push(CpResponse::CatalogVersion(guard.catalog.catalog_version));
+                    }
+                    EntryPayload::Normal(req) => {
+                        let resp = guard.catalog.apply_request(req.clone());
+                        responses.push(resp);
+                    }
+                    EntryPayload::Membership(mem) => {
+                        guard.last_membership =
+                            StoredMembership::new(Some(entry.log_id), mem.clone());
+                        responses.push(CpResponse::CatalogVersion(guard.catalog.catalog_version));
+                    }
+                }
+            }
+            Ok(responses)
+        })
+    }
+
+    async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
+        self.clone()
+    }
+
+    async fn begin_receiving_snapshot(
+        &mut self,
+    ) -> Result<Box<Cursor<Vec<u8>>>, StorageError<u64>> {
+        Ok(Box::new(Cursor::new(Vec::new())))
+    }
+
+    async fn install_snapshot(
+        &mut self,
+        meta: &SnapshotMeta<u64, BasicNode>,
+        snapshot: Box<Cursor<Vec<u8>>>,
+    ) -> Result<(), StorageError<u64>> {
+        let raw_bytes = snapshot.into_inner();
+        let decoded: PersistedSnapshotImage =
+            serde_json::from_slice(&raw_bytes).map_err(|e| StorageError::IO {
+                source: StorageIOError::new(
+                    ErrorSubject::Snapshot(Some(meta.signature())),
+                    ErrorVerb::Write,
+                    openraft::AnyError::new(&e),
+                ),
+            })?;
+
+        if &decoded.meta != meta {
+            let error = std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "snapshot metadata mismatch",
+            );
+            return Err(StorageError::IO {
+                source: StorageIOError::new(
+                    ErrorSubject::Snapshot(Some(meta.signature())),
+                    ErrorVerb::Write,
+                    openraft::AnyError::new(&error),
+                ),
+            });
+        }
+        self.update(|guard| {
+            guard.last_applied_log = meta.last_log_id;
+            guard.last_membership = meta.last_membership.clone();
+            guard.catalog = decoded.catalog;
+            guard.current_snapshot = Some((meta.clone(), raw_bytes));
+            guard.snapshots_installed = guard.snapshots_installed.saturating_add(1);
+            Ok(())
+        })
+    }
+
+    async fn get_current_snapshot(
+        &mut self,
+    ) -> Result<Option<Snapshot<CpTypeConfig>>, StorageError<u64>> {
+        let guard = self.inner.read();
+        Ok(guard
+            .current_snapshot
+            .as_ref()
+            .map(|(meta, bytes)| Snapshot {
+                meta: meta.clone(),
+                snapshot: Box::new(Cursor::new(bytes.clone())),
+            }))
+    }
+}
+
+// ===========================================================================
+// Controllable In-Memory Multi-Voter Raft Network (`RaftNetworkFactory`)
+// ===========================================================================
+
+/// Shared controllable in-memory Raft transport supporting per-link & per-node network partitions.
+#[derive(Clone, Default)]
+pub struct InMemoryRaftNetworkHub {
+    peers: Arc<RwLock<BTreeMap<u64, Raft<CpTypeConfig>>>>,
+    blocked_links: Arc<RwLock<BTreeSet<(u64, u64)>>>,
+    isolated_nodes: Arc<RwLock<BTreeSet<u64>>>,
+}
+
+impl InMemoryRaftNetworkHub {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register_peer(&self, node_id: u64, raft: Raft<CpTypeConfig>) {
+        self.peers.write().insert(node_id, raft);
+    }
+
+    pub fn block_directed(&self, from: u64, to: u64) {
+        self.blocked_links.write().insert((from, to));
+    }
+
+    pub fn block_symmetric(&self, a: u64, b: u64) {
+        let mut g = self.blocked_links.write();
+        g.insert((a, b));
+        g.insert((b, a));
+    }
+
+    pub fn unblock_symmetric(&self, a: u64, b: u64) {
+        let mut g = self.blocked_links.write();
+        g.remove(&(a, b));
+        g.remove(&(b, a));
+    }
+
+    pub fn isolate_node(&self, node_id: u64) {
+        self.isolated_nodes.write().insert(node_id);
+    }
+
+    pub fn rejoin_node(&self, node_id: u64) {
+        self.isolated_nodes.write().remove(&node_id);
+    }
+
+    pub fn heal_all(&self) {
+        self.blocked_links.write().clear();
+        self.isolated_nodes.write().clear();
+    }
+
+    pub fn is_link_blocked(&self, from: u64, to: u64) -> bool {
+        if from == to {
+            return false;
+        }
+        if self.isolated_nodes.read().contains(&from) || self.isolated_nodes.read().contains(&to) {
+            return true;
+        }
+        self.blocked_links.read().contains(&(from, to))
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn lookup_reachable_peer<E: std::error::Error>(
+        &self,
+        from: u64,
+        to: u64,
+    ) -> Result<Raft<CpTypeConfig>, RPCError<u64, BasicNode, E>> {
+        if self.is_link_blocked(from, to) {
+            let io_err = std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("simulated raft link partition {from} -> {to}"),
+            );
+            return Err(RPCError::Unreachable(Unreachable::new(&io_err)));
+        }
+        self.peers.read().get(&to).cloned().ok_or_else(|| {
+            let io_err = std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                format!("unknown raft voter {to}"),
+            );
+            RPCError::Unreachable(Unreachable::new(&io_err))
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct InMemoryRaftNodeNetwork {
+    from: u64,
+    hub: InMemoryRaftNetworkHub,
+}
+
+pub struct InMemoryRaftConnection {
+    from: u64,
+    target: u64,
+    hub: InMemoryRaftNetworkHub,
+}
+
+impl RaftNetworkFactory<CpTypeConfig> for InMemoryRaftNodeNetwork {
+    type Network = InMemoryRaftConnection;
+
+    async fn new_client(&mut self, target: u64, _node: &BasicNode) -> Self::Network {
+        InMemoryRaftConnection {
+            from: self.from,
+            target,
+            hub: self.hub.clone(),
+        }
+    }
+}
+
+impl RaftNetwork<CpTypeConfig> for InMemoryRaftConnection {
+    async fn append_entries(
+        &mut self,
+        rpc: AppendEntriesRequest<CpTypeConfig>,
+        _option: RPCOption,
+    ) -> Result<AppendEntriesResponse<u64>, RPCError<u64, BasicNode, RaftError<u64>>> {
+        let peer = self.hub.lookup_reachable_peer(self.from, self.target)?;
+        let resp = peer
+            .append_entries(rpc)
+            .await
+            .map_err(|e| RPCError::RemoteError(RemoteError::new(self.target, e)))?;
+        if self.hub.is_link_blocked(self.target, self.from) {
+            let io_err = std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "simulated reverse raft link partition",
+            );
+            return Err(RPCError::Unreachable(Unreachable::new(&io_err)));
+        }
+        Ok(resp)
+    }
+
+    async fn install_snapshot(
+        &mut self,
+        rpc: InstallSnapshotRequest<CpTypeConfig>,
+        _option: RPCOption,
+    ) -> Result<
+        InstallSnapshotResponse<u64>,
+        RPCError<u64, BasicNode, RaftError<u64, InstallSnapshotError>>,
+    > {
+        let peer = self.hub.lookup_reachable_peer(self.from, self.target)?;
+        let resp = peer
+            .install_snapshot(rpc)
+            .await
+            .map_err(|e| RPCError::RemoteError(RemoteError::new(self.target, e)))?;
+        if self.hub.is_link_blocked(self.target, self.from) {
+            let io_err = std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "simulated reverse raft snapshot link partition",
+            );
+            return Err(RPCError::Unreachable(Unreachable::new(&io_err)));
+        }
+        Ok(resp)
+    }
+
+    async fn vote(
+        &mut self,
+        rpc: VoteRequest<u64>,
+        _option: RPCOption,
+    ) -> Result<VoteResponse<u64>, RPCError<u64, BasicNode, RaftError<u64>>> {
+        let peer = self.hub.lookup_reachable_peer(self.from, self.target)?;
+        let resp = peer
+            .vote(rpc)
+            .await
+            .map_err(|e| RPCError::RemoteError(RemoteError::new(self.target, e)))?;
+        if self.hub.is_link_blocked(self.target, self.from) {
+            let io_err = std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "simulated reverse raft vote link partition",
+            );
+            return Err(RPCError::Unreachable(Unreachable::new(&io_err)));
+        }
+        Ok(resp)
+    }
+
+    fn backoff(&self) -> openraft::network::Backoff {
+        openraft::network::Backoff::new(std::iter::repeat(Duration::from_millis(25)))
+    }
+}
+
+// ===========================================================================
+// Dedicated Runtime Executor (Safe from BOTH Sync Threads and Async Tasks!)
+// ===========================================================================
+
+struct DedicatedRaftExecutor {
+    rt: Option<tokio::runtime::Runtime>,
+}
+
+impl DedicatedRaftExecutor {
+    fn new() -> Result<Self, ControlPlaneError> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("hourwing-openraft-cp")
+            .enable_all()
+            .build()
+            .map_err(|e| ControlPlaneError::Internal(format!("build tokio runtime: {e}")))?;
+        Ok(Self { rt: Some(rt) })
+    }
+
+    fn run_sync<F, T>(&self, fut: F) -> Result<T, ControlPlaneError>
+    where
+        F: std::future::Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let Some(rt) = &self.rt else {
+            return Err(ControlPlaneError::Internal(
+                "openraft executor already shut down".into(),
+            ));
+        };
+        let (tx, rx) = mpsc::sync_channel(1);
+        rt.handle().spawn(async move {
+            let out = fut.await;
+            let _ = tx.send(out);
+        });
+        rx.recv()
+            .map_err(|e| ControlPlaneError::Internal(format!("openraft task cancelled: {e}")))
+    }
+}
+
+impl Drop for DedicatedRaftExecutor {
+    fn drop(&mut self) {
+        if let Some(rt) = self.rt.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+// ===========================================================================
+// Per-Voter Leader Volatile Memory State (D1 & D3 Check-Quorum + Silence Gate)
+// ===========================================================================
+
+#[derive(Clone, Copy, Debug)]
+struct PrimaryLeaseEntry {
+    holder: NodeId,
+    epoch: Epoch,
+    last_grant_mono: MonoInstant,
+    revoked_at_mono: Option<MonoInstant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LeaderRoutingKey {
+    term: u64,
+    last_applied_index: u64,
+    catalog_version: u64,
+    volatile_gen: u64,
+}
+
+struct LeaderVolatileMemory {
+    generation: u64,
+    observed_leader_term: u64,
+    silence_bypassed: bool,
+    epoch_gate: Option<ControlPlaneEpochGate>,
+    quorum_ack_sent_mono: BTreeMap<u64, MonoInstant>,
+    heartbeat_seen_mono: BTreeMap<NodeId, MonoInstant>,
+    watermarks: BTreeMap<(ScopeGroupId, TabletId, NodeId), u64>,
+    primary_leases: BTreeMap<TabletId, PrimaryLeaseEntry>,
+}
+
+impl LeaderVolatileMemory {
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            observed_leader_term: 0,
+            silence_bypassed: false,
+            epoch_gate: None,
+            quorum_ack_sent_mono: BTreeMap::new(),
+            heartbeat_seen_mono: BTreeMap::new(),
+            watermarks: BTreeMap::new(),
+            primary_leases: BTreeMap::new(),
+        }
+    }
+
+    fn reset_on_step_down(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.observed_leader_term = 0;
+        self.silence_bypassed = false;
+        self.epoch_gate = None;
+        self.quorum_ack_sent_mono.clear();
+        self.heartbeat_seen_mono.clear();
+        self.watermarks.clear();
+        self.primary_leases.clear();
+    }
+
+    fn renew_primary_lease(
+        &mut self,
+        tablet: TabletId,
+        holder: NodeId,
+        epoch: Epoch,
+        received: MonoInstant,
+    ) -> bool {
+        if let Some(lease) = self.primary_leases.get_mut(&tablet) {
+            if lease.epoch > epoch
+                || (lease.epoch == epoch
+                    && (lease.holder != holder || lease.revoked_at_mono.is_some()))
+            {
+                return false;
+            }
+            if lease.epoch == epoch {
+                // A request can still be running on the server after its caller timed out.
+                // A late completion must never shorten the leader's fence for a newer grant.
+                lease.last_grant_mono = lease.last_grant_mono.max(received);
+                return true;
+            }
+        }
+        self.primary_leases.insert(
+            tablet,
+            PrimaryLeaseEntry {
+                holder,
+                epoch,
+                last_grant_mono: received,
+                revoked_at_mono: None,
+            },
+        );
+        true
+    }
+
+    fn silence_remaining_ns(&self, now_mono: MonoInstant) -> u64 {
+        if self.silence_bypassed {
+            return 0;
+        }
+        self.epoch_gate
+            .as_ref()
+            .map_or(0, |g| g.silence_ready_at().0.saturating_sub(now_mono.0))
+    }
+}
+
+/// Configuration for [`OpenRaftCluster`].
+#[derive(Clone, Debug)]
+pub struct OpenRaftClusterConfig {
+    pub lease_timing: LeaseTimingConfig,
+    pub raft_heartbeat_interval_ms: u64,
+    pub raft_election_timeout_min_ms: u64,
+    pub raft_election_timeout_max_ms: u64,
+    pub max_in_snapshot_log_to_keep: u64,
+    pub replication_lag_threshold: u64,
+}
+
+impl Default for OpenRaftClusterConfig {
+    fn default() -> Self {
+        Self {
+            lease_timing: LeaseTimingConfig::default(),
+            raft_heartbeat_interval_ms: 40,
+            raft_election_timeout_min_ms: 140,
+            raft_election_timeout_max_ms: 260,
+            max_in_snapshot_log_to_keep: 0,
+            replication_lag_threshold: 8,
+        }
+    }
+}
+
+/// Handle to a single `openraft` voter (`NodeId(1..=3)`) implementing [`ControlPlaneService`].
+#[derive(Clone)]
+pub struct OpenRaftVoterHandle {
+    voter_id: NodeId,
+    all_voters: Vec<u64>,
+    raft: Raft<CpTypeConfig>,
+    store: CpRaftStore,
+    quorum_source: QuorumSource,
+    clock: Arc<dyn Clock>,
+    lease_timing: LeaseTimingConfig,
+    /// Upper bound on leader check-quorum contact validity (strictly <= `election_timeout_min`
+    /// in socket mode so a partitioned old leader steps down before any follower can win election).
+    quorum_lease_window_ns: u64,
+    volatile: Arc<Mutex<LeaderVolatileMemory>>,
+    executor: Arc<DedicatedRaftExecutor>,
+}
+
+#[derive(Clone)]
+enum QuorumSource {
+    Simulation {
+        stores: Arc<BTreeMap<u64, CpRaftStore>>,
+        hub: InMemoryRaftNetworkHub,
+    },
+    Socket(socket::QuorumContacts),
+}
+
+impl OpenRaftVoterHandle {
+    #[inline]
+    pub const fn voter_id(&self) -> NodeId {
+        self.voter_id
+    }
+
+    #[inline]
+    pub fn store(&self) -> &CpRaftStore {
+        &self.store
+    }
+
+    pub fn raft_metrics(&self) -> RaftMetrics<u64, BasicNode> {
+        self.raft.metrics().borrow().clone()
+    }
+
+    pub fn is_raft_leader(&self) -> bool {
+        self.raft.metrics().borrow().state == ServerState::Leader
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn is_raft_initialized(&self) -> bool {
+        self.raft.is_initialized().await.unwrap_or(false)
+    }
+
+    #[inline]
+    pub const fn quorum_lease_budget_ns(&self) -> u64 {
+        ((self.quorum_lease_window_ns as u128)
+            * (1_000_000u64.saturating_sub(self.lease_timing.max_drift_ppm) as u128)
+            / 1_000_000u128) as u64
+    }
+
+    pub fn current_term(&self) -> u64 {
+        self.raft.metrics().borrow().current_term
+    }
+
+    /// Refreshes D3 leader term state & majority check-quorum contact timestamps against
+    /// reachable peers that have NOT voted for any higher term.
+    pub fn refresh_quorum_contact(&self, now_mono: MonoInstant) -> (bool, u64, u64) {
+        let mut vol = self.volatile.lock();
+        let metrics = self.raft.metrics().borrow().clone();
+        if metrics.state != ServerState::Leader
+            || self.store.disk.as_ref().is_some_and(|d| d.is_failed())
+        {
+            vol.reset_on_step_down();
+            return (false, metrics.current_term, 0);
+        }
+
+        let term = metrics.current_term;
+        if vol.observed_leader_term != term {
+            vol.generation = vol.generation.wrapping_add(1);
+            vol.observed_leader_term = term;
+            // Term 1 is pristine cluster genesis (no prior leaseholders existed in earlier terms).
+            // Any election in `term > 1` MUST enforce the full D3 bidirectional crystal-drift silence window!
+            vol.silence_bypassed = term <= 1;
+            vol.quorum_ack_sent_mono.clear();
+            vol.heartbeat_seen_mono.clear();
+            vol.watermarks.clear();
+            vol.primary_leases.clear();
+
+            if let Ok(gate) = ControlPlaneEpochGate::new(now_mono, self.lease_timing) {
+                vol.epoch_gate = Some(gate);
+            }
+        }
+
+        vol.quorum_ack_sent_mono.insert(self.voter_id.0, now_mono);
+        match &self.quorum_source {
+            QuorumSource::Simulation { stores, hub } => {
+                for &peer_id in &self.all_voters {
+                    if peer_id == self.voter_id.0 {
+                        continue;
+                    }
+                    if !hub.is_link_blocked(self.voter_id.0, peer_id)
+                        && !hub.is_link_blocked(peer_id, self.voter_id.0)
+                    {
+                        let peer_term_ok = stores
+                            .get(&peer_id)
+                            .and_then(|s| s.inner.read().vote)
+                            .is_none_or(|v| v.leader_id().term <= term);
+                        if peer_term_ok {
+                            vol.quorum_ack_sent_mono.insert(peer_id, now_mono);
+                        }
+                    }
+                }
+            }
+            QuorumSource::Socket(contacts) => {
+                contacts.copy_term(term, &mut vol.quorum_ack_sent_mono)
+            }
+        }
+
+        let quorum_needed = (self.all_voters.len() / 2) + 1;
+        let lease_budget_ns = self.quorum_lease_budget_ns();
+        let valid_contacts = self
+            .all_voters
+            .iter()
+            .filter(|&&vid| {
+                vol.quorum_ack_sent_mono
+                    .get(&vid)
+                    .is_some_and(|&ack_at| now_mono.0.saturating_sub(ack_at.0) <= lease_budget_ns)
+            })
+            .count();
+
+        let silence_rem = vol.silence_remaining_ns(now_mono);
+        let applied_in_term = matches!(self.quorum_source, QuorumSource::Simulation { .. })
+            || metrics
+                .last_applied
+                .is_some_and(|id| id.leader_id.term == term);
+        (
+            applied_in_term && valid_contacts >= quorum_needed,
+            term,
+            silence_rem,
+        )
+    }
+
+    fn leader_routing_probe(
+        &self,
+        now_mono: MonoInstant,
+    ) -> Result<LeaderRoutingKey, ControlPlaneError> {
+        let metrics = self.raft.metrics().borrow().clone();
+        if metrics.state != ServerState::Leader {
+            return Err(ControlPlaneError::NotLeader {
+                leader_hint: metrics.current_leader.map(NodeId),
+            });
+        }
+        let (quorum_ok, term, _) = self.refresh_quorum_contact(now_mono);
+        let product = matches!(self.quorum_source, QuorumSource::Socket(_));
+        if product && !quorum_ok {
+            return Err(ControlPlaneError::QuorumUnavailable(
+                "routing requires a current majority".into(),
+            ));
+        }
+        let (last_applied_index, catalog_version) = {
+            let inner = self.store.inner.read();
+            (
+                inner.last_applied_log.map_or(0, |id| id.index),
+                inner.catalog.catalog_version,
+            )
+        };
+        let volatile_gen = self.volatile.lock().generation;
+        Ok(LeaderRoutingKey {
+            term,
+            last_applied_index,
+            catalog_version,
+            volatile_gen,
+        })
+    }
+
+    fn routing_state_with_deadline(
+        &self,
+        now_mono: MonoInstant,
+    ) -> Result<
+        (
+            CpReplicatedCatalog,
+            VolatileLeaderOverlay,
+            LeaderRoutingKey,
+            MonoInstant,
+        ),
+        ControlPlaneError,
+    > {
+        let metrics = self.raft.metrics().borrow().clone();
+        if metrics.state != ServerState::Leader {
+            return Err(ControlPlaneError::NotLeader {
+                leader_hint: metrics.current_leader.map(NodeId),
+            });
+        }
+        let (quorum_ok, term, _) = self.refresh_quorum_contact(now_mono);
+        let (last_applied_index, catalog) = {
+            let inner = self.store.inner.read();
+            (
+                inner.last_applied_log.map_or(0, |id| id.index),
+                inner.catalog.clone(),
+            )
+        };
+
+        let product = matches!(self.quorum_source, QuorumSource::Socket(_));
+        if product && !quorum_ok {
+            return Err(ControlPlaneError::QuorumUnavailable(
+                "routing requires a current majority".into(),
+            ));
+        }
+        let mut overlay = VolatileLeaderOverlay {
+            default_genesis_lease_valid: quorum_ok && !product,
+            ..VolatileLeaderOverlay::default()
+        };
+
+        let mut valid_until_ns = u64::MAX;
+        let volatile_gen = {
+            let vol = self.volatile.lock();
+            for (&k, &seq) in &vol.watermarks {
+                overlay.watermarks.insert(k, seq);
+            }
+            if product {
+                overlay
+                    .heartbeat_healthy_override
+                    .extend(catalog.storage_nodes.keys().map(|&id| (NodeId(id), false)));
+            }
+            for (&nid, &seen_at) in &vol.heartbeat_seen_mono {
+                let alive = now_mono.0.saturating_sub(seen_at.0) <= self.lease_timing.t_detect_ns;
+                if alive {
+                    valid_until_ns =
+                        valid_until_ns.min(seen_at.0.saturating_add(self.lease_timing.t_detect_ns));
+                }
+                overlay.heartbeat_healthy_override.insert(nid, alive);
+            }
+            let grant_local = self.lease_timing.effective_local_lease_ns();
+            for (&tid, le) in &vol.primary_leases {
+                let deadline = le.last_grant_mono.0.saturating_add(grant_local);
+                let active = quorum_ok && le.revoked_at_mono.is_none() && now_mono.0 <= deadline;
+                if active {
+                    valid_until_ns = valid_until_ns.min(deadline);
+                }
+                overlay
+                    .primary_lease_valid
+                    .insert((tid, le.epoch, le.holder), active);
+            }
+            vol.generation
+        };
+
+        let key = LeaderRoutingKey {
+            term,
+            last_applied_index,
+            catalog_version: catalog.catalog_version,
+            volatile_gen,
+        };
+        Ok((catalog, overlay, key, MonoInstant(valid_until_ns)))
+    }
+
+    fn routing_state(
+        &self,
+        now_mono: MonoInstant,
+    ) -> Result<(CpReplicatedCatalog, VolatileLeaderOverlay), ControlPlaneError> {
+        let (catalog, overlay, _, _) = self.routing_state_with_deadline(now_mono)?;
+        Ok((catalog, overlay))
+    }
+
+    /// Returns the remaining D3 post-election silence window in nanoseconds (`0` once elapsed or in genesis `term == 1`).
+    pub fn silence_window_remaining_ns(&self, now_mono: MonoInstant) -> u64 {
+        let (_, _, rem) = self.refresh_quorum_contact(now_mono);
+        rem
+    }
+
+    fn require_leader_with_quorum(&self, now_mono: MonoInstant) -> Result<u64, ControlPlaneError> {
+        let metrics = self.raft.metrics().borrow().clone();
+        if metrics.state != ServerState::Leader {
+            return Err(ControlPlaneError::NotLeader {
+                leader_hint: metrics.current_leader.map(NodeId),
+            });
+        }
+        let (quorum_ok, term, _) = self.refresh_quorum_contact(now_mono);
+        if !quorum_ok {
+            return Err(ControlPlaneError::QuorumUnavailable(format!(
+                "leader {:?} in term {} lost check-quorum majority contact",
+                self.voter_id, term
+            )));
+        }
+        Ok(term)
+    }
+
+    pub fn propose(&self, req: CpRequest) -> Result<CpResponse, ControlPlaneError> {
+        let now_mono = self.clock.now();
+        let _ = self.require_leader_with_quorum(now_mono)?;
+        let raft = self.raft.clone();
+        let write_res = self.executor.run_sync(async move {
+            tokio::time::timeout(Duration::from_secs(4), raft.client_write(req)).await
+        })?;
+
+        match write_res {
+            Ok(Ok(resp)) => match resp.data {
+                CpResponse::Rejected(msg) => Err(ControlPlaneError::InvalidMutation(msg)),
+                other => Ok(other),
+            },
+            Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(fwd)))) => {
+                Err(ControlPlaneError::NotLeader {
+                    leader_hint: fwd.leader_id.map(NodeId),
+                })
+            }
+            Ok(Err(other)) => Err(ControlPlaneError::QuorumUnavailable(other.to_string())),
+            Err(_) => Err(ControlPlaneError::QuorumUnavailable(
+                "openraft client_write timed out waiting for majority quorum".into(),
+            )),
+        }
+    }
+
+    /// Confirms linearizable Raft leadership via `openraft::Raft::ensure_linearizable()`.
+    pub fn ensure_linearizable_leader(&self) -> Result<Option<LogId<u64>>, ControlPlaneError> {
+        let raft = self.raft.clone();
+        let res = self.executor.run_sync(async move {
+            tokio::time::timeout(Duration::from_secs(3), raft.ensure_linearizable()).await
+        })?;
+        match res {
+            Ok(Ok(log_id)) => Ok(log_id),
+            Ok(Err(RaftError::APIError(CheckIsLeaderError::ForwardToLeader(fwd)))) => {
+                Err(ControlPlaneError::NotLeader {
+                    leader_hint: fwd.leader_id.map(NodeId),
+                })
+            }
+            Ok(Err(RaftError::APIError(CheckIsLeaderError::QuorumNotEnough(q)))) => {
+                Err(ControlPlaneError::QuorumUnavailable(q.to_string()))
+            }
+            Ok(Err(RaftError::Fatal(f))) => Err(ControlPlaneError::Internal(f.to_string())),
+            Err(_) => Err(ControlPlaneError::QuorumUnavailable(
+                "ensure_linearizable timed out".into(),
+            )),
+        }
+    }
+
+    /// Triggers snapshot creation on this voter and optionally purges Raft log entries up to `purge_upto`.
+    pub fn trigger_snapshot_and_purge(
+        &self,
+        purge_upto: Option<u64>,
+    ) -> Result<Option<SnapshotMeta<u64, BasicNode>>, ControlPlaneError> {
+        let raft = self.raft.clone();
+        let store = self.store.clone();
+        self.executor.run_sync(async move {
+            let _ = raft.trigger().snapshot().await;
+            for _ in 0..80 {
+                if store.current_snapshot_meta().is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if let Some(upto) = purge_upto {
+                let _ = raft.trigger().purge_log(upto).await;
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            Ok::<_, ControlPlaneError>(store.current_snapshot_meta())
+        })?
+    }
+
+    /// Returns persisted per-scope [`QuotaLimits`] from the replicated state machine.
+    pub fn scope_quotas(&self) -> BTreeMap<ScopeId, QuotaLimits> {
+        self.store
+            .catalog_snapshot()
+            .scope_quotas
+            .into_iter()
+            .map(|(sid, q)| (ScopeId(sid), QuotaLimits::from(q)))
+            .collect()
+    }
+
+    /// Renames `old_key -> new_key` in O(1) inside `ScopeDirectory` via Raft consensus.
+    pub fn rename_route_key(
+        &self,
+        old_key: &RouteKey,
+        new_key: &RouteKey,
+    ) -> Result<ScopeId, ControlPlaneError> {
+        match self.propose(CpRequest::RenameRouteKey {
+            old_key: old_key.as_str().to_owned(),
+            new_key: new_key.as_str().to_owned(),
+        })? {
+            CpResponse::ScopeAllocated { scope_id, .. } => Ok(ScopeId(scope_id)),
+            other => Err(ControlPlaneError::Internal(format!(
+                "unexpected rename response: {other:?}"
+            ))),
+        }
+    }
+
+    /// D5 Step 1: Registers whole-tablet `Learner` migration intent in `openraft`.
+    pub fn register_migration(
+        &self,
+        scope_group: ScopeGroupId,
+        tablet_id: TabletId,
+        source_node: NodeId,
+        target_node: NodeId,
+        snapshot_cut_seq: TabletSeq,
+    ) -> Result<(Epoch, u64), ControlPlaneError> {
+        let catalog = self.store.catalog_snapshot();
+        if let Some(t) = catalog.tablets.get(&(scope_group.0, tablet_id.0)) {
+            let vol = self.volatile.lock();
+            let p_wm = vol
+                .watermarks
+                .get(&(scope_group, tablet_id, NodeId(t.primary)))
+                .copied()
+                .unwrap_or(0);
+            let s_wm = t
+                .secondary
+                .and_then(|s| {
+                    vol.watermarks
+                        .get(&(scope_group, tablet_id, NodeId(s)))
+                        .copied()
+                })
+                .unwrap_or(0);
+            let min_cut = t.committed_seq.max(p_wm).max(s_wm);
+            if snapshot_cut_seq.0 < min_cut {
+                return Err(ControlPlaneError::InvalidMutation(format!(
+                    "snapshot_cut_seq {} must be >= required cut {min_cut}",
+                    snapshot_cut_seq.0
+                )));
+            }
+        }
+        match self.propose(CpRequest::RegisterMigration {
+            scope_group: scope_group.0,
+            tablet_id: tablet_id.0,
+            source_node: source_node.0,
+            target_node: target_node.0,
+            snapshot_cut_seq: snapshot_cut_seq.0,
+        })? {
+            CpResponse::EpochTransition {
+                epoch,
+                catalog_version,
+            } => Ok((Epoch(epoch), catalog_version)),
+            other => Err(ControlPlaneError::Internal(format!(
+                "unexpected register_migration response: {other:?}"
+            ))),
+        }
+    }
+
+    /// D5 Step 4: Planned migration epoch cutover.
+    ///
+    /// Succeeds immediately once this leader has recorded the outgoing Primary's revocation ack
+    /// for the start epoch, or if migrating a Secondary. Without that ack, a Primary move waits
+    /// out the D3 post-election silence window (`SilenceWindowActive`), because a new leader has
+    /// no record of grants issued by its predecessor, and then the lease hold bound
+    /// (`OldPrimaryLeaseActive`).
+    pub fn cutover_migration(
+        &self,
+        scope_group: ScopeGroupId,
+        tablet_id: TabletId,
+        expected_start_epoch: Epoch,
+        cutover_seq: TabletSeq,
+        now_mono: MonoInstant,
+    ) -> Result<(Epoch, u64), ControlPlaneError> {
+        let _ = self.require_leader_with_quorum(now_mono)?;
+        let catalog = self.store.catalog_snapshot();
+        let Some(t) = catalog.tablets.get(&(scope_group.0, tablet_id.0)) else {
+            return Err(ControlPlaneError::InvalidMutation(format!(
+                "unknown tablet ({scope_group:?}, {tablet_id:?})"
+            )));
+        };
+        let Some(mig) = t.active_migration else {
+            return Err(ControlPlaneError::InvalidMutation(
+                "no active migration on tablet".into(),
+            ));
+        };
+        let CpMigrationPhase::LearnerCatchingUp { snapshot_cut_seq } = mig.phase else {
+            return Err(ControlPlaneError::InvalidMutation(
+                "migration is not in LearnerCatchingUp phase".into(),
+            ));
+        };
+        {
+            let vol = self.volatile.lock();
+            let p_wm = vol
+                .watermarks
+                .get(&(scope_group, tablet_id, NodeId(t.primary)))
+                .copied()
+                .unwrap_or(0);
+            let s_wm = t
+                .secondary
+                .and_then(|s| {
+                    vol.watermarks
+                        .get(&(scope_group, tablet_id, NodeId(s)))
+                        .copied()
+                })
+                .unwrap_or(0);
+            let min_cut = snapshot_cut_seq.max(t.committed_seq).max(p_wm).max(s_wm);
+            if cutover_seq.0 < min_cut {
+                return Err(ControlPlaneError::InvalidMutation(format!(
+                    "cutover_seq {} must be >= required cut {min_cut}",
+                    cutover_seq.0
+                )));
+            }
+        }
+
+        // Check planned lease revocation / natural expiry if migrating Primary:
+        if mig.migrating_primary {
+            let vol = self.volatile.lock();
+            let lease = vol.primary_leases.get(&tablet_id).filter(|le| {
+                le.holder == NodeId(mig.source_node) && le.epoch == expected_start_epoch
+            });
+            let revoked = lease.is_some_and(|le| le.revoked_at_mono.is_some());
+            if !revoked {
+                let silence_rem = vol.silence_remaining_ns(now_mono);
+                if silence_rem > 0 {
+                    return Err(ControlPlaneError::SilenceWindowActive {
+                        remaining_ns: silence_rem,
+                    });
+                }
+                if let Some(le) = lease {
+                    let hold_bound = self.lease_timing.planned_switch_lease_wait_ns();
+                    if now_mono.0 < le.last_grant_mono.0.saturating_add(hold_bound) {
+                        return Err(ControlPlaneError::OldPrimaryLeaseActive {
+                            tablet_id,
+                            holder: le.holder,
+                        });
+                    }
+                }
+            }
+        }
+
+        let next_epoch = t.allocated_epoch.saturating_add(1);
+        let resp = self.propose(CpRequest::CutoverMigration {
+            scope_group: scope_group.0,
+            tablet_id: tablet_id.0,
+            expected_start_epoch: expected_start_epoch.0,
+            new_epoch: next_epoch,
+            cutover_seq: cutover_seq.0,
+        })?;
+
+        match resp {
+            CpResponse::EpochTransition {
+                epoch,
+                catalog_version,
+            } => {
+                // Seed immediate primary lease for newly cut-over Primary at `now_mono`.
+                let new_primary = if mig.migrating_primary {
+                    NodeId(mig.target_node)
+                } else {
+                    NodeId(mig.companion_node)
+                };
+                let mut vol = self.volatile.lock();
+                vol.primary_leases.insert(
+                    tablet_id,
+                    PrimaryLeaseEntry {
+                        holder: new_primary,
+                        epoch: Epoch(epoch),
+                        last_grant_mono: now_mono,
+                        revoked_at_mono: None,
+                    },
+                );
+                vol.generation = vol.generation.wrapping_add(1);
+                Ok((Epoch(epoch), catalog_version))
+            }
+            other => Err(ControlPlaneError::Internal(format!(
+                "unexpected cutover_migration response: {other:?}"
+            ))),
+        }
+    }
+
+    /// D5 Step 5: Verifies dual-replica logical coverage in `openraft` and releases `source_node`.
+    pub fn complete_migration_reclaim(
+        &self,
+        scope_group: ScopeGroupId,
+        tablet_id: TabletId,
+        source_node: NodeId,
+    ) -> Result<u64, ControlPlaneError> {
+        match self.propose(CpRequest::CompleteMigrationReclaim {
+            scope_group: scope_group.0,
+            tablet_id: tablet_id.0,
+            source_node: source_node.0,
+        })? {
+            CpResponse::CatalogVersion(v) => Ok(v),
+            other => Err(ControlPlaneError::Internal(format!(
+                "unexpected complete_migration_reclaim response: {other:?}"
+            ))),
+        }
+    }
+
+    /// Unplanned failover or secondary replacement: strictly enforces BOTH the D3 post-election
+    /// bidirectional crystal-drift silence window (`SilenceWindowActive`) AND the outgoing
+    /// primary's monotonic read-lease upper bound (`OldPrimaryLeaseActive`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn failover_tablet_unplanned(
+        &self,
+        scope_group: ScopeGroupId,
+        tablet_id: TabletId,
+        new_primary: NodeId,
+        new_secondary: Option<NodeId>,
+        backfill_cut_seq: TabletSeq,
+        backfill_time_range: Option<TimeRange>,
+        donor_node: Option<NodeId>,
+        retain_old_donor: Option<CpRetainedDonor>,
+        now_mono: MonoInstant,
+    ) -> Result<(Epoch, u64), ControlPlaneError> {
+        let _ = self.require_leader_with_quorum(now_mono)?;
+        let catalog = self.store.catalog_snapshot();
+        let Some(t) = catalog.tablets.get(&(scope_group.0, tablet_id.0)) else {
+            return Err(ControlPlaneError::InvalidMutation(format!(
+                "unknown tablet ({scope_group:?}, {tablet_id:?})"
+            )));
+        };
+
+        let changing_primary = new_primary.0 != t.primary;
+        {
+            let vol = self.volatile.lock();
+            let silence_rem = vol.silence_remaining_ns(now_mono);
+            if silence_rem > 0 {
+                return Err(ControlPlaneError::SilenceWindowActive {
+                    remaining_ns: silence_rem,
+                });
+            }
+            if new_secondary.is_some() {
+                let p_wm = vol
+                    .watermarks
+                    .get(&(scope_group, tablet_id, NodeId(t.primary)))
+                    .copied()
+                    .unwrap_or(0);
+                let s_wm = t
+                    .secondary
+                    .and_then(|s| {
+                        vol.watermarks
+                            .get(&(scope_group, tablet_id, NodeId(s)))
+                            .copied()
+                    })
+                    .unwrap_or(0);
+                let min_cut = t.committed_seq.max(p_wm).max(s_wm);
+                if backfill_cut_seq.0 < min_cut {
+                    return Err(ControlPlaneError::InvalidMutation(format!(
+                        "backfill_cut_seq {} must be >= required cut {min_cut}",
+                        backfill_cut_seq.0
+                    )));
+                }
+            }
+            if changing_primary {
+                if let Some(le) = vol.primary_leases.get(&tablet_id) {
+                    if le.holder == NodeId(t.primary) && le.revoked_at_mono.is_none() {
+                        let hold_bound = self.lease_timing.planned_switch_lease_wait_ns();
+                        if now_mono.0 < le.last_grant_mono.0.saturating_add(hold_bound) {
+                            return Err(ControlPlaneError::OldPrimaryLeaseActive {
+                                tablet_id,
+                                holder: le.holder,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        t.validate_failover_members(
+            new_primary.0,
+            new_secondary.map(|n| n.0),
+            backfill_cut_seq.0,
+        )
+        .map_err(ControlPlaneError::InvalidMutation)?;
+        let next_epoch = t.allocated_epoch.saturating_add(1);
+        let resp = self.propose(CpRequest::FailoverTablet {
+            scope_group: scope_group.0,
+            tablet_id: tablet_id.0,
+            new_epoch: next_epoch,
+            new_primary: new_primary.0,
+            new_secondary: new_secondary.map(|n| n.0),
+            backfill_cut_seq: backfill_cut_seq.0,
+            backfill_time_range: backfill_time_range.map(|r| (r.min_ts, r.max_ts)),
+            donor_node: donor_node.map(|n| n.0),
+            retain_old_donor,
+        })?;
+
+        match resp {
+            CpResponse::EpochTransition {
+                epoch,
+                catalog_version,
+            } => {
+                let mut vol = self.volatile.lock();
+                vol.primary_leases.insert(
+                    tablet_id,
+                    PrimaryLeaseEntry {
+                        holder: new_primary,
+                        epoch: Epoch(epoch),
+                        last_grant_mono: now_mono,
+                        revoked_at_mono: None,
+                    },
+                );
+                vol.generation = vol.generation.wrapping_add(1);
+                Ok((Epoch(epoch), catalog_version))
+            }
+            other => Err(ControlPlaneError::Internal(format!(
+                "unexpected failover_tablet response: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn retire_retained_donor(
+        &self,
+        scope_group: ScopeGroupId,
+        tablet_id: TabletId,
+        donor_node: NodeId,
+    ) -> Result<u64, ControlPlaneError> {
+        match self.propose(CpRequest::RetireRetainedDonor {
+            scope_group: scope_group.0,
+            tablet_id: tablet_id.0,
+            donor_node: donor_node.0,
+        })? {
+            CpResponse::CatalogVersion(v) => Ok(v),
+            other => Err(ControlPlaneError::Internal(format!(
+                "unexpected retire_retained_donor response: {other:?}"
+            ))),
+        }
+    }
+
+    pub fn record_coverage_milestone_for_replica(
+        &self,
+        replica_node: NodeId,
+        milestone: CoverageMilestone,
+    ) -> Result<u64, ControlPlaneError> {
+        match self.propose(CpRequest::RecordCoverageMilestone(
+            SerCoverageMilestone::from_contract(Some(replica_node), &milestone),
+        ))? {
+            CpResponse::CatalogVersion(v) => Ok(v),
+            other => Err(ControlPlaneError::Internal(format!(
+                "unexpected coverage milestone response: {other:?}"
+            ))),
+        }
+    }
+
+    /// Checks in Leader memory (0 Raft entries, without extending the D3 read lease) whether
+    /// `node_id` is still the active, healthy, unrevoked Primary for `(scope_group, tablet_id, epoch)`.
+    /// Returns `None` if this voter is not currently a quorum-backed Leader.
+    pub fn check_active_primary_for_write(
+        &self,
+        node_id: NodeId,
+        scope_group: ScopeGroupId,
+        tablet_id: TabletId,
+        epoch: Epoch,
+        now_mono: MonoInstant,
+    ) -> Option<bool> {
+        let metrics = self.raft.metrics().borrow().clone();
+        if metrics.state != ServerState::Leader {
+            return None;
+        }
+        let (quorum_valid, _, _) = self.refresh_quorum_contact(now_mono);
+        if !quorum_valid {
+            return None;
+        }
+        let catalog = self.store.catalog_snapshot();
+        if !catalog
+            .storage_nodes
+            .get(&node_id.0)
+            .copied()
+            .unwrap_or(true)
+        {
+            return Some(false);
+        }
+        let Some(t) = catalog.tablets.get(&(scope_group.0, tablet_id.0)) else {
+            return Some(false);
+        };
+        if t.primary != node_id.0 || t.epoch != epoch.0 || t.epoch != t.allocated_epoch {
+            return Some(false);
+        }
+        let vol = self.volatile.lock();
+        let already_revoked = vol.primary_leases.get(&tablet_id).is_some_and(|cur| {
+            cur.holder == node_id && cur.epoch == epoch && cur.revoked_at_mono.is_some()
+        });
+        Some(!already_revoked)
+    }
+
+    pub fn verify_active_primary_for_write(
+        &self,
+        node_id: NodeId,
+        scope_group: ScopeGroupId,
+        tablet_id: TabletId,
+        epoch: Epoch,
+        now_mono: MonoInstant,
+    ) -> bool {
+        self.check_active_primary_for_write(node_id, scope_group, tablet_id, epoch, now_mono)
+            .unwrap_or(false)
+    }
+
+    fn ensure_route_key_with_k(
+        &self,
+        route_key: &RouteKey,
+        shared_k: Option<u16>,
+    ) -> Result<ScopeId, ControlPlaneError> {
+        if route_key.as_str() == hourwing_router::RESERVED_PLATFORM_KEY {
+            return Ok(ScopeId::PLATFORM);
+        }
+        // Fast path: already committed in state machine -> 0 Raft log entries!
+        if let Some(&sid) = self
+            .store
+            .catalog_snapshot()
+            .route_key_to_scope
+            .get(route_key.as_str())
+        {
+            return Ok(ScopeId(sid));
+        }
+
+        match self.propose(CpRequest::EnsureRouteKey {
+            route_key: route_key.as_str().to_owned(),
+            shared_k,
+        })? {
+            CpResponse::ScopeAllocated { scope_id, .. } => Ok(ScopeId(scope_id)),
+            other => Err(ControlPlaneError::Internal(format!(
+                "unexpected EnsureRouteKey response: {other:?}"
+            ))),
+        }
+    }
+}
+
+impl ControlPlaneService for OpenRaftVoterHandle {
+    fn routing_snapshot(
+        &self,
+        now_mono: MonoInstant,
+    ) -> Result<Arc<RoutingTableSnapshot>, ControlPlaneError> {
+        let (catalog, overlay) = self.routing_state(now_mono)?;
+        Ok(Arc::new(catalog.build_routing_snapshot(&overlay)?))
+    }
+
+    fn ensure_route_key(&self, route_key: &RouteKey) -> Result<ScopeId, ControlPlaneError> {
+        self.ensure_route_key_with_k(route_key, None)
+    }
+
+    fn set_node_membership(
+        &self,
+        node_id: NodeId,
+        healthy: bool,
+    ) -> Result<u64, ControlPlaneError> {
+        match self.propose(CpRequest::SetNodeMembership {
+            node_id: node_id.0,
+            healthy,
+        })? {
+            CpResponse::CatalogVersion(v) => Ok(v),
+            other => Err(ControlPlaneError::Internal(format!(
+                "unexpected SetNodeMembership response: {other:?}"
+            ))),
+        }
+    }
+
+    fn set_scope_quota(
+        &self,
+        scope_id: ScopeId,
+        limits: QuotaLimits,
+    ) -> Result<u64, ControlPlaneError> {
+        match self.propose(CpRequest::SetScopeQuota {
+            scope_id: scope_id.0,
+            limits: limits.into(),
+        })? {
+            CpResponse::CatalogVersion(v) => Ok(v),
+            other => Err(ControlPlaneError::Internal(format!(
+                "unexpected SetScopeQuota response: {other:?}"
+            ))),
+        }
+    }
+
+    fn promote_scope_to_dedicated(
+        &self,
+        scope_id: ScopeId,
+        dedicated_group: ScopeGroupId,
+        switch_ts_ms: i64,
+        dedicated_tablets: Vec<InitialTabletSpec>,
+    ) -> Result<u64, ControlPlaneError> {
+        let ser_specs = dedicated_tablets.iter().map(SerTabletSpec::from).collect();
+        match self.propose(CpRequest::PromoteScopeToDedicated {
+            scope_id: scope_id.0,
+            dedicated_group: dedicated_group.0,
+            switch_ts_ms,
+            dedicated_tablets: ser_specs,
+        })? {
+            CpResponse::CatalogVersion(v) => Ok(v),
+            other => Err(ControlPlaneError::Internal(format!(
+                "unexpected PromoteScopeToDedicated response: {other:?}"
+            ))),
+        }
+    }
+
+    fn record_coverage_milestone(
+        &self,
+        milestone: CoverageMilestone,
+    ) -> Result<u64, ControlPlaneError> {
+        match self.propose(CpRequest::RecordCoverageMilestone(
+            SerCoverageMilestone::from_contract(None, &milestone),
+        ))? {
+            CpResponse::CatalogVersion(v) => Ok(v),
+            other => Err(ControlPlaneError::Internal(format!(
+                "unexpected RecordCoverageMilestone response: {other:?}"
+            ))),
+        }
+    }
+
+    fn process_heartbeat_in_memory(
+        &self,
+        node_id: NodeId,
+        _sent_mono: MonoInstant,
+        received_mono: MonoInstant,
+        committed_watermarks: &[(ScopeGroupId, TabletId, u64)],
+    ) -> Result<HeartbeatLeaseGrant, ControlPlaneError> {
+        let metrics = self.raft.metrics().borrow().clone();
+        if metrics.state != ServerState::Leader {
+            return Err(ControlPlaneError::NotLeader {
+                leader_hint: metrics.current_leader.map(NodeId),
+            });
+        }
+
+        let (quorum_valid, term, silence) = self.refresh_quorum_contact(received_mono);
+        let quorum_valid = quorum_valid
+            && (!matches!(self.quorum_source, QuorumSource::Socket(_)) || silence == 0);
+        let mut vol = self.volatile.lock();
+        let catalog = self.store.catalog_snapshot();
+        vol.generation = vol.generation.wrapping_add(1);
+        let quorum_valid = quorum_valid && vol.observed_leader_term == term;
+        vol.heartbeat_seen_mono
+            .entry(node_id)
+            .and_modify(|seen| *seen = (*seen).max(received_mono))
+            .or_insert(received_mono);
+        for &(sg, tid, seq) in committed_watermarks {
+            let e = vol.watermarks.entry((sg, tid, node_id)).or_insert(0);
+            if seq > *e {
+                *e = seq;
+            }
+        }
+
+        let mut granted_tablets = Vec::new();
+        let node_healthy = catalog
+            .storage_nodes
+            .get(&node_id.0)
+            .copied()
+            .unwrap_or(true);
+        if quorum_valid && node_healthy {
+            for t in catalog.tablets.values() {
+                if t.primary == node_id.0 && t.epoch == t.allocated_epoch {
+                    let sg = ScopeGroupId(t.scope_group);
+                    let tid = TabletId(t.tablet_id);
+                    let ep = Epoch(t.epoch);
+                    if vol.renew_primary_lease(tid, node_id, ep, received_mono) {
+                        granted_tablets.push((sg, tid, ep));
+                    }
+                }
+            }
+        }
+
+        let granted_local_lease_ns = if quorum_valid && node_healthy {
+            self.lease_timing.effective_local_lease_ns()
+        } else {
+            0
+        };
+
+        Ok(HeartbeatLeaseGrant {
+            leader_node: self.voter_id,
+            raft_term: term,
+            leader_quorum_valid: quorum_valid && node_healthy,
+            granted_local_lease_ns,
+            granted_tablets,
+        })
+    }
+
+    fn confirm_lease_revoked(
+        &self,
+        node_id: NodeId,
+        tablet_id: TabletId,
+        epoch: Epoch,
+        at_mono: MonoInstant,
+    ) -> Result<(), ControlPlaneError> {
+        let metrics = self.raft.metrics().borrow().clone();
+        if metrics.state != ServerState::Leader {
+            return Err(ControlPlaneError::NotLeader {
+                leader_hint: metrics.current_leader.map(NodeId),
+            });
+        }
+        let mut vol = self.volatile.lock();
+        vol.generation = vol.generation.wrapping_add(1);
+        vol.primary_leases
+            .entry(tablet_id)
+            .and_modify(|e| {
+                if e.holder == node_id && e.epoch <= epoch {
+                    e.revoked_at_mono = Some(at_mono);
+                }
+            })
+            .or_insert(PrimaryLeaseEntry {
+                holder: node_id,
+                epoch,
+                last_grant_mono: MonoInstant::ZERO,
+                revoked_at_mono: Some(at_mono),
+            });
+        Ok(())
+    }
+
+    fn committed_raft_mutation_count(&self) -> u64 {
+        self.store.committed_mutation_count()
+    }
+}
+
+// ===========================================================================
+// 3-Voter `OpenRaftCluster` & Leader-Routing `OpenRaftControlPlane` Facade
+// ===========================================================================
+
+/// Embedded 3-voter `openraft` consensus cluster (`NodeId(1)`, `NodeId(2)`, `NodeId(3)`).
+pub struct OpenRaftCluster {
+    voter_ids: Vec<NodeId>,
+    voters: BTreeMap<NodeId, OpenRaftVoterHandle>,
+    hub: InMemoryRaftNetworkHub,
+    executor: Arc<DedicatedRaftExecutor>,
+}
+
+impl OpenRaftCluster {
+    /// Bootstraps a 3-voter `openraft` cluster with per-voter injected [`Clock`]s and optional
+    /// genesis tablet placements.
+    pub fn bootstrap_three_voter(
+        config: OpenRaftClusterConfig,
+        clocks: BTreeMap<NodeId, Arc<dyn Clock>>,
+        storage_nodes: &[NodeId],
+        shared_shuffle_k: u16,
+        initial_tablets: &[InitialTabletSpec],
+    ) -> Result<Arc<Self>, ControlPlaneError> {
+        config
+            .lease_timing
+            .validate()
+            .map_err(|e| ControlPlaneError::InvalidMutation(e.to_string()))?;
+
+        let executor = Arc::new(DedicatedRaftExecutor::new()?);
+        let hub = InMemoryRaftNetworkHub::new();
+        let raw_voters = vec![1u64, 2u64, 3u64];
+
+        let raft_cfg = Config {
+            cluster_name: "hourwing-cp".to_string(),
+            heartbeat_interval: config.raft_heartbeat_interval_ms,
+            election_timeout_min: config.raft_election_timeout_min_ms,
+            election_timeout_max: config.raft_election_timeout_max_ms,
+            max_in_snapshot_log_to_keep: config.max_in_snapshot_log_to_keep,
+            replication_lag_threshold: config.replication_lag_threshold,
+            purge_batch_size: 1,
+            ..Config::default()
+        };
+        let validated_cfg = Arc::new(
+            raft_cfg
+                .validate()
+                .map_err(|e| ControlPlaneError::InvalidMutation(e.to_string()))?,
+        );
+
+        let mut stores_map = BTreeMap::new();
+        for &vid in &raw_voters {
+            stores_map.insert(vid, CpRaftStore::new());
+        }
+        let all_stores = Arc::new(stores_map);
+
+        let hub_clone = hub.clone();
+        let all_stores_clone = Arc::clone(&all_stores);
+        let cfg_clone = Arc::clone(&validated_cfg);
+        let raw_voters_clone = raw_voters.clone();
+
+        let rafts: BTreeMap<u64, Raft<CpTypeConfig>> = executor.run_sync(async move {
+            let mut created = BTreeMap::new();
+            for &vid in &raw_voters_clone {
+                let Some(store) = all_stores_clone.get(&vid).cloned() else {
+                    return Err(ControlPlaneError::Internal("missing CpRaftStore".into()));
+                };
+                let (log_store, sm_store) = Adaptor::new(store);
+                let net = InMemoryRaftNodeNetwork {
+                    from: vid,
+                    hub: hub_clone.clone(),
+                };
+                let raft = Raft::new(vid, Arc::clone(&cfg_clone), net, log_store, sm_store)
+                    .await
+                    .map_err(|e: Fatal<u64>| ControlPlaneError::Internal(e.to_string()))?;
+                hub_clone.register_peer(vid, raft.clone());
+                created.insert(vid, raft);
+            }
+
+            let mut init_members = BTreeMap::new();
+            for &vid in &raw_voters_clone {
+                init_members.insert(
+                    vid,
+                    BasicNode {
+                        addr: format!("inmem://cp-voter-{vid}"),
+                    },
+                );
+            }
+            if let Some(r1) = created.get(&1) {
+                r1.initialize(init_members)
+                    .await
+                    .map_err(|e| ControlPlaneError::Internal(format!("raft initialize: {e}")))?;
+            }
+
+            // Wait for initial Leader election and replication across all 3 voters.
+            let mut elected_leader = None;
+            for _ in 0..120 {
+                for (&vid, r) in &created {
+                    if r.metrics().borrow().state == ServerState::Leader {
+                        elected_leader = Some(vid);
+                        break;
+                    }
+                }
+                if elected_leader.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            if elected_leader.is_none() {
+                return Err(ControlPlaneError::QuorumUnavailable(
+                    "initial 3-voter openraft election did not converge".into(),
+                ));
+            }
+            Ok(created)
+        })??;
+
+        let mut voters = BTreeMap::new();
+        let mut voter_ids = Vec::new();
+        for &vid in &raw_voters {
+            let nid = NodeId(vid);
+            voter_ids.push(nid);
+            let clock = clocks
+                .get(&nid)
+                .cloned()
+                .unwrap_or_else(|| Arc::new(SimClock::new(1_000_000_000)));
+            let Some(raft) = rafts.get(&vid).cloned() else {
+                return Err(ControlPlaneError::Internal("missing raft instance".into()));
+            };
+            let Some(store) = all_stores.get(&vid).cloned() else {
+                return Err(ControlPlaneError::Internal("missing store instance".into()));
+            };
+            voters.insert(
+                nid,
+                OpenRaftVoterHandle {
+                    voter_id: nid,
+                    all_voters: raw_voters.clone(),
+                    raft,
+                    store,
+                    quorum_source: QuorumSource::Simulation {
+                        stores: Arc::clone(&all_stores),
+                        hub: hub.clone(),
+                    },
+                    clock,
+                    lease_timing: config.lease_timing,
+                    quorum_lease_window_ns: config.lease_timing.t_election_timeout_ns,
+                    volatile: Arc::new(Mutex::new(LeaderVolatileMemory::new())),
+                    executor: Arc::clone(&executor),
+                },
+            );
+        }
+
+        let cluster = Arc::new(Self {
+            voter_ids,
+            voters,
+            hub,
+            executor,
+        });
+
+        if !storage_nodes.is_empty() || !initial_tablets.is_empty() {
+            let leader = cluster.wait_for_leader(Duration::from_secs(3))?;
+            let _ = leader.propose(CpRequest::BootstrapCluster {
+                storage_nodes: storage_nodes.iter().map(|n| n.0).collect(),
+                shared_shuffle_k,
+                initial_tablets: initial_tablets.iter().map(SerTabletSpec::from).collect(),
+            })?;
+            cluster.wait_for_log_convergence(Duration::from_secs(3))?;
+        }
+
+        Ok(cluster)
+    }
+
+    /// Convenience constructor using a shared [`SimClock`] across all 3 `openraft` voters.
+    pub fn bootstrap_with_sim_clock(
+        clock: Arc<SimClock>,
+        storage_nodes: &[NodeId],
+        shared_shuffle_k: u16,
+        initial_tablets: &[InitialTabletSpec],
+    ) -> Result<Arc<Self>, ControlPlaneError> {
+        let mut clocks: BTreeMap<NodeId, Arc<dyn Clock>> = BTreeMap::new();
+        for vid in [NodeId(1), NodeId(2), NodeId(3)] {
+            clocks.insert(vid, Arc::clone(&clock) as Arc<dyn Clock>);
+        }
+        Self::bootstrap_three_voter(
+            OpenRaftClusterConfig::default(),
+            clocks,
+            storage_nodes,
+            shared_shuffle_k,
+            initial_tablets,
+        )
+    }
+
+    #[inline]
+    pub fn voter_ids(&self) -> &[NodeId] {
+        &self.voter_ids
+    }
+
+    #[inline]
+    pub fn network_hub(&self) -> &InMemoryRaftNetworkHub {
+        &self.hub
+    }
+
+    pub fn voter(&self, node_id: NodeId) -> Result<&OpenRaftVoterHandle, ControlPlaneError> {
+        self.voters.get(&node_id).ok_or_else(|| {
+            ControlPlaneError::InvalidMutation(format!("unknown CP voter {node_id:?}"))
+        })
+    }
+
+    /// Returns the currently active `openraft` Leader among non-isolated voters, if any.
+    pub fn current_leader_handle(&self) -> Option<OpenRaftVoterHandle> {
+        let mut best: Option<(u64, OpenRaftVoterHandle)> = None;
+        for handle in self.voters.values() {
+            let m = handle.raft_metrics();
+            if m.state == ServerState::Leader {
+                let connected_peers = self
+                    .voter_ids
+                    .iter()
+                    .filter(|&&other| {
+                        !self.hub.is_link_blocked(handle.voter_id.0, other.0)
+                            && !self.hub.is_link_blocked(other.0, handle.voter_id.0)
+                    })
+                    .count();
+                if connected_peers >= 2
+                    && best
+                        .as_ref()
+                        .is_none_or(|(prev_t, _)| m.current_term > *prev_t)
+                {
+                    best = Some((m.current_term, handle.clone()));
+                }
+            }
+        }
+        best.map(|(_, h)| h)
+    }
+
+    /// Waits up to `timeout` for a majority-connected `openraft` Leader to be elected.
+    pub fn wait_for_leader(
+        &self,
+        timeout: Duration,
+    ) -> Result<OpenRaftVoterHandle, ControlPlaneError> {
+        let voters: Vec<OpenRaftVoterHandle> = self.voters.values().cloned().collect();
+        let hub = self.hub.clone();
+        self.executor.run_sync(async move {
+            let deadline = tokio::time::Instant::now() + timeout;
+            loop {
+                let mut best: Option<(u64, OpenRaftVoterHandle)> = None;
+                for h in &voters {
+                    let m = h.raft_metrics();
+                    if m.state == ServerState::Leader {
+                        let connected = voters
+                            .iter()
+                            .filter(|o| {
+                                !hub.is_link_blocked(h.voter_id.0, o.voter_id.0)
+                                    && !hub.is_link_blocked(o.voter_id.0, h.voter_id.0)
+                            })
+                            .count();
+                        if connected >= 2
+                            && best
+                                .as_ref()
+                                .is_none_or(|(prev_t, _)| m.current_term > *prev_t)
+                        {
+                            best = Some((m.current_term, h.clone()));
+                        }
+                    }
+                }
+                if let Some((_, leader)) = best {
+                    let now = leader.clock.now();
+                    let _ = leader.refresh_quorum_contact(now);
+                    return Ok(leader);
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(ControlPlaneError::QuorumUnavailable(
+                        "timed out waiting for majority-connected openraft leader".into(),
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })?
+    }
+
+    /// Triggers an immediate election on `candidate` and waits for a new Leader in `term > prev_term`.
+    pub fn trigger_election_on(&self, candidate: NodeId) -> Result<(), ControlPlaneError> {
+        let h = self.voter(candidate)?.clone();
+        self.executor.run_sync(async move {
+            h.raft
+                .trigger()
+                .elect()
+                .await
+                .map_err(|e| ControlPlaneError::Internal(e.to_string()))
+        })?
+    }
+
+    /// Waits until all reachable (non-isolated) voters have applied the current Leader's `last_log_index`.
+    pub fn wait_for_log_convergence(&self, timeout: Duration) -> Result<(), ControlPlaneError> {
+        let leader = self.wait_for_leader(timeout)?;
+        let target_idx = leader.raft_metrics().last_log_index;
+        let voters: Vec<OpenRaftVoterHandle> = self.voters.values().cloned().collect();
+        let hub = self.hub.clone();
+        let leader_id = leader.voter_id.0;
+
+        self.executor.run_sync(async move {
+            let deadline = tokio::time::Instant::now() + timeout;
+            loop {
+                let all_caught_up = voters.iter().all(|v| {
+                    if hub.is_link_blocked(leader_id, v.voter_id.0)
+                        || hub.is_link_blocked(v.voter_id.0, leader_id)
+                    {
+                        return true;
+                    }
+                    v.raft_metrics().last_applied.map(|l| l.index) >= target_idx
+                });
+                if all_caught_up {
+                    return Ok(());
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(ControlPlaneError::QuorumUnavailable(
+                        "timed out waiting for openraft follower log/snapshot convergence".into(),
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })?
+    }
+
+    /// Cleanly shuts down all 3 `openraft` voter tasks.
+    pub fn shutdown(&self) -> Result<(), ControlPlaneError> {
+        let rafts: Vec<Raft<CpTypeConfig>> = self.voters.values().map(|v| v.raft.clone()).collect();
+        self.executor.run_sync(async move {
+            for r in rafts {
+                let _ = r.shutdown().await;
+            }
+            Ok(())
+        })?
+    }
+}
+
+/// High-level cluster [`ControlPlaneService`] facade automatically routing calls to the active
+/// majority-connected `openraft` Leader across elections.
+#[derive(Clone)]
+pub struct OpenRaftControlPlane {
+    cluster: Arc<OpenRaftCluster>,
+}
+
+impl OpenRaftControlPlane {
+    pub fn new(cluster: Arc<OpenRaftCluster>) -> Self {
+        Self { cluster }
+    }
+
+    /// Bootstraps a self-contained 3-voter `OpenRaftControlPlane` ready for `StatelessRouter` and `runtime`.
+    pub fn bootstrap_default(
+        clock: Arc<dyn Clock>,
+        storage_nodes: &[NodeId],
+        shared_shuffle_k: u16,
+        initial_tablets: &[InitialTabletSpec],
+    ) -> Result<Self, ControlPlaneError> {
+        let mut clocks = BTreeMap::new();
+        for vid in [NodeId(1), NodeId(2), NodeId(3)] {
+            clocks.insert(vid, Arc::clone(&clock));
+        }
+        let cluster = OpenRaftCluster::bootstrap_three_voter(
+            OpenRaftClusterConfig::default(),
+            clocks,
+            storage_nodes,
+            shared_shuffle_k,
+            initial_tablets,
+        )?;
+        Ok(Self { cluster })
+    }
+
+    #[inline]
+    pub fn cluster(&self) -> &Arc<OpenRaftCluster> {
+        &self.cluster
+    }
+
+    pub fn active_leader(&self) -> Result<OpenRaftVoterHandle, ControlPlaneError> {
+        self.cluster
+            .current_leader_handle()
+            .or_else(|| {
+                self.cluster
+                    .wait_for_leader(Duration::from_millis(800))
+                    .ok()
+            })
+            .ok_or_else(|| {
+                ControlPlaneError::QuorumUnavailable("no active openraft leader available".into())
+            })
+    }
+
+    pub fn check_active_primary_for_write(
+        &self,
+        node_id: NodeId,
+        scope_group: ScopeGroupId,
+        tablet_id: TabletId,
+        epoch: Epoch,
+        now_mono: MonoInstant,
+    ) -> Option<bool> {
+        let leader = self.cluster.current_leader_handle()?;
+        leader.check_active_primary_for_write(node_id, scope_group, tablet_id, epoch, now_mono)
+    }
+
+    pub fn verify_active_primary_for_write(
+        &self,
+        node_id: NodeId,
+        scope_group: ScopeGroupId,
+        tablet_id: TabletId,
+        epoch: Epoch,
+        now_mono: MonoInstant,
+    ) -> bool {
+        self.active_leader().is_ok_and(|leader| {
+            leader.verify_active_primary_for_write(node_id, scope_group, tablet_id, epoch, now_mono)
+        })
+    }
+
+    pub fn scope_quotas(&self) -> Result<BTreeMap<ScopeId, QuotaLimits>, ControlPlaneError> {
+        Ok(self.active_leader()?.scope_quotas())
+    }
+}
+
+impl ControlPlaneService for OpenRaftControlPlane {
+    fn routing_snapshot(
+        &self,
+        now_mono: MonoInstant,
+    ) -> Result<Arc<RoutingTableSnapshot>, ControlPlaneError> {
+        self.active_leader()?.routing_snapshot(now_mono)
+    }
+
+    fn ensure_route_key(&self, route_key: &RouteKey) -> Result<ScopeId, ControlPlaneError> {
+        self.active_leader()?.ensure_route_key(route_key)
+    }
+
+    fn set_node_membership(
+        &self,
+        node_id: NodeId,
+        healthy: bool,
+    ) -> Result<u64, ControlPlaneError> {
+        self.active_leader()?.set_node_membership(node_id, healthy)
+    }
+
+    fn set_scope_quota(
+        &self,
+        scope_id: ScopeId,
+        limits: QuotaLimits,
+    ) -> Result<u64, ControlPlaneError> {
+        self.active_leader()?.set_scope_quota(scope_id, limits)
+    }
+
+    fn promote_scope_to_dedicated(
+        &self,
+        scope_id: ScopeId,
+        dedicated_group: ScopeGroupId,
+        switch_ts_ms: i64,
+        dedicated_tablets: Vec<InitialTabletSpec>,
+    ) -> Result<u64, ControlPlaneError> {
+        self.active_leader()?.promote_scope_to_dedicated(
+            scope_id,
+            dedicated_group,
+            switch_ts_ms,
+            dedicated_tablets,
+        )
+    }
+
+    fn record_coverage_milestone(
+        &self,
+        milestone: CoverageMilestone,
+    ) -> Result<u64, ControlPlaneError> {
+        self.active_leader()?.record_coverage_milestone(milestone)
+    }
+
+    fn process_heartbeat_in_memory(
+        &self,
+        node_id: NodeId,
+        sent_mono: MonoInstant,
+        received_mono: MonoInstant,
+        committed_watermarks: &[(ScopeGroupId, TabletId, u64)],
+    ) -> Result<HeartbeatLeaseGrant, ControlPlaneError> {
+        self.active_leader()?.process_heartbeat_in_memory(
+            node_id,
+            sent_mono,
+            received_mono,
+            committed_watermarks,
+        )
+    }
+
+    fn confirm_lease_revoked(
+        &self,
+        node_id: NodeId,
+        tablet_id: TabletId,
+        epoch: Epoch,
+        at_mono: MonoInstant,
+    ) -> Result<(), ControlPlaneError> {
+        self.active_leader()?
+            .confirm_lease_revoked(node_id, tablet_id, epoch, at_mono)
+    }
+
+    fn committed_raft_mutation_count(&self) -> u64 {
+        self.active_leader()
+            .map_or(0, |l| l.committed_raft_mutation_count())
+    }
+}

@@ -1,0 +1,19 @@
+{
+  "status": "passed",
+  "stage": "complete",
+  "passed": [
+    "prepare",
+    "old-slot-false-green",
+    "historical_sample_preserves_the_original_gids",
+    "same_slot_different_local_id_is_not_an_exact_cold_return",
+    "default-services",
+    "default-probe-build",
+    "default-probe-run",
+    "no-default-services",
+    "no-default-probe-build",
+    "no-default-probe-run",
+    "fmt",
+    "clippy-no-default",
+    "workspace-check"
+  ]
+}

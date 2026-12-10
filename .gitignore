@@ -1,0 +1,55 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+
+# Rust
+target/
+**/*.rs.bk
+
+# Go (bench tooling)
+bench/**/bin/
+
+# Scratch and editor files
+*.tmp
+*.swp
+*.log
+.DS_Store
+.idea/
+.vscode/
+
+# Local secrets and state; never commit these
+.env
+.env.*
+*.pem
+*.key
+*.crt
+*.csr
+*.p12
+*.pfx
+*.secret
+*.hex
+!deploy/docker-compose/config/dev-peer-secret.hex
+tenant-tokens.json
+cluster.local.json
+*.local.json
+*.local.*
+id_rsa*
+id_ed25519*
+.hourwing/
+.cardinaldb/
+
+# Large benchmark data and raw run artifacts stay on cloud machines or local scratch
+bench/data/
+bench/runs/*/raw/
+*.tar.gz
+*.zst
+
+# AI assistant & local operator state
+.claude/
+CLAUDE.local.md
+AGENTS.local.md
+
+# tool caches and downloaded binaries
+.cache/
+vendor/

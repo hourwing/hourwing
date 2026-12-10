@@ -1,0 +1,156 @@
+{
+  "revision": "e2e28adeee2c5883d000fc82aca6008cfbf7e96d",
+  "groups": {
+    "label_matchers_and_empty_labels": [
+      ["selectors", 19, "rate(http_requests_total{group=~\"pro.*\"}[1m])"],
+      ["selectors", 45, "http_requests_total{foo!=\"bar\"}"],
+      ["selectors", 57, "http_requests_total{foo!~\"bar\", job=\"api-server\"}"],
+      ["selectors", 63, "http_requests_total{foo!~\"bar\", job=\"api-server\", instance=\"1\", x!=\"y\", z=\"\", group!=\"\"}"],
+      ["selectors", 166, "{job=~\".+-server\", job!~\"api-.+\"}"],
+      ["selectors", 188, "http_requests_total{group=\"production\",job=~\"api-.+\"}"]
+    ],
+    "arithmetic_and_vector_matching": [
+      ["literals", 10, "1+1"],
+      ["literals", 13, "1-1"],
+      ["literals", 16, "1 - -1"],
+      ["operators", 42, "2/-2^---1*3+2"],
+      ["operators", 57, "SUM(http_requests_total) BY (job) % 3"],
+      ["operators", 89, "SUM(http_requests_total) BY (job) / 0"],
+      ["operators", 99, "0 * http_requests_total{group=\"canary\", instance=\"0\", job=\"api-server\"} / 0"],
+      ["operators", 150, "(http_requests_total{group=\"canary\"} + 1) and on(instance, job) http_requests_total{instance=\"0\", group=\"production\"}"],
+      ["operators", 166, "http_requests_total{group=\"canary\"} or http_requests_total{group=\"production\"}"],
+      ["operators", 208, "http_requests_total{group=\"canary\"} unless on(job) http_requests_total{instance=\"0\"}"],
+      ["operators", 214, "http_requests_total{group=\"canary\"} / on(instance,job) http_requests_total{group=\"production\"}"],
+      ["operators", 226, "http_requests_total{group=\"canary\"} / ignoring(group) http_requests_total{group=\"production\"}"],
+      ["operators", 270, "SUM(http_requests_total) BY (job) == bool 1000"],
+      ["operators", 361, "node_role * on (instance) group_right (role) node_var"],
+      ["operators", 364, "node_var * on (instance) group_left (role) node_role"],
+      ["operators", 367, "node_var * ignoring (role) group_left (role) node_role"]
+    ],
+    "grouping_topk_and_ordering": [
+      ["aggregators", 16, "SUM BY (group) (http_requests{job=\"api-server\"})"],
+      ["aggregators", 30, "avg by (group) (http_requests{job=\"api-server\"})"],
+      ["aggregators", 35, "count by (group) (http_requests{job=\"api-server\"})"],
+      ["aggregators", 40, "sum without (instance) (http_requests{job=\"api-server\"})"],
+      ["aggregators", 77, "sum(sum by (group) (http_requests{job=\"api-server\"})) by (job)"],
+      ["aggregators", 287, "topk(3, http_requests)"],
+      ["aggregators", 304, "bottomk(3, http_requests)"],
+      ["aggregators", 315, "topk by (group) (1, http_requests)"],
+      ["aggregators", 422, "topk(NaN, non_existent)"],
+      ["functions", 738, "sort(http_requests)"],
+      ["functions", 750, "sort_desc(http_requests)"],
+      ["range_queries", 109, "sort(series)"],
+      ["range_queries", 112, "sort_desc(series)"]
+    ],
+    "counter_rate_increase_irate_and_resets": [
+      ["functions", 122, "increase(http_requests_total[50m])"],
+      ["functions", 161, "rate(testcounter_reset_middle_total[50m])"],
+      ["functions", 165, "rate(testcounter_reset_end_total[5m])"],
+      ["functions", 167, "rate(testcounter_reset_end_total[6m])"],
+      ["functions", 178, "rate(calculate_rate_window_total[50m])"],
+      ["functions", 198, "rate(testcounter_zero_cutoff_total[20m])"],
+      ["functions", 230, "irate(http_requests_total[50m])"],
+      ["functions", 241, "irate(http_requests_nan[15m1s])"]
+    ],
+    "over_time_functions": [
+      ["functions", 1140, "sum_over_time(metric[2m])"],
+      ["functions", 1156, "avg_over_time(metric1[1m])"],
+      ["functions", 1537, "stdvar_over_time(metric[1m])"],
+      ["functions", 1540, "stddev_over_time(metric[1m])"],
+      ["functions", 1724, "quantile_over_time(0.5, data[2m])"],
+      ["functions", 1898, "min_over_time(data_sparse[2m])"],
+      ["functions", 1918, "max_over_time(data_sparse[2m])"],
+      ["functions", 1921, "last_over_time({__name__=~\"data(_histogram|_sparse|_empty)?\"}[2m])"],
+      ["functions", 1933, "first_over_time({__name__=~\"data(_histogram|_sparse|_empty)?\"}[2m])"],
+      ["functions", 2076, "absent_over_time(http_requests_total{handler=\"/foo\"}[5m])"],
+      ["functions", 2173, "present_over_time(http_requests_total[5m])"],
+      ["staleness", 24, "count_over_time(metric[1m])"]
+    ],
+    "offset_at_and_subqueries": [
+      ["selectors", 26, "rate(http_requests_total{instance!=\"3\"}[1m] offset 10000s)"],
+      ["selectors", 32, "rate(http_requests_total{instance!=\"3\"}[1m] offset -4000s)"],
+      ["selectors", 117, "metric1 offset 15m or metric2 offset 45m"],
+      ["at_modifier", 9, "metric @ 100"],
+      ["at_modifier", 21, "metric @ 100 offset 50s"],
+      ["at_modifier", 70, "metric_ms @ 1.234"],
+      ["at_modifier", 74, "sum_over_time(metric{job=\"1\"}[100s] @ 100)"],
+      ["at_modifier", 105, "sum_over_time(metric{job=\"1\"}[100s:1s] @ 100)"],
+      ["subquery", 5, "sum_over_time(metric_total[50s:10s])"],
+      ["subquery", 38, "avg_over_time(rate(http_requests_total[1m])[1m:1s])"],
+      ["subquery", 60, "sum_over_time(metric1_total[30s:10s] offset 10s)"],
+      ["subquery", 170, "quantile_over_time(time() / 1000, metric[20s:10s] @ 200)"],
+      ["subquery", 179, "quantile_over_time(time() / 1000, metric[20s:10s] @ start())"],
+      ["subquery", 182, "quantile_over_time(time() / 1000, metric[20s:10s] @ end())"]
+    ],
+    "stale_missing_and_window_boundaries": [
+      ["staleness", 5, "metric"],
+      ["staleness", 8, "metric"],
+      ["staleness", 10, "metric"],
+      ["staleness", 17, "metric"],
+      ["staleness", 20, "metric"],
+      ["staleness", 27, "count_over_time(metric[1s])"],
+      ["staleness", 30, "count_over_time(metric[1s])"],
+      ["staleness", 32, "count_over_time(metric[10s])"],
+      ["staleness", 34, "count_over_time(metric[20s])"],
+      ["staleness", 55, "metric"],
+      ["staleness", 58, "metric"],
+      ["functions", 1253, "sum_over_time(metric[1000ms])"],
+      ["functions", 1256, "sum_over_time(metric[1001ms])"],
+      ["range_queries", 5, "sum_over_time(bar[30s])"],
+      ["range_queries", 23, "sum_over_time(bar[30s])"],
+      ["range_queries", 41, "metric"],
+      ["range_queries", 50, "metric"],
+      ["range_queries", 80, "some_metric[1m]"],
+      ["range_queries", 93, "some_metric[2m]"],
+      ["range_queries", 99, "some_metric_with_stale_marker[3m]"]
+    ],
+    "instant_range_and_string_results": [
+      ["literals", 1, "12.34e6"],
+      ["literals", 64, "\"Foo\""],
+      ["range_queries", 41, "metric"],
+      ["range_queries", 70, "requests * 2"],
+      ["range_queries", 80, "some_metric[1m]"],
+      ["range_queries", 103, "some_nonexistent_metric[1m]"]
+    ],
+    "label_transforms_and_linear_regression": [
+      ["functions", 374, "deriv(http_requests_total{group=\"canary\", instance=\"1\", job=\"app-server\"}[50m])"],
+      ["functions", 421, "predict_linear(testcounter_reset_middle_total[50m], 1h)"],
+      ["functions", 477, "label_replace(testmetric, \"dst\", \"destination-value-$1\", \"src\", \"source-value-(.*)\")"],
+      ["functions", 562, "label_join(testmetric, \"dst\", \"-\", \"src\", \"src1\", \"src2\")"]
+    ],
+    "classic_histogram_quantile_and_fraction": [
+      ["histograms", 119, "histogram_fraction(0, 4, testhistogram2_bucket)"],
+      ["histograms", 615, "histogram_quantile(0.5, testhistogram3_bucket)"],
+      ["histograms", 818, "histogram_quantile(0.5, rate(testhistogram_bucket[10m]))"],
+      ["histograms", 890, "histogram_quantile(0.3, sum(rate(request_duration_seconds_bucket[10m])) by (le))"],
+      ["histograms", 1068, "histogram_quantile(0.5, nonmonotonic_bucket)"]
+    ],
+    "native_exponential_histogram_functions": [
+      ["native_histograms", 37, "histogram_count(single_histogram)"],
+      ["native_histograms", 41, "histogram_sum(single_histogram)"],
+      ["native_histograms", 45, "histogram_avg(single_histogram)"],
+      ["native_histograms", 49, "histogram_fraction(1, 2, single_histogram)"],
+      ["native_histograms", 61, "histogram_quantile(0.5, single_histogram)"],
+      ["native_histograms", 135, "incr_histogram"],
+      ["native_histograms", 156, "rate(incr_histogram[10m])"],
+      ["native_histograms", 162, "histogram_quantile(0.5, rate(incr_histogram[10m]))"],
+      ["native_histograms", 310, "rate(histogram_rate[45s])"],
+      ["native_histograms", 332, "histogram_stddev(histogram_stddev_stdvar_1)"],
+      ["native_histograms", 335, "histogram_stdvar(histogram_stddev_stdvar_1)"]
+    ],
+    "native_custom_histogram_functions": [
+      ["native_histograms", 1080, "histogram_fraction(5, 10, custom_buckets_histogram)"],
+      ["native_histograms", 1083, "histogram_quantile(0.5, custom_buckets_histogram)"],
+      ["native_histograms", 1086, "sum(custom_buckets_histogram)"],
+      ["histograms", 115, "histogram_fraction(0, 4, testhistogram2)"],
+      ["histograms", 610, "histogram_quantile(0.5, testhistogram3)"],
+      ["histograms", 813, "histogram_quantile(0.5, rate(testhistogram[10m]))"]
+    ],
+    "mixed_samples_and_diagnostics": [
+      ["functions", 1520, "stddev_over_time(metric_histogram{type=\"mix\"}[2m])"],
+      ["functions", 1709, "quantile_over_time(0.5, data_histogram{test=\"mix samples\"}[2m])"],
+      ["histograms", 1068, "histogram_quantile(0.5, nonmonotonic_bucket)"],
+      ["range_queries", 109, "sort(series)"]
+    ]
+  }
+}

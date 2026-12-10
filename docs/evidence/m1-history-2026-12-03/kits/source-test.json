@@ -1,0 +1,16 @@
+{
+  "before": {
+    "exit": 1,
+    "source_sha256": "70f80634fa5356402a5f0d1c1c8b8a37c322730a57f242d751a305e3263f8f77",
+    "test_sha256": "764866ac3de5ff1197ae72758bd9328a284f781699f48b36dff7555bda3cee24",
+    "raw_log_sha256": "6181291fe03d90306e650677af5c7a6e260a5ebae732dd1713e6a707239095df",
+    "observed_extra_ignored_file": true
+  },
+  "product": {
+    "exit": 0,
+    "source_sha256": "e4aa0b00e5dec1fa14e6fda822143714d3139cef178aa5ab85f10c2b6dfae9cf",
+    "test_sha256": "764866ac3de5ff1197ae72758bd9328a284f781699f48b36dff7555bda3cee24",
+    "raw_log_sha256": "2061d903d234680bcc33edef9347809ab76f98cec9637f9765a5ae13486acbe9",
+    "observed_extra_ignored_file": false
+  }
+}

@@ -1,0 +1,84 @@
+{
+  "binary_role": "product-debug",
+  "binary_sha256": "6f76638860c4287941ff272167bdb898711d72ac4b4bec1e34c387f31ce53b23",
+  "key": "store-lock-child",
+  "observed": {
+    "init_exit": 0,
+    "same_empty_store": true,
+    "successful_inspections": 2
+  },
+  "plan_sha256": "b5e2476ba4903f2170415d1402e3c25a2bd94251460ba3886aac76df6be1424e",
+  "real_processes": [
+    {
+      "exit": 2,
+      "stderr_sha256": "21b8791ab3cb2697cb959f30eedf1651e351b4560ec764d498922c9934757617",
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "step": "help"
+    },
+    {
+      "exit": 0,
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stdout_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "step": "initialize"
+    },
+    {
+      "exit": 0,
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stdout_sha256": "ae7b41aa5615e6c6d7dd22c2e7cd2ed20b7762c5284a837fa5f03c93eb143d21",
+      "step": "inspect-first"
+    },
+    {
+      "exit": 0,
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stdout_sha256": "ae7b41aa5615e6c6d7dd22c2e7cd2ed20b7762c5284a837fa5f03c93eb143d21",
+      "step": "inspect-second"
+    }
+  ],
+  "receipt_checker_phases": {
+    "clean": {
+      "actual": {
+        "init_exit": 0,
+        "same_empty_store": true,
+        "successful_inspections": 2
+      },
+      "assertion": "store-lock-child.normal_lifecycle",
+      "exit": 0,
+      "expected": {
+        "init_exit": 0,
+        "same_empty_store": true,
+        "successful_inspections": 2
+      }
+    },
+    "negative": {
+      "actual": {
+        "init_exit": 0,
+        "same_empty_store": true,
+        "successful_inspections": 1
+      },
+      "assertion": "store-lock-child.normal_lifecycle",
+      "exit": 1,
+      "expected": {
+        "init_exit": 0,
+        "same_empty_store": true,
+        "successful_inspections": 2
+      }
+    },
+    "restored": {
+      "actual": {
+        "init_exit": 0,
+        "same_empty_store": true,
+        "successful_inspections": 2
+      },
+      "assertion": "store-lock-child.normal_lifecycle",
+      "exit": 0,
+      "expected": {
+        "init_exit": 0,
+        "same_empty_store": true,
+        "successful_inspections": 2
+      }
+    }
+  },
+  "row": 104,
+  "scope": "两个顺序启动的真实子进程分别打开和关闭同一份已合法初始化的空盘，比较结构化读回。使用既有离线分片接口，父进程不持产品锁。继承 guard 的行为只引用历史证据。",
+  "supplied_build_ref": "b22440bd85f5fc88ebd2dd60573f819ab207315e"
+}

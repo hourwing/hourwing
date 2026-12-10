@@ -1,0 +1,171 @@
+{
+  "base": "d453535241252d7561e42b41a936ea6933325752",
+  "matrix_sha256": "c5a56f2f64a41c87a4c75e5c723a1afc54ac1b6c22ba8215cd1115462605b2c5",
+  "steps": {
+    "reclaim": {
+      "argv": [
+        "cargo",
+        "test",
+        "--release",
+        "--locked",
+        "-p",
+        "hourwing-cluster",
+        "--test",
+        "g6_seed_matrix",
+        "g6_reclaim_selection_reflects_the_disk_state_in_v2",
+        "--",
+        "--exact",
+        "--nocapture"
+      ],
+      "exit": 0,
+      "log_sha256": "dfdf68dbb02ee34c4c00cd4a2f48077ee49198159aecb9a335302061d4b1335c",
+      "missing": []
+    },
+    "v2-official": {
+      "argv": [
+        "cargo",
+        "test",
+        "--release",
+        "--locked",
+        "-p",
+        "hourwing-cluster",
+        "--test",
+        "g6_seed_matrix",
+        "g6_three_node_seeded_fault_matrix",
+        "--",
+        "--exact",
+        "--nocapture"
+      ],
+      "exit": 0,
+      "log_sha256": "6282a787cbf02552fe82c1fff299962ee2e09c27855dff1a4b2bdf76161ee8eb",
+      "missing": [],
+      "receipt_sha256": "e038d5dd928b314742ee8d840aa2fe6f2f3e0c0c931e5b3856e5e99abc13ad29"
+    },
+    "v2-counts": {
+      "argv": [
+        "python3",
+        "-B",
+        "summarize_g6.py",
+        "--profile",
+        "v2",
+        "--start",
+        "0",
+        "--seeds",
+        "1000",
+        "--steps",
+        "20",
+        "v2.json"
+      ],
+      "exit": 0,
+      "log_sha256": "195f65f7dc5685dd0fbb17dd15fd9bef9a2086b253291caf0e59f344b6abe91e",
+      "missing": []
+    },
+    "v1-official": {
+      "argv": [
+        "cargo",
+        "test",
+        "--release",
+        "--locked",
+        "-p",
+        "hourwing-cluster",
+        "--test",
+        "g6_seed_matrix",
+        "g6_three_node_seeded_fault_matrix",
+        "--",
+        "--exact",
+        "--nocapture"
+      ],
+      "exit": 0,
+      "log_sha256": "4871a9b8460fa2011a71cf46850dd8eca6965de11f79ead633248ddd385507bd",
+      "missing": [],
+      "receipt_sha256": "326297804a8d64238db8174236e7700bcb5e02a2be623572cb5083b19fcd13b7"
+    },
+    "v1-counts": {
+      "argv": [
+        "python3",
+        "-B",
+        "summarize_g6.py",
+        "--profile",
+        "v1",
+        "--start",
+        "0",
+        "--seeds",
+        "1000",
+        "--steps",
+        "20",
+        "v1.json"
+      ],
+      "exit": 0,
+      "log_sha256": "80a68eb2ea96d004c424816f85d7367af53201fac1281f0489000b428fe02bcb",
+      "missing": []
+    },
+    "v1-bytes": {
+      "argv": [
+        "python3",
+        "-B",
+        "check_g6_v1_receipt.py",
+        "v1-402a625.json",
+        "v1.json"
+      ],
+      "exit": 0,
+      "log_sha256": "378ea612ec081b6422ac6abb377f791ab7745ffb49de7a3198d19a5721beb72a",
+      "missing": []
+    },
+    "review": {
+      "argv": [
+        "cargo",
+        "test",
+        "--release",
+        "--locked",
+        "-p",
+        "hourwing-cluster",
+        "--test",
+        "g6_review_regressions",
+        "--",
+        "--test-threads=1"
+      ],
+      "exit": 0,
+      "log_sha256": "52cb64119790fded93eb1ec9b7eccecda6cd8c3cc2a863eb4f634862e0cabf6f",
+      "missing": []
+    },
+    "fmt": {
+      "argv": [
+        "cargo",
+        "fmt",
+        "--all"
+      ],
+      "exit": 0,
+      "log_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "missing": []
+    },
+    "clippy": {
+      "argv": [
+        "cargo",
+        "clippy",
+        "--locked",
+        "--workspace",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings"
+      ],
+      "exit": 0,
+      "log_sha256": "57d047f664db413ddb8d47867f3fb147ac5a0a192b16052e21408f824a12ca20",
+      "missing": []
+    },
+    "workspace": {
+      "argv": [
+        "tools/check.sh"
+      ],
+      "exit": 0,
+      "log_sha256": "4030cde6733fbf4923a585d62a38f40fbfd9dfd6bc6846d0eae17238704d7140",
+      "missing": []
+    }
+  },
+  "workspace": {
+    "passed": 663,
+    "failed": 0,
+    "ignored": 6
+  },
+  "targets": 66
+}

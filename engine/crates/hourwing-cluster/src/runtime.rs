@@ -1,0 +1,6522 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Distributed multi-tablet PacificA + `PersistentTabletPool<RealFs>` + `StatelessRouter` runtime (M1-G6).
+
+mod metadata;
+pub(crate) mod product;
+mod read_selection;
+
+use self::read_selection::{MatcherEngine, ReadSelection};
+
+use crate::types::{
+    ControlPlaneError, ControlPlaneService, HeartbeatLeaseGrant, InitialTabletSpec, NodeRole,
+    SelfMonitoringConfig, SELF_MONITORING_ROUTE_KEY,
+};
+use hourwing_engine::labels::{MAX_LABELS, MAX_NAME_LEN, MAX_VALUE_LEN};
+use hourwing_engine::metric_metadata::{Catalog as MetadataCatalog, Updates as MetadataUpdates};
+#[cfg(test)]
+use hourwing_engine::query::parse_selector;
+use hourwing_engine::query::{parse_discovery_selector, Matcher as EngineMatcher, Op};
+use hourwing_engine::Error as EngineError;
+use hourwing_faultfs::RealFs;
+use hourwing_promql::aggregate::{format_float, format_float_with_exponent};
+use hourwing_promql::eval::{Evaluator, QueryRange};
+use hourwing_promql::parser::{self, Type as PromType};
+use hourwing_promql::plan::{plan_reads, StoragePlan};
+use hourwing_promql::pushdown::{
+    analyze_pushdown, execute_tablet_partial, try_merge_tablet_partials, InternedSeries,
+    InternedSeriesCursor, PushdownError, PushdownPlan as AstPushdownPlan, PushdownSpec, QueryGrid,
+    QueryMemoryBudget, SeriesLocalOperand, SeriesLocalRangeFn, SymbolDictionary, SymbolId,
+    TabletPartialBatch,
+};
+use hourwing_promql::{
+    sample_weight, Error as EvalError, Labels as PromLabels, MatchOp, Matcher as PromMatcher,
+    MemorySource, Sample as PromSample, SampleValue, Series as PromSeries, SeriesSource, Value,
+};
+use hourwing_remote::read::{
+    decode_request as decode_remote_read_request, LabelMatcher, MatchType, ReadError,
+    SamplesResponse,
+};
+use hourwing_remote::{
+    encode_series, snappy_compress, snappy_decoded_len, snappy_decompress, MetricMetadata,
+    ProtoError, Sample as RemoteSample, SeriesBuf,
+};
+use hourwing_router::{
+    extract_bearer_token, extract_http_route, AuthPolicy, AuthorizedReadContext,
+    AuthorizedWriteContext, ClientErrorResponse, HttpStatus, PlannedTabletRead, QueryAstSummary,
+    QueryScopeRequest, QuotaEnforcer, QuotaLimits, ReplicaRouteState, RouteKey,
+    RoutingTableBuilder, RoutingTableSnapshot, ScopeDirectory, ScopeGroupTopology, ScopePlacement,
+    SelectedReadRole, TabletRouteEntry, ViewerPrivilege, WriteQuotaCost,
+};
+use hourwing_tablet_contract::{
+    cmp_packed_canonical_labels, protocol_digest, CanonicalLabel, Clock, CommittedReadView,
+    ContractError, CoverageCheck, CoverageGap, CoverageManifest, CoverageMilestone, Epoch,
+    LeaseTimingConfig, MonoInstant, MonotonicReadLease, NodeId, NodeReplicateBatch, NodeWriteBatch,
+    OriginSeq, PrimarySeriesAllocator, ReadExecutionTicket, ReadWatermark, ScopeGroupId, ScopeId,
+    SeriesDef, SimStepEngine, SlotId, SlotRange, SubBatchId, TabletFenceState, TabletId,
+    TabletRegistration, TabletReplicateFrame, TabletRole, TabletSeq, TabletStorageEngine,
+    TabletWriteSubBatch, TimeRange, TimedSample, SLOTS_PER_GROUP, SLOTS_PER_MACRO_SEGMENT,
+};
+use hourwing_tablet_store::{
+    PersistentTabletPool, PreparedCommitAdvance, PreparedReplicateBatch, PreparedWriteBatch,
+    TabletFenceSnapshot, TabletFenceSnapshotEntry, TabletPoolConfig,
+};
+use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::cell::RefCell;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
+use std::fmt::Write as _;
+use std::io::{self, Write as _};
+use std::ops::RangeInclusive;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Maximum samples accepted in one Remote Write request (matches `hourwing::MAX_SAMPLES_PER_REQUEST`).
+pub const MAX_SAMPLES_PER_REQUEST: usize = 1 << 20;
+const PROMQL_MAX_STEPS: usize = 11_001;
+const PROMQL_MAX_POINTS: usize = 2_000_000;
+const PROMQL_MAX_EVAL_WORK: usize = 10_000_000;
+const PROMQL_DEFAULT_LOOKBACK_MS: i64 = 300_000;
+const PROMQL_MAX_SERIES: u64 = 100_000;
+const PROMQL_MAX_RAW_ROWS: usize = 2_000_000;
+const PROMQL_MAX_HISTOGRAM_WEIGHT: usize = 2_000_000;
+const PROMQL_MAX_SELECTIONS: usize = 64;
+const PROMQL_MAX_MATCHERS: usize = 64;
+const PROMQL_MAX_LABEL_BYTES: usize = 16 << 20;
+const PROMQL_MAX_RESPONSE_BYTES: usize = 16 << 20;
+const PROMQL_PUSHDOWN_BUDGET_BYTES: usize = 64 << 20;
+const REGEX_DFA_BYTES: usize = 256 << 10;
+
+const DISCOVERY_MAX_CANDIDATES: u64 = 2_000_000;
+const DISCOVERY_MAX_SCAN_ROWS: usize = 50_000_000;
+const DISCOVERY_MAX_LABEL_RESULTS: usize = 500_000;
+const DISCOVERY_MAX_SELECTORS: usize = 32;
+const DISCOVERY_MAX_MATCHERS: usize = 128;
+const DISCOVERY_MAX_MATCHERS_PER_SELECTOR: usize = 64;
+const STATUS_MAX_LIMIT: usize = 10_000;
+
+const REMOTE_READ_MAX_DECODED: usize = 4 << 20;
+const REMOTE_READ_MAX_RESPONSE: usize = 32 << 20;
+const REMOTE_READ_MAX_SERIES: u64 = 100_000;
+const REMOTE_READ_MAX_ROWS: usize = 2_000_000;
+
+const CLUSTER_META_FILENAME: &str = "cluster_meta.json";
+const CLUSTER_META_TMP_FILENAME: &str = "cluster_meta.json.tmp";
+
+/// Remote Write wire protocol version (`1.0` vs `2.0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteProtocol {
+    V1,
+    V2,
+}
+
+/// Prometheus HTTP discovery endpoint selector.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiscoveryEndpoint {
+    Series,
+    LabelNames,
+    LabelValues(String),
+}
+
+/// Structured HTTP error surfaced by [`ClusterRuntime`].
+#[derive(Clone, Debug)]
+pub struct ClusterHttpError {
+    pub status_code: u16,
+    pub error_type: &'static str,
+    pub message: String,
+    pub is_client_rejection: bool,
+}
+
+impl ClusterHttpError {
+    pub fn new(
+        status_code: u16,
+        error_type: &'static str,
+        message: impl Into<String>,
+        is_client_rejection: bool,
+    ) -> Self {
+        Self {
+            status_code,
+            error_type,
+            message: message.into(),
+            is_client_rejection,
+        }
+    }
+
+    pub fn bad_data(message: impl Into<String>) -> Self {
+        Self::new(400, "bad_data", message, true)
+    }
+
+    pub fn parameter(name: &str, error: impl std::fmt::Display) -> Self {
+        Self::bad_data(format!("invalid parameter {name:?}: {error}"))
+    }
+
+    pub fn cost_limit(message: impl Into<String>) -> Self {
+        Self::new(422, "cost_limit", message, true)
+    }
+
+    pub fn execution(error: EvalError) -> Self {
+        if error.invalid_query {
+            return Self::parameter("query", error.message);
+        }
+        if error.message.ends_with("budget exceeded") {
+            return Self::cost_limit(error.message);
+        }
+        Self::new(422, "execution", error.message, true)
+    }
+
+    pub fn timeout() -> Self {
+        Self::new(503, "timeout", "query timed out", false)
+    }
+
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self::new(503, "unavailable", message, false)
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(500, "internal", message, false)
+    }
+
+    // A partial write with an uncertain receipt must remain retryable even
+    // when another tablet from the same request was rejected by a quota.
+    fn remember_write_error(first: &mut Option<Self>, error: Self) {
+        if first
+            .as_ref()
+            .is_none_or(|previous| previous.status_code == 429 && error.status_code >= 500)
+        {
+            *first = Some(error);
+        }
+    }
+
+    fn from_client_error(resp: ClientErrorResponse) -> Self {
+        let code = resp.status.code();
+        let error_type = match resp.status {
+            HttpStatus::BadRequest => "bad_data",
+            HttpStatus::Unauthorized => "unauthorized",
+            HttpStatus::Forbidden => "forbidden",
+            HttpStatus::NotFound => "not_found",
+            HttpStatus::TooManyRequests => "unavailable",
+            HttpStatus::ServiceUnavailable => "unavailable",
+            HttpStatus::InternalServerError => "internal",
+        };
+        let message = if resp.gaps.is_empty() {
+            resp.message
+        } else {
+            let refs: Vec<&str> = resp.gaps.iter().map(|g| g.partition_ref.as_str()).collect();
+            format!("{} [{}]", resp.message, refs.join(", "))
+        };
+        Self::new(code, error_type, message, code < 500)
+    }
+
+    fn from_engine_error(err: EngineError) -> Self {
+        match err {
+            EngineError::Invalid(msg) => Self::bad_data(msg),
+            EngineError::ReadLimit(msg) => Self::cost_limit(msg),
+            other => Self::unavailable(other.to_string()),
+        }
+    }
+}
+
+/// Strictly monotonic system clock implementing [`Clock`] for real-OS multi-node execution.
+#[derive(Debug)]
+pub struct SystemMonoClock {
+    base: Instant,
+    floor_ns: AtomicU64,
+}
+
+impl Default for SystemMonoClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SystemMonoClock {
+    pub fn new() -> Self {
+        Self {
+            base: Instant::now(),
+            floor_ns: AtomicU64::new(1_000_000_000),
+        }
+    }
+}
+
+impl Clock for SystemMonoClock {
+    fn now(&self) -> MonoInstant {
+        let elapsed_ns = u64::try_from(self.base.elapsed().as_nanos()).unwrap_or(u64::MAX / 2);
+        let raw = 1_000_000_000u64.saturating_add(elapsed_ns);
+        let prev = self.floor_ns.fetch_max(raw, Ordering::SeqCst);
+        MonoInstant(raw.max(prev))
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PersistedMetricRecord {
+    kind: String,
+    help: String,
+    unit: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PersistedClusterMeta {
+    routes: Vec<(String, u32)>,
+    metadata_by_scope: BTreeMap<u32, BTreeMap<String, Vec<PersistedMetricRecord>>>,
+}
+
+#[derive(Clone, Debug)]
+struct ManagedReplicaInfo {
+    node_id: NodeId,
+    committed_seq: TabletSeq,
+    coverage: CoverageManifest,
+}
+
+#[derive(Clone, Debug)]
+struct ManagedTabletEntry {
+    tablet_id: TabletId,
+    slot_range: SlotRange,
+    epoch: Epoch,
+    primary: ManagedReplicaInfo,
+    secondary: Option<ManagedReplicaInfo>,
+}
+
+#[derive(Clone, Debug)]
+struct NodeRuntimeHealth {
+    healthy: bool,
+    lease_expires_at: Option<MonoInstant>,
+    revoked_epochs: BTreeMap<TabletId, Epoch>,
+}
+
+#[derive(Debug)]
+struct LocalControlPlaneState {
+    leader_node: NodeId,
+    raft_term: u64,
+    lease_config: LeaseTimingConfig,
+    catalog_version: u64,
+    next_scope_id: u32,
+    directory: ScopeDirectory,
+    placements: BTreeMap<ScopeId, ScopePlacement>,
+    quotas: BTreeMap<ScopeId, QuotaLimits>,
+    groups: BTreeMap<ScopeGroupId, BTreeMap<TabletId, ManagedTabletEntry>>,
+    nodes: BTreeMap<NodeId, NodeRuntimeHealth>,
+}
+
+/// Lightweight thread-safe in-process [`ControlPlaneService`] implementation backing standalone
+/// and single-binary `ClusterRuntime` deployments while remaining pluggable with `OpenRaftControlPlane`.
+#[derive(Debug)]
+pub struct LocalControlPlane {
+    state: RwLock<LocalControlPlaneState>,
+    committed_mutations: AtomicU64,
+}
+
+impl LocalControlPlane {
+    pub fn new(
+        node_ids: &[NodeId],
+        initial_tablets: &[InitialTabletSpec],
+        initial_routes: &[(RouteKey, ScopeId)],
+        lease_config: LeaseTimingConfig,
+    ) -> Result<Self, ControlPlaneError> {
+        lease_config
+            .validate()
+            .map_err(|e| ControlPlaneError::InvalidMutation(e.to_string()))?;
+        let leader_node = node_ids.first().copied().unwrap_or(NodeId(1));
+
+        let mut nodes = BTreeMap::new();
+        for &nid in node_ids {
+            nodes.insert(
+                nid,
+                NodeRuntimeHealth {
+                    healthy: true,
+                    lease_expires_at: None,
+                    revoked_epochs: BTreeMap::new(),
+                },
+            );
+        }
+
+        let mut groups: BTreeMap<ScopeGroupId, BTreeMap<TabletId, ManagedTabletEntry>> =
+            BTreeMap::new();
+        for spec in initial_tablets {
+            let pri_cov = CoverageManifest::new_full(
+                spec.scope_group,
+                spec.tablet_id,
+                spec.slot_range,
+                spec.epoch,
+            );
+            let sec_info = spec.secondary.map(|sec_node| ManagedReplicaInfo {
+                node_id: sec_node,
+                committed_seq: TabletSeq::ZERO,
+                coverage: CoverageManifest::new_full(
+                    spec.scope_group,
+                    spec.tablet_id,
+                    spec.slot_range,
+                    spec.epoch,
+                ),
+            });
+            groups.entry(spec.scope_group).or_default().insert(
+                spec.tablet_id,
+                ManagedTabletEntry {
+                    tablet_id: spec.tablet_id,
+                    slot_range: spec.slot_range,
+                    epoch: spec.epoch,
+                    primary: ManagedReplicaInfo {
+                        node_id: spec.primary,
+                        committed_seq: TabletSeq::ZERO,
+                        coverage: pri_cov,
+                    },
+                    secondary: sec_info,
+                },
+            );
+        }
+
+        let mut directory = ScopeDirectory::new();
+        let mut placements = BTreeMap::new();
+        placements.insert(ScopeId::DEFAULT, ScopePlacement::shared_k4());
+        placements.insert(ScopeId::PLATFORM, ScopePlacement::shared_k4());
+
+        let mut next_scope_id = ScopeId::FIRST_ALLOCATABLE.0;
+        for (rk, sid) in initial_routes {
+            directory
+                .register_user_scope(rk.clone(), *sid)
+                .map_err(|e| ControlPlaneError::InvalidMutation(e.to_string()))?;
+            placements.insert(*sid, ScopePlacement::shared_k4());
+            if sid.0 >= next_scope_id {
+                next_scope_id = sid.0.saturating_add(1);
+            }
+        }
+
+        Ok(Self {
+            state: RwLock::new(LocalControlPlaneState {
+                leader_node,
+                raft_term: 1,
+                lease_config,
+                catalog_version: 1,
+                next_scope_id,
+                directory,
+                placements,
+                quotas: BTreeMap::new(),
+                groups,
+                nodes,
+            }),
+            committed_mutations: AtomicU64::new(0),
+        })
+    }
+
+    /// Synchronizes recovered or updated replica state (`epoch`, `committed_seq`, `coverage`) into the control plane.
+    pub fn sync_replica_state(
+        &self,
+        scope_group: ScopeGroupId,
+        tablet_id: TabletId,
+        node_id: NodeId,
+        epoch: Epoch,
+        committed_seq: TabletSeq,
+        coverage: CoverageManifest,
+    ) {
+        let mut st = self.state.write();
+        let Some(group_map) = st.groups.get_mut(&scope_group) else {
+            return;
+        };
+        let Some(entry) = group_map.get_mut(&tablet_id) else {
+            return;
+        };
+        if epoch > entry.epoch {
+            entry.epoch = epoch;
+        }
+        if entry.primary.node_id == node_id {
+            entry.primary.committed_seq = committed_seq;
+            entry.primary.coverage = coverage;
+        } else if let Some(sec) = entry.secondary.as_mut() {
+            if sec.node_id == node_id {
+                sec.committed_seq = committed_seq;
+                sec.coverage = coverage;
+            }
+        }
+        st.catalog_version = st.catalog_version.saturating_add(1);
+    }
+
+    pub fn exported_user_routes(&self) -> Vec<(String, u32)> {
+        let st = self.state.read();
+        let mut out = Vec::new();
+        for sid in st.directory.all_user_scopes() {
+            if let Some(rk) = st.directory.resolve_route_key(sid) {
+                out.push((rk.as_str().to_owned(), sid.0));
+            }
+        }
+        out
+    }
+}
+
+impl ControlPlaneService for LocalControlPlane {
+    fn routing_snapshot(
+        &self,
+        now_mono: MonoInstant,
+    ) -> Result<Arc<RoutingTableSnapshot>, ControlPlaneError> {
+        let st = self.state.read();
+        let mut builder = RoutingTableBuilder::new(st.catalog_version);
+
+        for (&group_id, tablet_map) in &st.groups {
+            let mut entries = Vec::with_capacity(tablet_map.len());
+            for entry in tablet_map.values() {
+                let pri_health = st.nodes.get(&entry.primary.node_id);
+                let pri_healthy = pri_health.is_some_and(|n| n.healthy);
+                let pri_revoked = pri_health
+                    .and_then(|n| n.revoked_epochs.get(&entry.tablet_id))
+                    .is_some_and(|&rev| rev >= entry.epoch);
+                let pri_lease_live = pri_healthy
+                    && !pri_revoked
+                    && pri_health
+                        .and_then(|n| n.lease_expires_at)
+                        .is_some_and(|exp| now_mono < exp);
+
+                let primary_route = ReplicaRouteState {
+                    node_id: entry.primary.node_id,
+                    healthy: pri_healthy,
+                    read_lease_valid: pri_lease_live,
+                    committed_seq: entry.primary.committed_seq,
+                    coverage: entry.primary.coverage.clone(),
+                };
+
+                let secondary_route = entry.secondary.as_ref().map(|sec| {
+                    let sec_healthy = st.nodes.get(&sec.node_id).is_some_and(|n| n.healthy);
+                    ReplicaRouteState {
+                        node_id: sec.node_id,
+                        healthy: sec_healthy,
+                        read_lease_valid: false,
+                        committed_seq: sec.committed_seq,
+                        coverage: sec.coverage.clone(),
+                    }
+                });
+
+                entries.push(TabletRouteEntry {
+                    scope_group: group_id,
+                    tablet_id: entry.tablet_id,
+                    slot_range: entry.slot_range,
+                    epoch: entry.epoch,
+                    primary: primary_route,
+                    secondary: secondary_route,
+                    retained_donors: Vec::new(),
+                });
+            }
+            let group_topo = ScopeGroupTopology::new(group_id, entries)
+                .map_err(|e| ControlPlaneError::Internal(e.to_string()))?;
+            builder.add_scope_group(group_topo);
+        }
+
+        if let Some(&def_p) = st.placements.get(&ScopeId::DEFAULT) {
+            builder
+                .set_builtin_placement(ScopeId::DEFAULT, def_p)
+                .map_err(|e| ControlPlaneError::Internal(e.to_string()))?;
+        }
+        if let Some(&plat_p) = st.placements.get(&ScopeId::PLATFORM) {
+            builder
+                .set_builtin_placement(ScopeId::PLATFORM, plat_p)
+                .map_err(|e| ControlPlaneError::Internal(e.to_string()))?;
+        }
+
+        for sid in st.directory.all_user_scopes() {
+            if let (Some(rk), Some(&placement)) =
+                (st.directory.resolve_route_key(sid), st.placements.get(&sid))
+            {
+                builder
+                    .register_scope(rk.clone(), sid, placement)
+                    .map_err(|e| ControlPlaneError::Internal(e.to_string()))?;
+            }
+        }
+
+        let snapshot = builder
+            .build()
+            .map_err(|e| ControlPlaneError::Internal(e.to_string()))?;
+        Ok(Arc::new(snapshot))
+    }
+
+    fn ensure_route_key(&self, route_key: &RouteKey) -> Result<ScopeId, ControlPlaneError> {
+        {
+            let st = self.state.read();
+            if let Some(existing) = st.directory.resolve_scope_id(route_key) {
+                return Ok(existing);
+            }
+        }
+        let mut st = self.state.write();
+        if let Some(existing) = st.directory.resolve_scope_id(route_key) {
+            return Ok(existing);
+        }
+        let sid = ScopeId(st.next_scope_id);
+        st.directory
+            .register_user_scope(route_key.clone(), sid)
+            .map_err(|e| ControlPlaneError::InvalidMutation(e.to_string()))?;
+        st.placements.insert(sid, ScopePlacement::shared_k4());
+        st.next_scope_id = st
+            .next_scope_id
+            .checked_add(1)
+            .ok_or_else(|| ControlPlaneError::Internal("ScopeId exhausted".to_owned()))?;
+        st.catalog_version = st.catalog_version.saturating_add(1);
+        self.committed_mutations.fetch_add(1, Ordering::SeqCst);
+        Ok(sid)
+    }
+
+    fn set_node_membership(
+        &self,
+        node_id: NodeId,
+        healthy: bool,
+    ) -> Result<u64, ControlPlaneError> {
+        let mut st = self.state.write();
+        let entry = st.nodes.entry(node_id).or_insert(NodeRuntimeHealth {
+            healthy,
+            lease_expires_at: None,
+            revoked_epochs: BTreeMap::new(),
+        });
+        entry.healthy = healthy;
+        if !healthy {
+            entry.lease_expires_at = None;
+        }
+        st.catalog_version = st.catalog_version.saturating_add(1);
+        self.committed_mutations.fetch_add(1, Ordering::SeqCst);
+        Ok(st.catalog_version)
+    }
+
+    fn set_scope_quota(
+        &self,
+        scope_id: ScopeId,
+        limits: QuotaLimits,
+    ) -> Result<u64, ControlPlaneError> {
+        let mut st = self.state.write();
+        st.quotas.insert(scope_id, limits);
+        st.catalog_version = st.catalog_version.saturating_add(1);
+        self.committed_mutations.fetch_add(1, Ordering::SeqCst);
+        Ok(st.catalog_version)
+    }
+
+    fn promote_scope_to_dedicated(
+        &self,
+        scope_id: ScopeId,
+        dedicated_group: ScopeGroupId,
+        switch_ts_ms: i64,
+        dedicated_tablets: Vec<InitialTabletSpec>,
+    ) -> Result<u64, ControlPlaneError> {
+        if dedicated_group.is_shared() {
+            return Err(ControlPlaneError::InvalidMutation(
+                "dedicated_group cannot be ScopeGroupId::SHARED".to_owned(),
+            ));
+        }
+        let mut st = self.state.write();
+        let old_k = match st.placements.get(&scope_id) {
+            Some(ScopePlacement::Shared { k }) => *k,
+            _ => {
+                return Err(ControlPlaneError::InvalidMutation(
+                    "scope is not currently in Shared placement".to_owned(),
+                ))
+            }
+        };
+        let mut group_map = BTreeMap::new();
+        for spec in dedicated_tablets {
+            group_map.insert(
+                spec.tablet_id,
+                ManagedTabletEntry {
+                    tablet_id: spec.tablet_id,
+                    slot_range: spec.slot_range,
+                    epoch: spec.epoch,
+                    primary: ManagedReplicaInfo {
+                        node_id: spec.primary,
+                        committed_seq: TabletSeq::ZERO,
+                        coverage: CoverageManifest::new_full(
+                            dedicated_group,
+                            spec.tablet_id,
+                            spec.slot_range,
+                            spec.epoch,
+                        ),
+                    },
+                    secondary: spec.secondary.map(|sec| ManagedReplicaInfo {
+                        node_id: sec,
+                        committed_seq: TabletSeq::ZERO,
+                        coverage: CoverageManifest::new_full(
+                            dedicated_group,
+                            spec.tablet_id,
+                            spec.slot_range,
+                            spec.epoch,
+                        ),
+                    }),
+                },
+            );
+        }
+        st.groups.insert(dedicated_group, group_map);
+        st.placements.insert(
+            scope_id,
+            ScopePlacement::Promoted(hourwing_router::PromotedScopePlacement {
+                old_shared_k: old_k,
+                new_group: dedicated_group,
+                switch_ts_ms,
+            }),
+        );
+        st.catalog_version = st.catalog_version.saturating_add(1);
+        self.committed_mutations.fetch_add(1, Ordering::SeqCst);
+        Ok(st.catalog_version)
+    }
+
+    fn record_coverage_milestone(
+        &self,
+        milestone: CoverageMilestone,
+    ) -> Result<u64, ControlPlaneError> {
+        let mut st = self.state.write();
+        if let Some(group_map) = st.groups.get_mut(&milestone.scope_group) {
+            if let Some(entry) = group_map.get_mut(&milestone.tablet_id) {
+                if milestone.fully_caught_up {
+                    let mut full = CoverageManifest::new_full(
+                        milestone.scope_group,
+                        milestone.tablet_id,
+                        entry.slot_range,
+                        milestone.epoch,
+                    );
+                    full.committed_seq = milestone.committed_seq;
+                    entry.primary.coverage = full;
+                } else if entry.primary.coverage.committed_seq < milestone.committed_seq {
+                    entry.primary.coverage.committed_seq = milestone.committed_seq;
+                }
+            }
+        }
+        st.catalog_version = st.catalog_version.saturating_add(1);
+        self.committed_mutations.fetch_add(1, Ordering::SeqCst);
+        Ok(st.catalog_version)
+    }
+
+    fn process_heartbeat_in_memory(
+        &self,
+        node_id: NodeId,
+        sent_mono: MonoInstant,
+        _received_mono: MonoInstant,
+        committed_watermarks: &[(ScopeGroupId, TabletId, u64)],
+    ) -> Result<HeartbeatLeaseGrant, ControlPlaneError> {
+        let mut st = self.state.write();
+        let granted_ns = st.lease_config.effective_local_lease_ns();
+        let leader_node = st.leader_node;
+        let raft_term = st.raft_term;
+
+        let node_entry = st.nodes.get_mut(&node_id).ok_or_else(|| {
+            ControlPlaneError::InvalidMutation("heartbeat from an unknown storage node".into())
+        })?;
+        let quorum_valid = node_entry.healthy;
+        if quorum_valid {
+            node_entry.lease_expires_at =
+                Some(MonoInstant(sent_mono.as_nanos().saturating_add(granted_ns)));
+        }
+
+        for &(group_id, tid, seq_raw) in committed_watermarks {
+            let seq = TabletSeq(seq_raw);
+            if let Some(group_map) = st.groups.get_mut(&group_id) {
+                if let Some(t_entry) = group_map.get_mut(&tid) {
+                    if t_entry.primary.node_id == node_id && seq > t_entry.primary.committed_seq {
+                        t_entry.primary.committed_seq = seq;
+                        if t_entry.primary.coverage.committed_seq < seq {
+                            t_entry.primary.coverage.committed_seq = seq;
+                        }
+                    } else if let Some(sec) = t_entry.secondary.as_mut() {
+                        if sec.node_id == node_id && seq > sec.committed_seq {
+                            sec.committed_seq = seq;
+                            if sec.coverage.committed_seq < seq {
+                                sec.coverage.committed_seq = seq;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut granted_tablets = Vec::new();
+        if quorum_valid {
+            let revoked = st
+                .nodes
+                .get(&node_id)
+                .map(|n| n.revoked_epochs.clone())
+                .unwrap_or_default();
+            for (&group_id, group_map) in &st.groups {
+                for (&tid, t_entry) in group_map {
+                    if t_entry.primary.node_id == node_id {
+                        let is_revoked = revoked
+                            .get(&tid)
+                            .is_some_and(|&rev_ep| rev_ep >= t_entry.epoch);
+                        if !is_revoked {
+                            granted_tablets.push((group_id, tid, t_entry.epoch));
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(HeartbeatLeaseGrant {
+            leader_node,
+            raft_term,
+            leader_quorum_valid: quorum_valid,
+            granted_local_lease_ns: if quorum_valid { granted_ns } else { 0 },
+            granted_tablets,
+        })
+    }
+
+    fn confirm_lease_revoked(
+        &self,
+        node_id: NodeId,
+        tablet_id: TabletId,
+        epoch: Epoch,
+        _at_mono: MonoInstant,
+    ) -> Result<(), ControlPlaneError> {
+        let mut st = self.state.write();
+        if let Some(n) = st.nodes.get_mut(&node_id) {
+            let e = n.revoked_epochs.entry(tablet_id).or_insert(Epoch(0));
+            if epoch > *e {
+                *e = epoch;
+            }
+        }
+        Ok(())
+    }
+
+    fn committed_raft_mutation_count(&self) -> u64 {
+        self.committed_mutations.load(Ordering::SeqCst)
+    }
+}
+
+/// Runtime configuration for [`ClusterRuntime`].
+#[derive(Clone, Debug)]
+pub struct ClusterRuntimeConfig {
+    pub cluster_dir: PathBuf,
+    /// Number of independent storage nodes (`default = 3`; `RF = 2` when `node_count >= 2`, `RF = 1` when `1`).
+    pub node_count: usize,
+    /// Number of contiguous-slot tablets in `ScopeGroupId::SHARED` (`4096 % tablet_count == 0`, `default = 8`).
+    pub tablet_count: u16,
+    pub auth_policy: AuthPolicy,
+    pub quota_limits: QuotaLimits,
+    pub pool_config: TabletPoolConfig,
+    pub self_monitoring: SelfMonitoringConfig,
+}
+
+impl ClusterRuntimeConfig {
+    pub fn new(cluster_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            cluster_dir: cluster_dir.into(),
+            node_count: 3,
+            tablet_count: 8,
+            auth_policy: AuthPolicy::relaxed(),
+            quota_limits: QuotaLimits {
+                max_active_series: 2_000_000,
+                max_new_series_per_hour: 10_000_000,
+                new_series_burst: 2_000_000,
+                max_write_samples_per_sec: 20_000_000,
+                write_samples_burst: 20_000_000,
+                max_write_bytes_per_sec: 512 * 1024 * 1024,
+                write_bytes_burst: 512 * 1024 * 1024,
+                max_concurrent_queries: 64,
+                max_query_scanned_series: 200_000,
+                max_query_memory_bytes: PROMQL_PUSHDOWN_BUDGET_BYTES,
+            },
+            pool_config: TabletPoolConfig {
+                max_wal_segment_bytes: 4 * 1024 * 1024,
+                ..TabletPoolConfig::default()
+            },
+            self_monitoring: SelfMonitoringConfig::default(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.node_count == 0 {
+            return Err("node_count must be >= 1".to_owned());
+        }
+        if self.tablet_count == 0 || SLOTS_PER_GROUP % self.tablet_count != 0 {
+            return Err(format!(
+                "tablet_count ({}) must be >= 1 and divide {SLOTS_PER_GROUP}",
+                self.tablet_count
+            ));
+        }
+        self.pool_config
+            .validate()
+            .map_err(|e| format!("invalid TabletPoolConfig: {e}"))?;
+        Ok(())
+    }
+}
+
+/// Snapshot of runtime operational metrics exposed via `/metrics`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClusterMetricsSnapshot {
+    pub write_requests: u64,
+    pub write_errors: u64,
+    pub write_rejected: u64,
+    pub samples_ingested: u64,
+    pub query_requests: u64,
+    pub query_errors: u64,
+    pub pushdown_queries_executed: u64,
+    pub fallback_queries_executed: u64,
+}
+
+#[derive(Default)]
+struct ClusterAtomicMetrics {
+    write_requests: AtomicU64,
+    write_errors: AtomicU64,
+    write_rejected: AtomicU64,
+    samples_ingested: AtomicU64,
+    query_requests: AtomicU64,
+    query_errors: AtomicU64,
+    pushdown_queries_executed: AtomicU64,
+    fallback_queries_executed: AtomicU64,
+}
+
+/// Leaf condition variable notified whenever a storage node publishes a committed watermark
+/// advance (`publish_wal_up_to` or `advance_committed_seq`). Lets concurrent reads that hit
+/// the brief window between a secondary reporting `committed_seq = N` and the primary finishing
+/// its unlocked commit `fsync` (while `durable_seq >= N`) wait for publication instead of
+/// failing with a spurious transient 503. Never acquired while holding `pool`, `leases`, or
+/// `renewal`.
+struct CommitNotify {
+    generation: Mutex<u64>,
+    ready: parking_lot::Condvar,
+}
+
+impl CommitNotify {
+    fn new() -> Self {
+        Self {
+            generation: Mutex::new(0),
+            ready: parking_lot::Condvar::new(),
+        }
+    }
+
+    fn current(&self) -> u64 {
+        *self.generation.lock()
+    }
+
+    fn notify(&self) {
+        let mut generation = self.generation.lock();
+        *generation = generation.wrapping_add(1);
+        self.ready.notify_all();
+    }
+
+    fn wait_until(&self, observed: u64, deadline: Instant) -> bool {
+        let mut generation = self.generation.lock();
+        while *generation == observed {
+            if self.ready.wait_until(&mut generation, deadline).timed_out() {
+                return *generation != observed;
+            }
+        }
+        true
+    }
+}
+
+/// Storage node state with strict lock hierarchy to guarantee deadlock freedom:
+/// `renewal` -> `pool` (`RwLock`) -> `leases` (`RwLock`) -> `fences` (leaf snapshot).
+/// Lease renewal reads `fences` and updates `leases` without ever acquiring `pool`.
+struct StorageNode {
+    pool: RwLock<PersistentTabletPool<RealFs, SystemMonoClock>>,
+    fences: Arc<TabletFenceSnapshot>,
+    poisoned: Arc<AtomicBool>,
+    leases: RwLock<BTreeMap<TabletId, MonotonicReadLease>>,
+    renewal: Mutex<()>,
+    commit_notify: CommitNotify,
+}
+
+// A node-level heartbeat alone does not authorize every tablet installed on that node.
+#[allow(clippy::too_many_arguments)]
+fn active_primary_fields(
+    snapshot: &RoutingTableSnapshot,
+    group: ScopeGroupId,
+    node_id: NodeId,
+    tablet_id: TabletId,
+    slot_range: SlotRange,
+    role: TabletRole,
+    installed_epoch: Epoch,
+    fenced_epoch: Epoch,
+) -> Option<&TabletRouteEntry> {
+    let route = snapshot
+        .group_topology(group)
+        .ok()?
+        .tablet_for_slot(SlotId(slot_range.start))
+        .ok()?;
+    (role == TabletRole::Primary
+        && tablet_id == route.tablet_id
+        && slot_range == route.slot_range
+        && installed_epoch == route.epoch
+        && fenced_epoch == route.epoch
+        && route.primary.node_id == node_id
+        && route.primary.healthy
+        && route.primary.read_lease_valid)
+        .then_some(route)
+}
+
+fn active_primary<'a>(
+    snapshot: &'a RoutingTableSnapshot,
+    group: ScopeGroupId,
+    node_id: NodeId,
+    fence: &TabletFenceState,
+) -> Option<&'a TabletRouteEntry> {
+    active_primary_fields(
+        snapshot,
+        group,
+        node_id,
+        fence.tablet_id,
+        fence.slot_range,
+        fence.role,
+        fence.installed_epoch,
+        fence.fenced_epoch,
+    )
+}
+
+fn active_primary_snapshot<'a>(
+    snapshot: &'a RoutingTableSnapshot,
+    group: ScopeGroupId,
+    node_id: NodeId,
+    fence: &TabletFenceSnapshotEntry,
+) -> Option<&'a TabletRouteEntry> {
+    active_primary_fields(
+        snapshot,
+        group,
+        node_id,
+        fence.tablet_id,
+        fence.slot_range,
+        fence.role,
+        fence.installed_epoch,
+        fence.fenced_epoch,
+    )
+}
+
+impl StorageNode {
+    fn check_primary_ticket<'a>(
+        &self,
+        pool: &'a PersistentTabletPool<RealFs, SystemMonoClock>,
+        ticket: &ReadExecutionTicket,
+        clock: &dyn Clock,
+    ) -> Result<&'a TabletFenceState, ClusterHttpError> {
+        let fence = pool
+            .tablet_fence_state(ticket.tablet_id)
+            .map_err(|_| ClusterHttpError::unavailable("tablet fence unavailable"))?;
+        if fence.tablet_id != ticket.tablet_id
+            || fence.role != TabletRole::Primary
+            || fence.installed_epoch != ticket.watermark.epoch
+            || fence.fenced_epoch != ticket.watermark.epoch
+        {
+            return Err(ClusterHttpError::unavailable("local primary fence changed"));
+        }
+        self.leases
+            .read()
+            .get(&ticket.tablet_id)
+            .ok_or_else(|| ClusterHttpError::unavailable("primary lease missing"))?
+            .check_before_return(ticket, clock)
+            .map_err(|_| ClusterHttpError::unavailable("primary lease unavailable"))?;
+        Ok(fence)
+    }
+
+    fn renew_primary_leases(
+        &self,
+        control_plane: &dyn ControlPlaneService,
+        node_id: NodeId,
+        clock: &dyn Clock,
+        watermarks: &[(ScopeGroupId, TabletId, u64)],
+        tablets: impl Iterator<Item = (ScopeGroupId, TabletId)>,
+    ) -> Result<Arc<RoutingTableSnapshot>, ClusterHttpError> {
+        // Order grant requests and their installation, even at identical clock readings.
+        // Never acquires `self.pool`: reads fence metadata from the leaf `self.fences` snapshot.
+        let _renewal = self.renewal.lock();
+        let sent = clock.now();
+        let grant = control_plane
+            .process_heartbeat_in_memory(node_id, sent, sent, watermarks)
+            .map_err(|_| ClusterHttpError::unavailable("primary lease heartbeat failed"))?;
+        if !grant.leader_quorum_valid || grant.granted_local_lease_ns == 0 {
+            return Err(ClusterHttpError::unavailable(
+                "primary lease renewal denied",
+            ));
+        }
+        let snapshot = control_plane
+            .routing_snapshot(clock.now())
+            .map_err(|_| ClusterHttpError::unavailable("primary lease routing unavailable"))?;
+        let mut leases = self.leases.write();
+        for (group, tid) in tablets {
+            let fence = self
+                .fences
+                .get(tid)
+                .ok_or_else(|| ClusterHttpError::unavailable("tablet fence unavailable"))?;
+            let authorized = grant
+                .granted_tablets
+                .contains(&(group, tid, fence.installed_epoch));
+            if !authorized || active_primary_snapshot(&snapshot, group, node_id, &fence).is_none() {
+                if let Some(lease) = leases.get_mut(&tid) {
+                    lease.clear_grant();
+                }
+                continue;
+            }
+            let lease = match leases.entry(tid) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
+                    MonotonicReadLease::new(
+                        tid,
+                        fence.installed_epoch,
+                        LeaseTimingConfig::default(),
+                    )
+                    .map_err(|_| ClusterHttpError::unavailable("invalid primary lease"))?,
+                ),
+            };
+            lease
+                .install_heartbeat_grant(
+                    fence.installed_epoch,
+                    sent,
+                    grant.granted_local_lease_ns,
+                    clock,
+                )
+                .map_err(|_| ClusterHttpError::unavailable("primary lease renewal failed"))?;
+        }
+        Ok(snapshot)
+    }
+}
+
+/// Multi-node `RF=2` PacificA + `PersistentTabletPool<RealFs>` + `StatelessRouter` runtime.
+pub struct ClusterRuntime {
+    config: ClusterRuntimeConfig,
+    node_role: NodeRole,
+    started_at: Instant,
+    clock: Arc<SystemMonoClock>,
+    control_plane: Arc<dyn ControlPlaneService>,
+    local_cp: Option<Arc<LocalControlPlane>>,
+    product: Option<product::ProductRuntime>,
+    quotas: Mutex<QuotaEnforcer>,
+    nodes: BTreeMap<NodeId, Arc<StorageNode>>,
+    metadata_by_scope: RwLock<BTreeMap<ScopeId, Arc<MetadataCatalog>>>,
+    persist_lock: Mutex<()>,
+    metrics: ClusterAtomicMetrics,
+}
+
+impl ClusterRuntime {
+    /// Opens or recovers a multi-node `RF=2` distributed tablet cluster at `config.cluster_dir`
+    /// backed by a default [`LocalControlPlane`].
+    pub fn open(config: ClusterRuntimeConfig) -> Result<Arc<Self>, String> {
+        config.validate()?;
+        std::fs::create_dir_all(&config.cluster_dir)
+            .map_err(|e| format!("create cluster_dir {}: {e}", config.cluster_dir.display()))?;
+
+        let persisted = load_persisted_cluster_meta(&config.cluster_dir)?;
+        let mut initial_routes = Vec::with_capacity(persisted.routes.len());
+        for (raw_rk, sid_raw) in &persisted.routes {
+            let rk = RouteKey::parse_user_key(raw_rk)
+                .map_err(|e| format!("corrupt persisted RouteKey {raw_rk:?}: {e}"))?;
+            initial_routes.push((rk, ScopeId(*sid_raw)));
+        }
+
+        let node_ids: Vec<NodeId> = (1..=config.node_count).map(|i| NodeId(i as u64)).collect();
+        let initial_specs = build_uniform_shared_specs(config.node_count, config.tablet_count)?;
+        let local_cp = Arc::new(
+            LocalControlPlane::new(
+                &node_ids,
+                &initial_specs,
+                &initial_routes,
+                LeaseTimingConfig::default(),
+            )
+            .map_err(|e| e.to_string())?,
+        );
+        let cp_dyn: Arc<dyn ControlPlaneService> = Arc::clone(&local_cp) as _;
+        Self::open_internal(config, cp_dyn, Some(local_cp), persisted)
+    }
+
+    /// Opens or recovers a multi-node distributed tablet cluster wired to a caller-supplied
+    /// [`ControlPlaneService`] (such as `OpenRaftControlPlane`).
+    pub fn open_with_control_plane(
+        config: ClusterRuntimeConfig,
+        control_plane: Arc<dyn ControlPlaneService>,
+    ) -> Result<Arc<Self>, String> {
+        config.validate()?;
+        std::fs::create_dir_all(&config.cluster_dir)
+            .map_err(|e| format!("create cluster_dir {}: {e}", config.cluster_dir.display()))?;
+        let persisted = load_persisted_cluster_meta(&config.cluster_dir)?;
+        for (raw_rk, _) in &persisted.routes {
+            if let Ok(rk) = RouteKey::parse_user_key(raw_rk) {
+                let _ = control_plane.ensure_route_key(&rk);
+            }
+        }
+        Self::open_internal(config, control_plane, None, persisted)
+    }
+
+    fn open_internal(
+        config: ClusterRuntimeConfig,
+        control_plane: Arc<dyn ControlPlaneService>,
+        local_cp: Option<Arc<LocalControlPlane>>,
+        persisted: PersistedClusterMeta,
+    ) -> Result<Arc<Self>, String> {
+        let clock = Arc::new(SystemMonoClock::new());
+        let initial_specs = build_uniform_shared_specs(config.node_count, config.tablet_count)?;
+
+        // Open and initialize all N storage nodes in parallel so macOS F_FULLFSYNC latency divides by N.
+        let mut per_node_specs: BTreeMap<NodeId, Vec<(InitialTabletSpec, TabletRole)>> =
+            BTreeMap::new();
+        for idx in 1..=config.node_count {
+            per_node_specs.insert(NodeId(idx as u64), Vec::new());
+        }
+        for spec in &initial_specs {
+            if let Some(list) = per_node_specs.get_mut(&spec.primary) {
+                list.push((spec.clone(), TabletRole::Primary));
+            }
+            if let Some(sec_node) = spec.secondary {
+                if let Some(list) = per_node_specs.get_mut(&sec_node) {
+                    list.push((spec.clone(), TabletRole::Secondary));
+                }
+            }
+        }
+
+        // Pre-check any existing control-plane committed watermarks so a wiped replacement disk is
+        // never auto-enrolled as a full-coverage active Primary/Secondary at an already-advanced tablet.
+        let mut known_committed_by_tablet: BTreeMap<(ScopeGroupId, TabletId), TabletSeq> =
+            BTreeMap::new();
+        if let Ok(existing_snap) = control_plane.routing_snapshot(clock.now()) {
+            for spec in &initial_specs {
+                if let Ok(group) = existing_snap.group_topology(spec.scope_group) {
+                    if let Some(entry) = group
+                        .tablets()
+                        .iter()
+                        .find(|t| t.tablet_id == spec.tablet_id)
+                    {
+                        let mut max_seq = entry.primary.committed_seq;
+                        if let Some(sec) = &entry.secondary {
+                            max_seq = max_seq.max(sec.committed_seq);
+                        }
+                        if max_seq > TabletSeq::ZERO {
+                            known_committed_by_tablet
+                                .insert((spec.scope_group, spec.tablet_id), max_seq);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Stage A: Open all N storage pools in parallel without auto-registering missing tablets,
+        // so we can observe committed history on surviving peer disks before registering blanks.
+        type OpenedPool = (
+            NodeId,
+            PersistentTabletPool<RealFs, SystemMonoClock>,
+            Vec<(InitialTabletSpec, TabletRole)>,
+        );
+        let opened_pools: Vec<Result<OpenedPool, String>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(per_node_specs.len());
+            for (node_id, assigned) in per_node_specs {
+                let node_dir = config.cluster_dir.join(format!("node-{}", node_id.0));
+                let node_clock = Arc::clone(&clock);
+                let pool_cfg = config.pool_config;
+                handles.push(scope.spawn(move || {
+                    std::fs::create_dir_all(&node_dir)
+                        .map_err(|e| format!("create {}: {e}", node_dir.display()))?;
+                    let pool = PersistentTabletPool::open(
+                        RealFs::default(),
+                        &node_dir,
+                        Arc::clone(&node_clock),
+                        pool_cfg,
+                    )
+                    .map_err(|e| format!("open pool {}: {e}", node_dir.display()))?;
+                    Ok((node_id, pool, assigned))
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("storage node init thread panicked".to_owned()))
+                })
+                .collect()
+        });
+
+        let mut pools_to_finalize = Vec::with_capacity(opened_pools.len());
+        for item in opened_pools {
+            let (node_id, pool, assigned) = item?;
+            for (spec, _) in &assigned {
+                if let Ok(fence) = pool.tablet_fence_state(spec.tablet_id) {
+                    let seen = fence.committed_seq;
+                    if seen > TabletSeq::ZERO {
+                        let slot = known_committed_by_tablet
+                            .entry((spec.scope_group, spec.tablet_id))
+                            .or_insert(TabletSeq::ZERO);
+                        if seen > *slot {
+                            *slot = seen;
+                        }
+                    }
+                }
+            }
+            pools_to_finalize.push((node_id, pool, assigned));
+        }
+
+        type OpenedNode = (
+            NodeId,
+            Arc<StorageNode>,
+            Vec<(ScopeGroupId, TabletId, Epoch, TabletSeq, CoverageManifest)>,
+        );
+
+        let opened_results: Vec<Result<OpenedNode, String>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(pools_to_finalize.len());
+            let known_ref = &known_committed_by_tablet;
+            for (node_id, mut pool, assigned) in pools_to_finalize {
+                handles.push(scope.spawn(move || -> Result<OpenedNode, String> {
+                    let mut states = Vec::with_capacity(assigned.len());
+
+                    for (spec, role) in assigned {
+                        let needs_register = matches!(
+                            pool.tablet_fence_state(spec.tablet_id),
+                            Err(ContractError::UnknownTablet(_))
+                        );
+                        if needs_register {
+                            let peer_has_history = known_ref
+                                .get(&(spec.scope_group, spec.tablet_id))
+                                .is_some_and(|&seq| seq > TabletSeq::ZERO);
+                            // A blank disk replacing a member of an already-committed tablet must
+                            // stay non-serving (Learner) until explicitly re-enrolled and backfilled.
+                            let effective_role = if peer_has_history {
+                                TabletRole::Learner
+                            } else {
+                                role
+                            };
+                            let cov = CoverageManifest::new_full(
+                                spec.scope_group,
+                                spec.tablet_id,
+                                spec.slot_range,
+                                spec.epoch,
+                            );
+                            pool.register_tablet(TabletRegistration::standard(
+                                spec.scope_group,
+                                spec.tablet_id,
+                                spec.slot_range,
+                                spec.epoch,
+                                effective_role,
+                                cov,
+                            ))
+                            .map_err(|e| {
+                                format!("register {:?} on {:?}: {e}", spec.tablet_id, node_id)
+                            })?;
+                        } else if let Ok(existing_fence) =
+                            pool.tablet_fence_state(spec.tablet_id).cloned()
+                        {
+                            let lagging_behind_cluster = known_ref
+                                .get(&(spec.scope_group, spec.tablet_id))
+                                .is_some_and(|&known_seq| {
+                                    existing_fence.durable_seq < known_seq
+                                        || existing_fence.committed_seq < known_seq
+                                });
+                            if lagging_behind_cluster
+                                && matches!(
+                                    existing_fence.role,
+                                    TabletRole::Primary | TabletRole::Secondary
+                                )
+                            {
+                                let clamp = ReadWatermark::new(
+                                    existing_fence.installed_epoch,
+                                    existing_fence.committed_seq,
+                                );
+                                pool.mark_retained_source(spec.tablet_id, Some(clamp))
+                                    .map_err(|e| {
+                                        format!(
+                                            "demote lagging {:?} on {:?}: {e}",
+                                            spec.tablet_id, node_id
+                                        )
+                                    })?;
+                            }
+                        }
+
+                        let fence = pool
+                            .tablet_fence_state(spec.tablet_id)
+                            .map_err(|e| e.to_string())?
+                            .clone();
+                        let cov = pool
+                            .tablet_coverage(spec.tablet_id)
+                            .map_err(|e| e.to_string())?
+                            .clone();
+                        states.push((
+                            spec.scope_group,
+                            spec.tablet_id,
+                            fence.installed_epoch,
+                            fence.committed_seq,
+                            cov,
+                        ));
+                    }
+
+                    let fences = pool.fence_snapshot();
+                    let poisoned = pool.poisoned_handle();
+                    let node = Arc::new(StorageNode {
+                        pool: RwLock::new(pool),
+                        fences,
+                        poisoned,
+                        leases: RwLock::new(BTreeMap::new()),
+                        renewal: Mutex::new(()),
+                        commit_notify: CommitNotify::new(),
+                    });
+                    Ok((node_id, node, states))
+                }));
+            }
+
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("storage node init thread panicked".to_owned()))
+                })
+                .collect()
+        });
+
+        let mut nodes = BTreeMap::new();
+        for item in opened_results {
+            let (node_id, node, states) = item?;
+            let mut watermarks = Vec::with_capacity(states.len());
+            for (group_id, tid, epoch, committed_seq, cov) in states {
+                if let Some(lcp) = &local_cp {
+                    lcp.sync_replica_state(group_id, tid, node_id, epoch, committed_seq, cov);
+                }
+                watermarks.push((group_id, tid, committed_seq.0));
+            }
+            let _ = node.renew_primary_leases(
+                control_plane.as_ref(),
+                node_id,
+                clock.as_ref(),
+                &watermarks,
+                watermarks.iter().map(|&(group, tid, _)| (group, tid)),
+            );
+            nodes.insert(node_id, node);
+        }
+
+        let initial_snapshot = control_plane
+            .routing_snapshot(clock.now())
+            .map_err(|e| format!("initial routing_snapshot: {e}"))?;
+        Ok(Self::assemble(
+            config,
+            NodeRole::All,
+            control_plane,
+            clock,
+            nodes,
+            persisted,
+            initial_snapshot,
+            local_cp,
+            None,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assemble(
+        config: ClusterRuntimeConfig,
+        node_role: NodeRole,
+        control_plane: Arc<dyn ControlPlaneService>,
+        clock: Arc<SystemMonoClock>,
+        nodes: BTreeMap<NodeId, Arc<StorageNode>>,
+        persisted: PersistedClusterMeta,
+        _initial_snapshot: Arc<RoutingTableSnapshot>,
+        local_cp: Option<Arc<LocalControlPlane>>,
+        product: Option<product::ProductRuntime>,
+    ) -> Arc<Self> {
+        let quotas = QuotaEnforcer::new(config.quota_limits);
+
+        let mut metadata_map: BTreeMap<ScopeId, Arc<MetadataCatalog>> = BTreeMap::new();
+        for (scope_raw, fam_map) in persisted.metadata_by_scope {
+            let mut cat = MetadataCatalog::default();
+            for (family, records) in fam_map {
+                for rec in records {
+                    cat.insert(MetricMetadata {
+                        family: &family,
+                        kind: leak_or_static_metric_kind(&rec.kind),
+                        help: &rec.help,
+                        unit: &rec.unit,
+                    });
+                }
+            }
+            metadata_map.insert(ScopeId(scope_raw), Arc::new(cat));
+        }
+
+        Arc::new(Self {
+            config,
+            node_role,
+            started_at: Instant::now(),
+            clock,
+            control_plane,
+            local_cp,
+            product,
+            quotas: Mutex::new(quotas),
+            nodes,
+            metadata_by_scope: RwLock::new(metadata_map),
+            persist_lock: Mutex::new(()),
+            metrics: ClusterAtomicMetrics::default(),
+        })
+    }
+
+    pub(crate) fn has_local_admin_routes(&self) -> bool {
+        self.product.is_none()
+    }
+
+    #[inline]
+    pub const fn node_role(&self) -> NodeRole {
+        self.node_role
+    }
+
+    #[inline]
+    pub const fn self_monitoring_config(&self) -> SelfMonitoringConfig {
+        self.config.self_monitoring
+    }
+
+    #[inline]
+    pub fn uptime_seconds(&self) -> u64 {
+        self.started_at.elapsed().as_secs()
+    }
+
+    #[inline]
+    pub fn product_node_id(&self) -> Option<u64> {
+        self.product.as_ref().map(|p| p.rpc.id)
+    }
+
+    pub fn process_resident_memory_bytes() -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        {
+            let status = std::fs::read_to_string("/proc/self/status").ok()?;
+            let mut rss = status
+                .lines()
+                .find_map(|line| line.strip_prefix("VmRSS:"))?
+                .split_ascii_whitespace();
+            let kib = rss.next()?.parse::<u64>().ok()?;
+            if rss.next()? != "kB" {
+                return None;
+            }
+            kib.checked_mul(1024)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    pub fn host_vcpus() -> u64 {
+        std::thread::available_parallelism()
+            .map(|n| n.get() as u64)
+            .unwrap_or(1)
+    }
+
+    pub fn host_memory_total_bytes() -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        {
+            let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+            let mut fields = meminfo
+                .lines()
+                .find_map(|line| line.strip_prefix("MemTotal:"))?
+                .split_ascii_whitespace();
+            let kib = fields.next()?.parse::<u64>().ok()?;
+            kib.checked_mul(1024)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    pub fn host_hardware_info() -> serde_json::Value {
+        let vcpus = Self::host_vcpus();
+        let memory_total_bytes = Self::host_memory_total_bytes();
+        let (cpu_model, cpu_vendor) = {
+            #[cfg(target_os = "linux")]
+            {
+                let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+                let mut model: Option<String> = None;
+                let mut vendor: Option<String> = None;
+                for line in cpuinfo.lines() {
+                    if let Some((k, val)) = line.split_once(':') {
+                        let key = k.trim();
+                        if model.is_none() && key == "model name" {
+                            model = Some(val.trim().to_owned());
+                        } else if vendor.is_none() && key == "vendor_id" {
+                            vendor = Some(val.trim().to_owned());
+                        }
+                        if model.is_some() && vendor.is_some() {
+                            break;
+                        }
+                    }
+                }
+                (model, vendor)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                (None::<String>, None::<String>)
+            }
+        };
+        json!({
+            "vcpus": vcpus,
+            "memory_total_bytes": memory_total_bytes,
+            "cpu_model": cpu_model,
+            "cpu_vendor": cpu_vendor,
+            "arch": std::env::consts::ARCH,
+        })
+    }
+
+    #[inline]
+    pub const fn node_count(&self) -> usize {
+        self.config.node_count
+    }
+
+    #[inline]
+    pub const fn tablet_count(&self) -> u16 {
+        self.config.tablet_count
+    }
+
+    #[inline]
+    pub fn cluster_dir(&self) -> &Path {
+        &self.config.cluster_dir
+    }
+
+    #[inline]
+    pub(crate) fn retention_period_ms(&self) -> Option<u64> {
+        self.config.pool_config.retention_period_ms
+    }
+
+    #[inline]
+    pub fn control_plane(&self) -> &Arc<dyn ControlPlaneService> {
+        &self.control_plane
+    }
+
+    pub fn record_write_request(&self) {
+        self.metrics.write_requests.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_write_rejected(&self) {
+        self.metrics.write_rejected.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_write_error(&self) {
+        self.metrics.write_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_query_request(&self) {
+        self.metrics.query_requests.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_query_error(&self) {
+        self.metrics.query_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn metrics_snapshot(&self) -> ClusterMetricsSnapshot {
+        ClusterMetricsSnapshot {
+            write_requests: self.metrics.write_requests.load(Ordering::Relaxed),
+            write_errors: self.metrics.write_errors.load(Ordering::Relaxed),
+            write_rejected: self.metrics.write_rejected.load(Ordering::Relaxed),
+            samples_ingested: self.metrics.samples_ingested.load(Ordering::Relaxed),
+            query_requests: self.metrics.query_requests.load(Ordering::Relaxed),
+            query_errors: self.metrics.query_errors.load(Ordering::Relaxed),
+            pushdown_queries_executed: self
+                .metrics
+                .pushdown_queries_executed
+                .load(Ordering::Relaxed),
+            fallback_queries_executed: self
+                .metrics
+                .fallback_queries_executed
+                .load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn is_storage_poisoned(&self) -> bool {
+        self.nodes
+            .values()
+            .any(|node| node.poisoned.load(Ordering::Acquire))
+    }
+
+    pub fn health_check(&self) -> Result<(), String> {
+        for (nid, node) in &self.nodes {
+            if node.pool.read().is_poisoned() {
+                return Err(format!("storage node {nid:?} is fail-stop poisoned"));
+            }
+        }
+        if self.product_maintenance_failed() {
+            return Err("storage background maintenance failed".into());
+        }
+        Ok(())
+    }
+
+    /// Readiness check for Kubernetes / load-balancer probes (`/-/ready`):
+    /// fails closed if local storage is poisoned, maintenance has failed, or the control-plane
+    /// routing catalog / Raft leader is unreachable in product mode.
+    pub fn readiness_check(&self) -> Result<(), String> {
+        self.health_check()?;
+        if self.product.is_some() {
+            self.refresh_snapshot().map_err(|err| err.message)?;
+        }
+        Ok(())
+    }
+
+    /// Cleanly flushes cluster metadata and verifies storage health on shutdown.
+    pub fn close(&self) -> Result<(), String> {
+        if self.node_role == NodeRole::Gateway {
+            return Ok(());
+        }
+        self.persist_cluster_meta()?;
+        self.health_check()
+    }
+
+    /// Emits one internal self-monitoring snapshot into the isolated [`SELF_MONITORING_ROUTE_KEY`]
+    /// (`hourwing-internal`) scope via the cluster's own RF=2 remote-write pipeline.
+    pub fn emit_self_monitoring_sample(&self, instance: &str) -> Result<usize, String> {
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|e| format!("system clock before UNIX_EPOCH: {e}"))?
+            .as_millis() as i64;
+        let m = self.metrics_snapshot();
+        let role_label = self.node_role.as_str();
+        let node_label = match (&self.product, self.node_role) {
+            (_, NodeRole::Gateway) => "gateway".to_owned(),
+            (Some(p), _) => format!("node-{}", p.rpc.id),
+            (None, _) => "local".to_owned(),
+        };
+
+        let mut samples: Vec<(&str, f64)> = vec![
+            ("hourwing_self_up", 1.0),
+            ("hourwing_self_uptime_seconds", self.uptime_seconds() as f64),
+            (
+                "hourwing_self_write_requests_total",
+                m.write_requests as f64,
+            ),
+            ("hourwing_self_write_errors_total", m.write_errors as f64),
+            (
+                "hourwing_self_write_rejected_total",
+                m.write_rejected as f64,
+            ),
+            (
+                "hourwing_self_samples_ingested_total",
+                m.samples_ingested as f64,
+            ),
+            (
+                "hourwing_self_query_requests_total",
+                m.query_requests as f64,
+            ),
+            ("hourwing_self_query_errors_total", m.query_errors as f64),
+            (
+                "hourwing_self_pushdown_queries_total",
+                m.pushdown_queries_executed as f64,
+            ),
+            (
+                "hourwing_self_storage_poisoned",
+                f64::from(u8::from(self.is_storage_poisoned())),
+            ),
+        ];
+
+        if let Some(rss) = Self::process_resident_memory_bytes() {
+            samples.push(("hourwing_self_rss_bytes", rss as f64));
+        }
+
+        if let Some(product) = &self.product {
+            if self.node_role.has_storage() {
+                let maint = *product.maintenance.lock();
+                samples.push(("hourwing_self_compactions_total", maint.compactions as f64));
+                samples.push((
+                    "hourwing_self_expired_parts_total",
+                    maint.expired_parts as f64,
+                ));
+                samples.push((
+                    "hourwing_self_wal_segments_unlinked_total",
+                    maint.wal_segments_unlinked as f64,
+                ));
+                samples.push((
+                    "hourwing_self_checkpoint_rows_total",
+                    maint.checkpoint_rows as f64,
+                ));
+                let (staging_rows, closed_wals) = product.maintenance_backlog.snapshot();
+                samples.push(("hourwing_self_pending_staging_rows", staging_rows as f64));
+                samples.push(("hourwing_self_closed_wal_segments", closed_wals as f64));
+                samples.push((
+                    "hourwing_self_active_series",
+                    product.maintenance_backlog.active_series() as f64,
+                ));
+            }
+            if let Some(raft_fn) = &product.raft_status {
+                let raft = raft_fn();
+                let is_leader = raft
+                    .get("leader")
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some_and(|leader| leader == product.rpc.id);
+                samples.push((
+                    "hourwing_self_raft_is_leader",
+                    f64::from(u8::from(is_leader)),
+                ));
+            }
+        }
+
+        let mut raw_pb = Vec::with_capacity(samples.len() * 96);
+        for &(metric_name, value) in &samples {
+            // Labels MUST be strictly sorted by name: __name__ < instance < node < role.
+            let labels = [
+                ("__name__", metric_name),
+                ("instance", instance),
+                ("node", node_label.as_str()),
+                ("role", role_label),
+            ];
+            encode_series(
+                &mut raw_pb,
+                &labels,
+                &[RemoteSample {
+                    value,
+                    timestamp: ts_ms,
+                }],
+            );
+        }
+        let compressed = snappy_compress(&raw_pb);
+        let uri = format!("/r/{SELF_MONITORING_ROUTE_KEY}/api/v1/write");
+        // Only this process-local collector may select its fixed route without an HTTP token.
+        let (auth, snapshot) = self
+            .authorize_write_with_policy(
+                &uri,
+                &[],
+                &AuthPolicy::relaxed(),
+                WriteProtocol::V1,
+                &raw_pb,
+            )
+            .map_err(|err| err.message)?;
+        let (floats, _, _) = self
+            .ingest_authorized_write(auth, snapshot, WriteProtocol::V1, &compressed, &raw_pb)
+            .map_err(|e| e.message)?;
+        Ok(floats)
+    }
+
+    /// Aggregates cluster topology, Raft consensus state, per-node live telemetry,
+    /// RF=2 tablet placements/watermarks, registered RouteKeys, and runtime counters
+    /// for `GET /api/v1/status/cluster`, `hourwing status`, and the native `/console/` UI.
+    pub fn cluster_status_json(&self) -> serde_json::Value {
+        let snap = self.refresh_snapshot().ok();
+        let self_metrics = self.metrics_snapshot();
+        let self_healthy = self.health_check().is_ok();
+        let self_poisoned = self.is_storage_poisoned();
+        let sm_cfg = self.config.self_monitoring;
+
+        let self_host = Self::host_hardware_info();
+        let self_info = json!({
+            "node_id": self.product.as_ref().map_or(0, |p| p.rpc.id),
+            "role": self.node_role.as_str(),
+            "pid": std::process::id(),
+            "uptime_seconds": self.uptime_seconds(),
+            "rss_bytes": Self::process_resident_memory_bytes(),
+            "host": self_host,
+            "healthy": self_healthy,
+            "storage_poisoned": self_poisoned,
+            "retention_period_ms": self.retention_period_ms(),
+            "self_monitoring": {
+                "enabled": sm_cfg.enabled,
+                "route_key": SELF_MONITORING_ROUTE_KEY,
+                "interval_ms": sm_cfg.interval_ms,
+            },
+            "metrics": {
+                "write_requests": self_metrics.write_requests,
+                "write_errors": self_metrics.write_errors,
+                "write_rejected": self_metrics.write_rejected,
+                "samples_ingested": self_metrics.samples_ingested,
+                "query_requests": self_metrics.query_requests,
+                "query_errors": self_metrics.query_errors,
+                "pushdown_queries_executed": self_metrics.pushdown_queries_executed,
+                "fallback_queries_executed": self_metrics.fallback_queries_executed,
+            }
+        });
+
+        let mut tablets_json = Vec::new();
+        let mut primary_counts: BTreeMap<u64, usize> = BTreeMap::new();
+        let mut secondary_counts: BTreeMap<u64, usize> = BTreeMap::new();
+        let mut snap_node_health: BTreeMap<u64, bool> = BTreeMap::new();
+        let mut routes_json = Vec::new();
+        let mut catalog_version = 0u64;
+
+        if let Some(ref s) = snap {
+            catalog_version = s.catalog_version();
+            for group_id in s.scope_group_ids() {
+                if let Ok(topo) = s.group_topology(group_id) {
+                    for entry in topo.tablets() {
+                        *primary_counts.entry(entry.primary.node_id.0).or_default() += 1;
+                        snap_node_health
+                            .entry(entry.primary.node_id.0)
+                            .and_modify(|h| *h &= entry.primary.healthy)
+                            .or_insert(entry.primary.healthy);
+                        if let Some(ref sec) = entry.secondary {
+                            *secondary_counts.entry(sec.node_id.0).or_default() += 1;
+                            snap_node_health
+                                .entry(sec.node_id.0)
+                                .and_modify(|h| *h &= sec.healthy)
+                                .or_insert(sec.healthy);
+                        }
+                        tablets_json.push(json!({
+                            "scope_group": entry.scope_group.0,
+                            "tablet_id": entry.tablet_id.0,
+                            "slot_start": entry.slot_range.start,
+                            "slot_end": entry.slot_range.end_inclusive,
+                            "epoch": entry.epoch.0,
+                            "primary_node": entry.primary.node_id.0,
+                            "primary_healthy": entry.primary.healthy,
+                            "primary_lease_valid": entry.primary.read_lease_valid,
+                            "primary_committed_seq": entry.primary.committed_seq.0,
+                            "secondary_node": entry.secondary.as_ref().map(|r| r.node_id.0),
+                            "secondary_healthy": entry.secondary.as_ref().map(|r| r.healthy),
+                            "secondary_committed_seq": entry.secondary.as_ref().map(|r| r.committed_seq.0),
+                        }));
+                    }
+                }
+            }
+            for sid in s.directory().all_user_scopes() {
+                if let Some(rk) = s.resolve_route_key(sid) {
+                    routes_json.push(json!({
+                        "route_key": rk.as_str(),
+                        "scope_id": sid.0,
+                    }));
+                }
+            }
+        }
+        tablets_json.sort_by_key(|t| {
+            (
+                t["scope_group"].as_u64().unwrap_or(0),
+                t["tablet_id"].as_u64().unwrap_or(0),
+            )
+        });
+
+        let (cluster_name, mode, raft_json, nodes_json, summary_json) = if let Some(product) =
+            &self.product
+        {
+            let peer_statuses = self.collect_product_peer_statuses(product);
+            let mut raft_leader: Option<u64> = None;
+            let mut raft_term: Option<u64> = None;
+            let mut raft_members: Vec<u64> = product.rpc.peers.keys().copied().collect();
+            for st in peer_statuses.values().flatten() {
+                if let Some(raft) = st.get("raft") {
+                    if let Some(leader) = raft.get("leader").and_then(serde_json::Value::as_u64) {
+                        raft_leader = Some(leader);
+                        raft_term = raft.get("term").and_then(serde_json::Value::as_u64);
+                        if let Some(arr) = raft.get("members").and_then(serde_json::Value::as_array)
+                        {
+                            let parsed: Vec<u64> =
+                                arr.iter().filter_map(serde_json::Value::as_u64).collect();
+                            if !parsed.is_empty() {
+                                raft_members = parsed;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+
+            let mut nodes = Vec::with_capacity(product.rpc.peers.len());
+            let mut total_active_series = 0u64;
+            let mut scope_totals: BTreeMap<u32, u64> = BTreeMap::new();
+            let mut storage_host: Option<serde_json::Value> = None;
+            for (&peer_id, &addr) in product.rpc.peers.iter() {
+                let live = peer_statuses.get(&peer_id).and_then(Option::as_ref);
+                let storage = live.and_then(|v| v.get("storage"));
+                let reachable = live.is_some();
+                let poisoned = storage
+                    .and_then(|s| s.get("poisoned"))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let maint_failed = storage
+                    .and_then(|s| s.get("maintenance"))
+                    .and_then(|m| m.get("failed"))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                let healthy = reachable
+                    && !poisoned
+                    && !maint_failed
+                    && snap_node_health.get(&peer_id).copied().unwrap_or(true);
+                let node_active = storage
+                    .and_then(|s| s.get("active_series"))
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0);
+                total_active_series = total_active_series.saturating_add(node_active);
+                if let Some(map) = storage
+                    .and_then(|s| s.get("active_series_by_scope"))
+                    .and_then(serde_json::Value::as_object)
+                {
+                    for (sid_str, val) in map {
+                        if let (Ok(sid), Some(cnt)) = (sid_str.parse::<u32>(), val.as_u64()) {
+                            *scope_totals.entry(sid).or_default() += cnt;
+                        }
+                    }
+                }
+                let node_host = storage
+                    .and_then(|s| s.get("host"))
+                    .cloned()
+                    .unwrap_or(json!(null));
+                if storage_host.is_none() && !node_host.is_null() {
+                    storage_host = Some(node_host.clone());
+                }
+                nodes.push(json!({
+                    "node_id": peer_id,
+                    "peer_addr": addr.to_string(),
+                    "role": storage
+                        .and_then(|s| s.get("role"))
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("storage"),
+                    "reachable": reachable,
+                    "healthy": healthy,
+                    "is_raft_leader": raft_leader == Some(peer_id),
+                    "poisoned": poisoned,
+                    "pid": storage.and_then(|s| s.get("pid")).and_then(serde_json::Value::as_u64),
+                    "uptime_seconds": storage.and_then(|s| s.get("uptime_seconds")).and_then(serde_json::Value::as_u64),
+                    "rss_bytes": storage.and_then(|s| s.get("rss_bytes")).and_then(serde_json::Value::as_u64),
+                    "active_series": node_active,
+                    "host": node_host,
+                    "primary_tablets": primary_counts.get(&peer_id).copied().unwrap_or(0),
+                    "secondary_tablets": secondary_counts.get(&peer_id).copied().unwrap_or(0),
+                    "active_wal_segment": storage.and_then(|s| s.get("active_wal_segment")).and_then(serde_json::Value::as_u64),
+                    "closed_wal_segments": storage.and_then(|s| s.get("closed_wal_segments")).and_then(serde_json::Value::as_u64),
+                    "retention_period_ms": storage.and_then(|s| s.get("retention_period_ms")).and_then(serde_json::Value::as_u64),
+                    "maintenance": storage.and_then(|s| s.get("maintenance")).cloned().unwrap_or(json!(null)),
+                    "metrics": storage.and_then(|s| s.get("metrics")).cloned().unwrap_or(json!(null)),
+                }));
+            }
+            let mut scope_name_by_id: BTreeMap<u32, String> =
+                BTreeMap::from([(0, "default".to_owned()), (1, "platform".to_owned())]);
+            for r in &routes_json {
+                if let (Some(sid), Some(rk)) = (
+                    r.get("scope_id").and_then(serde_json::Value::as_u64),
+                    r.get("route_key").and_then(serde_json::Value::as_str),
+                ) {
+                    scope_name_by_id.insert(sid as u32, rk.to_owned());
+                }
+            }
+            let mut by_route: Vec<serde_json::Value> = scope_totals
+                .into_iter()
+                .map(|(sid, count)| {
+                    let rk = scope_name_by_id
+                        .get(&sid)
+                        .cloned()
+                        .unwrap_or_else(|| format!("scope-{sid}"));
+                    json!({ "route_key": rk, "scope_id": sid, "active_series": count })
+                })
+                .collect();
+            by_route.sort_by(|a, b| {
+                let ca = a["active_series"].as_u64().unwrap_or(0);
+                let cb = b["active_series"].as_u64().unwrap_or(0);
+                cb.cmp(&ca)
+            });
+            let summary = json!({
+                "total_active_series": total_active_series,
+                "active_series_by_route": by_route,
+                "storage_host": storage_host.unwrap_or_else(Self::host_hardware_info),
+                "gateway_host": self_host,
+            });
+            (
+                product.cluster_name.clone(),
+                "product",
+                json!({
+                    "leader": raft_leader,
+                    "term": raft_term,
+                    "catalog_version": catalog_version,
+                    "members": raft_members,
+                }),
+                nodes,
+                summary,
+            )
+        } else {
+            let mut nodes = Vec::with_capacity(self.nodes.len());
+            for (&nid, node) in &self.nodes {
+                let (poisoned, active_wal, closed_wals) = {
+                    let pool = node.pool.read();
+                    (
+                        pool.is_poisoned(),
+                        pool.active_wal_segment_seq(),
+                        pool.closed_wal_segments().len(),
+                    )
+                };
+                nodes.push(json!({
+                    "node_id": nid.0,
+                    "peer_addr": "in-process",
+                    "role": "all",
+                    "reachable": true,
+                    "healthy": !poisoned && snap_node_health.get(&nid.0).copied().unwrap_or(true),
+                    "is_raft_leader": nid.0 == 1,
+                    "poisoned": poisoned,
+                    "pid": std::process::id(),
+                    "uptime_seconds": self.uptime_seconds(),
+                    "rss_bytes": Self::process_resident_memory_bytes(),
+                    "active_series": 0,
+                    "host": self_host,
+                    "primary_tablets": primary_counts.get(&nid.0).copied().unwrap_or(0),
+                    "secondary_tablets": secondary_counts.get(&nid.0).copied().unwrap_or(0),
+                    "active_wal_segment": active_wal,
+                    "closed_wal_segments": closed_wals,
+                    "retention_period_ms": self.retention_period_ms(),
+                    "maintenance": json!(null),
+                    "metrics": json!(null),
+                }));
+            }
+            let members: Vec<u64> = self.nodes.keys().map(|n| n.0).collect();
+            let summary = json!({
+                "total_active_series": 0,
+                "active_series_by_route": [],
+                "storage_host": self_host,
+                "gateway_host": self_host,
+            });
+            (
+                "local".to_owned(),
+                "standalone",
+                json!({
+                    "leader": members.first().copied(),
+                    "term": 1,
+                    "catalog_version": catalog_version,
+                    "members": members,
+                }),
+                nodes,
+                summary,
+            )
+        };
+
+        json!({
+            "status": "success",
+            "data": {
+                "cluster": cluster_name,
+                "mode": mode,
+                "allocator": crate::ALLOCATOR_NAME,
+                "self": self_info,
+                "summary": summary_json,
+                "raft": raft_json,
+                "nodes": nodes_json,
+                "tablets": tablets_json,
+                "routes": routes_json,
+            }
+        })
+    }
+
+    /// Explicitly checkpoints staging rows into `HWTBL0P1` L0 parts across all nodes.
+    pub fn checkpoint_all(&self) -> Result<usize, String> {
+        let mut total_parts = 0usize;
+        for (nid, node) in &self.nodes {
+            let metas = node
+                .pool
+                .write()
+                .sim_step_checkpoint_l0()
+                .map_err(|e| format!("checkpoint {nid:?}: {e}"))?;
+            total_parts += metas.len();
+        }
+        Ok(total_parts)
+    }
+
+    /// Checkpoints all nodes and splits/compacts all L0 parts into `HWPART01` L1 parts.
+    pub fn force_merge_all(&self) -> Result<usize, String> {
+        let _ = self.checkpoint_all()?;
+        let mut compacted = 0usize;
+        for (nid, node) in &self.nodes {
+            let mut pool = node.pool.write();
+            for tid_idx in 1..=self.config.tablet_count {
+                let tid = TabletId(u64::from(tid_idx));
+                if let Ok(l0_ids) = pool.l0_part_ids(tid) {
+                    if !l0_ids.is_empty() {
+                        let out = pool
+                            .compact_l0_batch_to_l1(tid, &l0_ids)
+                            .map_err(|e| format!("compact {nid:?}/{tid:?}: {e}"))?;
+                        compacted += out.len();
+                    }
+                }
+            }
+        }
+        Ok(compacted)
+    }
+
+    /// Installs a tablet registration with a specific [`CoverageManifest`] on `node_id` and
+    /// synchronizes the control plane (used in tests and recovery drills to verify fail-closed `503` on coverage gaps).
+    pub fn install_tablet_coverage(
+        &self,
+        node_id: NodeId,
+        tablet_id: TabletId,
+        role: TabletRole,
+        coverage: CoverageManifest,
+    ) -> Result<(), String> {
+        let node = self
+            .nodes
+            .get(&node_id)
+            .ok_or_else(|| format!("unknown node {node_id:?}"))?;
+        let scope_group = coverage.scope_group;
+        let slot_range = coverage.slot_range;
+        let epoch = coverage.epoch;
+        let committed_seq = coverage.committed_seq;
+        {
+            let mut pool = node.pool.write();
+            pool.register_tablet(TabletRegistration::standard(
+                scope_group,
+                tablet_id,
+                slot_range,
+                epoch,
+                role,
+                coverage.clone(),
+            ))
+            .map_err(|e| e.to_string())?;
+        }
+        if let Some(lcp) = &self.local_cp {
+            lcp.sync_replica_state(
+                scope_group,
+                tablet_id,
+                node_id,
+                epoch,
+                committed_seq,
+                coverage,
+            );
+        }
+        Ok(())
+    }
+
+    fn persist_cluster_meta(&self) -> Result<(), String> {
+        if self.node_role == NodeRole::Gateway {
+            return Ok(());
+        }
+        let _guard = self.persist_lock.lock();
+        self.save_cluster_meta(&self.metadata_by_scope.read())
+    }
+
+    /// Caller holds persist_lock. Publish the new snapshot in memory only after sync.
+    fn save_cluster_meta(
+        &self,
+        cats: &BTreeMap<ScopeId, Arc<MetadataCatalog>>,
+    ) -> Result<(), String> {
+        let routes = if let Some(lcp) = &self.local_cp {
+            lcp.exported_user_routes()
+        } else if self.product.is_some() {
+            Vec::new()
+        } else if let Ok(snap) = self.control_plane.routing_snapshot(self.clock.now()) {
+            snap.directory()
+                .all_user_scopes()
+                .into_iter()
+                .filter_map(|sid| {
+                    snap.resolve_route_key(sid)
+                        .map(|rk| (rk.as_str().to_owned(), sid.0))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let metadata_by_scope: BTreeMap<_, _> = cats
+            .iter()
+            .filter(|(_, cat)| !cat.families().is_empty())
+            .map(|(sid, cat)| (sid.0, metadata::records(cat, None)))
+            .collect();
+
+        if routes.is_empty() && metadata_by_scope.is_empty() {
+            return Ok(());
+        }
+
+        let payload = serde_json::to_vec(&PersistedClusterMeta {
+            routes,
+            metadata_by_scope,
+        })
+        .map_err(|e| format!("serialize cluster_meta: {e}"))?;
+        let tmp_path = self.config.cluster_dir.join(CLUSTER_META_TMP_FILENAME);
+        let final_path = self.config.cluster_dir.join(CLUSTER_META_FILENAME);
+        {
+            let mut f = std::fs::File::create(&tmp_path)
+                .map_err(|e| format!("create {}: {e}", tmp_path.display()))?;
+            f.write_all(&payload)
+                .map_err(|e| format!("write {}: {e}", tmp_path.display()))?;
+            f.sync_all()
+                .map_err(|e| format!("sync {}: {e}", tmp_path.display()))?;
+        }
+        std::fs::rename(&tmp_path, &final_path)
+            .map_err(|e| format!("rename {}: {e}", final_path.display()))?;
+        hourwing_faultfs::Fs::sync_dir(&RealFs::default(), &self.config.cluster_dir)
+            .map_err(|e| format!("sync_dir {}: {e}", self.config.cluster_dir.display()))?;
+        Ok(())
+    }
+
+    fn refresh_snapshot(&self) -> Result<Arc<RoutingTableSnapshot>, ClusterHttpError> {
+        let now = self.clock.now();
+        self.control_plane
+            .routing_snapshot(now)
+            .map_err(|e| ClusterHttpError::unavailable(e.to_string()))
+    }
+
+    fn renew_node_leases(
+        &self,
+        node_id: NodeId,
+        node: &StorageNode,
+    ) -> Result<Arc<RoutingTableSnapshot>, ClusterHttpError> {
+        // Carry the locally committed watermarks: a freshly elected control-plane leader starts
+        // with none, and without them it would plan strong reads at seq 0.
+        // Read directly from the leaf atomic fence snapshot without acquiring `node.pool`.
+        let watermarks = node.fences.watermarks();
+        node.renew_primary_leases(
+            self.control_plane.as_ref(),
+            node_id,
+            self.clock.as_ref(),
+            &watermarks,
+            watermarks.iter().map(|&(group, tid, _)| (group, tid)),
+        )
+    }
+
+    fn authorize_write_with_policy(
+        &self,
+        raw_uri: &str,
+        headers: &[(&[u8], &[u8])],
+        auth_policy: &AuthPolicy,
+        protocol: WriteProtocol,
+        decompressed_pb: &[u8],
+    ) -> Result<(AuthorizedWriteContext, Arc<RoutingTableSnapshot>), ClusterHttpError> {
+        let anon_viewer = ViewerPrivilege::Tenant {
+            authorized_scopes: &[],
+        };
+        let extracted = extract_http_route(raw_uri, headers.iter().copied())
+            .map_err(|e| ClusterHttpError::from_client_error(e.to_client_response(anon_viewer)))?;
+        let bearer = extract_bearer_token(headers.iter().copied())
+            .map_err(|e| ClusterHttpError::from_client_error(e.to_client_response(anon_viewer)))?;
+
+        let mut snap = self.refresh_snapshot()?;
+        match auth_policy.authorize_write(extracted.route_key.as_ref(), bearer.as_deref(), &snap) {
+            Ok(auth) => Ok((auth, snap)),
+            Err(hourwing_router::RouterError::UnknownRouteKey { .. }) => {
+                // Auth and grant checks have already succeeded inside `authorize_write`.
+                // Validate the protobuf payload BEFORE mutating OpenRaft via `ensure_route_key`
+                // so malformed payloads on unknown RouteKeys cannot allocate permanent ScopeIds.
+                // Valid empty WriteRequests are preserved so authorized clients can pre-register routes.
+                validate_write_payload_before_route_alloc(protocol, decompressed_pb)?;
+                let Some(rk) = extracted.route_key.as_ref() else {
+                    return Err(ClusterHttpError::internal(
+                        "missing RouteKey on UnknownRouteKey",
+                    ));
+                };
+                self.control_plane
+                    .ensure_route_key(rk)
+                    .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+                snap = self.refresh_snapshot()?;
+                let auth = auth_policy
+                    .authorize_write(Some(rk), bearer.as_deref(), &snap)
+                    .map_err(|e| {
+                        ClusterHttpError::from_client_error(e.to_client_response(anon_viewer))
+                    })?;
+                if self.product.is_none() {
+                    self.persist_cluster_meta()
+                        .map_err(ClusterHttpError::unavailable)?;
+                }
+                Ok((auth, snap))
+            }
+            Err(err) => Err(ClusterHttpError::from_client_error(
+                err.to_client_response(anon_viewer),
+            )),
+        }
+    }
+
+    pub(crate) fn authorize_diagnostics(
+        &self,
+        headers: &hyper::HeaderMap,
+    ) -> Result<(), ClusterHttpError> {
+        if !self.config.auth_policy.require_route_key {
+            return Ok(());
+        }
+        let viewer = ViewerPrivilege::Tenant {
+            authorized_scopes: &[],
+        };
+        let token = extract_bearer_token(
+            headers
+                .iter()
+                .map(|(k, v)| (k.as_str().as_bytes(), v.as_bytes())),
+        )
+        .map_err(|e| ClusterHttpError::from_client_error(e.to_client_response(viewer)))?;
+        self.config
+            .auth_policy
+            .authorize_diagnostics(token.as_deref())
+            .map_err(|e| ClusterHttpError::from_client_error(e.to_client_response(viewer)))
+    }
+
+    fn authorize_read_request(
+        &self,
+        raw_uri: &str,
+        headers: &[(&[u8], &[u8])],
+    ) -> Result<(AuthorizedReadContext, Arc<RoutingTableSnapshot>), ClusterHttpError> {
+        let anon_viewer = ViewerPrivilege::Tenant {
+            authorized_scopes: &[],
+        };
+        let extracted = extract_http_route(raw_uri, headers.iter().copied())
+            .map_err(|e| ClusterHttpError::from_client_error(e.to_client_response(anon_viewer)))?;
+        let bearer = extract_bearer_token(headers.iter().copied())
+            .map_err(|e| ClusterHttpError::from_client_error(e.to_client_response(anon_viewer)))?;
+
+        // Renew active heartbeats so healthy primaries keep fresh leases during long idle gaps.
+        if self.product.is_none() {
+            for (&nid, node) in &self.nodes {
+                let _ = self.renew_node_leases(nid, node);
+            }
+        }
+
+        let snap = self.refresh_snapshot()?;
+        let auth_policy = &self.config.auth_policy;
+        let req = QueryScopeRequest::SingleRoute(extracted.route_key.clone());
+        match auth_policy.authorize_read(&req, bearer.as_deref(), &snap) {
+            Ok(auth) => Ok((auth, snap)),
+            Err(hourwing_router::RouterError::UnknownRouteKey { .. }) => {
+                // Authorized caller querying a valid user RouteKey before any writes: return empty scope set.
+                let passthrough = extracted
+                    .route_key
+                    .as_ref()
+                    .filter(|rk| !rk.is_reserved_system_namespace())
+                    .map(|rk| rk.as_str().to_owned());
+                let tenant_ns = extracted
+                    .route_key
+                    .as_ref()
+                    .filter(|rk| !rk.is_reserved_system_namespace())
+                    .map(|rk| rk.namespace().to_owned());
+                Ok((
+                    AuthorizedReadContext {
+                        principal_id: None,
+                        authorized_scopes: Vec::new(),
+                        tenant_namespace: tenant_ns,
+                        passthrough_scope_org_id: passthrough,
+                        is_platform_admin: false,
+                    },
+                    snap,
+                ))
+            }
+            Err(err) => Err(ClusterHttpError::from_client_error(
+                err.to_client_response(anon_viewer),
+            )),
+        }
+    }
+
+    /// Full multi-node `RF=2` Remote Write (`V1` & `V2`) pipeline:
+    /// 3-channel `RouteKey` extraction -> `AuthPolicy` -> RW1/RW2 decode & canonicalization ->
+    /// `StatelessRouter` slot routing & primary-node coalescing -> `submit_node_write_batch_with_starts` ->
+    /// Secondary `NodeReplicateBatch` -> `advance_committed_seq` on Primary & Secondary after dual-disk durability.
+    pub fn ingest_remote_write(
+        &self,
+        raw_uri: &str,
+        headers: &[(&[u8], &[u8])],
+        protocol: WriteProtocol,
+        request_body: &[u8],
+        decompressed_pb: &[u8],
+    ) -> Result<(usize, usize, Option<String>), ClusterHttpError> {
+        let (auth, snapshot) = self.authorize_write_with_policy(
+            raw_uri,
+            headers,
+            &self.config.auth_policy,
+            protocol,
+            decompressed_pb,
+        )?;
+        self.ingest_authorized_write(auth, snapshot, protocol, request_body, decompressed_pb)
+    }
+
+    fn ingest_authorized_write(
+        &self,
+        auth: AuthorizedWriteContext,
+        snapshot: Arc<RoutingTableSnapshot>,
+        protocol: WriteProtocol,
+        request_body: &[u8],
+        decompressed_pb: &[u8],
+    ) -> Result<(usize, usize, Option<String>), ClusterHttpError> {
+        let viewer = auth.viewer_privilege();
+        let now_ms = self.clock.now_millis();
+
+        let mut metadata_updates = MetadataUpdates::default();
+        let decoded = decode_and_route_write(
+            protocol,
+            decompressed_pb,
+            request_body,
+            auth.scope_id,
+            auth.is_platform_admin,
+            &snapshot,
+            Some(&mut |rec| metadata_updates.push(rec)),
+        )?;
+
+        {
+            // Ingress still meters request bytes and samples. Only the fenced storage
+            // primary knows which identities are new or returning to its active window.
+            let mut quotas = self.quotas.lock();
+            quotas
+                .admit_write(
+                    auth.scope_id,
+                    auth.tenant_namespace.as_deref(),
+                    WriteQuotaCost {
+                        new_series: 0,
+                        samples: (decoded.floats + decoded.histograms) as u64,
+                        bytes: decompressed_pb.len() as u64,
+                    },
+                    now_ms,
+                )
+                .map_err(|e| ClusterHttpError::from_client_error(e.to_client_response(viewer)))?;
+        }
+
+        // Group routed tablet sub-batches by primary NodeId (D12 node-coalesced WAL group commit).
+        let mut by_primary: BTreeMap<NodeId, Vec<RoutedTabletWrite>> = BTreeMap::new();
+        for sub in decoded.tablet_batches {
+            by_primary.entry(sub.primary_node).or_default().push(sub);
+        }
+
+        let mut final_tickets = Vec::new();
+        let mut local_completion = None;
+        if let Some(product) = &self.product {
+            if by_primary.len() <= 1 {
+                for (primary, subs) in by_primary {
+                    final_tickets.extend(self.product_write(primary, subs)?);
+                }
+            } else {
+                let local_id = NodeId(product.rpc.id);
+                let local = by_primary.remove(&local_id);
+                let mut remote_iter = by_primary.into_iter();
+                let inline_remote = if local.is_none() {
+                    remote_iter.next()
+                } else {
+                    None
+                };
+                let mut tasks = Vec::new();
+                for (primary, subs) in remote_iter {
+                    let rpc = product.rpc.clone();
+                    tasks.push(move || Self::send_remote_product_write(&rpc, primary, &subs));
+                }
+                let (inline_res, remote_res) = product
+                    .fanout
+                    .execute(
+                        || {
+                            if let Some(subs) = local {
+                                Some(self.product_write(local_id, subs))
+                            } else {
+                                inline_remote
+                                    .map(|(primary, subs)| self.product_write(primary, subs))
+                            }
+                        },
+                        tasks,
+                    )
+                    .map_err(|_| ClusterHttpError::internal("primary write worker panicked"))?;
+                let mut first_err = None;
+                if let Some(res) = inline_res {
+                    match res {
+                        Ok(tickets) => final_tickets.extend(tickets),
+                        Err(err) => ClusterHttpError::remember_write_error(&mut first_err, err),
+                    }
+                }
+                for res in remote_res {
+                    match res {
+                        Ok(tickets) => final_tickets.extend(tickets),
+                        Err(err) => ClusterHttpError::remember_write_error(&mut first_err, err),
+                    }
+                }
+                if let Some(err) = first_err {
+                    return Err(err);
+                }
+            }
+        } else {
+            local_completion = Some(self.execute_local_write(by_primary)?);
+        }
+
+        if !metadata_updates.is_empty() {
+            self.replicate_metadata(auth.scope_id, &metadata_updates)?;
+        }
+
+        if let Some((primary_durable, write_tickets)) = local_completion {
+            self.verify_local_write_completion(&primary_durable, &write_tickets)?;
+        } else {
+            self.verify_tickets_before_return(&final_tickets)?;
+        }
+        self.metrics.samples_ingested.fetch_add(
+            (decoded.floats + decoded.histograms) as u64,
+            Ordering::Relaxed,
+        );
+        Ok((
+            decoded.floats,
+            decoded.histograms,
+            auth.passthrough_scope_org_id,
+        ))
+    }
+
+    fn pin_write_tickets(
+        &self,
+        nid: NodeId,
+        subs: &[RoutedTabletWrite],
+    ) -> Result<WriteTickets, ClusterHttpError> {
+        let mut write_tickets = BTreeMap::new();
+        let node = self
+            .nodes
+            .get(&nid)
+            .ok_or_else(|| ClusterHttpError::unavailable("primary node missing"))?;
+        let snapshot = if self.product.is_some() {
+            self.renew_node_leases(nid, node)?
+        } else {
+            node.renew_primary_leases(
+                self.control_plane.as_ref(),
+                nid,
+                self.clock.as_ref(),
+                &[],
+                subs.iter().map(|s| (s.scope_group, s.tablet_id)),
+            )?
+        };
+        let pool = node.pool.read();
+        let leases = node.leases.read();
+        for sub in subs {
+            let fence = pool
+                .tablet_fence_state(sub.tablet_id)
+                .map_err(|_| ClusterHttpError::unavailable("tablet fence unavailable"))?;
+            let route = active_primary(&snapshot, sub.scope_group, nid, fence);
+            if !route.is_some_and(|r| {
+                r.epoch == sub.epoch
+                    && r.secondary.as_ref().map(|s| s.node_id) == sub.secondary_node
+            }) {
+                return Err(ClusterHttpError::unavailable("write placement changed"));
+            }
+            let ticket = leases
+                .get(&sub.tablet_id)
+                .ok_or_else(|| ClusterHttpError::unavailable("primary lease missing"))?
+                .check_before_read(sub.epoch, fence.committed_seq, None, self.clock.as_ref())
+                .map_err(|_| ClusterHttpError::unavailable("primary lease unavailable"))?;
+            write_tickets.insert((nid, sub.tablet_id), ticket);
+        }
+        Ok(write_tickets)
+    }
+
+    fn append_primary(
+        &self,
+        primary_nid: NodeId,
+        planned_subs: Vec<RoutedTabletWrite>,
+        write_tickets: &WriteTickets,
+    ) -> Result<Vec<PrimaryDurableSub>, ClusterHttpError> {
+        let empty = BTreeSet::new();
+        self.append_primary_by_sub(primary_nid, planned_subs, write_tickets, &empty, None)?
+            .into_iter()
+            .collect()
+    }
+
+    fn append_primary_by_sub(
+        &self,
+        primary_nid: NodeId,
+        planned_subs: Vec<RoutedTabletWrite>,
+        write_tickets: &WriteTickets,
+        caught_up_tablets: &BTreeSet<TabletId>,
+        product_snapshot: Option<&RoutingTableSnapshot>,
+    ) -> Result<Vec<Result<PrimaryDurableSub, ClusterHttpError>>, ClusterHttpError> {
+        let mut primary_durable = Vec::with_capacity(planned_subs.len());
+        let primary_node = self
+            .nodes
+            .get(&primary_nid)
+            .ok_or_else(|| ClusterHttpError::unavailable("primary node missing"))?;
+
+        let mut node_write_subs = Vec::with_capacity(planned_subs.len());
+        let mut starts_per_sub: Vec<Vec<i64>> = Vec::with_capacity(planned_subs.len());
+        let mut sub_metas = Vec::with_capacity(planned_subs.len());
+
+        let mut cardinality_group =
+            self.product
+                .as_ref()
+                .zip(product_snapshot)
+                .map(|(product, snapshot)| {
+                    (
+                        product,
+                        snapshot,
+                        product::cardinality::CardinalityGroup::default(),
+                        self.clock.now_millis(),
+                    )
+                });
+
+        let prepared_write = {
+            let mut pool = primary_node.pool.write();
+            let mut cardinality_guard =
+                cardinality_group
+                    .as_mut()
+                    .map(|(product, snapshot, group, now)| {
+                        let mut state = product.cardinality.lock();
+                        state.expire();
+                        (state, *snapshot, group, *now)
+                    });
+            let mut prepare = |pool: &mut PersistentTabletPool<RealFs, SystemMonoClock>,
+                               mut sub: RoutedTabletWrite| {
+                let ticket = &write_tickets[&(primary_nid, sub.tablet_id)];
+                let fence = primary_node.check_primary_ticket(pool, ticket, self.clock.as_ref())?;
+                let committed = fence.committed_seq;
+                if fence.durable_seq > committed {
+                    return Err(ClusterHttpError::unavailable(
+                        "primary has an uncommitted WAL tail; refusing to advance sequence",
+                    ));
+                }
+                let omit_def_if_committed_le = if self.product.is_none() {
+                    Some(TabletSeq(u64::MAX))
+                } else if caught_up_tablets.contains(&sub.tablet_id) {
+                    Some(committed)
+                } else {
+                    None
+                };
+                let mut new_defs = Vec::new();
+                let mut known_defs = Vec::new();
+                let expected_samples = sub.sample_count();
+                let mut flat_samples = Vec::with_capacity(expected_samples);
+                let mut flat_starts: Vec<i64> = Vec::new();
+                let mut changes = Vec::new();
+
+                let check_frame_size =
+                    self.product.is_some() && Self::primary_frame_may_exceed_limit(&sub);
+                let label_arena = std::mem::take(&mut sub.label_arena);
+                {
+                    let (alloc, directory) = pool
+                        .primary_allocator_and_directory_mut(sub.tablet_id)
+                        .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+                    for series in std::mem::take(&mut sub.series) {
+                        let start = series.label_start as usize;
+                        let end = start + series.label_len as usize;
+                        let packed_labels = label_arena.get(start..end).ok_or_else(|| {
+                            ClusterHttpError::bad_data("packed label span out of bounds")
+                        })?;
+                        let (series_id, first_origin, maybe_def, newly_allocated) =
+                            PrimarySeriesAllocator::resolve_or_allocate_packed_shared(
+                                alloc,
+                                sub.scope_id,
+                                series.slot,
+                                packed_labels,
+                                OriginSeq::ZERO,
+                                omit_def_if_committed_le,
+                                directory,
+                            )
+                            .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+                        let is_new = newly_allocated || first_origin == OriginSeq::ZERO;
+                        let mut latest = i64::MIN;
+                        series.samples.for_each_owned(|smp| {
+                            if !flat_starts.is_empty() {
+                                flat_starts.push(smp.start_timestamp_ms);
+                            } else if smp.start_timestamp_ms != 0 {
+                                flat_starts = Vec::with_capacity(expected_samples);
+                                flat_starts.resize(flat_samples.len(), 0);
+                                flat_starts.push(smp.start_timestamp_ms);
+                            }
+                            latest = latest.max(smp.timestamp_ms);
+                            flat_samples.push((series_id, smp.timestamp_ms, smp.value));
+                        });
+                        if let Some((state, _, _, _)) = &cardinality_guard {
+                            if let Some(change) =
+                                state.change((sub.tablet_id, series_id), is_new, latest)
+                            {
+                                changes.push(change);
+                            }
+                        }
+                        if let Some(def) = maybe_def {
+                            if is_new {
+                                new_defs.push(def);
+                            } else if self.product.is_some() {
+                                known_defs.push(def);
+                            }
+                        }
+                    }
+                }
+
+                let durable_retry = (check_frame_size || !changes.is_empty())
+                    && pool.is_durable_retry(
+                        sub.tablet_id,
+                        sub.scope_id,
+                        sub.sub_batch_id,
+                        &sub.payload_sha256,
+                        sub.epoch,
+                    );
+                if check_frame_size && !durable_retry {
+                    self.check_large_primary_frame(
+                        &sub,
+                        &new_defs,
+                        &known_defs,
+                        &flat_samples,
+                        &flat_starts,
+                    )?;
+                }
+                if let Some((state, snapshot, group, now)) = &mut cardinality_guard {
+                    if !durable_retry {
+                        group.reserve(state, snapshot, sub.scope_id, &changes, *now)?;
+                    }
+                }
+                let write = TabletWriteSubBatch {
+                    tablet_id: sub.tablet_id,
+                    epoch: sub.epoch,
+                    scope_id: sub.scope_id,
+                    sub_batch_id: sub.sub_batch_id,
+                    payload_sha256: sub.payload_sha256,
+                    series_defs: new_defs,
+                    samples: flat_samples,
+                };
+                Ok((write, flat_starts, (sub, committed, known_defs, changes)))
+            };
+            let prepared: Vec<_> = planned_subs
+                .into_iter()
+                .map(|sub| {
+                    if product_snapshot.is_some() {
+                        pool.with_series_reservations(sub.tablet_id, |pool| prepare(pool, sub))
+                    } else {
+                        prepare(&mut pool, sub)
+                    }
+                })
+                .collect();
+            drop(cardinality_guard);
+            for entry in prepared {
+                let ready = entry.and_then(|(write, starts, meta)| {
+                    primary_node.check_primary_ticket(
+                        &pool,
+                        &write_tickets[&(primary_nid, write.tablet_id)],
+                        self.clock.as_ref(),
+                    )?;
+                    Ok((write, starts, meta))
+                });
+                match ready {
+                    Ok((write, starts, meta)) => {
+                        node_write_subs.push(write);
+                        starts_per_sub.push(starts);
+                        sub_metas.push(Ok(meta));
+                    }
+                    Err(err) if self.product.is_some() => sub_metas.push(Err(err)),
+                    Err(err) => return Err(err),
+                }
+            }
+            pool.prepare_node_write_batch_for_replicate(
+                NodeWriteBatch {
+                    sub_batches: node_write_subs,
+                },
+                &starts_per_sub,
+            )
+        };
+
+        let (outcome, replicate_payloads, poisoned) = match prepared_write {
+            PreparedWriteBatch::Immediate(outcome, payloads) => {
+                let poisoned = primary_node.pool.read().is_poisoned();
+                (outcome, payloads, poisoned)
+            }
+            PreparedWriteBatch::Pending {
+                flush,
+                tentative_results,
+                wal_sync_ops,
+            } => {
+                // WAL frame encoding, write_all_at, and sync_data execute completely outside
+                // `primary_node.pool` and `product.cardinality.lock()`.
+                let flush_result = flush.flush_durable_for_replicate();
+                let mut pool = primary_node.pool.write();
+                let (outcome, payloads) =
+                    pool.finish_prepared_write_batch(tentative_results, wal_sync_ops, flush_result);
+                let poisoned = pool.is_poisoned();
+                (outcome, payloads, poisoned)
+            }
+        };
+        // A same-group retry may have seen a tentative receipt in the failed
+        // WAL group. No receipt can escape a poisoned pool.
+        if self.product.is_some() && poisoned {
+            if let Some((product, _, mut group, _)) = cardinality_group {
+                let mut state = product.cardinality.lock();
+                group.release_reservations(&mut state);
+            }
+            return Err(ClusterHttpError::unavailable(
+                "local primary storage failed during WAL append",
+            ));
+        }
+        if let Some(product) = &self.product {
+            product.writes.record_wal_group(outcome.wal_sync_ops);
+        }
+        if let Some((product, snapshot, mut group, now)) = cardinality_group {
+            let mut state = product.cardinality.lock();
+            let accepted = sub_metas.iter_mut().filter_map(|meta| meta.as_mut().ok());
+            for ((sub, _, _, changes), ack) in accepted.zip(&outcome.results) {
+                if ack.as_ref().is_ok_and(|ack| !ack.deduplicated_from_ledger)
+                    && primary_node.fences.get(sub.tablet_id).is_some_and(|f| {
+                        f.role == TabletRole::Primary
+                            && f.installed_epoch == sub.epoch
+                            && f.fenced_epoch == sub.epoch
+                    })
+                {
+                    group.settle(
+                        &mut state,
+                        snapshot,
+                        sub.scope_id,
+                        std::mem::take(changes),
+                        now,
+                    );
+                }
+            }
+            group.release_reservations(&mut state);
+            product
+                .maintenance_backlog
+                .update_active_series(state.active_series_total());
+        }
+
+        let mut results = outcome.results.into_iter().zip(replicate_payloads);
+        for meta in sub_metas {
+            primary_durable.push(meta.and_then(|(sub, committed, known_defs, _)| {
+                let (ack_res, extracted) = results
+                    .next()
+                    .ok_or_else(|| ClusterHttpError::internal("missing primary WAL receipt"))?;
+                let ack = ack_res.map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+                let seq = ack.receipt.tablet_seq;
+                // A primary can remember a batch whose secondary write failed. Its local
+                // WAL receipt is eligible for replay only after dual-disk commit covers it.
+                if self.product.is_none() && ack.deduplicated_from_ledger && seq > committed {
+                    return Err(ClusterHttpError::unavailable(
+                        "retried batch has not reached the committed prefix",
+                    ));
+                }
+                let (mut inline_defs, replicate_samples) = extracted.unwrap_or_default();
+                inline_defs.extend(known_defs);
+                Ok(PrimaryDurableSub {
+                    scope_group: sub.scope_group,
+                    tablet_id: sub.tablet_id,
+                    epoch: sub.epoch,
+                    primary_node: sub.primary_node,
+                    secondary_node: sub.secondary_node,
+                    scope_id: sub.scope_id,
+                    sub_batch_id: sub.sub_batch_id,
+                    payload_sha256: sub.payload_sha256,
+                    tablet_seq: seq,
+                    deduplicated: ack.deduplicated_from_ledger && seq <= committed,
+                    staged_duplicate: ack.deduplicated_from_ledger && seq > committed,
+                    inline_defs,
+                    replicate_samples,
+                })
+            }));
+        }
+        Ok(primary_durable)
+    }
+
+    fn execute_local_write(
+        &self,
+        by_primary: BTreeMap<NodeId, Vec<RoutedTabletWrite>>,
+    ) -> Result<(Vec<PrimaryDurableSub>, WriteTickets), ClusterHttpError> {
+        let mut write_tickets = BTreeMap::new();
+        for (&nid, subs) in &by_primary {
+            write_tickets.extend(self.pin_write_tickets(nid, subs)?);
+        }
+        let mut primary_durable = Vec::new();
+        for (nid, subs) in by_primary {
+            primary_durable.extend(self.append_primary(nid, subs, &write_tickets)?);
+        }
+
+        // Stage 2: Replicate durably to Secondary nodes (coalesced by secondary NodeId, D12).
+        let mut by_secondary: BTreeMap<NodeId, Vec<TabletReplicateFrame>> = BTreeMap::new();
+        for item in &primary_durable {
+            if item.deduplicated {
+                continue;
+            }
+            if let Some(sec_nid) = item.secondary_node {
+                by_secondary
+                    .entry(sec_nid)
+                    .or_default()
+                    .push(TabletReplicateFrame {
+                        tablet_id: item.tablet_id,
+                        epoch: item.epoch,
+                        scope_id: item.scope_id,
+                        tablet_seq: item.tablet_seq,
+                        sub_batch_id: item.sub_batch_id,
+                        payload_sha256: item.payload_sha256,
+                        piggybacked_committed_seq: TabletSeq::ZERO,
+                        inline_series_defs: item.inline_defs.clone(),
+                        samples: item.replicate_samples.clone(),
+                    });
+            }
+        }
+
+        for (sec_nid, frames) in by_secondary {
+            let sec_node = self
+                .nodes
+                .get(&sec_nid)
+                .ok_or_else(|| ClusterHttpError::unavailable("secondary node missing"))?;
+            let mut pool = sec_node.pool.write();
+            for frame in &frames {
+                let fence = pool
+                    .tablet_fence_state(frame.tablet_id)
+                    .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+                if fence.role != TabletRole::Secondary || fence.installed_epoch != frame.epoch {
+                    return Err(ClusterHttpError::unavailable(
+                        "secondary replica is not an active Secondary in write epoch",
+                    ));
+                }
+            }
+            let rep_outcome = pool.apply_node_replicate_batch(NodeReplicateBatch { frames });
+            for res in rep_outcome.results {
+                res.map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+            }
+        }
+
+        // Stage 3: Both Primary and Secondary WALs are durable on disk! Advance committed_seq on both
+        // and publish updated watermarks & coverage to the control plane.
+        let mut primary_watermarks: BTreeMap<NodeId, Vec<(ScopeGroupId, TabletId, u64)>> =
+            BTreeMap::new();
+        let mut secondary_watermarks: BTreeMap<NodeId, Vec<(ScopeGroupId, TabletId, u64)>> =
+            BTreeMap::new();
+
+        for item in &primary_durable {
+            if let Some(pri_node) = self.nodes.get(&item.primary_node) {
+                let (vis, cov) = {
+                    let mut pool = pri_node.pool.write();
+                    let vis = pool
+                        .advance_committed_seq(item.tablet_id, item.epoch, item.tablet_seq)
+                        .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+                    let cov = pool
+                        .tablet_coverage(item.tablet_id)
+                        .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?
+                        .clone();
+                    (vis, cov)
+                };
+                pri_node.commit_notify.notify();
+                if let Some(lcp) = &self.local_cp {
+                    lcp.sync_replica_state(
+                        item.scope_group,
+                        item.tablet_id,
+                        item.primary_node,
+                        item.epoch,
+                        vis,
+                        cov,
+                    );
+                }
+                primary_watermarks
+                    .entry(item.primary_node)
+                    .or_default()
+                    .push((item.scope_group, item.tablet_id, vis.0));
+            }
+
+            if let Some(sec_nid) = item.secondary_node {
+                if let Some(sec_node) = self.nodes.get(&sec_nid) {
+                    let (vis, cov) = {
+                        let mut pool = sec_node.pool.write();
+                        let vis = pool
+                            .advance_committed_seq(item.tablet_id, item.epoch, item.tablet_seq)
+                            .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+                        let cov = pool
+                            .tablet_coverage(item.tablet_id)
+                            .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?
+                            .clone();
+                        (vis, cov)
+                    };
+                    if let Some(lcp) = &self.local_cp {
+                        lcp.sync_replica_state(
+                            item.scope_group,
+                            item.tablet_id,
+                            sec_nid,
+                            item.epoch,
+                            vis,
+                            cov,
+                        );
+                    }
+                    secondary_watermarks.entry(sec_nid).or_default().push((
+                        item.scope_group,
+                        item.tablet_id,
+                        vis.0,
+                    ));
+                }
+            }
+        }
+
+        let hb_now = self.clock.now();
+        for (nid, wms) in primary_watermarks.into_iter().chain(secondary_watermarks) {
+            let _ = self
+                .control_plane
+                .process_heartbeat_in_memory(nid, hb_now, hb_now, &wms);
+        }
+
+        Ok((primary_durable, write_tickets))
+    }
+
+    fn verify_local_write_completion(
+        &self,
+        primary_durable: &[PrimaryDurableSub],
+        write_tickets: &WriteTickets,
+    ) -> Result<(), ClusterHttpError> {
+        if !primary_durable.is_empty() {
+            let current = self
+                .control_plane
+                .routing_snapshot(self.clock.now())
+                .map_err(|_| ClusterHttpError::unavailable("write placement unavailable"))?;
+            for item in primary_durable {
+                let node = &self.nodes[&item.primary_node];
+                let pool = node.pool.read();
+                let ticket = &write_tickets[&(item.primary_node, item.tablet_id)];
+                let fence = node.check_primary_ticket(&pool, ticket, self.clock.as_ref())?;
+                if active_primary(&current, item.scope_group, item.primary_node, fence)
+                    .is_none_or(|r| r.secondary.as_ref().map(|s| s.node_id) != item.secondary_node)
+                {
+                    return Err(ClusterHttpError::unavailable("write placement changed"));
+                }
+            }
+            // Checking other nodes can block on their pools. Keep the earliest original deadline.
+            let now = self.clock.now();
+            if write_tickets.values().any(|ticket| now >= ticket.deadline) {
+                return Err(ClusterHttpError::unavailable(
+                    "primary lease expired before acknowledgment",
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    fn pin_scope_read_views(
+        &self,
+        auth: &AuthorizedReadContext,
+        snapshot: &RoutingTableSnapshot,
+        min_ts: i64,
+        max_ts: i64,
+        selection: &ReadSelection,
+    ) -> Result<PinnedClusterRead, ClusterHttpError> {
+        if auth.authorized_scopes.is_empty() {
+            return Ok(PinnedClusterRead {
+                spans_promotion_switch: false,
+                views: Vec::new(),
+                tickets: Vec::new(),
+            });
+        }
+        if self.product.is_some() {
+            return self.pin_product_read_views(auth, snapshot, min_ts, max_ts, selection);
+        }
+        let viewer = auth.viewer_privilege();
+        let fanout = hourwing_router::plan_query_fanout(
+            auth,
+            min_ts,
+            max_ts,
+            0,
+            None,
+            &QueryAstSummary::raw_selector(),
+            PROMQL_PUSHDOWN_BUDGET_BYTES,
+            snapshot,
+        )
+        .map_err(|e| ClusterHttpError::from_client_error(e.to_client_response(viewer)))?;
+
+        let mut views = Vec::new();
+        let mut tickets = Vec::new();
+        let mut raw_storage_gaps: Vec<CoverageGap> = Vec::new();
+        let mut merge_by_origin = false;
+
+        for planned in &fanout.tablet_reads {
+            let node = self
+                .nodes
+                .get(&planned.target_node)
+                .ok_or_else(|| ClusterHttpError::unavailable("target read node missing"))?;
+
+            if planned.role == SelectedReadRole::PrimaryLease {
+                let ticket = {
+                    let leases = node.leases.read();
+                    let lease = leases.get(&planned.tablet_id).ok_or_else(|| {
+                        ClusterHttpError::unavailable("primary monotonic read lease missing")
+                    })?;
+                    lease
+                        .check_before_read(
+                            planned.watermark.epoch,
+                            planned.watermark.committed_seq,
+                            None,
+                            self.clock.as_ref(),
+                        )
+                        .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?
+                };
+                tickets.push(PinnedReadTicket::Local(planned.target_node, ticket));
+            }
+
+            let required_seq = snapshot
+                .group_topology(planned.scope_group)
+                .ok()
+                .and_then(|g| {
+                    g.tablets()
+                        .iter()
+                        .find(|t| t.tablet_id == planned.tablet_id)
+                })
+                .and_then(|t| t.secondary.as_ref().map(|s| s.committed_seq))
+                .map_or(planned.watermark.committed_seq, |sec_seq| {
+                    planned.watermark.committed_seq.max(sec_seq)
+                });
+            let effective_watermark = ReadWatermark::new(planned.watermark.epoch, required_seq);
+
+            let fallback_gap = {
+                let pool = node.pool.read();
+                let cov = pool
+                    .tablet_coverage(planned.tablet_id)
+                    .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+                let gap = match cov.evaluate_query(required_seq, planned.effective_time_range) {
+                    CoverageCheck::Complete => None,
+                    CoverageCheck::WatermarkLagging { .. } => {
+                        return Err(ClusterHttpError::unavailable(
+                            "storage replica committed_seq lags behind required watermark",
+                        ));
+                    }
+                    CoverageCheck::Gap(gap) => {
+                        if planned.historical_fallback.is_none() {
+                            raw_storage_gaps.push(gap);
+                            continue;
+                        }
+                        Some(gap)
+                    }
+                };
+                for &scope_id in &planned.target_scopes {
+                    views.push(product::pin_local_view(
+                        &pool,
+                        planned,
+                        scope_id,
+                        effective_watermark,
+                        selection,
+                    )?);
+                }
+                gap
+            };
+
+            // The planner chose a historical donor for the gap: read it too and merge by origin.
+            // A donor that cannot serve the whole window fails the query closed.
+            if let (Some(gap), Some(fb)) = (fallback_gap, &planned.historical_fallback) {
+                match self.pin_donor_views(
+                    planned,
+                    effective_watermark,
+                    fb.donor_node,
+                    selection,
+                )? {
+                    Some(donor_views) => {
+                        views.extend(donor_views);
+                        merge_by_origin = true;
+                    }
+                    None => raw_storage_gaps.push(gap),
+                }
+            }
+        }
+
+        if !raw_storage_gaps.is_empty() {
+            let sanitized = hourwing_router::DiagnosticFilter::sanitize_coverage_gaps(
+                auth,
+                snapshot,
+                fanout.effective_time_range,
+                &raw_storage_gaps,
+            );
+            let err = hourwing_router::RouterError::CoverageGap { gaps: sanitized };
+            return Err(ClusterHttpError::from_client_error(
+                err.to_client_response(viewer),
+            ));
+        }
+
+        Ok(PinnedClusterRead {
+            spans_promotion_switch: fanout.spans_promotion_switch || merge_by_origin,
+            views,
+            tickets,
+        })
+    }
+
+    /// Opens read views on a historical donor when it is a serving replica whose own coverage
+    /// is complete for the planned window at the required watermark. Returns `None` otherwise.
+    fn pin_donor_views(
+        &self,
+        planned: &PlannedTabletRead,
+        effective_watermark: ReadWatermark,
+        donor_node: NodeId,
+        selection: &ReadSelection,
+    ) -> Result<Option<Vec<PinnedTabletView>>, ClusterHttpError> {
+        let Some(donor) = self.nodes.get(&donor_node) else {
+            return Ok(None);
+        };
+        let pool = donor.pool.read();
+        let (Ok(fence), Ok(cov)) = (
+            pool.tablet_fence_state(planned.tablet_id),
+            pool.tablet_coverage(planned.tablet_id),
+        ) else {
+            return Ok(None);
+        };
+        if !matches!(fence.role, TabletRole::Primary | TabletRole::Secondary)
+            || fence.committed_seq < effective_watermark.committed_seq
+            || cov.evaluate_query(
+                effective_watermark.committed_seq,
+                planned.effective_time_range,
+            ) != CoverageCheck::Complete
+        {
+            return Ok(None);
+        }
+        let mut views = Vec::with_capacity(planned.target_scopes.len());
+        for &scope_id in &planned.target_scopes {
+            views.push(product::pin_local_view(
+                &pool,
+                planned,
+                scope_id,
+                effective_watermark,
+                selection,
+            )?);
+        }
+        Ok(Some(views))
+    }
+
+    fn verify_tickets_before_return(
+        &self,
+        tickets: &[PinnedReadTicket],
+    ) -> Result<(), ClusterHttpError> {
+        if tickets.is_empty() {
+            return Ok(());
+        }
+        if self.product.is_some() {
+            return self.verify_product_tickets(tickets);
+        }
+        // A control-plane revoke can occur while the engine evaluates a pinned read.
+        // Fetch one directory for this group of tickets, then look up each tablet by slot.
+        let current = self
+            .control_plane
+            .routing_snapshot(self.clock.now())
+            .map_err(|_| ClusterHttpError::unavailable("read placement unavailable"))?;
+        for entry in tickets {
+            let PinnedReadTicket::Local(nid, ticket) = entry else {
+                return Err(ClusterHttpError::internal("unexpected remote ticket"));
+            };
+            let node = self
+                .nodes
+                .get(nid)
+                .ok_or_else(|| ClusterHttpError::unavailable("read node disappeared"))?;
+            let pool = node.pool.read();
+            let fence = node.check_primary_ticket(&pool, ticket, self.clock.as_ref())?;
+            let group = pool
+                .tablet_coverage(ticket.tablet_id)
+                .map_err(|_| ClusterHttpError::unavailable("tablet coverage unavailable"))?
+                .scope_group;
+            if active_primary(&current, group, *nid, fence).is_none() {
+                return Err(ClusterHttpError::unavailable("read placement changed"));
+            }
+        }
+        let now = self.clock.now();
+        if tickets.iter().any(
+            |entry| matches!(entry, PinnedReadTicket::Local(_, ticket) if now >= ticket.deadline),
+        ) {
+            return Err(ClusterHttpError::unavailable(
+                "primary lease expired during read",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Executes a PromQL instant (`/api/v1/query`) or range (`/api/v1/query_range`) query:
+    /// - Runs Track-2 `u32` `SymbolId` streaming partial-aggregation pushdown across tablets when
+    ///   eligible and annotation-free;
+    /// - Seamlessly falls back to M4 bounded raw-series streaming + `Evaluator` for complex queries
+    ///   (`quantile`, binary vector joins, `info()`, subqueries, `T_switch` crossings, or annotation-emitting series).
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_promql(
+        &self,
+        raw_uri: &str,
+        headers: &[(&[u8], &[u8])],
+        params: &[(String, String)],
+        is_range: bool,
+        use_start_timestamps: bool,
+        started: Instant,
+        deadline: Instant,
+    ) -> Result<(Vec<u8>, Option<String>), ClusterHttpError> {
+        check_deadline(deadline)?;
+        let (auth, snapshot) = self.authorize_read_request(raw_uri, headers)?;
+
+        let limit =
+            parse_limit_param(params).map_err(|e| ClusterHttpError::parameter("limit", e))?;
+        let bounds = parse_promql_bounds(params, is_range)?;
+        let lookback = parse_duration_nanos_param(params, "lookback_delta")?
+            .filter(|&d| d > 0)
+            .map_or(PROMQL_DEFAULT_LOOKBACK_MS, |d| d / 1_000_000);
+        let expression = first_param(params, "query").unwrap_or_default();
+        let query = parser::parse_query(expression)
+            .map_err(|e| ClusterHttpError::parameter("query", format_parse_error(&e)))?;
+        let expr = query.expr();
+        if is_range && !matches!(expr.type_of(), PromType::Scalar | PromType::Vector) {
+            return Err(ClusterHttpError::parameter(
+                "query",
+                "range query requires a scalar or instant vector expression",
+            ));
+        }
+
+        let (start, end, step) = match bounds {
+            PromBounds::Instant(t) => (t, t, 0),
+            PromBounds::Range(timing) => timing.grid(),
+        };
+        let subquery_step = Evaluator::new(&MemorySource::default()).subquery_step;
+        let storage_plan = plan_reads(expr, start, end, step, lookback, subquery_step)
+            .map_err(ClusterHttpError::execution)?;
+
+        let grid = QueryGrid::new(start, end, step, lookback, subquery_step)
+            .with_start_timestamps(use_start_timestamps)
+            .with_max_steps(PROMQL_MAX_STEPS);
+        let partial_started = Instant::now();
+        let force_raw_evaluator = match self
+            .try_product_rate_partials(&auth, &snapshot, expression, expr, grid, deadline)?
+        {
+            product::ProductRateOutcome::Complete(value, tickets) => {
+                check_deadline(deadline)?;
+                let stats = first_param(params, "stats").map(|mode| WireStats {
+                    mode,
+                    execution: started.elapsed(),
+                    evaluation: partial_started.elapsed(),
+                });
+                let bytes = encode_promql_success(
+                    value,
+                    start,
+                    limit,
+                    stats,
+                    (Vec::new(), Vec::new()),
+                    deadline,
+                )?;
+                self.verify_tickets_before_return(&tickets)?;
+                self.metrics
+                    .pushdown_queries_executed
+                    .fetch_add(1, Ordering::Relaxed);
+                return Ok((bytes, auth.passthrough_scope_org_id));
+            }
+            product::ProductRateOutcome::UseRawEvaluator => true,
+            product::ProductRateOutcome::Ineligible => false,
+        };
+
+        let pinned = if storage_plan.selectors.is_empty() && storage_plan.info.is_empty() {
+            PinnedClusterRead {
+                spans_promotion_switch: false,
+                views: Vec::new(),
+                tickets: Vec::new(),
+            }
+        } else {
+            let mut min_ts = i64::MAX;
+            let mut max_ts = i64::MIN;
+            for (_, r) in &storage_plan.selectors {
+                min_ts = min_ts.min(*r.start());
+                max_ts = max_ts.max(*r.end());
+            }
+            for r in storage_plan.info.values() {
+                min_ts = min_ts.min(*r.start());
+                max_ts = max_ts.max(*r.end());
+            }
+            if min_ts > max_ts {
+                min_ts = start.saturating_sub(lookback);
+                max_ts = end;
+            }
+            self.pin_scope_read_views(
+                &auth,
+                &snapshot,
+                min_ts,
+                max_ts,
+                &ReadSelection::promql(&storage_plan),
+            )?
+        };
+
+        check_deadline(deadline)?;
+
+        // Attempt Track-2 `u32` `SymbolId` streaming tablet partial-aggregation pushdown first!
+        let eval_started = Instant::now();
+        let pinned_pushdown = if force_raw_evaluator {
+            None
+        } else {
+            analyze_pushdown(expr, grid, pinned.spans_promotion_switch).ok()
+        };
+        if let Some(AstPushdownPlan::PartialAgg(spec)) = pinned_pushdown {
+            // Only single-scope queries preserve global group-key disjointness without scope tags;
+            // multi-scope `<tenant>:*` wildcard queries fall back to central evaluation.
+            if auth.authorized_scopes.len() <= 1 {
+                if let Some(pushdown_val) =
+                    self.try_execute_pushdown(&spec, &pinned.views, deadline)?
+                {
+                    check_deadline(deadline)?;
+                    self.metrics
+                        .pushdown_queries_executed
+                        .fetch_add(1, Ordering::Relaxed);
+                    let stats = first_param(params, "stats").map(|mode| WireStats {
+                        mode,
+                        execution: started.elapsed(),
+                        evaluation: eval_started.elapsed(),
+                    });
+                    let bytes = encode_promql_success(
+                        pushdown_val,
+                        start,
+                        limit,
+                        stats,
+                        (Vec::new(), Vec::new()),
+                        deadline,
+                    )?;
+                    self.verify_tickets_before_return(&pinned.tickets)?;
+                    return Ok((bytes, auth.passthrough_scope_org_id));
+                }
+            }
+        }
+
+        // M4 Raw-Series Streaming Fallback Path (`Evaluator` with full Prometheus 3.16.0 annotations).
+        let source = load_cluster_series_source(
+            storage_plan,
+            &pinned.views,
+            pinned.spans_promotion_switch,
+            deadline,
+        )?;
+        let mut evaluator = Evaluator::new(&source).with_query_positions(&query);
+        evaluator.use_start_timestamps = use_start_timestamps;
+        evaluator.lookback = lookback;
+        evaluator.max_points = PROMQL_MAX_POINTS;
+        evaluator.max_steps = PROMQL_MAX_STEPS;
+        evaluator.max_eval_steps = PROMQL_MAX_EVAL_WORK;
+        evaluator.deadline = Some(deadline);
+
+        let fallback_eval_started = Instant::now();
+        let raw_val = match bounds {
+            PromBounds::Instant(t) => evaluator.instant(expr, t),
+            PromBounds::Range(timing) => evaluator.range_with_timing(expr, timing),
+        };
+        check_deadline(deadline)?;
+        let value = source.check_result(raw_val)?;
+        self.metrics
+            .fallback_queries_executed
+            .fetch_add(1, Ordering::Relaxed);
+
+        let stats = first_param(params, "stats").map(|mode| WireStats {
+            mode,
+            execution: started.elapsed(),
+            evaluation: fallback_eval_started.elapsed(),
+        });
+        let bytes = encode_promql_success(
+            value,
+            start,
+            limit,
+            stats,
+            evaluator.annotations(expression),
+            deadline,
+        )?;
+        self.verify_tickets_before_return(&pinned.tickets)?;
+        Ok((bytes, auth.passthrough_scope_org_id))
+    }
+
+    /// Executes `execute_tablet_partial` + wire codec + `try_merge_tablet_partials` across pinned views.
+    /// Returns `Ok(None)` if any scanned series triggers a Prometheus `warning`/`info` diagnostic
+    /// condition so `execute_promql` seamlessly falls back to `Evaluator` for exact annotations.
+    fn try_execute_pushdown(
+        &self,
+        spec: &PushdownSpec,
+        views: &[PinnedTabletView],
+        deadline: Instant,
+    ) -> Result<Option<Value>, ClusterHttpError> {
+        let engine_matchers = compile_prom_matchers_for_storage(spec.matchers())?;
+        let read_tr = TimeRange::inclusive(*spec.read_window.start(), *spec.read_window.end())
+            .map_err(|e| ClusterHttpError::bad_data(e.to_string()))?;
+
+        let budget = QueryMemoryBudget::new(PROMQL_PUSHDOWN_BUDGET_BYTES);
+        let mut read_budget = StreamReadBudget::new();
+        let mut wire_batches: Vec<TabletPartialBatch> = Vec::with_capacity(views.len());
+
+        for pv in views {
+            check_deadline(deadline)?;
+            let mut dict = SymbolDictionary::new();
+            let mut matched_defs: Vec<(SeriesDef, Vec<(SymbolId, SymbolId)>)> = Vec::new();
+            for def in pv.view.visible_series() {
+                if !matchers_match_canonical(&engine_matchers, &def.canonical_labels) {
+                    continue;
+                }
+                let mut sym_pairs = Vec::with_capacity(def.canonical_labels.len());
+                for lbl in &def.canonical_labels {
+                    let prev_len = dict.len();
+                    let k_sym = dict.intern(&lbl.name);
+                    if dict.len() > prev_len {
+                        budget
+                            .charge(lbl.name.len() + 24)
+                            .map_err(map_pushdown_error)?;
+                    }
+                    let prev_len = dict.len();
+                    let v_sym = dict.intern(&lbl.value);
+                    if dict.len() > prev_len {
+                        budget
+                            .charge(lbl.value.len() + 24)
+                            .map_err(map_pushdown_error)?;
+                    }
+                    sym_pairs.push((k_sym, v_sym));
+                }
+                matched_defs.push((def, sym_pairs));
+            }
+
+            let mut cursor = TabletViewPushdownCursor::new(
+                pv.view.as_ref(),
+                matched_defs,
+                read_tr,
+                spec,
+                &mut read_budget,
+                deadline,
+            );
+            let partial = match execute_tablet_partial(spec, &dict, &mut cursor, &budget) {
+                Ok(batch) => batch,
+                Err(err) => {
+                    if cursor.needs_annotation_fallback {
+                        return Ok(None);
+                    }
+                    if let Some(qerr) = cursor.aborted_error.take() {
+                        return Err(qerr);
+                    }
+                    return Err(map_pushdown_error(err));
+                }
+            };
+            if cursor.needs_annotation_fallback {
+                return Ok(None);
+            }
+            if let Some(qerr) = cursor.aborted_error.take() {
+                return Err(qerr);
+            }
+
+            // Exercise lossless binary wire framing between tablet executor and coordinator merger.
+            let encoded = partial.encode_bytes();
+            let decoded = TabletPartialBatch::decode_bytes_bounded(&encoded, &budget)
+                .map_err(map_pushdown_error)?;
+            wire_batches.push(decoded);
+        }
+
+        let merged =
+            try_merge_tablet_partials(spec, &wire_batches, &budget).map_err(map_pushdown_error)?;
+        let point_count: usize = match &merged {
+            Value::Vector(v) => v.len(),
+            Value::Matrix(m) => m.iter().map(|s| s.samples.len()).sum(),
+            Value::Scalar(_) | Value::String(_) => 1,
+        };
+        if point_count > PROMQL_MAX_POINTS {
+            return Err(ClusterHttpError::cost_limit("point budget exceeded"));
+        }
+        Ok(Some(merged))
+    }
+
+    /// Executes `/api/v1/series`, `/api/v1/labels`, and `/api/v1/label/<name>/values` isolated to the caller's scopes.
+    pub fn execute_discovery(
+        &self,
+        raw_uri: &str,
+        headers: &[(&[u8], &[u8])],
+        params: &[(String, String)],
+        endpoint: DiscoveryEndpoint,
+    ) -> Result<(Vec<u8>, Option<String>), ClusterHttpError> {
+        let (auth, snapshot) = self.authorize_read_request(raw_uri, headers)?;
+        let required = matches!(endpoint, DiscoveryEndpoint::Series);
+        let target_label = match &endpoint {
+            DiscoveryEndpoint::LabelValues(raw) => {
+                Some(parse_discovery_label_name(raw).map_err(ClusterHttpError::from_engine_error)?)
+            }
+            _ => None,
+        };
+        let limit_raw = parse_limit_param(params).map_err(ClusterHttpError::from_engine_error)?;
+        let limit = if limit_raw == 0 {
+            usize::MAX
+        } else {
+            limit_raw
+        };
+        let range =
+            parse_discovery_time_range(params).map_err(ClusterHttpError::from_engine_error)?;
+        let selectors = parse_discovery_selectors(params, required)
+            .map_err(ClusterHttpError::from_engine_error)?;
+
+        let selection = ReadSelection::discovery(&selectors, *range.start(), *range.end());
+        let pinned =
+            self.pin_scope_read_views(&auth, &snapshot, *range.start(), *range.end(), &selection)?;
+        let tr = TimeRange::inclusive(*range.start(), *range.end())
+            .map_err(|e| ClusterHttpError::bad_data(e.to_string()))?;
+
+        let mut candidate_count = 0u64;
+        let mut scanned_rows = 0usize;
+        let mut matched_series: BTreeSet<Vec<CanonicalLabel>> = BTreeSet::new();
+
+        for pv in &pinned.views {
+            for def in pv.view.visible_series() {
+                candidate_count += 1;
+                if candidate_count > DISCOVERY_MAX_CANDIDATES {
+                    return Err(ClusterHttpError::cost_limit(
+                        "discovery series candidate budget exceeded",
+                    ));
+                }
+                if !selectors_match_canonical(&selectors, &def.canonical_labels) {
+                    continue;
+                }
+                let samples = pv
+                    .view
+                    .query_series_samples(def.series_id, tr)
+                    .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+                scanned_rows = scanned_rows.saturating_add(samples.len());
+                if scanned_rows > DISCOVERY_MAX_SCAN_ROWS {
+                    return Err(ClusterHttpError::cost_limit(
+                        "discovery sample scan budget exceeded",
+                    ));
+                }
+                if !samples.is_empty() {
+                    matched_series.insert(def.canonical_labels);
+                }
+            }
+        }
+
+        let mut out = String::from("{\"status\":\"success\",\"data\":");
+        let mut truncated = false;
+
+        match endpoint {
+            DiscoveryEndpoint::Series => {
+                out.push('[');
+                for (count, labels) in matched_series.into_iter().enumerate() {
+                    if count == limit {
+                        truncated = true;
+                        break;
+                    }
+                    if count != 0 {
+                        out.push(',');
+                    }
+                    out.push('{');
+                    for (i, lbl) in labels.iter().enumerate() {
+                        if i != 0 {
+                            out.push(',');
+                        }
+                        write_json_str(&mut out, lbl.name.as_bytes());
+                        out.push(':');
+                        write_json_str(&mut out, lbl.value.as_bytes());
+                        check_json_response_len(&out)?;
+                    }
+                    out.push('}');
+                    check_json_response_len(&out)?;
+                }
+                out.push(']');
+            }
+            DiscoveryEndpoint::LabelNames | DiscoveryEndpoint::LabelValues(_) => {
+                let mut distinct: BTreeSet<String> = BTreeSet::new();
+                let keep = limit.saturating_add(1);
+                for labels in &matched_series {
+                    for lbl in labels {
+                        let item = match target_label.as_deref() {
+                            None => lbl.name.as_str(),
+                            Some(wanted) if wanted == lbl.name => lbl.value.as_str(),
+                            Some(_) => continue,
+                        };
+                        distinct.insert(item.to_owned());
+                        if distinct.len() > keep {
+                            distinct.pop_last();
+                        }
+                        if distinct.len() > DISCOVERY_MAX_LABEL_RESULTS {
+                            return Err(ClusterHttpError::cost_limit(
+                                "too many distinct label results",
+                            ));
+                        }
+                    }
+                }
+                truncated = distinct.len() > limit;
+                out.push('[');
+                for (i, val) in distinct.into_iter().take(limit).enumerate() {
+                    if i != 0 {
+                        out.push(',');
+                    }
+                    write_json_str(&mut out, val.as_bytes());
+                    check_json_response_len(&out)?;
+                }
+                out.push(']');
+            }
+        }
+
+        if truncated {
+            out.push_str(",\"warnings\":[\"results truncated due to limit\"]");
+        }
+        out.push('}');
+        check_json_response_len(&out)?;
+        self.verify_tickets_before_return(&pinned.tickets)?;
+        Ok((out.into_bytes(), auth.passthrough_scope_org_id))
+    }
+
+    /// Executes `GET /api/v1/metadata` strictly isolated to the caller's authorized `ScopeId`s.
+    pub fn execute_metadata(
+        &self,
+        raw_uri: &str,
+        headers: &[(&[u8], &[u8])],
+        query_params: &[(String, String)],
+    ) -> Result<(Vec<u8>, Option<String>), ClusterHttpError> {
+        let (auth, _snapshot) = self.authorize_read_request(raw_uri, headers)?;
+        let find = |name: &str| {
+            query_params
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+                .filter(|s| !s.is_empty())
+        };
+        let metric_filter = find("metric").map(str::to_owned);
+        let limit = match find("limit") {
+            Some(raw) => {
+                let count = raw
+                    .parse::<isize>()
+                    .map_err(|_| ClusterHttpError::bad_data("limit must be an integer"))?;
+                usize::try_from(count).unwrap_or(usize::MAX)
+            }
+            None => usize::MAX,
+        };
+        let per_metric = match find("limit_per_metric") {
+            Some(raw) => {
+                let count = raw.parse::<isize>().map_err(|_| {
+                    ClusterHttpError::bad_data("limit_per_metric must be an integer")
+                })?;
+                if count > 0 {
+                    count as usize
+                } else {
+                    usize::MAX
+                }
+            }
+            None => usize::MAX,
+        };
+
+        let mut merged_families: BTreeMap<String, Vec<serde_json::Value>> = BTreeMap::new();
+        if limit > 0 {
+            for &scope in &auth.authorized_scopes {
+                for (family, records) in self.read_metadata(scope, metric_filter.as_deref())? {
+                    let entry = merged_families.entry(family).or_default();
+                    for rec in records {
+                        let value = json!({"type": rec.kind, "help": rec.help, "unit": rec.unit});
+                        if entry.len() < per_metric && !entry.contains(&value) {
+                            entry.push(value);
+                        }
+                    }
+                }
+            }
+        }
+
+        let limited_data: BTreeMap<String, Vec<serde_json::Value>> =
+            merged_families.into_iter().take(limit).collect();
+        let body = serde_json::to_vec(&json!({"status": "success", "data": limited_data}))
+            .map_err(|e| ClusterHttpError::internal(e.to_string()))?;
+        Ok((body, auth.passthrough_scope_org_id))
+    }
+
+    /// Executes `POST /api/v1/read` (Prometheus Remote Read `SAMPLES`) across target tablets.
+    pub fn execute_remote_read(
+        &self,
+        raw_uri: &str,
+        headers: &[(&[u8], &[u8])],
+        compressed_body: &[u8],
+    ) -> Result<(Vec<u8>, Option<String>), ClusterHttpError> {
+        let (auth, snapshot) = self.authorize_read_request(raw_uri, headers)?;
+        let decoded_len =
+            snappy_decoded_len(compressed_body).map_err(|e| ClusterHttpError::bad_data(e.0))?;
+        if decoded_len > REMOTE_READ_MAX_DECODED {
+            return Err(ClusterHttpError::new(
+                413,
+                "cost_limit",
+                "remote read decoded body exceeds 4 MiB",
+                true,
+            ));
+        }
+        let mut raw = Vec::new();
+        snappy_decompress(compressed_body, REMOTE_READ_MAX_DECODED, &mut raw)
+            .map_err(|e| ClusterHttpError::bad_data(e.0))?;
+        let queries = decode_remote_read_request(&raw).map_err(map_remote_read_error)?;
+
+        let mut response = SamplesResponse::new(REMOTE_READ_MAX_RESPONSE);
+        let mut series_seen = 0u64;
+        let mut rows_seen = 0usize;
+
+        let mut tickets = BTreeMap::new();
+        let mut product_tickets = Vec::new();
+        for query in &queries {
+            let matchers = compile_remote_read_matchers(&query.matchers)?;
+            if query.start_ms > query.end_ms {
+                response.finish_result().map_err(map_remote_read_error)?;
+                continue;
+            }
+            let selection = ReadSelection::engine(
+                MatcherEngine::BoundedEngine,
+                std::slice::from_ref(&matchers),
+                query.start_ms,
+                query.end_ms,
+            );
+            let pinned = self.pin_scope_read_views(
+                &auth,
+                &snapshot,
+                query.start_ms,
+                query.end_ms,
+                &selection,
+            )?;
+            let tr = TimeRange::inclusive(query.start_ms, query.end_ms)
+                .map_err(|e| ClusterHttpError::bad_data(e.to_string()))?;
+
+            // Merge by `(ScopeId, Vec<CanonicalLabel>)` across tablets so a `T_switch` promoted series is stitched cleanly.
+            let mut by_series: BTreeMap<
+                (ScopeId, Vec<CanonicalLabel>),
+                BTreeMap<i64, TimedSample>,
+            > = BTreeMap::new();
+
+            for pv in &pinned.views {
+                for def in pv.view.visible_series() {
+                    if !matchers_match_canonical(&matchers, &def.canonical_labels) {
+                        continue;
+                    }
+                    let samples = pv
+                        .view
+                        .query_series_samples(def.series_id, tr)
+                        .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+                    if samples.is_empty() {
+                        continue;
+                    }
+                    let entry = by_series
+                        .entry((pv.scope_id, def.canonical_labels))
+                        .or_default();
+                    for s in samples {
+                        match entry.get_mut(&s.timestamp_ms) {
+                            Some(cur) => {
+                                if s.origin >= cur.origin {
+                                    *cur = s;
+                                }
+                            }
+                            None => {
+                                entry.insert(s.timestamp_ms, s);
+                            }
+                        }
+                    }
+                }
+            }
+
+            for entry in pinned.tickets {
+                let PinnedReadTicket::Local(node, ticket) = entry else {
+                    product_tickets.push(entry);
+                    continue;
+                };
+                // Several queries may pin the same tablet. Keep the most restrictive deadline.
+                let previous = tickets
+                    .entry((node, ticket.tablet_id, ticket.watermark.epoch))
+                    .or_insert((node, ticket));
+                if ticket.deadline < previous.1.deadline {
+                    previous.1 = ticket;
+                }
+            }
+
+            for ((_, labels), sample_map) in by_series {
+                series_seen += 1;
+                if series_seen > REMOTE_READ_MAX_SERIES {
+                    return Err(ClusterHttpError::new(
+                        413,
+                        "cost_limit",
+                        "remote read series budget exceeded",
+                        true,
+                    ));
+                }
+                rows_seen = rows_seen.saturating_add(sample_map.len());
+                if rows_seen > REMOTE_READ_MAX_ROWS {
+                    return Err(ClusterHttpError::new(
+                        413,
+                        "cost_limit",
+                        "remote read sample budget exceeded",
+                        true,
+                    ));
+                }
+                let borrowed_labels: Vec<(&[u8], &[u8])> = labels
+                    .iter()
+                    .map(|l| (l.name.as_bytes(), l.value.as_bytes()))
+                    .collect();
+                let mut times = Vec::with_capacity(sample_map.len());
+                let mut values = Vec::with_capacity(sample_map.len());
+                for (ts, smp) in sample_map {
+                    times.push(ts);
+                    values.push(smp.value);
+                }
+                response
+                    .push_mixed_series(&borrowed_labels, &times, &values)
+                    .map_err(map_remote_read_error)?;
+            }
+            response.finish_result().map_err(map_remote_read_error)?;
+        }
+
+        let bytes = snappy_compress(&response.into_bytes());
+        product_tickets.extend(
+            tickets
+                .into_values()
+                .map(|(node, ticket)| PinnedReadTicket::Local(node, ticket)),
+        );
+        self.verify_tickets_before_return(&product_tickets)?;
+        Ok((bytes, auth.passthrough_scope_org_id))
+    }
+
+    /// Executes `GET /api/v1/status/tsdb` strictly isolated to the caller's authorized `ScopeId`s.
+    pub fn execute_tsdb_status(
+        &self,
+        raw_uri: &str,
+        headers: &[(&[u8], &[u8])],
+        params: &[(String, String)],
+    ) -> Result<(Vec<u8>, Option<String>), ClusterHttpError> {
+        let (auth, snapshot) = self.authorize_read_request(raw_uri, headers)?;
+        let limit = match first_param(params, "limit") {
+            None => 10usize,
+            Some(raw) => {
+                let parsed = raw
+                    .parse::<i64>()
+                    .map_err(|_| ClusterHttpError::bad_data("limit must be a positive number"))?;
+                if parsed < 1 {
+                    return Err(ClusterHttpError::bad_data(
+                        "limit must be a positive number",
+                    ));
+                }
+                if parsed > STATUS_MAX_LIMIT as i64 {
+                    return Err(ClusterHttpError::bad_data(format!(
+                        "limit must not exceed {STATUS_MAX_LIMIT}"
+                    )));
+                }
+                parsed as usize
+            }
+        };
+
+        let pinned = self.pin_scope_read_views(
+            &auth,
+            &snapshot,
+            i64::MIN,
+            i64::MAX,
+            &ReadSelection::TimeBounds,
+        )?;
+
+        let mut distinct_series: BTreeSet<(ScopeId, Vec<CanonicalLabel>)> = BTreeSet::new();
+        let mut min_time = i64::MAX;
+        let mut max_time = i64::MIN;
+        let mut chunk_count = 0u64;
+
+        for pv in &pinned.views {
+            let stats = pv.stats.ok_or_else(|| {
+                ClusterHttpError::unavailable("missing committed TSDB statistics")
+            })?;
+            min_time = min_time.min(stats.min_time);
+            max_time = max_time.max(stats.max_time);
+            chunk_count += stats.chunk_count;
+            for def in pv.view.visible_series() {
+                distinct_series.insert((pv.scope_id, def.canonical_labels));
+            }
+        }
+
+        let num_series = distinct_series.len() as u64;
+        if num_series == 0 {
+            min_time = i64::MAX;
+            max_time = i64::MIN;
+        }
+
+        let mut pair_counts: BTreeMap<(String, String), u64> = BTreeMap::new();
+        for (_, labels) in &distinct_series {
+            for lbl in labels {
+                *pair_counts
+                    .entry((lbl.name.clone(), lbl.value.clone()))
+                    .or_insert(0) += 1;
+            }
+        }
+
+        let mut metrics_rank = StatusRanking::new(limit);
+        let mut pairs_rank = StatusRanking::new(limit);
+        let mut per_label: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+        let num_label_pairs = pair_counts.len();
+
+        for ((name, value), series_cnt) in &pair_counts {
+            if name == "__name__" {
+                metrics_rank.push(value.as_bytes(), None, *series_cnt);
+            }
+            pairs_rank.push(name.as_bytes(), Some(value.as_bytes()), *series_cnt);
+            let (cnt, footprint) = per_label.entry(name.clone()).or_default();
+            *cnt += 1;
+            *footprint += (prom_string_bytes(name.as_bytes())
+                + prom_string_bytes(value.as_bytes()))
+                * (*series_cnt);
+        }
+
+        let mut value_counts_rank = StatusRanking::new(limit);
+        let mut bytes_rank = StatusRanking::new(limit);
+        for (name, (cnt, footprint)) in &per_label {
+            value_counts_rank.push(name.as_bytes(), None, *cnt);
+            bytes_rank.push(name.as_bytes(), None, *footprint);
+        }
+
+        let stats = json!({
+            "numSeries": num_series,
+            "numLabelPairs": num_label_pairs,
+            "chunkCount": chunk_count,
+            "minTime": min_time,
+            "maxTime": max_time,
+        });
+        let mut out = String::from("{\"status\":\"success\",\"data\":");
+        let _ = write!(out, "{{\"headStats\":{stats}");
+        metrics_rank.write(&mut out, "seriesCountByMetricName")?;
+        value_counts_rank.write(&mut out, "labelValueCountByLabelName")?;
+        bytes_rank.write(&mut out, "memoryInBytesByLabelName")?;
+        pairs_rank.write(&mut out, "seriesCountByLabelValuePair")?;
+        out.push_str("}}");
+        check_json_response_len(&out)?;
+        self.verify_tickets_before_return(&pinned.tickets)?;
+        Ok((out.into_bytes(), auth.passthrough_scope_org_id))
+    }
+
+    /// Executes `GET /api/v1/series/count` isolated to the caller's authorized `ScopeId`s.
+    pub fn execute_series_count(
+        &self,
+        raw_uri: &str,
+        headers: &[(&[u8], &[u8])],
+    ) -> Result<(Vec<u8>, Option<String>), ClusterHttpError> {
+        let (auth, snapshot) = self.authorize_read_request(raw_uri, headers)?;
+        let pinned = self.pin_scope_read_views(
+            &auth,
+            &snapshot,
+            i64::MIN,
+            i64::MAX,
+            &ReadSelection::Definitions,
+        )?;
+        let mut distinct: BTreeSet<(ScopeId, Vec<CanonicalLabel>)> = BTreeSet::new();
+        for pv in &pinned.views {
+            for def in pv.view.visible_series() {
+                distinct.insert((pv.scope_id, def.canonical_labels));
+            }
+        }
+        let body = format!("{{\"status\":\"success\",\"data\":[{}]}}", distinct.len()).into_bytes();
+        self.verify_tickets_before_return(&pinned.tickets)?;
+        Ok((body, auth.passthrough_scope_org_id))
+    }
+
+    /// Executes `GET|POST /api/v1/export` (JSONL float export) isolated to the caller's authorized `ScopeId`s.
+    pub fn execute_export(
+        &self,
+        raw_uri: &str,
+        headers: &[(&[u8], &[u8])],
+        params: &[(String, String)],
+    ) -> Result<(Vec<u8>, Option<String>), ClusterHttpError> {
+        let (auth, snapshot) = self.authorize_read_request(raw_uri, headers)?;
+        let mut start = i64::MIN;
+        let mut end = i64::MAX;
+        for (k, v) in params {
+            match k.as_str() {
+                "start" => {
+                    let parsed: f64 = v
+                        .parse()
+                        .map_err(|_| ClusterHttpError::bad_data(format!("bad time {v:?}")))?;
+                    if !parsed.is_finite() {
+                        return Err(ClusterHttpError::bad_data("bad time"));
+                    }
+                    start = (parsed * 1000.0).round() as i64;
+                }
+                "end" => {
+                    let parsed: f64 = v
+                        .parse()
+                        .map_err(|_| ClusterHttpError::bad_data(format!("bad time {v:?}")))?;
+                    if !parsed.is_finite() {
+                        return Err(ClusterHttpError::bad_data("bad time"));
+                    }
+                    end = (parsed * 1000.0).round() as i64;
+                }
+                _ => {}
+            }
+        }
+        // Enforce selector and matcher limits incrementally during bounded parsing before regex compilation.
+        let sels =
+            parse_discovery_selectors(params, true).map_err(ClusterHttpError::from_engine_error)?;
+        if start > end {
+            return Ok((Vec::new(), auth.passthrough_scope_org_id));
+        }
+
+        let selection = ReadSelection::engine(MatcherEngine::Export, &sels, start, end);
+        let pinned = self.pin_scope_read_views(&auth, &snapshot, start, end, &selection)?;
+        let tr = TimeRange::inclusive(start, end)
+            .map_err(|e| ClusterHttpError::bad_data(e.to_string()))?;
+
+        let mut merged: BTreeMap<(ScopeId, Vec<CanonicalLabel>), BTreeMap<i64, TimedSample>> =
+            BTreeMap::new();
+        for pv in &pinned.views {
+            for def in pv.view.visible_series() {
+                if !selectors_match_canonical(&sels, &def.canonical_labels) {
+                    continue;
+                }
+                let samples = pv
+                    .view
+                    .query_series_samples(def.series_id, tr)
+                    .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+                if samples.is_empty() {
+                    continue;
+                }
+                let entry = merged
+                    .entry((pv.scope_id, def.canonical_labels))
+                    .or_default();
+                for s in samples {
+                    match entry.get_mut(&s.timestamp_ms) {
+                        Some(cur) if s.origin >= cur.origin => *cur = s,
+                        None => {
+                            entry.insert(s.timestamp_ms, s);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        let mut out = String::new();
+        for ((_, labels), sample_map) in merged {
+            out.push_str("{\"metric\":{");
+            for (i, l) in labels.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_json_str(&mut out, l.name.as_bytes());
+                out.push(':');
+                write_json_str(&mut out, l.value.as_bytes());
+            }
+            out.push_str("},\"values\":[");
+            let mut ts_list = Vec::with_capacity(sample_map.len());
+            for (i, (&ts, smp)) in sample_map.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                match &smp.value {
+                    SampleValue::Float(v) => write_export_f64(&mut out, *v),
+                    SampleValue::Histogram(_) => return Err(ClusterHttpError::bad_data(
+                        "float JSON export cannot represent native histograms; use /api/v1/read",
+                    )),
+                }
+                ts_list.push(ts);
+            }
+            out.push_str("],\"timestamps\":[");
+            for (i, t) in ts_list.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{t}");
+            }
+            out.push_str("]}\n");
+            if out.len() > REMOTE_READ_MAX_RESPONSE {
+                return Err(ClusterHttpError::cost_limit(format!(
+                    "export response exceeds {} MiB budget",
+                    REMOTE_READ_MAX_RESPONSE >> 20
+                )));
+            }
+        }
+        self.verify_tickets_before_return(&pinned.tickets)?;
+        Ok((out.into_bytes(), auth.passthrough_scope_org_id))
+    }
+}
+
+// ===========================================================================
+// Internal Helpers: Topology, RW1/RW2 Decoding, Pushdown Cursor, Wire JSON
+// ===========================================================================
+
+pub(crate) fn build_uniform_shared_specs(
+    node_count: usize,
+    tablet_count: u16,
+) -> Result<Vec<InitialTabletSpec>, String> {
+    let slots_per_tablet = SLOTS_PER_GROUP / tablet_count;
+    let rf = if node_count >= 2 { 2 } else { 1 };
+    let mut specs = Vec::with_capacity(usize::from(tablet_count));
+    for idx in 0..tablet_count {
+        let start = idx * slots_per_tablet;
+        let end_inclusive = start + slots_per_tablet - 1;
+        let slot_range = SlotRange::new(start, end_inclusive).map_err(|e| e.to_string())?;
+        let primary = NodeId((usize::from(idx) % node_count + 1) as u64);
+        let secondary = (rf >= 2).then(|| NodeId(((usize::from(idx) + 1) % node_count + 1) as u64));
+        specs.push(InitialTabletSpec {
+            scope_group: ScopeGroupId::SHARED,
+            tablet_id: TabletId(u64::from(idx) + 1),
+            slot_range,
+            epoch: Epoch(1),
+            primary,
+            secondary,
+        });
+    }
+    Ok(specs)
+}
+
+fn load_persisted_cluster_meta(cluster_dir: &Path) -> Result<PersistedClusterMeta, String> {
+    let path = cluster_dir.join(CLUSTER_META_FILENAME);
+    if !path.exists() {
+        return Ok(PersistedClusterMeta::default());
+    }
+    let bytes = std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    serde_json::from_slice(&bytes).map_err(|e| format!("parse {}: {e}", path.display()))
+}
+
+fn leak_or_static_metric_kind(kind: &str) -> &'static str {
+    match kind {
+        "counter" => "counter",
+        "gauge" => "gauge",
+        "histogram" => "histogram",
+        "gaugehistogram" => "gaugehistogram",
+        "summary" => "summary",
+        "info" => "info",
+        "stateset" => "stateset",
+        _ => "unknown",
+    }
+}
+
+type WriteTickets = BTreeMap<(NodeId, TabletId), ReadExecutionTicket>;
+
+struct PrimaryDurableSub {
+    scope_group: ScopeGroupId,
+    tablet_id: TabletId,
+    epoch: Epoch,
+    primary_node: NodeId,
+    secondary_node: Option<NodeId>,
+    scope_id: ScopeId,
+    sub_batch_id: SubBatchId,
+    payload_sha256: [u8; 32],
+    tablet_seq: TabletSeq,
+    deduplicated: bool,
+    staged_duplicate: bool,
+    inline_defs: Vec<SeriesDef>,
+    replicate_samples: Vec<TimedSample>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct RoutedSampleItem {
+    timestamp_ms: i64,
+    start_timestamp_ms: i64,
+    #[serde(with = "product::sample_value")]
+    value: SampleValue,
+}
+
+/// Inline storage for a series's routed samples: the common 1-sample case avoids
+/// any per-series heap allocation or deallocation.
+enum RoutedSamples {
+    One(RoutedSampleItem),
+    Many(Vec<RoutedSampleItem>),
+}
+
+impl RoutedSamples {
+    #[inline]
+    fn from_vec(mut items: Vec<RoutedSampleItem>) -> Self {
+        if items.len() == 1 {
+            if let Some(one) = items.pop() {
+                return Self::One(one);
+            }
+        }
+        Self::Many(items)
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[RoutedSampleItem] {
+        match self {
+            Self::One(item) => std::slice::from_ref(item),
+            Self::Many(items) => items.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    fn iter(&self) -> std::slice::Iter<'_, RoutedSampleItem> {
+        self.as_slice().iter()
+    }
+
+    fn extend_from(&mut self, other: Self) {
+        let existing = std::mem::replace(self, Self::Many(Vec::new()));
+        let mut vec = match existing {
+            Self::One(one) => {
+                let mut v = Vec::with_capacity(1 + other.len());
+                v.push(one);
+                v
+            }
+            Self::Many(v) => v,
+        };
+        match other {
+            Self::One(one) => vec.push(one),
+            Self::Many(more) => vec.extend(more),
+        }
+        *self = Self::Many(vec);
+    }
+
+    #[inline]
+    fn for_each_owned(self, mut f: impl FnMut(RoutedSampleItem)) {
+        match self {
+            Self::One(one) => f(one),
+            Self::Many(items) => {
+                for item in items {
+                    f(item);
+                }
+            }
+        }
+    }
+}
+
+struct RoutedSeriesBatch {
+    slot: SlotId,
+    /// Byte offset and length inside `RoutedTabletWrite::label_arena` (`name \xFF value \xFF ...`).
+    label_start: u32,
+    label_len: u32,
+    samples: RoutedSamples,
+}
+
+impl RoutedSeriesBatch {
+    #[inline]
+    fn label_range(&self) -> std::ops::Range<usize> {
+        let start = self.label_start as usize;
+        start..start + self.label_len as usize
+    }
+}
+
+struct RoutedTabletWrite {
+    scope_group: ScopeGroupId,
+    tablet_id: TabletId,
+    epoch: Epoch,
+    primary_node: NodeId,
+    secondary_node: Option<NodeId>,
+    scope_id: ScopeId,
+    sub_batch_id: SubBatchId,
+    payload_sha256: [u8; 32],
+    /// Contiguous packed canonical label bytes (`name \xFF value \xFF ...`) shared by all entries in `series`.
+    label_arena: Vec<u8>,
+    series: Vec<RoutedSeriesBatch>,
+}
+
+impl RoutedTabletWrite {
+    #[inline]
+    fn sample_count(&self) -> usize {
+        self.series.iter().map(|s| s.samples.len()).sum()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn packed_labels(&self, s: &RoutedSeriesBatch) -> &[u8] {
+        &self.label_arena[s.label_range()]
+    }
+
+    #[cfg(test)]
+    fn push_canonical_series(
+        &mut self,
+        slot: SlotId,
+        labels: &[CanonicalLabel],
+        samples: Vec<RoutedSampleItem>,
+    ) {
+        let start = self.label_arena.len() as u32;
+        hourwing_tablet_contract::encode_canonical_label_bytes_into(labels, &mut self.label_arena);
+        let len = self.label_arena.len() as u32 - start;
+        self.series.push(RoutedSeriesBatch {
+            slot,
+            label_start: start,
+            label_len: len,
+            samples: RoutedSamples::from_vec(samples),
+        });
+    }
+}
+
+struct DecodedWritePlan {
+    floats: usize,
+    histograms: usize,
+    tablet_batches: Vec<RoutedTabletWrite>,
+}
+
+/// Validates and packs series labels into `out` (`name 0xFF value 0xFF ...`) identically to
+/// `hourwing/src/lib.rs` + `hourwing-engine/src/labels.rs`, without per-label heap allocations:
+/// - Drops empty-valued labels first (before UTF-8 validation on retained labels);
+/// - Rejects empty label sets, `> 512` labels, duplicate retained label names, invalid UTF-8 on retained labels,
+///   `name.len() > 1024`, and `value.len() > 16384`;
+/// - Permits nameless series (`{foo="bar"}`) used in the Prometheus 3.16.0 PromQL compliance corpus.
+fn canonicalize_into_packed<'a>(
+    raw_labels: &[hourwing_remote::Label<'a>],
+    scratch_pairs: &mut Vec<(&'a [u8], &'a [u8])>,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    scratch_pairs.clear();
+    for l in raw_labels {
+        if !l.value.is_empty() {
+            scratch_pairs.push((l.name, l.value));
+        }
+    }
+    if scratch_pairs.is_empty() {
+        return Err("series without labels".to_owned());
+    }
+    if scratch_pairs.len() > MAX_LABELS {
+        return Err(format!(
+            "series has {} labels, limit {MAX_LABELS}",
+            scratch_pairs.len()
+        ));
+    }
+    if !scratch_pairs.windows(2).all(|w| w[0].0 < w[1].0) {
+        scratch_pairs.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        if let Some(w) = scratch_pairs.windows(2).find(|w| w[0].0 == w[1].0) {
+            return Err(format!(
+                "duplicate label name {:?}",
+                String::from_utf8_lossy(w[0].0)
+            ));
+        }
+    }
+
+    out.clear();
+    let total_bytes: usize = scratch_pairs
+        .iter()
+        .map(|(n, v)| n.len() + v.len() + 2)
+        .sum();
+    out.reserve(total_bytes);
+    for &(n_bytes, v_bytes) in scratch_pairs.iter() {
+        if n_bytes.is_empty() || n_bytes.len() > MAX_NAME_LEN {
+            return Err(format!(
+                "invalid label name {:?}",
+                String::from_utf8_lossy(&n_bytes[..n_bytes.len().min(64)])
+            ));
+        }
+        if v_bytes.len() > MAX_VALUE_LEN {
+            return Err(format!("label value longer than {MAX_VALUE_LEN} bytes"));
+        }
+        if (!n_bytes.is_ascii() && std::str::from_utf8(n_bytes).is_err())
+            || (!v_bytes.is_ascii() && std::str::from_utf8(v_bytes).is_err())
+        {
+            return Err("label names and values must be valid UTF-8".to_owned());
+        }
+        out.extend_from_slice(n_bytes);
+        out.push(0xff);
+        out.extend_from_slice(v_bytes);
+        out.push(0xff);
+    }
+    Ok(())
+}
+
+fn validate_write_payload_before_route_alloc<'a>(
+    protocol: WriteProtocol,
+    raw: &'a [u8],
+) -> Result<(), ClusterHttpError> {
+    if raw.is_empty() {
+        return Ok(());
+    }
+    let mut total_rows = 0usize;
+    let mut semantic_err: Option<String> = None;
+    let mut scratch = SeriesBuf::default();
+    let mut scratch_pairs: Vec<(&'a [u8], &'a [u8])> = Vec::with_capacity(32);
+    let mut packed_buf: Vec<u8> = Vec::with_capacity(256);
+    let mut check = |s: &mut SeriesBuf<'a>, _prefix: Option<&'a [u8]>| -> Result<(), ProtoError> {
+        if s.exemplars != 0 {
+            return Err(ProtoError("exemplars are not supported"));
+        }
+        if protocol == WriteProtocol::V1
+            && s.histograms.iter().any(|(_, h)| h.uses_custom_buckets())
+        {
+            return Err(ProtoError("custom native buckets require remote write 2.0"));
+        }
+        let series_rows = s.samples.len() + s.histograms.len();
+        total_rows += series_rows;
+        if total_rows > MAX_SAMPLES_PER_REQUEST {
+            return Err(ProtoError("too many samples in one request"));
+        }
+        if protocol == WriteProtocol::V2
+            && !s.start_timestamps.is_empty()
+            && s.start_timestamps.len() != series_rows
+        {
+            return Err(ProtoError(
+                "start timestamp count does not match sample count",
+            ));
+        }
+        if semantic_err.is_none() {
+            if let Err(err) =
+                canonicalize_into_packed(&s.labels, &mut scratch_pairs, &mut packed_buf)
+            {
+                semantic_err = Some(err);
+            }
+        }
+        Ok(())
+    };
+    let mut on_meta = |_rec: MetricMetadata<'_>| {};
+    let wire_res = match protocol {
+        WriteProtocol::V1 => hourwing_remote::visit_series_and_metadata(
+            raw,
+            &mut scratch,
+            |s, prefix| check(s, Some(prefix)),
+            Some(&mut on_meta),
+        ),
+        WriteProtocol::V2 => hourwing_remote::v2::visit_series_and_metadata(
+            raw,
+            &mut scratch,
+            |s| check(s, None),
+            Some(&mut on_meta),
+        ),
+    };
+    wire_res.map_err(|e| ClusterHttpError::bad_data(e.to_string()))?;
+    if let Some(err_msg) = semantic_err {
+        return Err(ClusterHttpError::bad_data(err_msg));
+    }
+    Ok(())
+}
+
+fn decode_and_route_write<'a>(
+    protocol: WriteProtocol,
+    raw: &'a [u8],
+    request_body: &[u8],
+    scope_id: ScopeId,
+    is_platform_admin: bool,
+    snapshot: &RoutingTableSnapshot,
+    metadata: Option<&mut dyn FnMut(MetricMetadata<'a>)>,
+) -> Result<DecodedWritePlan, ClusterHttpError> {
+    // Store all decoded label slices and sample items in two flat arenas to avoid
+    // thousands of per-series Vec allocations per HTTP request.
+    let est_series = (raw.len() / 160).clamp(64, MAX_SAMPLES_PER_REQUEST);
+    let mut all_labels: Vec<hourwing_remote::Label<'a>> =
+        Vec::with_capacity(est_series.saturating_mul(16).min(131_072));
+    let mut all_samples: Vec<RoutedSampleItem> = Vec::with_capacity(est_series);
+    let mut raw_series_spans: Vec<(std::ops::Range<usize>, usize)> = Vec::with_capacity(est_series);
+    let mut floats = 0usize;
+    let mut histograms = 0usize;
+    let mut total_rows = 0usize;
+    let mut semantic_err: Option<String> = None;
+
+    let mut scratch = SeriesBuf::default();
+    let mut stage = |s: &mut SeriesBuf<'a>, _prefix: Option<&[u8]>| -> Result<(), ProtoError> {
+        if s.exemplars != 0 {
+            return Err(ProtoError("exemplars are not supported"));
+        }
+        if protocol == WriteProtocol::V1
+            && s.histograms.iter().any(|(_, h)| h.uses_custom_buckets())
+        {
+            return Err(ProtoError("custom native buckets require remote write 2.0"));
+        }
+        let series_rows = s.samples.len() + s.histograms.len();
+        total_rows += series_rows;
+        if total_rows > MAX_SAMPLES_PER_REQUEST {
+            return Err(ProtoError("too many samples in one request"));
+        }
+        if protocol == WriteProtocol::V2
+            && !s.start_timestamps.is_empty()
+            && s.start_timestamps.len() != series_rows
+        {
+            return Err(ProtoError(
+                "start timestamp count does not match sample count",
+            ));
+        }
+
+        floats += s.samples.len();
+        histograms += s.histograms.len();
+
+        let label_start = all_labels.len();
+        for l in &s.labels {
+            if !l.value.is_empty() {
+                all_labels.push(hourwing_remote::Label {
+                    name: l.name,
+                    value: l.value,
+                });
+            }
+        }
+        let label_end = all_labels.len();
+        if semantic_err.is_none() && label_start == label_end {
+            semantic_err = Some("series without labels".to_owned());
+        }
+
+        let sample_start = all_samples.len();
+        for (i, smp) in s.samples.iter().enumerate() {
+            let start_ts = if protocol == WriteProtocol::V2 {
+                s.start_timestamps.get(i).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            all_samples.push(RoutedSampleItem {
+                timestamp_ms: smp.timestamp,
+                start_timestamp_ms: start_ts,
+                value: SampleValue::Float(smp.value),
+            });
+        }
+        let float_cnt = s.samples.len();
+        for (j, (ts, hist)) in s.histograms.drain(..).enumerate() {
+            let start_ts = if protocol == WriteProtocol::V2 {
+                s.start_timestamps.get(float_cnt + j).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            all_samples.push(RoutedSampleItem {
+                timestamp_ms: ts,
+                start_timestamp_ms: start_ts,
+                value: SampleValue::Histogram(Arc::new(hist)),
+            });
+        }
+        let sample_count = all_samples.len() - sample_start;
+
+        raw_series_spans.push((label_start..label_end, sample_count));
+        Ok(())
+    };
+
+    let wire_res = match protocol {
+        WriteProtocol::V1 => hourwing_remote::visit_series_and_metadata(
+            raw,
+            &mut scratch,
+            |s, prefix| stage(s, Some(prefix)),
+            metadata,
+        ),
+        WriteProtocol::V2 => hourwing_remote::v2::visit_series_and_metadata(
+            raw,
+            &mut scratch,
+            |s| stage(s, None),
+            metadata,
+        ),
+    };
+    wire_res.map_err(|e| ClusterHttpError::bad_data(e.to_string()))?;
+    if let Some(err_msg) = semantic_err {
+        return Err(ClusterHttpError::bad_data(err_msg));
+    }
+
+    // Finish structural protobuf decoding first, then validate UTF-8 & canonicalize all series labels.
+    struct TabletAcc {
+        epoch: Epoch,
+        primary_node: NodeId,
+        secondary_node: Option<NodeId>,
+        // Fast open-addressed dedup table indexing into `series` + `label_arena`.
+        by_key: hashbrown::HashTable<(u64, usize)>,
+        label_arena: Vec<u8>,
+        series: Vec<RoutedSeriesBatch>,
+    }
+
+    let placement = snapshot
+        .scope_placement(scope_id)
+        .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+    let shared_slots = match placement {
+        ScopePlacement::Shared { k } => k * SLOTS_PER_MACRO_SEGMENT,
+        ScopePlacement::Promoted(p) => p.old_shared_k * SLOTS_PER_MACRO_SEGMENT,
+        ScopePlacement::Dedicated { .. } => SLOTS_PER_GROUP,
+    };
+    let series_hint = raw_series_spans.len().min(total_rows);
+    // Limit speculative allocation across all touched tablets, including both promotion groups.
+    const MAX_RESERVE_PER_REQUEST: usize = 4096;
+    const MAX_RESERVE_PER_TABLET: usize = 512;
+    let mut reserve_budget = MAX_RESERVE_PER_REQUEST;
+    let mut by_tablet: BTreeMap<(ScopeGroupId, TabletId), TabletAcc> = BTreeMap::new();
+    let dedup_hasher = hashbrown::DefaultHashBuilder::default();
+
+    let mut stage_part = |probe_ts: i64,
+                          packed_labels: &[u8],
+                          part_samples: RoutedSamples|
+     -> Result<(), ClusterHttpError> {
+        let target = snapshot
+            .route_write_target(scope_id, packed_labels, probe_ts)
+            .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+        if !target.tablet.primary.healthy {
+            let viewer = if is_platform_admin {
+                ViewerPrivilege::PlatformAdmin
+            } else {
+                ViewerPrivilege::Tenant {
+                    authorized_scopes: std::slice::from_ref(&scope_id),
+                }
+            };
+            let rerr = hourwing_router::RouterError::PrimaryUnavailable {
+                partition_ref: hourwing_router::format_shard_partition_ref(
+                    is_platform_admin,
+                    std::slice::from_ref(&scope_id),
+                    target.scope_group,
+                    target.tablet.tablet_id,
+                ),
+                admin_detail: is_platform_admin.then_some(hourwing_router::AdminShardErrorDetail {
+                    scope_group: target.scope_group,
+                    tablet_id: target.tablet.tablet_id,
+                    epoch: Some(target.tablet.epoch),
+                    node_id: Some(target.tablet.primary.node_id),
+                    committed_seq: Some(target.tablet.primary.committed_seq),
+                    required_seq: None,
+                }),
+            };
+            return Err(ClusterHttpError::from_client_error(
+                rerr.to_client_response(viewer),
+            ));
+        }
+        let acc = by_tablet
+            .entry((target.scope_group, target.tablet.tablet_id))
+            .or_insert_with(|| {
+                let routed_slots = if target.scope_group.is_shared() {
+                    shared_slots
+                } else {
+                    SLOTS_PER_GROUP
+                };
+                // Use the tablet's share of the routed slots as a hint; shared subsets may overlap only part of it.
+                let tablet_slots = target.tablet.slot_range.len().min(routed_slots);
+                let capacity = series_hint
+                    .saturating_mul(usize::from(tablet_slots))
+                    .div_ceil(usize::from(routed_slots).max(1))
+                    .min(MAX_RESERVE_PER_TABLET)
+                    .min(reserve_budget);
+                reserve_budget -= capacity;
+                TabletAcc {
+                    epoch: target.tablet.epoch,
+                    primary_node: target.tablet.primary.node_id,
+                    secondary_node: target.tablet.secondary.as_ref().map(|s| s.node_id),
+                    by_key: hashbrown::HashTable::with_capacity(capacity),
+                    label_arena: Vec::with_capacity(capacity.saturating_mul(160)),
+                    series: Vec::with_capacity(capacity),
+                }
+            });
+        use std::hash::BuildHasher as _;
+        let key_hash = dedup_hasher.hash_one((target.slot.0, packed_labels));
+        let found = acc
+            .by_key
+            .find(key_hash, |&(h, idx)| {
+                if h != key_hash {
+                    return false;
+                }
+                let entry = &acc.series[idx];
+                entry.slot == target.slot && &acc.label_arena[entry.label_range()] == packed_labels
+            })
+            .map(|&(_, idx)| idx);
+        if let Some(idx) = found {
+            acc.series[idx].samples.extend_from(part_samples);
+        } else {
+            let label_start = u32::try_from(acc.label_arena.len())
+                .map_err(|_| ClusterHttpError::bad_data("label arena overflow"))?;
+            let label_len = u32::try_from(packed_labels.len())
+                .map_err(|_| ClusterHttpError::bad_data("packed label length overflow"))?;
+            acc.label_arena.extend_from_slice(packed_labels);
+            let idx = acc.series.len();
+            acc.series.push(RoutedSeriesBatch {
+                slot: target.slot,
+                label_start,
+                label_len,
+                samples: part_samples,
+            });
+            acc.by_key
+                .insert_unique(key_hash, (key_hash, idx), |&(h, _)| h);
+        }
+        Ok(())
+    };
+
+    let mut scratch_pairs: Vec<(&[u8], &[u8])> = Vec::with_capacity(32);
+    let mut scratch_packed: Vec<u8> = Vec::with_capacity(512);
+    let mut sample_iter = all_samples.into_iter();
+    for (label_span, count) in raw_series_spans {
+        canonicalize_into_packed(
+            &all_labels[label_span],
+            &mut scratch_pairs,
+            &mut scratch_packed,
+        )
+        .map_err(ClusterHttpError::bad_data)?;
+        if count == 0 {
+            continue;
+        }
+        if count == 1 {
+            let Some(one) = sample_iter.next() else {
+                continue;
+            };
+            stage_part(one.timestamp_ms, &scratch_packed, RoutedSamples::One(one))?;
+            continue;
+        }
+        let mut vec = Vec::with_capacity(count);
+        vec.extend(sample_iter.by_ref().take(count));
+        let Some(first) = vec.first() else {
+            continue;
+        };
+        let first_ts = first.timestamp_ms;
+        if let ScopePlacement::Promoted(p) = placement {
+            let first_is_before = first_ts < p.switch_ts_ms;
+            if vec[1..]
+                .iter()
+                .any(|s| (s.timestamp_ms < p.switch_ts_ms) != first_is_before)
+            {
+                let mut before = Vec::new();
+                let mut after = Vec::new();
+                for item in vec {
+                    if item.timestamp_ms < p.switch_ts_ms {
+                        before.push(item);
+                    } else {
+                        after.push(item);
+                    }
+                }
+                stage_part(
+                    p.switch_ts_ms.saturating_sub(1),
+                    &scratch_packed,
+                    RoutedSamples::from_vec(before),
+                )?;
+                stage_part(
+                    p.switch_ts_ms,
+                    &scratch_packed,
+                    RoutedSamples::from_vec(after),
+                )?;
+                continue;
+            }
+        }
+        stage_part(first_ts, &scratch_packed, RoutedSamples::Many(vec))?;
+    }
+
+    // The sub-batch IDs only need to identify a retried request. Hashing the request
+    // body as received (snappy) instead of the decompressed protobuf covers every
+    // byte that determines the content at a fraction of the size. A different
+    // compression of the same content yields new IDs, and replaying those samples
+    // overwrites identical values at the same timestamps.
+    let domain: &[u8] = match protocol {
+        WriteProtocol::V1 => b"remote-write-request-body-v1",
+        WriteProtocol::V2 => b"remote-write-request-body-v2",
+    };
+    let request_sha256 = protocol_digest(domain, request_body);
+
+    let mut tablet_batches = Vec::with_capacity(by_tablet.len());
+    for ((scope_group, tablet_id), mut acc) in by_tablet {
+        if acc.series.is_empty() {
+            continue;
+        }
+        let arena = &acc.label_arena;
+        acc.series.sort_unstable_by(|a, b| {
+            a.slot.cmp(&b.slot).then_with(|| {
+                cmp_packed_canonical_labels(&arena[a.label_range()], &arena[b.label_range()])
+            })
+        });
+        let sub_batch_id = SubBatchId::derive(&request_sha256, scope_group, tablet_id);
+        let payload_sha256 = compute_routed_sub_batch_digest(
+            scope_id,
+            scope_group,
+            tablet_id,
+            &acc.label_arena,
+            &acc.series,
+        );
+        tablet_batches.push(RoutedTabletWrite {
+            scope_group,
+            tablet_id,
+            epoch: acc.epoch,
+            primary_node: acc.primary_node,
+            secondary_node: acc.secondary_node,
+            scope_id,
+            sub_batch_id,
+            payload_sha256,
+            label_arena: acc.label_arena,
+            series: acc.series,
+        });
+    }
+
+    Ok(DecodedWritePlan {
+        floats,
+        histograms,
+        tablet_batches,
+    })
+}
+
+/// Content digest of one routed sub-batch, stored as its `payload_sha256`.
+///
+/// The sub-batch ID is already bound to the request by SHA-256. This digest only
+/// tells whether a retry with that ID carries the same series and samples, which
+/// can differ when routing changed between attempts. Two independently seeded
+/// XXH3-128 streams give 256 bits at a small fraction of SHA-256's cost.
+struct SubBatchContentDigest {
+    low: xxhash_rust::xxh3::Xxh3,
+    high: xxhash_rust::xxh3::Xxh3,
+}
+
+impl SubBatchContentDigest {
+    const DOMAIN: &'static [u8] = b"hourwing-cluster-tablet-sub-batch-v3\0";
+    const SEEDS: (u64, u64) = (0x6877_7362_6430_3031, 0x9e37_79b9_7f4a_7c15);
+
+    fn new() -> Self {
+        let mut digest = Self {
+            low: xxhash_rust::xxh3::Xxh3::with_seed(Self::SEEDS.0),
+            high: xxhash_rust::xxh3::Xxh3::with_seed(Self::SEEDS.1),
+        };
+        digest.update(Self::DOMAIN);
+        digest
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        self.low.update(bytes);
+        self.high.update(bytes);
+    }
+
+    fn finalize(self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        out[..16].copy_from_slice(&self.low.digest128().to_le_bytes());
+        out[16..].copy_from_slice(&self.high.digest128().to_le_bytes());
+        out
+    }
+}
+
+fn compute_routed_sub_batch_digest(
+    scope_id: ScopeId,
+    scope_group: ScopeGroupId,
+    tablet_id: TabletId,
+    label_arena: &[u8],
+    series: &[RoutedSeriesBatch],
+) -> [u8; 32] {
+    const FLUSH_AT: usize = 16 << 10;
+    let mut hasher = SubBatchContentDigest::new();
+    let mut buf = Vec::with_capacity(FLUSH_AT + 1024);
+    let mut flush = |buf: &mut Vec<u8>, force: bool| {
+        if force || buf.len() >= FLUSH_AT {
+            hasher.update(buf);
+            buf.clear();
+        }
+    };
+    buf.extend_from_slice(&scope_id.0.to_le_bytes());
+    buf.extend_from_slice(&scope_group.0.to_le_bytes());
+    buf.extend_from_slice(&tablet_id.0.to_le_bytes());
+    buf.extend_from_slice(&(series.len() as u64).to_le_bytes());
+    for s in series {
+        let packed = &label_arena[s.label_range()];
+        buf.extend_from_slice(&s.slot.0.to_le_bytes());
+        buf.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+        buf.extend_from_slice(packed);
+        buf.extend_from_slice(&(s.samples.len() as u64).to_le_bytes());
+        for smp in s.samples.iter() {
+            buf.extend_from_slice(&smp.timestamp_ms.to_le_bytes());
+            buf.extend_from_slice(&smp.start_timestamp_ms.to_le_bytes());
+            match &smp.value {
+                SampleValue::Float(v) => {
+                    buf.push(0u8);
+                    buf.extend_from_slice(&v.to_bits().to_le_bytes());
+                }
+                SampleValue::Histogram(h) => {
+                    buf.push(1u8);
+                    buf.extend_from_slice(&h.schema.to_le_bytes());
+                    buf.extend_from_slice(&h.zero_threshold.to_bits().to_le_bytes());
+                    buf.extend_from_slice(&h.sum.to_bits().to_le_bytes());
+                    buf.extend_from_slice(&h.count().to_bits().to_le_bytes());
+                }
+            }
+        }
+        flush(&mut buf, false);
+    }
+    flush(&mut buf, true);
+    hasher.finalize()
+}
+
+#[cfg(test)]
+#[test]
+fn streamed_sub_batch_digest_matches_the_materialized_encoding() {
+    fn encoding(
+        scope_id: ScopeId,
+        scope_group: ScopeGroupId,
+        tablet_id: TabletId,
+        label_arena: &[u8],
+        series: &[RoutedSeriesBatch],
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&scope_id.0.to_le_bytes());
+        buf.extend_from_slice(&scope_group.0.to_le_bytes());
+        buf.extend_from_slice(&tablet_id.0.to_le_bytes());
+        buf.extend_from_slice(&(series.len() as u64).to_le_bytes());
+        for s in series {
+            let packed = &label_arena[s.label_range()];
+            buf.extend_from_slice(&s.slot.0.to_le_bytes());
+            buf.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+            buf.extend_from_slice(packed);
+            buf.extend_from_slice(&(s.samples.len() as u64).to_le_bytes());
+            for smp in s.samples.iter() {
+                buf.extend_from_slice(&smp.timestamp_ms.to_le_bytes());
+                buf.extend_from_slice(&smp.start_timestamp_ms.to_le_bytes());
+                match &smp.value {
+                    SampleValue::Float(v) => {
+                        buf.push(0u8);
+                        buf.extend_from_slice(&v.to_bits().to_le_bytes());
+                    }
+                    SampleValue::Histogram(h) => {
+                        buf.push(1u8);
+                        buf.extend_from_slice(&h.schema.to_le_bytes());
+                        buf.extend_from_slice(&h.zero_threshold.to_bits().to_le_bytes());
+                        buf.extend_from_slice(&h.sum.to_bits().to_le_bytes());
+                        buf.extend_from_slice(&h.count().to_bits().to_le_bytes());
+                    }
+                }
+            }
+        }
+        buf
+    }
+
+    let reference =
+        |scope_id, scope_group, tablet_id, arena: &[u8], series: &[RoutedSeriesBatch]| {
+            let buf = encoding(scope_id, scope_group, tablet_id, arena, series);
+            let mut digest = SubBatchContentDigest::new();
+            digest.update(&buf);
+            digest.finalize()
+        };
+    for count in [0usize, 1, 7, 400] {
+        let mut arena = Vec::new();
+        let mut series = Vec::with_capacity(count);
+        for i in 0..count {
+            let labels = vec![
+                CanonicalLabel::new("__name__", format!("metric_{}", i % 13)).unwrap(),
+                CanonicalLabel::new("instance", format!("host-{i}-{}", "x".repeat(i % 97)))
+                    .unwrap(),
+            ];
+            let start = arena.len() as u32;
+            hourwing_tablet_contract::encode_canonical_label_bytes_into(&labels, &mut arena);
+            let len = arena.len() as u32 - start;
+            let samples: Vec<_> = (0..(i % 4) + 1)
+                .map(|j| RoutedSampleItem {
+                    timestamp_ms: 1_000 * j as i64 + i as i64,
+                    start_timestamp_ms: if j == 2 { 7 } else { 0 },
+                    value: SampleValue::Float(i as f64 / 3.0 + j as f64),
+                })
+                .collect();
+            series.push(RoutedSeriesBatch {
+                slot: SlotId::new((i % 1000) as u16).unwrap(),
+                label_start: start,
+                label_len: len,
+                samples: RoutedSamples::from_vec(samples),
+            });
+        }
+        assert_eq!(
+            compute_routed_sub_batch_digest(
+                ScopeId(9),
+                ScopeGroupId(1),
+                TabletId(3),
+                &arena,
+                &series
+            ),
+            reference(ScopeId(9), ScopeGroupId(1), TabletId(3), &arena, &series),
+            "{count} series"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn routed_write_label_keys_preserve_series_and_sample_order() {
+    let scope = ScopeId::DEFAULT;
+    let dedicated = ScopeGroupId(1);
+    let topology = |group, tablet| {
+        ScopeGroupTopology::new(
+            group,
+            vec![TabletRouteEntry {
+                scope_group: group,
+                tablet_id: tablet,
+                slot_range: SlotRange::ALL,
+                epoch: Epoch(1),
+                primary: ReplicaRouteState::healthy_primary(
+                    NodeId(1),
+                    group,
+                    tablet,
+                    SlotRange::ALL,
+                    Epoch(1),
+                    TabletSeq::ZERO,
+                ),
+                secondary: None,
+                retained_donors: Vec::new(),
+            }],
+        )
+        .unwrap()
+    };
+    let mut builder = RoutingTableBuilder::new(1);
+    builder.add_scope_group(topology(ScopeGroupId::SHARED, TabletId(1)));
+    let snapshot = builder
+        .build()
+        .unwrap()
+        .promote_scope_to_dedicated(scope, topology(dedicated, TabletId(2)), 100)
+        .unwrap();
+
+    // These labels share a dedicated slot and concatenate to identical bytes without separators.
+    let labels_a = [("a", "é\0"), ("bc", "xÿ5420")];
+    let labels_b = [("a", "é\0b"), ("c", "xÿ5420")];
+    let mut raw = Vec::new();
+    let mut encode = |labels: &[(&str, &str)], points: &[(i64, f64)]| {
+        let samples: Vec<_> = points
+            .iter()
+            .map(|&(timestamp, value)| hourwing_remote::Sample { timestamp, value })
+            .collect();
+        hourwing_remote::encode_series(&mut raw, labels, &samples);
+    };
+    encode(&labels_b, &[(100, 5.0)]);
+    encode(
+        &[labels_a[1], labels_a[0]],
+        &[(100, 1.0), (99, 2.0), (100, 3.0), (98, 4.0)],
+    );
+    encode(
+        &[labels_a[0], labels_a[1], ("ignored", "")],
+        &[(99, 6.0), (100, 7.0)],
+    );
+
+    let plan = decode_and_route_write(WriteProtocol::V1, &raw, &raw, scope, false, &snapshot, None)
+        .unwrap();
+    assert_eq!((plan.floats, plan.histograms), (7, 0));
+    let [before, after] = plan.tablet_batches.as_slice() else {
+        panic!("expected one tablet batch on each side of the promotion");
+    };
+    assert_eq!(before.scope_group, ScopeGroupId::SHARED);
+    assert_eq!(after.scope_group, dedicated);
+    let [before_a] = before.series.as_slice() else {
+        panic!("expected a single series before promotion");
+    };
+    let [after_a, after_b] = after.series.as_slice() else {
+        panic!("expected two distinct series after promotion");
+    };
+    assert_eq!(after_a.slot, after_b.slot);
+
+    let assert_series = |batch: &RoutedTabletWrite,
+                         series: &RoutedSeriesBatch,
+                         labels: [(&str, &str); 2],
+                         points: &[(i64, f64)]| {
+        let expected = labels.map(|(name, value)| CanonicalLabel::new(name, value).unwrap());
+        let decoded_labels =
+            hourwing_tablet_contract::decode_packed_canonical_labels(batch.packed_labels(series))
+                .unwrap();
+        assert_eq!(decoded_labels.as_slice(), expected.as_slice());
+        assert_eq!(series.samples.len(), points.len());
+        for (sample, &(timestamp, value)) in series.samples.iter().zip(points) {
+            assert_eq!(sample.timestamp_ms, timestamp);
+            assert_eq!(sample.start_timestamp_ms, 0);
+            let SampleValue::Float(actual) = &sample.value else {
+                panic!("expected a float sample");
+            };
+            assert_eq!(actual.to_bits(), value.to_bits());
+        }
+    };
+    assert_series(
+        before,
+        before_a,
+        labels_a,
+        &[(99, 2.0), (98, 4.0), (99, 6.0)],
+    );
+    assert_series(
+        after,
+        after_a,
+        labels_a,
+        &[(100, 1.0), (100, 3.0), (100, 7.0)],
+    );
+    assert_series(after, after_b, labels_b, &[(100, 5.0)]);
+}
+
+#[derive(Clone)]
+struct PinnedTabletView {
+    #[allow(dead_code)]
+    planned: PlannedTabletRead,
+    scope_id: ScopeId,
+    stats: Option<InspectionStats>,
+    view: Arc<dyn CommittedReadView + Send + Sync>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct InspectionStats {
+    chunk_count: u64,
+    min_time: i64,
+    max_time: i64,
+}
+
+impl InspectionStats {
+    fn empty() -> Self {
+        Self {
+            chunk_count: 0,
+            min_time: i64::MAX,
+            max_time: i64::MIN,
+        }
+    }
+}
+
+enum PinnedReadTicket {
+    Local(NodeId, ReadExecutionTicket),
+    Product(NodeId, product::ProductReadTicket, Instant),
+}
+
+struct PinnedClusterRead {
+    spans_promotion_switch: bool,
+    views: Vec<PinnedTabletView>,
+    tickets: Vec<PinnedReadTicket>,
+}
+
+struct StreamReadBudget {
+    remaining_series: u64,
+    remaining_rows: usize,
+    remaining_label_bytes: usize,
+    label_budget_bytes: usize,
+    remaining_histogram_weight: usize,
+    charge_histograms: bool,
+}
+
+impl StreamReadBudget {
+    fn new() -> Self {
+        Self {
+            remaining_series: PROMQL_MAX_SERIES,
+            remaining_rows: PROMQL_MAX_RAW_ROWS,
+            remaining_label_bytes: PROMQL_MAX_LABEL_BYTES,
+            label_budget_bytes: PROMQL_MAX_LABEL_BYTES,
+            remaining_histogram_weight: PROMQL_MAX_HISTOGRAM_WEIGHT,
+            charge_histograms: true,
+        }
+    }
+
+    fn for_discovery() -> Self {
+        const DISCOVERY_LABEL_BUDGET_BYTES: usize = 256 << 20;
+        Self {
+            remaining_series: DISCOVERY_MAX_CANDIDATES,
+            remaining_rows: DISCOVERY_MAX_SCAN_ROWS,
+            remaining_label_bytes: DISCOVERY_LABEL_BUDGET_BYTES,
+            label_budget_bytes: DISCOVERY_LABEL_BUDGET_BYTES,
+            remaining_histogram_weight: PROMQL_MAX_HISTOGRAM_WEIGHT,
+            charge_histograms: false,
+        }
+    }
+
+    fn for_selection(selection: &ReadSelection) -> Self {
+        if selection.is_discovery() {
+            Self::for_discovery()
+        } else {
+            Self::new()
+        }
+    }
+
+    fn charge_series_and_labels(
+        &mut self,
+        labels: &[CanonicalLabel],
+    ) -> Result<(), ClusterHttpError> {
+        self.remaining_series = self
+            .remaining_series
+            .checked_sub(1)
+            .ok_or_else(|| ClusterHttpError::cost_limit("query selected series budget exceeded"))?;
+        let lbytes: usize = labels.iter().map(|l| l.name.len() + l.value.len()).sum();
+        self.remaining_label_bytes =
+            self.remaining_label_bytes
+                .checked_sub(lbytes)
+                .ok_or_else(|| {
+                    ClusterHttpError::cost_limit(format!(
+                        "query selected labels exceed {} MiB",
+                        self.label_budget_bytes >> 20
+                    ))
+                })?;
+        Ok(())
+    }
+
+    fn charge_samples(&mut self, samples: &[TimedSample]) -> Result<(), ClusterHttpError> {
+        self.remaining_rows = self
+            .remaining_rows
+            .checked_sub(samples.len())
+            .ok_or_else(|| ClusterHttpError::cost_limit("query selected sample budget exceeded"))?;
+        if self.charge_histograms {
+            for s in samples {
+                let extra = sample_weight(&s.value).saturating_sub(1);
+                self.remaining_histogram_weight = self
+                    .remaining_histogram_weight
+                    .checked_sub(extra)
+                    .ok_or_else(|| {
+                        ClusterHttpError::cost_limit("query selected histogram budget exceeded")
+                    })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct TabletViewPushdownCursor<'a> {
+    view: &'a dyn CommittedReadView,
+    matched_defs: Vec<(SeriesDef, Vec<(SymbolId, SymbolId)>)>,
+    cursor_idx: usize,
+    read_tr: TimeRange,
+    check_counter_metric_suffix: bool,
+    check_nonzero_start_ts: bool,
+    read_budget: &'a mut StreamReadBudget,
+    deadline: Instant,
+    samples_buf: Vec<PromSample>,
+    needs_annotation_fallback: bool,
+    aborted_error: Option<ClusterHttpError>,
+}
+
+impl<'a> TabletViewPushdownCursor<'a> {
+    fn new(
+        view: &'a dyn CommittedReadView,
+        matched_defs: Vec<(SeriesDef, Vec<(SymbolId, SymbolId)>)>,
+        read_tr: TimeRange,
+        spec: &PushdownSpec,
+        read_budget: &'a mut StreamReadBudget,
+        deadline: Instant,
+    ) -> Self {
+        let check_counter_metric_suffix = matches!(
+            spec.operand,
+            SeriesLocalOperand::RangeFunction {
+                func: SeriesLocalRangeFn::Rate | SeriesLocalRangeFn::Increase,
+                ..
+            }
+        );
+        let check_nonzero_start_ts = spec.grid.use_start_timestamps
+            && matches!(
+                spec.operand,
+                SeriesLocalOperand::RangeFunction {
+                    func: SeriesLocalRangeFn::Rate
+                        | SeriesLocalRangeFn::Increase
+                        | SeriesLocalRangeFn::Delta,
+                    ..
+                }
+            );
+        Self {
+            view,
+            matched_defs,
+            cursor_idx: 0,
+            read_tr,
+            check_counter_metric_suffix,
+            check_nonzero_start_ts,
+            read_budget,
+            deadline,
+            samples_buf: Vec::new(),
+            needs_annotation_fallback: false,
+            aborted_error: None,
+        }
+    }
+}
+
+impl InternedSeriesCursor for TabletViewPushdownCursor<'_> {
+    fn next_series(&mut self) -> Result<Option<InternedSeries<'_>>, PushdownError> {
+        while self.cursor_idx < self.matched_defs.len() {
+            if Instant::now() >= self.deadline {
+                self.aborted_error = Some(ClusterHttpError::timeout());
+                return Err(PushdownError::Eval(EvalError::new("query timed out")));
+            }
+            let idx = self.cursor_idx;
+            self.cursor_idx += 1;
+            let (def, sym_labels) = &self.matched_defs[idx];
+
+            let raw_samples = match self.view.query_series_samples(def.series_id, self.read_tr) {
+                Ok(s) => s,
+                Err(e) => {
+                    self.aborted_error = Some(ClusterHttpError::unavailable(e.to_string()));
+                    return Err(PushdownError::Eval(EvalError::new(e.to_string())));
+                }
+            };
+            if raw_samples.is_empty() {
+                continue;
+            }
+
+            if let Err(err) = self
+                .read_budget
+                .charge_series_and_labels(&def.canonical_labels)
+                .and_then(|()| self.read_budget.charge_samples(&raw_samples))
+            {
+                self.aborted_error = Some(err);
+                return Err(PushdownError::Eval(EvalError::new("read budget exceeded")));
+            }
+
+            // Detect any series/sample condition where PromQL emits warnings/infos so we fall back
+            // to `Evaluator` and guarantee 100% character-exact Prometheus 3.16.0 annotations.
+            if self.check_counter_metric_suffix {
+                if let Ok(pos) = def
+                    .canonical_labels
+                    .binary_search_by(|l| l.name.as_str().cmp("__name__"))
+                {
+                    let mname = def.canonical_labels[pos].value.as_str();
+                    if !mname.is_empty()
+                        && !["_total", "_sum", "_count", "_bucket"]
+                            .iter()
+                            .any(|suf| mname.ends_with(suf))
+                    {
+                        self.needs_annotation_fallback = true;
+                        return Err(PushdownError::Eval(EvalError::new("annotation fallback")));
+                    }
+                }
+            }
+
+            self.samples_buf.clear();
+            self.samples_buf.reserve(raw_samples.len());
+            for s in raw_samples {
+                if matches!(s.value, SampleValue::Histogram(_))
+                    || (self.check_nonzero_start_ts && s.start_timestamp_ms != 0)
+                {
+                    self.needs_annotation_fallback = true;
+                    return Err(PushdownError::Eval(EvalError::new("annotation fallback")));
+                }
+                self.samples_buf.push(PromSample {
+                    timestamp: s.timestamp_ms,
+                    start_timestamp: s.start_timestamp_ms,
+                    value: s.value,
+                });
+            }
+
+            return Ok(Some(InternedSeries {
+                labels: sym_labels,
+                samples: &self.samples_buf,
+            }));
+        }
+        Ok(None)
+    }
+}
+
+fn map_pushdown_error(err: PushdownError) -> ClusterHttpError {
+    match err {
+        PushdownError::MemoryBudgetExceeded { .. } => ClusterHttpError::cost_limit(err.to_string()),
+        PushdownError::Eval(e) => ClusterHttpError::execution(e),
+        PushdownError::Codec(msg) => ClusterHttpError::internal(msg),
+        PushdownError::InvalidSymbol(_) => ClusterHttpError::internal(err.to_string()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M4 Raw-Series Streaming Source (`SeriesSource` for `hourwing_promql::Evaluator`)
+// ---------------------------------------------------------------------------
+
+struct ClusterSelection<'a> {
+    matchers: &'a [PromMatcher],
+    range: RangeInclusive<i64>,
+    series: Vec<PromSeries>,
+}
+
+struct LazyClusterInfoReads {
+    views: Vec<PinnedTabletView>,
+    spans_promotion_switch: bool,
+    windows: HashMap<usize, RangeInclusive<i64>>,
+    budget: StreamReadBudget,
+    error: Option<ClusterHttpError>,
+}
+
+struct ClusterSeriesSource<'a> {
+    selections: Vec<ClusterSelection<'a>>,
+    info: RefCell<LazyClusterInfoReads>,
+    deadline: Instant,
+}
+
+impl ClusterSeriesSource<'_> {
+    fn check_result<T>(&self, value: hourwing_promql::Result<T>) -> Result<T, ClusterHttpError> {
+        if let Some(err) = self.info.borrow_mut().error.take() {
+            return Err(err);
+        }
+        value.map_err(ClusterHttpError::execution)
+    }
+}
+
+fn load_cluster_series_source<'a>(
+    plan: StoragePlan<'a>,
+    views: &[PinnedTabletView],
+    spans_promotion_switch: bool,
+    deadline: Instant,
+) -> Result<ClusterSeriesSource<'a>, ClusterHttpError> {
+    let mut windows = plan.selectors;
+    windows.sort_unstable_by_key(|(_, r)| *r.start());
+    let mut selections: Vec<ClusterSelection<'a>> = Vec::new();
+
+    for (matchers, range) in windows {
+        check_deadline(deadline)?;
+        if let Some(prev) = selections
+            .iter_mut()
+            .rev()
+            .find(|s| *range.start() <= *s.range.end() && same_prom_matchers(s.matchers, matchers))
+        {
+            prev.range = *prev.range.start()..=(*prev.range.end()).max(*range.end());
+        } else {
+            if selections.len() + plan.info.len() >= PROMQL_MAX_SELECTIONS
+                || matchers.len() > PROMQL_MAX_MATCHERS
+            {
+                return Err(ClusterHttpError::cost_limit(
+                    "too many selectors or matchers",
+                ));
+            }
+            selections.push(ClusterSelection {
+                matchers,
+                range,
+                series: Vec::new(),
+            });
+        }
+    }
+    if plan.info.len() > PROMQL_MAX_SELECTIONS {
+        return Err(ClusterHttpError::cost_limit(
+            "too many selectors or matchers",
+        ));
+    }
+
+    let mut budget = StreamReadBudget::new();
+    for sel in &mut selections {
+        sel.series = read_matching_series_from_views(
+            views,
+            spans_promotion_switch,
+            sel.matchers,
+            &sel.range,
+            &mut budget,
+            deadline,
+        )?;
+    }
+
+    Ok(ClusterSeriesSource {
+        selections,
+        info: RefCell::new(LazyClusterInfoReads {
+            views: if plan.info.is_empty() {
+                Vec::new()
+            } else {
+                views.to_vec()
+            },
+            spans_promotion_switch,
+            windows: plan.info,
+            budget,
+            error: None,
+        }),
+        deadline,
+    })
+}
+
+fn read_matching_series_from_views(
+    views: &[PinnedTabletView],
+    spans_promotion_switch: bool,
+    prom_matchers: &[PromMatcher],
+    range: &RangeInclusive<i64>,
+    budget: &mut StreamReadBudget,
+    deadline: Instant,
+) -> Result<Vec<PromSeries>, ClusterHttpError> {
+    check_deadline(deadline)?;
+    let matchers = compile_prom_matchers_for_storage(prom_matchers)?;
+    if *range.start() > *range.end() {
+        return Ok(Vec::new());
+    }
+    let tr = TimeRange::inclusive(*range.start(), *range.end())
+        .map_err(|e| ClusterHttpError::bad_data(e.to_string()))?;
+
+    if !spans_promotion_switch {
+        let mut selected = Vec::new();
+        for pv in views {
+            check_deadline(deadline)?;
+            for def in pv.view.visible_series() {
+                if !matchers_match_canonical(&matchers, &def.canonical_labels) {
+                    continue;
+                }
+                let raw_samples = pv
+                    .view
+                    .query_series_samples(def.series_id, tr)
+                    .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+                if raw_samples.is_empty() {
+                    continue;
+                }
+                budget.charge_series_and_labels(&def.canonical_labels)?;
+                budget.charge_samples(&raw_samples)?;
+
+                let mut labels = PromLabels::new();
+                for lbl in def.canonical_labels {
+                    labels.insert(lbl.name, lbl.value);
+                }
+                let samples = raw_samples
+                    .into_iter()
+                    .map(|s| PromSample {
+                        timestamp: s.timestamp_ms,
+                        start_timestamp: s.start_timestamp_ms,
+                        value: s.value,
+                    })
+                    .collect();
+                selected.push(PromSeries { labels, samples });
+            }
+        }
+        return Ok(selected);
+    }
+
+    // Cross-`T_switch` promotion stitching: merge fragments of the same `(ScopeId, CanonicalLabel)` series.
+    let mut stitched: BTreeMap<(ScopeId, Vec<CanonicalLabel>), BTreeMap<i64, TimedSample>> =
+        BTreeMap::new();
+    for pv in views {
+        check_deadline(deadline)?;
+        for def in pv.view.visible_series() {
+            if !matchers_match_canonical(&matchers, &def.canonical_labels) {
+                continue;
+            }
+            let raw_samples = pv
+                .view
+                .query_series_samples(def.series_id, tr)
+                .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+            if raw_samples.is_empty() {
+                continue;
+            }
+            budget.charge_samples(&raw_samples)?;
+            let is_new = !stitched.contains_key(&(pv.scope_id, def.canonical_labels.clone()));
+            if is_new {
+                budget.charge_series_and_labels(&def.canonical_labels)?;
+            }
+            let entry = stitched
+                .entry((pv.scope_id, def.canonical_labels))
+                .or_default();
+            for s in raw_samples {
+                match entry.get_mut(&s.timestamp_ms) {
+                    Some(cur) if s.origin >= cur.origin => *cur = s,
+                    None => {
+                        entry.insert(s.timestamp_ms, s);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(stitched.len());
+    for ((_, canonical), sample_map) in stitched {
+        let mut labels = PromLabels::new();
+        for lbl in canonical {
+            labels.insert(lbl.name, lbl.value);
+        }
+        let samples = sample_map
+            .into_values()
+            .map(|s| PromSample {
+                timestamp: s.timestamp_ms,
+                start_timestamp: s.start_timestamp_ms,
+                value: s.value,
+            })
+            .collect();
+        out.push(PromSeries { labels, samples });
+    }
+    Ok(out)
+}
+
+impl SeriesSource for ClusterSeriesSource<'_> {
+    fn select<'a>(
+        &'a self,
+        matchers: &[PromMatcher],
+        start: i64,
+        end: i64,
+    ) -> hourwing_promql::Result<Box<dyn Iterator<Item = &'a PromSeries> + 'a>> {
+        if Instant::now() >= self.deadline {
+            return Err(EvalError::new("query timed out"));
+        }
+        let sel = self
+            .selections
+            .iter()
+            .find(|s| {
+                *s.range.start() <= start
+                    && end <= *s.range.end()
+                    && same_prom_matchers(s.matchers, matchers)
+            })
+            .ok_or_else(|| EvalError::new("selector outside planned storage bounds"))?;
+        Ok(Box::new(sel.series.iter()))
+    }
+
+    fn visit_info_series(
+        &self,
+        node: usize,
+        matchers: &[PromMatcher],
+        start: i64,
+        end: i64,
+        checkpoint: &mut dyn FnMut(usize) -> hourwing_promql::Result<()>,
+        visit: &mut dyn FnMut(&PromSeries) -> hourwing_promql::Result<()>,
+    ) -> hourwing_promql::Result<()> {
+        checkpoint(0)?;
+        let mut info = self.info.borrow_mut();
+        let valid_bounds = info
+            .windows
+            .get(&node)
+            .is_some_and(|r| r.contains(&start) && r.contains(&end));
+        if !valid_bounds {
+            let qerr = ClusterHttpError::execution(EvalError::new(
+                "info selector outside planned storage bounds",
+            ));
+            let eval_err = EvalError::new(&qerr.message);
+            info.error = Some(qerr);
+            return Err(eval_err);
+        }
+        if matchers.len() > PROMQL_MAX_MATCHERS + 3 {
+            let qerr = ClusterHttpError::cost_limit("too many info matchers");
+            let eval_err = EvalError::new(&qerr.message);
+            info.error = Some(qerr);
+            return Err(eval_err);
+        }
+        let views_clone = info.views.clone();
+        let spans_switch = info.spans_promotion_switch;
+        let candidates = match read_matching_series_from_views(
+            &views_clone,
+            spans_switch,
+            matchers,
+            &(start..=end),
+            &mut info.budget,
+            self.deadline,
+        ) {
+            Ok(c) => c,
+            Err(qerr) => {
+                let eval_err = EvalError::new(&qerr.message);
+                info.error = Some(qerr);
+                return Err(eval_err);
+            }
+        };
+        drop(info);
+        for s in &candidates {
+            visit(s)?;
+        }
+        Ok(())
+    }
+}
+
+fn compile_prom_matchers_for_storage(
+    prom_matchers: &[PromMatcher],
+) -> Result<Vec<EngineMatcher>, ClusterHttpError> {
+    let mut compiled = Vec::with_capacity(prom_matchers.len());
+    for m in prom_matchers {
+        let op = match m.op {
+            MatchOp::Eq => Op::Eq,
+            MatchOp::Ne => Op::Ne,
+            MatchOp::Re => Op::Re,
+            MatchOp::Nre => Op::Nre,
+        };
+        let em =
+            EngineMatcher::remote_read(m.name.as_bytes(), op, m.value.as_bytes(), REGEX_DFA_BYTES)
+                .map_err(ClusterHttpError::from_engine_error)?;
+        compiled.push(em);
+    }
+    if !compiled.iter().any(|m| !m.matches(b"")) {
+        return Err(ClusterHttpError::parameter(
+            "query",
+            "selector must contain a matcher that does not match the empty string",
+        ));
+    }
+    Ok(compiled)
+}
+
+fn matchers_match_canonical(matchers: &[EngineMatcher], labels: &[CanonicalLabel]) -> bool {
+    matchers.iter().all(|m| {
+        let val = match labels.binary_search_by(|l| l.name.as_bytes().cmp(&m.name)) {
+            Ok(idx) => labels[idx].value.as_bytes(),
+            Err(_) => b"",
+        };
+        m.matches(val)
+    })
+}
+
+fn selectors_match_canonical(selectors: &[Vec<EngineMatcher>], labels: &[CanonicalLabel]) -> bool {
+    if selectors.is_empty() {
+        return true;
+    }
+    selectors
+        .iter()
+        .any(|sel| matchers_match_canonical(sel, labels))
+}
+
+fn same_prom_matchers(left: &[PromMatcher], right: &[PromMatcher]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(l, r)| l.name == r.name && l.op == r.op && l.value == r.value)
+}
+
+// ---------------------------------------------------------------------------
+// Parameter Parsing & Prometheus Wire JSON Encoding (`wire.rs` parity)
+// ---------------------------------------------------------------------------
+
+enum PromBounds {
+    Instant(i64),
+    Range(QueryRange),
+}
+
+fn check_deadline(deadline: Instant) -> Result<(), ClusterHttpError> {
+    if Instant::now() >= deadline {
+        return Err(ClusterHttpError::timeout());
+    }
+    Ok(())
+}
+
+pub(crate) fn first_param<'a>(params: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    params
+        .iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.as_str())
+        .filter(|v| !v.is_empty())
+}
+
+pub(crate) fn parse_limit_param(params: &[(String, String)]) -> Result<usize, EngineError> {
+    match first_param(params, "limit") {
+        None => Ok(0),
+        Some(raw) => raw
+            .parse::<i64>()
+            .ok()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| EngineError::invalid("limit must be a non-negative integer")),
+    }
+}
+
+pub(crate) fn parse_duration_nanos_param(
+    params: &[(String, String)],
+    name: &str,
+) -> Result<Option<i64>, ClusterHttpError> {
+    let Some(value) = first_param(params, name) else {
+        return Ok(None);
+    };
+    let nanos = match value.parse::<f64>() {
+        Ok(seconds) => {
+            let ns = seconds * 1e9;
+            (i64::MIN as f64..i64::MAX as f64)
+                .contains(&ns)
+                .then_some(ns as i64)
+        }
+        Err(_) => parser::duration_ms(value)
+            .ok()
+            .and_then(|ms| ms.checked_mul(1_000_000)),
+    };
+    nanos
+        .map(Some)
+        .ok_or_else(|| ClusterHttpError::parameter(name, format!("invalid duration {value:?}")))
+}
+
+fn parse_prom_timestamp_param<T: Copy>(
+    params: &[(String, String)],
+    name: &str,
+    default: Option<T>,
+    parse_fn: impl FnOnce(&str) -> Option<T>,
+) -> Result<T, ClusterHttpError> {
+    let raw = match (first_param(params, name), default) {
+        (Some(raw), _) => raw,
+        (None, Some(def)) => return Ok(def),
+        (None, None) => "",
+    };
+    parse_fn(raw).ok_or_else(|| {
+        let quoted = parser::quote_string(raw.as_bytes());
+        let error = format!("cannot parse {quoted} to a valid timestamp");
+        let full = if default.is_some() {
+            format!("invalid time value for '{name}': {error}")
+        } else {
+            error
+        };
+        ClusterHttpError::parameter(name, full)
+    })
+}
+
+fn parse_promql_bounds(
+    params: &[(String, String)],
+    is_range: bool,
+) -> Result<PromBounds, ClusterHttpError> {
+    if !is_range {
+        let now = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            Ok(elapsed) => elapsed.as_millis() as i64,
+            Err(error) => (-(error.duration().as_nanos() as i128)).div_euclid(1_000_000) as i64,
+        };
+        return parse_prom_timestamp_param(params, "time", Some(now), parse_timestamp_ms)
+            .map(PromBounds::Instant);
+    }
+    let start = parse_prom_timestamp_param(params, "start", None, parse_timestamp_nanos)?;
+    let end = parse_prom_timestamp_param(params, "end", None, parse_timestamp_nanos)?;
+    if end < start {
+        return Err(ClusterHttpError::parameter(
+            "end",
+            "end timestamp must not be before start time",
+        ));
+    }
+    let step_ns = parse_duration_nanos_param(params, "step")?.ok_or_else(|| {
+        ClusterHttpError::parameter("step", r#"cannot parse "" to a valid duration"#)
+    })?;
+    if step_ns <= 0 {
+        return Err(ClusterHttpError::parameter(
+            "step",
+            "zero or negative query resolution step widths are not accepted. Try a positive integer",
+        ));
+    }
+    if step_ns < 1_000_000 {
+        return Err(ClusterHttpError::parameter(
+            "step",
+            "query resolution must be at least 1ms",
+        ));
+    }
+    let timing = QueryRange::from_nanos(start, end, i128::from(step_ns))
+        .map_err(|e| ClusterHttpError::parameter("step", e.message))?;
+    let (grid_start, grid_end, grid_step) = timing.grid();
+    if (i128::from(grid_end) - i128::from(grid_start)) / i128::from(grid_step)
+        >= PROMQL_MAX_STEPS as i128
+    {
+        return Err(ClusterHttpError::parameter(
+            "step",
+            "exceeded maximum resolution of 11,000 intervals per time series",
+        ));
+    }
+    Ok(PromBounds::Range(timing))
+}
+
+fn format_parse_error(error: &EvalError) -> String {
+    format!(
+        "{}:{}: parse error: {}",
+        error.line, error.column, error.message
+    )
+}
+
+pub(crate) fn parse_timestamp_ms(value: &str) -> Option<i64> {
+    i64::try_from(parse_timestamp_nanos(value)?.div_euclid(1_000_000)).ok()
+}
+
+pub(crate) fn parse_timestamp_nanos(value: &str) -> Option<i128> {
+    if let Ok(seconds) = value.parse::<f64>() {
+        let ms = seconds.trunc() * 1000.0 + (seconds.fract() * 1000.0).round();
+        return (ms >= i64::MIN as f64 && ms < i64::MAX as f64)
+            .then_some(i128::from(ms as i64) * 1_000_000);
+    }
+    match value.as_bytes() {
+        [y1, y2, y3, y4, b'-', m1, m2, b'-', d1, d2, b'T', h1, h2, b':', i1, i2, b':', s1, s2, rest @ ..] =>
+        {
+            let year = parse_ascii_decimal(&[*y1, *y2, *y3, *y4])?;
+            let month = parse_ascii_decimal(&[*m1, *m2])?;
+            let day = parse_ascii_decimal(&[*d1, *d2])?;
+            let hour = parse_ascii_decimal(&[*h1, *h2])?;
+            let min = parse_ascii_decimal(&[*i1, *i2])?;
+            let sec = parse_ascii_decimal(&[*s1, *s2])?;
+            let days = rfc3339_calendar_days(year, month, day)?;
+            if hour > 23 || min > 59 || sec > 59 {
+                return None;
+            }
+            let (fraction_ns, tail) = match rest {
+                [b'.' | b',', digits @ ..] => {
+                    let n = digits.iter().take_while(|d| d.is_ascii_digit()).count();
+                    if n == 0 {
+                        return None;
+                    }
+                    let nanos = n.min(9);
+                    (
+                        parse_ascii_decimal(&digits[..nanos])? * 10_i64.pow(9 - nanos as u32),
+                        &digits[n..],
+                    )
+                }
+                _ => (0, rest),
+            };
+            let offset = match tail {
+                [b'Z'] => 0,
+                [sign @ (b'+' | b'-'), oh1, oh2, b':', om1, om2] => {
+                    let h = parse_ascii_decimal(&[*oh1, *oh2])?;
+                    let m = parse_ascii_decimal(&[*om1, *om2])?;
+                    if h > 23 || m > 59 {
+                        return None;
+                    }
+                    (h * 60 + m) * if *sign == b'+' { 60 } else { -60 }
+                }
+                _ => return None,
+            };
+            let seconds = days
+                .checked_mul(86_400)?
+                .checked_add(hour * 3600 + min * 60 + sec - offset)?;
+            i128::from(seconds)
+                .checked_mul(1_000_000_000)?
+                .checked_add(i128::from(fraction_ns))
+        }
+        _ => None,
+    }
+}
+
+fn parse_ascii_decimal(bytes: &[u8]) -> Option<i64> {
+    let mut n = 0i64;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        n = n * 10 + i64::from(b - b'0');
+    }
+    Some(n)
+}
+
+fn rfc3339_calendar_days(year: i64, month: i64, day: i64) -> Option<i64> {
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=max_day).contains(&day) {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
+}
+
+fn parse_discovery_label_name(segment: &str) -> Result<String, EngineError> {
+    if segment.contains('/') {
+        return Err(EngineError::invalid("expected one label name path segment"));
+    }
+    let raw = percent_decode(segment.as_bytes(), false)?;
+    let name = unescape_prom_label_name(&raw).unwrap_or(raw);
+    if name.is_empty() {
+        return Err(EngineError::invalid("empty label name"));
+    }
+    Ok(name)
+}
+
+pub(crate) fn percent_decode(input: &[u8], plus_as_space: bool) -> Result<String, EngineError> {
+    let mut decoded = Vec::with_capacity(input.len());
+    let mut iter = input.iter().copied();
+    while let Some(b) = iter.next() {
+        decoded.push(match b {
+            b'%' => {
+                let hi = iter.next().and_then(|c| (c as char).to_digit(16));
+                let lo = iter.next().and_then(|c| (c as char).to_digit(16));
+                let (Some(hi), Some(lo)) = (hi, lo) else {
+                    return Err(EngineError::invalid("invalid percent escape"));
+                };
+                ((hi << 4) | lo) as u8
+            }
+            b'+' if plus_as_space => b' ',
+            _ => b,
+        });
+    }
+    String::from_utf8(decoded).map_err(|_| EngineError::invalid("invalid UTF-8 in URL or form"))
+}
+
+fn unescape_prom_label_name(name: &str) -> Option<String> {
+    let mut remaining = name.strip_prefix("U__")?;
+    let mut out = String::new();
+    while let Some((text, escaped)) = remaining.split_once('_') {
+        out.push_str(text);
+        if let Some(rest) = escaped.strip_prefix('_') {
+            out.push('_');
+            remaining = rest;
+        } else {
+            let (hex, rest) = escaped.split_once('_')?;
+            if hex.len() > 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            out.push(char::from_u32(u32::from_str_radix(hex, 16).ok()?)?);
+            remaining = rest;
+        }
+    }
+    out.push_str(remaining);
+    Some(out)
+}
+
+fn parse_discovery_selectors(
+    params: &[(String, String)],
+    required: bool,
+) -> Result<Vec<Vec<EngineMatcher>>, EngineError> {
+    let mut selectors = Vec::new();
+    let mut remaining = DISCOVERY_MAX_MATCHERS;
+    for (_, value) in params.iter().filter(|(k, _)| k == "match[]") {
+        if selectors.len() == DISCOVERY_MAX_SELECTORS {
+            return Err(EngineError::ReadLimit("too many match[] selectors"));
+        }
+        let matchers =
+            parse_discovery_selector(value, remaining.min(DISCOVERY_MAX_MATCHERS_PER_SELECTOR))?;
+        remaining -= matchers.len();
+        selectors.push(matchers);
+    }
+    if required && selectors.is_empty() {
+        return Err(EngineError::invalid("no match[] parameter provided"));
+    }
+    Ok(selectors)
+}
+
+fn parse_discovery_time_range(
+    params: &[(String, String)],
+) -> Result<RangeInclusive<i64>, EngineError> {
+    let bound = |name: &str, default: i64| {
+        first_param(params, name).map_or(Ok(default), |v| {
+            parse_timestamp_ms(v)
+                .ok_or_else(|| EngineError::invalid(format!("invalid {name} timestamp: {v:?}")))
+        })
+    };
+    let start = bound("start", i64::MIN)?;
+    let end = bound("end", i64::MAX)?;
+    if start > end {
+        return Err(EngineError::invalid("start must not be after end"));
+    }
+    Ok(start..=end)
+}
+
+fn map_remote_read_error(err: ReadError) -> ClusterHttpError {
+    match err {
+        ReadError::Proto(e) => ClusterHttpError::bad_data(format!("remote read protobuf: {}", e.0)),
+        ReadError::Limit(msg) => ClusterHttpError::new(413, "cost_limit", msg, true),
+        ReadError::UnsupportedResponse => ClusterHttpError::bad_data(
+            "no supported remote read response type (supported: SAMPLES)",
+        ),
+    }
+}
+
+fn compile_remote_read_matchers(
+    wire: &[LabelMatcher<'_>],
+) -> Result<Vec<EngineMatcher>, ClusterHttpError> {
+    if matches!(
+        wire,
+        [LabelMatcher {
+            kind: MatchType::Eq,
+            name: "",
+            value: ""
+        }]
+    ) {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(wire.len());
+    for m in wire {
+        if m.name.is_empty() {
+            return Err(ClusterHttpError::bad_data("empty remote read matcher name"));
+        }
+        if m.name.len() > MAX_NAME_LEN || m.value.len() > MAX_VALUE_LEN {
+            return Err(ClusterHttpError::new(
+                413,
+                "cost_limit",
+                "remote read matcher name or value is too long",
+                true,
+            ));
+        }
+        let op = match m.kind {
+            MatchType::Eq => Op::Eq,
+            MatchType::Ne => Op::Ne,
+            MatchType::Re => Op::Re,
+            MatchType::Nre => Op::Nre,
+        };
+        let compiled =
+            EngineMatcher::remote_read(m.name.as_bytes(), op, m.value.as_bytes(), REGEX_DFA_BYTES)
+                .map_err(|e| match e {
+                    EngineError::ReadLimit(msg) => {
+                        ClusterHttpError::new(413, "cost_limit", msg, true)
+                    }
+                    other => ClusterHttpError::from_engine_error(other),
+                })?;
+        out.push(compiled);
+    }
+    Ok(out)
+}
+
+struct WireStats<'a> {
+    mode: &'a str,
+    execution: Duration,
+    evaluation: Duration,
+}
+
+struct BoundedResponseWriter {
+    bytes: Vec<u8>,
+    exceeded: bool,
+}
+
+impl io::Write for BoundedResponseWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > PROMQL_MAX_RESPONSE_BYTES - self.bytes.len() {
+            self.exceeded = true;
+            return Err(io::Error::other("query response exceeds 16 MiB"));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn encode_promql_success(
+    value: Value,
+    time: i64,
+    limit: usize,
+    stats: Option<WireStats<'_>>,
+    annotations: (Vec<String>, Vec<String>),
+    deadline: Instant,
+) -> Result<Vec<u8>, ClusterHttpError> {
+    let mut out = BoundedResponseWriter {
+        bytes: Vec::new(),
+        exceeded: false,
+    };
+    let res = write_promql_json(&mut out, value, time, limit, stats, annotations, deadline);
+    check_deadline(deadline)?;
+    if out.exceeded {
+        return Err(ClusterHttpError::cost_limit(
+            "query response exceeds 16 MiB",
+        ));
+    }
+    res.map_err(|e| {
+        if e.kind() == io::ErrorKind::TimedOut {
+            ClusterHttpError::timeout()
+        } else {
+            ClusterHttpError::internal(e.to_string())
+        }
+    })?;
+    Ok(out.bytes)
+}
+
+fn write_promql_json(
+    out: &mut BoundedResponseWriter,
+    value: Value,
+    time: i64,
+    limit: usize,
+    stats: Option<WireStats<'_>>,
+    annotations: (Vec<String>, Vec<String>),
+    deadline: Instant,
+) -> io::Result<()> {
+    let limit = if limit == 0 { usize::MAX } else { limit };
+    let (kind, truncated) = match &value {
+        Value::Scalar(_) => ("scalar", false),
+        Value::String(_) => ("string", false),
+        Value::Vector(rows) => ("vector", rows.len() > limit),
+        Value::Matrix(rows) => ("matrix", rows.len() > limit),
+    };
+    write!(
+        out,
+        r#"{{"status":"success","data":{{"resultType":"{kind}","result":"#
+    )?;
+    match value {
+        Value::Scalar(v) => {
+            out.write_all(b"[")?;
+            write_wire_timestamp(out, time)?;
+            write!(out, ",\"{}\"]", format_float(v))?;
+        }
+        Value::String(s) => {
+            out.write_all(b"[")?;
+            write_wire_timestamp(out, time)?;
+            out.write_all(b",")?;
+            serde_json::to_writer(&mut *out, &s)?;
+            out.write_all(b"]")?;
+        }
+        Value::Vector(rows) => {
+            out.write_all(b"[")?;
+            for (i, row) in rows.into_iter().take(limit).enumerate() {
+                check_io_deadline(deadline)?;
+                if i > 0 {
+                    out.write_all(b",")?;
+                }
+                write_wire_metric(out, &row.labels)?;
+                let field = match &row.value {
+                    SampleValue::Float(_) => br#","value":"#.as_slice(),
+                    SampleValue::Histogram(_) => br#","histogram":"#,
+                };
+                out.write_all(field)?;
+                write_wire_sample(out, time, &row.value, deadline)?;
+                out.write_all(b"}")?;
+            }
+            out.write_all(b"]")?;
+        }
+        Value::Matrix(rows) => {
+            out.write_all(b"[")?;
+            for (i, row) in rows.into_iter().take(limit).enumerate() {
+                check_io_deadline(deadline)?;
+                if i > 0 {
+                    out.write_all(b",")?;
+                }
+                write_wire_metric(out, &row.labels)?;
+                write_matrix_points(out, &row.samples, false, deadline)?;
+                write_matrix_points(out, &row.samples, true, deadline)?;
+                out.write_all(b"}")?;
+            }
+            out.write_all(b"]")?;
+        }
+    }
+
+    let (mut warnings, infos) = annotations;
+    if truncated {
+        warnings.push("results truncated due to limit".into());
+    }
+    if let Some(stats) = stats {
+        if !matches!(stats.mode, "true" | "all") {
+            warnings.push(format!(
+                "value {:?} for parameter \"stats\" is deprecated and will be rejected in the next major release, use \"true\" or \"all\"",
+                stats.mode
+            ));
+        }
+        write!(
+            out,
+            r#","stats":{{"timings":{{"execTotalTime":{},"evalTotalTime":{}}},"samples":{{}}}}"#,
+            stats.execution.as_secs_f64(),
+            stats.evaluation.as_secs_f64()
+        )?;
+    }
+    out.write_all(b"}")?;
+    if !warnings.is_empty() {
+        out.write_all(br#","warnings":"#)?;
+        serde_json::to_writer(&mut *out, &warnings)?;
+    }
+    if !infos.is_empty() {
+        out.write_all(br#","infos":"#)?;
+        serde_json::to_writer(&mut *out, &infos)?;
+    }
+    out.write_all(b"}")
+}
+
+fn write_matrix_points(
+    out: &mut BoundedResponseWriter,
+    points: &[PromSample],
+    histograms: bool,
+    deadline: Instant,
+) -> io::Result<()> {
+    let mut started = false;
+    for (i, point) in points.iter().enumerate() {
+        if i % 128 == 0 {
+            check_io_deadline(deadline)?;
+        }
+        if matches!(&point.value, SampleValue::Histogram(_)) != histograms {
+            continue;
+        }
+        if started {
+            out.write_all(b",")?;
+        } else {
+            let field = if histograms {
+                br#","histograms":["#.as_slice()
+            } else {
+                br#","values":["#
+            };
+            out.write_all(field)?;
+            started = true;
+        }
+        write_wire_sample(out, point.timestamp, &point.value, deadline)?;
+    }
+    if started {
+        out.write_all(b"]")?;
+    }
+    Ok(())
+}
+
+fn check_io_deadline(deadline: Instant) -> io::Result<()> {
+    if Instant::now() >= deadline {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "query timed out"));
+    }
+    Ok(())
+}
+
+fn write_wire_metric(out: &mut BoundedResponseWriter, labels: &PromLabels) -> io::Result<()> {
+    out.write_all(br#"{"metric":{"#)?;
+    for (i, (name, value)) in labels.iter().enumerate() {
+        if i > 0 {
+            out.write_all(b",")?;
+        }
+        write_jsoniter_raw_string(out, name.as_bytes())?;
+        out.write_all(b":")?;
+        write_jsoniter_raw_string(out, value.as_bytes())?;
+    }
+    out.write_all(b"}")
+}
+
+fn write_jsoniter_raw_string(out: &mut BoundedResponseWriter, bytes: &[u8]) -> io::Result<()> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.write_all(b"\"")?;
+    let mut start = 0;
+    for (i, &byte) in bytes.iter().enumerate() {
+        let control;
+        let escaped: &[u8] = match byte {
+            b'"' => br#"\""#,
+            b'\\' => br"\\",
+            b'\t' => br"\t",
+            b'\n' => br"\n",
+            b'\r' => br"\r",
+            0..=0x1f => {
+                control = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(byte >> 4) as usize],
+                    HEX[(byte & 0xf) as usize],
+                ];
+                &control
+            }
+            _ => continue,
+        };
+        out.write_all(&bytes[start..i])?;
+        out.write_all(escaped)?;
+        start = i + 1;
+    }
+    out.write_all(&bytes[start..])?;
+    out.write_all(b"\"")
+}
+
+fn write_wire_sample(
+    out: &mut BoundedResponseWriter,
+    time: i64,
+    value: &SampleValue,
+    deadline: Instant,
+) -> io::Result<()> {
+    out.write_all(b"[")?;
+    write_wire_timestamp(out, time)?;
+    out.write_all(b",")?;
+    match value {
+        SampleValue::Float(v) => write_wire_number_string(out, *v)?,
+        SampleValue::Histogram(hist) => write_wire_histogram(out, hist, deadline)?,
+    }
+    out.write_all(b"]")
+}
+
+fn write_wire_number_string(out: &mut BoundedResponseWriter, value: f64) -> io::Result<()> {
+    let decimal = format_float_with_exponent(value, |_| !(1e-6..1e21).contains(&value.abs()));
+    write!(out, "\"{decimal}\"")
+}
+
+fn write_wire_histogram(
+    out: &mut BoundedResponseWriter,
+    hist: &hourwing_remote::histogram::Histogram,
+    deadline: Instant,
+) -> io::Result<()> {
+    out.write_all(br#"{"count":"#)?;
+    write_wire_number_string(out, hist.count())?;
+    out.write_all(br#","sum":"#)?;
+    write_wire_number_string(out, hist.sum)?;
+    let mut buckets = hist
+        .buckets()
+        .into_iter()
+        .filter(|bucket| {
+            !bucket.lower_inclusive
+                || !bucket.upper_inclusive
+                || hist.uses_custom_buckets()
+                || bucket.count > 0.0
+        })
+        .peekable();
+    if buckets.peek().is_some() {
+        out.write_all(br#","buckets":["#)?;
+        for (i, bucket) in buckets.enumerate() {
+            if i % 128 == 0 {
+                check_io_deadline(deadline)?;
+            }
+            if i > 0 {
+                out.write_all(b",")?;
+            }
+            let boundaries = match (bucket.lower_inclusive, bucket.upper_inclusive) {
+                (false, true) => 0,
+                (true, false) => 1,
+                (false, false) => 2,
+                (true, true) => 3,
+            };
+            write!(out, "[{boundaries},")?;
+            write_wire_number_string(out, bucket.lower)?;
+            out.write_all(b",")?;
+            write_wire_number_string(out, bucket.upper)?;
+            out.write_all(b",")?;
+            write_wire_number_string(out, bucket.count)?;
+            out.write_all(b"]")?;
+        }
+        out.write_all(b"]")?;
+    }
+    out.write_all(b"}")
+}
+
+fn write_wire_timestamp(out: &mut BoundedResponseWriter, ms: i64) -> io::Result<()> {
+    if ms < 0 {
+        out.write_all(b"-")?;
+    }
+    let ms = ms.unsigned_abs();
+    let (seconds, fraction) = (ms / 1000, ms % 1000);
+    match fraction {
+        0 => write!(out, "{seconds}"),
+        n if n % 100 == 0 => write!(out, "{seconds}.{}", n / 100),
+        n if n % 10 == 0 => write!(out, "{seconds}.{:02}", n / 10),
+        n => write!(out, "{seconds}.{n:03}"),
+    }
+}
+
+fn write_json_str(out: &mut String, b: &[u8]) {
+    out.push('"');
+    for c in String::from_utf8_lossy(b).chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn write_export_f64(out: &mut String, v: f64) {
+    if v.is_finite() {
+        let mut s = if v == 0.0 && v.is_sign_negative() {
+            "-0".to_owned()
+        } else {
+            format!("{v}")
+        };
+        if s.starts_with('.') {
+            s.insert(0, '0');
+        }
+        out.push_str(&s);
+    } else if v.is_nan() {
+        out.push_str("null");
+    } else if v > 0.0 {
+        out.push_str("\"Infinity\"");
+    } else {
+        out.push_str("\"-Infinity\"");
+    }
+}
+
+fn check_json_response_len(out: &str) -> Result<(), ClusterHttpError> {
+    if out.len() > PROMQL_MAX_RESPONSE_BYTES {
+        return Err(ClusterHttpError::cost_limit(
+            "inspection response exceeds 16 MiB",
+        ));
+    }
+    Ok(())
+}
+
+fn prom_string_bytes(s: &[u8]) -> u64 {
+    s.len() as u64 + if s.len() < 255 { 1 } else { 4 }
+}
+
+type StatusRankItem<'a> = (Reverse<u64>, &'a [u8], Option<&'a [u8]>);
+
+struct StatusRanking<'a> {
+    limit: usize,
+    items: BinaryHeap<StatusRankItem<'a>>,
+}
+
+impl<'a> StatusRanking<'a> {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            items: BinaryHeap::new(),
+        }
+    }
+
+    fn push(&mut self, name: &'a [u8], value: Option<&'a [u8]>, count: u64) {
+        self.items.push((Reverse(count), name, value));
+        if self.items.len() > self.limit {
+            self.items.pop();
+        }
+    }
+
+    fn write(self, out: &mut String, key: &str) -> Result<(), ClusterHttpError> {
+        let _ = write!(out, ",\"{key}\":");
+        out.push('[');
+        for (i, (Reverse(count), name, value)) in
+            self.items.into_sorted_vec().into_iter().enumerate()
+        {
+            if i != 0 {
+                out.push(',');
+            }
+            out.push_str("{\"name\":");
+            if let Some(value) = value {
+                let mut pair = Vec::with_capacity(name.len() + 1 + value.len());
+                pair.extend_from_slice(name);
+                pair.push(b'=');
+                pair.extend_from_slice(value);
+                write_json_str(out, &pair);
+            } else {
+                write_json_str(out, name);
+            }
+            let _ = write!(out, ",\"value\":{count}}}");
+            check_json_response_len(out)?;
+        }
+        out.push(']');
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod http_write_lease_tests;
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    use hourwing_remote::histogram::{Histogram, HistogramCounts, ResetHint, Span};
+
+    #[test]
+    fn discovery_budget_exempts_native_histograms_and_formats_actual_label_limit() {
+        let mut discovery = StreamReadBudget::for_discovery();
+        let heavy_hist = Histogram {
+            schema: 0,
+            zero_threshold: 0.0,
+            sum: 10.0,
+            reset_hint: ResetHint::Unknown,
+            positive_spans: vec![Span {
+                offset: 0,
+                length: 64,
+            }],
+            negative_spans: vec![],
+            custom_values: vec![],
+            counts: HistogramCounts::Integer {
+                count: 100,
+                zero_count: 0,
+                positive_deltas: vec![1; 64],
+                negative_deltas: vec![],
+            },
+        };
+        let sample = TimedSample {
+            series_id: hourwing_tablet_contract::SeriesId::encode(SlotId(0), 1).unwrap(),
+            timestamp_ms: 1_000,
+            start_timestamp_ms: 0,
+            value: SampleValue::Histogram(Arc::new(heavy_hist)),
+            origin: OriginSeq::ZERO,
+        };
+        // Exhausting PROMQL_MAX_HISTOGRAM_WEIGHT must NOT fail discovery reads.
+        for _ in 0..40_000 {
+            discovery
+                .charge_samples(std::slice::from_ref(&sample))
+                .unwrap();
+        }
+        // Exceeding the 256 MiB discovery label budget must report 256 MiB (not hardcoded 16 MiB).
+        discovery.remaining_label_bytes = 4;
+        let lbl = vec![CanonicalLabel::new("__name__", "very_long_metric_name").unwrap()];
+        let err = discovery.charge_series_and_labels(&lbl).unwrap_err();
+        assert_eq!(err.status_code, 422);
+        assert!(
+            err.message.contains("256 MiB"),
+            "expected actual discovery label limit in error, got: {}",
+            err.message
+        );
+    }
+}

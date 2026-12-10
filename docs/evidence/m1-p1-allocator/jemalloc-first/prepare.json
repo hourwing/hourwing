@@ -1,0 +1,27 @@
+{
+  "archive_sha256": "a87f93b91a51b91564440ce0d53b25f5cc9daf74bf3b6c3526f4f12b5d04d615",
+  "cargo": "cargo 1.88.0 (873a06493 2025-05-10)",
+  "commit": "8912d49b18ba6947b8824451ddc61397ed492a50",
+  "common_lock_sha256": "17f3b7b5da1c35855ea752badd3b757edd652d88fca33b11df427a70ee6eb45a",
+  "configured_probe_sha256": "4b93e689f3577189a968ca74e731384103a2618590aceed0d013dc4df2d8b016",
+  "limits": {
+    "affinity_cpus": 4,
+    "cpu_weight": 50,
+    "io_weight": 50,
+    "memory_max_bytes": 12884901888
+  },
+  "new_packages": {
+    "tikv-jemalloc-sys": {
+      "sha256": "1a2825c78386b4ae0314074867860ba9577875de945f05992c38815cbec327f0",
+      "version": "0.7.1+5.3.1-0-g81034ce1f1373e37dc865038e1bc8eeecf559ce8"
+    },
+    "tikv-jemallocator": {
+      "sha256": "249f09e49ab1609436f34c776e84231bead18d6a955f119f939bdc1d847561bd",
+      "version": "0.7.0"
+    }
+  },
+  "original_lock_sha256": "4f599c75aeae261c3fd0212eb7b0de03b881b7c0cd8d0e7d9e81c1b3b076e76a",
+  "original_packages_verified": 204,
+  "original_probe_sha256": "3dd932b17a8a1876bde2a100bdcbe82f5253107fe4726c83d2b19b46a434791c",
+  "rustc": "rustc 1.88.0 (6b00bc388 2025-06-23)"
+}

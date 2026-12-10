@@ -1,0 +1,19 @@
+{
+  "duration_s": 0.103,
+  "exit": 0,
+  "ledger_readback": null,
+  "matched_excerpt": null,
+  "named_result": "ok",
+  "outcome": "green",
+  "panic_at_expected_assertion": false,
+  "ran_one": true,
+  "rebuilt_expected": null,
+  "safe_lines": [
+    "running 1 test(s)",
+    "test stale_router_cannot_ack_after_raft_commit_before_fences_arrive ... ok"
+  ],
+  "stream_bytes": 190933,
+  "stream_sha256": "cdcd95e0b70e46aa28da553f48d1be6cc83a48edab41ad0abfa6d1f95147488b",
+  "target": "g6_review_regressions",
+  "test": "stale_router_cannot_ack_after_raft_commit_before_fences_arrive"
+}

@@ -1,0 +1,18 @@
+[package]
+name = "hourwing-router"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Stateless multi-tenant RouteKey parser, strict auth isolation gate, macro-segment Shuffle Sharding router, and node batch splitter"
+
+[dependencies]
+hourwing-tablet-contract = { path = "../hourwing-tablet-contract" }
+hourwing-remote = { path = "../hourwing-remote" }
+xxhash-rust = { workspace = true }
+hashbrown = { workspace = true }
+sha2 = "0.10.9"
+bytes = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

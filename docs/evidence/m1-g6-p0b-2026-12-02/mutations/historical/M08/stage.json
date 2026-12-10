@@ -1,0 +1,23 @@
+{
+  "case": "M08",
+  "fixed_state": "green",
+  "injection_layout": "reviewed",
+  "mutant_sha256": "44c17868b701ac81f2c76f7d8514e1bab34c23d1429195e22f73ad4b3b636ebc",
+  "original_sha256": "82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9",
+  "original_targets": {
+    "distributed_http_and_pushdown": "green",
+    "g6_seed_matrix": "green",
+    "openraft_cp_and_migration": "tests_failed"
+  },
+  "readback_sha256": "44c17868b701ac81f2c76f7d8514e1bab34c23d1429195e22f73ad4b3b636ebc",
+  "rebuilt": true,
+  "reference_detector": "openraft_cp_and_migration::test_partitioned_openraft_leader_quorum_lease_stop_and_d3_silence_window",
+  "reference_observed": true,
+  "restored_sha256": "82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9",
+  "state": "expected_assertion_red",
+  "supplementary_fixed": {
+    "144": "green",
+    "182": "green",
+    "57": "green"
+  }
+}

@@ -1,0 +1,595 @@
+{
+  "schema": "cardinaldb.phase0.metadata-expected-sets/v1",
+  "diagnostic_only": true,
+  "ranked_percentiles": null,
+  "policy": "No percentile ranking: this is a two-record semantic control; observed HTTP error, truncation, partial data or mismatch is separately non-comparable. Backend predictions are not runtime results.",
+  "source_pins": {
+    "phase0": "d9f9932d6d293c58396624f9aeb9fe6fb393a14f",
+    "cardinaldb": "4281c8e908eb4fcb27220e7129a80280e805ca21",
+    "victoriametrics": "cab3d5fbeeedd5d0374c1dabde93939af4c2499c",
+    "querybench": "codex/cx-querybench-fix"
+  },
+  "utc_day_start_s": 1795132800,
+  "evaluation_s": 1795133220,
+  "window_endpoints": "inclusive; no sample on start boundary",
+  "cases_by_cell": {
+    "same-utc-day": {
+      "label-values-broad": {
+        "exact_sample_window": [
+          "instance-0:0"
+        ],
+        "cardinaldb_catalog_prediction": [
+          "instance-0:0"
+        ],
+        "victoriametrics_utc_day_prediction": [
+          "instance-0:0"
+        ]
+      },
+      "label-values-filtered": {
+        "exact_sample_window": [
+          "instance-0:0"
+        ],
+        "cardinaldb_catalog_prediction": [
+          "instance-0:0"
+        ],
+        "victoriametrics_utc_day_prediction": [
+          "instance-0:0"
+        ]
+      },
+      "label-names": {
+        "exact_sample_window": [
+          "__name__",
+          "cycle_id",
+          "entity_id",
+          "instance",
+          "job",
+          "label_key_kkkkk_0",
+          "label_key_kkkkk_1",
+          "label_key_kkkkk_2",
+          "label_key_kkkkk_3",
+          "label_key_kkkkk_4",
+          "label_key_kkkkk_5",
+          "label_key_kkkkk_6",
+          "label_key_kkkkk_7",
+          "label_key_kkkkk_8",
+          "label_key_kkkkk_9",
+          "revision",
+          "series_id"
+        ],
+        "cardinaldb_catalog_prediction": [
+          "__name__",
+          "cycle_id",
+          "entity_id",
+          "instance",
+          "job",
+          "label_key_kkkkk_0",
+          "label_key_kkkkk_1",
+          "label_key_kkkkk_2",
+          "label_key_kkkkk_3",
+          "label_key_kkkkk_4",
+          "label_key_kkkkk_5",
+          "label_key_kkkkk_6",
+          "label_key_kkkkk_7",
+          "label_key_kkkkk_8",
+          "label_key_kkkkk_9",
+          "revision",
+          "series_id"
+        ],
+        "victoriametrics_utc_day_prediction": [
+          "__name__",
+          "cycle_id",
+          "entity_id",
+          "instance",
+          "job",
+          "label_key_kkkkk_0",
+          "label_key_kkkkk_1",
+          "label_key_kkkkk_2",
+          "label_key_kkkkk_3",
+          "label_key_kkkkk_4",
+          "label_key_kkkkk_5",
+          "label_key_kkkkk_6",
+          "label_key_kkkkk_7",
+          "label_key_kkkkk_8",
+          "label_key_kkkkk_9",
+          "revision",
+          "series_id"
+        ]
+      },
+      "series-exact": {
+        "exact_sample_window": [
+          {
+            "__name__": "avalanche_gauge_metric_mmmmm_0_0",
+            "cycle_id": "0",
+            "entity_id": "instance-0:0",
+            "instance": "instance-0",
+            "job": "cardinal-workload",
+            "label_key_kkkkk_0": "label_val_vvvvv_0",
+            "label_key_kkkkk_1": "label_val_vvvvv_1",
+            "label_key_kkkkk_2": "label_val_vvvvv_2",
+            "label_key_kkkkk_3": "label_val_vvvvv_3",
+            "label_key_kkkkk_4": "label_val_vvvvv_4",
+            "label_key_kkkkk_5": "label_val_vvvvv_5",
+            "label_key_kkkkk_6": "label_val_vvvvv_6",
+            "label_key_kkkkk_7": "label_val_vvvvv_7",
+            "label_key_kkkkk_8": "label_val_vvvvv_8",
+            "label_key_kkkkk_9": "label_val_vvvvv_9",
+            "revision": "r1",
+            "series_id": "0"
+          }
+        ],
+        "cardinaldb_catalog_prediction": [
+          {
+            "__name__": "avalanche_gauge_metric_mmmmm_0_0",
+            "cycle_id": "0",
+            "entity_id": "instance-0:0",
+            "instance": "instance-0",
+            "job": "cardinal-workload",
+            "label_key_kkkkk_0": "label_val_vvvvv_0",
+            "label_key_kkkkk_1": "label_val_vvvvv_1",
+            "label_key_kkkkk_2": "label_val_vvvvv_2",
+            "label_key_kkkkk_3": "label_val_vvvvv_3",
+            "label_key_kkkkk_4": "label_val_vvvvv_4",
+            "label_key_kkkkk_5": "label_val_vvvvv_5",
+            "label_key_kkkkk_6": "label_val_vvvvv_6",
+            "label_key_kkkkk_7": "label_val_vvvvv_7",
+            "label_key_kkkkk_8": "label_val_vvvvv_8",
+            "label_key_kkkkk_9": "label_val_vvvvv_9",
+            "revision": "r1",
+            "series_id": "0"
+          }
+        ],
+        "victoriametrics_utc_day_prediction": [
+          {
+            "__name__": "avalanche_gauge_metric_mmmmm_0_0",
+            "cycle_id": "0",
+            "entity_id": "instance-0:0",
+            "instance": "instance-0",
+            "job": "cardinal-workload",
+            "label_key_kkkkk_0": "label_val_vvvvv_0",
+            "label_key_kkkkk_1": "label_val_vvvvv_1",
+            "label_key_kkkkk_2": "label_val_vvvvv_2",
+            "label_key_kkkkk_3": "label_val_vvvvv_3",
+            "label_key_kkkkk_4": "label_val_vvvvv_4",
+            "label_key_kkkkk_5": "label_val_vvvvv_5",
+            "label_key_kkkkk_6": "label_val_vvvvv_6",
+            "label_key_kkkkk_7": "label_val_vvvvv_7",
+            "label_key_kkkkk_8": "label_val_vvvvv_8",
+            "label_key_kkkkk_9": "label_val_vvvvv_9",
+            "revision": "r1",
+            "series_id": "0"
+          }
+        ]
+      },
+      "diag-series-any-revision": {
+        "exact_sample_window": [
+          {
+            "__name__": "avalanche_gauge_metric_mmmmm_0_0",
+            "cycle_id": "0",
+            "entity_id": "instance-0:0",
+            "instance": "instance-0",
+            "job": "cardinal-workload",
+            "label_key_kkkkk_0": "label_val_vvvvv_0",
+            "label_key_kkkkk_1": "label_val_vvvvv_1",
+            "label_key_kkkkk_2": "label_val_vvvvv_2",
+            "label_key_kkkkk_3": "label_val_vvvvv_3",
+            "label_key_kkkkk_4": "label_val_vvvvv_4",
+            "label_key_kkkkk_5": "label_val_vvvvv_5",
+            "label_key_kkkkk_6": "label_val_vvvvv_6",
+            "label_key_kkkkk_7": "label_val_vvvvv_7",
+            "label_key_kkkkk_8": "label_val_vvvvv_8",
+            "label_key_kkkkk_9": "label_val_vvvvv_9",
+            "revision": "r1",
+            "series_id": "0"
+          }
+        ],
+        "cardinaldb_catalog_prediction": [
+          {
+            "__name__": "avalanche_gauge_metric_mmmmm_0_0",
+            "cycle_id": "0",
+            "entity_id": "instance-0:0",
+            "instance": "instance-0",
+            "job": "cardinal-workload",
+            "label_key_kkkkk_0": "label_val_vvvvv_0",
+            "label_key_kkkkk_1": "label_val_vvvvv_1",
+            "label_key_kkkkk_2": "label_val_vvvvv_2",
+            "label_key_kkkkk_3": "label_val_vvvvv_3",
+            "label_key_kkkkk_4": "label_val_vvvvv_4",
+            "label_key_kkkkk_5": "label_val_vvvvv_5",
+            "label_key_kkkkk_6": "label_val_vvvvv_6",
+            "label_key_kkkkk_7": "label_val_vvvvv_7",
+            "label_key_kkkkk_8": "label_val_vvvvv_8",
+            "label_key_kkkkk_9": "label_val_vvvvv_9",
+            "revision": "r0",
+            "series_id": "0"
+          },
+          {
+            "__name__": "avalanche_gauge_metric_mmmmm_0_0",
+            "cycle_id": "0",
+            "entity_id": "instance-0:0",
+            "instance": "instance-0",
+            "job": "cardinal-workload",
+            "label_key_kkkkk_0": "label_val_vvvvv_0",
+            "label_key_kkkkk_1": "label_val_vvvvv_1",
+            "label_key_kkkkk_2": "label_val_vvvvv_2",
+            "label_key_kkkkk_3": "label_val_vvvvv_3",
+            "label_key_kkkkk_4": "label_val_vvvvv_4",
+            "label_key_kkkkk_5": "label_val_vvvvv_5",
+            "label_key_kkkkk_6": "label_val_vvvvv_6",
+            "label_key_kkkkk_7": "label_val_vvvvv_7",
+            "label_key_kkkkk_8": "label_val_vvvvv_8",
+            "label_key_kkkkk_9": "label_val_vvvvv_9",
+            "revision": "r1",
+            "series_id": "0"
+          }
+        ],
+        "victoriametrics_utc_day_prediction": [
+          {
+            "__name__": "avalanche_gauge_metric_mmmmm_0_0",
+            "cycle_id": "0",
+            "entity_id": "instance-0:0",
+            "instance": "instance-0",
+            "job": "cardinal-workload",
+            "label_key_kkkkk_0": "label_val_vvvvv_0",
+            "label_key_kkkkk_1": "label_val_vvvvv_1",
+            "label_key_kkkkk_2": "label_val_vvvvv_2",
+            "label_key_kkkkk_3": "label_val_vvvvv_3",
+            "label_key_kkkkk_4": "label_val_vvvvv_4",
+            "label_key_kkkkk_5": "label_val_vvvvv_5",
+            "label_key_kkkkk_6": "label_val_vvvvv_6",
+            "label_key_kkkkk_7": "label_val_vvvvv_7",
+            "label_key_kkkkk_8": "label_val_vvvvv_8",
+            "label_key_kkkkk_9": "label_val_vvvvv_9",
+            "revision": "r0",
+            "series_id": "0"
+          },
+          {
+            "__name__": "avalanche_gauge_metric_mmmmm_0_0",
+            "cycle_id": "0",
+            "entity_id": "instance-0:0",
+            "instance": "instance-0",
+            "job": "cardinal-workload",
+            "label_key_kkkkk_0": "label_val_vvvvv_0",
+            "label_key_kkkkk_1": "label_val_vvvvv_1",
+            "label_key_kkkkk_2": "label_val_vvvvv_2",
+            "label_key_kkkkk_3": "label_val_vvvvv_3",
+            "label_key_kkkkk_4": "label_val_vvvvv_4",
+            "label_key_kkkkk_5": "label_val_vvvvv_5",
+            "label_key_kkkkk_6": "label_val_vvvvv_6",
+            "label_key_kkkkk_7": "label_val_vvvvv_7",
+            "label_key_kkkkk_8": "label_val_vvvvv_8",
+            "label_key_kkkkk_9": "label_val_vvvvv_9",
+            "revision": "r1",
+            "series_id": "0"
+          }
+        ]
+      },
+      "diag-series-retired-r0": {
+        "exact_sample_window": [],
+        "cardinaldb_catalog_prediction": [
+          {
+            "__name__": "avalanche_gauge_metric_mmmmm_0_0",
+            "cycle_id": "0",
+            "entity_id": "instance-0:0",
+            "instance": "instance-0",
+            "job": "cardinal-workload",
+            "label_key_kkkkk_0": "label_val_vvvvv_0",
+            "label_key_kkkkk_1": "label_val_vvvvv_1",
+            "label_key_kkkkk_2": "label_val_vvvvv_2",
+            "label_key_kkkkk_3": "label_val_vvvvv_3",
+            "label_key_kkkkk_4": "label_val_vvvvv_4",
+            "label_key_kkkkk_5": "label_val_vvvvv_5",
+            "label_key_kkkkk_6": "label_val_vvvvv_6",
+            "label_key_kkkkk_7": "label_val_vvvvv_7",
+            "label_key_kkkkk_8": "label_val_vvvvv_8",
+            "label_key_kkkkk_9": "label_val_vvvvv_9",
+            "revision": "r0",
+            "series_id": "0"
+          }
+        ],
+        "victoriametrics_utc_day_prediction": [
+          {
+            "__name__": "avalanche_gauge_metric_mmmmm_0_0",
+            "cycle_id": "0",
+            "entity_id": "instance-0:0",
+            "instance": "instance-0",
+            "job": "cardinal-workload",
+            "label_key_kkkkk_0": "label_val_vvvvv_0",
+            "label_key_kkkkk_1": "label_val_vvvvv_1",
+            "label_key_kkkkk_2": "label_val_vvvvv_2",
+            "label_key_kkkkk_3": "label_val_vvvvv_3",
+            "label_key_kkkkk_4": "label_val_vvvvv_4",
+            "label_key_kkkkk_5": "label_val_vvvvv_5",
+            "label_key_kkkkk_6": "label_val_vvvvv_6",
+            "label_key_kkkkk_7": "label_val_vvvvv_7",
+            "label_key_kkkkk_8": "label_val_vvvvv_8",
+            "label_key_kkkkk_9": "label_val_vvvvv_9",
+            "revision": "r0",
+            "series_id": "0"
+          }
+        ]
+      },
+      "diag-revision-values": {
+        "exact_sample_window": [
+          "r1"
+        ],
+        "cardinaldb_catalog_prediction": [
+          "r0",
+          "r1"
+        ],
+        "victoriametrics_utc_day_prediction": [
+          "r0",
+          "r1"
+        ]
+      }
+    },
+    "previous-utc-day": {
+      "label-values-broad": {
+        "exact_sample_window": [
+          "instance-0:0"
+        ],
+        "cardinaldb_catalog_prediction": [
+          "instance-0:0"
+        ],
+        "victoriametrics_utc_day_prediction": [
+          "instance-0:0"
+        ]
+      },
+      "label-values-filtered": {
+        "exact_sample_window": [
+          "instance-0:0"
+        ],
+        "cardinaldb_catalog_prediction": [
+          "instance-0:0"
+        ],
+        "victoriametrics_utc_day_prediction": [
+          "instance-0:0"
+        ]
+      },
+      "label-names": {
+        "exact_sample_window": [
+          "__name__",
+          "cycle_id",
+          "entity_id",
+          "instance",
+          "job",
+          "label_key_kkkkk_0",
+          "label_key_kkkkk_1",
+          "label_key_kkkkk_2",
+          "label_key_kkkkk_3",
+          "label_key_kkkkk_4",
+          "label_key_kkkkk_5",
+          "label_key_kkkkk_6",
+          "label_key_kkkkk_7",
+          "label_key_kkkkk_8",
+          "label_key_kkkkk_9",
+          "revision",
+          "series_id"
+        ],
+        "cardinaldb_catalog_prediction": [
+          "__name__",
+          "cycle_id",
+          "entity_id",
+          "instance",
+          "job",
+          "label_key_kkkkk_0",
+          "label_key_kkkkk_1",
+          "label_key_kkkkk_2",
+          "label_key_kkkkk_3",
+          "label_key_kkkkk_4",
+          "label_key_kkkkk_5",
+          "label_key_kkkkk_6",
+          "label_key_kkkkk_7",
+          "label_key_kkkkk_8",
+          "label_key_kkkkk_9",
+          "revision",
+          "series_id"
+        ],
+        "victoriametrics_utc_day_prediction": [
+          "__name__",
+          "cycle_id",
+          "entity_id",
+          "instance",
+          "job",
+          "label_key_kkkkk_0",
+          "label_key_kkkkk_1",
+          "label_key_kkkkk_2",
+          "label_key_kkkkk_3",
+          "label_key_kkkkk_4",
+          "label_key_kkkkk_5",
+          "label_key_kkkkk_6",
+          "label_key_kkkkk_7",
+          "label_key_kkkkk_8",
+          "label_key_kkkkk_9",
+          "revision",
+          "series_id"
+        ]
+      },
+      "series-exact": {
+        "exact_sample_window": [
+          {
+            "__name__": "avalanche_gauge_metric_mmmmm_0_0",
+            "cycle_id": "0",
+            "entity_id": "instance-0:0",
+            "instance": "instance-0",
+            "job": "cardinal-workload",
+            "label_key_kkkkk_0": "label_val_vvvvv_0",
+            "label_key_kkkkk_1": "label_val_vvvvv_1",
+            "label_key_kkkkk_2": "label_val_vvvvv_2",
+            "label_key_kkkkk_3": "label_val_vvvvv_3",
+            "label_key_kkkkk_4": "label_val_vvvvv_4",
+            "label_key_kkkkk_5": "label_val_vvvvv_5",
+            "label_key_kkkkk_6": "label_val_vvvvv_6",
+            "label_key_kkkkk_7": "label_val_vvvvv_7",
+            "label_key_kkkkk_8": "label_val_vvvvv_8",
+            "label_key_kkkkk_9": "label_val_vvvvv_9",
+            "revision": "r1",
+            "series_id": "0"
+          }
+        ],
+        "cardinaldb_catalog_prediction": [
+          {
+            "__name__": "avalanche_gauge_metric_mmmmm_0_0",
+            "cycle_id": "0",
+            "entity_id": "instance-0:0",
+            "instance": "instance-0",
+            "job": "cardinal-workload",
+            "label_key_kkkkk_0": "label_val_vvvvv_0",
+            "label_key_kkkkk_1": "label_val_vvvvv_1",
+            "label_key_kkkkk_2": "label_val_vvvvv_2",
+            "label_key_kkkkk_3": "label_val_vvvvv_3",
+            "label_key_kkkkk_4": "label_val_vvvvv_4",
+            "label_key_kkkkk_5": "label_val_vvvvv_5",
+            "label_key_kkkkk_6": "label_val_vvvvv_6",
+            "label_key_kkkkk_7": "label_val_vvvvv_7",
+            "label_key_kkkkk_8": "label_val_vvvvv_8",
+            "label_key_kkkkk_9": "label_val_vvvvv_9",
+            "revision": "r1",
+            "series_id": "0"
+          }
+        ],
+        "victoriametrics_utc_day_prediction": [
+          {
+            "__name__": "avalanche_gauge_metric_mmmmm_0_0",
+            "cycle_id": "0",
+            "entity_id": "instance-0:0",
+            "instance": "instance-0",
+            "job": "cardinal-workload",
+            "label_key_kkkkk_0": "label_val_vvvvv_0",
+            "label_key_kkkkk_1": "label_val_vvvvv_1",
+            "label_key_kkkkk_2": "label_val_vvvvv_2",
+            "label_key_kkkkk_3": "label_val_vvvvv_3",
+            "label_key_kkkkk_4": "label_val_vvvvv_4",
+            "label_key_kkkkk_5": "label_val_vvvvv_5",
+            "label_key_kkkkk_6": "label_val_vvvvv_6",
+            "label_key_kkkkk_7": "label_val_vvvvv_7",
+            "label_key_kkkkk_8": "label_val_vvvvv_8",
+            "label_key_kkkkk_9": "label_val_vvvvv_9",
+            "revision": "r1",
+            "series_id": "0"
+          }
+        ]
+      },
+      "diag-series-any-revision": {
+        "exact_sample_window": [
+          {
+            "__name__": "avalanche_gauge_metric_mmmmm_0_0",
+            "cycle_id": "0",
+            "entity_id": "instance-0:0",
+            "instance": "instance-0",
+            "job": "cardinal-workload",
+            "label_key_kkkkk_0": "label_val_vvvvv_0",
+            "label_key_kkkkk_1": "label_val_vvvvv_1",
+            "label_key_kkkkk_2": "label_val_vvvvv_2",
+            "label_key_kkkkk_3": "label_val_vvvvv_3",
+            "label_key_kkkkk_4": "label_val_vvvvv_4",
+            "label_key_kkkkk_5": "label_val_vvvvv_5",
+            "label_key_kkkkk_6": "label_val_vvvvv_6",
+            "label_key_kkkkk_7": "label_val_vvvvv_7",
+            "label_key_kkkkk_8": "label_val_vvvvv_8",
+            "label_key_kkkkk_9": "label_val_vvvvv_9",
+            "revision": "r1",
+            "series_id": "0"
+          }
+        ],
+        "cardinaldb_catalog_prediction": [
+          {
+            "__name__": "avalanche_gauge_metric_mmmmm_0_0",
+            "cycle_id": "0",
+            "entity_id": "instance-0:0",
+            "instance": "instance-0",
+            "job": "cardinal-workload",
+            "label_key_kkkkk_0": "label_val_vvvvv_0",
+            "label_key_kkkkk_1": "label_val_vvvvv_1",
+            "label_key_kkkkk_2": "label_val_vvvvv_2",
+            "label_key_kkkkk_3": "label_val_vvvvv_3",
+            "label_key_kkkkk_4": "label_val_vvvvv_4",
+            "label_key_kkkkk_5": "label_val_vvvvv_5",
+            "label_key_kkkkk_6": "label_val_vvvvv_6",
+            "label_key_kkkkk_7": "label_val_vvvvv_7",
+            "label_key_kkkkk_8": "label_val_vvvvv_8",
+            "label_key_kkkkk_9": "label_val_vvvvv_9",
+            "revision": "r0",
+            "series_id": "0"
+          },
+          {
+            "__name__": "avalanche_gauge_metric_mmmmm_0_0",
+            "cycle_id": "0",
+            "entity_id": "instance-0:0",
+            "instance": "instance-0",
+            "job": "cardinal-workload",
+            "label_key_kkkkk_0": "label_val_vvvvv_0",
+            "label_key_kkkkk_1": "label_val_vvvvv_1",
+            "label_key_kkkkk_2": "label_val_vvvvv_2",
+            "label_key_kkkkk_3": "label_val_vvvvv_3",
+            "label_key_kkkkk_4": "label_val_vvvvv_4",
+            "label_key_kkkkk_5": "label_val_vvvvv_5",
+            "label_key_kkkkk_6": "label_val_vvvvv_6",
+            "label_key_kkkkk_7": "label_val_vvvvv_7",
+            "label_key_kkkkk_8": "label_val_vvvvv_8",
+            "label_key_kkkkk_9": "label_val_vvvvv_9",
+            "revision": "r1",
+            "series_id": "0"
+          }
+        ],
+        "victoriametrics_utc_day_prediction": [
+          {
+            "__name__": "avalanche_gauge_metric_mmmmm_0_0",
+            "cycle_id": "0",
+            "entity_id": "instance-0:0",
+            "instance": "instance-0",
+            "job": "cardinal-workload",
+            "label_key_kkkkk_0": "label_val_vvvvv_0",
+            "label_key_kkkkk_1": "label_val_vvvvv_1",
+            "label_key_kkkkk_2": "label_val_vvvvv_2",
+            "label_key_kkkkk_3": "label_val_vvvvv_3",
+            "label_key_kkkkk_4": "label_val_vvvvv_4",
+            "label_key_kkkkk_5": "label_val_vvvvv_5",
+            "label_key_kkkkk_6": "label_val_vvvvv_6",
+            "label_key_kkkkk_7": "label_val_vvvvv_7",
+            "label_key_kkkkk_8": "label_val_vvvvv_8",
+            "label_key_kkkkk_9": "label_val_vvvvv_9",
+            "revision": "r1",
+            "series_id": "0"
+          }
+        ]
+      },
+      "diag-series-retired-r0": {
+        "exact_sample_window": [],
+        "cardinaldb_catalog_prediction": [
+          {
+            "__name__": "avalanche_gauge_metric_mmmmm_0_0",
+            "cycle_id": "0",
+            "entity_id": "instance-0:0",
+            "instance": "instance-0",
+            "job": "cardinal-workload",
+            "label_key_kkkkk_0": "label_val_vvvvv_0",
+            "label_key_kkkkk_1": "label_val_vvvvv_1",
+            "label_key_kkkkk_2": "label_val_vvvvv_2",
+            "label_key_kkkkk_3": "label_val_vvvvv_3",
+            "label_key_kkkkk_4": "label_val_vvvvv_4",
+            "label_key_kkkkk_5": "label_val_vvvvv_5",
+            "label_key_kkkkk_6": "label_val_vvvvv_6",
+            "label_key_kkkkk_7": "label_val_vvvvv_7",
+            "label_key_kkkkk_8": "label_val_vvvvv_8",
+            "label_key_kkkkk_9": "label_val_vvvvv_9",
+            "revision": "r0",
+            "series_id": "0"
+          }
+        ],
+        "victoriametrics_utc_day_prediction": []
+      },
+      "diag-revision-values": {
+        "exact_sample_window": [
+          "r1"
+        ],
+        "cardinaldb_catalog_prediction": [
+          "r0",
+          "r1"
+        ],
+        "victoriametrics_utc_day_prediction": [
+          "r1"
+        ]
+      }
+    }
+  }
+}

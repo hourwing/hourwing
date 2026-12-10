@@ -1,0 +1,104 @@
+{
+  "archived_input_sha256": [],
+  "baseline": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+  "baseline_source": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "engine/crates/hourwing-faultfs/src/lib.rs",
+    "sha256": "f6c6d77a2ad45c214cf8ec50a624117171325c7b98883efcf9342f6fb8a9ce98",
+    "symbol": "LockGuard"
+  },
+  "baseline_test": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "engine/crates/hourwing-faultfs/tests/real.rs",
+    "sha256": "a4ce5bcec052e771210a16fbfb887f9cb3e442d7d1ebf7dae9afe42210f75ab6",
+    "symbol": "real_lock_child_drop_preserves_the_live_owner"
+  },
+  "boundary": "只核对所有者谓词。进程标识为合成角色。",
+  "category": "已修",
+  "check_sha256": "9e1c8bacba6ab7053115e906640bf6383849fa85ee823039e768a9f369d2d07b",
+  "historical_test_evidence": {
+    "input_sha256": [
+      "886c1a96953508dad2b476d6f7797d7d96123019b25b8eb889489f449e7377ff",
+      "e9de3642edf75dcfaff4e758bb35c1b6331fed2e6f99c7dd2c4a77ff138a9038",
+      "f042e8d536e12a7d0f8da5efb317abb00df313328d0952c23bc651adc3628454"
+    ],
+    "passed_names": [
+      "real_lock_child_drop_preserves_the_live_owner"
+    ],
+    "source_commit": "5ac38f42db1fa9c2a49ea8b6a01cf575054b45db"
+  },
+  "id": "store-lock-child",
+  "key": "store-lock-child",
+  "ledger_sha256": "fb758cd7cedc52192c0e6f675ba1a5a9a021602239235bca7dd5ed5d977879f4",
+  "level": "synthetic-record",
+  "negative_control": "移除合法所有者的解锁许可，其他角色保持拒绝。",
+  "original_receipt_sha256": "e93ecedcabe334b52387e8ab7063ccd0ad3cabf2c358db4b4989ffbde4f260c8",
+  "original_test": {
+    "commit": "d66ec84289c50c889e3cf7aac9e51e62430adb5c",
+    "path": "engine/crates/hourwing-faultfs/tests/real.rs",
+    "sha256": "5a0d09521e57b4da54b7cac04823dd432741fdcdbb25a054ead5627651def51d",
+    "symbol": "real_lock_child_drop_preserves_the_live_owner"
+  },
+  "phases": {
+    "clean": {
+      "actual": [
+        1,
+        0,
+        0
+      ],
+      "assertion": "unlock_owner_only",
+      "exit": 0,
+      "expected": [
+        1,
+        0,
+        0
+      ],
+      "metrics": {
+        "synthetic_states": 3
+      }
+    },
+    "negative": {
+      "actual": [
+        0,
+        0,
+        0
+      ],
+      "assertion": "unlock_owner_only",
+      "exit": 1,
+      "expected": [
+        1,
+        0,
+        0
+      ],
+      "metrics": {
+        "synthetic_states": 3
+      }
+    },
+    "restored": {
+      "actual": [
+        1,
+        0,
+        0
+      ],
+      "assertion": "unlock_owner_only",
+      "exit": 0,
+      "expected": [
+        1,
+        0,
+        0
+      ],
+      "metrics": {
+        "synthetic_states": 3
+      }
+    }
+  },
+  "property": "子进程 drop 不得替仍活着的所有者解锁",
+  "row": 104,
+  "runner_sha256": "51c081e7aafe7fddd0b510c748074a902049488b3059cdcd37ef587c2e378d00",
+  "source": {
+    "commit": "d66ec84289c50c889e3cf7aac9e51e62430adb5c",
+    "path": "engine/crates/hourwing-faultfs/src/lib.rs",
+    "sha256": "6ee3b7545c7b59463bb1911f4db862fe0e3c1aede3e2fbe527f938e5d1d1df9a",
+    "symbol": "LockGuard"
+  }
+}

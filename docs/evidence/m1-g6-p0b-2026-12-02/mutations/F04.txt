@@ -1,0 +1,12 @@
+F04
+source sha256 82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9
+state expected_assertion_red
+mutation p0b_probes::planned_move_has_no_success_receipt_during_election_silence exit=101 expected_assertion_red
+running 1 test(s)
+test planned_move_has_no_success_receipt_during_election_silence ... FAILED
+panic p0b_probes.rs:323
+F04 observed=Some(Epoch(1)) catalog_epoch=1
+cutover returned success during silence, both reply and actual catalog stayed at epoch 1
+restored_control p0b_probes::planned_move_has_no_success_receipt_during_election_silence exit=0 green
+running 1 test(s)
+test planned_move_has_no_success_receipt_during_election_silence ... ok

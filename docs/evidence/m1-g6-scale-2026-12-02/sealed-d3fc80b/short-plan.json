@@ -1,0 +1,9 @@
+{
+  "binary_sha256": "aad5fd981d4d2e9ed5f22ac3460f1d19255e272beeee5786bf51ba241f62780b",
+  "commit": "d3fc80b65657e2ac8968127f95659db74c7702fb",
+  "profile": "v2",
+  "seeds": 21000,
+  "shard_size": 500,
+  "start": 5300000,
+  "steps": 20
+}

@@ -1,0 +1,12 @@
+{
+  "short": {
+    "shards": 42,
+    "plan_sha256": "31e2136c38a7ec17c56eec37ed23fbafc47721efb3dbdd0980052180f7c152d5",
+    "first_two_sha256": "c0d1b91c5ad3a87ed082629e33bcb77dbc3dc82afaf5a6f2c07cc1608fc9f571"
+  },
+  "long": {
+    "shards": 40,
+    "plan_sha256": "7cbdb2030cee00f59e59817e6717dbccfbfa9169fb676e8c5eab58fa12fdcb31",
+    "first_two_sha256": "cca8919d93db848cb24a671e8340717e58676695bd945ebff83938b172efd0bd"
+  }
+}

@@ -1,0 +1,771 @@
+{
+  "schema": "hourwing-gates/1",
+  "as_of": "2026-12-08",
+  "source": "docs/design-proposals/cluster-architecture-decisions.md section 15; keep this file and that table in sync",
+  "threshold_status": {
+    "confirmed": "stated in CLAUDE.md, the decision document or the RouteKey spec",
+    "proposed": "suggested by an agent, awaiting owner confirmation; do not treat a pass under it as final"
+  },
+  "gates": [
+    {
+      "id": "M1-G0",
+      "title": "Architecture decisions D1-D12 and the RouteKey spec",
+      "status": "passed",
+      "criteria": [
+        {"id": "G0-1", "kind": "boolean", "threshold_status": "confirmed", "text": "D1-D11 and the RouteKey spec are final and written into CLAUDE.md and ROADMAP.md; D12 added after review"}
+      ],
+      "evidence": ["docs/design-proposals/cluster-architecture-decisions.md", "docs/design-proposals/product-partitioning-and-adaptive-compaction.md"],
+      "verified_commit": null,
+      "verifier_session": null
+    },
+    {
+      "id": "M1-G1",
+      "title": "Tablet engine contract and contract crate",
+      "status": "passed",
+      "criteria": [
+        {"id": "G1-1", "kind": "boolean", "threshold_status": "confirmed", "text": "tablet-engine-contract.md covers every contract item; hourwing-tablet-contract unit tests all pass"},
+        {"id": "G1-2", "kind": "count", "threshold_status": "confirmed", "metric": "clippy warnings, workspace, -D warnings", "max": 0}
+      ],
+      "evidence": ["docs/evidence/2026-11-30-m1-g1-g2-acceptance.md"],
+      "verified_commit": "9f349a3ff15221e4621fb0d77c1c7afec6caf651",
+      "verifier_session": null,
+      "notes": "Verifier session and model were not recorded"
+    },
+    {
+      "id": "M1-G2",
+      "title": "TLA+ specs and bounded TLC checks",
+      "status": "passed",
+      "criteria": [
+        {"id": "G2-1", "kind": "count", "threshold_status": "confirmed", "metric": "invariant violations or deadlocks in full BFS", "max": 0, "bounds": "3 nodes, ClientBatches <= 2, MaxSeq <= 3, MaxEpoch <= 3 (specs/tla/README.md section 7)"},
+        {"id": "G2-2", "kind": "boolean", "threshold_status": "confirmed", "text": "every negative mutation is caught by its invariant"}
+      ],
+      "evidence": ["docs/evidence/2026-11-30-m1-g1-g2-acceptance.md", "specs/tla/README.md"],
+      "verified_commit": "9f349a3ff15221e4621fb0d77c1c7afec6caf651",
+      "verifier_session": null,
+      "notes": "Verifier session and model were not recorded; CI re-runs the bounded suite on every push"
+    },
+    {
+      "id": "M1-G3",
+      "title": "Node-level shared WAL with 16 and 32 tablets (D12)",
+      "status": "passed",
+      "criteria": [
+        {"id": "G3-1", "kind": "ratio", "threshold_status": "confirmed", "metric": "samples_per_sec / baseline", "min": 0.95},
+        {"id": "G3-2", "kind": "ratio", "threshold_status": "confirmed", "metric": "latency_us.p99 / baseline", "max": 1.10},
+        {"id": "G3-3", "kind": "difference", "threshold_status": "confirmed", "metric": "fsync_per_req - baseline", "max": "1 / requests_per_round"}
+      ],
+      "method": {
+        "tool": "engine/crates/hourwing-engine/examples/shared_wal_bench.rs",
+        "judge": "python3 -B tools/g3_gate.py RECEIPT.json ...",
+        "candidates": ["shared_wal_16_coalesced", "shared_wal_32_coalesced"],
+        "baseline": "1_wal_baseline",
+        "reference_baseline": "1_store_head_baseline",
+        "concurrency": [1, 8],
+        "load": "256 requests per round, 2048 samples per request, 64 warmup requests, 3 measured rounds, median per receipt",
+        "platform_of_record": "linux, 4 vCPU fixed build host",
+        "aggregation": "median ratio across receipts"
+      },
+      "results": [
+        {"platform": "linux", "host": "3 GitHub-hosted ubuntu-latest runners, AMD EPYC 7763, 2 vCPU, 7 GiB, ext4 on cloud disk", "commit": "38a7e9f6ad24f014c752cdb0fa88ef20c27011a6", "run": "https://github.com/hourwing/hourwing/actions/runs/46620272695", "baseline": "1_store_head_baseline", "verdict": "pass"},
+        {"platform": "linux", "host": "same receipts", "commit": "38a7e9f6ad24f014c752cdb0fa88ef20c27011a6", "baseline": "1_wal_baseline", "verdict": "fail", "failed_checks": ["c=8 shared_wal_16_coalesced p99 1.541", "c=8 shared_wal_32_coalesced fsync +0.004"]},
+        {"platform": "macos", "host": "Apple M4 Pro, F_FULLFSYNC", "commit": "9f349a3ff15221e4621fb0d77c1c7afec6caf651", "baseline": "1_store_head_baseline", "verdict": "fail", "failed_checks": ["c=1 shared_wal_16_coalesced p99 1.157", "c=8 shared_wal_16_coalesced throughput 0.946"]},
+        {"platform": "linux", "host": "fixed build host, 4 vCPU 2.0 GHz, 16 GiB, Ubuntu 24.04 kernel 6.8, ext4 on cloud disk, 3 runs", "commit": "045ccb8", "baseline": "1_wal_baseline", "verdict": "pass"},
+        {"platform": "linux", "host": "same receipts", "commit": "045ccb8", "baseline": "1_store_head_baseline", "verdict": "fail", "failed_checks": ["c=8 shared_wal_16_coalesced p99 1.127"]}
+      ],
+      "evidence": ["docs/evidence/2026-12-01-m1-g3-shared-wal-bench.md"],
+      "verified_commit": "9f349a3ff15221e4621fb0d77c1c7afec6caf651",
+      "verifier_session": "b61dc425-4c61-49d7-a61d-a471554228ef",
+      "notes": "2026-12-02 owner confirmed the thresholds and chose 1_wal_baseline as the gate baseline; 1_store_head_baseline is a reference only. The gate passes on the fixed Linux build host (12/12). GitHub runners (2 vCPU, noisy) miss c=8 p99 against the pure WAL baseline and are kept as a smoke check. verified_commit and verifier_session are the macOS independent check of the implementation. Physical disk re-run belongs to M1-G7"
+    },
+    {
+      "id": "M1-G4",
+      "title": "Single-tablet deterministic simulation (hourwing-pacifica)",
+      "status": "passed",
+      "criteria": [
+        {"id": "G4-1", "kind": "count", "threshold_status": "confirmed", "metric": "Inv1-Inv10 violations over seeds 0..1000", "max": 0},
+        {"id": "G4-2", "kind": "boolean", "threshold_status": "confirmed", "text": "every failing seed is reproducible and re-run after the fix"}
+      ],
+      "evidence": ["docs/evidence/2026-12-01-m1-g4-pacifica-sim-acceptance.md"],
+      "verified_commit": "3bd9bec",
+      "verifier_session": "3c8624a5-0203-43e1-8aa0-e43aa4d34f32",
+      "notes": "Verified on a working tree; the implementation landed in f0e5a21"
+    },
+    {
+      "id": "M1-G5",
+      "title": "Multi-tablet single-node store (hourwing-tablet-store)",
+      "status": "passed",
+      "criteria": [
+        {"id": "G5-1", "kind": "boolean", "threshold_status": "confirmed", "text": "RouteKey spec V2 (merge transparent to queries), V3 (bounded blocks touched) and V4 (FaultFs/CrashFs recovery, zero acknowledged loss) hold at tablet-store level"},
+        {"id": "G5-2", "kind": "count", "threshold_status": "confirmed", "metric": "bytes read from other scope_ids by a single-tenant query", "max": 0}
+      ],
+      "evidence": ["docs/evidence/2026-12-01-m1-g5-tablet-store-acceptance.md"],
+      "verified_commit": "9f349a3ff15221e4621fb0d77c1c7afec6caf651",
+      "verifier_session": "71ae9855-0532-4c96-8390-87693468e125",
+      "notes": "Verified on a working tree; the implementation landed in f0e5a21"
+    },
+    {
+      "id": "M1-G6",
+      "title": "Three-node simulation and control plane",
+      "status": "passed",
+      "criteria": [
+        {"id": "G6-1", "kind": "ratio", "threshold_status": "confirmed", "metric": "Prometheus 3.16.0 replay cases passing through the distributed entry", "min": 1.0, "denominator": 2434},
+        {"id": "G6-2", "kind": "boolean", "threshold_status": "confirmed", "text": "embedded openraft control plane, hourwing-router and whole-tablet migration pass in simulation"},
+        {"id": "G6-3", "kind": "count", "threshold_status": "confirmed", "metric": "Inv1-Inv10 violations over 1000 three-node seeds with node crash, partition and migration faults", "max": 0}
+      ],
+      "progress": [
+        {"criterion": "G6-1", "commit": "cf5045e", "verdict": "pass", "note": "hourwing-tablet-cluster replay 2434/2434, commitments 121/121, audit pass; also replayed in the Linux CI promql job"},
+        {"criterion": "G6-2", "commit": "cf5045e", "verdict": "self_tested", "note": "openraft_cp_and_migration (7) and distributed_http_and_pushdown (4) pass"},
+        {"criterion": "G6-2", "commit": "6ba8746", "verdict": "fail", "note": "independent review docs/reviews/m1-g6-2-independent-review-2026-12-02.md: 8 P0 findings, 9 of 12 review cases fail"},
+        {"criterion": "G6-2", "commit": "f84a33e", "verdict": "self_tested", "note": "P0 1-8 and P1 9 fixed; g6_review_regressions 12/12 pass; G6-3 seeds 0-999 and 741257-742256 0 violations 0 harness errors; awaiting independent re-review"},
+        {"criterion": "G6-3", "commit": "402a625", "verdict": "pass", "note": "g6_seed_matrix seeds 0-999, 20 steps each, 0 invariant violations, 0 harness errors, 10439 acked samples all read back; faults: 1369 crash+failover, 905 reboot+backfill, 1304 migrations, 560 isolated leaders, 476 isolated followers, 366 cut leader links; receipt sha256 607b73308fc7894fc8583ee42983d1cefa999147b31c4ddca03878440b55cbfb; also run in the Linux CI g6-seeds job; extra local runs: unseen seeds 10000-10999 (20 steps) 0 violations, receipt sha256 e7417ee4eb4c163c218084c72dfc38568aa20e5a0697980a0f9fc422c990f9f9; seeds 20000-20099 at 100 steps 0 violations, receipt sha256 7372676879804ea4236f3244741b11a9e5d649c58e776993247bc2efb73c3970; threshold confirmed 2026-12-02"},
+        {"criterion": "G6-2", "commit": "0ae4718", "verdict": "self_tested", "note": "Retained donor and disk-full directed runs: 25/25, including 12 original review cases. Independent re-review pending.", "receipt_sha256": "201fe73e0a54e21c530c46c3d2ac8e5c57d1ff93b12579c19a04423574b49281"},
+        {"criterion": "G6-2", "commit": "3db51a0", "verdict": "self_tested", "note": "TLC: 4 positive models exhausted (716900 distinct states), 34 nonzero actions, 6 old mutants caught. 85 targeted cases: 41 exhaustive, 33 witnesses, 11 expected counterexamples.", "receipt_sha256": {"tlc/official.json": "7ec39fc31ba78e50f53cc66a38589800801870550d94900616bd5ba0914d0ef4", "tlc/special.json": "0b99486da9de0209a5148d18253d4db74cf9df23886d142efdf9eefb96e6753a", "tlc/summary.json": "0d278f9e9078598b70026e2b850d6b6139f488991a5126214ab718a02f05cf8a"}},
+        {"criterion": "G6-3", "commit": "0ae4718", "verdict": "self_tested", "note": "v1 0-999: 10439 acks, all 11 historic deterministic fields byte-identical. v2 0-999, 741257-742256, 4609123-4610122 at 20 steps; 873541-873640 at 200 steps: all 0 violations / 0 harness errors.", "receipt_sha256": {"v1-402a625.json": "607b73308fc7894fc8583ee42983d1cefa999147b31c4ddca03878440b55cbfb", "v1-ci-402a625.json": "84f5b376159ad27576d2a66407a4f9c85f87e1ad54e4559adc2648c4822357bf", "v1-ci.json": "55822332618d1be491ecb2384c128fd1b7ceeaa701340825eb6ead6d040fca7f", "v1-replay.json": "2a5944062409070d648eedb185976f9501bb55ee2a158e17422fe32bcb3a93bb", "v2-fresh.json": "2e192a4a942d56e213073bac82fe7a50fde22fdc38685314974b2c9f49b327c4", "v2-long.json": "a208f9d8406887e02131be2757bb1d8a058a00c3fb87772cfb3cd5bb5319a07a", "v2-official.json": "86f16262b01e11e28dfe4c6c3fad546c922f487e3d6e3919505e3db218488c4b", "v2-review-range.json": "686bd1e69784605c8a2f69f8ea6a57fcfc0c4bbd21bdebcd58ceca5c82ec16f5", "v2-seed0-after.json": "8cb99a21466d3347690aa4e8aa71af7f652420a2313a3ed03193434fa74ed144", "v2-seed0-before.json": "325f511dcf7383a3cbfdc8da50a162e6feb74c1ac19acd9783bb79eb2fc4ed3e", "v2-seed10-after.json": "01daec08002794ef896745e0dcf9090ec8e95b200ee0fad29d1f061001f4cd04", "v2-seed10-before.json": "e37c284004c5810e369c0e8b77fd00e0375e869404d7111a528e973471eb854f"}, "manifest_sha256": "e5115c5e5fce0494d79d44902c89dfad6a2cfacb965665cb9bdea45c4c07e635"},
+        {"criterion": "G6-2", "commit": "fd32152", "verdict": "self_tested", "note": "b783d08 requires a primary lease and a committed prefix for HTTP retry ACKs. fd32152 checks per-client, group and tablet watermarks on completed range and stitched instant reads. HTTP 10/10, component/disk oracles 6/6, original review 12/12. Independent review pending.", "receipt_sha256": "e44eeaff68fb22a9e3380acd9f0fbe2fa611b9b93d04c3f75a7f6dca57391d78"},
+        {"criterion": "G6-2", "commit": "fd32152", "verdict": "self_tested", "note": "21 clean controls and 17 directed mutations: named assertion failed in each variant, then passed after byte restoration. Three original targets for M01-M08, with M05 surviving v1 0-999 and caught on first enrollment. M06 fails closed at physical coverage. M07/F04/F06/F07/F08 use scoped observation or response substitutes. Independent review pending.", "receipt_sha256": {"assessment.json": "e88b4261370ee666daf9392906d8bbcb3115402b4651435813f36cde8d6151d7", "run.json": "c26c32134cd30a2f91be00dd1583c82ef449af1c1dbe0e9ca370c0b45127e592", "M01.json": "a701b5437be4d048a170a9912448f22bb7f06c735cbd66017f01b604dbef0abe", "M02.json": "d40c544543c53c5014dd9406f9093d1e3d89d386a395d4d5076723bde6113cbd", "M03.json": "50bc6ec6384c8357b6422e10279eb5e3be452754eb02daf93c744c2b40f0f900", "M04.json": "019fe3ef7f9edd2fcd200d804a90651281006e85910041942898494a4329c335", "M05.json": "3c11702dfa9d63ad512ea113ef215d11344483e6bdb629a23d47f0894dc77800", "M06.json": "74deed8ce06c38cb8d853632c667da42e46cec1224ede5fcfb9bb0f852bce785", "M07.json": "e8324e4dde549bb4e91be420baa1521296be3e8fa25083a8116dd8e37a9c6a82", "M08.json": "35a42adb30b60ed9ff383624d83fb22b4409ad6338fe5a9783509058a9a294d8", "F01.json": "a5ba90a5e57722c14af40884e5c48e33831b68ebce4787f1a9d92ccbb0fb5b61", "F02.json": "7db390b244f8704046a595f393bb9c85246d6489104795266c23f68853d52241", "F03.json": "b41d7c8af4ae3495f7ec481e8f7cb127e7f791cb988edfb8e1c87c38ea899a3c", "F04.json": "4ae6d0d8aa24a982a0015bce1aa5cd927de891bd052583afbbfa53d416b1ff6f", "F05.json": "2b12395cc695c71eac90185245251054e40412eb98b1739efb7c8ad24f967e30", "F06.json": "b078e29f60be36b1a0663a0b0e7b347d8e8943468eb60a096b4cee89fef55e95", "F07.json": "f525c2c5d006b5590d695b336eca4012c0c7a08d4dfa2f21faeee09ac08e752a", "F08.json": "d8f762bb48b4002d21ea91a1eb31edccc42ca1263c381eb3904e597885aefdac", "F09.json": "930e6f2d5a02de292b27394049eaf6bba35f06d7a3505f82a33b7a37a3916692", "M05/early.json": "fe0db8cf1a7418cfa6465578438c83e627903664f988ca414c793ae9bad8ef38", "M05/upstream.json": "45325534ff34f7db17f019970485ecf78f15fb3c4934f9bbacb4d64ce98ace51"}, "manifest_sha256": "6d1be02cadef54a05d051dde50896e5efa63c6c7e80d6c1079ac4e98bb14b018"},
+        {"criterion": "G6-3", "commit": "d3fc80b", "verdict": "pass", "note": "v2 official 0-999 x20: 9280/9579 acknowledged/attempted, 22575 bytes and 46 inodes peak, no violations or harness errors. Reclaim 24/24 effective (previous 10/797). v1 unchanged on eleven deterministic fields, 10439/10439. Larger ranges recorded separately.", "receipt_sha256": {"v2-before.json": "1d196f69148d67b4ab5f981877fb3a645ffd174748390f4ba8906eea7ee41ddd", "v2.json": "e038d5dd928b314742ee8d840aa2fe6f2f3e0c0c931e5b3856e5e99abc13ad29", "v1.json": "326297804a8d64238db8174236e7700bcb5e02a2be623572cb5083b19fcd13b7", "verification.json": "6a7793a3e98b1282f403eb81d3d181b37c8158b642650aa903bac5caa1a320f0", "SHA256SUMS": "9e1b84ab381aaf4e76c266e83cd8f01fff6f3f800685cf8d603194dda6850284"}},
+        {"criterion": "G6-3", "commit": "548d832", "verdict": "pass", "note": "Linux CI 46922057937 and macOS agree on 18 deterministic v2 fields for 1000 seeds. The 32-seed v1 Linux replay matches all 11 historical fields.", "manifest_sha256": "40e6bf2e81ba3b5b0cb2e7c7a2b1fce334053709647690877d70552371f2c328"},
+        {"criterion": "G6-2", "commit": "bc57702", "verdict": "self_tested", "note": "The historical replay covered 14 storage behavior changes with 15 exact controls, 15 specified failures and 15 restored passes, including two observers for one read-view change. The workspace recorded 709 passes and 6 ignored tests. Offline historical fixtures recorded 38/44/38. Six frozen rows use archived checks.", "receipt_sha256": {"storage-run.jsonl": "fb20c877537019842088f6cdf878463eb3bf00cdf88cdb1fc6c51b3f6534eb2d", "entry-checks.json": "7a11c753c1fed92b19ea4ac5624459b283b86e029803dbbb830de9c035c99199", "workspace-checks.json": "5c8676fc22bac4f9eab123ebd072a402cbf6f5d65c2a0d10da0e9b9b044fdfc6"}, "manifest_sha256": "ff96e45df447664a1a33ce6d64ee317ba759180f5c3c815f06c90dbe006e3d59"},
+        {"criterion": "G6-3", "commit": "d3fc80b", "verdict": "self_tested", "note": "Review issue 11 uses original v1 seed 873541 x200. The old harness failed at step 188 with ENOSPC. The current harness completed with 106/106 acks/attempts, 579394 bytes and 271 inodes peak, 0/0.", "receipt_sha256": {"old": "2037ecbee3743ba0816dea73e8f7ad2283fa3a886300abf5b05918e34c711f1c", "current": "9f624e9f6fe355b7b591b4d504b342058986abbc97794cbeb926591aeab3ee27"}},
+        {"criterion": "G6-2", "commit": "990a9a3", "verdict": "self_tested", "note": "Re-ran all 9 R2 review cases (97b7d1c) on detached main@990a9a3: P0-1 HTTP retry already fixed (b783d08), healthy donor control passed, 7 remaining findings reproduced (log sha256 60cc0282860fb00c67819a89eb3cd2781fa9548f1020445c55ef92cdfaf4dd73). Fixed all 7 in f710115/8ab87c3."},
+        {"criterion": "G6-2", "commit": "8ab87c3", "verdict": "fail", "note": "Independent verifier 2bb51312-0dd3-4867-9c17-f94f0eb0859c confirmed 52/52 existing & R2 cases pass on clean archive 8ab87c3, but adversarial probes reproduced 1 new P0 (primary disk replacement + out-of-order retry LWW corruption) and 2 new P1 bypasses (RetireRetainedDonor during CutoverAwaitingDualCoverage, secondary-only reconfig stale write while lease live). Fixed in 05b8e8c/6f4954d.", "receipt_sha256": {"r2_adversarial_probes.log": "1d055c72b90b3e26a3f32d5d401fc79b37efe9b49044602ff19d50576b81b9a4"}},
+        {"criterion": "G6-2", "commit": "6f4954d", "verdict": "fail", "note": "Independent verifier 7bbde6db-6d9d-4e08-9c8a-1b01f2bd0221 confirmed 79/79 official release tests and 14/16 probes pass on clean archive 6f4954d, but reproduced 2 new bypasses (stale non-blank primary disk rollback + uncommitted-prefix jump LWW split-brain; register_migration forged zero cut across Raft leader election) plus 1 P2 donor-GC hygiene gap. Fixed in bc62646/95fae6b.", "receipt_sha256": {"r2_adversarial_probes_6f4954d.log": "bc566a63981485f8132fb8d980860e1413ab4ed96b1287757a5df8ccc6d69369"}},
+        {"criterion": "G6-2", "commit": "95fae6b", "verdict": "fail", "note": "Independent verifier 8ac0d59c-f546-480d-8529-fcecf2422919 confirmed 0 P0, 79/79 official release tests (including v1 32-seed byte-exact and unseen v2 slice), and 19/22 probes pass on clean archive 95fae6b, but reproduced 2 control-plane Inv7 P1 bypasses (dual-member verified_seq tracking + secondary t.committed_seq floor; failover_tablet_unplanned volatile watermark floor) and 1 P2 restart availability issue. Fixed in 8f214cd/e5807cc.", "receipt_sha256": {"r2_adversarial_probes_95fae6b.log": "dff47005a5c4872b4dea2618324975a551cb4395a68ffd08c93299703506c8f4"}},
+        {"criterion": "G6-2", "commit": "e5807cc", "verdict": "fail", "note": "Independent verifier 7397c2a6-2c2b-4101-b03e-7e5824896900 confirmed 0 P0, 81/81 official release tests (including v1 32-seed byte-exact and unseen v2 slice 7712345..7712377), and probes 1-23 pass on clean archive e5807cc, but reproduced 2 mirror P1 bypasses on FailoverTablet -> RetireRetainedDonor (per-member verified_seq tracking on CpTabletRecord; retain_old_donor validation and blank-secondary zero-cut guard). Fixed in 916682e/c471f0a.", "receipt_sha256": {"r2_adversarial_probes_e5807cc.log": "99f068496888471c53b1c02c2fd1760417ca2755fa417eb22e503c9c93dd5878"}},
+        {"criterion": "G6-2", "commit": "c471f0a", "verdict": "fail", "note": "Independent verifier b234d8cb-9259-4b72-87d0-39829e212d74 confirmed 0 P0, 61/61 official release tests (including v1 32-seed byte-exact and unseen v2 slice 6184921..6184953), and Probes 24-26 pass on clean archive c471f0a, but reproduced 4 P1 verified_seq fabrication / caught_up split-brain bypasses (Probes 27-31) in control_plane.rs. Fixed in cdd0ddd/c6bf93e.", "receipt_sha256": {"r2_adversarial_probes_c471f0a.log": "3657e8e02f7ba0fd85ae4775dff8a9be0a5f78999176b05575e59ea00847d15f"}},
+        {"criterion": "G6-2", "commit": "c6bf93e", "verdict": "pass", "verifier_session": "e5c50c2f-4fee-4178-a421-815fa30f8044", "note": "Independent verifier e5c50c2f-4fee-4178-a421-815fa30f8044 verified clean git archive c6bf93e (code cdd0ddd) in --locked --release -j 1: 0 P0, 0 P1; g6_review_regressions 34/34, openraft_cp_and_migration 10/10, p0b_probes 11/11, http_write_lease_tests 10/10, v1 32-seed byte-exact (83d5b21787ef5efb70c4b6b84a9ed64b0aa2b3d3f64f0bf78c128c4f1b33f71f), unseen v2 slice 4419205..4419237 0/0, all Round 5 P1 probes (27-31) blocked, 6 new Round 6 probes (12b, 32-36) pass; Linux CI 47060645119 all 4 jobs green.", "receipt_sha256": {"r2_adversarial_probes_c6bf93e.log": "c57049b31e2be7c81490d250a19a61ff1abf564fcebb875a88be838d9190686d", "g6_review_regressions.log": "b1d1c8dd8c726a8545f2850a180af87e11d9aebc640fa4a0449889766ef91bd8", "g6_seed_matrix_v1_0_32x20.json": "3fd9924273ce299f8682b7c07564c76b932b0040b56ba5040fdadf3b06d57101", "g6_seed_matrix_v2_4419205_32x20.json": "7775ba2bc21977273086fb4ecafe7d004b2902ac1336eaec7467992c407fc3b0"}, "manifest_sha256": "87be9f2afaed5bf659bf4ccf1737837fd34f93bcf41a3e482f7da3ba4f7cc46d"},
+        {"criterion": "G6-3", "commit": "d3fc80b", "verdict": "pass", "note": "Sealed 23,000-seed / 820,000-step v2 scale matrix completed and offline-verified via tools/seal_g6_shards.py (pinned binary aad5fd981d4d2e9ed5f22ac3460f1d19255e272beeee5786bf51ba241f62780b): short 5300000-5320999 x 20 (42/42 shards, 194330/200552 acked, 563/563 reclaims, max 28492 B / 55 inodes, 0/0); long 7400000-7401999 x 200 (40/40 shards, 183371/189482 acked, 5428/5428 reclaims, max 631957 B / 309 inodes, 0/0). Latest fixed main (c6bf93e / 8b7d595) also passed Linux CI g6-seeds (1000 v2 + 32 v1 + 200-step disk-full schedule, runs 47060645119 and 47063166789).", "receipt_sha256": {"REPORT.md": "0972b1309ce60f423af89ecd57a424c119a8c7b641046a06f8f2e07d00dfcd33", "short-summary.json": "1014fb7f1ebfe543c59fc2ae7f58ede7fb05485b2f96340ba519c928454db397", "long-summary.json": "65b9442d4ecb728e921585d0b263688d4abfdf8791f8f1b0008458b8981b8fea"}, "manifest_sha256": "4f8d5e57edc58a00a8ea11de6167a7395d93942311f56269f08212a38c641c31"}
+      ],
+      "evidence": ["docs/evidence/2026-12-02-m1-g6-cluster-progress.md", "docs/evidence/2026-12-02-m1-g6-v2-recovery.md", "docs/evidence/2026-12-02-m1-g6-client-invariants.md", "docs/evidence/2026-12-02-m1-g6-mutations.md", "docs/evidence/2026-12-02-m1-g6-scale.md", "docs/evidence/2026-12-03-m1-historical-properties.md", "docs/evidence/2026-12-03-m1-g6-r2-triage-and-fixes.md"],
+      "verified_commit": "c6bf93e730086dd6e7e7f0c2789740d3dba17319",
+      "verifier_session": "e5c50c2f-4fee-4178-a421-815fa30f8044"
+    },
+    {
+      "id": "M1-G7",
+      "title": "Three-CVM failure and 10M-series scale against a VM cluster",
+      "status": "not_started",
+      "routekey_cardinality_admission": {
+        "status": "passed",
+        "scope": "Fixed-host product ingress, per-RouteKey and tenant cardinality quotas on the storage primary",
+        "runtime_commit": "144fd4eed659cd86690aa6fa7ab8c124564079b5",
+        "verifier_session": "01a24234-1ff4-7663-99dc-ce1709755d68",
+        "quota_rejections_verified": ["active_series", "new_series_rate"],
+        "same_primary_isolation": {"round_pairs": 3, "healthy_http_204": 720, "limited_http_429": 127, "healthy_p99_ratio": 1.027745},
+        "workspace_tests": {"passed": 786, "failed": 0, "ignored": 7},
+        "independent_receipts_manifest_sha256": "a115fe552730b62a14528095256b467eacdb6bada7e2cd03a5d76bb23a1f7ee8",
+        "formal_10x_tenant_load_verified": false,
+        "evidence": "docs/evidence/2026-12-05-m1-g7-routekey-cardinality.md"
+      },
+      "g7_7_fixed_host_10x_preflight": {
+        "status": "measured",
+        "scope": "One fixed Linux host, three product processes, RF=2 and dual durable ACK, two RouteKeys in the shared group",
+        "runtime_commit": "144fd4eed659cd86690aa6fa7ab8c124564079b5",
+        "resident_series": {"a": 5000, "b": 20000},
+        "window_seconds": 35,
+        "windows_per_condition": 3,
+        "tenant_b_confirmed_samples_per_second": {"baseline": 500, "tenfold": 5000},
+        "p99_ratio_limit": 1.10,
+        "tenfold_to_a_alone_p99_ratio": {"write": 1.625772, "query": 1.251662},
+        "independent_tenfold_to_a_alone_p99_ratio": {"write": 1.534907, "query": 1.268619},
+        "independent_verifier_session": "01a2425f-1d4a-7652-8fac-d8f8e7701c3a",
+        "independent_receipts_manifest_sha256": "caa749954e220e3d8a64fb44a362b755ceae948cb7e87918c479334e1f916828",
+        "fixed_host_within_p99_limit": false,
+        "formal_v1_verified": false,
+        "evidence": "docs/evidence/2026-12-05-m1-g7-v1-fixed-10x.md"
+      },
+      "v5_fixed_host_2m_comparison": {
+        "status": "passed",
+        "scope": "One fixed Linux host (4 vCPU / 12 GiB cgroup), three product processes, loopback TCP, RF=2 dual durable ACK, 2M active series, 4k batch, c=24, 3 interleaved rounds vs stock 78e497d and VictoriaMetrics v1.155.0-cluster",
+        "runtime_commit": "7e6631762f82b6e55ace65291f341c3f7c08db8c",
+        "binary_sha256": "aa16d0c9bcc02413a3697b342b15d70334d96c3913234ce6ee51f67005a6ecdf",
+        "rounds": 3,
+        "cold_errors": 0,
+        "steady_errors": 0,
+        "steady_median_samples_per_second": 492000,
+        "last30_median_samples_per_second": 464800,
+        "steady_median_p99_ms": 308.8,
+        "steady_median_cpu_us_per_sample": 7.57,
+        "cold_median_samples_per_second": 56211,
+        "steady_median_rss_gib": 4.01,
+        "cgroup_memory_max_events": [0, 0, 0],
+        "manifest_sha256": {
+          "build": "ea80c1e51b276091a051f87b1e2ae79f9f5cfcb6644616e8740bdb253346c22b",
+          "one": "eb26b72253f6d699f60ebd6af21f4d7aa7a6531c12ba553b7525e6a164fc6189",
+          "two": "18b8409c0d40448c16f966831102e350a4e98bd89477db33409fadf2e49cd154",
+          "three": "57341decc6f1e5ec263e1b691f56d7eb458fa000dea2cc4a02e8523f046d6d24"
+        },
+        "formal_g7_verified": false,
+        "evidence": "docs/evidence/2026-12-07-m1-g7-v5-fixed-host-comparison.md"
+      },
+      "v6_g7_7_and_2m_fixed_host": {
+        "status": "measured",
+        "scope": "One fixed Linux host, three product processes, RF=2 dual durable ACK: G7-7 10x multi-tenant isolation (300% CPU / 12 GiB, 9x35s) + 3-round 2M-series write benchmark (400% CPU / 12 GiB)",
+        "runtime_commit": "740e5e46c1599191b2f2dfe12075f34b7572e961",
+        "binary_sha256": "7daf2bed77fa26c200ef5e4975f28862ebcafbee15d3b707e1924abbcc5baa8d",
+        "g7_7_10x": {
+          "comparison_usable": true,
+          "http_errors": 0,
+          "a_query_median_p99_ms": {"a_alone": 93.11, "b1": 59.78, "b10": 82.86},
+          "a_query_b10_ratio": 0.889866,
+          "a_query_within_1_10": true,
+          "a_write_median_p99_ms": {"a_alone": 20.16, "b1": 21.79, "b10": 25.04},
+          "a_write_b1_ratio": 1.081286,
+          "a_write_b10_ratio": 1.242112,
+          "a_write_within_1_10_single_disk": false,
+          "manifest_sha256": "bbb5623e60a27dd1e00f1cc06a48f101c8b4ab9dce8852f87323b3caf263be45"
+        },
+        "write_2m_3round": {
+          "verdict": "pass",
+          "rounds": 3,
+          "cold_errors": 0,
+          "steady_errors": 0,
+          "steady_median_samples_per_second": 488400,
+          "last30_median_samples_per_second": 463333,
+          "steady_median_p99_ms": 308.5,
+          "steady_median_cpu_us_per_sample": 7.57,
+          "cold_median_samples_per_second": 55002,
+          "steady_median_rss_gib": 4.15,
+          "cgroup_memory_max_events": [0, 0, 0],
+          "manifest_sha256": {
+            "build": "8e92e2f79c7a381262d3ceb58b5621004302a0c4548cfbb56d5e18eca555e7a3",
+            "one": "641bc7935abd4d82057b62f2639a0e7f5026dd06981a7c9d4165e3273a31c780",
+            "two": "d9719c16243f5b948b4ddff95aca46881adf047a2ae6d61438088cde7730b1e9",
+            "three": "b990f54bd56aa254e3fc9168e1e93289020cc712a8b7adfc4498929dcb69ceea"
+          }
+        },
+        "formal_g7_verified": false,
+        "evidence": "docs/evidence/2026-12-07-m1-g7-v6-rwlock-and-isolation.md"
+      },
+      "v7_query_pushdown_and_vm158_fixed_host": {
+        "status": "measured",
+        "scope": "One fixed Linux host, three product processes, RF=2 dual durable ACK: pre-filled 5m steady-state G7-7 10x isolation (300% CPU / 12 GiB, 8 prefill slices + 9x35s) + 3-round 2M-series write comparison (400% CPU / 12 GiB) vs stock 78e497d and VictoriaMetrics v1.158.0-cluster",
+        "runtime_commit": "a008ba2d9536c68276c7e17da51168fc5192d530",
+        "binary_sha256": "88cb13d0fd969872a697daa682f7a27417cf10c3e9ad434688c97f5ffe93018c",
+        "vm_reference_version": "tags-v1.158.0-cluster-0-g508475fa59",
+        "vm_reference_manifest_sha256": "bb73905683338944256f1053a7f0b5589994d90a774528192d99bb92cf06d3d4",
+        "promql_distributed_replay": {
+          "directives": 2434,
+          "passed": 2434,
+          "checks": 23312,
+          "commitments_passed": 13,
+          "replay_sha256": "c1b29b1fae37bb2b92ce45c4899f7073959da79354991998e027e12f783e88cd",
+          "audit_sha256": "610262ecd639af46042996ec6b330ae605a5f51d6b862c9095d739db30575280"
+        },
+        "g7_7_prefilled_5m_10x": {
+          "comparison_usable": true,
+          "http_errors": 0,
+          "prefill_slices": 8,
+          "a_query_median_p99_ms": {"a_alone": 16.24, "b1": 15.14, "b10": 17.25},
+          "a_query_b10_ratio": 1.06265,
+          "a_query_within_1_10": true,
+          "a_write_median_p99_ms": {"a_alone": 17.34, "b1": 20.32, "b10": 21.36},
+          "a_write_b10_ratio": 1.232075,
+          "vm158_a_query_median_p99_ms": {"a_alone": 55.08, "b1": 46.49, "b10": 55.41},
+          "vm158_a_query_b10_ratio": 1.006004,
+          "vm158_a_write_median_p99_ms": {"a_alone": 1.30, "b1": 2.84, "b10": 2.81},
+          "vm158_a_write_b10_ratio": 2.172854,
+          "v7_manifest_sha256": "3c4a4ece3cf7d1b4aa80b7a73175f400b09f0137d8bbd038b6f51157f606a56a",
+          "vm158_manifest_sha256": "bde531a2648bdd8c700b87fde1da0a76c7525c990d63d4652ba9fb163614c783"
+        },
+        "write_2m_3round": {
+          "verdict": "pass",
+          "rounds": 3,
+          "cold_errors": 0,
+          "steady_errors": 0,
+          "steady_median_samples_per_second": 484267,
+          "last30_median_samples_per_second": 465333,
+          "steady_median_p99_ms": 309.7,
+          "steady_median_cpu_us_per_sample": 7.66,
+          "cold_median_samples_per_second": 54502,
+          "steady_median_rss_gib": 4.14,
+          "cgroup_memory_max_events": [0, 0, 0],
+          "vm158_steady_median_samples_per_second": 424000,
+          "vm158_last30_median_samples_per_second": 566933,
+          "vm158_steady_median_p99_ms": 3544.5,
+          "vm158_steady_median_cpu_us_per_sample": 9.15,
+          "vm158_cold_median_samples_per_second": 51133,
+          "vm158_steady_median_rss_gib": 4.91,
+          "manifest_sha256": {
+            "build": "6e35ec8f3016c85be87446f0e4e2b05446b216b6155f9f427f892fa488ceb762",
+            "one": "8f42b59a34abf12ee99bb3c4101f2de8fe6c3ed80a6bd1a3d01c559766437a36",
+            "two": "eb6bd4a66b767c93bf231dc3fb4aa5f2fa83bbc3a3793c189125c5423d47ff57",
+            "three": "4a865b47c9505b4fd01ac4090d9d9840c680a37ae383754b2d12a2f7b191aa18"
+          }
+        },
+        "formal_g7_verified": false,
+        "evidence": "docs/evidence/2026-12-08-m1-g7-v7-query-pushdown-and-vm158.md"
+      },
+      "v8_compaction_throughput_and_cvm_readiness": {
+        "status": "measured",
+        "scope": "One fixed Linux host, three product processes, RF=2 dual durable ACK: compaction/codec CPU reduction + pre-3-CVM network/probe/observability hardening; 3-round 2M-series write comparison (400% CPU / 12 GiB) vs stock 78e497d and VictoriaMetrics v1.158.0-cluster + pre-filled 5m steady-state G7-7 10x isolation (300% CPU / 12 GiB) + mixed write/PromQL/24-burst/SIGKILL+SIGTERM recovery soak",
+        "runtime_commit": "cfe116128248d55f1ee4da691738563bddc3ec91",
+        "binary_sha256": "dc08f6b0b1e22fa86bae9351a31b34eb79d4434854727c880fbce4896b46405a",
+        "vm_reference_version": "tags-v1.158.0-cluster-0-g508475fa59",
+        "promql_distributed_replay": {
+          "directives": 2434,
+          "passed": 2434,
+          "checks": 23312,
+          "commitments_passed": 13,
+          "replay_sha256": "2e7ad7c75cd74d354425700d12f354dce888eaa987a0dd82abced5d872cb3f15",
+          "audit_sha256": "7efec22e11d597ca1c89898ad79e69cd851a24f3016d3a87f164c2f3758ae30e"
+        },
+        "preflight_mixed_soak_and_recovery": {
+          "verdict": "pass",
+          "burst_24_concurrent_queries_passed": 24,
+          "sigkill_node3_recover_ready_s": 0.16,
+          "sigterm_node2_exit_code": 0,
+          "sigterm_node2_recover_ready_s": 0.16,
+          "cross_node_reconcile_checks": 93,
+          "rf2_tablets_verified": 32,
+          "missing_or_wrong": 0,
+          "manifest_sha256": "24ffcb36ab454f26dc575af8c821758e5f6c2d789b22a8a6a3033595e3c34eca"
+        },
+        "g7_7_prefilled_5m_10x": {
+          "comparison_usable": true,
+          "http_errors": 0,
+          "prefill_slices": 8,
+          "a_query_median_p99_ms": {"a_alone": 12.86, "b1": 12.97, "b10": 13.79},
+          "a_query_b10_ratio": 1.072029,
+          "a_query_within_1_10": true,
+          "a_write_median_p99_ms": {"a_alone": 16.08, "b1": 18.29, "b10": 20.60},
+          "a_write_b10_ratio": 1.280521,
+          "v8_manifest_sha256": "cbd6ded6b9c0a7f27cc8cfd2e258adfda9027e47500846afc07cb8d3fb68827a"
+        },
+        "write_2m_3round": {
+          "verdict": "pass",
+          "rounds": 3,
+          "cold_errors": 0,
+          "steady_errors": 0,
+          "steady_median_samples_per_second": 529467,
+          "last30_median_samples_per_second": 504267,
+          "steady_median_p99_ms": 301.9,
+          "steady_median_cpu_us_per_sample": 6.80,
+          "cold_median_samples_per_second": 60221,
+          "cold_median_p99_ms": 2741.6,
+          "steady_median_rss_gib": 4.28,
+          "cgroup_memory_max_events": [0, 0, 0],
+          "vm158_steady_median_samples_per_second": 429733,
+          "vm158_last30_median_samples_per_second": 574667,
+          "vm158_steady_median_p99_ms": 3462.9,
+          "vm158_steady_median_cpu_us_per_sample": 9.06,
+          "vm158_cold_median_samples_per_second": 51440,
+          "vm158_steady_median_rss_gib": 4.90,
+          "manifest_sha256": {
+            "build": "9a9dd80d1d550d9a90cf8190abb5c02f708138d12e9d2c5fc00b692b3a4656dd",
+            "one": "edf2d31aa52b6aea7f5cd09a1d2c5a0293b79fc94b1e60dd80c3a0ff6f025d0d",
+            "two": "9b209ca16e41127a10e98edaff3478431f0b06896ca7231d97aacec9951cf85c",
+            "three": "fdd6fc6260674341e7595b79ef7075b1e4d4dc4c13460fd378d4f3f1b70d36f3"
+          }
+        },
+        "formal_g7_verified": false,
+        "evidence": "docs/evidence/2026-12-08-m1-g7-v8-compaction-throughput-and-cvm-readiness.md"
+      },
+      "v9_retention_ttl_and_30m_soak": {
+        "status": "measured",
+        "scope": "One fixed Linux host (4 vCPU / 16 GiB RAM / ext4 SSD), three product processes, RF=2 dual durable ACK, 32 tablets, --retention-period 15m, 100k active series 30m mixed soak + SIGTERM/SIGKILL fault injection",
+        "runtime_commits": ["266c389", "5190baa"],
+        "binary_sha256": "43fe57812aa7ef9460d1e6aceed00861073721173616eeba2d4780b26a49e494",
+        "verdict": "pass",
+        "duration_seconds": 1807.24,
+        "acked_samples": 12000000,
+        "write_errors": 0,
+        "mixed_queries_ok": 43723,
+        "steady_query_errors": 0,
+        "fault_window_query_errors": 33,
+        "overload_503_rejections": 255,
+        "expired_waves_confirmed_empty": 5,
+        "in_retention_waves_reconciled": 39,
+        "ledger_mismatches": 0,
+        "sigterm_node2_recover_ready_s": 2.623,
+        "sigkill_node3_recover_ready_s": 0.437,
+        "disk_peak_mib": 42.22,
+        "disk_final_mib": 29.81,
+        "rss_steady_mib_range": [1020.0, 1168.2],
+        "formal_g7_verified": false,
+        "evidence": "docs/evidence/2026-12-08-m1-g7-v9-retention-ttl-and-30m-soak.md"
+      },
+      "product_path_baseline": {
+        "status": "measured",
+        "scope": "One fixed Linux host, three product processes, TCP RPC, RF=2 and dual durable ACK",
+        "runtime_commit": "989b5a0732166206b09779f531cbbaf9c51f9a12",
+        "steady_windows_per_scale": 3,
+        "window_seconds": 15,
+        "concurrency": 64,
+        "churn_offered_fraction": 0.10,
+        "stock_steady_medians": [
+          {"active_series": 1000000, "samples_per_second": 66666.67, "rss_bytes_per_series": 6309.11, "disk_bytes_per_ack": 37.86},
+          {"active_series": 2000000, "samples_per_second": 123600, "rss_bytes_per_series": 6156.44, "disk_bytes_per_ack": 39.00}
+        ],
+        "fixed_host_independent_median_at_2m_samples_per_second": 126533.33,
+        "required_rate_at_10m_samples_per_second": 666666.67,
+        "required_rate_over_stock_median_at_2m": 5.39,
+        "fixed_host_workspace_tests": {"passed": 785, "failed": 0, "ignored": 7},
+        "independent_verifier_session": "01a23ff2-ceac-79c2-a154-2cafa8112315",
+        "raw_receipts_manifest_sha256": "c5d652e6ada64d2a946993ae505f60a9cf757b2a284acd192be736b79cef2b9d",
+        "matched_vm_cluster_comparison_completed": false,
+        "evidence": "docs/evidence/2026-12-04-m1-product-path-baseline.md"
+      },
+      "fixed_host_write_saturation": {
+        "status": "measured",
+        "scope": "One fixed Linux host, three product processes, separate data directories on one ext4 disk, loopback TCP, RF=2 dual durable ACK",
+        "stock_runtime_commit": "92bdaa1c5967204d7668b2d4515f9164f771893e",
+        "runtime_commit": "78e497dc79e8e95d885da10644f74dbfd5bce030",
+        "active_series": 2000000,
+        "corpus_samples": 98000000,
+        "tablet_count": 32,
+        "independent_4vcpu_12gib_c48": {
+          "15s_windows": 3,
+          "short_median_baseline_samples_per_second": 115866.67,
+          "short_median_candidate_samples_per_second": 142400,
+          "60s_baseline_samples_per_second": 114866.67,
+          "60s_candidate_samples_per_second": 138000,
+          "60s_candidate_http_503": 0
+        },
+        "independent_4vcpu_c80_overload": {
+          "baseline_http_503": 560,
+          "candidate_http_503": 821
+        },
+        "independent_reopen": {
+          "kill_and_reopen_processes": 3,
+          "matched_series": 256,
+          "unchanged_replica_waterlines_on_retry": 64
+        },
+        "workspace_tests": {
+          "passed": 791,
+          "failed": 0,
+          "ignored": 7
+        },
+        "g6_v2": {
+          "seeds": 1000,
+          "steps_per_seed": 20,
+          "violations": 0,
+          "harness_errors": 0
+        },
+        "promql": {
+          "single_process_directives": 2434,
+          "distributed_directives": 2434,
+          "commitment_checks_each": 23312
+        },
+        "fixed_host_tests_manifest_sha256": "b14924b705fa5786c81aed5f15d523f9cc06266b42c5ce48b97b0e3f76cc7ed8",
+        "independent_stock_manifest_sha256": "d36e744340a2204b6331685f18dc3190e4071ccd0482fc9cbdebd7519800fba2",
+        "independent_candidate_manifest_sha256": "17db06831dbdc350692dece43a9385b21e871df0c3de29c1c6daa1afec33f99a",
+        "independent_reopen_manifest_sha256": "eb686dd93e9d0f8b955803acbbf33c398896c7a92491e0a85c4fac41b404c26e",
+        "formal_g7_verified": false,
+        "evidence": "docs/evidence/2026-12-04-m1-g7-fixed-host-write-saturation.md"
+      },
+      "preflight": {
+        "title": "Three product processes with TCP RPC and original-disk Raft restart",
+        "status": "passed",
+        "runtime_commit": "36b44a97a67bfdf9a9a571c7c46d4f95685c0bd4",
+        "verified_commit": "a60697c0db743bdbcc2bea06b21c5a4b75a94460",
+        "verified_tree": "6fbc69f883be6d386f94857290a563faacf73404",
+        "verifier_session": "01a23bfb-0af6-7500-aff5-21426ed21c1a",
+        "linux_ci_run": "https://github.com/hourwing/hourwing/actions/runs/47119311300",
+        "evidence": "docs/evidence/2026-12-03-m1-g7-three-process.md",
+        "initial_manifest_sha256": "885655e085d42666fe1d853693f2683d766b68aaff7f1edfd21fa1c522ffb888",
+        "final_manifest_sha256": "f97a27aa8d5ae066fbdd9a9d31d27a73256e1757b6799a31bb1118e892f5dd3d",
+        "workspace_tests": {
+          "passed": 733,
+          "failed": 0,
+          "ignored": 6
+        },
+        "limits": "Single Mac loopback, independent process data directories, static placement. Physical hosts and 10M-series tests remain outside this preflight."
+      },
+      "business_preflight": {
+        "title": "K3s live test traffic through cross-process Hourwing and concurrent Grafana",
+        "status": "passed",
+        "verified_commit": "94d840215270ca465879758702c949caa7da0002",
+        "verifier_session": "01a23c75-af4d-7df1-95c9-742c07433685",
+        "linux_ci_run": "https://github.com/hourwing/hourwing/actions/runs/47140055543",
+        "evidence": "docs/evidence/2026-12-03-m1-g7-test-business.md",
+        "local_traffic_requests": 150,
+        "local_orders_checked": 30,
+        "grafana_query_successes": 15,
+        "receipt_sha256": "fb52cab9b4c3abc2adcd91c05925f86a8c2ef8df80074ff9aa5151bf85d05d13",
+        "limits": "Light load on one local K3s node and three loopback Hourwing processes. The 24-hour CVM run and formal scale and failure tests are pending."
+      },
+      "online_maintenance_preflight": {
+        "title": "Online tablet maintenance, durable V2 catalog, and selected reads",
+        "status": "passed",
+        "verified_commit": "cac2b444b4b7adb346be4cc7b81beff6aab5c290",
+        "verifier_session": "01a23cec-0eaa-7fd1-90f4-b10d695b9096",
+        "linux_ci_run": "https://github.com/hourwing/hourwing/actions/runs/47177700769",
+        "evidence": "docs/evidence/2026-12-04-m1-g7-online-maintenance.md",
+        "source_manifest_sha256": "b8e93e6005a74c7a7b46f9d3f5dd92b8839cc212deda6dcce4a7c7d851518c45",
+        "workspace_tests": {"passed": 761, "failed": 0, "ignored": 6},
+        "unrelated_definitions_in_exact_read_probe": 100001,
+        "scheduled_loopback_acked_samples": 100000,
+        "limits": "Local loopback and injected filesystem crashes. Broad raw export can time out. At-scale cold reopen, grouped query performance, Linux containers and the CVM run are pending."
+      },
+      "grouped_rate_and_identity_preflight": {
+        "title": "Selected grouped rate and compact series identity",
+        "status": "passed",
+        "verified_commit": "e11beb4eef1c301fb529c98940e1e43b9b5f783a",
+        "verified_tree": "69a2c06590db94adb481cee416ea5d7efce7947a",
+        "verifier_session": "01a23cec-0eaa-7fd1-90f4-b10d695b9096",
+        "linux_ci_run": "https://github.com/hourwing/hourwing/actions/runs/47188606534",
+        "evidence": "docs/evidence/2026-12-04-m1-g7-grouped-rate-and-identity.md",
+        "receipt_manifest_sha256": "0dbe64bcc9d6d97f8babe353220245aca1ad604cb434ce2a2921a5af322f62f3",
+        "workspace_tests": {"passed": 766, "failed": 0, "ignored": 6},
+        "grouped_query_definitions": 100001,
+        "generator_audit": {"active_series": 10000000, "rounds": 4, "samples": 40000000},
+        "linux_amd64_three_container_smoke": "passed",
+        "linux_container_smoke_sha256": "6fa4f7cebeb65d8202d168cd573e1b8157fb8ad006977e789670efe820ecbed2",
+        "limits": "The 10M input was generated and audited. At-scale ingestion, churn, cold reopen, and the single-sided CVM run remain pending."
+      },
+      "batched_commit_and_staging_preflight": {
+        "title": "Node-batched dual-disk commit, staged storage, and Linux container replay",
+        "status": "passed",
+        "verified_commit": "19469e9e014db27da2195b5d813e3754d7d7ded7",
+        "verified_tree": "f66e7652e6a1c49635773ad95bc0a4bf2146640a",
+        "verifier_session": "01a23cec-0eaa-7fd1-90f4-b10d695b9096",
+        "linux_ci_run": "https://github.com/hourwing/hourwing/actions/runs/47199565520",
+        "evidence": "docs/evidence/2026-12-04-m1-g7-batched-commit.md",
+        "receipt_manifest_sha256": "f1699b4116d259f182e63a92c99cace3ecbf841a6b2dced48e628533ec013f2b",
+        "workspace_tests": {"passed": 772, "failed": 0, "ignored": 6},
+        "independent_rust_checks": 84,
+        "primary_commit_syncs_in_two_tablet_fixture": {"baseline": 2, "verified": 1},
+        "linux_amd64_archive_sha256": "2e646f9f9da9bd3b687040acb4f73ed8eabe5eb43d6f0b1ba6bfd18ef82c6a31",
+        "linux_container_smoke_sha256": "f2962d7ad473511906436058a331e676347eba00cc1bff9bec27ba97247f2931",
+        "limits": "Bounded local tests. After a replica sync failure, the original request was replayed following restart to complete the pending write. At-scale ingestion and actual cloud recovery remain pending."
+      },
+      "cross_request_batching_preflight": {
+        "title": "Cross-request WAL batching on three product processes",
+        "status": "passed",
+        "verified_commit": "9203c53e55f9aa38092a2b9c11759c9bc2f4880f",
+        "benchmark_baseline_commit": "29d29f944bb1b2ac230dd3d8dac1878be731f8d9",
+        "verifier_session": "01a23eb2-c4ab-7fc0-b1f2-2f81b2939d49",
+        "linux_ci_run": "https://github.com/hourwing/hourwing/actions/runs/47273650796",
+        "evidence": "docs/evidence/2026-12-04-m1-g7-cross-request-batching.md",
+        "candidate_patch_sha256": "047e524178d803482b15c39a84432c03e7dd6b3d9d7f42027ab044a36596d289",
+        "correctness_receipt_sha256": "207cb9bcfab72dc72f45c5011f54f61fe982729d62186c40d714a4671d1e3a8e",
+        "throughput_receipt_sha256": "649625347c8b20f4e7df1d49dd68709c7166a0f566fae80c44803bfdadff96bd",
+        "workspace_tests": {
+          "passed": 777,
+          "failed": 0,
+          "ignored": 7
+        },
+        "active_series": 200000,
+        "measured_windows": 48,
+        "original_disk_process_restarts": 3,
+        "exact_cross_entry_reads": 31,
+        "c4_complete_cold_cross_request_wal_windows": 3,
+        "c4_candidate_median_confirmed_samples_per_second": {
+          "cold": 36894,
+          "warm": 63472
+        },
+        "candidate_unpaced_median_http_503_per_100": {
+          "c4": {
+            "cold": 0,
+            "warm": 0
+          },
+          "c16": {
+            "cold": 60,
+            "warm": 53
+          },
+          "c64": {
+            "cold": 90,
+            "warm": 90
+          }
+        },
+        "limits": "One fixed Linux host with separate process data directories and shared disk, 3 CPU and 8 GiB scope. The 10M/15s CVM capacity and formal 24-hour run remain pending."
+      },
+      "cold_write_and_queue_preflight": {
+        "title": "Cold series allocation, 64-concurrent-write backpressure, and two-disk retry",
+        "status": "passed",
+        "verified_commit": "111f7cc68c6fadda77e62684716dda4256debd63",
+        "benchmark_baseline_commit": "9203c53e55f9aa38092a2b9c11759c9bc2f4880f",
+        "verifier_session": "01a23fb3-a173-7860-8fd5-da819f4cbcb1",
+        "github_ci_status": "deferred_to_manual_milestone",
+        "evidence": "docs/evidence/2026-12-04-m1-g7-cold-write-and-queue.md",
+        "candidate_patch_sha256": "9bdc8ecffe529cc5400fa7139241e8f64391622a452b3a0c32dccc97b5e34b93",
+        "workspace_tests": {
+          "passed": 781,
+          "failed": 0,
+          "ignored": 7
+        },
+        "matrix_windows": 60,
+        "candidate_matrix_confirmed_requests": 3000,
+        "candidate_c64_burst_confirmed_requests": 600,
+        "baseline_c64_burst_confirmed_requests": 48,
+        "candidate_c64_burst_median_confirmed_samples_per_second": {
+          "cold": 43471,
+          "warm": 70918
+        },
+        "c4_cold_paired_median_improvement_percent": 10.4,
+        "paired_replica_samples_checked_after_original_disk_restart": 200000,
+        "long_pressure_confirmed_samples_each": 1200000,
+        "matrix_audit_sha256": "935ad15f4ae16671554daf4435c6472895bd4284865dc07ad8f443a99453cf16",
+        "correctness_audit_sha256": "34ac7edddfe0dce3295c15ca6f153e6bf1f55a30c426434ec412004d1132eb28",
+        "pressure_audit_sha256": "26a4ec243cb423ab39314e22da13f25de3d55772f499d4c680bf9f55d8c42481",
+        "limits": "Fixed-host 200k-series windows and finite burst pressure on a 3 CPU / 8 GiB shared scope. CVM 10M/15s capacity and the formal 24-hour run still require live verification."
+      },
+      "single_sided_cvm_run": {
+        "status": "blocked",
+        "instances": 3,
+        "workload_hours": 24,
+        "max_instance_hours": 28,
+        "max_incremental_cost_cny": 420,
+        "dashboard_https_status": "viewer_verified",
+        "business_ingress_preflight_sha256": "ccb319e1ad9a7b8b2252a1838b5cc6870c2592430ceb27dcf0e81f40cd09107a",
+        "actual_cvm_data_attached": false,
+        "actual_cvm_viewer_data_verified": true,
+        "formal_24h_started": false,
+        "initial_infrastructure_attempt": {
+          "status": "blocked",
+          "instance_type": "SA9e.4XLARGE64",
+          "zone": "ap-guangzhou-7",
+          "automatic_expiry_timers_verified": 3,
+          "release_with_instance_disks_verified": 6,
+          "instances_released": 3,
+          "disks_released": 6,
+          "fixed_routes_added": 0,
+          "test_vpc_routes_left": 0,
+          "test_vpc_network_removed": true,
+          "network_release_receipt_sha256": "385c5508d0cce067dc8c1cc748b55f6ca847ea511ca2dd57e7f6710ecfe8c4fa",
+          "ledger_estimate_cny": 5.43,
+          "capacity_preflight_started": false,
+          "expiry_receipt_sha256": "7589ca03a259df1920b72a787004f286ee51d59fbb7bfda7ec72824d5dfaf901",
+          "release_receipt_sha256": "365299fb1901f600b721290e3babaaeba68757b048b9f90861143706c7fa7bcc",
+          "evidence": "docs/evidence/2026-12-04-m1-g7-cvm-provisioning.md"
+        },
+        "latest_infrastructure_attempt": {
+          "status": "blocked",
+          "instance_type": "SA9e.4XLARGE64",
+          "zone": "ap-guangzhou-7",
+          "runtime_commit": "19469e9e014db27da2195b5d813e3754d7d7ded7",
+          "ops_commit": "381c7859042f2f0d5375c5da1ea35b67b308283f",
+          "ops_ci_run": "<private-ops-repo>/actions/runs/47261010144",
+          "automatic_expiry_timers_verified": 3,
+          "release_with_instance_disks_verified": 6,
+          "instances_released": 3,
+          "disks_released": 6,
+          "fixed_routes_added": 3,
+          "fixed_routes_removed": 3,
+          "test_vpc_routes_removed": 1,
+          "test_vpc_routes_left": 0,
+          "test_vpc_network_removed": true,
+          "ledger_estimate_cny": 3.27,
+          "cumulative_ledger_estimate_cny": 8.70,
+          "capacity_preflight_started": true,
+          "capacity_active_series_target": 10000000,
+          "capacity_window_seconds": 15,
+          "capacity_completed_windows": 0,
+          "capacity_first_window_client_reported_acked_samples": 462000,
+          "capacity_first_window_error_attempts": 11497,
+          "capacity_failure": "Concurrent writes are refused by the node-level primary-write lock",
+          "independent_live_verifier_session": "01a23eb2-c4ab-7fc0-b1f2-2f81b2939d49",
+          "independent_live_receipt_sha256": "a31671a882feb27e4031d996a75c7a31e398d4e287c6e8523867ee6054ddbd8c",
+          "actual_cvm_smoke_receipt_sha256": "7656cf8e86143c897d68aa3dc711b6551f239d40c7deb54917a50d083cc08ddc",
+          "actual_cvm_viewer_receipt_sha256": "73d921b48de0a6f22eb290bd764dc5ba1b4c6eda0f162c76772f73209bb20aff",
+          "expiry_receipt_sha256": "b0bcf6b0871bcf30c7ef909af9cd938f7b3e24ea0d1145d37aec5e75860d4cf4",
+          "release_receipt_sha256": "885e2494da5ee28506f6313cd0bf5aee25a3795b562cae5a1fd2233335e24b5c",
+          "receipt_manifest_sha256": "91624096eceaa2798d2de72b9ff024f3897e8d6e16c76ff4b597635a8a3b973f",
+          "evidence": "docs/evidence/2026-12-04-m1-g7-cvm-preflight.md"
+        },
+        "short_preflight_stock_attempt": {
+          "status": "blocked",
+          "zone": "ap-guangzhou-7",
+          "instance_type_preference": ["SA9e.4XLARGE64", "SA3.4XLARGE64"],
+          "instances_requested": 3,
+          "dry_run_stock_refusals": 2,
+          "paid_launch_intent_created": false,
+          "instances_created": 0,
+          "disks_created": 0,
+          "fixed_routes_added": 0,
+          "test_vpc_network_removed": true,
+          "max_instance_hours": 2,
+          "max_incremental_cost_cny": 35,
+          "incremental_compute_cost_cny": 0,
+          "runtime_commit": "111f7cc68c6fadda77e62684716dda4256debd63",
+          "ops_commit": "0a90d3a45d41e376ec311ff8d5c3ee08a61d014f",
+          "independent_guard_checks_passed": 67,
+          "network_release_receipt_sha256": "24783ef2e0cab65ea77231091b8dcd6cbdbe58e68aedf2a1369b541c24d882e1",
+          "capacity_preflight_started": false,
+          "actual_dashboard_pairing_verified": false,
+          "actual_compute_reaper_exercised": false,
+          "evidence": "docs/evidence/2026-12-04-m1-g7-short-preflight-stock.md"
+        },
+        "beijing_short_preflight": {
+          "status": "blocked",
+          "zone": "ap-beijing-7",
+          "cluster_instance_type": "SA9.4XLARGE64",
+          "loadgen_instance_type": "SA9.LARGE16",
+          "runtime_commit": "111f7cc68c6fadda77e62684716dda4256debd63",
+          "ops_commit": "34ef115e11d338f0314699b5af6a73fe9d23429f",
+          "verifier_session": "01a23ff2-ca71-76c3-bdc2-f7b5f359b608",
+          "blocking_step": "The deployment bundle SSH connection ended before authentication",
+          "provider_destroy_timers_verified": 4,
+          "instances_released": 4,
+          "disks_released": 7,
+          "network_resources_released": 6,
+          "temporary_upload_access_revoked": true,
+          "fixed_routes_added": 0,
+          "capacity_preflight_started": false,
+          "actual_dashboard_pairing_verified": false,
+          "actual_compute_reaper_exercised": false,
+          "prior_public_prometheus_history_points_verified": 13,
+          "elapsed_seconds_to_last_instance_end": 594.4,
+          "max_instance_hours": 2,
+          "max_incremental_cost_cny": 35,
+          "reserved_cny": 21.63,
+          "ledger_estimate_cny": 2.40,
+          "provider_billing_details_available": false,
+          "release_receipt_sha256": "afef11d761fad7daa6c3f29e352e71cc2567878177a0b880ad68945d26f938a5",
+          "release_readback_sha256": "b443ab11a04b8d4e0e39bfa546d65877dc4f05ef008edc057caa97a93714737a",
+          "evidence": "docs/evidence/2026-12-04-m1-g7-beijing-short-preflight.md"
+        },
+        "beijing_deployment_pilot": {
+          "status": "passed",
+          "scope": "Single-instance bundle integrity, offline installation and early reclaim",
+          "zone": "ap-beijing-7",
+          "instance_type": "SA9.LARGE16",
+          "runtime_commit": "989b5a0732166206b09779f531cbbaf9c51f9a12",
+          "ops_commit": "b9c76c96454ce72ecbc9a3cf8076e12a258e6c2b",
+          "bundle_bytes": 558243840,
+          "bundle_sha256": "22336bbd954f7a6da084ac68d995338b99e875fa86d704151e703b7de022e43e",
+          "installation_checks": ["docker_image", "hourwing_http", "loadgen", "k3s_airgap"],
+          "instances_released": 1,
+          "disks_released": 1,
+          "network_resources_released": 6,
+          "ledger_estimate_cny": 2.09,
+          "provider_final_bill_available": false,
+          "release_readback_sha256": "7662707c560d96283a1e0d03e128dab39a8909b45354f596af3718642aba469f",
+          "evidence": "docs/evidence/2026-12-04-m1-g7-beijing-deploy-pilot.md"
+        },
+        "reference": "Official VictoriaMetrics results provide background. Formal matched-cluster measurements remain pending."
+      },
+      "criteria": [
+        {"id": "G7-1", "kind": "count", "threshold_status": "confirmed", "metric": "acknowledged writes lost after one of three independent CVMs fails", "max": 0},
+        {"id": "G7-2", "kind": "measurement", "threshold_status": "proposed", "metric": "read and write RTO after one host fails", "text": "report measured value; target not yet set (ROADMAP: RTO to be decided)"},
+        {"id": "G7-3", "kind": "boolean", "threshold_status": "confirmed", "text": "first cold read after a real hard power cut returns every acknowledged sample"},
+        {"id": "G7-4", "kind": "ratio", "threshold_status": "confirmed", "metric": "write throughput / VM cluster", "min": 0.95, "load": "10M active series, 10% churn per hour, 24 h (V5)"},
+        {"id": "G7-5", "kind": "ratio", "threshold_status": "confirmed", "metric": "RSS per active series / VM cluster", "max": 1.05},
+        {"id": "G7-6", "kind": "ratio", "threshold_status": "confirmed", "metric": "disk bytes per sample / VM cluster", "max": 1.05},
+        {"id": "G7-7", "kind": "ratio", "threshold_status": "confirmed", "metric": "RouteKey A write and query p99 when RouteKey B load grows 10x / A alone (V1, shared group)", "max": 1.10},
+        {"id": "G7-8", "kind": "measurement", "threshold_status": "confirmed", "metric": "high-cardinality PromQL p99 and label lookup p99 versus the VM cluster", "text": "report the gap per cell; no pass threshold"}
+      ],
+      "evidence": [],
+      "verified_commit": null,
+      "verifier_session": null
+    },
+    {
+      "id": "M1-P1",
+      "title": "Scale probe, parallel, never blocks a gate",
+      "status": "measured",
+      "criteria": [
+        {"id": "P1-1", "kind": "measurement", "threshold_status": "confirmed", "metric": "RSS per active series and write throughput from 1M to 10M series at 10% churn per hour, single node RF=1", "text": "record the curve and any knee"},
+        {"id": "P1-2", "kind": "measurement", "threshold_status": "confirmed", "metric": "p99 and peak memory of sum by (namespace) (rate(x[5m])) over 1M series", "text": "record only"}
+      ],
+      "progress": [
+        {"criterion": "P1-1", "commit": "8912d49", "verdict": "measured", "note": "fixed Linux host, 4 vCPU 16 GiB, 16 tablets, 4 workers: 1M-10M no ingest knee (768k-914k samples/s), engine 288-340 B/series, RSS 891-947 B/series; 10M churn 6x10%: engine spread 0.0096%, RSS spread 58.7% (7.1-11.2 GiB); cold sealed-postings lookup 25 ms at 1M vs 4066 ms at 10M; receipt sha256 f07f7718146f28005f6ee6de94d3725c6c4e8b6a75d9148612624cd330625b8e"},
+        {"criterion": "P1-2", "commit": "8912d49", "verdict": "measured", "note": "1M series p99 89.9 ms, query peak 157.5 KiB, max rel err 4.1e-15; 10M series p99 828.9 ms; receipt sha256 b01e6005522462b44710846e318fb32b504938d6e22e39123dfa0970fc32d501"},
+        {"criterion": "P1-1", "commit": "8912d49", "verdict": "measured", "note": "Two orders on the fixed Linux host at 10M active series and a 12 GiB limit. Peak RSS changes -28.358%/-29.695%, ingest +0.983%/-3.124%, primary query p99 +4.082%/+4.890%. Cold lookup p99 +41.395%/-6.241%. The probe compared slot and cold recovery source. Adopt Linux jemalloc with a system allocator opt-out.", "manifest_sha256": "83c83cfdcb9db8665567c830cc260826803c3ab49989164016fe67d463341ff9"},
+        {"criterion": "P1-1", "commit": "0f23097", "base_commit": "0f23097b90ac400d1433d266c20af765e2b2d03c", "verdict": "self_tested", "note": "Mac archive plus an eight-file patch. Both feature settings built both services and the probe, selected system, and recovered all 1000 first-write full IDs over three churn windows. Workspace 709 passed, 0 failed, 6 ignored.", "patch_sha256": "50fb44fc34cfff01c83dde1a693d4eb9d8e53ba97edd56dafa8f403a71416f8d", "manifest_sha256": "bfa84cfc9975ad47b90e7dc16d6e6cb40db3e4685c8aae51b521ce8f9394d28a"}
+      ],
+      "evidence": ["docs/evidence/2026-12-02-m1-g6-cluster-progress.md", "docs/evidence/2026-12-02-m1-p1-linux-scale-probe.md", "docs/evidence/2026-12-02-m1-p1-allocator.md", "docs/evidence/2026-12-03-m1-p1-allocator-builds.md"],
+      "verified_commit": null,
+      "verifier_session": null,
+      "notes": "Cloud runs need cost approval first; the fixed host is prepaid and needs none. Open risks for M1-G7: RSS is 2.6-3.4x engine-tracked memory and grows under churn; cold sealed-postings lookup takes about 4 s at 10M, traced to cold random disk reads (one tablet: 12.5 ms warm, 180 ms cold); reading only the matched series-table ranges was slower on cloud disk and was not merged. Raising glibc trim and mmap thresholds cut 2M post-churn RSS from 2.77 to 2.33 GiB; the rest needs allocator stats"
+    }
+  ]
+}

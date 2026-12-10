@@ -1,0 +1,11 @@
+{
+  "cluster": "hourwing-quickstart",
+  "tablets": 32,
+  "retention_period": "7d",
+  "self_monitoring": true,
+  "peers": {
+    "1": "172.28.0.11:9301",
+    "2": "172.28.0.12:9302",
+    "3": "172.28.0.13:9303"
+  }
+}

@@ -1,0 +1,37 @@
+{
+  "cli_tests_log_sha256": "773da7634ced66e5a03187d722e71747ab1b8319e4e3bf6c953e6cc211a74c03",
+  "exit_with_more_work": 3,
+  "next_seed": 5302000,
+  "plan_sha256": "31e2136c38a7ec17c56eec37ed23fbafc47721efb3dbdd0980052180f7c152d5",
+  "source_commit": "d3fc80b65657e2ac8968127f95659db74c7702fb",
+  "steps_per_seed": 20,
+  "successive_real_shards": [
+    {
+      "acked": 4652,
+      "attempted": 4804,
+      "binary_sha256_after": "aad5fd981d4d2e9ed5f22ac3460f1d19255e272beeee5786bf51ba241f62780b",
+      "binary_sha256_before": "aad5fd981d4d2e9ed5f22ac3460f1d19255e272beeee5786bf51ba241f62780b",
+      "exact_test_passed": true,
+      "exit": 0,
+      "log_sha256": "32086b633d1c24983dc611696d2532a7d1280145bfbfffd87cbd223594376d5b",
+      "receipt_sha256": "8de8c61ceea558d409ee487b9b5c4acf61fde5e38a4675179ed0a84dcad679b0",
+      "result_sha256": "9841e6392679ef6d3ad7d631ed8d5782af57d2ed6d769436bb1774ed622c69d4",
+      "seed_start": 5301000,
+      "seeds": 500
+    },
+    {
+      "acked": 4558,
+      "attempted": 4736,
+      "binary_sha256_after": "aad5fd981d4d2e9ed5f22ac3460f1d19255e272beeee5786bf51ba241f62780b",
+      "binary_sha256_before": "aad5fd981d4d2e9ed5f22ac3460f1d19255e272beeee5786bf51ba241f62780b",
+      "exact_test_passed": true,
+      "exit": 0,
+      "log_sha256": "d528bfda4361aeacf46fc5362251dd1b6ce15f8a65bc78007d360d27ff599add",
+      "receipt_sha256": "53e3fc5c891adf2e62528f1a70874aa9b027480b37bc336fff1f43dd200366bd",
+      "result_sha256": "e123bf27f824cbeacc2d360a1e1909f4000f041ec3ea293dfb92331d4ac1ed14",
+      "seed_start": 5301500,
+      "seeds": 500
+    }
+  ],
+  "tool_sha256": "f986007b13d7426c7e9f4e3a61ae65c4a0ed746a662d7d5a065a91656b24f5fc"
+}

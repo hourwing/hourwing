@@ -1,0 +1,968 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Per-`ScopeId` and `<tenant>:*` aggregate quota admission (`QuotaEnforcer`), hard per-query
+//! memory accounting (`QueryMemoryTracker`), and Deficit Round Robin fair scheduling (`ScopeFairQueue`).
+
+use crate::error::{QuotaDimension, Result, RouterError};
+use hashbrown::HashMap;
+use hourwing_tablet_contract::{MonoMillis, ScopeId};
+use std::collections::VecDeque;
+
+const ONE_SECOND_MS: u64 = 1_000;
+const ONE_HOUR_MS: u64 = 3_600_000;
+
+/// Exact integer-scaled token bucket driven by injected [`MonoMillis`] (zero float drift, zero `Instant::now`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScaledTokenBucket {
+    rate_per_window: u64,
+    window_ms: u64,
+    burst_capacity: u64,
+    /// Available sub-units where `1 token == window_ms` sub-units.
+    available_units: u128,
+    last_refill: Option<MonoMillis>,
+}
+
+impl ScaledTokenBucket {
+    fn new(rate_per_window: u64, window_ms: u64, burst_capacity: u64) -> Self {
+        let effective_burst = burst_capacity.max(rate_per_window.min(1));
+        let cap_units = u128::from(effective_burst) * u128::from(window_ms.max(1));
+        Self {
+            rate_per_window,
+            window_ms: window_ms.max(1),
+            burst_capacity,
+            available_units: if burst_capacity == 0 && rate_per_window == 0 {
+                0
+            } else {
+                cap_units
+            },
+            last_refill: None,
+        }
+    }
+
+    fn preview_refilled_units(&self, now: MonoMillis) -> u128 {
+        let cap_units = u128::from(self.burst_capacity) * u128::from(self.window_ms);
+        let Some(prev) = self.last_refill else {
+            return cap_units;
+        };
+        let elapsed_ms = u128::from(now.saturating_sub(prev));
+        let added = elapsed_ms.saturating_mul(u128::from(self.rate_per_window));
+        self.available_units.saturating_add(added).min(cap_units)
+    }
+
+    fn can_consume(&self, tokens: u64, now: MonoMillis) -> bool {
+        if tokens == 0 {
+            return true;
+        }
+        let needed = u128::from(tokens) * u128::from(self.window_ms);
+        self.preview_refilled_units(now) >= needed
+    }
+
+    fn commit_consume(&mut self, tokens: u64, now: MonoMillis) {
+        let refilled = self.preview_refilled_units(now);
+        let needed = u128::from(tokens) * u128::from(self.window_ms);
+        self.available_units = refilled.saturating_sub(needed);
+        if self.last_refill.is_none_or(|prev| now > prev) {
+            self.last_refill = Some(now);
+        }
+    }
+
+    fn reconfigure(&mut self, rate_per_window: u64, burst_capacity: u64, now: MonoMillis) {
+        let refilled = self.preview_refilled_units(now);
+        self.rate_per_window = rate_per_window;
+        self.burst_capacity = burst_capacity;
+        let new_cap = u128::from(burst_capacity) * u128::from(self.window_ms);
+        self.available_units = refilled.min(new_cap);
+        self.last_refill = Some(now);
+    }
+}
+
+/// Multi-dimensional resource limits applicable to an individual `ScopeId` or a `<tenant>:*` namespace aggregate (Spec §4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuotaLimits {
+    /// Maximum active in-memory/window series count.
+    pub max_active_series: u64,
+    /// Maximum newly created series per hour.
+    pub max_new_series_per_hour: u64,
+    /// Burst allowance for newly created series.
+    pub new_series_burst: u64,
+    /// Maximum ingested samples (float + native histogram) per second.
+    pub max_write_samples_per_sec: u64,
+    /// Burst allowance for write samples.
+    pub write_samples_burst: u64,
+    /// Maximum ingested canonical/wire bytes per second.
+    pub max_write_bytes_per_sec: u64,
+    /// Burst allowance for write bytes.
+    pub write_bytes_burst: u64,
+    /// Maximum concurrent in-flight queries.
+    pub max_concurrent_queries: u32,
+    /// Maximum series touched within `[start - lookback, end]` by a single query (§5.4).
+    pub max_query_scanned_series: u64,
+    /// Hard memory byte ceiling for a single query (governs M4 `RawSeriesStreamFallback` and router merge).
+    pub max_query_memory_bytes: usize,
+}
+
+impl Default for QuotaLimits {
+    fn default() -> Self {
+        Self {
+            max_active_series: 200_000,
+            max_new_series_per_hour: 50_000,
+            new_series_burst: 10_000,
+            max_write_samples_per_sec: 100_000,
+            write_samples_burst: 200_000,
+            max_write_bytes_per_sec: 32 * 1024 * 1024,
+            write_bytes_burst: 64 * 1024 * 1024,
+            max_concurrent_queries: 16,
+            max_query_scanned_series: 100_000,
+            max_query_memory_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct QuotaRuntimeCounters {
+    limits: QuotaLimits,
+    active_series: u64,
+    in_flight_queries: u32,
+    new_series_bucket: ScaledTokenBucket,
+    write_samples_bucket: ScaledTokenBucket,
+    write_bytes_bucket: ScaledTokenBucket,
+}
+
+impl QuotaRuntimeCounters {
+    fn new(limits: QuotaLimits) -> Self {
+        Self {
+            limits,
+            active_series: 0,
+            in_flight_queries: 0,
+            new_series_bucket: ScaledTokenBucket::new(
+                limits.max_new_series_per_hour,
+                ONE_HOUR_MS,
+                limits.new_series_burst,
+            ),
+            write_samples_bucket: ScaledTokenBucket::new(
+                limits.max_write_samples_per_sec,
+                ONE_SECOND_MS,
+                limits.write_samples_burst,
+            ),
+            write_bytes_bucket: ScaledTokenBucket::new(
+                limits.max_write_bytes_per_sec,
+                ONE_SECOND_MS,
+                limits.write_bytes_burst,
+            ),
+        }
+    }
+
+    fn update_limits(&mut self, limits: QuotaLimits, now: MonoMillis) {
+        self.limits = limits;
+        self.new_series_bucket.reconfigure(
+            limits.max_new_series_per_hour,
+            limits.new_series_burst,
+            now,
+        );
+        self.write_samples_bucket.reconfigure(
+            limits.max_write_samples_per_sec,
+            limits.write_samples_burst,
+            now,
+        );
+        self.write_bytes_bucket.reconfigure(
+            limits.max_write_bytes_per_sec,
+            limits.write_bytes_burst,
+            now,
+        );
+    }
+
+    fn check_cardinality(
+        &self,
+        scope_id: ScopeId,
+        tenant_namespace: Option<&str>,
+        cost: CardinalityCost,
+        now: MonoMillis,
+    ) -> Result<()> {
+        if let Some(projected) = cost.projected_active {
+            if projected > self.limits.max_active_series {
+                return Err(RouterError::QuotaExceeded {
+                    scope_id,
+                    tenant_namespace: tenant_namespace.map(str::to_owned),
+                    dimension: QuotaDimension::ActiveSeries,
+                    limit: self.limits.max_active_series,
+                    observed: projected,
+                });
+            }
+        }
+        if !self.new_series_bucket.can_consume(cost.new_series, now) {
+            return Err(RouterError::QuotaExceeded {
+                scope_id,
+                tenant_namespace: tenant_namespace.map(str::to_owned),
+                dimension: QuotaDimension::NewSeriesRate,
+                limit: self.limits.new_series_burst,
+                observed: cost.new_series,
+            });
+        }
+        Ok(())
+    }
+
+    fn check_write(
+        &self,
+        scope_id: ScopeId,
+        tenant_ns: Option<&str>,
+        req: WriteQuotaCost,
+        now: MonoMillis,
+    ) -> Result<()> {
+        self.check_cardinality(
+            scope_id,
+            tenant_ns,
+            CardinalityCost {
+                projected_active: Some(self.active_series.saturating_add(req.new_series)),
+                new_series: req.new_series,
+            },
+            now,
+        )?;
+        if !self.write_samples_bucket.can_consume(req.samples, now) {
+            return Err(RouterError::QuotaExceeded {
+                scope_id,
+                tenant_namespace: tenant_ns.map(str::to_owned),
+                dimension: QuotaDimension::WriteSamplesRate,
+                limit: self.limits.write_samples_burst,
+                observed: req.samples,
+            });
+        }
+        if !self.write_bytes_bucket.can_consume(req.bytes, now) {
+            return Err(RouterError::QuotaExceeded {
+                scope_id,
+                tenant_namespace: tenant_ns.map(str::to_owned),
+                dimension: QuotaDimension::WriteBytesRate,
+                limit: self.limits.write_bytes_burst,
+                observed: req.bytes,
+            });
+        }
+        Ok(())
+    }
+
+    fn commit_write(&mut self, req: WriteQuotaCost, now: MonoMillis) {
+        self.active_series = self.active_series.saturating_add(req.new_series);
+        self.new_series_bucket.commit_consume(req.new_series, now);
+        self.write_samples_bucket.commit_consume(req.samples, now);
+        self.write_bytes_bucket.commit_consume(req.bytes, now);
+    }
+
+    fn check_query(
+        &self,
+        scope_id: ScopeId,
+        tenant_ns: Option<&str>,
+        estimated_series: u64,
+        requested_memory_bytes: usize,
+    ) -> Result<()> {
+        let next_in_flight = self.in_flight_queries.saturating_add(1);
+        if next_in_flight > self.limits.max_concurrent_queries {
+            return Err(RouterError::QuotaExceeded {
+                scope_id,
+                tenant_namespace: tenant_ns.map(str::to_owned),
+                dimension: QuotaDimension::ConcurrentQueries,
+                limit: u64::from(self.limits.max_concurrent_queries),
+                observed: u64::from(next_in_flight),
+            });
+        }
+        if estimated_series > self.limits.max_query_scanned_series {
+            return Err(RouterError::QuotaExceeded {
+                scope_id,
+                tenant_namespace: tenant_ns.map(str::to_owned),
+                dimension: QuotaDimension::QueryScannedSeries,
+                limit: self.limits.max_query_scanned_series,
+                observed: estimated_series,
+            });
+        }
+        if requested_memory_bytes > self.limits.max_query_memory_bytes {
+            return Err(RouterError::QuotaExceeded {
+                scope_id,
+                tenant_namespace: tenant_ns.map(str::to_owned),
+                dimension: QuotaDimension::QueryMemoryBudget,
+                limit: self.limits.max_query_memory_bytes as u64,
+                observed: requested_memory_bytes as u64,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Write resource cost for one incoming batch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WriteQuotaCost {
+    pub new_series: u64,
+    pub samples: u64,
+    pub bytes: u64,
+}
+
+/// Hard per-query memory budget tracker enforcing fail-closed ceilings during M4 raw-series streaming
+/// or router-side partial-aggregation merges.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueryMemoryTracker {
+    hard_budget_bytes: usize,
+    used_bytes: usize,
+    peak_bytes: usize,
+}
+
+impl QueryMemoryTracker {
+    pub fn new(hard_budget_bytes: usize) -> Result<Self> {
+        if hard_budget_bytes == 0 {
+            return Err(RouterError::InvalidQueryBudget {
+                reason: "single-query hard_budget_bytes must be >= 1",
+            });
+        }
+        Ok(Self {
+            hard_budget_bytes,
+            used_bytes: 0,
+            peak_bytes: 0,
+        })
+    }
+
+    #[inline]
+    pub const fn hard_budget_bytes(&self) -> usize {
+        self.hard_budget_bytes
+    }
+
+    #[inline]
+    pub const fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
+    #[inline]
+    pub const fn peak_bytes(&self) -> usize {
+        self.peak_bytes
+    }
+
+    /// Reserves `additional_bytes` before materializing series/sample state; fails closed if budget is exceeded.
+    pub fn try_reserve(&mut self, additional_bytes: usize) -> Result<()> {
+        let next = self.used_bytes.checked_add(additional_bytes).ok_or(
+            RouterError::QueryMemoryBudgetExceeded {
+                budget_bytes: self.hard_budget_bytes,
+                requested_bytes: usize::MAX,
+            },
+        )?;
+        if next > self.hard_budget_bytes {
+            return Err(RouterError::QueryMemoryBudgetExceeded {
+                budget_bytes: self.hard_budget_bytes,
+                requested_bytes: next,
+            });
+        }
+        self.used_bytes = next;
+        if next > self.peak_bytes {
+            self.peak_bytes = next;
+        }
+        Ok(())
+    }
+
+    /// Releases `freed_bytes` when streaming chunks complete while retaining `peak_bytes`.
+    pub fn release(&mut self, freed_bytes: usize) {
+        self.used_bytes = self.used_bytes.saturating_sub(freed_bytes);
+    }
+}
+
+/// Active query concurrency permit issued by [`QuotaEnforcer::admit_query`] and returned to [`QuotaEnforcer::release_query`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueryAdmissionPermit {
+    scopes: Vec<ScopeId>,
+    tenant_namespace: Option<String>,
+    pub memory_tracker: QueryMemoryTracker,
+    pub max_scanned_series: u64,
+}
+
+/// Node-local transactional quota gate enforcing both per-`ScopeId` and `<tenant>:*` aggregate budgets (Spec §4).
+#[derive(Clone, Debug)]
+pub struct QuotaEnforcer {
+    default_scope_limits: QuotaLimits,
+    scope_states: HashMap<ScopeId, QuotaRuntimeCounters>,
+    tenant_states: HashMap<String, QuotaRuntimeCounters>,
+}
+
+/// Cardinality preview against a durable write group in progress.
+#[derive(Clone, Copy)]
+pub struct CardinalityCost {
+    /// Total active identities, including this group's reservations. `None` for a write
+    /// that does not activate any identity, so existing active series can still be refreshed.
+    pub projected_active: Option<u64>,
+    /// New identities requested since the last durable settlement, including reservations.
+    pub new_series: u64,
+}
+
+impl QuotaEnforcer {
+    pub fn new(default_scope_limits: QuotaLimits) -> Self {
+        Self {
+            default_scope_limits,
+            scope_states: HashMap::new(),
+            tenant_states: HashMap::new(),
+        }
+    }
+
+    /// Initializes node-local cardinality buckets on first use. A recovering process may
+    /// refill from an empty bucket at its boot time instead of granting an extra restart burst.
+    pub fn init_cardinality(
+        &mut self,
+        scope: ScopeId,
+        limits: QuotaLimits,
+        tenant: Option<(&str, QuotaLimits)>,
+        empty_at: Option<MonoMillis>,
+    ) {
+        let init = |limits| {
+            let mut state = QuotaRuntimeCounters::new(limits);
+            if let Some(boot) = empty_at {
+                state.new_series_bucket.available_units = 0;
+                state.new_series_bucket.last_refill = Some(boot);
+            }
+            state
+        };
+        self.scope_states
+            .entry(scope)
+            .or_insert_with(|| init(limits));
+        if let Some((ns, limits)) = tenant {
+            if !self.tenant_states.contains_key(ns) {
+                self.tenant_states.insert(ns.to_owned(), init(limits));
+            }
+        }
+    }
+
+    /// Checks a storage node's cardinality reservation without spending its tokens.
+    pub fn check_cardinality(
+        &self,
+        scope: ScopeId,
+        cost: CardinalityCost,
+        tenant: Option<(&str, CardinalityCost)>,
+        now: MonoMillis,
+    ) -> Result<()> {
+        if let Some(state) = self.scope_states.get(&scope) {
+            state.check_cardinality(scope, None, cost, now)?;
+        }
+        if let Some((ns, cost)) = tenant {
+            if let Some(state) = self.tenant_states.get(ns) {
+                state.check_cardinality(scope, Some(ns), cost, now)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Settles previously checked new identities once they are locally durable.
+    pub fn record_new_series(
+        &mut self,
+        scope: ScopeId,
+        tenant: Option<&str>,
+        count: u64,
+        now: MonoMillis,
+    ) {
+        if let Some(state) = self.scope_states.get_mut(&scope) {
+            state.new_series_bucket.commit_consume(count, now);
+        }
+        if let Some(state) = tenant.and_then(|ns| self.tenant_states.get_mut(ns)) {
+            state.new_series_bucket.commit_consume(count, now);
+        }
+    }
+
+    /// Configures or updates explicit quota limits for one `ScopeId`.
+    pub fn set_scope_limits(&mut self, scope_id: ScopeId, limits: QuotaLimits, now: MonoMillis) {
+        match self.scope_states.get_mut(&scope_id) {
+            Some(state) => state.update_limits(limits, now),
+            None => {
+                self.scope_states
+                    .insert(scope_id, QuotaRuntimeCounters::new(limits));
+            }
+        }
+    }
+
+    /// Configures or updates `<tenant>:*` aggregate quota limits shared across all subkeys of `namespace`.
+    pub fn set_tenant_aggregate_limits(
+        &mut self,
+        namespace: impl Into<String>,
+        limits: QuotaLimits,
+        now: MonoMillis,
+    ) {
+        let ns = namespace.into();
+        match self.tenant_states.get_mut(&ns) {
+            Some(state) => state.update_limits(limits, now),
+            None => {
+                self.tenant_states
+                    .insert(ns, QuotaRuntimeCounters::new(limits));
+            }
+        }
+    }
+
+    /// Synchronizes reported active-series gauge for `scope_id` (and updates `<tenant>:*` aggregate delta).
+    pub fn report_active_series(
+        &mut self,
+        scope_id: ScopeId,
+        tenant_namespace: Option<&str>,
+        active_series: u64,
+    ) {
+        let default_limits = self.default_scope_limits;
+        let entry = self
+            .scope_states
+            .entry(scope_id)
+            .or_insert_with(|| QuotaRuntimeCounters::new(default_limits));
+        let prev = entry.active_series;
+        entry.active_series = active_series;
+
+        if let Some(ns) = tenant_namespace {
+            if let Some(t_state) = self.tenant_states.get_mut(ns) {
+                if active_series >= prev {
+                    t_state.active_series =
+                        t_state.active_series.saturating_add(active_series - prev);
+                } else {
+                    t_state.active_series =
+                        t_state.active_series.saturating_sub(prev - active_series);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn active_series(&self, scope_id: ScopeId) -> u64 {
+        self.scope_states
+            .get(&scope_id)
+            .map_or(0, |s| s.active_series)
+    }
+
+    #[inline]
+    pub fn in_flight_queries(&self, scope_id: ScopeId) -> u32 {
+        self.scope_states
+            .get(&scope_id)
+            .map_or(0, |s| s.in_flight_queries)
+    }
+
+    /// Atomically checks and deducts write quotas on both `scope_id` and `<tenant>:*` (if configured).
+    ///
+    /// Transactional guarantee: if `<tenant>:*` aggregate fails, `scope_id` counters remain untouched,
+    /// and unrelated scopes/tenants are completely unaffected.
+    pub fn admit_write(
+        &mut self,
+        scope_id: ScopeId,
+        tenant_namespace: Option<&str>,
+        cost: WriteQuotaCost,
+        now: MonoMillis,
+    ) -> Result<()> {
+        let default_limits = self.default_scope_limits;
+        let scope_entry = self
+            .scope_states
+            .entry(scope_id)
+            .or_insert_with(|| QuotaRuntimeCounters::new(default_limits));
+
+        // Phase 1: Dry-run check on both ScopeId and Tenant aggregate BEFORE mutating any state.
+        scope_entry.check_write(scope_id, None, cost, now)?;
+
+        if let Some(ns) = tenant_namespace {
+            if let Some(t_state) = self.tenant_states.get(ns) {
+                t_state.check_write(scope_id, Some(ns), cost, now)?;
+            }
+        }
+
+        // Phase 2: Commit mutations atomically.
+        if let Some(scope_mut) = self.scope_states.get_mut(&scope_id) {
+            scope_mut.commit_write(cost, now);
+        }
+        if let Some(ns) = tenant_namespace {
+            if let Some(t_mut) = self.tenant_states.get_mut(ns) {
+                t_mut.commit_write(cost, now);
+            }
+        }
+        Ok(())
+    }
+
+    /// Atomically checks concurrency, series scan, and memory budgets for a single-scope or `<tenant>:*` fanout query.
+    pub fn admit_query(
+        &mut self,
+        scopes: &[ScopeId],
+        tenant_namespace: Option<&str>,
+        estimated_scanned_series: u64,
+        requested_memory_bytes: Option<usize>,
+    ) -> Result<QueryAdmissionPermit> {
+        let default_limits = self.default_scope_limits;
+        let mut dedup_scopes = scopes.to_vec();
+        dedup_scopes.sort_unstable();
+        dedup_scopes.dedup();
+
+        for &sid in &dedup_scopes {
+            self.scope_states
+                .entry(sid)
+                .or_insert_with(|| QuotaRuntimeCounters::new(default_limits));
+        }
+
+        // Determine effective memory budget (tightest cap across touched scopes & tenant aggregate).
+        let mut effective_mem_cap = self.default_scope_limits.max_query_memory_bytes;
+        let mut effective_series_cap = self.default_scope_limits.max_query_scanned_series;
+        for &sid in &dedup_scopes {
+            if let Some(st) = self.scope_states.get(&sid) {
+                effective_mem_cap = effective_mem_cap.min(st.limits.max_query_memory_bytes);
+                effective_series_cap = effective_series_cap.min(st.limits.max_query_scanned_series);
+            }
+        }
+        if let Some(ns) = tenant_namespace {
+            if let Some(t_state) = self.tenant_states.get(ns) {
+                effective_mem_cap = effective_mem_cap.min(t_state.limits.max_query_memory_bytes);
+                effective_series_cap =
+                    effective_series_cap.min(t_state.limits.max_query_scanned_series);
+            }
+        }
+
+        let target_mem = requested_memory_bytes.unwrap_or(effective_mem_cap);
+        if target_mem == 0 {
+            return Err(RouterError::InvalidQueryBudget {
+                reason: "requested query memory budget must be >= 1 byte",
+            });
+        }
+
+        // Phase 1: Validate all scopes and tenant aggregate without mutating in_flight_queries.
+        for &sid in &dedup_scopes {
+            if let Some(st) = self.scope_states.get(&sid) {
+                st.check_query(sid, None, estimated_scanned_series, target_mem)?;
+            }
+        }
+        if let Some(ns) = tenant_namespace {
+            if let Some(t_state) = self.tenant_states.get(ns) {
+                let rep_scope = dedup_scopes.first().copied().unwrap_or(ScopeId::DEFAULT);
+                t_state.check_query(rep_scope, Some(ns), estimated_scanned_series, target_mem)?;
+            }
+        }
+
+        let tracker = QueryMemoryTracker::new(target_mem.min(effective_mem_cap))?;
+
+        // Phase 2: Increment concurrency counters.
+        for &sid in &dedup_scopes {
+            if let Some(st) = self.scope_states.get_mut(&sid) {
+                st.in_flight_queries = st.in_flight_queries.saturating_add(1);
+            }
+        }
+        if let Some(ns) = tenant_namespace {
+            if let Some(t_state) = self.tenant_states.get_mut(ns) {
+                t_state.in_flight_queries = t_state.in_flight_queries.saturating_add(1);
+            }
+        }
+
+        Ok(QueryAdmissionPermit {
+            scopes: dedup_scopes,
+            tenant_namespace: tenant_namespace.map(str::to_owned),
+            memory_tracker: tracker,
+            max_scanned_series: effective_series_cap,
+        })
+    }
+
+    /// Releases concurrency slots held by `permit`.
+    pub fn release_query(&mut self, permit: QueryAdmissionPermit) {
+        for sid in permit.scopes {
+            if let Some(st) = self.scope_states.get_mut(&sid) {
+                st.in_flight_queries = st.in_flight_queries.saturating_sub(1);
+            }
+        }
+        if let Some(ns) = &permit.tenant_namespace {
+            if let Some(t_state) = self.tenant_states.get_mut(ns.as_str()) {
+                t_state.in_flight_queries = t_state.in_flight_queries.saturating_sub(1);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Weighted Deficit Round Robin (DRR) Fair Queue per ScopeId (Spec §4, V1)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct QueuedWorkItem<T> {
+    cost: u64,
+    payload: T,
+}
+
+#[derive(Clone, Debug)]
+struct PerScopeLane<T> {
+    weight: u32,
+    deficit: u64,
+    active_in_ring: bool,
+    items: VecDeque<QueuedWorkItem<T>>,
+}
+
+/// Weighted Deficit Round Robin (DRR) fair queue keyed by [`ScopeId`].
+///
+/// Guarantees work-conserving, starvation-free scheduling: a noisy `ScopeId` flooding its lane
+/// (capped at `max_depth_per_scope`) cannot delay or drop items from quiet low-cardinality `ScopeId`s.
+#[derive(Clone, Debug)]
+pub struct ScopeFairQueue<T> {
+    base_quantum: u64,
+    max_depth_per_scope: usize,
+    max_total_depth: usize,
+    total_queued: usize,
+    active_ring: VecDeque<ScopeId>,
+    lanes: HashMap<ScopeId, PerScopeLane<T>>,
+}
+
+impl<T> ScopeFairQueue<T> {
+    pub fn new(
+        base_quantum: u64,
+        max_depth_per_scope: usize,
+        max_total_depth: usize,
+    ) -> Result<Self> {
+        if base_quantum == 0 || max_depth_per_scope == 0 || max_total_depth == 0 {
+            return Err(RouterError::InvalidQueryBudget {
+                reason: "ScopeFairQueue base_quantum and max depths must be >= 1",
+            });
+        }
+        Ok(Self {
+            base_quantum,
+            max_depth_per_scope,
+            max_total_depth,
+            total_queued: 0,
+            active_ring: VecDeque::new(),
+            lanes: HashMap::new(),
+        })
+    }
+
+    /// Sets the relative weight (`>= 1`, default `1`) of `scope_id` (`quantum = base_quantum * weight`).
+    pub fn set_scope_weight(&mut self, scope_id: ScopeId, weight: u32) -> Result<()> {
+        if weight == 0 {
+            return Err(RouterError::InvalidQueryBudget {
+                reason: "scope fair-queue weight must be >= 1",
+            });
+        }
+        let lane = self.lanes.entry(scope_id).or_insert_with(|| PerScopeLane {
+            weight: 1,
+            deficit: 0,
+            active_in_ring: false,
+            items: VecDeque::new(),
+        });
+        lane.weight = weight;
+        Ok(())
+    }
+
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.total_queued
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.total_queued == 0
+    }
+
+    #[inline]
+    pub fn active_scope_count(&self) -> usize {
+        self.active_ring.len()
+    }
+
+    #[inline]
+    pub fn scope_queue_len(&self, scope_id: ScopeId) -> usize {
+        self.lanes.get(&scope_id).map_or(0, |l| l.items.len())
+    }
+
+    #[inline]
+    fn quantum_for(base_quantum: u64, weight: u32) -> u64 {
+        base_quantum.saturating_mul(u64::from(weight.max(1)))
+    }
+
+    /// Enqueues `payload` with `cost` (`>= 1`) into `scope_id`'s isolated lane.
+    ///
+    /// If `scope_id` exceeds `max_depth_per_scope`, rejects ONLY `scope_id` with [`RouterError::FairQueueFull`].
+    pub fn enqueue(&mut self, scope_id: ScopeId, cost: u64, payload: T) -> Result<()> {
+        if self.total_queued >= self.max_total_depth {
+            return Err(RouterError::FairQueueFull {
+                scope_id,
+                max_depth: self.max_total_depth,
+            });
+        }
+        let base_q = self.base_quantum;
+        let max_per_scope = self.max_depth_per_scope;
+        let lane = self.lanes.entry(scope_id).or_insert_with(|| PerScopeLane {
+            weight: 1,
+            deficit: 0,
+            active_in_ring: false,
+            items: VecDeque::new(),
+        });
+        if lane.items.len() >= max_per_scope {
+            return Err(RouterError::FairQueueFull {
+                scope_id,
+                max_depth: max_per_scope,
+            });
+        }
+
+        let normalized_cost = cost.max(1);
+        lane.items.push_back(QueuedWorkItem {
+            cost: normalized_cost,
+            payload,
+        });
+        self.total_queued += 1;
+
+        if !lane.active_in_ring {
+            lane.active_in_ring = true;
+            lane.deficit = Self::quantum_for(base_q, lane.weight);
+            self.active_ring.push_back(scope_id);
+        }
+        Ok(())
+    }
+
+    /// Pops the next work item `(ScopeId, payload, cost)` in weighted Deficit Round Robin order.
+    pub fn dequeue(&mut self) -> Option<(ScopeId, T, u64)> {
+        if self.total_queued == 0 {
+            return None;
+        }
+
+        loop {
+            let ring_len = self.active_ring.len();
+            if ring_len == 0 {
+                return None;
+            }
+
+            // Try one full pass over the active ring.
+            for _ in 0..ring_len {
+                let scope_id = self.active_ring.pop_front()?;
+                let Some(lane) = self.lanes.get_mut(&scope_id) else {
+                    continue;
+                };
+                let Some(front_cost) = lane.items.front().map(|it| it.cost) else {
+                    lane.deficit = 0;
+                    lane.active_in_ring = false;
+                    continue;
+                };
+
+                if front_cost <= lane.deficit {
+                    let item = lane.items.pop_front()?;
+                    self.total_queued -= 1;
+                    lane.deficit -= item.cost;
+
+                    if lane.items.is_empty() {
+                        lane.deficit = 0;
+                        lane.active_in_ring = false;
+                    } else if lane
+                        .items
+                        .front()
+                        .is_some_and(|next| next.cost <= lane.deficit)
+                    {
+                        // Remaining deficit still suffices inside the current weighted quantum: keep at front.
+                        self.active_ring.push_front(scope_id);
+                    } else {
+                        // Quantum exhausted for this round: grant next round's quantum and rotate to back!
+                        lane.deficit = lane
+                            .deficit
+                            .saturating_add(Self::quantum_for(self.base_quantum, lane.weight));
+                        self.active_ring.push_back(scope_id);
+                    }
+                    return Some((scope_id, item.payload, item.cost));
+                }
+
+                // Insufficient deficit on this visit: add one quantum and rotate to back.
+                lane.deficit = lane
+                    .deficit
+                    .saturating_add(Self::quantum_for(self.base_quantum, lane.weight));
+                self.active_ring.push_back(scope_id);
+            }
+
+            // O(active_scopes) fast-forward when every active front item exceeds 1 quantum (oversized batch):
+            // computes exact minimum full rounds required so `dequeue` never loops O(cost / quantum) times.
+            let mut min_extra_rounds: Option<u64> = None;
+            for &sid in &self.active_ring {
+                if let Some(lane) = self.lanes.get(&sid) {
+                    if let Some(front) = lane.items.front() {
+                        if front.cost <= lane.deficit {
+                            min_extra_rounds = Some(0);
+                            break;
+                        }
+                        let shortfall = front.cost - lane.deficit;
+                        let q = Self::quantum_for(self.base_quantum, lane.weight);
+                        let rounds = shortfall.div_ceil(q);
+                        min_extra_rounds =
+                            Some(min_extra_rounds.map_or(rounds, |cur| cur.min(rounds)));
+                    }
+                }
+            }
+            if let Some(extra) = min_extra_rounds.filter(|&r| r > 0) {
+                for &sid in &self.active_ring {
+                    if let Some(lane) = self.lanes.get_mut(&sid) {
+                        let add =
+                            Self::quantum_for(self.base_quantum, lane.weight).saturating_mul(extra);
+                        lane.deficit = lane.deficit.saturating_add(add);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_memory_tracker_tracks_peak_and_blocks_overflow() {
+        let mut tracker = QueryMemoryTracker::new(1024).expect("tracker");
+        tracker.try_reserve(600).expect("600");
+        tracker.try_reserve(400).expect("1000");
+        assert_eq!(tracker.used_bytes(), 1000);
+        assert_eq!(tracker.peak_bytes(), 1000);
+
+        tracker.release(700);
+        assert_eq!(tracker.used_bytes(), 300);
+        assert_eq!(tracker.peak_bytes(), 1000);
+
+        assert!(tracker.try_reserve(725).is_err());
+        assert!(tracker.try_reserve(usize::MAX).is_err());
+        tracker.try_reserve(724).expect("exact 1024");
+        assert_eq!(tracker.peak_bytes(), 1024);
+    }
+
+    #[test]
+    fn report_active_series_synchronizes_tenant_aggregate_up_and_down() {
+        let mut enforcer = QuotaEnforcer::new(QuotaLimits::default());
+        let cap = QuotaLimits {
+            max_active_series: 500,
+            ..QuotaLimits::default()
+        };
+        enforcer.set_tenant_aggregate_limits("acme", cap, MonoMillis(0));
+
+        enforcer.report_active_series(ScopeId(10), Some("acme"), 300);
+        enforcer.report_active_series(ScopeId(11), Some("acme"), 180);
+        // Total = 480 -> adding 30 new series fails 500 cap
+        assert!(enforcer
+            .admit_write(
+                ScopeId(10),
+                Some("acme"),
+                WriteQuotaCost {
+                    new_series: 30,
+                    samples: 1,
+                    bytes: 10,
+                },
+                MonoMillis(100),
+            )
+            .is_err());
+
+        // Head generational eviction drops ScopeId(10) from 300 down to 100 -> total = 280 -> 30 new series succeeds!
+        enforcer.report_active_series(ScopeId(10), Some("acme"), 100);
+        enforcer
+            .admit_write(
+                ScopeId(10),
+                Some("acme"),
+                WriteQuotaCost {
+                    new_series: 30,
+                    samples: 1,
+                    bytes: 10,
+                },
+                MonoMillis(100),
+            )
+            .expect("eviction freed quota");
+    }
+
+    #[test]
+    fn drr_fair_queue_serves_small_cost_tenant_ahead_of_heavy_cost_batches() {
+        let mut fq: ScopeFairQueue<&'static str> = ScopeFairQueue::new(100, 16, 64).expect("fq");
+        let heavy = ScopeId(50);
+        let light = ScopeId(51);
+
+        // Heavy enqueues two 300-cost batches; Light enqueues three 50-cost batches
+        fq.enqueue(heavy, 300, "heavy-1").expect("h1");
+        fq.enqueue(heavy, 300, "heavy-2").expect("h2");
+        fq.enqueue(light, 50, "light-1").expect("l1");
+        fq.enqueue(light, 50, "light-2").expect("l2");
+        fq.enqueue(light, 50, "light-3").expect("l3");
+
+        // Light's 50-cost items fit within the initial 100 quantum immediately without waiting for Heavy!
+        let first = fq.dequeue().expect("1");
+        let second = fq.dequeue().expect("2");
+        assert_eq!(first.0, light);
+        assert_eq!(second.0, light);
+
+        let mut remaining = 2;
+        while fq.dequeue().is_some() {
+            remaining += 1;
+        }
+        assert_eq!(remaining, 5);
+    }
+}

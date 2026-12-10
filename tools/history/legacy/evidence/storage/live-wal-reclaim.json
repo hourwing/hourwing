@@ -1,0 +1,110 @@
+{
+  "archived_input_sha256": [],
+  "baseline": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+  "baseline_source": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "engine/crates/hourwing-engine/src/wal.rs",
+    "sha256": "f33a16de570cd2adda58c58496f82d5bb08ed9a3aeadccedd63dc3cf5ac155d3",
+    "symbol": "rotate"
+  },
+  "baseline_test": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "engine/crates/hourwing-engine/src/wal/tests.rs",
+    "sha256": "57379e4158f1681bbb37f8bd7b4dc8c3e425eb6bed22f8e9c76b46ec6b71d7d7",
+    "symbol": "checkpoint_rotation_keeps_live_suffix_and_accepts_new_writes"
+  },
+  "boundary": "完整切点、部分切点、重复切点的段状态记录。原生回放另列。",
+  "category": "已修",
+  "check_sha256": "9e1c8bacba6ab7053115e906640bf6383849fa85ee823039e768a9f369d2d07b",
+  "historical_test_evidence": {
+    "input_sha256": [
+      "886c1a96953508dad2b476d6f7797d7d96123019b25b8eb889489f449e7377ff",
+      "e9de3642edf75dcfaff4e758bb35c1b6331fed2e6f99c7dd2c4a77ff138a9038",
+      "f042e8d536e12a7d0f8da5efb317abb00df313328d0952c23bc651adc3628454"
+    ],
+    "passed_names": [
+      "wal::tests::checkpoint_rotation_keeps_live_suffix_and_accepts_new_writes"
+    ],
+    "source_commit": "5ac38f42db1fa9c2a49ea8b6a01cf575054b45db"
+  },
+  "id": "live-WAL-reclaim",
+  "key": "live-wal-reclaim",
+  "ledger_sha256": "fb758cd7cedc52192c0e6f675ba1a5a9a021602239235bca7dd5ed5d977879f4",
+  "level": "synthetic-record",
+  "negative_control": "在记录中拒绝一次完整覆盖段的合法回收。",
+  "original_receipt_sha256": "136dd2e20c079c0d120251b262419594627fc2917b846fc704811d5696fac4aa",
+  "original_test": {
+    "commit": "a7f6f029802e89052edfb856ec735b3ef8f41e49",
+    "path": "engine/crates/hourwing-engine/src/wal/tests.rs",
+    "sha256": "043d0702de218bb00d8ca8ae700cc0b7af92eb71b18331721a0e62f788ef8d21",
+    "symbol": "checkpoint_rotation_keeps_live_suffix_and_accepts_new_writes"
+  },
+  "phases": {
+    "clean": {
+      "actual": [
+        0,
+        1,
+        0
+      ],
+      "assertion": "one_rotation_at_exact_cut",
+      "exit": 0,
+      "expected": [
+        0,
+        1,
+        0
+      ],
+      "metrics": {
+        "retained_first": [
+          6
+        ]
+      }
+    },
+    "negative": {
+      "actual": [
+        0,
+        0,
+        0
+      ],
+      "assertion": "one_rotation_at_exact_cut",
+      "exit": 1,
+      "expected": [
+        0,
+        1,
+        0
+      ],
+      "metrics": {
+        "retained_first": [
+          6
+        ]
+      }
+    },
+    "restored": {
+      "actual": [
+        0,
+        1,
+        0
+      ],
+      "assertion": "one_rotation_at_exact_cut",
+      "exit": 0,
+      "expected": [
+        0,
+        1,
+        0
+      ],
+      "metrics": {
+        "retained_first": [
+          6
+        ]
+      }
+    }
+  },
+  "property": "运行中已完整 checkpoint 的 WAL 未回收",
+  "row": 106,
+  "runner_sha256": "51c081e7aafe7fddd0b510c748074a902049488b3059cdcd37ef587c2e378d00",
+  "source": {
+    "commit": "a7f6f029802e89052edfb856ec735b3ef8f41e49",
+    "path": "engine/crates/hourwing-engine/src/wal.rs",
+    "sha256": "436ccb8714af6a981d9b8b72fcbe7275955d29da5442b6e11cbe8ba1c0c9cbf2",
+    "symbol": "rotate"
+  }
+}

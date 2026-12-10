@@ -1,0 +1,34 @@
+{
+  "commit": "548d83220f121f3009ae2f230a28e0cc7d9b4c2e",
+  "ci": 46922057937,
+  "identical_v2_fields": [
+    "acked_samples",
+    "attempted_samples",
+    "criterion",
+    "effective_ops",
+    "failures",
+    "gate",
+    "harness_errors",
+    "invariant_violations",
+    "max_disk_bytes",
+    "max_disk_inodes",
+    "noop_ops",
+    "ops",
+    "passed",
+    "profile",
+    "rejected_ops",
+    "seed_start",
+    "seeds",
+    "steps_per_seed"
+  ],
+  "mac_elapsed_seconds": 308.847498625,
+  "linux_elapsed_seconds": 298.507660955,
+  "mac_v2_sha256": "e038d5dd928b314742ee8d840aa2fe6f2f3e0c0c931e5b3856e5e99abc13ad29",
+  "linux_v2_sha256": "c84f46105a0f1fa15df135ff986211fb42ce37909abba7594e9c45e393fb59ce",
+  "ci_v1_compatibility": {
+    "seeds": 32,
+    "matching_fields": 11,
+    "canonical_sha256": "83d5b21787ef5efb70c4b6b84a9ed64b0aa2b3d3f64f0bf78c128c4f1b33f71f"
+  },
+  "watch_log_sha256": "23b632fc63df85f578f79d78bf9db294749749dfda1edd6e0f0c438023dd610e"
+}

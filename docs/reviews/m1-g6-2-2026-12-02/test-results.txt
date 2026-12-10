@@ -1,0 +1,139 @@
+受审提交的 tools/check.sh：617 项通过，0 项失败，6 项忽略。
+审查分支 tools/check.sh 中新增目标的原始输出
+running 12 tests
+test source_reclaim_needs_target_coverage_through_cutover ... FAILED
+test retry_on_second_successor_before_backfill ... ok
+test stale_router_cannot_ack_after_raft_commit_before_fences_arrive ... FAILED
+test failover_cannot_promote_a_node_without_a_replica ... FAILED
+test rejected_bootstrap_preserves_catalog ... FAILED
+test retry_cannot_ack_a_primary_only_wal_record ... FAILED
+test a_second_promotion_cannot_reset_an_allocated_epoch ... FAILED
+test stale_router_cannot_ack_after_storage_cutover_or_failover ... ok
+test http_gap_with_a_healthy_donor_returns_complete_data_or_an_error ... FAILED
+test planned_cutover_observes_silence_after_a_control_plane_election ... FAILED
+test http_read_after_raft_election_preserves_the_last_acked_sample ... FAILED
+test isolated_raft_voter_cannot_apply_even_with_recent_quorum_contact ... ok
+
+failures:
+
+---- source_reclaim_needs_target_coverage_through_cutover stdout ----
+
+thread 'source_reclaim_needs_target_coverage_through_cutover' panicked at crates/hourwing-cluster/tests/g6_review_regressions.rs:188:5:
+cut=1 target=0, reclaim=Ok(()), source_present=false, checker=Ok(())
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- stale_router_cannot_ack_after_raft_commit_before_fences_arrive stdout ----
+
+thread 'stale_router_cannot_ack_after_raft_commit_before_fences_arrive' panicked at crates/hourwing-cluster/tests/g6_review_regressions.rs:501:9:
+assertion `left == right` failed: a write issued after Raft committed epoch 2 was acknowledged by the previous pair: [(ScopeGroupId(0), TabletId(1), SubBatchReceipt { epoch: Epoch(1), tablet_seq: TabletSeq(2) }, false)]
+  left: Epoch(1)
+ right: Epoch(2)
+
+---- failover_cannot_promote_a_node_without_a_replica stdout ----
+
+thread 'failover_cannot_promote_a_node_without_a_replica' panicked at crates/hourwing-cluster/tests/g6_review_regressions.rs:250:5:
+new primary has never hosted this tablet: Ok((Epoch(2), 3))
+
+---- rejected_bootstrap_preserves_catalog stdout ----
+
+thread 'rejected_bootstrap_preserves_catalog' panicked at crates/hourwing-cluster/tests/g6_review_regressions.rs:212:5:
+assertion `left == right` failed
+  left: (2, 2, {1: true, 2: true, 3: true, 4: true})
+ right: (2, 1, {1: true, 2: true, 3: true})
+
+---- retry_cannot_ack_a_primary_only_wal_record stdout ----
+
+thread 'retry_cannot_ack_a_primary_only_wal_record' panicked at crates/hourwing-cluster/tests/g6_review_regressions.rs:87:5:
+secondary still offline, committed=0, retry=Ok(ClusterWriteReceipt { scope_id: ScopeId(2), node_rpcs_sent: 1, tablet_commits: [(ScopeGroupId(0), TabletId(1), SubBatchReceipt { epoch: Epoch(1), tablet_seq: TabletSeq(1) }, true)] }), checker=Ok(())
+
+---- a_second_promotion_cannot_reset_an_allocated_epoch stdout ----
+
+thread 'a_second_promotion_cannot_reset_an_allocated_epoch' panicked at crates/hourwing-cluster/tests/g6_review_regressions.rs:286:5:
+previous epoch 2, now 1, promotion=Ok(7)
+
+---- http_gap_with_a_healthy_donor_returns_complete_data_or_an_error stdout ----
+
+thread 'http_gap_with_a_healthy_donor_returns_complete_data_or_an_error' panicked at crates/hourwing-cluster/tests/g6_review_regressions.rs:463:5:
+the healthy donor holds 42, before={"data":{"result":[{"metric":{"__name__":"review_metric"},"value":[1,"42"]}],"resultType":"vector"},"status":"success"}, after=200 OK {"data":{"result":[],"resultType":"vector"},"status":"success"}
+
+---- planned_cutover_observes_silence_after_a_control_plane_election stdout ----
+
+thread 'planned_cutover_observes_silence_after_a_control_plane_election' panicked at crates/hourwing-cluster/tests/g6_review_regressions.rs:131:5:
+silence=9181818182ns, old lease=true, cutover=Ok((Epoch(2), 4)), catalog primary lease=true
+
+---- http_read_after_raft_election_preserves_the_last_acked_sample stdout ----
+
+thread 'http_read_after_raft_election_preserves_the_last_acked_sample' panicked at crates/hourwing-cluster/tests/g6_review_regressions.rs:377:5:
+before={"data":{"result":[{"metric":{"__name__":"review_metric"},"value":[1,"42"]}],"resultType":"vector"},"status":"success"}, after=200 OK {"data":{"result":[],"resultType":"vector"},"status":"success"}
+
+
+failures:
+    a_second_promotion_cannot_reset_an_allocated_epoch
+    failover_cannot_promote_a_node_without_a_replica
+    http_gap_with_a_healthy_donor_returns_complete_data_or_an_error
+    http_read_after_raft_election_preserves_the_last_acked_sample
+    planned_cutover_observes_silence_after_a_control_plane_election
+    rejected_bootstrap_preserves_catalog
+    retry_cannot_ack_a_primary_only_wal_record
+    source_reclaim_needs_target_coverage_through_cutover
+    stale_router_cannot_ack_after_raft_commit_before_fences_arrive
+
+test result: FAILED. 3 passed; 9 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.03s
+
+突变 5 下新增定向用例的原始输出
+running 1 test
+thread 'retry_on_second_successor_before_backfill' panicked at crates/hourwing-cluster/tests/g6_review_regressions.rs:305:5:
+assertion `left == right` failed
+  left: (SubBatchReceipt { epoch: Epoch(3), tablet_seq: TabletSeq(2) }, false)
+ right: (SubBatchReceipt { epoch: Epoch(1), tablet_seq: TabletSeq(1) }, true)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test retry_on_second_successor_before_backfill ... FAILED
+
+failures:
+
+failures:
+    retry_on_second_successor_before_backfill
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.03s
+
+各突变仅运行既有测试时，三个目标按实际执行顺序的 Cargo 汇总（HTTP / 种子矩阵 / openraft 与迁移）
+
+M1
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.33s
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 18.12s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.53s
+
+M2
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.35s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 18.79s
+test result: FAILED. 6 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.46s
+
+M3
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.37s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 19.78s
+test result: FAILED. 6 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.53s
+
+M4
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.42s
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.75s
+test result: FAILED. 4 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.38s
+
+M5
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.99s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 283.28s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.36s
+
+M6
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.28s
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 18.89s
+test result: FAILED. 5 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.47s
+
+M7
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.10s
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 14.88s
+test result: FAILED. 6 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s
+
+M8
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.44s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 19.40s
+test result: FAILED. 6 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.33s

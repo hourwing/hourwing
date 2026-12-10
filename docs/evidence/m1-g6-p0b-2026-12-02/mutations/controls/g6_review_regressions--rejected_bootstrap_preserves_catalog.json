@@ -1,0 +1,19 @@
+{
+  "duration_s": 0.102,
+  "exit": 0,
+  "ledger_readback": null,
+  "matched_excerpt": null,
+  "named_result": "ok",
+  "outcome": "green",
+  "panic_at_expected_assertion": false,
+  "ran_one": true,
+  "rebuilt_expected": null,
+  "safe_lines": [
+    "running 1 test(s)",
+    "test rejected_bootstrap_preserves_catalog ... ok"
+  ],
+  "stream_bytes": 190907,
+  "stream_sha256": "11d116447ae31ddf91b3753b256e7c0dc507d444e358e3af845539d717ea3309",
+  "target": "g6_review_regressions",
+  "test": "rejected_bootstrap_preserves_catalog"
+}

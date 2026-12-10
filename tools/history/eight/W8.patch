@@ -1,0 +1,7 @@
+--- a/engine/crates/hourwing-engine/src/wal.rs
++++ b/engine/crates/hourwing-engine/src/wal.rs
+@@ -289,3 +289,3 @@
+         };
+-        if end > u64::MAX / 2 {
++        if end >= u64::MAX / 2 {
+             return Err(Error::corrupt("WAL LSN space exhausted"));

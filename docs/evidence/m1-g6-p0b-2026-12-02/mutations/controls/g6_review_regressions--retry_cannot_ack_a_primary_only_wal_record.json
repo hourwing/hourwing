@@ -1,0 +1,19 @@
+{
+  "duration_s": 0.108,
+  "exit": 0,
+  "ledger_readback": null,
+  "matched_excerpt": null,
+  "named_result": "ok",
+  "outcome": "green",
+  "panic_at_expected_assertion": false,
+  "ran_one": true,
+  "rebuilt_expected": null,
+  "safe_lines": [
+    "running 1 test(s)",
+    "test retry_cannot_ack_a_primary_only_wal_record ... ok"
+  ],
+  "stream_bytes": 190913,
+  "stream_sha256": "b30c913e05f0e2c4aa0d0c3125c34f760815d92e39938cfac49ed015018d2203",
+  "target": "g6_review_regressions",
+  "test": "retry_cannot_ack_a_primary_only_wal_record"
+}

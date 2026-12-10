@@ -1,0 +1,2067 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::*;
+use parking_lot::Condvar;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::{mpsc, OnceLock, Weak};
+
+const QUEUE_DEPTH: usize = 64;
+const QUEUE_BYTES: usize = 192 << 20;
+const GROUP_BYTES: usize = 8 << 20;
+const GROUP_REQUESTS: usize = 32;
+const COLD_GROUP_BYTES: usize = 2 << 20;
+const COLD_GROUP_REQUESTS: usize = 8;
+const COLLECT_FOR: Duration = Duration::from_micros(800);
+const PRIMARY_WORKERS: usize = 4;
+pub(super) const QUEUE_WAIT: Duration = Duration::from_secs(8);
+
+type WriteReply = Result<Vec<TicketLease>, ClusterHttpError>;
+type ReplicaBatches = BTreeMap<NodeId, BTreeMap<(TabletId, TabletSeq), ReplicateWrite>>;
+type TabletFailures = BTreeMap<TabletId, ClusterHttpError>;
+
+struct WriteQueueState {
+    pending: VecDeque<QueuedWrite>,
+    active_tablets: BTreeSet<TabletId>,
+    collecting: usize,
+    closed: bool,
+}
+
+struct WriteQueue {
+    state: Mutex<WriteQueueState>,
+    idle_ready: Condvar,
+    collect_ready: Condvar,
+}
+
+impl WriteQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(WriteQueueState {
+                pending: VecDeque::new(),
+                active_tablets: BTreeSet::new(),
+                collecting: 0,
+                closed: false,
+            }),
+            idle_ready: Condvar::new(),
+            collect_ready: Condvar::new(),
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock();
+        state.closed = true;
+        self.idle_ready.notify_all();
+        self.collect_ready.notify_all();
+    }
+}
+
+struct ActiveTabletsGuard {
+    queue: Arc<WriteQueue>,
+    tablets: BTreeSet<TabletId>,
+}
+
+impl Drop for ActiveTabletsGuard {
+    fn drop(&mut self) {
+        let mut state = self.queue.state.lock();
+        for tid in &self.tablets {
+            state.active_tablets.remove(tid);
+        }
+        if state.collecting > 0 {
+            self.queue.collect_ready.notify_all();
+        }
+        self.queue.idle_ready.notify_all();
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PrimaryWrites {
+    queue: OnceLock<Arc<WriteQueue>>,
+    bytes: Arc<AtomicUsize>,
+    groups: AtomicU64,
+    requests: AtomicU64,
+    /// Worker groups with at least two nonexpired requests. This count
+    /// does not measure whether fresh frames reached the primary WAL.
+    multi_job_groups: AtomicU64,
+    wal_groups: AtomicU64,
+    replica_calls: AtomicU64,
+    commit_groups: AtomicU64,
+    /// Shrinks group batch limits while new series definitions are being cold-allocated.
+    cold_mode: Arc<AtomicBool>,
+}
+
+impl Drop for PrimaryWrites {
+    fn drop(&mut self) {
+        if let Some(queue) = self.queue.get() {
+            queue.close();
+        }
+    }
+}
+
+struct WriteCredit {
+    bytes: Arc<AtomicUsize>,
+    amount: usize,
+}
+
+impl Drop for WriteCredit {
+    fn drop(&mut self) {
+        self.bytes.fetch_sub(self.amount, Ordering::Relaxed);
+    }
+}
+
+struct QueuedWrite {
+    subs: Vec<RoutedTabletWrite>,
+    tablets: Vec<TabletId>,
+    reply: WriteResponder,
+    queued_at: Instant,
+    start_by: Instant,
+    credit: WriteCredit,
+}
+
+fn collect_sorted_tablets(subs: &[RoutedTabletWrite]) -> Vec<TabletId> {
+    let mut tablets: Vec<TabletId> = subs.iter().map(|s| s.tablet_id).collect();
+    tablets.sort_unstable();
+    tablets.dedup();
+    tablets
+}
+
+fn has_overlap_set(tablets: &[TabletId], set: &BTreeSet<TabletId>) -> bool {
+    tablets.iter().any(|tid| set.contains(tid))
+}
+
+fn add_to_set(tablets: &[TabletId], set: &mut BTreeSet<TabletId>) {
+    for &tid in tablets {
+        set.insert(tid);
+    }
+}
+
+pub(super) enum WriteResponder {
+    Local(mpsc::SyncSender<WriteReply>),
+    Peer(tokio::sync::oneshot::Sender<WriteReply>),
+}
+
+impl WriteResponder {
+    fn is_closed(&self) -> bool {
+        matches!(self, Self::Peer(reply) if reply.is_closed())
+    }
+
+    fn send(self, result: WriteReply) {
+        match self {
+            Self::Local(reply) => {
+                let _ = reply.send(result);
+            }
+            Self::Peer(reply) => {
+                let _ = reply.send(result);
+            }
+        }
+    }
+}
+
+pub(super) fn reply_unavailable() -> ClusterHttpError {
+    ClusterHttpError::unavailable("primary write result unavailable; retry the original request")
+}
+
+// Approximate retained request memory, including histogram vectors and packed labels.
+fn request_cost(subs: &[RoutedTabletWrite]) -> usize {
+    let mut bytes = subs.len().saturating_mul(512);
+    for sub in subs {
+        bytes = bytes.saturating_add(sub.label_arena.len());
+        for series in &sub.series {
+            bytes = bytes.saturating_add(64);
+            for sample in series.samples.iter() {
+                bytes = bytes.saturating_add(64usize.saturating_mul(sample_weight(&sample.value)));
+            }
+        }
+    }
+    bytes.max(1)
+}
+
+impl PrimaryWrites {
+    pub(super) fn start(&self, runtime: &Arc<ClusterRuntime>) -> Result<(), String> {
+        let queue = Arc::new(WriteQueue::new());
+        if self.queue.set(Arc::clone(&queue)).is_err() {
+            return Err("primary write worker already started".into());
+        }
+        for idx in 0..PRIMARY_WORKERS {
+            let weak = Arc::downgrade(runtime);
+            let worker_queue = Arc::clone(&queue);
+            let cold_mode = Arc::clone(&self.cold_mode);
+            std::thread::Builder::new()
+                .name(format!("hourwing-primary-write-{idx}"))
+                .spawn(move || Self::work(weak, worker_queue, cold_mode))
+                .map_err(|err| format!("start primary write worker {idx}: {err}"))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn submit(&self, subs: Vec<RoutedTabletWrite>) -> WriteReply {
+        let (reply, answer) = mpsc::sync_channel(1);
+        let deadline = Instant::now() + peer_rpc::PRIMARY_REPLY_WAIT;
+        self.enqueue(subs, WriteResponder::Local(reply), deadline)?;
+        answer
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| reply_unavailable())?
+    }
+
+    pub(super) fn enqueue(
+        &self,
+        subs: Vec<RoutedTabletWrite>,
+        reply: WriteResponder,
+        deadline: Instant,
+    ) -> Result<(), ClusterHttpError> {
+        let queue = self
+            .queue
+            .get()
+            .ok_or_else(|| ClusterHttpError::unavailable("primary write worker unavailable"))?;
+        let bytes = request_cost(&subs);
+        // Preserve the existing single-request limits even when its estimated
+        // retained memory exceeds the normal queue budget. It runs alone.
+        let amount = bytes.min(QUEUE_BYTES);
+        self.bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |pending| {
+                (amount <= QUEUE_BYTES - pending).then_some(pending + amount)
+            })
+            .map_err(|_| ClusterHttpError::unavailable("primary write queue memory limit"))?;
+        let credit = WriteCredit {
+            bytes: self.bytes.clone(),
+            amount,
+        };
+        let queued_at = Instant::now();
+        if queued_at >= deadline || reply.is_closed() {
+            return Err(reply_unavailable());
+        }
+        let tablets = collect_sorted_tablets(&subs);
+        let mut state = queue.state.lock();
+        if state.closed {
+            return Err(ClusterHttpError::unavailable(
+                "primary write worker unavailable",
+            ));
+        }
+        if state.pending.len() >= QUEUE_DEPTH {
+            return Err(ClusterHttpError::unavailable("primary write queue full"));
+        }
+        state.pending.push_back(QueuedWrite {
+            subs,
+            tablets,
+            reply,
+            queued_at,
+            start_by: (queued_at + QUEUE_WAIT).min(deadline),
+            credit,
+        });
+        if state.collecting > 0 {
+            queue.collect_ready.notify_one();
+        } else {
+            queue.idle_ready.notify_one();
+        }
+        Ok(())
+    }
+
+    /// Claims one conflict-free group of requests whose tablets are disjoint from all currently
+    /// executing workers and from any earlier blocked request in FIFO order.
+    ///
+    /// Uses hybrid coalescing:
+    /// - Requests arriving within `COLLECT_FOR` while a worker is collecting coalesce into one
+    ///   group (even across disjoint tablets) so simultaneous multi-tenant arrivals share a
+    ///   single WAL `fsync`, commit `fsync`, and parallel per-peer `REPLICATE` fanout.
+    /// - Requests arriving while an earlier group is already mid-flight immediately wake an idle
+    ///   worker if their tablets are disjoint from `active_tablets`, avoiding head-of-line queue
+    ///   wait behind another tenant's in-flight write.
+    fn take_group(
+        queue: &Arc<WriteQueue>,
+        cold_mode: &AtomicBool,
+    ) -> Option<(Vec<QueuedWrite>, ActiveTabletsGuard)> {
+        let is_cold = cold_mode.load(Ordering::Relaxed);
+        let max_requests = if is_cold {
+            COLD_GROUP_REQUESTS
+        } else {
+            GROUP_REQUESTS
+        };
+        let max_bytes = if is_cold {
+            COLD_GROUP_BYTES
+        } else {
+            GROUP_BYTES
+        };
+
+        let mut expired = Vec::new();
+        let (mut requests, mut claimed, mut amount) = {
+            let mut state = queue.state.lock();
+            loop {
+                let now = Instant::now();
+                let mut blocked = BTreeSet::new();
+                let mut chosen_idx = None;
+                let mut idx = 0usize;
+                while idx < state.pending.len() {
+                    if state.pending[idx].reply.is_closed() {
+                        state.pending.remove(idx);
+                        continue;
+                    }
+                    if now >= state.pending[idx].start_by {
+                        if let Some(item) = state.pending.remove(idx) {
+                            expired.push(item);
+                        }
+                        continue;
+                    }
+                    let tablets = &state.pending[idx].tablets;
+                    if !has_overlap_set(tablets, &state.active_tablets)
+                        && !has_overlap_set(tablets, &blocked)
+                    {
+                        chosen_idx = Some(idx);
+                        break;
+                    }
+                    add_to_set(tablets, &mut blocked);
+                    idx += 1;
+                }
+                if let Some(pick) = chosen_idx {
+                    if let Some(first) = state.pending.remove(pick) {
+                        let mut claimed = BTreeSet::new();
+                        add_to_set(&first.tablets, &mut claimed);
+                        add_to_set(&first.tablets, &mut state.active_tablets);
+                        state.collecting += 1;
+                        let amount = first.credit.amount;
+                        break (vec![first], claimed, amount);
+                    }
+                }
+                if state.closed {
+                    drop(state);
+                    for item in expired {
+                        item.reply.send(Err(ClusterHttpError::unavailable(
+                            "primary write expired in the queue",
+                        )));
+                    }
+                    return None;
+                }
+                queue.idle_ready.wait(&mut state);
+            }
+        };
+
+        for item in expired {
+            item.reply.send(Err(ClusterHttpError::unavailable(
+                "primary write expired in the queue",
+            )));
+        }
+
+        // Guard ensures `claimed` is always released back to `active_tablets` even on early exit.
+        let mut guard = ActiveTabletsGuard {
+            queue: Arc::clone(queue),
+            tablets: claimed.clone(),
+        };
+
+        // Coalesce additional conflict-free queued requests during the brief COLLECT_FOR window.
+        let until = Instant::now() + COLLECT_FOR;
+        let mut coalesced_expired = Vec::new();
+        {
+            let mut state = queue.state.lock();
+            loop {
+                let now = Instant::now();
+                let mut blocked = BTreeSet::new();
+                let mut saw_oversized_runnable = false;
+                let mut idx = 0usize;
+                while idx < state.pending.len()
+                    && requests.len() < max_requests
+                    && amount < max_bytes
+                {
+                    if state.pending[idx].reply.is_closed() {
+                        state.pending.remove(idx);
+                        continue;
+                    }
+                    if now >= state.pending[idx].start_by {
+                        if let Some(item) = state.pending.remove(idx) {
+                            coalesced_expired.push(item);
+                        }
+                        continue;
+                    }
+                    let tablets = &state.pending[idx].tablets;
+                    let conflict = tablets.iter().any(|tid| {
+                        blocked.contains(tid)
+                            || (!claimed.contains(tid) && state.active_tablets.contains(tid))
+                    });
+                    if conflict {
+                        add_to_set(tablets, &mut blocked);
+                        idx += 1;
+                        continue;
+                    }
+                    if state.pending[idx].credit.amount > max_bytes.saturating_sub(amount) {
+                        if !has_overlap_set(tablets, &claimed) {
+                            saw_oversized_runnable = true;
+                        }
+                        add_to_set(tablets, &mut blocked);
+                        idx += 1;
+                        continue;
+                    }
+                    if let Some(write) = state.pending.remove(idx) {
+                        add_to_set(&write.tablets, &mut claimed);
+                        add_to_set(&write.tablets, &mut guard.tablets);
+                        add_to_set(&write.tablets, &mut state.active_tablets);
+                        amount += write.credit.amount;
+                        requests.push(write);
+                    }
+                }
+                if saw_oversized_runnable {
+                    queue.idle_ready.notify_one();
+                }
+                if requests.len() >= max_requests || amount >= max_bytes || state.closed {
+                    break;
+                }
+                if queue
+                    .collect_ready
+                    .wait_until(&mut state, until)
+                    .timed_out()
+                {
+                    break;
+                }
+            }
+            state.collecting = state.collecting.saturating_sub(1);
+            if !state.pending.is_empty() && state.collecting == 0 {
+                queue.idle_ready.notify_one();
+            }
+        }
+
+        for item in coalesced_expired {
+            item.reply.send(Err(ClusterHttpError::unavailable(
+                "primary write expired in the queue",
+            )));
+        }
+
+        Some((requests, guard))
+    }
+
+    fn work(runtime: Weak<ClusterRuntime>, queue: Arc<WriteQueue>, cold_mode: Arc<AtomicBool>) {
+        // Never hold a strong `Arc<ClusterRuntime>` while sleeping in `take_group`, otherwise
+        // `ClusterRuntime` cannot drop and call `PrimaryWrites::drop` to close the queue.
+        while let Some((requests, _active_guard)) = Self::take_group(&queue, &cold_mode) {
+            let Some(runtime_ref) = runtime.upgrade() else {
+                return;
+            };
+            let mut work = Vec::with_capacity(requests.len());
+            let mut responders = Vec::with_capacity(requests.len());
+            for request in requests {
+                let now = Instant::now();
+                if request.reply.is_closed() {
+                    continue;
+                }
+                if now >= request.start_by {
+                    request.reply.send(Err(ClusterHttpError::unavailable(
+                        "primary write expired in the queue",
+                    )));
+                } else {
+                    work.push(request.subs);
+                    responders.push((request.reply, request.credit, request.queued_at));
+                }
+            }
+            if work.is_empty() {
+                continue;
+            }
+            match runtime_ref.run_primary_group(work) {
+                Ok((results, lease_anchor, had_new_series)) => {
+                    if let Some(product) = &runtime_ref.product {
+                        product
+                            .writes
+                            .cold_mode
+                            .store(had_new_series, Ordering::Relaxed);
+                    }
+                    for ((reply, _credit, queued_at), mut result) in
+                        responders.into_iter().zip(results)
+                    {
+                        if let Ok(leases) = &mut result {
+                            // Include both queue wait and group execution elapsed before
+                            // `ticket_lease` sampled `remaining_ns`, without ever exceeding
+                            // actual primary-side elapsed time.
+                            let elapsed_ns =
+                                lease_anchor.saturating_duration_since(queued_at).as_nanos() as u64;
+                            for lease in leases {
+                                lease.queued_ns = elapsed_ns;
+                            }
+                        }
+                        reply.send(result);
+                    }
+                }
+                Err(error) => {
+                    for (reply, _credit, _) in responders {
+                        reply.send(Err(error.clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn status(&self) -> serde_json::Value {
+        json!({
+            "groups": self.groups.load(Ordering::Relaxed),
+            "requests": self.requests.load(Ordering::Relaxed),
+            "multi_job_groups": self.multi_job_groups.load(Ordering::Relaxed),
+            "primary_wal_groups": self.wal_groups.load(Ordering::Relaxed),
+            "replica_calls": self.replica_calls.load(Ordering::Relaxed),
+            "primary_commit_groups": self.commit_groups.load(Ordering::Relaxed),
+        })
+    }
+
+    pub(super) fn append_metrics(&self, out: &mut String) {
+        for (name, value) in [
+            ("groups_total", self.groups.load(Ordering::Relaxed)),
+            ("wal_groups_total", self.wal_groups.load(Ordering::Relaxed)),
+            (
+                "replica_calls_total",
+                self.replica_calls.load(Ordering::Relaxed),
+            ),
+            (
+                "commit_groups_total",
+                self.commit_groups.load(Ordering::Relaxed),
+            ),
+        ] {
+            let _ = writeln!(out, "# TYPE hourwing_primary_write_{name} counter");
+            let _ = writeln!(out, "hourwing_primary_write_{name} {value}");
+        }
+        let _ = writeln!(out, "# TYPE hourwing_primary_write_queue_bytes gauge");
+        let _ = writeln!(
+            out,
+            "hourwing_primary_write_queue_bytes {}",
+            self.bytes.load(Ordering::Relaxed)
+        );
+    }
+
+    pub(in crate::runtime) fn record_wal_group(&self, count: u64) {
+        self.wal_groups.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
+fn check_route(
+    id: NodeId,
+    snap: &RoutingTableSnapshot,
+    fence: &TabletFenceState,
+    group: ScopeGroupId,
+    epoch: Epoch,
+    secondary: NodeId,
+) -> Result<(), ClusterHttpError> {
+    if fence.installed_epoch != epoch
+        || active_primary(snap, group, id, fence)
+            .and_then(|route| route.secondary.as_ref())
+            .is_none_or(|replica| replica.node_id != secondary || !replica.healthy)
+    {
+        return Err(ClusterHttpError::unavailable(
+            "RF=2 write placement unavailable",
+        ));
+    }
+    Ok(())
+}
+
+fn storage_error(error: ContractError) -> ClusterHttpError {
+    ClusterHttpError::unavailable(error.to_string())
+}
+
+fn remember_frame(batches: &mut ReplicaBatches, secondary: NodeId, frame: ReplicateWrite) {
+    // An exact retry may have found a receipt staged by another request in this
+    // group. Only its first frame is forwarded, in per-tablet sequence order.
+    batches
+        .entry(secondary)
+        .or_default()
+        .entry((frame.tablet, frame.seq))
+        .or_insert(frame);
+}
+
+impl ClusterRuntime {
+    pub(in crate::runtime) fn primary_frame_may_exceed_limit(sub: &RoutedTabletWrite) -> bool {
+        request_cost(std::slice::from_ref(sub)) > GROUP_BYTES
+    }
+
+    pub(in crate::runtime) fn check_large_primary_frame(
+        &self,
+        sub: &RoutedTabletWrite,
+        new: &[SeriesDef],
+        known: &[SeriesDef],
+        rows: &[(SeriesId, i64, SampleValue)],
+        starts: &[i64],
+    ) -> Result<(), ClusterHttpError> {
+        let secondary = sub
+            .secondary_node
+            .ok_or_else(|| ClusterHttpError::unavailable("RF=2 secondary required"))?;
+        // Use the longest possible sequence encoding: the exact sequence is
+        // assigned only while staging the WAL group.
+        let seq = TabletSeq(u64::MAX);
+        let definitions = new
+            .iter()
+            .cloned()
+            .map(|mut def| {
+                def.first_origin = OriginSeq::new(sub.epoch, seq, 0);
+                def
+            })
+            .chain(known.iter().cloned())
+            .collect();
+        let rows = rows
+            .iter()
+            .enumerate()
+            .map(|(i, (series_id, timestamp_ms, value))| {
+                let start = starts.get(i).copied().unwrap_or(0);
+                let ordinal = u32::try_from(i)
+                    .map_err(|_| ClusterHttpError::bad_data("sample ordinal overflow"))?;
+                Ok(TimedSample {
+                    series_id: *series_id,
+                    timestamp_ms: *timestamp_ms,
+                    start_timestamp_ms: start,
+                    value: value.clone(),
+                    origin: OriginSeq::new(sub.epoch, seq, ordinal),
+                })
+            })
+            .collect::<Result<_, ClusterHttpError>>()?;
+        let frame = ReplicateWrite {
+            group: sub.scope_group,
+            tablet: sub.tablet_id,
+            epoch: sub.epoch,
+            scope: sub.scope_id,
+            seq,
+            id: sub.sub_batch_id,
+            digest: sub.payload_sha256,
+            definitions,
+            rows,
+        };
+        let payload =
+            wire::encode_replicate_writes(&[&frame], PeerRpc::max_body_len(peer_rpc::REPLICATE))
+                .map_err(|error| {
+                    ClusterHttpError::unavailable(format!("single secondary frame: {error}"))
+                })?;
+        self.product()?
+            .rpc
+            .encode_raw(secondary.0, peer_rpc::REPLICATE, &payload)
+            .map_err(|error| {
+                ClusterHttpError::unavailable(format!("single secondary frame: {error}"))
+            })?;
+        Ok(())
+    }
+
+    fn run_primary_group(
+        &self,
+        requests: Vec<Vec<RoutedTabletWrite>>,
+    ) -> Result<(Vec<WriteReply>, Instant, bool), ClusterHttpError> {
+        let (id, node) = self.product_node()?;
+        let product = self.product()?;
+        let writes = &product.writes;
+        writes.groups.fetch_add(1, Ordering::Relaxed);
+        writes
+            .requests
+            .fetch_add(requests.len() as u64, Ordering::Relaxed);
+        if requests.len() > 1 {
+            writes.multi_job_groups.fetch_add(1, Ordering::Relaxed);
+        }
+        let snapshot = self.renew_node_leases(id, node)?;
+        let mut tickets = WriteTickets::new();
+        let mut inputs = Vec::with_capacity(requests.len());
+        let mut targets = BTreeMap::new();
+        let mut caught_up_tablets = BTreeSet::new();
+        {
+            let pool = node.pool.read();
+            check_product_storage_health(&pool)?;
+            let leases = node.leases.read();
+            for subs in requests {
+                let mut planned = Vec::with_capacity(subs.len());
+                let result: Result<(), ClusterHttpError> = subs.iter().try_for_each(|sub| {
+                    let secondary = sub
+                        .secondary_node
+                        .filter(|_| sub.primary_node == id)
+                        .ok_or_else(|| ClusterHttpError::unavailable("RF=2 secondary required"))?;
+                    let fence = pool
+                        .tablet_fence_state(sub.tablet_id)
+                        .map_err(storage_error)?;
+                    check_route(id, &snapshot, fence, sub.scope_group, sub.epoch, secondary)?;
+                    let secondary_caught_up = active_primary(&snapshot, sub.scope_group, id, fence)
+                        .and_then(|route| route.secondary.as_ref())
+                        .is_some_and(|replica| {
+                            replica.node_id == secondary
+                                && replica.healthy
+                                && replica.coverage.is_fully_caught_up()
+                        });
+                    let ticket = leases
+                        .get(&sub.tablet_id)
+                        .ok_or_else(|| ClusterHttpError::unavailable("primary lease missing"))?
+                        .check_before_read(
+                            sub.epoch,
+                            fence.committed_seq,
+                            None,
+                            self.clock.as_ref(),
+                        )
+                        .map_err(storage_error)?;
+                    planned.push((
+                        sub.tablet_id,
+                        sub.scope_group,
+                        sub.epoch,
+                        secondary,
+                        secondary_caught_up,
+                        ticket,
+                    ));
+                    Ok(())
+                });
+                inputs.push(result.map(|()| {
+                    for (tablet, group, epoch, secondary, secondary_caught_up, ticket) in planned {
+                        tickets.entry((id, tablet)).or_insert(ticket);
+                        targets.insert(tablet, (group, epoch, secondary));
+                        if secondary_caught_up {
+                            caught_up_tablets.insert(tablet);
+                        }
+                    }
+                    subs
+                }));
+            }
+        }
+
+        // A lost group reply can leave several durable frames on one tablet.
+        // Fetch the prefix independently of which client happens to retry first.
+        let mut failed = TabletFailures::new();
+        let mut recovery = ReplicaBatches::new();
+        {
+            let pool = node.pool.read();
+            for (&tablet, &(group, epoch, secondary)) in &targets {
+                let ticket = &tickets[&(id, tablet)];
+                let result = node
+                    .check_primary_ticket(&pool, ticket, self.clock.as_ref())
+                    .and_then(|_| {
+                        pool.pending_primary_replication(tablet, epoch)
+                            .map_err(storage_error)
+                    });
+                match result {
+                    Ok(frames) => {
+                        for frame in frames {
+                            remember_frame(
+                                &mut recovery,
+                                secondary,
+                                ReplicateWrite {
+                                    group,
+                                    tablet,
+                                    epoch,
+                                    scope: frame.scope_id,
+                                    seq: frame.tablet_seq,
+                                    id: frame.sub_batch_id,
+                                    digest: frame.payload_sha256,
+                                    definitions: frame.inline_series_defs,
+                                    rows: frame.samples,
+                                },
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        failed.insert(tablet, error);
+                    }
+                }
+            }
+        }
+        let (recovery_failed, _) = self.replicate_primary_prefix(id, node, &tickets, recovery)?;
+        failed.extend(recovery_failed);
+
+        let mut sizes = Vec::with_capacity(inputs.len());
+        let mut flattened = Vec::new();
+        for input in inputs {
+            sizes.push(input.and_then(|subs| {
+                if let Some(error) = subs.iter().find_map(|sub| failed.get(&sub.tablet_id)) {
+                    return Err(error.clone());
+                }
+                let size = subs.len();
+                flattened.extend(subs);
+                Ok(size)
+            }));
+        }
+
+        let mut results = self.append_primary_by_sub(
+            id,
+            flattened,
+            &tickets,
+            &caught_up_tablets,
+            Some(&snapshot),
+        )?;
+        let mut replication = ReplicaBatches::new();
+        let mut had_new_series = false;
+        for item in results.iter_mut().filter_map(|result| result.as_mut().ok()) {
+            if item.deduplicated {
+                continue; // Its committed watermark predates the local append.
+            }
+            if item.staged_duplicate {
+                continue; // The fresh item at this sequence supplies the only replica frame.
+            }
+            if !item.inline_defs.is_empty() {
+                had_new_series = true;
+            }
+            let secondary = item
+                .secondary_node
+                .ok_or_else(|| ClusterHttpError::internal("durable item missing secondary"))?;
+            remember_frame(
+                &mut replication,
+                secondary,
+                ReplicateWrite {
+                    group: item.scope_group,
+                    tablet: item.tablet_id,
+                    epoch: item.epoch,
+                    scope: item.scope_id,
+                    seq: item.tablet_seq,
+                    id: item.sub_batch_id,
+                    digest: item.payload_sha256,
+                    definitions: std::mem::take(&mut item.inline_defs),
+                    rows: std::mem::take(&mut item.replicate_samples),
+                },
+            );
+        }
+        let (failed, post_commit_snapshot) =
+            self.replicate_primary_prefix(id, node, &tickets, replication)?;
+        let snapshot = match post_commit_snapshot {
+            Some(snapshot) => snapshot,
+            None => self.refresh_snapshot()?,
+        };
+        let pool = node.pool.read();
+        check_product_storage_health(&pool)?;
+        let lease_anchor = Instant::now();
+        let mut results = results.into_iter();
+        let mut replies = Vec::with_capacity(sizes.len());
+        for size in sizes {
+            replies.push(size.and_then(|size| {
+                // Consume all the sub-results even when one sub-batch failed.
+                let mut first_err = None;
+                let mut leases = Vec::with_capacity(size);
+                for result in results.by_ref().take(size).map(|result| {
+                    let item = result?;
+                    let secondary = item.secondary_node.ok_or_else(|| {
+                        ClusterHttpError::internal("durable item missing secondary")
+                    })?;
+                    let ticket = tickets[&(id, item.tablet_id)];
+                    let fence = node.check_primary_ticket(&pool, &ticket, self.clock.as_ref())?;
+                    check_route(
+                        id,
+                        &snapshot,
+                        fence,
+                        item.scope_group,
+                        item.epoch,
+                        secondary,
+                    )?;
+                    if fence.committed_seq < item.tablet_seq {
+                        return Err(failed.get(&item.tablet_id).cloned().unwrap_or_else(|| {
+                            ClusterHttpError::unavailable(
+                                "write has no committed dual-disk receipt",
+                            )
+                        }));
+                    }
+                    Ok(self.ticket_lease(item.scope_group, ticket, product))
+                }) {
+                    match result {
+                        Ok(lease) => leases.push(lease),
+                        Err(error) => ClusterHttpError::remember_write_error(&mut first_err, error),
+                    }
+                }
+                first_err.map_or(Ok(leases), Err)
+            }));
+        }
+        Ok((replies, lease_anchor, had_new_series))
+    }
+
+    // Only positions before a tablet's first unsuccessful receipt can advance
+    // its prefix. Unrelated tablets can still complete on the same peer.
+    fn replicate_primary_prefix(
+        &self,
+        id: NodeId,
+        node: &StorageNode,
+        tickets: &WriteTickets,
+        batches: ReplicaBatches,
+    ) -> Result<(TabletFailures, Option<Arc<RoutingTableSnapshot>>), ClusterHttpError> {
+        let mut failed = TabletFailures::new();
+        if batches.is_empty() {
+            return Ok((failed, None));
+        }
+        let product = self.product()?;
+        type DurableMap = BTreeMap<TabletId, (ScopeGroupId, Epoch, NodeId, Vec<TabletSeq>)>;
+        let mut per_peer = Vec::with_capacity(batches.len());
+        {
+            let pool = node.pool.read();
+            check_product_storage_health(&pool)?;
+            for (secondary, frames) in batches {
+                let batch: Vec<_> = frames.into_values().collect();
+                let mut peer_failed = TabletFailures::new();
+                let tablets: BTreeSet<_> = batch.iter().map(|frame| frame.tablet).collect();
+                for tablet in tablets {
+                    if let Err(error) = node.check_primary_ticket(
+                        &pool,
+                        &tickets[&(id, tablet)],
+                        self.clock.as_ref(),
+                    ) {
+                        peer_failed.insert(tablet, error);
+                    }
+                }
+                per_peer.push((secondary, batch, peer_failed));
+            }
+        }
+
+        let send_peer = |rpc: PeerRpc,
+                         secondary: NodeId,
+                         batch: Vec<ReplicateWrite>,
+                         mut peer_failed: TabletFailures|
+         -> (TabletFailures, DurableMap, u64) {
+            let mut peer_durable = DurableMap::new();
+            let mut replica_calls = 0u64;
+            let mut pending = vec![batch.as_slice()];
+            while let Some(part) = pending.pop() {
+                let frames: Vec<_> = part
+                    .iter()
+                    .filter(|frame| !peer_failed.contains_key(&frame.tablet))
+                    .collect();
+                if frames.is_empty() {
+                    continue;
+                }
+                let encoded = rpc.encode_raw_with(
+                    secondary.0,
+                    peer_rpc::REPLICATE,
+                    wire::estimate_replicate_writes_len(&frames),
+                    |out, limit| wire::encode_replicate_writes_into(&frames, out, limit),
+                );
+                if matches!(&encoded, Err(error) if error.kind() == io::ErrorKind::FileTooLarge)
+                    && frames.len() > 1
+                {
+                    // Retry with smaller slices in the original tablet order. The
+                    // rejected frame was never sent to the secondary.
+                    let (first, second) = part.split_at(part.len() / 2);
+                    pending.push(second);
+                    pending.push(first);
+                    continue;
+                }
+                let receipts = encoded.and_then(|(addr, bytes)| {
+                    replica_calls += 1;
+                    rpc.call_encoded_keepalive::<Vec<DurableReplica>>(
+                        addr,
+                        peer_rpc::REPLICATE,
+                        &bytes,
+                    )
+                });
+                let receipts = match receipts {
+                    Ok(receipts) if receipts.len() == frames.len() => Ok(receipts),
+                    Ok(_) => Err(ClusterHttpError::unavailable(
+                        "secondary durable receipt count mismatch",
+                    )),
+                    Err(error) => Err(ClusterHttpError::unavailable(format!(
+                        "secondary durability RPC: {error}"
+                    ))),
+                };
+                match receipts {
+                    Ok(receipts) => {
+                        for (frame, ack) in frames.into_iter().zip(receipts) {
+                            if peer_failed.contains_key(&frame.tablet) {
+                                continue;
+                            }
+                            if ack.tablet != frame.tablet
+                                || ack.epoch != frame.epoch
+                                || ack.durable < frame.seq
+                                || ack.committed < frame.seq
+                                || ack.committed > ack.durable
+                            {
+                                peer_failed.insert(
+                                    frame.tablet,
+                                    ClusterHttpError::unavailable(
+                                        "secondary did not confirm a contiguous dual-disk prefix",
+                                    ),
+                                );
+                                continue;
+                            }
+                            peer_durable
+                                .entry(frame.tablet)
+                                .or_insert_with(|| {
+                                    (frame.group, frame.epoch, secondary, Vec::new())
+                                })
+                                .3
+                                .push(frame.seq);
+                        }
+                    }
+                    Err(error) => {
+                        for frame in frames {
+                            peer_failed.insert(frame.tablet, error.clone());
+                        }
+                    }
+                }
+            }
+            (peer_failed, peer_durable, replica_calls)
+        };
+
+        let mut durable = DurableMap::new();
+        let mut total_calls = 0u64;
+        if per_peer.len() <= 1 {
+            for (secondary, batch, peer_failed) in per_peer {
+                let (pf, pd, calls) = send_peer(product.rpc.clone(), secondary, batch, peer_failed);
+                failed.extend(pf);
+                durable.extend(pd);
+                total_calls += calls;
+            }
+        } else {
+            let mut iter = per_peer.into_iter();
+            let first = iter.next();
+            let mut tasks = Vec::new();
+            for (secondary, batch, peer_failed) in iter {
+                let rpc = product.rpc.clone();
+                tasks.push(move || send_peer(rpc, secondary, batch, peer_failed));
+            }
+            let (first_res, rest_res) = product
+                .fanout
+                .execute(
+                    || {
+                        first.map(|(secondary, batch, peer_failed)| {
+                            send_peer(product.rpc.clone(), secondary, batch, peer_failed)
+                        })
+                    },
+                    tasks,
+                )
+                .map_err(|_| ClusterHttpError::internal("secondary replicate worker panicked"))?;
+            if let Some((pf, pd, calls)) = first_res {
+                failed.extend(pf);
+                durable.extend(pd);
+                total_calls += calls;
+            }
+            for (pf, pd, calls) in rest_res {
+                failed.extend(pf);
+                durable.extend(pd);
+                total_calls += calls;
+            }
+        }
+        if total_calls > 0 {
+            product
+                .writes
+                .replica_calls
+                .fetch_add(total_calls, Ordering::Relaxed);
+        }
+
+        if durable.is_empty() {
+            return Ok((failed, None));
+        }
+        let snapshot = self.refresh_snapshot()?;
+        let prepared_commit = {
+            let mut pool = node.pool.write();
+            check_product_storage_health(&pool)?;
+            let mut advances = Vec::new();
+            for (tablet, (group, epoch, secondary, seqs)) in durable {
+                let result = (|| {
+                    let fence = node.check_primary_ticket(
+                        &pool,
+                        &tickets[&(id, tablet)],
+                        self.clock.as_ref(),
+                    )?;
+                    check_route(id, &snapshot, fence, group, epoch, secondary)?;
+                    let mut prefix = fence.committed_seq;
+                    for seq in seqs {
+                        if seq <= prefix {
+                            continue;
+                        }
+                        if prefix.checked_next().map_err(storage_error)? != seq
+                            || seq > fence.durable_seq
+                        {
+                            return Err(ClusterHttpError::unavailable(
+                                "noncontiguous secondary receipt prefix",
+                            ));
+                        }
+                        prefix = seq;
+                    }
+                    if prefix > fence.committed_seq {
+                        advances.push((tablet, epoch, prefix));
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    failed.insert(tablet, error);
+                }
+            }
+            if !advances.is_empty() {
+                pool.prepare_advance_committed_batch(&advances)
+                    .map_err(storage_error)?
+            } else {
+                PreparedCommitAdvance::Noop
+            }
+        };
+        if let PreparedCommitAdvance::Pending(flush) = prepared_commit {
+            // WAL commit-advance sync runs outside `node.pool` and can coalesce with
+            // concurrent secondary replication frames on the same node!
+            let flush_result = flush.flush_durable();
+            {
+                let mut pool = node.pool.write();
+                match flush_result {
+                    Ok(meta) => {
+                        pool.publish_wal_up_to(&meta);
+                        check_product_storage_health(&pool)?;
+                        product.writes.commit_groups.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(err) => {
+                        pool.poison_on_wal_error();
+                        drop(pool);
+                        node.commit_notify.notify();
+                        return Err(storage_error(err));
+                    }
+                }
+            }
+            node.commit_notify.notify();
+        }
+        Ok((failed, Some(snapshot)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hourwing_faultfs::Fs;
+    use std::sync::atomic::AtomicBool;
+    use tokio::net::TcpListener;
+
+    fn open_node(
+        root: &Path,
+        rpc: PeerRpc,
+        control: Arc<LocalControlPlane>,
+        clock: Arc<SystemMonoClock>,
+        specs: &[InitialTabletSpec],
+        enrolled: bool,
+    ) -> Arc<ClusterRuntime> {
+        std::fs::create_dir_all(root).unwrap();
+        let lock = RealFs::default()
+            .lock_exclusive(&root.join("test.lock"))
+            .unwrap();
+        let mut config = ClusterRuntimeConfig::new(root);
+        config.tablet_count = specs.len() as u16;
+        config.quota_limits.new_series_burst = 1;
+        config.quota_limits.max_new_series_per_hour = 0;
+        let cardinality = cardinality::PrimaryCardinality::new(
+            config.quota_limits,
+            Default::default(),
+            enrolled.then(|| clock.now_millis()),
+        );
+        ClusterRuntime::open_product(
+            config,
+            NodeRole::All,
+            control,
+            clock,
+            ProductRuntime {
+                cluster_name: "test".into(),
+                rpc,
+                generation: if enrolled {
+                    "reopened".into()
+                } else {
+                    "first".into()
+                },
+                writes: Default::default(),
+                fanout: Default::default(),
+                cardinality: Mutex::new(cardinality),
+                maintenance: Default::default(),
+                maintenance_backlog: Default::default(),
+                raft_status: None,
+                _dir_lock: Some(Arc::new(lock)),
+            },
+            specs,
+            enrolled,
+        )
+        .unwrap()
+    }
+
+    fn sub(id: u8, digest: u8) -> RoutedTabletWrite {
+        let mut batch = RoutedTabletWrite {
+            scope_group: ScopeGroupId::SHARED,
+            tablet_id: TabletId(1),
+            epoch: Epoch(1),
+            primary_node: NodeId(1),
+            secondary_node: Some(NodeId(2)),
+            scope_id: ScopeId::DEFAULT,
+            sub_batch_id: SubBatchId(u128::from(id)),
+            payload_sha256: [digest; 32],
+            label_arena: Vec::new(),
+            series: Vec::new(),
+        };
+        batch.push_canonical_series(
+            SlotId(0),
+            &[CanonicalLabel::new("__name__", "grouped").unwrap()],
+            vec![RoutedSampleItem {
+                timestamp_ms: i64::from(id),
+                start_timestamp_ms: i64::from(id) - 1,
+                value: SampleValue::Float(f64::from(id)),
+            }],
+        );
+        batch
+    }
+
+    fn watermarks(runtime: &ClusterRuntime) -> (TabletSeq, TabletSeq) {
+        let pool = runtime.product_node().unwrap().1.pool.read();
+        let fence = pool.tablet_fence_state(TabletId(1)).unwrap();
+        (fence.durable_seq, fence.committed_seq)
+    }
+
+    #[test]
+    fn primary_queue_rejects_at_both_limits_and_releases_credit() {
+        let queue = Arc::new(WriteQueue::new());
+        let writes = PrimaryWrites::default();
+        assert!(writes.queue.set(Arc::clone(&queue)).is_ok());
+        let deadline = Instant::now() + QUEUE_WAIT;
+        let mut answers = Vec::new();
+        for _ in 0..QUEUE_DEPTH {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            writes
+                .enqueue(vec![sub(1, 1)], WriteResponder::Peer(reply), deadline)
+                .unwrap();
+            answers.push(answer);
+        }
+        let pending = QUEUE_DEPTH * request_cost(&[sub(1, 1)]);
+        let (reply, _answer) = tokio::sync::oneshot::channel();
+        let err = writes
+            .enqueue(vec![sub(1, 1)], WriteResponder::Peer(reply), deadline)
+            .unwrap_err();
+        assert_eq!(err.message, "primary write queue full");
+        assert_eq!(writes.bytes.load(Ordering::Relaxed), pending);
+
+        drop(queue.state.lock().pending.pop_front().unwrap());
+        let credit = WriteCredit {
+            bytes: writes.bytes.clone(),
+            amount: QUEUE_BYTES - (pending - request_cost(&[sub(1, 1)])),
+        };
+        writes.bytes.fetch_add(credit.amount, Ordering::Relaxed);
+        let (reply, _answer) = tokio::sync::oneshot::channel();
+        let err = writes
+            .enqueue(vec![sub(1, 1)], WriteResponder::Peer(reply), deadline)
+            .unwrap_err();
+        assert_eq!(err.message, "primary write queue memory limit");
+        drop(credit);
+        queue.state.lock().pending.clear();
+        assert_eq!(writes.bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn hybrid_coalescing_batches_simultaneous_arrivals_and_runs_midflight_disjoint_tablets() {
+        let queue = Arc::new(WriteQueue::new());
+        let writes = PrimaryWrites::default();
+        assert!(writes.queue.set(Arc::clone(&queue)).is_ok());
+        let deadline = Instant::now() + QUEUE_WAIT;
+        let make_sub = |tid: u64, id: u8| {
+            let mut item = sub(id, id);
+            item.tablet_id = TabletId(tid);
+            item
+        };
+        let mut receivers = Vec::new();
+        let mut push = |tids: &[u64], id: u8| {
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            let subs = tids.iter().map(|&tid| make_sub(tid, id)).collect();
+            writes
+                .enqueue(subs, WriteResponder::Peer(reply), deadline)
+                .unwrap();
+            receivers.push(rx);
+        };
+
+        // 1. Simultaneous disjoint-tablet arrivals coalesce into ONE group-commit batch.
+        push(&[1], 1);
+        push(&[2], 2);
+        let (group1, guard1) = PrimaryWrites::take_group(&queue, &writes.cold_mode).unwrap();
+        assert_eq!(group1.len(), 2);
+        assert_eq!(group1[0].tablets, vec![TabletId(1)]);
+        assert_eq!(group1[1].tablets, vec![TabletId(2)]);
+        assert_eq!(
+            queue.state.lock().active_tablets,
+            BTreeSet::from([TabletId(1), TabletId(2)])
+        );
+
+        // 2. While group1 is mid-flight on {1, 2}, enqueue conflicting {1, 4}, FIFO-blocked {4},
+        //    and completely disjoint {3}. Worker 2 must claim ONLY {3} without jumping {4} ahead
+        //    of {1, 4}.
+        push(&[1, 4], 3);
+        push(&[4], 4);
+        push(&[3], 5);
+        let (group2, guard2) = PrimaryWrites::take_group(&queue, &writes.cold_mode).unwrap();
+        assert_eq!(group2.len(), 1);
+        assert_eq!(group2[0].tablets, vec![TabletId(3)]);
+        assert_eq!(queue.state.lock().pending.len(), 2);
+
+        // 3. Once group1 releases {1, 2}, both {1, 4} and {4} become runnable and coalesce in FIFO order.
+        drop(guard1);
+        let (group3, guard3) = PrimaryWrites::take_group(&queue, &writes.cold_mode).unwrap();
+        assert_eq!(group3.len(), 2);
+        assert_eq!(group3[0].tablets, vec![TabletId(1), TabletId(4)]);
+        assert_eq!(group3[1].tablets, vec![TabletId(4)]);
+
+        drop(guard2);
+        drop(guard3);
+        assert!(queue.state.lock().active_tablets.is_empty());
+        assert!(queue.state.lock().pending.is_empty());
+        drop(receivers);
+    }
+
+    #[test]
+    fn write_lease_discounts_only_actual_queue_time_with_old_wire_default() {
+        let lease = TicketLease {
+            ticket: ProductReadTicket {
+                generation: "test".into(),
+                group: ScopeGroupId::SHARED,
+                ticket: ReadExecutionTicket {
+                    tablet_id: TabletId(1),
+                    watermark: ReadWatermark::new(Epoch(1), TabletSeq::FIRST),
+                    deadline: MonoInstant::ZERO,
+                },
+                rate_scope: None,
+            },
+            remaining_ns: 4_000_000_000,
+            queued_ns: 3_000_000_000,
+        };
+        let mut wire = serde_json::to_value(&lease).unwrap();
+        wire.as_object_mut().unwrap().remove("queued_ns");
+        let old: TicketLease = serde_json::from_value(wire).unwrap();
+        assert_eq!(old.queued_ns, 0);
+        let sent = Instant::now();
+        for (lease, expected_ms) in [(old, 3_920), (lease, 6_860)] {
+            let PinnedReadTicket::Product(_, ticket, deadline) =
+                lease.at_coordinator(NodeId(1), sent)
+            else {
+                panic!("expected product ticket");
+            };
+            assert_eq!(deadline - sent, Duration::from_millis(expected_ms));
+            assert_eq!(ticket.ticket.deadline, MonoInstant::ZERO);
+        }
+    }
+
+    #[test]
+    fn write_lease_accounts_for_long_primary_execution_without_false_expiry() {
+        // Simulate a cold-write group that waited 200ms in queue and executed for 3.2s
+        // while the primary lease still had 2.4s valid remaining when `ticket_lease` ran.
+        let sent = Instant::now();
+        let primary_elapsed = Duration::from_millis(3_400);
+        let remaining = Duration::from_millis(2_400);
+        let lease = TicketLease {
+            ticket: ProductReadTicket {
+                generation: "test".into(),
+                group: ScopeGroupId::SHARED,
+                ticket: ReadExecutionTicket {
+                    tablet_id: TabletId(1),
+                    watermark: ReadWatermark::new(Epoch(1), TabletSeq::FIRST),
+                    deadline: MonoInstant::ZERO,
+                },
+                rate_scope: None,
+            },
+            remaining_ns: remaining.as_nanos() as u64,
+            queued_ns: primary_elapsed.as_nanos() as u64,
+        };
+        let PinnedReadTicket::Product(_, _, deadline) = lease.at_coordinator(NodeId(1), sent)
+        else {
+            panic!("expected product ticket");
+        };
+        let arrived = sent + primary_elapsed + Duration::from_millis(5);
+        // Must still have ~2.28s valid remaining at arrival (never falsely expired on arrival),
+        // yet remain strictly bounded below `sent + primary_elapsed + remaining`.
+        assert!(deadline > arrived + Duration::from_secs(2));
+        assert!(deadline < sent + primary_elapsed + remaining);
+    }
+
+    #[tokio::test]
+    async fn product_group_recovers_earlier_frames_when_later_request_retries_first() {
+        let temp = tempfile::tempdir().unwrap();
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_rpc = PeerRpc::new(
+            1,
+            Arc::new(BTreeMap::from([
+                (1, listener_a.local_addr().unwrap()),
+                (2, listener_b.local_addr().unwrap()),
+                (3, listener_b.local_addr().unwrap()),
+            ])),
+            [7; 32],
+        );
+        let secondary_rpc = primary_rpc.with_id(2);
+        let specs = build_uniform_shared_specs(3, 2).unwrap();
+        let clock = Arc::new(SystemMonoClock::new());
+        let control = Arc::new(
+            LocalControlPlane::new(
+                &[NodeId(1), NodeId(2), NodeId(3)],
+                &specs,
+                &[],
+                LeaseTimingConfig::default(),
+            )
+            .unwrap(),
+        );
+        let dir_a = temp.path().join("a");
+        let dir_b = temp.path().join("b");
+        let primary = open_node(
+            &dir_a,
+            primary_rpc.clone(),
+            control.clone(),
+            clock.clone(),
+            &specs,
+            false,
+        );
+        let secondary = open_node(
+            &dir_b,
+            secondary_rpc.clone(),
+            control.clone(),
+            clock.clone(),
+            &specs,
+            false,
+        );
+        let nack_middle = Arc::new(AtomicBool::new(false));
+        let replica_gate = Arc::new(Mutex::new(
+            None::<(
+                tokio::sync::oneshot::Sender<()>,
+                tokio::sync::oneshot::Receiver<()>,
+            )>,
+        ));
+        let server_b = tokio::spawn(secondary_rpc.clone().serve(listener_b, {
+            let secondary = secondary.clone();
+            let lost = Arc::new(AtomicBool::new(false));
+            let nack_middle = nack_middle.clone();
+            let replica_gate = replica_gate.clone();
+            move |peer, method, body| {
+                let secondary = secondary.clone();
+                let lost = lost.clone();
+                let nack_middle = nack_middle.clone();
+                let gate = replica_gate.lock().take();
+                async move {
+                    if let Some((entered, resume)) = gate {
+                        assert_eq!(method, peer_rpc::REPLICATE);
+                        entered.send(()).unwrap();
+                        resume.await.unwrap();
+                    }
+                    tokio::task::spawn_blocking(move || {
+                        let mut reply = secondary.receive_product_rpc(peer, method, &body);
+                        if method == peer_rpc::REPLICATE && !lost.swap(true, Ordering::Relaxed) {
+                            assert!(reply.is_ok());
+                            reply = Err("simulated loss after secondary WAL sync".into());
+                        } else if method == peer_rpc::REPLICATE
+                            && nack_middle.swap(false, Ordering::Relaxed)
+                        {
+                            let mut receipts = serde_json::from_slice::<
+                                Result<Vec<DurableReplica>, String>,
+                            >(&reply.unwrap())
+                            .unwrap()
+                            .unwrap();
+                            assert_eq!(receipts.len(), 3);
+                            receipts[1].durable = TabletSeq::ZERO;
+                            receipts[1].committed = TabletSeq::ZERO;
+                            reply = Ok(peer_rpc::reply(Ok(receipts)).unwrap());
+                        }
+                        reply
+                    })
+                    .await
+                    .unwrap()
+                }
+            }
+        }));
+
+        let outcomes = tokio::task::spawn_blocking({
+            let primary = primary.clone();
+            move || {
+                let mut cold = sub(9, 9);
+                cold.label_arena.clear();
+                cold.series.clear();
+                cold.push_canonical_series(
+                    SlotId(0),
+                    &[CanonicalLabel::new("__name__", "other").unwrap()],
+                    vec![RoutedSampleItem {
+                        timestamp_ms: 9,
+                        start_timestamp_ms: 8,
+                        value: SampleValue::Float(9.0),
+                    }],
+                );
+                primary
+                    .run_primary_group(vec![
+                        vec![sub(1, 1)],
+                        vec![sub(2, 2)],
+                        vec![sub(1, 1)],
+                        vec![sub(1, 9)],
+                        vec![cold],
+                    ])
+                    .unwrap()
+                    .0
+            }
+        })
+        .await
+        .unwrap();
+        assert!(outcomes.iter().all(Result::is_err));
+        assert_eq!(outcomes[4].as_ref().err().unwrap().status_code, 429);
+        let status = primary.product().unwrap().writes.status();
+        assert_eq!(status["multi_job_groups"], 1);
+        assert_eq!(status["primary_wal_groups"], 1);
+        assert_eq!(status["replica_calls"], 1);
+        assert_eq!(status["primary_commit_groups"], 0);
+        assert_eq!(watermarks(&primary), (TabletSeq(2), TabletSeq::ZERO));
+        assert_eq!(watermarks(&secondary), (TabletSeq(2), TabletSeq(2)));
+        drop(primary);
+
+        let primary = open_node(&dir_a, primary_rpc.clone(), control, clock, &specs, true);
+        let tickets = tokio::task::spawn_blocking({
+            let primary = primary.clone();
+            move || primary.product_write(NodeId(1), vec![sub(2, 2)]).unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(tickets.len(), 1);
+        let committed = (TabletSeq(2), TabletSeq(2));
+        assert_eq!(watermarks(&primary), committed);
+        assert_eq!(watermarks(&secondary), committed);
+        let status = primary.product().unwrap().writes.status();
+        assert_eq!(status["primary_wal_groups"], 0);
+        assert_eq!(status["replica_calls"], 1);
+        assert_eq!(status["primary_commit_groups"], 1);
+        assert_eq!(status["multi_job_groups"], 0);
+
+        let server_a = tokio::spawn(primary_rpc.serve(listener_a, {
+            let primary = primary.clone();
+            move |_, method, body| {
+                let primary = primary.clone();
+                async move {
+                    assert_eq!(method, peer_rpc::PRIMARY_WRITE);
+                    primary.receive_primary_rpc(body).await
+                }
+            }
+        }));
+        let tickets = tokio::task::spawn_blocking(move || {
+            let legacy = super::wire::to_legacy_primary_writes(&[sub(1, 1)]);
+            secondary_rpc
+                .call::<_, Vec<TicketLease>>(1, peer_rpc::PRIMARY_WRITE, &legacy)
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(tickets.len(), 1);
+        assert_eq!(watermarks(&primary), committed);
+        assert_eq!(watermarks(&secondary), committed);
+        let status = primary.product().unwrap().writes.status();
+        assert_eq!(status["primary_wal_groups"], 0);
+        assert_eq!(status["replica_calls"], 1);
+        assert_eq!(status["primary_commit_groups"], 1);
+
+        let outcomes = tokio::task::spawn_blocking({
+            let primary = primary.clone();
+            move || {
+                let stale = RoutedTabletWrite {
+                    epoch: Epoch(2),
+                    ..sub(8, 8)
+                };
+                primary
+                    .run_primary_group(vec![
+                        vec![sub(3, 3)],
+                        vec![sub(1, 9)],
+                        vec![sub(4, 4)],
+                        vec![sub(4, 4)],
+                        vec![stale],
+                    ])
+                    .unwrap()
+                    .0
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            outcomes.iter().map(Result::is_ok).collect::<Vec<_>>(),
+            [true, false, true, true, false]
+        );
+        let status = primary.product().unwrap().writes.status();
+        assert_eq!(status["primary_wal_groups"], 1);
+        assert_eq!(status["replica_calls"], 2);
+        assert_eq!(status["primary_commit_groups"], 2);
+
+        nack_middle.store(true, Ordering::Relaxed);
+        let outcomes = tokio::task::spawn_blocking({
+            let primary = primary.clone();
+            move || {
+                primary
+                    .run_primary_group(vec![vec![sub(5, 5)], vec![sub(6, 6)], vec![sub(7, 7)]])
+                    .unwrap()
+                    .0
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            outcomes.iter().map(Result::is_ok).collect::<Vec<_>>(),
+            [true, false, false]
+        );
+        assert_eq!(watermarks(&primary), (TabletSeq(7), TabletSeq(5)));
+        assert_eq!(watermarks(&secondary), (TabletSeq(7), TabletSeq(7)));
+        tokio::task::spawn_blocking({
+            let primary = primary.clone();
+            move || primary.product_write(NodeId(1), vec![sub(7, 7)]).unwrap()
+        })
+        .await
+        .unwrap();
+        let status = primary.product().unwrap().writes.status();
+        assert_eq!(status["primary_wal_groups"], 2);
+        assert_eq!(status["replica_calls"], 4);
+        assert_eq!(status["primary_commit_groups"], 4);
+
+        for runtime in [&primary, &secondary] {
+            assert_eq!(watermarks(runtime), (TabletSeq(7), TabletSeq(7)));
+            let pool = runtime.product_node().unwrap().1.pool.read();
+            let view = pool
+                .open_read_view(
+                    TabletId(1),
+                    ScopeId::DEFAULT,
+                    ReadWatermark::new(Epoch(1), TabletSeq(7)),
+                )
+                .unwrap();
+            let defs = view.visible_series();
+            assert_eq!(defs.len(), 1);
+            assert_eq!(
+                defs[0].first_origin,
+                OriginSeq::new(Epoch(1), TabletSeq(1), 0)
+            );
+            let rows = view
+                .query_series_samples(defs[0].series_id, TimeRange::inclusive(0, 10).unwrap())
+                .unwrap();
+            assert_eq!(
+                rows.iter().map(|row| row.timestamp_ms).collect::<Vec<_>>(),
+                [1, 2, 3, 4, 5, 6, 7]
+            );
+        }
+
+        let (entered, held) = tokio::sync::oneshot::channel();
+        let (resume, wait) = tokio::sync::oneshot::channel();
+        *replica_gate.lock() = Some((entered, wait));
+        let enqueue = |id, wait: Duration| {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            primary
+                .product()
+                .unwrap()
+                .writes
+                .enqueue(
+                    vec![sub(id, id)],
+                    WriteResponder::Peer(reply),
+                    Instant::now() + wait,
+                )
+                .unwrap();
+            answer
+        };
+        let unknown_result = enqueue(8, QUEUE_WAIT);
+        tokio::time::timeout(Duration::from_secs(3), held)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), unknown_result)
+                .await
+                .is_err()
+        );
+        drop(enqueue(9, QUEUE_WAIT));
+        let expired = enqueue(10, Duration::from_millis(50));
+        let delayed = enqueue(11, QUEUE_WAIT);
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        resume.send(()).unwrap();
+        let expired = tokio::time::timeout(Duration::from_secs(4), expired)
+            .await
+            .unwrap()
+            .unwrap()
+            .err()
+            .unwrap();
+        assert_eq!(expired.message, "primary write expired in the queue");
+        let delayed = tokio::time::timeout(Duration::from_secs(4), delayed)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(delayed[0].queued_ns >= 750_000_000);
+        let committed = (TabletSeq(9), TabletSeq(9));
+        assert_eq!(watermarks(&primary), committed);
+        assert_eq!(watermarks(&secondary), committed);
+        tokio::task::spawn_blocking({
+            let primary = primary.clone();
+            let secondary = secondary.clone();
+            move || {
+                let mut tickets = primary.product_write(NodeId(1), vec![sub(8, 8)]).unwrap();
+                let other = RoutedTabletWrite {
+                    tablet_id: TabletId(2),
+                    primary_node: NodeId(2),
+                    secondary_node: Some(NodeId(3)),
+                    ..sub(8, 8)
+                };
+                let sent = Instant::now();
+                let pinned = secondary.pin_write_tickets(NodeId(2), &[other]).unwrap();
+                tickets.push(
+                    secondary
+                        .ticket_lease(
+                            ScopeGroupId::SHARED,
+                            pinned[&(NodeId(2), TabletId(2))],
+                            secondary.product().unwrap(),
+                        )
+                        .at_coordinator(NodeId(2), sent),
+                );
+                primary.verify_product_tickets(&tickets).unwrap();
+
+                // Model the earlier coordinator budget expiring before the
+                // later primary returned, even though both owners still verify.
+                let PinnedReadTicket::Product(_, _, deadline) = &mut tickets[0] else {
+                    panic!("expected product ticket");
+                };
+                *deadline = Instant::now();
+                let err = primary.verify_product_tickets(&tickets).unwrap_err();
+                assert_eq!(err.status_code, 503);
+                assert_eq!(err.message, "primary lease expired during distributed read");
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(watermarks(&primary), committed);
+        assert_eq!(watermarks(&secondary), committed);
+        server_a.abort();
+        server_b.abort();
+    }
+
+    #[tokio::test]
+    async fn warm_writes_omit_known_defs_for_caught_up_secondary_and_batch_verify_by_node() {
+        use std::sync::atomic::AtomicUsize;
+
+        let temp = tempfile::tempdir().unwrap();
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_rpc = PeerRpc::new(
+            1,
+            Arc::new(BTreeMap::from([
+                (1, listener_a.local_addr().unwrap()),
+                (2, listener_b.local_addr().unwrap()),
+                (3, listener_b.local_addr().unwrap()),
+            ])),
+            [11; 32],
+        );
+        let secondary_rpc = primary_rpc.with_id(2);
+        let specs = build_uniform_shared_specs(3, 4).unwrap();
+        let clock = Arc::new(SystemMonoClock::new());
+        let control = Arc::new(
+            LocalControlPlane::new(
+                &[NodeId(1), NodeId(2), NodeId(3)],
+                &specs,
+                &[],
+                LeaseTimingConfig::default(),
+            )
+            .unwrap(),
+        );
+        let primary = open_node(
+            &temp.path().join("a"),
+            primary_rpc.clone(),
+            control.clone(),
+            clock.clone(),
+            &specs,
+            false,
+        );
+        let secondary = open_node(
+            &temp.path().join("b"),
+            secondary_rpc.clone(),
+            control.clone(),
+            clock.clone(),
+            &specs,
+            false,
+        );
+
+        let replicate_def_counts = Arc::new(Mutex::new(Vec::<(bool, usize)>::new()));
+        let verify_batch_calls = Arc::new(AtomicUsize::new(0));
+        let server_b = tokio::spawn(secondary_rpc.clone().serve(listener_b, {
+            let secondary = secondary.clone();
+            let replicate_def_counts = replicate_def_counts.clone();
+            let verify_batch_calls = verify_batch_calls.clone();
+            move |peer, method, body| {
+                let secondary = secondary.clone();
+                let replicate_def_counts = replicate_def_counts.clone();
+                let verify_batch_calls = verify_batch_calls.clone();
+                async move {
+                    if method == peer_rpc::REPLICATE {
+                        let is_bin = wire::is_binary_replicate(&body);
+                        let frames = wire::decode_replicate_writes(&body).unwrap();
+                        let total_defs: usize = frames.iter().map(|f| f.definitions.len()).sum();
+                        replicate_def_counts.lock().push((is_bin, total_defs));
+                    } else if method == peer_rpc::VERIFY_BATCH {
+                        verify_batch_calls.fetch_add(1, Ordering::Relaxed);
+                    }
+                    tokio::task::spawn_blocking(move || {
+                        secondary.receive_product_rpc(peer, method, &body)
+                    })
+                    .await
+                    .unwrap()
+                }
+            }
+        }));
+
+        // Cold write allocates the series: must send 1 definition in binary HWRP format.
+        tokio::task::spawn_blocking({
+            let primary = primary.clone();
+            move || primary.product_write(NodeId(1), vec![sub(1, 1)]).unwrap()
+        })
+        .await
+        .unwrap();
+
+        // Warm write on the same caught-up tablet: must omit known_defs (0 definitions).
+        tokio::task::spawn_blocking({
+            let primary = primary.clone();
+            move || primary.product_write(NodeId(1), vec![sub(2, 2)]).unwrap()
+        })
+        .await
+        .unwrap();
+
+        // Simulate a backfilling secondary (coverage not fully caught up): must include known_defs.
+        let backfill_cov = CoverageManifest::new_enrolling_with_backfill(
+            ScopeGroupId::SHARED,
+            TabletId(1),
+            specs[0].slot_range,
+            Epoch(1),
+            TabletSeq(2),
+            None,
+            NodeId(1),
+        )
+        .unwrap();
+        control.sync_replica_state(
+            ScopeGroupId::SHARED,
+            TabletId(1),
+            NodeId(2),
+            Epoch(1),
+            TabletSeq(2),
+            backfill_cov,
+        );
+        tokio::task::spawn_blocking({
+            let primary = primary.clone();
+            move || primary.product_write(NodeId(1), vec![sub(3, 3)]).unwrap()
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            *replicate_def_counts.lock(),
+            vec![(true, 1), (true, 0), (true, 1)]
+        );
+
+        // Secondary persisted and exposes all 3 samples accurately.
+        {
+            let pool = secondary.product_node().unwrap().1.pool.read();
+            let view = pool
+                .open_read_view(
+                    TabletId(1),
+                    ScopeId::DEFAULT,
+                    ReadWatermark::new(Epoch(1), TabletSeq(3)),
+                )
+                .unwrap();
+            let defs = view.visible_series();
+            assert_eq!(defs.len(), 1);
+            let rows = view
+                .query_series_samples(defs[0].series_id, TimeRange::inclusive(0, 10).unwrap())
+                .unwrap();
+            assert_eq!(
+                rows.iter().map(|r| r.timestamp_ms).collect::<Vec<_>>(),
+                [1, 2, 3]
+            );
+        }
+
+        // Two tickets targeting NodeId(2) must coalesce into a single VERIFY_BATCH RPC.
+        let secondary_tablets: Vec<_> = specs
+            .iter()
+            .filter(|s| s.primary == NodeId(2))
+            .map(|s| RoutedTabletWrite {
+                tablet_id: s.tablet_id,
+                primary_node: NodeId(2),
+                secondary_node: s.secondary,
+                ..sub(9, 9)
+            })
+            .collect();
+        assert!(!secondary_tablets.is_empty());
+        tokio::task::spawn_blocking({
+            let primary = primary.clone();
+            let secondary = secondary.clone();
+            move || {
+                let sent = Instant::now();
+                let pinned = secondary
+                    .pin_write_tickets(NodeId(2), &secondary_tablets)
+                    .unwrap();
+                let mut tickets: Vec<PinnedReadTicket> = pinned
+                    .values()
+                    .map(|ticket| {
+                        secondary
+                            .ticket_lease(
+                                ScopeGroupId::SHARED,
+                                *ticket,
+                                secondary.product().unwrap(),
+                            )
+                            .at_coordinator(NodeId(2), sent)
+                    })
+                    .collect();
+                // Duplicate ticket so at least 2 tickets target NodeId(2).
+                let extra = secondary
+                    .ticket_lease(
+                        ScopeGroupId::SHARED,
+                        *pinned.values().next().unwrap(),
+                        secondary.product().unwrap(),
+                    )
+                    .at_coordinator(NodeId(2), sent);
+                tickets.push(extra);
+                assert!(tickets.len() >= 2);
+                primary.verify_product_tickets(&tickets).unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(verify_batch_calls.load(Ordering::Relaxed), 1);
+
+        server_b.abort();
+    }
+
+    #[tokio::test]
+    async fn receive_read_waits_for_in_flight_primary_commit_and_fails_closed_when_not_durable() {
+        let temp = tempfile::tempdir().unwrap();
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_rpc = PeerRpc::new(
+            1,
+            Arc::new(BTreeMap::from([
+                (1, listener_a.local_addr().unwrap()),
+                (2, listener_b.local_addr().unwrap()),
+                (3, listener_b.local_addr().unwrap()),
+            ])),
+            [13; 32],
+        );
+        let specs = build_uniform_shared_specs(3, 2).unwrap();
+        let clock = Arc::new(SystemMonoClock::new());
+        let control = Arc::new(
+            LocalControlPlane::new(
+                &[NodeId(1), NodeId(2), NodeId(3)],
+                &specs,
+                &[],
+                LeaseTimingConfig::default(),
+            )
+            .unwrap(),
+        );
+        let primary = open_node(
+            &temp.path().join("a"),
+            primary_rpc,
+            control.clone(),
+            clock,
+            &specs,
+            false,
+        );
+
+        // Append seq 1 on Primary WAL ONLY (durable_seq = 1, committed_seq = 0), simulating
+        // the exact window where Secondary already committed + heartbeated seq 1 while Primary's
+        // unlocked commit fsync is still in flight.
+        tokio::task::spawn_blocking({
+            let primary = primary.clone();
+            move || {
+                let items = vec![sub(1, 1)];
+                let tickets = primary.pin_write_tickets(NodeId(1), &items).unwrap();
+                let res = primary
+                    .append_primary_by_sub(NodeId(1), items, &tickets, &BTreeSet::new(), None)
+                    .unwrap();
+                assert!(res[0].is_ok());
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(watermarks(&primary), (TabletSeq(1), TabletSeq::ZERO));
+
+        // Control plane learns Secondary committed seq 1 via heartbeat before Primary's commit finishes.
+        let mut sec_cov = CoverageManifest::new_full(
+            ScopeGroupId::SHARED,
+            TabletId(1),
+            specs[0].slot_range,
+            Epoch(1),
+        );
+        sec_cov.committed_seq = TabletSeq(1);
+        control.sync_replica_state(
+            ScopeGroupId::SHARED,
+            TabletId(1),
+            NodeId(2),
+            Epoch(1),
+            TabletSeq(1),
+            sec_cov,
+        );
+
+        let read_req = ReadRequest {
+            group: ScopeGroupId::SHARED,
+            tablet: TabletId(1),
+            minimum: ReadWatermark::new(Epoch(1), TabletSeq::ZERO),
+            scopes: vec![ScopeId::DEFAULT],
+            range: TimeRange::inclusive(0, 10).unwrap(),
+            selection: ReadSelection::default(),
+            binary_reply: false,
+        };
+
+        // Start receive_read on a blocking thread; publish Primary's commit 25ms later.
+        let reader = tokio::task::spawn_blocking({
+            let primary = primary.clone();
+            let req = ReadRequest {
+                group: read_req.group,
+                tablet: read_req.tablet,
+                minimum: read_req.minimum,
+                scopes: read_req.scopes.clone(),
+                range: read_req.range,
+                selection: read_req.selection.clone(),
+                binary_reply: false,
+            };
+            move || primary.receive_read(req)
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        {
+            let (_, node) = primary.product_node().unwrap();
+            {
+                let mut pool = node.pool.write();
+                pool.advance_committed_seq(TabletId(1), Epoch(1), TabletSeq(1))
+                    .unwrap();
+            }
+            node.commit_notify.notify();
+        }
+        let reply = reader.await.unwrap().unwrap();
+        assert_eq!(reply.views.len(), 1);
+        assert_eq!(reply.views[0].series.len(), 1);
+        assert_eq!(reply.views[0].series[0].rows[0].timestamp_ms, 1);
+
+        // Both inspection requests use the same leased coverage as sample reads.
+        let inspect = |selection| ReadRequest {
+            group: ScopeGroupId::SHARED,
+            tablet: TabletId(1),
+            minimum: ReadWatermark::new(Epoch(1), TabletSeq(1)),
+            scopes: vec![ScopeId::DEFAULT],
+            range: TimeRange::inclusive(0, 10).unwrap(),
+            selection,
+            binary_reply: true,
+        };
+        tokio::task::spawn_blocking({
+            let primary = primary.clone();
+            move || {
+                for (selection, chunks) in [
+                    (ReadSelection::Definitions, 0),
+                    (ReadSelection::TimeBounds, 1),
+                ] {
+                    let reply = primary.receive_read(inspect(selection.clone())).unwrap();
+                    let view = &reply.views[0];
+                    assert_eq!(view.series.len(), 1);
+                    assert!(view.series[0].rows.is_empty());
+                    assert_eq!(view.stats.unwrap().chunk_count, chunks);
+                    let (_, node) = primary.product_node().unwrap();
+                    let lease = node.leases.write().remove(&TabletId(1)).unwrap();
+                    assert_eq!(
+                        primary
+                            .receive_read(inspect(selection))
+                            .err()
+                            .unwrap()
+                            .status_code,
+                        503
+                    );
+                    assert!(primary.receive_verify(&reply.lease.ticket).is_err());
+                    node.leases.write().insert(TabletId(1), lease);
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        // Now advance Secondary to seq 2 while Primary only has durable_seq = 1 (disk lag/rollback).
+        // receive_read MUST NOT wait — it must fail closed immediately with 503.
+        let mut sec_cov2 = CoverageManifest::new_full(
+            ScopeGroupId::SHARED,
+            TabletId(1),
+            specs[0].slot_range,
+            Epoch(1),
+        );
+        sec_cov2.committed_seq = TabletSeq(2);
+        control.sync_replica_state(
+            ScopeGroupId::SHARED,
+            TabletId(1),
+            NodeId(2),
+            Epoch(1),
+            TabletSeq(2),
+            sec_cov2,
+        );
+        let started = Instant::now();
+        let err = tokio::task::spawn_blocking({
+            let primary = primary.clone();
+            move || {
+                for selection in [ReadSelection::Definitions, ReadSelection::TimeBounds] {
+                    let err = primary.receive_read(inspect(selection)).err().unwrap();
+                    assert_eq!(err.message, "read committed coverage unavailable");
+                }
+                primary.receive_read(read_req)
+            }
+        })
+        .await
+        .unwrap()
+        .err()
+        .unwrap();
+        assert_eq!(err.status_code, 503);
+        assert_eq!(err.message, "read committed coverage unavailable");
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "stale primary (durable < required) must fail closed without waiting"
+        );
+    }
+}

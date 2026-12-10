@@ -1,0 +1,12 @@
+M08
+source sha256 82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9
+state expected_assertion_red
+mutation openraft_cp_and_migration::test_partitioned_openraft_leader_quorum_lease_stop_and_d3_silence_window exit=101 expected_assertion_red
+running 1 test(s)
+test test_partitioned_openraft_leader_quorum_lease_stop_and_d3_silence_window ... FAILED
+panic openraft_cp_and_migration.rs:348
+newly elected L2 in term 4 must start full D3 crystal-drift silence window (9181818182 ns) left: 181818182 right: 9181818182
+observed D3 181818182 ns, expected 9181818182 ns
+restored_control openraft_cp_and_migration::test_partitioned_openraft_leader_quorum_lease_stop_and_d3_silence_window exit=0 green
+running 1 test(s)
+test test_partitioned_openraft_leader_quorum_lease_stop_and_d3_silence_window ... ok

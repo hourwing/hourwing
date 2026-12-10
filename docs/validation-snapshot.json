@@ -1,0 +1,117 @@
+{
+  "as_of": "2026-11-21",
+  "method": "Selected counters and SHA-256 digests from retained run records. Each result belongs to the named input and environment. Cloud control records, authorization and account data are kept separately.",
+  "single_store_raw_export": {
+    "engine_commit": "2aa3c0584e7b869f0a4fcd31be179aa425d68026",
+    "ackcheck_commit": "eb1f87261b751a2b484b88294766902d45178f2f",
+    "observations": {
+      "after_write": {
+        "acked_samples": 192,
+        "returned_unique_samples": 192,
+        "missing_acked": 0,
+        "wrong": 0,
+        "extra": 0,
+        "identical_duplicates": 0,
+        "record_sha256": "5bbcf8057b41e5b6874e5f0f57ed398c38e05ed968cae19a9582a05619c1ca8b"
+      },
+      "after_reopen": {
+        "acked_samples": 192,
+        "returned_unique_samples": 192,
+        "missing_acked": 0,
+        "wrong": 0,
+        "extra": 0,
+        "identical_duplicates": 0,
+        "record_sha256": "0517c6ba0694d19de77bfa784863d43143f0f60cc8e325b51342964fb58e0642"
+      }
+    }
+  },
+  "earlier_linux_two_process": {
+    "archive_sha256": "eba1642643c9c0a04f77b0d6ae6ea8b2131c15555855e0cf28fc6e723d1e2992",
+    "excludes": "subsequent member-contract and takeover changes",
+    "workspace": {
+      "passed": 153,
+      "failed": 0,
+      "ignored_by_default": 5
+    },
+    "late_ack_explicit": "passed",
+    "clippy_all_targets": "passed",
+    "primary": {
+      "acked_samples": 8,
+      "digest_rows_sha256": "d2280f9b5505c89b9f20bfd0477da8875a24c6790824ce0ee00a52ec01df1c94",
+      "extra": 0,
+      "missing_acked": 0,
+      "returned_unique_samples": 8,
+      "verify_json_sha256": "d8079d828840a8a5688336f69f7f192cca42938403b6e0b609386c39f20a3ee3",
+      "wrong": 0
+    },
+    "secondary": {
+      "acked_samples": 8,
+      "digest_rows_sha256": "d2280f9b5505c89b9f20bfd0477da8875a24c6790824ce0ee00a52ec01df1c94",
+      "extra": 0,
+      "missing_acked": 0,
+      "returned_unique_samples": 8,
+      "verify_json_sha256": "c2d21b330db79ee46870c383f3f95638804568eb941eaaec72b2f3e5b188a450",
+      "wrong": 0
+    },
+    "record_sha256": {
+      "stage-workspace": "7156c1ce08896c762328f47f625632681c38a405162b46a677d9bf855d989ef0",
+      "stage-clippy": "11acfa1bb9d5024a8ca1bf135e6296d0d555101b047fbf4756bfa1a658ab3578",
+      "stage-ledger": "bd64bf315a96110e11dbe845f748f8b3d4a0ed255752f350ec05801be079636c",
+      "stage-late": "46d48da412762a68d009b59e862de3bb432c4790660e810c82783f1df73a01cc",
+      "ack-counts": "26d81d5ff2d42076f31031f08e3bd8474fa423fcebb53d1966b3aea1756c765f"
+    }
+  },
+  "takeover_linux_preflight_before_socket_fix": {
+    "package_manifest_sha256": "9bb8d830834e8c0f89543093d1969b1933c9e7d4a0ce150e10b306b4c8bf5310",
+    "targeted_tests_passed": {
+      "successor_install": 3,
+      "successor_handoff": 2
+    },
+    "first_write_observations": {
+      "prepared_batches": 16,
+      "failed_attempts": 16,
+      "acked_samples": 0
+    },
+    "first_socket_error": "WouldBlock (errno 11)",
+    "three_host_fault_started": false,
+    "record_sha256": "8e4839e9723e5994c1ee6d40661ddd17f5d53baffcea75e4acc07231a91c9358"
+  },
+  "isolated_linux_socketpair": {
+    "old_child_exit": 11,
+    "fixed_child_exit": 0,
+    "comparison_exit": 0,
+    "scope": "Python parent and Rust child with one byte, no database",
+    "record_sha256": "bacc9fd0e6e5a0a716f254ea62cf329f61a288d347d43804a6531bddbdd0c6cd"
+  },
+  "next_three_host_attempt": {
+    "package_manifest_sha256": "000ce82ac9384f1c9258071769afe922d52a3e4518bd4389e557ac448fa85729",
+    "public_dependency_probe": "passed",
+    "guest_database_workload_started": false,
+    "private_deliveries": 0,
+    "record_sha256": "85606ae29d4ad3efcc41b9a2e56ddd31e7d5896084b736eefb79087e9ffd6bce"
+  },
+  "original_offline_controller_check": {
+    "test_count": 38,
+    "suites": {
+      "test_round_binding.py": 8,
+      "test_round_lifecycle.py": 7,
+      "test_round_closeout.py": 9,
+      "test_round_review.py": 7,
+      "test_retest_budget.py": 7
+    },
+    "scope": "offline control tests on the original operational checkout",
+    "record_sha256": "589a823f980a2a5c4e673f112f9d49a225d55a2b80a3932ebe75755ef8e0f437"
+  },
+  "full_three_host_takeover": "pending",
+  "target_scale_comparison": "pending",
+  "handoff_source_checkout": {
+    "command": "bash bench/check-handoff.sh",
+    "environment": "local source-only checkout exported from Git; Python, Node and Unix process fixtures",
+    "exit": 0,
+    "unittest_runner_reports": 27,
+    "reported_unittest_case_executions_including_rediscovery": 206,
+    "frozen_engine_files_compared": 72,
+    "linux_workspace_rebuilt": false,
+    "database_fault_or_scale_test_run": false
+  }
+}

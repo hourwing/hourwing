@@ -1,0 +1,172 @@
+{
+  "archived_input_sha256": [],
+  "baseline": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+  "baseline_source": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "engine/crates/hourwing-engine/src/wal/tests.rs",
+    "sha256": "57379e4158f1681bbb37f8bd7b4dc8c3e425eb6bed22f8e9c76b46ec6b71d7d7",
+    "symbol": "crash_images_never_lose_acknowledged_frames"
+  },
+  "baseline_test": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "engine/crates/hourwing-engine/src/wal/tests.rs",
+    "sha256": "57379e4158f1681bbb37f8bd7b4dc8c3e425eb6bed22f8e9c76b46ec6b71d7d7",
+    "symbol": "contract_failstop_completes_every_waiter"
+  },
+  "boundary": "核对持久切点和回收后后缀的契约。原行还包含等待者、填充和单一切点，分别保留边界。",
+  "category": "已修·检查器",
+  "check_sha256": "9e1c8bacba6ab7053115e906640bf6383849fa85ee823039e768a9f369d2d07b",
+  "historical_test_evidence": {
+    "input_sha256": [
+      "886c1a96953508dad2b476d6f7797d7d96123019b25b8eb889489f449e7377ff",
+      "e9de3642edf75dcfaff4e758bb35c1b6331fed2e6f99c7dd2c4a77ff138a9038",
+      "f042e8d536e12a7d0f8da5efb317abb00df313328d0952c23bc651adc3628454"
+    ],
+    "passed_names": [
+      "wal::tests::contract_failstop_completes_every_waiter",
+      "wal::tests::contract_zero_padding_recovers",
+      "wal::tests::crash_images_never_lose_acknowledged_frames"
+    ],
+    "source_commit": "5ac38f42db1fa9c2a49ea8b6a01cf575054b45db"
+  },
+  "id": "WAL T",
+  "key": "wal-t",
+  "ledger_sha256": "fb758cd7cedc52192c0e6f675ba1a5a9a021602239235bca7dd5ed5d977879f4",
+  "level": "synthetic-record",
+  "negative_control": "从一个观测切点的回放后缀漏记一个已确认帧。",
+  "original_receipt_sha256": "6060a2daedafcb18c4de26088fea7687c4371868410e7f0ad68b10bc98690e52",
+  "original_test": {
+    "commit": "93c891e6291e0209b666f6390ddae63146cdb556",
+    "path": "engine/crates/cdb-engine/src/wal/tests.rs",
+    "sha256": "3feac3901c0f7b106dac265c2ca4312731ffaf4333dc978bbe2eb956b9558ce9",
+    "symbol": "contract_failstop_completes_every_waiter"
+  },
+  "phases": {
+    "clean": {
+      "actual": [
+        0,
+        0,
+        1,
+        1,
+        1,
+        2,
+        2,
+        2,
+        3,
+        3,
+        3,
+        4
+      ],
+      "assertion": "ack_prefix_across_reclaim",
+      "exit": 0,
+      "expected": [
+        0,
+        0,
+        1,
+        1,
+        1,
+        2,
+        2,
+        2,
+        3,
+        3,
+        3,
+        4
+      ],
+      "metrics": {
+        "cuts": 12,
+        "declared_blocked_waiters": 4,
+        "declared_waiter_error_results": 7,
+        "legal_zero_tail_records": 20,
+        "newest_ack": 4
+      }
+    },
+    "negative": {
+      "actual": [
+        0,
+        0,
+        1,
+        1,
+        1,
+        2,
+        2,
+        2,
+        2,
+        3,
+        3,
+        4
+      ],
+      "assertion": "ack_prefix_across_reclaim",
+      "exit": 1,
+      "expected": [
+        0,
+        0,
+        1,
+        1,
+        1,
+        2,
+        2,
+        2,
+        3,
+        3,
+        3,
+        4
+      ],
+      "metrics": {
+        "cuts": 12,
+        "declared_blocked_waiters": 4,
+        "declared_waiter_error_results": 7,
+        "legal_zero_tail_records": 20,
+        "newest_ack": 4
+      }
+    },
+    "restored": {
+      "actual": [
+        0,
+        0,
+        1,
+        1,
+        1,
+        2,
+        2,
+        2,
+        3,
+        3,
+        3,
+        4
+      ],
+      "assertion": "ack_prefix_across_reclaim",
+      "exit": 0,
+      "expected": [
+        0,
+        0,
+        1,
+        1,
+        1,
+        2,
+        2,
+        2,
+        3,
+        3,
+        3,
+        4
+      ],
+      "metrics": {
+        "cuts": 12,
+        "declared_blocked_waiters": 4,
+        "declared_waiter_error_results": 7,
+        "legal_zero_tail_records": 20,
+        "newest_ack": 4
+      }
+    }
+  },
+  "property": "回收、填充、等待者及单一持久切点的测试曾空过",
+  "row": 73,
+  "runner_sha256": "51c081e7aafe7fddd0b510c748074a902049488b3059cdcd37ef587c2e378d00",
+  "source": {
+    "commit": "93c891e6291e0209b666f6390ddae63146cdb556",
+    "path": "engine/crates/cdb-engine/src/wal/tests.rs",
+    "sha256": "3feac3901c0f7b106dac265c2ca4312731ffaf4333dc978bbe2eb956b9558ce9",
+    "symbol": "crash_images_never_lose_acknowledged_frames"
+  }
+}

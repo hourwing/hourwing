@@ -1,0 +1,392 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Operator CLI subcommand `hourwing status [--url URL] [--json] [--bearer-token-file PATH]`.
+//!
+//! Queries `GET /api/v1/status/cluster` over plain HTTP/1.1 without external client crates
+//! and renders a clean cluster topology, Raft consensus, node health, RF=2 tablet placement,
+//! and self-monitoring summary.
+
+use serde_json::Value;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
+
+const DEFAULT_URL: &str = "http://127.0.0.1:9201";
+const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_STATUS_BYTES: usize = 8 << 20;
+
+pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
+    let mut url = DEFAULT_URL.to_owned();
+    let mut json_output = false;
+    let mut token_file = None;
+
+    while let Some(arg) = args.next() {
+        let (key, val_opt) = match arg.split_once('=') {
+            Some((k, v)) => (k, Some(v.to_owned())),
+            None => (arg.as_str(), None),
+        };
+        match key {
+            "--url" => {
+                url = val_opt
+                    .or_else(|| args.next())
+                    .ok_or_else(|| "missing value for --url".to_owned())?;
+            }
+            "--bearer-token-file" => {
+                token_file = Some(
+                    val_opt
+                        .or_else(|| args.next())
+                        .ok_or_else(|| "missing value for --bearer-token-file".to_owned())?,
+                );
+            }
+            "--json" if val_opt.is_none() => json_output = true,
+            "-h" | "--help" => {
+                eprintln!("usage: hourwing status [--url http://127.0.0.1:9201] [--json] [--bearer-token-file PATH]");
+                return Ok(());
+            }
+            other => {
+                return Err(format!(
+                    "unknown status flag '{other}'; expected --url URL, --json or --bearer-token-file PATH"
+                ));
+            }
+        }
+    }
+
+    let token = token_file
+        .map(std::fs::read_to_string)
+        .transpose()
+        .map_err(|e| format!("read bearer token file: {e}"))?;
+    let token = token.as_deref().map(|s| s.trim_end_matches(['\r', '\n']));
+    if token.is_some_and(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_graphic())) {
+        return Err("invalid bearer token file".into());
+    }
+    let (status_code, body) = fetch_cluster_status(&url, token)?;
+    if status_code != 200 {
+        let snippet = String::from_utf8_lossy(&body);
+        return Err(format!(
+            "GET {url}/api/v1/status/cluster returned HTTP {status_code}: {}",
+            snippet.trim()
+        ));
+    }
+
+    let doc: Value =
+        serde_json::from_slice(&body).map_err(|e| format!("parse cluster status JSON: {e}"))?;
+
+    if json_output {
+        let pretty = serde_json::to_string_pretty(&doc)
+            .map_err(|e| format!("format cluster status JSON: {e}"))?;
+        println!("{pretty}");
+    } else {
+        print_human_status(&url, &doc);
+    }
+
+    let data = &doc["data"];
+    let self_healthy = data["self"]["healthy"].as_bool().unwrap_or(false);
+    let self_poisoned = data["self"]["storage_poisoned"].as_bool().unwrap_or(false);
+    let any_node_poisoned = data["nodes"].as_array().is_some_and(|nodes| {
+        nodes
+            .iter()
+            .any(|n| n["poisoned"].as_bool().unwrap_or(false))
+    });
+    if !self_healthy || self_poisoned || any_node_poisoned {
+        return Err("cluster reported unhealthy or fail-stop poisoned storage".into());
+    }
+    Ok(())
+}
+
+fn parse_http_url(raw: &str) -> Result<(String, u16, String), String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let rest = if let Some(s) = trimmed.strip_prefix("http://") {
+        s
+    } else if trimmed.starts_with("https://") {
+        return Err(
+            "hourwing status connects over plain HTTP; pass the node's local HTTP listener (e.g. http://127.0.0.1:9201)".into(),
+        );
+    } else {
+        trimmed
+    };
+    let (authority, prefix) = match rest.split_once('/') {
+        Some((a, p)) => (a, format!("/{}", p.trim_end_matches('/'))),
+        None => (rest, String::new()),
+    };
+    if authority.is_empty() {
+        return Err(format!("invalid --url '{raw}': missing host"));
+    }
+    let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let (ipv6, tail) = after_bracket
+            .split_once(']')
+            .ok_or_else(|| format!("invalid IPv6 host in '{raw}'"))?;
+        let port = match tail.strip_prefix(':') {
+            Some(p) => p
+                .parse::<u16>()
+                .map_err(|_| format!("invalid port in '{raw}'"))?,
+            None if tail.is_empty() => 80,
+            None => return Err(format!("invalid authority in '{raw}'")),
+        };
+        (format!("[{ipv6}]"), port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        let port = p
+            .parse::<u16>()
+            .map_err(|_| format!("invalid port in '{raw}'"))?;
+        (h.to_owned(), port)
+    } else {
+        (authority.to_owned(), 80)
+    };
+    let path = format!("{prefix}/api/v1/status/cluster");
+    Ok((host, port, path))
+}
+
+fn fetch_cluster_status(url: &str, token: Option<&str>) -> Result<(u16, Vec<u8>), String> {
+    let (host, port, path) = parse_http_url(url)?;
+    let addr_str = format!("{host}:{port}");
+    let addr = addr_str
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve {addr_str}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("no address resolved for {addr_str}"))?;
+    let mut stream = TcpStream::connect_timeout(&addr, HTTP_TIMEOUT)
+        .map_err(|e| format!("connect to {addr_str}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(HTTP_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(HTTP_TIMEOUT));
+    let authorization = token
+        .map(|t| format!("Authorization: Bearer {t}\r\n"))
+        .unwrap_or_default();
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nAccept: application/json\r\n{authorization}\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write request to {addr_str}: {e}"))?;
+    let mut raw = Vec::new();
+    stream
+        .take(MAX_STATUS_BYTES as u64)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read response from {addr_str}: {e}"))?;
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "malformed HTTP response: missing header terminator".to_owned())?;
+    let header_text = String::from_utf8_lossy(&raw[..sep]);
+    let status_code = header_text
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| "malformed HTTP status line".to_owned())?;
+    let is_chunked = header_text.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    let raw_body = &raw[sep + 4..];
+    let body = if is_chunked {
+        decode_chunked(raw_body)?
+    } else {
+        raw_body.to_vec()
+    };
+    Ok((status_code, body))
+}
+
+fn decode_chunked(mut input: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let Some(crlf) = input.windows(2).position(|w| w == b"\r\n") else {
+            return Err("truncated chunked HTTP response".into());
+        };
+        let size_line = std::str::from_utf8(&input[..crlf])
+            .map_err(|_| "invalid UTF-8 in chunk size".to_owned())?;
+        let hex = size_line.split(';').next().unwrap_or("").trim();
+        let len =
+            usize::from_str_radix(hex, 16).map_err(|_| format!("invalid chunk size '{hex}'"))?;
+        input = &input[crlf + 2..];
+        if len == 0 {
+            break;
+        }
+        if input.len() < len + 2 {
+            return Err("truncated chunk payload".into());
+        }
+        out.extend_from_slice(&input[..len]);
+        input = &input[len + 2..];
+    }
+    Ok(out)
+}
+
+fn fmt_bytes(bytes: Option<u64>) -> String {
+    match bytes {
+        Some(b) if b >= 1024 * 1024 * 1024 => format!("{:.2} GiB", b as f64 / 1_073_741_824.0),
+        Some(b) if b >= 1024 * 1024 => format!("{:.1} MiB", b as f64 / 1_048_576.0),
+        Some(b) if b >= 1024 => format!("{:.1} KiB", b as f64 / 1024.0),
+        Some(b) => format!("{b} B"),
+        None => "-".into(),
+    }
+}
+
+fn fmt_duration_ms(ms: Option<u64>) -> String {
+    match ms {
+        None => "infinite".into(),
+        Some(v) if v % 86_400_000 == 0 => format!("{}d", v / 86_400_000),
+        Some(v) if v % 3_600_000 == 0 => format!("{}h", v / 3_600_000),
+        Some(v) if v % 60_000 == 0 => format!("{}m", v / 60_000),
+        Some(v) if v % 1_000 == 0 => format!("{}s", v / 1_000),
+        Some(v) => format!("{v}ms"),
+    }
+}
+
+fn print_human_status(url: &str, doc: &Value) {
+    let data = &doc["data"];
+    let cluster = data["cluster"].as_str().unwrap_or("unknown");
+    let mode = data["mode"].as_str().unwrap_or("unknown");
+    let allocator = data["allocator"].as_str().unwrap_or("unknown");
+    let self_v = &data["self"];
+    let role = self_v["role"].as_str().unwrap_or("all");
+    let node_id = self_v["node_id"].as_u64().unwrap_or(0);
+    let pid = self_v["pid"].as_u64().unwrap_or(0);
+    let uptime = self_v["uptime_seconds"].as_u64().unwrap_or(0);
+    let healthy = self_v["healthy"].as_bool().unwrap_or(false);
+    let sm_enabled = self_v["self_monitoring"]["enabled"]
+        .as_bool()
+        .unwrap_or(false);
+    let sm_route = self_v["self_monitoring"]["route_key"]
+        .as_str()
+        .unwrap_or("hourwing-internal");
+    let sm_interval = self_v["self_monitoring"]["interval_ms"].as_u64();
+
+    println!("Hourwing Cluster: {cluster} ({mode}) | Target: {url} | Allocator: {allocator}");
+    println!(
+        "  Endpoint : node={node_id} role={role} pid={pid} uptime={uptime}s rss={} state={}",
+        fmt_bytes(self_v["rss_bytes"].as_u64()),
+        if healthy { "HEALTHY" } else { "UNHEALTHY" }
+    );
+    println!(
+        "  Policy   : retention={} | self-monitoring={}",
+        fmt_duration_ms(self_v["retention_period_ms"].as_u64()),
+        if sm_enabled {
+            format!(
+                "enabled ({}, /r/{sm_route}/api/v1/query)",
+                fmt_duration_ms(sm_interval)
+            )
+        } else {
+            "disabled".into()
+        }
+    );
+
+    let raft = &data["raft"];
+    let leader = raft["leader"]
+        .as_u64()
+        .map_or_else(|| "none".into(), |v| format!("node-{v}"));
+    let term = raft["term"]
+        .as_u64()
+        .map_or_else(|| "-".into(), |v| v.to_string());
+    let catalog_ver = raft["catalog_version"].as_u64().unwrap_or(0);
+    let summary = &data["summary"];
+    let active_series = summary["total_active_series"].as_u64().unwrap_or(0);
+    let sh = &summary["storage_host"];
+    let storage_spec = format!(
+        "{} vCPU / {} RAM ({})",
+        sh["vcpus"].as_u64().unwrap_or(0),
+        fmt_bytes(sh["memory_total_bytes"].as_u64()),
+        sh["arch"].as_str().unwrap_or("-"),
+    );
+    println!("  Storage  : host={storage_spec} | active_series={active_series}");
+    println!("  Raft     : leader={leader} term={term} catalog_version={catalog_ver}");
+
+    let m = &self_v["metrics"];
+    println!(
+        "  Counters : writes={} (err={}, rej={}) samples={} queries={} (err={}, pushdown={})",
+        m["write_requests"].as_u64().unwrap_or(0),
+        m["write_errors"].as_u64().unwrap_or(0),
+        m["write_rejected"].as_u64().unwrap_or(0),
+        m["samples_ingested"].as_u64().unwrap_or(0),
+        m["query_requests"].as_u64().unwrap_or(0),
+        m["query_errors"].as_u64().unwrap_or(0),
+        m["pushdown_queries_executed"].as_u64().unwrap_or(0),
+    );
+
+    if let Some(nodes) = data["nodes"].as_array() {
+        println!();
+        println!(
+            "  {:<8} {:<9} {:<9} {:<7} {:<9} {:<11} {:<10} {:<8} {:<8} {:<20}",
+            "NODE",
+            "ROLE",
+            "STATE",
+            "LEADER",
+            "PRI/SEC",
+            "SERIES",
+            "RSS",
+            "COMPACT",
+            "TTL-EXP",
+            "PEER"
+        );
+        for n in nodes {
+            let nid = n["node_id"].as_u64().unwrap_or(0);
+            let nrole = n["role"].as_str().unwrap_or("-");
+            let state = if n["poisoned"].as_bool().unwrap_or(false) {
+                "POISONED"
+            } else if n["healthy"].as_bool().unwrap_or(false) {
+                "UP"
+            } else if n["reachable"].as_bool().unwrap_or(false) {
+                "DEGRADED"
+            } else {
+                "DOWN"
+            };
+            let ldr = if n["is_raft_leader"].as_bool().unwrap_or(false) {
+                "*"
+            } else {
+                "-"
+            };
+            let pri = n["primary_tablets"].as_u64().unwrap_or(0);
+            let sec = n["secondary_tablets"].as_u64().unwrap_or(0);
+            let series = n["active_series"].as_u64().unwrap_or(0);
+            let rss = fmt_bytes(n["rss_bytes"].as_u64());
+            let compact = n["maintenance"]["compactions"]
+                .as_u64()
+                .map_or_else(|| "-".into(), |v| v.to_string());
+            let expired = n["maintenance"]["expired_parts"]
+                .as_u64()
+                .map_or_else(|| "-".into(), |v| v.to_string());
+            let addr = n["peer_addr"].as_str().unwrap_or("-");
+            println!(
+                "  {:<8} {:<9} {:<9} {:<7} {:<9} {:<11} {:<10} {:<8} {:<8} {:<20}",
+                format!("node-{nid}"),
+                nrole,
+                state,
+                ldr,
+                format!("{pri}/{sec}"),
+                series,
+                rss,
+                compact,
+                expired,
+                addr
+            );
+        }
+    }
+
+    if let Some(tablets) = data["tablets"].as_array() {
+        let total = tablets.len();
+        let leases_ok = tablets
+            .iter()
+            .filter(|t| t["primary_lease_valid"].as_bool().unwrap_or(false))
+            .count();
+        let max_seq = tablets
+            .iter()
+            .filter_map(|t| t["primary_committed_seq"].as_u64())
+            .max()
+            .unwrap_or(0);
+        println!();
+        println!(
+            "  Tablets  : {total} RF=2 tablets | active_primary_leases={leases_ok}/{total} | max_committed_seq={max_seq}"
+        );
+    }
+
+    if let Some(routes) = data["routes"].as_array() {
+        let names: Vec<&str> = routes
+            .iter()
+            .filter_map(|r| r["route_key"].as_str())
+            .collect();
+        println!(
+            "  Routes   : default (ScopeId 0){}",
+            if names.is_empty() {
+                String::new()
+            } else {
+                format!(", {}", names.join(", "))
+            }
+        );
+    }
+}

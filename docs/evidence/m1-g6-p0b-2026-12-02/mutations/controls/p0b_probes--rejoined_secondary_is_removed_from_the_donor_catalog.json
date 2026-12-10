@@ -1,0 +1,19 @@
+{
+  "duration_s": 166.918,
+  "exit": 0,
+  "ledger_readback": null,
+  "matched_excerpt": null,
+  "named_result": "ok",
+  "outcome": "green",
+  "panic_at_expected_assertion": false,
+  "ran_one": true,
+  "rebuilt_expected": null,
+  "safe_lines": [
+    "running 1 test(s)",
+    "test rejoined_secondary_is_removed_from_the_donor_catalog ... ok"
+  ],
+  "stream_bytes": 197203,
+  "stream_sha256": "f79cdfdbbba56d0fce775cefe673f1b07fcaeefbd77a6800c32ecac615cc9268",
+  "target": "p0b_probes",
+  "test": "rejoined_secondary_is_removed_from_the_donor_catalog"
+}

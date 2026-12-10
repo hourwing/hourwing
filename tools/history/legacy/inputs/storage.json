@@ -1,0 +1,415 @@
+{
+  "cases": {
+    "frozen-a-first": {
+      "data": {
+        "BC-cold": {
+          "B": {
+            "expected_count": 650,
+            "extra": [],
+            "missing": [],
+            "observed_count": 650,
+            "wrong": []
+          },
+          "C": {
+            "expected_count": 378,
+            "extra": [],
+            "missing": [],
+            "observed_count": 378,
+            "wrong": []
+          }
+        },
+        "before-cut": {
+          "A": {
+            "expected_count": 256,
+            "extra": [],
+            "missing": [],
+            "observed_count": 256,
+            "wrong": []
+          },
+          "B": {
+            "expected_count": 256,
+            "extra": [],
+            "missing": [],
+            "observed_count": 256,
+            "wrong": []
+          },
+          "C": {
+            "expected_count": 0,
+            "extra": [],
+            "missing": [],
+            "observed_count": 0,
+            "wrong": []
+          }
+        },
+        "first-bc": {
+          "B": {
+            "expected_count": 288,
+            "extra": [],
+            "missing": [],
+            "observed_count": 288,
+            "wrong": []
+          },
+          "C": {
+            "expected_count": 16,
+            "extra": [],
+            "missing": [],
+            "observed_count": 16,
+            "wrong": []
+          }
+        }
+      },
+      "sources": [
+        "frozen-a-first/acceptance.json",
+        "frozen-a-first/clean-disks/reconciliation.json"
+      ]
+    },
+    "frozen-b-first": {
+      "data": {
+        "pending-on-A": [
+          1,
+          3,
+          3,
+          true,
+          6
+        ],
+        "published-on-A": [
+          1,
+          1,
+          3,
+          true,
+          6
+        ]
+      },
+      "sources": [
+        "frozen-b-first/acceptance.json",
+        "frozen-b-first/cuts-v3/receipt.json"
+      ]
+    },
+    "frozen-journal": {
+      "data": {
+        "AB": 1028,
+        "BC": [
+          1029,
+          1030,
+          1031
+        ],
+        "old_indices_retried": [
+          1,
+          64,
+          65,
+          128,
+          129,
+          192,
+          193,
+          256,
+          257,
+          320,
+          321,
+          384,
+          385,
+          448,
+          449,
+          512,
+          513,
+          576,
+          577,
+          640,
+          641,
+          704,
+          705,
+          768,
+          769,
+          832,
+          833,
+          896,
+          897,
+          960,
+          961,
+          1024
+        ],
+        "sealed_commits_by_member": {
+          "A": {
+            "active_tail_commits": 4,
+            "sealed_segments": 16,
+            "sealed_through": 1024
+          },
+          "B": {
+            "active_tail_commits": 7,
+            "sealed_segments": 16,
+            "sealed_through": 1024
+          },
+          "C": {
+            "active_tail_commits": 7,
+            "sealed_segments": 16,
+            "sealed_through": 1024
+          }
+        },
+        "segment": 64
+      },
+      "sources": [
+        "frozen-journal/acceptance.json",
+        "frozen-journal/continuous/receipt.json"
+      ]
+    },
+    "frozen-metadata-handoff": {
+      "data": [
+        [
+          "rw1",
+          1,
+          "primary",
+          true,
+          1,
+          7,
+          true
+        ],
+        [
+          "rw1",
+          1,
+          "secondary",
+          true,
+          1,
+          7,
+          true
+        ],
+        [
+          "rw1",
+          2,
+          "primary",
+          true,
+          1,
+          7,
+          true
+        ],
+        [
+          "rw1",
+          2,
+          "secondary",
+          true,
+          1,
+          7,
+          true
+        ],
+        [
+          "rw2",
+          1,
+          "primary",
+          true,
+          1,
+          7,
+          true
+        ],
+        [
+          "rw2",
+          1,
+          "secondary",
+          true,
+          1,
+          7,
+          true
+        ],
+        [
+          "rw2",
+          2,
+          "primary",
+          true,
+          1,
+          7,
+          true
+        ],
+        [
+          "rw2",
+          2,
+          "secondary",
+          true,
+          1,
+          7,
+          true
+        ],
+        [
+          "metadata-only",
+          1,
+          "primary",
+          true,
+          0,
+          7,
+          true
+        ],
+        [
+          "metadata-only",
+          1,
+          "secondary",
+          true,
+          0,
+          7,
+          true
+        ]
+      ],
+      "sources": [
+        "frozen-metadata-handoff/acceptance.json",
+        "frozen-metadata-handoff/migration-final/receipt.json"
+      ]
+    },
+    "frozen-raw-cap": {
+      "data": {
+        "loads": 341,
+        "sizes": [
+          2204001,
+          4611075
+        ]
+      },
+      "sources": [
+        "corpus"
+      ]
+    },
+    "metadata-reopen": {
+      "data": {
+        "sharded": [
+          [
+            200,
+            4,
+            11,
+            "290bba1b88da4d5c53634bc7cfb4d628b58134789f497240300e2eab8f837a8d"
+          ],
+          [
+            200,
+            4,
+            11,
+            "290bba1b88da4d5c53634bc7cfb4d628b58134789f497240300e2eab8f837a8d"
+          ]
+        ],
+        "standalone": [
+          [
+            200,
+            4,
+            11,
+            "290bba1b88da4d5c53634bc7cfb4d628b58134789f497240300e2eab8f837a8d"
+          ],
+          [
+            200,
+            4,
+            11,
+            "290bba1b88da4d5c53634bc7cfb4d628b58134789f497240300e2eab8f837a8d"
+          ]
+        ]
+      },
+      "sources": [
+        "metadata-reopen/acceptance.json",
+        "metadata-reopen/blackbox-final/sharded-reopened-metadata.case.json",
+        "metadata-reopen/blackbox-final/standalone-reopened-metadata.case.json"
+      ]
+    },
+    "read-snapshot": {
+      "data": {
+        "hourwing-instant-1": [
+          7380,
+          5416,
+          0
+        ],
+        "hourwing-instant-512": [
+          653,
+          651,
+          0
+        ],
+        "hourwing-range-1": [
+          5622,
+          3773,
+          0
+        ]
+      },
+      "sources": [
+        "read-snapshot/acceptance.json",
+        "read-snapshot/query/receipt.json"
+      ]
+    }
+  },
+  "historical_tests": {
+    "passed_names": {
+      "catalog-block": [
+        "catalog::tests::roundtrip_and_corruption"
+      ],
+      "checkpoint-owner": [
+        "store::tests::checkpoint_resolves_each_generations_offsets_through_its_owner"
+      ],
+      "cold-id": [
+        "store::tests::concurrent_cold_reentry_keeps_one_durable_definition"
+      ],
+      "frozen-b-first": [
+        "http::cluster::routes::tests::restarted_a_finishes_the_witnessed_fence_and_reuses_the_pending_sequence"
+      ],
+      "frozen-journal": [
+        "cluster_store::log::tests::full_legacy_witness_crosses_old_limit_and_seals_each_segment_once"
+      ],
+      "frozen-metadata-handoff": [
+        "portable_metadata_binds_each_disk_and_survives_successor_checkpoint_and_retry"
+      ],
+      "head-postings": [
+        "query::tests::select_matches_oracle"
+      ],
+      "listen-exit": [
+        "occupied_listener_exits_with_failure_after_close"
+      ],
+      "live-wal-reclaim": [
+        "wal::tests::checkpoint_rotation_keeps_live_suffix_and_accepts_new_writes"
+      ],
+      "metadata-reopen": [
+        "store::tests::metric_metadata::standalone_reopen_keeps_order_and_retries_do_not_write"
+      ],
+      "proto-field": [
+        "tests::rejects_oversized_field_numbers"
+      ],
+      "r2-1": [
+        "wal::tests::active_segment_is_never_reclaimed"
+      ],
+      "read-snapshot": [
+        "http::promql::source::tests::planned_disjoint_selectors_and_lazy_info_share_the_same_view"
+      ],
+      "rw-media": [
+        "http::storage_routes::remote_write_negotiates_schema_and_encoding_before_append"
+      ],
+      "s10": [
+        "store::tests::paused_lower_lsn_writer_does_not_win"
+      ],
+      "s9": [
+        "store::tests::crash_images_never_lose_acknowledged_samples"
+      ],
+      "store-lock-child": [
+        "real_lock_child_drop_preserves_the_live_owner"
+      ],
+      "store-lock-inherit": [
+        "real_lock_releases_while_a_child_still_has_the_inherited_descriptor"
+      ],
+      "store-lock-teardown": [
+        "store::tests::lock_lifecycle::standalone_reopen_requires_complete_wal_teardown"
+      ],
+      "wal-t": [
+        "wal::tests::contract_failstop_completes_every_waiter",
+        "wal::tests::contract_zero_padding_recovers",
+        "wal::tests::crash_images_never_lose_acknowledged_frames"
+      ]
+    },
+    "source_commit": "5ac38f42db1fa9c2a49ea8b6a01cf575054b45db",
+    "sources": [
+      "frozen-b-first/acceptance.json",
+      "frozen-b-first/verified-v3/receipt.json",
+      "frozen-b-first/verified-v3/test.log"
+    ]
+  },
+  "sources": {
+    "corpus": "126c74ea6bbbbf64182c7fab4b87926f6ef67f6004e2fc8eb0b0a176d7cbdba6",
+    "frozen-a-first/acceptance.json": "9fea016551a9282b69baa246aff094b105c8aeb4d5794f569fe435b5b9600565",
+    "frozen-a-first/clean-disks/reconciliation.json": "e7fa6d821fefea736b02aca79f8c65f5542ba30467262c672e52f5de83dbda28",
+    "frozen-b-first/acceptance.json": "886c1a96953508dad2b476d6f7797d7d96123019b25b8eb889489f449e7377ff",
+    "frozen-b-first/cuts-v3/receipt.json": "c1b6e816fa31565479190c7b4bfe6bb50275a31e26c45841b4a7c5f4f7c04053",
+    "frozen-b-first/verified-v3/receipt.json": "f042e8d536e12a7d0f8da5efb317abb00df313328d0952c23bc651adc3628454",
+    "frozen-b-first/verified-v3/test.log": "e9de3642edf75dcfaff4e758bb35c1b6331fed2e6f99c7dd2c4a77ff138a9038",
+    "frozen-journal/acceptance.json": "5ace87afedc8145eeb41a92905165c575c968f8c9ab60800013486c092d71b62",
+    "frozen-journal/continuous/receipt.json": "8dffea739248677c17d2c9fb2b2eba8b22c04fef418da29ed37c6f2bb6f41d8f",
+    "frozen-metadata-handoff/acceptance.json": "31fd91548ec1713e3316f6b21143b6581af440c6ba90e62cd74a5b980c2ef517",
+    "frozen-metadata-handoff/migration-final/receipt.json": "2b9a784242a6e9f28250051ccd58008e87428e5564b82c6696449d615ff67c9f",
+    "metadata-reopen/acceptance.json": "525f005fa45bbad43f2d0230b7a68235b21a82d611b0cf87507eda7c0c56ce16",
+    "metadata-reopen/blackbox-final/sharded-reopened-metadata.case.json": "9e587f014c02e69c450ced2d4eac9fc665dd36c6a082d5786e4a804078a58658",
+    "metadata-reopen/blackbox-final/standalone-reopened-metadata.case.json": "9e587f014c02e69c450ced2d4eac9fc665dd36c6a082d5786e4a804078a58658",
+    "read-snapshot/acceptance.json": "7cb1982ccf0df12572e517eaed3d2a289cb42a2b7131bf89716238f8b9e90749",
+    "read-snapshot/query/receipt.json": "0b6d631c99c13996c35e7ae8eeb001842f99a7df2154c73425263ddd35b8cef7"
+  }
+}

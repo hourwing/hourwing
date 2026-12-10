@@ -1,0 +1,48 @@
+{
+  "acked_samples": 106,
+  "attempted_samples": 106,
+  "criterion": "G6-3",
+  "effective_ops": {
+    "compact": 18,
+    "crash_failover": 12,
+    "cut_leader_link": 2,
+    "heal": 9,
+    "isolate_follower": 3,
+    "isolate_leader": 4,
+    "migrate": 16,
+    "promote": 3,
+    "reboot_backfill": 12,
+    "reclaim_donors": 4,
+    "write": 106
+  },
+  "elapsed_seconds": 1.991916459,
+  "failures": [],
+  "gate": "M1-G6",
+  "harness_errors": 0,
+  "invariant_violations": 0,
+  "max_disk_bytes": 579394,
+  "max_disk_inodes": 271,
+  "noop_ops": {
+    "compact": 2,
+    "reclaim_donors": 9
+  },
+  "ops": {
+    "compact": 20,
+    "crash_failover": 12,
+    "cut_leader_link": 2,
+    "heal": 9,
+    "isolate_follower": 3,
+    "isolate_leader": 4,
+    "migrate": 16,
+    "promote": 3,
+    "reboot_backfill": 12,
+    "reclaim_donors": 13,
+    "write": 106
+  },
+  "passed": true,
+  "profile": "v1",
+  "rejected_ops": {},
+  "seed_start": 873541,
+  "seeds": 1,
+  "steps_per_seed": 200
+}

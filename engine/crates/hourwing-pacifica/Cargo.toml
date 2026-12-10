@@ -1,0 +1,20 @@
+[package]
+name = "hourwing-pacifica"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Sans-IO PacificA tablet replication state machine, control-plane coordinator, and deterministic seed simulator (M1-G4)"
+
+[dependencies]
+hourwing-tablet-contract = { path = "../hourwing-tablet-contract" }
+hourwing-faultfs = { path = "../hourwing-faultfs" }
+crc32c = { workspace = true }
+xxhash-rust = { workspace = true }
+hashbrown = { workspace = true }
+sha2 = "0.10.9"
+rand = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+tempfile = { workspace = true }

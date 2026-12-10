@@ -1,0 +1,218 @@
+{
+  "case_receipt_paths": "relative to tools/history/legacy",
+  "eof_and_tsv_check": {
+    "attributes": "Seven anchored filenames preserve original bytes and disable only the blank-at-eof whitespace check on those files.",
+    "git_diff_cached_check_exit": 0,
+    "installed_file_changes_sha256": {
+      "tools/history/legacy/SHA256SUMS": "f713fd1bb96cd918c04f75414b86385e49ca2f52d53e72ded653914c4db3ebee",
+      "tools/history/legacy/cases.tsv": "889b84170076658ef13bbb1534b5302eab12cf8b298346bcae39d28fbdde9108",
+      "tools/history/legacy/fixtures/materialize.py": "83595849cd454210670e73365c897c46bf19bf81a9ee8248e5c34819fd3e949f",
+      "tools/history/legacy/fixtures/runner/.gitattributes": "be5b7b35cac376017248baf79ef6aff5af75f650ee800dda6a19a5854ed317b0",
+      "tools/history/legacy/fixtures/verify.py": "4eb4794edd6f550454b54852f93903fff43a7a0f3caf5579cd76207d5324724f",
+      "tools/history/legacy/native/results.tsv": "78895efec0f705c4e77209aa2266e0b6ca5e7eed409fc2e7c42bef0cde24b2f6",
+      "tools/history/legacy/storage/checks.py": "e7d31b16a7182c5ebba719cd712a6ef6187eb640e01e0cfc5dc533f4574819ce"
+    },
+    "negative_pinned_trailing_whitespace_exit": 2,
+    "negative_unpinned_blank_at_eof_exit": 2,
+    "normalized_python_files": [
+      "fixtures/materialize.py",
+      "fixtures/verify.py",
+      "storage/checks.py"
+    ],
+    "original_runner_attribute_file": "tools/history/legacy/fixtures/runner/.gitattributes",
+    "original_runner_index_blobs_verified": 7,
+    "original_runner_pins": "tools/history/legacy/fixtures/pins.json#/runner",
+    "previous_result_table_sha256_reconstructed": "bae7742670a9c80ead33074dbb9f4db6a578b2bc1f7409f621d0e9db8463ef39",
+    "reconstruction": "Substituting the previous checks.py digest in 18 fresh storage receipts reproduces the previous results.tsv digest.",
+    "tables": {
+      "cases.tsv": {
+        "last_column": "shipping_mode",
+        "new_lines_ending_in_tab": 0,
+        "previous_lines_ending_in_tab": 20,
+        "row_values_and_order_unchanged": true,
+        "rows": 44
+      },
+      "native/results.tsv": {
+        "last_column": "original_sha256",
+        "new_lines_ending_in_tab": 0,
+        "previous_lines_ending_in_tab": 4,
+        "row_values_and_order_unchanged": true,
+        "rows": 18
+      }
+    },
+    "unchanged_original_or_projected_receipt_json": 76,
+    "unchanged_zip_containers": 2
+  },
+  "independent_product_root": "Local Git repository populated from an offline bundle. The installed kit was staged and invoked from its root.",
+  "install_entry": "tools/history/legacy/replay.py",
+  "install_index": "tools/history/legacy/cases.tsv",
+  "install_integrity": {
+    "exit": 0,
+    "result": {
+      "archived_light_phases": [
+        44,
+        50,
+        44
+      ],
+      "distinct_ledger_rows": 43,
+      "frozen_archive_only": [
+        59,
+        124,
+        126,
+        128,
+        129,
+        184
+      ],
+      "manifest_files": 103,
+      "native_archive": {
+        "independent_replay_phases": 42,
+        "lifecycle_rows": 4,
+        "native_raw_rehashed": false,
+        "native_rows": 14,
+        "original_phase_records": 42,
+        "process_raw_rehashed": false,
+        "real_product_or_harness_invocations": 10
+      },
+      "reference_receipts": {
+        "fixtures": 19,
+        "jar": 1,
+        "storage": 24
+      },
+      "zip_members": {
+        "first_native_phases": 42,
+        "fixture_projections": 44
+      }
+    },
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "stdout_sha256": "fed78da12d294d54e3c66796817488d41bade7fad90d4fb6e3a113372af71725"
+  },
+  "installation": {
+    "checksummed_files": 103,
+    "duplicate_file_payloads": 0,
+    "fixture_members_referenced_by_phase_receipts": 44,
+    "installed_bytes": 649154,
+    "installed_files": 104,
+    "new_product_or_test_binary_invocations": 0,
+    "sensitive_pattern_hits": {
+      "address": 0,
+      "cloud_identifier": 0,
+      "credentials_or_contact": 0,
+      "host_or_url": 0,
+      "machine_path": 0,
+      "private_runtime_or_endpoint": 0
+    },
+    "zip_members_compared_to_original_files": 86
+  },
+  "ledger": {
+    "case_table_sha256": "889b84170076658ef13bbb1534b5302eab12cf8b298346bcae39d28fbdde9108",
+    "evidence_map": "ledger-locations.tsv",
+    "evidence_map_sha256": "7791e71a5f6c72c2c4448ad673857aaaf4fc67b2d6b6d702f383efe1fb29e54b",
+    "existing_route_table_sha256": "a6d019383ab17cfa25d6c6eba98efd49893667a0f6c0af2f6100c043a95d7cae",
+    "locations_by_relation": {
+      "field-projection": 21,
+      "same-bytes": 42,
+      "zip-member": 42
+    },
+    "native_table_sha256": "78895efec0f705c4e77209aa2266e0b6ca5e7eed409fc2e7c42bef0cde24b2f6",
+    "route_groups": [
+      "fixtures",
+      "storage"
+    ]
+  },
+  "manifest": "tools/history/legacy/SHA256SUMS",
+  "manifest_sha256": "f713fd1bb96cd918c04f75414b86385e49ca2f52d53e72ded653914c4db3ebee",
+  "negative_controls": {
+    "SHA256SUMS": {
+      "changed_bytes": "one digest character",
+      "exits": [
+        0,
+        1,
+        0
+      ],
+      "reject_stderr_sha256": "72070697d0405ce614fc4704ab6e1861d19240dfa9b27572ab937d9076f05492"
+    },
+    "inputs/fixture-projections.zip": {
+      "changed_bytes": "one trailing newline",
+      "changed_member": "assets.json",
+      "exits": [
+        0,
+        1,
+        0
+      ],
+      "reject_stderr_sha256": "6dc3046f1b9099782ca8f6ca86aaf68630740ec2ac2afe216b5abdf78f1d45ec"
+    },
+    "native/first-attempts.zip": {
+      "changed_bytes": "one trailing newline",
+      "changed_member": "head-postings/negative.json",
+      "exits": [
+        0,
+        1,
+        0
+      ],
+      "reject_stderr_sha256": "6dc3046f1b9099782ca8f6ca86aaf68630740ec2ac2afe216b5abdf78f1d45ec"
+    }
+  },
+  "negative_controls_source_manifest_sha256": "3b0f97a5a3c1afa83cd10fa11553b40bc37c66f692c21bcbe749d3381ac03f4c",
+  "offline_root_replay": {
+    "exit": 0,
+    "result": {
+      "active_archives_reextracted": false,
+      "executed_phases": [
+        38,
+        44,
+        38
+      ],
+      "frozen_receipts_verified": 6,
+      "mode": "offline-replay",
+      "private_storage_originals_verified": 24,
+      "result_table_sha256": "67f654b54d91252ddf0135705b147e0416286302477fb52c052eed77d96350e5"
+    },
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "stdout_sha256": "3f1ef72b4af390cff41228a54cd7fb5845efa033accdf87a9d6e756bcf10edbd"
+  },
+  "raw_native_and_lifecycle_verification": {
+    "exit": 0,
+    "result": {
+      "archived_light_phases": [
+        44,
+        50,
+        44
+      ],
+      "distinct_ledger_rows": 43,
+      "frozen_archive_only": [
+        59,
+        124,
+        126,
+        128,
+        129,
+        184
+      ],
+      "manifest_files": 103,
+      "native_archive": {
+        "independent_replay_phases": 42,
+        "lifecycle_rows": 4,
+        "native_raw_rehashed": true,
+        "native_rows": 14,
+        "original_phase_records": 42,
+        "process_raw_rehashed": true,
+        "real_product_or_harness_invocations": 10
+      },
+      "reference_receipts": {
+        "fixtures": 19,
+        "jar": 1,
+        "storage": 24
+      },
+      "zip_members": {
+        "first_native_phases": 42,
+        "fixture_projections": 44
+      }
+    },
+    "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "stdout_sha256": "91f1a68fa746a3511930f76b8129380ae50ccd4789c48af8969315021e7dbfec"
+  },
+  "result_rows": {
+    "archive-only": 6,
+    "offline-replay": 38
+  },
+  "result_scope": "38 light cases executed, six frozen rows used only archived receipts. The two active storage archive cases used pinned projections."
+}

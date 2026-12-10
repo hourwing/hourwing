@@ -1,0 +1,12 @@
+F05
+source sha256 82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9
+state expected_assertion_red
+mutation p0b_probes::coverage_at_zero_cannot_release_a_source_at_cut_one exit=101 expected_assertion_red
+running 1 test(s)
+test coverage_at_zero_cannot_release_a_source_at_cut_one ... FAILED
+panic p0b_probes.rs:371
+F05 reported=true reclaimed=true source_kept=false
+seq 0 report accepted at cut 1, source removed
+restored_control p0b_probes::coverage_at_zero_cannot_release_a_source_at_cut_one exit=0 green
+running 1 test(s)
+test coverage_at_zero_cannot_release_a_source_at_cut_one ... ok

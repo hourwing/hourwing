@@ -1,0 +1,42 @@
+{
+  "acked_samples": 6,
+  "attempted_samples": 6,
+  "criterion": "G6-3",
+  "effective_ops": {
+    "crash_failover": 2,
+    "heal": 1,
+    "isolate_leader": 1,
+    "migrate": 1,
+    "promote": 1,
+    "reboot_backfill": 1,
+    "write": 6
+  },
+  "elapsed_seconds": 0.4680215,
+  "failures": [
+    {
+      "failure": "invariant violation at step 12 (crash_failover): Inv2DualDiskDurabilityZeroLoss: active member NodeId(2) of TabletId(4) is also a retained donor",
+      "seed": 57
+    }
+  ],
+  "gate": "M1-G6",
+  "harness_errors": 0,
+  "invariant_violations": 1,
+  "max_disk_bytes": 4744,
+  "max_disk_inodes": 16,
+  "noop_ops": {},
+  "ops": {
+    "crash_failover": 2,
+    "heal": 1,
+    "isolate_leader": 1,
+    "migrate": 1,
+    "promote": 1,
+    "reboot_backfill": 1,
+    "write": 6
+  },
+  "passed": false,
+  "profile": "v1",
+  "rejected_ops": {},
+  "seed_start": 57,
+  "seeds": 1,
+  "steps_per_seed": 20
+}

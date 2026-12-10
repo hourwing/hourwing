@@ -1,0 +1,154 @@
+{
+  "boundary": "只验证 CI 语料的压缩和语义摘要。现有本地 jar 与该次工作流的固定 SHA 不同，jar 正控及 CI 下载链无回绿证据。",
+  "case": "ci-input",
+  "category": "已修·夹具",
+  "historical_test": {
+    "commit": "045ccb8ed823851348a8cdace54ed8f3f4825e8a",
+    "path": "engine/bench/promql/replay_test.py",
+    "sha256": "67ad447b4560e54296036087263db0d17a2bf824a92fc763452e81adff98263c",
+    "symbol": "test_frozen_corrected_gzip_is_accepted_only_as_the_same_historical_corpus"
+  },
+  "id": "CI 输入重放",
+  "ledger_sha256": "fb758cd7cedc52192c0e6f675ba1a5a9a021602239235bca7dd5ed5d977879f4",
+  "method": "历史 Python 检查器＋固定发布语料",
+  "original": {
+    "commit": "045ccb8ed823851348a8cdace54ed8f3f4825e8a",
+    "path": ".github/workflows/check.yml",
+    "sha256": "9fd59d5d703dfa588c8a22570789e83d39108d3c1822aaa5b96a99dfc4df9752",
+    "symbol": "SHA-256 pins for corpus and model tool"
+  },
+  "phases": [
+    {
+      "checks": {
+        "ci_compressed_sha256": "126c74ea6bbbbf64182c7fab4b87926f6ef67f6004e2fc8eb0b0a176d7cbdba6",
+        "ci_semantic_sha256": "2c7813a6587181f6d429ecdea2480eae07905ef1040e4e696e4f852255609299"
+      },
+      "exit": 0,
+      "historical_unit_methods": [
+        "FeatureGroupReplayTests.test_frozen_corrected_gzip_is_accepted_only_as_the_same_historical_corpus"
+      ],
+      "inputs": {
+        "045ccb8:.github/workflows/check.yml": "9fd59d5d703dfa588c8a22570789e83d39108d3c1822aaa5b96a99dfc4df9752",
+        "045ccb8:engine/bench/promql/compatibility.py": "dd26deacddabdba72fc8f6878abeec1cbccb729aed17919582176b65fffbc09b",
+        "045ccb8:engine/bench/promql/replay.py": "fea032040976dbbe940ed073814faae0a95def28790b776c97dd20c38e489c53",
+        "045ccb8:engine/bench/promql/replay_test.py": "67ad447b4560e54296036087263db0d17a2bf824a92fc763452e81adff98263c",
+        "inputs/assets.json": "c13b7e85d8ed739fc5eb018cef5267197bf793cbab69b3efb0c427244b827cbc",
+        "inputs/corpus.jsonl.gz": "126c74ea6bbbbf64182c7fab4b87926f6ef67f6004e2fc8eb0b0a176d7cbdba6"
+      },
+      "metrics": {
+        "cases": 2434,
+        "checks": 23312,
+        "gzip_bytes": 1037791,
+        "gzip_sha256": "126c74ea6bbbbf64182c7fab4b87926f6ef67f6004e2fc8eb0b0a176d7cbdba6",
+        "loads": 341,
+        "local_jar_bytes": 4511361,
+        "local_jar_matches": false,
+        "local_jar_sha256": "df7cef5d37bcca879817424c001696e07fd094d68a72690449af3045fd972469",
+        "workflow_jar_sha256": "71c10e61d3ffe3b55549a9915142f5e2da106449d83119ee5418524ac719aae7"
+      },
+      "mode": "clean",
+      "overlay": [],
+      "status": "GREEN"
+    },
+    {
+      "actual": "e992bc4870302a51592d9aebc42726b09dfac22778d18966b797dc3559e19c95",
+      "assertion": "ci_compressed_sha256",
+      "checks": {
+        "ci_compressed_sha256": "e992bc4870302a51592d9aebc42726b09dfac22778d18966b797dc3559e19c95"
+      },
+      "control": "只翻转 gzip 时间字段的一位",
+      "exit": 1,
+      "expected": "126c74ea6bbbbf64182c7fab4b87926f6ef67f6004e2fc8eb0b0a176d7cbdba6",
+      "expected_assertion": "ci_compressed_sha256",
+      "historical_unit_methods": [],
+      "inputs": {
+        "045ccb8:.github/workflows/check.yml": "9fd59d5d703dfa588c8a22570789e83d39108d3c1822aaa5b96a99dfc4df9752",
+        "045ccb8:engine/bench/promql/compatibility.py": "dd26deacddabdba72fc8f6878abeec1cbccb729aed17919582176b65fffbc09b",
+        "045ccb8:engine/bench/promql/replay_test.py": "67ad447b4560e54296036087263db0d17a2bf824a92fc763452e81adff98263c",
+        "inputs/assets.json": "c13b7e85d8ed739fc5eb018cef5267197bf793cbab69b3efb0c427244b827cbc",
+        "inputs/corpus.jsonl.gz": "126c74ea6bbbbf64182c7fab4b87926f6ef67f6004e2fc8eb0b0a176d7cbdba6"
+      },
+      "matched": true,
+      "metrics": {
+        "gzip_bytes": 1037791,
+        "gzip_sha256": "e992bc4870302a51592d9aebc42726b09dfac22778d18966b797dc3559e19c95",
+        "local_jar_bytes": 4511361,
+        "local_jar_matches": false,
+        "local_jar_sha256": "df7cef5d37bcca879817424c001696e07fd094d68a72690449af3045fd972469",
+        "workflow_jar_sha256": "71c10e61d3ffe3b55549a9915142f5e2da106449d83119ee5418524ac719aae7"
+      },
+      "mode": "gzip",
+      "overlay": [],
+      "status": "RED"
+    },
+    {
+      "actual": "13404dff1bea90f701e22ab6bf2e4019f7b6f98b69b80bc3f249baaef3b654be",
+      "assertion": "ci_semantic_sha256",
+      "checks": {
+        "ci_compressed_sha256": "126c74ea6bbbbf64182c7fab4b87926f6ef67f6004e2fc8eb0b0a176d7cbdba6",
+        "ci_semantic_sha256": "13404dff1bea90f701e22ab6bf2e4019f7b6f98b69b80bc3f249baaef3b654be"
+      },
+      "control": "在单条 case 表达式尾部加一个空格，保留全部计数",
+      "exit": 1,
+      "expected": "2c7813a6587181f6d429ecdea2480eae07905ef1040e4e696e4f852255609299",
+      "expected_assertion": "ci_semantic_sha256",
+      "historical_unit_methods": [],
+      "inputs": {
+        "045ccb8:.github/workflows/check.yml": "9fd59d5d703dfa588c8a22570789e83d39108d3c1822aaa5b96a99dfc4df9752",
+        "045ccb8:engine/bench/promql/compatibility.py": "dd26deacddabdba72fc8f6878abeec1cbccb729aed17919582176b65fffbc09b",
+        "045ccb8:engine/bench/promql/replay_test.py": "67ad447b4560e54296036087263db0d17a2bf824a92fc763452e81adff98263c",
+        "inputs/assets.json": "c13b7e85d8ed739fc5eb018cef5267197bf793cbab69b3efb0c427244b827cbc",
+        "inputs/corpus.jsonl.gz": "126c74ea6bbbbf64182c7fab4b87926f6ef67f6004e2fc8eb0b0a176d7cbdba6"
+      },
+      "matched": true,
+      "metrics": {
+        "gzip_bytes": 1037791,
+        "gzip_sha256": "126c74ea6bbbbf64182c7fab4b87926f6ef67f6004e2fc8eb0b0a176d7cbdba6",
+        "local_jar_bytes": 4511361,
+        "local_jar_matches": false,
+        "local_jar_sha256": "df7cef5d37bcca879817424c001696e07fd094d68a72690449af3045fd972469",
+        "modified_semantic_sha256": "13404dff1bea90f701e22ab6bf2e4019f7b6f98b69b80bc3f249baaef3b654be",
+        "workflow_jar_sha256": "71c10e61d3ffe3b55549a9915142f5e2da106449d83119ee5418524ac719aae7"
+      },
+      "mode": "semantic",
+      "overlay": [],
+      "status": "RED"
+    },
+    {
+      "checks": {
+        "ci_compressed_sha256": "126c74ea6bbbbf64182c7fab4b87926f6ef67f6004e2fc8eb0b0a176d7cbdba6",
+        "ci_semantic_sha256": "2c7813a6587181f6d429ecdea2480eae07905ef1040e4e696e4f852255609299"
+      },
+      "equals_clean": true,
+      "exit": 0,
+      "historical_unit_methods": [
+        "FeatureGroupReplayTests.test_frozen_corrected_gzip_is_accepted_only_as_the_same_historical_corpus"
+      ],
+      "inputs": {
+        "045ccb8:.github/workflows/check.yml": "9fd59d5d703dfa588c8a22570789e83d39108d3c1822aaa5b96a99dfc4df9752",
+        "045ccb8:engine/bench/promql/compatibility.py": "dd26deacddabdba72fc8f6878abeec1cbccb729aed17919582176b65fffbc09b",
+        "045ccb8:engine/bench/promql/replay.py": "fea032040976dbbe940ed073814faae0a95def28790b776c97dd20c38e489c53",
+        "045ccb8:engine/bench/promql/replay_test.py": "67ad447b4560e54296036087263db0d17a2bf824a92fc763452e81adff98263c",
+        "inputs/assets.json": "c13b7e85d8ed739fc5eb018cef5267197bf793cbab69b3efb0c427244b827cbc",
+        "inputs/corpus.jsonl.gz": "126c74ea6bbbbf64182c7fab4b87926f6ef67f6004e2fc8eb0b0a176d7cbdba6"
+      },
+      "metrics": {
+        "cases": 2434,
+        "checks": 23312,
+        "gzip_bytes": 1037791,
+        "gzip_sha256": "126c74ea6bbbbf64182c7fab4b87926f6ef67f6004e2fc8eb0b0a176d7cbdba6",
+        "loads": 341,
+        "local_jar_bytes": 4511361,
+        "local_jar_matches": false,
+        "local_jar_sha256": "df7cef5d37bcca879817424c001696e07fd094d68a72690449af3045fd972469",
+        "workflow_jar_sha256": "71c10e61d3ffe3b55549a9915142f5e2da106449d83119ee5418524ac719aae7"
+      },
+      "mode": "restore",
+      "overlay": [],
+      "status": "GREEN"
+    }
+  ],
+  "row": 182,
+  "runner_sha256": "0d32e24eb003442662ffbc0bb6f7832ea66888cecbefef461fb5369253ec7756",
+  "status": "PARTIAL"
+}

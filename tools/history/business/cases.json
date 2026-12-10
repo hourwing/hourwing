@@ -1,0 +1,332 @@
+[
+  {
+    "id": "DEF-1",
+    "property": "截断捐献源可导出恰好到已提交前缀的样本；额外拒绝等号。",
+    "target": "lib",
+    "test": "engine::tests::def1_divergent_old_primary_clamped_donor_saves_sole_committed_prefix_after_single_disk_loss",
+    "test_file": "crates/hourwing-tablet-contract/src/engine.rs",
+    "source": "crates/hourwing-tablet-contract/src/engine.rs",
+    "before": "if selector.seq_range.end_inclusive > effective_wm.committed_seq {",
+    "after": "if selector.seq_range.end_inclusive > effective_wm.committed_seq || (state.fence.role == TabletRole::RetainedSource && selector.seq_range.end_inclusive == effective_wm.committed_seq) {",
+    "anchor": ".expect(\"clamped export\")",
+    "reason": [
+      "clamped export: ReadWatermarkNotReached",
+      "required_seq: TabletSeq(1)"
+    ]
+  },
+  {
+    "id": "DEF-3",
+    "property": "恢复并升主后从 500 分配 501；多跳过一个编号，保留溢出检查。",
+    "target": "lib",
+    "test": "engine::tests::def3_backfilling_max_local_inheritance_catalog_restore_and_role_guards",
+    "test_file": "crates/hourwing-tablet-contract/src/engine.rs",
+    "source": "crates/hourwing-tablet-contract/src/series.rs",
+    "before": "let next_local = self.max_local_by_offset[idx]\n            .checked_add(1)",
+    "after": "let next_local = self.max_local_by_offset[idx]\n            .checked_add(2)",
+    "anchor": "assert_eq!(new_s8.series_id.local(), 501);",
+    "reason": [
+      "left: 502",
+      "right: 501"
+    ]
+  },
+  {
+    "id": "DEF-4",
+    "property": "跨时钟安装仍在 TTL 内的账本项；在改状态前误拒非零有效年龄。",
+    "target": "lib",
+    "test": "retry_ledger::tests::portable_snapshot_handles_large_bidirectional_monotonic_clock_offsets",
+    "test_file": "crates/hourwing-tablet-contract/src/retry_ledger.rs",
+    "source": "crates/hourwing-tablet-contract/src/retry_ledger.rs",
+    "before": "        self.evict_expired(target_now);\n        for item in entries {",
+    "after": "        if entries.iter().any(|item| item.age_ms > 0 && item.age_ms < self.config.ttl_ms) {\n            return Err(ContractError::InvalidArgument(\"P1 live portable age\"));\n        }\n        self.evict_expired(target_now);\n        for item in entries {",
+    "anchor": ".expect(\"install_a\")",
+    "reason": [
+      "install_a: InvalidArgument(\"P1 live portable age\")"
+    ]
+  },
+  {
+    "id": "DEF-5",
+    "property": "合法单块切片通过摘要核对后可安装；额外拒绝单块，四个摘要不匹配分支保留。",
+    "target": "lib",
+    "test": "engine::tests::def5_slice_digest_catches_float_sign_nan_histogram_label_tampering_and_blocks_uncommitted_export",
+    "test_file": "crates/hourwing-tablet-contract/src/engine.rs",
+    "source": "crates/hourwing-tablet-contract/src/engine.rs",
+    "before": "        let tid = header.selector.tablet_id;",
+    "after": "        if chunks.len() == 1 {\n            return Err(ContractError::InvalidArgument(\"P1 single verified chunk\"));\n        }\n        let tid = header.selector.tablet_id;",
+    "anchor": "assert!(dst.install_logical_slice(&hdr, &chunks).is_ok());",
+    "reason": [
+      "assertion failed: dst.install_logical_slice(&hdr, &chunks).is_ok()"
+    ]
+  },
+  {
+    "id": "DEF-7",
+    "property": "最大合法序号可以构造并比较谱系；负控只验证构造端收紧，不验证内部算术失效。",
+    "target": "lib",
+    "test": "fence::tests::lineage_detects_divergent_old_primary_and_handles_u64_max_without_overflow",
+    "test_file": "crates/hourwing-tablet-contract/src/fence.rs",
+    "source": "crates/hourwing-tablet-contract/src/fence.rs",
+    "before": "if !epoch.is_nonzero() || start_seq == TabletSeq::ZERO || start_seq > end_seq {",
+    "after": "if !epoch.is_nonzero() || start_seq == TabletSeq::ZERO || start_seq > end_seq || end_seq.0 == u64::MAX {",
+    "anchor": "TabletSeq(u64::MAX)).expect(\"sp2\")",
+    "reason": [
+      "sp2: InvalidArgument",
+      "EpochSeqSpan requires epoch"
+    ]
+  },
+  {
+    "id": "R2-DEF-2",
+    "property": "已覆盖的前景段可导出至 52；原缺口仍被拒绝，额外拒绝恰好到覆盖水位。",
+    "target": "lib",
+    "test": "engine::tests::r2_def2_export_logical_slice_rejects_unbackfilled_hole_and_allows_covered_foreground_or_installed_range",
+    "test_file": "crates/hourwing-tablet-contract/src/engine.rs",
+    "source": "crates/hourwing-tablet-contract/src/coverage.rs",
+    "before": "if self.committed_seq < seq_range.end_inclusive {",
+    "after": "if self.committed_seq <= seq_range.end_inclusive {",
+    "anchor": ".expect(\"export 51..=52 ok\")",
+    "reason": [
+      "export 51..=52 ok: ReadWatermarkNotReached",
+      "required_seq: TabletSeq(52)"
+    ]
+  },
+  {
+    "id": "R3-DEF-1",
+    "property": "已落盘、确认回执落后的合法截断点可登记；额外要求截断点已获本地确认。",
+    "target": "lib",
+    "test": "engine::tests::r3_def1_sync_committed_coverage_on_lost_ack_donors_and_duplicate_hit_piggyback",
+    "test_file": "crates/hourwing-tablet-contract/src/engine.rs",
+    "source": "crates/hourwing-tablet-contract/src/fence.rs",
+    "before": "|| clamp.committed_seq > self.durable_seq",
+    "after": "|| clamp.committed_seq > self.durable_seq || clamp.committed_seq > self.committed_seq",
+    "anchor": ".expect(\"mark clamped n1\")",
+    "reason": [
+      "mark clamped n1: InvalidArgument",
+      "donor_clamp requires epoch"
+    ]
+  },
+  {
+    "id": "R3-DEF-2",
+    "property": "缺口检查通过后允许连续安装第二段；额外拒绝 Learner 的相邻后段。",
+    "target": "lib",
+    "test": "engine::tests::r3_def2_learner_multi_slice_install_wal_tail_catchup_and_promotion_to_primary",
+    "test_file": "crates/hourwing-tablet-contract/src/engine.rs",
+    "source": "crates/hourwing-tablet-contract/src/engine.rs",
+    "before": "        for (&slot, &max_local) in &header.max_local_by_slot {",
+    "after": "        if state.fence.role == TabletRole::Learner && start.0 > 1 && start.0.checked_sub(1) == Some(state.fence.durable_seq.0) {\n            return Err(ContractError::InvalidArgument(\"P1 adjacent learner slice\"));\n        }\n        for (&slot, &max_local) in &header.max_local_by_slot {",
+    "anchor": ".expect(\"inst 26..=50\")",
+    "reason": [
+      "inst 26..=50: InvalidArgument(\"P1 adjacent learner slice\")"
+    ]
+  },
+  {
+    "id": "S2-STORE-1",
+    "property": "清单发布前保存零序号控制帧，发布后可回收第一段；仅延后第一段回收。",
+    "target": "wal_recovery_regressions",
+    "test": "s2_store_1_fence_and_all_zero_seq_control_frames_survive_double_power_loss_and_reclaim_after_checkpoint",
+    "test_file": "crates/hourwing-tablet-store/tests/wal_recovery_regressions.rs",
+    "source": "crates/hourwing-tablet-store/src/wal.rs",
+    "before": "&& seg.max_node_lsn <= durable_manifest_node_lsn",
+    "after": "&& seg.span.segment_seq > 1 && seg.max_node_lsn <= durable_manifest_node_lsn",
+    "anchor": "assert!(!wal_exists(&fs_crash2, \"/s2_a\", 1));",
+    "reason": [
+      "assertion failed: !wal_exists(&fs_crash2, \"/s2_a\", 1)"
+    ]
+  },
+  {
+    "id": "S2-STORE-2",
+    "property": "中断轮转后的未引用尾段允许重开；在删除尾段前错拒合法恢复。",
+    "target": "wal_recovery_regressions",
+    "test": "s2_store_2_mid_rotation_torn_header_never_duplicates_active_segment_or_unlinks_live_wal",
+    "test_file": "crates/hourwing-tablet-store/tests/wal_recovery_regressions.rs",
+    "source": "crates/hourwing-tablet-store/src/store_pool.rs",
+    "before": "                    if *seg_seq > snapshot.active_wal_segment_seq || snapshot.manifest_seq == 0 {",
+    "after": "                    if *seg_seq > snapshot.active_wal_segment_seq {\n                        return Err(ContractError::CorruptFormat(\"P1 unreferenced tail header\"));\n                    }\n                    if *seg_seq > snapshot.active_wal_segment_seq || snapshot.manifest_seq == 0 {",
+    "anchor": ".expect(\"open after mid-rotation torn wal-2\")",
+    "reason": [
+      "open after mid-rotation torn wal-2: CorruptFormat(\"P1 unreferenced tail header\")"
+    ]
+  },
+  {
+    "id": "S1-STORE-3",
+    "property": "完整性校验后可修复未确认尾帧；只在准备修复时拒绝重开。",
+    "target": "wal_recovery_regressions",
+    "test": "s1_store_3_non_tail_and_confirmed_wal_corruption_or_gaps_fail_closed_while_unconfirmed_tail_heals",
+    "test_file": "crates/hourwing-tablet-store/tests/wal_recovery_regressions.rs",
+    "source": "crates/hourwing-tablet-store/src/store_pool.rs",
+    "before": "        if let Some((heal_path, valid_byte_len)) = pending_tail_heal {",
+    "after": "        if pending_tail_heal.is_some() {\n            return Err(ContractError::CorruptFormat(\"P1 repairable tail\"));\n        }\n        if let Some((heal_path, valid_byte_len)) = pending_tail_heal {",
+    "anchor": ".expect(\"unconfirmed > manifest_node_lsn torn tail must heal cleanly\")",
+    "reason": [
+      "unconfirmed > manifest_node_lsn torn tail must heal cleanly: CorruptFormat(\"P1 repairable tail\")"
+    ]
+  },
+  {
+    "id": "RW2-start",
+    "property": "L0 窗口返回 LWW 胜出样本的起始时间；只把已筛选、已归并的响应副本起始时间置零。正控另查跨批覆盖与合并。",
+    "target": "start_timestamps_roundtrip",
+    "test": "dual_backend_mixed_start_timestamps_on_floats_and_custom_histograms_with_lww_overwrite",
+    "test_file": "crates/hourwing-tablet-store/tests/start_timestamps_roundtrip.rs",
+    "source": "crates/hourwing-tablet-store/src/store_pool.rs",
+    "before": "for ((sid, _), sample) in merged_lww {",
+    "after": "for ((sid, _), mut sample) in merged_lww {\n            sample.start_timestamp_ms = 0;",
+    "anchor": "assert_eq!(\n        f_l0.iter()",
+    "reason": [
+      "left: [(1000, 0), (2000, 0), (3000, 0), (4000, 0)]",
+      "right: [(1000, -500), (2000, -500), (3000, 0), (4000, 123456)]"
+    ]
+  },
+  {
+    "id": "sub-batch",
+    "property": "混合批中合法两行成功、错误子批无副作用；磁盘端预检额外拒绝合法的两行。",
+    "target": "start_timestamps_roundtrip",
+    "test": "mismatched_start_timestamps_rejected_with_zero_partial_tablet_mutation",
+    "test_file": "crates/hourwing-tablet-store/tests/start_timestamps_roundtrip.rs",
+    "source": "crates/hourwing-tablet-store/src/store_pool.rs",
+    "before": "if !starts.is_empty() && starts.len() != sub.samples.len() {\n                tentative_results.push",
+    "after": "if !starts.is_empty() && (starts.len() != sub.samples.len() || starts.len() == 2) {\n                tentative_results.push",
+    "anchor": "assert_eq!(m_mixed, d_mixed);",
+    "reason": [
+      "left: NodeWriteOutcome",
+      "right: NodeWriteOutcome",
+      "wal_sync_ops: 1",
+      "wal_sync_ops: 0",
+      "sub-batch start_timestamps length does not match samples length"
+    ]
+  },
+  {
+    "id": "lookback",
+    "property": "零回看允许同一时刻样本，同刻新组胜出；把零窗也判空。",
+    "target": "lib",
+    "test": "planner::tests::stitch_cross_switch_instant_sample_enforces_left_open_lookback_and_zero_lookback_exact_match",
+    "test_file": "crates/hourwing-router/src/planner.rs",
+    "source": "crates/hourwing-router/src/planner.rs",
+    "before": "if lookback_ms < 0 {",
+    "after": "if lookback_ms <= 0 {",
+    "anchor": "assert_eq!(\n            stitch_cross_switch_instant_sample(\n                &[(eval_ts, SampleValue::Float(7.0))]",
+    "reason": [
+      "left: None",
+      "right: Some(Float(11.0))"
+    ]
+  },
+  {
+    "id": "RTR-NOTE-1",
+    "property": "忽略空值后的第 512 个合法标签仍能插入；提前一个位置拒绝。",
+    "target": "v2_adversarial_regressions",
+    "test": "rtr_note_1_and_note_2_label_duplicate_with_empty_512_cap_and_secondary_coverage_watermark",
+    "test_file": "crates/hourwing-router/tests/v2_adversarial_regressions.rs",
+    "source": "crates/hourwing-router/src/planner.rs",
+    "before": "if pairs.len() >= MAX_CANONICAL_LABELS_PER_SERIES {",
+    "after": "if pairs.len() >= MAX_CANONICAL_LABELS_PER_SERIES - 1 {",
+    "anchor": ".expect(\"exact 512 non-empty\")",
+    "reason": [
+      "exact 512 non-empty: InvalidLabels",
+      "series exceeds maximum of 512"
+    ]
+  },
+  {
+    "id": "PromQL context",
+    "property": "range() 使用未取整的完整时长；将查询上下文报告的时长截短到一个步长。",
+    "target": "query_context_and_label_order",
+    "test": "context_uses_original_range_and_resets_for_the_next_query",
+    "test_file": "crates/hourwing-promql/tests/query_context_and_label_order.rs",
+    "source": "crates/hourwing-promql/src/eval/timing.rs",
+    "before": "range_seconds: seconds(duration),",
+    "after": "range_seconds: seconds(duration.min(step)),",
+    "anchor": "assert_eq!(sample.value, SampleValue::Float(0.003101 + 0.0015));",
+    "reason": [
+      "left: Float(0.003)",
+      "right: Float(0.004601)"
+    ]
+  },
+  {
+    "id": "PromQL scalar-minmax",
+    "property": "最小值保留负零位型；标量 min 返回 max。",
+    "target": "query_context_and_label_order",
+    "test": "scalar_min_and_max_preserve_signed_zero_and_handle_infinities",
+    "test_file": "crates/hourwing-promql/tests/query_context_and_label_order.rs",
+    "source": "crates/hourwing-promql/src/eval.rs",
+    "before": "crate::math::min(a, b)",
+    "after": "crate::math::max(a, b)",
+    "anchor": "assert_eq!(value.to_bits(), expected.to_bits(),",
+    "reason": [
+      "min_of(0, -0)",
+      "left: 0",
+      "right: 9223372036854775808"
+    ]
+  },
+  {
+    "id": "PromQL natural-sort",
+    "property": "自然排序区分等值数字的不同拼写；反转不同标签的排序方向。",
+    "target": "query_context_and_label_order",
+    "test": "natural_label_order_handles_missing_keys_and_equivalent_digit_runs",
+    "test_file": "crates/hourwing-promql/tests/query_context_and_label_order.rs",
+    "source": "crates/hourwing-promql/src/eval/sort.rs",
+    "before": "return natural_less(left, right) != descending;",
+    "after": "return natural_less(left, right) == descending;",
+    "anchor": "assert_eq!(values, expected.map(SampleValue::Float));",
+    "reason": [
+      "left: [Float(1.0), Float(2.0)]",
+      "right: [Float(2.0), Float(1.0)]"
+    ]
+  },
+  {
+    "id": "PromQL range-ts",
+    "property": "相同极值取最近样本时刻；同分时保留较早样本。",
+    "target": "experimental_range_functions",
+    "test": "timestamp_functions_use_sample_time_and_break_extrema_ties_by_latest",
+    "test_file": "crates/hourwing-promql/tests/experimental_range_functions.rs",
+    "source": "crates/hourwing-promql/src/eval/range.rs",
+    "before": "if better || best.1.is_nan() || (return_timestamp && current.1 == best.1) {",
+    "after": "if better || best.1.is_nan() {",
+    "anchor": "assert_eq!(float(&samples[0].value), timestamp,",
+    "reason": [
+      "ts_of_min_over_time(m[4s])",
+      "left: 2.053",
+      "right: 3.106"
+    ]
+  },
+  {
+    "id": "PromQL mad",
+    "property": "绝对偏差再取一次中位数；第二次聚合改取最大偏差。",
+    "target": "experimental_range_functions",
+    "test": "mad_calculates_both_medians_and_propagates_undefined_values",
+    "test_file": "crates/hourwing-promql/tests/experimental_range_functions.rs",
+    "source": "crates/hourwing-promql/src/eval/range.rs",
+    "before": "let mad = quantile(0.5, &mut values);",
+    "after": "let mad = quantile(1.0, &mut values);",
+    "anchor": "assert_eq!(actual, expected);",
+    "reason": [
+      "left: 5.5",
+      "right: 3.0"
+    ]
+  },
+  {
+    "id": "PromQL smooth",
+    "property": "按采样顺序初始化趋势；颠倒初始差分。",
+    "target": "experimental_range_functions",
+    "test": "smoothing_uses_ordered_factors_and_distinguishes_empty_and_mixed_windows",
+    "test_file": "crates/hourwing-promql/tests/experimental_range_functions.rs",
+    "source": "crates/hourwing-promql/src/eval/range.rs",
+    "before": "let mut trend = second - first;",
+    "after": "let mut trend = first - second;",
+    "anchor": "assert_eq!(float(&samples[0].value), 6.8125);",
+    "reason": [
+      "left: 4.275390625",
+      "right: 6.8125"
+    ]
+  },
+  {
+    "id": "PromQL integral",
+    "property": "左矩形按观测间隔使用前值；错取右端高度。",
+    "target": "float_functions",
+    "test": "integral_uses_observed_intervals_and_keeps_nan_timestamps",
+    "test_file": "crates/hourwing-promql/tests/float_functions.rs",
+    "source": "crates/hourwing-promql/src/eval/range.rs",
+    "before": "Rule::Left => (previous, 0.0),",
+    "after": "Rule::Left => (current, 0.0),",
+    "anchor": "assert_eq!(float(&values[0].value), expected,",
+    "reason": [
+      "integral(gauge[4500ms], 0)",
+      "left: 9.0",
+      "right: 1.0"
+    ]
+  }
+]

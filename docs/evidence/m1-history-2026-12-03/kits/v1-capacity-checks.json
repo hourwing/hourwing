@@ -1,0 +1,24 @@
+{
+  "test": "g6_three_node_seeded_fault_matrix",
+  "seed": 873541,
+  "steps": 200,
+  "profile": "v1",
+  "old_tracked_engine_files_checked": 406,
+  "review_raw_sha256": "f8cf89e6799774595aa68ea8c31a8dba6a0f1c5127973159860535ed11b620a0",
+  "runs": {
+    "old": {
+      "commit": "402a62563de8d82c1f8268ea59d8345782e04221",
+      "binary_sha256": "e4379f9ffa457d66f1715ba2ce6a11d1789514219647dbf1f4c6f910dc3c88b1",
+      "raw_sha256": "2037ecbee3743ba0816dea73e8f7ad2283fa3a886300abf5b05918e34c711f1c",
+      "log_sha256": "8fef6158548b0c3ba786f4806322e7928e9aacccfa3601135b0ba05ce8022827",
+      "exit": 101
+    },
+    "current": {
+      "commit": "d3fc80b65657e2ac8968127f95659db74c7702fb",
+      "binary_sha256": "aad5fd981d4d2e9ed5f22ac3460f1d19255e272beeee5786bf51ba241f62780b",
+      "raw_sha256": "9f624e9f6fe355b7b591b4d504b342058986abbc97794cbeb926591aeab3ee27",
+      "log_sha256": "7a08b294693126f7f84dc282a780588a667d95ba1f0cf249ee68f59da472b33c",
+      "exit": 0
+    }
+  }
+}

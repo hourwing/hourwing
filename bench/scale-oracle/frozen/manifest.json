@@ -1,0 +1,20 @@
+{
+  "schema": "cardinaldb.synthetic-paired-oracle/v1",
+  "t0_ms": 1795161600000,
+  "window_elapsed_seconds": [
+    560,
+    920
+  ],
+  "files": {
+    "stable.ndjson": {
+      "sha256": "240a3c934e858598ddd374b3d13d02ab12b74d852b8a9f5d1645f6b70e3a9312",
+      "rows": 288,
+      "bytes": 186624
+    },
+    "churn.ndjson": {
+      "sha256": "488f4c5589e70b00da8d01a33939ba8a2986a14e38f98981e349e04c430894fd",
+      "rows": 288,
+      "bytes": 186624
+    }
+  }
+}

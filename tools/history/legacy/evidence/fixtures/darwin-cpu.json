@@ -1,0 +1,132 @@
+{
+  "boundary": "固定大整数 tick 和两种已记录 timebase，旧记录保留原始值。未读主机时钟。",
+  "case": "darwin-cpu",
+  "category": "已修·夹具",
+  "historical_test": {
+    "commit": "8b6a6beb067e3e9429b9b665ee07ee8ea627b820",
+    "path": "engine/bench/stage1-replay/churn-macos/test_cpu.py",
+    "sha256": "4074028804d96a85833ebc1b1705b2cc9aa612c94f1396a992df2c509abf2dce",
+    "symbol": "test_current_audit_uses_the_recorded_timebase_and_raw_integer_delta"
+  },
+  "id": "darwin-cpu",
+  "ledger_sha256": "fb758cd7cedc52192c0e6f675ba1a5a9a021602239235bca7dd5ed5d977879f4",
+  "method": "历史 Python 函数及原用例",
+  "original": {
+    "commit": "8b6a6beb067e3e9429b9b665ee07ee8ea627b820",
+    "path": "engine/bench/stage1-replay/churn-macos/pilot.py",
+    "sha256": "f0cc52e3cba6eea009962ef479115a5b22142d3106feefb4f94a97e579b408cd",
+    "symbol": "cpu_seconds"
+  },
+  "phases": [
+    {
+      "checks": {
+        "integer_ticks_and_recorded_timebase_ns": [
+          2400,
+          100000
+        ],
+        "unknown_timebase_excluded": null
+      },
+      "exit": 0,
+      "historical_unit_methods": [
+        "CpuEvidenceTest.test_current_audit_uses_the_recorded_timebase_and_raw_integer_delta",
+        "CpuEvidenceTest.test_legacy_audit_preserves_raw_value_without_a_host_timebase"
+      ],
+      "inputs": {
+        "8b6a6be:engine/bench/stage1-replay/churn-macos/audit.py": "9f8ef3ead3344ee9a9b2d37f6ffd65128d9bbe926200fc8a30049e9f3bf12299",
+        "8b6a6be:engine/bench/stage1-replay/churn-macos/pilot.py": "f0cc52e3cba6eea009962ef479115a5b22142d3106feefb4f94a97e579b408cd",
+        "8b6a6be:engine/bench/stage1-replay/churn-macos/test_cpu.py": "4074028804d96a85833ebc1b1705b2cc9aa612c94f1396a992df2c509abf2dce"
+      },
+      "metrics": {
+        "converted_ns": [
+          2400,
+          100000
+        ],
+        "elapsed_ticks": 2400,
+        "legacy_raw": 0.024,
+        "legacy_seconds": null
+      },
+      "mode": "clean",
+      "overlay": [],
+      "status": "GREEN"
+    },
+    {
+      "actual": [
+        2400,
+        2400
+      ],
+      "assertion": "integer_ticks_and_recorded_timebase_ns",
+      "checks": {
+        "integer_ticks_and_recorded_timebase_ns": [
+          2400,
+          2400
+        ]
+      },
+      "control": "换算移除 numer/denom",
+      "exit": 1,
+      "expected": [
+        2400,
+        100000
+      ],
+      "expected_assertion": "integer_ticks_and_recorded_timebase_ns",
+      "historical_unit_methods": [],
+      "inputs": {
+        "8b6a6be:engine/bench/stage1-replay/churn-macos/audit.py": "9f8ef3ead3344ee9a9b2d37f6ffd65128d9bbe926200fc8a30049e9f3bf12299",
+        "8b6a6be:engine/bench/stage1-replay/churn-macos/pilot.py": "f0cc52e3cba6eea009962ef479115a5b22142d3106feefb4f94a97e579b408cd",
+        "8b6a6be:engine/bench/stage1-replay/churn-macos/test_cpu.py": "4074028804d96a85833ebc1b1705b2cc9aa612c94f1396a992df2c509abf2dce"
+      },
+      "matched": true,
+      "metrics": {
+        "converted_ns": [
+          2400,
+          2400
+        ],
+        "elapsed_ticks": 2400,
+        "legacy_raw": 0.024,
+        "legacy_seconds": null
+      },
+      "mode": "ticks",
+      "overlay": [
+        {
+          "after_sha256": "1c634da97c4e91516999230af6f59730871651a754e2442b59253329efa62489",
+          "before_sha256": "f0cc52e3cba6eea009962ef479115a5b22142d3106feefb4f94a97e579b408cd"
+        }
+      ],
+      "status": "RED"
+    },
+    {
+      "checks": {
+        "integer_ticks_and_recorded_timebase_ns": [
+          2400,
+          100000
+        ],
+        "unknown_timebase_excluded": null
+      },
+      "equals_clean": true,
+      "exit": 0,
+      "historical_unit_methods": [
+        "CpuEvidenceTest.test_current_audit_uses_the_recorded_timebase_and_raw_integer_delta",
+        "CpuEvidenceTest.test_legacy_audit_preserves_raw_value_without_a_host_timebase"
+      ],
+      "inputs": {
+        "8b6a6be:engine/bench/stage1-replay/churn-macos/audit.py": "9f8ef3ead3344ee9a9b2d37f6ffd65128d9bbe926200fc8a30049e9f3bf12299",
+        "8b6a6be:engine/bench/stage1-replay/churn-macos/pilot.py": "f0cc52e3cba6eea009962ef479115a5b22142d3106feefb4f94a97e579b408cd",
+        "8b6a6be:engine/bench/stage1-replay/churn-macos/test_cpu.py": "4074028804d96a85833ebc1b1705b2cc9aa612c94f1396a992df2c509abf2dce"
+      },
+      "metrics": {
+        "converted_ns": [
+          2400,
+          100000
+        ],
+        "elapsed_ticks": 2400,
+        "legacy_raw": 0.024,
+        "legacy_seconds": null
+      },
+      "mode": "restore",
+      "overlay": [],
+      "status": "GREEN"
+    }
+  ],
+  "row": 142,
+  "runner_sha256": "0d32e24eb003442662ffbc0bb6f7832ea66888cecbefef461fb5369253ec7756",
+  "status": "DIRECT"
+}

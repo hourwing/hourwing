@@ -1,0 +1,330 @@
+[
+  {
+    "id": "DEF-6",
+    "property": "最大漂移下，默认选举静默向上取整到 9181818182 ns。",
+    "target": "lib",
+    "test": "lease::tests::default_lease_timing_computes_5940ms_local_lease_and_bidirectional_drift_inflated_silence",
+    "test_file": "crates/hourwing-tablet-contract/src/lease.rs",
+    "source": "crates/hourwing-tablet-contract/src/lease.rs",
+    "before": "self.drift_inflated_ns(base)",
+    "after": "self.drift_inflated_ns(base).saturating_add(1)",
+    "anchor": "assert_eq!(cfg.leader_silence_duration_ns(), 9_181_818_182);",
+    "reason": [
+      "left: 9181818183",
+      "right: 9181818182"
+    ],
+    "boundary": "验证精确静默上界；增加等待，仍保持旧主关租约。",
+    "commit": "9f349a3",
+    "historical_test": "engine/crates/hourwing-tablet-contract/src/lease.rs#extreme_10000ppm_bidirectional_opposing_clock_skew_has_zero_lease_overlap",
+    "mode": "double",
+    "function": "leader_silence_duration_ns"
+  },
+  {
+    "id": "R2-DEF-1",
+    "property": "非创世副本在基线之后立刻分叉时，数值为 10 的基线仍可用。",
+    "target": "lib",
+    "test": "fence::tests::r2_def1_non_genesis_replica_with_nonzero_base_seq_computes_clamped_prefix_donor",
+    "test_file": "crates/hourwing-tablet-contract/src/fence.rs",
+    "source": "crates/hourwing-tablet-contract/src/fence.rs",
+    "before": "let base_epoch = authoritative.epoch_of(local.base_seq)?;\n        Some(ReadWatermark::new(base_epoch, local.base_seq))",
+    "after": "let shorter = TabletSeq(local.base_seq.0.saturating_sub(1));\n        authoritative.epoch_of(shorter).map(|epoch| ReadWatermark::new(epoch, shorter))",
+    "anchor": "assert_eq!(\n            decide_rejoin_disposition(&non_genesis_b",
+    "reason": [
+      "committed_seq: TabletSeq(9)",
+      "committed_seq: TabletSeq(10)"
+    ],
+    "boundary": "负控只缩短公共前缀；覆盖无后续共同 span。",
+    "commit": "9f349a3",
+    "historical_test": "engine/crates/hourwing-tablet-contract/src/fence.rs#r2_def1_non_genesis_replica_with_nonzero_base_seq_computes_clamped_prefix_donor",
+    "mode": "double",
+    "function": "longest_common_prefix_watermark"
+  },
+  {
+    "id": "PAC-DEF-1",
+    "property": "三投票者法定多数正常联通，持租约 leader 有提交资格。",
+    "target": "targeted_faults",
+    "test": "history_live_majority_can_commit",
+    "test_file": "crates/hourwing-pacifica/tests/targeted_faults.rs",
+    "source": "crates/hourwing-pacifica/src/control_plane.rs",
+    "before": "self.role == CpVoterRole::Leader && self.leader_lease_valid() && self.has_live_raft_quorum",
+    "after": "self.role == CpVoterRole::Leader && self.leader_lease_valid() && self.has_live_raft_quorum && self.voters.len() > 3",
+    "anchor": "assert!(\n        leader.can_commit_raft_mutation()",
+    "reason": [
+      "healthy three-voter quorum can commit"
+    ],
+    "boundary": "仅收紧合法多数；不制造少数派提交。",
+    "commit": "f0e5a21",
+    "historical_test": "engine/crates/hourwing-pacifica/tests/targeted_faults.rs#test_pac_def1_isolated_minority_cp_leader_cannot_commit_raft_or_split_brain",
+    "mode": "double",
+    "function": "can_commit_raft_mutation",
+    "fixture": "fixtures/history_live_majority_can_commit.rs"
+  },
+  {
+    "id": "PAC-DEF-2",
+    "property": "物理交付子步中，已提交与已持久化水位非零且相等是正常状态。",
+    "target": "targeted_faults",
+    "test": "history_committed_equals_durable_at_a_delivery_substep",
+    "test_file": "crates/hourwing-pacifica/tests/targeted_faults.rs",
+    "source": "crates/hourwing-pacifica/src/simulator.rs",
+    "before": "if fence.committed_seq > fence.durable_seq {\n                    return Err(self.fail(",
+    "after": "if fence.committed_seq >= fence.durable_seq && fence.committed_seq != TabletSeq::ZERO {\n                    return Err(self.fail(",
+    "anchor": ".expect(\"legal delivery substeps\")",
+    "reason": [
+      "legal delivery substeps",
+      "Sub-step Inv8"
+    ],
+    "boundary": "只覆盖即时水位检查；不把它计作租约和回收包两个子分支。",
+    "commit": "f0e5a21",
+    "historical_test": "engine/crates/hourwing-pacifica/tests/targeted_faults.rs#test_h1_strong_read_execution_stall_across_lease_expiry_and_revocation",
+    "mode": "double",
+    "function": "check_substep_realtime_invariants",
+    "fixture": "fixtures/history_committed_equals_durable_at_a_delivery_substep.rs"
+  },
+  {
+    "id": "PAC-DEF-3",
+    "property": "已观察 term 2 的节点用原盘重开，保有原 term。",
+    "target": "targeted_faults",
+    "test": "history_current_cp_term_survives_short_restart",
+    "test_file": "crates/hourwing-pacifica/tests/targeted_faults.rs",
+    "source": "crates/hourwing-pacifica/src/replica_fsm.rs",
+    "before": "        self.tablets.clear();\n        self.cp_leader_hint = None;\n        self.next_heartbeat_seq = 1;",
+    "after": "        if self.storage.highest_cp_term_seen > 1 {\n            return Err(ContractError::InvalidArgument(\"history current term reopen\"));\n        }\n        self.tablets.clear();\n        self.cp_leader_hint = None;\n        self.next_heartbeat_seq = 1;",
+    "anchor": ".expect(\"reopen with observed term\")",
+    "reason": [
+      "reopen with observed term",
+      "history current term reopen"
+    ],
+    "boundary": "仅测试合法重启；不发过期删除或擦除消息。",
+    "commit": "f0e5a21",
+    "historical_test": "engine/crates/hourwing-pacifica/tests/targeted_faults.rs#test_pac_def3_persistent_cp_term_fence_and_delayed_drop_or_wipe_epoch_guards",
+    "mode": "double",
+    "function": "crash_and_recover",
+    "fixture": "fixtures/history_current_cp_term_survives_short_restart.rs"
+  },
+  {
+    "id": "PAC-DEF-4",
+    "property": "已确认永久缺口在服务响应中是 410。",
+    "target": "targeted_faults",
+    "test": "test_pac_def4_active_primary_disk_loss_syncs_410_to_promoted_and_new_secondary_across_reboot",
+    "test_file": "crates/hourwing-pacifica/tests/targeted_faults.rs",
+    "source": "crates/hourwing-pacifica/src/protocol.rs",
+    "before": "                STATUS_PERMANENT_DATA_LOSS\n",
+    "after": "                STATUS_SERVICE_UNAVAILABLE\n",
+    "anchor": "assert_eq!(r.status_code, STATUS_PERMANENT_DATA_LOSS);",
+    "reason": [
+      "left: 503",
+      "right: 410"
+    ],
+    "boundary": "始终返回错误；固定用例正向还覆盖新主、新备和重启，负控首次命中状态映射。",
+    "commit": "f0e5a21",
+    "historical_test": "engine/crates/hourwing-pacifica/tests/targeted_faults.rs#test_pac_def4_active_primary_disk_loss_syncs_410_to_promoted_and_new_secondary_across_reboot",
+    "mode": "double",
+    "function": "status_for_contract_error"
+  },
+  {
+    "id": "PAC-DEF-5",
+    "property": "短重启可重新打开持有健康历史源的回填备。",
+    "target": "targeted_faults",
+    "test": "test_pac_def5_short_reboot_resumes_backfill_and_active_cp_leader_crash_steps_down",
+    "test_file": "crates/hourwing-pacifica/tests/targeted_faults.rs",
+    "source": "crates/hourwing-pacifica/src/replica_fsm.rs",
+    "before": "                    rt.preferred_donor = Some(source_node);",
+    "after": "                    if cov.as_ref().is_some_and(|c| !c.is_fully_caught_up()) {\n                        return Err(ContractError::InvalidArgument(\"history backfill reopen\"));\n                    }\n                    rt.preferred_donor = Some(source_node);",
+    "anchor": "sim.recover_node(NodeId(3)).unwrap();",
+    "reason": [
+      "history backfill reopen"
+    ],
+    "boundary": "只在恢复有效源时过严拒绝；旧 leader 退位由既有正测覆盖。",
+    "commit": "f0e5a21",
+    "historical_test": "engine/crates/hourwing-pacifica/tests/targeted_faults.rs#test_pac_def5_short_reboot_resumes_backfill_and_active_cp_leader_crash_steps_down",
+    "mode": "double",
+    "function": "crash_and_recover"
+  },
+  {
+    "id": "RTR-DEF-1",
+    "property": "跨切换的合法聚合可以选择原始样本拼接。",
+    "target": "v2_adversarial_regressions",
+    "test": "rtr_def_1_cross_t_switch_instant_aggs_force_raw_fallback_and_prevent_double_count_or_stale_leak",
+    "test_file": "crates/hourwing-router/tests/v2_adversarial_regressions.rs",
+    "source": "crates/hourwing-router/src/planner.rs",
+    "before": "    if crosses_promotion_switch {\n        return Ok(PushdownPlan::RawSeriesStreamFallback {",
+    "after": "    if crosses_promotion_switch && ast.outer_agg == Some(PromqlAggOp::Sum) {\n        return Err(RouterError::InvalidQueryBudget { reason: \"history cross-switch sum\" });\n    }\n    if crosses_promotion_switch {\n        return Ok(PushdownPlan::RawSeriesStreamFallback {",
+    "anchor": ".expect(\"cross switch\")",
+    "reason": [
+      "cross switch",
+      "history cross-switch sum"
+    ],
+    "boundary": "只过严拒绝已支持的 sum，不执行错误聚合。",
+    "commit": "f0e5a21",
+    "historical_test": "engine/crates/hourwing-router/tests/v2_adversarial_regressions.rs#rtr_def_1_cross_t_switch_instant_aggs_force_raw_fallback_and_prevent_double_count_or_stale_leak",
+    "mode": "double",
+    "function": "classify_promql_pushdown"
+  },
+  {
+    "id": "RTR-DEF-2",
+    "property": "显式获准的合成 namespace 返回一个授权 scope 并保有正常身份。",
+    "target": "v2_adversarial_regressions",
+    "test": "history_authorized_namespace_returns_one_scope",
+    "test_file": "crates/hourwing-router/tests/v2_adversarial_regressions.rs",
+    "source": "crates/hourwing-router/src/auth.rs",
+    "before": "                let scopes = snapshot.scopes_in_namespace(ns).to_vec();",
+    "after": "                if snapshot.scopes_in_namespace(ns).len() == 1 {\n                    return Err(RouterError::Forbidden { reason: \"history single granted scope\" });\n                }\n                let scopes = snapshot.scopes_in_namespace(ns).to_vec();",
+    "anchor": ".expect(\"granted namespace\")",
+    "reason": [
+      "granted namespace",
+      "history single granted scope"
+    ],
+    "boundary": "只经过既有授权检查之后的正常输入，不测试冲突 HTTP 通道。",
+    "commit": "f0e5a21",
+    "historical_test": "engine/crates/hourwing-router/tests/v2_adversarial_regressions.rs#rtr_def_2_wildcard_override_rejects_conflicting_http_channels_and_binds_passthrough_to_auth",
+    "mode": "double",
+    "function": "authorize_read",
+    "fixture": "fixtures/history_authorized_namespace_returns_one_scope.rs"
+  },
+  {
+    "id": "RTR-DEF-3",
+    "property": "非逐序列的二元表达式仍能得到原始流回退。",
+    "target": "v2_adversarial_regressions",
+    "test": "rtr_def_3_non_series_local_inner_operands_fail_closed_to_raw_fallback",
+    "test_file": "crates/hourwing-router/tests/v2_adversarial_regressions.rs",
+    "source": "crates/hourwing-router/src/planner.rs",
+    "before": "    if let InnerOperandClass::NonSeriesLocalExpr(kind) = ast.inner_operand {\n        return Ok(",
+    "after": "    if let InnerOperandClass::NonSeriesLocalExpr(kind) = ast.inner_operand {\n        if kind == NonSeriesLocalKind::BinaryVectorJoin {\n            return Err(RouterError::InvalidQueryBudget { reason: \"history legal join fallback\" });\n        }\n        return Ok(",
+    "anchor": ".expect(\"join\")",
+    "reason": [
+      "join",
+      "history legal join fallback"
+    ],
+    "boundary": "只拒绝合法回退；其余非局部分类仍由正控覆盖。",
+    "commit": "f0e5a21",
+    "historical_test": "engine/crates/hourwing-router/tests/v2_adversarial_regressions.rs#rtr_def_3_non_series_local_inner_operands_fail_closed_to_raw_fallback",
+    "mode": "double",
+    "function": "classify_promql_pushdown"
+  },
+  {
+    "id": "RTR-DEF-4",
+    "property": "当前授权 scope 的旧组窗口包含切换点前最后一个毫秒。",
+    "target": "v2_adversarial_regressions",
+    "test": "history_authorized_shared_range_includes_last_owned_millisecond",
+    "test_file": "crates/hourwing-router/tests/v2_adversarial_regressions.rs",
+    "source": "crates/hourwing-router/src/topology.rs",
+    "before": "max_ts: p.switch_ts_ms - 1,",
+    "after": "max_ts: p.switch_ts_ms.saturating_sub(2),",
+    "anchor": "assert_eq!(old,",
+    "reason": [
+      "max_ts: 98",
+      "max_ts: 99"
+    ],
+    "boundary": "仅缩短授权窗口，不检查或暴露其他身份的诊断。",
+    "commit": "f0e5a21",
+    "historical_test": "engine/crates/hourwing-router/tests/v2_adversarial_regressions.rs#rtr_def_4_503_errors_redact_watermark_node_tablet_epoch_and_clip_t_switch_gaps",
+    "mode": "double",
+    "function": "owned_time_ranges_for_tablet",
+    "fixture": "fixtures/history_authorized_shared_range_includes_last_owned_millisecond.rs"
+  },
+  {
+    "id": "RTR-NOTE-2",
+    "property": "派发水位 95 上有完整覆盖时，最低要求为 90 的读可走备。",
+    "target": "topology_quota_and_planner_tests",
+    "test": "d7_secondary_offload_m2_donor_fallback_and_m4_pushdown_classifier",
+    "test_file": "crates/hourwing-router/tests/topology_quota_and_planner_tests.rs",
+    "source": "crates/hourwing-router/src/planner.rs",
+    "before": ".evaluate_query(sec.committed_seq, tablet_time_range)",
+    "after": ".evaluate_query(TabletSeq(sec.committed_seq.0.saturating_add(1)), tablet_time_range)",
+    "anchor": "assert_eq!(\n        p_sec.tablet_reads[0].role",
+    "reason": [
+      "left: PrimaryLease",
+      "right: SecondaryOffload"
+    ],
+    "boundary": "合法备读被过严检查挡下；已有覆盖滞后的互补正测单列。",
+    "commit": "f0e5a21",
+    "historical_test": "engine/crates/hourwing-router/tests/v2_adversarial_regressions.rs#rtr_note_1_and_note_2_label_duplicate_with_empty_512_cap_and_secondary_coverage_watermark",
+    "mode": "double",
+    "function": "plan_query_fanout"
+  },
+  {
+    "id": "G6 donor-clamp",
+    "property": "donor 的钳制任期与原始提交回执一致，即使其安装任期已前进。",
+    "target": "p1_replica_history",
+    "test": "rebooted_donor_clamp_uses_the_epoch_of_the_receipted_prefix",
+    "test_file": "crates/hourwing-cluster/tests/p1_replica_history.rs",
+    "source": "crates/hourwing-cluster/src/sim_harness.rs",
+    "before": "                        pool.mark_retained_source(tid, local_fence.donor_clamp.or(clamp))?;",
+    "after": "                        if local_fence.donor_clamp.is_none()\n                            && clamp.is_some_and(|wm| wm.epoch < local_fence.installed_epoch)\n                        {\n                            return Err(ContractError::InvalidArgument(\"history earlier receipt epoch\").into());\n                        }\n                        pool.mark_retained_source(tid, local_fence.donor_clamp.or(clamp))?;",
+    "anchor": ".expect(\"reopen previous-epoch prefix\")",
+    "reason": [
+      "reopen previous-epoch prefix",
+      "history earlier receipt epoch"
+    ],
+    "boundary": "只在合法前缀重开时过严失败；保留原有 lineage 校验。",
+    "commit": "cf5045e",
+    "historical_test": "engine/crates/hourwing-cluster/tests/openraft_cp_and_migration.rs#test_multi_seed_disk_cluster_fault_and_migration_matrix",
+    "mode": "double",
+    "function": "reboot_crashed_node",
+    "fixture": "fixtures/rebooted_donor_clamp_uses_the_epoch_of_the_receipted_prefix.rs",
+    "preamble": "fixtures/replica_preamble.rs"
+  },
+  {
+    "id": "G6 active donor",
+    "property": "已回填后的再次接管，原 donor 可重新成为备并退出 donor 表。",
+    "target": "p1_replica_history",
+    "test": "former_donor_may_return_to_the_active_pair",
+    "test_file": "crates/hourwing-cluster/tests/p1_replica_history.rs",
+    "source": "crates/hourwing-cluster/src/control_plane.rs",
+    "before": "                let promoted_was_backfilling_sec =",
+    "after": "                if new_secondary.is_some_and(|n| t.retained_donors.contains_key(&n)) {\n                    return CpResponse::Rejected(\"history returning secondary\".into());\n                }\n                let promoted_was_backfilling_sec =",
+    "anchor": ".expect(\"admit returning secondary\")",
+    "reason": [
+      "admit returning secondary",
+      "history returning secondary"
+    ],
+    "boundary": "额外拒绝发生在目录变更前；不撤销防止回收活副本的保护。",
+    "commit": "402a625",
+    "historical_test": "engine/crates/hourwing-cluster/tests/g6_seed_matrix.rs#g6_rejoined_member_is_not_a_retained_donor",
+    "mode": "double",
+    "function": "apply_request",
+    "fixture": "fixtures/former_donor_may_return_to_the_active_pair.rs",
+    "preamble": "fixtures/replica_preamble.rs"
+  },
+  {
+    "id": "DEF-2",
+    "property": "实际重试账本在迁移后报告命中，容量驱逐后重发产生新序号。",
+    "target": "targeted_faults",
+    "test": "test_d6_cross_failover_retry_ledger_idempotence_and_window_eviction",
+    "test_file": "crates/hourwing-pacifica/tests/targeted_faults.rs",
+    "source": "crates/hourwing-pacifica/src/simulator.rs",
+    "before": "let evicted_by_cap = intervening_distinct.len() >= ledger_cap;",
+    "after": "let evicted_by_cap = intervening_distinct.len() > ledger_cap;",
+    "anchor": "sim.check_all_invariants().unwrap();\n    assert_eq!(sim.max_acked_seq(), TabletSeq(6));",
+    "reason": [
+      "Inv6CrossFailoverIdempotence",
+      "seq=1 and seq=6",
+      "intervening=4, cap=4"
+    ],
+    "boundary": "只收紧独立审计的 FIFO 驱逐边界；正常引擎照常处理第 6 次提交。Rust 对应性质不能替代模型对 ghost state 依赖的核查。",
+    "commit": "9f349a3",
+    "historical_test": "specs/tla/Mut6_BrokenRetryLedgerSync.cfg",
+    "mode": "double",
+    "function": "check_all_invariants"
+  },
+  {
+    "id": "G6-2 #10 P1",
+    "property": "第二次接管、回填前仍返回最初回执及命中位。",
+    "target": "g6_review_regressions",
+    "test": "retry_on_second_successor_before_backfill",
+    "test_file": "crates/hourwing-cluster/tests/g6_review_regressions.rs",
+    "source": "crates/hourwing-cluster/src/sim_harness.rs",
+    "before": "immediate_dedup.push((sb.scope_group, tid, hit.receipt, true));",
+    "after": "immediate_dedup.push((sb.scope_group, tid, hit.receipt, sb.epoch.0.saturating_sub(hit.receipt.epoch.0) < 2));",
+    "anchor": "assert_eq!((retry.2, retry.3), (original, true));",
+    "reason": [
+      "left: (SubBatchReceipt { epoch: Epoch(1), tablet_seq: TabletSeq(1) }, false)",
+      "right: (SubBatchReceipt { epoch: Epoch(1), tablet_seq: TabletSeq(1) }, true)"
+    ],
+    "boundary": "仅改变已核实的跨两任期回执标志，不移除去重数据、不重写样本。",
+    "commit": "a62cb3d",
+    "historical_test": "engine/crates/hourwing-cluster/tests/g6_review_regressions.rs#retry_on_second_successor_before_backfill",
+    "mode": "double",
+    "function": "execute_coalesced_node_write"
+  }
+]

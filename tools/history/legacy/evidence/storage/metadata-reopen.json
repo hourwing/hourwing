@@ -1,0 +1,184 @@
+{
+  "archived_input_sha256": [
+    "525f005fa45bbad43f2d0230b7a68235b21a82d611b0cf87507eda7c0c56ce16",
+    "9e587f014c02e69c450ced2d4eac9fc665dd36c6a082d5786e4a804078a58658",
+    "9e587f014c02e69c450ced2d4eac9fc665dd36c6a082d5786e4a804078a58658"
+  ],
+  "baseline": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+  "baseline_source": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "engine/crates/hourwing-engine/src/metric_metadata.rs",
+    "sha256": "4b4dd0b7dcfd9c7baa0104b7b8e5f2def8507074af97164aabb86f099485fecb",
+    "symbol": "Catalog"
+  },
+  "baseline_test": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "rf2-successor/verify-metric-metadata.py",
+    "sha256": "e21b33086297aafd9e49f8aeb8ee7605bdfe9f929bcb2cc12b82709add37e9e5",
+    "symbol": "replica_snapshot"
+  },
+  "boundary": "核对历史普通入口重开后的两份规范化说明和独立预期。归档 Rust 方法是同性质的补充具名用例，清单原符号为 replica_snapshot。",
+  "category": "已修",
+  "check_sha256": "9e1c8bacba6ab7053115e906640bf6383849fa85ee823039e768a9f369d2d07b",
+  "historical_test_evidence": {
+    "input_sha256": [
+      "886c1a96953508dad2b476d6f7797d7d96123019b25b8eb889489f449e7377ff",
+      "e9de3642edf75dcfaff4e758bb35c1b6331fed2e6f99c7dd2c4a77ff138a9038",
+      "f042e8d536e12a7d0f8da5efb317abb00df313328d0952c23bc651adc3628454"
+    ],
+    "passed_names": [
+      "store::tests::metric_metadata::standalone_reopen_keeps_order_and_retries_do_not_write"
+    ],
+    "source_commit": "5ac38f42db1fa9c2a49ea8b6a01cf575054b45db"
+  },
+  "id": "metadata-reopen",
+  "key": "metadata-reopen",
+  "ledger_sha256": "fb758cd7cedc52192c0e6f675ba1a5a9a021602239235bca7dd5ed5d977879f4",
+  "level": "archived-observation",
+  "negative_control": "只把归档重开观察的一侧合法说明数量减一。",
+  "original_receipt_sha256": "98f365687782f063b9fcd3b2f73de3bab69d3d79d40ce055e3069a9d8c271c73",
+  "original_test": {
+    "commit": "71a43e215313213e537026ad49377a7321f18df1",
+    "path": "rf2-successor/verify-metric-metadata.py",
+    "sha256": "e21b33086297aafd9e49f8aeb8ee7605bdfe9f929bcb2cc12b82709add37e9e5",
+    "symbol": "replica_snapshot"
+  },
+  "phases": {
+    "clean": {
+      "actual": [
+        [
+          200,
+          4,
+          11,
+          "290bba1b88da4d5c53634bc7cfb4d628b58134789f497240300e2eab8f837a8d"
+        ],
+        [
+          200,
+          4,
+          11,
+          "290bba1b88da4d5c53634bc7cfb4d628b58134789f497240300e2eab8f837a8d"
+        ]
+      ],
+      "assertion": "reopened_descriptions_match_both_oracles",
+      "exit": 0,
+      "expected": [
+        [
+          200,
+          4,
+          11,
+          "290bba1b88da4d5c53634bc7cfb4d628b58134789f497240300e2eab8f837a8d"
+        ],
+        [
+          200,
+          4,
+          11,
+          "290bba1b88da4d5c53634bc7cfb4d628b58134789f497240300e2eab8f837a8d"
+        ]
+      ],
+      "metrics": {
+        "family_counts": [
+          4,
+          4
+        ],
+        "variant_counts": [
+          11,
+          11
+        ]
+      }
+    },
+    "negative": {
+      "actual": [
+        [
+          200,
+          4,
+          10,
+          "290bba1b88da4d5c53634bc7cfb4d628b58134789f497240300e2eab8f837a8d"
+        ],
+        [
+          200,
+          4,
+          11,
+          "290bba1b88da4d5c53634bc7cfb4d628b58134789f497240300e2eab8f837a8d"
+        ]
+      ],
+      "assertion": "reopened_descriptions_match_both_oracles",
+      "exit": 1,
+      "expected": [
+        [
+          200,
+          4,
+          11,
+          "290bba1b88da4d5c53634bc7cfb4d628b58134789f497240300e2eab8f837a8d"
+        ],
+        [
+          200,
+          4,
+          11,
+          "290bba1b88da4d5c53634bc7cfb4d628b58134789f497240300e2eab8f837a8d"
+        ]
+      ],
+      "metrics": {
+        "family_counts": [
+          4,
+          4
+        ],
+        "variant_counts": [
+          10,
+          11
+        ]
+      }
+    },
+    "restored": {
+      "actual": [
+        [
+          200,
+          4,
+          11,
+          "290bba1b88da4d5c53634bc7cfb4d628b58134789f497240300e2eab8f837a8d"
+        ],
+        [
+          200,
+          4,
+          11,
+          "290bba1b88da4d5c53634bc7cfb4d628b58134789f497240300e2eab8f837a8d"
+        ]
+      ],
+      "assertion": "reopened_descriptions_match_both_oracles",
+      "exit": 0,
+      "expected": [
+        [
+          200,
+          4,
+          11,
+          "290bba1b88da4d5c53634bc7cfb4d628b58134789f497240300e2eab8f837a8d"
+        ],
+        [
+          200,
+          4,
+          11,
+          "290bba1b88da4d5c53634bc7cfb4d628b58134789f497240300e2eab8f837a8d"
+        ]
+      ],
+      "metrics": {
+        "family_counts": [
+          4,
+          4
+        ],
+        "variant_counts": [
+          11,
+          11
+        ]
+      }
+    }
+  },
+  "projected_data_sha256": "287cab5a31ebe328dd8adc2615117e86c685324c8cb5e56309fdbd613d1d5472",
+  "property": "远写说明仅在内存中，原盘重开丢失",
+  "row": 127,
+  "runner_sha256": "51c081e7aafe7fddd0b510c748074a902049488b3059cdcd37ef587c2e378d00",
+  "source": {
+    "commit": "71a43e215313213e537026ad49377a7321f18df1",
+    "path": "engine/crates/hourwing-engine/src/metric_metadata.rs",
+    "sha256": "2f2ad1421084467a3f4e661d35fcd0bb9a8a3fcdcdc2ca4e0710fa5884c0bc65",
+    "symbol": "Catalog"
+  }
+}

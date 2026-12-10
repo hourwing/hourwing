@@ -1,0 +1,154 @@
+{
+  "boundary": "从两个起点执行原用例的忙、耗尽及晚到认领顺序。并发内存序未测。",
+  "case": "replay-shard",
+  "category": "已修·夹具",
+  "historical_test": {
+    "commit": "9a690e59d293540a82ef7f9d38c050b6f7a0f0b2",
+    "path": "engine/crates/hourwing-loadgen/src/replay.rs",
+    "sha256": "e41bf8dcaf119b6ff28e784b83a331053235a7d2fa0b7e9aaac4cf08e875f920",
+    "symbol": "sharded_readahead_front_moves_only_on_a_real_claim"
+  },
+  "id": "replay-shard",
+  "ledger_sha256": "fb758cd7cedc52192c0e6f675ba1a5a9a021602239235bca7dd5ed5d977879f4",
+  "method": "Rust 源码投影",
+  "original": {
+    "commit": "9a690e59d293540a82ef7f9d38c050b6f7a0f0b2",
+    "path": "engine/crates/hourwing-loadgen/src/replay.rs",
+    "sha256": "e41bf8dcaf119b6ff28e784b83a331053235a7d2fa0b7e9aaac4cf08e875f920",
+    "symbol": "try_claim_shard"
+  },
+  "phases": [
+    {
+      "checks": {
+        "frontiers_after_late_claim": [
+          7,
+          18
+        ]
+      },
+      "exit": 0,
+      "historical_unit_methods": [],
+      "inputs": {
+        "9a690e5:engine/crates/hourwing-loadgen/src/replay.rs": "e41bf8dcaf119b6ff28e784b83a331053235a7d2fa0b7e9aaac4cf08e875f920"
+      },
+      "metrics": {
+        "frontiers": [
+          [
+            0,
+            1,
+            4,
+            7,
+            7,
+            7
+          ],
+          [
+            11,
+            12,
+            15,
+            18,
+            18,
+            18
+          ]
+        ],
+        "ranges": 2
+      },
+      "mode": "clean",
+      "overlay": [],
+      "status": "GREEN"
+    },
+    {
+      "actual": [
+        2,
+        13
+      ],
+      "assertion": "frontiers_after_late_claim",
+      "checks": {
+        "frontiers_after_late_claim": [
+          2,
+          13
+        ]
+      },
+      "control": "最高已认领位置改为直接覆盖",
+      "exit": 1,
+      "expected": [
+        7,
+        18
+      ],
+      "expected_assertion": "frontiers_after_late_claim",
+      "historical_unit_methods": [],
+      "inputs": {
+        "9a690e5:engine/crates/hourwing-loadgen/src/replay.rs": "e41bf8dcaf119b6ff28e784b83a331053235a7d2fa0b7e9aaac4cf08e875f920"
+      },
+      "matched": true,
+      "metrics": {
+        "frontiers": [
+          [
+            0,
+            1,
+            4,
+            7,
+            7,
+            2
+          ],
+          [
+            11,
+            12,
+            15,
+            18,
+            18,
+            13
+          ]
+        ],
+        "ranges": 2
+      },
+      "mode": "store",
+      "overlay": [
+        {
+          "after_sha256": "138ac8150e85051b0e7153dbe816f26eda4c9737f6e4ac5ae12019ceadc62938",
+          "before_sha256": "5388f735331175469dc834c6ae99514c300baff932f69150c43ccc9d10c5c728"
+        }
+      ],
+      "status": "RED"
+    },
+    {
+      "checks": {
+        "frontiers_after_late_claim": [
+          7,
+          18
+        ]
+      },
+      "equals_clean": true,
+      "exit": 0,
+      "historical_unit_methods": [],
+      "inputs": {
+        "9a690e5:engine/crates/hourwing-loadgen/src/replay.rs": "e41bf8dcaf119b6ff28e784b83a331053235a7d2fa0b7e9aaac4cf08e875f920"
+      },
+      "metrics": {
+        "frontiers": [
+          [
+            0,
+            1,
+            4,
+            7,
+            7,
+            7
+          ],
+          [
+            11,
+            12,
+            15,
+            18,
+            18,
+            18
+          ]
+        ],
+        "ranges": 2
+      },
+      "mode": "restore",
+      "overlay": [],
+      "status": "GREEN"
+    }
+  ],
+  "row": 133,
+  "runner_sha256": "0d32e24eb003442662ffbc0bb6f7832ea66888cecbefef461fb5369253ec7756",
+  "status": "SOURCE_PROPERTY"
+}

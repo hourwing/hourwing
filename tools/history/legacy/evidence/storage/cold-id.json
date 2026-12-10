@@ -1,0 +1,113 @@
+{
+  "archived_input_sha256": [],
+  "baseline": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+  "baseline_source": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "engine/crates/hourwing-engine/src/store.rs",
+    "sha256": "32939ff8df8540b62e4be4bf45d1814b6e84f1390fc876765c652ec8f769d6fe",
+    "symbol": "lookup_cold_series"
+  },
+  "baseline_test": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "engine/crates/hourwing-engine/src/store/tests.rs",
+    "sha256": "34ee52437b14435865294dacdfdcfcfd5b4ad2e34bd00b8c16d5836922302716",
+    "symbol": "concurrent_cold_reentry_keeps_one_durable_definition"
+  },
+  "boundary": "同桶合法标签的固定重入顺序。真实并发由原生用例验证。",
+  "category": "已修",
+  "check_sha256": "9e1c8bacba6ab7053115e906640bf6383849fa85ee823039e768a9f369d2d07b",
+  "historical_test_evidence": {
+    "input_sha256": [
+      "886c1a96953508dad2b476d6f7797d7d96123019b25b8eb889489f449e7377ff",
+      "e9de3642edf75dcfaff4e758bb35c1b6331fed2e6f99c7dd2c4a77ff138a9038",
+      "f042e8d536e12a7d0f8da5efb317abb00df313328d0952c23bc651adc3628454"
+    ],
+    "passed_names": [
+      "store::tests::concurrent_cold_reentry_keeps_one_durable_definition"
+    ],
+    "source_commit": "5ac38f42db1fa9c2a49ea8b6a01cf575054b45db"
+  },
+  "id": "cold-id",
+  "key": "cold-id",
+  "ledger_sha256": "fb758cd7cedc52192c0e6f675ba1a5a9a021602239235bca7dd5ed5d977879f4",
+  "level": "synthetic-record",
+  "negative_control": "严格拒绝一次本应复用同一持久 ID 的合法查询。",
+  "original_receipt_sha256": "0729123f434f55dd2add3d7775b1d9047e7d5c4c143568193c0449b49d0e32a3",
+  "original_test": {
+    "commit": "1280046f779f20cca9407a0efd0dc411cb0c64fc",
+    "path": "engine/crates/cdb-engine/src/store/tests.rs",
+    "sha256": "5ff83bea3698286c55d2f43dfcce6f35b396dcfadfb82511e169a8475734da3b",
+    "symbol": "concurrent_cold_reentry_keeps_one_durable_definition"
+  },
+  "phases": {
+    "clean": {
+      "actual": [
+        41,
+        42,
+        41
+      ],
+      "assertion": "cold_retry_reuses_first_definition",
+      "exit": 0,
+      "expected": [
+        41,
+        42,
+        41
+      ],
+      "metrics": {
+        "cold_hits": 2,
+        "definitions": 2,
+        "hash_buckets": 1,
+        "next_id": 43
+      }
+    },
+    "negative": {
+      "actual": [
+        41,
+        42,
+        null
+      ],
+      "assertion": "cold_retry_reuses_first_definition",
+      "exit": 1,
+      "expected": [
+        41,
+        42,
+        41
+      ],
+      "metrics": {
+        "cold_hits": 2,
+        "definitions": 2,
+        "hash_buckets": 1,
+        "next_id": 43
+      }
+    },
+    "restored": {
+      "actual": [
+        41,
+        42,
+        41
+      ],
+      "assertion": "cold_retry_reuses_first_definition",
+      "exit": 0,
+      "expected": [
+        41,
+        42,
+        41
+      ],
+      "metrics": {
+        "cold_hits": 2,
+        "definitions": 2,
+        "hash_buckets": 1,
+        "next_id": 43
+      }
+    }
+  },
+  "property": "冷 head 重入可能为已有序列重复分配持久身份",
+  "row": 101,
+  "runner_sha256": "51c081e7aafe7fddd0b510c748074a902049488b3059cdcd37ef587c2e378d00",
+  "source": {
+    "commit": "1280046f779f20cca9407a0efd0dc411cb0c64fc",
+    "path": "engine/crates/cdb-engine/src/store.rs",
+    "sha256": "ad1f46928782f3793313d7724e1d89cff458fb172ce483ce7d656f91e2920168",
+    "symbol": "lookup_cold_series"
+  }
+}

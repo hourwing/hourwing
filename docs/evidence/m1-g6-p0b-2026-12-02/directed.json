@@ -1,0 +1,173 @@
+{
+  "baseline": "0ae4718",
+  "http_implementation": "b783d08",
+  "read_oracle_implementation": "fd32152",
+  "runs": {
+    "original_http": {
+      "log_sha256": "7fe993a24d3079d9db82af3eac9c9761ccd9f03ec4231fcc8294b18c25f4b8e6",
+      "targets": 1,
+      "passed": 0,
+      "failed": 6,
+      "ignored": 0,
+      "failed_tests": [
+        "runtime::http_write_lease_tests::cold_start_denied_grant_rejects_http_write_before_wal",
+        "runtime::http_write_lease_tests::expired_http_write_needs_a_new_grant_on_rf1_and_rf2",
+        "runtime::http_write_lease_tests::http_write_and_deduplicated_retry_check_original_deadline_before_ack",
+        "runtime::http_write_lease_tests::http_write_rechecks_local_primary_epoch_before_ack",
+        "runtime::http_write_lease_tests::http_write_rechecks_primary_membership_before_ack",
+        "runtime::http_write_lease_tests::node_heartbeat_does_not_regrant_a_revoked_tablet"
+      ],
+      "test_names": [
+        "runtime::http_write_lease_tests::cold_start_denied_grant_rejects_http_write_before_wal",
+        "runtime::http_write_lease_tests::expired_http_write_needs_a_new_grant_on_rf1_and_rf2",
+        "runtime::http_write_lease_tests::http_write_and_deduplicated_retry_check_original_deadline_before_ack",
+        "runtime::http_write_lease_tests::http_write_rechecks_local_primary_epoch_before_ack",
+        "runtime::http_write_lease_tests::http_write_rechecks_primary_membership_before_ack",
+        "runtime::http_write_lease_tests::node_heartbeat_does_not_regrant_a_revoked_tablet"
+      ]
+    },
+    "original_oracles": {
+      "log_sha256": "c2524a34c5a3d6f24ebe66f75b7ed6efbef48b7312f27aa191a7e42f9d66b342",
+      "targets": 1,
+      "passed": 3,
+      "failed": 3,
+      "ignored": 0,
+      "failed_tests": [
+        "client_invariants::a_first_strong_read_cannot_drop_below_a_client_receipt_even_in_an_empty_window",
+        "client_invariants::successful_reads_share_component_floors_and_failed_fanout_does_not_publish",
+        "client_invariants::v2_strong_read_checks_the_same_successful_observation_as_the_range_entry_point"
+      ],
+      "test_names": [
+        "client_invariants::a_first_strong_read_cannot_drop_below_a_client_receipt_even_in_an_empty_window",
+        "client_invariants::client_samples_match_the_window_lww_and_switch_or_the_query_returns_a_gap",
+        "client_invariants::each_disk_matches_client_input_at_ack_and_after_history_repair",
+        "client_invariants::shared_tablet_history_is_scoped_to_the_observing_tenant",
+        "client_invariants::successful_reads_share_component_floors_and_failed_fanout_does_not_publish",
+        "client_invariants::v2_strong_read_checks_the_same_successful_observation_as_the_range_entry_point"
+      ]
+    },
+    "initial_lease_fix": {
+      "log_sha256": "28cafe77a1380cd762f14127449b9db530501e8d70c13e3e126333d9fc664b3e",
+      "targets": 1,
+      "passed": 6,
+      "failed": 3,
+      "ignored": 0,
+      "failed_tests": [
+        "runtime::http_write_lease_tests::http_write_and_deduplicated_retry_check_original_deadline_before_ack",
+        "runtime::http_write_lease_tests::pinned_read_return_requires_current_authority",
+        "runtime::http_write_lease_tests::storage_renewal_preserves_revocation_and_reply_time_bound"
+      ],
+      "test_names": [
+        "runtime::http_write_lease_tests::cold_start_denied_grant_rejects_http_write_before_wal",
+        "runtime::http_write_lease_tests::expired_http_write_needs_a_new_grant_on_rf1_and_rf2",
+        "runtime::http_write_lease_tests::http_write_and_deduplicated_retry_check_original_deadline_before_ack",
+        "runtime::http_write_lease_tests::http_write_rechecks_local_primary_epoch_before_ack",
+        "runtime::http_write_lease_tests::http_write_rechecks_primary_membership_before_ack",
+        "runtime::http_write_lease_tests::node_heartbeat_does_not_regrant_a_revoked_tablet",
+        "runtime::http_write_lease_tests::pinned_read_return_requires_current_authority",
+        "runtime::http_write_lease_tests::sample_query_waits_for_first_grant_on_rf1_and_rf2",
+        "runtime::http_write_lease_tests::storage_renewal_preserves_revocation_and_reply_time_bound"
+      ]
+    },
+    "primary_only_retry": {
+      "log_sha256": "7c2adf5c26328bb7a5f6a2e02fffcc9745d441f9f1bef1159f21671ecb50839d",
+      "targets": 1,
+      "passed": 9,
+      "failed": 1,
+      "ignored": 0,
+      "failed_tests": [
+        "runtime::http_write_lease_tests::retry_cannot_confirm_http_wal_durable_only_on_the_primary"
+      ],
+      "test_names": [
+        "runtime::http_write_lease_tests::cold_start_denied_grant_rejects_http_write_before_wal",
+        "runtime::http_write_lease_tests::expired_http_write_needs_a_new_grant_on_rf1_and_rf2",
+        "runtime::http_write_lease_tests::http_write_and_deduplicated_retry_check_original_deadline_before_ack",
+        "runtime::http_write_lease_tests::http_write_rechecks_local_primary_epoch_before_ack",
+        "runtime::http_write_lease_tests::http_write_rechecks_primary_membership_before_ack",
+        "runtime::http_write_lease_tests::node_heartbeat_does_not_regrant_a_revoked_tablet",
+        "runtime::http_write_lease_tests::pinned_read_return_requires_current_authority",
+        "runtime::http_write_lease_tests::retry_cannot_confirm_http_wal_durable_only_on_the_primary",
+        "runtime::http_write_lease_tests::sample_query_waits_for_first_grant_on_rf1_and_rf2",
+        "runtime::http_write_lease_tests::storage_renewal_preserves_revocation_and_reply_time_bound"
+      ],
+      "observed_http_status": 204,
+      "expected_http_status": 503
+    },
+    "http_fixed": {
+      "log_sha256": "c79fc1ab3ccfcebe5de778eef8153dbd24454d58d4f6a8be4e142c41ba14120a",
+      "targets": 1,
+      "passed": 10,
+      "failed": 0,
+      "ignored": 0,
+      "test_names": [
+        "runtime::http_write_lease_tests::cold_start_denied_grant_rejects_http_write_before_wal",
+        "runtime::http_write_lease_tests::expired_http_write_needs_a_new_grant_on_rf1_and_rf2",
+        "runtime::http_write_lease_tests::http_write_and_deduplicated_retry_check_original_deadline_before_ack",
+        "runtime::http_write_lease_tests::http_write_rechecks_local_primary_epoch_before_ack",
+        "runtime::http_write_lease_tests::http_write_rechecks_primary_membership_before_ack",
+        "runtime::http_write_lease_tests::node_heartbeat_does_not_regrant_a_revoked_tablet",
+        "runtime::http_write_lease_tests::pinned_read_return_requires_current_authority",
+        "runtime::http_write_lease_tests::retry_cannot_confirm_http_wal_durable_only_on_the_primary",
+        "runtime::http_write_lease_tests::sample_query_waits_for_first_grant_on_rf1_and_rf2",
+        "runtime::http_write_lease_tests::storage_renewal_preserves_revocation_and_reply_time_bound"
+      ]
+    },
+    "oracles_fixed": {
+      "log_sha256": "f837ebfdf16442e1a6a00aa92f747bf00edd772b4904c085736e192e80e434ee",
+      "targets": 1,
+      "passed": 6,
+      "failed": 0,
+      "ignored": 0,
+      "test_names": [
+        "client_invariants::a_first_strong_read_cannot_drop_below_a_client_receipt_even_in_an_empty_window",
+        "client_invariants::client_samples_match_the_window_lww_and_switch_or_the_query_returns_a_gap",
+        "client_invariants::each_disk_matches_client_input_at_ack_and_after_history_repair",
+        "client_invariants::shared_tablet_history_is_scoped_to_the_observing_tenant",
+        "client_invariants::successful_reads_share_component_floors_and_failed_fanout_does_not_publish",
+        "client_invariants::v2_strong_read_checks_the_same_successful_observation_as_the_range_entry_point"
+      ]
+    },
+    "old_targets": {
+      "log_sha256": "70289fdc866e30e98300c2aaf1b6b0325511ca113feb095fdbc745b3ba978035",
+      "targets": 3,
+      "passed": 26,
+      "failed": 0,
+      "ignored": 0,
+      "test_names": [
+        "a_second_promotion_cannot_reset_an_allocated_epoch",
+        "distributed_pushdown_bit_equivalence_across_32_tablets_and_automatic_m4_fallback",
+        "fail_closed_503_on_unrecovered_coverage_gap_with_tenant_redaction",
+        "failover_cannot_promote_a_node_without_a_replica",
+        "http_gap_with_a_healthy_donor_returns_complete_data_or_an_error",
+        "http_read_after_raft_election_preserves_the_last_acked_sample",
+        "interrupted_secondary_install_keeps_the_donor_readable_and_can_resume",
+        "isolated_raft_voter_cannot_apply_even_with_recent_quorum_contact",
+        "multi_tenant_3_channel_isolation_across_32_tablets_on_3_nodes",
+        "planned_cutover_observes_silence_after_a_control_plane_election",
+        "rejected_bootstrap_preserves_catalog",
+        "replacing_an_unrepaired_secondary_still_preserves_history_on_the_next_failover",
+        "retry_cannot_ack_a_primary_only_wal_record",
+        "retry_on_second_successor_before_backfill",
+        "rf2_dual_disk_persistence_across_close_and_reopen_with_rw1_rw2_and_compaction",
+        "second_failover_preserves_the_returned_donors_history",
+        "source_reclaim_needs_target_coverage_through_cutover",
+        "stale_router_cannot_ack_after_raft_commit_before_fences_arrive",
+        "stale_router_cannot_ack_after_storage_cutover_or_failover",
+        "test_d5_five_step_whole_tablet_learner_migration_primary_and_secondary",
+        "test_multi_seed_disk_cluster_fault_and_migration_matrix",
+        "test_openraft_bootstrap_snapshot_install_and_d1_zero_raft_write_steady_state",
+        "test_openraft_control_plane_safe_inside_tokio_async_caller_context",
+        "test_partitioned_openraft_leader_quorum_lease_stop_and_d3_silence_window",
+        "test_single_node_crashfs_power_cut_failover_backfilling_and_retained_source_recovery",
+        "test_three_node_crashfs_multitenant_shuffle_sharding_and_t_switch_promotion"
+      ]
+    },
+    "workspace": {
+      "log_sha256": "8caf6ee2d35e4ce8c1f36f22f8d036235d476ef3738156a8b2929f44cbf0eb81",
+      "targets": 65,
+      "passed": 651,
+      "failed": 0,
+      "ignored": 6
+    }
+  }
+}

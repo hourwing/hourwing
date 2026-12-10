@@ -1,0 +1,23 @@
+Hourwing PromQL
+
+The scalar rate/extrapolation, linear regression, aggregation and classic-histogram
+algorithms in src/eval.rs and src/aggregate.rs are adapted from Prometheus v3.16.0:
+https://github.com/prometheus/prometheus/tree/v3.16.0/promql
+Copyright 2015 The Prometheus Authors
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Relevant upstream NOTICE:
+The Prometheus systems and service monitoring server
+Copyright 2012-2015 The Prometheus Authors
+This product includes software developed at SoundCloud Ltd. (https://soundcloud.com/).
+
+src/math.rs adapts Go 1.26.7 src/math/{pow,mod,log,frexp,ldexp}.go
+and the arm64 exp kernel. Copyright 2009-2017 The Go Authors.
+Licensed under BSD-3-Clause; see GO-MATH-LICENSE.
+The Sun Microsystems permission notice for the logarithm is retained in math.rs.
+
+The UTC calendar in src/calendar.rs uses the epoch constants of Go's src/time/time.go.
+Copyright The Go Authors. See GO-MATH-LICENSE.
+
+The label sorter in src/eval/sort/pdq.rs adapts Go 1.27.3 slices.SortFunc.
+Copyright 2022 The Go Authors. See GO-MATH-LICENSE.

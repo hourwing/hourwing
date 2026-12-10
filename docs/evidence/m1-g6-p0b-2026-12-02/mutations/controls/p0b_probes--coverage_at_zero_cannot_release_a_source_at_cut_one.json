@@ -1,0 +1,19 @@
+{
+  "duration_s": 0.101,
+  "exit": 0,
+  "ledger_readback": null,
+  "matched_excerpt": null,
+  "named_result": "ok",
+  "outcome": "green",
+  "panic_at_expected_assertion": false,
+  "ran_one": true,
+  "rebuilt_expected": null,
+  "safe_lines": [
+    "running 1 test(s)",
+    "test coverage_at_zero_cannot_release_a_source_at_cut_one ... ok"
+  ],
+  "stream_bytes": 190856,
+  "stream_sha256": "1cff77cb85dd6eaf69a1bf9156b3693e53a49c0146cce6a33243ba431fb106e9",
+  "target": "p0b_probes",
+  "test": "coverage_at_zero_cannot_release_a_source_at_cut_one"
+}

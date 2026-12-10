@@ -1,0 +1,1409 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Atomic multi-tablet `HWTBMAN1` manifest codec and ordered FaultFs publication barrier
+//! (Contract Item 1.4, Spec §5.5).
+
+use crate::codec::{
+    compress_framed_block, decode_origin_seq, decode_series_bitmap, decode_series_time_bounds,
+    decompress_framed_block, encode_origin_seq, encode_series_bitmap, encode_series_time_bounds,
+    MAX_DECOMPRESSED_META_BYTES,
+};
+use crate::wal::ClosedWalSegmentMeta;
+use hourwing_encoding::varint::{put_uvarint, put_varint, Reader};
+use hourwing_faultfs::protocol::{atomic_replace, stabilize_manifest};
+use hourwing_faultfs::{read_exact_at, File, Fs, Open};
+use hourwing_tablet_contract::coverage::{
+    BackfillSourceState, CoverageCheck, CoverageManifest, SeqRange, TimeRange,
+};
+use hourwing_tablet_contract::error::{ContractError, Result};
+use hourwing_tablet_contract::fence::{
+    EpochSeqSpan, LineageHistory, TabletFenceState, TabletRole, WalSegmentSpan,
+};
+use hourwing_tablet_contract::format::{L0_PART_MAGIC, MANIFEST_MAGIC, PART_MAGIC};
+use hourwing_tablet_contract::ids::{
+    Epoch, NodeId, ReadWatermark, ScopeGroupId, ScopeId, SlotId, SlotRange, SubBatchId, TabletId,
+    TabletSeq,
+};
+use hourwing_tablet_contract::parts::{L0PartMeta, L0ScopeSection, SingleScopePartMeta};
+use hourwing_tablet_contract::retry_ledger::{
+    ExportedRetryLedgerEntry, MonoMillis, RetryLedger, RetryLedgerEntry, RetryLedgerKey,
+    SubBatchReceipt,
+};
+use hourwing_tablet_contract::series::SeriesDef;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// Fixed 32-byte header of `HWTBMAN1` `MANIFEST` files.
+pub const MANIFEST_HEADER_LEN: usize = 32;
+pub const MANIFEST_FILENAME: &str = "MANIFEST";
+pub const MANIFEST_TEMP_FILENAME: &str = "MANIFEST.tmp";
+const MANIFEST_FORMAT_VERSION: u32 = 1;
+
+#[path = "manifest/v2.rs"]
+mod v2;
+
+pub(crate) use v2::{
+    is_catalog_file_name, publish_manifest_v2, read_manifest_generation, CatalogEdit,
+    CatalogPublication, CatalogRoot,
+};
+
+/// Dual-clock retry ledger snapshot entry preserving both local `recorded_at` and portable `age_ms`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PersistedRetryLedgerEntry {
+    pub key: RetryLedgerKey,
+    pub payload_sha256: [u8; 32],
+    pub receipt: SubBatchReceipt,
+    pub recorded_at: MonoMillis,
+    pub age_ms: u64,
+}
+
+/// Complete durable state of one registered tablet inside `HWTBMAN1`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabletManifestEntry {
+    pub scope_group: ScopeGroupId,
+    pub fence: TabletFenceState,
+    pub coverage: CoverageManifest,
+    pub series_defs: Vec<SeriesDef>,
+    pub retry_ledger_entries: Vec<PersistedRetryLedgerEntry>,
+    pub l0_parts: Vec<L0PartMeta>,
+    pub l1_parts: Vec<SingleScopePartMeta>,
+}
+
+/// Node-wide multi-tablet atomic manifest (`HWTBMAN1`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeManifestSnapshot {
+    pub manifest_seq: u64,
+    /// Shared WAL `node_lsn` up to which all metadata mutations are already incorporated.
+    pub manifest_node_lsn: u64,
+    pub next_part_id: u64,
+    pub active_wal_segment_seq: u64,
+    pub saved_at_millis: u64,
+    pub closed_wal_segments: Vec<ClosedWalSegmentMeta>,
+    pub tablets: Vec<TabletManifestEntry>,
+}
+
+impl NodeManifestSnapshot {
+    pub fn empty() -> Self {
+        Self {
+            manifest_seq: 0,
+            manifest_node_lsn: 0,
+            next_part_id: 1,
+            active_wal_segment_seq: 1,
+            saved_at_millis: 0,
+            closed_wal_segments: Vec::new(),
+            tablets: Vec::new(),
+        }
+    }
+
+    pub fn encode(&self, zstd_level: i32) -> Result<Vec<u8>> {
+        self.encode_with_tablets(self.tablets.len(), zstd_level, |raw| {
+            for tablet in &self.tablets {
+                encode_tablet_entry(raw, tablet)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn encode_with_tablets(
+        &self,
+        tablet_count: usize,
+        zstd_level: i32,
+        encode_tablets: impl FnOnce(&mut Vec<u8>) -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        let mut raw = Vec::new();
+        put_uvarint(&mut raw, self.manifest_node_lsn);
+        put_uvarint(&mut raw, self.next_part_id);
+        put_uvarint(&mut raw, self.active_wal_segment_seq);
+        put_uvarint(&mut raw, self.saved_at_millis);
+
+        put_uvarint(&mut raw, self.closed_wal_segments.len() as u64);
+        for seg in &self.closed_wal_segments {
+            put_uvarint(&mut raw, seg.span.segment_seq);
+            put_uvarint(&mut raw, seg.max_node_lsn);
+            put_uvarint(&mut raw, seg.span.per_tablet_max_seq.len() as u64);
+            for (&tid, &seq) in &seg.span.per_tablet_max_seq {
+                put_uvarint(&mut raw, tid.0);
+                put_uvarint(&mut raw, seq.0);
+            }
+            check_manifest_v1_size(raw.len())?;
+        }
+
+        put_uvarint(&mut raw, tablet_count as u64);
+        encode_tablets(&mut raw)?;
+        check_manifest_v1_size(raw.len())?;
+
+        let body = compress_framed_block(&raw, zstd_level)?;
+        let body_len = u32::try_from(body.len())
+            .map_err(|_| ContractError::InvalidArgument("HWTBMAN1 body exceeds u32"))?;
+        let body_crc = crc32c::crc32c(&body);
+
+        let mut header = [0u8; MANIFEST_HEADER_LEN];
+        header[0..8].copy_from_slice(MANIFEST_MAGIC);
+        header[8..12].copy_from_slice(&MANIFEST_FORMAT_VERSION.to_le_bytes());
+        header[12..20].copy_from_slice(&self.manifest_seq.to_le_bytes());
+        header[20..24].copy_from_slice(&body_len.to_le_bytes());
+        header[24..28].copy_from_slice(&body_crc.to_le_bytes());
+        let header_crc = crc32c::crc32c(&header[0..28]);
+        header[28..32].copy_from_slice(&header_crc.to_le_bytes());
+
+        let mut out = Vec::with_capacity(MANIFEST_HEADER_LEN + body.len());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&body);
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < MANIFEST_HEADER_LEN {
+            return Err(ContractError::CorruptFormat(
+                "HWTBMAN1 shorter than 32B header",
+            ));
+        }
+        if &bytes[0..8] != MANIFEST_MAGIC {
+            return Err(ContractError::CorruptFormat("HWTBMAN1 magic mismatch"));
+        }
+        let expected_hdr_crc = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
+        if crc32c::crc32c(&bytes[0..28]) != expected_hdr_crc {
+            return Err(ContractError::CorruptFormat(
+                "HWTBMAN1 header CRC32C mismatch",
+            ));
+        }
+        let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        if version != MANIFEST_FORMAT_VERSION {
+            return Err(ContractError::CorruptFormat(
+                "unsupported HWTBMAN1 format version",
+            ));
+        }
+        let manifest_seq = u64::from_le_bytes([
+            bytes[12], bytes[13], bytes[14], bytes[15], bytes[16], bytes[17], bytes[18], bytes[19],
+        ]);
+        let body_len = u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) as usize;
+        let expected_body_crc = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+
+        if bytes.len() != MANIFEST_HEADER_LEN + body_len {
+            return Err(ContractError::CorruptFormat("HWTBMAN1 body_len mismatch"));
+        }
+        let body = &bytes[MANIFEST_HEADER_LEN..];
+        if crc32c::crc32c(body) != expected_body_crc {
+            return Err(ContractError::CorruptFormat(
+                "HWTBMAN1 body CRC32C mismatch",
+            ));
+        }
+
+        let raw = decompress_framed_block(body)?;
+        let mut r = Reader::new(&raw);
+        let manifest_node_lsn = r
+            .uvarint()
+            .map_err(|_| ContractError::CorruptFormat("manifest_node_lsn"))?;
+        let next_part_id = r
+            .uvarint()
+            .map_err(|_| ContractError::CorruptFormat("next_part_id"))?;
+        if next_part_id == 0 {
+            return Err(ContractError::CorruptFormat("next_part_id must be >= 1"));
+        }
+        let active_wal_segment_seq = r
+            .uvarint()
+            .map_err(|_| ContractError::CorruptFormat("active_wal_segment_seq"))?;
+        if active_wal_segment_seq == 0 {
+            return Err(ContractError::CorruptFormat(
+                "active_wal_segment_seq must be >= 1",
+            ));
+        }
+        let saved_at_millis = r
+            .uvarint()
+            .map_err(|_| ContractError::CorruptFormat("saved_at_millis"))?;
+
+        let closed_count = usize::try_from(
+            r.uvarint()
+                .map_err(|_| ContractError::CorruptFormat("closed_wal_segments count"))?,
+        )
+        .map_err(|_| ContractError::CorruptFormat("closed_wal_segments count overflow"))?;
+        if closed_count > (1 << 16) {
+            return Err(ContractError::CorruptFormat(
+                "closed_wal_segments count out of bounds",
+            ));
+        }
+        let mut closed_wal_segments = Vec::with_capacity(closed_count.min(256));
+        for _ in 0..closed_count {
+            let segment_seq = r
+                .uvarint()
+                .map_err(|_| ContractError::CorruptFormat("closed segment_seq"))?;
+            let max_node_lsn = r
+                .uvarint()
+                .map_err(|_| ContractError::CorruptFormat("closed max_node_lsn"))?;
+            let map_len = usize::try_from(
+                r.uvarint()
+                    .map_err(|_| ContractError::CorruptFormat("closed map_len"))?,
+            )
+            .map_err(|_| ContractError::CorruptFormat("closed map_len overflow"))?;
+            if map_len > (1 << 16) {
+                return Err(ContractError::CorruptFormat("closed map_len out of bounds"));
+            }
+            let mut per_tablet_max_seq = BTreeMap::new();
+            for _ in 0..map_len {
+                let tid = TabletId(
+                    r.uvarint()
+                        .map_err(|_| ContractError::CorruptFormat("closed tid"))?,
+                );
+                let seq = TabletSeq(
+                    r.uvarint()
+                        .map_err(|_| ContractError::CorruptFormat("closed seq"))?,
+                );
+                per_tablet_max_seq.insert(tid, seq);
+            }
+            closed_wal_segments.push(ClosedWalSegmentMeta {
+                span: WalSegmentSpan {
+                    segment_seq,
+                    per_tablet_max_seq,
+                },
+                max_node_lsn,
+            });
+        }
+
+        let tablet_count = usize::try_from(
+            r.uvarint()
+                .map_err(|_| ContractError::CorruptFormat("tablet_count"))?,
+        )
+        .map_err(|_| ContractError::CorruptFormat("tablet_count overflow"))?;
+        if tablet_count > (1 << 16) {
+            return Err(ContractError::CorruptFormat("tablet_count out of bounds"));
+        }
+        let mut tablets = Vec::with_capacity(tablet_count.min(256));
+        for _ in 0..tablet_count {
+            tablets.push(decode_tablet_entry(&mut r)?);
+        }
+        if !r.is_empty() {
+            return Err(ContractError::CorruptFormat("trailing bytes in HWTBMAN1"));
+        }
+
+        Ok(Self {
+            manifest_seq,
+            manifest_node_lsn,
+            next_part_id,
+            active_wal_segment_seq,
+            saved_at_millis,
+            closed_wal_segments,
+            tablets,
+        })
+    }
+}
+
+/// Captures a dual-clock [`PersistedRetryLedgerEntry`] list from `ledger` at `now`.
+pub fn snapshot_retry_ledger(
+    ledger: &RetryLedger,
+    now: MonoMillis,
+) -> Vec<PersistedRetryLedgerEntry> {
+    let raw_entries: Vec<RetryLedgerEntry> = ledger.export_entries();
+    let portable = ledger.export_portable_entries(now);
+    let mut age_by_key: BTreeMap<RetryLedgerKey, u64> = BTreeMap::new();
+    for p in portable {
+        age_by_key.insert(p.key, p.age_ms);
+    }
+
+    let mut out = Vec::with_capacity(raw_entries.len());
+    for e in raw_entries {
+        if let Some(&age_ms) = age_by_key.get(&e.key) {
+            out.push(PersistedRetryLedgerEntry {
+                key: e.key,
+                payload_sha256: e.payload_sha256,
+                receipt: e.receipt,
+                recorded_at: e.recorded_at,
+                age_ms,
+            });
+        }
+    }
+    out
+}
+
+/// Restores [`PersistedRetryLedgerEntry`]s into `ledger` cleanly whether the monotonic clock
+/// continued forward or reset to `0` after a machine reboot.
+pub fn restore_retry_ledger(
+    ledger: &mut RetryLedger,
+    entries: &[PersistedRetryLedgerEntry],
+    saved_at_millis: u64,
+    reopen_now: MonoMillis,
+) -> Result<()> {
+    // A just-booted destination may have imported an entry older than its local uptime.
+    // Its saturated recorded_at cannot reconstruct that age, even on a same-clock reopen.
+    let elapsed = reopen_now.0.saturating_sub(saved_at_millis);
+    let portable: Vec<_> = entries
+        .iter()
+        .map(|e| ExportedRetryLedgerEntry {
+            key: e.key,
+            payload_sha256: e.payload_sha256,
+            receipt: e.receipt,
+            age_ms: e.age_ms.saturating_add(elapsed),
+        })
+        .collect();
+    ledger.install_portable_entries(&portable, reopen_now)
+}
+
+fn encode_role(role: TabletRole) -> u8 {
+    match role {
+        TabletRole::Primary => 1,
+        TabletRole::Secondary => 2,
+        TabletRole::Learner => 3,
+        TabletRole::RetainedSource => 4,
+        TabletRole::FencedIsolate => 5,
+    }
+}
+
+fn decode_role(raw: u8) -> Result<TabletRole> {
+    match raw {
+        1 => Ok(TabletRole::Primary),
+        2 => Ok(TabletRole::Secondary),
+        3 => Ok(TabletRole::Learner),
+        4 => Ok(TabletRole::RetainedSource),
+        5 => Ok(TabletRole::FencedIsolate),
+        _ => Err(ContractError::CorruptFormat("unknown TabletRole tag")),
+    }
+}
+
+pub(crate) fn encode_fence_state(out: &mut Vec<u8>, f: &TabletFenceState) {
+    put_uvarint(out, f.tablet_id.0);
+    out.extend_from_slice(&f.slot_range.start.to_le_bytes());
+    out.extend_from_slice(&f.slot_range.end_inclusive.to_le_bytes());
+    put_uvarint(out, f.fenced_epoch.0);
+    put_uvarint(out, f.installed_epoch.0);
+    // Original manifests use only the low role bits. An installed rebuild adds a receipt.
+    out.push(encode_role(f.role) | if f.rebuild_install.is_some() { 0x80 } else { 0 });
+    if let Some(receipt) = f.rebuild_install {
+        put_uvarint(out, receipt.cut.0);
+        out.extend_from_slice(&receipt.sha256);
+    }
+    put_uvarint(out, f.durable_seq.0);
+    put_uvarint(out, f.committed_seq.0);
+    put_uvarint(out, f.checkpoint_cut_seq.0);
+
+    match f.donor_clamp {
+        None => out.push(0u8),
+        Some(wm) => {
+            out.push(1u8);
+            put_uvarint(out, wm.epoch.0);
+            put_uvarint(out, wm.committed_seq.0);
+        }
+    }
+
+    put_uvarint(out, f.max_local_by_slot.len() as u64);
+    for (&slot, &max_local) in &f.max_local_by_slot {
+        out.extend_from_slice(&slot.0.to_le_bytes());
+        put_uvarint(out, max_local);
+    }
+
+    put_uvarint(out, f.lineage.base_seq().0);
+    put_uvarint(out, f.lineage.spans().len() as u64);
+    for sp in f.lineage.spans() {
+        put_uvarint(out, sp.epoch.0);
+        put_uvarint(out, sp.start_seq.0);
+        put_uvarint(out, sp.end_seq.0);
+    }
+    match f.lineage.prefix_digest {
+        None => out.push(0u8),
+        Some(d) => {
+            out.push(1u8);
+            out.extend_from_slice(&d);
+        }
+    }
+}
+
+pub(crate) fn decode_fence_state(r: &mut Reader<'_>) -> Result<TabletFenceState> {
+    let tablet_id = TabletId(
+        r.uvarint()
+            .map_err(|_| ContractError::CorruptFormat("fence tablet_id"))?,
+    );
+    if !tablet_id.is_valid() {
+        return Err(ContractError::CorruptFormat("fence tablet_id is 0"));
+    }
+    let sr_bytes = r
+        .bytes(4)
+        .map_err(|_| ContractError::CorruptFormat("fence slot_range"))?;
+    let slot_range = SlotRange::new(
+        u16::from_le_bytes([sr_bytes[0], sr_bytes[1]]),
+        u16::from_le_bytes([sr_bytes[2], sr_bytes[3]]),
+    )?;
+    let fenced_epoch = Epoch(
+        r.uvarint()
+            .map_err(|_| ContractError::CorruptFormat("fenced_epoch"))?,
+    );
+    let installed_epoch = Epoch(
+        r.uvarint()
+            .map_err(|_| ContractError::CorruptFormat("installed_epoch"))?,
+    );
+    if !fenced_epoch.is_nonzero() || !installed_epoch.is_nonzero() {
+        return Err(ContractError::CorruptFormat("fence epoch is 0"));
+    }
+    let tag = r
+        .u8()
+        .map_err(|_| ContractError::CorruptFormat("fence role"))?;
+    let role = decode_role(tag & 0x7f)?;
+    let rebuild_install = if tag & 0x80 != 0 {
+        let cut = TabletSeq(
+            r.uvarint()
+                .map_err(|_| ContractError::CorruptFormat("rebuild cut"))?,
+        );
+        let sha256 = r
+            .bytes(32)
+            .map_err(|_| ContractError::CorruptFormat("rebuild digest"))?
+            .try_into()
+            .expect("exact digest length");
+        Some(hourwing_tablet_contract::fence::RebuildInstallReceipt { cut, sha256 })
+    } else {
+        None
+    };
+    let durable_seq = TabletSeq(
+        r.uvarint()
+            .map_err(|_| ContractError::CorruptFormat("durable_seq"))?,
+    );
+    let committed_seq = TabletSeq(
+        r.uvarint()
+            .map_err(|_| ContractError::CorruptFormat("committed_seq"))?,
+    );
+    let checkpoint_cut_seq = TabletSeq(
+        r.uvarint()
+            .map_err(|_| ContractError::CorruptFormat("checkpoint_cut_seq"))?,
+    );
+    if committed_seq > durable_seq || checkpoint_cut_seq > durable_seq {
+        return Err(ContractError::CorruptFormat(
+            "committed_seq or checkpoint_cut_seq exceeds durable_seq",
+        ));
+    }
+
+    let donor_clamp = match r
+        .u8()
+        .map_err(|_| ContractError::CorruptFormat("donor_clamp tag"))?
+    {
+        0 => None,
+        1 => {
+            let ep = Epoch(
+                r.uvarint()
+                    .map_err(|_| ContractError::CorruptFormat("donor_clamp epoch"))?,
+            );
+            let sq = TabletSeq(
+                r.uvarint()
+                    .map_err(|_| ContractError::CorruptFormat("donor_clamp seq"))?,
+            );
+            Some(ReadWatermark::new(ep, sq))
+        }
+        _ => return Err(ContractError::CorruptFormat("invalid donor_clamp tag")),
+    };
+
+    let slot_count = usize::try_from(
+        r.uvarint()
+            .map_err(|_| ContractError::CorruptFormat("max_local_by_slot count"))?,
+    )
+    .map_err(|_| ContractError::CorruptFormat("max_local_by_slot count overflow"))?;
+    if slot_count > 4096 {
+        return Err(ContractError::CorruptFormat(
+            "max_local_by_slot count > 4096",
+        ));
+    }
+    let mut max_local_by_slot = BTreeMap::new();
+    for _ in 0..slot_count {
+        let sb = r
+            .bytes(2)
+            .map_err(|_| ContractError::CorruptFormat("slot_id bytes"))?;
+        let slot = SlotId::new(u16::from_le_bytes([sb[0], sb[1]]))?;
+        if !slot_range.contains(slot) {
+            return Err(ContractError::SlotOutOfRange {
+                slot,
+                expected: slot_range,
+            });
+        }
+        let max_local = r
+            .uvarint()
+            .map_err(|_| ContractError::CorruptFormat("max_local_id"))?;
+        max_local_by_slot.insert(slot, max_local);
+    }
+
+    let base_seq = TabletSeq(
+        r.uvarint()
+            .map_err(|_| ContractError::CorruptFormat("lineage base_seq"))?,
+    );
+    let span_count = usize::try_from(
+        r.uvarint()
+            .map_err(|_| ContractError::CorruptFormat("lineage span_count"))?,
+    )
+    .map_err(|_| ContractError::CorruptFormat("lineage span_count overflow"))?;
+    if span_count > (1 << 20) {
+        return Err(ContractError::CorruptFormat(
+            "lineage span_count out of bounds",
+        ));
+    }
+    let mut spans = Vec::with_capacity(span_count.min(256));
+    for _ in 0..span_count {
+        let ep = Epoch(
+            r.uvarint()
+                .map_err(|_| ContractError::CorruptFormat("span epoch"))?,
+        );
+        let st = TabletSeq(
+            r.uvarint()
+                .map_err(|_| ContractError::CorruptFormat("span start_seq"))?,
+        );
+        let en = TabletSeq(
+            r.uvarint()
+                .map_err(|_| ContractError::CorruptFormat("span end_seq"))?,
+        );
+        spans.push(EpochSeqSpan::new(ep, st, en)?);
+    }
+    let mut lineage = LineageHistory::from_spans(base_seq, spans)?;
+    lineage.prefix_digest = match r
+        .u8()
+        .map_err(|_| ContractError::CorruptFormat("prefix_digest tag"))?
+    {
+        0 => None,
+        1 => {
+            let db = r
+                .bytes(32)
+                .map_err(|_| ContractError::CorruptFormat("prefix_digest bytes"))?;
+            let mut d = [0u8; 32];
+            d.copy_from_slice(db);
+            Some(d)
+        }
+        _ => return Err(ContractError::CorruptFormat("invalid prefix_digest tag")),
+    };
+
+    Ok(TabletFenceState {
+        tablet_id,
+        slot_range,
+        fenced_epoch,
+        installed_epoch,
+        role,
+        durable_seq,
+        committed_seq,
+        checkpoint_cut_seq,
+        donor_clamp,
+        max_local_by_slot,
+        lineage,
+        rebuild_install,
+    })
+}
+
+fn encode_seq_ranges(out: &mut Vec<u8>, ranges: &[SeqRange]) {
+    put_uvarint(out, ranges.len() as u64);
+    for r in ranges {
+        put_uvarint(out, r.start.0);
+        put_uvarint(out, r.end_inclusive.0);
+    }
+}
+
+fn decode_seq_ranges(r: &mut Reader<'_>) -> Result<Vec<SeqRange>> {
+    let n = usize::try_from(
+        r.uvarint()
+            .map_err(|_| ContractError::CorruptFormat("SeqRange count"))?,
+    )
+    .map_err(|_| ContractError::CorruptFormat("SeqRange count overflow"))?;
+    if n > (1 << 20) {
+        return Err(ContractError::CorruptFormat("SeqRange count out of bounds"));
+    }
+    let mut out = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        let s = TabletSeq(
+            r.uvarint()
+                .map_err(|_| ContractError::CorruptFormat("SeqRange start"))?,
+        );
+        let e = TabletSeq(
+            r.uvarint()
+                .map_err(|_| ContractError::CorruptFormat("SeqRange end"))?,
+        );
+        out.push(SeqRange::new(s, e)?);
+    }
+    Ok(out)
+}
+
+fn encode_time_ranges(out: &mut Vec<u8>, ranges: &[TimeRange]) {
+    put_uvarint(out, ranges.len() as u64);
+    for r in ranges {
+        put_varint(out, r.min_ts);
+        put_varint(out, r.max_ts);
+    }
+}
+
+fn decode_time_ranges(r: &mut Reader<'_>) -> Result<Vec<TimeRange>> {
+    let n = usize::try_from(
+        r.uvarint()
+            .map_err(|_| ContractError::CorruptFormat("TimeRange count"))?,
+    )
+    .map_err(|_| ContractError::CorruptFormat("TimeRange count overflow"))?;
+    if n > (1 << 20) {
+        return Err(ContractError::CorruptFormat(
+            "TimeRange count out of bounds",
+        ));
+    }
+    let mut out = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        let lo = r
+            .varint()
+            .map_err(|_| ContractError::CorruptFormat("TimeRange min_ts"))?;
+        let hi = r
+            .varint()
+            .map_err(|_| ContractError::CorruptFormat("TimeRange max_ts"))?;
+        out.push(TimeRange::inclusive(lo, hi)?);
+    }
+    Ok(out)
+}
+
+pub fn encode_coverage_manifest(out: &mut Vec<u8>, cm: &CoverageManifest) {
+    put_uvarint(out, u64::from(cm.scope_group.0));
+    put_uvarint(out, cm.tablet_id.0);
+    out.extend_from_slice(&cm.slot_range.start.to_le_bytes());
+    out.extend_from_slice(&cm.slot_range.end_inclusive.to_le_bytes());
+    put_uvarint(out, cm.epoch.0);
+    put_uvarint(out, cm.committed_seq.0);
+
+    encode_seq_ranges(out, cm.covered_seqs());
+    encode_time_ranges(out, cm.covered_time_ranges());
+    encode_seq_ranges(out, cm.pending_seq_ranges());
+    encode_time_ranges(out, cm.pending_time_ranges());
+
+    let unknown_time_bounds_pending =
+        if cm.is_fully_caught_up() || !cm.pending_time_ranges().is_empty() {
+            false
+        } else {
+            matches!(
+                cm.evaluate_query(
+                    cm.committed_seq,
+                    TimeRange {
+                        min_ts: i64::MIN,
+                        max_ts: i64::MIN,
+                    }
+                ),
+                CoverageCheck::Gap(_)
+            )
+        };
+    out.push(u8::from(unknown_time_bounds_pending));
+
+    match cm.backfill_source() {
+        BackfillSourceState::NoneNeeded => out.push(0u8),
+        BackfillSourceState::PeerHealthy { source_node } => {
+            out.push(1u8);
+            put_uvarint(out, source_node.0);
+        }
+        BackfillSourceState::PeerTemporarilyOffline { source_node } => {
+            out.push(2u8);
+            put_uvarint(out, source_node.0);
+        }
+        BackfillSourceState::PermanentDataLossConfirmed {
+            source_node,
+            lost_epoch,
+        } => {
+            out.push(3u8);
+            put_uvarint(out, source_node.0);
+            put_uvarint(out, lost_epoch.0);
+        }
+    }
+}
+
+pub fn decode_coverage_manifest(r: &mut Reader<'_>) -> Result<CoverageManifest> {
+    let sg_raw = u32::try_from(
+        r.uvarint()
+            .map_err(|_| ContractError::CorruptFormat("coverage scope_group"))?,
+    )
+    .map_err(|_| ContractError::CorruptFormat("coverage scope_group overflow"))?;
+    let scope_group = ScopeGroupId(sg_raw);
+    let tablet_id = TabletId(
+        r.uvarint()
+            .map_err(|_| ContractError::CorruptFormat("coverage tablet_id"))?,
+    );
+    let sr_bytes = r
+        .bytes(4)
+        .map_err(|_| ContractError::CorruptFormat("coverage slot_range"))?;
+    let slot_range = SlotRange::new(
+        u16::from_le_bytes([sr_bytes[0], sr_bytes[1]]),
+        u16::from_le_bytes([sr_bytes[2], sr_bytes[3]]),
+    )?;
+    let epoch = Epoch(
+        r.uvarint()
+            .map_err(|_| ContractError::CorruptFormat("coverage epoch"))?,
+    );
+    let committed_seq = TabletSeq(
+        r.uvarint()
+            .map_err(|_| ContractError::CorruptFormat("coverage committed_seq"))?,
+    );
+
+    let covered_seqs = decode_seq_ranges(r)?;
+    let covered_time_ranges = decode_time_ranges(r)?;
+    let pending_seq_ranges = decode_seq_ranges(r)?;
+    let pending_time_ranges = decode_time_ranges(r)?;
+    let unknown_time_bounds_pending = match r
+        .u8()
+        .map_err(|_| ContractError::CorruptFormat("unknown_time_bounds_pending"))?
+    {
+        0 => false,
+        1 => true,
+        _ => {
+            return Err(ContractError::CorruptFormat(
+                "invalid unknown_time_bounds_pending flag",
+            ))
+        }
+    };
+
+    let backfill_source = match r
+        .u8()
+        .map_err(|_| ContractError::CorruptFormat("backfill_source tag"))?
+    {
+        0 => BackfillSourceState::NoneNeeded,
+        1 => BackfillSourceState::PeerHealthy {
+            source_node: NodeId(
+                r.uvarint()
+                    .map_err(|_| ContractError::CorruptFormat("source_node"))?,
+            ),
+        },
+        2 => BackfillSourceState::PeerTemporarilyOffline {
+            source_node: NodeId(
+                r.uvarint()
+                    .map_err(|_| ContractError::CorruptFormat("source_node"))?,
+            ),
+        },
+        3 => BackfillSourceState::PermanentDataLossConfirmed {
+            source_node: NodeId(
+                r.uvarint()
+                    .map_err(|_| ContractError::CorruptFormat("source_node"))?,
+            ),
+            lost_epoch: Epoch(
+                r.uvarint()
+                    .map_err(|_| ContractError::CorruptFormat("lost_epoch"))?,
+            ),
+        },
+        _ => return Err(ContractError::CorruptFormat("invalid backfill_source tag")),
+    };
+
+    // Reconstruct the exact CoverageManifest via public constructors and interval mutators.
+    if pending_seq_ranges.is_empty()
+        && pending_time_ranges.is_empty()
+        && !unknown_time_bounds_pending
+    {
+        let mut cm = CoverageManifest::new_full(scope_group, tablet_id, slot_range, epoch);
+        for &tr in &covered_time_ranges {
+            cm.install_backfill_slice(None, tr)?;
+        }
+        for &sr in &covered_seqs {
+            cm.record_committed_write(sr, None)?;
+        }
+        cm.committed_seq = committed_seq;
+        return Ok(cm);
+    }
+
+    let max_pending_seq =
+        pending_seq_ranges
+            .last()
+            .map(|s| s.end_inclusive)
+            .ok_or(ContractError::CorruptFormat(
+                "non-caught-up CoverageManifest missing pending_seq_ranges",
+            ))?;
+    let init_source = match backfill_source {
+        BackfillSourceState::PeerHealthy { source_node }
+        | BackfillSourceState::PeerTemporarilyOffline { source_node }
+        | BackfillSourceState::PermanentDataLossConfirmed { source_node, .. }
+            if source_node.is_valid() =>
+        {
+            source_node
+        }
+        _ => NodeId(1),
+    };
+
+    let init_hist_tr = if unknown_time_bounds_pending {
+        None
+    } else if let (Some(first_p), Some(last_p)) =
+        (pending_time_ranges.first(), pending_time_ranges.last())
+    {
+        Some(TimeRange::inclusive(first_p.min_ts, last_p.max_ts)?)
+    } else if let Some(&first_cov_tr) = covered_time_ranges.first() {
+        Some(first_cov_tr)
+    } else {
+        Some(TimeRange::inclusive(0, 0)?)
+    };
+
+    let mut cm = CoverageManifest::new_enrolling_with_backfill(
+        scope_group,
+        tablet_id,
+        slot_range,
+        epoch,
+        max_pending_seq,
+        init_hist_tr,
+        init_source,
+    )?;
+
+    if !unknown_time_bounds_pending {
+        if pending_time_ranges.is_empty() {
+            let sr0 = covered_seqs
+                .first()
+                .copied()
+                .ok_or(ContractError::CorruptFormat(
+                    "empty pending_time_ranges without covered_seqs",
+                ))?;
+            let tr0 = covered_time_ranges.first().copied().unwrap_or(TimeRange {
+                min_ts: 0,
+                max_ts: 0,
+            });
+            cm.install_backfill_slice(Some(sr0), tr0)?;
+        } else {
+            for pair in pending_time_ranges.windows(2) {
+                let hole_lo = pair[0]
+                    .max_ts
+                    .checked_add(1)
+                    .ok_or(ContractError::CorruptFormat("pending time hole overflow"))?;
+                let hole_hi = pair[1]
+                    .min_ts
+                    .checked_sub(1)
+                    .ok_or(ContractError::CorruptFormat("pending time hole underflow"))?;
+                if hole_lo <= hole_hi {
+                    cm.install_backfill_slice(None, TimeRange::inclusive(hole_lo, hole_hi)?)?;
+                }
+            }
+        }
+    }
+
+    for &tr in &covered_time_ranges {
+        if let Some(&sr0) = covered_seqs.first() {
+            cm.record_committed_write(sr0, Some(tr))?;
+        } else {
+            cm.install_backfill_slice(None, tr)?;
+        }
+    }
+    for &sr in &covered_seqs {
+        cm.record_committed_write(sr, None)?;
+    }
+
+    cm.committed_seq = committed_seq;
+    cm.set_backfill_source_state(backfill_source);
+
+    if cm.covered_seqs() != covered_seqs.as_slice()
+        || cm.covered_time_ranges() != covered_time_ranges.as_slice()
+        || cm.pending_seq_ranges() != pending_seq_ranges.as_slice()
+        || cm.pending_time_ranges() != pending_time_ranges.as_slice()
+    {
+        return Err(ContractError::CorruptFormat(
+            "reconstructed CoverageManifest intervals mismatch encoded state",
+        ));
+    }
+
+    Ok(cm)
+}
+
+fn encode_l0_part_meta(out: &mut Vec<u8>, m: &L0PartMeta) -> Result<()> {
+    m.validate()?;
+    put_uvarint(out, m.part_id);
+    put_uvarint(out, m.tablet_id.0);
+    put_uvarint(out, m.sections.len() as u64);
+    for sec in &m.sections {
+        put_uvarint(out, u64::from(sec.scope_id.0));
+        put_uvarint(out, sec.page_offset);
+        put_uvarint(out, sec.page_len);
+        put_uvarint(out, sec.index_offset);
+        put_uvarint(out, sec.index_len);
+        put_varint(out, sec.section_time_range.min_ts);
+        put_varint(out, sec.section_time_range.max_ts);
+        put_uvarint(out, sec.sample_count);
+        encode_origin_seq(out, sec.min_origin);
+        encode_origin_seq(out, sec.max_origin);
+        encode_series_bitmap(out, &sec.series_bitmap)?;
+        encode_series_time_bounds(out, sec.section_time_range.min_ts, &sec.series_time_bounds)?;
+    }
+    Ok(())
+}
+
+fn decode_l0_part_meta(r: &mut Reader<'_>) -> Result<L0PartMeta> {
+    let part_id = r
+        .uvarint()
+        .map_err(|_| ContractError::CorruptFormat("manifest L0 part_id"))?;
+    let tablet_id = TabletId(
+        r.uvarint()
+            .map_err(|_| ContractError::CorruptFormat("manifest L0 tablet_id"))?,
+    );
+    let sec_count = usize::try_from(
+        r.uvarint()
+            .map_err(|_| ContractError::CorruptFormat("manifest L0 sec_count"))?,
+    )
+    .map_err(|_| ContractError::CorruptFormat("manifest L0 sec_count overflow"))?;
+    if sec_count == 0 || sec_count > (1 << 16) {
+        return Err(ContractError::CorruptFormat(
+            "manifest L0 sec_count out of bounds",
+        ));
+    }
+    let mut sections = Vec::with_capacity(sec_count.min(256));
+    for _ in 0..sec_count {
+        let scope_id = ScopeId(
+            u32::try_from(
+                r.uvarint()
+                    .map_err(|_| ContractError::CorruptFormat("manifest L0 scope_id"))?,
+            )
+            .map_err(|_| ContractError::CorruptFormat("manifest L0 scope_id overflow"))?,
+        );
+        let page_offset = r
+            .uvarint()
+            .map_err(|_| ContractError::CorruptFormat("manifest L0 page_offset"))?;
+        let page_len = r
+            .uvarint()
+            .map_err(|_| ContractError::CorruptFormat("manifest L0 page_len"))?;
+        let index_offset = r
+            .uvarint()
+            .map_err(|_| ContractError::CorruptFormat("manifest L0 index_offset"))?;
+        let index_len = r
+            .uvarint()
+            .map_err(|_| ContractError::CorruptFormat("manifest L0 index_len"))?;
+        let min_ts = r
+            .varint()
+            .map_err(|_| ContractError::CorruptFormat("manifest L0 min_ts"))?;
+        let max_ts = r
+            .varint()
+            .map_err(|_| ContractError::CorruptFormat("manifest L0 max_ts"))?;
+        let section_time_range = TimeRange::inclusive(min_ts, max_ts)?;
+        let sample_count = r
+            .uvarint()
+            .map_err(|_| ContractError::CorruptFormat("manifest L0 sample_count"))?;
+        let min_origin = decode_origin_seq(r)?;
+        let max_origin = decode_origin_seq(r)?;
+        let series_bitmap = decode_series_bitmap(r)?;
+        let series_time_bounds = decode_series_time_bounds(r, min_ts)?;
+        sections.push(L0ScopeSection {
+            scope_id,
+            page_offset,
+            page_len,
+            index_offset,
+            index_len,
+            series_bitmap,
+            series_time_bounds,
+            section_time_range,
+            sample_count,
+            min_origin,
+            max_origin,
+        });
+    }
+    let meta = L0PartMeta {
+        part_id,
+        tablet_id,
+        magic: *L0_PART_MAGIC,
+        sections,
+    };
+    meta.validate()?;
+    Ok(meta)
+}
+
+fn encode_l1_part_meta(out: &mut Vec<u8>, m: &SingleScopePartMeta) -> Result<()> {
+    m.validate()?;
+    put_uvarint(out, m.part_id);
+    out.push(m.level);
+    put_uvarint(out, m.tablet_id.0);
+    put_uvarint(out, u64::from(m.scope_id.0));
+    out.extend_from_slice(&m.hash_shard.0.to_le_bytes());
+    out.push(m.hash_shard.1);
+    put_varint(out, m.time_window.min_ts);
+    put_varint(out, m.time_window.max_ts);
+    put_uvarint(out, m.sample_count);
+    encode_origin_seq(out, m.min_origin);
+    encode_origin_seq(out, m.max_origin);
+    encode_series_bitmap(out, &m.series_bitmap)?;
+    encode_series_time_bounds(out, m.time_window.min_ts, &m.series_time_bounds)?;
+    Ok(())
+}
+
+fn decode_l1_part_meta(r: &mut Reader<'_>) -> Result<SingleScopePartMeta> {
+    let part_id = r
+        .uvarint()
+        .map_err(|_| ContractError::CorruptFormat("manifest L1 part_id"))?;
+    let level = r
+        .u8()
+        .map_err(|_| ContractError::CorruptFormat("manifest L1 level"))?;
+    let tablet_id = TabletId(
+        r.uvarint()
+            .map_err(|_| ContractError::CorruptFormat("manifest L1 tablet_id"))?,
+    );
+    let scope_id = ScopeId(
+        u32::try_from(
+            r.uvarint()
+                .map_err(|_| ContractError::CorruptFormat("manifest L1 scope_id"))?,
+        )
+        .map_err(|_| ContractError::CorruptFormat("manifest L1 scope_id overflow"))?,
+    );
+    let hs = r
+        .bytes(2)
+        .map_err(|_| ContractError::CorruptFormat("manifest L1 shard_idx"))?;
+    let shard_idx = u16::from_le_bytes([hs[0], hs[1]]);
+    let fanout_pow2 = r
+        .u8()
+        .map_err(|_| ContractError::CorruptFormat("manifest L1 fanout_pow2"))?;
+    let min_ts = r
+        .varint()
+        .map_err(|_| ContractError::CorruptFormat("manifest L1 min_ts"))?;
+    let max_ts = r
+        .varint()
+        .map_err(|_| ContractError::CorruptFormat("manifest L1 max_ts"))?;
+    let time_window = TimeRange::inclusive(min_ts, max_ts)?;
+    let sample_count = r
+        .uvarint()
+        .map_err(|_| ContractError::CorruptFormat("manifest L1 sample_count"))?;
+    let min_origin = decode_origin_seq(r)?;
+    let max_origin = decode_origin_seq(r)?;
+    let series_bitmap = decode_series_bitmap(r)?;
+    let series_time_bounds = decode_series_time_bounds(r, min_ts)?;
+    let meta = SingleScopePartMeta {
+        part_id,
+        level,
+        tablet_id,
+        scope_id,
+        magic: *PART_MAGIC,
+        time_window,
+        hash_shard: (shard_idx, fanout_pow2),
+        series_bitmap,
+        series_time_bounds,
+        sample_count,
+        min_origin,
+        max_origin,
+    };
+    meta.validate()?;
+    Ok(meta)
+}
+
+fn check_manifest_v1_size(raw_len: usize) -> Result<()> {
+    if raw_len > MAX_DECOMPRESSED_META_BYTES {
+        return Err(ContractError::InvalidArgument(
+            "HWTBMAN1 exceeds its 64 MiB decoded size limit",
+        ));
+    }
+    Ok(())
+}
+
+fn encode_tablet_entry(out: &mut Vec<u8>, t: &TabletManifestEntry) -> Result<()> {
+    encode_tablet_fields(
+        out,
+        (t.scope_group, &t.fence, &t.coverage),
+        (t.series_defs.len(), t.series_defs.iter()),
+        &t.retry_ledger_entries,
+        t.l0_parts.iter(),
+        t.l1_parts.iter(),
+    )
+}
+
+pub(crate) fn encode_tablet_fields<'a, D>(
+    out: &mut Vec<u8>,
+    (scope_group, fence, coverage): (ScopeGroupId, &TabletFenceState, &CoverageManifest),
+    (def_count, defs): (usize, impl Iterator<Item = D>),
+    retry_ledger_entries: &[PersistedRetryLedgerEntry],
+    l0_parts: impl ExactSizeIterator<Item = &'a L0PartMeta>,
+    l1_parts: impl ExactSizeIterator<Item = &'a SingleScopePartMeta>,
+) -> Result<()>
+where
+    D: std::borrow::Borrow<SeriesDef>,
+{
+    put_uvarint(out, u64::from(scope_group.0));
+    encode_fence_state(out, fence);
+    encode_coverage_manifest(out, coverage);
+    check_manifest_v1_size(out.len())?;
+
+    put_uvarint(out, def_count as u64);
+    for d in defs {
+        d.borrow().encode(out);
+        check_manifest_v1_size(out.len())?;
+    }
+
+    put_uvarint(out, retry_ledger_entries.len() as u64);
+    for e in retry_ledger_entries {
+        put_uvarint(out, u64::from(e.key.scope_id.0));
+        out.extend_from_slice(&e.key.sub_batch_id.to_le_bytes());
+        out.extend_from_slice(&e.payload_sha256);
+        put_uvarint(out, e.receipt.epoch.0);
+        put_uvarint(out, e.receipt.tablet_seq.0);
+        put_uvarint(out, e.recorded_at.0);
+        put_uvarint(out, e.age_ms);
+    }
+
+    put_uvarint(out, l0_parts.len() as u64);
+    for m in l0_parts {
+        encode_l0_part_meta(out, m)?;
+        check_manifest_v1_size(out.len())?;
+    }
+
+    put_uvarint(out, l1_parts.len() as u64);
+    for m in l1_parts {
+        encode_l1_part_meta(out, m)?;
+        check_manifest_v1_size(out.len())?;
+    }
+    Ok(())
+}
+
+fn decode_tablet_entry(r: &mut Reader<'_>) -> Result<TabletManifestEntry> {
+    let scope_group = ScopeGroupId(
+        u32::try_from(
+            r.uvarint()
+                .map_err(|_| ContractError::CorruptFormat("tablet scope_group"))?,
+        )
+        .map_err(|_| ContractError::CorruptFormat("tablet scope_group overflow"))?,
+    );
+    let fence = decode_fence_state(r)?;
+    let coverage = decode_coverage_manifest(r)?;
+
+    let def_count = usize::try_from(
+        r.uvarint()
+            .map_err(|_| ContractError::CorruptFormat("series_defs count"))?,
+    )
+    .map_err(|_| ContractError::CorruptFormat("series_defs count overflow"))?;
+    if def_count > (1 << 22) {
+        return Err(ContractError::CorruptFormat(
+            "series_defs count out of bounds",
+        ));
+    }
+    let mut series_defs = Vec::with_capacity(def_count.min(1024));
+    for _ in 0..def_count {
+        series_defs.push(SeriesDef::decode(r)?);
+    }
+
+    let ledger_count = usize::try_from(
+        r.uvarint()
+            .map_err(|_| ContractError::CorruptFormat("retry_ledger count"))?,
+    )
+    .map_err(|_| ContractError::CorruptFormat("retry_ledger count overflow"))?;
+    if ledger_count > (1 << 20) {
+        return Err(ContractError::CorruptFormat(
+            "retry_ledger count out of bounds",
+        ));
+    }
+    let mut retry_ledger_entries = Vec::with_capacity(ledger_count.min(1024));
+    for _ in 0..ledger_count {
+        let scope_id = ScopeId(
+            u32::try_from(
+                r.uvarint()
+                    .map_err(|_| ContractError::CorruptFormat("ledger scope_id"))?,
+            )
+            .map_err(|_| ContractError::CorruptFormat("ledger scope_id overflow"))?,
+        );
+        let sb_bytes = r
+            .bytes(16)
+            .map_err(|_| ContractError::CorruptFormat("ledger sub_batch_id"))?;
+        let mut sb = [0u8; 16];
+        sb.copy_from_slice(sb_bytes);
+        let dig_bytes = r
+            .bytes(32)
+            .map_err(|_| ContractError::CorruptFormat("ledger payload_sha256"))?;
+        let mut payload_sha256 = [0u8; 32];
+        payload_sha256.copy_from_slice(dig_bytes);
+        let epoch = Epoch(
+            r.uvarint()
+                .map_err(|_| ContractError::CorruptFormat("ledger epoch"))?,
+        );
+        let tablet_seq = TabletSeq(
+            r.uvarint()
+                .map_err(|_| ContractError::CorruptFormat("ledger tablet_seq"))?,
+        );
+        let recorded_at = MonoMillis(
+            r.uvarint()
+                .map_err(|_| ContractError::CorruptFormat("ledger recorded_at"))?,
+        );
+        let age_ms = r
+            .uvarint()
+            .map_err(|_| ContractError::CorruptFormat("ledger age_ms"))?;
+        retry_ledger_entries.push(PersistedRetryLedgerEntry {
+            key: RetryLedgerKey::new(scope_id, SubBatchId::from_le_bytes(sb)),
+            payload_sha256,
+            receipt: SubBatchReceipt { epoch, tablet_seq },
+            recorded_at,
+            age_ms,
+        });
+    }
+
+    let l0_count = usize::try_from(
+        r.uvarint()
+            .map_err(|_| ContractError::CorruptFormat("l0_parts count"))?,
+    )
+    .map_err(|_| ContractError::CorruptFormat("l0_parts count overflow"))?;
+    if l0_count > (1 << 16) {
+        return Err(ContractError::CorruptFormat("l0_parts count out of bounds"));
+    }
+    let mut l0_parts = Vec::with_capacity(l0_count.min(256));
+    for _ in 0..l0_count {
+        l0_parts.push(decode_l0_part_meta(r)?);
+    }
+
+    let l1_count = usize::try_from(
+        r.uvarint()
+            .map_err(|_| ContractError::CorruptFormat("l1_parts count"))?,
+    )
+    .map_err(|_| ContractError::CorruptFormat("l1_parts count overflow"))?;
+    if l1_count > (1 << 18) {
+        return Err(ContractError::CorruptFormat("l1_parts count out of bounds"));
+    }
+    let mut l1_parts = Vec::with_capacity(l1_count.min(256));
+    for _ in 0..l1_count {
+        l1_parts.push(decode_l1_part_meta(r)?);
+    }
+
+    Ok(TabletManifestEntry {
+        scope_group,
+        fence,
+        coverage,
+        series_defs,
+        retry_ledger_entries,
+        l0_parts,
+        l1_parts,
+    })
+}
+
+/// Stabilizes and loads `MANIFEST` from `dir` if present (`None` when initializing an empty directory).
+pub fn read_manifest_if_present<F: Fs>(fs: &F, dir: &Path) -> Result<Option<NodeManifestSnapshot>> {
+    let manifest_path = dir.join(MANIFEST_FILENAME);
+    let file = match fs.open(&manifest_path, Open::READ) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(ContractError::StorageIo(format!(
+                "open MANIFEST {}: {e}",
+                manifest_path.display()
+            )))
+        }
+    };
+    let len = usize::try_from(
+        file.metadata()
+            .map_err(|e| ContractError::StorageIo(format!("stat MANIFEST: {e}")))?
+            .len,
+    )
+    .map_err(|_| ContractError::CorruptFormat("MANIFEST size overflow"))?;
+    let mut bytes = vec![0u8; len];
+    read_exact_at(&file, &mut bytes, 0)
+        .map_err(|e| ContractError::StorageIo(format!("read MANIFEST: {e}")))?;
+    drop(file);
+
+    stabilize_manifest(fs, &manifest_path)
+        .map_err(|e| ContractError::StorageIo(format!("stabilize MANIFEST: {e}")))?;
+
+    let snapshot = NodeManifestSnapshot::decode(&bytes)?;
+    Ok(Some(snapshot))
+}
+
+/// Publishes `snapshot` following the strict ordered durability barrier (Spec §5.5):
+/// 1. `new_outputs` have been `sync_all()`d (verified here via `open(READ)?.sync_all()`),
+/// 2. `fs.sync_dir(dir)` makes new file directory entries durable,
+/// 3. `atomic_replace(fs, MANIFEST.tmp, MANIFEST, encoded_bytes)` writes, syncs, renames, and syncs `dir`,
+/// 4. Reclaims `obsolete_files` (`unlink`) and `sync_dir(dir)`.
+pub fn publish_manifest_ordered<F: Fs>(
+    fs: &F,
+    dir: &Path,
+    snapshot: &NodeManifestSnapshot,
+    new_outputs: &[PathBuf],
+    obsolete_files: &[PathBuf],
+    zstd_level: i32,
+) -> Result<()> {
+    let encoded = snapshot.encode(zstd_level)?;
+    publish_encoded_manifest(fs, dir, &encoded, new_outputs)?;
+    remove_obsolete_files(fs, dir, obsolete_files)?;
+    Ok(())
+}
+
+pub(crate) fn publish_encoded_manifest<F: Fs>(
+    fs: &F,
+    dir: &Path,
+    encoded: &[u8],
+    new_outputs: &[PathBuf],
+) -> Result<()> {
+    publish_encoded_manifest_with_synced_files(fs, dir, encoded, new_outputs, false)
+}
+
+/// Like the ordinary barrier, with additional immutable files whose data sync
+/// already completed. Their names still need the pre-publication directory sync.
+fn publish_encoded_manifest_with_synced_files<F: Fs>(
+    fs: &F,
+    dir: &Path,
+    encoded: &[u8],
+    new_outputs: &[PathBuf],
+    has_synced_files: bool,
+) -> Result<()> {
+    let manifest_path = dir.join(MANIFEST_FILENAME);
+    let temp_path = dir.join(MANIFEST_TEMP_FILENAME);
+
+    for out in new_outputs {
+        fs.open(out, Open::READ)
+            .and_then(|f| f.sync_all())
+            .map_err(|e| ContractError::StorageIo(format!("sync output {}: {e}", out.display())))?;
+    }
+    if has_synced_files || !new_outputs.is_empty() {
+        fs.sync_dir(dir).map_err(|e| {
+            ContractError::StorageIo(format!("sync_dir before manifest {}: {e}", dir.display()))
+        })?;
+    }
+
+    atomic_replace(fs, &temp_path, &manifest_path, encoded)
+        .map_err(|e| ContractError::StorageIo(format!("atomic_replace MANIFEST: {e}")))
+}
+
+/// Removes files after the new manifest is durable and readers can open the new catalog.
+pub(crate) fn remove_obsolete_files<F: Fs>(fs: &F, dir: &Path, paths: &[PathBuf]) -> Result<usize> {
+    let mut removed = 0;
+    for old in paths {
+        match fs.unlink(old) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(ContractError::StorageIo(format!(
+                    "unlink obsolete file {}: {e}",
+                    old.display()
+                )))
+            }
+        }
+    }
+    if !paths.is_empty() {
+        fs.sync_dir(dir).map_err(|e| {
+            ContractError::StorageIo(format!("sync_dir after cleanup {}: {e}", dir.display()))
+        })?;
+    }
+    Ok(removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hourwing_tablet_contract::retry_ledger::RetryLedgerConfig;
+
+    #[test]
+    fn v1_encoder_rejects_a_body_its_decoder_cannot_open() {
+        assert!(check_manifest_v1_size(MAX_DECOMPRESSED_META_BYTES).is_ok());
+        let snapshot = NodeManifestSnapshot::empty();
+        let result = snapshot.encode_with_tablets(0, 1, |raw| {
+            raw.resize(MAX_DECOMPRESSED_META_BYTES + 1, 0);
+            Ok(())
+        });
+        assert!(matches!(
+            result,
+            Err(ContractError::InvalidArgument(
+                "HWTBMAN1 exceeds its 64 MiB decoded size limit"
+            ))
+        ));
+    }
+
+    #[test]
+    fn retry_ledger_snapshot_handles_both_monotonic_continuation_and_reboot_clock_reset() {
+        let mut src = RetryLedger::new(RetryLedgerConfig::default()).expect("src");
+        let key = RetryLedgerKey::new(ScopeId(2), SubBatchId(42));
+        let receipt = SubBatchReceipt {
+            epoch: Epoch(1),
+            tablet_seq: TabletSeq(9),
+        };
+        src.record(key, [0xab; 32], receipt, MonoMillis(500_000))
+            .expect("rec");
+
+        // Saved at 520_000ms (age = 20_000ms, remaining TTL = 580_000ms)
+        let snapped = snapshot_retry_ledger(&src, MonoMillis(520_000));
+        assert_eq!(snapped.len(), 1);
+        assert_eq!(snapped[0].age_ms, 20_000);
+
+        // Case 1: Same clock continues at 530_000ms -> expires at 500_000 + 600_000 = 1_100_000ms
+        let mut dst_cont = RetryLedger::new(RetryLedgerConfig::default()).expect("cont");
+        restore_retry_ledger(&mut dst_cont, &snapped, 520_000, MonoMillis(530_000)).expect("r1");
+        assert!(matches!(
+            dst_cont.check(key, &[0xab; 32], MonoMillis(1_099_999)),
+            Ok(hourwing_tablet_contract::LedgerLookup::DuplicateHit(_))
+        ));
+        assert!(matches!(
+            dst_cont.check(key, &[0xab; 32], MonoMillis(1_100_000)),
+            Ok(hourwing_tablet_contract::LedgerLookup::Fresh)
+        ));
+
+        // Case 2: Machine rebooted so SimClock starts at 1_000ms (< saved_at 520_000ms)!
+        // Remaining TTL 580_000ms -> expires at 1_000 + 580_000 = 581_000ms!
+        let mut dst_reboot = RetryLedger::new(RetryLedgerConfig::default()).expect("reboot");
+        restore_retry_ledger(&mut dst_reboot, &snapped, 520_000, MonoMillis(1_000)).expect("r2");
+        assert!(matches!(
+            dst_reboot.check(key, &[0xab; 32], MonoMillis(580_999)),
+            Ok(hourwing_tablet_contract::LedgerLookup::DuplicateHit(_))
+        ));
+        assert!(matches!(
+            dst_reboot.check(key, &[0xab; 32], MonoMillis(581_000)),
+            Ok(hourwing_tablet_contract::LedgerLookup::Fresh)
+        ));
+    }
+}

@@ -1,0 +1,290 @@
+{
+  "boundary": "实际运行 CSV 汇总；采样器的读阶段与整秒排程由虚拟时钟检查。",
+  "case": "sampler-phase",
+  "category": "已修·夹具",
+  "historical_test": {
+    "commit": "7ce1e5a6416fd62dd7472f61a6db55de1fa323b7",
+    "path": "engine/bench/benchutil.py",
+    "sha256": "39d22d6919c2e62534d2847bcaaae2a53fb4ac26762b72658590094645155669",
+    "symbol": "cmd_rss_stats.summarize"
+  },
+  "id": "sampler-phase",
+  "ledger_sha256": "fb758cd7cedc52192c0e6f675ba1a5a9a021602239235bca7dd5ed5d977879f4",
+  "method": "历史 Python 汇总＋Shell 时序投影",
+  "original": {
+    "commit": "7ce1e5a6416fd62dd7472f61a6db55de1fa323b7",
+    "path": "engine/bench/benchutil.py",
+    "sha256": "39d22d6919c2e62534d2847bcaaae2a53fb4ac26762b72658590094645155669",
+    "symbol": "cmd_rss_stats"
+  },
+  "phases": [
+    {
+      "checks": {
+        "fixed_start_times": [
+          0,
+          1000,
+          2000
+        ],
+        "recorded_peak": 103000.0,
+        "sampling_phase": [
+          "warm",
+          "paced",
+          "paced"
+        ],
+        "time_weighted_boundary": [
+          2,
+          90.0
+        ]
+      },
+      "exit": 0,
+      "historical_unit_methods": [],
+      "inputs": {
+        "7ce1e5a:engine/bench/benchutil.py": "39d22d6919c2e62534d2847bcaaae2a53fb4ac26762b72658590094645155669",
+        "7ce1e5a:engine/bench/lib.sh": "d90ae6869e2659764e59de3e833f4d72a3d76106f7362c7c24a34a001022d092"
+      },
+      "metrics": {
+        "csv_rows": 6,
+        "last_half_rows": 2,
+        "median_kib": 90.0,
+        "peak_bytes": 103000.0,
+        "phase_observations": [
+          "warm",
+          "paced",
+          "paced"
+        ],
+        "tick_ms": [
+          0,
+          1000,
+          2000
+        ]
+      },
+      "mode": "clean",
+      "overlay": [],
+      "status": "GREEN"
+    },
+    {
+      "actual": [
+        3,
+        80.0
+      ],
+      "assertion": "time_weighted_boundary",
+      "checks": {
+        "fixed_start_times": [
+          0,
+          1000,
+          2000
+        ],
+        "sampling_phase": [
+          "warm",
+          "paced",
+          "paced"
+        ],
+        "time_weighted_boundary": [
+          3,
+          80.0
+        ]
+      },
+      "control": "换用父版按行数折半的汇总器",
+      "exit": 1,
+      "expected": [
+        2,
+        90.0
+      ],
+      "expected_assertion": "time_weighted_boundary",
+      "historical_unit_methods": [],
+      "inputs": {
+        "7ce1e5a:engine/bench/benchutil.py": "39d22d6919c2e62534d2847bcaaae2a53fb4ac26762b72658590094645155669",
+        "7ce1e5a:engine/bench/lib.sh": "d90ae6869e2659764e59de3e833f4d72a3d76106f7362c7c24a34a001022d092",
+        "7ce1e5a^:engine/bench/benchutil.py": "5757bd60b2c09e2883b83cea8fd27206bd05ffa1fb4f37bd46af00c44bd5b3f0"
+      },
+      "matched": true,
+      "metrics": {
+        "csv_rows": 6,
+        "last_half_rows": 3,
+        "median_kib": 80.0,
+        "peak_bytes": null,
+        "phase_observations": [
+          "warm",
+          "paced",
+          "paced"
+        ],
+        "tick_ms": [
+          0,
+          1000,
+          2000
+        ]
+      },
+      "mode": "half",
+      "overlay": [
+        {
+          "after_sha256": "5757bd60b2c09e2883b83cea8fd27206bd05ffa1fb4f37bd46af00c44bd5b3f0",
+          "before_sha256": "39d22d6919c2e62534d2847bcaaae2a53fb4ac26762b72658590094645155669"
+        }
+      ],
+      "status": "RED"
+    },
+    {
+      "actual": [
+        "paced",
+        "paced",
+        "paced"
+      ],
+      "assertion": "sampling_phase",
+      "checks": {
+        "sampling_phase": [
+          "paced",
+          "paced",
+          "paced"
+        ]
+      },
+      "control": "阶段读取移至采样结束后",
+      "exit": 1,
+      "expected": [
+        "warm",
+        "paced",
+        "paced"
+      ],
+      "expected_assertion": "sampling_phase",
+      "historical_unit_methods": [],
+      "inputs": {
+        "7ce1e5a:engine/bench/benchutil.py": "39d22d6919c2e62534d2847bcaaae2a53fb4ac26762b72658590094645155669",
+        "7ce1e5a:engine/bench/lib.sh": "d90ae6869e2659764e59de3e833f4d72a3d76106f7362c7c24a34a001022d092"
+      },
+      "matched": true,
+      "metrics": {
+        "csv_rows": 6,
+        "last_half_rows": 2,
+        "median_kib": 90.0,
+        "peak_bytes": 103000.0,
+        "phase_observations": [
+          "paced",
+          "paced",
+          "paced"
+        ],
+        "tick_ms": [
+          0,
+          1000,
+          2000
+        ]
+      },
+      "mode": "phase",
+      "overlay": [
+        {
+          "after_sha256": "a61e1c7a70ee4a1fe49463c196cded63924c60da59d9d687e35f5a8d02a2bae3",
+          "before_sha256": "6ee604d86158b6d81d237d0529603385046ad057f3f351793a0625f2b37bf023"
+        },
+        {
+          "after_sha256": "b3ea19be7d98012b4f2e9e5b770720a50a2d360c2331ee821a5083cdf171d020",
+          "before_sha256": "a61e1c7a70ee4a1fe49463c196cded63924c60da59d9d687e35f5a8d02a2bae3"
+        }
+      ],
+      "status": "RED"
+    },
+    {
+      "actual": [
+        0,
+        1200,
+        2550
+      ],
+      "assertion": "fixed_start_times",
+      "checks": {
+        "fixed_start_times": [
+          0,
+          1200,
+          2550
+        ],
+        "sampling_phase": [
+          "warm",
+          "paced",
+          "paced"
+        ]
+      },
+      "control": "将下一周期的基准改为本次采样结束时间",
+      "exit": 1,
+      "expected": [
+        0,
+        1000,
+        2000
+      ],
+      "expected_assertion": "fixed_start_times",
+      "historical_unit_methods": [],
+      "inputs": {
+        "7ce1e5a:engine/bench/benchutil.py": "39d22d6919c2e62534d2847bcaaae2a53fb4ac26762b72658590094645155669",
+        "7ce1e5a:engine/bench/lib.sh": "d90ae6869e2659764e59de3e833f4d72a3d76106f7362c7c24a34a001022d092"
+      },
+      "matched": true,
+      "metrics": {
+        "csv_rows": 6,
+        "last_half_rows": 2,
+        "median_kib": 90.0,
+        "peak_bytes": 103000.0,
+        "phase_observations": [
+          "warm",
+          "paced",
+          "paced"
+        ],
+        "tick_ms": [
+          0,
+          1200,
+          2550
+        ]
+      },
+      "mode": "clock",
+      "overlay": [
+        {
+          "after_sha256": "8258d174531e41d6897db1636eaea69e841ba89f30c8b967755dffea9b4d113e",
+          "before_sha256": "6ee604d86158b6d81d237d0529603385046ad057f3f351793a0625f2b37bf023"
+        }
+      ],
+      "status": "RED"
+    },
+    {
+      "checks": {
+        "fixed_start_times": [
+          0,
+          1000,
+          2000
+        ],
+        "recorded_peak": 103000.0,
+        "sampling_phase": [
+          "warm",
+          "paced",
+          "paced"
+        ],
+        "time_weighted_boundary": [
+          2,
+          90.0
+        ]
+      },
+      "equals_clean": true,
+      "exit": 0,
+      "historical_unit_methods": [],
+      "inputs": {
+        "7ce1e5a:engine/bench/benchutil.py": "39d22d6919c2e62534d2847bcaaae2a53fb4ac26762b72658590094645155669",
+        "7ce1e5a:engine/bench/lib.sh": "d90ae6869e2659764e59de3e833f4d72a3d76106f7362c7c24a34a001022d092"
+      },
+      "metrics": {
+        "csv_rows": 6,
+        "last_half_rows": 2,
+        "median_kib": 90.0,
+        "peak_bytes": 103000.0,
+        "phase_observations": [
+          "warm",
+          "paced",
+          "paced"
+        ],
+        "tick_ms": [
+          0,
+          1000,
+          2000
+        ]
+      },
+      "mode": "restore",
+      "overlay": [],
+      "status": "GREEN"
+    }
+  ],
+  "row": 143,
+  "runner_sha256": "0d32e24eb003442662ffbc0bb6f7832ea66888cecbefef461fb5369253ec7756",
+  "status": "MIXED"
+}

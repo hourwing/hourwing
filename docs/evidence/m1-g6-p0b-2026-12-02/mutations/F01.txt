@@ -1,0 +1,14 @@
+F01
+source sha256 66d25ca9554f9521a9c01deb4d56da680ef63c95319987d60b2518baeaeeb33f
+state expected_assertion_red
+mutation g6_review_regressions::http_read_after_raft_election_preserves_the_last_acked_sample exit=101 expected_assertion_red
+running 1 test(s)
+test http_read_after_raft_election_preserves_the_last_acked_sample ... FAILED
+panic g6_review_regressions.rs:377
+"42"
+after=200 OK
+"result":[]
+same query read 42 before election and returned HTTP 200 with zero rows after it
+restored_control g6_review_regressions::http_read_after_raft_election_preserves_the_last_acked_sample exit=0 green
+running 1 test(s)
+test http_read_after_raft_election_preserves_the_last_acked_sample ... ok

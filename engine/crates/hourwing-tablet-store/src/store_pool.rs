@@ -1,0 +1,5378 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Multi-tablet persistent storage engine (`PersistentTabletPool<F, C>`) implementing
+//! `TabletStorageEngine` and `SimStepEngine` over `hourwing-faultfs::Fs` (M1-G5).
+
+use crate::codec::{compute_logical_slice_digest, upsert_lww};
+use crate::compaction::{
+    execute_l1_compaction, l0_part_filename, l1_part_filename, plan_next_compaction,
+    split_l0_parts_to_l1, CompactionExecution, CompactionPlannerConfig, CompactionTask,
+    ScopeTierClassifier, ScopeTierConfig,
+};
+use crate::l0_part::{write_l0_part_file, L0PartReader, WindowQueryError, WindowQueryOutcome};
+use crate::l1_part::{write_l1_part_file, L1PartBuildParams, L1PartReader};
+use crate::manifest::{
+    is_catalog_file_name, publish_manifest_ordered, read_manifest_generation,
+    remove_obsolete_files, restore_retry_ledger, snapshot_retry_ledger, CatalogRoot,
+    NodeManifestSnapshot, TabletManifestEntry,
+};
+use crate::wal::{
+    encode_wal_batch, parse_wal_segment_filename, scan_wal_segment, wal_segment_filename,
+    ClosedWalSegmentMeta, DecodedWalRecord, SegmentScanOutcome, SharedWalWriter, WalFlushMeta,
+    WalIo, WalRecordPayload,
+};
+use hourwing_faultfs::protocol::ensure_dir_durable;
+use hourwing_faultfs::{normalize, File, Fs, Open};
+use hourwing_tablet_contract::coverage::{
+    CoverageManifest, CoverageMilestone, SeqRange, TimeRange,
+};
+use hourwing_tablet_contract::engine::{
+    CommittedReadView, LogicalSliceChunk, LogicalSliceHeader, LogicalSliceSelector,
+    NodeReplicateBatch, NodeReplicateOutcome, NodeWriteBatch, NodeWriteOutcome,
+    SimGroupCommitStats, SimStepEngine, TabletEnrollment, TabletRegistration, TabletReplicateAck,
+    TabletReplicateFrame, TabletStorageEngine, TabletWriteDurableAck, TabletWriteSubBatch,
+    TimedSample,
+};
+use hourwing_tablet_contract::error::{ContractError, Result, SliceIntegrityMismatchError};
+use hourwing_tablet_contract::fence::{
+    LineageHistory, NodeWalCheckpointTracker, TabletFenceState, TabletRole, WalSegmentSpan,
+};
+use hourwing_tablet_contract::format::WAL_SEGMENT_HEADER_LEN;
+use hourwing_tablet_contract::ids::{
+    Epoch, OriginSeq, ReadWatermark, ScopeGroupId, ScopeId, SeriesId, SlotId, SlotRange, TabletId,
+    TabletSeq,
+};
+use hourwing_tablet_contract::lease::Clock;
+use hourwing_tablet_contract::parts::{
+    CompactionPolicy, L0PartMeta, ScopeTier, SingleScopePartMeta,
+};
+use hourwing_tablet_contract::retry_ledger::{
+    ExportedRetryLedgerEntry, LedgerLookup, MonoMillis, RetryLedger, RetryLedgerConfig,
+    RetryLedgerKey, SubBatchReceipt,
+};
+use hourwing_tablet_contract::series::{
+    CanonicalLabel, PrimarySeriesAllocator, ReplicaSeriesDirectory, SeriesDef,
+};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+
+mod catalog;
+mod online;
+mod rate_read;
+mod rebuild;
+mod selected_read;
+pub use online::{OnlineMaintenance, OnlineMaintenanceStep, SharedPoolLock};
+pub use rate_read::{RateReadError, RateReadScan, RateReadView};
+pub use selected_read::{InspectionRead, SelectedReadView};
+
+/// Series definitions and timed samples moved out of a primary WAL write for secondary replication.
+pub type ReplicateSubBatchPayload = (Vec<SeriesDef>, Vec<TimedSample>);
+
+/// Configuration for [`PersistentTabletPool`].
+#[derive(Clone, Copy, Debug)]
+pub struct TabletPoolConfig {
+    pub ledger_config: RetryLedgerConfig,
+    /// Rotate shared WAL segment once active file exceeds this byte threshold (`48 KiB` default fits `CrashFs`).
+    pub max_wal_segment_bytes: u64,
+    pub zstd_level: i32,
+    pub tier_config: ScopeTierConfig,
+    pub planner_config: CompactionPlannerConfig,
+    /// Optional data retention duration in milliseconds. When set, fully committed immutable parts
+    /// whose entire time window falls strictly below `now_unix_ms - retention_period_ms` are
+    /// atomically retired via manifest publication and unlinked during online maintenance.
+    /// `None` disables retention expiration.
+    pub retention_period_ms: Option<u64>,
+}
+
+impl Default for TabletPoolConfig {
+    fn default() -> Self {
+        Self {
+            ledger_config: RetryLedgerConfig::default(),
+            max_wal_segment_bytes: 48 * 1024,
+            zstd_level: 1,
+            tier_config: ScopeTierConfig::default(),
+            planner_config: CompactionPlannerConfig::default(),
+            retention_period_ms: None,
+        }
+    }
+}
+
+impl TabletPoolConfig {
+    pub fn validate(&self) -> Result<()> {
+        self.ledger_config.validate()?;
+        self.tier_config.validate()?;
+        if self.max_wal_segment_bytes < 4096 {
+            return Err(ContractError::InvalidArgument(
+                "max_wal_segment_bytes must be >= 4096",
+            ));
+        }
+        if matches!(self.retention_period_ms, Some(0)) {
+            return Err(ContractError::InvalidArgument(
+                "retention_period_ms must be >= 1",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Parses a human-readable retention duration string (e.g. `30d`, `720h`, `15m`, `90s`, `500ms`, `2w`)
+/// into milliseconds. Rejects empty strings, zero/negative values, unknown units, and overflows.
+pub fn parse_retention_duration_ms(spec: &str) -> std::result::Result<u64, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("retention duration cannot be empty".into());
+    }
+    let (num_str, multiplier_ms): (&str, u64) = if let Some(v) = trimmed.strip_suffix("ms") {
+        (v, 1)
+    } else if let Some(v) = trimmed.strip_suffix('s') {
+        (v, 1_000)
+    } else if let Some(v) = trimmed.strip_suffix('m') {
+        (v, 60_000)
+    } else if let Some(v) = trimmed.strip_suffix('h') {
+        (v, 3_600_000)
+    } else if let Some(v) = trimmed.strip_suffix('d') {
+        (v, 86_400_000)
+    } else if let Some(v) = trimmed.strip_suffix('w') {
+        (v, 7 * 86_400_000)
+    } else {
+        return Err(format!(
+            "invalid retention duration '{spec}': expected suffix ms, s, m, h, d, or w (e.g. 30d)"
+        ));
+    };
+    if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "invalid retention duration '{spec}': expected positive integer before unit"
+        ));
+    }
+    let value = num_str
+        .parse::<u64>()
+        .map_err(|_| format!("invalid retention duration '{spec}': integer overflow"))?;
+    if value == 0 {
+        return Err(format!(
+            "invalid retention duration '{spec}': must be greater than zero"
+        ));
+    }
+    let ms = value
+        .checked_mul(multiplier_ms)
+        .ok_or_else(|| format!("invalid retention duration '{spec}': millisecond overflow"))?;
+    if i64::try_from(ms).is_err() {
+        return Err(format!(
+            "invalid retention duration '{spec}': exceeds i64 millisecond range"
+        ));
+    }
+    Ok(ms)
+}
+
+type StagedWalItem = (Epoch, TabletSeq, ScopeId, WalRecordPayload);
+type StagedSecondaryOutcome = (TabletReplicateAck, Option<StagedWalItem>, bool);
+
+/// Maximum rows stored in a single staging chunk before starting a fresh `Arc<Vec<_>>`.
+const STAGING_CHUNK_CAP: usize = 4096;
+
+/// Copy-on-write chunked staging buffer (`#![forbid(unsafe_code)]`).
+///
+/// Replaces `im::Vector` (which triggered `sized-chunks 0.6.5` `Chunk::split_off` panics under
+/// interleaved `append` + `clone` + `split_off` maintenance/WAL workloads) while keeping `clone`,
+/// `append`, and boundary `split_off` O(chunks) with cache-friendly contiguous iteration.
+#[derive(Clone, Debug, Default)]
+struct StagingRows {
+    chunks: Vec<Arc<Vec<(ScopeId, TimedSample)>>>,
+    len: usize,
+}
+
+impl StagingRows {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            chunks: Vec::new(),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[cfg(test)]
+    fn back(&self) -> Option<&(ScopeId, TimedSample)> {
+        self.chunks.iter().rev().find_map(|c| c.last())
+    }
+
+    fn push_back(&mut self, item: (ScopeId, TimedSample)) {
+        if let Some(last) = self.chunks.last_mut() {
+            if last.len() < STAGING_CHUNK_CAP {
+                if let Some(vec) = Arc::get_mut(last) {
+                    vec.push(item);
+                    self.len += 1;
+                    return;
+                }
+            }
+        }
+        let mut chunk = Vec::with_capacity(64);
+        chunk.push(item);
+        self.chunks.push(Arc::new(chunk));
+        self.len += 1;
+    }
+
+    fn extend_batch(&mut self, scope: ScopeId, samples: &[TimedSample]) {
+        if samples.is_empty() {
+            return;
+        }
+        let mut remaining = samples;
+        if let Some(last) = self.chunks.last_mut() {
+            let room = STAGING_CHUNK_CAP.saturating_sub(last.len());
+            if room > 0 {
+                if let Some(vec) = Arc::get_mut(last) {
+                    let take = remaining.len().min(room);
+                    vec.reserve(take);
+                    for s in &remaining[..take] {
+                        vec.push((scope, s.clone()));
+                    }
+                    self.len += take;
+                    remaining = &remaining[take..];
+                }
+            }
+        }
+        while !remaining.is_empty() {
+            let take = remaining.len().min(STAGING_CHUNK_CAP);
+            let mut chunk = Vec::with_capacity(take);
+            for s in &remaining[..take] {
+                chunk.push((scope, s.clone()));
+            }
+            self.chunks.push(Arc::new(chunk));
+            self.len += take;
+            remaining = &remaining[take..];
+        }
+    }
+
+    fn append(&mut self, other: Self) {
+        if other.is_empty() {
+            return;
+        }
+        self.chunks.extend(other.chunks);
+        self.len += other.len;
+    }
+
+    fn split_off(&mut self, at: usize) -> Self {
+        if at >= self.len {
+            return Self::new();
+        }
+        if at == 0 {
+            return std::mem::take(self);
+        }
+        let mut acc = 0usize;
+        for idx in 0..self.chunks.len() {
+            let chunk_len = self.chunks[idx].len();
+            if acc + chunk_len > at {
+                let offset = at - acc;
+                let tail_chunks = if offset == 0 {
+                    self.chunks.split_off(idx)
+                } else {
+                    let mut tail = Vec::with_capacity(self.chunks.len() - idx);
+                    let tail_slice = self.chunks[idx][offset..].to_vec();
+                    tail.push(Arc::new(tail_slice));
+                    tail.extend(self.chunks.drain((idx + 1)..));
+                    if let Some(vec) = Arc::get_mut(&mut self.chunks[idx]) {
+                        vec.truncate(offset);
+                    } else {
+                        let head_slice = self.chunks[idx][..offset].to_vec();
+                        self.chunks[idx] = Arc::new(head_slice);
+                    }
+                    tail
+                };
+                let tail_len = self.len - at;
+                self.len = at;
+                return Self {
+                    chunks: tail_chunks,
+                    len: tail_len,
+                };
+            }
+            acc += chunk_len;
+        }
+        Self::new()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &(ScopeId, TimedSample)> {
+        self.chunks.iter().flat_map(|c| c.iter())
+    }
+}
+
+struct StagingRowsIter<'a> {
+    chunks: std::slice::Iter<'a, Arc<Vec<(ScopeId, TimedSample)>>>,
+    current: std::slice::Iter<'a, (ScopeId, TimedSample)>,
+}
+
+impl<'a> Iterator for StagingRowsIter<'a> {
+    type Item = &'a (ScopeId, TimedSample);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(item) = self.current.next() {
+                return Some(item);
+            }
+            let next_chunk = self.chunks.next()?;
+            self.current = next_chunk.iter();
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a StagingRows {
+    type Item = &'a (ScopeId, TimedSample);
+    type IntoIter = StagingRowsIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        StagingRowsIter {
+            chunks: self.chunks.iter(),
+            current: [].iter(),
+        }
+    }
+}
+
+struct StagingRowsIntoIter {
+    chunks: std::vec::IntoIter<Arc<Vec<(ScopeId, TimedSample)>>>,
+    current: std::vec::IntoIter<(ScopeId, TimedSample)>,
+}
+
+impl Iterator for StagingRowsIntoIter {
+    type Item = (ScopeId, TimedSample);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(item) = self.current.next() {
+                return Some(item);
+            }
+            let next_chunk = self.chunks.next()?;
+            self.current = Arc::unwrap_or_clone(next_chunk).into_iter();
+        }
+    }
+}
+
+impl IntoIterator for StagingRows {
+    type Item = (ScopeId, TimedSample);
+    type IntoIter = StagingRowsIntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        StagingRowsIntoIter {
+            chunks: self.chunks.into_iter(),
+            current: Vec::new().into_iter(),
+        }
+    }
+}
+
+impl FromIterator<(ScopeId, TimedSample)> for StagingRows {
+    fn from_iter<T: IntoIterator<Item = (ScopeId, TimedSample)>>(iter: T) -> Self {
+        let mut out = Self::new();
+        for item in iter {
+            out.push_back(item);
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DiskTabletState {
+    scope_group: ScopeGroupId,
+    fence: TabletFenceState,
+    coverage: Arc<CoverageManifest>,
+    allocator: Option<Arc<PrimarySeriesAllocator>>,
+    directory: Arc<ReplicaSeriesDirectory>,
+    /// Last durable WAL LSN that changed each definition since its manifest cut.
+    dirty_defs: Arc<BTreeMap<SeriesId, u64>>,
+    track_dirty_defs: bool,
+    retry_ledger: Arc<RetryLedger>,
+    /// Uncheckpointed samples in WAL order, shared in chunks with staged writes and readers.
+    staging_samples: StagingRows,
+    sealed_staging_count: usize,
+    /// Cached per-`tablet_seq` `[min_ts, max_ts]` for uncommitted writes (`tablet_seq > committed_seq`).
+    uncommitted_seq_bounds: BTreeMap<TabletSeq, TimeRange>,
+    /// Live `HWTBL0P1` L0 multi-scope parts indexed by `part_id`.
+    l0_parts: Arc<BTreeMap<u64, L0PartMeta>>,
+    /// Live `HWPART01` L1+ single-scope parts indexed by `part_id`.
+    l1_parts: Arc<BTreeMap<u64, SingleScopePartMeta>>,
+    /// Legacy WAL replay accepts a row origin sequence that differs from its frame sequence.
+    staging_has_mismatched_seq: bool,
+}
+
+impl DiskTabletState {
+    fn flush_fast_indexes(&mut self) {
+        if let Some(alloc) = self.allocator.as_mut().and_then(Arc::get_mut) {
+            alloc.flush_fast_index_if_unique();
+        }
+        if let Some(dir) = Arc::get_mut(&mut self.directory) {
+            dir.flush_fast_index_if_unique();
+        }
+        if let Some(ledger) = Arc::get_mut(&mut self.retry_ledger) {
+            ledger.flush_if_unique();
+        }
+    }
+
+    fn append_staging_samples(
+        &mut self,
+        scope: ScopeId,
+        seq: TabletSeq,
+        samples: &[TimedSample],
+    ) -> Result<()> {
+        self.record_uncommitted_bounds(seq, samples)?;
+        for sample in samples {
+            self.staging_has_mismatched_seq |= sample.origin.tablet_seq != seq.0;
+        }
+        self.staging_samples.extend_batch(scope, samples);
+        Ok(())
+    }
+
+    fn record_uncommitted_bounds(&mut self, seq: TabletSeq, samples: &[TimedSample]) -> Result<()> {
+        if seq <= self.fence.committed_seq || samples.is_empty() {
+            return Ok(());
+        }
+        let mut lo = samples[0].timestamp_ms;
+        let mut hi = samples[0].timestamp_ms;
+        for s in samples {
+            lo = lo.min(s.timestamp_ms);
+            hi = hi.max(s.timestamp_ms);
+        }
+        let tr = TimeRange::inclusive(lo, hi)?;
+        match self.uncommitted_seq_bounds.get_mut(&seq) {
+            Some(cur) => {
+                cur.min_ts = cur.min_ts.min(tr.min_ts);
+                cur.max_ts = cur.max_ts.max(tr.max_ts);
+            }
+            None => {
+                self.uncommitted_seq_bounds.insert(seq, tr);
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_committed_coverage(
+        &mut self,
+        prev_committed: TabletSeq,
+        new_committed: TabletSeq,
+    ) -> Result<()> {
+        if new_committed <= prev_committed {
+            return Ok(());
+        }
+        let mut min_ts = i64::MAX;
+        let mut max_ts = i64::MIN;
+
+        let finalized: Vec<TabletSeq> = self
+            .uncommitted_seq_bounds
+            .range(TabletSeq(prev_committed.0 + 1)..=new_committed)
+            .map(|(&seq, &tr)| {
+                min_ts = min_ts.min(tr.min_ts);
+                max_ts = max_ts.max(tr.max_ts);
+                seq
+            })
+            .collect();
+        for seq in finalized {
+            self.uncommitted_seq_bounds.remove(&seq);
+        }
+
+        // Preserve legacy replay behavior when frame-indexed bounds alone do not cover row origins.
+        if self.staging_has_mismatched_seq {
+            for (_, s) in self.staging_samples.iter() {
+                if s.origin.tablet_seq > prev_committed.0 && s.origin.tablet_seq <= new_committed.0
+                {
+                    min_ts = min_ts.min(s.timestamp_ms);
+                    max_ts = max_ts.max(s.timestamp_ms);
+                }
+            }
+        }
+
+        let sample_tr = if min_ts <= max_ts {
+            Some(TimeRange::inclusive(min_ts, max_ts)?)
+        } else {
+            None
+        };
+        Arc::make_mut(&mut self.coverage).record_committed_write(
+            SeqRange::new(TabletSeq(prev_committed.0 + 1), new_committed)?,
+            sample_tr,
+        )
+    }
+}
+
+/// Snapshot committed read view backed by open `HWTBL0P1` / `HWPART01` file handles on `Fs`.
+///
+/// Because `hourwing-faultfs::File` handles retain inode identity across `unlink`, concurrent or
+/// subsequent compactions never invalidate an already-opened [`DiskCommittedReadView`].
+pub struct DiskCommittedReadView<F: Fs> {
+    scope_id: ScopeId,
+    watermark: ReadWatermark,
+    series: Vec<SeriesDef>,
+    l0_readers: Vec<Arc<L0PartReader<F::File>>>,
+    l1_readers: Vec<Arc<L1PartReader<F::File>>>,
+    staging_by_series: BTreeMap<SeriesId, Vec<TimedSample>>,
+}
+
+impl<F: Fs> CommittedReadView for DiskCommittedReadView<F> {
+    fn watermark(&self) -> ReadWatermark {
+        self.watermark
+    }
+
+    fn scope_id(&self) -> ScopeId {
+        self.scope_id
+    }
+
+    fn visible_series(&self) -> Vec<SeriesDef> {
+        self.series.clone()
+    }
+
+    fn query_series_samples(
+        &self,
+        series_id: SeriesId,
+        range: TimeRange,
+    ) -> Result<Vec<TimedSample>> {
+        let mut lww: BTreeMap<(SeriesId, i64), TimedSample> = BTreeMap::new();
+
+        for l1 in &self.l1_readers {
+            for s in l1.query_series(series_id, self.watermark, range)? {
+                upsert_lww(&mut lww, s);
+            }
+        }
+        for l0 in &self.l0_readers {
+            for s in l0.query_scope_series(self.scope_id, series_id, self.watermark, range)? {
+                upsert_lww(&mut lww, s);
+            }
+        }
+        if let Some(staged) = self.staging_by_series.get(&series_id) {
+            for s in staged {
+                if s.timestamp_ms >= range.min_ts && s.timestamp_ms <= range.max_ts {
+                    upsert_lww(&mut lww, s.clone());
+                }
+            }
+        }
+
+        Ok(lww.into_values().collect())
+    }
+}
+
+fn ensure_root_dir_durable<F: Fs>(fs: &F, root: &Path) -> Result<()> {
+    let norm = normalize(root)
+        .map_err(|e| ContractError::StorageIo(format!("normalize root {}: {e}", root.display())))?;
+    if norm == Path::new("/") {
+        fs.sync_dir(Path::new("/"))
+            .map_err(|e| ContractError::StorageIo(format!("sync root /: {e}")))
+    } else {
+        ensure_dir_durable(fs, &norm).map_err(|e| {
+            ContractError::StorageIo(format!("ensure_dir_durable {}: {e}", norm.display()))
+        })
+    }
+}
+
+/// Delta captured during `prepare_*` and merged into `PersistentTabletPool::tablets` by
+/// `publish_wal_up_to` after `sync_data`, preserving maintenance-owned `checkpoint_cut_seq`,
+/// `l0_parts`, `l1_parts`, and prefix-trimmed `staging_samples` / `dirty_defs`.
+struct PendingTabletDelta {
+    fence: TabletFenceState,
+    coverage: Arc<CoverageManifest>,
+    allocator: Option<Arc<PrimarySeriesAllocator>>,
+    directory: Arc<ReplicaSeriesDirectory>,
+    retry_ledger: Arc<RetryLedger>,
+    uncommitted_seq_bounds: BTreeMap<TabletSeq, TimeRange>,
+    staging_has_mismatched_seq: bool,
+    appended_staging: StagingRows,
+    added_dirty_defs: Vec<(SeriesId, u64)>,
+}
+
+struct PendingWalBatch {
+    end_lsn: u64,
+    deltas: BTreeMap<TabletId, PendingTabletDelta>,
+    count_as_sync: bool,
+}
+
+/// Encoded/staged WAL batch ready to be encoded and synced on `WalIo` completely outside
+/// `PersistentTabletPool`'s mutex. Dropping an uncompleted non-empty flush poisons `WalIo`
+/// fail-closed so no subsequent contiguous LSN can ever stall.
+pub struct PreparedWalFlush<F: Fs> {
+    fs: Arc<F>,
+    wal_io: Arc<WalIo<F>>,
+    start_lsn: u64,
+    end_lsn: u64,
+    records: Vec<(TabletId, Epoch, TabletSeq, ScopeId, WalRecordPayload)>,
+    completed: bool,
+}
+
+impl<F: Fs> PreparedWalFlush<F> {
+    fn new(
+        fs: Arc<F>,
+        wal_io: Arc<WalIo<F>>,
+        start_lsn: u64,
+        end_lsn: u64,
+        records: Vec<(TabletId, Epoch, TabletSeq, ScopeId, WalRecordPayload)>,
+    ) -> Self {
+        Self {
+            fs,
+            wal_io,
+            start_lsn,
+            end_lsn,
+            records,
+            completed: false,
+        }
+    }
+
+    fn wait_only(fs: Arc<F>, wal_io: Arc<WalIo<F>>, target_lsn: u64) -> Self {
+        Self {
+            fs,
+            wal_io,
+            start_lsn: target_lsn,
+            end_lsn: target_lsn,
+            records: Vec::new(),
+            completed: false,
+        }
+    }
+
+    /// Encodes frames (pure CPU, no locks) and syncs them durably via `WalIo` (no pool lock).
+    pub fn flush_durable(mut self) -> Result<WalFlushMeta> {
+        self.completed = true;
+        if self.records.is_empty() {
+            return self.wal_io.wait_flushed(self.end_lsn);
+        }
+        let (bytes, encoded_end_lsn, seq_updates) =
+            match encode_wal_batch(self.start_lsn, &self.records) {
+                Ok(v) => v,
+                Err(err) => {
+                    self.wal_io.poison(err.clone());
+                    return Err(err);
+                }
+            };
+        debug_assert_eq!(encoded_end_lsn, self.end_lsn);
+        self.wal_io.flush_encoded_batch(
+            self.fs.as_ref(),
+            self.start_lsn,
+            self.end_lsn,
+            bytes,
+            seq_updates,
+        )
+    }
+
+    /// Encodes frames, moves replication payloads out without cloning, and syncs durably via `WalIo`.
+    pub fn flush_durable_for_replicate(
+        mut self,
+    ) -> Result<(WalFlushMeta, Vec<Option<ReplicateSubBatchPayload>>)> {
+        self.completed = true;
+        if self.records.is_empty() {
+            let meta = self.wal_io.wait_flushed(self.end_lsn)?;
+            return Ok((meta, Vec::new()));
+        }
+        let (bytes, encoded_end_lsn, seq_updates) =
+            match encode_wal_batch(self.start_lsn, &self.records) {
+                Ok(v) => v,
+                Err(err) => {
+                    self.wal_io.poison(err.clone());
+                    return Err(err);
+                }
+            };
+        debug_assert_eq!(encoded_end_lsn, self.end_lsn);
+        let extracted: Vec<Option<ReplicateSubBatchPayload>> = std::mem::take(&mut self.records)
+            .into_iter()
+            .map(|(_, _, _, _, payload)| match payload {
+                WalRecordPayload::PrimaryWrite {
+                    series_defs,
+                    samples,
+                    ..
+                } => Some((series_defs, samples)),
+                _ => None,
+            })
+            .collect();
+        let meta = self.wal_io.flush_encoded_batch(
+            self.fs.as_ref(),
+            self.start_lsn,
+            self.end_lsn,
+            bytes,
+            seq_updates,
+        )?;
+        Ok((meta, extracted))
+    }
+}
+
+impl<F: Fs> Drop for PreparedWalFlush<F> {
+    fn drop(&mut self) {
+        if !self.completed && !self.records.is_empty() {
+            self.wal_io.poison(ContractError::StorageIo(
+                "prepared WAL flush dropped before completion".to_string(),
+            ));
+        }
+    }
+}
+
+/// Result of phase 1 (`prepare_node_write_batch_for_replicate`) under the pool lock.
+pub enum PreparedWriteBatch<F: Fs> {
+    Immediate(NodeWriteOutcome, Vec<Option<ReplicateSubBatchPayload>>),
+    Pending {
+        flush: PreparedWalFlush<F>,
+        tentative_results: Vec<(Result<TabletWriteDurableAck>, bool, Option<usize>)>,
+        wal_sync_ops: u64,
+    },
+}
+
+/// Result of phase 1 (`prepare_node_replicate_batch`) under the pool lock.
+pub enum PreparedReplicateBatch<F: Fs> {
+    Immediate(NodeReplicateOutcome),
+    Pending {
+        flush: PreparedWalFlush<F>,
+        tentative_results: Vec<(Result<TabletReplicateAck>, bool)>,
+        wal_sync_ops: u64,
+    },
+}
+
+/// Result of phase 1 (`prepare_advance_committed_batch`) under the pool lock.
+pub enum PreparedCommitAdvance<F: Fs> {
+    Noop,
+    Pending(PreparedWalFlush<F>),
+}
+
+/// Lightweight copy of a tablet's lease/fence authority metadata and committed watermark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TabletFenceSnapshotEntry {
+    pub scope_group: ScopeGroupId,
+    pub tablet_id: TabletId,
+    pub slot_range: SlotRange,
+    pub role: TabletRole,
+    pub installed_epoch: Epoch,
+    pub fenced_epoch: Epoch,
+    pub committed_seq: TabletSeq,
+}
+
+struct LiveTabletFenceSlot {
+    scope_group: ScopeGroupId,
+    tablet_id: TabletId,
+    slot_range: SlotRange,
+    role: TabletRole,
+    installed_epoch: Epoch,
+    fenced_epoch: Epoch,
+    committed_seq: AtomicU64,
+}
+
+impl LiveTabletFenceSlot {
+    fn from_state(scope_group: ScopeGroupId, fence: &TabletFenceState) -> Self {
+        Self {
+            scope_group,
+            tablet_id: fence.tablet_id,
+            slot_range: fence.slot_range,
+            role: fence.role,
+            installed_epoch: fence.installed_epoch,
+            fenced_epoch: fence.fenced_epoch,
+            committed_seq: AtomicU64::new(fence.committed_seq.0),
+        }
+    }
+
+    fn matches_meta(&self, scope_group: ScopeGroupId, fence: &TabletFenceState) -> bool {
+        self.scope_group == scope_group
+            && self.tablet_id == fence.tablet_id
+            && self.slot_range == fence.slot_range
+            && self.role == fence.role
+            && self.installed_epoch == fence.installed_epoch
+            && self.fenced_epoch == fence.fenced_epoch
+    }
+
+    fn to_entry(&self) -> TabletFenceSnapshotEntry {
+        TabletFenceSnapshotEntry {
+            scope_group: self.scope_group,
+            tablet_id: self.tablet_id,
+            slot_range: self.slot_range,
+            role: self.role,
+            installed_epoch: self.installed_epoch,
+            fenced_epoch: self.fenced_epoch,
+            committed_seq: TabletSeq(self.committed_seq.load(Ordering::Acquire)),
+        }
+    }
+}
+
+/// Leaf snapshot of per-tablet fence metadata and atomic committed watermarks maintained by
+/// [`PersistentTabletPool`]. Callers such as lease renewal can read watermarks and fence metadata
+/// without acquiring the outer pool lock.
+#[derive(Default)]
+pub struct TabletFenceSnapshot {
+    slots: parking_lot::RwLock<BTreeMap<TabletId, LiveTabletFenceSlot>>,
+}
+
+impl TabletFenceSnapshot {
+    fn from_tablets(tablets: &BTreeMap<TabletId, DiskTabletState>) -> Self {
+        let map = tablets
+            .iter()
+            .map(|(&tid, state)| {
+                (
+                    tid,
+                    LiveTabletFenceSlot::from_state(state.scope_group, &state.fence),
+                )
+            })
+            .collect();
+        Self {
+            slots: parking_lot::RwLock::new(map),
+        }
+    }
+
+    fn replace_all(&self, tablets: &BTreeMap<TabletId, DiskTabletState>) {
+        let mut slots = self.slots.write();
+        slots.retain(|tid, _| tablets.contains_key(tid));
+        for (&tid, state) in tablets {
+            if let Some(existing) = slots.get_mut(&tid) {
+                if existing.matches_meta(state.scope_group, &state.fence) {
+                    existing
+                        .committed_seq
+                        .store(state.fence.committed_seq.0, Ordering::Release);
+                    continue;
+                }
+            }
+            slots.insert(
+                tid,
+                LiveTabletFenceSlot::from_state(state.scope_group, &state.fence),
+            );
+        }
+    }
+
+    fn sync_tablet(&self, scope_group: ScopeGroupId, fence: &TabletFenceState) {
+        // Fast path: committed_seq-only advance takes a shared read lock + atomic Release store.
+        {
+            let slots = self.slots.read();
+            if let Some(slot) = slots.get(&fence.tablet_id) {
+                if slot.matches_meta(scope_group, fence) {
+                    slot.committed_seq
+                        .store(fence.committed_seq.0, Ordering::Release);
+                    return;
+                }
+            }
+        }
+        let mut slots = self.slots.write();
+        slots.insert(
+            fence.tablet_id,
+            LiveTabletFenceSlot::from_state(scope_group, fence),
+        );
+    }
+
+    /// Returns `(scope_group, tablet_id, committed_seq)` for every tablet registered in the pool.
+    pub fn watermarks(&self) -> Vec<(ScopeGroupId, TabletId, u64)> {
+        let slots = self.slots.read();
+        slots
+            .values()
+            .map(|slot| {
+                (
+                    slot.scope_group,
+                    slot.tablet_id,
+                    slot.committed_seq.load(Ordering::Acquire),
+                )
+            })
+            .collect()
+    }
+
+    /// Returns a snapshot of the requested tablet's fence metadata and committed watermark.
+    pub fn get(&self, tablet_id: TabletId) -> Option<TabletFenceSnapshotEntry> {
+        self.slots
+            .read()
+            .get(&tablet_id)
+            .map(LiveTabletFenceSlot::to_entry)
+    }
+}
+
+/// Multi-tablet persistent storage engine backed by `hourwing-faultfs::Fs` (`HWTBWAL1`, `HWTBMAN1`,
+/// `HWTBL0P1`, `HWPART01`).
+pub struct PersistentTabletPool<F: Fs, C: Clock> {
+    fs: Arc<F>,
+    root: PathBuf,
+    clock: Arc<C>,
+    config: TabletPoolConfig,
+    tablets: BTreeMap<TabletId, DiskTabletState>,
+    fences: Arc<TabletFenceSnapshot>,
+    wal: Arc<WalIo<F>>,
+    next_reserved_node_lsn: u64,
+    published_node_lsn: u64,
+    published_active_segment_seq: u64,
+    published_closed_segments: Vec<ClosedWalSegmentMeta>,
+    reclaimed_closed_segments: BTreeSet<u64>,
+    inflight_wal_flushes: usize,
+    pending_wal_queue: VecDeque<PendingWalBatch>,
+    pending_tablets: BTreeMap<TabletId, (u64, DiskTabletState)>,
+    wal_tracker: NodeWalCheckpointTracker,
+    tier_classifier: ScopeTierClassifier,
+    manifest_seq: u64,
+    next_part_id: u64,
+    total_wal_syncs: u64,
+    poisoned: bool,
+    poisoned_flag: Arc<AtomicBool>,
+    online_maintenance: bool,
+    catalog_v2_enabled: bool,
+    catalog_root: Option<Arc<CatalogRoot>>,
+}
+
+impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
+    /// Returns the active pool configuration.
+    #[inline]
+    pub const fn config(&self) -> TabletPoolConfig {
+        self.config
+    }
+
+    /// Opens an existing store directory (recovering `HWTBMAN1` + replaying WAL + cleaning orphans)
+    /// or initializes a fresh empty store directory on `fs`.
+    pub fn open(
+        fs: F,
+        root: impl Into<PathBuf>,
+        clock: Arc<C>,
+        config: TabletPoolConfig,
+    ) -> Result<Self> {
+        Self::open_shared(Arc::new(fs), root, clock, config)
+    }
+
+    /// Opens or recovers a store directory using a shared `Arc<F>` handle.
+    pub fn open_shared(
+        fs: Arc<F>,
+        root: impl Into<PathBuf>,
+        clock: Arc<C>,
+        config: TabletPoolConfig,
+    ) -> Result<Self> {
+        config.validate()?;
+        let root_raw = root.into();
+        let root = normalize(&root_raw).map_err(|e| {
+            ContractError::StorageIo(format!("normalize root {}: {e}", root_raw.display()))
+        })?;
+        ensure_root_dir_durable(fs.as_ref(), &root)?;
+
+        let reopen_now = clock.now_millis();
+        let tier_classifier = ScopeTierClassifier::new(config.tier_config)?;
+        let (snapshot, catalog_root) = match read_manifest_generation(fs.as_ref(), &root)? {
+            Some(opened) => (opened.snapshot, opened.catalog.map(Arc::new)),
+            None => (NodeManifestSnapshot::empty(), None),
+        };
+
+        let mut tablets: BTreeMap<TabletId, DiskTabletState> = BTreeMap::new();
+        let mut wal_tracker = NodeWalCheckpointTracker::new();
+        let mut manifest_bounds: BTreeMap<TabletId, (TabletSeq, TabletSeq)> = BTreeMap::new();
+        let mut expected_wal_seq: BTreeMap<TabletId, u64> = BTreeMap::new();
+
+        for entry in snapshot.tablets {
+            let tid = entry.fence.tablet_id;
+            manifest_bounds.insert(
+                tid,
+                (entry.fence.checkpoint_cut_seq, entry.fence.durable_seq),
+            );
+            expected_wal_seq.insert(tid, entry.fence.checkpoint_cut_seq.0.saturating_add(1));
+            let slot_range = entry.fence.slot_range;
+            let mut directory = ReplicaSeriesDirectory::new(tid, slot_range);
+            if let Some(catalog) = &catalog_root {
+                catalog.visit_tablet_defs(fs.as_ref(), &root, tid, |def| {
+                    directory.apply_series_def(def)
+                })?;
+            } else {
+                for def in entry.series_defs {
+                    directory.apply_series_def(def)?;
+                }
+            }
+
+            let mut retry_ledger = RetryLedger::new(config.ledger_config)?;
+            restore_retry_ledger(
+                &mut retry_ledger,
+                &entry.retry_ledger_entries,
+                snapshot.saved_at_millis,
+                reopen_now,
+            )?;
+
+            let mut uncommitted_seq_bounds: BTreeMap<TabletSeq, TimeRange> = BTreeMap::new();
+
+            // Validate every live L0 and L1+ part referenced by MANIFEST on disk.
+            let mut l0_parts = BTreeMap::new();
+            for l0_meta in entry.l0_parts {
+                let p = root.join(l0_part_filename(l0_meta.part_id));
+                let f = fs.open(&p, Open::READ).map_err(|e| {
+                    ContractError::StorageIo(format!("verify L0 {}: {e}", p.display()))
+                })?;
+                let reader = L0PartReader::open(f)?;
+                if reader.part_id() != l0_meta.part_id || reader.tablet_id() != tid {
+                    return Err(ContractError::CorruptFormat(
+                        "L0 on-disk header mismatches HWTBMAN1",
+                    ));
+                }
+                if l0_meta
+                    .sections
+                    .iter()
+                    .any(|s| s.max_origin.tablet_seq > entry.fence.committed_seq.0)
+                {
+                    for sec in &l0_meta.sections {
+                        if sec.max_origin.tablet_seq > entry.fence.committed_seq.0 {
+                            for s in reader.read_all_scope_samples(sec.scope_id)? {
+                                let seq = TabletSeq(s.origin.tablet_seq);
+                                if seq > entry.fence.committed_seq {
+                                    let tr = TimeRange::inclusive(s.timestamp_ms, s.timestamp_ms)?;
+                                    uncommitted_seq_bounds
+                                        .entry(seq)
+                                        .and_modify(|cur| {
+                                            cur.min_ts = cur.min_ts.min(tr.min_ts);
+                                            cur.max_ts = cur.max_ts.max(tr.max_ts);
+                                        })
+                                        .or_insert(tr);
+                                }
+                            }
+                        }
+                    }
+                }
+                l0_parts.insert(l0_meta.part_id, l0_meta);
+            }
+
+            let mut l1_parts = BTreeMap::new();
+            for l1_meta in entry.l1_parts {
+                let p = root.join(l1_part_filename(l1_meta.part_id));
+                let f = fs.open(&p, Open::READ).map_err(|e| {
+                    ContractError::StorageIo(format!("verify L1 {}: {e}", p.display()))
+                })?;
+                let reader = L1PartReader::open(f)?;
+                if reader.meta().part_id != l1_meta.part_id
+                    || reader.meta().tablet_id != tid
+                    || reader.meta().scope_id != l1_meta.scope_id
+                {
+                    return Err(ContractError::CorruptFormat(
+                        "L1 on-disk header mismatches HWTBMAN1",
+                    ));
+                }
+                if l1_meta.max_origin.tablet_seq > entry.fence.committed_seq.0 {
+                    for s in reader.read_all_samples()? {
+                        let seq = TabletSeq(s.origin.tablet_seq);
+                        if seq > entry.fence.committed_seq {
+                            let tr = TimeRange::inclusive(s.timestamp_ms, s.timestamp_ms)?;
+                            uncommitted_seq_bounds
+                                .entry(seq)
+                                .and_modify(|cur| {
+                                    cur.min_ts = cur.min_ts.min(tr.min_ts);
+                                    cur.max_ts = cur.max_ts.max(tr.max_ts);
+                                })
+                                .or_insert(tr);
+                        }
+                    }
+                }
+                l1_parts.insert(l1_meta.part_id, l1_meta);
+            }
+
+            wal_tracker.upsert_tablet_cut(tid, entry.fence.checkpoint_cut_seq)?;
+            tablets.insert(
+                tid,
+                DiskTabletState {
+                    scope_group: entry.scope_group,
+                    fence: entry.fence,
+                    coverage: Arc::new(entry.coverage),
+                    allocator: None,
+                    directory: Arc::new(directory),
+                    dirty_defs: Arc::new(BTreeMap::new()),
+                    track_dirty_defs: catalog_root.is_some(),
+                    retry_ledger: Arc::new(retry_ledger),
+                    staging_samples: StagingRows::new(),
+                    sealed_staging_count: 0,
+                    uncommitted_seq_bounds,
+                    l0_parts: Arc::new(l0_parts),
+                    l1_parts: Arc::new(l1_parts),
+                    staging_has_mismatched_seq: false,
+                },
+            );
+        }
+
+        // Discover and replay shared WAL segments in ascending segment_seq order.
+        let dir_entries = fs
+            .read_dir(&root)
+            .map_err(|e| ContractError::StorageIo(format!("read_dir {}: {e}", root.display())))?;
+        let mut wal_files: Vec<(u64, PathBuf)> = Vec::new();
+        for de in &dir_entries {
+            if let Some(name) = de.path.file_name().and_then(|n| n.to_str()) {
+                if let Some(seg_seq) = parse_wal_segment_filename(name) {
+                    if seg_seq == 0 {
+                        return Err(ContractError::CorruptFormat("WAL segment_seq must be >= 1"));
+                    }
+                    wal_files.push((seg_seq, de.path.clone()));
+                }
+            }
+        }
+        wal_files.sort_unstable_by_key(|&(seq, _)| seq);
+
+        let mut manifest_closed_map: BTreeMap<u64, ClosedWalSegmentMeta> = BTreeMap::new();
+        for closed_meta in &snapshot.closed_wal_segments {
+            if closed_meta.span.segment_seq == 0
+                || closed_meta.span.segment_seq >= snapshot.active_wal_segment_seq
+            {
+                return Err(ContractError::CorruptFormat(
+                    "invalid closed WAL segment_seq in HWTBMAN1",
+                ));
+            }
+            manifest_closed_map.insert(closed_meta.span.segment_seq, closed_meta.clone());
+        }
+
+        let relevant_wals: Vec<(u64, PathBuf)> = wal_files
+            .into_iter()
+            .filter(|&(seq, _)| {
+                seq >= snapshot.active_wal_segment_seq || manifest_closed_map.contains_key(&seq)
+            })
+            .collect();
+
+        // Stage 1 (`S2-STORE-2` & `S1-STORE-3`): pre-scan all relevant segments and strip ONLY an
+        // unreferenced trailing `TornSegmentHeader` segment (from a mid-rotation or initial-open crash)
+        // BEFORE classifying `closed_segments` vs `active_segment_seq`.
+        let mut scanned_valid_wals = Vec::with_capacity(relevant_wals.len());
+        for (idx, (seg_seq, seg_path)) in relevant_wals.iter().enumerate() {
+            let is_raw_last = idx + 1 == relevant_wals.len();
+            match scan_wal_segment(fs.as_ref(), seg_path)? {
+                SegmentScanOutcome::TornSegmentHeader => {
+                    if !is_raw_last {
+                        return Err(ContractError::CorruptFormat(
+                            "non-tail WAL segment has corrupt or truncated header",
+                        ));
+                    }
+                    if *seg_seq > snapshot.active_wal_segment_seq || snapshot.manifest_seq == 0 {
+                        fs.unlink(seg_path).map_err(|e| {
+                            ContractError::StorageIo(format!(
+                                "unlink torn tail WAL {}: {e}",
+                                seg_path.display()
+                            ))
+                        })?;
+                        fs.sync_dir(&root).map_err(|e| {
+                            ContractError::StorageIo(format!(
+                                "sync_dir after unlinking torn tail WAL: {e}"
+                            ))
+                        })?;
+                    } else {
+                        return Err(ContractError::CorruptFormat(
+                            "active WAL segment referenced by HWTBMAN1 has corrupt header",
+                        ));
+                    }
+                }
+                SegmentScanOutcome::Valid {
+                    seg_header,
+                    records,
+                    valid_byte_len,
+                    had_torn_tail,
+                } => {
+                    if seg_header.segment_seq != *seg_seq {
+                        return Err(ContractError::CorruptFormat(
+                            "WAL segment_seq mismatches filename",
+                        ));
+                    }
+                    scanned_valid_wals.push((
+                        *seg_seq,
+                        seg_path.clone(),
+                        seg_header,
+                        records,
+                        valid_byte_len,
+                        had_torn_tail,
+                    ));
+                }
+            }
+        }
+
+        // Stage 2 (`S1-STORE-3`): verify presence and continuity of every referenced and post-manifest segment.
+        for &req_closed_seq in manifest_closed_map.keys() {
+            if !scanned_valid_wals
+                .iter()
+                .any(|(seq, _, _, _, _, _)| *seq == req_closed_seq)
+            {
+                return Err(ContractError::CorruptFormat(
+                    "closed WAL segment referenced by HWTBMAN1 is missing",
+                ));
+            }
+        }
+        if snapshot.manifest_seq > 0
+            && !scanned_valid_wals
+                .iter()
+                .any(|(seq, _, _, _, _, _)| *seq == snapshot.active_wal_segment_seq)
+        {
+            return Err(ContractError::CorruptFormat(
+                "active WAL segment referenced by HWTBMAN1 is missing",
+            ));
+        }
+        {
+            let mut expected_chain_seq = snapshot.active_wal_segment_seq;
+            for (seq, _, _, _, _, _) in scanned_valid_wals
+                .iter()
+                .filter(|(s, _, _, _, _, _)| *s >= snapshot.active_wal_segment_seq)
+            {
+                if *seq != expected_chain_seq {
+                    return Err(ContractError::CorruptFormat(
+                        "missing WAL segment in active rotation chain",
+                    ));
+                }
+                expected_chain_seq = expected_chain_seq
+                    .checked_add(1)
+                    .ok_or(ContractError::CorruptFormat("WAL segment_seq overflow"))?;
+            }
+        }
+
+        let mut closed_segments: Vec<ClosedWalSegmentMeta> = Vec::new();
+        let mut active_segment_seq = snapshot.active_wal_segment_seq;
+        let mut active_tablet_max_seq: BTreeMap<TabletId, TabletSeq> = BTreeMap::new();
+        let mut active_max_node_lsn: u64 = 0;
+        let mut max_seen_lsn = snapshot.manifest_node_lsn;
+        let mut prev_chain_end_lsn: Option<u64> = None;
+        let mut checked_pre_manifest_bounds = false;
+        let mut pending_tail_heal: Option<(PathBuf, u64)> = None;
+
+        let valid_wal_count = scanned_valid_wals.len();
+        for (idx, (seg_seq, seg_path, seg_header, records, valid_byte_len, had_torn_tail)) in
+            scanned_valid_wals.into_iter().enumerate()
+        {
+            let is_last = idx + 1 == valid_wal_count;
+            if !is_last && had_torn_tail {
+                return Err(ContractError::CorruptFormat(
+                    "corrupt or truncated frame in closed non-tail WAL segment",
+                ));
+            }
+            if !is_last && records.is_empty() {
+                return Err(ContractError::CorruptFormat(
+                    "closed non-tail WAL segment is unexpectedly empty",
+                ));
+            }
+
+            let seg_end_lsn = records
+                .last()
+                .map_or(seg_header.first_node_lsn.saturating_sub(1), |r| r.node_lsn);
+
+            if seg_seq < snapshot.active_wal_segment_seq {
+                let meta =
+                    manifest_closed_map
+                        .get(&seg_seq)
+                        .ok_or(ContractError::CorruptFormat(
+                            "unexpected unreferenced closed WAL segment",
+                        ))?;
+                if seg_end_lsn != meta.max_node_lsn {
+                    return Err(ContractError::CorruptFormat(
+                        "closed WAL segment max_node_lsn mismatches HWTBMAN1",
+                    ));
+                }
+            } else if seg_seq == snapshot.active_wal_segment_seq {
+                if snapshot.manifest_seq == 0 {
+                    if seg_header.first_node_lsn != 1 {
+                        return Err(ContractError::CorruptFormat(
+                            "initial WAL segment first_node_lsn must be 1",
+                        ));
+                    }
+                } else if seg_header.first_node_lsn == 0
+                    || seg_header.first_node_lsn > snapshot.manifest_node_lsn.saturating_add(1)
+                {
+                    return Err(ContractError::CorruptFormat(
+                        "active WAL segment first_node_lsn exceeds manifest_node_lsn + 1",
+                    ));
+                }
+                prev_chain_end_lsn = Some(seg_end_lsn);
+            } else {
+                let prev_end = prev_chain_end_lsn.ok_or(ContractError::CorruptFormat(
+                    "missing predecessor in WAL rotation chain",
+                ))?;
+                if seg_header.first_node_lsn != prev_end.saturating_add(1) {
+                    return Err(ContractError::CorruptFormat(
+                        "node_lsn gap across rotated WAL segments",
+                    ));
+                }
+                prev_chain_end_lsn = Some(seg_end_lsn);
+            }
+
+            if is_last {
+                if seg_end_lsn < snapshot.manifest_node_lsn {
+                    return Err(ContractError::CorruptFormat(
+                        "WAL corrupted or truncated at or below manifest_node_lsn",
+                    ));
+                }
+                if had_torn_tail {
+                    pending_tail_heal = Some((seg_path, valid_byte_len));
+                }
+            }
+
+            let mut seg_max_by_tablet: BTreeMap<TabletId, TabletSeq> = BTreeMap::new();
+            if let Some(manifest_meta) = manifest_closed_map.get(&seg_seq) {
+                seg_max_by_tablet = manifest_meta.span.per_tablet_max_seq.clone();
+            }
+
+            for rec in &records {
+                max_seen_lsn = max_seen_lsn.max(rec.node_lsn);
+                if rec.node_lsn > snapshot.manifest_node_lsn && !checked_pre_manifest_bounds {
+                    for (&tid, &(manifest_cut, manifest_durable)) in &manifest_bounds {
+                        if manifest_durable > manifest_cut
+                            && expected_wal_seq.get(&tid).copied().unwrap_or(0)
+                                <= manifest_durable.0
+                        {
+                            return Err(ContractError::CorruptFormat(
+                                "WAL missing uncheckpointed durable_seq promised by HWTBMAN1",
+                            ));
+                        }
+                    }
+                    checked_pre_manifest_bounds = true;
+                }
+
+                let tid = rec.header.tablet_id;
+                let seq = rec.header.tablet_seq;
+                if seq.0 > 0 {
+                    let e = seg_max_by_tablet
+                        .entry(rec.header.tablet_seq_key())
+                        .or_insert(TabletSeq::ZERO);
+                    if seq > *e {
+                        *e = seq;
+                    }
+
+                    if let Some(&(manifest_cut, manifest_durable)) = manifest_bounds.get(&tid) {
+                        if rec.node_lsn <= snapshot.manifest_node_lsn {
+                            if seq > manifest_cut && seq <= manifest_durable {
+                                let expected_ep = tablets
+                                    .get(&tid)
+                                    .and_then(|st| st.fence.lineage.epoch_of(seq));
+                                let origin_ep = match &rec.payload {
+                                    WalRecordPayload::PrimaryWrite { samples, .. }
+                                    | WalRecordPayload::SecondaryReplicate { samples, .. } => {
+                                        samples
+                                            .first()
+                                            .map_or(rec.header.epoch, |s| Epoch(s.origin.epoch))
+                                    }
+                                    _ => rec.header.epoch,
+                                };
+                                if expected_ep.is_none_or(|ep| ep == origin_ep) {
+                                    let exp = expected_wal_seq.get_mut(&tid).ok_or(
+                                        ContractError::CorruptFormat("missing expected_wal_seq"),
+                                    )?;
+                                    if seq.0 != *exp {
+                                        return Err(ContractError::CorruptFormat(
+                                            "WAL tablet_seq gap after checkpoint_cut_seq",
+                                        ));
+                                    }
+                                    *exp = seq.0.checked_add(1).ok_or(
+                                        ContractError::CorruptFormat("WAL tablet_seq overflow"),
+                                    )?;
+                                }
+                            }
+                        } else {
+                            let exp = expected_wal_seq
+                                .get_mut(&tid)
+                                .ok_or(ContractError::CorruptFormat("missing expected_wal_seq"))?;
+                            if seq.0 != *exp {
+                                return Err(ContractError::CorruptFormat(
+                                    "WAL tablet_seq gap or regression after HWTBMAN1",
+                                ));
+                            }
+                            *exp = seq
+                                .0
+                                .checked_add(1)
+                                .ok_or(ContractError::CorruptFormat("WAL tablet_seq overflow"))?;
+                        }
+                    }
+                }
+
+                Self::replay_wal_record(&mut tablets, rec, snapshot.manifest_node_lsn, reopen_now)?;
+            }
+
+            if is_last {
+                active_segment_seq = seg_seq;
+                active_tablet_max_seq = seg_max_by_tablet;
+                active_max_node_lsn = records.last().map_or(0, |r| r.node_lsn);
+            } else {
+                closed_segments.push(ClosedWalSegmentMeta {
+                    span: WalSegmentSpan {
+                        segment_seq: seg_seq,
+                        per_tablet_max_seq: seg_max_by_tablet,
+                    },
+                    max_node_lsn: seg_end_lsn,
+                });
+            }
+        }
+
+        if !checked_pre_manifest_bounds {
+            for (&tid, &(manifest_cut, manifest_durable)) in &manifest_bounds {
+                if manifest_durable > manifest_cut
+                    && expected_wal_seq.get(&tid).copied().unwrap_or(0) <= manifest_durable.0
+                {
+                    return Err(ContractError::CorruptFormat(
+                        "WAL missing uncheckpointed durable_seq promised by HWTBMAN1",
+                    ));
+                }
+            }
+        }
+
+        // Only heal an unconfirmed post-manifest tail frame AFTER all Fail-Closed validations pass.
+        if let Some((heal_path, valid_byte_len)) = pending_tail_heal {
+            let f = fs
+                .open(&heal_path, Open::RW)
+                .map_err(|e| ContractError::StorageIo(format!("open WAL to heal tail: {e}")))?;
+            f.set_len(valid_byte_len)
+                .map_err(|e| ContractError::StorageIo(format!("set_len WAL torn tail: {e}")))?;
+            f.sync_all()
+                .map_err(|e| ContractError::StorageIo(format!("sync_all healed WAL: {e}")))?;
+        }
+
+        // Seed PrimarySeriesAllocator for all recovered Primary tablets.
+        for (&tid, state) in &mut tablets {
+            wal_tracker.upsert_tablet_cut(tid, state.fence.checkpoint_cut_seq)?;
+            if state.fence.role == TabletRole::Primary {
+                let mut alloc = PrimarySeriesAllocator::from_max_local_ids(
+                    tid,
+                    state.fence.slot_range,
+                    &state.fence.max_local_by_slot,
+                )?;
+                for def in state.directory.all_defs() {
+                    alloc.restore_existing(def)?;
+                }
+                state.allocator = Some(Arc::new(alloc));
+            } else {
+                state.allocator = None;
+            }
+        }
+
+        // Stage 3 (`S2-STORE-1`): NEVER reclaim any segment with `max_node_lsn > snapshot.manifest_node_lsn`
+        // or any segment still referenced by the on-disk `HWTBMAN1` BEFORE a new `MANIFEST` is atomically
+        // published on disk!
+        closed_segments.retain(|seg| {
+            seg.span.segment_seq != active_segment_seq
+                && (seg.span.segment_seq >= snapshot.active_wal_segment_seq
+                    || manifest_closed_map.contains_key(&seg.span.segment_seq)
+                    || seg.max_node_lsn > snapshot.manifest_node_lsn
+                    || !wal_tracker.can_reclaim_closed_segment(&seg.span))
+        });
+
+        let next_node_lsn = max_seen_lsn.saturating_add(1).max(1);
+        let wal = SharedWalWriter::open_recovered(
+            fs.as_ref(),
+            root.clone(),
+            config.max_wal_segment_bytes,
+            active_segment_seq,
+            next_node_lsn,
+            active_tablet_max_seq,
+            active_max_node_lsn,
+            closed_segments,
+        )?;
+
+        // Reclaim any orphan `.tmp`, unreferenced `.part`, or already-superseded `wal-*.log` files.
+        Self::cleanup_orphan_files(fs.as_ref(), &root, &tablets, &wal, catalog_root.as_deref())?;
+
+        let next_reserved_node_lsn = wal.next_node_lsn();
+        let published_node_lsn = wal.last_durable_node_lsn();
+        let published_active_segment_seq = wal.active_segment_seq();
+        let published_closed_segments = wal.closed_segments().to_vec();
+
+        let fences = Arc::new(TabletFenceSnapshot::from_tablets(&tablets));
+        Ok(Self {
+            fs,
+            root,
+            clock,
+            config,
+            tablets,
+            fences,
+            wal: Arc::new(WalIo::new(wal)),
+            next_reserved_node_lsn,
+            published_node_lsn,
+            published_active_segment_seq,
+            published_closed_segments,
+            reclaimed_closed_segments: BTreeSet::new(),
+            inflight_wal_flushes: 0,
+            pending_wal_queue: VecDeque::new(),
+            pending_tablets: BTreeMap::new(),
+            wal_tracker,
+            tier_classifier,
+            manifest_seq: snapshot.manifest_seq,
+            next_part_id: snapshot.next_part_id.max(1),
+            total_wal_syncs: 0,
+            poisoned: false,
+            poisoned_flag: Arc::new(AtomicBool::new(false)),
+            online_maintenance: false,
+            catalog_v2_enabled: catalog_root.is_some(),
+            catalog_root,
+        })
+    }
+
+    fn replay_wal_record(
+        tablets: &mut BTreeMap<TabletId, DiskTabletState>,
+        rec: &DecodedWalRecord,
+        manifest_node_lsn: u64,
+        reopen_now: MonoMillis,
+    ) -> Result<()> {
+        let tid = rec.header.tablet_id;
+        let Some(state) = tablets.get_mut(&tid) else {
+            return Ok(());
+        };
+
+        if rec.node_lsn <= manifest_node_lsn {
+            // Metadata already incorporated into HWTBMAN1; restore uncheckpointed staging samples only.
+            match &rec.payload {
+                WalRecordPayload::PrimaryWrite { samples, .. }
+                | WalRecordPayload::SecondaryReplicate { samples, .. } => {
+                    let seq = rec.header.tablet_seq;
+                    if seq > state.fence.checkpoint_cut_seq && seq <= state.fence.durable_seq {
+                        let expected_ep = state.fence.lineage.epoch_of(seq);
+                        let origin_ep = samples
+                            .first()
+                            .map_or(rec.header.epoch, |s| Epoch(s.origin.epoch));
+                        if expected_ep.is_none_or(|ep| ep == origin_ep) {
+                            state.append_staging_samples(rec.header.scope_id, seq, samples)?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+
+        // `rec.node_lsn > manifest_node_lsn`: replay full state transition!
+        match &rec.payload {
+            WalRecordPayload::PrimaryWrite {
+                recorded_at,
+                sub_batch_id,
+                payload_sha256,
+                series_defs,
+                samples,
+            } => {
+                let seq = rec.header.tablet_seq;
+                if seq <= state.fence.durable_seq {
+                    return Ok(());
+                }
+                let mut slot_updates = Vec::new();
+                for def in series_defs {
+                    state.apply_durable_definition(def, rec.node_lsn)?;
+                    slot_updates.push((def.series_id.slot(), def.series_id.local()));
+                }
+                state
+                    .fence
+                    .record_durable_write(rec.header.epoch, seq, &slot_updates)?;
+                let receipt = SubBatchReceipt {
+                    epoch: rec.header.epoch,
+                    tablet_seq: seq,
+                };
+                let eff_recorded = if reopen_now.0 >= recorded_at.0 {
+                    *recorded_at
+                } else {
+                    reopen_now
+                };
+                Arc::make_mut(&mut state.retry_ledger).install_entries(
+                    &[hourwing_tablet_contract::retry_ledger::RetryLedgerEntry {
+                        key: RetryLedgerKey::new(rec.header.scope_id, *sub_batch_id),
+                        payload_sha256: *payload_sha256,
+                        receipt,
+                        recorded_at: eff_recorded,
+                    }],
+                    reopen_now,
+                )?;
+                state.append_staging_samples(rec.header.scope_id, seq, samples)?;
+            }
+            WalRecordPayload::SecondaryReplicate {
+                recorded_at,
+                sub_batch_id,
+                payload_sha256,
+                piggybacked_committed_seq,
+                inline_series_defs,
+                samples,
+            } => {
+                let seq = rec.header.tablet_seq;
+                if seq > state.fence.durable_seq {
+                    let mut slot_updates = Vec::new();
+                    for def in inline_series_defs {
+                        state.apply_durable_definition(def, rec.node_lsn)?;
+                        slot_updates.push((def.series_id.slot(), def.series_id.local()));
+                    }
+                    // A replica frame can omit definitions already covered by the durable prefix.
+                    // Verify that the selected manifest and preceding WAL actually supplied them.
+                    for sample in samples {
+                        state
+                            .directory
+                            .verify_known_series(rec.header.scope_id, sample.series_id)?;
+                    }
+                    let origin_epoch = samples
+                        .first()
+                        .map_or(rec.header.epoch, |s| Epoch(s.origin.epoch));
+                    state.fence.record_durable_write_with_origin_epoch(
+                        rec.header.epoch,
+                        origin_epoch,
+                        seq,
+                        &slot_updates,
+                    )?;
+                    let eff_recorded = if reopen_now.0 >= recorded_at.0 {
+                        *recorded_at
+                    } else {
+                        reopen_now
+                    };
+                    Arc::make_mut(&mut state.retry_ledger).install_entries(
+                        &[hourwing_tablet_contract::retry_ledger::RetryLedgerEntry {
+                            key: RetryLedgerKey::new(rec.header.scope_id, *sub_batch_id),
+                            payload_sha256: *payload_sha256,
+                            receipt: SubBatchReceipt {
+                                epoch: origin_epoch,
+                                tablet_seq: seq,
+                            },
+                            recorded_at: eff_recorded,
+                        }],
+                        reopen_now,
+                    )?;
+                    state.append_staging_samples(rec.header.scope_id, seq, samples)?;
+                }
+                let prev_committed = state.fence.committed_seq;
+                let vis = state
+                    .fence
+                    .advance_committed_seq(*piggybacked_committed_seq);
+                state.sync_committed_coverage(prev_committed, vis)?;
+            }
+            WalRecordPayload::Fence { min_epoch } => {
+                state.fence.fence_tablet(*min_epoch)?;
+            }
+            WalRecordPayload::AdvanceCommitted { committed_seq } => {
+                let prev = state.fence.committed_seq;
+                let next = state.fence.advance_committed_seq(*committed_seq);
+                state.sync_committed_coverage(prev, next)?;
+            }
+            WalRecordPayload::MarkRetainedSource {
+                min_epoch,
+                donor_clamp,
+            } => {
+                let prev = state.fence.committed_seq;
+                state.fence.mark_retained_source(*min_epoch, *donor_clamp)?;
+                let target_seq = donor_clamp.map_or(state.fence.durable_seq, |c| c.committed_seq);
+                if target_seq > prev {
+                    let vis = state.fence.advance_committed_seq(target_seq);
+                    state.sync_committed_coverage(prev, vis)?;
+                }
+            }
+            WalRecordPayload::PromoteLearnerToSecondary { epoch } => {
+                state.fence.promote_learner_to_secondary(*epoch)?;
+                Arc::make_mut(&mut state.coverage).advance_epoch(*epoch)?;
+            }
+            WalRecordPayload::PromoteToPrimary { new_epoch } => {
+                let prev = state.fence.committed_seq;
+                let _ = state.fence.promote_to_primary(*new_epoch)?;
+                Arc::make_mut(&mut state.coverage).advance_epoch(*new_epoch)?;
+                state.sync_committed_coverage(prev, state.fence.committed_seq)?;
+            }
+            WalRecordPayload::AdvanceIncumbentEpoch { new_epoch } => {
+                state.fence.advance_incumbent_epoch(*new_epoch)?;
+                Arc::make_mut(&mut state.coverage).advance_epoch(*new_epoch)?;
+            }
+            WalRecordPayload::InstallPortableRetryLedger { entries, .. } => {
+                Arc::make_mut(&mut state.retry_ledger)
+                    .install_portable_entries(entries, reopen_now)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn cleanup_orphan_files(
+        fs: &F,
+        root: &Path,
+        tablets: &BTreeMap<TabletId, DiskTabletState>,
+        wal: &SharedWalWriter<F>,
+        catalog: Option<&CatalogRoot>,
+    ) -> Result<()> {
+        let mut live_names: BTreeSet<String> = BTreeSet::new();
+        live_names.insert(crate::manifest::MANIFEST_FILENAME.to_string());
+        live_names.insert(wal_segment_filename(wal.active_segment_seq()));
+        for seg in wal.closed_segments() {
+            live_names.insert(wal_segment_filename(seg.span.segment_seq));
+        }
+        for t in tablets.values() {
+            for &id in t.l0_parts.keys() {
+                live_names.insert(l0_part_filename(id));
+            }
+            for &id in t.l1_parts.keys() {
+                live_names.insert(l1_part_filename(id));
+            }
+        }
+
+        if let Some(catalog) = catalog {
+            catalog.visit_live_files(fs, root, |path| {
+                let name = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .ok_or(ContractError::CorruptFormat("invalid catalog file name"))?;
+                live_names.insert(name.to_owned());
+                Ok(())
+            })?;
+        }
+        let entries = fs
+            .read_dir(root)
+            .map_err(|e| ContractError::StorageIo(format!("read_dir cleanup: {e}")))?;
+        let mut removed_any = false;
+        for entry in entries {
+            let Some(name) = entry.path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let is_managed = name.ends_with(".tmp")
+                || is_catalog_file_name(name)
+                || (name.starts_with("l0-") && name.ends_with(".part"))
+                || (name.starts_with("l1-") && name.ends_with(".part"))
+                || (name.starts_with("wal-") && name.ends_with(".log"));
+            if is_managed && !live_names.contains(name) {
+                fs.unlink(&entry.path).map_err(|e| {
+                    ContractError::StorageIo(format!("unlink orphan {}: {e}", entry.path.display()))
+                })?;
+                removed_any = true;
+            }
+        }
+        if removed_any {
+            fs.sync_dir(root)
+                .map_err(|e| ContractError::StorageIo(format!("sync_dir orphan cleanup: {e}")))?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn check_not_poisoned(&self) -> Result<()> {
+        if self.poisoned {
+            Err(ContractError::StorageIo(
+                "storage session is fail-stop poisoned after prior I/O or sync failure".to_string(),
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn check_exclusive_storage(&self) -> Result<()> {
+        self.check_not_poisoned()?;
+        if self.online_maintenance {
+            return Err(ContractError::InvalidArgument(
+                "online maintenance in progress",
+            ));
+        }
+        if !self.pending_wal_queue.is_empty() {
+            return Err(ContractError::StorageIo(
+                "in-flight WAL flush active; retry exclusive storage operation".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn set_poisoned(&mut self) {
+        self.poisoned = true;
+        self.poisoned_flag.store(true, Ordering::Release);
+    }
+
+    fn sync_published_wal_meta(&mut self, meta: &WalFlushMeta) {
+        let advanced_lsn = meta.flushed_lsn > self.published_node_lsn;
+        if advanced_lsn {
+            self.published_node_lsn = meta.flushed_lsn;
+        }
+        if meta.active_segment_seq > self.published_active_segment_seq
+            || (meta.active_segment_seq == self.published_active_segment_seq && advanced_lsn)
+        {
+            self.published_active_segment_seq = meta.active_segment_seq;
+            let active = self.published_active_segment_seq;
+            let reclaimed = &self.reclaimed_closed_segments;
+            self.published_closed_segments = meta
+                .closed_segments
+                .iter()
+                .filter(|seg| {
+                    seg.span.segment_seq == active || !reclaimed.contains(&seg.span.segment_seq)
+                })
+                .cloned()
+                .collect();
+        }
+    }
+
+    pub(super) fn commit_reclaimed_closed_segments(&mut self, reclaimed_seqs: &[u64]) {
+        if reclaimed_seqs.is_empty() {
+            return;
+        }
+        let active = self.published_active_segment_seq;
+        self.published_closed_segments.retain(|seg| {
+            seg.span.segment_seq == active || !reclaimed_seqs.contains(&seg.span.segment_seq)
+        });
+        if self.inflight_wal_flushes > 0 || !self.pending_wal_queue.is_empty() {
+            self.reclaimed_closed_segments
+                .extend(reclaimed_seqs.iter().copied());
+        }
+        self.wal.mark_reclaimed_closed_segments(reclaimed_seqs);
+    }
+
+    /// Publishes all staged WAL batches whose `end_lsn <= meta.flushed_lsn` into `self.tablets`
+    /// in strict ascending LSN order while preserving any concurrent `OnlineMaintenance` updates
+    /// (`checkpoint_cut_seq`, `l0_parts`, `l1_parts`, prefix-trimmed `staging_samples` / `dirty_defs`).
+    pub fn publish_wal_up_to(&mut self, meta: &WalFlushMeta) {
+        self.inflight_wal_flushes = self.inflight_wal_flushes.saturating_sub(1);
+        if self.poisoned {
+            self.pending_wal_queue.clear();
+            self.pending_tablets.clear();
+            self.reclaimed_closed_segments.clear();
+            return;
+        }
+        let mut touched = BTreeSet::new();
+        while self
+            .pending_wal_queue
+            .front()
+            .is_some_and(|batch| batch.end_lsn <= meta.flushed_lsn)
+        {
+            let Some(batch) = self.pending_wal_queue.pop_front() else {
+                break;
+            };
+            if batch.count_as_sync {
+                self.total_wal_syncs += 1;
+            }
+            for (tid, delta) in batch.deltas {
+                if let Some(live) = self.tablets.get_mut(&tid) {
+                    let saved_cut = live.fence.checkpoint_cut_seq;
+                    live.fence = delta.fence;
+                    if saved_cut > live.fence.checkpoint_cut_seq {
+                        live.fence.checkpoint_cut_seq = saved_cut;
+                    }
+                    live.coverage = delta.coverage;
+                    live.allocator = delta.allocator;
+                    live.directory = delta.directory;
+                    live.retry_ledger = delta.retry_ledger;
+                    live.uncommitted_seq_bounds = delta.uncommitted_seq_bounds;
+                    live.staging_has_mismatched_seq |= delta.staging_has_mismatched_seq;
+                    if !delta.appended_staging.is_empty() {
+                        live.staging_samples.append(delta.appended_staging);
+                    }
+                    if live.track_dirty_defs && !delta.added_dirty_defs.is_empty() {
+                        let dirty = Arc::make_mut(&mut live.dirty_defs);
+                        for (sid, lsn) in delta.added_dirty_defs {
+                            dirty.insert(sid, lsn);
+                        }
+                    }
+                    self.fences.sync_tablet(live.scope_group, &live.fence);
+                    touched.insert(tid);
+                }
+            }
+        }
+        self.sync_published_wal_meta(meta);
+        if self.inflight_wal_flushes == 0 && self.pending_wal_queue.is_empty() {
+            self.reclaimed_closed_segments.clear();
+        }
+        let published = self.published_node_lsn;
+        self.pending_tablets
+            .retain(|_, (last_lsn, _)| *last_lsn > published);
+        for tid in touched {
+            if !self.pending_tablets.contains_key(&tid) {
+                if let Some(live) = self.tablets.get_mut(&tid) {
+                    live.flush_fast_indexes();
+                }
+            }
+        }
+    }
+
+    /// Fail-stop poisons the pool and drops all unpublished staged WAL state after any WAL I/O failure.
+    pub fn poison_on_wal_error(&mut self) {
+        self.set_poisoned();
+        self.inflight_wal_flushes = 0;
+        self.pending_wal_queue.clear();
+        self.pending_tablets.clear();
+        self.reclaimed_closed_segments.clear();
+    }
+
+    #[inline]
+    fn pending_or_live_tablet(&self, tid: TabletId) -> Option<&DiskTabletState> {
+        self.pending_tablets
+            .get(&tid)
+            .map(|(_, state)| state)
+            .or_else(|| self.tablets.get(&tid))
+    }
+
+    fn record_pending_batch(
+        &mut self,
+        end_lsn: u64,
+        staged_tablets: BTreeMap<TabletId, (DiskTabletState, usize)>,
+        mut staged_dirty: BTreeMap<TabletId, Vec<(SeriesId, u64)>>,
+        count_as_sync: bool,
+    ) {
+        let mut deltas = BTreeMap::new();
+        for (tid, (staged, base_staging_len)) in staged_tablets {
+            let appended_staging = if staged.staging_samples.len() > base_staging_len {
+                let mut copy = staged.staging_samples.clone();
+                copy.split_off(base_staging_len)
+            } else {
+                StagingRows::new()
+            };
+            let added_dirty_defs = staged_dirty.remove(&tid).unwrap_or_default();
+            deltas.insert(
+                tid,
+                PendingTabletDelta {
+                    fence: staged.fence.clone(),
+                    coverage: Arc::clone(&staged.coverage),
+                    allocator: staged.allocator.clone(),
+                    directory: Arc::clone(&staged.directory),
+                    retry_ledger: Arc::clone(&staged.retry_ledger),
+                    uncommitted_seq_bounds: staged.uncommitted_seq_bounds.clone(),
+                    staging_has_mismatched_seq: staged.staging_has_mismatched_seq,
+                    appended_staging,
+                    added_dirty_defs,
+                },
+            );
+            self.pending_tablets.insert(tid, (end_lsn, staged));
+        }
+        self.pending_wal_queue.push_back(PendingWalBatch {
+            end_lsn,
+            deltas,
+            count_as_sync,
+        });
+        self.next_reserved_node_lsn = end_lsn.saturating_add(1);
+    }
+
+    fn manifest_tablet_entries(
+        tablets: &BTreeMap<TabletId, DiskTabletState>,
+        now: MonoMillis,
+        inline_definitions: bool,
+    ) -> Vec<TabletManifestEntry> {
+        tablets
+            .values()
+            .map(|state| TabletManifestEntry {
+                scope_group: state.scope_group,
+                fence: state.fence.clone(),
+                coverage: state.coverage.as_ref().clone(),
+                series_defs: if inline_definitions {
+                    state.directory.all_defs().collect()
+                } else {
+                    Vec::new()
+                },
+                retry_ledger_entries: snapshot_retry_ledger(&state.retry_ledger, now),
+                l0_parts: state.l0_parts.values().cloned().collect(),
+                l1_parts: state.l1_parts.values().cloned().collect(),
+            })
+            .collect()
+    }
+
+    fn publish_manifest_with_files(
+        &mut self,
+        mut staged_tablets: BTreeMap<TabletId, DiskTabletState>,
+        staged_tracker_override: Option<NodeWalCheckpointTracker>,
+        staged_next_part_id: u64,
+        new_outputs: &[PathBuf],
+        obsolete_files: &[PathBuf],
+        changed_tablet: Option<TabletId>,
+    ) -> Result<()> {
+        let tracker = staged_tracker_override
+            .as_ref()
+            .unwrap_or(&self.wal_tracker);
+        let next_manifest_seq = self.manifest_seq.saturating_add(1);
+        let target_manifest_lsn = self.published_node_lsn;
+        let (active_seg_seq, reclaimable_wal_seqs, wal_obsolete_paths, remaining_closed) = {
+            let writer = self.wal.lock_writer();
+            let active = writer.active_segment_seq();
+            let reclaimable = writer.reclaimable_closed_segment_seqs(tracker, target_manifest_lsn);
+            let obsolete = writer.closed_segment_paths_for(&reclaimable);
+            let remaining: Vec<ClosedWalSegmentMeta> = writer
+                .closed_segments()
+                .iter()
+                .filter(|seg| {
+                    seg.span.segment_seq != active && !reclaimable.contains(&seg.span.segment_seq)
+                })
+                .cloned()
+                .collect();
+            (active, reclaimable, obsolete, remaining)
+        };
+
+        let mut all_obsolete = Vec::with_capacity(obsolete_files.len() + wal_obsolete_paths.len());
+        all_obsolete.extend_from_slice(obsolete_files);
+        all_obsolete.extend(wal_obsolete_paths);
+
+        let now = self.clock.now_millis();
+        let snapshot = NodeManifestSnapshot {
+            manifest_seq: next_manifest_seq,
+            manifest_node_lsn: target_manifest_lsn,
+            next_part_id: staged_next_part_id,
+            active_wal_segment_seq: active_seg_seq,
+            saved_at_millis: now.0,
+            closed_wal_segments: remaining_closed.clone(),
+            tablets: Self::manifest_tablet_entries(&staged_tablets, now, !self.catalog_v2_enabled),
+        };
+        let publish = if self.catalog_v2_enabled {
+            let cut = catalog::CatalogCut::capture(
+                self.catalog_root.clone(),
+                &staged_tablets,
+                changed_tablet,
+            );
+            cut.publish(
+                self.fs.as_ref(),
+                &self.root,
+                &snapshot,
+                new_outputs,
+                self.config.zstd_level,
+            )
+            .map(|publication| {
+                cut.acknowledge(&mut staged_tablets, target_manifest_lsn);
+                Some(publication)
+            })
+        } else {
+            publish_manifest_ordered(
+                self.fs.as_ref(),
+                &self.root,
+                &snapshot,
+                new_outputs,
+                &all_obsolete,
+                self.config.zstd_level,
+            )
+            .map(|()| {
+                for tablet in staged_tablets.values_mut() {
+                    tablet.dirty_defs = Arc::new(BTreeMap::new());
+                }
+                None
+            })
+        };
+        let publication = publish.inspect_err(|_| self.set_poisoned())?;
+        if let Some(publication) = &publication {
+            self.catalog_root = Some(Arc::new(publication.catalog.clone()));
+        }
+        self.tablets = staged_tablets;
+        self.fences.replace_all(&self.tablets);
+        if let Some(tracker) = staged_tracker_override {
+            self.wal_tracker = tracker;
+        }
+        {
+            let mut writer = self.wal.lock_writer();
+            writer.commit_reclaimed_closed_segments(&reclaimable_wal_seqs);
+        }
+        self.commit_reclaimed_closed_segments(&reclaimable_wal_seqs);
+        self.published_active_segment_seq = active_seg_seq;
+        self.published_closed_segments = remaining_closed;
+        self.manifest_seq = next_manifest_seq;
+        self.next_part_id = staged_next_part_id;
+        if let Some(publication) = publication {
+            let cleanup =
+                catalog::remove_obsolete_catalog_files(&publication, self.fs.as_ref(), &self.root)
+                    .and_then(|()| {
+                        remove_obsolete_files(self.fs.as_ref(), &self.root, &all_obsolete)
+                            .map(|_| ())
+                    });
+            cleanup.inspect_err(|_| self.set_poisoned())?;
+        }
+        Ok(())
+    }
+
+    fn append_wal_or_poison(
+        &mut self,
+        records: &[(TabletId, Epoch, TabletSeq, ScopeId, WalRecordPayload)],
+    ) -> Result<()> {
+        if !self.pending_wal_queue.is_empty() {
+            return Err(ContractError::StorageIo(
+                "in-flight WAL flush active; retry synchronous WAL operation".to_string(),
+            ));
+        }
+        let meta = match self
+            .wal
+            .append_batch_durable_sync(self.fs.as_ref(), records)
+        {
+            Ok(meta) => meta,
+            Err(e) => {
+                self.poison_on_wal_error();
+                return Err(e);
+            }
+        };
+        self.next_reserved_node_lsn = meta.flushed_lsn.saturating_add(1);
+        self.sync_published_wal_meta(&meta);
+        self.total_wal_syncs += 1;
+        Ok(())
+    }
+
+    /// Phase 1 (under pool lock) of split `advance_committed_batch`. Returns `PreparedCommitAdvance`
+    /// whose WAL `write_all_at` + `sync_data` executes completely outside the pool lock.
+    pub fn prepare_advance_committed_batch(
+        &mut self,
+        advances: &[(TabletId, Epoch, TabletSeq)],
+    ) -> Result<PreparedCommitAdvance<F>> {
+        self.check_not_poisoned()?;
+        let mut staged_tablets: BTreeMap<TabletId, (DiskTabletState, usize)> = BTreeMap::new();
+        let mut records = Vec::new();
+        for &(tablet_id, epoch, committed_seq) in advances {
+            let entry = match staged_tablets.entry(tablet_id) {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    let base = self
+                        .pending_or_live_tablet(tablet_id)
+                        .ok_or(ContractError::UnknownTablet(tablet_id))?;
+                    let base_len = base.staging_samples.len();
+                    v.insert((base.clone(), base_len))
+                }
+            };
+            let staged = &mut entry.0;
+            staged.fence.check_epoch(epoch)?;
+            let previous = staged.fence.committed_seq;
+            let next = staged.fence.advance_committed_seq(committed_seq);
+            if next == previous {
+                continue;
+            }
+            staged.sync_committed_coverage(previous, next)?;
+            records.push((
+                tablet_id,
+                epoch,
+                TabletSeq::ZERO,
+                ScopeId::DEFAULT,
+                WalRecordPayload::AdvanceCommitted {
+                    committed_seq: next,
+                },
+            ));
+        }
+
+        if records.is_empty() {
+            return Ok(PreparedCommitAdvance::Noop);
+        }
+        let start_lsn = self.next_reserved_node_lsn;
+        let end_lsn = start_lsn
+            .checked_add(records.len() as u64 - 1)
+            .ok_or(ContractError::InvalidArgument("node_lsn overflow"))?;
+        self.record_pending_batch(end_lsn, staged_tablets, BTreeMap::new(), false);
+        self.inflight_wal_flushes += 1;
+        Ok(PreparedCommitAdvance::Pending(PreparedWalFlush::new(
+            Arc::clone(&self.fs),
+            Arc::clone(&self.wal),
+            start_lsn,
+            end_lsn,
+            records,
+        )))
+    }
+
+    /// Persists commit advances for one node in a single WAL append. The caller must
+    /// establish the same durability prerequisites as for `advance_committed_seq`.
+    pub fn advance_committed_batch(
+        &mut self,
+        advances: &[(TabletId, Epoch, TabletSeq)],
+    ) -> Result<()> {
+        match self.prepare_advance_committed_batch(advances)? {
+            PreparedCommitAdvance::Noop => Ok(()),
+            PreparedCommitAdvance::Pending(flush) => match flush.flush_durable() {
+                Ok(meta) => {
+                    self.publish_wal_up_to(&meta);
+                    Ok(())
+                }
+                Err(err) => {
+                    self.poison_on_wal_error();
+                    Err(err)
+                }
+            },
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Inspection, Quota-Pruned Window Query, and Adaptive Compaction APIs
+    // -----------------------------------------------------------------------
+
+    /// Selects the segmented catalog for the next publication. Existing V2 stores always use V2.
+    pub fn enable_catalog_v2(&mut self) {
+        self.catalog_v2_enabled = true;
+        for tablet in self.tablets.values_mut() {
+            tablet.track_dirty_defs = true;
+        }
+    }
+
+    #[inline]
+    pub fn fs(&self) -> &Arc<F> {
+        &self.fs
+    }
+
+    #[inline]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    #[inline]
+    pub const fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    /// Returns a lock-free mirror of the fail-stop poison bit for `/metrics` and probes.
+    #[inline]
+    pub fn poisoned_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.poisoned_flag)
+    }
+
+    #[inline]
+    pub const fn total_wal_syncs(&self) -> u64 {
+        self.total_wal_syncs
+    }
+
+    #[inline]
+    pub const fn manifest_seq(&self) -> u64 {
+        self.manifest_seq
+    }
+
+    #[inline]
+    pub const fn wal_tracker(&self) -> &NodeWalCheckpointTracker {
+        &self.wal_tracker
+    }
+
+    #[inline]
+    pub const fn active_wal_segment_seq(&self) -> u64 {
+        self.published_active_segment_seq
+    }
+
+    #[inline]
+    /// Returns the shared lock-free fence and committed-watermark snapshot kept in sync with
+    /// every published state update in this pool.
+    pub fn fence_snapshot(&self) -> Arc<TabletFenceSnapshot> {
+        Arc::clone(&self.fences)
+    }
+
+    pub fn closed_wal_segments(&self) -> &[ClosedWalSegmentMeta] {
+        &self.published_closed_segments
+    }
+
+    /// Samples the durable staging and closed-WAL counts using resident metadata.
+    pub fn maintenance_backlog(&self) -> (u64, u64) {
+        let rows = self
+            .tablets
+            .values()
+            .map(|tablet| tablet.staging_samples.len() as u64)
+            .sum();
+        (rows, self.published_closed_segments.len() as u64)
+    }
+
+    #[inline]
+    pub fn tier_classifier_mut(&mut self) -> &mut ScopeTierClassifier {
+        &mut self.tier_classifier
+    }
+
+    #[inline]
+    pub const fn tier_classifier(&self) -> &ScopeTierClassifier {
+        &self.tier_classifier
+    }
+
+    pub fn observe_scope_window(&mut self, scope_id: ScopeId, active_series: u64) -> ScopeTier {
+        self.tier_classifier.observe_window(scope_id, active_series)
+    }
+
+    pub fn tablet_coverage(&self, tablet_id: TabletId) -> Result<&CoverageManifest> {
+        self.tablets
+            .get(&tablet_id)
+            .map(|t| t.coverage.as_ref())
+            .ok_or(ContractError::UnknownTablet(tablet_id))
+    }
+
+    /// Recognizes an exact retry on the current primary, including a committed receipt
+    /// inherited from an earlier epoch. Current-epoch tails still require a dual-disk commit.
+    pub fn is_durable_retry(
+        &mut self,
+        tablet: TabletId,
+        scope: ScopeId,
+        id: hourwing_tablet_contract::SubBatchId,
+        digest: &[u8; 32],
+        epoch: Epoch,
+    ) -> bool {
+        let now = self.clock.now_millis();
+        let Some(state) = self.tablets.get_mut(&tablet) else {
+            return false;
+        };
+        let fence = &state.fence;
+        if self.poisoned
+            || fence.role != TabletRole::Primary
+            || epoch != fence.installed_epoch
+            || epoch != fence.fenced_epoch
+        {
+            return false;
+        }
+        let Ok(LedgerLookup::DuplicateHit(receipt)) = Arc::make_mut(&mut state.retry_ledger).check(
+            RetryLedgerKey::new(scope, id),
+            digest,
+            now,
+        ) else {
+            return false;
+        };
+        if receipt.epoch == epoch {
+            return receipt.tablet_seq <= fence.durable_seq;
+        }
+        receipt.epoch.is_nonzero()
+            && receipt.epoch < epoch
+            && receipt.tablet_seq != TabletSeq::ZERO
+            && receipt.tablet_seq <= fence.committed_seq
+            && (receipt.tablet_seq <= fence.lineage.base_seq()
+                || fence.lineage.epoch_of(receipt.tablet_seq) == Some(receipt.epoch))
+    }
+
+    /// Recover the exact uncommitted primary prefix from the retained WAL. Reads
+    /// no WAL on a healthy tablet, and never reconstructs writes from a retry's
+    /// request body. Uncommitted sequences are above the checkpoint GC cut.
+    pub fn pending_primary_replication(
+        &self,
+        tablet: TabletId,
+        epoch: Epoch,
+    ) -> Result<Vec<TabletReplicateFrame>> {
+        self.check_not_poisoned()?;
+        let state = self
+            .tablets
+            .get(&tablet)
+            .ok_or(ContractError::UnknownTablet(tablet))?;
+        let fence = &state.fence;
+        fence.check_epoch(epoch)?;
+        if fence.role != TabletRole::Primary || fence.installed_epoch != epoch {
+            return Err(ContractError::RoleMismatch {
+                tablet_id: tablet,
+                expected: "Primary",
+                actual: fence.role.as_str(),
+            });
+        }
+        if fence.durable_seq == fence.committed_seq {
+            return Ok(Vec::new());
+        }
+
+        let wal_guard = self.wal.lock_writer();
+        let segments: Vec<u64> = wal_guard
+            .closed_segments()
+            .iter()
+            .filter(|seg| {
+                seg.span
+                    .per_tablet_max_seq
+                    .get(&tablet)
+                    .is_some_and(|&max| max > fence.committed_seq)
+            })
+            .map(|seg| seg.span.segment_seq)
+            .chain(std::iter::once(wal_guard.active_segment_seq()))
+            .collect();
+        let mut frames = Vec::new();
+        let mut previous = fence.committed_seq;
+        for seq in segments {
+            let path = self.root.join(wal_segment_filename(seq));
+            let SegmentScanOutcome::Valid {
+                records,
+                had_torn_tail: false,
+                ..
+            } = scan_wal_segment(self.fs.as_ref(), &path)?
+            else {
+                return Err(ContractError::CorruptFormat("invalid retained primary WAL"));
+            };
+            for record in records {
+                let h = record.header;
+                if h.tablet_id != tablet || h.tablet_seq <= fence.committed_seq {
+                    continue;
+                }
+                let WalRecordPayload::PrimaryWrite {
+                    sub_batch_id,
+                    payload_sha256,
+                    series_defs,
+                    samples,
+                    ..
+                } = record.payload
+                else {
+                    return Err(ContractError::CorruptFormat(
+                        "non-primary record in pending WAL prefix",
+                    ));
+                };
+                if h.epoch != epoch
+                    || h.tablet_seq != previous.checked_next()?
+                    || h.tablet_seq > fence.durable_seq
+                {
+                    return Err(ContractError::CorruptFormat(
+                        "noncontiguous pending primary WAL",
+                    ));
+                }
+                let ids: BTreeSet<_> = series_defs
+                    .iter()
+                    .map(|def| def.series_id)
+                    .chain(samples.iter().map(|sample| sample.series_id))
+                    .collect();
+                let inline_series_defs = ids
+                    .into_iter()
+                    .map(|id| {
+                        state
+                            .directory
+                            .get(id)
+                            .filter(|def| {
+                                def.scope_id == h.scope_id
+                                    && def.first_origin.tablet_seq <= h.tablet_seq.0
+                            })
+                            .ok_or(ContractError::CorruptFormat(
+                                "definition missing from pending primary WAL",
+                            ))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                previous = h.tablet_seq;
+                frames.push(TabletReplicateFrame {
+                    tablet_id: tablet,
+                    epoch,
+                    scope_id: h.scope_id,
+                    tablet_seq: h.tablet_seq,
+                    sub_batch_id,
+                    payload_sha256,
+                    piggybacked_committed_seq: h.tablet_seq,
+                    inline_series_defs,
+                    samples,
+                });
+            }
+        }
+        if previous != fence.durable_seq {
+            return Err(ContractError::CorruptFormat(
+                "pending primary WAL prefix is incomplete",
+            ));
+        }
+        Ok(frames)
+    }
+
+    pub fn tablet_ids(&self) -> Vec<TabletId> {
+        self.tablets.keys().copied().collect()
+    }
+
+    pub fn tablet_fences(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (ScopeGroupId, &TabletFenceState)> {
+        self.tablets
+            .values()
+            .map(|state| (state.scope_group, &state.fence))
+    }
+
+    pub fn tablet_fence_state(&self, tablet_id: TabletId) -> Result<&TabletFenceState> {
+        self.tablets
+            .get(&tablet_id)
+            .map(|t| &t.fence)
+            .ok_or(ContractError::UnknownTablet(tablet_id))
+    }
+
+    pub fn l0_parts(&self, tablet_id: TabletId) -> Result<Vec<L0PartMeta>> {
+        let t = self
+            .tablets
+            .get(&tablet_id)
+            .ok_or(ContractError::UnknownTablet(tablet_id))?;
+        Ok(t.l0_parts.values().cloned().collect())
+    }
+
+    pub fn l0_part_ids(&self, tablet_id: TabletId) -> Result<Vec<u64>> {
+        let t = self
+            .tablets
+            .get(&tablet_id)
+            .ok_or(ContractError::UnknownTablet(tablet_id))?;
+        Ok(t.l0_parts.keys().copied().collect())
+    }
+
+    pub fn l1_parts(&self, tablet_id: TabletId) -> Result<Vec<SingleScopePartMeta>> {
+        let t = self
+            .tablets
+            .get(&tablet_id)
+            .ok_or(ContractError::UnknownTablet(tablet_id))?;
+        Ok(t.l1_parts.values().cloned().collect())
+    }
+
+    /// Visit recent sample maxima for local primaries, including their durable WAL tails.
+    /// Checkpoint and compaction indexes already contain these maxima. A series can occur
+    /// in several sources, and the caller must merge those entries by tablet and series ID.
+    pub fn visit_primary_series_since(
+        &self,
+        since_ms: i64,
+        mut visit: impl FnMut(TabletId, ScopeId, SeriesId, i64),
+    ) {
+        for (&tablet, state) in &self.tablets {
+            if state.fence.role != TabletRole::Primary {
+                continue;
+            }
+            for (&scope, bounds) in state
+                .l0_parts
+                .values()
+                .flat_map(|part| {
+                    part.sections
+                        .iter()
+                        .filter(|section| section.section_time_range.max_ts >= since_ms)
+                        .map(|section| (&section.scope_id, &section.series_time_bounds))
+                })
+                .chain(
+                    state
+                        .l1_parts
+                        .values()
+                        .filter(|part| part.time_window.max_ts >= since_ms)
+                        .map(|part| (&part.scope_id, &part.series_time_bounds)),
+                )
+            {
+                for bound in bounds
+                    .iter()
+                    .filter(|bound| bound.time_range.max_ts >= since_ms)
+                {
+                    visit(tablet, scope, bound.series_id, bound.time_range.max_ts);
+                }
+            }
+            for (scope, sample) in state.staging_samples.iter() {
+                if sample.timestamp_ms >= since_ms {
+                    visit(tablet, *scope, sample.series_id, sample.timestamp_ms);
+                }
+            }
+        }
+    }
+
+    /// Keep provisional primary allocator changes only if preparation and admission succeed.
+    /// Cloning the allocator handle is constant time, and warm lookups keep its shared roots.
+    pub fn with_series_reservations<T, E>(
+        &mut self,
+        tablet_id: TabletId,
+        prepare: impl FnOnce(&mut Self) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        let previous = self
+            .tablets
+            .get(&tablet_id)
+            .and_then(|state| state.allocator.clone());
+        let result = prepare(self);
+        if result.is_err() {
+            if let Some(state) = self.tablets.get_mut(&tablet_id) {
+                state.allocator = previous;
+            }
+        }
+        result
+    }
+
+    /// Allocates or reuses a primary-assigned `SeriesId` via the active primary's [`PrimarySeriesAllocator`].
+    pub fn allocate_series(
+        &mut self,
+        tablet_id: TabletId,
+        scope_id: ScopeId,
+        slot: SlotId,
+        canonical_labels: Vec<CanonicalLabel>,
+        origin: OriginSeq,
+    ) -> Result<(SeriesDef, bool)> {
+        let state = self
+            .tablets
+            .get_mut(&tablet_id)
+            .ok_or(ContractError::UnknownTablet(tablet_id))?;
+        if state.fence.role != TabletRole::Primary {
+            return Err(ContractError::RoleMismatch {
+                tablet_id,
+                expected: TabletRole::Primary.as_str(),
+                actual: state.fence.role.as_str(),
+            });
+        }
+        let alloc = state
+            .allocator
+            .as_mut()
+            .ok_or(ContractError::RoleMismatch {
+                tablet_id,
+                expected: TabletRole::Primary.as_str(),
+                actual: state.fence.role.as_str(),
+            })?;
+        PrimarySeriesAllocator::get_or_allocate_shared(
+            alloc,
+            scope_id,
+            slot,
+            canonical_labels,
+            origin,
+            |known| {
+                // A durable definition supplies the origin of a provisional reservation.
+                state
+                    .directory
+                    .get(known.series_id)
+                    .unwrap_or_else(|| known.clone())
+            },
+        )
+    }
+
+    /// Allocates or resolves a primary-assigned `SeriesId` for the write path without cloning
+    /// label buffers when the durable definition is already covered by `omit_def_if_committed_le`.
+    pub fn allocate_series_for_write(
+        &mut self,
+        tablet_id: TabletId,
+        scope_id: ScopeId,
+        slot: SlotId,
+        canonical_labels: Vec<CanonicalLabel>,
+        origin: OriginSeq,
+        omit_def_if_committed_le: Option<TabletSeq>,
+    ) -> Result<(SeriesId, OriginSeq, Option<SeriesDef>, bool)> {
+        let state = self
+            .tablets
+            .get_mut(&tablet_id)
+            .ok_or(ContractError::UnknownTablet(tablet_id))?;
+        if state.fence.role != TabletRole::Primary {
+            return Err(ContractError::RoleMismatch {
+                tablet_id,
+                expected: TabletRole::Primary.as_str(),
+                actual: state.fence.role.as_str(),
+            });
+        }
+        let alloc = state
+            .allocator
+            .as_mut()
+            .ok_or(ContractError::RoleMismatch {
+                tablet_id,
+                expected: TabletRole::Primary.as_str(),
+                actual: state.fence.role.as_str(),
+            })?;
+        let ((series_id, first_origin, def), fresh) =
+            PrimarySeriesAllocator::resolve_or_allocate_shared(
+                alloc,
+                scope_id,
+                slot,
+                canonical_labels,
+                origin,
+                |known| {
+                    let durable = state
+                        .directory
+                        .get(known.series_id)
+                        .unwrap_or_else(|| known.clone());
+                    let need_def = durable.first_origin == OriginSeq::ZERO
+                        || omit_def_if_committed_le
+                            .is_none_or(|committed| durable.first_origin.tablet_seq > committed.0);
+                    let series_id = durable.series_id;
+                    let first_origin = durable.first_origin;
+                    (series_id, first_origin, need_def.then_some(durable))
+                },
+                |def| (def.series_id, def.first_origin, Some(def)),
+            )?;
+        Ok((series_id, first_origin, def, fresh))
+    }
+
+    /// Borrows the active primary's allocator and directory once for a whole sub-batch,
+    /// avoiding repeated tablet map lookups per series.
+    pub fn primary_allocator_and_directory_mut(
+        &mut self,
+        tablet_id: TabletId,
+    ) -> Result<(&mut Arc<PrimarySeriesAllocator>, &ReplicaSeriesDirectory)> {
+        let state = self
+            .tablets
+            .get_mut(&tablet_id)
+            .ok_or(ContractError::UnknownTablet(tablet_id))?;
+        if state.fence.role != TabletRole::Primary {
+            return Err(ContractError::RoleMismatch {
+                tablet_id,
+                expected: TabletRole::Primary.as_str(),
+                actual: state.fence.role.as_str(),
+            });
+        }
+        let alloc = state
+            .allocator
+            .as_mut()
+            .ok_or(ContractError::RoleMismatch {
+                tablet_id,
+                expected: TabletRole::Primary.as_str(),
+                actual: state.fence.role.as_str(),
+            })?;
+        Ok((alloc, &state.directory))
+    }
+
+    /// Allocates or resolves a primary-assigned `SeriesId` from packed canonical label bytes
+    /// (`name \xFF value \xFF ...`), avoiding label decoding and directory lookups on durable warm hits.
+    pub fn allocate_packed_series_for_write(
+        &mut self,
+        tablet_id: TabletId,
+        scope_id: ScopeId,
+        slot: SlotId,
+        packed_labels: &[u8],
+        origin: OriginSeq,
+        omit_def_if_committed_le: Option<TabletSeq>,
+    ) -> Result<(SeriesId, OriginSeq, Option<SeriesDef>, bool)> {
+        let (alloc, directory) = self.primary_allocator_and_directory_mut(tablet_id)?;
+        PrimarySeriesAllocator::resolve_or_allocate_packed_shared(
+            alloc,
+            scope_id,
+            slot,
+            packed_labels,
+            origin,
+            omit_def_if_committed_le,
+            directory,
+        )
+    }
+
+    /// Phase 1 (under pool lock) of split `submit_node_write_batch_for_replicate`.
+    /// Validates, reserves monotonic `node_lsn`s, stages tablet deltas into `pending_wal_queue`,
+    /// and returns a `PreparedWriteBatch` whose WAL encoding + `write_all_at` + `sync_data` run
+    /// completely outside the pool lock.
+    pub fn prepare_node_write_batch_for_replicate(
+        &mut self,
+        batch: NodeWriteBatch,
+        start_timestamps_per_sub: &[Vec<i64>],
+    ) -> PreparedWriteBatch<F> {
+        let sub_count = batch.sub_batches.len();
+        if let Err(poison_err) = self.check_not_poisoned() {
+            return PreparedWriteBatch::Immediate(
+                NodeWriteOutcome {
+                    results: (0..sub_count).map(|_| Err(poison_err.clone())).collect(),
+                    wal_sync_ops: 0,
+                },
+                vec![None; sub_count],
+            );
+        }
+        if !start_timestamps_per_sub.is_empty() && start_timestamps_per_sub.len() != sub_count {
+            return PreparedWriteBatch::Immediate(
+                NodeWriteOutcome {
+                    results: (0..sub_count)
+                        .map(|_| {
+                            Err(ContractError::InvalidArgument(
+                                "start_timestamps_per_sub length mismatch",
+                            ))
+                        })
+                        .collect(),
+                    wal_sync_ops: 0,
+                },
+                vec![None; sub_count],
+            );
+        }
+
+        let now_ms = self.clock.now_millis();
+        let mut staged_tablets: BTreeMap<TabletId, (DiskTabletState, usize)> = BTreeMap::new();
+        let mut staged_dirty: BTreeMap<TabletId, Vec<(SeriesId, u64)>> = BTreeMap::new();
+        let mut tentative_results: Vec<(Result<TabletWriteDurableAck>, bool, Option<usize>)> =
+            Vec::with_capacity(sub_count);
+        let mut wal_records = Vec::new();
+        let mut max_wait_lsn = 0u64;
+        let start_lsn = self.next_reserved_node_lsn;
+
+        for (idx, sub) in batch.sub_batches.into_iter().enumerate() {
+            let starts = start_timestamps_per_sub
+                .get(idx)
+                .map_or(&[][..], Vec::as_slice);
+            if !starts.is_empty() && starts.len() != sub.samples.len() {
+                tentative_results.push((
+                    Err(ContractError::InvalidArgument(
+                        "sub-batch start_timestamps length does not match samples length",
+                    )),
+                    false,
+                    None,
+                ));
+                continue;
+            }
+            let tid = sub.tablet_id;
+            let node_lsn = start_lsn.saturating_add(wal_records.len() as u64);
+            match self.tablets.get(&tid) {
+                Some(live) => {
+                    let pending_lsn = self
+                        .pending_tablets
+                        .get(&tid)
+                        .map(|(lsn, _)| *lsn)
+                        .unwrap_or(0);
+                    let (state, _) = staged_tablets.entry(tid).or_insert_with(|| {
+                        let base = self
+                            .pending_tablets
+                            .get(&tid)
+                            .map(|(_, s)| s)
+                            .unwrap_or(live);
+                        (base.clone(), base.staging_samples.len())
+                    });
+                    let dirty_out = staged_dirty.entry(tid).or_default();
+                    match Self::stage_primary_sub_batch(
+                        now_ms, state, node_lsn, sub, starts, dirty_out,
+                    ) {
+                        Ok((ack, Some((ep, seq, scope, payload)))) => {
+                            let wal_idx = wal_records.len();
+                            wal_records.push((tid, ep, seq, scope, payload));
+                            tentative_results.push((Ok(ack), true, Some(wal_idx)));
+                        }
+                        Ok((ack, None)) => {
+                            let needs_wal = ack.receipt.tablet_seq > live.fence.durable_seq;
+                            if needs_wal {
+                                max_wait_lsn = max_wait_lsn.max(pending_lsn);
+                            }
+                            tentative_results.push((Ok(ack), needs_wal, None));
+                        }
+                        Err(e) => {
+                            tentative_results.push((Err(e), false, None));
+                        }
+                    }
+                }
+                None => {
+                    tentative_results.push((Err(ContractError::UnknownTablet(tid)), false, None))
+                }
+            }
+        }
+
+        if wal_records.is_empty() {
+            if max_wait_lsn > 0 {
+                self.inflight_wal_flushes += 1;
+                return PreparedWriteBatch::Pending {
+                    flush: PreparedWalFlush::wait_only(
+                        Arc::clone(&self.fs),
+                        Arc::clone(&self.wal),
+                        max_wait_lsn,
+                    ),
+                    tentative_results,
+                    wal_sync_ops: 0,
+                };
+            }
+            let mut touched = Vec::new();
+            for (tid, (staged, _)) in staged_tablets {
+                if !self.pending_tablets.contains_key(&tid) {
+                    self.fences.sync_tablet(staged.scope_group, &staged.fence);
+                    self.tablets.insert(tid, staged);
+                    touched.push(tid);
+                }
+            }
+            for tid in touched {
+                if let Some(state) = self.tablets.get_mut(&tid) {
+                    state.flush_fast_indexes();
+                }
+            }
+            return PreparedWriteBatch::Immediate(
+                NodeWriteOutcome {
+                    results: tentative_results.into_iter().map(|(r, _, _)| r).collect(),
+                    wal_sync_ops: 0,
+                },
+                vec![None; sub_count],
+            );
+        }
+
+        let end_lsn = start_lsn.saturating_add(wal_records.len() as u64 - 1);
+        self.record_pending_batch(end_lsn, staged_tablets, staged_dirty, true);
+        self.inflight_wal_flushes += 1;
+        PreparedWriteBatch::Pending {
+            flush: PreparedWalFlush::new(
+                Arc::clone(&self.fs),
+                Arc::clone(&self.wal),
+                start_lsn,
+                end_lsn,
+                wal_records,
+            ),
+            tentative_results,
+            wal_sync_ops: 1,
+        }
+    }
+
+    /// Finalizes a `PreparedWriteBatch::Pending` after `flush_durable_for_replicate()` completes.
+    pub fn finish_prepared_write_batch(
+        &mut self,
+        tentative_results: Vec<(Result<TabletWriteDurableAck>, bool, Option<usize>)>,
+        wal_sync_ops: u64,
+        flush_result: Result<(WalFlushMeta, Vec<Option<ReplicateSubBatchPayload>>)>,
+    ) -> (NodeWriteOutcome, Vec<Option<ReplicateSubBatchPayload>>) {
+        let sub_count = tentative_results.len();
+        match flush_result {
+            Ok((meta, mut extracted)) => {
+                self.publish_wal_up_to(&meta);
+                let mut replicate_payloads = Vec::with_capacity(sub_count);
+                let mut results = Vec::with_capacity(sub_count);
+                for (res, _, wal_idx) in tentative_results {
+                    results.push(res);
+                    let payload = wal_idx.and_then(|i| extracted.get_mut(i).and_then(Option::take));
+                    replicate_payloads.push(payload);
+                }
+                (
+                    NodeWriteOutcome {
+                        results,
+                        wal_sync_ops,
+                    },
+                    replicate_payloads,
+                )
+            }
+            Err(io_err) => {
+                self.poison_on_wal_error();
+                let results = tentative_results
+                    .into_iter()
+                    .map(|(res, needed_wal, _)| if needed_wal { Err(io_err.clone()) } else { res })
+                    .collect();
+                (
+                    NodeWriteOutcome {
+                        results,
+                        wal_sync_ops: 0,
+                    },
+                    vec![None; sub_count],
+                )
+            }
+        }
+    }
+
+    /// Submits a node write batch and returns the durable `SeriesDef`s and `TimedSample`s moved out
+    /// of each non-deduplicated WAL record so callers can forward them to secondaries without cloning.
+    pub fn submit_node_write_batch_for_replicate(
+        &mut self,
+        batch: NodeWriteBatch,
+        start_timestamps_per_sub: &[Vec<i64>],
+    ) -> (NodeWriteOutcome, Vec<Option<ReplicateSubBatchPayload>>) {
+        match self.prepare_node_write_batch_for_replicate(batch, start_timestamps_per_sub) {
+            PreparedWriteBatch::Immediate(outcome, payloads) => (outcome, payloads),
+            PreparedWriteBatch::Pending {
+                flush,
+                tentative_results,
+                wal_sync_ops,
+            } => {
+                let flush_result = flush.flush_durable_for_replicate();
+                self.finish_prepared_write_batch(tentative_results, wal_sync_ops, flush_result)
+            }
+        }
+    }
+
+    /// Executes a Spec §5.4 / V2 / V3 window-pruned query across L1+ parts, L0 multi-scope parts,
+    /// and memory staging for `(tablet_id, scope_id, watermark, query_window)` enforcing `max_series_quota`
+    /// ONLY on series that actually have visible samples inside `query_window`!
+    pub fn query_scope_window_with_quota(
+        &self,
+        tablet_id: TabletId,
+        scope_id: ScopeId,
+        watermark: ReadWatermark,
+        query_window: TimeRange,
+        max_series_quota: usize,
+    ) -> std::result::Result<WindowQueryOutcome, WindowQueryError> {
+        let state = self
+            .tablets
+            .get(&tablet_id)
+            .ok_or(ContractError::UnknownTablet(tablet_id))?;
+        let effective_wm = ReadWatermark::new(
+            watermark.epoch,
+            watermark.committed_seq.min(state.fence.committed_seq),
+        );
+        if matches!(
+            state.fence.role,
+            TabletRole::FencedIsolate | TabletRole::Learner | TabletRole::RetainedSource
+        ) {
+            return Ok(WindowQueryOutcome {
+                active_series_in_window: 0,
+                touched_parts: 0,
+                decoded_pages: 0,
+                series_samples: BTreeMap::new(),
+            });
+        }
+
+        let mut merged_lww: BTreeMap<(SeriesId, i64), TimedSample> = BTreeMap::new();
+        let mut active_sids = roaring::RoaringTreemap::new();
+        let mut touched_parts = 0usize;
+        let mut decoded_pages = 0usize;
+
+        // 1) Scan L1+ single-scope parts belonging to `scope_id` that overlap `query_window`.
+        for l1_meta in state.l1_parts.values() {
+            if l1_meta.scope_id != scope_id || l1_meta.time_window.intersect(query_window).is_none()
+            {
+                continue;
+            }
+            let path = self.root.join(l1_part_filename(l1_meta.part_id));
+            let file = self.fs.open(&path, Open::READ).map_err(|e| {
+                ContractError::StorageIo(format!("open L1 {}: {e}", path.display()))
+            })?;
+            let reader = L1PartReader::open(file)?;
+            let sub = reader.query_window(effective_wm, query_window, max_series_quota)?;
+            touched_parts += sub.touched_parts;
+            decoded_pages += sub.decoded_pages;
+            for (sid, rows) in sub.series_samples {
+                active_sids.insert(sid.0);
+                if active_sids.len() as usize > max_series_quota {
+                    return Err(WindowQueryError::SeriesQuotaExceeded {
+                        scope_id,
+                        query_window,
+                        active_series: active_sids.len() as usize,
+                        max_series_quota,
+                    });
+                }
+                for s in rows {
+                    upsert_lww(&mut merged_lww, s);
+                }
+            }
+        }
+
+        // 2) Scan L0 multi-scope parts strictly via zero-cross-tenant `query_scope_window`.
+        for &l0_id in state.l0_parts.keys() {
+            let path = self.root.join(l0_part_filename(l0_id));
+            let file = self.fs.open(&path, Open::READ).map_err(|e| {
+                ContractError::StorageIo(format!("open L0 {}: {e}", path.display()))
+            })?;
+            let reader = L0PartReader::open(file)?;
+            let sub = reader.query_scope_window(
+                scope_id,
+                effective_wm,
+                query_window,
+                max_series_quota,
+            )?;
+            touched_parts += sub.touched_parts;
+            decoded_pages += sub.decoded_pages;
+            for (sid, rows) in sub.series_samples {
+                active_sids.insert(sid.0);
+                if active_sids.len() as usize > max_series_quota {
+                    return Err(WindowQueryError::SeriesQuotaExceeded {
+                        scope_id,
+                        query_window,
+                        active_series: active_sids.len() as usize,
+                        max_series_quota,
+                    });
+                }
+                for s in rows {
+                    upsert_lww(&mut merged_lww, s);
+                }
+            }
+        }
+
+        // 3) Scan in-memory uncheckpointed staging rows.
+        for (s_scope, s) in state.staging_samples.iter() {
+            if *s_scope == scope_id
+                && s.timestamp_ms >= query_window.min_ts
+                && s.timestamp_ms <= query_window.max_ts
+                && s.origin.is_visible_at(effective_wm)
+            {
+                active_sids.insert(s.series_id.0);
+                if active_sids.len() as usize > max_series_quota {
+                    return Err(WindowQueryError::SeriesQuotaExceeded {
+                        scope_id,
+                        query_window,
+                        active_series: active_sids.len() as usize,
+                        max_series_quota,
+                    });
+                }
+                upsert_lww(&mut merged_lww, s.clone());
+            }
+        }
+
+        let mut series_samples: BTreeMap<SeriesId, Vec<TimedSample>> = BTreeMap::new();
+        for ((sid, _), sample) in merged_lww {
+            series_samples.entry(sid).or_default().push(sample);
+        }
+
+        Ok(WindowQueryOutcome {
+            active_series_in_window: series_samples.len(),
+            touched_parts,
+            decoded_pages,
+            series_samples,
+        })
+    }
+
+    /// Splits and merges multiple `HWTBL0P1` L0 files of `tablet_id` into per-scope `HWPART01` L1 files
+    /// and atomically publishes `HWTBMAN1` before unlinking the input L0 files (§5.1 / §5.5).
+    pub fn compact_l0_batch_to_l1(
+        &mut self,
+        tablet_id: TabletId,
+        l0_part_ids: &[u64],
+    ) -> Result<Vec<SingleScopePartMeta>> {
+        self.check_exclusive_storage()?;
+        if l0_part_ids.is_empty() {
+            return Err(ContractError::InvalidArgument(
+                "compact_l0_batch_to_l1 requires at least one l0_part_id",
+            ));
+        }
+        let state = self
+            .tablets
+            .get(&tablet_id)
+            .ok_or(ContractError::UnknownTablet(tablet_id))?;
+
+        let mut l0_paths = Vec::with_capacity(l0_part_ids.len());
+        let mut any_straddles_commit = false;
+        let committed_wm =
+            ReadWatermark::new(state.fence.installed_epoch, state.fence.committed_seq);
+        for &id in l0_part_ids {
+            let meta = state
+                .l0_parts
+                .get(&id)
+                .ok_or(ContractError::InvalidArgument("unknown l0_part_id"))?;
+            if meta
+                .sections
+                .iter()
+                .any(|s| !s.is_fully_visible_at(committed_wm))
+            {
+                any_straddles_commit = true;
+            }
+            l0_paths.push(self.root.join(l0_part_filename(id)));
+        }
+
+        let mut staged_next_part_id = self.next_part_id;
+        let outputs = match split_l0_parts_to_l1(
+            self.fs.as_ref(),
+            &self.root,
+            tablet_id,
+            &l0_paths,
+            &mut staged_next_part_id,
+            any_straddles_commit.then_some(committed_wm),
+            self.config.zstd_level,
+        ) {
+            Ok(o) => o,
+            Err(e) => {
+                if matches!(e, ContractError::StorageIo(_)) {
+                    self.set_poisoned();
+                }
+                return Err(e);
+            }
+        };
+
+        let mut staged_tablets = self.tablets.clone();
+        let st = staged_tablets
+            .get_mut(&tablet_id)
+            .ok_or(ContractError::UnknownTablet(tablet_id))?;
+        for &id in l0_part_ids {
+            Arc::make_mut(&mut st.l0_parts).remove(&id);
+        }
+        let mut new_paths = Vec::with_capacity(outputs.len());
+        let mut out_metas = Vec::with_capacity(outputs.len());
+        for (path, meta) in outputs {
+            new_paths.push(path);
+            Arc::make_mut(&mut st.l1_parts).insert(meta.part_id, meta.clone());
+            out_metas.push(meta);
+        }
+
+        self.publish_manifest_with_files(
+            staged_tablets,
+            None,
+            staged_next_part_id,
+            &new_paths,
+            &l0_paths,
+            None,
+        )?;
+        Ok(out_metas)
+    }
+
+    /// Evaluates and executes adaptive union compaction (`Merge`, `HoldSeparate`, or `2^k` `HashSplit`)
+    /// on candidate L1+ parts of `(tablet_id, scope_id)`, publishing `HWTBMAN1` atomically (§5.3 / §5.5).
+    pub fn compact_l1_parts(
+        &mut self,
+        tablet_id: TabletId,
+        candidate_part_ids: &[u64],
+        mean_window_active_series_w: u64,
+        policy: CompactionPolicy,
+    ) -> Result<CompactionExecution> {
+        self.check_exclusive_storage()?;
+        if candidate_part_ids.is_empty() {
+            return Err(ContractError::InvalidArgument(
+                "compact_l1_parts requires at least one candidate part_id",
+            ));
+        }
+        let state = self
+            .tablets
+            .get(&tablet_id)
+            .ok_or(ContractError::UnknownTablet(tablet_id))?;
+
+        let committed_wm =
+            ReadWatermark::new(state.fence.installed_epoch, state.fence.committed_seq);
+        let mut candidates = Vec::with_capacity(candidate_part_ids.len());
+        let mut any_straddles_commit = false;
+        for &id in candidate_part_ids {
+            let meta = state
+                .l1_parts
+                .get(&id)
+                .ok_or(ContractError::InvalidArgument(
+                    "unknown L1 candidate part_id",
+                ))?;
+            if !meta.is_fully_visible_at(committed_wm) {
+                any_straddles_commit = true;
+            }
+            candidates.push((self.root.join(l1_part_filename(id)), meta.clone()));
+        }
+
+        let mut staged_next_part_id = self.next_part_id;
+        let exec = match execute_l1_compaction(
+            self.fs.as_ref(),
+            &self.root,
+            &candidates,
+            mean_window_active_series_w,
+            policy,
+            &mut staged_next_part_id,
+            any_straddles_commit.then_some(committed_wm),
+            self.config.zstd_level,
+        ) {
+            Ok(res) => res,
+            Err(e) => {
+                if matches!(e, ContractError::StorageIo(_)) {
+                    self.set_poisoned();
+                }
+                return Err(e);
+            }
+        };
+
+        match &exec {
+            CompactionExecution::HeldSeparate { .. } => Ok(exec),
+            CompactionExecution::Merged { output, .. } => {
+                let mut staged_tablets = self.tablets.clone();
+                let st = staged_tablets
+                    .get_mut(&tablet_id)
+                    .ok_or(ContractError::UnknownTablet(tablet_id))?;
+                for &id in candidate_part_ids {
+                    Arc::make_mut(&mut st.l1_parts).remove(&id);
+                }
+                Arc::make_mut(&mut st.l1_parts).insert(output.1.part_id, output.1.clone());
+                let old_paths: Vec<PathBuf> = candidates.into_iter().map(|(p, _)| p).collect();
+                let new_paths = vec![output.0.clone()];
+                self.publish_manifest_with_files(
+                    staged_tablets,
+                    None,
+                    staged_next_part_id,
+                    &new_paths,
+                    &old_paths,
+                    None,
+                )?;
+                Ok(exec)
+            }
+            CompactionExecution::HashSplit { outputs, .. } => {
+                let mut staged_tablets = self.tablets.clone();
+                let st = staged_tablets
+                    .get_mut(&tablet_id)
+                    .ok_or(ContractError::UnknownTablet(tablet_id))?;
+                for &id in candidate_part_ids {
+                    Arc::make_mut(&mut st.l1_parts).remove(&id);
+                }
+                let mut new_paths = Vec::with_capacity(outputs.len());
+                for (p, m) in outputs {
+                    new_paths.push(p.clone());
+                    Arc::make_mut(&mut st.l1_parts).insert(m.part_id, m.clone());
+                }
+                let old_paths: Vec<PathBuf> = candidates.into_iter().map(|(p, _)| p).collect();
+                self.publish_manifest_with_files(
+                    staged_tablets,
+                    None,
+                    staged_next_part_id,
+                    &new_paths,
+                    &old_paths,
+                    None,
+                )?;
+                Ok(exec)
+            }
+        }
+    }
+
+    /// Plans and executes one highest-priority §5.5 background compaction step for `tablet_id`.
+    pub fn step_auto_compaction(
+        &mut self,
+        tablet_id: TabletId,
+        policy_override: Option<CompactionPolicy>,
+    ) -> Result<Option<CompactionTask>> {
+        self.check_not_poisoned()?;
+        let state = self
+            .tablets
+            .get(&tablet_id)
+            .ok_or(ContractError::UnknownTablet(tablet_id))?;
+        let l0_vec: Vec<L0PartMeta> = state.l0_parts.values().cloned().collect();
+        let l1_vec: Vec<SingleScopePartMeta> = state.l1_parts.values().cloned().collect();
+
+        let Some(task) = plan_next_compaction(
+            &l0_vec,
+            &l1_vec,
+            &self.tier_classifier,
+            policy_override,
+            self.config.planner_config,
+        )?
+        else {
+            return Ok(None);
+        };
+
+        match &task {
+            CompactionTask::OversizedSplit {
+                scope_id, part_id, ..
+            } => {
+                let policy = policy_override
+                    .unwrap_or_else(|| self.tier_classifier.policy_for_scope(*scope_id));
+                let w = self
+                    .tier_classifier
+                    .mean_window_active_series_w(*scope_id)
+                    .unwrap_or(policy.s_max.max(1));
+                self.compact_l1_parts(tablet_id, &[*part_id], w, policy)?;
+            }
+            CompactionTask::SplitL0ToL1 { l0_part_ids } => {
+                self.compact_l0_batch_to_l1(tablet_id, l0_part_ids)?;
+            }
+            CompactionTask::PartCountPressureMerge {
+                scope_id,
+                candidate_part_ids,
+            }
+            | CompactionTask::RegularUnionMerge {
+                scope_id,
+                candidate_part_ids,
+            } => {
+                let policy = policy_override
+                    .unwrap_or_else(|| self.tier_classifier.policy_for_scope(*scope_id));
+                let fallback_w = state
+                    .l1_parts
+                    .get(&candidate_part_ids[0])
+                    .map_or(1, |m| m.series_bitmap.len().max(1));
+                let w = self
+                    .tier_classifier
+                    .mean_window_active_series_w(*scope_id)
+                    .unwrap_or(fallback_w);
+                self.compact_l1_parts(tablet_id, candidate_part_ids, w, policy)?;
+            }
+        }
+        Ok(Some(task))
+    }
+
+    fn restore_allocated_definition(
+        allocator: &mut Option<Arc<PrimarySeriesAllocator>>,
+        _directory: &ReplicaSeriesDirectory,
+        definition: &SeriesDef,
+    ) -> Result<()> {
+        if let Some(allocator) = allocator {
+            if allocator.needs_restore(definition)? {
+                Arc::make_mut(allocator).restore_existing_ref(definition)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn stage_primary_sub_batch(
+        now_ms: MonoMillis,
+        state: &mut DiskTabletState,
+        node_lsn: u64,
+        sub: TabletWriteSubBatch,
+        starts: &[i64],
+        dirty_out: &mut Vec<(SeriesId, u64)>,
+    ) -> Result<(TabletWriteDurableAck, Option<StagedWalItem>)> {
+        if !starts.is_empty() && starts.len() != sub.samples.len() {
+            return Err(ContractError::InvalidArgument(
+                "sub-batch start_timestamps length does not match samples length",
+            ));
+        }
+        state.fence.check_epoch(sub.epoch)?;
+        if state.fence.role != TabletRole::Primary || sub.epoch != state.fence.installed_epoch {
+            return Err(ContractError::RoleMismatch {
+                tablet_id: sub.tablet_id,
+                expected: "Primary",
+                actual: state.fence.role.as_str(),
+            });
+        }
+        let ledger_key = RetryLedgerKey::new(sub.scope_id, sub.sub_batch_id);
+        if let LedgerLookup::DuplicateHit(receipt) =
+            Arc::make_mut(&mut state.retry_ledger).check(ledger_key, &sub.payload_sha256, now_ms)?
+        {
+            return Ok((
+                TabletWriteDurableAck {
+                    tablet_id: sub.tablet_id,
+                    receipt,
+                    deduplicated_from_ledger: true,
+                },
+                None,
+            ));
+        }
+
+        let next_seq = state.fence.durable_seq.checked_next()?;
+        let mut candidate_dir: Option<Arc<ReplicaSeriesDirectory>> = None;
+        let mut candidate_alloc: Option<Option<Arc<PrimarySeriesAllocator>>> = None;
+        let mut slot_updates = Vec::with_capacity(sub.series_defs.len());
+        let mut updated_defs = Vec::with_capacity(sub.series_defs.len());
+        let mut dirty_ids = Vec::new();
+        if !sub.series_defs.is_empty() {
+            let dir = candidate_dir.insert(state.directory.clone());
+            let alloc = candidate_alloc.insert(state.allocator.clone());
+            for mut def in sub.series_defs {
+                if def.scope_id != sub.scope_id {
+                    return Err(ContractError::CrossScopePartViolation(
+                        "SeriesDef scope_id mismatches sub-batch scope_id",
+                    ));
+                }
+                def.first_origin = OriginSeq::new(sub.epoch, next_seq, 0);
+                let previously_registered = dir.contains_series(def.series_id);
+                if catalog::apply_definition(dir, &def)? {
+                    dirty_ids.push(def.series_id);
+                }
+                if previously_registered {
+                    Self::restore_allocated_definition(alloc, dir, &def)?;
+                } else if let Some(allocator) = alloc {
+                    Arc::make_mut(allocator).publish_reserved_definition(&def)?;
+                }
+                slot_updates.push((def.series_id.slot(), def.series_id.local()));
+                updated_defs.push(def);
+            }
+        }
+
+        let verify_dir: &ReplicaSeriesDirectory =
+            candidate_dir.as_deref().unwrap_or(&state.directory);
+        let mut timed_samples = Vec::with_capacity(sub.samples.len());
+        for (ord, (sid, ts, val)) in sub.samples.into_iter().enumerate() {
+            verify_dir.verify_known_series(sub.scope_id, sid)?;
+            let ordinal = u32::try_from(ord)
+                .map_err(|_| ContractError::InvalidArgument("sub-batch ordinal overflow"))?;
+            let start_timestamp_ms = starts.get(ord).copied().unwrap_or(0);
+            timed_samples.push(TimedSample {
+                series_id: sid,
+                timestamp_ms: ts,
+                start_timestamp_ms,
+                value: val,
+                origin: OriginSeq::new(sub.epoch, next_seq, ordinal),
+            });
+        }
+
+        state
+            .fence
+            .record_durable_write(sub.epoch, next_seq, &slot_updates)?;
+        let receipt = SubBatchReceipt {
+            epoch: sub.epoch,
+            tablet_seq: next_seq,
+        };
+        Arc::make_mut(&mut state.retry_ledger).record(
+            ledger_key,
+            sub.payload_sha256,
+            receipt,
+            now_ms,
+        )?;
+        state.append_staging_samples(sub.scope_id, next_seq, &timed_samples)?;
+        if let Some(dir) = candidate_dir {
+            state.directory = dir;
+        }
+        if let Some(alloc) = candidate_alloc {
+            state.allocator = alloc;
+        }
+        if !dirty_ids.is_empty() {
+            if state.track_dirty_defs {
+                dirty_out.extend(dirty_ids.iter().map(|&id| (id, node_lsn)));
+            }
+            state.mark_dirty_definitions(dirty_ids, node_lsn);
+        }
+
+        let wal_payload = WalRecordPayload::PrimaryWrite {
+            recorded_at: now_ms,
+            sub_batch_id: sub.sub_batch_id,
+            payload_sha256: sub.payload_sha256,
+            series_defs: updated_defs,
+            samples: timed_samples,
+        };
+
+        Ok((
+            TabletWriteDurableAck {
+                tablet_id: sub.tablet_id,
+                receipt,
+                deduplicated_from_ledger: false,
+            },
+            Some((sub.epoch, next_seq, sub.scope_id, wal_payload)),
+        ))
+    }
+
+    fn stage_secondary_frame(
+        now_ms: MonoMillis,
+        state: &mut DiskTabletState,
+        durable: &DiskTabletState,
+        node_lsn: u64,
+        frame: TabletReplicateFrame,
+        dirty_out: &mut Vec<(SeriesId, u64)>,
+    ) -> Result<StagedSecondaryOutcome> {
+        state.fence.check_epoch(frame.epoch)?;
+        if !matches!(
+            state.fence.role,
+            TabletRole::Secondary | TabletRole::Learner
+        ) || frame.epoch != state.fence.installed_epoch
+        {
+            return Err(ContractError::RoleMismatch {
+                tablet_id: frame.tablet_id,
+                expected: "Secondary|Learner",
+                actual: state.fence.role.as_str(),
+            });
+        }
+
+        let ledger_key = RetryLedgerKey::new(frame.scope_id, frame.sub_batch_id);
+        if let LedgerLookup::DuplicateHit(receipt) = Arc::make_mut(&mut state.retry_ledger).check(
+            ledger_key,
+            &frame.payload_sha256,
+            now_ms,
+        )? {
+            if receipt.epoch != frame.epoch || receipt.tablet_seq != frame.tablet_seq {
+                return Err(ContractError::NonContiguousTabletSeq {
+                    tablet_id: frame.tablet_id,
+                    expected_next: receipt.tablet_seq,
+                    actual: frame.tablet_seq,
+                });
+            }
+            if receipt.tablet_seq <= state.fence.durable_seq {
+                let prev_committed = state.fence.committed_seq;
+                let vis = state
+                    .fence
+                    .advance_committed_seq(frame.piggybacked_committed_seq);
+                state.sync_committed_coverage(prev_committed, vis)?;
+                let wal_opt = if vis > prev_committed {
+                    Some((
+                        frame.epoch,
+                        TabletSeq::ZERO,
+                        ScopeId::DEFAULT,
+                        WalRecordPayload::AdvanceCommitted { committed_seq: vis },
+                    ))
+                } else {
+                    None
+                };
+                return Ok((
+                    TabletReplicateAck {
+                        tablet_id: frame.tablet_id,
+                        epoch: frame.epoch,
+                        durable_seq: state.fence.durable_seq,
+                        visible_committed_seq: vis,
+                    },
+                    wal_opt,
+                    false,
+                ));
+            }
+        }
+
+        let expected = state.fence.durable_seq.checked_next()?;
+        if frame.tablet_seq != expected {
+            return Err(ContractError::NonContiguousTabletSeq {
+                tablet_id: frame.tablet_id,
+                expected_next: expected,
+                actual: frame.tablet_seq,
+            });
+        }
+
+        let mut slot_updates = Vec::new();
+        let mut candidate_dir: Option<Arc<ReplicaSeriesDirectory>> = None;
+        let mut dirty_ids = Vec::new();
+        let mut wal_defs = Vec::new();
+        if !frame.inline_series_defs.is_empty() {
+            let dir = candidate_dir.insert(state.directory.clone());
+            for def in frame.inline_series_defs {
+                if def.scope_id != frame.scope_id {
+                    return Err(ContractError::CrossScopePartViolation(
+                        "inline SeriesDef scope_id mismatches frame scope_id",
+                    ));
+                }
+                let changed = catalog::apply_definition(dir, &def)?;
+                if changed {
+                    dirty_ids.push(def.series_id);
+                }
+                let slot = def.series_id.slot();
+                let local = def.series_id.local();
+                // The staged directory validates the identity and can only move its origin earlier.
+                // A definition and high-water already present before this group commit can be replayed
+                // from the manifest or an older retained WAL record. Keep earlier-origin corrections,
+                // high-water updates, and definitions first installed by this group in the new WAL.
+                let already_durable = !changed
+                    && durable.directory.has_exact_definition_at_or_earlier(&def)
+                    && durable
+                        .fence
+                        .max_local_by_slot
+                        .get(&slot)
+                        .is_some_and(|&max| max >= local);
+                if !already_durable {
+                    slot_updates.push((slot, local));
+                    wal_defs.push(def);
+                }
+            }
+        }
+
+        let verify_dir: &ReplicaSeriesDirectory =
+            candidate_dir.as_deref().unwrap_or(&state.directory);
+        let origin_epoch = if let Some(first) = frame.samples.first() {
+            let ep_raw = first.origin.epoch;
+            if ep_raw == 0 || ep_raw > frame.epoch.0 {
+                return Err(ContractError::CorruptFormat(
+                    "sample OriginSeq.epoch must satisfy 1 <= origin.epoch <= frame.epoch",
+                ));
+            }
+            if let Some(last_span) = state.fence.lineage.spans().last() {
+                if ep_raw < last_span.epoch.0 {
+                    return Err(ContractError::CorruptFormat(
+                        "sample OriginSeq.epoch regresses below replica lineage epoch",
+                    ));
+                }
+            }
+            for sample in &frame.samples {
+                verify_dir.verify_known_series(frame.scope_id, sample.series_id)?;
+                if sample.origin.epoch != ep_raw || sample.origin.tablet_seq != frame.tablet_seq.0 {
+                    return Err(ContractError::CorruptFormat(
+                        "sample OriginSeq mismatches replication frame (origin_epoch, tablet_seq)",
+                    ));
+                }
+            }
+            Epoch(ep_raw)
+        } else {
+            frame.epoch
+        };
+
+        state.fence.record_durable_write_with_origin_epoch(
+            frame.epoch,
+            origin_epoch,
+            frame.tablet_seq,
+            &slot_updates,
+        )?;
+        Arc::make_mut(&mut state.retry_ledger).record(
+            ledger_key,
+            frame.payload_sha256,
+            SubBatchReceipt {
+                epoch: origin_epoch,
+                tablet_seq: frame.tablet_seq,
+            },
+            now_ms,
+        )?;
+        state.append_staging_samples(frame.scope_id, frame.tablet_seq, &frame.samples)?;
+
+        let prev_committed = state.fence.committed_seq;
+        let vis = state
+            .fence
+            .advance_committed_seq(frame.piggybacked_committed_seq);
+        state.sync_committed_coverage(prev_committed, vis)?;
+        if let Some(dir) = candidate_dir {
+            state.directory = dir;
+        }
+        if !dirty_ids.is_empty() {
+            if state.track_dirty_defs {
+                dirty_out.extend(dirty_ids.iter().map(|&id| (id, node_lsn)));
+            }
+            state.mark_dirty_definitions(dirty_ids, node_lsn);
+        }
+
+        let wal_payload = WalRecordPayload::SecondaryReplicate {
+            recorded_at: now_ms,
+            sub_batch_id: frame.sub_batch_id,
+            payload_sha256: frame.payload_sha256,
+            piggybacked_committed_seq: frame.piggybacked_committed_seq,
+            inline_series_defs: wal_defs,
+            samples: frame.samples,
+        };
+
+        Ok((
+            TabletReplicateAck {
+                tablet_id: frame.tablet_id,
+                epoch: frame.epoch,
+                durable_seq: state.fence.durable_seq,
+                visible_committed_seq: vis,
+            },
+            Some((frame.epoch, frame.tablet_seq, frame.scope_id, wal_payload)),
+            true,
+        ))
+    }
+}
+
+trait HeaderSeqKeyExt {
+    fn tablet_seq_key(&self) -> TabletId;
+}
+
+impl HeaderSeqKeyExt for hourwing_tablet_contract::format::TabletWalHeader {
+    #[inline]
+    fn tablet_seq_key(&self) -> TabletId {
+        self.tablet_id
+    }
+}
+
+impl<F: Fs, C: Clock> SimStepEngine for PersistentTabletPool<F, C> {
+    fn sim_step_group_commit(&mut self) -> Result<SimGroupCommitStats> {
+        self.check_not_poisoned()?;
+        Ok(SimGroupCommitStats {
+            flushed_frames: 0,
+            touched_tablets: 0,
+            sync_ops: 0,
+        })
+    }
+
+    fn sim_step_seal_head(&mut self, tablet_id: Option<TabletId>) -> Result<usize> {
+        self.check_not_poisoned()?;
+        let mut sealed = 0usize;
+        for (&tid, state) in &mut self.tablets {
+            if tablet_id.is_none_or(|target| target == tid) {
+                state.sealed_staging_count = state.staging_samples.len();
+                sealed += state.sealed_staging_count;
+            }
+        }
+        Ok(sealed)
+    }
+
+    fn sim_step_checkpoint_l0(&mut self) -> Result<Vec<L0PartMeta>> {
+        self.check_exclusive_storage()?;
+
+        let mut staged_tablets = self.tablets.clone();
+        let mut staged_tracker = self.wal_tracker.clone();
+        let mut staged_next_part_id = self.next_part_id;
+        let mut created_metas = Vec::new();
+        let mut new_part_paths = Vec::new();
+
+        for (&tid, state) in &mut staged_tablets {
+            if state.staging_samples.is_empty() {
+                state
+                    .fence
+                    .advance_checkpoint_cut(state.fence.durable_seq)?;
+                staged_tracker.upsert_tablet_cut(tid, state.fence.checkpoint_cut_seq)?;
+                continue;
+            }
+
+            let mut by_scope: BTreeMap<ScopeId, Vec<TimedSample>> = BTreeMap::new();
+            for (scope, sample) in std::mem::take(&mut state.staging_samples) {
+                by_scope.entry(scope).or_default().push(sample);
+            }
+            state.sealed_staging_count = 0;
+
+            let part_id = staged_next_part_id;
+            staged_next_part_id = staged_next_part_id
+                .checked_add(1)
+                .ok_or(ContractError::InvalidArgument("part_id overflow"))?;
+            let path = self.root.join(l0_part_filename(part_id));
+            let meta = match write_l0_part_file(
+                self.fs.as_ref(),
+                &path,
+                part_id,
+                tid,
+                by_scope,
+                self.config.zstd_level,
+            ) {
+                Ok(m) => m,
+                Err(e) => {
+                    if matches!(e, ContractError::StorageIo(_)) {
+                        self.set_poisoned();
+                    }
+                    return Err(e);
+                }
+            };
+
+            Arc::make_mut(&mut state.l0_parts).insert(part_id, meta.clone());
+            state
+                .fence
+                .advance_checkpoint_cut(state.fence.durable_seq)?;
+            staged_tracker.upsert_tablet_cut(tid, state.fence.checkpoint_cut_seq)?;
+            new_part_paths.push(path);
+            created_metas.push(meta);
+        }
+
+        // Rotate active WAL segment if non-empty so checkpointed WAL space can be reclaimed safely
+        // AFTER the new `MANIFEST` (`manifest_node_lsn = last_durable_node_lsn`) is atomically published.
+        match self.wal.rotate_if_non_empty_sync(self.fs.as_ref()) {
+            Ok(meta) => self.sync_published_wal_meta(&meta),
+            Err(e) => {
+                self.poison_on_wal_error();
+                return Err(e);
+            }
+        }
+
+        self.publish_manifest_with_files(
+            staged_tablets,
+            Some(staged_tracker),
+            staged_next_part_id,
+            &new_part_paths,
+            &[],
+            None,
+        )?;
+        let _ = WAL_SEGMENT_HEADER_LEN;
+        Ok(created_metas)
+    }
+
+    fn sim_step_compact_l0_to_l1(&mut self, l0_part_id: u64) -> Result<Vec<SingleScopePartMeta>> {
+        self.check_not_poisoned()?;
+        let mut target_tid = None;
+        for (&tid, state) in &self.tablets {
+            if state.l0_parts.contains_key(&l0_part_id) {
+                target_tid = Some(tid);
+                break;
+            }
+        }
+        let tid = target_tid.ok_or(ContractError::InvalidArgument("unknown l0_part_id"))?;
+        self.compact_l0_batch_to_l1(tid, &[l0_part_id])
+    }
+}
+
+impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
+    /// Phase 1 (under pool lock) of split `apply_node_replicate_batch`.
+    pub fn prepare_node_replicate_batch(
+        &mut self,
+        batch: NodeReplicateBatch,
+    ) -> PreparedReplicateBatch<F> {
+        if let Err(poison_err) = self.check_not_poisoned() {
+            return PreparedReplicateBatch::Immediate(NodeReplicateOutcome {
+                results: (0..batch.frames.len())
+                    .map(|_| Err(poison_err.clone()))
+                    .collect(),
+                wal_sync_ops: 0,
+            });
+        }
+
+        let now_ms = self.clock.now_millis();
+        let mut staged_tablets: BTreeMap<TabletId, (DiskTabletState, usize)> = BTreeMap::new();
+        let mut staged_dirty: BTreeMap<TabletId, Vec<(SeriesId, u64)>> = BTreeMap::new();
+        let mut tentative_results: Vec<(Result<TabletReplicateAck>, bool)> =
+            Vec::with_capacity(batch.frames.len());
+        let mut wal_records = Vec::new();
+        let mut any_data_written = false;
+        let mut max_wait_lsn = 0u64;
+        let start_lsn = self.next_reserved_node_lsn;
+
+        for frame in batch.frames {
+            let tid = frame.tablet_id;
+            let node_lsn = start_lsn.saturating_add(wal_records.len() as u64);
+            match self.tablets.get(&tid) {
+                Some(live) => {
+                    let pending_lsn = self
+                        .pending_tablets
+                        .get(&tid)
+                        .map(|(lsn, _)| *lsn)
+                        .unwrap_or(0);
+                    let (state, _) = staged_tablets.entry(tid).or_insert_with(|| {
+                        let base = self
+                            .pending_tablets
+                            .get(&tid)
+                            .map(|(_, s)| s)
+                            .unwrap_or(live);
+                        (base.clone(), base.staging_samples.len())
+                    });
+                    let dirty_out = staged_dirty.entry(tid).or_default();
+                    match Self::stage_secondary_frame(
+                        now_ms, state, live, node_lsn, frame, dirty_out,
+                    ) {
+                        Ok((ack, wal_opt, data_wrote)) => {
+                            let needed_wal = wal_opt.is_some()
+                                || ack.durable_seq > live.fence.durable_seq
+                                || ack.visible_committed_seq > live.fence.committed_seq;
+                            if let Some((ep, seq, scope, payload)) = wal_opt {
+                                wal_records.push((tid, ep, seq, scope, payload));
+                            } else if needed_wal {
+                                max_wait_lsn = max_wait_lsn.max(pending_lsn);
+                            }
+                            if data_wrote {
+                                any_data_written = true;
+                            }
+                            tentative_results.push((Ok(ack), needed_wal));
+                        }
+                        Err(e) => tentative_results.push((Err(e), false)),
+                    }
+                }
+                None => tentative_results.push((Err(ContractError::UnknownTablet(tid)), false)),
+            }
+        }
+
+        if wal_records.is_empty() {
+            if max_wait_lsn > 0 {
+                self.inflight_wal_flushes += 1;
+                return PreparedReplicateBatch::Pending {
+                    flush: PreparedWalFlush::wait_only(
+                        Arc::clone(&self.fs),
+                        Arc::clone(&self.wal),
+                        max_wait_lsn,
+                    ),
+                    tentative_results,
+                    wal_sync_ops: 0,
+                };
+            }
+            let mut touched = Vec::new();
+            for (tid, (staged, _)) in staged_tablets {
+                if !self.pending_tablets.contains_key(&tid) {
+                    self.fences.sync_tablet(staged.scope_group, &staged.fence);
+                    self.tablets.insert(tid, staged);
+                    touched.push(tid);
+                }
+            }
+            for tid in touched {
+                if let Some(state) = self.tablets.get_mut(&tid) {
+                    state.flush_fast_indexes();
+                }
+            }
+            return PreparedReplicateBatch::Immediate(NodeReplicateOutcome {
+                results: tentative_results.into_iter().map(|(r, _)| r).collect(),
+                wal_sync_ops: 0,
+            });
+        }
+
+        let end_lsn = start_lsn.saturating_add(wal_records.len() as u64 - 1);
+        self.record_pending_batch(end_lsn, staged_tablets, staged_dirty, any_data_written);
+        self.inflight_wal_flushes += 1;
+        PreparedReplicateBatch::Pending {
+            flush: PreparedWalFlush::new(
+                Arc::clone(&self.fs),
+                Arc::clone(&self.wal),
+                start_lsn,
+                end_lsn,
+                wal_records,
+            ),
+            tentative_results,
+            wal_sync_ops: u64::from(any_data_written),
+        }
+    }
+
+    /// Finalizes a `PreparedReplicateBatch::Pending` after `flush_durable()` completes.
+    pub fn finish_prepared_replicate_batch(
+        &mut self,
+        tentative_results: Vec<(Result<TabletReplicateAck>, bool)>,
+        wal_sync_ops: u64,
+        flush_result: Result<WalFlushMeta>,
+    ) -> NodeReplicateOutcome {
+        match flush_result {
+            Ok(meta) => {
+                self.publish_wal_up_to(&meta);
+                NodeReplicateOutcome {
+                    results: tentative_results.into_iter().map(|(r, _)| r).collect(),
+                    wal_sync_ops,
+                }
+            }
+            Err(io_err) => {
+                self.poison_on_wal_error();
+                let results = tentative_results
+                    .into_iter()
+                    .map(|(res, needed_wal)| if needed_wal { Err(io_err.clone()) } else { res })
+                    .collect();
+                NodeReplicateOutcome {
+                    results,
+                    wal_sync_ops: 0,
+                }
+            }
+        }
+    }
+
+    fn new_registered_state(&self, registration: TabletRegistration) -> Result<DiskTabletState> {
+        let TabletRegistration {
+            scope_group,
+            tablet_id,
+            slot_range,
+            epoch,
+            enrollment,
+            coverage,
+        } = registration;
+
+        if coverage.scope_group != scope_group
+            || coverage.tablet_id != tablet_id
+            || coverage.slot_range != slot_range
+        {
+            return Err(ContractError::InvalidArgument(
+                "CoverageManifest coordinates mismatch register_tablet",
+            ));
+        }
+
+        let fence = match enrollment {
+            TabletEnrollment::Standard { role } => {
+                if matches!(role, TabletRole::FencedIsolate | TabletRole::RetainedSource) {
+                    return Err(ContractError::InvalidArgument(
+                        "Standard registration requires Primary, Secondary, or Learner role",
+                    ));
+                }
+                let mut f = TabletFenceState::new(tablet_id, slot_range, epoch, role)?;
+                f.durable_seq = coverage.committed_seq;
+                f.committed_seq = coverage.committed_seq;
+                f.checkpoint_cut_seq = coverage.committed_seq;
+                f.lineage = LineageHistory::starting_after(coverage.committed_seq);
+                f
+            }
+            TabletEnrollment::BackfillingSecondary {
+                backfill_cut_seq,
+                inherited_max_local_by_slot,
+            } => {
+                if coverage.committed_seq != backfill_cut_seq {
+                    return Err(ContractError::InvalidArgument(
+                        "BackfillingSecondary coverage.committed_seq must equal backfill_cut_seq",
+                    ));
+                }
+                TabletFenceState::new_backfilling_secondary(
+                    tablet_id,
+                    slot_range,
+                    epoch,
+                    backfill_cut_seq,
+                    inherited_max_local_by_slot,
+                )?
+            }
+        };
+
+        let allocator = if fence.role == TabletRole::Primary {
+            Some(Arc::new(PrimarySeriesAllocator::from_max_local_ids(
+                tablet_id,
+                slot_range,
+                &fence.max_local_by_slot,
+            )?))
+        } else {
+            None
+        };
+
+        Ok(DiskTabletState {
+            scope_group,
+            fence,
+            coverage: Arc::new(coverage),
+            allocator,
+            directory: Arc::new(ReplicaSeriesDirectory::new(tablet_id, slot_range)),
+            dirty_defs: Arc::new(BTreeMap::new()),
+            track_dirty_defs: self.catalog_v2_enabled,
+            retry_ledger: Arc::new(RetryLedger::new(self.config.ledger_config)?),
+            staging_samples: StagingRows::new(),
+            sealed_staging_count: 0,
+            uncommitted_seq_bounds: BTreeMap::new(),
+            l0_parts: Arc::default(),
+            l1_parts: Arc::default(),
+            staging_has_mismatched_seq: false,
+        })
+    }
+
+    fn tablet_part_paths(&self, tablet_id: TabletId) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        if let Some(old) = self.tablets.get(&tablet_id) {
+            paths.extend(
+                old.l0_parts
+                    .keys()
+                    .map(|&id| self.root.join(l0_part_filename(id))),
+            );
+            paths.extend(
+                old.l1_parts
+                    .keys()
+                    .map(|&id| self.root.join(l1_part_filename(id))),
+            );
+        }
+        paths
+    }
+}
+
+impl<F: Fs, C: Clock> TabletStorageEngine for PersistentTabletPool<F, C> {
+    type ReadView = DiskCommittedReadView<F>;
+
+    fn register_tablet(&mut self, registration: TabletRegistration) -> Result<()> {
+        self.check_exclusive_storage()?;
+        let tablet_id = registration.tablet_id;
+        let state = self.new_registered_state(registration)?;
+        let cut = state.fence.checkpoint_cut_seq;
+        let mut staged_tablets = self.tablets.clone();
+        let obsolete_files = self.tablet_part_paths(tablet_id);
+        staged_tablets.insert(tablet_id, state);
+
+        let mut staged_tracker = self.wal_tracker.clone();
+        staged_tracker.unregister_tablet(tablet_id);
+        staged_tracker.upsert_tablet_cut(tablet_id, cut)?;
+
+        self.publish_manifest_with_files(
+            staged_tablets,
+            Some(staged_tracker),
+            self.next_part_id,
+            &[],
+            &obsolete_files,
+            Some(tablet_id),
+        )?;
+        Ok(())
+    }
+
+    fn remove_tablet(&mut self, tablet_id: TabletId) -> Result<()> {
+        self.check_exclusive_storage()?;
+        let mut staged_tablets = self.tablets.clone();
+        let removed = staged_tablets
+            .remove(&tablet_id)
+            .ok_or(ContractError::UnknownTablet(tablet_id))?;
+
+        let mut obsolete_files = Vec::new();
+        for id in removed.l0_parts.keys().copied() {
+            obsolete_files.push(self.root.join(l0_part_filename(id)));
+        }
+        for id in removed.l1_parts.keys().copied() {
+            obsolete_files.push(self.root.join(l1_part_filename(id)));
+        }
+
+        let mut staged_tracker = self.wal_tracker.clone();
+        staged_tracker.unregister_tablet(tablet_id);
+
+        self.publish_manifest_with_files(
+            staged_tablets,
+            Some(staged_tracker),
+            self.next_part_id,
+            &[],
+            &obsolete_files,
+            Some(tablet_id),
+        )?;
+        Ok(())
+    }
+
+    fn fence_tablet(&mut self, tablet_id: TabletId, min_epoch: Epoch) -> Result<Epoch> {
+        self.check_not_poisoned()?;
+        let mut staged = self
+            .tablets
+            .get(&tablet_id)
+            .ok_or(ContractError::UnknownTablet(tablet_id))?
+            .clone();
+        let fenced = staged.fence.fence_tablet(min_epoch)?;
+        if staged.fence.role != TabletRole::Primary {
+            staged.allocator = None;
+        }
+        self.append_wal_or_poison(&[(
+            tablet_id,
+            fenced,
+            TabletSeq::ZERO,
+            ScopeId::DEFAULT,
+            WalRecordPayload::Fence { min_epoch: fenced },
+        )])?;
+        self.fences.sync_tablet(staged.scope_group, &staged.fence);
+        self.tablets.insert(tablet_id, staged);
+        Ok(fenced)
+    }
+
+    fn mark_retained_source(
+        &mut self,
+        tablet_id: TabletId,
+        donor_clamp: Option<ReadWatermark>,
+    ) -> Result<()> {
+        self.check_exclusive_storage()?;
+        let mut staged = self
+            .tablets
+            .get(&tablet_id)
+            .ok_or(ContractError::UnknownTablet(tablet_id))?
+            .clone();
+        let min_epoch = staged.fence.fenced_epoch;
+        let prev_committed = staged.fence.committed_seq;
+        staged.fence.mark_retained_source(min_epoch, donor_clamp)?;
+        staged.allocator = None;
+
+        let target_seq = donor_clamp.map_or(staged.fence.durable_seq, |c| c.committed_seq);
+        if target_seq > prev_committed {
+            let vis = staged.fence.advance_committed_seq(target_seq);
+            staged.sync_committed_coverage(prev_committed, vis)?;
+        }
+
+        self.append_wal_or_poison(&[(
+            tablet_id,
+            min_epoch,
+            TabletSeq::ZERO,
+            ScopeId::DEFAULT,
+            WalRecordPayload::MarkRetainedSource {
+                min_epoch,
+                donor_clamp,
+            },
+        )])?;
+        self.fences.sync_tablet(staged.scope_group, &staged.fence);
+        self.tablets.insert(tablet_id, staged);
+        Ok(())
+    }
+
+    fn promote_learner_to_secondary(&mut self, tablet_id: TabletId, epoch: Epoch) -> Result<()> {
+        self.check_exclusive_storage()?;
+        let mut staged = self
+            .tablets
+            .get(&tablet_id)
+            .ok_or(ContractError::UnknownTablet(tablet_id))?
+            .clone();
+        if !staged.coverage.is_fully_caught_up() {
+            return staged.coverage.ensure_slice_exportable(
+                SeqRange::new(
+                    TabletSeq::FIRST,
+                    staged.coverage.committed_seq.max(TabletSeq::FIRST),
+                )?,
+                TimeRange::inclusive(i64::MIN + 1, i64::MAX - 1)?,
+            );
+        }
+        staged.fence.promote_learner_to_secondary(epoch)?;
+        Arc::make_mut(&mut staged.coverage).advance_epoch(epoch)?;
+
+        self.append_wal_or_poison(&[(
+            tablet_id,
+            epoch,
+            TabletSeq::ZERO,
+            ScopeId::DEFAULT,
+            WalRecordPayload::PromoteLearnerToSecondary { epoch },
+        )])?;
+        self.fences.sync_tablet(staged.scope_group, &staged.fence);
+        self.tablets.insert(tablet_id, staged);
+        Ok(())
+    }
+
+    fn advance_incumbent_epoch(&mut self, tablet_id: TabletId, new_epoch: Epoch) -> Result<()> {
+        self.check_exclusive_storage()?;
+        let mut staged = self
+            .tablets
+            .get(&tablet_id)
+            .ok_or(ContractError::UnknownTablet(tablet_id))?
+            .clone();
+        staged.fence.advance_incumbent_epoch(new_epoch)?;
+        Arc::make_mut(&mut staged.coverage).advance_epoch(new_epoch)?;
+
+        self.append_wal_or_poison(&[(
+            tablet_id,
+            new_epoch,
+            TabletSeq::ZERO,
+            ScopeId::DEFAULT,
+            WalRecordPayload::AdvanceIncumbentEpoch { new_epoch },
+        )])?;
+        self.fences.sync_tablet(staged.scope_group, &staged.fence);
+        self.tablets.insert(tablet_id, staged);
+        Ok(())
+    }
+
+    fn promote_to_primary(&mut self, tablet_id: TabletId, new_epoch: Epoch) -> Result<TabletSeq> {
+        self.check_exclusive_storage()?;
+        let mut staged = self
+            .tablets
+            .get(&tablet_id)
+            .ok_or(ContractError::UnknownTablet(tablet_id))?
+            .clone();
+        let prev_committed = staged.fence.committed_seq;
+        let mut alloc = staged.fence.promote_to_primary(new_epoch)?;
+        for def in staged.directory.all_defs() {
+            alloc.restore_existing(def)?;
+        }
+        staged.allocator = Some(Arc::new(alloc));
+        Arc::make_mut(&mut staged.coverage).advance_epoch(new_epoch)?;
+        staged.sync_committed_coverage(prev_committed, staged.fence.committed_seq)?;
+        let new_committed = staged.fence.committed_seq;
+
+        self.append_wal_or_poison(&[(
+            tablet_id,
+            new_epoch,
+            TabletSeq::ZERO,
+            ScopeId::DEFAULT,
+            WalRecordPayload::PromoteToPrimary { new_epoch },
+        )])?;
+        self.fences.sync_tablet(staged.scope_group, &staged.fence);
+        self.tablets.insert(tablet_id, staged);
+        Ok(new_committed)
+    }
+
+    fn export_portable_retry_ledger(
+        &self,
+        tablet_id: TabletId,
+    ) -> Result<Vec<ExportedRetryLedgerEntry>> {
+        let state = self
+            .tablets
+            .get(&tablet_id)
+            .ok_or(ContractError::UnknownTablet(tablet_id))?;
+        let effective_committed = state
+            .fence
+            .donor_clamp
+            .map_or(state.fence.committed_seq, |c| c.committed_seq);
+        let source_now = self.clock.now_millis();
+        Ok(state
+            .retry_ledger
+            .export_portable_entries(source_now)
+            .into_iter()
+            .filter(|e| e.receipt.tablet_seq <= effective_committed)
+            .collect())
+    }
+
+    fn install_portable_retry_ledger(
+        &mut self,
+        tablet_id: TabletId,
+        entries: &[ExportedRetryLedgerEntry],
+    ) -> Result<()> {
+        self.check_not_poisoned()?;
+        let mut staged = self
+            .tablets
+            .get(&tablet_id)
+            .ok_or(ContractError::UnknownTablet(tablet_id))?
+            .clone();
+        let target_now = self.clock.now_millis();
+        Arc::make_mut(&mut staged.retry_ledger).install_portable_entries(entries, target_now)?;
+
+        self.append_wal_or_poison(&[(
+            tablet_id,
+            staged.fence.fenced_epoch,
+            TabletSeq::ZERO,
+            ScopeId::DEFAULT,
+            WalRecordPayload::InstallPortableRetryLedger {
+                target_now,
+                entries: entries.to_vec(),
+            },
+        )])?;
+        self.tablets.insert(tablet_id, staged);
+        Ok(())
+    }
+
+    fn submit_node_write_batch(&mut self, batch: NodeWriteBatch) -> NodeWriteOutcome {
+        self.submit_node_write_batch_with_starts(batch, &[])
+    }
+
+    fn submit_node_write_batch_with_starts(
+        &mut self,
+        batch: NodeWriteBatch,
+        start_timestamps_per_sub: &[Vec<i64>],
+    ) -> NodeWriteOutcome {
+        self.submit_node_write_batch_for_replicate(batch, start_timestamps_per_sub)
+            .0
+    }
+
+    fn apply_node_replicate_batch(&mut self, batch: NodeReplicateBatch) -> NodeReplicateOutcome {
+        match self.prepare_node_replicate_batch(batch) {
+            PreparedReplicateBatch::Immediate(outcome) => outcome,
+            PreparedReplicateBatch::Pending {
+                flush,
+                tentative_results,
+                wal_sync_ops,
+            } => {
+                let flush_result = flush.flush_durable();
+                self.finish_prepared_replicate_batch(tentative_results, wal_sync_ops, flush_result)
+            }
+        }
+    }
+
+    fn advance_committed_seq(
+        &mut self,
+        tablet_id: TabletId,
+        epoch: Epoch,
+        committed_seq: TabletSeq,
+    ) -> Result<TabletSeq> {
+        self.advance_committed_batch(&[(tablet_id, epoch, committed_seq)])?;
+        Ok(self.tablet_fence_state(tablet_id)?.committed_seq)
+    }
+
+    fn open_read_view(
+        &self,
+        tablet_id: TabletId,
+        scope_id: ScopeId,
+        watermark: ReadWatermark,
+    ) -> Result<Self::ReadView> {
+        let state = self
+            .tablets
+            .get(&tablet_id)
+            .ok_or(ContractError::UnknownTablet(tablet_id))?;
+        let effective_wm = ReadWatermark::new(
+            watermark.epoch,
+            watermark.committed_seq.min(state.fence.committed_seq),
+        );
+
+        if matches!(
+            state.fence.role,
+            TabletRole::FencedIsolate | TabletRole::Learner | TabletRole::RetainedSource
+        ) {
+            return Ok(DiskCommittedReadView {
+                scope_id,
+                watermark: effective_wm,
+                series: Vec::new(),
+                l0_readers: Vec::new(),
+                l1_readers: Vec::new(),
+                staging_by_series: BTreeMap::new(),
+            });
+        }
+
+        let series: Vec<SeriesDef> = state
+            .directory
+            .visible_series_in_scope(scope_id, effective_wm);
+
+        let mut l1_readers = Vec::new();
+        for l1_meta in state.l1_parts.values() {
+            if l1_meta.scope_id != scope_id {
+                continue;
+            }
+            let path = self.root.join(l1_part_filename(l1_meta.part_id));
+            let file = self.fs.open(&path, Open::READ).map_err(|e| {
+                ContractError::StorageIo(format!("open L1 in read view {}: {e}", path.display()))
+            })?;
+            l1_readers.push(Arc::new(L1PartReader::open(file)?));
+        }
+
+        let mut l0_readers = Vec::new();
+        for &l0_id in state.l0_parts.keys() {
+            let path = self.root.join(l0_part_filename(l0_id));
+            let file = self.fs.open(&path, Open::READ).map_err(|e| {
+                ContractError::StorageIo(format!("open L0 in read view {}: {e}", path.display()))
+            })?;
+            l0_readers.push(Arc::new(L0PartReader::open(file)?));
+        }
+
+        let mut staging_lww: BTreeMap<(SeriesId, i64), TimedSample> = BTreeMap::new();
+        for (s_scope, s) in state.staging_samples.iter() {
+            if *s_scope == scope_id && s.origin.is_visible_at(effective_wm) {
+                upsert_lww(&mut staging_lww, s.clone());
+            }
+        }
+        let mut staging_by_series: BTreeMap<SeriesId, Vec<TimedSample>> = BTreeMap::new();
+        for ((sid, _), sample) in staging_lww {
+            staging_by_series.entry(sid).or_default().push(sample);
+        }
+
+        Ok(DiskCommittedReadView {
+            scope_id,
+            watermark: effective_wm,
+            series,
+            l0_readers,
+            l1_readers,
+            staging_by_series,
+        })
+    }
+
+    fn export_logical_slice(
+        &self,
+        selector: &LogicalSliceSelector,
+    ) -> Result<(LogicalSliceHeader, Vec<LogicalSliceChunk>)> {
+        let state = self
+            .tablets
+            .get(&selector.tablet_id)
+            .ok_or(ContractError::UnknownTablet(selector.tablet_id))?;
+        if state.coverage.scope_group != selector.scope_group
+            || state.fence.slot_range != selector.slot_range
+        {
+            return Err(ContractError::InvalidArgument(
+                "LogicalSliceSelector coordinates mismatch tablet",
+            ));
+        }
+
+        let effective_wm = match state.fence.role {
+            TabletRole::Primary | TabletRole::Secondary => {
+                ReadWatermark::new(state.fence.installed_epoch, state.fence.committed_seq)
+            }
+            TabletRole::RetainedSource => state.fence.donor_clamp.unwrap_or_else(|| {
+                ReadWatermark::new(state.fence.installed_epoch, state.fence.committed_seq)
+            }),
+            TabletRole::Learner | TabletRole::FencedIsolate => {
+                return Err(ContractError::RoleMismatch {
+                    tablet_id: selector.tablet_id,
+                    expected: "Primary|Secondary|RetainedSource",
+                    actual: state.fence.role.as_str(),
+                });
+            }
+        };
+
+        if selector.seq_range.end_inclusive > effective_wm.committed_seq {
+            return Err(ContractError::ReadWatermarkNotReached {
+                tablet_id: selector.tablet_id,
+                committed_seq: effective_wm.committed_seq,
+                required_seq: selector.seq_range.end_inclusive,
+            });
+        }
+        state
+            .coverage
+            .ensure_slice_exportable(selector.seq_range, selector.time_range)?;
+
+        let slice_wm = ReadWatermark::new(
+            effective_wm.epoch,
+            selector
+                .seq_range
+                .end_inclusive
+                .min(effective_wm.committed_seq),
+        );
+
+        let mut by_scope: BTreeMap<ScopeId, BTreeMap<(SeriesId, i64), TimedSample>> =
+            BTreeMap::new();
+
+        let accept = |scope: ScopeId, s: &TimedSample| -> bool {
+            selector.scope_filter.is_none_or(|f| f == scope)
+                && selector.slot_range.contains(s.series_id.slot())
+                && s.origin.is_visible_at(slice_wm)
+                && s.origin.tablet_seq >= selector.seq_range.start.0
+                && s.origin.tablet_seq <= selector.seq_range.end_inclusive.0
+                && s.timestamp_ms >= selector.time_range.min_ts
+                && s.timestamp_ms <= selector.time_range.max_ts
+        };
+
+        let mut record = |scope: ScopeId, s: TimedSample| {
+            if !accept(scope, &s) {
+                return;
+            }
+            let m = by_scope.entry(scope).or_default();
+            upsert_lww(m, s);
+        };
+
+        for l1_meta in state.l1_parts.values() {
+            if selector.scope_filter.is_some_and(|f| f != l1_meta.scope_id) {
+                continue;
+            }
+            if l1_meta.time_window.intersect(selector.time_range).is_none() {
+                continue;
+            }
+            let path = self.root.join(l1_part_filename(l1_meta.part_id));
+            let file = self.fs.open(&path, Open::READ).map_err(|e| {
+                ContractError::StorageIo(format!("export open L1 {}: {e}", path.display()))
+            })?;
+            let reader = L1PartReader::open(file)?;
+            for s in reader.read_all_samples()? {
+                record(l1_meta.scope_id, s);
+            }
+        }
+
+        for &l0_id in state.l0_parts.keys() {
+            let path = self.root.join(l0_part_filename(l0_id));
+            let file = self.fs.open(&path, Open::READ).map_err(|e| {
+                ContractError::StorageIo(format!("export open L0 {}: {e}", path.display()))
+            })?;
+            let reader = L0PartReader::open(file)?;
+            for sec in reader.section_summaries() {
+                if selector.scope_filter.is_some_and(|f| f != sec.scope_id) {
+                    continue;
+                }
+                if sec
+                    .section_time_range
+                    .intersect(selector.time_range)
+                    .is_none()
+                {
+                    continue;
+                }
+                for s in reader.read_all_scope_samples(sec.scope_id)? {
+                    record(sec.scope_id, s);
+                }
+            }
+        }
+
+        for (scope, s) in state.staging_samples.iter() {
+            record(*scope, s.clone());
+        }
+
+        let mut chunks = Vec::with_capacity(by_scope.len());
+        for (scope_id, sample_map) in by_scope {
+            let mut defs_map = BTreeMap::new();
+            let mut samples = Vec::with_capacity(sample_map.len());
+            for ((sid, _), sample) in sample_map {
+                if let std::collections::btree_map::Entry::Vacant(e) = defs_map.entry(sid) {
+                    if let Some(def) = state.directory.get(sid) {
+                        if def.first_origin.is_visible_at(slice_wm) {
+                            e.insert(def);
+                        }
+                    }
+                }
+                samples.push(sample);
+            }
+            chunks.push(LogicalSliceChunk {
+                scope_id,
+                series_defs: defs_map.into_values().collect(),
+                samples,
+            });
+        }
+
+        let max_local_by_slot = if state.fence.donor_clamp.is_some() {
+            let mut clamped_locals = BTreeMap::new();
+            for def in state.directory.all_defs() {
+                if def.first_origin.is_visible_at(effective_wm) {
+                    let e = clamped_locals.entry(def.series_id.slot()).or_insert(0u64);
+                    *e = (*e).max(def.series_id.local());
+                }
+            }
+            clamped_locals
+        } else {
+            state.fence.max_local_by_slot.clone()
+        };
+
+        let source_now = self.clock.now_millis();
+        let retry_ledger_entries: Vec<ExportedRetryLedgerEntry> = state
+            .retry_ledger
+            .export_portable_entries(source_now)
+            .into_iter()
+            .filter(|e| {
+                e.receipt.epoch <= effective_wm.epoch
+                    && e.receipt.tablet_seq <= effective_wm.committed_seq
+            })
+            .collect();
+
+        let digest = compute_logical_slice_digest(selector, &chunks);
+        let header = LogicalSliceHeader {
+            selector: selector.clone(),
+            source_epoch: effective_wm.epoch,
+            max_local_by_slot,
+            retry_ledger_entries,
+            chunk_count: chunks.len() as u32,
+            content_sha256: digest,
+        };
+        Ok((header, chunks))
+    }
+
+    fn install_logical_slice(
+        &mut self,
+        header: &LogicalSliceHeader,
+        chunks: &[LogicalSliceChunk],
+    ) -> Result<CoverageMilestone> {
+        self.install_slice_with_registration(header, chunks, None)
+    }
+}
+
+impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
+    /// Enrolls a replacement secondary with a complete snapshot in one manifest publication.
+    /// A power cut leaves either the previous replica or the restored secondary on disk.
+    pub fn register_secondary_from_slice(
+        &mut self,
+        registration: TabletRegistration,
+        header: &LogicalSliceHeader,
+        chunks: &[LogicalSliceChunk],
+    ) -> Result<CoverageMilestone> {
+        let selector = &header.selector;
+        if !matches!(registration.enrollment, TabletEnrollment::BackfillingSecondary { backfill_cut_seq, .. }
+            if selector.seq_range.start == TabletSeq::FIRST && selector.seq_range.end_inclusive == backfill_cut_seq)
+            || !header.source_epoch.is_nonzero()
+            || header.source_epoch > registration.epoch
+            || registration.coverage.epoch != registration.epoch
+            || selector.scope_group != registration.scope_group
+            || selector.tablet_id != registration.tablet_id
+            || selector.slot_range != registration.slot_range
+            || selector.scope_filter.is_some()
+            || selector.time_range.min_ts != i64::MIN
+            || selector.time_range.max_ts != i64::MAX
+        {
+            return Err(ContractError::InvalidArgument(
+                "replacement secondary needs a complete tablet slice at its enrollment cut",
+            ));
+        }
+        self.install_slice_with_registration(header, chunks, Some(registration))
+    }
+
+    fn install_slice_with_registration(
+        &mut self,
+        header: &LogicalSliceHeader,
+        chunks: &[LogicalSliceChunk],
+        registration: Option<TabletRegistration>,
+    ) -> Result<CoverageMilestone> {
+        self.check_exclusive_storage()?;
+        if chunks.len() != header.chunk_count as usize {
+            return Err(ContractError::CorruptFormat(
+                "LogicalSliceHeader chunk_count mismatch",
+            ));
+        }
+        let actual_digest = compute_logical_slice_digest(&header.selector, chunks);
+        if actual_digest != header.content_sha256 {
+            return Err(ContractError::SliceIntegrityMismatch(Box::new(
+                SliceIntegrityMismatchError {
+                    tablet_id: header.selector.tablet_id,
+                    expected_sha256: header.content_sha256,
+                    actual_sha256: actual_digest,
+                },
+            )));
+        }
+
+        let tid = header.selector.tablet_id;
+        let now_ms = self.clock.now_millis();
+        let mut staged_tablets = self.tablets.clone();
+        let mut staged_tracker = self.wal_tracker.clone();
+        let mut obsolete_files = Vec::new();
+        let changed_tablet = registration.as_ref().map(|_| tid);
+        if let Some(reg) = registration {
+            if let Some(old) = staged_tablets.get(&tid) {
+                if reg.epoch <= old.fence.installed_epoch || reg.epoch < old.fence.fenced_epoch {
+                    return Err(ContractError::StaleEpoch {
+                        tablet_id: tid,
+                        request_epoch: reg.epoch,
+                        fenced_epoch: old.fence.fenced_epoch,
+                    });
+                }
+            }
+            let replacement = self.new_registered_state(reg)?;
+            staged_tracker.unregister_tablet(tid);
+            staged_tracker.upsert_tablet_cut(tid, replacement.fence.checkpoint_cut_seq)?;
+            obsolete_files = self.tablet_part_paths(tid);
+            staged_tablets.insert(tid, replacement);
+        }
+        let state = staged_tablets
+            .get_mut(&tid)
+            .ok_or(ContractError::UnknownTablet(tid))?;
+        if state.fence.slot_range != header.selector.slot_range {
+            return Err(ContractError::InvalidArgument(
+                "LogicalSliceHeader slot_range mismatch",
+            ));
+        }
+
+        let start = header.selector.seq_range.start;
+        let end = header.selector.seq_range.end_inclusive;
+        if end > state.fence.durable_seq && start.0 > state.fence.durable_seq.0 + 1 {
+            let skipped = SeqRange::new(
+                TabletSeq(state.fence.durable_seq.0 + 1),
+                TabletSeq(start.0 - 1),
+            )?;
+            if !state.coverage.is_seq_range_accounted(skipped) {
+                return Err(ContractError::NonContiguousTabletSeq {
+                    tablet_id: tid,
+                    expected_next: TabletSeq(state.fence.durable_seq.0 + 1),
+                    actual: start,
+                });
+            }
+        }
+
+        for (&slot, &max_local) in &header.max_local_by_slot {
+            if !state.fence.slot_range.contains(slot) {
+                return Err(ContractError::SlotOutOfRange {
+                    slot,
+                    expected: state.fence.slot_range,
+                });
+            }
+            let e = state.fence.max_local_by_slot.entry(slot).or_insert(0);
+            *e = (*e).max(max_local);
+        }
+        Arc::make_mut(&mut state.retry_ledger)
+            .install_portable_entries(&header.retry_ledger_entries, now_ms)?;
+
+        // Validate all defs and samples BEFORE writing part files.
+        for chunk in chunks {
+            for def in &chunk.series_defs {
+                if def.scope_id != chunk.scope_id {
+                    return Err(ContractError::CrossScopePartViolation(
+                        "LogicalSliceChunk SeriesDef scope_id mismatch",
+                    ));
+                }
+                // The synchronous install publishes this staged state at the current WAL cut.
+                state.apply_durable_definition(def, self.published_node_lsn)?;
+                Self::restore_allocated_definition(&mut state.allocator, &state.directory, def)?;
+            }
+            for s in &chunk.samples {
+                state
+                    .directory
+                    .verify_known_series(chunk.scope_id, s.series_id)?;
+            }
+        }
+
+        let mut staged_next_part_id = self.next_part_id;
+        let mut new_part_paths = Vec::new();
+        for chunk in chunks {
+            if chunk.samples.is_empty() {
+                continue;
+            }
+            let part_id = staged_next_part_id;
+            staged_next_part_id = staged_next_part_id
+                .checked_add(1)
+                .ok_or(ContractError::InvalidArgument("part_id overflow"))?;
+            let path = self.root.join(l1_part_filename(part_id));
+            let meta = match write_l1_part_file(
+                self.fs.as_ref(),
+                &path,
+                L1PartBuildParams {
+                    part_id,
+                    level: 1,
+                    tablet_id: tid,
+                    scope_id: chunk.scope_id,
+                    hash_shard: (0, 0),
+                    zstd_level: self.config.zstd_level,
+                },
+                chunk.samples.clone(),
+            ) {
+                Ok(m) => m,
+                Err(e) => {
+                    if matches!(e, ContractError::StorageIo(_)) {
+                        self.set_poisoned();
+                    }
+                    return Err(e);
+                }
+            };
+            new_part_paths.push(path);
+            Arc::make_mut(&mut state.l1_parts).insert(part_id, meta);
+        }
+
+        if state.fence.durable_seq < end {
+            state.fence.durable_seq = end;
+            state.fence.committed_seq = state.fence.committed_seq.max(end);
+            state.fence.checkpoint_cut_seq = state.fence.checkpoint_cut_seq.max(end);
+            state.fence.lineage = LineageHistory::starting_after(end);
+            staged_tracker.upsert_tablet_cut(tid, state.fence.checkpoint_cut_seq)?;
+        } else if state.fence.committed_seq < end {
+            state.fence.committed_seq = end;
+        }
+        state.uncommitted_seq_bounds.retain(|&seq, _| seq > end);
+
+        let milestone = Arc::make_mut(&mut state.coverage)
+            .install_backfill_slice(Some(header.selector.seq_range), header.selector.time_range)?;
+
+        self.publish_manifest_with_files(
+            staged_tablets,
+            Some(staged_tracker),
+            staged_next_part_id,
+            &new_part_paths,
+            &obsolete_files,
+            changed_tablet,
+        )?;
+        self.total_wal_syncs += 1;
+        Ok(milestone)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hourwing_faultfs::{Action, CrashFs, FaultFs, Op, PathMatch, Rule};
+    use hourwing_tablet_contract::lease::SimClock;
+    use hourwing_tablet_contract::{SampleValue, SlotRange, SubBatchId};
+
+    const COMMIT_BATCH: [(TabletId, Epoch, TabletSeq); 2] = [
+        (TabletId(1), Epoch(1), TabletSeq(1)),
+        (TabletId(2), Epoch(1), TabletSeq(1)),
+    ];
+
+    fn seed_commit_batch(pool: &mut PersistentTabletPool<CrashFs, SimClock>) -> [SeriesId; 2] {
+        let sub_batches = [(TabletId(1), 0, 63), (TabletId(2), 64, 127)].map(
+            |(tablet, first_slot, last_slot)| {
+                let slots = SlotRange::new(first_slot, last_slot).unwrap();
+                pool.register_tablet(TabletRegistration::standard(
+                    ScopeGroupId::SHARED,
+                    tablet,
+                    slots,
+                    Epoch(1),
+                    TabletRole::Primary,
+                    CoverageManifest::new_full(ScopeGroupId::SHARED, tablet, slots, Epoch(1)),
+                ))
+                .unwrap();
+                let (def, _) = pool
+                    .allocate_series(
+                        tablet,
+                        ScopeId(2),
+                        SlotId(first_slot),
+                        vec![CanonicalLabel::new("__name__", "commit_batch").unwrap()],
+                        OriginSeq::ZERO,
+                    )
+                    .unwrap();
+                TabletWriteSubBatch {
+                    tablet_id: tablet,
+                    epoch: Epoch(1),
+                    scope_id: ScopeId(2),
+                    sub_batch_id: SubBatchId(u128::from(tablet.0)),
+                    payload_sha256: [0; 32],
+                    samples: vec![(
+                        def.series_id,
+                        1_000,
+                        SampleValue::Float(f64::from(first_slot)),
+                    )],
+                    series_defs: vec![def],
+                }
+            },
+        );
+        let ids = std::array::from_fn(|i| sub_batches[i].samples[0].0);
+        let outcome = pool.submit_node_write_batch(NodeWriteBatch {
+            sub_batches: Vec::from(sub_batches),
+        });
+        assert_eq!(outcome.results.len(), 2);
+        for result in outcome.results {
+            assert_eq!(result.unwrap().receipt.tablet_seq, TabletSeq(1));
+        }
+        ids
+    }
+
+    #[test]
+    fn commit_batch_syncs_both_tablets_once_and_reopens_with_committed_rows() {
+        let fs = CrashFs::new();
+        let clock = Arc::new(SimClock::new(0));
+        let config = TabletPoolConfig::default();
+        let mut pool =
+            PersistentTabletPool::open(fs.clone(), "/commit-batch", clock.clone(), config).unwrap();
+        let ids = seed_commit_batch(&mut pool);
+        let before = pool.wal.total_syncs();
+
+        let invalid = [COMMIT_BATCH[0], (TabletId(2), Epoch(0), TabletSeq(1))];
+        assert!(matches!(
+            pool.advance_committed_batch(&invalid),
+            Err(ContractError::StaleEpoch { .. })
+        ));
+        assert_eq!(pool.wal.total_syncs(), before);
+        assert!(!pool.is_poisoned());
+        for (tablet, _, _) in COMMIT_BATCH {
+            assert_eq!(
+                pool.tablet_fence_state(tablet).unwrap().committed_seq,
+                TabletSeq::ZERO
+            );
+        }
+
+        // A duplicate in the batch and a later no-progress retry need no extra sync.
+        pool.advance_committed_batch(&[COMMIT_BATCH[0], COMMIT_BATCH[0], COMMIT_BATCH[1]])
+            .unwrap();
+        assert_eq!(pool.wal.total_syncs(), before + 1);
+        pool.advance_committed_batch(&COMMIT_BATCH).unwrap();
+        pool.advance_committed_batch(&[(TabletId(2), Epoch(1), TabletSeq(10))])
+            .unwrap();
+        assert_eq!(pool.wal.total_syncs(), before + 1);
+        for (tablet, _, seq) in COMMIT_BATCH {
+            assert_eq!(pool.tablet_fence_state(tablet).unwrap().committed_seq, seq);
+        }
+
+        drop(pool);
+        let reopened =
+            PersistentTabletPool::open(fs.crash_image().recover(), "/commit-batch", clock, config)
+                .unwrap();
+        for (((tablet, epoch, seq), id), value) in
+            COMMIT_BATCH.into_iter().zip(ids).zip([0.0, 64.0])
+        {
+            assert_eq!(
+                reopened.tablet_fence_state(tablet).unwrap().committed_seq,
+                seq
+            );
+            let state = &reopened.tablets[&tablet];
+            assert_eq!(
+                state.allocator.as_ref().unwrap().get(id).unwrap(),
+                state.directory.get(id).unwrap()
+            );
+            let view = reopened
+                .open_read_view(tablet, ScopeId(2), ReadWatermark::new(epoch, seq))
+                .unwrap();
+            let rows = view
+                .query_series_samples(id, TimeRange::inclusive(1_000, 1_000).unwrap())
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].value, SampleValue::Float(value));
+        }
+    }
+
+    #[test]
+    fn failed_primary_group_sync_rejects_tentative_duplicate_but_preserves_prior_receipt() {
+        let fs = CrashFs::new();
+        let clock = Arc::new(SimClock::new(0));
+        let config = TabletPoolConfig::default();
+        let mut pool =
+            PersistentTabletPool::open(fs.clone(), "/primary-group", clock.clone(), config)
+                .unwrap();
+        let [series_id, _] = seed_commit_batch(&mut pool);
+        pool.advance_committed_batch(&COMMIT_BATCH).unwrap();
+        let wal_path =
+            Path::new("/primary-group").join(wal_segment_filename(pool.active_wal_segment_seq()));
+        drop(pool);
+        let faults = FaultFs::new(
+            fs.crash_image().recover(),
+            42,
+            vec![Rule::once(
+                Op::SyncData,
+                PathMatch::Exact(wal_path),
+                Action::SyncFailure,
+            )],
+        )
+        .unwrap();
+        let mut pool = PersistentTabletPool::open(faults, "/primary-group", clock, config).unwrap();
+        let sub = TabletWriteSubBatch {
+            tablet_id: TabletId(1),
+            epoch: Epoch(1),
+            scope_id: ScopeId(2),
+            sub_batch_id: SubBatchId(30),
+            payload_sha256: [1; 32],
+            series_defs: vec![],
+            samples: vec![(series_id, 2000, SampleValue::Float(25.0))],
+        };
+        let prior = TabletWriteSubBatch {
+            sub_batch_id: SubBatchId(1),
+            payload_sha256: [0; 32],
+            ..sub.clone()
+        };
+        let outcome = pool.submit_node_write_batch(NodeWriteBatch {
+            sub_batches: vec![sub.clone(), sub, prior],
+        });
+        assert!(pool.is_poisoned());
+        assert_eq!(outcome.wal_sync_ops, 0);
+        assert!(outcome.results[..2]
+            .iter()
+            .all(|ack| matches!(ack, Err(ContractError::StorageIo(_)))));
+        assert_eq!(
+            outcome.results[2].as_ref().unwrap().receipt.tablet_seq,
+            TabletSeq(1)
+        );
+    }
+
+    #[test]
+    fn failed_secondary_group_sync_rejects_tentative_duplicate() {
+        let fs = CrashFs::new();
+        let clock = Arc::new(SimClock::new(0));
+        let config = TabletPoolConfig::default();
+        let mut source =
+            PersistentTabletPool::open(fs.clone(), "/source", clock.clone(), config).unwrap();
+        seed_commit_batch(&mut source);
+        let mut frames = source
+            .pending_primary_replication(TabletId(1), Epoch(1))
+            .unwrap();
+        frames.push(frames[0].clone());
+        let mut secondary =
+            PersistentTabletPool::open(fs.clone(), "/secondary", clock.clone(), config).unwrap();
+        let slots = SlotRange::new(0, 63).unwrap();
+        secondary
+            .register_tablet(TabletRegistration::standard(
+                ScopeGroupId::SHARED,
+                TabletId(1),
+                slots,
+                Epoch(1),
+                TabletRole::Secondary,
+                CoverageManifest::new_full(ScopeGroupId::SHARED, TabletId(1), slots, Epoch(1)),
+            ))
+            .unwrap();
+        let wal_path =
+            Path::new("/secondary").join(wal_segment_filename(secondary.active_wal_segment_seq()));
+        drop(secondary);
+        let faults = FaultFs::new(
+            fs.crash_image().recover(),
+            42,
+            vec![Rule::once(
+                Op::SyncData,
+                PathMatch::Exact(wal_path),
+                Action::SyncFailure,
+            )],
+        )
+        .unwrap();
+        let mut secondary =
+            PersistentTabletPool::open(faults, "/secondary", clock, config).unwrap();
+        let outcome = secondary.apply_node_replicate_batch(NodeReplicateBatch { frames });
+        assert!(secondary.is_poisoned());
+        assert_eq!(outcome.wal_sync_ops, 0);
+        assert!(outcome
+            .results
+            .iter()
+            .all(|ack| matches!(ack, Err(ContractError::StorageIo(_)))));
+    }
+
+    #[test]
+    fn failed_commit_batch_keeps_both_tablets_at_the_old_watermark() {
+        let fs = CrashFs::new();
+        let clock = Arc::new(SimClock::new(0));
+        let config = TabletPoolConfig::default();
+        let mut pool =
+            PersistentTabletPool::open(fs.clone(), "/commit-batch", clock.clone(), config).unwrap();
+        let ids = seed_commit_batch(&mut pool);
+        let wal_path =
+            Path::new("/commit-batch").join(wal_segment_filename(pool.active_wal_segment_seq()));
+        drop(pool);
+        let before_commit = fs.crash_image();
+
+        for (op, action) in [
+            (Op::WriteAt, Action::Eio),
+            (Op::SyncData, Action::SyncFailure),
+        ] {
+            let disk = before_commit.recover();
+            let faults = FaultFs::new(
+                disk.clone(),
+                42,
+                vec![Rule::once(op, PathMatch::Exact(wal_path.clone()), action)],
+            )
+            .unwrap();
+            let mut pool =
+                PersistentTabletPool::open(faults.clone(), "/commit-batch", clock.clone(), config)
+                    .unwrap();
+            let coverage_before =
+                COMMIT_BATCH.map(|(tablet, _, _)| pool.tablet_coverage(tablet).unwrap().clone());
+            assert!(matches!(
+                pool.advance_committed_batch(&COMMIT_BATCH),
+                Err(ContractError::StorageIo(_))
+            ));
+            assert_eq!(faults.faults().len(), 1);
+            assert!(pool.is_poisoned());
+            for ((tablet, _, seq), coverage) in COMMIT_BATCH.into_iter().zip(&coverage_before) {
+                let fence = pool.tablet_fence_state(tablet).unwrap();
+                assert_eq!(fence.durable_seq, seq);
+                assert_eq!(fence.committed_seq, TabletSeq::ZERO);
+                assert_eq!(pool.tablet_coverage(tablet).unwrap(), coverage);
+            }
+
+            drop(pool);
+            let mut reopened = PersistentTabletPool::open(
+                disk.crash_image().recover(),
+                "/commit-batch",
+                clock.clone(),
+                config,
+            )
+            .unwrap();
+            for ((tablet, epoch, seq), id) in COMMIT_BATCH.into_iter().zip(ids) {
+                let fence = reopened.tablet_fence_state(tablet).unwrap();
+                assert_eq!(fence.durable_seq, seq);
+                assert_eq!(fence.committed_seq, TabletSeq::ZERO);
+                let view = reopened
+                    .open_read_view(tablet, ScopeId(2), ReadWatermark::new(epoch, seq))
+                    .unwrap();
+                assert!(view
+                    .query_series_samples(id, TimeRange::inclusive(1_000, 1_000).unwrap())
+                    .unwrap()
+                    .is_empty());
+            }
+            reopened.advance_committed_batch(&COMMIT_BATCH).unwrap();
+        }
+    }
+
+    #[test]
+    fn known_primary_writes_reuse_allocator_and_directory_after_reservation_is_durable() {
+        let tid = TabletId(1);
+        let scope = ScopeId(2);
+        let epoch = Epoch(1);
+        let slots = SlotRange::new(0, 63).unwrap();
+        let fs = CrashFs::new();
+        let mut pool = PersistentTabletPool::open(
+            fs,
+            "/known",
+            Arc::new(SimClock::new(0)),
+            TabletPoolConfig::default(),
+        )
+        .unwrap();
+        pool.register_tablet(TabletRegistration::standard(
+            ScopeGroupId::SHARED,
+            tid,
+            slots,
+            epoch,
+            TabletRole::Primary,
+            CoverageManifest::new_full(ScopeGroupId::SHARED, tid, slots, epoch),
+        ))
+        .unwrap();
+
+        let labels = vec![CanonicalLabel::new("__name__", "known").unwrap()];
+        let (reserved, is_new) = pool
+            .allocate_series(tid, scope, SlotId(0), labels.clone(), OriginSeq::ZERO)
+            .unwrap();
+        assert!(is_new);
+        assert_eq!(reserved.first_origin, OriginSeq::ZERO);
+        let sub_batch = |id: u128, defs, sample_id| NodeWriteBatch {
+            sub_batches: vec![TabletWriteSubBatch {
+                tablet_id: tid,
+                epoch,
+                scope_id: scope,
+                sub_batch_id: SubBatchId(id),
+                payload_sha256: [id as u8; 32],
+                series_defs: defs,
+                samples: vec![(sample_id, id as i64, SampleValue::Float(id as f64))],
+            }],
+        };
+        let first =
+            pool.submit_node_write_batch(sub_batch(1, vec![reserved.clone()], reserved.series_id));
+        assert!(first.results[0].is_ok());
+
+        // Holding these references forces a deep copy if the sample-only path makes them mutable.
+        let allocator = pool.tablets[&tid].allocator.as_ref().unwrap().clone();
+        let directory = pool.tablets[&tid].directory.clone();
+        assert_eq!(
+            allocator.get(reserved.series_id).unwrap(),
+            directory.get(reserved.series_id).unwrap()
+        );
+        let (known, is_new) = pool
+            .allocate_series(tid, scope, SlotId(0), labels, OriginSeq::ZERO)
+            .unwrap();
+        assert!(!is_new);
+        assert_eq!(known.series_id, reserved.series_id);
+        assert_eq!(
+            known.first_origin,
+            OriginSeq::new(epoch, TabletSeq::FIRST, 0)
+        );
+        let second = pool.submit_node_write_batch(sub_batch(2, Vec::new(), known.series_id));
+        assert!(second.results[0].is_ok());
+        let third =
+            pool.submit_node_write_batch(sub_batch(3, vec![known.clone()], known.series_id));
+        assert!(third.results[0].is_ok());
+
+        // A definition tentatively installed for a rejected sub-batch never reaches the allocator.
+        let bad = SeriesDef::new(
+            scope,
+            SeriesId::encode(SlotId(0), 2).unwrap(),
+            vec![CanonicalLabel::new("__name__", "rejected").unwrap()],
+            OriginSeq::ZERO,
+        )
+        .unwrap();
+        let unknown = SeriesId::encode(SlotId(0), 3).unwrap();
+        let rejected = pool.submit_node_write_batch(sub_batch(4, vec![bad.clone()], unknown));
+        assert!(rejected.results[0].is_err());
+        let state = &pool.tablets[&tid];
+        assert!(Arc::ptr_eq(&allocator, state.allocator.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(&directory, &state.directory));
+        assert_eq!(
+            state.directory.get(known.series_id).unwrap().first_origin,
+            known.first_origin
+        );
+        assert!(state.directory.get(bad.series_id).is_none());
+        assert_eq!(state.fence.durable_seq, TabletSeq(3));
+        let (next, is_new) = pool
+            .allocate_series(tid, scope, SlotId(0), bad.canonical_labels, OriginSeq::ZERO)
+            .unwrap();
+        assert!(is_new);
+        assert_eq!(next.series_id, bad.series_id);
+    }
+
+    #[test]
+    fn replica_reuses_durable_defs_across_retained_wal_and_v2_manifest() {
+        use parking_lot::Mutex;
+
+        let tid = TabletId(1);
+        let scope = ScopeId(2);
+        let epoch = Epoch(2);
+        let slots = SlotRange::new(0, 63).unwrap();
+        let clock = Arc::new(SimClock::new(0));
+        let config = TabletPoolConfig {
+            max_wal_segment_bytes: 4096,
+            ..TabletPoolConfig::default()
+        };
+        let dir = Path::new("/replica-inline");
+        let fs = CrashFs::new();
+        let open = |fs| PersistentTabletPool::open(fs, dir, clock.clone(), config).unwrap();
+        let mut pool = open(fs.clone());
+        pool.register_tablet(TabletRegistration::standard(
+            ScopeGroupId::SHARED,
+            tid,
+            slots,
+            epoch,
+            TabletRole::Secondary,
+            CoverageManifest::new_full(ScopeGroupId::SHARED, tid, slots, epoch),
+        ))
+        .unwrap();
+        let mut definition = SeriesDef::new(
+            scope,
+            SeriesId::encode(SlotId(0), 1).unwrap(),
+            vec![
+                CanonicalLabel::new("__name__", "replica").unwrap(),
+                CanonicalLabel::new("pad", "x".repeat(5000)).unwrap(),
+            ],
+            OriginSeq::new(epoch, TabletSeq::FIRST, 0),
+        )
+        .unwrap();
+        let write = |pool: &mut PersistentTabletPool<CrashFs, SimClock>,
+                     definition: &SeriesDef,
+                     seq: u64| {
+            let batch = NodeReplicateBatch {
+                frames: vec![TabletReplicateFrame {
+                    tablet_id: tid,
+                    epoch,
+                    tablet_seq: TabletSeq(seq),
+                    scope_id: scope,
+                    sub_batch_id: SubBatchId(u128::from(seq)),
+                    payload_sha256: [seq as u8; 32],
+                    piggybacked_committed_seq: TabletSeq(seq),
+                    inline_series_defs: vec![definition.clone()],
+                    samples: vec![TimedSample {
+                        series_id: definition.series_id,
+                        timestamp_ms: seq as i64,
+                        start_timestamp_ms: 0,
+                        value: SampleValue::Float(seq as f64),
+                        origin: OriginSeq::new(epoch, TabletSeq(seq), 0),
+                    }],
+                }],
+            };
+            assert!(pool.apply_node_replicate_batch(batch).results[0].is_ok());
+        };
+        let latest_defs = |pool: &PersistentTabletPool<CrashFs, SimClock>| {
+            let path = dir.join(wal_segment_filename(pool.active_wal_segment_seq()));
+            let SegmentScanOutcome::Valid { records, .. } =
+                scan_wal_segment(pool.fs().as_ref(), &path).unwrap()
+            else {
+                panic!("test WAL should be readable");
+            };
+            let WalRecordPayload::SecondaryReplicate {
+                inline_series_defs, ..
+            } = &records.last().unwrap().payload
+            else {
+                panic!("last record should be a replica write");
+            };
+            inline_series_defs.clone()
+        };
+
+        let old_wal = dir.join(wal_segment_filename(pool.active_wal_segment_seq()));
+        write(&mut pool, &definition, 1);
+        assert_eq!(latest_defs(&pool), vec![definition.clone()]);
+        write(&mut pool, &definition, 2);
+        assert!(pool.active_wal_segment_seq() > 1);
+        assert!(latest_defs(&pool).is_empty());
+        drop(pool);
+
+        let fs = fs.crash_image().recover();
+        let mut pool = open(fs.clone());
+        assert_eq!(
+            pool.tablet_fence_state(tid).unwrap().committed_seq,
+            TabletSeq(2)
+        );
+        assert_eq!(
+            pool.tablets[&tid].directory.get(definition.series_id),
+            Some(definition.clone())
+        );
+        definition.first_origin = OriginSeq::new(Epoch(1), TabletSeq::FIRST, 0);
+        write(&mut pool, &definition, 3);
+        assert_eq!(latest_defs(&pool), vec![definition.clone()]);
+        pool.enable_catalog_v2();
+        let pool = Mutex::new(pool);
+        assert!(
+            OnlineMaintenance::default()
+                .step(&pool)
+                .unwrap()
+                .wal_segments_unlinked
+                > 0
+        );
+        assert!(fs.metadata(&old_wal).is_err());
+        drop(pool);
+
+        let mut pool = open(fs.clone());
+        write(&mut pool, &definition, 4);
+        assert!(latest_defs(&pool).is_empty());
+        drop(pool);
+        let pool = open(fs.crash_image().recover());
+        let view = pool
+            .open_read_view(tid, scope, ReadWatermark::new(epoch, TabletSeq(4)))
+            .unwrap();
+        assert_eq!(view.visible_series(), vec![definition.clone()]);
+        let rows = view
+            .query_series_samples(definition.series_id, TimeRange::inclusive(1, 4).unwrap())
+            .unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.timestamp_ms).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+    }
+
+    #[test]
+    fn open_read_view_snapshot_survives_compaction_unlinking_underlying_parts_and_wal_gc_respects_retained_source(
+    ) {
+        let clock = Arc::new(SimClock::new(1_000_000));
+        let fs = CrashFs::new();
+        let cfg = TabletPoolConfig {
+            max_wal_segment_bytes: 4096,
+            ..TabletPoolConfig::default()
+        };
+        let mut pool =
+            PersistentTabletPool::open(fs.clone(), "/pool", Arc::clone(&clock), cfg).expect("open");
+
+        let r1 = SlotRange::new(0, 127).expect("r1");
+        let r2 = SlotRange::new(128, 255).expect("r2");
+        for (tid, sr) in [(TabletId(1), r1), (TabletId(2), r2)] {
+            pool.register_tablet(TabletRegistration::standard(
+                ScopeGroupId::SHARED,
+                tid,
+                sr,
+                Epoch(1),
+                TabletRole::Primary,
+                CoverageManifest::new_full(ScopeGroupId::SHARED, tid, sr, Epoch(1)),
+            ))
+            .expect("reg");
+        }
+
+        let (def1, _) = pool
+            .allocate_series(
+                TabletId(1),
+                ScopeId(2),
+                SlotId(1),
+                vec![CanonicalLabel::new("__name__", "m1").expect("l")],
+                OriginSeq::ZERO,
+            )
+            .expect("a1");
+        let (def2, _) = pool
+            .allocate_series(
+                TabletId(2),
+                ScopeId(2),
+                SlotId(129),
+                vec![CanonicalLabel::new("__name__", "m2").expect("l")],
+                OriginSeq::ZERO,
+            )
+            .expect("a2");
+
+        pool.submit_node_write_batch(NodeWriteBatch {
+            sub_batches: vec![
+                TabletWriteSubBatch {
+                    tablet_id: TabletId(1),
+                    epoch: Epoch(1),
+                    scope_id: ScopeId(2),
+                    sub_batch_id: SubBatchId(1),
+                    payload_sha256: [1; 32],
+                    series_defs: vec![def1.clone()],
+                    samples: vec![(def1.series_id, 1_000, SampleValue::Float(7.0))],
+                },
+                TabletWriteSubBatch {
+                    tablet_id: TabletId(2),
+                    epoch: Epoch(1),
+                    scope_id: ScopeId(2),
+                    sub_batch_id: SubBatchId(2),
+                    payload_sha256: [2; 32],
+                    series_defs: vec![def2.clone()],
+                    samples: vec![(def2.series_id, 1_000, SampleValue::Float(9.0))],
+                },
+            ],
+        });
+        pool.advance_committed_seq(TabletId(1), Epoch(1), TabletSeq(1))
+            .expect("c1");
+        pool.advance_committed_seq(TabletId(2), Epoch(1), TabletSeq(1))
+            .expect("c2");
+
+        let l0s = pool.sim_step_checkpoint_l0().expect("cp");
+        let wm = ReadWatermark::new(Epoch(1), TabletSeq(1));
+
+        // Open a snapshot ReadView while data is in L0, THEN split & unlink the L0 file!
+        let snapshot_view = pool
+            .open_read_view(TabletId(1), ScopeId(2), wm)
+            .expect("open_read_view");
+        for l0 in l0s {
+            pool.sim_step_compact_l0_to_l1(l0.part_id).expect("split");
+        }
+        assert!(pool.l0_part_ids(TabletId(1)).expect("l0").is_empty());
+
+        // Snapshot ReadView STILL reads cleanly via retained inode handle!
+        let pts = snapshot_view
+            .query_series_samples(def1.series_id, TimeRange::inclusive(0, 2_000).expect("tr"))
+            .expect("query snapshot after unlink");
+        assert_eq!(pts.len(), 1);
+        assert_eq!(pts[0].value, SampleValue::Float(7.0));
+
+        // Put Tablet 2 in RetainedSource -> write new uncheckpointed data to Tablet 1 -> remove Tablet 2!
+        pool.mark_retained_source(TabletId(2), None)
+            .expect("retained source");
+        assert!(pool.wal_tracker().min_active_checkpoint_cut().is_some());
+        pool.remove_tablet(TabletId(2)).expect("remove t2");
+        assert_eq!(
+            pool.wal_tracker().min_active_checkpoint_cut(),
+            Some((TabletId(1), TabletSeq(1)))
+        );
+
+        // Also test full prefix `crash_images` on WAL batch write!
+        fs.start_recording(64).expect("rec");
+        pool.submit_node_write_batch(NodeWriteBatch {
+            sub_batches: vec![TabletWriteSubBatch {
+                tablet_id: TabletId(1),
+                epoch: Epoch(1),
+                scope_id: ScopeId(2),
+                sub_batch_id: SubBatchId(3),
+                payload_sha256: [3; 32],
+                series_defs: Vec::new(),
+                samples: vec![(def1.series_id, 2_000, SampleValue::Float(15.0))],
+            }],
+        });
+        for step in fs.steps() {
+            for img in step.crash_images(512).expect("crash_images") {
+                let recovered =
+                    PersistentTabletPool::open(img.recover(), "/pool", Arc::clone(&clock), cfg)
+                        .expect("recover prefix image");
+                let v = recovered
+                    .open_read_view(TabletId(1), ScopeId(2), wm)
+                    .expect("view");
+                let got = v
+                    .query_series_samples(
+                        def1.series_id,
+                        TimeRange::inclusive(0, 2_000).expect("tr"),
+                    )
+                    .expect("q");
+                assert_eq!(got.len(), 1);
+                assert_eq!(got[0].value, SampleValue::Float(7.0));
+            }
+        }
+    }
+
+    #[test]
+    fn staging_rows_interleaved_clone_append_and_split_off_matches_vec_oracle() {
+        let sid = SeriesId::encode(SlotId(1), 1).expect("sid");
+        let make_sample = |seq: u64| TimedSample {
+            series_id: sid,
+            timestamp_ms: seq as i64,
+            start_timestamp_ms: 0,
+            value: SampleValue::Float(seq as f64),
+            origin: OriginSeq::new(Epoch(1), TabletSeq(seq), 0),
+        };
+
+        let mut live = StagingRows::new();
+        let mut oracle: Vec<u64> = Vec::new();
+        let mut next_seq = 1u64;
+
+        // Exercises the exact WAL staging + L0 online checkpoint pattern that previously
+        // panicked inside `im 15.1.0` / `sized-chunks 0.6.5` `Chunk::split_off`.
+        for step in 0..400u64 {
+            let base_len = live.len();
+            let mut staged = live.clone();
+            let batch_len = ((step * 73) % 517) + 1;
+            let batch: Vec<TimedSample> = (0..batch_len)
+                .map(|_| {
+                    let s = make_sample(next_seq);
+                    next_seq += 1;
+                    s
+                })
+                .collect();
+            staged.extend_batch(ScopeId(2), &batch);
+
+            // Simulate `record_pending_batch` suffix extraction on a cloned buffer.
+            let mut copy = staged.clone();
+            let delta = copy.split_off(base_len);
+            assert_eq!(delta.len(), batch.len());
+            live.append(delta);
+            oracle.extend(batch.iter().map(|s| s.origin.tablet_seq));
+
+            // Periodically simulate L0 checkpoint prefix retirement via `split_off` while readers hold clones.
+            if step % 3 == 0 && live.len() > 250 {
+                let reader_snap = live.clone();
+                let cut = (live.len() / 2) + ((step as usize) % 37);
+                let cut = cut.min(live.len());
+                let suffix = live.split_off(cut);
+                let retired = std::mem::replace(&mut live, suffix);
+                let expected_retired: Vec<u64> = oracle.drain(..cut).collect();
+                assert_eq!(
+                    retired
+                        .into_iter()
+                        .map(|(_, s)| s.origin.tablet_seq)
+                        .collect::<Vec<_>>(),
+                    expected_retired
+                );
+                assert_eq!(reader_snap.len(), expected_retired.len() + oracle.len());
+            }
+
+            assert_eq!(live.len(), oracle.len());
+        }
+        assert_eq!(
+            live.iter()
+                .map(|(_, s)| s.origin.tablet_seq)
+                .collect::<Vec<_>>(),
+            oracle
+        );
+    }
+}

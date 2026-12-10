@@ -1,0 +1,70 @@
+{
+  "after_test_sha256": "d0e861a624bc8d9837309f3e34356df995a9f0b1480e0f0d6b41bada20181b77",
+  "assertion_line": 87,
+  "baseline_outcomes": {
+    "g6_review_regressions::retry_cannot_ack_a_primary_only_wal_record": "green"
+  },
+  "before_test_sha256": "d0e861a624bc8d9837309f3e34356df995a9f0b1480e0f0d6b41bada20181b77",
+  "clean_tree_sha256": "542864b84478f1dd984cbd1eeecb6c6a7c3ca87bf2d69ae9fc792721f97d477d",
+  "controls": [
+    "g6_review_regressions::retry_cannot_ack_a_primary_only_wal_record"
+  ],
+  "id": "F03",
+  "injection_layout": "reviewed",
+  "legacy_test_sha256": null,
+  "matched_edits": 1,
+  "mutant_sha256": "d0e861a624bc8d9837309f3e34356df995a9f0b1480e0f0d6b41bada20181b77",
+  "mutated_tree_verified_on_readback": true,
+  "mutation": {
+    "duration_s": 65.716,
+    "exit": 101,
+    "ledger_readback": null,
+    "matched_excerpt": "offline secondary, committed 0, retry advertised success for seq 1",
+    "named_result": "FAILED",
+    "outcome": "expected_assertion_red",
+    "panic_at_expected_assertion": true,
+    "ran_one": true,
+    "rebuilt_expected": true,
+    "safe_lines": [
+      "running 1 test(s)",
+      "test retry_cannot_ack_a_primary_only_wal_record ... FAILED",
+      "panic g6_review_regressions.rs:87",
+      "secondary still offline, committed=0, retry=Ok",
+      "tablet_seq: TabletSeq(1)"
+    ],
+    "stream_bytes": 191833,
+    "stream_sha256": "d1fc84e3437e7fae63edcd16ec0f02d6e6fa40293ad44a28de9920dd3e8e9af2",
+    "target": "g6_review_regressions",
+    "test": "retry_cannot_ack_a_primary_only_wal_record"
+  },
+  "original_sha256": "6fb2207250942d35c9417304566711a53d2e897e43c62c616f3190615dc60811",
+  "restored_control": {
+    "duration_s": 66.375,
+    "exit": 0,
+    "ledger_readback": null,
+    "matched_excerpt": null,
+    "named_result": "ok",
+    "outcome": "green",
+    "panic_at_expected_assertion": false,
+    "ran_one": true,
+    "rebuilt_expected": true,
+    "safe_lines": [
+      "running 1 test(s)",
+      "test retry_cannot_ack_a_primary_only_wal_record ... ok"
+    ],
+    "stream_bytes": 191079,
+    "stream_sha256": "6c6b68b5082abc1d975b1a2762880ca698977228e2aa86b48da808abefc21b41",
+    "target": "g6_review_regressions",
+    "test": "retry_cannot_ack_a_primary_only_wal_record"
+  },
+  "restored_sha256": "6fb2207250942d35c9417304566711a53d2e897e43c62c616f3190615dc60811",
+  "restored_tree_verified": true,
+  "source": "engine/crates/hourwing-cluster/src/sim_harness.rs",
+  "state": "expected_assertion_red",
+  "target": "g6_review_regressions",
+  "test": "retry_cannot_ack_a_primary_only_wal_record",
+  "test_file": "engine/crates/hourwing-cluster/tests/g6_review_regressions.rs",
+  "test_sha256": "690531ed75c2e6c832224e296fba52d6d92b4f09c6fb421dab7c642ec5a86be0",
+  "test_sha256_after": "690531ed75c2e6c832224e296fba52d6d92b4f09c6fb421dab7c642ec5a86be0",
+  "test_sha256_restored": "690531ed75c2e6c832224e296fba52d6d92b4f09c6fb421dab7c642ec5a86be0"
+}

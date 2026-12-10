@@ -1,0 +1,166 @@
+{
+  "profile": "v2",
+  "seed_start": 0,
+  "seeds": 1000,
+  "steps_per_seed": 20,
+  "invariant_violations": 0,
+  "harness_errors": 0,
+  "acked_samples": 9280,
+  "attempted_samples": 9579,
+  "max_disk_bytes": 22575,
+  "max_disk_inodes": 46,
+  "operations": {
+    "backfill": {
+      "selected": 169,
+      "effective": 98,
+      "effective_pct": 57.988,
+      "noop": 71,
+      "noop_pct": 42.012,
+      "rejected": 0,
+      "rejected_pct": 0.0
+    },
+    "compact": {
+      "selected": 1704,
+      "effective": 1333,
+      "effective_pct": 78.228,
+      "noop": 371,
+      "noop_pct": 21.772,
+      "rejected": 0,
+      "rejected_pct": 0.0
+    },
+    "crash_failover": {
+      "selected": 985,
+      "effective": 985,
+      "effective_pct": 100.0,
+      "noop": 0,
+      "noop_pct": 0.0,
+      "rejected": 0,
+      "rejected_pct": 0.0
+    },
+    "crash_with_voter": {
+      "selected": 243,
+      "effective": 243,
+      "effective_pct": 100.0,
+      "noop": 0,
+      "noop_pct": 0.0,
+      "rejected": 0,
+      "rejected_pct": 0.0
+    },
+    "cut_leader_link": {
+      "selected": 421,
+      "effective": 421,
+      "effective_pct": 100.0,
+      "noop": 0,
+      "noop_pct": 0.0,
+      "rejected": 0,
+      "rejected_pct": 0.0
+    },
+    "heal": {
+      "selected": 991,
+      "effective": 991,
+      "effective_pct": 100.0,
+      "noop": 0,
+      "noop_pct": 0.0,
+      "rejected": 0,
+      "rejected_pct": 0.0
+    },
+    "isolate_follower": {
+      "selected": 381,
+      "effective": 381,
+      "effective_pct": 100.0,
+      "noop": 0,
+      "noop_pct": 0.0,
+      "rejected": 0,
+      "rejected_pct": 0.0
+    },
+    "isolate_leader": {
+      "selected": 531,
+      "effective": 531,
+      "effective_pct": 100.0,
+      "noop": 0,
+      "noop_pct": 0.0,
+      "rejected": 0,
+      "rejected_pct": 0.0
+    },
+    "migrate": {
+      "selected": 1118,
+      "effective": 1116,
+      "effective_pct": 99.821,
+      "noop": 2,
+      "noop_pct": 0.179,
+      "rejected": 0,
+      "rejected_pct": 0.0
+    },
+    "promote": {
+      "selected": 428,
+      "effective": 428,
+      "effective_pct": 100.0,
+      "noop": 0,
+      "noop_pct": 0.0,
+      "rejected": 0,
+      "rejected_pct": 0.0
+    },
+    "reboot": {
+      "selected": 738,
+      "effective": 738,
+      "effective_pct": 100.0,
+      "noop": 0,
+      "noop_pct": 0.0,
+      "rejected": 0,
+      "rejected_pct": 0.0
+    },
+    "reclaim_donors": {
+      "selected": 24,
+      "effective": 24,
+      "effective_pct": 100.0,
+      "noop": 0,
+      "noop_pct": 0.0,
+      "rejected": 0,
+      "rejected_pct": 0.0
+    },
+    "retry_write": {
+      "selected": 1640,
+      "effective": 1471,
+      "effective_pct": 89.695,
+      "noop": 169,
+      "noop_pct": 10.305,
+      "rejected": 0,
+      "rejected_pct": 0.0
+    },
+    "stale_router_write": {
+      "selected": 1162,
+      "effective": 826,
+      "effective_pct": 71.084,
+      "noop": 0,
+      "noop_pct": 0.0,
+      "rejected": 336,
+      "rejected_pct": 28.916
+    },
+    "strong_read": {
+      "selected": 2210,
+      "effective": 1994,
+      "effective_pct": 90.226,
+      "noop": 216,
+      "noop_pct": 9.774,
+      "rejected": 0,
+      "rejected_pct": 0.0
+    },
+    "write": {
+      "selected": 8417,
+      "effective": 8417,
+      "effective_pct": 100.0,
+      "noop": 0,
+      "noop_pct": 0.0,
+      "rejected": 0,
+      "rejected_pct": 0.0
+    }
+  },
+  "receipts": [
+    {
+      "file": "v2.json",
+      "sha256": "e038d5dd928b314742ee8d840aa2fe6f2f3e0c0c931e5b3856e5e99abc13ad29",
+      "seed_start": 0,
+      "seeds": 1000
+    }
+  ]
+}

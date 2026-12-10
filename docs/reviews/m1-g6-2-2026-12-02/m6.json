@@ -1,0 +1,75 @@
+{
+  "acked_samples": 642,
+  "criterion": "G6-3",
+  "elapsed_seconds": 18.879016875,
+  "failures": [
+    {
+      "failure": "harness error at step 18 (migrate): storage/contract error: coverage gap on tablet 4 (missing time ranges: 1)",
+      "seed": 1
+    },
+    {
+      "failure": "harness error at step 12 (write): storage/contract error: unknown series_id 0x0c7f000000000001 on tablet 4 scope 2",
+      "seed": 5
+    },
+    {
+      "failure": "harness error at step 17 (write): storage/contract error: unknown series_id 0x0896000000000001 on tablet 3 scope 3",
+      "seed": 14
+    },
+    {
+      "failure": "invariant violation at step 18 (crash_failover): Inv2DualDiskDurabilityZeroLoss: committed (TabletId(4), seq=1) lost from all online nodes!",
+      "seed": 18
+    },
+    {
+      "failure": "harness error at step 10 (write): storage/contract error: unknown series_id 0x0d8b000000000001 on tablet 4 scope 3",
+      "seed": 22
+    },
+    {
+      "failure": "invariant violation at step 11 (crash_failover): Inv2DualDiskDurabilityZeroLoss: committed (TabletId(4), seq=1) lost from all online nodes!",
+      "seed": 23
+    },
+    {
+      "failure": "harness error at step 13 (write): storage/contract error: unknown series_id 0x0746000000000001 on tablet 2 scope 2",
+      "seed": 26
+    },
+    {
+      "failure": "harness error at step 15 (write): storage/contract error: unknown series_id 0x0c59000000000001 on tablet 4 scope 2",
+      "seed": 29
+    },
+    {
+      "failure": "invariant violation at step 16 (crash_failover): Inv2DualDiskDurabilityZeroLoss: committed (TabletId(3), seq=1) lost from all online nodes!",
+      "seed": 34
+    },
+    {
+      "failure": "harness error at step 13 (write): storage/contract error: unknown series_id 0x0124000000000001 on tablet 1 scope 2",
+      "seed": 38
+    },
+    {
+      "failure": "harness error at step 15 (write): storage/contract error: unknown series_id 0x0bac000000000001 on tablet 3 scope 3",
+      "seed": 55
+    },
+    {
+      "failure": "harness error at step 14 (write): storage/contract error: unknown series_id 0x02d2000000000001 on tablet 5 scope 2",
+      "seed": 57
+    }
+  ],
+  "gate": "M1-G6",
+  "harness_errors": 9,
+  "invariant_violations": 3,
+  "ops": {
+    "compact": 131,
+    "crash_failover": 79,
+    "cut_leader_link": 24,
+    "heal": 43,
+    "isolate_follower": 24,
+    "isolate_leader": 37,
+    "migrate": 76,
+    "promote": 49,
+    "reboot_backfill": 51,
+    "reclaim_donors": 60,
+    "write": 650
+  },
+  "passed": false,
+  "seed_start": 0,
+  "seeds": 64,
+  "steps_per_seed": 20
+}

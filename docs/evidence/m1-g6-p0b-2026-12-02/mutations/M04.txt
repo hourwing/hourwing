@@ -1,0 +1,12 @@
+M04
+source sha256 82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9
+state expected_assertion_red
+mutation p0b_probes::replacement_advances_the_allocated_epoch exit=101 expected_assertion_red
+running 1 test(s)
+test replacement_advances_the_allocated_epoch ... FAILED
+panic p0b_probes.rs:147
+M04 replacement=Err(ControlPlane(InvalidMutation("new_epoch 1 must exceed allocated_epoch 1")))
+proposal reused epoch 1 and Raft refused it
+restored_control p0b_probes::replacement_advances_the_allocated_epoch exit=0 green
+running 1 test(s)
+test replacement_advances_the_allocated_epoch ... ok

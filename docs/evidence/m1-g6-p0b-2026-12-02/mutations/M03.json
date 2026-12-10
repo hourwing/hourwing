@@ -1,0 +1,72 @@
+{
+  "after_test_sha256": "7c9fa38fc565bc0e79fff472fd50cf4e44b1cdc8180a95adb9ca0b95aa0a6ea2",
+  "assertion_line": 133,
+  "baseline_outcomes": {
+    "p0b_probes::source_survives_missing_post_cutover_confirmations": "green"
+  },
+  "before_test_sha256": "7c9fa38fc565bc0e79fff472fd50cf4e44b1cdc8180a95adb9ca0b95aa0a6ea2",
+  "clean_tree_sha256": "542864b84478f1dd984cbd1eeecb6c6a7c3ca87bf2d69ae9fc792721f97d477d",
+  "controls": [
+    "p0b_probes::source_survives_missing_post_cutover_confirmations"
+  ],
+  "historical_original_targets": "expected_assertion_red",
+  "historical_reference_observed": true,
+  "id": "M03",
+  "injection_layout": "reviewed",
+  "legacy_test_sha256": null,
+  "matched_edits": 1,
+  "mutant_sha256": "7c9fa38fc565bc0e79fff472fd50cf4e44b1cdc8180a95adb9ca0b95aa0a6ea2",
+  "mutated_tree_verified_on_readback": true,
+  "mutation": {
+    "duration_s": 46.164,
+    "exit": 101,
+    "ledger_readback": null,
+    "matched_excerpt": "reclaim succeeded and source disappeared",
+    "named_result": "FAILED",
+    "outcome": "expected_assertion_red",
+    "panic_at_expected_assertion": true,
+    "ran_one": true,
+    "rebuilt_expected": true,
+    "safe_lines": [
+      "running 1 test(s)",
+      "test source_survives_missing_post_cutover_confirmations ... FAILED",
+      "panic p0b_probes.rs:133",
+      "M03 reclaim=Ok(()) kept=false"
+    ],
+    "stream_bytes": 191550,
+    "stream_sha256": "9cc4e1ceed8e851f8f2335604eef57f8d3645351eb3032edb3733558e9a85ca6",
+    "target": "p0b_probes",
+    "test": "source_survives_missing_post_cutover_confirmations"
+  },
+  "original_sha256": "82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9",
+  "restored_control": {
+    "duration_s": 46.0,
+    "exit": 0,
+    "ledger_readback": null,
+    "matched_excerpt": null,
+    "named_result": "ok",
+    "outcome": "green",
+    "panic_at_expected_assertion": false,
+    "ran_one": true,
+    "rebuilt_expected": true,
+    "safe_lines": [
+      "running 1 test(s)",
+      "test source_survives_missing_post_cutover_confirmations ... ok"
+    ],
+    "stream_bytes": 191021,
+    "stream_sha256": "2b7b19fdc43e58b97c0b22cb1e0c7a0e66f0419b42d86a49c59539704ac900dc",
+    "target": "p0b_probes",
+    "test": "source_survives_missing_post_cutover_confirmations"
+  },
+  "restored_sha256": "82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9",
+  "restored_tree_verified": true,
+  "source": "engine/crates/hourwing-cluster/src/control_plane.rs",
+  "state": "expected_assertion_red",
+  "supplementary_fixed_replays": "green",
+  "target": "p0b_probes",
+  "test": "source_survives_missing_post_cutover_confirmations",
+  "test_file": "engine/crates/hourwing-cluster/tests/p0b_probes.rs",
+  "test_sha256": "a8d6eb49e85a9bc4113d921be50287d4db64d4b385ffac6e40677318e9cb0b3b",
+  "test_sha256_after": "a8d6eb49e85a9bc4113d921be50287d4db64d4b385ffac6e40677318e9cb0b3b",
+  "test_sha256_restored": "a8d6eb49e85a9bc4113d921be50287d4db64d4b385ffac6e40677318e9cb0b3b"
+}

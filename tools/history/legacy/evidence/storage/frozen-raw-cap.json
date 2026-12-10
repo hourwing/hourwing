@@ -1,0 +1,104 @@
+{
+  "baseline": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+  "baseline_source": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "engine/crates/hourwing/src/cluster_store.rs",
+    "sha256": "1e0a55de7ed5508e3dadf317a469e8432441d56e9f9e6e188d1c9a33674f5f22",
+    "symbol": "MAX_RAW_BYTES"
+  },
+  "baseline_test": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "rf2-successor/verify-distributed-promql.py",
+    "sha256": "d91ec3374e9a6af5994c482118f2b94370fc574a437923cfe08a2088d0db215d",
+    "symbol": ""
+  },
+  "boundary": "读取固定语料的合法 Snappy 长度声明，不解压、不向产品发送。",
+  "category": "已修·冻结",
+  "check_sha256": "9e1c8bacba6ab7053115e906640bf6383849fa85ee823039e768a9f369d2d07b",
+  "id": "冻结原包上限",
+  "key": "frozen-raw-cap",
+  "ledger_sha256": "fb758cd7cedc52192c0e6f675ba1a5a9a021602239235bca7dd5ed5d977879f4",
+  "level": "archived-observation",
+  "negative_control": "对两个合法原始长度施加 1 MiB 的严格验收门槛。",
+  "original_data_sha256": {
+    "pinned Prometheus corpus gzip": "126c74ea6bbbbf64182c7fab4b87926f6ef67f6004e2fc8eb0b0a176d7cbdba6"
+  },
+  "original_test": {
+    "commit": "cb70d7778aca5e65ed449167073bc1f1ce8aa9f2",
+    "path": "rf2-successor/verify-distributed-promql.py",
+    "sha256": "487aedaf81b7a6b43dfbfc39041a97f939ab0df96427a8110a9719c016129f99",
+    "symbol": ""
+  },
+  "phases": {
+    "clean": {
+      "actual": [
+        true,
+        true
+      ],
+      "assertion": "legal_archived_load_lengths_fit",
+      "exit": 0,
+      "expected": [
+        true,
+        true
+      ],
+      "metrics": {
+        "loads": 341,
+        "production_cap": 8388608,
+        "raw_sizes": [
+          2204001,
+          4611075
+        ]
+      }
+    },
+    "negative": {
+      "actual": [
+        false,
+        false
+      ],
+      "assertion": "legal_archived_load_lengths_fit",
+      "exit": 1,
+      "expected": [
+        true,
+        true
+      ],
+      "metrics": {
+        "loads": 341,
+        "production_cap": 8388608,
+        "raw_sizes": [
+          2204001,
+          4611075
+        ]
+      }
+    },
+    "restored": {
+      "actual": [
+        true,
+        true
+      ],
+      "assertion": "legal_archived_load_lengths_fit",
+      "exit": 0,
+      "expected": [
+        true,
+        true
+      ],
+      "metrics": {
+        "loads": 341,
+        "production_cap": 8388608,
+        "raw_sizes": [
+          2204001,
+          4611075
+        ]
+      }
+    }
+  },
+  "projected_data_sha256": "d61666d978ff58886368dd18402002a410aed9b8128da40f99ddd761269a795f",
+  "property": "旧入口 1 MiB 上限拒绝两份真实请求",
+  "row": 126,
+  "runner_sha256": "51c081e7aafe7fddd0b510c748074a902049488b3059cdcd37ef587c2e378d00",
+  "source": {
+    "commit": "cb70d7778aca5e65ed449167073bc1f1ce8aa9f2",
+    "path": "engine/crates/hourwing/src/cluster_store.rs",
+    "sha256": "cc98656699036ffb7e122044ef6dd16c15915b83b084a2ed0fe3fd94f2021570",
+    "symbol": "MAX_RAW_BYTES"
+  }
+}

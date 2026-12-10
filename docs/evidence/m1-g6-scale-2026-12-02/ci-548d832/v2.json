@@ -1,0 +1,63 @@
+{
+  "acked_samples": 9280,
+  "attempted_samples": 9579,
+  "criterion": "G6-3",
+  "effective_ops": {
+    "backfill": 98,
+    "compact": 1333,
+    "crash_failover": 985,
+    "crash_with_voter": 243,
+    "cut_leader_link": 421,
+    "heal": 991,
+    "isolate_follower": 381,
+    "isolate_leader": 531,
+    "migrate": 1116,
+    "promote": 428,
+    "reboot": 738,
+    "reclaim_donors": 24,
+    "retry_write": 1471,
+    "stale_router_write": 826,
+    "strong_read": 1994,
+    "write": 8417
+  },
+  "elapsed_seconds": 298.507660955,
+  "failures": [],
+  "gate": "M1-G6",
+  "harness_errors": 0,
+  "invariant_violations": 0,
+  "max_disk_bytes": 22575,
+  "max_disk_inodes": 46,
+  "noop_ops": {
+    "backfill": 71,
+    "compact": 371,
+    "migrate": 2,
+    "retry_write": 169,
+    "strong_read": 216
+  },
+  "ops": {
+    "backfill": 169,
+    "compact": 1704,
+    "crash_failover": 985,
+    "crash_with_voter": 243,
+    "cut_leader_link": 421,
+    "heal": 991,
+    "isolate_follower": 381,
+    "isolate_leader": 531,
+    "migrate": 1118,
+    "promote": 428,
+    "reboot": 738,
+    "reclaim_donors": 24,
+    "retry_write": 1640,
+    "stale_router_write": 1162,
+    "strong_read": 2210,
+    "write": 8417
+  },
+  "passed": true,
+  "profile": "v2",
+  "rejected_ops": {
+    "stale_router_write": 336
+  },
+  "seed_start": 0,
+  "seeds": 1000,
+  "steps_per_seed": 20
+}

@@ -1,0 +1,45 @@
+{
+  "binary_sha256": "c2d8db9bd3ed127a77a475897521a0e78a4f044e49c2f75cc1ad7973e18747a7",
+  "case": "catalog-block",
+  "mode": "existing-positive-section",
+  "original_receipt_sha256": "af7f30e45f61c57dbedac9bcc810882f4cf8796149c8a695478829906dc6c678",
+  "phases": {
+    "clean": {
+      "exit": 0,
+      "observed": [
+        10000,
+        10000,
+        10000
+      ],
+      "rejection_count": 0,
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stdout_sha256": "2059e71ece4134ba26cfa4f73c4543359fe63a534c593de979cce3282a7caf33"
+    },
+    "negative": {
+      "exit": 101,
+      "observed": [
+        10000,
+        10000,
+        10001
+      ],
+      "rejection_count": 1,
+      "stderr_sha256": "d479d33aec0917963f01f7e7bbe9d0e8482d9ba866995903ff5aa75c5f8d3233",
+      "stdout_sha256": "e3337a3f03c646f73f11c892756ac9925fc3785fbb6403120a636cbeafc3936e"
+    },
+    "restored": {
+      "exit": 0,
+      "observed": [
+        10000,
+        10000,
+        10000
+      ],
+      "rejection_count": 0,
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stdout_sha256": "2059e71ece4134ba26cfa4f73c4543359fe63a534c593de979cce3282a7caf33"
+    }
+  },
+  "row": 99,
+  "source": "b22440bd85f5fc88ebd2dd60573f819ab207315e:engine/crates/hourwing-engine/src/catalog.rs",
+  "source_sha256": "87c0a016384955f9adb4db556ad41ef2cb2df402eee1723d64ddabf7e6a4117c",
+  "test": "catalog::tests::p1_catalog_legal_roundtrip"
+}

@@ -1,0 +1,113 @@
+{
+  "archived_input_sha256": [],
+  "baseline": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+  "baseline_source": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "engine/crates/hourwing-engine/src/head.rs",
+    "sha256": "35c1c31e5c9c11de2d829c252a71a2049dd334dade41bc30aa77bde3571d50a9",
+    "symbol": "postings"
+  },
+  "baseline_test": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "engine/crates/hourwing-engine/src/query.rs",
+    "sha256": "f755c70d83f30cf045611ab241972bda491fe4f39b803bb1f1cd619a0c14e5e0",
+    "symbol": "select_matches_oracle"
+  },
+  "boundary": "源码事件次序及字典可查时点。原生查找覆盖另列。",
+  "category": "已修",
+  "check_sha256": "9e1c8bacba6ab7053115e906640bf6383849fa85ee823039e768a9f369d2d07b",
+  "historical_test_evidence": {
+    "input_sha256": [
+      "886c1a96953508dad2b476d6f7797d7d96123019b25b8eb889489f449e7377ff",
+      "e9de3642edf75dcfaff4e758bb35c1b6331fed2e6f99c7dd2c4a77ff138a9038",
+      "f042e8d536e12a7d0f8da5efb317abb00df313328d0952c23bc651adc3628454"
+    ],
+    "passed_names": [
+      "query::tests::select_matches_oracle"
+    ],
+    "source_commit": "5ac38f42db1fa9c2a49ea8b6a01cf575054b45db"
+  },
+  "id": "head-postings",
+  "key": "head-postings",
+  "ledger_sha256": "fb758cd7cedc52192c0e6f675ba1a5a9a021602239235bca7dd5ed5d977879f4",
+  "level": "synthetic-record",
+  "negative_control": "将最后一条合法序列的倒排登记事件移到释放分片锁之后。",
+  "original_receipt_sha256": "089d202e4863d9a1f7b0f26f34645ac718a13c5f7d9bd4a37d5c015283ad8edc",
+  "original_test": {
+    "commit": "84aa2f598d59712092c1042959a646f8c8cd5008",
+    "path": "engine/crates/cdb-engine/src/query.rs",
+    "sha256": "e455c4bb712fb8b1044a8e42f255cccfa0191c00b47150cce44e68d3a6984fdd",
+    "symbol": "select_matches_oracle"
+  },
+  "phases": {
+    "clean": {
+      "actual": [
+        true,
+        true,
+        true,
+        true
+      ],
+      "assertion": "resolvable_series_have_postings",
+      "exit": 0,
+      "expected": [
+        true,
+        true,
+        true,
+        true
+      ],
+      "metrics": {
+        "observations": 4,
+        "posting_members": 4
+      }
+    },
+    "negative": {
+      "actual": [
+        true,
+        true,
+        true,
+        false
+      ],
+      "assertion": "resolvable_series_have_postings",
+      "exit": 1,
+      "expected": [
+        true,
+        true,
+        true,
+        true
+      ],
+      "metrics": {
+        "observations": 4,
+        "posting_members": 4
+      }
+    },
+    "restored": {
+      "actual": [
+        true,
+        true,
+        true,
+        true
+      ],
+      "assertion": "resolvable_series_have_postings",
+      "exit": 0,
+      "expected": [
+        true,
+        true,
+        true,
+        true
+      ],
+      "metrics": {
+        "observations": 4,
+        "posting_members": 4
+      }
+    }
+  },
+  "property": "新序列可解析时 postings 尚未可查",
+  "row": 98,
+  "runner_sha256": "51c081e7aafe7fddd0b510c748074a902049488b3059cdcd37ef587c2e378d00",
+  "source": {
+    "commit": "84aa2f598d59712092c1042959a646f8c8cd5008",
+    "path": "engine/crates/cdb-engine/src/head.rs",
+    "sha256": "4323b1e0e2185b3d201428c6968057b0ce147e38829a22c8a62405d587feec79",
+    "symbol": "postings"
+  }
+}

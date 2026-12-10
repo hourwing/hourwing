@@ -1,0 +1,13 @@
+[package]
+name = "hourwing-faultfs"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "Apache-2.0"
+description = "Durable filesystem boundary and bounded crash simulator for storage engines (vendored from codex/cx-faultfs cfc61b0; adds Fs::lock_exclusive)"
+
+[dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

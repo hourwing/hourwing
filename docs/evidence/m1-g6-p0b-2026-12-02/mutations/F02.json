@@ -1,0 +1,71 @@
+{
+  "after_test_sha256": "10af4674993ae39a211a02c00ea648f0160991f50eceb3dfe658fa6b393cc6ab",
+  "assertion_line": 463,
+  "baseline_outcomes": {
+    "g6_review_regressions::http_gap_with_a_healthy_donor_returns_complete_data_or_an_error": "green"
+  },
+  "before_test_sha256": "10af4674993ae39a211a02c00ea648f0160991f50eceb3dfe658fa6b393cc6ab",
+  "clean_tree_sha256": "542864b84478f1dd984cbd1eeecb6c6a7c3ca87bf2d69ae9fc792721f97d477d",
+  "controls": [
+    "g6_review_regressions::http_gap_with_a_healthy_donor_returns_complete_data_or_an_error"
+  ],
+  "id": "F02",
+  "injection_layout": "reviewed",
+  "legacy_test_sha256": null,
+  "matched_edits": 1,
+  "mutant_sha256": "10af4674993ae39a211a02c00ea648f0160991f50eceb3dfe658fa6b393cc6ab",
+  "mutated_tree_verified_on_readback": true,
+  "mutation": {
+    "duration_s": 65.554,
+    "exit": 101,
+    "ledger_readback": null,
+    "matched_excerpt": "authorized donor view opened, known 42 absent from HTTP 200 result",
+    "named_result": "FAILED",
+    "outcome": "expected_assertion_red",
+    "panic_at_expected_assertion": true,
+    "ran_one": true,
+    "rebuilt_expected": true,
+    "safe_lines": [
+      "running 1 test(s)",
+      "test http_gap_with_a_healthy_donor_returns_complete_data_or_an_error ... FAILED",
+      "panic g6_review_regressions.rs:463",
+      "\"42\"",
+      "after=200 OK",
+      "\"result\":[]"
+    ],
+    "stream_bytes": 191904,
+    "stream_sha256": "e19665e8efd64d0c3452acd0c05282c6af006d41c964682839b738f4d8cfaa79",
+    "target": "g6_review_regressions",
+    "test": "http_gap_with_a_healthy_donor_returns_complete_data_or_an_error"
+  },
+  "original_sha256": "66d25ca9554f9521a9c01deb4d56da680ef63c95319987d60b2518baeaeeb33f",
+  "restored_control": {
+    "duration_s": 65.377,
+    "exit": 0,
+    "ledger_readback": null,
+    "matched_excerpt": null,
+    "named_result": "ok",
+    "outcome": "green",
+    "panic_at_expected_assertion": false,
+    "ran_one": true,
+    "rebuilt_expected": true,
+    "safe_lines": [
+      "running 1 test(s)",
+      "test http_gap_with_a_healthy_donor_returns_complete_data_or_an_error ... ok"
+    ],
+    "stream_bytes": 191100,
+    "stream_sha256": "0e36f70c714f0ae778b53eee455efc3be7da050f5cdb92f5b5ce8b9b2733f857",
+    "target": "g6_review_regressions",
+    "test": "http_gap_with_a_healthy_donor_returns_complete_data_or_an_error"
+  },
+  "restored_sha256": "66d25ca9554f9521a9c01deb4d56da680ef63c95319987d60b2518baeaeeb33f",
+  "restored_tree_verified": true,
+  "source": "engine/crates/hourwing-cluster/src/runtime.rs",
+  "state": "expected_assertion_red",
+  "target": "g6_review_regressions",
+  "test": "http_gap_with_a_healthy_donor_returns_complete_data_or_an_error",
+  "test_file": "engine/crates/hourwing-cluster/tests/g6_review_regressions.rs",
+  "test_sha256": "690531ed75c2e6c832224e296fba52d6d92b4f09c6fb421dab7c642ec5a86be0",
+  "test_sha256_after": "690531ed75c2e6c832224e296fba52d6d92b4f09c6fb421dab7c642ec5a86be0",
+  "test_sha256_restored": "690531ed75c2e6c832224e296fba52d6d92b4f09c6fb421dab7c642ec5a86be0"
+}

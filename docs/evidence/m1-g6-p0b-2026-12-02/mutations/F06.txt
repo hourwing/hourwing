@@ -1,0 +1,12 @@
+F06
+source sha256 6fb2207250942d35c9417304566711a53d2e897e43c62c616f3190615dc60811
+state expected_assertion_red
+mutation p0b_probes::cached_write_has_no_old_epoch_ack_after_configuration_commit exit=101 expected_assertion_red
+running 1 test(s)
+test cached_write_has_no_old_epoch_ack_after_configuration_commit ... FAILED
+panic p0b_probes.rs:416
+F06 observed=Some(Epoch(1)) active=Epoch(2) old_disk=TabletSeq(1)
+delivery reused a same-scope epoch 1 receipt after epoch 2, old disk stayed at seq 1
+restored_control p0b_probes::cached_write_has_no_old_epoch_ack_after_configuration_commit exit=0 green
+running 1 test(s)
+test cached_write_has_no_old_epoch_ack_after_configuration_commit ... ok

@@ -1,0 +1,42 @@
+[package]
+name = "hourwing"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Hourwing server: Prometheus remote write, native PromQL, and storage inspection"
+
+[[bin]]
+name = "hourwing"
+path = "src/main.rs"
+
+[[bin]]
+name = "hourwing-tablet-cluster"
+path = "src/bin/hourwing_tablet_cluster.rs"
+
+[features]
+default = ["jemalloc"]
+jemalloc = ["hourwing-cluster/jemalloc"]
+
+[dependencies]
+hourwing-cluster = { path = "../hourwing-cluster", default-features = false }
+hourwing-engine = { path = "../hourwing-engine" }
+hourwing-promql = { path = "../hourwing-promql" }
+hourwing-remote = { path = "../hourwing-remote" }
+hourwing-faultfs = { path = "../hourwing-faultfs" }
+tokio = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+http-body-util = { workspace = true }
+bytes = { workspace = true }
+libc = { workspace = true }
+form_urlencoded = "1"
+roaring = { workspace = true }
+sha2 = "0.10.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = { workspace = true, features = ["raw_value"] }
+tempfile = { workspace = true }
+zstd = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+hourwing-tablet-contract = { path = "../hourwing-tablet-contract" }

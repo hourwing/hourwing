@@ -1,0 +1,18 @@
+{
+  "result": "source_directory_does_not_match_clean_tracked_engine",
+  "actual": "5468f697d0ca1b583893a700526b99ce393f8909468f495b86d6eb64d6671c90",
+  "expected": "d4942ebe1cf0ba1c2ae67eb8d6787516df063058636553e3dc088c781f0d1486",
+  "ignored_file_counts": {
+    "IDE": 4,
+    "python_bytecode": 3
+  },
+  "ref_checks": {
+    "business": "5f5f7ea32be8a037563fa65d7b3b9cf7ac630e066a51f908c7b5bd0c2b05f7c4",
+    "query": "9a6f461819ae5a80aeed4ff35459f6a61877838c3d03c3efb996b230ace4b9b0",
+    "engine": "13c87f837ac9b3fd90f2c95c3f5637ba81aaf150730d7743249acdef7c9abf3c",
+    "cluster": "cc7604ef5887cf28d35c563d4c52d3563c3dad66abb161b857e88dd9a23ddf9d",
+    "eight": "7cf37e36e06bee9fe830cf4910a87f6fa31e0c8d3a5b399eb332f201bba06801",
+    "progress": "947f78e2a6f7d2990ec11720c1ced35cf0377cca7f441238fcd40c0f470f9e12",
+    "storage": "6ef8839a846dbb574072d65c054368bd59e522ab4705bfda6129f30549568920"
+  }
+}

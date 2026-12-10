@@ -1,0 +1,96 @@
+{
+  "archived_input_sha256": [],
+  "baseline": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+  "baseline_source": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "engine/crates/hourwing-engine/src/wal.rs",
+    "sha256": "f33a16de570cd2adda58c58496f82d5bb08ed9a3aeadccedd63dc3cf5ac155d3",
+    "symbol": "remove_segments_below"
+  },
+  "baseline_test": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "engine/crates/hourwing-engine/src/wal/tests.rs",
+    "sha256": "57379e4158f1681bbb37f8bd7b4dc8c3e425eb6bed22f8e9c76b46ec6b71d7d7",
+    "symbol": "active_segment_is_never_reclaimed"
+  },
+  "boundary": "通过相邻段的合法切点计算保留集。原表记载活动段保护原先已存在，这行计作规约与回归覆盖。",
+  "category": "已修·检查器",
+  "check_sha256": "9e1c8bacba6ab7053115e906640bf6383849fa85ee823039e768a9f369d2d07b",
+  "historical_test_evidence": {
+    "input_sha256": [
+      "886c1a96953508dad2b476d6f7797d7d96123019b25b8eb889489f449e7377ff",
+      "e9de3642edf75dcfaff4e758bb35c1b6331fed2e6f99c7dd2c4a77ff138a9038",
+      "f042e8d536e12a7d0f8da5efb317abb00df313328d0952c23bc651adc3628454"
+    ],
+    "passed_names": [
+      "wal::tests::active_segment_is_never_reclaimed"
+    ],
+    "source_commit": "5ac38f42db1fa9c2a49ea8b6a01cf575054b45db"
+  },
+  "id": "R2-1",
+  "key": "r2-1",
+  "ledger_sha256": "fb758cd7cedc52192c0e6f675ba1a5a9a021602239235bca7dd5ed5d977879f4",
+  "level": "synthetic-record",
+  "negative_control": "在计算的幸存段中额外保留一个已经完整覆盖的旧段。",
+  "original_receipt_sha256": "0abdca05c64e01a82863b298adf1b615c0af46c9755988bcc6be811097e078b4",
+  "original_test": {
+    "commit": "01c7dc8d2a46bd9c6134f81c4a0e85d0aa433407",
+    "path": "engine/crates/cdb-engine/src/wal/tests.rs",
+    "sha256": "eb9e880a51965ff9ae2b7721459fffd6cef686f5fb6cef55ed56e8f93dba8016",
+    "symbol": "active_segment_is_never_reclaimed"
+  },
+  "phases": {
+    "clean": {
+      "actual": [
+        2
+      ],
+      "assertion": "only_active_segment_survives_cut",
+      "exit": 0,
+      "expected": [
+        2
+      ],
+      "metrics": {
+        "cut": 6,
+        "segments": 3
+      }
+    },
+    "negative": {
+      "actual": [
+        2,
+        1
+      ],
+      "assertion": "only_active_segment_survives_cut",
+      "exit": 1,
+      "expected": [
+        2
+      ],
+      "metrics": {
+        "cut": 6,
+        "segments": 3
+      }
+    },
+    "restored": {
+      "actual": [
+        2
+      ],
+      "assertion": "only_active_segment_survives_cut",
+      "exit": 0,
+      "expected": [
+        2
+      ],
+      "metrics": {
+        "cut": 6,
+        "segments": 3
+      }
+    }
+  },
+  "property": "活动段禁止回收；审查确认旧实现已有保护",
+  "row": 74,
+  "runner_sha256": "51c081e7aafe7fddd0b510c748074a902049488b3059cdcd37ef587c2e378d00",
+  "source": {
+    "commit": "01c7dc8d2a46bd9c6134f81c4a0e85d0aa433407",
+    "path": "engine/crates/cdb-engine/src/wal.rs",
+    "sha256": "d85977f4fd6da6e5de4866531e3637279dc0bb6c2e368889c92d9d1fd5b2f392",
+    "symbol": "remove_segments_below"
+  }
+}

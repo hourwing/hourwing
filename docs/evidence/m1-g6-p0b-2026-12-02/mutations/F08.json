@@ -1,0 +1,69 @@
+{
+  "after_test_sha256": "794c96f684fd45033c9fa271a18b94380d529214139bb9d56d2838b18f3055a1",
+  "assertion_line": 513,
+  "baseline_outcomes": {
+    "p0b_probes::rejected_single_scope_allocation_preserves_the_reserved_tablets_epoch": "green"
+  },
+  "before_test_sha256": "794c96f684fd45033c9fa271a18b94380d529214139bb9d56d2838b18f3055a1",
+  "clean_tree_sha256": "542864b84478f1dd984cbd1eeecb6c6a7c3ca87bf2d69ae9fc792721f97d477d",
+  "controls": [
+    "p0b_probes::rejected_single_scope_allocation_preserves_the_reserved_tablets_epoch"
+  ],
+  "id": "F08",
+  "injection_layout": "reviewed",
+  "legacy_test_sha256": null,
+  "matched_edits": 1,
+  "mutant_sha256": "794c96f684fd45033c9fa271a18b94380d529214139bb9d56d2838b18f3055a1",
+  "mutated_tree_verified_on_readback": true,
+  "mutation": {
+    "duration_s": 46.74,
+    "exit": 101,
+    "ledger_readback": null,
+    "matched_excerpt": "duplicate allocation refused, advertised epoch high-water regressed from 2 to 1",
+    "named_result": "FAILED",
+    "outcome": "expected_assertion_red",
+    "panic_at_expected_assertion": true,
+    "ran_one": true,
+    "rebuilt_expected": true,
+    "safe_lines": [
+      "running 1 test(s)",
+      "test rejected_single_scope_allocation_preserves_the_reserved_tablets_epoch ... FAILED",
+      "panic p0b_probes.rs:513",
+      "F08 rejected allocation changed the epoch high-water mark left: 1 right: 2"
+    ],
+    "stream_bytes": 191708,
+    "stream_sha256": "ad5ab90aac3db5d6d4bee917ec44e9018e6e7c161f014a0f424e13c8bee1e2c6",
+    "target": "p0b_probes",
+    "test": "rejected_single_scope_allocation_preserves_the_reserved_tablets_epoch"
+  },
+  "original_sha256": "82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9",
+  "restored_control": {
+    "duration_s": 45.749,
+    "exit": 0,
+    "ledger_readback": null,
+    "matched_excerpt": null,
+    "named_result": "ok",
+    "outcome": "green",
+    "panic_at_expected_assertion": false,
+    "ran_one": true,
+    "rebuilt_expected": true,
+    "safe_lines": [
+      "running 1 test(s)",
+      "test rejected_single_scope_allocation_preserves_the_reserved_tablets_epoch ... ok"
+    ],
+    "stream_bytes": 191040,
+    "stream_sha256": "2f209fa7aa0f1bfa78b296a620af84e6f1a97bdb496390ab90f48cf037e3893f",
+    "target": "p0b_probes",
+    "test": "rejected_single_scope_allocation_preserves_the_reserved_tablets_epoch"
+  },
+  "restored_sha256": "82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9",
+  "restored_tree_verified": true,
+  "source": "engine/crates/hourwing-cluster/src/control_plane.rs",
+  "state": "expected_assertion_red",
+  "target": "p0b_probes",
+  "test": "rejected_single_scope_allocation_preserves_the_reserved_tablets_epoch",
+  "test_file": "engine/crates/hourwing-cluster/tests/p0b_probes.rs",
+  "test_sha256": "a8d6eb49e85a9bc4113d921be50287d4db64d4b385ffac6e40677318e9cb0b3b",
+  "test_sha256_after": "a8d6eb49e85a9bc4113d921be50287d4db64d4b385ffac6e40677318e9cb0b3b",
+  "test_sha256_restored": "a8d6eb49e85a9bc4113d921be50287d4db64d4b385ffac6e40677318e9cb0b3b"
+}

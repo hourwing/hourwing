@@ -1,0 +1,156 @@
+{
+  "archived_input_sha256": [
+    "2b9a784242a6e9f28250051ccd58008e87428e5564b82c6696449d615ff67c9f",
+    "31fd91548ec1713e3316f6b21143b6581af440c6ba90e62cd74a5b980c2ef517"
+  ],
+  "baseline": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+  "baseline_source": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "engine/crates/hourwing/src/shards.rs",
+    "sha256": "cd423730b0e121ebfc1484597a70534ddb75f3f89be3a986e7f157ef8b37ee18",
+    "symbol": ""
+  },
+  "baseline_test": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "engine/crates/hourwing/tests/successor_install.rs",
+    "sha256": "2d77792066bbe09834b2764d3606053bbfc293d93b39a795df43b5294cabf210",
+    "symbol": "portable_metadata_binds_each_disk_and_survives_successor_checkpoint_and_retry"
+  },
+  "boundary": "核对存档中的迁移角色、参考查询和重开结果。未重演换盘或进程故障。",
+  "category": "已修·冻结",
+  "check_sha256": "9e1c8bacba6ab7053115e906640bf6383849fa85ee823039e768a9f369d2d07b",
+  "historical_test_evidence": {
+    "input_sha256": [
+      "886c1a96953508dad2b476d6f7797d7d96123019b25b8eb889489f449e7377ff",
+      "e9de3642edf75dcfaff4e758bb35c1b6331fed2e6f99c7dd2c4a77ff138a9038",
+      "f042e8d536e12a7d0f8da5efb317abb00df313328d0952c23bc651adc3628454"
+    ],
+    "passed_names": [
+      "portable_metadata_binds_each_disk_and_survives_successor_checkpoint_and_retry"
+    ],
+    "source_commit": "5ac38f42db1fa9c2a49ea8b6a01cf575054b45db"
+  },
+  "id": "冻结 metadata-handoff",
+  "key": "frozen-metadata-handoff",
+  "ledger_sha256": "fb758cd7cedc52192c0e6f675ba1a5a9a021602239235bca7dd5ed5d977879f4",
+  "level": "archived-observation",
+  "negative_control": "把一个正常迁移角色的说明比对记录改为失配。",
+  "original_receipt_sha256": "0cd62150b6fbf8c8c643712db2c89c387b9c15b5cd2ed0ae5ec583d0b29181fd",
+  "original_test": {
+    "commit": "f454433bcf6dec89fbf6d22e9e5b28481e5dc9de",
+    "path": "engine/crates/hourwing/tests/successor_install.rs",
+    "sha256": "713c8a98a45a33be3d4809885958b8a57e681a175620c0830b59eb2dac2b048c",
+    "symbol": "portable_metadata_binds_each_disk_and_survives_successor_checkpoint_and_retry"
+  },
+  "phases": {
+    "clean": {
+      "actual": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "assertion": "all_reopened_roles_match_exported_families",
+      "exit": 0,
+      "expected": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "metrics": {
+        "metadata_only_roles": 2,
+        "reference_queries": 70,
+        "role_records": 10
+      }
+    },
+    "negative": {
+      "actual": [
+        false,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "assertion": "all_reopened_roles_match_exported_families",
+      "exit": 1,
+      "expected": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "metrics": {
+        "metadata_only_roles": 2,
+        "reference_queries": 70,
+        "role_records": 10
+      }
+    },
+    "restored": {
+      "actual": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "assertion": "all_reopened_roles_match_exported_families",
+      "exit": 0,
+      "expected": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true
+      ],
+      "metrics": {
+        "metadata_only_roles": 2,
+        "reference_queries": 70,
+        "role_records": 10
+      }
+    }
+  },
+  "projected_data_sha256": "a67db579de7769f9fd0343e25853ce65919fdf2d370067e7144dbe7e340e5012",
+  "property": "含指标说明的已确认副本不能导出换盘",
+  "row": 128,
+  "runner_sha256": "51c081e7aafe7fddd0b510c748074a902049488b3059cdcd37ef587c2e378d00",
+  "source": {
+    "commit": "f454433bcf6dec89fbf6d22e9e5b28481e5dc9de",
+    "path": "engine/crates/hourwing/src/shards.rs",
+    "sha256": "4d110a491a6e39eed4eb4237b5a18f0a9599a4413e350f239fcfe27e2ee17932",
+    "symbol": ""
+  }
+}

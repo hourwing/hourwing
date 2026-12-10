@@ -1,0 +1,89 @@
+{
+  "attempt_sha256": {
+    "clean": "bcc4ad0f2a26d94fa63dce23ab1e67f9be6272f5a3c647ecf2d30c2d5b0fb362",
+    "negative": "9f273e189e2838d7d5ac784f226ba37aa81069f3d14ebc4ef89977f14c49e33a",
+    "restored": "bd5c065b28ac509a3e171f42bd9f29212f09b5751448956004ee68bf168c40cb"
+  },
+  "baseline_basis": "groups_counted_before_durable_waiters_wake",
+  "baseline_source": "b22440bd85f5fc88ebd2dd60573f819ab207315e:engine/crates/hourwing-engine/src/shared_wal/tests.rs",
+  "baseline_source_sha256": "cd1f5c50929687c6967871e61b65e5f675e9bc418d198a2541e47bb587a2929d",
+  "basis_sha256": "635cf38393d00bb7619b5fa97bef4834f34f6956712009eb9b9410ae4cdf265e",
+  "binary_sha256": "c2d8db9bd3ed127a77a475897521a0e78a4f044e49c2f75cc1ad7973e18747a7",
+  "historical_source": {
+    "commit": "38a7e9f6ad24f014c752cdb0fa88ef20c27011a6",
+    "path": "engine/crates/hourwing-engine/src/shared_wal.rs",
+    "sha256": "83d65b3c41ae6a1b106c4abf0ff568854c66912200f7402cd61707c4a6fc5fe2",
+    "symbol": "flush_taken_group"
+  },
+  "historical_test": {
+    "commit": "c98deb821ebcbd5d02f390de33ece56eba70811e",
+    "path": "engine/crates/hourwing-engine/src/shared_wal/tests.rs",
+    "sha256": "cd1f5c50929687c6967871e61b65e5f675e9bc418d198a2541e47bb587a2929d",
+    "symbol": "groups_counted_before_durable_waiters_wake"
+  },
+  "injected_test_sha256": "0c4d45ecd5d69f5bafdb44e0ac8139bca1c423c116238f7852dcec2389d1ceeb",
+  "key": "shared-wal",
+  "mode": "existing-named",
+  "phases": {
+    "clean": {
+      "exit": 0,
+      "matched": true,
+      "observed": [
+        2000,
+        2000,
+        2000
+      ],
+      "rejection_count": 0,
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stdout_sha256": "1ab95794a5646aaa5ff14a10c760008590f3081a68c13835f0dd8267b75c2aab"
+    },
+    "negative": {
+      "exit": 101,
+      "matched": true,
+      "observed": [
+        2000,
+        2000,
+        2001
+      ],
+      "rejection_count": 1,
+      "stderr_sha256": "3f3a6d5a468730eb6403ccdeaaeb60e32164e7ef52ef811709471bc62dd13049",
+      "stdout_sha256": "9d3a89a021a5fffcbb7a73600b46f9f3311cea9534cd40c29e3305e39bcaf5b5"
+    },
+    "restored": {
+      "exit": 0,
+      "matched": true,
+      "observed": [
+        2000,
+        2000,
+        2000
+      ],
+      "rejection_count": 0,
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "stdout_sha256": "1ab95794a5646aaa5ff14a10c760008590f3081a68c13835f0dd8267b75c2aab"
+    }
+  },
+  "row": 54,
+  "signature": {
+    "cargo_binary_sha256": "1e871156aaf10cf58364b6fd4c824859d5d178f227b963a81a58ade2442ac744",
+    "plan_sha256": "e2afed05a489cde7d999b41dabb63a4c79be69b154e76e3ad6761d6f1db8e913",
+    "runner_sha256": "51beffd02878d2c3727822ae6b85a5340029588dd2ac15d1930350c9a6e0eefb",
+    "rustc_binary_sha256": "6efc19b5cef1e23df77a75d94ce8b75ed9e8929f0dee0618154c88fd6d82c3e1",
+    "versions": {
+      "cargo": {
+        "commit-date": "2025-05-10",
+        "commit-hash": "873a0649350c486caf67be772828a4f36bb4734c",
+        "host": "aarch64-apple-darwin",
+        "release": "1.88.0",
+        "stdout_sha256": "2344d3b286d56c526e4607a41afe55fa9282fff82fcb5ce534da8e3c20f8e645"
+      },
+      "rustc": {
+        "commit-date": "2025-06-23",
+        "commit-hash": "6b00bc3880198600130e1cf62b8f8a93494488cc",
+        "host": "aarch64-apple-darwin",
+        "release": "1.88.0",
+        "stdout_sha256": "a779a874801ceac76338a2d4ec40ee690149a5b9b36793dfe152c48aa21d0184"
+      }
+    }
+  },
+  "test": "shared_wal::tests::groups_counted_before_durable_waiters_wake"
+}

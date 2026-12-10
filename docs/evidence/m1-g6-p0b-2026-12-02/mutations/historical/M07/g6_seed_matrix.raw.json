@@ -1,0 +1,288 @@
+{
+  "acked_samples": 481,
+  "attempted_samples": 481,
+  "criterion": "G6-3",
+  "effective_ops": {
+    "compact": 65,
+    "crash_failover": 60,
+    "cut_leader_link": 18,
+    "heal": 26,
+    "isolate_follower": 20,
+    "isolate_leader": 31,
+    "migrate": 46,
+    "promote": 31,
+    "reboot_backfill": 44,
+    "write": 481
+  },
+  "elapsed_seconds": 15.2143915,
+  "failures": [
+    {
+      "failure": "invariant violation at step 20 (heal): Inv8CommittedOnlyVisibility: NodeId(3) TabletId(2) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 0
+    },
+    {
+      "failure": "invariant violation at step 15 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(2) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 1
+    },
+    {
+      "failure": "invariant violation at step 20 (heal): Inv8CommittedOnlyVisibility: NodeId(1) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 2
+    },
+    {
+      "failure": "invariant violation at step 20 (heal): Inv8CommittedOnlyVisibility: NodeId(1) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 3
+    },
+    {
+      "failure": "invariant violation at step 20 (heal): Inv8CommittedOnlyVisibility: NodeId(2) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 4
+    },
+    {
+      "failure": "invariant violation at step 8 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(2) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 5
+    },
+    {
+      "failure": "invariant violation at step 20 (heal): Inv8CommittedOnlyVisibility: NodeId(3) TabletId(2) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 6
+    },
+    {
+      "failure": "invariant violation at step 20 (heal): Inv8CommittedOnlyVisibility: NodeId(2) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 7
+    },
+    {
+      "failure": "invariant violation at step 20 (heal): Inv8CommittedOnlyVisibility: NodeId(2) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 8
+    },
+    {
+      "failure": "invariant violation at step 8 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(1) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 9
+    },
+    {
+      "failure": "invariant violation at step 20 (heal): Inv8CommittedOnlyVisibility: NodeId(1) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 11
+    },
+    {
+      "failure": "invariant violation at step 3 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(2) TabletId(4) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 12
+    },
+    {
+      "failure": "invariant violation at step 20 (heal): Inv8CommittedOnlyVisibility: NodeId(3) TabletId(2) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 13
+    },
+    {
+      "failure": "invariant violation at step 13 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(3) TabletId(2) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 14
+    },
+    {
+      "failure": "invariant violation at step 5 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(2) TabletId(3) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 15
+    },
+    {
+      "failure": "invariant violation at step 7 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(3) TabletId(2) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 16
+    },
+    {
+      "failure": "invariant violation at step 14 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(2) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 17
+    },
+    {
+      "failure": "invariant violation at step 13 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(1) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 18
+    },
+    {
+      "failure": "invariant violation at step 8 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(3) TabletId(3) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 19
+    },
+    {
+      "failure": "invariant violation at step 10 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(3) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 20
+    },
+    {
+      "failure": "invariant violation at step 6 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(1) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 21
+    },
+    {
+      "failure": "invariant violation at step 9 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(2) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 22
+    },
+    {
+      "failure": "invariant violation at step 9 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(1) TabletId(3) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 23
+    },
+    {
+      "failure": "invariant violation at step 8 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(1) TabletId(3) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 24
+    },
+    {
+      "failure": "invariant violation at step 10 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(2) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 25
+    },
+    {
+      "failure": "invariant violation at step 3 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(1) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 26
+    },
+    {
+      "failure": "invariant violation at step 18 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(2) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 27
+    },
+    {
+      "failure": "invariant violation at step 19 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(1) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 28
+    },
+    {
+      "failure": "invariant violation at step 7 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(1) TabletId(3) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 29
+    },
+    {
+      "failure": "invariant violation at step 20 (heal): Inv8CommittedOnlyVisibility: NodeId(3) TabletId(3) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 30
+    },
+    {
+      "failure": "invariant violation at step 20 (heal): Inv8CommittedOnlyVisibility: NodeId(2) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 31
+    },
+    {
+      "failure": "invariant violation at step 18 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(1) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 32
+    },
+    {
+      "failure": "invariant violation at step 20 (heal): Inv8CommittedOnlyVisibility: NodeId(2) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 33
+    },
+    {
+      "failure": "invariant violation at step 15 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(3) TabletId(2) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 34
+    },
+    {
+      "failure": "invariant violation at step 11 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(3) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 35
+    },
+    {
+      "failure": "invariant violation at step 10 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(3) TabletId(10) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 36
+    },
+    {
+      "failure": "invariant violation at step 16 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(2) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 37
+    },
+    {
+      "failure": "invariant violation at step 5 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(1) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 38
+    },
+    {
+      "failure": "invariant violation at step 20 (heal): Inv8CommittedOnlyVisibility: NodeId(1) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 41
+    },
+    {
+      "failure": "invariant violation at step 16 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(3) TabletId(3) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 42
+    },
+    {
+      "failure": "invariant violation at step 20 (heal): Inv8CommittedOnlyVisibility: NodeId(2) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 44
+    },
+    {
+      "failure": "invariant violation at step 6 (write): Inv8CommittedOnlyVisibility: NodeId(1) TabletId(3) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 45
+    },
+    {
+      "failure": "invariant violation at step 9 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(1) TabletId(3) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 46
+    },
+    {
+      "failure": "invariant violation at step 14 (write): Inv8CommittedOnlyVisibility: NodeId(3) TabletId(3) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 47
+    },
+    {
+      "failure": "invariant violation at step 3 (write): Inv8CommittedOnlyVisibility: NodeId(2) TabletId(4) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 48
+    },
+    {
+      "failure": "invariant violation at step 20 (heal): Inv8CommittedOnlyVisibility: NodeId(3) TabletId(3) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 49
+    },
+    {
+      "failure": "invariant violation at step 16 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(3) TabletId(2) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 50
+    },
+    {
+      "failure": "invariant violation at step 9 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(3) TabletId(3) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 51
+    },
+    {
+      "failure": "invariant violation at step 12 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(1) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 52
+    },
+    {
+      "failure": "invariant violation at step 6 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(3) TabletId(3) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 53
+    },
+    {
+      "failure": "invariant violation at step 6 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(1) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 54
+    },
+    {
+      "failure": "invariant violation at step 10 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(1) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 55
+    },
+    {
+      "failure": "invariant violation at step 14 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(3) TabletId(3) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 56
+    },
+    {
+      "failure": "invariant violation at step 11 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(2) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 57
+    },
+    {
+      "failure": "invariant violation at step 17 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(2) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 58
+    },
+    {
+      "failure": "invariant violation at step 15 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(3) TabletId(2) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 59
+    },
+    {
+      "failure": "invariant violation at step 20 (heal): Inv8CommittedOnlyVisibility: NodeId(2) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 60
+    },
+    {
+      "failure": "invariant violation at step 5 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(2) TabletId(2) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 61
+    },
+    {
+      "failure": "invariant violation at step 12 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(1) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 62
+    },
+    {
+      "failure": "invariant violation at step 3 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(3) TabletId(2) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 63
+    }
+  ],
+  "gate": "M1-G6",
+  "harness_errors": 0,
+  "invariant_violations": 60,
+  "max_disk_bytes": 16008,
+  "max_disk_inodes": 42,
+  "noop_ops": {
+    "compact": 30,
+    "reclaim_donors": 44
+  },
+  "ops": {
+    "compact": 95,
+    "crash_failover": 60,
+    "cut_leader_link": 18,
+    "heal": 26,
+    "isolate_follower": 20,
+    "isolate_leader": 31,
+    "migrate": 46,
+    "promote": 31,
+    "reboot_backfill": 44,
+    "reclaim_donors": 44,
+    "write": 481
+  },
+  "passed": false,
+  "profile": "v1",
+  "rejected_ops": {},
+  "seed_start": 0,
+  "seeds": 64,
+  "steps_per_seed": 20
+}

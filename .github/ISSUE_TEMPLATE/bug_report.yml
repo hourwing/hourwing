@@ -1,0 +1,35 @@
+name: Bug Report
+description: Report a crash, correctness issue, PromQL mismatch, or durability bug in Hourwing.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear, concise description of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Commands, PromQL query, cluster.json snippet, or Docker Compose steps to reproduce.
+      placeholder: |
+        1. Start 3-node cluster with ...
+        2. Send Remote Write / PromQL query ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Hourwing commit/version, OS, CPU/RAM, role (`all` / `gateway` / `storage`), and `hourwing status --json` if available.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or stack traces
+      render: shell

@@ -1,0 +1,113 @@
+{
+  "archived_input_sha256": [],
+  "baseline": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+  "baseline_source": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "engine/crates/hourwing-engine/src/catalog.rs",
+    "sha256": "87c0a016384955f9adb4db556ad41ef2cb2df402eee1723d64ddabf7e6a4117c",
+    "symbol": "flush_block"
+  },
+  "baseline_test": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "engine/crates/hourwing-engine/src/catalog.rs",
+    "sha256": "87c0a016384955f9adb4db556ad41ef2cb2df402eee1723d64ddabf7e6a4117c",
+    "symbol": "roundtrip_and_corruption"
+  },
+  "boundary": "按历史 writer 的字节或行数门槛累计长度，另核对各块均在 reader 上限内。归档具名用例覆盖普通往返，未运行超限负载。",
+  "category": "已修",
+  "check_sha256": "9e1c8bacba6ab7053115e906640bf6383849fa85ee823039e768a9f369d2d07b",
+  "historical_test_evidence": {
+    "input_sha256": [
+      "886c1a96953508dad2b476d6f7797d7d96123019b25b8eb889489f449e7377ff",
+      "e9de3642edf75dcfaff4e758bb35c1b6331fed2e6f99c7dd2c4a77ff138a9038",
+      "f042e8d536e12a7d0f8da5efb317abb00df313328d0952c23bc651adc3628454"
+    ],
+    "passed_names": [
+      "catalog::tests::roundtrip_and_corruption"
+    ],
+    "source_commit": "5ac38f42db1fa9c2a49ea8b6a01cf575054b45db"
+  },
+  "id": "catalog-block",
+  "key": "catalog-block",
+  "ledger_sha256": "fb758cd7cedc52192c0e6f675ba1a5a9a021602239235bca7dd5ed5d977879f4",
+  "level": "synthetic-record",
+  "negative_control": "只在长度投影中将切块门槛收紧 1 MiB，正常输入因此过早切块。",
+  "original_receipt_sha256": "402dee61e9d3c31b8d167efb587d7cdfd8ecef0a61b6720e01f8fd152ec700da",
+  "original_test": {
+    "commit": "84aa2f598d59712092c1042959a646f8c8cd5008",
+    "path": "engine/crates/cdb-engine/src/catalog.rs",
+    "sha256": "d3f0b8ba43d824cb205ffffef5228f114bcd3d6068ead4c8d97d267e1925bb89",
+    "symbol": "roundtrip_and_corruption"
+  },
+  "phases": {
+    "clean": {
+      "actual": [
+        2731,
+        269
+      ],
+      "assertion": "first_block_closes_at_byte_target",
+      "exit": 0,
+      "expected": [
+        2731,
+        269
+      ],
+      "metrics": {
+        "bytes_per_block": [
+          8389632,
+          826368
+        ],
+        "reader_limit": 33554432,
+        "rows": 3000
+      }
+    },
+    "negative": {
+      "actual": [
+        2390,
+        610
+      ],
+      "assertion": "first_block_closes_at_byte_target",
+      "exit": 1,
+      "expected": [
+        2731,
+        269
+      ],
+      "metrics": {
+        "bytes_per_block": [
+          7342080,
+          1873920
+        ],
+        "reader_limit": 33554432,
+        "rows": 3000
+      }
+    },
+    "restored": {
+      "actual": [
+        2731,
+        269
+      ],
+      "assertion": "first_block_closes_at_byte_target",
+      "exit": 0,
+      "expected": [
+        2731,
+        269
+      ],
+      "metrics": {
+        "bytes_per_block": [
+          8389632,
+          826368
+        ],
+        "reader_limit": 33554432,
+        "rows": 3000
+      }
+    }
+  },
+  "property": "按行数切块可能超出 reader 字节上限",
+  "row": 99,
+  "runner_sha256": "51c081e7aafe7fddd0b510c748074a902049488b3059cdcd37ef587c2e378d00",
+  "source": {
+    "commit": "84aa2f598d59712092c1042959a646f8c8cd5008",
+    "path": "engine/crates/cdb-engine/src/catalog.rs",
+    "sha256": "d3f0b8ba43d824cb205ffffef5228f114bcd3d6068ead4c8d97d267e1925bb89",
+    "symbol": "flush_block"
+  }
+}

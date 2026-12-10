@@ -1,0 +1,67 @@
+# Product-path benchmarks
+
+Use a Linux checkout and the existing single build slot. The benchmarks start three `hourwing --tablet-config` processes on loopback with separate data directories. HTTP 204 counts only after the RF=2 write has been acknowledged. The baseline also checks the primary and secondary WAL watermarks for all 32 tablets.
+
+## R-02 size baseline
+
+The launcher requires Python 3.11+, the repository's Rust toolchain, Git, GNU `tar` and `du`, and systemd scope permissions. Run it on the fixed builder with the [documented Cargo environment](../../docs/fixed-build-machine.md#更新和构建). Set `BUILD_WORK_DIR` to the existing build directory that owns `.g7-build-slot.lock`.
+
+```sh
+python3 -B bench/product-path/run-fixed-baseline.py \
+  --work-dir "$BUILD_WORK_DIR" --diagnostic
+```
+
+By default the launcher builds the historical R-02 commit `989b5a0` and runs 1 million and 2 million active series. `--commit` selects another Git commit available in the checkout. `--series 100000` exercises the same workflow at a smaller scale. Without `--diagnostic`, only the uninstrumented server is measured. The launcher uses an isolated Git source export, a shared Cargo target when configured, and a 3-vCPU / 12-GiB scope for each benchmark. It prints the fresh run directory, which contains build logs, binary hashes, a run receipt and separate output directories.
+
+The launcher applies [the source instrumentation](profile-source.py) only to the export. The load generator records a monotonic elapsed ACK timestamp for each request. Diagnostics also add the pool-lock histogram and enable jemalloc statistics. The patch checks its source anchors before writing files. To run stock mode with your own compatible binaries, use `profile-source.py <source-export> --sender-only`, build `hourwing-loadgen` from that export, then invoke:
+
+```sh
+python3 -B bench/product-path/r02-baseline.py \
+  --binary "$HOURWING_BINARY" --loadgen "$ACK_LOADGEN" --out "$BASELINE_OUTPUT"
+```
+
+For a direct run, reserve the same slot and apply the same systemd limits. `--out` must be a new directory. A diagnostic pass uses its profiled server binary along with `--diagnostic --dataset-root "$BASELINE_OUTPUT"` to replay the same generated inputs.
+
+Each size has one cold prewrite, three 15-second steady windows, and one window that replaces 10% of the series. The steady windows use 64 concurrent requests and batches of 2,000 samples. Throughput counts ACKs inside the 15 seconds, and the output also records ACKs that drain after the deadline. `aggregate.json` contains three-window medians. Each size directory contains the corpus index and hash, per-window client and resource receipts, process logs, and starting and ending RF=2 receipts. Disk bytes include WAL, catalog, Raft state and all sample files present at the measurement point. See the [original R-02 results](../../docs/evidence/2026-12-04-m1-product-path-baseline.md).
+
+## R-22 placement comparison
+
+Use a server built with the pool-lock instrumentation and an ACK-instrumented
+load generator from the same fixture checkout. Use the same slot and resource
+limits as R-02. Run the direct entry point once with the default placement, once
+with `--shared-k 32`, and once with two `--route-key` arguments and
+`--shared-k 4`. Point subsequent runs at the first output using
+`--dataset-root` to reuse its corpus exactly.
+
+```sh
+python3 -B bench/product-path/r02-baseline.py \
+  --binary "$PROFILED_SERVER" --loadgen "$ACK_LOADGEN" --out "$PLACEMENT_OUTPUT" \
+  --series 2000000 --steady-only --lock-timing --route-key r02-baseline --shared-k 32
+```
+
+Two keys divide the same corpus by within-round request-shard parity under one
+sender clock, concurrency limit and offered rate. `--steady-only` keeps the
+complete cold prewrite followed by three steady windows. `--lock-timing` reads
+pool wait and hold buckets at 1–2–5 intervals through 1 s without periodic
+allocator output. The 2 million samples in each 15-second window cap the
+reported throughput at 133,333 samples/second.
+
+After the run, build the `r22_confirmed_tablets` example in the engine workspace
+with `cargo build --release --locked -p hourwing-cluster --example r22_confirmed_tablets`.
+Run the resulting binary with the common corpus directory and the arm output
+directory. It checks the steady-window HTTP 204 cohort against the committed
+WAL advances and reports the request indices used to witness each placement.
+The aggregate's `full_run_wal_advanced_tablets` also includes cold prewrite and
+any write that advanced a subset of tablets before returning an error.
+
+## R-01 same-primary quota probe
+
+Build the product binary with the quota change included, then run the probe under the same slot and scope:
+
+```sh
+flock -w 1200 "$BUILD_WORK_DIR/.g7-build-slot.lock" \
+  systemd-run --scope --quiet -p CPUQuota=300% -p MemoryMax=12G \
+  python3 -B bench/product-path/observe-isolation.py "$HOURWING_BINARY" "$ISOLATION_OUTPUT"
+```
+
+The two RouteKeys share a primary node. The probe compares B's write p99 with and without A sending writes rejected by its active-series quota. `isolation.json` records three paired windows, HTTP status counts, per-request latencies and observed placement. The probe checks A's query result and WAL advances. See the [original R-01 results](../../docs/evidence/2026-12-05-m1-g7-routekey-cardinality.md).

@@ -1,0 +1,12 @@
+Hourwing Remote Protocol
+
+The exponential bound table in src/histogram_bounds.rs and the native
+histogram quantile algorithm in src/histogram.rs are adapted from Prometheus
+v3.16.0 model/histogram/generic.go and promql/quantile.go:
+https://github.com/prometheus/prometheus/tree/v3.16.0
+Copyright The Prometheus Authors. Licensed under Apache License 2.0 (see LICENSE).
+
+Relevant upstream NOTICE:
+The Prometheus systems and service monitoring server
+Copyright 2012-2015 The Prometheus Authors
+This product includes software developed at SoundCloud Ltd. (https://soundcloud.com/).

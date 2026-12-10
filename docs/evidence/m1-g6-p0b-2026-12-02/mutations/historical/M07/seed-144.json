@@ -1,0 +1,60 @@
+{
+  "build_confirmed": true,
+  "exact": "g6_three_node_seeded_fault_matrix",
+  "exit": 101,
+  "expected_assertions": [
+    "g6_three_node_seeded_fault_matrix"
+  ],
+  "harness_status": "tests_failed",
+  "matrix": {
+    "bytes": 858,
+    "file": "seed-144.raw.json",
+    "first_matched": {
+      "failure": "invariant violation at step 6 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(1) TabletId(3) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 144
+    },
+    "harness_errors": 0,
+    "implicit_v1": false,
+    "matched_count": 1,
+    "matched_seed_excerpt": [
+      144
+    ],
+    "operations": 7,
+    "original_reason_matches": 1,
+    "other_seed_failures": 0,
+    "profile": "v1",
+    "seed_start": 144,
+    "seeds": 1,
+    "sha256": "22330bc1afad0b55f50e8acd33bcde8d44d4a0eeb867ac940939ddddcb3e41f9",
+    "state": "valid",
+    "steps": 20,
+    "violations": 1
+  },
+  "other_failed_tests": [],
+  "output_bytes": 191872,
+  "output_sha256": "6c8e344d4862ef18d7c9cea19f52a5c3bc9a2480ee27146d34996d7ab14660ca",
+  "panic_lines": {
+    "g6_three_node_seeded_fault_matrix": 1038
+  },
+  "rebuilt": false,
+  "results": {
+    "g6_three_node_seeded_fault_matrix": "FAILED"
+  },
+  "runtime_s": 0.107,
+  "safe_excerpts": {
+    "g6_three_node_seeded_fault_matrix": "1 invariant violations and 0 harness errors over 1 seeds"
+  },
+  "state": "tests_failed",
+  "summary": [
+    [
+      "FAILED",
+      0,
+      1,
+      0,
+      0,
+      8
+    ]
+  ],
+  "target": "g6_seed_matrix",
+  "test_sha256": "90d83e9260fed2a284bc52fd778d92b1a6095a085614845a7074c0128d7074fa"
+}

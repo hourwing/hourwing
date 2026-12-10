@@ -1,0 +1,78 @@
+{
+  "command": "git apply --whitespace=error",
+  "archive_files_sha256": {
+    "eight/H10.patch": "7edd9f09c849b46d5005d32bd8db510a9ec21ca4338fffbbbca4138b69aff0d2",
+    "eight/H3.patch": "10f02360af8236e8b07c12eea139c27ab576fd1416de3fd4060255a89dca6b78",
+    "eight/H4.patch": "e1aaef339eb8b8788e33bcede2d1a212a0dd5dffaba3358bf66608d6e80c9e8c",
+    "eight/H6.patch": "16bd9a01b3baf34760e103cd9d612bf8b5cdb16d23af4f331e6bf3315c6482ed",
+    "eight/H9.patch": "ce9146892489b343c7bc45c764ec3626b66e43081ab760768ceb9ce786fa3d09",
+    "eight/S7.patch": "e19ffce586722e957c5d3bd12ac8ea4386c812da2dff9469fd1778b9ea74e465",
+    "eight/S8.patch": "ebd1a4f27e4a709427b608ba0f73365e876615e40f80fdc8ead1207b3a85d308",
+    "eight/W8.patch": "08d2660e1e4a1f018b2ee2e79bfafe9fd1452fb23bfbf2d9b0822d3ee3c66561",
+    "eight/fixed-tests.patch": "b6094b10197d8b39e93edf344b43f9acb451db79edc132b06fa02980f85079c2",
+    "engine/fixed-tests.patch": "ae4c9319f8d1b1bb03a6a480348837931793643a2b1f32f06f695b24de51f200",
+    "storage/normal-tests.patch": "0c6b192032470f77d4cb806b120d03ebfeaf85b20c7278ac6b85b6452c5b8651"
+  },
+  "refs": {
+    "fd32152": {
+      "commit": "fd32152a4a7da041cbce3567006c339b41f4c37e",
+      "applied_and_restored": [
+        "engine/fixed-tests.patch",
+        "eight/fixed-tests.patch",
+        "eight/H10.patch",
+        "eight/H3.patch",
+        "eight/H4.patch",
+        "eight/H6.patch",
+        "eight/H9.patch",
+        "eight/S7.patch",
+        "eight/S8.patch",
+        "eight/W8.patch",
+        "storage/normal-tests.patch"
+      ],
+      "restored_tree_sha256": "8d0971a4956d606ce652fc5d121a6adbb8cb1b390d70e66722637c7ea8d13c90",
+      "added_rust_line_with_trailing_space": "rejected by git apply --whitespace=error"
+    },
+    "b22440b": {
+      "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+      "applied_and_restored": [
+        "engine/fixed-tests.patch",
+        "eight/fixed-tests.patch",
+        "eight/H10.patch",
+        "eight/H3.patch",
+        "eight/H4.patch",
+        "eight/H6.patch",
+        "eight/H9.patch",
+        "eight/S7.patch",
+        "eight/S8.patch",
+        "eight/W8.patch",
+        "storage/normal-tests.patch"
+      ],
+      "restored_tree_sha256": "964ac40989797087ebca1f52a6d91747a30b5ad2ab8041417bd66317a10189d0",
+      "added_rust_line_with_trailing_space": "rejected by git apply --whitespace=error"
+    },
+    "bc57702": {
+      "commit": "bc577026f3ffd7035d27d4d82c3b9a34e661295f",
+      "installed_tree_sha256": "d4942ebe1cf0ba1c2ae67eb8d6787516df063058636553e3dc088c781f0d1486",
+      "reverse_checked": [
+        "eight/fixed-tests.patch",
+        "storage/normal-tests.patch"
+      ],
+      "engine_hunks": {
+        "reverse_checked": 12,
+        "reviewed_function_digest": 3
+      },
+      "applied_and_restored": [
+        "eight/H10.patch",
+        "eight/H3.patch",
+        "eight/H4.patch",
+        "eight/H6.patch",
+        "eight/H9.patch",
+        "eight/S7.patch",
+        "eight/S8.patch",
+        "eight/W8.patch"
+      ],
+      "restored_tree_sha256": "e5d90ffccbf78a56849641950367fc58f0ddb6e578afaa2d8c9efb237402d24a",
+      "added_rust_line_with_trailing_space": "rejected by git apply --whitespace=error"
+    }
+  }
+}

@@ -1,0 +1,87 @@
+{
+  "archived_input_sha256": [
+    "0b6d631c99c13996c35e7ae8eeb001842f99a7df2154c73425263ddd35b8cef7",
+    "7cb1982ccf0df12572e517eaed3d2a289cb42a2b7131bf89716238f8b9e90749"
+  ],
+  "baseline": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+  "baseline_source": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "engine/crates/hourwing/src/http/promql/source.rs",
+    "sha256": "c3493b8c2e910e6f6a90cc808d1c248fcaf6b6ba88d06fcc39be235c747ddb38",
+    "symbol": "load_with_views"
+  },
+  "baseline_test": {
+    "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+    "path": "engine/crates/hourwing/src/http/promql/source.rs",
+    "sha256": "c3493b8c2e910e6f6a90cc808d1c248fcaf6b6ba88d06fcc39be235c747ddb38",
+    "symbol": "planned_disjoint_selectors_and_lazy_info_share_the_same_view"
+  },
+  "boundary": "重算归档并发快照的三种查询。查询次数属于同一行。",
+  "category": "已修",
+  "check_sha256": "9e1c8bacba6ab7053115e906640bf6383849fa85ee823039e768a9f369d2d07b",
+  "historical_test_evidence": {
+    "input_sha256": [
+      "886c1a96953508dad2b476d6f7797d7d96123019b25b8eb889489f449e7377ff",
+      "e9de3642edf75dcfaff4e758bb35c1b6331fed2e6f99c7dd2c4a77ff138a9038",
+      "f042e8d536e12a7d0f8da5efb317abb00df313328d0952c23bc651adc3628454"
+    ],
+    "passed_names": [
+      "http::promql::source::tests::planned_disjoint_selectors_and_lazy_info_share_the_same_view"
+    ],
+    "source_commit": "5ac38f42db1fa9c2a49ea8b6a01cf575054b45db"
+  },
+  "id": "read-snapshot",
+  "key": "read-snapshot",
+  "ledger_sha256": "fb758cd7cedc52192c0e6f675ba1a5a9a021602239235bca7dd5ed5d977879f4",
+  "level": "archived-observation",
+  "negative_control": "在一组归档查询统计中插入一次非零差值。",
+  "original_receipt_sha256": "20e4f259bc70f9b593c956c17c61a6253b1498e7f9b30d84aa5cb40e79dd62c0",
+  "original_test": {
+    "commit": "cbfe82213481dec91f279b4433368105c794983b",
+    "path": "engine/crates/hourwing/src/http/promql/source.rs",
+    "sha256": "fe477daddd227f3f183bc8bcc56dd73397e4bb8084fbefb4113132c86d736d66",
+    "symbol": "planned_disjoint_selectors_and_lazy_info_share_the_same_view"
+  },
+  "phases": {
+    "clean": {
+      "actual": 0,
+      "assertion": "one_view_per_query",
+      "exit": 0,
+      "expected": 0,
+      "metrics": {
+        "overlap": 9840,
+        "queries": 13655
+      }
+    },
+    "negative": {
+      "actual": 1,
+      "assertion": "one_view_per_query",
+      "exit": 1,
+      "expected": 0,
+      "metrics": {
+        "overlap": 9840,
+        "queries": 13655
+      }
+    },
+    "restored": {
+      "actual": 0,
+      "assertion": "one_view_per_query",
+      "exit": 0,
+      "expected": 0,
+      "metrics": {
+        "overlap": 9840,
+        "queries": 13655
+      }
+    }
+  },
+  "projected_data_sha256": "5e13cb4789548faf8bca7d8e124649f461e5015a98887b2cc492cc7b20cc3b07",
+  "property": "同一 PromQL 求值需固定一个存储视图",
+  "row": 109,
+  "runner_sha256": "51c081e7aafe7fddd0b510c748074a902049488b3059cdcd37ef587c2e378d00",
+  "source": {
+    "commit": "cbfe82213481dec91f279b4433368105c794983b",
+    "path": "engine/crates/hourwing/src/http/promql/source.rs",
+    "sha256": "fe477daddd227f3f183bc8bcc56dd73397e4bb8084fbefb4113132c86d736d66",
+    "symbol": "load_with_views"
+  }
+}

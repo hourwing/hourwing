@@ -1,0 +1,236 @@
+{
+  "F01": {
+    "edits": 1,
+    "file": "engine/crates/hourwing-cluster/src/runtime.rs",
+    "injection_layout": "read_renewal_watermarks",
+    "match_counts": {
+      "read_renewal_watermarks": [
+        1
+      ],
+      "reviewed": [
+        0
+      ]
+    },
+    "mutant_sha256": "89a123bee7879550f8c69610a8fdcab35784cdf33c61135565bf15eff34215e8",
+    "original_sha256": "66d25ca9554f9521a9c01deb4d56da680ef63c95319987d60b2518baeaeeb33f",
+    "state": "unique"
+  },
+  "F02": {
+    "edits": 1,
+    "file": "engine/crates/hourwing-cluster/src/runtime.rs",
+    "injection_layout": "reviewed",
+    "match_counts": {
+      "reviewed": [
+        1
+      ]
+    },
+    "mutant_sha256": "10af4674993ae39a211a02c00ea648f0160991f50eceb3dfe658fa6b393cc6ab",
+    "original_sha256": "66d25ca9554f9521a9c01deb4d56da680ef63c95319987d60b2518baeaeeb33f",
+    "state": "unique"
+  },
+  "F03": {
+    "edits": 1,
+    "file": "engine/crates/hourwing-cluster/src/sim_harness.rs",
+    "injection_layout": "reviewed",
+    "match_counts": {
+      "reviewed": [
+        1
+      ]
+    },
+    "mutant_sha256": "d0e861a624bc8d9837309f3e34356df995a9f0b1480e0f0d6b41bada20181b77",
+    "original_sha256": "6fb2207250942d35c9417304566711a53d2e897e43c62c616f3190615dc60811",
+    "state": "unique"
+  },
+  "F04": {
+    "edits": 1,
+    "file": "engine/crates/hourwing-cluster/src/control_plane.rs",
+    "injection_layout": "reviewed",
+    "match_counts": {
+      "reviewed": [
+        1
+      ]
+    },
+    "mutant_sha256": "68a8e15cd6aec3f21ed7243494871412724028a7f28a23ea2fe8df8464908758",
+    "original_sha256": "82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9",
+    "state": "unique"
+  },
+  "F05": {
+    "edits": 1,
+    "file": "engine/crates/hourwing-cluster/src/control_plane.rs",
+    "injection_layout": "reviewed",
+    "match_counts": {
+      "reviewed": [
+        1
+      ]
+    },
+    "mutant_sha256": "503feac12eb8bb259c5dd7a6b88b85e705be8628922de8b35f297603a05b47dd",
+    "original_sha256": "82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9",
+    "state": "unique"
+  },
+  "F06": {
+    "edits": 1,
+    "file": "engine/crates/hourwing-cluster/src/sim_harness.rs",
+    "injection_layout": "reviewed",
+    "match_counts": {
+      "reviewed": [
+        1
+      ]
+    },
+    "mutant_sha256": "012de2ee0160758f51fb2857da4ffa9320bab56294da92239eff1bde5bd82815",
+    "original_sha256": "6fb2207250942d35c9417304566711a53d2e897e43c62c616f3190615dc60811",
+    "state": "unique"
+  },
+  "F07": {
+    "edits": 1,
+    "file": "engine/crates/hourwing-cluster/src/control_plane.rs",
+    "injection_layout": "preflight_rejection",
+    "match_counts": {
+      "applied_rejection": [
+        0
+      ],
+      "preflight_rejection": [
+        1
+      ]
+    },
+    "mutant_sha256": "c6b8036682e0ef0044956329157b20fb3fdbfb9b338d8ba37e72616040da4abb",
+    "original_sha256": "82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9",
+    "state": "unique"
+  },
+  "F08": {
+    "edits": 1,
+    "file": "engine/crates/hourwing-cluster/src/control_plane.rs",
+    "injection_layout": "reviewed",
+    "match_counts": {
+      "reviewed": [
+        1
+      ]
+    },
+    "mutant_sha256": "794c96f684fd45033c9fa271a18b94380d529214139bb9d56d2838b18f3055a1",
+    "original_sha256": "82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9",
+    "state": "unique"
+  },
+  "F09": {
+    "edits": 1,
+    "file": "engine/crates/hourwing-cluster/src/control_plane.rs",
+    "injection_layout": "reviewed",
+    "match_counts": {
+      "reviewed": [
+        1
+      ]
+    },
+    "mutant_sha256": "4d6f8fdd06a08d0529848f8b9c76199dc4fcba70c529f21cd0938d24fd032baa",
+    "original_sha256": "82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9",
+    "state": "unique"
+  },
+  "M01": {
+    "edits": 2,
+    "file": "engine/crates/hourwing-cluster/src/control_plane.rs",
+    "injection_layout": "reviewed",
+    "match_counts": {
+      "reviewed": [
+        1,
+        1
+      ]
+    },
+    "mutant_sha256": "6eff1abc14d692d216987a61e6d64ebba0c79e1609dbd351f3d1aa85cb92e593",
+    "original_sha256": "82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9",
+    "state": "unique"
+  },
+  "M02": {
+    "edits": 1,
+    "file": "engine/crates/hourwing-cluster/src/control_plane.rs",
+    "injection_layout": "reviewed",
+    "match_counts": {
+      "reviewed": [
+        1
+      ]
+    },
+    "mutant_sha256": "f41c5826fa6c1f8db17baaa27147bfad05768315800d6fc98d04555d370237e0",
+    "original_sha256": "82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9",
+    "state": "unique"
+  },
+  "M03": {
+    "edits": 1,
+    "file": "engine/crates/hourwing-cluster/src/control_plane.rs",
+    "injection_layout": "reviewed",
+    "match_counts": {
+      "reviewed": [
+        1
+      ]
+    },
+    "mutant_sha256": "7c9fa38fc565bc0e79fff472fd50cf4e44b1cdc8180a95adb9ca0b95aa0a6ea2",
+    "original_sha256": "82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9",
+    "state": "unique"
+  },
+  "M04": {
+    "edits": 1,
+    "file": "engine/crates/hourwing-cluster/src/control_plane.rs",
+    "injection_layout": "reviewed",
+    "match_counts": {
+      "reviewed": [
+        1
+      ]
+    },
+    "mutant_sha256": "fd1559574743304d20a0a86ab8248f345db1eb7d7967bd62ed3c0ac7314ce2e0",
+    "original_sha256": "82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9",
+    "state": "unique"
+  },
+  "M05": {
+    "edits": 1,
+    "file": "engine/crates/hourwing-cluster/src/sim_harness.rs",
+    "injection_layout": "enrollment_with_snapshot",
+    "match_counts": {
+      "enrollment_with_snapshot": [
+        1
+      ],
+      "plain_enrollment": [
+        0
+      ]
+    },
+    "mutant_sha256": "b2eacdf4c55e0c5cfdbaafcfa0f981e07fb84fe834fa9faaba323563b17339b7",
+    "original_sha256": "6fb2207250942d35c9417304566711a53d2e897e43c62c616f3190615dc60811",
+    "state": "unique"
+  },
+  "M06": {
+    "edits": 1,
+    "file": "engine/crates/hourwing-cluster/src/sim_harness.rs",
+    "injection_layout": "verified_disk_coverage",
+    "match_counts": {
+      "milestone_after_slice": [
+        0
+      ],
+      "verified_disk_coverage": [
+        1
+      ]
+    },
+    "mutant_sha256": "1d03ce0cbcc52df0377e3abb72906cbdd0e7d00420ba0aa06ec260d57a4c9ab0",
+    "original_sha256": "6fb2207250942d35c9417304566711a53d2e897e43c62c616f3190615dc60811",
+    "state": "unique"
+  },
+  "M07": {
+    "edits": 1,
+    "file": "engine/crates/hourwing-cluster/src/sim_harness.rs",
+    "injection_layout": "same_scope_simulated_observation",
+    "match_counts": {
+      "same_scope_simulated_observation": [
+        1
+      ]
+    },
+    "mutant_sha256": "9181af4a5daf9295315fc83a206a269b047ef6c021c947d20fb0955e74f29ffa",
+    "original_sha256": "6fb2207250942d35c9417304566711a53d2e897e43c62c616f3190615dc60811",
+    "state": "unique"
+  },
+  "M08": {
+    "edits": 1,
+    "file": "engine/crates/hourwing-cluster/src/control_plane.rs",
+    "injection_layout": "reviewed",
+    "match_counts": {
+      "reviewed": [
+        1
+      ]
+    },
+    "mutant_sha256": "44c17868b701ac81f2c76f7d8514e1bab34c23d1429195e22f73ad4b3b636ebc",
+    "original_sha256": "82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9",
+    "state": "unique"
+  }
+}

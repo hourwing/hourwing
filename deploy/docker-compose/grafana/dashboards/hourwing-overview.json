@@ -1,0 +1,55 @@
+{
+  "uid": "hourwing-overview",
+  "title": "Hourwing RF=2 Cluster Overview",
+  "tags": ["hourwing", "tsdb", "rf2"],
+  "timezone": "browser",
+  "refresh": "5s",
+  "schemaVersion": 39,
+  "time": { "from": "now-15m", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Write Requests / sec (per node)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "hourwing-promql" },
+      "targets": [
+        { "refId": "A", "expr": "rate(hourwing_write_requests[1m])", "legendFormat": "{{instance}}" }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "PromQL Query Rate / sec (per node)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "hourwing-promql" },
+      "targets": [
+        { "refId": "A", "expr": "rate(hourwing_query_requests[1m])", "legendFormat": "{{instance}}" }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Resident Memory (RSS) per Node",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "datasource": { "type": "prometheus", "uid": "hourwing-promql" },
+      "fieldConfig": { "defaults": { "unit": "bytes" } },
+      "targets": [
+        { "refId": "A", "expr": "process_resident_memory_bytes{job=\"hourwing-cluster\"}", "legendFormat": "{{instance}}" }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Online Maintenance (Checkpoints, L0 Splits, L1 Merges, Expired Parts)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "datasource": { "type": "prometheus", "uid": "hourwing-promql" },
+      "targets": [
+        { "refId": "A", "expr": "hourwing_tablet_maintenance_checkpoint_parts_total", "legendFormat": "checkpoints {{instance}}" },
+        { "refId": "B", "expr": "hourwing_tablet_maintenance_l0_splits_total", "legendFormat": "l0_splits {{instance}}" },
+        { "refId": "C", "expr": "hourwing_tablet_maintenance_l1_merges_total", "legendFormat": "l1_merges {{instance}}" },
+        { "refId": "D", "expr": "hourwing_tablet_maintenance_expired_parts_total", "legendFormat": "ttl_expired {{instance}}" }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,81 @@
+{
+  "build_confirmed": true,
+  "exact": null,
+  "exit": 101,
+  "expected_assertions": [
+    "g6_three_node_seeded_fault_matrix",
+    "g6_rejoined_member_is_not_a_retained_donor"
+  ],
+  "harness_status": "tests_failed",
+  "matrix": {
+    "bytes": 10056,
+    "file": "g6_seed_matrix.raw.json",
+    "first_matched": {
+      "failure": "harness error at step 20 (reboot_backfill): storage/contract error: invalid argument: disk coverage does not certify the current tablet history",
+      "seed": 0
+    },
+    "harness_errors": 47,
+    "implicit_v1": false,
+    "matched_count": 47,
+    "matched_seed_excerpt": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "operations": 1062,
+    "original_reason_matches": 0,
+    "other_seed_failures": 0,
+    "profile": "v1",
+    "seed_start": 0,
+    "seeds": 64,
+    "sha256": "a555411a7e9b4223d012ed122e39fcca177b51cbb87478d7f45dc3b3c218185a",
+    "state": "valid",
+    "steps": 20,
+    "violations": 0
+  },
+  "other_failed_tests": [
+    "client_invariants::each_disk_matches_client_input_at_ack_and_after_history_repair"
+  ],
+  "output_bytes": 200728,
+  "output_sha256": "b87c25741037d9da78fa87bc71c34a0c1365d6d8f4c67573e96036775f9a9e5a",
+  "panic_lines": {
+    "client_invariants::each_disk_matches_client_input_at_ack_and_after_history_repair": 0,
+    "g6_rejoined_member_is_not_a_retained_donor": 1054,
+    "g6_three_node_seeded_fault_matrix": 1038
+  },
+  "rebuilt": false,
+  "results": {
+    "client_invariants::a_first_strong_read_cannot_drop_below_a_client_receipt_even_in_an_empty_window": "ok",
+    "client_invariants::client_samples_match_the_window_lww_and_switch_or_the_query_returns_a_gap": "ok",
+    "client_invariants::each_disk_matches_client_input_at_ack_and_after_history_repair": "FAILED",
+    "client_invariants::shared_tablet_history_is_scoped_to_the_observing_tenant": "ok",
+    "client_invariants::successful_reads_share_component_floors_and_failed_fanout_does_not_publish": "ok",
+    "client_invariants::v2_strong_read_checks_the_same_successful_observation_as_the_range_entry_point": "ok",
+    "g6_disk_full_fails_closed_and_recovers": "ok",
+    "g6_rejoined_member_is_not_a_retained_donor": "FAILED",
+    "g6_three_node_seeded_fault_matrix": "FAILED"
+  },
+  "runtime_s": 52.895,
+  "safe_excerpts": {
+    "g6_rejoined_member_is_not_a_retained_donor": "seed 57: harness error at step 11 (reboot_backfill): storage/contract error: invalid argument: disk coverage does not certify the current tablet history",
+    "g6_three_node_seeded_fault_matrix": "0 invariant violations and 47 harness errors over 64 seeds"
+  },
+  "state": "tests_failed",
+  "summary": [
+    [
+      "FAILED",
+      6,
+      3,
+      0,
+      0,
+      0
+    ]
+  ],
+  "target": "g6_seed_matrix",
+  "test_sha256": "90d83e9260fed2a284bc52fd778d92b1a6095a085614845a7074c0128d7074fa"
+}

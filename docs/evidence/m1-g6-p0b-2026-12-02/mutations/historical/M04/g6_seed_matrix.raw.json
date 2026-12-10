@@ -1,0 +1,285 @@
+{
+  "acked_samples": 245,
+  "attempted_samples": 245,
+  "criterion": "G6-3",
+  "effective_ops": {
+    "compact": 33,
+    "cut_leader_link": 9,
+    "heal": 13,
+    "isolate_follower": 13,
+    "isolate_leader": 21,
+    "migrate": 44,
+    "promote": 30,
+    "write": 245
+  },
+  "elapsed_seconds": 10.067369542,
+  "failures": [
+    {
+      "failure": "harness error at step 12 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 0
+    },
+    {
+      "failure": "harness error at step 11 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 1
+    },
+    {
+      "failure": "harness error at step 10 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 2
+    },
+    {
+      "failure": "harness error at step 6 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 2 must exceed allocated_epoch 2",
+      "seed": 3
+    },
+    {
+      "failure": "harness error at step 9 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 4
+    },
+    {
+      "failure": "harness error at step 7 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 5
+    },
+    {
+      "failure": "harness error at step 17 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 6
+    },
+    {
+      "failure": "harness error at step 10 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 7
+    },
+    {
+      "failure": "harness error at step 14 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 8
+    },
+    {
+      "failure": "harness error at step 3 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 9
+    },
+    {
+      "failure": "harness error at step 1 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 11
+    },
+    {
+      "failure": "harness error at step 1 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 12
+    },
+    {
+      "failure": "harness error at step 3 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 13
+    },
+    {
+      "failure": "harness error at step 12 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 14
+    },
+    {
+      "failure": "harness error at step 2 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 15
+    },
+    {
+      "failure": "harness error at step 0 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 16
+    },
+    {
+      "failure": "harness error at step 7 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 17
+    },
+    {
+      "failure": "harness error at step 9 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 2 must exceed allocated_epoch 2",
+      "seed": 18
+    },
+    {
+      "failure": "harness error at step 1 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 19
+    },
+    {
+      "failure": "harness error at step 6 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 2 must exceed allocated_epoch 2",
+      "seed": 20
+    },
+    {
+      "failure": "harness error at step 0 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 21
+    },
+    {
+      "failure": "harness error at step 3 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 22
+    },
+    {
+      "failure": "harness error at step 6 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 23
+    },
+    {
+      "failure": "harness error at step 6 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 24
+    },
+    {
+      "failure": "harness error at step 4 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 25
+    },
+    {
+      "failure": "harness error at step 2 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 26
+    },
+    {
+      "failure": "harness error at step 9 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 27
+    },
+    {
+      "failure": "harness error at step 12 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 28
+    },
+    {
+      "failure": "harness error at step 6 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 29
+    },
+    {
+      "failure": "harness error at step 14 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 2 must exceed allocated_epoch 2",
+      "seed": 30
+    },
+    {
+      "failure": "harness error at step 19 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 31
+    },
+    {
+      "failure": "harness error at step 13 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 32
+    },
+    {
+      "failure": "harness error at step 3 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 33
+    },
+    {
+      "failure": "harness error at step 4 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 34
+    },
+    {
+      "failure": "harness error at step 2 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 2 must exceed allocated_epoch 2",
+      "seed": 35
+    },
+    {
+      "failure": "harness error at step 8 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 36
+    },
+    {
+      "failure": "harness error at step 0 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 37
+    },
+    {
+      "failure": "harness error at step 2 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 38
+    },
+    {
+      "failure": "harness error at step 11 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 41
+    },
+    {
+      "failure": "harness error at step 11 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 42
+    },
+    {
+      "failure": "harness error at step 15 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 44
+    },
+    {
+      "failure": "harness error at step 0 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 45
+    },
+    {
+      "failure": "harness error at step 6 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 46
+    },
+    {
+      "failure": "harness error at step 3 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 47
+    },
+    {
+      "failure": "harness error at step 1 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 48
+    },
+    {
+      "failure": "harness error at step 14 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 49
+    },
+    {
+      "failure": "harness error at step 15 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 50
+    },
+    {
+      "failure": "harness error at step 4 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 51
+    },
+    {
+      "failure": "harness error at step 9 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 52
+    },
+    {
+      "failure": "harness error at step 2 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 53
+    },
+    {
+      "failure": "harness error at step 2 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 54
+    },
+    {
+      "failure": "harness error at step 5 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 55
+    },
+    {
+      "failure": "harness error at step 5 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 56
+    },
+    {
+      "failure": "harness error at step 5 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 57
+    },
+    {
+      "failure": "harness error at step 7 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 58
+    },
+    {
+      "failure": "harness error at step 3 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 59
+    },
+    {
+      "failure": "harness error at step 4 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 60
+    },
+    {
+      "failure": "harness error at step 0 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 61
+    },
+    {
+      "failure": "harness error at step 1 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 62
+    },
+    {
+      "failure": "harness error at step 0 (crash_failover): control-plane error: invalid control plane mutation: new_epoch 1 must exceed allocated_epoch 1",
+      "seed": 63
+    }
+  ],
+  "gate": "M1-G6",
+  "harness_errors": 60,
+  "invariant_violations": 0,
+  "max_disk_bytes": 15572,
+  "max_disk_inodes": 31,
+  "noop_ops": {
+    "compact": 24,
+    "reclaim_donors": 25
+  },
+  "ops": {
+    "compact": 57,
+    "crash_failover": 60,
+    "cut_leader_link": 9,
+    "heal": 13,
+    "isolate_follower": 13,
+    "isolate_leader": 21,
+    "migrate": 44,
+    "promote": 30,
+    "reclaim_donors": 25,
+    "write": 245
+  },
+  "passed": false,
+  "profile": "v1",
+  "rejected_ops": {},
+  "seed_start": 0,
+  "seeds": 64,
+  "steps_per_seed": 20
+}

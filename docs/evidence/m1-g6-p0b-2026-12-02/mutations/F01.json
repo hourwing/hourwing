@@ -1,0 +1,71 @@
+{
+  "after_test_sha256": "89a123bee7879550f8c69610a8fdcab35784cdf33c61135565bf15eff34215e8",
+  "assertion_line": 377,
+  "baseline_outcomes": {
+    "g6_review_regressions::http_read_after_raft_election_preserves_the_last_acked_sample": "green"
+  },
+  "before_test_sha256": "89a123bee7879550f8c69610a8fdcab35784cdf33c61135565bf15eff34215e8",
+  "clean_tree_sha256": "542864b84478f1dd984cbd1eeecb6c6a7c3ca87bf2d69ae9fc792721f97d477d",
+  "controls": [
+    "g6_review_regressions::http_read_after_raft_election_preserves_the_last_acked_sample"
+  ],
+  "id": "F01",
+  "injection_layout": "read_renewal_watermarks",
+  "legacy_test_sha256": null,
+  "matched_edits": 1,
+  "mutant_sha256": "89a123bee7879550f8c69610a8fdcab35784cdf33c61135565bf15eff34215e8",
+  "mutated_tree_verified_on_readback": true,
+  "mutation": {
+    "duration_s": 65.729,
+    "exit": 101,
+    "ledger_readback": null,
+    "matched_excerpt": "same query read 42 before election and returned HTTP 200 with zero rows after it",
+    "named_result": "FAILED",
+    "outcome": "expected_assertion_red",
+    "panic_at_expected_assertion": true,
+    "ran_one": true,
+    "rebuilt_expected": true,
+    "safe_lines": [
+      "running 1 test(s)",
+      "test http_read_after_raft_election_preserves_the_last_acked_sample ... FAILED",
+      "panic g6_review_regressions.rs:377",
+      "\"42\"",
+      "after=200 OK",
+      "\"result\":[]"
+    ],
+    "stream_bytes": 191868,
+    "stream_sha256": "2e4ba2537545f8c02149a5ac712c7ae40a223a3710fa6af25b228f83ba234632",
+    "target": "g6_review_regressions",
+    "test": "http_read_after_raft_election_preserves_the_last_acked_sample"
+  },
+  "original_sha256": "66d25ca9554f9521a9c01deb4d56da680ef63c95319987d60b2518baeaeeb33f",
+  "restored_control": {
+    "duration_s": 65.896,
+    "exit": 0,
+    "ledger_readback": null,
+    "matched_excerpt": null,
+    "named_result": "ok",
+    "outcome": "green",
+    "panic_at_expected_assertion": false,
+    "ran_one": true,
+    "rebuilt_expected": true,
+    "safe_lines": [
+      "running 1 test(s)",
+      "test http_read_after_raft_election_preserves_the_last_acked_sample ... ok"
+    ],
+    "stream_bytes": 191098,
+    "stream_sha256": "f736b8306455bb63ef24c6ba47de1aa48aa9aac27573577333624115736d663d",
+    "target": "g6_review_regressions",
+    "test": "http_read_after_raft_election_preserves_the_last_acked_sample"
+  },
+  "restored_sha256": "66d25ca9554f9521a9c01deb4d56da680ef63c95319987d60b2518baeaeeb33f",
+  "restored_tree_verified": true,
+  "source": "engine/crates/hourwing-cluster/src/runtime.rs",
+  "state": "expected_assertion_red",
+  "target": "g6_review_regressions",
+  "test": "http_read_after_raft_election_preserves_the_last_acked_sample",
+  "test_file": "engine/crates/hourwing-cluster/tests/g6_review_regressions.rs",
+  "test_sha256": "690531ed75c2e6c832224e296fba52d6d92b4f09c6fb421dab7c642ec5a86be0",
+  "test_sha256_after": "690531ed75c2e6c832224e296fba52d6d92b4f09c6fb421dab7c642ec5a86be0",
+  "test_sha256_restored": "690531ed75c2e6c832224e296fba52d6d92b4f09c6fb421dab7c642ec5a86be0"
+}

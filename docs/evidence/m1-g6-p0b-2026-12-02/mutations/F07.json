@@ -1,0 +1,71 @@
+{
+  "after_test_sha256": "c6b8036682e0ef0044956329157b20fb3fdbfb9b338d8ba37e72616040da4abb",
+  "assertion_line": 458,
+  "baseline_outcomes": {
+    "g6_review_regressions::failover_cannot_promote_a_node_without_a_replica": "green",
+    "p0b_probes::empty_replica_nomination_cannot_report_a_new_primary": "green"
+  },
+  "before_test_sha256": "c6b8036682e0ef0044956329157b20fb3fdbfb9b338d8ba37e72616040da4abb",
+  "clean_tree_sha256": "542864b84478f1dd984cbd1eeecb6c6a7c3ca87bf2d69ae9fc792721f97d477d",
+  "controls": [
+    "p0b_probes::empty_replica_nomination_cannot_report_a_new_primary",
+    "g6_review_regressions::failover_cannot_promote_a_node_without_a_replica"
+  ],
+  "id": "F07",
+  "injection_layout": "preflight_rejection",
+  "legacy_test_sha256": null,
+  "matched_edits": 1,
+  "mutant_sha256": "c6b8036682e0ef0044956329157b20fb3fdbfb9b338d8ba37e72616040da4abb",
+  "mutated_tree_verified_on_readback": true,
+  "mutation": {
+    "duration_s": 45.983,
+    "exit": 101,
+    "ledger_readback": null,
+    "matched_excerpt": "nomination returned success for empty node 3, actual primary stayed 1",
+    "named_result": "FAILED",
+    "outcome": "expected_assertion_red",
+    "panic_at_expected_assertion": true,
+    "ran_one": true,
+    "rebuilt_expected": true,
+    "safe_lines": [
+      "running 1 test(s)",
+      "test empty_replica_nomination_cannot_report_a_new_primary ... FAILED",
+      "panic p0b_probes.rs:458",
+      "F07 reported=Some(NodeId(3)) catalog_primary=1"
+    ],
+    "stream_bytes": 191575,
+    "stream_sha256": "799fe995577cfa7d00f844f00425c32c91a39ee1e18ee0f8fd946bea2c36b676",
+    "target": "p0b_probes",
+    "test": "empty_replica_nomination_cannot_report_a_new_primary"
+  },
+  "original_sha256": "82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9",
+  "restored_control": {
+    "duration_s": 45.509,
+    "exit": 0,
+    "ledger_readback": null,
+    "matched_excerpt": null,
+    "named_result": "ok",
+    "outcome": "green",
+    "panic_at_expected_assertion": false,
+    "ran_one": true,
+    "rebuilt_expected": true,
+    "safe_lines": [
+      "running 1 test(s)",
+      "test empty_replica_nomination_cannot_report_a_new_primary ... ok"
+    ],
+    "stream_bytes": 191023,
+    "stream_sha256": "c8eb5071d9d70af94472f81df1b5c9072c4d365051e50a391dd4b6421bf175c3",
+    "target": "p0b_probes",
+    "test": "empty_replica_nomination_cannot_report_a_new_primary"
+  },
+  "restored_sha256": "82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9",
+  "restored_tree_verified": true,
+  "source": "engine/crates/hourwing-cluster/src/control_plane.rs",
+  "state": "expected_assertion_red",
+  "target": "p0b_probes",
+  "test": "empty_replica_nomination_cannot_report_a_new_primary",
+  "test_file": "engine/crates/hourwing-cluster/tests/p0b_probes.rs",
+  "test_sha256": "a8d6eb49e85a9bc4113d921be50287d4db64d4b385ffac6e40677318e9cb0b3b",
+  "test_sha256_after": "a8d6eb49e85a9bc4113d921be50287d4db64d4b385ffac6e40677318e9cb0b3b",
+  "test_sha256_restored": "a8d6eb49e85a9bc4113d921be50287d4db64d4b385ffac6e40677318e9cb0b3b"
+}

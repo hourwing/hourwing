@@ -1,0 +1,93 @@
+{
+  "acked_samples": 650,
+  "attempted_samples": 650,
+  "criterion": "G6-3",
+  "effective_ops": {
+    "compact": 98,
+    "crash_failover": 80,
+    "cut_leader_link": 24,
+    "heal": 41,
+    "isolate_follower": 25,
+    "isolate_leader": 37,
+    "migrate": 73,
+    "promote": 50,
+    "reboot_backfill": 48,
+    "reclaim_donors": 5,
+    "write": 650
+  },
+  "elapsed_seconds": 18.104112792,
+  "failures": [
+    {
+      "failure": "invariant violation at step 18 (migrate): Inv2DualDiskDurabilityZeroLoss: active member NodeId(2) of TabletId(4) is also a retained donor",
+      "seed": 1
+    },
+    {
+      "failure": "invariant violation at step 15 (migrate): Inv2DualDiskDurabilityZeroLoss: active member NodeId(1) of TabletId(4) is also a retained donor",
+      "seed": 18
+    },
+    {
+      "failure": "invariant violation at step 11 (crash_failover): Inv2DualDiskDurabilityZeroLoss: active member NodeId(1) of TabletId(3) is also a retained donor",
+      "seed": 23
+    },
+    {
+      "failure": "invariant violation at step 10 (crash_failover): Inv2DualDiskDurabilityZeroLoss: active member NodeId(1) of TabletId(3) is also a retained donor",
+      "seed": 24
+    },
+    {
+      "failure": "invariant violation at step 13 (migrate): Inv2DualDiskDurabilityZeroLoss: active member NodeId(2) of TabletId(2) is also a retained donor",
+      "seed": 25
+    },
+    {
+      "failure": "invariant violation at step 7 (crash_failover): Inv2DualDiskDurabilityZeroLoss: active member NodeId(1) of TabletId(1) is also a retained donor",
+      "seed": 26
+    },
+    {
+      "failure": "invariant violation at step 16 (crash_failover): Inv2DualDiskDurabilityZeroLoss: active member NodeId(3) of TabletId(2) is also a retained donor",
+      "seed": 34
+    },
+    {
+      "failure": "invariant violation at step 16 (crash_failover): Inv2DualDiskDurabilityZeroLoss: active member NodeId(1) of TabletId(1) is also a retained donor",
+      "seed": 38
+    },
+    {
+      "failure": "invariant violation at step 11 (crash_failover): Inv2DualDiskDurabilityZeroLoss: active member NodeId(1) of TabletId(4) is also a retained donor",
+      "seed": 48
+    },
+    {
+      "failure": "invariant violation at step 19 (crash_failover): Inv2DualDiskDurabilityZeroLoss: active member NodeId(1) of TabletId(4) is also a retained donor",
+      "seed": 54
+    },
+    {
+      "failure": "invariant violation at step 12 (crash_failover): Inv2DualDiskDurabilityZeroLoss: active member NodeId(2) of TabletId(4) is also a retained donor",
+      "seed": 57
+    }
+  ],
+  "gate": "M1-G6",
+  "harness_errors": 0,
+  "invariant_violations": 11,
+  "max_disk_bytes": 23706,
+  "max_disk_inodes": 44,
+  "noop_ops": {
+    "compact": 34,
+    "reclaim_donors": 54
+  },
+  "ops": {
+    "compact": 132,
+    "crash_failover": 80,
+    "cut_leader_link": 24,
+    "heal": 41,
+    "isolate_follower": 25,
+    "isolate_leader": 37,
+    "migrate": 73,
+    "promote": 50,
+    "reboot_backfill": 48,
+    "reclaim_donors": 59,
+    "write": 650
+  },
+  "passed": false,
+  "profile": "v1",
+  "rejected_ops": {},
+  "seed_start": 0,
+  "seeds": 64,
+  "steps_per_seed": 20
+}

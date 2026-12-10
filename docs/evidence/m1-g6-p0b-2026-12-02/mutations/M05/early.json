@@ -1,0 +1,59 @@
+{
+  "clean_after": "green",
+  "clean_before": "green",
+  "ledger_readback": {
+    "clean_after": {
+      "client_tag": 9,
+      "matching_entries": 1,
+      "observed_receipt": [
+        1,
+        1
+      ],
+      "original_receipt": [
+        1,
+        1
+      ],
+      "same_payload": true,
+      "scope": 2,
+      "secondary": 3,
+      "tablet": 1
+    },
+    "clean_before": {
+      "client_tag": 9,
+      "matching_entries": 1,
+      "observed_receipt": [
+        1,
+        1
+      ],
+      "original_receipt": [
+        1,
+        1
+      ],
+      "same_payload": true,
+      "scope": 2,
+      "secondary": 3,
+      "tablet": 1
+    },
+    "mutant": {
+      "client_tag": 9,
+      "matching_entries": 0,
+      "observed_receipt": null,
+      "original_receipt": [
+        1,
+        1
+      ],
+      "same_payload": false,
+      "scope": 2,
+      "secondary": 3,
+      "tablet": 1
+    }
+  },
+  "mutant": "expected_assertion_red",
+  "mutant_sha256": "b2eacdf4c55e0c5cfdbaafcfa0f981e07fb84fe834fa9faaba323563b17339b7",
+  "original_sha256": "6fb2207250942d35c9417304566711a53d2e897e43c62c616f3190615dc60811",
+  "restored_sha256": "6fb2207250942d35c9417304566711a53d2e897e43c62c616f3190615dc60811",
+  "test": "p0b_probes::new_secondary_inherits_the_committed_retry_before_history_repair",
+  "test_sha256": "a8d6eb49e85a9bc4113d921be50287d4db64d4b385ffac6e40677318e9cb0b3b",
+  "test_sha256_readback": "a8d6eb49e85a9bc4113d921be50287d4db64d4b385ffac6e40677318e9cb0b3b",
+  "test_sha256_restored": "a8d6eb49e85a9bc4113d921be50287d4db64d4b385ffac6e40677318e9cb0b3b"
+}

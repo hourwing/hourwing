@@ -1,0 +1,121 @@
+{
+  "profile": "v1",
+  "seed_start": 0,
+  "seeds": 1000,
+  "steps_per_seed": 20,
+  "invariant_violations": 0,
+  "harness_errors": 0,
+  "acked_samples": 10439,
+  "attempted_samples": 10439,
+  "max_disk_bytes": 25749,
+  "max_disk_inodes": 53,
+  "operations": {
+    "compact": {
+      "selected": 2070,
+      "effective": 1598,
+      "effective_pct": 77.198,
+      "noop": 472,
+      "noop_pct": 22.802,
+      "rejected": 0,
+      "rejected_pct": 0.0
+    },
+    "crash_failover": {
+      "selected": 1369,
+      "effective": 1369,
+      "effective_pct": 100.0,
+      "noop": 0,
+      "noop_pct": 0.0,
+      "rejected": 0,
+      "rejected_pct": 0.0
+    },
+    "cut_leader_link": {
+      "selected": 366,
+      "effective": 366,
+      "effective_pct": 100.0,
+      "noop": 0,
+      "noop_pct": 0.0,
+      "rejected": 0,
+      "rejected_pct": 0.0
+    },
+    "heal": {
+      "selected": 719,
+      "effective": 719,
+      "effective_pct": 100.0,
+      "noop": 0,
+      "noop_pct": 0.0,
+      "rejected": 0,
+      "rejected_pct": 0.0
+    },
+    "isolate_follower": {
+      "selected": 476,
+      "effective": 476,
+      "effective_pct": 100.0,
+      "noop": 0,
+      "noop_pct": 0.0,
+      "rejected": 0,
+      "rejected_pct": 0.0
+    },
+    "isolate_leader": {
+      "selected": 560,
+      "effective": 560,
+      "effective_pct": 100.0,
+      "noop": 0,
+      "noop_pct": 0.0,
+      "rejected": 0,
+      "rejected_pct": 0.0
+    },
+    "migrate": {
+      "selected": 1304,
+      "effective": 1304,
+      "effective_pct": 100.0,
+      "noop": 0,
+      "noop_pct": 0.0,
+      "rejected": 0,
+      "rejected_pct": 0.0
+    },
+    "promote": {
+      "selected": 760,
+      "effective": 760,
+      "effective_pct": 100.0,
+      "noop": 0,
+      "noop_pct": 0.0,
+      "rejected": 0,
+      "rejected_pct": 0.0
+    },
+    "reboot_backfill": {
+      "selected": 905,
+      "effective": 905,
+      "effective_pct": 100.0,
+      "noop": 0,
+      "noop_pct": 0.0,
+      "rejected": 0,
+      "rejected_pct": 0.0
+    },
+    "reclaim_donors": {
+      "selected": 1032,
+      "effective": 112,
+      "effective_pct": 10.853,
+      "noop": 920,
+      "noop_pct": 89.147,
+      "rejected": 0,
+      "rejected_pct": 0.0
+    },
+    "write": {
+      "selected": 10439,
+      "effective": 10439,
+      "effective_pct": 100.0,
+      "noop": 0,
+      "noop_pct": 0.0,
+      "rejected": 0,
+      "rejected_pct": 0.0
+    }
+  },
+  "receipts": [
+    {
+      "file": "v1.json",
+      "sha256": "326297804a8d64238db8174236e7700bcb5e02a2be623572cb5083b19fcd13b7",
+      "seed_start": 0,
+      "seeds": 1000
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "duration_s": 0.102,
+  "exit": 0,
+  "ledger_readback": null,
+  "matched_excerpt": null,
+  "named_result": "ok",
+  "outcome": "green",
+  "panic_at_expected_assertion": false,
+  "ran_one": true,
+  "rebuilt_expected": null,
+  "safe_lines": [
+    "running 1 test(s)",
+    "test failover_cannot_promote_a_node_without_a_replica ... ok"
+  ],
+  "stream_bytes": 190919,
+  "stream_sha256": "1a9fcffa61babb9f48529db2fb603f7012b80e3c05b59f419bf2fe180a014568",
+  "target": "g6_review_regressions",
+  "test": "failover_cannot_promote_a_node_without_a_replica"
+}

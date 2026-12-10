@@ -1,0 +1,23 @@
+{
+  "case": "M01",
+  "fixed_state": "expected_assertion_red",
+  "injection_layout": "reviewed",
+  "mutant_sha256": "6eff1abc14d692d216987a61e6d64ebba0c79e1609dbd351f3d1aa85cb92e593",
+  "original_sha256": "82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9",
+  "original_targets": {
+    "distributed_http_and_pushdown": "green",
+    "g6_seed_matrix": "tests_failed",
+    "openraft_cp_and_migration": "tests_failed"
+  },
+  "readback_sha256": "6eff1abc14d692d216987a61e6d64ebba0c79e1609dbd351f3d1aa85cb92e593",
+  "rebuilt": true,
+  "reference_detector": "g6_seed_matrix::g6_three_node_seeded_fault_matrix",
+  "reference_observed": true,
+  "restored_sha256": "82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9",
+  "state": "expected_and_other_failures",
+  "supplementary_fixed": {
+    "144": "tests_failed",
+    "182": "tests_failed",
+    "57": "tests_failed"
+  }
+}

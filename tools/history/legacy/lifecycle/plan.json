@@ -1,0 +1,168 @@
+{
+  "cases": {
+    "listen-exit": {
+      "archived_name": "occupied_listener_exits_with_failure_after_close",
+      "archived_ok_lines": 1,
+      "binary_role": "product-debug",
+      "history_control": "omit_named_record",
+      "live_control": {
+        "field": "help_exit",
+        "kind": "record",
+        "value": 0
+      },
+      "live_expected": {
+        "help_exit": 2,
+        "init_exit": 0,
+        "usage_observed": true
+      },
+      "original_test": {
+        "commit": "61a90338eec60c5b35722448c76cd6999a1b3365",
+        "path": "engine/crates/hourwing/tests/sigkill.rs",
+        "sha256": "530c3fd1cc6c1791ae77848a317bcb48a0eb70acecfc4238717d102660f94817",
+        "symbol": "occupied_listener_exits_with_failure_after_close"
+      },
+      "positive": "usage / initialize",
+      "row": 105,
+      "scope": "真实产品进程的离线初始化成功返回 0，合法帮助调用按该基线 usage 返回 2。监听失败后的关闭与退出只引用历史具名用例。",
+      "sources": [
+        "cli",
+        "existing-offline-fixture"
+      ]
+    },
+    "store-lock-child": {
+      "archived_name": "real_lock_child_drop_preserves_the_live_owner",
+      "archived_ok_lines": 1,
+      "binary_role": "product-debug",
+      "history_control": "omit_named_record",
+      "live_control": {
+        "field": "successful_inspections",
+        "kind": "record",
+        "value": 1
+      },
+      "live_expected": {
+        "init_exit": 0,
+        "same_empty_store": true,
+        "successful_inspections": 2
+      },
+      "original_test": {
+        "commit": "d66ec84289c50c889e3cf7aac9e51e62430adb5c",
+        "path": "engine/crates/hourwing-faultfs/tests/real.rs",
+        "sha256": "5a0d09521e57b4da54b7cac04823dd432741fdcdbb25a054ead5627651def51d",
+        "symbol": "real_lock_child_drop_preserves_the_live_owner"
+      },
+      "positive": "initialize → inspect → inspect",
+      "row": 104,
+      "scope": "两个顺序启动的真实子进程分别打开和关闭同一份已合法初始化的空盘，比较结构化读回。使用既有离线分片接口，父进程不持产品锁。继承 guard 的行为只引用历史证据。",
+      "sources": [
+        "cli",
+        "existing-offline-fixture",
+        "inspect-store"
+      ]
+    },
+    "store-lock-inherit": {
+      "archived_name": "real_lock_releases_while_a_child_still_has_the_inherited_descriptor",
+      "archived_ok_lines": 1,
+      "binary_role": "file-libtest",
+      "history_control": "tighten",
+      "live_control": {
+        "field": "exact_passes",
+        "kind": "record",
+        "value": 0
+      },
+      "live_expected": {
+        "exact_passes": 1,
+        "process_exit": 0
+      },
+      "original_test": {
+        "commit": "270d986610e055d8e9aaf4f9e560d6f1dcbc6a91",
+        "path": "engine/crates/hourwing-faultfs/tests/real.rs",
+        "sha256": "fae42b945508f0156fd2ef999d9da5265e7722c31dc69aaeef39d627aac32784",
+        "symbol": "real_lock_releases_while_a_child_still_has_the_inherited_descriptor"
+      },
+      "positive": "try_exclusive_releases_lock_with_duplicate_descriptor_still_open",
+      "row": 103,
+      "scope": "真实文件和描述符副本位于同一个测试进程，合法所有者释放后重新获得锁。跨进程继承语义只引用历史证据。",
+      "sources": [
+        "file-guard"
+      ]
+    },
+    "store-lock-teardown": {
+      "archived_name": "store::tests::lock_lifecycle::standalone_reopen_requires_complete_wal_teardown",
+      "archived_ok_lines": 1,
+      "binary_role": "engine-libtest",
+      "history_control": "omit_named_record",
+      "live_control": {
+        "field": "exact_passes",
+        "kind": "tighten",
+        "value": 2
+      },
+      "live_expected": {
+        "exact_passes": 1,
+        "process_exit": 0
+      },
+      "original_test": {
+        "commit": "bf20028fe769bb1973b19bf6483bc7223ad1ab7c",
+        "path": "engine/crates/hourwing-engine/src/store/tests/lock_lifecycle.rs",
+        "sha256": "03b90650a2f14f46172f489e6470532fe5203166c0caa56c1e5df9bbc426fe94",
+        "symbol": "standalone_reopen_requires_complete_wal_teardown"
+      },
+      "positive": "store::tests::roundtrip_through_every_stage_and_restart",
+      "row": 102,
+      "scope": "真实 Store 与 RealFs 正常关闭、释放后重开，按既有独立账本读回。未在 WAL 析构途中争抢锁。",
+      "sources": [
+        "engine-roundtrip"
+      ]
+    }
+  },
+  "original_log_sha256": "e9de3642edf75dcfaff4e758bb35c1b6331fed2e6f99c7dd2c4a77ff138a9038",
+  "ref": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+  "sources": {
+    "cli": {
+      "anchors": [
+        "fn main()",
+        "fn usage()",
+        "std::process::exit(2)",
+        "return report(ShardSet::initialize(&root))",
+        "return report(ShardSet::inspect_store(&root, which))"
+      ],
+      "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+      "path": "engine/crates/hourwing/src/main.rs",
+      "sha256": "8bb19cca8be9a938b68c4466711f6e2c2fb5eec59e1c7aa0b35ce976e01bc64b"
+    },
+    "engine-roundtrip": {
+      "anchors": [
+        "roundtrip_through_every_stage_and_restart"
+      ],
+      "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+      "path": "engine/crates/hourwing-engine/src/store/tests.rs",
+      "sha256": "34ee52437b14435865294dacdfdcfcfd5b4ad2e34bd00b8c16d5836922302716"
+    },
+    "existing-offline-fixture": {
+      "anchors": [
+        "fn initialize(root: &Path)",
+        "fn inspect(root: &Path, role: &str)"
+      ],
+      "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+      "path": "engine/crates/hourwing/tests/two_shards.rs",
+      "sha256": "275fca45c7d9cba0b2e4468489c61b0eacfc438b33a708136aa4db2a6a62222b"
+    },
+    "file-guard": {
+      "anchors": [
+        "try_exclusive_releases_lock_with_duplicate_descriptor_still_open"
+      ],
+      "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+      "path": "engine/crates/hourwing-faultfs/tests/real.rs",
+      "sha256": "a4ce5bcec052e771210a16fbfb887f9cb3e442d7d1ebf7dae9afe42210f75ab6"
+    },
+    "inspect-store": {
+      "anchors": [
+        "fn inspect_store(",
+        "store.close()?",
+        "\"receipts\": receipts, \"points\": points"
+      ],
+      "commit": "b22440bd85f5fc88ebd2dd60573f819ab207315e",
+      "path": "engine/crates/hourwing/src/shards/inspect.rs",
+      "sha256": "18b76837593cc9db024c100806874e5194f61e5dc5c9fc8d9345d50283ea4dc9"
+    }
+  }
+}

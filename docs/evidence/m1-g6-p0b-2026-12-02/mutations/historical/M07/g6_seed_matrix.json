@@ -1,0 +1,78 @@
+{
+  "build_confirmed": true,
+  "exact": null,
+  "exit": 101,
+  "expected_assertions": [
+    "g6_three_node_seeded_fault_matrix",
+    "g6_rejoined_member_is_not_a_retained_donor"
+  ],
+  "harness_status": "tests_failed",
+  "matrix": {
+    "bytes": 13317,
+    "file": "g6_seed_matrix.raw.json",
+    "first_matched": {
+      "failure": "invariant violation at step 20 (heal): Inv8CommittedOnlyVisibility: NodeId(3) TabletId(2) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 0
+    },
+    "harness_errors": 0,
+    "implicit_v1": false,
+    "matched_count": 60,
+    "matched_seed_excerpt": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "operations": 896,
+    "original_reason_matches": 60,
+    "other_seed_failures": 0,
+    "profile": "v1",
+    "seed_start": 0,
+    "seeds": 64,
+    "sha256": "05bb60943e1d3385eaaaf74d19094586512ebe8cb3b1696aa35ca6c80d1aa860",
+    "state": "valid",
+    "steps": 20,
+    "violations": 60
+  },
+  "other_failed_tests": [],
+  "output_bytes": 203085,
+  "output_sha256": "85db8e0d9decd1518dfb3987ad39041ea3ed004e55cea3895fb2edac62f995cd",
+  "panic_lines": {
+    "g6_rejoined_member_is_not_a_retained_donor": 1054,
+    "g6_three_node_seeded_fault_matrix": 1038
+  },
+  "rebuilt": false,
+  "results": {
+    "client_invariants::a_first_strong_read_cannot_drop_below_a_client_receipt_even_in_an_empty_window": "ok",
+    "client_invariants::client_samples_match_the_window_lww_and_switch_or_the_query_returns_a_gap": "ok",
+    "client_invariants::each_disk_matches_client_input_at_ack_and_after_history_repair": "ok",
+    "client_invariants::shared_tablet_history_is_scoped_to_the_observing_tenant": "ok",
+    "client_invariants::successful_reads_share_component_floors_and_failed_fanout_does_not_publish": "ok",
+    "client_invariants::v2_strong_read_checks_the_same_successful_observation_as_the_range_entry_point": "ok",
+    "g6_disk_full_fails_closed_and_recovers": "ok",
+    "g6_rejoined_member_is_not_a_retained_donor": "FAILED",
+    "g6_three_node_seeded_fault_matrix": "FAILED"
+  },
+  "runtime_s": 49.511,
+  "safe_excerpts": {
+    "g6_rejoined_member_is_not_a_retained_donor": "seed 57: invariant violation at step 11 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(2) TabletId(1) in role RetainedSource exposed 1 series on public ReadView",
+    "g6_three_node_seeded_fault_matrix": "60 invariant violations and 0 harness errors over 64 seeds"
+  },
+  "state": "tests_failed",
+  "summary": [
+    [
+      "FAILED",
+      7,
+      2,
+      0,
+      0,
+      0
+    ]
+  ],
+  "target": "g6_seed_matrix",
+  "test_sha256": "90d83e9260fed2a284bc52fd778d92b1a6095a085614845a7074c0128d7074fa"
+}

@@ -1,0 +1,26 @@
+{
+  "system": {
+    "sha256": "203a8854967d7552ee9e0a45398b5687741726e2435ce842b1e2b40a804c0bff",
+    "sampled_peak_rss_bytes": 11536203776,
+    "ingest_samples_per_sec_10m": 820320.7126199859,
+    "query_median_p99_ms": 830.872774,
+    "post_churn_query_p99_ms": 891.1632619999999,
+    "cold_return_p99_us": 10986.44
+  },
+  "jemalloc": {
+    "sha256": "e02c3bb006aacb2168dc232d0e021c723d2f4119065d008b7cf2e5a0bed03095",
+    "sampled_peak_rss_bytes": 8264712192,
+    "ingest_samples_per_sec_10m": 828387.0372676788,
+    "query_median_p99_ms": 864.789413,
+    "post_churn_query_p99_ms": 855.1274930000001,
+    "cold_return_p99_us": 15534.285
+  },
+  "change_pct": {
+    "sampled_peak_rss_bytes": -28.358476042231796,
+    "ingest_samples_per_sec_10m": 0.983313541106412,
+    "query_median_p99_ms": 4.082049630380591,
+    "post_churn_query_p99_ms": -4.043677577004945,
+    "cold_return_p99_us": 41.395074291581246
+  },
+  "meets_rss_throughput_query_thresholds": true
+}

@@ -1,0 +1,38 @@
+{
+  "conclusion": "success",
+  "databaseId": 46922057937,
+  "headSha": "548d83220f121f3009ae2f230a28e0cc7d9b4c2e",
+  "jobs": [
+    {
+      "name": "engine",
+      "startedAt": "2026-12-02T16:04:33Z",
+      "completedAt": "2026-12-02T16:18:20Z",
+      "conclusion": "success",
+      "status": "completed"
+    },
+    {
+      "name": "g6-seeds",
+      "startedAt": "2026-12-02T16:04:33Z",
+      "completedAt": "2026-12-02T16:11:40Z",
+      "conclusion": "success",
+      "status": "completed"
+    },
+    {
+      "name": "tla",
+      "startedAt": "2026-12-02T16:04:34Z",
+      "completedAt": "2026-12-02T16:15:13Z",
+      "conclusion": "success",
+      "status": "completed"
+    },
+    {
+      "name": "promql",
+      "startedAt": "2026-12-02T16:04:34Z",
+      "completedAt": "2026-12-02T16:08:45Z",
+      "conclusion": "success",
+      "status": "completed"
+    }
+  ],
+  "status": "completed",
+  "url": "https://github.com/hourwing/hourwing/actions/runs/46922057937",
+  "watch_exit": 0
+}

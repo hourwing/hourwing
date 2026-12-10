@@ -1,0 +1,60 @@
+{
+  "build_confirmed": true,
+  "exact": "g6_three_node_seeded_fault_matrix",
+  "exit": 101,
+  "expected_assertions": [
+    "g6_three_node_seeded_fault_matrix"
+  ],
+  "harness_status": "tests_failed",
+  "matrix": {
+    "bytes": 879,
+    "file": "seed-57.raw.json",
+    "first_matched": {
+      "failure": "harness error at step 11 (reboot_backfill): storage/contract error: invalid argument: disk coverage does not certify the current tablet history",
+      "seed": 57
+    },
+    "harness_errors": 1,
+    "implicit_v1": false,
+    "matched_count": 1,
+    "matched_seed_excerpt": [
+      57
+    ],
+    "operations": 12,
+    "original_reason_matches": 0,
+    "other_seed_failures": 0,
+    "profile": "v1",
+    "seed_start": 57,
+    "seeds": 1,
+    "sha256": "4ebba6efd39c342dcc95931544efa7ef0fc7582080458ce9b4dce6cb70468e26",
+    "state": "valid",
+    "steps": 20,
+    "violations": 0
+  },
+  "other_failed_tests": [],
+  "output_bytes": 191880,
+  "output_sha256": "e3b87fc719622db42800e762c43f1a2f6f03687773d79c738ec278954a1da951",
+  "panic_lines": {
+    "g6_three_node_seeded_fault_matrix": 1038
+  },
+  "rebuilt": false,
+  "results": {
+    "g6_three_node_seeded_fault_matrix": "FAILED"
+  },
+  "runtime_s": 0.719,
+  "safe_excerpts": {
+    "g6_three_node_seeded_fault_matrix": "0 invariant violations and 1 harness errors over 1 seeds"
+  },
+  "state": "tests_failed",
+  "summary": [
+    [
+      "FAILED",
+      0,
+      1,
+      0,
+      0,
+      8
+    ]
+  ],
+  "target": "g6_seed_matrix",
+  "test_sha256": "90d83e9260fed2a284bc52fd778d92b1a6095a085614845a7074c0128d7074fa"
+}

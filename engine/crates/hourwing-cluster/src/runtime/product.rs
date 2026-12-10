@@ -1,0 +1,1522 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::*;
+use crate::peer_rpc::{self, PeerRpc};
+use hourwing_encoding::varint::Reader;
+use hourwing_tablet_contract::SeriesId;
+use hourwing_tablet_store::codec::{
+    decode_sample_value, decode_timed_sample, encode_sample_value, encode_timed_sample,
+};
+use hourwing_tablet_store::store_pool::InspectionRead;
+use hourwing_tablet_store::{
+    store_pool::SelectedReadView, DiskCommittedReadView, OnlineMaintenance,
+};
+use std::fmt::Write as _;
+
+pub(crate) mod cardinality;
+mod fanout;
+mod partial_rate;
+pub(crate) mod rebuild;
+mod wire;
+mod write;
+pub(crate) use fanout::FanoutPool;
+pub(super) use partial_rate::ProductRateOutcome;
+pub(crate) use write::PrimaryWrites;
+
+pub(crate) struct ProductRuntime {
+    pub cluster_name: String,
+    pub rpc: PeerRpc,
+    pub generation: String,
+    pub writes: PrimaryWrites,
+    pub fanout: FanoutPool,
+    pub cardinality: Mutex<cardinality::PrimaryCardinality>,
+    pub maintenance: Mutex<MaintenanceStatus>,
+    pub maintenance_backlog: MaintenanceBacklog,
+    pub raft_status: Option<Arc<dyn Fn() -> serde_json::Value + Send + Sync>>,
+    // Every blocking disk user retains the process lock through its runtime Arc (`None` for stateless gateway).
+    pub _dir_lock: Option<Arc<hourwing_faultfs::LockGuard>>,
+}
+
+// Keep the existing success and generic error wire shapes for mixed versions.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum PrimaryReply {
+    Accepted(Vec<TicketLease>),
+    Quota { quota: String },
+}
+
+#[derive(Default)]
+pub(crate) struct MaintenanceBacklog {
+    staging_rows: AtomicU64,
+    closed_wals: AtomicU64,
+    active_series: AtomicU64,
+}
+
+impl MaintenanceBacklog {
+    fn update(&self, (staging_rows, closed_wals): (u64, u64)) {
+        self.staging_rows.store(staging_rows, Ordering::Relaxed);
+        self.closed_wals.store(closed_wals, Ordering::Relaxed);
+    }
+
+    pub(crate) fn update_active_series(&self, count: u64) {
+        self.active_series.store(count, Ordering::Relaxed);
+    }
+
+    pub(crate) fn active_series(&self) -> u64 {
+        self.active_series.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn snapshot(&self) -> (u64, u64) {
+        (
+            self.staging_rows.load(Ordering::Relaxed),
+            self.closed_wals.load(Ordering::Relaxed),
+        )
+    }
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+pub(crate) struct MaintenanceStatus {
+    pub(crate) steps: u64,
+    pub(crate) busy_steps: u64,
+    pub(crate) checkpoint_parts: u64,
+    pub(crate) checkpoint_rows: u64,
+    pub(crate) compactions: u64,
+    pub(crate) l0_splits: u64,
+    pub(crate) l1_merges: u64,
+    pub(crate) expired_parts: u64,
+    pub(crate) wal_segments_unlinked: u64,
+    pub(crate) manifest_publications: u64,
+    pub(crate) max_tablets_examined: usize,
+    pub(crate) max_checkpoint_rows_per_step: usize,
+    pub(crate) max_pool_lock_us: u128,
+    pub(crate) max_manifest_us: u128,
+    pub(crate) max_step_us: u128,
+    pub(crate) failed: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ReplicateWrite {
+    group: ScopeGroupId,
+    tablet: TabletId,
+    epoch: Epoch,
+    scope: ScopeId,
+    seq: TabletSeq,
+    id: SubBatchId,
+    digest: [u8; 32],
+    definitions: Vec<SeriesDef>,
+    #[serde(with = "sample_rows")]
+    rows: Vec<TimedSample>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct DurableReplica {
+    tablet: TabletId,
+    epoch: Epoch,
+    durable: TabletSeq,
+    committed: TabletSeq,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ReadRequest {
+    group: ScopeGroupId,
+    tablet: TabletId,
+    minimum: ReadWatermark,
+    scopes: Vec<ScopeId>,
+    range: TimeRange,
+    #[serde(default)]
+    selection: ReadSelection,
+    #[serde(default)]
+    binary_reply: bool,
+}
+
+enum PrimaryDiskRead {
+    Inspection(ScopeId, InspectionRead<RealFs>),
+    FullDirectory(DiskCommittedReadView<RealFs>),
+    Selected(ScopeId, SelectedReadView<RealFs>),
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct ProductReadTicket {
+    generation: String,
+    group: ScopeGroupId,
+    ticket: ReadExecutionTicket,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rate_scope: Option<(ScopeId, TimeRange)>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ReadReply {
+    lease: TicketLease,
+    views: Vec<PeerView>,
+    #[serde(default)]
+    has_label_aliases: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct TicketLease {
+    ticket: ProductReadTicket,
+    remaining_ns: u64,
+    #[serde(default)]
+    queued_ns: u64,
+}
+
+impl TicketLease {
+    fn at_coordinator(self, primary: NodeId, sent: Instant) -> PinnedReadTicket {
+        // Time spent queued and executing at the primary already elapsed before
+        // its ticket remaining_ns was measured. Both durations use the primary's clock.
+        let remaining = self
+            .remaining_ns
+            .min(LeaseTimingConfig::default().effective_local_lease_ns());
+        let queued = self
+            .queued_ns
+            .min(peer_rpc::PRIMARY_REPLY_WAIT.as_nanos() as u64);
+        PinnedReadTicket::Product(
+            primary,
+            self.ticket,
+            sent + Duration::from_nanos(queued.saturating_add(remaining) * 98 / 100),
+        )
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PeerView {
+    scope: ScopeId,
+    watermark: ReadWatermark,
+    series: Vec<PeerSeries>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stats: Option<InspectionStats>,
+}
+
+impl PeerView {
+    fn inspect(
+        scope: ScopeId,
+        watermark: ReadWatermark,
+        pin: InspectionRead<RealFs>,
+        mut budget: Option<&mut StreamReadBudget>,
+    ) -> Result<Self, ClusterHttpError> {
+        let mut stats = InspectionStats::empty();
+        let mut series = Vec::new();
+        for (definition, range) in pin
+            .read()
+            .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?
+        {
+            if let Some(budget) = budget.as_deref_mut() {
+                budget.charge_series_and_labels(&definition.canonical_labels)?;
+            }
+            if let Some(range) = range {
+                stats.chunk_count += 1;
+                stats.min_time = stats.min_time.min(range.min_ts);
+                stats.max_time = stats.max_time.max(range.max_ts);
+            }
+            series.push(PeerSeries {
+                definition,
+                rows: Vec::new(),
+            });
+        }
+        Ok(Self {
+            scope,
+            watermark,
+            series,
+            stats: Some(stats),
+        })
+    }
+}
+
+pub(super) fn pin_local_view(
+    pool: &PersistentTabletPool<RealFs, SystemMonoClock>,
+    planned: &PlannedTabletRead,
+    scope_id: ScopeId,
+    watermark: ReadWatermark,
+    selection: &ReadSelection,
+) -> Result<PinnedTabletView, ClusterHttpError> {
+    let pinned = if matches!(
+        selection,
+        ReadSelection::Definitions | ReadSelection::TimeBounds
+    ) {
+        let window =
+            matches!(selection, ReadSelection::TimeBounds).then_some(planned.effective_time_range);
+        let pin = pool
+            .open_inspection_read(planned.tablet_id, scope_id, watermark, window)
+            .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+        let view = PeerView::inspect(scope_id, watermark, pin, None)?;
+        PinnedTabletView {
+            planned: planned.clone(),
+            scope_id,
+            stats: view.stats,
+            view: Arc::new(view),
+        }
+    } else {
+        let view = pool
+            .open_read_view(planned.tablet_id, scope_id, watermark)
+            .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+        PinnedTabletView {
+            planned: planned.clone(),
+            scope_id,
+            stats: None,
+            view: Arc::new(view),
+        }
+    };
+    Ok(pinned)
+}
+
+#[derive(Serialize, Deserialize)]
+struct PeerSeries {
+    definition: SeriesDef,
+    #[serde(with = "sample_rows")]
+    rows: Vec<TimedSample>,
+}
+
+impl CommittedReadView for PeerView {
+    fn watermark(&self) -> ReadWatermark {
+        self.watermark
+    }
+
+    fn scope_id(&self) -> ScopeId {
+        self.scope
+    }
+
+    fn visible_series(&self) -> Vec<SeriesDef> {
+        self.series.iter().map(|s| s.definition.clone()).collect()
+    }
+
+    fn query_series_samples(
+        &self,
+        id: SeriesId,
+        range: TimeRange,
+    ) -> hourwing_tablet_contract::Result<Vec<TimedSample>> {
+        let Ok(index) = self
+            .series
+            .binary_search_by_key(&id, |s| s.definition.series_id)
+        else {
+            return Ok(Vec::new());
+        };
+        Ok(self.series[index]
+            .rows
+            .iter()
+            .filter(|s| (range.min_ts..=range.max_ts).contains(&s.timestamp_ms))
+            .cloned()
+            .collect())
+    }
+}
+
+pub(crate) mod sample_value {
+    use super::*;
+
+    pub fn serialize<S: serde::Serializer>(
+        value: &SampleValue,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut bytes = Vec::new();
+        encode_sample_value(&mut bytes, value);
+        serializer.serialize_bytes(&bytes)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<SampleValue, D::Error> {
+        let bytes = Vec::<u8>::deserialize(deserializer)?;
+        let mut reader = Reader::new(&bytes);
+        let value = decode_sample_value(&mut reader).map_err(serde::de::Error::custom)?;
+        if reader.remaining() != 0 {
+            return Err(serde::de::Error::custom("trailing sample bytes"));
+        }
+        Ok(value)
+    }
+}
+
+mod sample_rows {
+    use super::*;
+
+    pub(super) fn serialize<S: serde::Serializer>(
+        rows: &[TimedSample],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut bytes = Vec::new();
+        for sample in rows {
+            encode_timed_sample(&mut bytes, sample);
+        }
+        serializer.serialize_bytes(&bytes)
+    }
+
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<TimedSample>, D::Error> {
+        let bytes = Vec::<u8>::deserialize(deserializer)?;
+        let mut reader = Reader::new(&bytes);
+        let mut rows = Vec::new();
+        while reader.remaining() != 0 {
+            rows.push(decode_timed_sample(&mut reader).map_err(serde::de::Error::custom)?);
+        }
+        Ok(rows)
+    }
+}
+
+impl ClusterRuntime {
+    pub(crate) fn open_product(
+        config: ClusterRuntimeConfig,
+        node_role: NodeRole,
+        control_plane: Arc<dyn ControlPlaneService>,
+        clock: Arc<SystemMonoClock>,
+        mut product: ProductRuntime,
+        specs: &[InitialTabletSpec],
+        enrolled: bool,
+    ) -> Result<Arc<Self>, String> {
+        if !node_role.has_storage() {
+            return Err("open_product requires a storage-capable role (all or storage)".into());
+        }
+        config.validate()?;
+        let node_id = NodeId(product.rpc.id);
+        let dir = config.cluster_dir.join(format!("node-{}", node_id.0));
+        if enrolled && !dir.join(hourwing_tablet_store::MANIFEST_FILENAME).is_file() {
+            return Err(format!("missing tablet manifest in {}", dir.display()));
+        }
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let mut pool =
+            PersistentTabletPool::open(RealFs::default(), &dir, clock.clone(), config.pool_config)
+                .map_err(|e| format!("open {}: {e}", dir.display()))?;
+        pool.enable_catalog_v2();
+        for spec in specs {
+            let role = if spec.primary == node_id {
+                TabletRole::Primary
+            } else if spec.secondary == Some(node_id) {
+                TabletRole::Secondary
+            } else {
+                continue;
+            };
+            match pool.tablet_fence_state(spec.tablet_id) {
+                Ok(fence)
+                    if fence.role == role
+                        && fence.installed_epoch == spec.epoch
+                        && fence.fenced_epoch == spec.epoch
+                        && fence.slot_range == spec.slot_range => {}
+                Ok(fence)
+                    if enrolled
+                        && fence.installed_epoch >= spec.epoch
+                        && fence.fenced_epoch >= fence.installed_epoch
+                        && fence.slot_range == spec.slot_range
+                        && (fence.installed_epoch > spec.epoch
+                            || fence.fenced_epoch > spec.epoch) => {}
+                Err(ContractError::UnknownTablet(_)) if !enrolled => {
+                    let coverage = CoverageManifest::new_full(
+                        spec.scope_group,
+                        spec.tablet_id,
+                        spec.slot_range,
+                        spec.epoch,
+                    );
+                    pool.register_tablet(TabletRegistration::standard(
+                        spec.scope_group,
+                        spec.tablet_id,
+                        spec.slot_range,
+                        spec.epoch,
+                        role,
+                        coverage,
+                    ))
+                    .map_err(|e| e.to_string())?;
+                }
+                _ => {
+                    return Err(format!(
+                        "existing disk does not match placement of {:?}",
+                        spec.tablet_id
+                    ))
+                }
+            }
+        }
+        let initial_snapshot = LocalControlPlane::new(
+            &[NodeId(1), NodeId(2), NodeId(3)],
+            specs,
+            &[],
+            LeaseTimingConfig::default(),
+        )
+        .and_then(|cp| cp.routing_snapshot(clock.now()))
+        .map_err(|e| e.to_string())?;
+        let persisted = load_persisted_cluster_meta(&config.cluster_dir)?;
+        product.cardinality.get_mut().recover(&pool);
+        product
+            .maintenance_backlog
+            .update_active_series(product.cardinality.get_mut().active_series_total());
+        product
+            .maintenance_backlog
+            .update(pool.maintenance_backlog());
+        let fences = pool.fence_snapshot();
+        let poisoned = pool.poisoned_handle();
+        let node = StorageNode {
+            pool: RwLock::new(pool),
+            fences,
+            poisoned,
+            leases: RwLock::new(BTreeMap::new()),
+            renewal: Mutex::new(()),
+            commit_notify: CommitNotify::new(),
+        };
+        let runtime = Self::assemble(
+            config,
+            node_role,
+            control_plane,
+            clock,
+            BTreeMap::from([(node_id, Arc::new(node))]),
+            persisted,
+            initial_snapshot,
+            None,
+            Some(product),
+        );
+        runtime
+            .product()
+            .map_err(|err| err.message)?
+            .writes
+            .start(&runtime)?;
+        Ok(runtime)
+    }
+
+    /// Opens a pure stateless `--role=gateway` runtime with zero local disk storage and zero Raft voter state.
+    pub(crate) fn open_gateway(
+        config: ClusterRuntimeConfig,
+        control_plane: Arc<dyn ControlPlaneService>,
+        clock: Arc<SystemMonoClock>,
+        product: ProductRuntime,
+        specs: &[InitialTabletSpec],
+    ) -> Result<Arc<Self>, String> {
+        config.validate()?;
+        let initial_snapshot = LocalControlPlane::new(
+            &[NodeId(1), NodeId(2), NodeId(3)],
+            specs,
+            &[],
+            LeaseTimingConfig::default(),
+        )
+        .and_then(|cp| cp.routing_snapshot(clock.now()))
+        .map_err(|e| e.to_string())?;
+        Ok(Self::assemble(
+            config,
+            NodeRole::Gateway,
+            control_plane,
+            clock,
+            BTreeMap::new(),
+            PersistedClusterMeta::default(),
+            initial_snapshot,
+            None,
+            Some(product),
+        ))
+    }
+
+    fn product(&self) -> Result<&ProductRuntime, ClusterHttpError> {
+        self.product
+            .as_ref()
+            .ok_or_else(|| ClusterHttpError::internal("product runtime missing"))
+    }
+
+    fn product_node(&self) -> Result<(NodeId, &StorageNode), ClusterHttpError> {
+        let id = NodeId(self.product()?.rpc.id);
+        let node = self
+            .nodes
+            .get(&id)
+            .ok_or_else(|| ClusterHttpError::internal("local storage missing"))?;
+        Ok((id, node))
+    }
+
+    pub(crate) fn product_heartbeat(&self) {
+        if let Ok((id, node)) = self.product_node() {
+            let _ = self.renew_node_leases(id, node);
+        }
+    }
+
+    /// Runs on a blocking worker with its own cadence, independently of lease renewal.
+    pub(crate) fn product_maintenance_step(&self, worker: &mut OnlineMaintenance) {
+        let (Ok(product), Ok((_, node))) = (self.product(), self.product_node()) else {
+            return;
+        };
+        let started = Instant::now();
+        if let Some(mut cardinality) = product.cardinality.try_lock() {
+            cardinality.expire();
+            product
+                .maintenance_backlog
+                .update_active_series(cardinality.active_series_total());
+        }
+        let result = worker.step(&node.pool);
+        // Sample after maintenance without queuing behind foreground storage. Scrapes read atomics.
+        if let Some(pool) = node.pool.try_read() {
+            product
+                .maintenance_backlog
+                .update(pool.maintenance_backlog());
+        }
+        let step = match result {
+            Ok(step) => step,
+            Err(error) => {
+                self.record_product_maintenance_failure(&error.to_string());
+                return;
+            }
+        };
+        let mut status = product.maintenance.lock();
+        status.steps += 1;
+        status.busy_steps += u64::from(step.busy);
+        status.checkpoint_parts += step.checkpoint_parts as u64;
+        status.checkpoint_rows += step.checkpoint_rows as u64;
+        status.compactions += step.compactions as u64;
+        status.l0_splits += step.l0_splits as u64;
+        status.l1_merges += step.l1_merges as u64;
+        status.expired_parts += (step.expired_l0_parts + step.expired_l1_parts) as u64;
+        status.wal_segments_unlinked += step.wal_segments_unlinked as u64;
+        status.manifest_publications += u64::from(step.manifest_published);
+        status.max_tablets_examined = status.max_tablets_examined.max(step.tablets_examined);
+        status.max_checkpoint_rows_per_step = status
+            .max_checkpoint_rows_per_step
+            .max(step.checkpoint_rows);
+        status.max_pool_lock_us = status
+            .max_pool_lock_us
+            .max(step.max_pool_lock_time.as_micros());
+        status.max_manifest_us = status.max_manifest_us.max(step.manifest_time.as_micros());
+        status.max_step_us = status.max_step_us.max(started.elapsed().as_micros());
+    }
+
+    pub(crate) fn product_maintenance_failed(&self) -> bool {
+        self.product
+            .as_ref()
+            .is_some_and(|product| product.maintenance.lock().failed)
+    }
+
+    pub(crate) fn record_product_maintenance_failure(&self, error: &str) {
+        if let Some(product) = &self.product {
+            let first_failure = !std::mem::replace(&mut product.maintenance.lock().failed, true);
+            if first_failure {
+                eprintln!(
+                    "hourwing: node {} storage maintenance failed ({error})",
+                    product.rpc.id
+                );
+            }
+        }
+    }
+
+    pub(crate) fn append_product_maintenance_metrics(&self, out: &mut String) {
+        let Some(product) = &self.product else {
+            return;
+        };
+        if !self.node_role.has_storage() {
+            return;
+        }
+
+        let _ = writeln!(out, "# TYPE hourwing_active_series gauge");
+        let _ = writeln!(
+            out,
+            "hourwing_active_series {}",
+            product.maintenance_backlog.active_series()
+        );
+        let status = *product.maintenance.lock();
+        for (name, value) in [
+            ("checkpoint_rows_total", status.checkpoint_rows),
+            ("checkpoint_parts_total", status.checkpoint_parts),
+            ("compactions_total", status.compactions),
+            ("l0_splits_total", status.l0_splits),
+            ("l1_merges_total", status.l1_merges),
+            ("expired_parts_total", status.expired_parts),
+            ("wal_segments_unlinked_total", status.wal_segments_unlinked),
+            ("manifest_publications_total", status.manifest_publications),
+        ] {
+            let _ = writeln!(out, "# TYPE hourwing_tablet_maintenance_{name} counter");
+            let _ = writeln!(out, "hourwing_tablet_maintenance_{name} {value}");
+        }
+        let retention_seconds = self
+            .retention_period_ms()
+            .map_or(0.0, |ms| ms as f64 / 1_000.0);
+        let _ = writeln!(
+            out,
+            "# TYPE hourwing_storage_retention_period_seconds gauge"
+        );
+        let _ = writeln!(
+            out,
+            "hourwing_storage_retention_period_seconds {retention_seconds:.3}"
+        );
+        product.writes.append_metrics(out);
+        let backlog = &product.maintenance_backlog;
+        for (name, value) in [
+            (
+                "pending_durable_staging_rows",
+                backlog.staging_rows.load(Ordering::Relaxed),
+            ),
+            (
+                "closed_wal_segments",
+                backlog.closed_wals.load(Ordering::Relaxed),
+            ),
+        ] {
+            let _ = writeln!(out, "# TYPE hourwing_tablet_maintenance_{name} gauge");
+            let _ = writeln!(out, "hourwing_tablet_maintenance_{name} {value}");
+        }
+        let _ = writeln!(out, "# TYPE hourwing_tablet_maintenance_failed gauge");
+        let _ = writeln!(
+            out,
+            "hourwing_tablet_maintenance_failed {}",
+            u8::from(status.failed)
+        );
+        for (name, micros) in [
+            ("step_duration_seconds_max", status.max_step_us),
+            ("manifest_duration_seconds_max", status.max_manifest_us),
+            ("pool_lock_duration_seconds_max", status.max_pool_lock_us),
+        ] {
+            let _ = writeln!(out, "# TYPE hourwing_tablet_maintenance_{name} gauge");
+            let _ = writeln!(
+                out,
+                "hourwing_tablet_maintenance_{name} {:.6}",
+                micros as f64 / 1_000_000.0
+            );
+        }
+    }
+
+    pub(super) fn collect_product_peer_statuses(
+        &self,
+        product: &ProductRuntime,
+    ) -> BTreeMap<u64, Option<serde_json::Value>> {
+        let peer_ids: Vec<u64> = product.rpc.peers.keys().copied().collect();
+        let timeout = Duration::from_millis(1500);
+        let mut results = BTreeMap::new();
+        let mut remote_ids = Vec::new();
+        for peer_id in peer_ids {
+            if self.node_role.has_storage() && peer_id == product.rpc.id {
+                let raft = product
+                    .raft_status
+                    .as_ref()
+                    .map_or_else(|| json!(null), |f| f());
+                results.insert(
+                    peer_id,
+                    Some(json!({
+                        "raft": raft,
+                        "storage": self.product_storage_status(),
+                    })),
+                );
+            } else {
+                remote_ids.push(peer_id);
+            }
+        }
+        if !remote_ids.is_empty() {
+            let fetched: Vec<(u64, Option<serde_json::Value>)> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(remote_ids.len());
+                for peer_id in remote_ids {
+                    let rpc = product.rpc.clone();
+                    handles.push(scope.spawn(move || {
+                        let reply = rpc
+                            .call_with_timeout::<_, serde_json::Value>(
+                                peer_id,
+                                peer_rpc::STATUS,
+                                &(),
+                                timeout,
+                            )
+                            .ok();
+                        (peer_id, reply)
+                    }));
+                }
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            });
+            for (peer_id, reply) in fetched {
+                results.insert(peer_id, reply);
+            }
+        }
+        results
+    }
+
+    pub(crate) fn product_storage_status(&self) -> serde_json::Value {
+        let (Ok(product), Ok((id, node))) = (self.product(), self.product_node()) else {
+            return json!(null);
+        };
+        let (fences, poisoned, active_wal, closed_wals, inspection_us) = {
+            let pool = node.pool.read();
+            let started = Instant::now();
+            let fences: Vec<_> = pool
+                .tablet_fences()
+                .map(|(_, fence)| {
+                    (
+                        fence.tablet_id.0,
+                        fence.installed_epoch.0,
+                        fence.role.as_str(),
+                        fence.durable_seq.0,
+                        fence.committed_seq.0,
+                        fence.checkpoint_cut_seq.0,
+                    )
+                })
+                .collect();
+            (
+                fences,
+                pool.is_poisoned(),
+                pool.active_wal_segment_seq(),
+                pool.closed_wal_segments().len(),
+                started.elapsed().as_micros(),
+            )
+        };
+        let tablets: Vec<_> = fences
+            .into_iter()
+            .map(|(tablet, epoch, role, durable, committed, cut)| {
+                json!({"tablet": tablet, "epoch": epoch, "role": role, "durable": durable,
+                "committed": committed, "checkpoint_cut": cut})
+            })
+            .collect();
+        let maintenance = *product.maintenance.lock();
+        let (active_series, active_series_by_scope) = {
+            let mut card = product.cardinality.lock();
+            card.expire();
+            let total = card.active_series_total();
+            product.maintenance_backlog.update_active_series(total);
+            (total, card.active_series_by_scope())
+        };
+        let m = self.metrics_snapshot();
+        json!({
+            "node": id.0,
+            "role": self.node_role.as_str(),
+            "pid": std::process::id(),
+            "uptime_seconds": self.uptime_seconds(),
+            "rss_bytes": Self::process_resident_memory_bytes(),
+            "host": Self::host_hardware_info(),
+            "active_series": active_series,
+            "active_series_by_scope": active_series_by_scope,
+            "retention_period_ms": self.retention_period_ms(),
+            "self_monitoring": self.config.self_monitoring.enabled,
+            "directory": self.config.cluster_dir,
+            "tablets": tablets,
+            "poisoned": poisoned,
+            "active_wal_segment": active_wal,
+            "closed_wal_segments": closed_wals,
+            "inspect_pool_lock_us": inspection_us,
+            "maintenance": maintenance,
+            "primary_write": product.writes.status(),
+            "metrics": {
+                "write_requests": m.write_requests,
+                "write_errors": m.write_errors,
+                "write_rejected": m.write_rejected,
+                "samples_ingested": m.samples_ingested,
+                "query_requests": m.query_requests,
+                "query_errors": m.query_errors,
+                "pushdown_queries_executed": m.pushdown_queries_executed,
+                "fallback_queries_executed": m.fallback_queries_executed,
+            },
+        })
+    }
+
+    pub(super) fn send_remote_product_write(
+        rpc: &PeerRpc,
+        nid: NodeId,
+        subs: &[RoutedTabletWrite],
+    ) -> Result<Vec<PinnedReadTicket>, ClusterHttpError> {
+        let sent = Instant::now();
+        let (addr, frame) = rpc
+            .encode_raw_with(
+                nid.0,
+                peer_rpc::PRIMARY_WRITE,
+                wire::estimate_primary_writes_len(subs),
+                |out, limit| wire::encode_primary_writes_into(subs, out, limit),
+            )
+            .map_err(|e| ClusterHttpError::unavailable(format!("primary RPC: {e}")))?;
+        let leases = match rpc
+            .call_encoded_keepalive::<PrimaryReply>(addr, peer_rpc::PRIMARY_WRITE, &frame)
+            .map_err(|e| ClusterHttpError::unavailable(format!("primary RPC: {e}")))?
+        {
+            PrimaryReply::Accepted(leases) => leases,
+            PrimaryReply::Quota { quota } => {
+                return Err(ClusterHttpError::new(429, "unavailable", quota, true))
+            }
+        };
+        Ok(leases
+            .into_iter()
+            .map(|lease| lease.at_coordinator(nid, sent))
+            .collect())
+    }
+
+    pub(super) fn product_write(
+        &self,
+        nid: NodeId,
+        subs: Vec<RoutedTabletWrite>,
+    ) -> Result<Vec<PinnedReadTicket>, ClusterHttpError> {
+        let product = self.product()?;
+        if nid.0 == product.rpc.id {
+            let sent = Instant::now();
+            let leases = self.receive_primary_write(subs)?;
+            Ok(leases
+                .into_iter()
+                .map(|lease| lease.at_coordinator(nid, sent))
+                .collect())
+        } else {
+            Self::send_remote_product_write(&product.rpc, nid, &subs)
+        }
+    }
+
+    fn receive_primary_write(
+        &self,
+        subs: Vec<RoutedTabletWrite>,
+    ) -> Result<Vec<TicketLease>, ClusterHttpError> {
+        self.product()?.writes.submit(subs)
+    }
+
+    fn ticket_lease(
+        &self,
+        group: ScopeGroupId,
+        ticket: ReadExecutionTicket,
+        product: &ProductRuntime,
+    ) -> TicketLease {
+        TicketLease {
+            remaining_ns: ticket.deadline.0.saturating_sub(self.clock.now().0),
+            queued_ns: 0,
+            ticket: ProductReadTicket {
+                generation: product.generation.clone(),
+                group,
+                ticket,
+                rate_scope: None,
+            },
+        }
+    }
+
+    fn receive_replica_write(
+        &self,
+        from: NodeId,
+        batch: Vec<ReplicateWrite>,
+    ) -> Result<Vec<DurableReplica>, ClusterHttpError> {
+        let (id, node) = self.product_node()?;
+        let snap = self.refresh_snapshot()?;
+        let mut receipts = Vec::with_capacity(batch.len());
+        let prepared = {
+            let mut pool = node.pool.write();
+            check_product_storage_health(&pool)?;
+            let mut frames = Vec::new();
+            for item in batch {
+                let placement_valid =
+                    product_route(&snap, item.group, item.tablet, item.epoch).is_ok_and(|route| {
+                        route.primary.node_id == from
+                            && route.primary.read_lease_valid
+                            && route.secondary.as_ref().is_some_and(|s| s.node_id == id)
+                    }) && pool.tablet_fence_state(item.tablet).is_ok_and(|fence| {
+                        fence.role == TabletRole::Secondary
+                            && fence.installed_epoch == item.epoch
+                            && fence.fenced_epoch == item.epoch
+                    });
+                // Zero is a negative receipt for a positive tablet sequence. Keep
+                // the existing reply shape and the original position of every frame.
+                receipts.push((
+                    placement_valid,
+                    DurableReplica {
+                        tablet: item.tablet,
+                        epoch: item.epoch,
+                        durable: TabletSeq::ZERO,
+                        committed: TabletSeq::ZERO,
+                    },
+                ));
+                if placement_valid {
+                    frames.push(TabletReplicateFrame {
+                        tablet_id: item.tablet,
+                        epoch: item.epoch,
+                        scope_id: item.scope,
+                        tablet_seq: item.seq,
+                        sub_batch_id: item.id,
+                        payload_sha256: item.digest,
+                        // The primary sent this only after its own durable WAL receipt.
+                        piggybacked_committed_seq: item.seq,
+                        inline_series_defs: item.definitions,
+                        samples: item.rows,
+                    });
+                }
+            }
+            pool.prepare_node_replicate_batch(NodeReplicateBatch { frames })
+        };
+        let outcome = match prepared {
+            PreparedReplicateBatch::Immediate(outcome) => outcome,
+            PreparedReplicateBatch::Pending {
+                flush,
+                tentative_results,
+                wal_sync_ops,
+            } => {
+                // WAL encoding, write_all_at, and sync_data run completely outside `node.pool`.
+                let flush_result = flush.flush_durable();
+                let mut pool = node.pool.write();
+                let outcome = pool.finish_prepared_replicate_batch(
+                    tentative_results,
+                    wal_sync_ops,
+                    flush_result,
+                );
+                check_product_storage_health(&pool)?;
+                outcome
+            }
+        };
+        let mut results = outcome.results.into_iter();
+        Ok(receipts
+            .into_iter()
+            .map(|(applied, mut receipt)| {
+                if applied {
+                    if let Some(Ok(ack)) = results.next() {
+                        receipt.durable = ack.durable_seq;
+                        receipt.committed = ack.visible_committed_seq;
+                    }
+                }
+                receipt
+            })
+            .collect())
+    }
+
+    pub(super) fn pin_product_read_views(
+        &self,
+        auth: &AuthorizedReadContext,
+        snap: &RoutingTableSnapshot,
+        min_ts: i64,
+        max_ts: i64,
+        selection: &ReadSelection,
+    ) -> Result<PinnedClusterRead, ClusterHttpError> {
+        let fanout = hourwing_router::plan_query_fanout(
+            auth,
+            min_ts,
+            max_ts,
+            0,
+            None,
+            &QueryAstSummary::raw_selector(),
+            PROMQL_PUSHDOWN_BUDGET_BYTES,
+            snap,
+        )
+        .map_err(|e| {
+            ClusterHttpError::from_client_error(e.to_client_response(auth.viewer_privilege()))
+        })?;
+        let product = self.product()?;
+        let mut by_node: BTreeMap<NodeId, Vec<(usize, PlannedTabletRead, ReadRequest)>> =
+            BTreeMap::new();
+        let total_reads = fanout.tablet_reads.len();
+        for (idx, planned) in fanout.tablet_reads.into_iter().enumerate() {
+            let route = product_route(
+                snap,
+                planned.scope_group,
+                planned.tablet_id,
+                planned.watermark.epoch,
+            )?;
+            let seq = route
+                .secondary
+                .as_ref()
+                .map_or(planned.watermark.committed_seq, |s| {
+                    s.committed_seq.max(planned.watermark.committed_seq)
+                });
+            let request = ReadRequest {
+                group: planned.scope_group,
+                tablet: planned.tablet_id,
+                minimum: ReadWatermark::new(planned.watermark.epoch, seq),
+                scopes: planned.target_scopes.clone(),
+                range: planned.effective_time_range,
+                selection: selection.clone(),
+                binary_reply: true,
+            };
+            by_node
+                .entry(planned.target_node)
+                .or_default()
+                .push((idx, planned, request));
+        }
+
+        let call_peer_read = |rpc: &PeerRpc,
+                              target: NodeId,
+                              request: &ReadRequest|
+         -> Result<ReadReply, ClusterHttpError> {
+            let raw = rpc
+                .call_reply_bytes(target.0, peer_rpc::READ, request)
+                .map_err(|e| ClusterHttpError::unavailable(format!("committed read RPC: {e}")))?;
+            if wire::is_binary_read_reply(&raw) {
+                wire::decode_read_reply(&raw).map_err(|e| {
+                    ClusterHttpError::unavailable(format!("committed read RPC decode: {e}"))
+                })
+            } else {
+                peer_rpc::decode_reply(&raw)
+                    .map_err(|e| ClusterHttpError::unavailable(format!("committed read RPC: {e}")))
+            }
+        };
+
+        // Fan out distinct storage nodes in parallel while keeping at most one in-flight READ RPC
+        // per target peer per query (respecting PeerRpc's read concurrency semaphore).
+        let run_node_reads = |target: NodeId,
+                              items: Vec<(usize, PlannedTabletRead, ReadRequest)>|
+         -> Result<
+            Vec<(usize, PlannedTabletRead, Instant, ReadReply)>,
+            ClusterHttpError,
+        > {
+            let mut out = Vec::with_capacity(items.len());
+            for (idx, planned, request) in items {
+                let sent = Instant::now();
+                let reply: ReadReply = if target.0 == product.rpc.id {
+                    self.receive_read(request)?
+                } else {
+                    call_peer_read(&product.rpc, target, &request)?
+                };
+                out.push((idx, planned, sent, reply));
+            }
+            Ok(out)
+        };
+
+        let mut ordered: Vec<Option<(PlannedTabletRead, Instant, ReadReply)>> =
+            (0..total_reads).map(|_| None).collect();
+        if by_node.len() <= 1 {
+            for (target, items) in by_node {
+                for (idx, planned, sent, reply) in run_node_reads(target, items)? {
+                    ordered[idx] = Some((planned, sent, reply));
+                }
+            }
+        } else {
+            let mut local_bucket = by_node.remove(&NodeId(product.rpc.id));
+            let mut remote_iter = by_node.into_iter();
+            let first_remote = if local_bucket.is_none() {
+                remote_iter.next()
+            } else {
+                None
+            };
+            let remote_tasks: Vec<_> = remote_iter
+                .map(|(target, items)| {
+                    let rpc = product.rpc.clone();
+                    move || -> Result<Vec<(usize, PlannedTabletRead, Instant, ReadReply)>, ClusterHttpError> {
+                        let mut out = Vec::with_capacity(items.len());
+                        for (idx, planned, request) in items {
+                            let sent = Instant::now();
+                            let reply = call_peer_read(&rpc, target, &request)?;
+                            out.push((idx, planned, sent, reply));
+                        }
+                        Ok(out)
+                    }
+                })
+                .collect();
+            let (first_res, rest_res) = product
+                .fanout
+                .execute(
+                    || {
+                        if let Some(items) = local_bucket.take() {
+                            run_node_reads(NodeId(product.rpc.id), items)
+                        } else if let Some((target, items)) = first_remote {
+                            run_node_reads(target, items)
+                        } else {
+                            Ok(Vec::new())
+                        }
+                    },
+                    remote_tasks,
+                )
+                .map_err(|_| ClusterHttpError::internal("product read fanout worker panicked"))?;
+            for (idx, planned, sent, reply) in first_res? {
+                ordered[idx] = Some((planned, sent, reply));
+            }
+            for chunk in rest_res {
+                for (idx, planned, sent, reply) in chunk? {
+                    ordered[idx] = Some((planned, sent, reply));
+                }
+            }
+        }
+
+        let mut views = Vec::new();
+        let mut tickets = Vec::new();
+        let mut budget = StreamReadBudget::for_selection(selection);
+        let mut merge_by_origin = fanout.spans_promotion_switch;
+        for (planned, sent, reply) in ordered.into_iter().flatten() {
+            tickets.push(reply.lease.at_coordinator(planned.target_node, sent));
+            merge_by_origin |= reply.has_label_aliases;
+            for view in reply.views {
+                for series in &view.series {
+                    budget.charge_series_and_labels(&series.definition.canonical_labels)?;
+                    budget.charge_samples(&series.rows)?;
+                }
+                views.push(PinnedTabletView {
+                    planned: planned.clone(),
+                    scope_id: view.scope,
+                    stats: view.stats,
+                    view: Arc::new(view),
+                });
+            }
+        }
+        Ok(PinnedClusterRead {
+            spans_promotion_switch: merge_by_origin,
+            views,
+            tickets,
+        })
+    }
+
+    fn receive_read(&self, request: ReadRequest) -> Result<ReadReply, ClusterHttpError> {
+        let (id, node) = self.product_node()?;
+        let snapshot = self.refresh_snapshot()?;
+        let mut budget = StreamReadBudget::for_selection(&request.selection);
+        let inspect = matches!(
+            request.selection,
+            ReadSelection::Definitions | ReadSelection::TimeBounds
+        );
+        let stats_window =
+            matches!(request.selection, ReadSelection::TimeBounds).then_some(request.range);
+        let selection = request.selection.compile(request.range)?;
+        const IN_FLIGHT_COMMIT_WAIT: Duration = Duration::from_millis(250);
+        enum ReadPinOutcome<T> {
+            Ready(T),
+            WaitInFlightCommit,
+        }
+
+        let commit_wait_deadline = Instant::now() + IN_FLIGHT_COMMIT_WAIT;
+        let (ticket, disk_views) = loop {
+            let commit_gen = node.commit_notify.current();
+            let outcome = {
+                let pool = node.pool.read();
+                check_product_storage_health(&pool)?;
+                let fence = pool
+                    .tablet_fence_state(request.tablet)
+                    .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+                let Some(route) = active_primary(&snapshot, request.group, id, fence) else {
+                    return Err(ClusterHttpError::unavailable(
+                        "read primary placement unavailable",
+                    ));
+                };
+                let required = route
+                    .secondary
+                    .as_ref()
+                    .map_or(request.minimum.committed_seq, |secondary| {
+                        secondary.committed_seq.max(request.minimum.committed_seq)
+                    });
+                let cov = pool
+                    .tablet_coverage(request.tablet)
+                    .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+                if fence.installed_epoch != request.minimum.epoch
+                    || fence.committed_seq < required
+                    || cov.evaluate_query(fence.committed_seq, request.range)
+                        != CoverageCheck::Complete
+                {
+                    if fence.installed_epoch == request.minimum.epoch
+                        && fence.committed_seq < required
+                        && fence.durable_seq >= required
+                        && Instant::now() < commit_wait_deadline
+                    {
+                        ReadPinOutcome::WaitInFlightCommit
+                    } else {
+                        return Err(ClusterHttpError::unavailable(
+                            "read committed coverage unavailable",
+                        ));
+                    }
+                } else {
+                    let leases = node.leases.read();
+                    let ticket = leases
+                        .get(&request.tablet)
+                        .ok_or_else(|| ClusterHttpError::unavailable("read lease missing"))?
+                        .check_before_read(
+                            request.minimum.epoch,
+                            fence.committed_seq,
+                            Some(required),
+                            self.clock.as_ref(),
+                        )
+                        .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+                    let views = request
+                        .scopes
+                        .iter()
+                        .copied()
+                        .map(|scope| {
+                            let view = match &selection {
+                                Some(selection) => pool
+                                    .open_selected_read_view(
+                                        request.tablet,
+                                        scope,
+                                        ticket.watermark,
+                                        selection.windows(),
+                                    )
+                                    .map(|view| PrimaryDiskRead::Selected(scope, view)),
+                                None if inspect => pool
+                                    .open_inspection_read(
+                                        request.tablet,
+                                        scope,
+                                        ticket.watermark,
+                                        stats_window,
+                                    )
+                                    .map(|pin| PrimaryDiskRead::Inspection(scope, pin)),
+                                None => pool
+                                    .open_read_view(request.tablet, scope, ticket.watermark)
+                                    .map(PrimaryDiskRead::FullDirectory),
+                            };
+                            view.map_err(|e| ClusterHttpError::unavailable(e.to_string()))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    ReadPinOutcome::Ready((ticket, views))
+                }
+            };
+            match outcome {
+                ReadPinOutcome::Ready(pinned) => break pinned,
+                ReadPinOutcome::WaitInFlightCommit => {
+                    let _ = node
+                        .commit_notify
+                        .wait_until(commit_gen, commit_wait_deadline);
+                }
+            }
+        };
+
+        let mut views = Vec::new();
+        let mut has_label_aliases = false;
+        for disk in disk_views {
+            let mut series = Vec::new();
+            let scope = match disk {
+                PrimaryDiskRead::Inspection(scope, pin) => {
+                    views.push(PeerView::inspect(
+                        scope,
+                        ticket.watermark,
+                        pin,
+                        Some(&mut budget),
+                    )?);
+                    continue;
+                }
+                PrimaryDiskRead::FullDirectory(disk) => {
+                    // Keep definition-only status/count behavior.
+                    for definition in disk.visible_series() {
+                        budget.charge_series_and_labels(&definition.canonical_labels)?;
+                        let rows = disk
+                            .query_series_samples(definition.series_id, request.range)
+                            .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+                        budget.charge_samples(&rows)?;
+                        series.push(PeerSeries { definition, rows });
+                    }
+                    disk.scope_id()
+                }
+                PrimaryDiskRead::Selected(scope, disk) => {
+                    has_label_aliases |= disk.has_label_aliases();
+                    let selection = selection.as_ref().ok_or_else(|| {
+                        ClusterHttpError::internal("selected read missing its matchers")
+                    })?;
+                    disk.visit_series_selected(
+                        selection.windows(),
+                        |def, windows| selection.matching_windows(&def.canonical_labels, windows),
+                        |e| ClusterHttpError::unavailable(e.to_string()),
+                        |definition, rows| {
+                            budget.charge_series_and_labels(&definition.canonical_labels)?;
+                            budget.charge_samples(&rows)?;
+                            series.push(PeerSeries {
+                                definition: definition.clone(),
+                                rows,
+                            });
+                            Ok(())
+                        },
+                    )?;
+                    scope
+                }
+            };
+            series.sort_unstable_by_key(|s| s.definition.series_id);
+            views.push(PeerView {
+                scope,
+                watermark: ticket.watermark,
+                series,
+                stats: None,
+            });
+        }
+        let lease = self.ticket_lease(request.group, ticket, self.product()?);
+        self.receive_verify(&lease.ticket)?;
+        Ok(ReadReply {
+            lease,
+            views,
+            has_label_aliases,
+        })
+    }
+
+    fn receive_verify(&self, ticket: &ProductReadTicket) -> Result<(), ClusterHttpError> {
+        self.receive_verify_batch(std::slice::from_ref(ticket))
+    }
+
+    fn receive_verify_batch(&self, tickets: &[ProductReadTicket]) -> Result<(), ClusterHttpError> {
+        if tickets.is_empty() {
+            return Ok(());
+        }
+        let (id, node) = self.product_node()?;
+        let expected_gen = &self.product()?.generation;
+        for ticket in tickets {
+            if &ticket.generation != expected_gen {
+                return Err(ClusterHttpError::unavailable("read primary restarted"));
+            }
+        }
+        let snapshot = self.refresh_snapshot()?;
+        let pool = node.pool.read();
+        check_product_storage_health(&pool)?;
+        for ticket in tickets {
+            let fence = node.check_primary_ticket(&pool, &ticket.ticket, self.clock.as_ref())?;
+            if active_primary(&snapshot, ticket.group, id, fence).is_none() {
+                return Err(ClusterHttpError::unavailable(
+                    "read primary placement changed",
+                ));
+            }
+            if let Some((scope, range)) = ticket.rate_scope {
+                self.verify_rate_scope(&snapshot, &pool, ticket, scope, range)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify_product_tickets(
+        &self,
+        tickets: &[PinnedReadTicket],
+    ) -> Result<(), ClusterHttpError> {
+        let product = self.product()?;
+        let mut local: Vec<&ProductReadTicket> = Vec::new();
+        let mut remote: BTreeMap<NodeId, Vec<&ProductReadTicket>> = BTreeMap::new();
+        for entry in tickets {
+            let PinnedReadTicket::Product(node, ticket, _) = entry else {
+                return Err(ClusterHttpError::internal("unexpected local read ticket"));
+            };
+            if node.0 == product.rpc.id {
+                local.push(ticket);
+            } else {
+                remote.entry(*node).or_default().push(ticket);
+            }
+        }
+
+        if remote.is_empty() {
+            if !local.is_empty() {
+                let owned: Vec<ProductReadTicket> = local.into_iter().cloned().collect();
+                self.receive_verify_batch(&owned)?;
+            }
+        } else if remote.len() == 1 && local.is_empty() {
+            for (node, batch) in remote {
+                product
+                    .rpc
+                    .call::<_, ()>(node.0, peer_rpc::VERIFY_BATCH, &batch)
+                    .map_err(|e| {
+                        ClusterHttpError::unavailable(format!("read lease verification RPC: {e}"))
+                    })?;
+            }
+        } else {
+            let mut tasks = Vec::with_capacity(remote.len());
+            for (node, batch) in remote {
+                let rpc = product.rpc.clone();
+                let owned_batch: Vec<ProductReadTicket> = batch.into_iter().cloned().collect();
+                tasks.push(move || {
+                    rpc.call::<_, ()>(node.0, peer_rpc::VERIFY_BATCH, &owned_batch)
+                        .map_err(|e| {
+                            ClusterHttpError::unavailable(format!(
+                                "read lease verification RPC: {e}"
+                            ))
+                        })
+                });
+            }
+            let (local_res, remote_res) = product
+                .fanout
+                .execute(
+                    || {
+                        if local.is_empty() {
+                            Ok(())
+                        } else {
+                            let owned: Vec<ProductReadTicket> =
+                                local.into_iter().cloned().collect();
+                            self.receive_verify_batch(&owned)
+                        }
+                    },
+                    tasks,
+                )
+                .map_err(|_| ClusterHttpError::internal("verify worker panicked"))?;
+            let mut first_err = local_res.err();
+            for res in remote_res {
+                if first_err.is_none() {
+                    first_err = res.err();
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+        }
+
+        let now = Instant::now();
+        if tickets
+            .iter()
+            .any(|t| matches!(t, PinnedReadTicket::Product(_, _, deadline) if now >= *deadline))
+        {
+            return Err(ClusterHttpError::unavailable(
+                "primary lease expired during distributed read",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn receive_product_rpc(
+        &self,
+        from: u64,
+        method: u8,
+        body: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        use crate::control_plane::socket::parse;
+        let bytes = match method {
+            peer_rpc::REPLICATE => {
+                let frames = if wire::is_binary_replicate(body) {
+                    wire::decode_replicate_writes(body)?
+                } else {
+                    parse(body)?
+                };
+                peer_rpc::reply(
+                    self.receive_replica_write(NodeId(from), frames)
+                        .map_err(|e| e.message),
+                )
+            }
+            peer_rpc::READ => {
+                let req: ReadRequest = parse(body)?;
+                let want_binary = req.binary_reply;
+                match self.receive_read(req) {
+                    Ok(reply) if want_binary => wire::encode_read_reply(&reply),
+                    Ok(reply) => peer_rpc::reply(Ok(reply)),
+                    Err(e) => peer_rpc::reply::<ReadReply>(Err(e.message)),
+                }
+            }
+            peer_rpc::METADATA_READ => {
+                let (scope, metric): (ScopeId, Option<String>) = parse(body)?;
+                peer_rpc::reply(Ok(self.local_metadata(scope, metric.as_deref())))
+            }
+            peer_rpc::METADATA_WRITE => {
+                let (scope, updates) = parse(body)?;
+                peer_rpc::reply(self.apply_local_metadata(scope, &updates))
+            }
+            peer_rpc::READ_PARTIAL_RATE => self.reply_rate_partial(parse(body)?),
+            peer_rpc::VERIFY => {
+                peer_rpc::reply(self.receive_verify(&parse(body)?).map_err(|e| e.message))
+            }
+            peer_rpc::VERIFY_BATCH => {
+                let tickets: Vec<ProductReadTicket> = parse(body)?;
+                peer_rpc::reply(self.receive_verify_batch(&tickets).map_err(|e| e.message))
+            }
+            _ => return Err("unknown data-plane RPC".into()),
+        };
+        bytes.map_err(|e| e.to_string())
+    }
+
+    pub(crate) async fn receive_primary_rpc(
+        self: Arc<Self>,
+        body: peer_rpc::PeerBody,
+    ) -> Result<Vec<u8>, String> {
+        let deadline = Instant::now() + peer_rpc::PRIMARY_REPLY_WAIT;
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let response = tokio::time::timeout_at(deadline.into(), async {
+            tokio::task::spawn_blocking(move || {
+                let subs = if wire::is_binary_primary_write(&body) {
+                    wire::decode_primary_writes(&body)?
+                } else {
+                    wire::decode_legacy_primary_writes_json(&body)?
+                };
+                let queued = self.product().and_then(|product| {
+                    product
+                        .writes
+                        .enqueue(subs, write::WriteResponder::Peer(reply), deadline)
+                });
+                drop(body);
+                queued.map_err(|e| e.message)
+            })
+            .await
+            .map_err(|error| error.to_string())??;
+            match answer
+                .await
+                .map_err(|_| write::reply_unavailable().message)?
+            {
+                Ok(leases) => Ok(PrimaryReply::Accepted(leases)),
+                Err(error) if error.status_code == 429 => Ok(PrimaryReply::Quota {
+                    quota: error.message,
+                }),
+                Err(error) => Err(error.message),
+            }
+        })
+        .await
+        .unwrap_or_else(|_| Err(write::reply_unavailable().message));
+        peer_rpc::reply(response).map_err(|error| error.to_string())
+    }
+}
+
+fn product_route(
+    snap: &RoutingTableSnapshot,
+    group: ScopeGroupId,
+    tablet: TabletId,
+    epoch: Epoch,
+) -> Result<&TabletRouteEntry, ClusterHttpError> {
+    snap.group_topology(group)
+        .ok()
+        .and_then(|t| {
+            t.tablets()
+                .iter()
+                .find(|r| r.tablet_id == tablet && r.epoch == epoch)
+        })
+        .ok_or_else(|| ClusterHttpError::unavailable("tablet placement unavailable"))
+}
+
+fn check_product_storage_health(
+    pool: &PersistentTabletPool<RealFs, SystemMonoClock>,
+) -> Result<(), ClusterHttpError> {
+    if pool.is_poisoned() {
+        return Err(ClusterHttpError::unavailable(
+            "local storage is fail-stop poisoned",
+        ));
+    }
+    Ok(())
+}

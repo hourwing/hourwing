@@ -1,0 +1,72 @@
+{
+  "after_test_sha256": "6eff1abc14d692d216987a61e6d64ebba0c79e1609dbd351f3d1aa85cb92e593",
+  "assertion_line": 108,
+  "baseline_outcomes": {
+    "p0b_probes::rejoined_secondary_is_removed_from_the_donor_catalog": "green"
+  },
+  "before_test_sha256": "6eff1abc14d692d216987a61e6d64ebba0c79e1609dbd351f3d1aa85cb92e593",
+  "clean_tree_sha256": "542864b84478f1dd984cbd1eeecb6c6a7c3ca87bf2d69ae9fc792721f97d477d",
+  "controls": [
+    "p0b_probes::rejoined_secondary_is_removed_from_the_donor_catalog"
+  ],
+  "historical_original_targets": "expected_and_other_failures",
+  "historical_reference_observed": true,
+  "id": "M01",
+  "injection_layout": "reviewed",
+  "legacy_test_sha256": null,
+  "matched_edits": 2,
+  "mutant_sha256": "6eff1abc14d692d216987a61e6d64ebba0c79e1609dbd351f3d1aa85cb92e593",
+  "mutated_tree_verified_on_readback": true,
+  "mutation": {
+    "duration_s": 46.961,
+    "exit": 101,
+    "ledger_readback": null,
+    "matched_excerpt": "active secondary 2 still in donor catalog",
+    "named_result": "FAILED",
+    "outcome": "expected_assertion_red",
+    "panic_at_expected_assertion": true,
+    "ran_one": true,
+    "rebuilt_expected": true,
+    "safe_lines": [
+      "running 1 test(s)",
+      "test rejoined_secondary_is_removed_from_the_donor_catalog ... FAILED",
+      "panic p0b_probes.rs:108",
+      "M01 rejoined active secondary still listed as donor"
+    ],
+    "stream_bytes": 191580,
+    "stream_sha256": "c4c4ee359f233ce7d27fb97cb72230e18e547462da88cb01b394edda2b3579f2",
+    "target": "p0b_probes",
+    "test": "rejoined_secondary_is_removed_from_the_donor_catalog"
+  },
+  "original_sha256": "82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9",
+  "restored_control": {
+    "duration_s": 46.931,
+    "exit": 0,
+    "ledger_readback": null,
+    "matched_excerpt": null,
+    "named_result": "ok",
+    "outcome": "green",
+    "panic_at_expected_assertion": false,
+    "ran_one": true,
+    "rebuilt_expected": true,
+    "safe_lines": [
+      "running 1 test(s)",
+      "test rejoined_secondary_is_removed_from_the_donor_catalog ... ok"
+    ],
+    "stream_bytes": 191023,
+    "stream_sha256": "c52479b262c3fc64a3ac3a9f0588e4dd03a63b7a1c1d48aaa6754a026d1afd6f",
+    "target": "p0b_probes",
+    "test": "rejoined_secondary_is_removed_from_the_donor_catalog"
+  },
+  "restored_sha256": "82d7b7cafabe1ef8e7a780dfdc6e2c1da5c8129dd117752ecae47f08d88a73e9",
+  "restored_tree_verified": true,
+  "source": "engine/crates/hourwing-cluster/src/control_plane.rs",
+  "state": "expected_assertion_red",
+  "supplementary_fixed_replays": "expected_assertion_red",
+  "target": "p0b_probes",
+  "test": "rejoined_secondary_is_removed_from_the_donor_catalog",
+  "test_file": "engine/crates/hourwing-cluster/tests/p0b_probes.rs",
+  "test_sha256": "a8d6eb49e85a9bc4113d921be50287d4db64d4b385ffac6e40677318e9cb0b3b",
+  "test_sha256_after": "a8d6eb49e85a9bc4113d921be50287d4db64d4b385ffac6e40677318e9cb0b3b",
+  "test_sha256_restored": "a8d6eb49e85a9bc4113d921be50287d4db64d4b385ffac6e40677318e9cb0b3b"
+}

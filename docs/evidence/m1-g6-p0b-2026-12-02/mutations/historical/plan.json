@@ -1,0 +1,34 @@
+{
+  "additional_single_seed_test": "g6_three_node_seeded_fault_matrix",
+  "fixed": [
+    57,
+    144,
+    182
+  ],
+  "fixed_original": "g6_rejoined_member_is_not_a_retained_donor",
+  "invocation": "one unfiltered cargo test --release --no-fail-fast --test TARGET -- --nocapture --test-threads=1 per target",
+  "matrix_start": 0,
+  "profile": "v1",
+  "release": true,
+  "seeds_by_case": {
+    "M01": 64,
+    "M02": 64,
+    "M03": 64,
+    "M04": 64,
+    "M05": 1000,
+    "M06": 64,
+    "M07": 64,
+    "M08": 64
+  },
+  "steps": 20,
+  "targets": [
+    "g6_seed_matrix",
+    "openraft_cp_and_migration",
+    "distributed_http_and_pushdown"
+  ],
+  "test_files_sha256": {
+    "distributed_http_and_pushdown": "cb5637211a661166cdbeaf5d693825d11a31d85dad3f49d8c17a0e1a0711f5e6",
+    "g6_seed_matrix": "90d83e9260fed2a284bc52fd778d92b1a6095a085614845a7074c0128d7074fa",
+    "openraft_cp_and_migration": "cba22d093d7c2a437d89e3989532e3097bc33b9fc0f7b34351709fa8d8e5cde0"
+  }
+}

@@ -1,0 +1,19 @@
+test_binary_drift_during_run_remains_invalid_after_binary_is_restored (__main__.CliTests) ... ok
+test_both_scale_intervals_with_constant_cost_python_receipts (__main__.CliTests) ... ok
+test_busy_evidence_directory_refuses_read_or_resume (__main__.CliTests) ... ok
+test_corrupt_binary_plan_result_log_receipt_summary_and_hashes (__main__.CliTests) ... ok
+test_different_commit_same_engine_and_partial_binary_cache (__main__.CliTests) ... ok
+test_first_build_requires_clean_engine_before_and_after (__main__.CliTests) ... ok
+test_first_red_preserves_executed_prefix_and_stops_all_resumes (__main__.CliTests) ... ok
+test_interrupted_log_can_fork_without_repeating_verified_prefix (__main__.CliTests) ... ok
+test_legacy_flat_evidence_and_tree_keyed_release_cache (__main__.CliTests) ... ok
+test_missing_final_metadata_is_only_published_by_run_after_validation (__main__.CliTests) ... ok
+test_partial_red_or_gap_cannot_be_copied_over (__main__.CliTests) ... ok
+test_relocated_clean_build_yield_resume_and_read_only_completion (__main__.CliTests) ... ok
+test_unpublished_green_result_is_retained_and_rerun_in_fork (__main__.CliTests) ... ok
+test_zero_wrong_name_missing_receipt_and_wrong_red_seed (__main__.CliTests) ... ok
+
+----------------------------------------------------------------------
+Ran 14 tests in 24.281s
+
+OK

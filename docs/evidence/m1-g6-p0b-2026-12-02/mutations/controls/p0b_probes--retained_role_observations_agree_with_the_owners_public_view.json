@@ -1,0 +1,19 @@
+{
+  "duration_s": 0.106,
+  "exit": 0,
+  "ledger_readback": null,
+  "matched_excerpt": null,
+  "named_result": "ok",
+  "outcome": "green",
+  "panic_at_expected_assertion": false,
+  "ran_one": true,
+  "rebuilt_expected": null,
+  "safe_lines": [
+    "running 1 test(s)",
+    "test retained_role_observations_agree_with_the_owners_public_view ... ok"
+  ],
+  "stream_bytes": 190865,
+  "stream_sha256": "6ac5660a3bd56cd41f4435d367a9ac187d6439774432eda25a4b41f17899799a",
+  "target": "p0b_probes",
+  "test": "retained_role_observations_agree_with_the_owners_public_view"
+}

@@ -1,0 +1,1252 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Node-wide shared WAL (`HWTBWAL1`) with coalesced single-`sync_data` group commit,
+//! segment rotation, `WalSegmentSpan` tracking, and torn-tail-safe crash recovery
+//! (Contract Item 1, D11, D12, H3).
+
+use crate::codec::{decode_timed_sample, encode_timed_sample};
+use hourwing_encoding::varint::{put_uvarint, Reader};
+use hourwing_faultfs::{read_exact_at, write_all_at, File, Fs, Open};
+use hourwing_tablet_contract::engine::TimedSample;
+use hourwing_tablet_contract::error::{ContractError, Result};
+use hourwing_tablet_contract::fence::{NodeWalCheckpointTracker, WalSegmentSpan};
+use hourwing_tablet_contract::format::{
+    TabletWalHeader, TabletWalSegmentHeader, WalFrameKind, WAL_FLAG_HAS_INLINE_SERIES_DEFS,
+    WAL_SEGMENT_HEADER_LEN,
+};
+use hourwing_tablet_contract::ids::{
+    Epoch, ReadWatermark, ScopeId, SubBatchId, TabletId, TabletSeq,
+};
+use hourwing_tablet_contract::retry_ledger::{
+    ExportedRetryLedgerEntry, MonoMillis, RetryLedgerKey, SubBatchReceipt,
+};
+use hourwing_tablet_contract::series::SeriesDef;
+use parking_lot::{Condvar, Mutex, MutexGuard};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+/// Canonical shared WAL segment filename (`wal-<segment_seq:016x>.log`).
+#[inline]
+pub fn wal_segment_filename(segment_seq: u64) -> String {
+    format!("wal-{segment_seq:016x}.log")
+}
+
+/// Parses `segment_seq` from `wal-<16 hex digits>.log`.
+pub fn parse_wal_segment_filename(file_name: &str) -> Option<u64> {
+    let rest = file_name.strip_prefix("wal-")?.strip_suffix(".log")?;
+    if rest.len() != 16 {
+        return None;
+    }
+    u64::from_str_radix(rest, 16).ok()
+}
+
+/// Typed logical payload carried inside a shared WAL frame.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WalRecordPayload {
+    PrimaryWrite {
+        recorded_at: MonoMillis,
+        sub_batch_id: SubBatchId,
+        payload_sha256: [u8; 32],
+        series_defs: Vec<SeriesDef>,
+        samples: Vec<TimedSample>,
+    },
+    SecondaryReplicate {
+        recorded_at: MonoMillis,
+        sub_batch_id: SubBatchId,
+        payload_sha256: [u8; 32],
+        piggybacked_committed_seq: TabletSeq,
+        inline_series_defs: Vec<SeriesDef>,
+        samples: Vec<TimedSample>,
+    },
+    Fence {
+        min_epoch: Epoch,
+    },
+    AdvanceCommitted {
+        committed_seq: TabletSeq,
+    },
+    MarkRetainedSource {
+        min_epoch: Epoch,
+        donor_clamp: Option<ReadWatermark>,
+    },
+    PromoteLearnerToSecondary {
+        epoch: Epoch,
+    },
+    PromoteToPrimary {
+        new_epoch: Epoch,
+    },
+    AdvanceIncumbentEpoch {
+        new_epoch: Epoch,
+    },
+    InstallPortableRetryLedger {
+        target_now: MonoMillis,
+        entries: Vec<ExportedRetryLedgerEntry>,
+    },
+}
+
+pub(crate) fn encode_portable_entries(out: &mut Vec<u8>, entries: &[ExportedRetryLedgerEntry]) {
+    put_uvarint(out, entries.len() as u64);
+    for e in entries {
+        put_uvarint(out, u64::from(e.key.scope_id.0));
+        out.extend_from_slice(&e.key.sub_batch_id.to_le_bytes());
+        out.extend_from_slice(&e.payload_sha256);
+        put_uvarint(out, e.receipt.epoch.0);
+        put_uvarint(out, e.receipt.tablet_seq.0);
+        put_uvarint(out, e.age_ms);
+    }
+}
+
+pub(crate) fn decode_portable_entries(r: &mut Reader<'_>) -> Result<Vec<ExportedRetryLedgerEntry>> {
+    let count = usize::try_from(
+        r.uvarint()
+            .map_err(|_| ContractError::CorruptFormat("WAL Ledger count"))?,
+    )
+    .map_err(|_| ContractError::CorruptFormat("WAL Ledger count overflow"))?;
+    if count > (1 << 20) {
+        return Err(ContractError::CorruptFormat(
+            "WAL Ledger count out of bounds",
+        ));
+    }
+    let mut entries = Vec::with_capacity(count.min(1024));
+    for _ in 0..count {
+        let scope_id = ScopeId(
+            u32::try_from(
+                r.uvarint()
+                    .map_err(|_| ContractError::CorruptFormat("WAL Ledger scope_id"))?,
+            )
+            .map_err(|_| ContractError::CorruptFormat("WAL Ledger scope_id overflow"))?,
+        );
+        let sb_bytes = r
+            .bytes(16)
+            .map_err(|_| ContractError::CorruptFormat("WAL Ledger sub_batch_id"))?;
+        let mut sb = [0u8; 16];
+        sb.copy_from_slice(sb_bytes);
+        let dig_bytes = r
+            .bytes(32)
+            .map_err(|_| ContractError::CorruptFormat("WAL Ledger payload_sha256"))?;
+        let mut payload_sha256 = [0u8; 32];
+        payload_sha256.copy_from_slice(dig_bytes);
+        let ep = Epoch(
+            r.uvarint()
+                .map_err(|_| ContractError::CorruptFormat("WAL Ledger epoch"))?,
+        );
+        let sq = TabletSeq(
+            r.uvarint()
+                .map_err(|_| ContractError::CorruptFormat("WAL Ledger seq"))?,
+        );
+        let age_ms = r
+            .uvarint()
+            .map_err(|_| ContractError::CorruptFormat("WAL Ledger age_ms"))?;
+        entries.push(ExportedRetryLedgerEntry {
+            key: RetryLedgerKey::new(scope_id, SubBatchId::from_le_bytes(sb)),
+            payload_sha256,
+            receipt: SubBatchReceipt {
+                epoch: ep,
+                tablet_seq: sq,
+            },
+            age_ms,
+        });
+    }
+    Ok(entries)
+}
+
+/// Decoded shared WAL frame tagged with its monotonic `node_lsn`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DecodedWalRecord {
+    pub node_lsn: u64,
+    pub header: TabletWalHeader,
+    pub payload: WalRecordPayload,
+}
+
+impl WalRecordPayload {
+    pub fn encode_with_lsn(
+        &self,
+        node_lsn: u64,
+        tablet_id: TabletId,
+        epoch: Epoch,
+        tablet_seq: TabletSeq,
+        scope_id: ScopeId,
+    ) -> Result<(TabletWalHeader, Vec<u8>)> {
+        let mut body = Vec::new();
+        let header =
+            self.encode_with_lsn_into(node_lsn, tablet_id, epoch, tablet_seq, scope_id, &mut body)?;
+        Ok((header, body))
+    }
+
+    pub fn encode_with_lsn_into(
+        &self,
+        node_lsn: u64,
+        tablet_id: TabletId,
+        epoch: Epoch,
+        tablet_seq: TabletSeq,
+        scope_id: ScopeId,
+        body: &mut Vec<u8>,
+    ) -> Result<TabletWalHeader> {
+        body.clear();
+        body.extend_from_slice(&node_lsn.to_le_bytes());
+
+        let (kind, flags, ordinal_count) = match self {
+            Self::PrimaryWrite {
+                recorded_at,
+                sub_batch_id,
+                payload_sha256,
+                series_defs,
+                samples,
+            } => {
+                body.push(1u8);
+                put_uvarint(body, recorded_at.0);
+                body.extend_from_slice(&sub_batch_id.to_le_bytes());
+                body.extend_from_slice(payload_sha256);
+                put_uvarint(body, series_defs.len() as u64);
+                for d in series_defs {
+                    d.encode(body);
+                }
+                put_uvarint(body, samples.len() as u64);
+                for s in samples {
+                    encode_timed_sample(body, s);
+                }
+                let has_defs = !series_defs.is_empty();
+                (
+                    if has_defs {
+                        WalFrameKind::SamplesWithDefs
+                    } else {
+                        WalFrameKind::Samples
+                    },
+                    if has_defs {
+                        WAL_FLAG_HAS_INLINE_SERIES_DEFS
+                    } else {
+                        0
+                    },
+                    samples.len() as u32,
+                )
+            }
+            Self::SecondaryReplicate {
+                recorded_at,
+                sub_batch_id,
+                payload_sha256,
+                piggybacked_committed_seq,
+                inline_series_defs,
+                samples,
+            } => {
+                body.push(2u8);
+                put_uvarint(body, recorded_at.0);
+                body.extend_from_slice(&sub_batch_id.to_le_bytes());
+                body.extend_from_slice(payload_sha256);
+                put_uvarint(body, piggybacked_committed_seq.0);
+                put_uvarint(body, inline_series_defs.len() as u64);
+                for d in inline_series_defs {
+                    d.encode(body);
+                }
+                put_uvarint(body, samples.len() as u64);
+                for s in samples {
+                    encode_timed_sample(body, s);
+                }
+                let has_defs = !inline_series_defs.is_empty();
+                (
+                    if has_defs {
+                        WalFrameKind::SamplesWithDefs
+                    } else {
+                        WalFrameKind::Samples
+                    },
+                    if has_defs {
+                        WAL_FLAG_HAS_INLINE_SERIES_DEFS
+                    } else {
+                        0
+                    },
+                    samples.len() as u32,
+                )
+            }
+            Self::Fence { min_epoch } => {
+                body.push(3u8);
+                put_uvarint(body, min_epoch.0);
+                (WalFrameKind::Fence, 0, 0)
+            }
+            Self::AdvanceCommitted { committed_seq } => {
+                body.push(4u8);
+                put_uvarint(body, committed_seq.0);
+                (WalFrameKind::CommittedWatermark, 0, 0)
+            }
+            Self::MarkRetainedSource {
+                min_epoch,
+                donor_clamp,
+            } => {
+                body.push(5u8);
+                put_uvarint(body, min_epoch.0);
+                match donor_clamp {
+                    None => body.push(0u8),
+                    Some(wm) => {
+                        body.push(1u8);
+                        put_uvarint(body, wm.epoch.0);
+                        put_uvarint(body, wm.committed_seq.0);
+                    }
+                }
+                (WalFrameKind::CommittedWatermark, 0, 0)
+            }
+            Self::PromoteLearnerToSecondary { epoch: ep } => {
+                body.push(6u8);
+                put_uvarint(body, ep.0);
+                (WalFrameKind::CommittedWatermark, 0, 0)
+            }
+            Self::PromoteToPrimary { new_epoch } => {
+                body.push(7u8);
+                put_uvarint(body, new_epoch.0);
+                (WalFrameKind::CommittedWatermark, 0, 0)
+            }
+            Self::AdvanceIncumbentEpoch { new_epoch } => {
+                body.push(8u8);
+                put_uvarint(body, new_epoch.0);
+                (WalFrameKind::CommittedWatermark, 0, 0)
+            }
+            Self::InstallPortableRetryLedger {
+                target_now,
+                entries,
+            } => {
+                body.push(9u8);
+                put_uvarint(body, target_now.0);
+                encode_portable_entries(body, entries);
+                (WalFrameKind::CommittedWatermark, 0, 0)
+            }
+        };
+
+        let header = TabletWalHeader::for_payload(
+            tablet_id,
+            epoch,
+            tablet_seq,
+            scope_id,
+            kind,
+            flags,
+            ordinal_count,
+            body,
+        )?;
+        Ok(header)
+    }
+
+    pub fn decode_with_lsn(
+        header: TabletWalHeader,
+        payload_bytes: &[u8],
+    ) -> Result<DecodedWalRecord> {
+        let mut r = Reader::new(payload_bytes);
+        let node_lsn = r
+            .u64_le()
+            .map_err(|_| ContractError::CorruptFormat("WAL payload node_lsn"))?;
+        let tag = r
+            .u8()
+            .map_err(|_| ContractError::CorruptFormat("WAL payload subkind"))?;
+
+        let payload = match tag {
+            1 => {
+                let recorded_at =
+                    MonoMillis(r.uvarint().map_err(|_| {
+                        ContractError::CorruptFormat("WAL PrimaryWrite recorded_at")
+                    })?);
+                let sb_raw = r
+                    .bytes(16)
+                    .map_err(|_| ContractError::CorruptFormat("WAL PrimaryWrite sub_batch_id"))?;
+                let mut sb = [0u8; 16];
+                sb.copy_from_slice(sb_raw);
+                let dig_raw = r
+                    .bytes(32)
+                    .map_err(|_| ContractError::CorruptFormat("WAL PrimaryWrite payload_sha256"))?;
+                let mut payload_sha256 = [0u8; 32];
+                payload_sha256.copy_from_slice(dig_raw);
+
+                let n_defs = usize::try_from(
+                    r.uvarint()
+                        .map_err(|_| ContractError::CorruptFormat("WAL PrimaryWrite n_defs"))?,
+                )
+                .map_err(|_| ContractError::CorruptFormat("WAL PrimaryWrite n_defs overflow"))?;
+                if n_defs > (1 << 20) {
+                    return Err(ContractError::CorruptFormat("WAL n_defs out of bounds"));
+                }
+                let mut series_defs = Vec::with_capacity(n_defs.min(256));
+                for _ in 0..n_defs {
+                    series_defs.push(SeriesDef::decode(&mut r)?);
+                }
+
+                let n_samples = usize::try_from(
+                    r.uvarint()
+                        .map_err(|_| ContractError::CorruptFormat("WAL PrimaryWrite n_samples"))?,
+                )
+                .map_err(|_| ContractError::CorruptFormat("WAL PrimaryWrite n_samples overflow"))?;
+                if n_samples != header.ordinal_count as usize || n_samples > (1 << 20) {
+                    return Err(ContractError::CorruptFormat(
+                        "WAL PrimaryWrite ordinal_count mismatch",
+                    ));
+                }
+                let mut samples = Vec::with_capacity(n_samples.min(1024));
+                for _ in 0..n_samples {
+                    samples.push(decode_timed_sample(&mut r)?);
+                }
+                WalRecordPayload::PrimaryWrite {
+                    recorded_at,
+                    sub_batch_id: SubBatchId::from_le_bytes(sb),
+                    payload_sha256,
+                    series_defs,
+                    samples,
+                }
+            }
+            2 => {
+                let recorded_at = MonoMillis(r.uvarint().map_err(|_| {
+                    ContractError::CorruptFormat("WAL SecondaryReplicate recorded_at")
+                })?);
+                let sb_raw = r.bytes(16).map_err(|_| {
+                    ContractError::CorruptFormat("WAL SecondaryReplicate sub_batch_id")
+                })?;
+                let mut sb = [0u8; 16];
+                sb.copy_from_slice(sb_raw);
+                let dig_raw = r.bytes(32).map_err(|_| {
+                    ContractError::CorruptFormat("WAL SecondaryReplicate payload_sha256")
+                })?;
+                let mut payload_sha256 = [0u8; 32];
+                payload_sha256.copy_from_slice(dig_raw);
+                let piggybacked_committed_seq =
+                    TabletSeq(r.uvarint().map_err(|_| {
+                        ContractError::CorruptFormat("WAL piggybacked_committed_seq")
+                    })?);
+
+                let n_defs =
+                    usize::try_from(r.uvarint().map_err(|_| {
+                        ContractError::CorruptFormat("WAL SecondaryReplicate n_defs")
+                    })?)
+                    .map_err(|_| {
+                        ContractError::CorruptFormat("WAL SecondaryReplicate n_defs overflow")
+                    })?;
+                if n_defs > (1 << 20) {
+                    return Err(ContractError::CorruptFormat("WAL n_defs out of bounds"));
+                }
+                let mut inline_series_defs = Vec::with_capacity(n_defs.min(256));
+                for _ in 0..n_defs {
+                    inline_series_defs.push(SeriesDef::decode(&mut r)?);
+                }
+
+                let n_samples = usize::try_from(r.uvarint().map_err(|_| {
+                    ContractError::CorruptFormat("WAL SecondaryReplicate n_samples")
+                })?)
+                .map_err(|_| {
+                    ContractError::CorruptFormat("WAL SecondaryReplicate n_samples overflow")
+                })?;
+                if n_samples != header.ordinal_count as usize || n_samples > (1 << 20) {
+                    return Err(ContractError::CorruptFormat(
+                        "WAL SecondaryReplicate ordinal_count mismatch",
+                    ));
+                }
+                let mut samples = Vec::with_capacity(n_samples.min(1024));
+                for _ in 0..n_samples {
+                    samples.push(decode_timed_sample(&mut r)?);
+                }
+                WalRecordPayload::SecondaryReplicate {
+                    recorded_at,
+                    sub_batch_id: SubBatchId::from_le_bytes(sb),
+                    payload_sha256,
+                    piggybacked_committed_seq,
+                    inline_series_defs,
+                    samples,
+                }
+            }
+            3 => {
+                let min_epoch = Epoch(
+                    r.uvarint()
+                        .map_err(|_| ContractError::CorruptFormat("WAL Fence min_epoch"))?,
+                );
+                WalRecordPayload::Fence { min_epoch }
+            }
+            4 => {
+                let committed_seq = TabletSeq(
+                    r.uvarint()
+                        .map_err(|_| ContractError::CorruptFormat("WAL AdvanceCommitted"))?,
+                );
+                WalRecordPayload::AdvanceCommitted { committed_seq }
+            }
+            5 => {
+                let min_epoch =
+                    Epoch(r.uvarint().map_err(|_| {
+                        ContractError::CorruptFormat("WAL MarkRetainedSource epoch")
+                    })?);
+                let donor_clamp = match r
+                    .u8()
+                    .map_err(|_| ContractError::CorruptFormat("WAL donor_clamp tag"))?
+                {
+                    0 => None,
+                    1 => {
+                        let ep = Epoch(
+                            r.uvarint()
+                                .map_err(|_| ContractError::CorruptFormat("WAL clamp epoch"))?,
+                        );
+                        let sq = TabletSeq(
+                            r.uvarint()
+                                .map_err(|_| ContractError::CorruptFormat("WAL clamp seq"))?,
+                        );
+                        Some(ReadWatermark::new(ep, sq))
+                    }
+                    _ => return Err(ContractError::CorruptFormat("invalid WAL donor_clamp tag")),
+                };
+                WalRecordPayload::MarkRetainedSource {
+                    min_epoch,
+                    donor_clamp,
+                }
+            }
+            6 => {
+                let epoch = Epoch(
+                    r.uvarint()
+                        .map_err(|_| ContractError::CorruptFormat("WAL PromoteLearner epoch"))?,
+                );
+                WalRecordPayload::PromoteLearnerToSecondary { epoch }
+            }
+            7 => {
+                let new_epoch = Epoch(
+                    r.uvarint()
+                        .map_err(|_| ContractError::CorruptFormat("WAL PromotePrimary epoch"))?,
+                );
+                WalRecordPayload::PromoteToPrimary { new_epoch }
+            }
+            8 => {
+                let new_epoch = Epoch(r.uvarint().map_err(|_| {
+                    ContractError::CorruptFormat("WAL AdvanceIncumbentEpoch epoch")
+                })?);
+                WalRecordPayload::AdvanceIncumbentEpoch { new_epoch }
+            }
+            9 => {
+                let target_now = MonoMillis(
+                    r.uvarint()
+                        .map_err(|_| ContractError::CorruptFormat("WAL Ledger target_now"))?,
+                );
+                let entries = decode_portable_entries(&mut r)?;
+                WalRecordPayload::InstallPortableRetryLedger {
+                    target_now,
+                    entries,
+                }
+            }
+            _ => return Err(ContractError::CorruptFormat("unknown WAL payload subkind")),
+        };
+
+        if !r.is_empty() {
+            return Err(ContractError::CorruptFormat(
+                "trailing bytes in WAL payload",
+            ));
+        }
+        Ok(DecodedWalRecord {
+            node_lsn,
+            header,
+            payload,
+        })
+    }
+}
+
+/// Metadata of one closed shared-WAL segment tracking both per-tablet data sequences and
+/// segment-wide `max_node_lsn` (covering `tablet_seq == 0` control frames as well as data frames).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClosedWalSegmentMeta {
+    pub span: WalSegmentSpan,
+    pub max_node_lsn: u64,
+}
+
+/// Result of scanning a single WAL segment file during cold recovery.
+pub enum SegmentScanOutcome {
+    /// Segment header itself was empty or torn before initial `sync_data`.
+    TornSegmentHeader,
+    /// Segment header is valid; contains `records` up to `valid_byte_len` (if `had_torn_tail`, bytes
+    /// after `valid_byte_len` failed frame/payload decoding at the tail of the segment).
+    Valid {
+        seg_header: TabletWalSegmentHeader,
+        records: Vec<DecodedWalRecord>,
+        valid_byte_len: u64,
+        had_torn_tail: bool,
+    },
+}
+
+/// Scans `path` and decodes CRC-verified WAL frames, enforcing contiguous `node_lsn` starting at
+/// `seg_header.first_node_lsn`.
+pub fn scan_wal_segment<F: Fs>(fs: &F, path: &Path) -> Result<SegmentScanOutcome> {
+    let file = fs
+        .open(path, Open::READ)
+        .map_err(|e| ContractError::StorageIo(format!("open WAL {}: {e}", path.display())))?;
+    let file_len = usize::try_from(
+        file.metadata()
+            .map_err(|e| ContractError::StorageIo(format!("stat WAL {}: {e}", path.display())))?
+            .len,
+    )
+    .map_err(|_| ContractError::CorruptFormat("WAL segment size overflow"))?;
+
+    if file_len < WAL_SEGMENT_HEADER_LEN {
+        return Ok(SegmentScanOutcome::TornSegmentHeader);
+    }
+
+    let mut bytes = vec![0u8; file_len];
+    read_exact_at(&file, &mut bytes, 0)
+        .map_err(|e| ContractError::StorageIo(format!("read WAL {}: {e}", path.display())))?;
+
+    let mut seg_hdr_bytes = [0u8; WAL_SEGMENT_HEADER_LEN];
+    seg_hdr_bytes.copy_from_slice(&bytes[..WAL_SEGMENT_HEADER_LEN]);
+    let Ok(seg_header) = TabletWalSegmentHeader::decode(&seg_hdr_bytes) else {
+        return Ok(SegmentScanOutcome::TornSegmentHeader);
+    };
+
+    let mut cursor = WAL_SEGMENT_HEADER_LEN;
+    let mut records = Vec::new();
+    let mut had_torn_tail = false;
+    let mut expected_lsn = seg_header.first_node_lsn;
+
+    while cursor < bytes.len() {
+        match TabletWalHeader::decode_frame(&bytes[cursor..]) {
+            Ok((hdr, payload_slice, consumed)) => {
+                match WalRecordPayload::decode_with_lsn(hdr, payload_slice) {
+                    Ok(rec) => {
+                        if rec.node_lsn != expected_lsn {
+                            return Err(ContractError::CorruptFormat(
+                                "non-contiguous node_lsn inside WAL segment",
+                            ));
+                        }
+                        expected_lsn = expected_lsn
+                            .checked_add(1)
+                            .ok_or(ContractError::CorruptFormat("WAL node_lsn overflow"))?;
+                        records.push(rec);
+                        cursor += consumed;
+                    }
+                    Err(_) => {
+                        had_torn_tail = true;
+                        break;
+                    }
+                }
+            }
+            Err(_) => {
+                had_torn_tail = true;
+                break;
+            }
+        }
+    }
+
+    Ok(SegmentScanOutcome::Valid {
+        seg_header,
+        records,
+        valid_byte_len: cursor as u64,
+        had_torn_tail,
+    })
+}
+
+impl ClosedWalSegmentMeta {
+    pub(crate) fn can_reclaim_at(
+        &self,
+        active_segment: u64,
+        manifest_node_lsn: u64,
+        tracker: &NodeWalCheckpointTracker,
+    ) -> bool {
+        self.span.segment_seq != active_segment
+            && self.max_node_lsn <= manifest_node_lsn
+            && tracker.can_reclaim_closed_segment(&self.span)
+    }
+}
+
+/// Active shared WAL writer managing segment files, single-`sync_data` group commits, and
+/// [`ClosedWalSegmentMeta`] reclamation barriers.
+pub struct SharedWalWriter<F: Fs> {
+    dir: PathBuf,
+    max_segment_bytes: u64,
+    active_segment_seq: u64,
+    active_file: F::File,
+    active_offset: u64,
+    active_tablet_max_seq: BTreeMap<TabletId, TabletSeq>,
+    active_max_node_lsn: u64,
+    closed_segments: Vec<ClosedWalSegmentMeta>,
+    next_node_lsn: u64,
+    total_syncs: u64,
+}
+
+impl<F: Fs> SharedWalWriter<F> {
+    /// Opens or creates the active segment after recovery.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_recovered(
+        fs: &F,
+        dir: PathBuf,
+        max_segment_bytes: u64,
+        active_segment_seq: u64,
+        next_node_lsn: u64,
+        active_tablet_max_seq: BTreeMap<TabletId, TabletSeq>,
+        active_max_node_lsn: u64,
+        closed_segments: Vec<ClosedWalSegmentMeta>,
+    ) -> Result<Self> {
+        if closed_segments
+            .iter()
+            .any(|s| s.span.segment_seq == active_segment_seq)
+        {
+            return Err(ContractError::CorruptFormat(
+                "active WAL segment_seq cannot appear in closed_segments",
+            ));
+        }
+
+        let seg_path = dir.join(wal_segment_filename(active_segment_seq));
+        let (active_file, active_offset) = match fs.open(&seg_path, Open::RW) {
+            Ok(f) => {
+                let len = f
+                    .metadata()
+                    .map_err(|e| ContractError::StorageIo(format!("stat active WAL: {e}")))?
+                    .len;
+                if len < WAL_SEGMENT_HEADER_LEN as u64 {
+                    let hdr = TabletWalSegmentHeader {
+                        segment_seq: active_segment_seq,
+                        first_node_lsn: next_node_lsn.max(1),
+                        format_version: TabletWalSegmentHeader::CURRENT_VERSION,
+                    };
+                    hdr.write_durable(&f)?;
+                    fs.sync_dir(&dir)
+                        .map_err(|e| ContractError::StorageIo(format!("sync_dir WAL: {e}")))?;
+                    (f, WAL_SEGMENT_HEADER_LEN as u64)
+                } else {
+                    (f, len)
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let f = fs
+                    .open(&seg_path, Open::NEW)
+                    .map_err(|e2| ContractError::StorageIo(format!("create active WAL: {e2}")))?;
+                let hdr = TabletWalSegmentHeader {
+                    segment_seq: active_segment_seq,
+                    first_node_lsn: next_node_lsn.max(1),
+                    format_version: TabletWalSegmentHeader::CURRENT_VERSION,
+                };
+                hdr.write_durable(&f)?;
+                fs.sync_dir(&dir)
+                    .map_err(|e2| ContractError::StorageIo(format!("sync_dir WAL: {e2}")))?;
+                (f, WAL_SEGMENT_HEADER_LEN as u64)
+            }
+            Err(e) => {
+                return Err(ContractError::StorageIo(format!(
+                    "open active WAL {}: {e}",
+                    seg_path.display()
+                )))
+            }
+        };
+
+        Ok(Self {
+            dir,
+            max_segment_bytes: max_segment_bytes.max(4096),
+            active_segment_seq,
+            active_file,
+            active_offset,
+            active_tablet_max_seq,
+            active_max_node_lsn,
+            closed_segments,
+            next_node_lsn: next_node_lsn.max(1),
+            total_syncs: 0,
+        })
+    }
+
+    #[inline]
+    pub const fn active_segment_seq(&self) -> u64 {
+        self.active_segment_seq
+    }
+
+    #[inline]
+    pub const fn last_durable_node_lsn(&self) -> u64 {
+        self.next_node_lsn.saturating_sub(1)
+    }
+
+    #[inline]
+    pub const fn next_node_lsn(&self) -> u64 {
+        self.next_node_lsn
+    }
+
+    #[inline]
+    pub const fn total_syncs(&self) -> u64 {
+        self.total_syncs
+    }
+
+    #[inline]
+    pub fn closed_segments(&self) -> &[ClosedWalSegmentMeta] {
+        &self.closed_segments
+    }
+
+    /// Rotates the active WAL segment if it contains at least one frame so closed segments can be GC'd.
+    pub fn rotate_if_non_empty(&mut self, fs: &F) -> Result<bool> {
+        if self.active_offset <= WAL_SEGMENT_HEADER_LEN as u64 {
+            return Ok(false);
+        }
+        let next_seq = self
+            .active_segment_seq
+            .checked_add(1)
+            .ok_or(ContractError::InvalidArgument("WAL segment_seq overflow"))?;
+        let new_path = self.dir.join(wal_segment_filename(next_seq));
+        let new_file = fs
+            .open(&new_path, Open::NEW)
+            .map_err(|e| ContractError::StorageIo(format!("create rotated WAL: {e}")))?;
+        let hdr = TabletWalSegmentHeader {
+            segment_seq: next_seq,
+            first_node_lsn: self.next_node_lsn,
+            format_version: TabletWalSegmentHeader::CURRENT_VERSION,
+        };
+        hdr.write_durable(&new_file)?;
+        fs.sync_dir(&self.dir)
+            .map_err(|e| ContractError::StorageIo(format!("sync_dir rotated WAL: {e}")))?;
+
+        let closed_map = std::mem::take(&mut self.active_tablet_max_seq);
+        let closed_max_lsn = self.active_max_node_lsn.max(self.last_durable_node_lsn());
+        self.closed_segments.push(ClosedWalSegmentMeta {
+            span: WalSegmentSpan {
+                segment_seq: self.active_segment_seq,
+                per_tablet_max_seq: closed_map,
+            },
+            max_node_lsn: closed_max_lsn,
+        });
+        self.active_segment_seq = next_seq;
+        self.active_file = new_file;
+        self.active_offset = WAL_SEGMENT_HEADER_LEN as u64;
+        self.active_max_node_lsn = 0;
+        Ok(true)
+    }
+
+    /// Computes closed segment IDs safe to reclaim ONCE a `MANIFEST` with `manifest_node_lsn >=
+    /// durable_manifest_node_lsn` is durably persisted:
+    /// 1. `segment_seq != active_segment_seq`,
+    /// 2. `seg.max_node_lsn <= durable_manifest_node_lsn` (protects `tablet_seq == 0` control frames!),
+    /// 3. `tracker.can_reclaim_closed_segment(&seg.span)` (protects uncheckpointed data samples).
+    pub fn reclaimable_closed_segment_seqs(
+        &self,
+        tracker: &NodeWalCheckpointTracker,
+        durable_manifest_node_lsn: u64,
+    ) -> Vec<u64> {
+        self.closed_segments
+            .iter()
+            .filter(|seg| {
+                seg.can_reclaim_at(self.active_segment_seq, durable_manifest_node_lsn, tracker)
+            })
+            .map(|seg| seg.span.segment_seq)
+            .collect()
+    }
+
+    /// Returns file paths for `segment_seqs` (strictly excluding `active_segment_seq`).
+    pub fn closed_segment_paths_for(&self, segment_seqs: &[u64]) -> Vec<PathBuf> {
+        self.closed_segments
+            .iter()
+            .filter(|seg| {
+                seg.span.segment_seq != self.active_segment_seq
+                    && segment_seqs.contains(&seg.span.segment_seq)
+            })
+            .map(|seg| self.dir.join(wal_segment_filename(seg.span.segment_seq)))
+            .collect()
+    }
+
+    /// Commits removal of already-reclaimed closed segment metadata after `MANIFEST` publication succeeded.
+    pub fn commit_reclaimed_closed_segments(&mut self, reclaimed_seqs: &[u64]) {
+        if reclaimed_seqs.is_empty() {
+            return;
+        }
+        self.closed_segments.retain(|seg| {
+            seg.span.segment_seq == self.active_segment_seq
+                || !reclaimed_seqs.contains(&seg.span.segment_seq)
+        });
+    }
+
+    /// Persists pre-encoded contiguous WAL frames ending at `end_lsn` in ONE `write_all_at` +
+    /// ONE `sync_data` group commit. Caller must ensure frames start at `self.next_node_lsn`.
+    pub fn append_encoded_durable(
+        &mut self,
+        fs: &F,
+        encoded_batch: &[u8],
+        end_lsn: u64,
+        seq_updates: &[(TabletId, TabletSeq)],
+    ) -> Result<()> {
+        if encoded_batch.is_empty() {
+            return Ok(());
+        }
+        let next_lsn = end_lsn
+            .checked_add(1)
+            .ok_or(ContractError::InvalidArgument("node_lsn overflow"))?;
+        if self.active_offset > WAL_SEGMENT_HEADER_LEN as u64
+            && self
+                .active_offset
+                .saturating_add(encoded_batch.len() as u64)
+                > self.max_segment_bytes
+        {
+            self.rotate_if_non_empty(fs)?;
+        }
+
+        write_all_at(&self.active_file, encoded_batch, self.active_offset)
+            .map_err(|e| ContractError::StorageIo(format!("write WAL batch: {e}")))?;
+        self.active_file
+            .sync_data()
+            .map_err(|e| ContractError::StorageIo(format!("sync_data WAL batch: {e}")))?;
+
+        self.active_offset += encoded_batch.len() as u64;
+        self.next_node_lsn = next_lsn;
+        self.active_max_node_lsn = self.active_max_node_lsn.max(end_lsn);
+        self.total_syncs += 1;
+        for &(tid, seq) in seq_updates {
+            let entry = self
+                .active_tablet_max_seq
+                .entry(tid)
+                .or_insert(TabletSeq::ZERO);
+            if seq > *entry {
+                *entry = seq;
+            }
+        }
+        Ok(())
+    }
+
+    /// Coalesces and persists `records` in ONE `write_all_at` + ONE `sync_data` group commit!
+    pub fn append_batch_durable(
+        &mut self,
+        fs: &F,
+        records: &[(TabletId, Epoch, TabletSeq, ScopeId, WalRecordPayload)],
+    ) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let (encoded_batch, end_lsn, seq_updates) = encode_wal_batch(self.next_node_lsn, records)?;
+        self.append_encoded_durable(fs, &encoded_batch, end_lsn, &seq_updates)
+    }
+
+    pub(crate) fn flush_meta(&self) -> WalFlushMeta {
+        WalFlushMeta {
+            flushed_lsn: self.last_durable_node_lsn(),
+            active_segment_seq: self.active_segment_seq,
+            closed_segments: self.closed_segments.clone(),
+            total_syncs: self.total_syncs,
+        }
+    }
+}
+
+/// Encoded contiguous WAL bytes, inclusive `end_lsn`, and per-tablet `tablet_seq` updates.
+pub type EncodedWalBatch = (Vec<u8>, u64, Vec<(TabletId, TabletSeq)>);
+
+/// Pure-CPU WAL frame encoding starting at `start_lsn`, suitable for execution outside the pool lock.
+pub fn encode_wal_batch(
+    start_lsn: u64,
+    records: &[(TabletId, Epoch, TabletSeq, ScopeId, WalRecordPayload)],
+) -> Result<EncodedWalBatch> {
+    if records.is_empty() {
+        return Ok((Vec::new(), start_lsn.saturating_sub(1), Vec::new()));
+    }
+    let approx_bytes: usize = records
+        .iter()
+        .map(|(_, _, _, _, payload)| match payload {
+            WalRecordPayload::PrimaryWrite {
+                series_defs,
+                samples,
+                ..
+            } => 128 + series_defs.len() * 256 + samples.len() * 36,
+            WalRecordPayload::SecondaryReplicate {
+                inline_series_defs,
+                samples,
+                ..
+            } => 128 + inline_series_defs.len() * 256 + samples.len() * 36,
+            _ => 96,
+        })
+        .sum();
+    let mut encoded_batch = Vec::with_capacity(approx_bytes);
+    let mut scratch_body = Vec::with_capacity(4096);
+    let mut lsn_cursor = start_lsn;
+    let mut seq_updates: Vec<(TabletId, TabletSeq)> = Vec::with_capacity(records.len());
+
+    for (tid, ep, seq, scope, payload) in records {
+        let hdr =
+            payload.encode_with_lsn_into(lsn_cursor, *tid, *ep, *seq, *scope, &mut scratch_body)?;
+        hdr.encode_frame(&scratch_body, &mut encoded_batch)?;
+        if seq.0 > 0 {
+            seq_updates.push((*tid, *seq));
+        }
+        lsn_cursor = lsn_cursor
+            .checked_add(1)
+            .ok_or(ContractError::InvalidArgument("node_lsn overflow"))?;
+    }
+    Ok((encoded_batch, lsn_cursor.saturating_sub(1), seq_updates))
+}
+
+/// Durable WAL metadata snapshot returned after a flush or rotation so the pool can publish
+/// without acquiring the WAL I/O writer mutex.
+#[derive(Clone, Debug)]
+pub struct WalFlushMeta {
+    pub flushed_lsn: u64,
+    pub active_segment_seq: u64,
+    pub closed_segments: Vec<ClosedWalSegmentMeta>,
+    pub total_syncs: u64,
+}
+
+struct ReadyWalBatch {
+    end_lsn: u64,
+    bytes: Vec<u8>,
+    seq_updates: Vec<(TabletId, TabletSeq)>,
+}
+
+struct WalIoCoord {
+    flushed_lsn: u64,
+    ready: BTreeMap<u64, ReadyWalBatch>,
+    flushing: bool,
+    poisoned: Option<ContractError>,
+    pending_reclaimed: BTreeSet<u64>,
+    last_meta: WalFlushMeta,
+}
+
+/// Shared WAL I/O coordinator that runs `write_all_at` + `sync_data` completely outside the
+/// tablet pool mutex while enforcing strict contiguous `node_lsn` order, coalescing concurrent
+/// ready batches into a single `fsync`, and fail-stop poisoning all waiters on any disk error.
+pub struct WalIo<F: Fs> {
+    coord: Mutex<WalIoCoord>,
+    ready_cv: Condvar,
+    writer: Mutex<SharedWalWriter<F>>,
+}
+
+impl<F: Fs> WalIo<F> {
+    pub fn new(writer: SharedWalWriter<F>) -> Self {
+        let last_meta = writer.flush_meta();
+        let flushed_lsn = last_meta.flushed_lsn;
+        Self {
+            coord: Mutex::new(WalIoCoord {
+                flushed_lsn,
+                ready: BTreeMap::new(),
+                flushing: false,
+                poisoned: None,
+                pending_reclaimed: BTreeSet::new(),
+                last_meta,
+            }),
+            ready_cv: Condvar::new(),
+            writer: Mutex::new(writer),
+        }
+    }
+
+    pub fn lock_writer(&self) -> MutexGuard<'_, SharedWalWriter<F>> {
+        self.writer.lock()
+    }
+
+    #[inline]
+    pub fn total_syncs(&self) -> u64 {
+        self.coord.lock().last_meta.total_syncs
+    }
+
+    #[inline]
+    pub fn next_node_lsn(&self) -> u64 {
+        self.coord.lock().flushed_lsn.saturating_add(1)
+    }
+
+    #[inline]
+    pub fn last_durable_node_lsn(&self) -> u64 {
+        self.coord.lock().flushed_lsn
+    }
+
+    /// Permanently poisons the WAL I/O coordinator and wakes all waiting writers.
+    pub fn poison(&self, err: ContractError) {
+        let mut coord = self.coord.lock();
+        coord.ready.clear();
+        if coord.poisoned.is_none() {
+            coord.poisoned = Some(err);
+        }
+        self.ready_cv.notify_all();
+    }
+
+    /// Records closed segments already unlinked/retired by online maintenance without blocking
+    /// on an active `sync_data`.
+    pub fn mark_reclaimed_closed_segments(&self, segment_seqs: &[u64]) {
+        if segment_seqs.is_empty() {
+            return;
+        }
+        let mut coord = self.coord.lock();
+        coord.pending_reclaimed.extend(segment_seqs.iter().copied());
+        let active = coord.last_meta.active_segment_seq;
+        coord.last_meta.closed_segments.retain(|seg| {
+            seg.span.segment_seq == active || !segment_seqs.contains(&seg.span.segment_seq)
+        });
+    }
+
+    /// Waits until `target_lsn` is durably flushed on disk (used when a concurrent duplicate
+    /// request hits an entry still in flight in `pending_tablets`).
+    pub fn wait_flushed(&self, target_lsn: u64) -> Result<WalFlushMeta> {
+        let mut coord = self.coord.lock();
+        loop {
+            if let Some(err) = &coord.poisoned {
+                return Err(err.clone());
+            }
+            if coord.flushed_lsn >= target_lsn {
+                return Ok(coord.last_meta.clone());
+            }
+            self.ready_cv.wait(&mut coord);
+        }
+    }
+
+    /// Submits a pre-encoded contiguous batch `[start_lsn..=end_lsn]` and blocks until at least
+    /// `end_lsn` is durably synced on disk, coalescing any contiguous concurrent batches into
+    /// ONE `write_all_at` + `sync_data`.
+    pub fn flush_encoded_batch(
+        &self,
+        fs: &F,
+        start_lsn: u64,
+        end_lsn: u64,
+        bytes: Vec<u8>,
+        seq_updates: Vec<(TabletId, TabletSeq)>,
+    ) -> Result<WalFlushMeta> {
+        let mut coord = self.coord.lock();
+        if let Some(err) = &coord.poisoned {
+            return Err(err.clone());
+        }
+        coord.ready.insert(
+            start_lsn,
+            ReadyWalBatch {
+                end_lsn,
+                bytes,
+                seq_updates,
+            },
+        );
+        self.ready_cv.notify_all();
+
+        loop {
+            if let Some(err) = &coord.poisoned {
+                return Err(err.clone());
+            }
+            if coord.flushed_lsn >= end_lsn {
+                return Ok(coord.last_meta.clone());
+            }
+            let next_expected = coord.flushed_lsn.saturating_add(1);
+            if !coord.flushing && coord.ready.contains_key(&next_expected) {
+                coord.flushing = true;
+                let mut cursor = next_expected;
+                let mut batch_end = coord.flushed_lsn;
+                let mut batches = Vec::new();
+                while let Some(item) = coord.ready.remove(&cursor) {
+                    batch_end = item.end_lsn;
+                    cursor = item.end_lsn.saturating_add(1);
+                    batches.push(item);
+                }
+                let pending_reclaimed: Vec<u64> = std::mem::take(&mut coord.pending_reclaimed)
+                    .into_iter()
+                    .collect();
+                drop(coord);
+
+                let io_res = (|| -> Result<WalFlushMeta> {
+                    let mut writer = self.writer.lock();
+                    if !pending_reclaimed.is_empty() {
+                        writer.commit_reclaimed_closed_segments(&pending_reclaimed);
+                    }
+                    if batches.len() == 1 {
+                        let item = &batches[0];
+                        writer.append_encoded_durable(
+                            fs,
+                            &item.bytes,
+                            item.end_lsn,
+                            &item.seq_updates,
+                        )?;
+                    } else {
+                        let total_len: usize = batches.iter().map(|b| b.bytes.len()).sum();
+                        let mut merged = Vec::with_capacity(total_len);
+                        let mut merged_seqs = Vec::new();
+                        for item in batches {
+                            merged.extend_from_slice(&item.bytes);
+                            merged_seqs.extend(item.seq_updates);
+                        }
+                        writer.append_encoded_durable(fs, &merged, batch_end, &merged_seqs)?;
+                    }
+                    Ok(writer.flush_meta())
+                })();
+
+                coord = self.coord.lock();
+                coord.flushing = false;
+                match io_res {
+                    Ok(mut meta) => {
+                        if !coord.pending_reclaimed.is_empty() {
+                            let active = meta.active_segment_seq;
+                            meta.closed_segments.retain(|seg| {
+                                seg.span.segment_seq == active
+                                    || !coord.pending_reclaimed.contains(&seg.span.segment_seq)
+                            });
+                        }
+                        coord.flushed_lsn = meta.flushed_lsn;
+                        coord.last_meta = meta;
+                        self.ready_cv.notify_all();
+                    }
+                    Err(err) => {
+                        coord.ready.clear();
+                        coord.poisoned = Some(err.clone());
+                        self.ready_cv.notify_all();
+                        return Err(err);
+                    }
+                }
+                continue;
+            }
+            self.ready_cv.wait(&mut coord);
+        }
+    }
+
+    /// Synchronous append used by exclusive control/admin/simulation paths when no async WAL
+    /// flushes are in flight.
+    pub fn append_batch_durable_sync(
+        &self,
+        fs: &F,
+        records: &[(TabletId, Epoch, TabletSeq, ScopeId, WalRecordPayload)],
+    ) -> Result<WalFlushMeta> {
+        let pending_reclaimed = {
+            let mut coord = self.coord.lock();
+            if let Some(err) = &coord.poisoned {
+                return Err(err.clone());
+            }
+            std::mem::take(&mut coord.pending_reclaimed)
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        let io_res = (|| -> Result<WalFlushMeta> {
+            let mut writer = self.writer.lock();
+            if !pending_reclaimed.is_empty() {
+                writer.commit_reclaimed_closed_segments(&pending_reclaimed);
+            }
+            writer.append_batch_durable(fs, records)?;
+            Ok(writer.flush_meta())
+        })();
+        let mut coord = self.coord.lock();
+        match io_res {
+            Ok(mut meta) => {
+                if !coord.pending_reclaimed.is_empty() {
+                    let active = meta.active_segment_seq;
+                    meta.closed_segments.retain(|seg| {
+                        seg.span.segment_seq == active
+                            || !coord.pending_reclaimed.contains(&seg.span.segment_seq)
+                    });
+                }
+                coord.flushed_lsn = meta.flushed_lsn;
+                coord.last_meta = meta.clone();
+                self.ready_cv.notify_all();
+                Ok(meta)
+            }
+            Err(err) => {
+                coord.ready.clear();
+                coord.poisoned = Some(err.clone());
+                self.ready_cv.notify_all();
+                Err(err)
+            }
+        }
+    }
+
+    /// Synchronous segment rotation used when no async WAL flushes are in flight.
+    pub fn rotate_if_non_empty_sync(&self, fs: &F) -> Result<WalFlushMeta> {
+        let pending_reclaimed = {
+            let mut coord = self.coord.lock();
+            if let Some(err) = &coord.poisoned {
+                return Err(err.clone());
+            }
+            std::mem::take(&mut coord.pending_reclaimed)
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        let io_res = (|| -> Result<WalFlushMeta> {
+            let mut writer = self.writer.lock();
+            if !pending_reclaimed.is_empty() {
+                writer.commit_reclaimed_closed_segments(&pending_reclaimed);
+            }
+            writer.rotate_if_non_empty(fs)?;
+            Ok(writer.flush_meta())
+        })();
+        let mut coord = self.coord.lock();
+        match io_res {
+            Ok(mut meta) => {
+                if !coord.pending_reclaimed.is_empty() {
+                    let active = meta.active_segment_seq;
+                    meta.closed_segments.retain(|seg| {
+                        seg.span.segment_seq == active
+                            || !coord.pending_reclaimed.contains(&seg.span.segment_seq)
+                    });
+                }
+                coord.flushed_lsn = meta.flushed_lsn;
+                coord.last_meta = meta.clone();
+                Ok(meta)
+            }
+            Err(err) => {
+                coord.ready.clear();
+                coord.poisoned = Some(err.clone());
+                self.ready_cv.notify_all();
+                Err(err)
+            }
+        }
+    }
+}

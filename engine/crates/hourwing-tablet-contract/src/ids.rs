@@ -1,0 +1,640 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Core identifiers, slot ranges, Shuffle Sharding helpers, `SeriesId`, `OriginSeq`, and `ReadWatermark`.
+
+use crate::error::{ContractError, Result};
+use crate::format::PROTOCOL_DOMAIN;
+use sha2::{Digest, Sha256};
+use xxhash_rust::xxh3::{xxh3_128, xxh3_64_with_seed};
+
+/// Number of logical slots per scope group (D4).
+pub const SLOTS_PER_GROUP: u16 = 4096;
+/// Maximum valid [`SlotId`] (`4095`).
+pub const MAX_SLOT_ID: u16 = SLOTS_PER_GROUP - 1;
+/// Default number of macro-segments in the `shared` scope group (`M = 32`, 128 slots each).
+pub const DEFAULT_MACRO_SEGMENTS: u16 = 32;
+/// Default contiguous slots per macro-segment (`4096 / 32 = 128`).
+pub const SLOTS_PER_MACRO_SEGMENT: u16 = SLOTS_PER_GROUP / DEFAULT_MACRO_SEGMENTS;
+
+/// Scope group identifier (`0 = shared` Shuffle Sharding pool, `>= 1` dedicated large-scope group).
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub struct ScopeGroupId(pub u32);
+
+impl ScopeGroupId {
+    /// Shared pool hosting small `ScopeId`s via Macro-Segment Shuffle Sharding.
+    pub const SHARED: Self = Self(0);
+
+    #[inline]
+    pub const fn is_shared(self) -> bool {
+        self.0 == Self::SHARED.0
+    }
+}
+
+/// Flat, immutable 4-byte tenant / product isolation key (`RouteKey -> ScopeId`, Spec §3.2–§3.3).
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub struct ScopeId(pub u32);
+
+impl ScopeId {
+    /// Default scope (`scope_id = 0`) used when `require_route_key = false` and no `RouteKey` is supplied.
+    pub const DEFAULT: Self = Self(0);
+    /// Built-in platform self-monitoring scope (`scope_id = 1`).
+    pub const PLATFORM: Self = Self(1);
+    /// First `ScopeId` dynamically allocatable by the control plane for user `RouteKey`s.
+    pub const FIRST_ALLOCATABLE: Self = Self(2);
+
+    #[inline]
+    pub const fn is_reserved(self) -> bool {
+        self.0 < Self::FIRST_ALLOCATABLE.0
+    }
+}
+
+/// Logical tablet identifier (`>= 1` for valid tablets).
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub struct TabletId(pub u64);
+
+impl TabletId {
+    pub const INVALID: Self = Self(0);
+
+    #[inline]
+    pub const fn is_valid(self) -> bool {
+        self.0 != 0
+    }
+}
+
+/// Physical / logical storage node identifier (`>= 1` for valid nodes).
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub struct NodeId(pub u64);
+
+impl NodeId {
+    pub const INVALID: Self = Self(0);
+
+    #[inline]
+    pub const fn is_valid(self) -> bool {
+        self.0 != 0
+    }
+}
+
+/// Monotonically increasing configuration/leadership term of a tablet (`>= 1` when active).
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub struct Epoch(pub u64);
+
+impl Epoch {
+    pub const ZERO: Self = Self(0);
+    pub const FIRST: Self = Self(1);
+
+    #[inline]
+    pub const fn is_nonzero(self) -> bool {
+        self.0 != 0
+    }
+
+    pub fn checked_next(self) -> Result<Self> {
+        self.0
+            .checked_add(1)
+            .map(Self)
+            .ok_or(ContractError::InvalidArgument("epoch u64 overflow"))
+    }
+}
+
+/// Per-tablet contiguous 1-based write sequence number across epochs.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub struct TabletSeq(pub u64);
+
+impl TabletSeq {
+    /// Empty prefix or non-data control/fence frame marker.
+    pub const ZERO: Self = Self(0);
+    /// First valid data sequence number of a tablet.
+    pub const FIRST: Self = Self(1);
+
+    pub fn checked_next(self) -> Result<Self> {
+        self.0
+            .checked_add(1)
+            .map(Self)
+            .ok_or(ContractError::InvalidArgument("tablet_seq u64 overflow"))
+    }
+}
+
+/// Deterministic 128-bit idempotency key for a per-tablet sub-batch (D6).
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub struct SubBatchId(pub u128);
+
+impl SubBatchId {
+    /// Derives `sub_batch_id = Trunc128(SHA256(PROTOCOL_DOMAIN || "sub-batch-id" || req_sha256 || scope_group || tablet_id))`.
+    pub fn derive(
+        request_sha256: &[u8; 32],
+        scope_group: ScopeGroupId,
+        tablet_id: TabletId,
+    ) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(PROTOCOL_DOMAIN);
+        hasher.update(b":sub-batch-id:");
+        hasher.update(request_sha256);
+        hasher.update(scope_group.0.to_le_bytes());
+        hasher.update(tablet_id.0.to_le_bytes());
+        let digest = hasher.finalize();
+        let mut raw = [0u8; 16];
+        raw.copy_from_slice(&digest[..16]);
+        Self(u128::from_le_bytes(raw))
+    }
+
+    #[inline]
+    pub const fn to_le_bytes(self) -> [u8; 16] {
+        self.0.to_le_bytes()
+    }
+
+    #[inline]
+    pub const fn from_le_bytes(bytes: [u8; 16]) -> Self {
+        Self(u128::from_le_bytes(bytes))
+    }
+}
+
+/// Logical slot within a 4,096-slot scope group (`0..4096`).
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub struct SlotId(pub u16);
+
+impl SlotId {
+    pub fn new(raw: u16) -> Result<Self> {
+        if raw >= SLOTS_PER_GROUP {
+            return Err(ContractError::InvalidArgument("slot_id must be < 4096"));
+        }
+        Ok(Self(raw))
+    }
+
+    #[inline]
+    pub const fn is_valid(self) -> bool {
+        self.0 < SLOTS_PER_GROUP
+    }
+
+    #[inline]
+    pub const fn macro_segment(self) -> u16 {
+        self.0 / SLOTS_PER_MACRO_SEGMENT
+    }
+}
+
+/// Non-empty contiguous inclusive slot interval `[start, end_inclusive]` owned by one tablet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SlotRange {
+    pub start: u16,
+    pub end_inclusive: u16,
+}
+
+impl SlotRange {
+    pub fn new(start: u16, end_inclusive: u16) -> Result<Self> {
+        if start > end_inclusive || end_inclusive >= SLOTS_PER_GROUP {
+            return Err(ContractError::InvalidArgument(
+                "slot_range requires start <= end_inclusive < 4096",
+            ));
+        }
+        Ok(Self {
+            start,
+            end_inclusive,
+        })
+    }
+
+    /// Full 4,096-slot range (`0..=4095`).
+    pub const ALL: Self = Self {
+        start: 0,
+        end_inclusive: MAX_SLOT_ID,
+    };
+
+    #[inline]
+    pub const fn contains(self, slot: SlotId) -> bool {
+        slot.0 >= self.start && slot.0 <= self.end_inclusive
+    }
+
+    #[inline]
+    pub const fn len(self) -> u16 {
+        self.end_inclusive - self.start + 1
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        false
+    }
+
+    #[inline]
+    pub const fn overlaps(self, other: Self) -> bool {
+        self.start <= other.end_inclusive && other.start <= self.end_inclusive
+    }
+
+    /// Midpoint split `[L, R] -> ([L, mid], [mid + 1, R])` reserved for S-stage dynamic tablet split (D5).
+    pub fn midpoint_split(self) -> Result<(Self, Self)> {
+        if self.len() < 2 {
+            return Err(ContractError::InvalidArgument(
+                "cannot split single-slot range",
+            ));
+        }
+        let mid = self.start + (self.end_inclusive - self.start) / 2;
+        Ok((
+            Self {
+                start: self.start,
+                end_inclusive: mid,
+            },
+            Self {
+                start: mid + 1,
+                end_inclusive: self.end_inclusive,
+            },
+        ))
+    }
+}
+
+/// Maximum valid 48-bit local series ID (`2^48 - 1`).
+pub const MAX_LOCAL_SERIES_ID: u64 = (1u64 << 48) - 1;
+
+/// Primary-allocated 64-bit series identifier `[slot:16][local:48]` (`local >= 1`, D2/D4).
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub struct SeriesId(pub u64);
+
+impl SeriesId {
+    pub const LOCAL_BITS: u32 = 48;
+    pub const LOCAL_MASK: u64 = MAX_LOCAL_SERIES_ID;
+    pub const MAX_LOCAL_ID: u64 = MAX_LOCAL_SERIES_ID;
+
+    /// Encodes `(slot, local)` into `[slot:16][local:48]`, rejecting `slot >= 4096` and `local == 0` or `> 2^48 - 1`.
+    pub fn encode(slot: SlotId, local: u64) -> Result<Self> {
+        if !slot.is_valid() {
+            return Err(ContractError::InvalidArgument(
+                "series_id slot must be < 4096",
+            ));
+        }
+        if local == 0 || local > Self::MAX_LOCAL_ID {
+            return Err(ContractError::InvalidSeriesId(
+                (u64::from(slot.0) << Self::LOCAL_BITS) | (local & Self::LOCAL_MASK),
+            ));
+        }
+        Ok(Self((u64::from(slot.0) << Self::LOCAL_BITS) | local))
+    }
+
+    /// Validates a raw 64-bit `SeriesId` (`slot < 4096` and `local != 0`).
+    pub fn try_from_raw(raw: u64) -> Result<Self> {
+        let slot_raw = (raw >> Self::LOCAL_BITS) as u16;
+        let local = raw & Self::LOCAL_MASK;
+        if slot_raw >= SLOTS_PER_GROUP || local == 0 {
+            return Err(ContractError::InvalidSeriesId(raw));
+        }
+        Ok(Self(raw))
+    }
+
+    #[inline]
+    pub const fn slot(self) -> SlotId {
+        SlotId((self.0 >> Self::LOCAL_BITS) as u16)
+    }
+
+    #[inline]
+    pub const fn local(self) -> u64 {
+        self.0 & Self::LOCAL_MASK
+    }
+
+    /// Validates both structural validity (`local >= 1`, `slot < 4096`) and membership in `expected`.
+    pub fn validate_in_range(self, expected: SlotRange) -> Result<()> {
+        let checked = Self::try_from_raw(self.0)?;
+        let slot = checked.slot();
+        if !expected.contains(slot) {
+            return Err(ContractError::SlotOutOfRange { slot, expected });
+        }
+        Ok(())
+    }
+}
+
+/// Fixed read watermark for `visibility <= committed_seq` (Contract Item 2, D2 rule 5, Invariant 8).
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub struct ReadWatermark {
+    pub epoch: Epoch,
+    pub committed_seq: TabletSeq,
+}
+
+impl ReadWatermark {
+    #[inline]
+    pub const fn new(epoch: Epoch, committed_seq: TabletSeq) -> Self {
+        Self {
+            epoch,
+            committed_seq,
+        }
+    }
+}
+
+/// Total-order conflict-resolution version `(epoch, tablet_seq, ordinal)` replacing local WAL `lsn` (D2 rule 7, M3).
+///
+/// Derived `Ord` compares `(epoch, tablet_seq, ordinal)` lexicographically so Last-Write-Wins on
+/// identical `(SeriesId, timestamp_ms)` produces bit-identical winners across independently compacted replicas.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub struct OriginSeq {
+    pub epoch: u64,
+    pub tablet_seq: u64,
+    pub ordinal: u32,
+}
+
+impl OriginSeq {
+    pub const ZERO: Self = Self {
+        epoch: 0,
+        tablet_seq: 0,
+        ordinal: 0,
+    };
+
+    #[inline]
+    pub const fn new(epoch: Epoch, tablet_seq: TabletSeq, ordinal: u32) -> Self {
+        Self {
+            epoch: epoch.0,
+            tablet_seq: tablet_seq.0,
+            ordinal,
+        }
+    }
+
+    /// Returns `true` iff this record is within `watermark` (`tablet_seq <= committed_seq` AND `epoch <= watermark.epoch`).
+    ///
+    /// Component-wise checking prevents an entry from an older epoch with a higher `tablet_seq`
+    /// from ever passing a lexicographic comparison against a newer epoch watermark with a lower `committed_seq`.
+    #[inline]
+    pub const fn is_visible_at(self, watermark: ReadWatermark) -> bool {
+        self.tablet_seq <= watermark.committed_seq.0 && self.epoch <= watermark.epoch.0
+    }
+}
+
+/// Deterministic slot mapping for a dedicated scope group: `hash(scope_id, canonical_labels) mod 4096` (D4).
+pub fn route_dedicated_slot(scope_id: ScopeId, canonical_label_bytes: &[u8]) -> SlotId {
+    let mut buf = Vec::with_capacity(4 + canonical_label_bytes.len());
+    buf.extend_from_slice(&scope_id.0.to_le_bytes());
+    buf.extend_from_slice(canonical_label_bytes);
+    let h = xxh3_128(&buf);
+    SlotId((h % u128::from(SLOTS_PER_GROUP)) as u16)
+}
+
+/// Deterministic `k`-of-`M` macro-segment subset selection for `shared` Shuffle Sharding (D4).
+pub fn select_shared_macro_subset(scope_id: ScopeId, macro_count: u16, k: u16) -> Result<Vec<u16>> {
+    if macro_count == 0 || k == 0 || k > macro_count {
+        return Err(ContractError::InvalidArgument(
+            "shuffle sharding requires 1 <= k <= macro_count",
+        ));
+    }
+    // Partial Fisher-Yates using deterministic per-step xxh3_64 seeds keyed by `scope_id`.
+    let mut pool: Vec<u16> = (0..macro_count).collect();
+    let k_usize = usize::from(k);
+    let total = usize::from(macro_count);
+    let scope_bytes = scope_id.0.to_le_bytes();
+    for i in 0..k_usize {
+        let seed = 0x4857_5348_5546_0000u64 ^ (i as u64);
+        let h = xxh3_64_with_seed(&scope_bytes, seed);
+        let pick = i + (h as usize % (total - i));
+        pool.swap(i, pick);
+    }
+    pool.truncate(k_usize);
+    pool.sort_unstable();
+    Ok(pool)
+}
+
+/// Routes `(scope_id, canonical_label_bytes)` into a contiguous macro-segment slot in `shared` group (D4).
+pub fn route_shared_slot(
+    scope_id: ScopeId,
+    canonical_label_bytes: &[u8],
+    macro_subset: &[u16],
+    slots_per_macro: u16,
+) -> Result<SlotId> {
+    if macro_subset.is_empty() || slots_per_macro == 0 {
+        return Err(ContractError::InvalidArgument(
+            "macro_subset and slots_per_macro must be non-empty",
+        ));
+    }
+    let mut buf = Vec::with_capacity(4 + canonical_label_bytes.len());
+    buf.extend_from_slice(&scope_id.0.to_le_bytes());
+    buf.extend_from_slice(canonical_label_bytes);
+    let h1 = xxh3_64_with_seed(&buf, 0x4857_4d41_4352_4f31);
+    let h2 = xxh3_64_with_seed(&buf, 0x4857_534c_4f54_3032);
+    let macro_id = macro_subset[(h1 as usize) % macro_subset.len()];
+    let offset = (h2 % u64::from(slots_per_macro)) as u16;
+    let raw_slot = macro_id
+        .checked_mul(slots_per_macro)
+        .and_then(|base| base.checked_add(offset))
+        .ok_or(ContractError::InvalidArgument("computed slot overflow"))?;
+    SlotId::new(raw_slot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_id_reserved_constants_align_with_spec() {
+        assert_eq!(ScopeId::DEFAULT, ScopeId(0));
+        assert_eq!(ScopeId::PLATFORM, ScopeId(1));
+        assert_eq!(ScopeId::FIRST_ALLOCATABLE, ScopeId(2));
+        assert!(ScopeId::DEFAULT.is_reserved());
+        assert!(ScopeId::PLATFORM.is_reserved());
+        assert!(!ScopeId::FIRST_ALLOCATABLE.is_reserved());
+    }
+
+    #[test]
+    fn series_id_layout_roundtrip_and_zero_local_rejection() {
+        let range = SlotRange::new(128, 255).expect("valid range");
+        let sid = SeriesId::encode(SlotId(200), 0x1234_5678_9abc).expect("valid series_id");
+        assert_eq!(sid.slot(), SlotId(200));
+        assert_eq!(sid.local(), 0x1234_5678_9abc);
+        assert!(sid.validate_in_range(range).is_ok());
+
+        let max_sid = SeriesId::encode(SlotId(4095), SeriesId::MAX_LOCAL_ID).expect("max valid");
+        assert_eq!(max_sid.slot(), SlotId(4095));
+        assert_eq!(max_sid.local(), SeriesId::MAX_LOCAL_ID);
+
+        // local == 0 must fail
+        assert_eq!(
+            SeriesId::encode(SlotId(200), 0),
+            Err(ContractError::InvalidSeriesId(200u64 << 48))
+        );
+        assert!(SeriesId::try_from_raw(0).is_err());
+
+        // local > 48 bits must fail
+        assert!(SeriesId::encode(SlotId(1), SeriesId::MAX_LOCAL_ID + 1).is_err());
+
+        // slot >= 4096 must fail
+        let bad_slot_raw = (4096u64 << 48) | 1;
+        assert_eq!(
+            SeriesId::try_from_raw(bad_slot_raw),
+            Err(ContractError::InvalidSeriesId(bad_slot_raw))
+        );
+
+        // outside tablet slot range must fail with SlotOutOfRange
+        let other = SeriesId::encode(SlotId(127), 1).expect("valid sid");
+        assert_eq!(
+            other.validate_in_range(range),
+            Err(ContractError::SlotOutOfRange {
+                slot: SlotId(127),
+                expected: range,
+            })
+        );
+    }
+
+    #[test]
+    fn origin_seq_total_order_and_watermark_visibility() {
+        let a = OriginSeq::new(Epoch(1), TabletSeq(10), 0);
+        let b = OriginSeq::new(Epoch(1), TabletSeq(10), 1);
+        let c = OriginSeq::new(Epoch(1), TabletSeq(11), 0);
+        let d = OriginSeq::new(Epoch(2), TabletSeq(1), 0);
+        assert!(a < b && b < c && c < d);
+
+        let wm = ReadWatermark::new(Epoch(2), TabletSeq(10));
+        assert!(a.is_visible_at(wm));
+        assert!(b.is_visible_at(wm));
+        // Critical cross-epoch safety: epoch 1 < 2, but tablet_seq 11 > committed_seq 10 => NOT visible!
+        assert!(!c.is_visible_at(wm));
+
+        let wm_e1 = ReadWatermark::new(Epoch(1), TabletSeq(10));
+        assert!(!d.is_visible_at(wm_e1));
+    }
+
+    #[test]
+    fn macro_shuffle_sharding_stays_within_assigned_contiguous_macros() {
+        let subset = select_shared_macro_subset(ScopeId(42), 32, 4).expect("subset");
+        assert_eq!(subset.len(), 4);
+        assert!(subset.windows(2).all(|w| w[0] < w[1]));
+
+        for idx in 0..256u32 {
+            let mut label_bytes = b"__name__\xffcpu_usage\xffhost\xff".to_vec();
+            label_bytes.extend_from_slice(format!("node-{idx}").as_bytes());
+            label_bytes.push(0xff);
+            let slot = route_shared_slot(ScopeId(42), &label_bytes, &subset, 128).expect("slot");
+            assert!(slot.is_valid());
+            assert!(subset.contains(&slot.macro_segment()));
+        }
+    }
+
+    #[test]
+    fn slot_range_midpoint_split_covers_exact_union() {
+        let r = SlotRange::new(128, 255).expect("range");
+        let (left, right) = r.midpoint_split().expect("split");
+        assert_eq!(
+            left,
+            SlotRange {
+                start: 128,
+                end_inclusive: 191
+            }
+        );
+        assert_eq!(
+            right,
+            SlotRange {
+                start: 192,
+                end_inclusive: 255
+            }
+        );
+        assert!(!left.overlaps(right));
+        assert_eq!(left.len() + right.len(), r.len());
+    }
+}

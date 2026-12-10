@@ -1,0 +1,19 @@
+{
+  "duration_s": 0.601,
+  "exit": 0,
+  "ledger_readback": null,
+  "matched_excerpt": null,
+  "named_result": "ok",
+  "outcome": "green",
+  "panic_at_expected_assertion": false,
+  "ran_one": true,
+  "rebuilt_expected": null,
+  "safe_lines": [
+    "running 1 test(s)",
+    "test planned_move_has_no_success_receipt_during_election_silence ... ok"
+  ],
+  "stream_bytes": 190864,
+  "stream_sha256": "bdbe54b7523cf53f071034adff2a7328bb9f134736de3fb751beabc2385644f5",
+  "target": "p0b_probes",
+  "test": "planned_move_has_no_success_receipt_during_election_silence"
+}

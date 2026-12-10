@@ -1,0 +1,38 @@
+{
+  "acked_samples": 4,
+  "attempted_samples": 4,
+  "criterion": "G6-3",
+  "effective_ops": {
+    "compact": 1,
+    "crash_failover": 1,
+    "reboot_backfill": 1,
+    "write": 4
+  },
+  "elapsed_seconds": 0.024725625,
+  "failures": [
+    {
+      "failure": "invariant violation at step 7 (reboot_backfill): Inv8CommittedOnlyVisibility: NodeId(3) TabletId(2) in role RetainedSource exposed 1 series on public ReadView",
+      "seed": 182
+    }
+  ],
+  "gate": "M1-G6",
+  "harness_errors": 0,
+  "invariant_violations": 1,
+  "max_disk_bytes": 3587,
+  "max_disk_inodes": 14,
+  "noop_ops": {
+    "compact": 1
+  },
+  "ops": {
+    "compact": 2,
+    "crash_failover": 1,
+    "reboot_backfill": 1,
+    "write": 4
+  },
+  "passed": false,
+  "profile": "v1",
+  "rejected_ops": {},
+  "seed_start": 182,
+  "seeds": 1,
+  "steps_per_seed": 20
+}

@@ -1,0 +1,458 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::*;
+use crate::compaction::{l0_part_filename, l1_part_filename};
+use crate::l0_part::write_l0_part_file;
+use crate::l1_part::{write_l1_part_file, L1PartBuildParams};
+use crate::manifest::{
+    is_catalog_file_name, publish_manifest_v2, read_manifest_generation, CatalogEdit,
+    CatalogPublication, CatalogRoot,
+};
+use hourwing_faultfs::{write_all_at, Action, CrashFs, FaultFs, Op, PathMatch, RealFs, Rule};
+use hourwing_tablet_contract::engine::TimedSample;
+use hourwing_tablet_contract::ids::{OriginSeq, SeriesId};
+use hourwing_tablet_contract::{CanonicalLabel, SampleValue};
+
+const TABLET: TabletId = TabletId(1);
+
+fn snapshot(generation: u64) -> NodeManifestSnapshot {
+    let slots = SlotRange::new(0, 127).expect("slots");
+    let mut snapshot = NodeManifestSnapshot::empty();
+    snapshot.manifest_seq = generation;
+    snapshot.manifest_node_lsn = generation * 10;
+    snapshot.tablets.push(TabletManifestEntry {
+        scope_group: ScopeGroupId::SHARED,
+        fence: TabletFenceState::new(TABLET, slots, Epoch(1), TabletRole::Primary).expect("fence"),
+        coverage: CoverageManifest::new_full(ScopeGroupId::SHARED, TABLET, slots, Epoch(1)),
+        series_defs: Vec::new(),
+        retry_ledger_entries: Vec::new(),
+        l0_parts: Vec::new(),
+        l1_parts: Vec::new(),
+    });
+    snapshot
+}
+
+fn def(slot: u16, local: u64, seq: u64) -> SeriesDef {
+    SeriesDef::new(
+        ScopeId(1),
+        SeriesId::encode(SlotId(slot), local).expect("series ID"),
+        vec![CanonicalLabel::new("__name__", format!("metric_{slot}_{local}")).expect("label")],
+        OriginSeq::new(Epoch(1), TabletSeq(seq), 0),
+    )
+    .expect("definition")
+}
+
+fn directory() -> (CrashFs, &'static Path) {
+    let fs = CrashFs::new();
+    let dir = Path::new("/pool");
+    fs.mkdir(dir).expect("mkdir");
+    fs.sync_dir(Path::new("/")).expect("sync parent");
+    (fs, dir)
+}
+
+fn definitions(fs: &impl Fs, dir: &Path, root: &CatalogRoot) -> Vec<SeriesDef> {
+    let mut definitions = Vec::new();
+    root.visit_tablet_defs(fs, dir, TABLET, |def| {
+        definitions.push(def);
+        Ok(())
+    })
+    .expect("read definitions");
+    definitions
+}
+
+fn live(fs: &impl Fs, dir: &Path, root: &CatalogRoot) -> BTreeSet<PathBuf> {
+    let mut paths = BTreeSet::new();
+    root.visit_live_files(fs, dir, |path| {
+        assert!(is_catalog_file_name(
+            path.file_name().expect("name").to_str().expect("UTF-8")
+        ));
+        assert!(paths.insert(path.to_owned()));
+        Ok(())
+    })
+    .expect("visit live files");
+    paths
+}
+
+#[test]
+fn v1_migration_reuses_packs_and_retires_only_unreferenced_packs() {
+    let (fs, dir) = directory();
+    let original = [def(0, 1, 10), def(1, 1, 10)];
+    let mut v1 = snapshot(1);
+    v1.tablets[0].series_defs = original.to_vec();
+    publish_manifest_ordered(&fs, dir, &v1, &[], &[], 1).expect("publish v1");
+    let legacy = read_manifest_generation(&fs, dir)
+        .expect("read v1")
+        .expect("v1");
+    assert!(legacy.catalog.is_none());
+    assert_eq!(legacy.snapshot, v1);
+
+    let first: CatalogPublication = publish_manifest_v2(
+        &fs,
+        dir,
+        &snapshot(2),
+        None,
+        [(
+            TABLET,
+            CatalogEdit::Replace(Box::new(original.iter().cloned())),
+        )],
+        &[],
+        1,
+    )
+    .expect("migrate");
+    let before = first.catalog;
+    // Two slots and their index paths share a single immutable data pack.
+    assert_eq!(live(&fs, dir, &before).len(), 2);
+    assert_eq!(definitions(&fs, dir, &before), original);
+
+    let same = publish_manifest_v2(&fs, dir, &snapshot(3), Some(&before), [], &[], 1)
+        .expect("publish sample-only state");
+    assert_eq!(same.catalog.roots, before.roots);
+    assert_eq!(same.retired_packs, [before.metadata.pack]);
+
+    let changed = [def(0, 1, 2), def(0, 256, 30)];
+    let second = publish_manifest_v2(
+        &fs,
+        dir,
+        &snapshot(4),
+        Some(&same.catalog),
+        [(
+            TABLET,
+            CatalogEdit::Upsert(Box::new(changed.iter().cloned())),
+        )],
+        &[],
+        1,
+    )
+    .expect("incremental upsert");
+    assert_eq!(second.retired_packs, [same.catalog.metadata.pack]);
+    second
+        .visit_obsolete_catalog_files(&fs, dir, |path| {
+            fs.unlink(path).expect("remove retired metadata pack");
+            Ok(())
+        })
+        .expect("retired files");
+    fs.sync_dir(dir).expect("sync cleanup");
+    let opened = read_manifest_generation(&fs, dir)
+        .expect("read v2")
+        .expect("v2");
+    assert_eq!(opened.snapshot, snapshot(4));
+    let reopened = opened.catalog.expect("catalog");
+    assert_eq!(
+        definitions(&fs, dir, &reopened),
+        [changed[0].clone(), changed[1].clone(), original[1].clone()]
+    );
+    assert_eq!(live(&fs, dir, &reopened).len(), 3);
+
+    let replacement = [def(2, 1, 5)];
+    let replaced = publish_manifest_v2(
+        &fs,
+        dir,
+        &snapshot(5),
+        Some(&reopened),
+        [(
+            TABLET,
+            CatalogEdit::Replace(Box::new(replacement.iter().cloned())),
+        )],
+        &[],
+        1,
+    )
+    .expect("replace tablet");
+    assert_eq!(replaced.retired_packs.len(), 3);
+    assert_eq!(definitions(&fs, dir, &replaced.catalog), replacement);
+
+    let mut empty = snapshot(6);
+    empty.tablets.clear();
+    let removed = publish_manifest_v2(
+        &fs,
+        dir,
+        &empty,
+        Some(&replaced.catalog),
+        [(TABLET, CatalogEdit::Remove)],
+        &[],
+        1,
+    )
+    .expect("remove tablet");
+    assert_eq!(removed.retired_packs.len(), 2);
+    let opened = read_manifest_generation(&fs, dir)
+        .expect("reopen removal")
+        .expect("root");
+    assert_eq!(opened.snapshot, empty);
+    assert_eq!(live(&fs, dir, &opened.catalog.expect("catalog")).len(), 1);
+}
+
+#[test]
+fn crash_images_select_complete_old_or_new_generation() {
+    let (fs, dir) = directory();
+    let old = [def(0, 1, 1)];
+    let new = [def(1, 1, 2)];
+    let first = publish_manifest_v2(
+        &fs,
+        dir,
+        &snapshot(1),
+        None,
+        [(TABLET, CatalogEdit::Replace(Box::new(old.iter().cloned())))],
+        &[],
+        1,
+    )
+    .expect("first generation");
+    fs.start_recording(128).expect("record publication");
+    publish_manifest_v2(
+        &fs,
+        dir,
+        &snapshot(2),
+        Some(&first.catalog),
+        [(TABLET, CatalogEdit::Upsert(Box::new(new.iter().cloned())))],
+        &[],
+        1,
+    )
+    .expect("second generation");
+    let mut observed = BTreeSet::new();
+    for step in fs.steps() {
+        for state in step.namespace_images(128).expect("namespace boundaries") {
+            let fresh = state.recover();
+            let opened = read_manifest_generation(&fresh, dir)
+                .expect("crash reopen")
+                .expect("root");
+            let root = opened.catalog.expect("catalog");
+            let defs = definitions(&fresh, dir, &root);
+            observed.insert(opened.snapshot.manifest_seq);
+            let expected = match opened.snapshot.manifest_seq {
+                1 => old.to_vec(),
+                2 => [old[0].clone(), new[0].clone()].to_vec(),
+                generation => panic!("unexpected generation {generation}"),
+            };
+            assert_eq!(defs, expected);
+            assert_eq!(
+                opened.snapshot.manifest_node_lsn,
+                opened.snapshot.manifest_seq * 10
+            );
+            live(&fresh, dir, &root);
+        }
+    }
+    assert_eq!(observed, BTreeSet::from([1, 2]));
+}
+
+#[test]
+fn failed_pack_sync_leaves_the_previous_root_and_offers_no_reclaim_receipt() {
+    let (fs, dir) = directory();
+    let base = [def(0, 1, 1)];
+    let first = publish_manifest_v2(
+        &fs,
+        dir,
+        &snapshot(1),
+        None,
+        [(TABLET, CatalogEdit::Replace(Box::new(base.iter().cloned())))],
+        &[],
+        1,
+    )
+    .expect("first generation");
+    let fault = FaultFs::new(
+        fs.clone(),
+        1,
+        vec![Rule::once(
+            Op::SyncAll,
+            PathMatch::Exact(dir.join("catalog-0000000000000002-0000000000000001.hwc")),
+            Action::SyncFailure,
+        )],
+    )
+    .expect("inject pack sync failure");
+    let added = [def(1, 1, 2)];
+    assert!(publish_manifest_v2(
+        &fault,
+        dir,
+        &snapshot(2),
+        Some(&first.catalog),
+        [(TABLET, CatalogEdit::Upsert(Box::new(added.iter().cloned())))],
+        &[],
+        1,
+    )
+    .is_err());
+
+    let recovered = fs.crash_image().recover();
+    let opened = read_manifest_generation(&recovered, dir)
+        .expect("reopen after sync failure")
+        .expect("old root");
+    assert_eq!(opened.snapshot, snapshot(1));
+    assert_eq!(
+        definitions(&recovered, dir, &opened.catalog.expect("old catalog")),
+        base
+    );
+}
+
+#[test]
+fn an_immutable_pack_is_synced_once_for_many_objects() {
+    // CrashFs deliberately limits pending write fragments between syncs. Use
+    // the real file backend to exercise a pack larger than that model limit.
+    let tmp = tempfile::tempdir().expect("pack directory");
+    let dir = tmp.path();
+    // A second sync on the same packed file would fail this publication.
+    let fault = FaultFs::new(
+        RealFs::default(),
+        1,
+        vec![Rule {
+            op: Op::SyncAll,
+            path: PathMatch::Exact(dir.join("catalog-0000000000000001-0000000000000001.hwc")),
+            action: Action::SyncFailure,
+            nth: Some(2),
+            one_in: 1,
+        }],
+    )
+    .expect("reject second pack sync");
+    let defs: Vec<_> = (0..40).map(|slot| def(slot, 1, 1)).collect();
+    let published = publish_manifest_v2(
+        &fault,
+        dir,
+        &snapshot(1),
+        None,
+        [(TABLET, CatalogEdit::Replace(Box::new(defs.iter().cloned())))],
+        &[],
+        1,
+    )
+    .expect("publish with one data pack sync");
+    assert_eq!(published.catalog.packs.len(), 2);
+    let pack = published.catalog.roots[&TABLET].pack;
+    assert!(published.catalog.packs[&pack].count > defs.len() as u64);
+    assert_eq!(definitions(&fault, dir, &published.catalog), defs);
+}
+
+#[test]
+fn part_references_restore_verified_metadata() {
+    let (fs, dir) = directory();
+    let row = TimedSample {
+        series_id: def(0, 1, 1).series_id,
+        timestamp_ms: 6000,
+        start_timestamp_ms: 0,
+        value: SampleValue::Float(4.0),
+        origin: OriginSeq::new(Epoch(1), TabletSeq(1), 0),
+    };
+    let l0_path = dir.join(l0_part_filename(1));
+    let l1_path = dir.join(l1_part_filename(2));
+    let scope = ScopeId(1);
+    let l0 = write_l0_part_file(
+        &fs,
+        &l0_path,
+        1,
+        TABLET,
+        BTreeMap::from([(scope, vec![row.clone()])]),
+        1,
+    )
+    .expect("write L0 part");
+    let l1 = write_l1_part_file(
+        &fs,
+        &l1_path,
+        L1PartBuildParams {
+            part_id: 2,
+            level: 1,
+            tablet_id: TABLET,
+            scope_id: scope,
+            hash_shard: (0, 0),
+            zstd_level: 1,
+        },
+        vec![row.clone()],
+    )
+    .expect("write L1 part");
+    let mut snapshot = snapshot(1);
+    snapshot.next_part_id = 3;
+    snapshot.tablets[0].l0_parts.push(l0);
+    snapshot.tablets[0].l1_parts.push(l1);
+    publish_manifest_v2(
+        &fs,
+        dir,
+        &snapshot,
+        None,
+        [(TABLET, CatalogEdit::Replace(Box::new(std::iter::empty())))],
+        &[l0_path, l1_path.clone()],
+        1,
+    )
+    .expect("publish references");
+    assert_eq!(
+        read_manifest_generation(&fs, dir)
+            .expect("recover")
+            .expect("root")
+            .snapshot,
+        snapshot
+    );
+    fs.unlink(&l1_path).expect("remove referenced L1");
+    assert!(read_manifest_generation(&fs, dir).is_err());
+    write_l1_part_file(
+        &fs,
+        &l1_path,
+        L1PartBuildParams {
+            part_id: 2,
+            level: 1,
+            tablet_id: TABLET,
+            scope_id: ScopeId(2),
+            hash_shard: (0, 0),
+            zstd_level: 1,
+        },
+        vec![row],
+    )
+    .expect("substitute valid part with different scope ownership");
+    assert!(matches!(
+        read_manifest_generation(&fs, dir),
+        Err(ContractError::CorruptFormat(
+            "V2 L1 part reference mismatch"
+        ))
+    ));
+}
+
+#[test]
+fn packed_definition_frames_cross_the_v1_raw_limit_and_check_crc() {
+    let tmp = tempfile::tempdir().expect("temp directory");
+    let fs = RealFs::default();
+    let dir = tmp.path();
+    let definitions: Vec<_> = (1..=257)
+        .map(|local| {
+            let mut series = def(0, local, 1);
+            series.canonical_labels[0].value = "a".repeat(260 * 1024);
+            series
+        })
+        .collect();
+    assert!(
+        definitions.len() * definitions[0].canonical_labels[0].value.len()
+            > MAX_DECOMPRESSED_META_BYTES
+    );
+    let publication = publish_manifest_v2(
+        &fs,
+        dir,
+        &snapshot(1),
+        None,
+        [(
+            TABLET,
+            CatalogEdit::Replace(Box::new(definitions.iter().cloned())),
+        )],
+        &[],
+        1,
+    )
+    .expect("publish more than 64 MiB of raw definitions");
+    let opened = read_manifest_generation(&fs, dir)
+        .expect("reopen")
+        .expect("root");
+    let root = opened.catalog.expect("catalog");
+    let mut iter = definitions.iter();
+    root.visit_tablet_defs(&fs, dir, TABLET, |d| {
+        assert_eq!(Some(&d), iter.next());
+        Ok(())
+    })
+    .expect("stream large catalog");
+    assert!(iter.next().is_none());
+
+    // The first object in the data pack is the first leaf. Corrupt the first
+    // length-prefixed frame's compressed payload without changing pack length.
+    let pack = publication.catalog.roots[&TABLET].pack;
+    let file = fs
+        .open(&dir.join(pack.filename()), Open::RW)
+        .expect("open pack");
+    let body = 53 + 4 + 4;
+    let mut byte = [0; 1];
+    read_exact_at(&file, &mut byte, body).expect("read frame");
+    byte[0] ^= 1;
+    write_all_at(&file, &byte, body).expect("damage payload");
+    assert!(root
+        .visit_tablet_defs(&fs, dir, TABLET, |_| Ok(()))
+        .is_err());
+    file.set_len(body).expect("truncate a referenced pack");
+    assert!(matches!(
+        read_manifest_generation(&fs, dir),
+        Err(ContractError::CorruptFormat("catalog pack length mismatch"))
+    ));
+}

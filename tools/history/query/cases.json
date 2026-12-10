@@ -1,0 +1,351 @@
+[
+  {
+    "id": "CP-1",
+    "property": "合法模式 \\Qabc\\E? 命中 ab 并排除 abcabc；仅拒绝该模式。",
+    "target": "generational_head_and_postings",
+    "test": "p1_quoted_optional_suffix",
+    "test_file": "crates/hourwing-engine/tests/generational_head_and_postings.rs",
+    "source": "crates/hourwing-engine/src/chunked_postings.rs",
+    "before": "let translated = translate_prometheus_escapes(pat_str);",
+    "after": "if pattern == br\"\\Qabc\\E?\" {\n            return Err(Error::invalid(\"P1 valid selector\"));\n        }\n        let translated = translate_prometheus_escapes(pat_str);",
+    "anchor": ".expect(\"valid selector\")",
+    "reason": [
+      "valid selector: Invalid(\"P1 valid selector\")"
+    ],
+    "fixture": "fixtures/p1_quoted_optional_suffix.rs",
+    "commit": "f0e5a21",
+    "historical_test": "engine/crates/hourwing-engine/tests/generational_head_and_postings.rs#cp1_cp2_cp3_regex_edge_cases_match_oracle_in_hot_and_sealed_windows",
+    "evidence": "docs/evidence/2026-12-01-track2-head-postings-acceptance.md §2"
+  },
+  {
+    "id": "CP-2",
+    "property": "合法模式 svc-[1[2]] 命中 svc-2 并排除 svc-3；仅拒绝该模式。",
+    "target": "generational_head_and_postings",
+    "test": "p1_nested_digit_class",
+    "test_file": "crates/hourwing-engine/tests/generational_head_and_postings.rs",
+    "source": "crates/hourwing-engine/src/chunked_postings.rs",
+    "before": "let translated = translate_prometheus_escapes(pat_str);",
+    "after": "if pattern == br\"svc-[1[2]]\" {\n            return Err(Error::invalid(\"P1 valid selector\"));\n        }\n        let translated = translate_prometheus_escapes(pat_str);",
+    "anchor": ".expect(\"valid selector\")",
+    "reason": [
+      "valid selector: Invalid(\"P1 valid selector\")"
+    ],
+    "fixture": "fixtures/p1_nested_digit_class.rs",
+    "commit": "f0e5a21",
+    "historical_test": "engine/crates/hourwing-engine/tests/generational_head_and_postings.rs#cp1_cp2_cp3_regex_edge_cases_match_oracle_in_hot_and_sealed_windows",
+    "evidence": "docs/evidence/2026-12-01-track2-head-postings-acceptance.md §2"
+  },
+  {
+    "id": "CP-3",
+    "property": "由真实 matcher 构造计划，八进制模式命中 svc-a 并排除 svc-141；只拒绝这个合法的已编译 matcher。",
+    "target": "generational_head_and_postings",
+    "test": "p1_octal_literal",
+    "test_file": "crates/hourwing-engine/tests/generational_head_and_postings.rs",
+    "source": "crates/hourwing-engine/src/chunked_postings.rs",
+    "before": "let backend = CompiledRegexBackend::MatcherRef(matcher.clone());",
+    "after": "if pat_str == r\"svc-\\141\" { return Err(Error::invalid(\"P1 valid octal matcher\")); }\n                let backend = CompiledRegexBackend::MatcherRef(matcher.clone());",
+    "anchor": ".expect(\"valid octal matcher\")",
+    "reason": [
+      "valid octal matcher: Invalid(\"P1 valid octal matcher\")"
+    ],
+    "fixture": "fixtures/p1_octal_literal.rs",
+    "commit": "f0e5a21",
+    "historical_test": "engine/crates/hourwing-engine/tests/generational_head_and_postings.rs#cp1_cp2_cp3_regex_edge_cases_match_oracle_in_hot_and_sealed_windows",
+    "evidence": "docs/evidence/2026-12-01-track2-head-postings-acceptance.md §2"
+  },
+  {
+    "id": "CP-4",
+    "property": "取历史测试的双线程屏障段，只做一次重封存；从打开的句柄完成读取后只在结果中少返回一个 ID。",
+    "target": "generational_head_and_postings",
+    "test": "p1_pinned_reader_survives_one_reseal",
+    "test_file": "crates/hourwing-engine/tests/generational_head_and_postings.rs",
+    "source": "crates/hourwing-engine/src/chunked_postings.rs",
+    "before": "(None, Some(entry)) => select_from_sealed_segment(\n                &*entry.file,\n                entry.meta,\n                &entry.dirs,\n                &self.cache,\n                matchers,\n            ),",
+    "after": "(None, Some(entry)) => select_from_sealed_segment(\n                &*entry.file,\n                entry.meta,\n                &entry.dirs,\n                &self.cache,\n                matchers,\n            ).map(|(mut ids, stats)| { ids.pop(); (ids, stats) }),",
+    "anchor": "assert_eq!(got_unlinked_snap, gen1_expected);",
+    "reason": [
+      "assertion `left == right` failed",
+      "SeriesId("
+    ],
+    "fixture": "fixtures/p1_pinned_reader_survives_one_reseal.rs",
+    "commit": "f0e5a21",
+    "historical_test": "engine/crates/hourwing-engine/tests/generational_head_and_postings.rs#cp4_concurrent_select_and_reseal_unlink_never_races_with_enoent",
+    "evidence": "docs/evidence/2026-12-01-track2-head-postings-acceptance.md §2"
+  },
+  {
+    "id": "PD-DEF-1",
+    "property": "单组、单步合法 Count 消息往返；在等号处错拒。只验证合法边界，分配保护与坏包回滚另属历史证据。",
+    "target": "pushdown_differential",
+    "test": "p1_count_wire_accepts_one_ordered_step",
+    "test_file": "crates/hourwing-promql/tests/pushdown_differential.rs",
+    "source": "crates/hourwing-promql/src/pushdown/codec.rs",
+    "before": "if step_len == 0 || (step_len as u64) > u64::from(effective_steps) {",
+    "after": "if step_len == 0 || (step_len as u64) > u64::from(effective_steps) || (step_len == 1 && effective_steps == 1) {",
+    "anchor": ".expect(\"legal final step\")",
+    "reason": [
+      "legal final step: Codec(\"invalid group step count 1 for effective_steps 1\")"
+    ],
+    "fixture": "fixtures/p1_count_wire_accepts_one_ordered_step.rs",
+    "commit": "f0e5a21",
+    "historical_test": "engine/crates/hourwing-promql/tests/pushdown_differential.rs#pd_def_1_wire_validation_panic_immunity_and_budget_rollback",
+    "evidence": "docs/evidence/2026-12-01-track2-promql-pushdown-acceptance.md §2"
+  },
+  {
+    "id": "PD-DEF-2",
+    "property": "两个合法有限直方图，均值仍为 1e308；仅把安全均值回退分支输出的 sum 减半。",
+    "target": "pushdown_differential",
+    "test": "p1_two_finite_histograms_average",
+    "test_file": "crates/hourwing-promql/tests/pushdown_differential.rs",
+    "source": "crates/hourwing-promql/src/pushdown/accum.rs",
+    "before": "                    m.sum + m.sum_c,\n                    pos_map,",
+    "after": "                    (m.sum + m.sum_c) * 0.5,\n                    pos_map,",
+    "anchor": "assert_eq!(hist.sum, 1e308);",
+    "reason": [
+      "left: 5e307",
+      "right: 1e308"
+    ],
+    "fixture": "fixtures/p1_two_finite_histograms_average.rs",
+    "commit": "f0e5a21",
+    "historical_test": "engine/crates/hourwing-promql/tests/pushdown_differential.rs#pd_def_2_native_histogram_avg_finite_overflow_matches_evaluator",
+    "evidence": "docs/evidence/2026-12-01-track2-promql-pushdown-acceptance.md §2"
+  },
+  {
+    "id": "PD-DEF-3",
+    "property": "TopK/BottomK 只用真实注册的标签；错拒已解析的 pod-a 值。",
+    "target": "pushdown_differential",
+    "test": "p1_rank_accepts_interned_pod_label",
+    "test_file": "crates/hourwing-promql/tests/pushdown_differential.rs",
+    "source": "crates/hourwing-promql/src/pushdown/accum.rs",
+    "before": "            if v_str.is_empty() {",
+    "after": "            if v_str == \"pod-a\" { return Err(PushdownError::InvalidSymbol(lv)); }\n            if v_str.is_empty() {",
+    "anchor": ".expect(\"registered rank labels\")",
+    "reason": [
+      "registered rank labels:",
+      "unresolved tablet symbol id"
+    ],
+    "fixture": "fixtures/p1_rank_accepts_interned_pod_label.rs",
+    "commit": "f0e5a21",
+    "historical_test": "engine/crates/hourwing-promql/tests/pushdown_differential.rs#pd_def_3_topk_and_bottomk_reject_unresolved_symbol_ids",
+    "evidence": "docs/evidence/2026-12-01-track2-promql-pushdown-acceptance.md §2"
+  },
+  {
+    "id": "quantile-bytes",
+    "property": "进程内请求 instant 和 range，响应保留标签名原始字节；只把单字节 0xff 标签名写成替换字符。",
+    "target": "bin:hourwing",
+    "test": "http::promql::tests::quantile_label_name_preserves_raw_bytes_in_query_responses",
+    "test_file": "crates/hourwing/src/http/promql/tests.rs",
+    "source": "crates/hourwing/src/http/promql/wire.rs",
+    "before": "write_metric_string(out, name.as_bytes())?;",
+    "after": "write_metric_string(out, if name.as_bytes() == [0xff] { \"�\".as_bytes() } else { name.as_bytes() })?;",
+    "anchor": "assert!(body.windows(metric.len()).any(|bytes| bytes == metric));",
+    "reason": [
+      "assertion failed: body.windows(metric.len()).any(|bytes| bytes == metric)"
+    ],
+    "commit": "8929052",
+    "historical_test": "engine/crates/hourwing/src/http/promql/tests.rs#quantile_label_name_preserves_raw_bytes_in_query_responses",
+    "evidence": "engine/bench/promql/compatibility.md §November 26；git 8929052"
+  },
+  {
+    "id": "PromQL info",
+    "property": "同一身份选择最新标签而保留同时刻冲突检查；负控取较早时刻。",
+    "target": "lib",
+    "test": "eval::info::tests::chooses_newest_original_timestamp_and_reports_equal_timestamps",
+    "test_file": "crates/hourwing-promql/src/eval/info.rs",
+    "source": "crates/hourwing-promql/src/eval/info.rs",
+    "before": "if existing.timestamp > sample.timestamp {",
+    "after": "if existing.timestamp < sample.timestamp {",
+    "anchor": "assert_eq!(vector(&source, \"info(base)\")[0].labels[\"version\"], \"new\");",
+    "reason": [
+      "left: \"old\"",
+      "right: \"new\""
+    ],
+    "commit": "8929052",
+    "historical_test": "engine/crates/hourwing-promql/src/eval/info.rs#a_later_identity_selects_info_even_on_an_earlier_empty_step",
+    "evidence": "engine/bench/promql/compatibility.md；docs/history/handoff-2026-11.md L240–274"
+  },
+  {
+    "id": "PromQL fill",
+    "property": "缺失右值的减法 20−7=13；只将填充右值的符号颠倒。",
+    "target": "fill",
+    "test": "grouped_fill_projects_labels_and_keeps_the_original_operand_order",
+    "test_file": "crates/hourwing-promql/tests/fill.rs",
+    "source": "crates/hourwing-promql/src/eval/binary.rs",
+    "before": "let fill = fill_sample(key.clone(), value);\n            evaluate_pair(key, sample, &fill",
+    "after": "let fill = fill_sample(key.clone(), -value);\n            evaluate_pair(key, sample, &fill",
+    "anchor": "assert_eq!(\n        floats(\n            &source,\n            \"l - on",
+    "reason": [
+      "assertion `left == right` failed",
+      "27.0",
+      "13.0"
+    ],
+    "commit": "8929052",
+    "historical_test": "engine/crates/hourwing-promql/tests/fill.rs#grouped_fill_projects_labels_and_keeps_the_original_operand_order",
+    "evidence": "engine/bench/promql/compatibility.md；docs/history/handoff-2026-11.md L240–274"
+  },
+  {
+    "id": "PromQL sampling",
+    "property": "固定重叠窗口断言三组读取恰好一次；额外拒绝合法的多步动态参数。",
+    "target": "sampling",
+    "test": "overlapping_windows_read_the_full_child_and_dynamic_parameter_once",
+    "test_file": "crates/hourwing-promql/tests/sampling.rs",
+    "source": "crates/hourwing-promql/src/eval/sampling.rs",
+    "before": "        let steps =\n            self.with_sampling_scope",
+    "after": "        if op == \"limitk\" && times.len() > 1 && !self.step_invariant(param) { return Err(Error::new(\"P1 dynamic sampling grid\")); }\n        let steps =\n            self.with_sampling_scope",
+    "anchor": ".unwrap()\n        .matrix()",
+    "reason": [
+      "called `Result::unwrap()`",
+      "P1 dynamic sampling grid"
+    ],
+    "commit": "8929052",
+    "historical_test": "engine/crates/hourwing-promql/tests/sampling.rs#overlapping_windows_read_the_full_child_and_dynamic_parameter_once",
+    "evidence": "engine/bench/promql/compatibility.md；docs/history/handoff-2026-11.md L240–274"
+  },
+  {
+    "id": "PromQL utf8-names",
+    "property": "无引号 Unicode 指标名和标签名保留原拼写；额外拒绝一个合法首字。",
+    "target": "unquoted_utf8_names",
+    "test": "p1_unquoted_unicode_spelling",
+    "test_file": "crates/hourwing-promql/tests/unquoted_utf8_names.rs",
+    "source": "crates/hourwing-promql/src/parser/names.rs",
+    "before": "    if c.is_ascii() {\n        return c.is_ascii_alphabetic()",
+    "after": "    if c == '温' { return false; }\n    if c.is_ascii() {\n        return c.is_ascii_alphabetic()",
+    "anchor": ".expect(\"unicode selector\")",
+    "reason": [
+      "unicode selector: Error"
+    ],
+    "fixture": "fixtures/p1_unquoted_unicode_spelling.rs",
+    "commit": "8929052",
+    "historical_test": "engine/crates/hourwing-promql/tests/unquoted_utf8_names.rs#dotted_and_unicode_names_keep_their_exact_spelling",
+    "evidence": "engine/bench/promql/compatibility.md；docs/history/handoff-2026-11.md L240–274"
+  },
+  {
+    "id": "PromQL hist-quantiles",
+    "property": "瞬时聚合父节点可消费两个相同分位数；把仅属范围求值的唯一性约束提前到瞬时子节点。",
+    "target": "histogram_quantiles",
+    "test": "p1_instant_parent_counts_both_quantiles",
+    "test_file": "crates/hourwing-promql/tests/histogram_quantiles.rs",
+    "source": "crates/hourwing-promql/src/eval/quantiles.rs",
+    "before": "if self.range_scope && !invariant {",
+    "after": "if !output.is_empty() || (self.range_scope && !invariant) {",
+    "anchor": ".expect(\"instant parent accepts duplicates\")",
+    "reason": [
+      "instant parent accepts duplicates: Error",
+      "same labelset"
+    ],
+    "fixture": "fixtures/p1_instant_parent_counts_both_quantiles.rs",
+    "commit": "8929052",
+    "historical_test": "engine/crates/hourwing-promql/tests/histogram_quantiles.rs#duplicate_outputs_follow_the_evaluation_scope",
+    "evidence": "engine/bench/promql/compatibility.md；docs/history/handoff-2026-11.md L240–274"
+  },
+  {
+    "id": "PromQL rw2-start-single",
+    "property": "单机 RW2 经进程内路由接收一个合法样本，并以 start_timestamp 读回 −0.005 秒；组批层仅拒绝 -5ms。",
+    "target": "bin:hourwing",
+    "test": "http::storage_routes::p1_single_node_rw2_nonzero_start",
+    "test_file": "crates/hourwing/src/http/storage_routes.rs",
+    "source": "crates/hourwing/src/lib.rs",
+    "before": "if protocol == WriteProtocol::V2 {\n        batch",
+    "after": "if protocol == WriteProtocol::V2 && starts == [-5] { return Err(hourwing_remote::ProtoError(\"P1 valid signed start\")); }\n    if protocol == WriteProtocol::V2 {\n        batch",
+    "anchor": "assert_eq!(\n        status,\n        StatusCode::NO_CONTENT,",
+    "reason": [
+      "P1 valid signed start",
+      "left: 400",
+      "right: 204"
+    ],
+    "fixture": "fixtures/p1_single_node_rw2_nonzero_start.rs",
+    "commit": "8929052",
+    "historical_test": "engine/crates/hourwing-promql/tests/start_timestamps.rs#elapsed_counters_use_start_timestamps_and_subqueries_drop_them",
+    "evidence": "engine/bench/promql/compatibility.md；docs/history/handoff-2026-11.md L240–274"
+  },
+  {
+    "id": "跨片分桶精度",
+    "property": "跨 schema 合并时保留被大数抵消的小量；只把最终求和补偿减半。",
+    "target": "native_histograms",
+    "test": "changing_bucket_schema_preserves_small_contributions_to_the_sum",
+    "test_file": "crates/hourwing-promql/tests/native_histograms.rs",
+    "source": "crates/hourwing-promql/src/histogram/arithmetic.rs",
+    "before": "total.sum += correction.sum;",
+    "after": "total.sum += correction.sum * 0.5;",
+    "anchor": "assert_eq!(one(value), expected);",
+    "reason": [
+      "left: 2.2",
+      "right: 4.4"
+    ],
+    "commit": "cb70d77",
+    "historical_test": "engine/crates/hourwing-promql/tests/native_histograms.rs#changing_bucket_schema_preserves_small_contributions_to_the_sum",
+    "evidence": "docs/history/handoff-2026-11.md；git cb70d77"
+  },
+  {
+    "id": "稳定语义：裁桶",
+    "property": "裁下半边时保留一半零桶，合计为 3；仅把保留的零桶份额再减半。",
+    "target": "histogram_trimming",
+    "test": "trimming_both_sides_of_an_exponential_histogram_partitions_its_zero_bucket",
+    "test_file": "crates/hourwing-promql/tests/histogram_trimming.rs",
+    "source": "crates/hourwing-promql/src/histogram/arithmetic/trim.rs",
+    "before": "count * ((cutoff - lower) / (upper - lower)),",
+    "after": "0.5 * count * ((cutoff - lower) / (upper - lower)),",
+    "anchor": "assert_eq!(hist.count(), 3.0);",
+    "reason": [
+      "left: 2.5",
+      "right: 3.0"
+    ],
+    "commit": "8929052",
+    "historical_test": "engine/crates/hourwing-promql/tests/histogram_trimming.rs#trimming_both_sides_of_an_exponential_histogram_partitions_its_zero_bucket",
+    "evidence": "docs/history/handoff-2026-11.md L266；git 8929052"
+  },
+  {
+    "id": "稳定语义：标签名错误",
+    "property": "字符串形式的非空标签名可含点和非 ASCII 字符；额外拒绝一个合法目标名。",
+    "target": "float_functions",
+    "test": "p1_string_label_destination_accepts_utf8",
+    "test_file": "crates/hourwing-promql/tests/float_functions.rs",
+    "source": "crates/hourwing-promql/src/parser.rs",
+    "before": "self.as_str().filter(|name| !name.is_empty())",
+    "after": "self.as_str().filter(|name| !name.is_empty() && *name != \"站点.名\")",
+    "anchor": ".expect(\"valid destination\")",
+    "reason": [
+      "valid destination: Error",
+      "invalid destination label name in label_replace()"
+    ],
+    "fixture": "fixtures/p1_string_label_destination_accepts_utf8.rs",
+    "commit": "8929052",
+    "historical_test": "engine/crates/hourwing-promql/tests/float_functions.rs#label_functions_accept_nonempty_utf8_names_in_strings",
+    "evidence": "docs/history/handoff-2026-11.md L266；git 8929052"
+  },
+  {
+    "id": "稳定语义：窗口",
+    "property": "左端点外一毫秒属于合法窗，首值为 4；只收紧下界一毫秒。",
+    "target": "float_functions",
+    "test": "first_over_time_preserves_metric_name_and_excludes_left_boundary",
+    "test_file": "crates/hourwing-promql/tests/float_functions.rs",
+    "source": "crates/hourwing-promql/src/eval.rs",
+    "before": ".partition_point(|p| p.timestamp <= *bounds.start());",
+    "after": ".partition_point(|p| p.timestamp <= bounds.start().saturating_add(1).min(*bounds.end()));",
+    "anchor": "assert_eq!(float(&first[0].value), 4.0);",
+    "reason": [
+      "left: 9.0",
+      "right: 4.0"
+    ],
+    "commit": "8929052",
+    "historical_test": "engine/crates/hourwing-promql/tests/float_functions.rs#first_over_time_preserves_metric_name_and_excludes_left_boundary",
+    "evidence": "docs/history/handoff-2026-11.md L266；git 8929052"
+  },
+  {
+    "id": "时间窗内系列上限",
+    "property": "两条匹配标签的序列只有一条在窗内且只占一个名额；仅在已有计费分支多计一个。",
+    "target": "lib",
+    "test": "store::tests::read_views::p1_only_present_series_uses_last_slot",
+    "test_file": "crates/hourwing-engine/src/store/tests/read_views.rs",
+    "source": "crates/hourwing-engine/src/store/read_view.rs",
+    "before": "budget.charge_series(1)?;",
+    "after": "budget.charge_series(2)?;",
+    "anchor": ".expect(\"one present series\")",
+    "reason": [
+      "one present series: ReadLimit(\"too many selected series\")"
+    ],
+    "fixture": "fixtures/p1_only_present_series_uses_last_slot.rs",
+    "commit": "cbfe822",
+    "historical_test": "engine/bench/promql/query_consistency.py#retired",
+    "evidence": "git cbfe822；engine/bench/promql/query_consistency.py"
+  }
+]
