@@ -91,25 +91,48 @@ impl TimeRange {
     }
 }
 
-fn coalesce_time_ranges(ranges: &mut Vec<TimeRange>) {
-    if ranges.len() <= 1 {
+fn insert_coalesced_time_range(ranges: &mut Vec<TimeRange>, tr: TimeRange) {
+    if let Some(last) = ranges.last_mut() {
+        let tr_min = i128::from(tr.min_ts);
+        let last_max = i128::from(last.max_ts);
+        if tr_min > last_max + 1 {
+            ranges.push(tr);
+            return;
+        }
+        if tr.min_ts >= last.min_ts {
+            last.max_ts = last.max_ts.max(tr.max_ts);
+            return;
+        }
+    } else {
+        ranges.push(tr);
         return;
     }
-    ranges.sort_unstable_by_key(|r| (r.min_ts, r.max_ts));
-    let mut merged: Vec<TimeRange> = Vec::with_capacity(ranges.len());
-    for r in ranges.drain(..) {
-        if let Some(last) = merged.last_mut() {
-            if i128::from(last.max_ts) + 1 >= i128::from(r.min_ts) {
-                last.max_ts = last.max_ts.max(r.max_ts);
-                continue;
-            }
-        }
-        merged.push(r);
+
+    let tr_min = i128::from(tr.min_ts);
+    let start_idx = ranges.partition_point(|r| i128::from(r.max_ts) + 1 < tr_min);
+    let mut merged = tr;
+    let mut end_idx = start_idx;
+    while end_idx < ranges.len()
+        && i128::from(ranges[end_idx].min_ts) <= i128::from(merged.max_ts) + 1
+    {
+        merged.min_ts = merged.min_ts.min(ranges[end_idx].min_ts);
+        merged.max_ts = merged.max_ts.max(ranges[end_idx].max_ts);
+        end_idx += 1;
     }
-    *ranges = merged;
+    if start_idx == end_idx {
+        ranges.insert(start_idx, merged);
+    } else {
+        ranges[start_idx] = merged;
+        if end_idx > start_idx + 1 {
+            ranges.drain(start_idx + 1..end_idx);
+        }
+    }
 }
 
 fn subtract_time_range(set: &mut Vec<TimeRange>, cut: TimeRange) {
+    if set.is_empty() {
+        return;
+    }
     let mut next = Vec::with_capacity(set.len() + 1);
     let cut_min = i128::from(cut.min_ts);
     let cut_max = i128::from(cut.max_ts);
@@ -140,27 +163,54 @@ fn intersect_time_set(set: &[TimeRange], query: TimeRange) -> Vec<TimeRange> {
     set.iter().filter_map(|r| r.intersect(query)).collect()
 }
 
-fn coalesce_seq_ranges(ranges: &mut Vec<SeqRange>) {
-    if ranges.len() <= 1 {
+fn insert_coalesced_seq_range(ranges: &mut Vec<SeqRange>, sr: SeqRange) {
+    if let Some(last) = ranges.last_mut() {
+        let sr_start = u128::from(sr.start.0);
+        let last_end = u128::from(last.end_inclusive.0);
+        if sr_start > last_end + 1 {
+            ranges.push(sr);
+            return;
+        }
+        if sr.start >= last.start {
+            if sr.end_inclusive > last.end_inclusive {
+                last.end_inclusive = sr.end_inclusive;
+            }
+            return;
+        }
+    } else {
+        ranges.push(sr);
         return;
     }
-    ranges.sort_unstable_by_key(|r| (r.start, r.end_inclusive));
-    let mut merged: Vec<SeqRange> = Vec::with_capacity(ranges.len());
-    for r in ranges.drain(..) {
-        if let Some(last) = merged.last_mut() {
-            if u128::from(last.end_inclusive.0) + 1 >= u128::from(r.start.0) {
-                if r.end_inclusive > last.end_inclusive {
-                    last.end_inclusive = r.end_inclusive;
-                }
-                continue;
-            }
+
+    let sr_start = u128::from(sr.start.0);
+    let start_idx = ranges.partition_point(|r| u128::from(r.end_inclusive.0) + 1 < sr_start);
+    let mut merged = sr;
+    let mut end_idx = start_idx;
+    while end_idx < ranges.len()
+        && u128::from(ranges[end_idx].start.0) <= u128::from(merged.end_inclusive.0) + 1
+    {
+        if ranges[end_idx].start < merged.start {
+            merged.start = ranges[end_idx].start;
         }
-        merged.push(r);
+        if ranges[end_idx].end_inclusive > merged.end_inclusive {
+            merged.end_inclusive = ranges[end_idx].end_inclusive;
+        }
+        end_idx += 1;
     }
-    *ranges = merged;
+    if start_idx == end_idx {
+        ranges.insert(start_idx, merged);
+    } else {
+        ranges[start_idx] = merged;
+        if end_idx > start_idx + 1 {
+            ranges.drain(start_idx + 1..end_idx);
+        }
+    }
 }
 
 fn subtract_seq_range(set: &mut Vec<SeqRange>, cut: SeqRange) {
+    if set.is_empty() {
+        return;
+    }
     let mut next = Vec::with_capacity(set.len() + 1);
     for cur in set.drain(..) {
         if cur.end_inclusive < cut.start || cur.start > cut.end_inclusive {
@@ -388,12 +438,10 @@ impl CoverageManifest {
             self.committed_seq = seq_range.end_inclusive;
         }
         subtract_seq_range(&mut self.pending_seq_ranges, seq_range);
-        self.covered_seqs.push(seq_range);
-        coalesce_seq_ranges(&mut self.covered_seqs);
+        insert_coalesced_seq_range(&mut self.covered_seqs, seq_range);
 
         if let Some(tr) = sample_time_range {
-            self.covered_time_ranges.push(tr);
-            coalesce_time_ranges(&mut self.covered_time_ranges);
+            insert_coalesced_time_range(&mut self.covered_time_ranges, tr);
         }
         Ok(())
     }
@@ -420,25 +468,22 @@ impl CoverageManifest {
         time_range: TimeRange,
     ) -> Result<CoverageMilestone> {
         subtract_time_range(&mut self.pending_time_ranges, time_range);
-        self.covered_time_ranges.push(time_range);
-        coalesce_time_ranges(&mut self.covered_time_ranges);
+        insert_coalesced_time_range(&mut self.covered_time_ranges, time_range);
 
         if let Some(sr) = seq_range {
             if sr.end_inclusive > self.committed_seq {
                 self.committed_seq = sr.end_inclusive;
             }
             subtract_seq_range(&mut self.pending_seq_ranges, sr);
-            self.covered_seqs.push(sr);
-            coalesce_seq_ranges(&mut self.covered_seqs);
+            insert_coalesced_seq_range(&mut self.covered_seqs, sr);
             if self.pending_seq_ranges.is_empty() {
                 self.unknown_time_bounds_pending = false;
                 self.pending_time_ranges.clear();
             }
         } else if !self.unknown_time_bounds_pending && self.pending_time_ranges.is_empty() {
             for completed in self.pending_seq_ranges.drain(..) {
-                self.covered_seqs.push(completed);
+                insert_coalesced_seq_range(&mut self.covered_seqs, completed);
             }
-            coalesce_seq_ranges(&mut self.covered_seqs);
         }
 
         if self.is_fully_caught_up() {
@@ -797,5 +842,79 @@ mod tests {
             }
             other => panic!("expected PermanentDataLoss, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn coalesced_time_and_seq_inserts_handle_many_disjoint_and_out_of_order_merges() {
+        let mut times = Vec::new();
+        for i in 0..50_000_i64 {
+            let ts = i * 1_000;
+            insert_coalesced_time_range(
+                &mut times,
+                TimeRange {
+                    min_ts: ts,
+                    max_ts: ts,
+                },
+            );
+        }
+        assert_eq!(times.len(), 50_000);
+        // Merge a bridge spanning 10..20 inclusive out of order.
+        insert_coalesced_time_range(
+            &mut times,
+            TimeRange {
+                min_ts: 10_000,
+                max_ts: 20_000,
+            },
+        );
+        assert_eq!(times.len(), 50_000 - 10);
+        assert_eq!(
+            times[10],
+            TimeRange {
+                min_ts: 10_000,
+                max_ts: 20_000
+            }
+        );
+        // Touching adjacent range at head.
+        insert_coalesced_time_range(
+            &mut times,
+            TimeRange {
+                min_ts: -5,
+                max_ts: -1,
+            },
+        );
+        assert_eq!(
+            times[0],
+            TimeRange {
+                min_ts: -5,
+                max_ts: 0
+            }
+        );
+
+        let mut seqs = Vec::new();
+        for i in 0..10_000_u64 {
+            let s = i * 2 + 1;
+            insert_coalesced_seq_range(
+                &mut seqs,
+                SeqRange {
+                    start: TabletSeq(s),
+                    end_inclusive: TabletSeq(s),
+                },
+            );
+        }
+        assert_eq!(seqs.len(), 10_000);
+        insert_coalesced_seq_range(
+            &mut seqs,
+            SeqRange {
+                start: TabletSeq(2),
+                end_inclusive: TabletSeq(10),
+            },
+        );
+        assert_eq!(
+            seqs[0],
+            SeqRange {
+                start: TabletSeq(1),
+                end_inclusive: TabletSeq(11)
+            }
+        );
     }
 }
