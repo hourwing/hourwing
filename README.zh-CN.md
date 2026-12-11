@@ -14,6 +14,32 @@
 
 ---
 
+## 快速开始
+
+Hourwing 可以存储 Prometheus 采集的监控指标。想先看看界面，可以打开[线上控制台](https://hourwing.com/console/?lang=zh)。想在自己电脑上跑起来，按下面三步就能看到数据。
+
+> 如果想保留正在运行的 Hourwing 集群，同时从头试跑一套，请使用[独立的 Docker 环境](deploy/docker-compose/README.md#try-a-second-copy)。
+
+1. **启动本地集群。** 先启动 Docker，运行 `docker info --format '{{.ServerVersion}}'`，看到版本号再继续。
+
+   ```bash
+   git clone https://github.com/hourwing/hourwing.git
+   cd hourwing/deploy/docker-compose
+   docker compose up -d --build --wait
+   ```
+
+   第一次会下载镜像并编译 Hourwing。这个仓库已包含原生控制台文件，Compose 会等控制台和 Grafana 都可访问后返回。
+
+2. **打开界面。** [原生控制台](http://localhost:18381/console/?lang=zh) 可以查看集群节点和运行查询。[Grafana 看板](http://localhost:3000/d/hourwing-overview) 会在 Prometheus 采集后显示写入速率、节点内存等指标。
+
+3. **查询第一条数据。** 在原生控制台选择 `hourwing_self_up`，点击 **执行查询**。预期看到四行，值都是 `1`，分别对应一个网关和三个存储节点。
+
+要管理本机的 Grafana，请打开 [Grafana 登录页](http://localhost:3000/login)。初始用户名和密码都是 `admin`。首次登录修改密码后，从侧栏进入 **Connections → Data sources**，就能看到预置的 Hourwing 数据源。
+
+体验结束后运行 `docker compose stop`。遇到端口冲突，或想接入自己的 Prometheus、验证副本与故障恢复，请看 [Docker Compose 指南](deploy/docker-compose/README.md)。
+
+---
+
 ## 为什么选择 Hourwing？
 
 Hourwing 在单个 Rust 可执行文件中集成 OpenRaft 控制面、PacificA RF=2 主备复制、原生 PromQL、`RouteKey` 多租户路由与原子保留期管理。每一笔 Prometheus Remote Write（`HTTP 204`）均等待**主备两个副本完成共享 WAL 组提交与 `fdatasync` 落盘后**才返回确认。
@@ -53,44 +79,6 @@ Hourwing `v8` 与 VictoriaMetrics `v1.158.0-cluster` 在同一台 Linux 主机�
 - **单二进制，按需存算分离（`--role`）**：默认 `--role all` 极简部署；生产扩容时可使用同一二进制拆分为无状态计算/查询网关（`--role gateway`，零本地盘、零 Raft 投票）与专用存储节点（`--role storage`）。
 - **引擎自监控与命令行状态巡检**：开启 `--self-monitoring`（或 `"self_monitoring": true`）即可将节点与集群指标写入独立隔离的 `hourwing-internal` 租户；配合 `GET /api/v1/status/cluster`、`hourwing status` 与外部独立 Prometheus 抓取 `/metrics`，彻底解除循环依赖。
 - **开箱即用可观测性**：内置 `/-/healthy`、`/-/ready`、`/health`、Prometheus `/metrics` 与优雅 `SIGTERM` 排空，无外部运行时依赖。
-
----
-
-## 30 秒快速体验（本地三节点 RF=2 集群）
-
-```bash
-git clone https://github.com/hourwing/hourwing.git
-cd hourwing/deploy/docker-compose
-docker compose up -d --build
-```
-
-> **说明**：本地 Docker Compose 在单机挂载 3 个独立数据卷，仅用于功能与协议快速体验；生产级 RF=2 硬件容错需将节点 1–3 部署在三台独立物理主机与独立磁盘上。
-
-启动后将自动运行 3 个 Hourwing 存储节点（32 个 Tablet、7 天保留期、开启自监控）、1 个无状态网关（`9200`）、Prometheus（写入 Node 1）与 Grafana（从 Node 2 跨入口查询）：
-
-```bash
-# 1. 检查网关与三节点就绪状态
-curl -fsS http://localhost:9200/-/ready
-curl -fsS http://localhost:9201/-/ready
-curl -fsS http://localhost:9202/-/ready
-curl -fsS http://localhost:9203/-/ready
-
-# 2. 写入 Node 1，从 Node 2 跨入口查回
-curl -fsSG 'http://localhost:9202/r/quickstart/api/v1/query' \
-  --data-urlencode 'query=sum(hourwing_write_requests)'
-
-# 3. 验证租户隔离（其他 RouteKey 查不到 quickstart 数据）
-curl -fsSG 'http://localhost:9202/r/other-tenant/api/v1/query' \
-  --data-urlencode 'query=sum(hourwing_write_requests)'
-
-# 4. 强停 Node 3，验证双节点继续服务，再用原盘重入
-docker compose stop -t 0 hourwing-3
-curl -fsSG --retry 10 --retry-delay 2 'http://localhost:9202/r/quickstart/api/v1/query' \
-  --data-urlencode 'query=sum(hourwing_write_requests)'
-docker compose start hourwing-3
-```
-
-访问 **http://localhost:3000** 查看预置的 **Hourwing RF=2 Cluster Overview** 看板，详细说明见 [deploy/docker-compose/README.md](deploy/docker-compose/README.md)。
 
 ---
 

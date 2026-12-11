@@ -1,0 +1,34 @@
+server {
+    listen 8080;
+    root /srv/hourwing-ui;
+    absolute_redirect off;
+    add_header X-Content-Type-Options nosniff always;
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'" always;
+
+    location = / { return 302 /console/; }
+    location = /console { return 308 /console/; }
+    location = /bench/ { return 302 https://hourwing.com/bench/; }
+    location /grafana/ {
+        rewrite ^/grafana(/.*)$ http://localhost:${HOURWING_GRAFANA_PORT}$1 redirect;
+    }
+
+    location = /console/ {
+        default_type text/html;
+        try_files /console.html =404;
+    }
+    location ~ ^/console/(console\.(?:css|js))$ {
+        alias /srv/hourwing-ui/$1;
+    }
+    location = /favicon.ico {
+        alias /srv/hourwing-ui/brand/favicon.ico;
+    }
+    location ^~ /brand/ { try_files $uri =404; }
+    location = /LICENSE { default_type text/plain; }
+
+    location ~ ^/(?:-/ready|api/v1/status/(?:cluster|tsdb)|(?:r/[^/]+/)?api/v1/query)$ {
+        limit_except GET { deny all; }
+        proxy_pass http://hourwing-gateway:9200;
+    }
+
+    location / { return 404; }
+}

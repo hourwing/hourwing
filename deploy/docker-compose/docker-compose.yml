@@ -4,18 +4,20 @@
 #   - 3 Hourwing distributed tablet nodes (OpenRaft control plane + PacificA RF=2 dual-disk fsync)
 #   - Prometheus 3.x scraping all 3 nodes and Remote Writing to Node 1 (/r/quickstart)
 #   - Grafana pre-configured to query Node 2 (/r/quickstart) with a cluster overview dashboard
+#   - The Hourwing native console connected to the local query gateway
 #
 # Usage:
 #   cd deploy/docker-compose
-#   docker compose up -d --build
+#   docker compose up -d --build --wait
 #
 # Endpoints:
 #   - Hourwing Gateway:     http://localhost:9200  (stateless compute/query gateway, zero disk)
 #   - Hourwing Node 1 HTTP: http://localhost:9201  (/-/ready, /metrics, /api/v1/status/cluster)
 #   - Hourwing Node 2 HTTP: http://localhost:9202
 #   - Hourwing Node 3 HTTP: http://localhost:9203
-#   - Prometheus UI:        http://localhost:9090
-#   - Grafana Dashboard:    http://localhost:3000  (anonymous Viewer enabled)
+#   - Prometheus UI:        http://localhost:9090  (HOURWING_PROMETHEUS_PORT)
+#   - Grafana Dashboard:    http://localhost:3000/d/hourwing-overview  (HOURWING_GRAFANA_PORT)
+#   - Hourwing Console:    http://localhost:18381/console/  (HOURWING_CONSOLE_PORT)
 
 services:
   hourwing-1:
@@ -147,7 +149,7 @@ services:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.retention.time=2h
     ports:
-      - "127.0.0.1:9090:9090"
+      - "127.0.0.1:${HOURWING_PROMETHEUS_PORT:-9090}:9090"
     volumes:
       - ./config/prometheus.yml:/etc/prometheus/prometheus.yml:ro
     networks:
@@ -163,21 +165,56 @@ services:
     environment:
       GF_AUTH_ANONYMOUS_ENABLED: "true"
       GF_AUTH_ANONYMOUS_ORG_ROLE: "Viewer"
-      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_AUTH_DISABLE_LOGIN_FORM: "false"
+      GF_SECURITY_ADMIN_PASSWORD: "${HOURWING_GRAFANA_ADMIN_PASSWORD:-admin}"
       GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: "/var/lib/grafana/dashboards/hourwing-overview.json"
     ports:
-      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:${HOURWING_GRAFANA_PORT:-3000}:3000"
     volumes:
+      - grafana-data:/var/lib/grafana
       - ./grafana/provisioning:/etc/grafana/provisioning:ro
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
     networks:
       hourwing-net:
         ipv4_address: 172.28.0.30
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/api/dashboards/uid/hourwing-overview"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  console:
+    image: nginx:stable-alpine
+    depends_on:
+      hourwing-gateway:
+        condition: service_healthy
+    restart: unless-stopped
+    environment:
+      HOURWING_GRAFANA_PORT: "${HOURWING_GRAFANA_PORT:-3000}"
+      NGINX_ENVSUBST_FILTER: HOURWING_GRAFANA_PORT
+    ports:
+      - "127.0.0.1:${HOURWING_CONSOLE_PORT:-18381}:8080"
+    volumes:
+      - ./config/console.nginx.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - type: bind
+        source: ./console
+        target: /srv/hourwing-ui
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      - hourwing-net
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/console/"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
 
 volumes:
   hourwing-data-1:
   hourwing-data-2:
   hourwing-data-3:
+  grafana-data:
 
 networks:
   hourwing-net:

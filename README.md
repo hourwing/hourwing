@@ -14,6 +14,32 @@ English | [简体中文](README.zh-CN.md)
 
 ---
 
+## Quickstart
+
+Hourwing stores metrics collected by Prometheus. Try the [hosted console](https://hourwing.com/console/) in your browser or follow these steps to see it collect and query metrics on your machine.
+
+> If you want to keep a running Hourwing cluster while trying a fresh setup, use a [separate Docker environment](deploy/docker-compose/README.md#try-a-second-copy).
+
+1. **Start the local cluster.** Start Docker and check that `docker info --format '{{.ServerVersion}}'` prints a version number.
+
+   ```bash
+   git clone https://github.com/hourwing/hourwing.git
+   cd hourwing/deploy/docker-compose
+   docker compose up -d --build --wait
+   ```
+
+   The first run downloads images and compiles Hourwing. This checkout includes the native console files, and Compose waits for both the console and Grafana to be available.
+
+2. **Open the two interfaces.** Use the [native console](http://localhost:18381/console/) to view cluster nodes and run queries. Use the [Grafana dashboard](http://localhost:3000/d/hourwing-overview) to see metrics after Prometheus collects its first samples.
+
+3. **Run your first query.** In the native console, select `hourwing_self_up` and click **Run Query**. Expect four results with value `1`, one for the gateway and one for each of the three storage nodes.
+
+To manage the local Grafana, open the [sign-in page](http://localhost:3000/login). The initial username and password are both `admin`. After changing the password, go to **Connections → Data sources** to find the preconfigured Hourwing data source.
+
+Run `docker compose stop` when you're done. See the [Docker Compose guide](deploy/docker-compose/README.md) for port conflicts, connecting your own Prometheus, and testing replication and failover.
+
+---
+
 ## Why Hourwing?
 
 Hourwing combines an embedded OpenRaft control plane, PacificA RF=2 tablet replication, native PromQL, `RouteKey` multi-tenant isolation, and manifest-atomic retention TTL in one Rust executable. Every acknowledged Prometheus Remote Write (`HTTP 204`) waits until **both primary and secondary replicas durably `fdatasync` their shared group-commit WAL**.
@@ -53,46 +79,6 @@ Hourwing `v8` and VictoriaMetrics `v1.158.0-cluster` ran on the same fixed Linux
 - **Single Binary, Optional Compute/Storage Separation (`--role`)**: Start simple with `--role all` (default), or split stateless compute/query gateways (`--role gateway`, zero disk, zero Raft voter) from dedicated storage nodes (`--role storage`) using the exact same executable.
 - **Built-In Self-Monitoring & Operator CLI**: Enable `--self-monitoring` (or `"self_monitoring": true`) to store telemetry in Hourwing's isolated `hourwing-internal` scope with zero external dependencies, inspect live Raft/tablet topology via `GET /api/v1/status/cluster` or `hourwing status`, and scrape `/metrics` from an independent external Prometheus.
 - **Production Operations Built In**: `/-/healthy`, `/-/ready`, `/health`, Prometheus `/metrics`, graceful `SIGTERM` HTTP drain, and zero external runtime dependencies.
-
----
-
-## 30-Second Quickstart (Local 3-Node RF=2 Evaluation)
-
-Spin up a 3-node RF=2 Hourwing cluster (32 tablets, 7-day Retention TTL, built-in self-monitoring), a stateless `--role gateway`, Prometheus (Remote Writing to Node 1), and Grafana (querying Node 2 across nodes):
-
-```bash
-git clone https://github.com/hourwing/hourwing.git
-cd hourwing/deploy/docker-compose
-docker compose up -d --build
-```
-
-> **Note**: Local Docker Compose mounts three separate Docker volumes on a single host for rapid functional evaluation; production fault tolerance requires placing nodes 1–3 on separate physical hosts and disks.
-
-Verify readiness, cross-entry RF=2 readback, tenant isolation, and crash survival:
-
-```bash
-# 1. Check all three storage nodes and the stateless gateway
-curl -fsS http://localhost:9200/-/ready
-curl -fsS http://localhost:9201/-/ready
-curl -fsS http://localhost:9202/-/ready
-curl -fsS http://localhost:9203/-/ready
-
-# 2. Query metrics written to Node 1 directly from Node 2
-curl -fsSG 'http://localhost:9202/r/quickstart/api/v1/query' \
-  --data-urlencode 'query=sum(hourwing_write_requests)'
-
-# 3. Verify tenant isolation (another RouteKey sees zero samples)
-curl -fsSG 'http://localhost:9202/r/other-tenant/api/v1/query' \
-  --data-urlencode 'query=sum(hourwing_write_requests)'
-
-# 4. Kill Node 3, confirm the two survivors continue serving, then rejoin its original disk
-docker compose stop -t 0 hourwing-3
-curl -fsSG --retry 10 --retry-delay 2 'http://localhost:9202/r/quickstart/api/v1/query' \
-  --data-urlencode 'query=sum(hourwing_write_requests)'
-docker compose start hourwing-3
-```
-
-Open Grafana at **http://localhost:3000** to inspect the pre-provisioned **Hourwing RF=2 Cluster Overview** dashboard. See [deploy/docker-compose/README.md](deploy/docker-compose/README.md) for full details.
 
 ---
 

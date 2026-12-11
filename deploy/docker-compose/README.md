@@ -1,20 +1,76 @@
 # Hourwing 3-Node RF=2 Docker Compose Quickstart
 
-Run a complete 3-node distributed Hourwing cluster (embedded OpenRaft + PacificA RF=2 dual-disk `fdatasync` + `RouteKey` tenant isolation + 7-day Retention TTL) alongside Prometheus and Grafana in one command.
+Start three Hourwing storage nodes, a query gateway, Prometheus, the native console, and a preconfigured Grafana dashboard from one checkout. Prometheus collects the demo's metrics and sends them to Hourwing automatically.
 
 ## Prerequisites
 
-- Docker Desktop / Docker Engine with `docker compose` v2+
+- Git and Docker with `docker compose` v2+
 - At least 4 GiB RAM available to Docker
+
+Start Docker, then check that it can reach the engine with `docker info --format '{{.ServerVersion}}'`.
 
 ## Start the Cluster
 
 ```bash
 cd deploy/docker-compose
-docker compose up -d --build
+docker compose up -d --build --wait
 ```
 
+The first run downloads images and builds Hourwing. Compose waits for both interfaces to be available.
+
+- [Native console](http://localhost:18381/console/) shows cluster nodes, tablet placement, and internal metrics. Select the `hourwing_self_up` preset and click **Run Query**. Expect four results valued `1`, one for the gateway and each storage node.
+- [Grafana dashboard](http://localhost:3000/d/hourwing-overview) shows write activity, queries, and node memory. The charts populate after the first few Prometheus scrapes.
+
+To check the stored Prometheus samples directly, [run the `up` query through Hourwing](http://localhost:9200/r/quickstart/api/v1/query?query=up%7Bjob%3D%22hourwing-cluster%22%7D). Each storage node that was successfully scraped returns `1`.
+
 All published ports bind to `127.0.0.1`. Grafana grants anonymous visitors the Viewer role.
+
+## Sign In to Grafana
+
+The [hosted Grafana](https://hourwing.com/grafana/) is a read-only public demo.
+
+For the local Grafana, use [Sign in](http://localhost:3000/login) to manage dashboards and data sources or use Explore. The initial username and password are both `admin`. Grafana prompts you to change the default password on first sign-in. If you changed the Grafana host port, use that port in the sign-in URL.
+
+After signing in, go to **Connections → Data sources** and select **Hourwing**. The quickstart loads it from the [data source configuration](grafana/provisioning/datasources/hourwing.yml).
+
+To choose a password before the first startup, set `HOURWING_GRAFANA_ADMIN_PASSWORD` in the `.env` file beside `docker-compose.yml`. Grafana reads this setting when it initializes the `grafana-data` volume. Use Grafana's profile settings to change a password after that.
+
+## Troubleshoot Startup
+
+- If Docker cannot connect to its socket, start your Docker runtime and run `docker info` again. With Colima, use `colima start`.
+- If Docker reports `no space left on device`, check the disk used by Docker. Colima stores images and container logs on its own virtual disk. Check its free space with `colima ssh -- df -h /var/lib/docker`.
+- If the dashboard is empty, wait for a few five-second scrapes, refresh the page, and try the first query above. Use `docker compose ps` and `docker compose logs prometheus` to check the services if it stays empty.
+
+### Change a UI port
+
+If a UI port is in use, set the corresponding host port in a `.env` file beside `docker-compose.yml`. The example below changes all three UI ports.
+
+```dotenv
+HOURWING_GRAFANA_PORT=13000
+HOURWING_PROMETHEUS_PORT=19090
+HOURWING_CONSOLE_PORT=28381
+```
+
+Use free ports on your machine when you run the startup command. With the example values, open [Grafana on port 13000](http://localhost:13000/d/hourwing-overview), [Prometheus on port 19090](http://localhost:19090), or [the console on port 28381](http://localhost:28381/console/).
+
+### Try a second copy
+
+To keep an existing Hourwing cluster running, run the quickstart in an independent Docker environment, such as a separate VM. A second checkout on the same Docker daemon still shares container names, so running `docker compose up` there can replace existing containers. Use free host ports if both environments expose services on the same machine.
+
+## Send Your Own Metrics
+
+Add an entry like this to the `remote_write` list in your Prometheus configuration. The example uses a Prometheus process running on the same host and stores the data under the `my-app` scope.
+
+```yaml
+remote_write:
+  - url: http://127.0.0.1:9201/r/my-app/api/v1/write
+```
+
+Query your metrics through the gateway at `http://127.0.0.1:9200/r/my-app/api/v1/query`. Use the same scope name in the write and query URLs. The demo dashboard reads from the `quickstart` scope. See the [configuration guide](../../docs/configuration.md) for deployment options and authentication.
+
+## Local Cluster Settings
+
+The demo runs all three storage nodes on one machine with separate Docker volumes. For production fault tolerance, use separate hosts and disks for the three nodes.
 
 The storage nodes read `retention_period` from [config/cluster.json](config/cluster.json) at startup. To change the default seven days to thirty, set it to `"30d"`, recreate the services on their existing volumes, and check each node for `2592000.000` seconds.
 
@@ -32,10 +88,11 @@ done
 Prometheus scrapes all three Hourwing nodes every 5 seconds and Remote Writes to **Node 1** (`http://172.28.0.11:9201/r/quickstart/api/v1/write`). Query **Node 2** or **Node 3** directly:
 
 ```bash
-# Health & readiness probes
-curl -s http://localhost:9201/-/ready
-curl -s http://localhost:9202/-/ready
-curl -s http://localhost:9203/-/ready
+# Health and readiness probes for the gateway and the storage nodes
+curl -fsS http://localhost:9200/-/ready
+curl -fsS http://localhost:9201/-/ready
+curl -fsS http://localhost:9202/-/ready
+curl -fsS http://localhost:9203/-/ready
 
 # Cross-entry PromQL query from Node 2
 curl -sG 'http://localhost:9202/r/quickstart/api/v1/query' \
@@ -45,8 +102,6 @@ curl -sG 'http://localhost:9202/r/quickstart/api/v1/query' \
 curl -sG 'http://localhost:9202/r/other-tenant/api/v1/query' \
   --data-urlencode 'query=sum(hourwing_write_requests)'
 ```
-
-Open Grafana at **http://localhost:3000** (pre-loaded with the `Hourwing RF=2 Cluster Overview` dashboard querying Node 2).
 
 ## Test single-node takeover
 
@@ -65,11 +120,19 @@ curl -fsSG --retry 10 --retry-delay 2 'http://localhost:9202/r/quickstart/api/v1
 docker compose start hourwing-3
 ```
 
-## Tear Down
+## Stop or Remove the Demo
+
+Use `docker compose stop` to pause the demo and `docker compose start` to resume it.
+
+The following command removes the local demo and deletes its stored metrics and Grafana settings.
 
 ```bash
 docker compose down -v
 ```
+
+## Updating the Console Assets
+
+Compose serves the bundled [console files](console/) and sends their read requests to the local gateway. The files come from the [Hourwing UI repository](https://github.com/hourwing/hourwing-ui). Refresh the HTML, CSS, JavaScript, referenced brand files, and license together when updating the bundle.
 
 ## Run the quickstart regression
 

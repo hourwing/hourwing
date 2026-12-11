@@ -58,12 +58,23 @@ class Quickstart(unittest.TestCase):
     def test_compose_defaults(self):
         config = services()
         ports = [port for service in config.values() for port in service.get("ports", [])]
-        self.assertCountEqual([p["published"] for p in ports], ["9200", "9201", "9202", "9203", "9090", "3000"])
+        self.assertCountEqual([p["published"] for p in ports],
+                              ["9200", "9201", "9202", "9203", "9090", "3000", "18381"])
         for port in ports:
             self.assertEqual(port.get("host_ip"), "127.0.0.1", port)
+        console = config["console"]
+        self.assertEqual(console["depends_on"]["hourwing-gateway"]["condition"], "service_healthy")
+        [assets] = [volume for volume in console["volumes"] if volume["target"] == "/srv/hourwing-ui"]
+        self.assertTrue(assets["read_only"])
+        self.assertEqual(Path(assets["source"]).resolve(), HERE / "console")
+        for name in ("console.html", "console.js", "console.css", "LICENSE"):
+            self.assertTrue((HERE / "console" / name).is_file(), name)
         grafana = config["grafana"]["environment"]
         self.assertEqual(grafana["GF_AUTH_ANONYMOUS_ENABLED"], "true")
         self.assertEqual(grafana["GF_AUTH_ANONYMOUS_ORG_ROLE"], "Viewer")
+        self.assertEqual(grafana["GF_AUTH_DISABLE_LOGIN_FORM"], "false")
+        self.assertTrue(any(volume["source"] == "grafana-data" and volume["target"] == "/var/lib/grafana"
+                            for volume in config["grafana"]["volumes"]))
         for node in range(1, 4):
             self.assertFalse(config[f"hourwing-{node}"]["environment"].get("HOURWING_RETENTION_PERIOD"))
 
