@@ -36,7 +36,8 @@ use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 /// Fixed byte length of the `HWPART01` trailing footer.
 pub const L1_FOOTER_LEN: usize = 32;
-const L1_FORMAT_VERSION: u32 = 1;
+/// Version 2: columnar sample pages.
+const L1_FORMAT_VERSION: u32 = 2;
 const HASH_SPLIT_SEED: u64 = 0x4857_5350_4c49_5431; // "HWSPLIT1"
 
 /// Deterministic `SeriesId -> shard_idx` mapping in `0..(1 << fanout_pow2)` for oversized `2^k` hash splits (§5.3).
@@ -356,6 +357,11 @@ impl<Fl: File> L1PartReader<Fl> {
     #[inline]
     pub fn pages(&self) -> &[PageIndexEntry] {
         &self.pages
+    }
+
+    /// Consumes the reader into its metadata, page index, the end of its pages and its file.
+    pub fn into_parts(self) -> (SingleScopePartMeta, Vec<PageIndexEntry>, u64, Fl) {
+        (self.meta, self.pages, self.pages_end, self.file)
     }
 
     /// O(1) hash-shard check: returns `false` immediately if `series_id` cannot reside in this hash-split shard.

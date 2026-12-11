@@ -22,8 +22,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --create-home --shell /usr/sbin/nologin hourwing \
-    && mkdir -p /var/lib/hourwing /etc/hourwing \
-    && chown -R hourwing:hourwing /var/lib/hourwing
+    && mkdir -p /var/lib/hourwing /etc/hourwing/tls \
+    && chown -R hourwing:hourwing /var/lib/hourwing /etc/hourwing/tls \
+    && chmod 0700 /etc/hourwing/tls
 
 COPY --from=builder /src/engine/target/release/hourwing /usr/local/bin/hourwing
 COPY deploy/docker-compose/entrypoint.sh /usr/local/bin/hourwing-entrypoint.sh

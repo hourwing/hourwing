@@ -6,7 +6,7 @@ datasources:
     access: proxy
     uid: hourwing-promql
     # Queries Node 2 while Prometheus Remote Writes into Node 1 (RF=2 cross-entry readback).
-    url: http://172.28.0.12:9202/r/quickstart
+    url: http://hourwing-2:9202/r/quickstart
     isDefault: true
     editable: true
     jsonData:

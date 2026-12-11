@@ -1,7 +1,0 @@
---- a/engine/crates/hourwing/src/http.rs
-+++ b/engine/crates/hourwing/src/http.rs
-@@ -727,3 +727,3 @@
-     while conns.try_join_next().is_some() {}
--    before - conns.len()
-+    (before - conns.len()).saturating_sub(1)
- }

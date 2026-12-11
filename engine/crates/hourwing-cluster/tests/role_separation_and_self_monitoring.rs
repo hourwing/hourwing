@@ -6,7 +6,9 @@
 
 use bytes::Bytes;
 use hourwing_cluster::http_server::handle_http_request;
-use hourwing_cluster::product::{GatewayNode, ProductNode, ProductOpenOptions};
+use hourwing_cluster::product::{
+    create_peer_certificates, GatewayNode, ProductNode, ProductOpenOptions,
+};
 use hourwing_cluster::{NodeRole, SELF_MONITORING_ROUTE_KEY};
 use hourwing_remote::{encode_series, snappy_compress, Sample};
 use http_body_util::{BodyExt, Full};
@@ -72,7 +74,8 @@ async fn send_req(
 async fn separated_storage_and_stateless_gateways_with_self_monitoring() {
     let temp = tempfile::tempdir().expect("tempdir");
     let manifest_path = temp.path().join("cluster.json");
-    let key_path = temp.path().join("peer.key");
+    let tls = temp.path().join("tls");
+    create_peer_certificates(&tls).expect("issue peer TLS identities");
 
     // Reserve distinct ephemeral sockets for PeerRpc of storage nodes 1..=3 and HTTP ports.
     let rpc_listeners: Vec<TcpListener> = (0..3)
@@ -100,7 +103,6 @@ async fn separated_storage_and_stateless_gateways_with_self_monitoring() {
         serde_json::to_vec_pretty(&manifest).expect("manifest json"),
     )
     .expect("write manifest");
-    std::fs::write(&key_path, "ab".repeat(32)).expect("write peer key");
 
     // Open 3 dedicated storage nodes (`--role=storage`).
     let mut storage_nodes = Vec::new();
@@ -112,8 +114,15 @@ async fn separated_storage_and_stateless_gateways_with_self_monitoring() {
             ..ProductOpenOptions::default()
         };
         let node = Arc::new(
-            ProductNode::open_with_options(dir, &manifest_path, &key_path, id, true, opts)
-                .expect("open storage node"),
+            ProductNode::open_with_options(
+                dir,
+                &manifest_path,
+                &tls.join(format!("node-{id}")),
+                id,
+                true,
+                opts,
+            )
+            .expect("open storage node"),
         );
         let http_addr = free_addr().to_string();
         let serve_node = Arc::clone(&node);
@@ -130,10 +139,12 @@ async fn separated_storage_and_stateless_gateways_with_self_monitoring() {
         ..ProductOpenOptions::default()
     };
     let gw1 = Arc::new(
-        GatewayNode::open(&manifest_path, &key_path, gw_opts.clone()).expect("open gateway 1"),
+        GatewayNode::open(&manifest_path, &tls.join("gateway"), gw_opts.clone())
+            .expect("open gateway 1"),
     );
-    let gw2 =
-        Arc::new(GatewayNode::open(&manifest_path, &key_path, gw_opts).expect("open gateway 2"));
+    let gw2 = Arc::new(
+        GatewayNode::open(&manifest_path, &tls.join("gateway"), gw_opts).expect("open gateway 2"),
+    );
 
     let gw1_http = free_addr().to_string();
     let gw2_http = free_addr().to_string();

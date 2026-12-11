@@ -3,7 +3,7 @@ name = "hourwing"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Hourwing server: Prometheus remote write, native PromQL, and storage inspection"
+description = "Hourwing server: distributed tablet cluster node, stateless gateway and operator CLI"
 
 [[bin]]
 name = "hourwing"
@@ -19,24 +19,12 @@ jemalloc = ["hourwing-cluster/jemalloc"]
 
 [dependencies]
 hourwing-cluster = { path = "../hourwing-cluster", default-features = false }
-hourwing-engine = { path = "../hourwing-engine" }
-hourwing-promql = { path = "../hourwing-promql" }
-hourwing-remote = { path = "../hourwing-remote" }
-hourwing-faultfs = { path = "../hourwing-faultfs" }
 tokio = { workspace = true }
-hyper = { workspace = true }
-hyper-util = { workspace = true }
-http-body-util = { workspace = true }
-bytes = { workspace = true }
-libc = { workspace = true }
-form_urlencoded = "1"
-roaring = { workspace = true }
-sha2 = "0.10.9"
-serde = { version = "1", features = ["derive"] }
-serde_json = { workspace = true, features = ["raw_value"] }
-tempfile = { workspace = true }
-zstd = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
+form_urlencoded = "1"
+hourwing-remote = { path = "../hourwing-remote" }
 hourwing-tablet-contract = { path = "../hourwing-tablet-contract" }
+rustls = { workspace = true }
+tempfile = { workspace = true }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Embedded 3-voter `openraft` (`v0.9.26`) consensus control plane and [`ControlPlaneService`]
+//! Embedded 3-voter `openraft` (`v0.10`) consensus control plane and [`ControlPlaneService`]
 //! implementation (Decisions D1, D3, D5, D8; Gate `M1-G6`).
 //!
 //! ### D1 Write-Amplification Boundary
@@ -23,6 +23,7 @@ pub(crate) mod socket;
 use crate::types::{
     ControlPlaneError, ControlPlaneService, HeartbeatLeaseGrant, InitialTabletSpec,
 };
+use futures_util::StreamExt;
 use hourwing_router::{
     PromotedScopePlacement, QuotaLimits, ReplicaRouteState, RouteKey, RoutingTableBuilder,
     RoutingTableSnapshot, ScopeGroupTopology, ScopePlacement, TabletRouteEntry,
@@ -33,24 +34,31 @@ use hourwing_tablet_contract::{
     LeaseTimingConfig, MonoInstant, NodeId, ScopeGroupId, ScopeId, SeqRange, SimClock, SlotRange,
     TabletId, TabletSeq, TimeRange,
 };
+use openraft::async_runtime::WatchReceiver;
 use openraft::error::{
-    CheckIsLeaderError, ClientWriteError, Fatal, InstallSnapshotError, RPCError, RaftError,
-    RemoteError, Unreachable,
+    ClientWriteError, LinearizableReadError, RPCError, RaftError, ReplicationClosed,
+    StreamingError, Unreachable,
 };
-use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
+use openraft::network::{Backoff, RPCOption, RaftNetworkFactory, RaftNetworkV2};
 use openraft::raft::{
-    AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
-    VoteRequest, VoteResponse,
+    AppendEntriesRequest, AppendResult, SnapshotResponse, VoteRequest, VoteResponse,
 };
-use openraft::storage::{Adaptor, LogState, RaftLogReader, RaftSnapshotBuilder, Snapshot};
+use openraft::storage::{
+    EntryResponder, IOFlushed, LogState, RaftLogReader, RaftLogStorage, RaftSnapshotBuilder,
+    RaftStateMachine,
+};
+use openraft::type_config::alias::{
+    EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf,
+};
 use openraft::{
-    BasicNode, Config, Entry, EntryPayload, ErrorSubject, ErrorVerb, LogId, Raft, RaftMetrics,
-    RaftStorage, ServerState, SnapshotMeta, StorageError, StorageIOError, StoredMembership, Vote,
+    BasicNode, Config, EntryPayload, OptionalSend, Raft, RaftMetrics, ReadPolicy, ServerState,
+    StoredMembership,
 };
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Cursor;
+use std::future::Future;
+use std::io;
 use std::ops::RangeBounds;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -63,10 +71,21 @@ openraft::declare_raft_types!(
         R            = CpResponse,
         NodeId       = u64,
         Node         = BasicNode,
-        Entry        = Entry<CpTypeConfig>,
-        SnapshotData = Cursor<Vec<u8>>,
-        AsyncRuntime = openraft::TokioRuntime,
+        AsyncRuntime = openraft_rt_tokio::TokioRuntime,
 );
+
+/// The default advanced leader ID keeps every persisted log ID and vote readable across
+/// releases: `{"leader_id":{"term":T,"node_id":N},"index":I}`.
+pub type CpLogId = LogIdOf<CpTypeConfig>;
+type CpVote = VoteOf<CpTypeConfig>;
+type CpEntry = EntryOf<CpTypeConfig>;
+type CpStoredMembership = StoredMembershipOf<CpTypeConfig>;
+/// Snapshot metadata of the control-plane state machine.
+pub type CpSnapshotMeta = SnapshotMetaOf<CpTypeConfig>;
+/// Snapshot contents: the JSON [`PersistedSnapshotImage`] bytes.
+type CpSnapshot = SnapshotOf<CpTypeConfig, Vec<u8>>;
+/// A control-plane Raft node over the shared log and state-machine store.
+pub type CpRaft = Raft<CpTypeConfig, CpRaftStore>;
 
 /// Serializable tablet placement descriptor persisted in `openraft` log entries and snapshots.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -476,6 +495,27 @@ pub enum CpRequest {
         tablet_id: u64,
         donor_node: u64,
     },
+}
+
+impl std::fmt::Display for CpRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self {
+            Self::BootstrapCluster { .. } => "BootstrapCluster",
+            Self::SetNodeMembership { .. } => "SetNodeMembership",
+            Self::EnsureRouteKey { .. } => "EnsureRouteKey",
+            Self::RenameRouteKey { .. } => "RenameRouteKey",
+            Self::SetScopeQuota { .. } => "SetScopeQuota",
+            Self::PromoteScopeToDedicated { .. } => "PromoteScopeToDedicated",
+            Self::RegisterMigration { .. } => "RegisterMigration",
+            Self::CutoverMigration { .. } => "CutoverMigration",
+            Self::CompleteMigrationReclaim { .. } => "CompleteMigrationReclaim",
+            Self::FailoverTablet { .. } => "FailoverTablet",
+            Self::ProductRebuild(_) => "ProductRebuild",
+            Self::RecordCoverageMilestone(_) => "RecordCoverageMilestone",
+            Self::RetireRetainedDonor { .. } => "RetireRetainedDonor",
+        };
+        f.write_str(name)
+    }
 }
 
 /// Deterministic application response returned by `CpRaftStore::apply_to_state_machine`.
@@ -1497,26 +1537,28 @@ struct VolatileLeaderOverlay {
 }
 
 // ===========================================================================
-// OpenRaft Storage (`RaftStorage` + `openraft::storage::Adaptor`)
+// OpenRaft Storage (`RaftLogStorage` + `RaftStateMachine` over one durable image)
 // ===========================================================================
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PersistedSnapshotImage {
-    meta: SnapshotMeta<u64, BasicNode>,
+    meta: CpSnapshotMeta,
     catalog: CpReplicatedCatalog,
 }
 
+/// The whole voter state: log, vote, state machine and current snapshot. Every change is
+/// persisted as one image before it becomes visible, so the log store and the state machine
+/// always agree after a crash.
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct CpStoreInner {
-    vote: Option<Vote<u64>>,
-    committed: Option<LogId<u64>>,
-    last_purged_log_id: Option<LogId<u64>>,
-    log: BTreeMap<u64, Entry<CpTypeConfig>>,
-    last_applied_log: Option<LogId<u64>>,
-    last_membership: StoredMembership<u64, BasicNode>,
+    vote: Option<CpVote>,
+    committed: Option<CpLogId>,
+    last_purged_log_id: Option<CpLogId>,
+    log: BTreeMap<u64, CpEntry>,
+    last_applied_log: Option<CpLogId>,
+    last_membership: CpStoredMembership,
     catalog: CpReplicatedCatalog,
-    snapshot_idx: u64,
-    current_snapshot: Option<(SnapshotMeta<u64, BasicNode>, Vec<u8>)>,
+    current_snapshot: Option<(CpSnapshotMeta, Vec<u8>)>,
     snapshots_built: u64,
     snapshots_installed: u64,
 }
@@ -1545,23 +1587,13 @@ impl CpRaftStore {
         Self::default()
     }
 
-    // OpenRaft's storage trait carries this error type by value.
-    #[allow(clippy::result_large_err)]
-    fn update<T>(
-        &self,
-        f: impl FnOnce(&mut CpStoreInner) -> Result<T, StorageError<u64>>,
-    ) -> Result<T, StorageError<u64>> {
+    /// Applies `f` to a copy of the state and publishes it only after the disk image is durable.
+    fn update<T>(&self, f: impl FnOnce(&mut CpStoreInner) -> io::Result<T>) -> io::Result<T> {
         let mut guard = self.inner.write();
         let out = if let Some(disk) = &self.disk {
             let mut next = guard.clone();
             let out = f(&mut next)?;
-            disk.persist(&next).map_err(|error| StorageError::IO {
-                source: StorageIOError::new(
-                    ErrorSubject::Store,
-                    ErrorVerb::Write,
-                    openraft::AnyError::new(&error),
-                ),
-            })?;
+            disk.persist(&next)?;
             *guard = next;
             out
         } else {
@@ -1589,7 +1621,7 @@ impl CpRaftStore {
         self.inner.read().snapshots_installed
     }
 
-    pub fn current_snapshot_meta(&self) -> Option<SnapshotMeta<u64, BasicNode>> {
+    pub fn current_snapshot_meta(&self) -> Option<CpSnapshotMeta> {
         self.inner
             .read()
             .current_snapshot
@@ -1599,10 +1631,10 @@ impl CpRaftStore {
 }
 
 impl RaftLogReader<CpTypeConfig> for CpRaftStore {
-    async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + std::fmt::Debug + Send>(
+    async fn try_get_log_entries<RB: RangeBounds<u64> + Clone + std::fmt::Debug + OptionalSend>(
         &mut self,
         range: RB,
-    ) -> Result<Vec<Entry<CpTypeConfig>>, StorageError<u64>> {
+    ) -> io::Result<Vec<CpEntry>> {
         let guard = self.inner.read();
         Ok(guard
             .log
@@ -1610,91 +1642,23 @@ impl RaftLogReader<CpTypeConfig> for CpRaftStore {
             .map(|(_, entry)| entry.clone())
             .collect())
     }
-}
 
-impl RaftSnapshotBuilder<CpTypeConfig> for CpRaftStore {
-    async fn build_snapshot(&mut self) -> Result<Snapshot<CpTypeConfig>, StorageError<u64>> {
-        let (meta, bytes) = self.update(|guard| {
-            guard.snapshot_idx = guard.snapshot_idx.saturating_add(1);
-            let last_applied = guard.last_applied_log;
-            let last_membership = guard.last_membership.clone();
-            let snap_id = format!(
-                "cp-snap-{}-{}-{}",
-                last_applied.map_or(0, |id| id.leader_id.term),
-                last_applied.map_or(0, |id| id.index),
-                guard.snapshot_idx
-            );
-            let meta = SnapshotMeta {
-                last_log_id: last_applied,
-                last_membership,
-                snapshot_id: snap_id,
-            };
-            let img = PersistedSnapshotImage {
-                meta: meta.clone(),
-                catalog: guard.catalog.clone(),
-            };
-            let bytes = serde_json::to_vec(&img).map_err(|e| StorageError::IO {
-                source: StorageIOError::new(
-                    ErrorSubject::StateMachine,
-                    ErrorVerb::Read,
-                    openraft::AnyError::new(&e),
-                ),
-            })?;
-            guard.current_snapshot = Some((meta.clone(), bytes.clone()));
-            guard.snapshots_built = guard.snapshots_built.saturating_add(1);
-            Ok((meta, bytes))
-        })?;
-
-        Ok(Snapshot {
-            meta,
-            snapshot: Box::new(Cursor::new(bytes)),
-        })
-    }
-}
-
-impl RaftStorage<CpTypeConfig> for CpRaftStore {
-    type LogReader = Self;
-    type SnapshotBuilder = Self;
-
-    async fn save_vote(&mut self, vote: &Vote<u64>) -> Result<(), StorageError<u64>> {
-        if self.inner.read().vote == Some(*vote) {
-            return Ok(());
-        }
-        self.update(|state| {
-            state.vote = Some(*vote);
-            Ok(())
-        })
-    }
-
-    async fn read_vote(&mut self) -> Result<Option<Vote<u64>>, StorageError<u64>> {
+    async fn read_vote(&mut self) -> io::Result<Option<CpVote>> {
         Ok(self.inner.read().vote)
     }
+}
 
-    async fn save_committed(
-        &mut self,
-        committed: Option<LogId<u64>>,
-    ) -> Result<(), StorageError<u64>> {
-        if self.inner.read().committed == committed {
-            return Ok(());
-        }
-        self.update(|state| {
-            state.committed = committed;
-            Ok(())
-        })
-    }
+impl RaftLogStorage<CpTypeConfig> for CpRaftStore {
+    type LogReader = Self;
 
-    async fn read_committed(&mut self) -> Result<Option<LogId<u64>>, StorageError<u64>> {
-        Ok(self.inner.read().committed)
-    }
-
-    async fn get_log_state(&mut self) -> Result<LogState<CpTypeConfig>, StorageError<u64>> {
+    async fn get_log_state(&mut self) -> io::Result<LogState<CpTypeConfig>> {
         let guard = self.inner.read();
         let last_purged = guard.last_purged_log_id;
         let last_log = guard
             .log
-            .iter()
+            .values()
             .next_back()
-            .map(|(_, e)| e.log_id)
+            .map(|e| e.log_id)
             .or(last_purged);
         Ok(LogState {
             last_purged_log_id: last_purged,
@@ -1706,132 +1670,176 @@ impl RaftStorage<CpTypeConfig> for CpRaftStore {
         self.clone()
     }
 
-    async fn append_to_log<I>(&mut self, entries: I) -> Result<(), StorageError<u64>>
-    where
-        I: IntoIterator<Item = Entry<CpTypeConfig>> + Send,
-    {
-        let mut entries = entries.into_iter().peekable();
-        if entries.peek().is_none() {
+    async fn save_vote(&mut self, vote: &CpVote) -> io::Result<()> {
+        if self.inner.read().vote == Some(*vote) {
             return Ok(());
         }
+        self.update(|state| {
+            state.vote = Some(*vote);
+            Ok(())
+        })
+    }
+
+    async fn save_committed(&mut self, committed: Option<CpLogId>) -> io::Result<()> {
+        if self.inner.read().committed == committed {
+            return Ok(());
+        }
+        self.update(|state| {
+            state.committed = committed;
+            Ok(())
+        })
+    }
+
+    async fn read_committed(&mut self) -> io::Result<Option<CpLogId>> {
+        Ok(self.inner.read().committed)
+    }
+
+    async fn append<I>(&mut self, entries: I, callback: IOFlushed<CpTypeConfig>) -> io::Result<()>
+    where
+        I: IntoIterator<Item = CpEntry> + OptionalSend,
+        I::IntoIter: OptionalSend,
+    {
+        let mut entries = entries.into_iter().peekable();
+        if entries.peek().is_some() {
+            self.update(|guard| {
+                for entry in entries {
+                    guard.log.insert(entry.log_id.index, entry);
+                }
+                Ok(())
+            })?;
+        }
+        // `update` returns after the image is durable.
+        callback.io_completed(Ok(()));
+        Ok(())
+    }
+
+    async fn truncate_after(&mut self, last_log_id: Option<CpLogId>) -> io::Result<()> {
         self.update(|guard| {
-            for entry in entries {
-                guard.log.insert(entry.log_id.index, entry);
+            match last_log_id {
+                Some(id) => drop(guard.log.split_off(&(id.index + 1))),
+                None => guard.log.clear(),
             }
             Ok(())
         })
     }
 
-    async fn delete_conflict_logs_since(
-        &mut self,
-        log_id: LogId<u64>,
-    ) -> Result<(), StorageError<u64>> {
-        self.update(|guard| {
-            guard.log.split_off(&log_id.index);
-            Ok(())
-        })
-    }
-
-    async fn purge_logs_upto(&mut self, log_id: LogId<u64>) -> Result<(), StorageError<u64>> {
+    async fn purge(&mut self, log_id: CpLogId) -> io::Result<()> {
         self.update(|guard| {
             guard.last_purged_log_id = Some(log_id);
             guard.log.retain(|&index, _| index > log_id.index);
             Ok(())
         })
     }
+}
 
-    async fn last_applied_state(
-        &mut self,
-    ) -> Result<(Option<LogId<u64>>, StoredMembership<u64, BasicNode>), StorageError<u64>> {
+impl RaftSnapshotBuilder<CpTypeConfig> for CpRaftStore {
+    type SnapshotData = Vec<u8>;
+
+    async fn build_snapshot(&mut self) -> io::Result<CpSnapshot> {
+        let (meta, bytes) = self.update(|guard| {
+            let meta = CpSnapshotMeta {
+                last_log_id: guard.last_applied_log,
+                last_membership: guard.last_membership.clone(),
+            };
+            let bytes = serde_json::to_vec(&PersistedSnapshotImage {
+                meta: meta.clone(),
+                catalog: guard.catalog.clone(),
+            })?;
+            guard.current_snapshot = Some((meta.clone(), bytes.clone()));
+            guard.snapshots_built = guard.snapshots_built.saturating_add(1);
+            Ok((meta, bytes))
+        })?;
+        Ok(CpSnapshot {
+            meta,
+            snapshot: bytes,
+        })
+    }
+}
+
+impl RaftStateMachine<CpTypeConfig> for CpRaftStore {
+    type SnapshotData = Vec<u8>;
+    type SnapshotBuilder = Self;
+
+    async fn applied_state(&mut self) -> io::Result<(Option<CpLogId>, CpStoredMembership)> {
         let guard = self.inner.read();
         Ok((guard.last_applied_log, guard.last_membership.clone()))
     }
 
-    async fn apply_to_state_machine(
-        &mut self,
-        entries: &[Entry<CpTypeConfig>],
-    ) -> Result<Vec<CpResponse>, StorageError<u64>> {
-        self.update(|guard| {
-            let mut responses = Vec::with_capacity(entries.len());
-            for entry in entries {
+    async fn apply<Strm>(&mut self, mut entries: Strm) -> io::Result<()>
+    where
+        Strm: futures_util::Stream<Item = io::Result<EntryResponder<CpTypeConfig>>>
+            + Unpin
+            + OptionalSend,
+    {
+        let mut batch = Vec::new();
+        while let Some(item) = entries.next().await {
+            batch.push(item?);
+        }
+        if batch.is_empty() {
+            return Ok(());
+        }
+        // One durable image per batch; responses leave only after it is on disk.
+        let responses = self.update(|guard| {
+            let mut responses = Vec::with_capacity(batch.len());
+            for (entry, _) in &batch {
                 guard.last_applied_log = Some(entry.log_id);
-                match &entry.payload {
+                let response = match &entry.payload {
                     EntryPayload::Blank => {
-                        responses.push(CpResponse::CatalogVersion(guard.catalog.catalog_version));
+                        CpResponse::CatalogVersion(guard.catalog.catalog_version)
                     }
-                    EntryPayload::Normal(req) => {
-                        let resp = guard.catalog.apply_request(req.clone());
-                        responses.push(resp);
-                    }
+                    EntryPayload::Normal(req) => guard.catalog.apply_request(req.clone()),
                     EntryPayload::Membership(mem) => {
                         guard.last_membership =
                             StoredMembership::new(Some(entry.log_id), mem.clone());
-                        responses.push(CpResponse::CatalogVersion(guard.catalog.catalog_version));
+                        CpResponse::CatalogVersion(guard.catalog.catalog_version)
                     }
-                }
+                };
+                responses.push(response);
             }
             Ok(responses)
-        })
+        })?;
+        for ((_, responder), response) in batch.into_iter().zip(responses) {
+            if let Some(responder) = responder {
+                responder.send(response);
+            }
+        }
+        Ok(())
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
         self.clone()
     }
 
-    async fn begin_receiving_snapshot(
-        &mut self,
-    ) -> Result<Box<Cursor<Vec<u8>>>, StorageError<u64>> {
-        Ok(Box::new(Cursor::new(Vec::new())))
-    }
-
     async fn install_snapshot(
         &mut self,
-        meta: &SnapshotMeta<u64, BasicNode>,
-        snapshot: Box<Cursor<Vec<u8>>>,
-    ) -> Result<(), StorageError<u64>> {
-        let raw_bytes = snapshot.into_inner();
-        let decoded: PersistedSnapshotImage =
-            serde_json::from_slice(&raw_bytes).map_err(|e| StorageError::IO {
-                source: StorageIOError::new(
-                    ErrorSubject::Snapshot(Some(meta.signature())),
-                    ErrorVerb::Write,
-                    openraft::AnyError::new(&e),
-                ),
-            })?;
-
+        meta: &CpSnapshotMeta,
+        snapshot: Vec<u8>,
+    ) -> io::Result<()> {
+        let decoded: PersistedSnapshotImage = serde_json::from_slice(&snapshot)?;
         if &decoded.meta != meta {
-            let error = std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
                 "snapshot metadata mismatch",
-            );
-            return Err(StorageError::IO {
-                source: StorageIOError::new(
-                    ErrorSubject::Snapshot(Some(meta.signature())),
-                    ErrorVerb::Write,
-                    openraft::AnyError::new(&error),
-                ),
-            });
+            ));
         }
         self.update(|guard| {
             guard.last_applied_log = meta.last_log_id;
             guard.last_membership = meta.last_membership.clone();
             guard.catalog = decoded.catalog;
-            guard.current_snapshot = Some((meta.clone(), raw_bytes));
+            guard.current_snapshot = Some((meta.clone(), snapshot));
             guard.snapshots_installed = guard.snapshots_installed.saturating_add(1);
             Ok(())
         })
     }
 
-    async fn get_current_snapshot(
-        &mut self,
-    ) -> Result<Option<Snapshot<CpTypeConfig>>, StorageError<u64>> {
+    async fn get_current_snapshot(&mut self) -> io::Result<Option<CpSnapshot>> {
         let guard = self.inner.read();
         Ok(guard
             .current_snapshot
             .as_ref()
-            .map(|(meta, bytes)| Snapshot {
+            .map(|(meta, bytes)| CpSnapshot {
                 meta: meta.clone(),
-                snapshot: Box::new(Cursor::new(bytes.clone())),
+                snapshot: bytes.clone(),
             }))
     }
 }
@@ -1843,7 +1851,7 @@ impl RaftStorage<CpTypeConfig> for CpRaftStore {
 /// Shared controllable in-memory Raft transport supporting per-link & per-node network partitions.
 #[derive(Clone, Default)]
 pub struct InMemoryRaftNetworkHub {
-    peers: Arc<RwLock<BTreeMap<u64, Raft<CpTypeConfig>>>>,
+    peers: Arc<RwLock<BTreeMap<u64, CpRaft>>>,
     blocked_links: Arc<RwLock<BTreeSet<(u64, u64)>>>,
     isolated_nodes: Arc<RwLock<BTreeSet<u64>>>,
 }
@@ -1853,7 +1861,7 @@ impl InMemoryRaftNetworkHub {
         Self::default()
     }
 
-    pub fn register_peer(&self, node_id: u64, raft: Raft<CpTypeConfig>) {
+    pub fn register_peer(&self, node_id: u64, raft: CpRaft) {
         self.peers.write().insert(node_id, raft);
     }
 
@@ -1896,26 +1904,37 @@ impl InMemoryRaftNetworkHub {
         self.blocked_links.read().contains(&(from, to))
     }
 
-    #[allow(clippy::result_large_err)]
-    fn lookup_reachable_peer<E: std::error::Error>(
+    fn lookup_reachable_peer(
         &self,
         from: u64,
         to: u64,
-    ) -> Result<Raft<CpTypeConfig>, RPCError<u64, BasicNode, E>> {
+    ) -> Result<CpRaft, Unreachable<CpTypeConfig>> {
         if self.is_link_blocked(from, to) {
-            let io_err = std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
+            let io_err = io::Error::new(
+                io::ErrorKind::TimedOut,
                 format!("simulated raft link partition {from} -> {to}"),
             );
-            return Err(RPCError::Unreachable(Unreachable::new(&io_err)));
+            return Err(Unreachable::new(&io_err));
         }
         self.peers.read().get(&to).cloned().ok_or_else(|| {
-            let io_err = std::io::Error::new(
-                std::io::ErrorKind::NotConnected,
+            let io_err = io::Error::new(
+                io::ErrorKind::NotConnected,
                 format!("unknown raft voter {to}"),
             );
-            RPCError::Unreachable(Unreachable::new(&io_err))
+            Unreachable::new(&io_err)
         })
+    }
+
+    /// Drops the reply of a delivered request when the reverse link is partitioned.
+    fn reply_path(&self, from: u64, to: u64) -> Result<(), Unreachable<CpTypeConfig>> {
+        if self.is_link_blocked(to, from) {
+            let io_err = io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("simulated reverse raft link partition {to} -> {from}"),
+            );
+            return Err(Unreachable::new(&io_err));
+        }
+        Ok(())
     }
 }
 
@@ -1943,72 +1962,52 @@ impl RaftNetworkFactory<CpTypeConfig> for InMemoryRaftNodeNetwork {
     }
 }
 
-impl RaftNetwork<CpTypeConfig> for InMemoryRaftConnection {
+impl RaftNetworkV2<CpTypeConfig> for InMemoryRaftConnection {
+    type SnapshotData = Vec<u8>;
+
     async fn append_entries(
         &mut self,
         rpc: AppendEntriesRequest<CpTypeConfig>,
         _option: RPCOption,
-    ) -> Result<AppendEntriesResponse<u64>, RPCError<u64, BasicNode, RaftError<u64>>> {
+    ) -> Result<AppendResult<CpTypeConfig>, RPCError<CpTypeConfig>> {
         let peer = self.hub.lookup_reachable_peer(self.from, self.target)?;
         let resp = peer
             .append_entries(rpc)
             .await
-            .map_err(|e| RPCError::RemoteError(RemoteError::new(self.target, e)))?;
-        if self.hub.is_link_blocked(self.target, self.from) {
-            let io_err = std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "simulated reverse raft link partition",
-            );
-            return Err(RPCError::Unreachable(Unreachable::new(&io_err)));
-        }
-        Ok(resp)
-    }
-
-    async fn install_snapshot(
-        &mut self,
-        rpc: InstallSnapshotRequest<CpTypeConfig>,
-        _option: RPCOption,
-    ) -> Result<
-        InstallSnapshotResponse<u64>,
-        RPCError<u64, BasicNode, RaftError<u64, InstallSnapshotError>>,
-    > {
-        let peer = self.hub.lookup_reachable_peer(self.from, self.target)?;
-        let resp = peer
-            .install_snapshot(rpc)
-            .await
-            .map_err(|e| RPCError::RemoteError(RemoteError::new(self.target, e)))?;
-        if self.hub.is_link_blocked(self.target, self.from) {
-            let io_err = std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "simulated reverse raft snapshot link partition",
-            );
-            return Err(RPCError::Unreachable(Unreachable::new(&io_err)));
-        }
+            .map_err(|e| Unreachable::new(&e))?;
+        self.hub.reply_path(self.from, self.target)?;
         Ok(resp)
     }
 
     async fn vote(
         &mut self,
-        rpc: VoteRequest<u64>,
+        rpc: VoteRequest<CpTypeConfig>,
         _option: RPCOption,
-    ) -> Result<VoteResponse<u64>, RPCError<u64, BasicNode, RaftError<u64>>> {
+    ) -> Result<VoteResponse<CpTypeConfig>, RPCError<CpTypeConfig>> {
         let peer = self.hub.lookup_reachable_peer(self.from, self.target)?;
-        let resp = peer
-            .vote(rpc)
-            .await
-            .map_err(|e| RPCError::RemoteError(RemoteError::new(self.target, e)))?;
-        if self.hub.is_link_blocked(self.target, self.from) {
-            let io_err = std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "simulated reverse raft vote link partition",
-            );
-            return Err(RPCError::Unreachable(Unreachable::new(&io_err)));
-        }
+        let resp = peer.vote(rpc).await.map_err(|e| Unreachable::new(&e))?;
+        self.hub.reply_path(self.from, self.target)?;
         Ok(resp)
     }
 
-    fn backoff(&self) -> openraft::network::Backoff {
-        openraft::network::Backoff::new(std::iter::repeat(Duration::from_millis(25)))
+    async fn full_snapshot(
+        &mut self,
+        vote: CpVote,
+        snapshot: CpSnapshot,
+        _cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
+        _option: RPCOption,
+    ) -> Result<SnapshotResponse<CpTypeConfig>, StreamingError<CpTypeConfig>> {
+        let peer = self.hub.lookup_reachable_peer(self.from, self.target)?;
+        let resp = peer
+            .install_full_snapshot(vote, snapshot)
+            .await
+            .map_err(|e| Unreachable::new(&e))?;
+        self.hub.reply_path(self.from, self.target)?;
+        Ok(resp)
+    }
+
+    fn backoff(&self) -> Option<Backoff> {
+        Some(Backoff::new(std::iter::repeat(Duration::from_millis(25))))
     }
 }
 
@@ -2187,7 +2186,7 @@ impl Default for OpenRaftClusterConfig {
 pub struct OpenRaftVoterHandle {
     voter_id: NodeId,
     all_voters: Vec<u64>,
-    raft: Raft<CpTypeConfig>,
+    raft: CpRaft,
     store: CpRaftStore,
     quorum_source: QuorumSource,
     clock: Arc<dyn Clock>,
@@ -2219,12 +2218,12 @@ impl OpenRaftVoterHandle {
         &self.store
     }
 
-    pub fn raft_metrics(&self) -> RaftMetrics<u64, BasicNode> {
-        self.raft.metrics().borrow().clone()
+    pub fn raft_metrics(&self) -> RaftMetrics<CpTypeConfig> {
+        self.raft.metrics().borrow_watched().clone()
     }
 
     pub fn is_raft_leader(&self) -> bool {
-        self.raft.metrics().borrow().state == ServerState::Leader
+        self.raft.metrics().borrow_watched().state == ServerState::Leader
     }
 
     #[cfg(test)]
@@ -2240,14 +2239,14 @@ impl OpenRaftVoterHandle {
     }
 
     pub fn current_term(&self) -> u64 {
-        self.raft.metrics().borrow().current_term
+        self.raft.metrics().borrow_watched().current_term
     }
 
     /// Refreshes D3 leader term state & majority check-quorum contact timestamps against
     /// reachable peers that have NOT voted for any higher term.
     pub fn refresh_quorum_contact(&self, now_mono: MonoInstant) -> (bool, u64, u64) {
         let mut vol = self.volatile.lock();
-        let metrics = self.raft.metrics().borrow().clone();
+        let metrics = self.raft.metrics().borrow_watched().clone();
         if metrics.state != ServerState::Leader
             || self.store.disk.as_ref().is_some_and(|d| d.is_failed())
         {
@@ -2285,7 +2284,7 @@ impl OpenRaftVoterHandle {
                         let peer_term_ok = stores
                             .get(&peer_id)
                             .and_then(|s| s.inner.read().vote)
-                            .is_none_or(|v| v.leader_id().term <= term);
+                            .is_none_or(|v| v.leader_id.term <= term);
                         if peer_term_ok {
                             vol.quorum_ack_sent_mono.insert(peer_id, now_mono);
                         }
@@ -2325,7 +2324,7 @@ impl OpenRaftVoterHandle {
         &self,
         now_mono: MonoInstant,
     ) -> Result<LeaderRoutingKey, ControlPlaneError> {
-        let metrics = self.raft.metrics().borrow().clone();
+        let metrics = self.raft.metrics().borrow_watched().clone();
         if metrics.state != ServerState::Leader {
             return Err(ControlPlaneError::NotLeader {
                 leader_hint: metrics.current_leader.map(NodeId),
@@ -2366,7 +2365,7 @@ impl OpenRaftVoterHandle {
         ),
         ControlPlaneError,
     > {
-        let metrics = self.raft.metrics().borrow().clone();
+        let metrics = self.raft.metrics().borrow_watched().clone();
         if metrics.state != ServerState::Leader {
             return Err(ControlPlaneError::NotLeader {
                 leader_hint: metrics.current_leader.map(NodeId),
@@ -2449,7 +2448,7 @@ impl OpenRaftVoterHandle {
     }
 
     fn require_leader_with_quorum(&self, now_mono: MonoInstant) -> Result<u64, ControlPlaneError> {
-        let metrics = self.raft.metrics().borrow().clone();
+        let metrics = self.raft.metrics().borrow_watched().clone();
         if metrics.state != ServerState::Leader {
             return Err(ControlPlaneError::NotLeader {
                 leader_hint: metrics.current_leader.map(NodeId),
@@ -2478,11 +2477,13 @@ impl OpenRaftVoterHandle {
                 CpResponse::Rejected(msg) => Err(ControlPlaneError::InvalidMutation(msg)),
                 other => Ok(other),
             },
+            // Rejected before its entry was appended: safe to send to the leader.
             Ok(Err(RaftError::APIError(ClientWriteError::ForwardToLeader(fwd)))) => {
                 Err(ControlPlaneError::NotLeader {
                     leader_hint: fwd.leader_id.map(NodeId),
                 })
             }
+            // The entry may still commit through the next leader.
             Ok(Err(other)) => Err(ControlPlaneError::QuorumUnavailable(other.to_string())),
             Err(_) => Err(ControlPlaneError::QuorumUnavailable(
                 "openraft client_write timed out waiting for majority quorum".into(),
@@ -2490,20 +2491,24 @@ impl OpenRaftVoterHandle {
         }
     }
 
-    /// Confirms linearizable Raft leadership via `openraft::Raft::ensure_linearizable()`.
-    pub fn ensure_linearizable_leader(&self) -> Result<Option<LogId<u64>>, ControlPlaneError> {
+    /// Confirms linearizable Raft leadership with a ReadIndex round to a quorum.
+    pub fn ensure_linearizable_leader(&self) -> Result<CpLogId, ControlPlaneError> {
         let raft = self.raft.clone();
         let res = self.executor.run_sync(async move {
-            tokio::time::timeout(Duration::from_secs(3), raft.ensure_linearizable()).await
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                raft.ensure_linearizable(ReadPolicy::ReadIndex),
+            )
+            .await
         })?;
         match res {
-            Ok(Ok(log_id)) => Ok(log_id),
-            Ok(Err(RaftError::APIError(CheckIsLeaderError::ForwardToLeader(fwd)))) => {
+            Ok(Ok(read)) => Ok(*read.log_id()),
+            Ok(Err(RaftError::APIError(LinearizableReadError::ForwardToLeader(fwd)))) => {
                 Err(ControlPlaneError::NotLeader {
                     leader_hint: fwd.leader_id.map(NodeId),
                 })
             }
-            Ok(Err(RaftError::APIError(CheckIsLeaderError::QuorumNotEnough(q)))) => {
+            Ok(Err(RaftError::APIError(LinearizableReadError::QuorumNotEnough(q)))) => {
                 Err(ControlPlaneError::QuorumUnavailable(q.to_string()))
             }
             Ok(Err(RaftError::Fatal(f))) => Err(ControlPlaneError::Internal(f.to_string())),
@@ -2517,7 +2522,7 @@ impl OpenRaftVoterHandle {
     pub fn trigger_snapshot_and_purge(
         &self,
         purge_upto: Option<u64>,
-    ) -> Result<Option<SnapshotMeta<u64, BasicNode>>, ControlPlaneError> {
+    ) -> Result<Option<CpSnapshotMeta>, ControlPlaneError> {
         let raft = self.raft.clone();
         let store = self.store.clone();
         self.executor.run_sync(async move {
@@ -2910,7 +2915,7 @@ impl OpenRaftVoterHandle {
         epoch: Epoch,
         now_mono: MonoInstant,
     ) -> Option<bool> {
-        let metrics = self.raft.metrics().borrow().clone();
+        let metrics = self.raft.metrics().borrow_watched().clone();
         if metrics.state != ServerState::Leader {
             return None;
         }
@@ -3069,7 +3074,7 @@ impl ControlPlaneService for OpenRaftVoterHandle {
         received_mono: MonoInstant,
         committed_watermarks: &[(ScopeGroupId, TabletId, u64)],
     ) -> Result<HeartbeatLeaseGrant, ControlPlaneError> {
-        let metrics = self.raft.metrics().borrow().clone();
+        let metrics = self.raft.metrics().borrow_watched().clone();
         if metrics.state != ServerState::Leader {
             return Err(ControlPlaneError::NotLeader {
                 leader_hint: metrics.current_leader.map(NodeId),
@@ -3135,7 +3140,7 @@ impl ControlPlaneService for OpenRaftVoterHandle {
         epoch: Epoch,
         at_mono: MonoInstant,
     ) -> Result<(), ControlPlaneError> {
-        let metrics = self.raft.metrics().borrow().clone();
+        let metrics = self.raft.metrics().borrow_watched().clone();
         if metrics.state != ServerState::Leader {
             return Err(ControlPlaneError::NotLeader {
                 leader_hint: metrics.current_leader.map(NodeId),
@@ -3222,20 +3227,19 @@ impl OpenRaftCluster {
         let cfg_clone = Arc::clone(&validated_cfg);
         let raw_voters_clone = raw_voters.clone();
 
-        let rafts: BTreeMap<u64, Raft<CpTypeConfig>> = executor.run_sync(async move {
+        let rafts: BTreeMap<u64, CpRaft> = executor.run_sync(async move {
             let mut created = BTreeMap::new();
             for &vid in &raw_voters_clone {
                 let Some(store) = all_stores_clone.get(&vid).cloned() else {
                     return Err(ControlPlaneError::Internal("missing CpRaftStore".into()));
                 };
-                let (log_store, sm_store) = Adaptor::new(store);
                 let net = InMemoryRaftNodeNetwork {
                     from: vid,
                     hub: hub_clone.clone(),
                 };
-                let raft = Raft::new(vid, Arc::clone(&cfg_clone), net, log_store, sm_store)
+                let raft = Raft::new(vid, Arc::clone(&cfg_clone), net, store.clone(), store)
                     .await
-                    .map_err(|e: Fatal<u64>| ControlPlaneError::Internal(e.to_string()))?;
+                    .map_err(|e| ControlPlaneError::Internal(e.to_string()))?;
                 hub_clone.register_peer(vid, raft.clone());
                 created.insert(vid, raft);
             }
@@ -3259,7 +3263,7 @@ impl OpenRaftCluster {
             let mut elected_leader = None;
             for _ in 0..120 {
                 for (&vid, r) in &created {
-                    if r.metrics().borrow().state == ServerState::Leader {
+                    if r.metrics().borrow_watched().state == ServerState::Leader {
                         elected_leader = Some(vid);
                         break;
                     }
@@ -3445,7 +3449,7 @@ impl OpenRaftCluster {
         self.executor.run_sync(async move {
             h.raft
                 .trigger()
-                .elect()
+                .elect(false)
                 .await
                 .map_err(|e| ControlPlaneError::Internal(e.to_string()))
         })?
@@ -3485,7 +3489,7 @@ impl OpenRaftCluster {
 
     /// Cleanly shuts down all 3 `openraft` voter tasks.
     pub fn shutdown(&self) -> Result<(), ControlPlaneError> {
-        let rafts: Vec<Raft<CpTypeConfig>> = self.voters.values().map(|v| v.raft.clone()).collect();
+        let rafts: Vec<CpRaft> = self.voters.values().map(|v| v.raft.clone()).collect();
         self.executor.run_sync(async move {
             for r in rafts {
                 let _ = r.shutdown().await;

@@ -11,7 +11,9 @@ python3 -B bench/product-path/run-fixed-baseline.py \
   --work-dir "$BUILD_WORK_DIR" --diagnostic
 ```
 
-By default the launcher builds the historical R-02 commit `989b5a0` and runs 1 million and 2 million active series. `--commit` selects another Git commit available in the checkout. `--series 100000` exercises the same workflow at a smaller scale. Without `--diagnostic`, only the uninstrumented server is measured. The launcher uses an isolated Git source export, a shared Cargo target when configured, and a 3-vCPU / 12-GiB scope for each benchmark. It prints the fresh run directory, which contains build logs, binary hashes, a run receipt and separate output directories.
+By default the launcher builds `HEAD` and runs 1 million and 2 million active series. `--commit` selects another Git commit available in the checkout. `--series 100000` exercises the same workflow at a smaller scale. Without `--diagnostic`, only the uninstrumented server is measured. The launcher uses an isolated Git source export, a shared Cargo target when configured, and a 3-vCPU / 12-GiB scope for each benchmark. It prints the fresh run directory, which contains build logs, binary hashes, a run receipt and separate output directories.
+
+The harness issues peer TLS identities with `hourwing cert` and passes `--peer-tls-dir`, so the commit must include peer TLS. The original R-02 results came from `989b5a0`, which used a shared peer key. To measure such a build again, run the launcher from a checkout of `448fe50`, the last revision whose harness passes `--tablet-peer-key-file`.
 
 The launcher applies [the source instrumentation](profile-source.py) only to the export. The load generator records a monotonic elapsed ACK timestamp for each request. Diagnostics also add the pool-lock histogram and enable jemalloc statistics. The patch checks its source anchors before writing files. To run stock mode with your own compatible binaries, use `profile-source.py <source-export> --sender-only`, build `hourwing-loadgen` from that export, then invoke:
 
@@ -69,3 +71,27 @@ The two RouteKeys share a primary node. The probe compares B's write p99 with an
 ## 30-Minute Soak & Live Retention TTL (`soak_30m.py`)
 
 `soak_30m.py` drives a 3-node RF=2 cluster (32 tablets, `--retention-period 15m`) under continuous 100k-series writes, concurrent PromQL/label queries, `SIGTERM` and `SIGKILL` original-disk restart faults, and exact client-ledger vs retention-window reconciliation. See the [30-minute soak report](../../docs/evidence/2026-12-08-m1-g7-v9-retention-ttl-and-30m-soak.md) for parameters and sealed receipts.
+
+## Query latency (`query-latency.py`)
+
+`query-latency.py` measures PromQL latency at a fixed rate on a loopback 3-process RF=2 cluster with 32 tablets. It runs on Linux and macOS and needs only Python 3 and the `hourwing` and `hourwing-loadgen` release binaries.
+
+```sh
+python3 bench/product-path/query-latency.py ingest \
+  --binary "$HOURWING_BINARY" --loadgen "$LOADGEN" --work "$WORK_DIR" --series 1000000
+python3 bench/product-path/query-latency.py measure \
+  --binary "$HOURWING_BINARY" --loadgen "$LOADGEN" --work "$WORK_DIR" --label run-1 --qps 40
+```
+
+`ingest` generates an avalanche corpus (40 rounds by default), writes it through node 1 and waits until staging is checkpointed and compaction is idle. It records `ingest.json` with throughput, write latency, peak RSS and CPU seconds (user plus system) per node, and index metrics. Above 2 million series per node, pass `--max-active-series` to raise the default scope's quota. `--dataset` reuses an earlier corpus, so two binaries can ingest the same input.
+
+`measure` restarts the same data directories with the given binary and runs `hourwing-loadgen query`. The load is open-loop: seven dashboard queries run round-robin at `--qps`, with latency measured from each scheduled send time. Each query's first answer is canonicalized and hashed. The label index lives in memory, so running `measure` with two binaries on one work directory compares them on byte-identical parts, and equal hashes show equal answers. Builds with OpenRaft 0.10 rewrite the Raft state in a format that earlier builds refuse, so when comparing across that change, give each binary its own copy of the work directory. `query-<label>.json` records per-query percentiles, HTTP statuses, answer hashes, startup time, peak RSS, CPU seconds and index metrics. See the [label index report](../../docs/evidence/2026-12-11-m1-label-index-query-latency.md) for results at 1M and 3M series.
+
+The first start in a work directory creates its peer TLS identities in `tls/` with the binary's `hourwing cert`. Later starts reuse them.
+
+```sh
+python3 bench/product-path/query-latency.py restart \
+  --binary "$HOURWING_BINARY" --work "$WORK_DIR" --rounds 5 --label run-1
+```
+
+`restart` measures readiness on existing data. Each round restarts the three nodes and polls `/-/ready` on every node every 20 ms. Once all of them answer 200, it writes 256 new series through node 1 in a loop for `--probe-s` seconds (default 3), and keeps going until the first HTTP 204 for at most 30 seconds. `restart-<label>.json` records, per round, the Raft term, the time to ready and to the first 204, the count of each HTTP status and the first error messages. A write that fails after ready means `/-/ready` let traffic in too early. See the [peer TLS and readiness report](../../docs/evidence/2026-12-11-m1-peer-mtls-and-readiness.md).

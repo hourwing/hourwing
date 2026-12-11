@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Lossless sample, zstd columnar/typed page, `SeriesIdBitmap`, and per-series `[min_ts, max_ts]`
+//! Lossless sample, zstd columnar page, `SeriesIdBitmap`, and per-series `[min_ts, max_ts]`
 //! codecs shared by `HWTBL0P1` L0 parts, `HWPART01` L1+ parts, and shared WAL payloads.
 
+mod page;
+
+use self::page::PageEncoder;
 use hourwing_encoding::varint::{put_len_bytes, put_uvarint, put_varint, Reader};
 use hourwing_tablet_contract::coverage::TimeRange;
 use hourwing_tablet_contract::engine::{LogicalSliceChunk, LogicalSliceSelector, TimedSample};
@@ -525,7 +528,7 @@ pub fn decode_timed_sample(r: &mut Reader<'_>) -> Result<TimedSample> {
 }
 
 /// Encodes a slice of sorted `(series_id, timestamp_ms, origin)` samples into a zstd-compressed,
-/// CRC32C-protected page frame and appends it to `sink`.
+/// CRC32C-protected page frame holding a columnar [`page`] body and appends it to `sink`.
 ///
 /// Frame wire format at `rel_offset`:
 /// `raw_len: u32 LE | zstd_compressed_body[..] | page_crc32c: u32 LE`
@@ -542,13 +545,12 @@ pub fn encode_samples_page(
         .map_err(|_| ContractError::CorruptFormat("zstd compressor init failed"))?;
     let mut raw = Vec::with_capacity(samples.len().saturating_mul(24));
     let mut compressed = Vec::new();
-    let mut run_ranges = Vec::new();
     encode_samples_page_with_ctx(
         samples,
         &mut compressor,
+        &mut PageEncoder::default(),
         &mut raw,
         &mut compressed,
-        &mut run_ranges,
         sink,
     )
 }
@@ -556,96 +558,12 @@ pub fn encode_samples_page(
 fn encode_samples_page_with_ctx(
     samples: &[TimedSample],
     compressor: &mut zstd::bulk::Compressor<'_>,
+    encoder: &mut PageEncoder,
     raw: &mut Vec<u8>,
     compressed: &mut Vec<u8>,
-    run_ranges: &mut Vec<(SeriesId, usize, usize)>,
     sink: &mut Vec<u8>,
 ) -> Result<PageIndexEntry> {
-    if samples.is_empty() || samples.len() > MAX_SAMPLES_PER_PAGE {
-        return Err(ContractError::InvalidArgument(
-            "page sample count must be within 1..=MAX_SAMPLES_PER_PAGE",
-        ));
-    }
-
-    let first_sid = samples[0].series_id;
-    let mut last_sid = first_sid;
-    let mut min_ts = samples[0].timestamp_ms;
-    let mut max_ts = samples[0].timestamp_ms;
-    let mut min_origin = samples[0].origin;
-    let mut max_origin = samples[0].origin;
-
-    // Group consecutive samples by SeriesId for compact delta encoding.
-    raw.clear();
-    let needed_raw = samples.len().saturating_mul(24);
-    if raw.capacity() < needed_raw {
-        raw.reserve(needed_raw - raw.len());
-    }
-    put_uvarint(raw, samples.len() as u64);
-
-    run_ranges.clear();
-    for (idx, s) in samples.iter().enumerate() {
-        if idx > 0 && s.series_id < samples[idx - 1].series_id {
-            return Err(ContractError::InvalidArgument(
-                "page samples must be sorted by non-decreasing SeriesId",
-            ));
-        }
-        last_sid = s.series_id;
-        min_ts = min_ts.min(s.timestamp_ms);
-        max_ts = max_ts.max(s.timestamp_ms);
-        min_origin = min_origin.min(s.origin);
-        max_origin = max_origin.max(s.origin);
-
-        match run_ranges.last_mut() {
-            Some(last) if last.0 == s.series_id => last.2 = idx + 1,
-            _ => run_ranges.push((s.series_id, idx, idx + 1)),
-        }
-    }
-
-    put_uvarint(raw, run_ranges.len() as u64);
-    let mut prev_sid = 0u64;
-    for &(sid, start, end) in run_ranges.iter() {
-        let run = &samples[start..end];
-        put_uvarint(raw, sid.0 - prev_sid);
-        prev_sid = sid.0;
-        put_uvarint(raw, run.len() as u64);
-
-        let all_float = run.iter().all(|s| matches!(s.value, SampleValue::Float(_)));
-        let any_start_ts = run.iter().any(|s| s.start_timestamp_ms != 0);
-        let flags = u8::from(!all_float) | (u8::from(any_start_ts) << 1);
-        raw.push(flags);
-
-        // Delta-encode timestamps, origins, optional start_timestamps, and values.
-        let mut prev_ts = 0i64;
-        let mut prev_epoch = 0u64;
-        let mut prev_seq = 0u64;
-        for (i, s) in run.iter().enumerate() {
-            if i == 0 {
-                put_varint(raw, s.timestamp_ms);
-                put_uvarint(raw, s.origin.epoch);
-                put_uvarint(raw, s.origin.tablet_seq);
-            } else {
-                put_varint(raw, s.timestamp_ms.wrapping_sub(prev_ts));
-                put_varint(raw, s.origin.epoch.wrapping_sub(prev_epoch) as i64);
-                put_varint(raw, s.origin.tablet_seq.wrapping_sub(prev_seq) as i64);
-            }
-            put_uvarint(raw, u64::from(s.origin.ordinal));
-            prev_ts = s.timestamp_ms;
-            prev_epoch = s.origin.epoch;
-            prev_seq = s.origin.tablet_seq;
-
-            if any_start_ts {
-                put_varint(raw, s.start_timestamp_ms);
-            }
-            if all_float {
-                if let SampleValue::Float(v) = s.value {
-                    raw.extend_from_slice(&v.to_bits().to_le_bytes());
-                }
-            } else {
-                encode_sample_value(raw, &s.value);
-            }
-        }
-    }
-
+    let bounds = encoder.encode(samples, raw)?;
     let raw_len = u32::try_from(raw.len())
         .map_err(|_| ContractError::InvalidArgument("raw page exceeds u32"))?;
     let comp_len = zstd_compress_with(compressor, raw, compressed)?;
@@ -664,12 +582,12 @@ fn encode_samples_page_with_ctx(
     let frame_crc = crc32c::crc32c_append(inner_crc, &inner_crc_bytes);
 
     Ok(PageIndexEntry {
-        first_sid,
-        last_sid,
-        min_ts,
-        max_ts,
-        min_origin,
-        max_origin,
+        first_sid: bounds.first_sid,
+        last_sid: bounds.last_sid,
+        min_ts: bounds.min_ts,
+        max_ts: bounds.max_ts,
+        min_origin: bounds.min_origin,
+        max_origin: bounds.max_origin,
         rel_offset,
         byte_len,
         sample_count: samples.len() as u32,
@@ -691,6 +609,18 @@ pub(crate) fn decode_samples_page_into(
     entry: &PageIndexEntry,
     frame_bytes: &[u8],
     raw_buf: &mut Vec<u8>,
+    out: &mut Vec<TimedSample>,
+) -> Result<()> {
+    decode_samples_page_filtered(entry, frame_bytes, raw_buf, |_| true, out)
+}
+
+/// Like [`decode_samples_page_into`], but appends only the rows of series `keep` accepts. The
+/// other runs are skipped without building rows; the whole frame is still verified.
+pub(crate) fn decode_samples_page_filtered(
+    entry: &PageIndexEntry,
+    frame_bytes: &[u8],
+    raw_buf: &mut Vec<u8>,
+    keep: impl FnMut(SeriesId) -> bool,
     out: &mut Vec<TimedSample>,
 ) -> Result<()> {
     if frame_bytes.len() != entry.byte_len as usize || frame_bytes.len() < 8 {
@@ -729,124 +659,7 @@ pub(crate) fn decode_samples_page_into(
         }
         _ => ContractError::CorruptFormat("page zstd decompression failed"),
     })?;
-
-    let mut r = Reader::new(raw_buf);
-    let total_samples = usize::try_from(
-        r.uvarint()
-            .map_err(|_| ContractError::CorruptFormat("page sample_count"))?,
-    )
-    .map_err(|_| ContractError::CorruptFormat("page sample_count overflow"))?;
-    if total_samples != entry.sample_count as usize || total_samples > MAX_SAMPLES_PER_PAGE {
-        return Err(ContractError::CorruptFormat("page sample_count mismatch"));
-    }
-
-    let n_runs = usize::try_from(
-        r.uvarint()
-            .map_err(|_| ContractError::CorruptFormat("page n_runs"))?,
-    )
-    .map_err(|_| ContractError::CorruptFormat("page n_runs overflow"))?;
-    if n_runs == 0 || n_runs > total_samples {
-        return Err(ContractError::CorruptFormat("page n_runs out of bounds"));
-    }
-
-    let start_len = out.len();
-    out.reserve(total_samples);
-    let mut prev_sid = 0u64;
-    for _ in 0..n_runs {
-        let sid_delta = r
-            .uvarint()
-            .map_err(|_| ContractError::CorruptFormat("page sid_delta"))?;
-        let sid_raw = prev_sid
-            .checked_add(sid_delta)
-            .ok_or(ContractError::CorruptFormat("page sid overflow"))?;
-        prev_sid = sid_raw;
-        let series_id = SeriesId::try_from_raw(sid_raw)?;
-
-        let run_len = usize::try_from(
-            r.uvarint()
-                .map_err(|_| ContractError::CorruptFormat("page run_len"))?,
-        )
-        .map_err(|_| ContractError::CorruptFormat("page run_len overflow"))?;
-        let decoded_so_far = out.len() - start_len;
-        if run_len == 0 || decoded_so_far.saturating_add(run_len) > total_samples {
-            return Err(ContractError::CorruptFormat("page run_len out of bounds"));
-        }
-
-        let flags = r
-            .u8()
-            .map_err(|_| ContractError::CorruptFormat("page run flags"))?;
-        if (flags & !0b11) != 0 {
-            return Err(ContractError::CorruptFormat("unknown page run flags"));
-        }
-        let all_float = (flags & 0b01) == 0;
-        let any_start_ts = (flags & 0b10) != 0;
-
-        let mut prev_ts = 0i64;
-        let mut prev_epoch = 0u64;
-        let mut prev_seq = 0u64;
-        for i in 0..run_len {
-            let (timestamp_ms, epoch, tablet_seq) = if i == 0 {
-                let ts = r
-                    .varint()
-                    .map_err(|_| ContractError::CorruptFormat("page first ts"))?;
-                let ep = r
-                    .uvarint()
-                    .map_err(|_| ContractError::CorruptFormat("page first epoch"))?;
-                let sq = r
-                    .uvarint()
-                    .map_err(|_| ContractError::CorruptFormat("page first seq"))?;
-                (ts, ep, sq)
-            } else {
-                let d_ts = r
-                    .varint()
-                    .map_err(|_| ContractError::CorruptFormat("page delta ts"))?;
-                let d_ep = r
-                    .varint()
-                    .map_err(|_| ContractError::CorruptFormat("page delta epoch"))?;
-                let d_sq = r
-                    .varint()
-                    .map_err(|_| ContractError::CorruptFormat("page delta seq"))?;
-                (
-                    prev_ts.wrapping_add(d_ts),
-                    prev_epoch.wrapping_add(d_ep as u64),
-                    prev_seq.wrapping_add(d_sq as u64),
-                )
-            };
-            let ordinal = u32::try_from(
-                r.uvarint()
-                    .map_err(|_| ContractError::CorruptFormat("page ordinal"))?,
-            )
-            .map_err(|_| ContractError::CorruptFormat("page ordinal overflow"))?;
-            prev_ts = timestamp_ms;
-            prev_epoch = epoch;
-            prev_seq = tablet_seq;
-
-            let start_timestamp_ms = if any_start_ts {
-                r.varint()
-                    .map_err(|_| ContractError::CorruptFormat("page start_timestamp_ms"))?
-            } else {
-                0
-            };
-            let value = if all_float {
-                SampleValue::Float(decode_f64_bits(&mut r)?)
-            } else {
-                decode_sample_value(&mut r)?
-            };
-
-            out.push(TimedSample {
-                series_id,
-                timestamp_ms,
-                start_timestamp_ms,
-                value,
-                origin: OriginSeq::new(Epoch(epoch), TabletSeq(tablet_seq), ordinal),
-            });
-        }
-    }
-
-    if !r.is_empty() || (out.len() - start_len) != total_samples {
-        return Err(ContractError::CorruptFormat("trailing bytes in page"));
-    }
-    Ok(())
+    page::decode_body(entry, raw_buf, keep, out)
 }
 
 /// Chunked multi-page encoder sorting samples by `(series_id, timestamp_ms, origin)` and building
@@ -920,7 +733,7 @@ pub fn build_encoded_sample_section(
     let mut raw_buf = Vec::with_capacity(TARGET_PAGE_RAW_BYTES);
     let mut comp_buf =
         Vec::with_capacity(TARGET_PAGE_RAW_BYTES + (TARGET_PAGE_RAW_BYTES >> 7) + 128);
-    let mut run_ranges = Vec::with_capacity(256);
+    let mut encoder = PageEncoder::default();
 
     let mut page_bytes = Vec::with_capacity(samples.len().saturating_mul(12));
     let mut page_entries = Vec::with_capacity(samples.len().div_ceil(MAX_SAMPLES_PER_PAGE).max(1));
@@ -941,9 +754,9 @@ pub fn build_encoded_sample_section(
             let entry = encode_samples_page_with_ctx(
                 &samples[start..idx],
                 &mut compressor,
+                &mut encoder,
                 &mut raw_buf,
                 &mut comp_buf,
-                &mut run_ranges,
                 &mut page_bytes,
             )?;
             page_entries.push(entry);
@@ -956,9 +769,9 @@ pub fn build_encoded_sample_section(
         let entry = encode_samples_page_with_ctx(
             &samples[start..],
             &mut compressor,
+            &mut encoder,
             &mut raw_buf,
             &mut comp_buf,
-            &mut run_ranges,
             &mut page_bytes,
         )?;
         page_entries.push(entry);

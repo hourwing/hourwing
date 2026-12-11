@@ -47,7 +47,7 @@ def serve(binary):
         log_path = Path(tmp) / "server.log"
         with log_path.open("wb") as log:
             proc = subprocess.Popen([binary, "--listen", "127.0.0.1:0", "--threads", "1",
-                                     "--data-dir", str(Path(tmp) / "data")],
+                                     "--tablet-cluster-dir", str(Path(tmp) / "data")],
                                     stdout=log, stderr=log)
         try:
             deadline = time.monotonic() + 15

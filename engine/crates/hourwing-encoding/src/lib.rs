@@ -4,11 +4,11 @@
 //! - [`decimal`]: lossless float <-> (mantissa, exponent) conversion.
 //! - [`ints`]: integer run codecs (const, constant delta, delta, delta-of-delta).
 //! - [`xor`]: byte-aligned XOR float codec for values that are not exact decimals.
-//! - [`page`]: columnar multi-series pages, optionally zstd-compressed.
+//!
+//! The columnar part page built from these lives in `hourwing-tablet-store` (`codec::page`).
 
 pub mod decimal;
 pub mod ints;
-pub mod page;
 pub mod varint;
 pub mod xor;
 

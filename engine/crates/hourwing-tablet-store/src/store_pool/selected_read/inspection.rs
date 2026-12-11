@@ -178,7 +178,7 @@ impl<F: Fs> InspectionRead<F> {
                 include(&mut out, bound.series_id, bound.time_range);
             }
             let mut scratch = Vec::new();
-            for file in view.l0 {
+            for (_, file) in view.l0 {
                 let reader = L0PartReader::open(file)?;
                 let section =
                     reader
@@ -200,7 +200,7 @@ impl<F: Fs> InspectionRead<F> {
                     |page| reader.read_page(section, page, &mut scratch),
                 )?;
             }
-            for file in view.l1 {
+            for (_, file) in view.l1 {
                 let reader = L1PartReader::open(file)?;
                 let meta = reader.meta();
                 indexed_bounds(

@@ -570,8 +570,7 @@ impl ClusterRuntime {
         rows: &[(SeriesId, i64, SampleValue)],
         starts: &[i64],
     ) -> Result<(), ClusterHttpError> {
-        let secondary = sub
-            .secondary_node
+        sub.secondary_node
             .ok_or_else(|| ClusterHttpError::unavailable("RF=2 secondary required"))?;
         // Use the longest possible sequence encoding: the exact sequence is
         // assigned only while staging the WAL group.
@@ -619,7 +618,7 @@ impl ClusterRuntime {
                 })?;
         self.product()?
             .rpc
-            .encode_raw(secondary.0, peer_rpc::REPLICATE, &payload)
+            .encode_raw(peer_rpc::REPLICATE, &payload)
             .map_err(|error| {
                 ClusterHttpError::unavailable(format!("single secondary frame: {error}"))
             })?;
@@ -898,7 +897,6 @@ impl ClusterRuntime {
                     continue;
                 }
                 let encoded = rpc.encode_raw_with(
-                    secondary.0,
                     peer_rpc::REPLICATE,
                     wire::estimate_replicate_writes_len(&frames),
                     |out, limit| wire::encode_replicate_writes_into(&frames, out, limit),
@@ -913,13 +911,9 @@ impl ClusterRuntime {
                     pending.push(first);
                     continue;
                 }
-                let receipts = encoded.and_then(|(addr, bytes)| {
+                let receipts = encoded.and_then(|frame| {
                     replica_calls += 1;
-                    rpc.call_encoded_keepalive::<Vec<DurableReplica>>(
-                        addr,
-                        peer_rpc::REPLICATE,
-                        &bytes,
-                    )
+                    rpc.call_frame::<Vec<DurableReplica>>(secondary.0, frame)
                 });
                 let receipts = match receipts {
                     Ok(receipts) if receipts.len() == frames.len() => Ok(receipts),
@@ -1174,6 +1168,52 @@ mod tests {
     }
 
     #[test]
+    fn readiness_waits_for_every_primary_lease_then_latches() {
+        let temp = tempfile::tempdir().unwrap();
+        let addr: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let peers = Arc::new(BTreeMap::from([(1, addr), (2, addr), (3, addr)]));
+        let rpc = PeerRpc::for_test(1, peers);
+        let specs = build_uniform_shared_specs(3, 2).unwrap();
+        let clock = Arc::new(SystemMonoClock::new());
+        let control = Arc::new(
+            LocalControlPlane::new(
+                &[NodeId(1), NodeId(2), NodeId(3)],
+                &specs,
+                &[],
+                LeaseTimingConfig::default(),
+            )
+            .unwrap(),
+        );
+        let first = open_node(
+            &temp.path().join("a"),
+            rpc.clone(),
+            control.clone(),
+            clock.clone(),
+            &specs,
+            false,
+        );
+        let second = open_node(
+            &temp.path().join("b"),
+            rpc.with_id(2),
+            control,
+            clock.clone(),
+            &specs,
+            false,
+        );
+        let waiting = |left: usize| format!("waiting for primary leases on {left} of 2 tablets");
+        assert_eq!(first.readiness_check().unwrap_err(), waiting(2));
+        first.product_heartbeat();
+        assert_eq!(first.readiness_check().unwrap_err(), waiting(1));
+        second.product_heartbeat();
+        first.readiness_check().unwrap();
+
+        // Once serving has been observed, an expired lease no longer withdraws readiness.
+        clock.floor_ns.fetch_add(60_000_000_000, Ordering::SeqCst);
+        assert_eq!(second.readiness_check().unwrap_err(), waiting(2));
+        first.readiness_check().unwrap();
+    }
+
+    #[test]
     fn primary_queue_rejects_at_both_limits_and_releases_credit() {
         let queue = Arc::new(WriteQueue::new());
         let writes = PrimaryWrites::default();
@@ -1338,14 +1378,13 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let primary_rpc = PeerRpc::new(
+        let primary_rpc = PeerRpc::for_test(
             1,
             Arc::new(BTreeMap::from([
                 (1, listener_a.local_addr().unwrap()),
                 (2, listener_b.local_addr().unwrap()),
                 (3, listener_b.local_addr().unwrap()),
             ])),
-            [7; 32],
         );
         let secondary_rpc = primary_rpc.with_id(2);
         let specs = build_uniform_shared_specs(3, 2).unwrap();
@@ -1691,14 +1730,13 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let primary_rpc = PeerRpc::new(
+        let primary_rpc = PeerRpc::for_test(
             1,
             Arc::new(BTreeMap::from([
                 (1, listener_a.local_addr().unwrap()),
                 (2, listener_b.local_addr().unwrap()),
                 (3, listener_b.local_addr().unwrap()),
             ])),
-            [11; 32],
         );
         let secondary_rpc = primary_rpc.with_id(2);
         let specs = build_uniform_shared_specs(3, 4).unwrap();
@@ -1882,14 +1920,13 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let primary_rpc = PeerRpc::new(
+        let primary_rpc = PeerRpc::for_test(
             1,
             Arc::new(BTreeMap::from([
                 (1, listener_a.local_addr().unwrap()),
                 (2, listener_b.local_addr().unwrap()),
                 (3, listener_b.local_addr().unwrap()),
             ])),
-            [13; 32],
         );
         let specs = build_uniform_shared_specs(3, 2).unwrap();
         let clock = Arc::new(SystemMonoClock::new());

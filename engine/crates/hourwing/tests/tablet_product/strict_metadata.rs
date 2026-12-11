@@ -11,7 +11,7 @@ fn strict_routes_and_durable_metadata_across_ingresses() {
         {"bearer":"test-ops","principal":"ops","grants":[{"route":"*","access":"read"}]}
     ]);
     fs::write(temp.path().join("tokens.json"), credentials.to_string()).unwrap();
-    let (mut nodes, key, manifest) = start_nodes(
+    let (mut nodes, tls, manifest) = start_nodes(
         temp.path(),
         json!({
             "cluster": "strict-metadata", "require_route_key":true, "auth_tokens_file":"tokens.json",
@@ -161,12 +161,13 @@ fn strict_routes_and_durable_metadata_across_ingresses() {
         external,
         peer: nodes[0].peer,
         dir: temp.path().to_owned(),
+        tls: tls.clone(),
         child: Some(
             Command::new(manifest.with_file_name("hourwing-test-server"))
                 .args(["--role", "gateway", "--tablet-config"])
                 .arg(&manifest)
-                .arg("--tablet-peer-key-file")
-                .arg(&key)
+                .arg("--peer-tls-dir")
+                .arg(tls.join("gateway"))
                 .arg("--listen")
                 .arg(external.to_string())
                 .args(["--threads", "2"])
@@ -229,7 +230,7 @@ fn strict_routes_and_durable_metadata_across_ingresses() {
     ]);
     fs::write(legacy_path, serde_json::to_vec(&old).unwrap()).unwrap();
     for n in &mut nodes {
-        n.start(&key, &manifest, false);
+        n.start(&manifest, false);
     }
     ready(&nodes);
     inspect(&nodes);

@@ -73,7 +73,7 @@ Hourwing `v8` 与 VictoriaMetrics `v1.158.0-cluster` 在同一台 Linux 主机�
 ## 核心特性
 
 - **RF=2 双盘强一致零丢数**：写入必须在主备双副本完成共享 WAL 组提交与 `fdatasync` 后才返回 HTTP 204；经 [TLA+/TLC 形式化验证](specs/tla/README.md) 与 23,000 种子确定性故障矩阵验证，分布式存储与集群核心 crate 全量执行 `#![forbid(unsafe_code)]`。
-- **Prometheus 3.16.0 官方求值语料 2,434/2,434 全通 + 原生直方图**：100% 通过上游求值语料（23,312 次逐点比对、0 跳过），支持分布式局部 `sum()` / `rate()` / `increase()` 下推以及指数桶、自定义桶原生直方图（RW1 + RW2）。
+- **Prometheus 3.16.0 官方求值语料 2,434/2,434 全通 + 原生直方图**：100% 通过上游求值语料（23,312 次逐点比对、0 跳过），支持指数桶、自定义桶原生直方图（RW1 + RW2）。存储节点只为 instant 查询 `sum by (namespace) (rate(<counter>_total[5m]))` 计算局部结果；其余查询拉取有界原始行，在查询协调节点上聚合。
 - **`RouteKey` 多租户物理隔离与严格鉴权**：支持 `/r/<tenant>/api/v1/...`、`X-Hourwing-Route-Key` 和 `X-Scope-OrgID`，可选严格 Bearer 鉴权（`require_route_key: true`）与按租户/范围基数限额（`HTTP 429`）；各租户拥有独立 L0 分段与单租户 L1 块。
 - **原子 Retention TTL**：通过 `--retention-period 30d` 或 `cluster.json` 中的 `retention_period`（支持重启热改），由后台维护协程通过原子 manifest 发布自动回收过期 L0/L1 分片，零写放大。
 - **单二进制，按需存算分离（`--role`）**：默认 `--role all` 极简部署；生产扩容时可使用同一二进制拆分为无状态计算/查询网关（`--role gateway`，零本地盘、零 Raft 投票）与专用存储节点（`--role storage`）。
@@ -98,9 +98,15 @@ cargo build --release --locked -p hourwing --bin hourwing
 
 完整字段定义、严格 Bearer 鉴权（`tokens.json`）、基数配额、校验规则与容器环境变量请查阅 **[docs/configuration.md](docs/configuration.md)**。
 
-### 1. 生成节点共享密钥与 `cluster.json`
+### 1. 签发节点间 TLS 身份与 `cluster.json`
 
-生成 256 位十六进制共享密钥 `(umask 077 && openssl rand -hex 32 > /etc/hourwing/peer.key)`，在所有存储节点与网关之间共享同一份 `cluster.json`：
+节点与网关之间使用双向 TLS 1.3 通信。在一台可信机器上创建集群 CA 和每个进程的身份：
+
+```bash
+hourwing cert --out ./hourwing-tls   # ca.pem、ca.key、node-1/、node-2/、node-3/、gateway/
+```
+
+只把 `node-N/` 拷到第 N 个存储节点、把 `gateway/` 拷到各网关（目录内含 `ca.pem`、`cert.pem` 和权限 `0600` 的 `key.pem`），`ca.key` 离线保存。然后在所有存储节点与网关之间共享同一份 `cluster.json`：
 
 ```json
 {
@@ -114,6 +120,8 @@ cargo build --release --locked -p hourwing --bin hourwing
   "retention_period": "30d",
   "self_monitoring": true,
   "self_monitoring_interval": "15s",
+  "require_route_key": true,
+  "auth_tokens_file": "tokens.json",
   "route_key_shared_k": {
     "prod:high-volume": 32
   },
@@ -128,8 +136,9 @@ cargo build --release --locked -p hourwing --bin hourwing
 }
 ```
 
-- **磁盘身份不可变字段**：`cluster`、`tablets`（`2..=4096` 的 2 次幂）、`peers`（节点 `1..=3` 私网/回环地址）、`route_key_shared_k`、`peer.key`。
+- **磁盘身份不可变字段**：`cluster`、`tablets`（`2..=4096` 的 2 次幂）、`peers`（节点 `1..=3` 私网/回环地址）、`route_key_shared_k`。证书不绑定磁盘，可以重新签发或轮换。
 - **支持重启热改的运维策略字段**：`retention_period`、`self_monitoring`、`self_monitoring_interval`、`cardinality_quotas`、`require_route_key`、`auth_tokens_file`。
+- **客户端鉴权**：`require_route_key` 配合 `auth_tokens_file` 后，每个客户端请求都必须携带 Bearer 令牌（[`tokens.json` 格式](docs/configuration.md#3-multi-tenant-routing-routekey--strict-authentication)）。未开启时，进程只在回环地址的 `--listen` 上允许匿名访问；监听其他地址会拒绝启动，除非显式加 `--allow-anonymous`（仅在能访问该地址的客户端都可信时使用，例如位于带鉴权的代理之后）。
 
 ### 2. 启动存储节点与无状态网关
 
@@ -140,7 +149,7 @@ cargo build --release --locked -p hourwing --bin hourwing
 hourwing \
   --tablet-cluster-dir /var/lib/hourwing \
   --tablet-config /etc/hourwing/cluster.json \
-  --tablet-peer-key-file /etc/hourwing/peer.key \
+  --peer-tls-dir /etc/hourwing/tls/node-1 \
   --tablet-node 1 \
   --role storage \
   --listen 0.0.0.0:9201 \
@@ -151,7 +160,7 @@ hourwing \
 hourwing \
   --role gateway \
   --tablet-config /etc/hourwing/cluster.json \
-  --tablet-peer-key-file /etc/hourwing/peer.key \
+  --peer-tls-dir /etc/hourwing/tls/gateway \
   --listen 0.0.0.0:9200 \
   --threads 4
 

@@ -13,6 +13,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -24,11 +25,13 @@ struct Node {
     external: SocketAddr,
     peer: SocketAddr,
     dir: PathBuf,
+    /// Cluster TLS directory created by `hourwing cert`.
+    tls: PathBuf,
     child: Option<Child>,
 }
 
 impl Node {
-    fn start(&mut self, key_file: &Path, config: &Path, bootstrap: bool) {
+    fn start(&mut self, config: &Path, bootstrap: bool) {
         let log = File::create(self.dir.join(if bootstrap {
             "first.log"
         } else {
@@ -40,8 +43,8 @@ impl Node {
             .arg(self.dir.join("disk"))
             .arg("--tablet-config")
             .arg(config)
-            .arg("--tablet-peer-key-file")
-            .arg(key_file)
+            .arg("--peer-tls-dir")
+            .arg(self.tls.join(format!("node-{}", self.id)))
             .arg("--tablet-node")
             .arg(self.id.to_string())
             .arg("--listen")
@@ -97,20 +100,52 @@ impl Node {
         self.dir.join("disk").join(format!("node-{}", self.id))
     }
 
-    fn status(&self, key: &[u8; 32]) -> std::io::Result<Value> {
-        let mut stream = TcpStream::connect_timeout(&self.peer, Duration::from_millis(300))?;
-        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-        stream.write_all(b"HWPEER01")?;
-        stream.write_all(key)?;
-        stream.write_all(&self.id.to_be_bytes())?;
-        stream.write_all(&self.id.to_be_bytes())?;
-        stream.write_all(&[11, 0, 0, 0, 4])?;
-        stream.write_all(b"null")?;
-        let mut len = [0; 4];
-        stream.read_exact(&mut len)?;
-        let mut data = vec![0; u32::from_be_bytes(len) as usize];
-        stream.read_exact(&mut data)?;
+    /// Peer RPC `STATUS` with the cluster's gateway identity.
+    fn status(&self) -> std::io::Result<Value> {
+        self.status_as(&self.tls)
+    }
+
+    /// Peer RPC `STATUS` with the gateway identity issued under `tls`.
+    fn status_as(&self, tls: &Path) -> std::io::Result<Value> {
+        use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+        let pem = |e: rustls::pki_types::pem::Error| std::io::Error::other(e.to_string());
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_file(tls.join("ca.pem")).map_err(pem)?)
+            .map_err(std::io::Error::other)?;
+        let cert = CertificateDer::from_pem_file(tls.join("gateway/cert.pem")).map_err(pem)?;
+        let key = PrivateKeyDer::from_pem_file(tls.join("gateway/key.pem")).map_err(pem)?;
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(vec![cert], key)
+            .map_err(std::io::Error::other)?;
+        let name = format!("node-{}.hourwing", self.id).try_into().unwrap();
+        let conn =
+            rustls::ClientConnection::new(Arc::new(config), name).map_err(std::io::Error::other)?;
+        let socket = TcpStream::connect_timeout(&self.peer, Duration::from_millis(300))?;
+        socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+        socket.set_write_timeout(Some(Duration::from_secs(2)))?;
+        let mut stream = rustls::StreamOwned::new(conn, socket);
+        // The HWPEER04 preface, then on stream 1 a REQUEST frame: STATUS with a JSON null body.
+        stream.write_all(b"HWPEER04\0\0\0\x01\x01\0\0\0\x09\x0b\0\0\0\x04null")?;
+        stream.flush()?;
+        // A REPLY frame announces the body length; DATA frames carry any remaining bytes.
+        let mut data = Vec::new();
+        let mut total = None;
+        while total != Some(data.len()) {
+            let mut head = [0; 9];
+            stream.read_exact(&mut head)?;
+            let mut payload = vec![0; u32::from_be_bytes(head[5..9].try_into().unwrap()) as usize];
+            stream.read_exact(&mut payload)?;
+            match head[4] {
+                2 if total.is_none() && payload.len() >= 4 => {
+                    total = Some(u32::from_be_bytes(payload[..4].try_into().unwrap()) as usize);
+                    data.extend_from_slice(&payload[4..]);
+                }
+                3 if total.is_some() => data.extend_from_slice(&payload),
+                kind => return Err(std::io::Error::other(format!("unexpected frame {kind}"))),
+            }
+        }
         let reply: Value = serde_json::from_slice(&data)?;
         Ok(reply["Ok"].clone())
     }
@@ -281,16 +316,22 @@ fn register(node: &Node, route: &str) {
     assert_eq!(status, 204, "{route}: {}", String::from_utf8_lossy(&body));
 }
 
+fn issue_certificates(server: &Path, out: &Path) {
+    let created = Command::new(server)
+        .args(["cert", "--out"])
+        .arg(out)
+        .output()
+        .unwrap();
+    assert!(created.status.success(), "{created:?}");
+}
+
 fn start_nodes(root: &Path, mut manifest: Value) -> (Vec<Node>, PathBuf, PathBuf) {
     // Cargo may replace its binary while another test builds in the same
     // target directory. Start and restart this cluster from one executable.
-    fs::copy(
-        env!("CARGO_BIN_EXE_hourwing"),
-        root.join("hourwing-test-server"),
-    )
-    .unwrap();
-    let key_file = root.join("peer-key");
-    fs::write(&key_file, "79".repeat(32)).unwrap();
+    let server = root.join("hourwing-test-server");
+    fs::copy(env!("CARGO_BIN_EXE_hourwing"), &server).unwrap();
+    let tls = root.join("tls");
+    issue_certificates(&server, &tls);
     let config = root.join("manifest.json");
     let sockets: Vec<_> = (0..6)
         .map(|_| TcpListener::bind("127.0.0.1:0").expect("real loopback listen"))
@@ -304,6 +345,7 @@ fn start_nodes(root: &Path, mut manifest: Value) -> (Vec<Node>, PathBuf, PathBuf
                 external: sockets[2 * (id as usize - 1)].local_addr().unwrap(),
                 peer: sockets[2 * (id as usize - 1) + 1].local_addr().unwrap(),
                 dir,
+                tls: tls.clone(),
                 child: None,
             }
         })
@@ -316,23 +358,17 @@ fn start_nodes(root: &Path, mut manifest: Value) -> (Vec<Node>, PathBuf, PathBuf
     fs::write(&config, serde_json::to_vec(&manifest).unwrap()).unwrap();
     drop(sockets);
     for node in &mut nodes {
-        node.start(&key_file, &config, true);
+        node.start(&config, true);
     }
-    (nodes, key_file, config)
+    (nodes, tls, config)
 }
 
-fn assert_receipts(
-    nodes: &[Node],
-    key: &[u8; 32],
-    tablets: &BTreeSet<u64>,
-    min_seq: u64,
-    stage: &str,
-) {
+fn assert_receipts(nodes: &[Node], tablets: &BTreeSet<u64>, min_seq: u64, stage: &str) {
     for &tid in tablets {
         let (p, s) = pair(tid);
         for (id, role) in [(p, "Primary"), (s, "Secondary")] {
             let node = &nodes[(id - 1) as usize];
-            let status = node.status(key).unwrap();
+            let status = node.status().unwrap();
             let storage = &status["storage"];
             let replica = storage["tablets"]
                 .as_array()
@@ -379,7 +415,7 @@ fn tablet_product_inspection_agrees_across_ingresses() {
         nodes
             .iter()
             .all(|node| {
-                node.status(&[0x79; 32])
+                node.status()
                     .ok()
                     .and_then(|s| s["raft"]["catalog_version"].as_u64())
                     .is_some_and(|v| v >= 2)
@@ -417,8 +453,7 @@ fn tablet_product_inspection_agrees_across_ingresses() {
 #[test]
 fn tablet_product_honors_per_route_shared_width() {
     let temp = tempfile::tempdir().unwrap();
-    let key = [0x79; 32];
-    let (mut nodes, key_file, config) = start_nodes(
+    let (mut nodes, _, config) = start_nodes(
         temp.path(),
         json!({
             "cluster": "shared-width",
@@ -429,7 +464,7 @@ fn tablet_product_honors_per_route_shared_width() {
         eventually("shared placement voters ready", || {
             let states = nodes
                 .iter()
-                .map(|node| node.status(&key).ok())
+                .map(|node| node.status().ok())
                 .collect::<Option<Vec<_>>>()?;
             let leader = states.first()?["raft"]["leader"].as_u64()?;
             let term = states.first()?["raft"]["term"].as_u64()?;
@@ -447,7 +482,7 @@ fn tablet_product_honors_per_route_shared_width() {
         nodes
             .iter()
             .flat_map(|node| {
-                let status = node.status(&key).unwrap();
+                let status = node.status().unwrap();
                 status["storage"]["tablets"]
                     .as_array()
                     .unwrap()
@@ -483,11 +518,11 @@ fn tablet_product_honors_per_route_shared_width() {
             .filter_map(|(tablet, committed)| (committed > before[&tablet]).then_some(tablet))
             .collect::<BTreeSet<_>>();
         assert_eq!(touched.len(), width, "{route}: {touched:?}");
-        assert_receipts(&nodes, &key, &touched, 1, route);
+        assert_receipts(&nodes, &touched, 1, route);
         wait_for_query_readiness(&nodes[2], route, expression, &["512"]);
     }
     nodes[2].kill();
-    nodes[2].start(&key_file, &config, false);
+    nodes[2].start(&config, false);
     wait_for_catalog(&nodes);
     wait_for_query_readiness(&nodes[2], "/r/wide", expression, &["512"]);
 }
@@ -495,7 +530,7 @@ fn tablet_product_honors_per_route_shared_width() {
 #[test]
 fn tablet_product_cardinality_quotas_follow_the_primary() {
     let temp = tempfile::tempdir().unwrap();
-    let (mut nodes, key_file, config) = start_nodes(
+    let (mut nodes, _, config) = start_nodes(
         temp.path(),
         json!({
             "cluster": "cardinality-quotas",
@@ -689,7 +724,7 @@ fn tablet_product_cardinality_quotas_follow_the_primary() {
     // Force the restart check to account for checkpointed data, even when the
     // live WAL no longer contains the winning series' first writes.
     eventually("active quota data checkpoint", || {
-        let status = nodes[p].status(&[0x79; 32]).ok()?;
+        let status = nodes[p].status().ok()?;
         status["storage"]["tablets"]
             .as_array()?
             .iter()
@@ -702,7 +737,7 @@ fn tablet_product_cardinality_quotas_follow_the_primary() {
             .then_some(())
     });
     nodes[p].kill();
-    nodes[p].start(&key_file, &config, false);
+    nodes[p].start(&config, false);
     eventually("on-disk active quota after primary restart", || {
         let reply = push(&nodes[alternate], a, &loser).ok()?;
         if reply.0 == 503 {
@@ -780,13 +815,8 @@ fn placement(state: &Value, tablet: u64) -> &Value {
 
 // Correlate the public write ACK with both live processes' own durable and
 // committed prefixes and the placement persisted by a live Raft voter.
-fn check_live_receipts(
-    live: [&Node; 2],
-    key: &[u8; 32],
-    tablets: [u64; 2],
-    previous: [u64; 2],
-) -> [u64; 2] {
-    let states = live.map(|n| n.status(key).unwrap());
+fn check_live_receipts(live: [&Node; 2], tablets: [u64; 2], previous: [u64; 2]) -> [u64; 2] {
+    let states = live.map(|n| n.status().unwrap());
     let raft = raft_disk_state(live[0]);
     std::array::from_fn(|i| {
         let tid = tablets[i];
@@ -875,12 +905,13 @@ fn tablet_product_three_processes() {
         "test root must be empty"
     );
     eprintln!("three-process evidence at {}", root.display());
-    let key = [0x79; 32]; // Fixture key, used only with loopback listeners owned by this test.
-    let (mut nodes, key_file, config) = start_nodes(root, json!({"cluster":"local-three-process"}));
+    let (mut nodes, _, config) = start_nodes(root, json!({"cluster":"local-three-process"}));
+    let foreign = root.join("foreign-tls");
+    issue_certificates(&root.join("hourwing-test-server"), &foreign);
     let (leader, original_term) = eventually("initial catalog and three voters", || {
         let states: Vec<_> = nodes
             .iter()
-            .map(|n| n.status(&key).ok())
+            .map(|n| n.status().ok())
             .collect::<Option<_>>()?;
         let lead = states[0]["raft"]["leader"].as_u64()?;
         let term = states[0]["raft"]["term"].as_u64()?;
@@ -895,7 +926,7 @@ fn tablet_product_three_processes() {
             .then_some((lead, term))
     });
     for node in &nodes {
-        let status = node.status(&key).unwrap();
+        let status = node.status().unwrap();
         assert_eq!(status["storage"]["pid"], node.child.as_ref().unwrap().id());
         assert_eq!(status["storage"]["node"], node.id);
         assert_eq!(
@@ -914,7 +945,8 @@ fn tablet_product_three_processes() {
             .map(|d| d.file_name())
             .collect();
         assert_eq!(local_dirs, [format!("node-{}", node.id).as_str()]);
-        assert!(node.status(&[0; 32]).is_err());
+        // Peer RPC refuses a client certificate issued by another cluster CA.
+        assert!(node.status_as(&foreign).is_err());
         eventually(
             &format!("client listener on node {}", node.id),
             || match node.http("POST", "/internal/checkpoint", &[]) {
@@ -967,7 +999,7 @@ fn tablet_product_three_processes() {
     let original_wals: BTreeMap<_, _> = nodes
         .iter()
         .map(|node| {
-            let active = node.status(&key).unwrap()["storage"]["active_wal_segment"]
+            let active = node.status().unwrap()["storage"]["active_wal_segment"]
                 .as_u64()
                 .unwrap();
             let path = node.pool_dir().join(format!("wal-{active:016x}.log"));
@@ -1008,13 +1040,7 @@ fn tablet_product_three_processes() {
         values(&nodes[query_node], "", "sum(cross_probe)", TIME_MS / 1000),
         ["49"]
     );
-    assert_receipts(
-        &nodes,
-        &key,
-        &BTreeSet::from([a_tablet, b_tablet]),
-        1,
-        "initial",
-    );
+    assert_receipts(&nodes, &BTreeSet::from([a_tablet, b_tablet]), 1, "initial");
 
     // Prove the read path preserved the stale NaN marker across process boundaries.
     let stale = [("cross_probe", a.as_str(), TIME_MS + 1_000, STALE)];
@@ -1045,7 +1071,7 @@ fn tablet_product_three_processes() {
         }
         let (done, inspect_us) =
             eventually("checkpoint, compaction and physical WAL reclaim", || {
-                let status = node.status(&key).ok()?;
+                let status = node.status().ok()?;
                 let storage = &status["storage"];
                 let maintenance = &storage["maintenance"];
                 assert_eq!(storage["poisoned"], false, "{storage}");
@@ -1168,7 +1194,7 @@ fn tablet_product_three_processes() {
         register(&nodes[ingress], &format!("/r/survive-{sid}"));
     }
     assert_eq!(
-        nodes[(leader - 1) as usize].status(&key).unwrap()["raft"]["routes"]
+        nodes[(leader - 1) as usize].status().unwrap()["raft"]["routes"]
             [format!("survive-{}", survivor_scope.0)],
         survivor_scope.0
     );
@@ -1190,11 +1216,11 @@ fn tablet_product_three_processes() {
         .map(|id| ("active_probe", id.as_str(), now, 1.0));
     assert_eq!(push(&nodes[ingress], "", &active_samples).unwrap().0, 204);
     check_active_primaries(&nodes, ingress, tablets);
-    let original = nodes[old].status(&key).unwrap();
+    let original = nodes[old].status().unwrap();
     let old_pid = nodes[old].kill();
     let (replacement, new_term) = eventually("two survivors elect a new Raft leader", || {
-        let a = nodes[ingress].status(&key).ok()?;
-        let b = nodes[query_node].status(&key).ok()?;
+        let a = nodes[ingress].status().ok()?;
+        let b = nodes[query_node].status().ok()?;
         let replacement = a["raft"]["leader"].as_u64()?;
         let term = a["raft"]["term"].as_u64()?;
         (replacement != leader && term > original_term && b["raft"]["leader"] == replacement)
@@ -1238,7 +1264,6 @@ fn tablet_product_three_processes() {
     );
     assert_receipts(
         &nodes,
-        &key,
         &picked.iter().map(|(t, _)| **t).collect(),
         1,
         "leader-down",
@@ -1252,7 +1277,7 @@ fn tablet_product_three_processes() {
     write_probe_pair(&nodes[ingress], ids, 2, [55., 90.]);
     check_probe_pair(&nodes[query_node], ids, 2, ["55", "90"]);
     let live = [&nodes[ingress], &nodes[query_node]];
-    let first_seq = check_live_receipts(live, &key, tablets, [3, 2]);
+    let first_seq = check_live_receipts(live, tablets, [3, 2]);
     check_active_primaries(&nodes, ingress, tablets);
 
     // Make the old leader too far behind the retained log for append-only catch-up.
@@ -1263,19 +1288,19 @@ fn tablet_product_three_processes() {
     eventually(
         "new leader compacted beyond the stopped voter's log",
         || {
-            let s = nodes[current].status(&key).ok()?;
+            let s = nodes[current].status().ok()?;
             let snapshot_index = s["raft"]["snapshot"]["last_log_id"]["index"].as_u64()?;
             let old_index = original["raft"]["applied"]["index"].as_u64()?;
             (snapshot_index > old_index + 16).then_some(())
         },
     );
 
-    nodes[old].start(&key_file, &config, false);
+    nodes[old].start(&config, false);
     let (restored, persisted) = eventually(
         "old leader restarts from its disk and installs the missing snapshot",
         || {
-            let s = nodes[old].status(&key).ok()?;
-            let l = nodes[current].status(&key).ok()?;
+            let s = nodes[old].status().ok()?;
+            let l = nodes[current].status().ok()?;
             // Rejoining can commit a membership update between the status RPC
             // and the disk read. Compare the two at the same applied position.
             let disk = raft_disk_state(&nodes[old]);
@@ -1346,12 +1371,7 @@ fn tablet_product_three_processes() {
     check_probe_pair(&nodes[old], ids, 2, ["55", "90"]);
     write_probe_pair(&nodes[old], ids, 3, [63., 3.]);
     check_probe_pair(&nodes[query_node], ids, 3, ["63", "3"]);
-    let second_seq = check_live_receipts(
-        [&nodes[ingress], &nodes[query_node]],
-        &key,
-        tablets,
-        first_seq,
-    );
+    let second_seq = check_live_receipts([&nodes[ingress], &nodes[query_node]], tablets, first_seq);
     let (status, body) = push(&nodes[query_node], &survivor_route, &live_samples).unwrap();
     assert_eq!(
         status,
@@ -1379,11 +1399,11 @@ fn tablet_product_three_processes() {
     for i in [old, ingress] {
         check_probe_pair(&nodes[i], ids, 4, ["85", "12"]);
     }
-    let third_seq = check_live_receipts([&nodes[old], &nodes[ingress]], &key, tablets, second_seq);
+    let third_seq = check_live_receipts([&nodes[old], &nodes[ingress]], tablets, second_seq);
 
     // Remove the last continuously running process. The first node's rebuilt
     // disk is now the only live disk that acknowledged the +4s samples.
-    nodes[query_node].start(&key_file, &config, false);
+    nodes[query_node].start(&config, false);
     wait_for_query_readiness(&nodes[query_node], "", "sum(cross_probe)", &["49"]);
     check_probe_pair(&nodes[query_node], ids, 4, ["85", "12"]);
     nodes[ingress].kill();
@@ -1397,7 +1417,7 @@ fn tablet_product_three_processes() {
     }
     write_probe_pair(&nodes[query_node], ids, 5, [51., 26.]);
     check_probe_pair(&nodes[old], ids, 5, ["51", "26"]);
-    check_live_receipts([&nodes[old], &nodes[query_node]], &key, tablets, third_seq);
+    check_live_receipts([&nodes[old], &nodes[query_node]], tablets, third_seq);
 
     // Keep the actual primary up and hard-stop its current secondary. Even a
     // write routed directly to that primary cannot obtain a one-disk ACK.

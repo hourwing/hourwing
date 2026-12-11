@@ -5,6 +5,7 @@ use crate::error::{ContractError, Result};
 use crate::ids::{
     Epoch, OriginSeq, ReadWatermark, ScopeId, SeriesId, SlotId, SlotRange, TabletId, TabletSeq,
 };
+use crate::label_index::{LabelIndex, LabelIndexStats, LabelTerm};
 use hourwing_encoding::varint::{put_len_bytes, put_uvarint, Reader};
 use std::collections::BTreeMap;
 use std::hash::BuildHasher;
@@ -2172,6 +2173,8 @@ pub struct ReplicaSeriesDirectory {
     delta_identities: BTreeMap<u64, IdentityBucket>,
     has_aliases: bool,
     max_local_by_slot: Arc<BTreeMap<SlotId, u64>>,
+    /// Shared by every clone, so it may hold series a clone never published.
+    label_index: Arc<LabelIndex>,
 }
 
 impl PartialEq for ReplicaSeriesDirectory {
@@ -2204,6 +2207,7 @@ impl ReplicaSeriesDirectory {
             delta_identities: BTreeMap::new(),
             has_aliases: false,
             max_local_by_slot: Arc::new(BTreeMap::new()),
+            label_index: Arc::new(LabelIndex::new()),
         }
     }
 
@@ -2485,6 +2489,8 @@ impl ReplicaSeriesDirectory {
             let fingerprint = fingerprint_canonical_labels(def.scope_id, &def.canonical_labels);
             self.record_identity_with_fingerprint(fingerprint, &def);
         }
+        self.label_index
+            .insert(def.scope_id, def.series_id, &def.canonical_labels);
         self.insert_definition(def);
         Ok(())
     }
@@ -2602,6 +2608,20 @@ impl ReplicaSeriesDirectory {
     /// Whether one (scope, canonical labels) is registered under multiple IDs.
     pub fn has_label_aliases(&self) -> bool {
         self.has_aliases
+    }
+
+    /// Ascending candidate IDs in `scope` for the disjunction of `clauses`: a superset of the
+    /// series whose labels satisfy them. `None` when a clause cannot be restricted.
+    pub fn label_candidates(
+        &self,
+        scope_id: ScopeId,
+        clauses: &[Vec<LabelTerm<'_>>],
+    ) -> Option<Vec<SeriesId>> {
+        self.label_index.candidates(scope_id, clauses)
+    }
+
+    pub fn label_index_stats(&self) -> LabelIndexStats {
+        self.label_index.stats()
     }
 
     /// Iterates all definitions in strictly ascending `SeriesId` order.

@@ -1,6 +1,7 @@
 # Hourwing 3-Node RF=2 Distributed Cluster Quickstart
 #
 # Starts:
+#   - A one-shot job that creates this installation's peer TLS CA and identities
 #   - 3 Hourwing distributed tablet nodes (OpenRaft control plane + PacificA RF=2 dual-disk fsync)
 #   - Prometheus 3.x scraping all 3 nodes and Remote Writing to Node 1 (/r/quickstart)
 #   - Grafana pre-configured to query Node 2 (/r/quickstart) with a cluster overview dashboard
@@ -18,25 +19,48 @@
 #   - Prometheus UI:        http://localhost:9090  (HOURWING_PROMETHEUS_PORT)
 #   - Grafana Dashboard:    http://localhost:3000/d/hourwing-overview  (HOURWING_GRAFANA_PORT)
 #   - Hourwing Console:    http://localhost:18381/console/  (HOURWING_CONSOLE_PORT)
+#
+# Hourwing serves anonymous reads and writes here (HOURWING_ALLOW_ANONYMOUS), because
+# Prometheus, Grafana and the console reach it over the Compose network and every published
+# port binds to the host's loopback. Production deployments enable require_route_key instead.
 
 services:
+  # Creates the cluster CA and the node and gateway certificates once, in a private volume.
+  # Later runs keep the existing files. Production deployments distribute only each
+  # process's own directory and keep ca.key offline (see SECURITY.md).
+  hourwing-certs:
+    build:
+      context: ../..
+      dockerfile: deploy/docker-compose/Dockerfile
+    image: hourwing:local
+    container_name: hourwing-certs
+    restart: "no"
+    entrypoint: ["hourwing", "cert", "--out", "/etc/hourwing/tls"]
+    volumes:
+      - hourwing-tls:/etc/hourwing/tls
+    network_mode: none
+
   hourwing-1:
     build:
       context: ../..
       dockerfile: deploy/docker-compose/Dockerfile
     image: hourwing:local
     container_name: hourwing-1
+    depends_on:
+      hourwing-certs:
+        condition: service_completed_successfully
     restart: unless-stopped
     environment:
       HOURWING_NODE_ID: "1"
       HOURWING_LISTEN: "0.0.0.0:9201"
+      HOURWING_ALLOW_ANONYMOUS: "true"
       HOURWING_THREADS: "2"
     ports:
       - "127.0.0.1:9201:9201"
     volumes:
       - hourwing-data-1:/var/lib/hourwing
       - ./config/cluster.json:/etc/hourwing/cluster.json:ro
-      - ./config/dev-peer-secret.hex:/etc/hourwing/peer.key:ro
+      - hourwing-tls:/etc/hourwing/tls:ro
     networks:
       hourwing-net:
         ipv4_address: 172.28.0.11
@@ -53,18 +77,22 @@ services:
     image: hourwing:local
     container_name: hourwing-2
     depends_on:
-      - hourwing-1
+      hourwing-certs:
+        condition: service_completed_successfully
+      hourwing-1:
+        condition: service_started
     restart: unless-stopped
     environment:
       HOURWING_NODE_ID: "2"
       HOURWING_LISTEN: "0.0.0.0:9202"
+      HOURWING_ALLOW_ANONYMOUS: "true"
       HOURWING_THREADS: "2"
     ports:
       - "127.0.0.1:9202:9202"
     volumes:
       - hourwing-data-2:/var/lib/hourwing
       - ./config/cluster.json:/etc/hourwing/cluster.json:ro
-      - ./config/dev-peer-secret.hex:/etc/hourwing/peer.key:ro
+      - hourwing-tls:/etc/hourwing/tls:ro
     networks:
       hourwing-net:
         ipv4_address: 172.28.0.12
@@ -81,18 +109,22 @@ services:
     image: hourwing:local
     container_name: hourwing-3
     depends_on:
-      - hourwing-1
+      hourwing-certs:
+        condition: service_completed_successfully
+      hourwing-1:
+        condition: service_started
     restart: unless-stopped
     environment:
       HOURWING_NODE_ID: "3"
       HOURWING_LISTEN: "0.0.0.0:9203"
+      HOURWING_ALLOW_ANONYMOUS: "true"
       HOURWING_THREADS: "2"
     ports:
       - "127.0.0.1:9203:9203"
     volumes:
       - hourwing-data-3:/var/lib/hourwing
       - ./config/cluster.json:/etc/hourwing/cluster.json:ro
-      - ./config/dev-peer-secret.hex:/etc/hourwing/peer.key:ro
+      - hourwing-tls:/etc/hourwing/tls:ro
     networks:
       hourwing-net:
         ipv4_address: 172.28.0.13
@@ -109,6 +141,8 @@ services:
     image: hourwing:local
     container_name: hourwing-gateway
     depends_on:
+      hourwing-certs:
+        condition: service_completed_successfully
       hourwing-1:
         condition: service_healthy
       hourwing-2:
@@ -119,12 +153,13 @@ services:
     environment:
       HOURWING_ROLE: "gateway"
       HOURWING_LISTEN: "0.0.0.0:9200"
+      HOURWING_ALLOW_ANONYMOUS: "true"
       HOURWING_THREADS: "2"
     ports:
       - "127.0.0.1:9200:9200"
     volumes:
       - ./config/cluster.json:/etc/hourwing/cluster.json:ro
-      - ./config/dev-peer-secret.hex:/etc/hourwing/peer.key:ro
+      - hourwing-tls:/etc/hourwing/tls:ro
     networks:
       hourwing-net:
         ipv4_address: 172.28.0.10
@@ -211,6 +246,7 @@ services:
       retries: 15
 
 volumes:
+  hourwing-tls:
   hourwing-data-1:
   hourwing-data-2:
   hourwing-data-3:

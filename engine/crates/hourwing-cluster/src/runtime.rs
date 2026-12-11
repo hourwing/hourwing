@@ -7,16 +7,14 @@ mod read_selection;
 
 use self::read_selection::{MatcherEngine, ReadSelection};
 
+use crate::metric_catalog::{Catalog as MetadataCatalog, Updates as MetadataUpdates};
+#[cfg(test)]
+use crate::selector::parse_selector;
+use crate::selector::{parse_discovery_selector, Op, RequestError, SeriesMatcher};
 use crate::types::{
     ControlPlaneError, ControlPlaneService, HeartbeatLeaseGrant, InitialTabletSpec, NodeRole,
     SelfMonitoringConfig, SELF_MONITORING_ROUTE_KEY,
 };
-use hourwing_engine::labels::{MAX_LABELS, MAX_NAME_LEN, MAX_VALUE_LEN};
-use hourwing_engine::metric_metadata::{Catalog as MetadataCatalog, Updates as MetadataUpdates};
-#[cfg(test)]
-use hourwing_engine::query::parse_selector;
-use hourwing_engine::query::{parse_discovery_selector, Matcher as EngineMatcher, Op};
-use hourwing_engine::Error as EngineError;
 use hourwing_faultfs::RealFs;
 use hourwing_promql::aggregate::{format_float, format_float_with_exponent};
 use hourwing_promql::eval::{Evaluator, QueryRange};
@@ -68,6 +66,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 use std::fmt::Write as _;
 use std::io::{self, Write as _};
+use std::net::SocketAddr;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -89,6 +88,10 @@ const PROMQL_MAX_LABEL_BYTES: usize = 16 << 20;
 const PROMQL_MAX_RESPONSE_BYTES: usize = 16 << 20;
 const PROMQL_PUSHDOWN_BUDGET_BYTES: usize = 64 << 20;
 const REGEX_DFA_BYTES: usize = 256 << 10;
+
+const MAX_LABELS: usize = 512;
+const MAX_NAME_LEN: usize = 1024;
+const MAX_VALUE_LEN: usize = 16 * 1024;
 
 const DISCOVERY_MAX_CANDIDATES: u64 = 2_000_000;
 const DISCOVERY_MAX_SCAN_ROWS: usize = 50_000_000;
@@ -210,11 +213,10 @@ impl ClusterHttpError {
         Self::new(code, error_type, message, code < 500)
     }
 
-    fn from_engine_error(err: EngineError) -> Self {
+    fn from_request_error(err: RequestError) -> Self {
         match err {
-            EngineError::Invalid(msg) => Self::bad_data(msg),
-            EngineError::ReadLimit(msg) => Self::cost_limit(msg),
-            other => Self::unavailable(other.to_string()),
+            RequestError::Invalid(msg) => Self::bad_data(msg),
+            RequestError::ReadLimit(msg) => Self::cost_limit(msg),
         }
     }
 }
@@ -779,6 +781,9 @@ pub struct ClusterRuntimeConfig {
     /// Number of contiguous-slot tablets in `ScopeGroupId::SHARED` (`4096 % tablet_count == 0`, `default = 8`).
     pub tablet_count: u16,
     pub auth_policy: AuthPolicy,
+    /// Serves the relaxed policy, which accepts reads and writes without credentials, on a client
+    /// listener outside loopback (`--allow-anonymous`).
+    pub allow_anonymous: bool,
     pub quota_limits: QuotaLimits,
     pub pool_config: TabletPoolConfig,
     pub self_monitoring: SelfMonitoringConfig,
@@ -791,6 +796,7 @@ impl ClusterRuntimeConfig {
             node_count: 3,
             tablet_count: 8,
             auth_policy: AuthPolicy::relaxed(),
+            allow_anonymous: false,
             quota_limits: QuotaLimits {
                 max_active_series: 2_000_000,
                 max_new_series_per_hour: 10_000_000,
@@ -825,6 +831,41 @@ impl ClusterRuntimeConfig {
             .validate()
             .map_err(|e| format!("invalid TabletPoolConfig: {e}"))?;
         Ok(())
+    }
+
+    /// Refuses to serve the relaxed policy on a client listener outside loopback unless
+    /// `allow_anonymous` is set.
+    pub fn check_client_listener(&self, addr: SocketAddr) -> Result<(), String> {
+        if self.auth_policy.require_route_key || self.allow_anonymous || addr.ip().is_loopback() {
+            return Ok(());
+        }
+        Err(format!(
+            "refusing anonymous HTTP access on {addr}: set require_route_key and auth_tokens_file in the tablet manifest, listen on a loopback address, or pass --allow-anonymous"
+        ))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn anonymous_client_listeners_need_loopback_or_an_explicit_opt_in() {
+    let mut config = ClusterRuntimeConfig::new("unused");
+    for addr in ["127.0.0.1:9201", "127.0.0.2:0", "[::1]:9201"] {
+        config.check_client_listener(addr.parse().unwrap()).unwrap();
+    }
+    let exposed: [SocketAddr; 3] =
+        ["0.0.0.0:9201", "10.0.1.11:9201", "[::]:9201"].map(|addr| addr.parse().unwrap());
+    for addr in exposed {
+        let err = config.check_client_listener(addr).unwrap_err();
+        assert!(err.contains("--allow-anonymous"), "{err}");
+    }
+    config.allow_anonymous = true;
+    for addr in exposed {
+        config.check_client_listener(addr).unwrap();
+    }
+    config.allow_anonymous = false;
+    config.auth_policy = AuthPolicy::strict();
+    for addr in exposed {
+        config.check_client_listener(addr).unwrap();
     }
 }
 
@@ -1071,6 +1112,8 @@ pub struct ClusterRuntime {
     metadata_by_scope: RwLock<BTreeMap<ScopeId, Arc<MetadataCatalog>>>,
     persist_lock: Mutex<()>,
     metrics: ClusterAtomicMetrics,
+    // Set once readiness has seen every tablet served by a live, leased primary.
+    serving_observed: AtomicBool,
 }
 
 impl ClusterRuntime {
@@ -1421,6 +1464,7 @@ impl ClusterRuntime {
             metadata_by_scope: RwLock::new(metadata_map),
             persist_lock: Mutex::new(()),
             metrics: ClusterAtomicMetrics::default(),
+            serving_observed: AtomicBool::new(false),
         })
     }
 
@@ -1436,6 +1480,11 @@ impl ClusterRuntime {
     #[inline]
     pub const fn self_monitoring_config(&self) -> SelfMonitoringConfig {
         self.config.self_monitoring
+    }
+
+    #[inline]
+    pub(crate) const fn config(&self) -> &ClusterRuntimeConfig {
+        &self.config
     }
 
     #[inline]
@@ -1611,14 +1660,43 @@ impl ClusterRuntime {
         Ok(())
     }
 
-    /// Readiness check for Kubernetes / load-balancer probes (`/-/ready`):
-    /// fails closed if local storage is poisoned, maintenance has failed, or the control-plane
-    /// routing catalog / Raft leader is unreachable in product mode.
+    /// Readiness check for Kubernetes / load-balancer probes (`/-/ready`).
+    ///
+    /// Fails closed if local storage is poisoned, maintenance has failed, or the control-plane
+    /// routing catalog / Raft leader is unreachable in product mode. A product process also stays
+    /// unready until it has observed every tablet served by a healthy primary holding a valid
+    /// lease, which covers catalog bootstrap, first heartbeats and the post-election lease
+    /// silence. That gate latches, so a later failover does not withdraw every healthy process.
     pub fn readiness_check(&self) -> Result<(), String> {
         self.health_check()?;
-        if self.product.is_some() {
-            self.refresh_snapshot().map_err(|err| err.message)?;
+        if self.product.is_none() {
+            return Ok(());
         }
+        let snapshot = self.refresh_snapshot().map_err(|err| err.message)?;
+        if self.serving_observed.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let (mut total, mut waiting) = (0usize, 0usize);
+        for group in snapshot.scope_group_ids() {
+            let topology = snapshot
+                .group_topology(group)
+                .map_err(|err| err.to_string())?;
+            for route in topology.tablets() {
+                total += 1;
+                if !(route.primary.healthy && route.primary.read_lease_valid) {
+                    waiting += 1;
+                }
+            }
+        }
+        if total == 0 {
+            return Err("waiting for the control-plane catalog bootstrap".into());
+        }
+        if waiting > 0 {
+            return Err(format!(
+                "waiting for primary leases on {waiting} of {total} tablets"
+            ));
+        }
+        self.serving_observed.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -3422,7 +3500,8 @@ impl ClusterRuntime {
         Ok((bytes, auth.passthrough_scope_org_id))
     }
 
-    /// Executes `execute_tablet_partial` + wire codec + `try_merge_tablet_partials` across pinned views.
+    /// Executes `execute_tablet_partial` per pinned view and merges the partials with
+    /// `try_merge_tablet_partials` on this coordinator.
     /// Returns `Ok(None)` if any scanned series triggers a Prometheus `warning`/`info` diagnostic
     /// condition so `execute_promql` seamlessly falls back to `Evaluator` for exact annotations.
     fn try_execute_pushdown(
@@ -3437,7 +3516,7 @@ impl ClusterRuntime {
 
         let budget = QueryMemoryBudget::new(PROMQL_PUSHDOWN_BUDGET_BYTES);
         let mut read_budget = StreamReadBudget::new();
-        let mut wire_batches: Vec<TabletPartialBatch> = Vec::with_capacity(views.len());
+        let mut partials: Vec<TabletPartialBatch> = Vec::with_capacity(views.len());
 
         for pv in views {
             check_deadline(deadline)?;
@@ -3494,16 +3573,11 @@ impl ClusterRuntime {
             if let Some(qerr) = cursor.aborted_error.take() {
                 return Err(qerr);
             }
-
-            // Exercise lossless binary wire framing between tablet executor and coordinator merger.
-            let encoded = partial.encode_bytes();
-            let decoded = TabletPartialBatch::decode_bytes_bounded(&encoded, &budget)
-                .map_err(map_pushdown_error)?;
-            wire_batches.push(decoded);
+            partials.push(partial);
         }
 
         let merged =
-            try_merge_tablet_partials(spec, &wire_batches, &budget).map_err(map_pushdown_error)?;
+            try_merge_tablet_partials(spec, &partials, &budget).map_err(map_pushdown_error)?;
         let point_count: usize = match &merged {
             Value::Vector(v) => v.len(),
             Value::Matrix(m) => m.iter().map(|s| s.samples.len()).sum(),
@@ -3526,21 +3600,21 @@ impl ClusterRuntime {
         let (auth, snapshot) = self.authorize_read_request(raw_uri, headers)?;
         let required = matches!(endpoint, DiscoveryEndpoint::Series);
         let target_label = match &endpoint {
-            DiscoveryEndpoint::LabelValues(raw) => {
-                Some(parse_discovery_label_name(raw).map_err(ClusterHttpError::from_engine_error)?)
-            }
+            DiscoveryEndpoint::LabelValues(raw) => Some(
+                parse_discovery_label_name(raw).map_err(ClusterHttpError::from_request_error)?,
+            ),
             _ => None,
         };
-        let limit_raw = parse_limit_param(params).map_err(ClusterHttpError::from_engine_error)?;
+        let limit_raw = parse_limit_param(params).map_err(ClusterHttpError::from_request_error)?;
         let limit = if limit_raw == 0 {
             usize::MAX
         } else {
             limit_raw
         };
         let range =
-            parse_discovery_time_range(params).map_err(ClusterHttpError::from_engine_error)?;
+            parse_discovery_time_range(params).map_err(ClusterHttpError::from_request_error)?;
         let selectors = parse_discovery_selectors(params, required)
-            .map_err(ClusterHttpError::from_engine_error)?;
+            .map_err(ClusterHttpError::from_request_error)?;
 
         let selection = ReadSelection::discovery(&selectors, *range.start(), *range.end());
         let pinned =
@@ -4029,8 +4103,8 @@ impl ClusterRuntime {
             }
         }
         // Enforce selector and matcher limits incrementally during bounded parsing before regex compilation.
-        let sels =
-            parse_discovery_selectors(params, true).map_err(ClusterHttpError::from_engine_error)?;
+        let sels = parse_discovery_selectors(params, true)
+            .map_err(ClusterHttpError::from_request_error)?;
         if start > end {
             return Ok((Vec::new(), auth.passthrough_scope_org_id));
         }
@@ -4324,8 +4398,8 @@ struct DecodedWritePlan {
     tablet_batches: Vec<RoutedTabletWrite>,
 }
 
-/// Validates and packs series labels into `out` (`name 0xFF value 0xFF ...`) identically to
-/// `hourwing/src/lib.rs` + `hourwing-engine/src/labels.rs`, without per-label heap allocations:
+/// Validates and packs series labels into `out` (`name 0xFF value 0xFF ...`) without per-label
+/// heap allocations:
 /// - Drops empty-valued labels first (before UTF-8 validation on retained labels);
 /// - Rejects empty label sets, `> 512` labels, duplicate retained label names, invalid UTF-8 on retained labels,
 ///   `name.len() > 1024`, and `value.len() > 16384`;
@@ -5621,7 +5695,7 @@ impl SeriesSource for ClusterSeriesSource<'_> {
 
 fn compile_prom_matchers_for_storage(
     prom_matchers: &[PromMatcher],
-) -> Result<Vec<EngineMatcher>, ClusterHttpError> {
+) -> Result<Vec<SeriesMatcher>, ClusterHttpError> {
     let mut compiled = Vec::with_capacity(prom_matchers.len());
     for m in prom_matchers {
         let op = match m.op {
@@ -5631,8 +5705,8 @@ fn compile_prom_matchers_for_storage(
             MatchOp::Nre => Op::Nre,
         };
         let em =
-            EngineMatcher::remote_read(m.name.as_bytes(), op, m.value.as_bytes(), REGEX_DFA_BYTES)
-                .map_err(ClusterHttpError::from_engine_error)?;
+            SeriesMatcher::remote_read(m.name.as_bytes(), op, m.value.as_bytes(), REGEX_DFA_BYTES)
+                .map_err(ClusterHttpError::from_request_error)?;
         compiled.push(em);
     }
     if !compiled.iter().any(|m| !m.matches(b"")) {
@@ -5644,7 +5718,7 @@ fn compile_prom_matchers_for_storage(
     Ok(compiled)
 }
 
-fn matchers_match_canonical(matchers: &[EngineMatcher], labels: &[CanonicalLabel]) -> bool {
+fn matchers_match_canonical(matchers: &[SeriesMatcher], labels: &[CanonicalLabel]) -> bool {
     matchers.iter().all(|m| {
         let val = match labels.binary_search_by(|l| l.name.as_bytes().cmp(&m.name)) {
             Ok(idx) => labels[idx].value.as_bytes(),
@@ -5654,7 +5728,7 @@ fn matchers_match_canonical(matchers: &[EngineMatcher], labels: &[CanonicalLabel
     })
 }
 
-fn selectors_match_canonical(selectors: &[Vec<EngineMatcher>], labels: &[CanonicalLabel]) -> bool {
+fn selectors_match_canonical(selectors: &[Vec<SeriesMatcher>], labels: &[CanonicalLabel]) -> bool {
     if selectors.is_empty() {
         return true;
     }
@@ -5695,14 +5769,14 @@ pub(crate) fn first_param<'a>(params: &'a [(String, String)], name: &str) -> Opt
         .filter(|v| !v.is_empty())
 }
 
-pub(crate) fn parse_limit_param(params: &[(String, String)]) -> Result<usize, EngineError> {
+pub(crate) fn parse_limit_param(params: &[(String, String)]) -> Result<usize, RequestError> {
     match first_param(params, "limit") {
         None => Ok(0),
         Some(raw) => raw
             .parse::<i64>()
             .ok()
             .and_then(|n| usize::try_from(n).ok())
-            .ok_or_else(|| EngineError::invalid("limit must be a non-negative integer")),
+            .ok_or_else(|| RequestError::invalid("limit must be a non-negative integer")),
     }
 }
 
@@ -5900,19 +5974,21 @@ fn rfc3339_calendar_days(year: i64, month: i64, day: i64) -> Option<i64> {
     Some(era * 146_097 + doe - 719_468)
 }
 
-fn parse_discovery_label_name(segment: &str) -> Result<String, EngineError> {
+fn parse_discovery_label_name(segment: &str) -> Result<String, RequestError> {
     if segment.contains('/') {
-        return Err(EngineError::invalid("expected one label name path segment"));
+        return Err(RequestError::invalid(
+            "expected one label name path segment",
+        ));
     }
     let raw = percent_decode(segment.as_bytes(), false)?;
     let name = unescape_prom_label_name(&raw).unwrap_or(raw);
     if name.is_empty() {
-        return Err(EngineError::invalid("empty label name"));
+        return Err(RequestError::invalid("empty label name"));
     }
     Ok(name)
 }
 
-pub(crate) fn percent_decode(input: &[u8], plus_as_space: bool) -> Result<String, EngineError> {
+pub(crate) fn percent_decode(input: &[u8], plus_as_space: bool) -> Result<String, RequestError> {
     let mut decoded = Vec::with_capacity(input.len());
     let mut iter = input.iter().copied();
     while let Some(b) = iter.next() {
@@ -5921,7 +5997,7 @@ pub(crate) fn percent_decode(input: &[u8], plus_as_space: bool) -> Result<String
                 let hi = iter.next().and_then(|c| (c as char).to_digit(16));
                 let lo = iter.next().and_then(|c| (c as char).to_digit(16));
                 let (Some(hi), Some(lo)) = (hi, lo) else {
-                    return Err(EngineError::invalid("invalid percent escape"));
+                    return Err(RequestError::invalid("invalid percent escape"));
                 };
                 ((hi << 4) | lo) as u8
             }
@@ -5929,7 +6005,7 @@ pub(crate) fn percent_decode(input: &[u8], plus_as_space: bool) -> Result<String
             _ => b,
         });
     }
-    String::from_utf8(decoded).map_err(|_| EngineError::invalid("invalid UTF-8 in URL or form"))
+    String::from_utf8(decoded).map_err(|_| RequestError::invalid("invalid UTF-8 in URL or form"))
 }
 
 fn unescape_prom_label_name(name: &str) -> Option<String> {
@@ -5956,12 +6032,12 @@ fn unescape_prom_label_name(name: &str) -> Option<String> {
 fn parse_discovery_selectors(
     params: &[(String, String)],
     required: bool,
-) -> Result<Vec<Vec<EngineMatcher>>, EngineError> {
+) -> Result<Vec<Vec<SeriesMatcher>>, RequestError> {
     let mut selectors = Vec::new();
     let mut remaining = DISCOVERY_MAX_MATCHERS;
     for (_, value) in params.iter().filter(|(k, _)| k == "match[]") {
         if selectors.len() == DISCOVERY_MAX_SELECTORS {
-            return Err(EngineError::ReadLimit("too many match[] selectors"));
+            return Err(RequestError::ReadLimit("too many match[] selectors"));
         }
         let matchers =
             parse_discovery_selector(value, remaining.min(DISCOVERY_MAX_MATCHERS_PER_SELECTOR))?;
@@ -5969,24 +6045,24 @@ fn parse_discovery_selectors(
         selectors.push(matchers);
     }
     if required && selectors.is_empty() {
-        return Err(EngineError::invalid("no match[] parameter provided"));
+        return Err(RequestError::invalid("no match[] parameter provided"));
     }
     Ok(selectors)
 }
 
 fn parse_discovery_time_range(
     params: &[(String, String)],
-) -> Result<RangeInclusive<i64>, EngineError> {
+) -> Result<RangeInclusive<i64>, RequestError> {
     let bound = |name: &str, default: i64| {
         first_param(params, name).map_or(Ok(default), |v| {
             parse_timestamp_ms(v)
-                .ok_or_else(|| EngineError::invalid(format!("invalid {name} timestamp: {v:?}")))
+                .ok_or_else(|| RequestError::invalid(format!("invalid {name} timestamp: {v:?}")))
         })
     };
     let start = bound("start", i64::MIN)?;
     let end = bound("end", i64::MAX)?;
     if start > end {
-        return Err(EngineError::invalid("start must not be after end"));
+        return Err(RequestError::invalid("start must not be after end"));
     }
     Ok(start..=end)
 }
@@ -6003,7 +6079,7 @@ fn map_remote_read_error(err: ReadError) -> ClusterHttpError {
 
 fn compile_remote_read_matchers(
     wire: &[LabelMatcher<'_>],
-) -> Result<Vec<EngineMatcher>, ClusterHttpError> {
+) -> Result<Vec<SeriesMatcher>, ClusterHttpError> {
     if matches!(
         wire,
         [LabelMatcher {
@@ -6034,12 +6110,12 @@ fn compile_remote_read_matchers(
             MatchType::Nre => Op::Nre,
         };
         let compiled =
-            EngineMatcher::remote_read(m.name.as_bytes(), op, m.value.as_bytes(), REGEX_DFA_BYTES)
+            SeriesMatcher::remote_read(m.name.as_bytes(), op, m.value.as_bytes(), REGEX_DFA_BYTES)
                 .map_err(|e| match e {
-                    EngineError::ReadLimit(msg) => {
+                    RequestError::ReadLimit(msg) => {
                         ClusterHttpError::new(413, "cost_limit", msg, true)
                     }
-                    other => ClusterHttpError::from_engine_error(other),
+                    other => ClusterHttpError::from_request_error(other),
                 })?;
         out.push(compiled);
     }

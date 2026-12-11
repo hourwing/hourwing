@@ -5,8 +5,8 @@ use crate::runtime::{
     first_param, parse_duration_nanos_param, percent_decode, ClusterHttpError, ClusterRuntime,
     DiscoveryEndpoint, WriteProtocol,
 };
+use crate::selector::RequestError;
 use bytes::Bytes;
-use hourwing_engine::Error as EngineError;
 use hourwing_remote::snappy_decoded_len;
 use hourwing_router::{extract_http_route, ViewerPrivilege};
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
@@ -994,10 +994,26 @@ pub async fn handle_http_request<B: ClusterRequestBody>(
     ClusterHttpApp::new(runtime).handle(req).await
 }
 
+/// Resolves `listen` and refuses any address on which the runtime's policy may not serve clients.
+pub(crate) async fn client_listener_addrs(
+    runtime: &ClusterRuntime,
+    listen: &str,
+) -> Result<Vec<SocketAddr>, String> {
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(listen)
+        .await
+        .map_err(|e| format!("bind {listen}: {e}"))?
+        .collect();
+    for &addr in &addrs {
+        runtime.config().check_client_listener(addr)?;
+    }
+    Ok(addrs)
+}
+
 /// Binds `listen`, prints `hourwing: listening on <local_addr>` on stderr, serves HTTP/1.1 keep-alive
 /// requests across the distributed `ClusterRuntime`, and exits cleanly on `SIGTERM` or `SIGINT`.
 pub async fn serve_cluster_http(runtime: Arc<ClusterRuntime>, listen: &str) -> Result<(), String> {
-    let listener = TcpListener::bind(listen)
+    let addrs = client_listener_addrs(&runtime, listen).await?;
+    let listener = TcpListener::bind(&addrs[..])
         .await
         .map_err(|e| format!("bind {listen}: {e}"))?;
     let local_addr = listener
@@ -1210,7 +1226,7 @@ async fn read_urlencoded_form<B: ClusterRequestBody>(
     };
     let mut params = Vec::new();
     let bad_data =
-        |e: EngineError| api_error_json(StatusCode::BAD_REQUEST, "bad_data", &e.to_string());
+        |e: RequestError| api_error_json(StatusCode::BAD_REQUEST, "bad_data", &e.to_string());
 
     if parts.method == Method::POST {
         let collected = match tokio::time::timeout(
@@ -1263,10 +1279,10 @@ async fn read_urlencoded_form<B: ClusterRequestBody>(
 fn append_strict_form(
     params: &mut Vec<(String, String)>,
     encoded: &[u8],
-) -> Result<(), EngineError> {
+) -> Result<(), RequestError> {
     for pair in encoded.split(|&b| b == b'&').filter(|p| !p.is_empty()) {
         if pair.contains(&b';') {
-            return Err(EngineError::invalid("unescaped semicolon in form"));
+            return Err(RequestError::invalid("unescaped semicolon in form"));
         }
         let mut fields = pair.splitn(2, |&b| b == b'=');
         let key_raw = fields.next().unwrap_or_default();

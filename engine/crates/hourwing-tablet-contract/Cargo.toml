@@ -17,3 +17,6 @@ roaring = { workspace = true }
 xxhash-rust = { workspace = true }
 sha2 = "0.10.9"
 serde = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

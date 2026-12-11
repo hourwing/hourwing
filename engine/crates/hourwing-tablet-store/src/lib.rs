@@ -11,6 +11,7 @@ pub mod compaction;
 pub mod l0_part;
 pub mod l1_part;
 pub mod manifest;
+pub mod part_pages;
 pub mod store_pool;
 pub mod wal;
 

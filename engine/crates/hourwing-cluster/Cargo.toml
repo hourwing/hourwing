@@ -17,9 +17,9 @@ tikv-jemallocator = { version = "0.7", optional = true }
 bytes = { workspace = true }
 crc32c = { workspace = true }
 form_urlencoded = "1"
+futures-util = { workspace = true }
 hashbrown = { workspace = true }
 hourwing-encoding = { path = "../hourwing-encoding" }
-hourwing-engine = { path = "../hourwing-engine" }
 hourwing-faultfs = { path = "../hourwing-faultfs" }
 hourwing-pacifica = { path = "../hourwing-pacifica" }
 hourwing-promql = { path = "../hourwing-promql" }
@@ -31,13 +31,19 @@ http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 openraft = { workspace = true }
+openraft-rt-tokio = { workspace = true }
 parking_lot = { workspace = true }
+rcgen = { workspace = true }
+regex = { workspace = true }
 roaring = { workspace = true }
+rustls = { workspace = true }
+rustls-webpki = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = "0.10.9"
 snap = { workspace = true }
 tokio = { workspace = true }
+tokio-rustls = { workspace = true }
 xxhash-rust = { workspace = true }
 zstd = { workspace = true }
 

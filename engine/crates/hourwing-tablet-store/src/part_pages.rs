@@ -1,0 +1,431 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Page indexes of immutable parts, shared by reads within a byte budget.
+//!
+//! A read needs each part's series bitmap, per-series time bounds and page index. The catalog
+//! keeps the first two in memory, but the page index is only on disk, and decoding it means
+//! decompressing the whole part index: milliseconds per part at a million series. Parts never
+//! change, so the decoded pages are cached. On a miss they are decoded from the read's pinned
+//! handle, and the rest of the decoded index must equal the catalog's copy. Each entry also keeps
+//! a stamp of the catalog metadata, so a hit for a reused part ID with other contents reloads.
+
+use crate::codec::{decode_samples_page_filtered, PageIndexEntry};
+use crate::l0_part::L0PartReader;
+use crate::l1_part::L1PartReader;
+use hourwing_faultfs::{read_exact_at, File};
+use hourwing_tablet_contract::coverage::TimeRange;
+use hourwing_tablet_contract::engine::TimedSample;
+use hourwing_tablet_contract::error::{ContractError, Result};
+use hourwing_tablet_contract::ids::{OriginSeq, ScopeId, SeriesId};
+use hourwing_tablet_contract::parts::{L0PartMeta, L0ScopeSection, SingleScopePartMeta};
+use parking_lot::Mutex;
+use std::collections::{BTreeMap, VecDeque};
+use std::mem::size_of;
+use std::sync::Arc;
+
+/// Pages of about 400 parts of a million samples each.
+pub const DEFAULT_PART_PAGES_CACHE_BYTES: usize = 64 << 20;
+
+/// The page index of one scope's rows in one part.
+#[derive(Debug)]
+pub struct PartPages {
+    pages: Vec<PageIndexEntry>,
+    location: Location,
+    stamp: Stamp,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Location {
+    /// Page offsets are relative to the section's page block.
+    L0 { page_offset: u64, page_len: u64 },
+    /// Pages end where the part metadata starts.
+    L1 { pages_end: u64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stamp {
+    time_range: TimeRange,
+    sample_count: u64,
+    min_origin: OriginSeq,
+    max_origin: OriginSeq,
+    series: usize,
+}
+
+impl Stamp {
+    fn l0(section: &L0ScopeSection) -> Self {
+        Self {
+            time_range: section.section_time_range,
+            sample_count: section.sample_count,
+            min_origin: section.min_origin,
+            max_origin: section.max_origin,
+            series: section.series_time_bounds.len(),
+        }
+    }
+
+    fn l1(meta: &SingleScopePartMeta) -> Self {
+        Self {
+            time_range: meta.time_window,
+            sample_count: meta.sample_count,
+            min_origin: meta.min_origin,
+            max_origin: meta.max_origin,
+            series: meta.series_time_bounds.len(),
+        }
+    }
+}
+
+impl PartPages {
+    pub fn pages(&self) -> &[PageIndexEntry] {
+        &self.pages
+    }
+
+    fn heap_bytes(&self) -> usize {
+        size_of::<Self>() + self.pages.capacity() * size_of::<PageIndexEntry>()
+    }
+
+    /// Reads and verifies one page of this part from `file` and appends the rows of the series
+    /// `keep` accepts to `out`.
+    pub fn read_rows(
+        &self,
+        file: &impl File,
+        page: &PageIndexEntry,
+        buffers: &mut PageBuffers,
+        keep: impl FnMut(SeriesId) -> bool,
+        out: &mut Vec<TimedSample>,
+    ) -> Result<()> {
+        let end = page
+            .rel_offset
+            .checked_add(u64::from(page.byte_len))
+            .ok_or(ContractError::CorruptFormat("page read overflow"))?;
+        let offset = match self.location {
+            Location::L0 {
+                page_offset,
+                page_len,
+            } if end <= page_len => page_offset
+                .checked_add(page.rel_offset)
+                .ok_or(ContractError::CorruptFormat("L0 page offset overflow"))?,
+            Location::L1 { pages_end } if end <= pages_end => page.rel_offset,
+            _ => return Err(ContractError::CorruptFormat("page read out of bounds")),
+        };
+        buffers.frame.resize(page.byte_len as usize, 0);
+        read_exact_at(file, &mut buffers.frame, offset)
+            .map_err(|e| ContractError::StorageIo(format!("read data page: {e}")))?;
+        decode_samples_page_filtered(page, &buffers.frame, &mut buffers.raw, keep, out)
+    }
+}
+
+/// Reusable frame and decompression buffers for [`PartPages::read_rows`].
+#[derive(Debug, Default)]
+pub struct PageBuffers {
+    frame: Vec<u8>,
+    raw: Vec<u8>,
+}
+
+/// A `keep` predicate for [`PartPages::read_rows`] accepting the series in ascending `ids` from
+/// `first`, or every series when `ids` is `None`. Runs arrive in ascending order.
+pub fn keep_listed(ids: Option<&[SeriesId]>, first: SeriesId) -> impl FnMut(SeriesId) -> bool + '_ {
+    let mut rest = ids.map(|ids| &ids[ids.partition_point(|id| *id < first)..]);
+    move |sid| match &mut rest {
+        None => true,
+        Some(rest) => {
+            *rest = &rest[rest.partition_point(|id| *id < sid)..];
+            rest.first() == Some(&sid)
+        }
+    }
+}
+
+fn mismatch() -> ContractError {
+    ContractError::CorruptFormat("part index disagrees with its catalog metadata")
+}
+
+type Key = (u64, ScopeId);
+
+/// Least-recently-used page indexes keyed by part ID and scope.
+#[derive(Debug)]
+pub struct PartPagesCache {
+    budget: usize,
+    state: Mutex<CacheState>,
+}
+
+#[derive(Debug, Default)]
+struct CacheState {
+    entries: BTreeMap<Key, (Arc<PartPages>, u64)>,
+    /// `(tick, key)` in use order. A use that a later use replaced is skipped on eviction.
+    order: VecDeque<(u64, Key)>,
+    tick: u64,
+    bytes: usize,
+    hits: u64,
+    misses: u64,
+}
+
+/// Occupancy and hit counters of a [`PartPagesCache`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PartPagesCacheStats {
+    pub entries: usize,
+    pub bytes: usize,
+    pub budget: usize,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+impl PartPagesCache {
+    pub fn new(budget: usize) -> Self {
+        Self {
+            budget,
+            state: Mutex::default(),
+        }
+    }
+
+    /// Pages of the `scope` section of an L0 part, decoded from `file` on a miss.
+    pub fn l0<Fl: File>(
+        &self,
+        meta: &L0PartMeta,
+        scope: ScopeId,
+        file: Fl,
+    ) -> Result<(Arc<PartPages>, Fl)> {
+        let section = meta.section_for_scope(scope).ok_or_else(mismatch)?;
+        let stamp = Stamp::l0(section);
+        if let Some(hit) = self.lookup((meta.part_id, scope), stamp) {
+            return Ok((hit, file));
+        }
+        let reader = L0PartReader::open(file)?;
+        let summary = *reader.summary_for_scope(scope).ok_or_else(mismatch)?;
+        let index = reader.read_section_index(scope)?.ok_or_else(mismatch)?;
+        if reader.part_id() != meta.part_id
+            || reader.tablet_id() != meta.tablet_id
+            || summary.page_offset != section.page_offset
+            || summary.page_len != section.page_len
+            || summary.index_offset != section.index_offset
+            || summary.index_len != section.index_len
+            || summary.section_time_range != section.section_time_range
+            || summary.sample_count != section.sample_count
+            || summary.min_origin != section.min_origin
+            || summary.max_origin != section.max_origin
+            || index.series_bitmap != section.series_bitmap
+            || index.series_time_bounds != section.series_time_bounds
+        {
+            return Err(mismatch());
+        }
+        let pages = Arc::new(PartPages {
+            pages: index.pages,
+            location: Location::L0 {
+                page_offset: summary.page_offset,
+                page_len: summary.page_len,
+            },
+            stamp,
+        });
+        self.insert((meta.part_id, scope), Arc::clone(&pages));
+        Ok((pages, reader.into_file()))
+    }
+
+    /// Pages of an L1 part, decoded from `file` on a miss.
+    pub fn l1<Fl: File>(
+        &self,
+        meta: &SingleScopePartMeta,
+        file: Fl,
+    ) -> Result<(Arc<PartPages>, Fl)> {
+        let stamp = Stamp::l1(meta);
+        if let Some(hit) = self.lookup((meta.part_id, meta.scope_id), stamp) {
+            return Ok((hit, file));
+        }
+        let reader = L1PartReader::open(file)?;
+        if reader.meta() != meta {
+            return Err(mismatch());
+        }
+        let (_, pages, pages_end, file) = reader.into_parts();
+        let pages = Arc::new(PartPages {
+            pages,
+            location: Location::L1 { pages_end },
+            stamp,
+        });
+        self.insert((meta.part_id, meta.scope_id), Arc::clone(&pages));
+        Ok((pages, file))
+    }
+
+    fn lookup(&self, key: Key, stamp: Stamp) -> Option<Arc<PartPages>> {
+        let mut state = self.state.lock();
+        state.tick += 1;
+        let tick = state.tick;
+        let found = match state.entries.get_mut(&key) {
+            Some((pages, used)) if pages.stamp == stamp => {
+                *used = tick;
+                Some(Arc::clone(pages))
+            }
+            _ => None,
+        };
+        if found.is_some() {
+            state.order.push_back((tick, key));
+            state.hits += 1;
+            state.compact_order();
+        } else {
+            state.misses += 1;
+        }
+        found
+    }
+
+    fn insert(&self, key: Key, pages: Arc<PartPages>) {
+        let bytes = pages.heap_bytes();
+        if bytes > self.budget {
+            return;
+        }
+        let mut state = self.state.lock();
+        state.tick += 1;
+        let tick = state.tick;
+        if let Some((old, _)) = state.entries.insert(key, (pages, tick)) {
+            state.bytes -= old.heap_bytes();
+        }
+        state.bytes += bytes;
+        state.order.push_back((tick, key));
+        while state.bytes > self.budget {
+            let Some((used, victim)) = state.order.pop_front() else {
+                break;
+            };
+            if state
+                .entries
+                .get(&victim)
+                .is_some_and(|(_, last)| *last == used)
+            {
+                if let Some((evicted, _)) = state.entries.remove(&victim) {
+                    state.bytes -= evicted.heap_bytes();
+                }
+            }
+        }
+        state.compact_order();
+    }
+
+    /// Drops the pages of parts that are no longer live. Reads holding them keep their copies.
+    pub fn retain_parts(&self, live: impl Fn(u64) -> bool) {
+        let mut state = self.state.lock();
+        let CacheState { entries, bytes, .. } = &mut *state;
+        entries.retain(|&(part_id, _), (pages, _)| {
+            let keep = live(part_id);
+            if !keep {
+                *bytes -= pages.heap_bytes();
+            }
+            keep
+        });
+        state.compact_order();
+    }
+
+    pub fn stats(&self) -> PartPagesCacheStats {
+        let state = self.state.lock();
+        PartPagesCacheStats {
+            entries: state.entries.len(),
+            bytes: state.bytes,
+            budget: self.budget,
+            hits: state.hits,
+            misses: state.misses,
+        }
+    }
+}
+
+impl CacheState {
+    /// Keeps the use queue proportional to the live entries.
+    fn compact_order(&mut self) {
+        if self.order.len() > 2 * self.entries.len() + 64 {
+            let entries = &self.entries;
+            self.order
+                .retain(|(used, key)| entries.get(key).is_some_and(|(_, last)| last == used));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::l1_part::{write_l1_part_file, L1PartBuildParams};
+    use hourwing_faultfs::{CrashFs, Fs, Open};
+    use hourwing_tablet_contract::ids::{Epoch, SeriesId, SlotId, TabletId, TabletSeq};
+    use hourwing_tablet_contract::SampleValue;
+    use std::path::Path;
+
+    fn part(fs: &CrashFs, part_id: u64, rows: u64, seq: u64) -> SingleScopePartMeta {
+        let samples = (0..rows)
+            .map(|n| TimedSample {
+                series_id: SeriesId::encode(SlotId(0), 1 + n).unwrap(),
+                timestamp_ms: n as i64,
+                start_timestamp_ms: 0,
+                value: SampleValue::Float(n as f64),
+                origin: OriginSeq::new(Epoch(1), TabletSeq(seq), 0),
+            })
+            .collect();
+        let params = L1PartBuildParams {
+            part_id,
+            level: 1,
+            tablet_id: TabletId(1),
+            scope_id: ScopeId(1),
+            hash_shard: (0, 0),
+            zstd_level: 1,
+        };
+        let path = Path::new("/p").join(format!("{part_id}-{seq}"));
+        write_l1_part_file(fs, &path, params, samples).unwrap()
+    }
+
+    fn open(fs: &CrashFs, meta: &SingleScopePartMeta) -> hourwing_faultfs::CrashFile {
+        let seq = meta.max_origin.tablet_seq;
+        let path = Path::new("/p").join(format!("{}-{seq}", meta.part_id));
+        fs.open(&path, Open::READ).unwrap()
+    }
+
+    #[test]
+    fn hits_evict_by_recency_and_reload_on_a_changed_stamp() {
+        let fs = CrashFs::new();
+        fs.mkdir(Path::new("/p")).unwrap();
+        let parts: Vec<_> = (1..=3).map(|id| part(&fs, id, 5000, 1)).collect();
+        let one = PartPagesCache::new(usize::MAX)
+            .l1(&parts[0], open(&fs, &parts[0]))
+            .unwrap()
+            .0
+            .heap_bytes();
+        let cache = PartPagesCache::new(one * 2 + one / 2);
+        let get = |meta: &SingleScopePartMeta| {
+            let (pages, file) = cache.l1(meta, open(&fs, meta)).unwrap();
+            let page = pages.pages()[0];
+            let mut rows = Vec::new();
+            let mut buffers = PageBuffers::default();
+            pages
+                .read_rows(&file, &page, &mut buffers, |_| true, &mut rows)
+                .unwrap();
+            assert_eq!(rows.len() as u32, page.sample_count);
+            let second = rows[1].series_id;
+            let mut one = Vec::new();
+            let ids = [second];
+            pages
+                .read_rows(
+                    &file,
+                    &page,
+                    &mut buffers,
+                    keep_listed(Some(&ids), page.first_sid),
+                    &mut one,
+                )
+                .unwrap();
+            assert!(one.len() == 1 && one[0].series_id == second);
+        };
+        get(&parts[0]);
+        get(&parts[1]);
+        get(&parts[0]);
+        get(&parts[2]);
+        get(&parts[0]);
+        let stats = cache.stats();
+        assert_eq!((stats.entries, stats.hits, stats.misses), (2, 2, 3));
+        get(&parts[1]);
+        assert_eq!(
+            cache.stats().misses,
+            4,
+            "the least recently used part was evicted"
+        );
+        assert!(cache.stats().bytes <= cache.stats().budget);
+
+        // The same part ID with other contents is a miss, never a stale hit.
+        let reused = part(&fs, 1, 4000, 2);
+        let (pages, _) = cache.l1(&reused, open(&fs, &reused)).unwrap();
+        let rows: u32 = pages.pages().iter().map(|page| page.sample_count).sum();
+        assert_eq!(rows, 4000);
+        assert_eq!(cache.stats().misses, 5);
+
+        // Metadata that disagrees with the file fails closed.
+        let mut wrong = parts[2].clone();
+        wrong.series_time_bounds[0].time_range.max_ts += 1;
+        cache.retain_parts(|id| id != 3);
+        assert!(cache.l1(&wrong, open(&fs, &parts[2])).is_err());
+        assert!(cache.stats().entries <= 2);
+    }
+}

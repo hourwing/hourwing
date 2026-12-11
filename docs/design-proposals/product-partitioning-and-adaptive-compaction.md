@@ -2,7 +2,7 @@
 
 **状态：已定稿（2026-11-30 负责人拍板生效，与 [集群架构决策 D1–D11](cluster-architecture-decisions.md) 联合收口；同日按 [定稿架构复审](../reviews/architecture-final-review-2026-11-30.md) 补充 §5.1 L0 多 scope 分段与 §7 契约条目 4–10）。** 本规格将原先的业务概念“产品（Product）”抽象升级为通用的**路由隔离键 `RouteKey`**（支持 `<namespace>` 或 `<namespace>:<subkey>`，底层映射为不可变的 `scope_id: u32`），一套机制零改造同时满足**单组织按产品线隔离**与**原生多租户隔离**。`hourwing-engine` 与 `hourwing-promql` 专职作为分布式节点内部的 **Tablet 存储与流式算子内核**演进。
 
-相关材料：[集群架构决策文档（D1–D12）](cluster-architecture-decisions.md) · [Tablet 引擎接口契约（M1-G1）](tablet-engine-contract.md) · [M1-G2 TLA+ 规约与 TLC 报告](../../specs/tla/README.md) · [路线图 M1–M3](../../ROADMAP.md) · [存储设计](../../engine/DESIGN.md) · [贡献与工程原则](../../CONTRIBUTING.md)
+相关材料：[集群架构决策文档（D1–D12）](cluster-architecture-decisions.md) · [Tablet 引擎接口契约（M1-G1）](tablet-engine-contract.md) · [M1-G2 TLA+ 规约与 TLC 报告](../../specs/tla/README.md) · [路线图 M1–M3](../../ROADMAP.md) · [存储设计](https://github.com/hourwing/hourwing/blob/29416b9111746173f263aa857f0b48970889c520/engine/DESIGN.md) · [贡献与工程原则](../../CONTRIBUTING.md)
 
 ---
 

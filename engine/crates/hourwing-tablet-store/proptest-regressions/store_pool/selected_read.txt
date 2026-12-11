@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 3552d7e9893f40edaba279f9476657bf6aa0b365c5d9c3be09677411b8d8f1fc # shrinks to defs = [(2, 1, false), (2, 1, false)], rows = [(8, 46, 1, 0)], metric = 2, job = None, bounds = (0, 46), latest_only = false
+cc b731b66fcb2a075c031fe8cf50ccd54a2fed3072ff793215b95c0e78e2fe73c2 # shrinks to defs = [(0, 0, true)], rows = [(0, 0, 1, 0)], metric = 0, job = None, bounds = (0, 0), latest_only = false

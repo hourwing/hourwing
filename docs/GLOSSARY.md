@@ -55,7 +55,7 @@
 
 | 术语 | 定义 | 来源 |
 | --- | --- | --- |
-| part | 持久化的数据块文件。 | [engine/DESIGN.md](../engine/DESIGN.md) |
+| part | 持久化的数据块文件（L0 多 scope 分段块与 L1+ 单 scope 块）。 | `hourwing-tablet-store` `l0_part.rs` / `l1_part.rs` |
 | L0 | checkpoint 产生的块，允许在一个文件内按 `scope_id` 分段，首次合并时拆开。 | 规格 §5.1，契约 §7 |
 | L1 及以上 | 合并产生的块，每个文件只含一个 `scope_id`，不做打包。 | 规格 §5.1 |
 | `U` | 候选合并块的并集序列数。 | 规格 §5.3 |
@@ -71,7 +71,7 @@
 | M1 / M2 / M3 / S | M1 是千万级分布式核心；M2 是有界跨信号关联；M3 是有界时序图；S 是 5000 万和 1 亿序列对照及在线拆分。 | [ROADMAP.md](../ROADMAP.md) |
 | M1-G0 … M1-G7 | M1 的推进门禁，前一道不过不进入下一道。 | 决策 §15 |
 | M1-P1 | 与门禁并行的规模探针，只产出证据，不阻塞门禁。 | 决策 §15 |
-| G1–G3（不带 M1 前缀） | `engine/DESIGN.md` §11 中早期的单机正确性门禁，与 M1 门禁无关。 | [engine/DESIGN.md](../engine/DESIGN.md#11-correctness-gates) |
+| G1–G3（不带 M1 前缀） | 已移除的单机引擎早期正确性门禁，与 M1 门禁无关；原文见 Git 历史。 | Git 历史 `29416b9:engine/DESIGN.md` §11 |
 | V1–V5 | RouteKey 隔离与高基数的验收项。 | 规格 §8 |
 | 回执 | 一次验收的机器可读记录，含命令、提交、环境和关键计数。随仓摘要放在 `docs/evidence/`，原始文件放在本机 `.hourwing/`。 | [docs/gates.json](gates.json) |
 | 冻结方向 | 2026-11-30 停止扩展的固定 A/B/C 三成员协议、本机双分片和独立单机外壳。 | 决策 §14 |

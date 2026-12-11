@@ -1,7 +1,0 @@
---- a/engine/crates/hourwing/src/http.rs
-+++ b/engine/crates/hourwing/src/http.rs
-@@ -28,3 +28,3 @@
- /// A request body must arrive within this time.
--const BODY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
-+const BODY_DEADLINE: std::time::Duration = std::time::Duration::from_secs(58);
- 

@@ -12,7 +12,7 @@ pub const WAL_MAGIC: &[u8; 8] = b"HWTBWAL1";
 pub const MANIFEST_MAGIC: &[u8; 8] = b"HWTBMAN1";
 /// Checkpoint-produced L0 multi-scope segmented part footer magic (§5.1 / H4).
 pub const L0_PART_MAGIC: &[u8; 8] = b"HWTBL0P1";
-/// L1+ single-scope immutable part footer magic (matches `hourwing-engine::part::PART_MAGIC`).
+/// L1+ single-scope immutable part footer magic.
 pub const PART_MAGIC: &[u8; 8] = b"HWPART01";
 /// Legacy part footer magic retained strictly for read-only upgrade compatibility (D11 ①).
 pub const LEGACY_PART_MAGIC: &[u8; 8] = b"CDBPART1";

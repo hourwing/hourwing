@@ -1,7 +1,0 @@
---- a/engine/crates/hourwing-engine/src/store.rs
-+++ b/engine/crates/hourwing-engine/src/store.rs
-@@ -906,3 +906,3 @@
-     fn open_scoped(fs: F, root: &Path, cfg: StoreConfig, target: OpenTarget) -> Result<Self> {
--        if cfg.seal_rows == 0
-+        if cfg.seal_rows <= 1
-             || cfg.checkpoint_bytes == 0

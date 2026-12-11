@@ -73,7 +73,7 @@ Hourwing `v8` and VictoriaMetrics `v1.158.0-cluster` ran on the same fixed Linux
 ## Core Capabilities
 
 - **Synchronous RF=2 Dual-Disk Durability**: Every Remote Write returns HTTP 204 only after both primary and secondary replicas durably `fdatasync` their shared group-commit WAL. Verified via [TLA+/TLC model checking](specs/tla/README.md) and a 23,000-seed deterministic fault matrix (`M1-G6`), with `#![forbid(unsafe_code)]` across all distributed storage and cluster crates.
-- **Prometheus 3.16.0 PromQL Eval Corpus (2,434/2,434) + Native Histograms**: Passes 100% of upstream PromQL compliance tests (23,312 checks, 0 diffs, 0 skipped) with distributed local `sum()` / `rate()` / `increase()` pushdown and both exponential and custom-bucket native histograms (Remote Write 1.0 & 2.0).
+- **Prometheus 3.16.0 PromQL Eval Corpus (2,434/2,434) + Native Histograms**: Passes 100% of upstream PromQL compliance tests (23,312 checks, 0 diffs, 0 skipped) with both exponential and custom-bucket native histograms (Remote Write 1.0 & 2.0). Storage nodes compute partials for instant `sum by (namespace) (rate(<counter>_total[5m]))`; other queries fetch bounded raw rows and aggregate on the query coordinator.
 - **First-Class Multi-Tenant Isolation (`RouteKey`)**: Route tenants via `/r/<tenant>/api/v1/...`, `X-Hourwing-Route-Key`, or `X-Scope-OrgID`, with optional strict Bearer-token RBAC (`require_route_key: true`) and per-scope/per-tenant cardinality quotas (`HTTP 429`). Each tenant has isolated L0 sections and single-scope L1 parts.
 - **Manifest-Atomic Retention TTL**: Configure `--retention-period 30d` or `retention_period` in `cluster.json` (mutable across restarts) to atomically expire and unlink old L0/L1 parts without write amplification.
 - **Single Binary, Optional Compute/Storage Separation (`--role`)**: Start simple with `--role all` (default), or split stateless compute/query gateways (`--role gateway`, zero disk, zero Raft voter) from dedicated storage nodes (`--role storage`) using the exact same executable.
@@ -103,9 +103,15 @@ cargo build --release --locked -p hourwing --bin hourwing
 
 For the complete schema, validation rules, strict Bearer RBAC (`tokens.json`), cardinality quotas, and Docker environment variables, see **[docs/configuration.md](docs/configuration.md)**.
 
-### 1. Generate Shared Peer Key & `cluster.json`
+### 1. Create Peer TLS Identities & `cluster.json`
 
-Generate a 256-bit shared peer secret (`(umask 077 && openssl rand -hex 32 > /etc/hourwing/peer.key)`) and share one `cluster.json` across all nodes and gateways:
+Nodes and gateways talk to each other over mutual TLS 1.3. Create a cluster CA and one identity per process on a trusted machine:
+
+```bash
+hourwing cert --out ./hourwing-tls   # ca.pem, ca.key, node-1/, node-2/, node-3/, gateway/
+```
+
+Copy only `node-N/` to storage node N and `gateway/` to each gateway (each holds `ca.pem`, `cert.pem` and a `0600` `key.pem`), and keep `ca.key` offline. Then share one `cluster.json` across all nodes and gateways:
 
 ```json
 {
@@ -119,6 +125,8 @@ Generate a 256-bit shared peer secret (`(umask 077 && openssl rand -hex 32 > /et
   "retention_period": "30d",
   "self_monitoring": true,
   "self_monitoring_interval": "15s",
+  "require_route_key": true,
+  "auth_tokens_file": "tokens.json",
   "route_key_shared_k": {
     "prod:high-volume": 32
   },
@@ -133,8 +141,9 @@ Generate a 256-bit shared peer secret (`(umask 077 && openssl rand -hex 32 > /et
 }
 ```
 
-- **Immutable disk identity fields**: `cluster`, `tablets` (power of 2 in `2..=4096`), `peers` (nodes `1..=3` private/loopback sockets), `route_key_shared_k`, and `peer.key`.
+- **Immutable disk identity fields**: `cluster`, `tablets` (power of 2 in `2..=4096`), `peers` (nodes `1..=3` private/loopback sockets), and `route_key_shared_k`. Certificates are not bound to the disk, so they can be reissued or rotated.
 - **Restart-mutable policy fields**: `retention_period`, `self_monitoring`, `self_monitoring_interval`, `cardinality_quotas`, `require_route_key`, and `auth_tokens_file` (see [docs/configuration.md](docs/configuration.md#3-multi-tenant-routing-routekey--strict-authentication) for strict Bearer auth).
+- **Client authentication**: `require_route_key` with `auth_tokens_file` requires a Bearer token on every client request ([`tokens.json` format](docs/configuration.md#3-multi-tenant-routing-routekey--strict-authentication)). Without it, a process serves anonymous clients only on a loopback `--listen` address and refuses to start on any other address unless run with `--allow-anonymous`.
 
 ### 2. Start Storage Nodes & Optional Stateless Gateways
 
@@ -145,7 +154,7 @@ Pass `--tablet-bootstrap` **only on the initial boot** of an empty data director
 hourwing \
   --tablet-cluster-dir /var/lib/hourwing \
   --tablet-config /etc/hourwing/cluster.json \
-  --tablet-peer-key-file /etc/hourwing/peer.key \
+  --peer-tls-dir /etc/hourwing/tls/node-1 \
   --tablet-node 1 \
   --role storage \
   --listen 0.0.0.0:9201 \
@@ -156,7 +165,7 @@ hourwing \
 hourwing \
   --role gateway \
   --tablet-config /etc/hourwing/cluster.json \
-  --tablet-peer-key-file /etc/hourwing/peer.key \
+  --peer-tls-dir /etc/hourwing/tls/gateway \
   --listen 0.0.0.0:9200 \
   --threads 4
 
@@ -172,14 +181,16 @@ hourwing status --url http://127.0.0.1:9200
 | `--tablet-cluster-dir DIR` | — | Persistent data directory (`all` / `storage` modes). |
 | `--tablet-config FILE` | — | Shared `cluster.json` manifest path. |
 | `--tablet-node 1\|2\|3` | — | Local storage node ID matching `peers` (`all` / `storage` modes). |
-| `--tablet-peer-key-file FILE` | — | Path to 256-bit hex peer key (`chmod 0600`). |
+| `--peer-tls-dir DIR` | — | This process's peer TLS identity from `hourwing cert` (`ca.pem`, `cert.pem`, `key.pem`). |
 | `--tablet-bootstrap` | `false` | First-boot disk & Raft genesis flag (omit on restarts). |
 | `--retention-period DUR` | From `cluster.json` | Overrides `retention_period` (`ms`/`s`/`m`/`h`/`d`/`w`, e.g. `30d`). |
 | `--self-monitoring` | From `cluster.json` | Enables built-in self-monitoring into `hourwing-internal`. |
 | `--self-monitoring-interval DUR` | `15s` | Overrides self-monitoring interval (`>= 500ms`). |
 | `--listen IP:PORT` | `127.0.0.1:9201` | Client HTTP listener address. |
+| `--allow-anonymous` | `false` | Allows a non-loopback `--listen` without strict authentication. Use only when every client that can reach the listener is trusted, for example behind an authenticating proxy. |
 | `--threads N` | CPU cores | Tokio worker thread count. |
 | `hourwing status` | `--url http://127.0.0.1:9201` | Operator CLI (`--json`, `--bearer-token-file PATH`). |
+| `hourwing cert --out DIR` | — | Creates the cluster CA and node/gateway identities; never overwrites, reissues a deleted identity from the same CA. |
 
 ---
 
@@ -198,7 +209,7 @@ hourwing status --url http://127.0.0.1:9200
 
 ## Repository Layout & Documentation
 
-- `engine/`: Rust workspace (12 crates: `hourwing`, `hourwing-cluster`, `hourwing-tablet-store`, `hourwing-tablet-contract`, `hourwing-promql`, `hourwing-pacifica`, `hourwing-router`, `hourwing-faultfs`, `hourwing-engine`, `hourwing-encoding`, `hourwing-remote`, `hourwing-loadgen`). See [engine/README.md](engine/README.md) and [engine/DESIGN.md](engine/DESIGN.md).
+- `engine/`: Rust workspace (11 crates: `hourwing`, `hourwing-cluster`, `hourwing-tablet-store`, `hourwing-tablet-contract`, `hourwing-promql`, `hourwing-pacifica`, `hourwing-router`, `hourwing-faultfs`, `hourwing-encoding`, `hourwing-remote`, `hourwing-loadgen`). See [engine/README.md](engine/README.md).
 - `deploy/docker-compose/`: One-command 3-node RF=2 cluster + stateless gateway + Prometheus + Grafana quickstart.
 - `specs/tla/`: TLA+ formal specification and bounded TLC verification runner ([specs/tla/README.md](specs/tla/README.md)).
 - `bench/`: Repeatable benchmark harnesses and product-path comparison scripts ([bench/product-path/README.md](bench/product-path/README.md)).

@@ -18,7 +18,7 @@ pub use std::alloc::System as ProcessAllocator;
 #[cfg(all(target_os = "linux", feature = "jemalloc"))]
 pub use tikv_jemallocator::Jemalloc as ProcessAllocator;
 
-/// Allocator linked by the M1 cluster process and the scale probe.
+/// Allocator linked by the M1 cluster process.
 pub const ALLOCATOR_NAME: &str = if cfg!(all(target_os = "linux", feature = "jemalloc")) {
     "jemalloc"
 } else {
@@ -36,5 +36,8 @@ pub mod runtime;
 pub mod sim_harness;
 pub mod types;
 
+mod metric_catalog;
 mod peer_rpc;
+mod peer_tls;
 pub mod product;
+mod selector;

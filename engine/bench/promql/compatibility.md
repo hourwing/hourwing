@@ -1,5 +1,9 @@
 # PromQL v3.16.0 compatibility gate
 
+> **Historical record.** The runs below used the single-node server removed in December 2026,
+> driven by `verify_local.py` and the sender harnesses kept at commit `29416b9`. The current
+> gate is the distributed replay described in [README.md](README.md).
+
 The oracle is the built-in Prometheus v3.16.0 evaluation suite at
 `e2e28adeee2c5883d000fc82aca6008cfbf7e96d`. It contains **2,434 directives,
 23,312 derived checks, 22 source files, 341 loads, and 281 fixture resets**.
@@ -295,7 +299,7 @@ contents, start times and PromQL results survived restart, WAL-only recovery,
 checkpoint and compaction. The sender checks also run queries with
 `X-Prometheus-Use-Start-Timestamps: false`.
 [Real sender and recovery](../../../.hourwing/promql-stable-20261126/verified-final/sender-start/receipt.json)
-· [Sender setup and wire checks](sender_start.md)
+· [Sender setup and wire checks](https://github.com/hourwing/hourwing/blob/29416b9111746173f263aa857f0b48970889c520/engine/bench/promql/sender_start.md)
 
 The sealed Darwin ARM64 binary has SHA-256
 `5d2085e180d96cf40f2169a94476eeb57f252b7f793f88dd0eeb74f58039010c`.
@@ -521,5 +525,5 @@ The formal comparison targets 10M, 50M, 100M active series and controlled
 churn. The inventory sources record the existing single-node Linux G2 harness,
 frozen reports and their performance metrics. This change executes local
 correctness checks and supplies no new performance measurements.
-[Harness](../README.md) · [Stage 1 Linux](../RESULTS-STAGE1-LINUX.md)
-· [November 24 results](../RESULTS-2026-11-24.md) · [Roadmap](../../../ROADMAP.md)
+[Harness](https://github.com/hourwing/hourwing/blob/29416b9111746173f263aa857f0b48970889c520/engine/bench/README.md) · [Stage 1 Linux](https://github.com/hourwing/hourwing/blob/29416b9111746173f263aa857f0b48970889c520/engine/bench/RESULTS-STAGE1-LINUX.md)
+· [November 24 results](https://github.com/hourwing/hourwing/blob/29416b9111746173f263aa857f0b48970889c520/engine/bench/RESULTS-2026-11-24.md) · [Roadmap](../../../ROADMAP.md)

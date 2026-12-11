@@ -2,8 +2,9 @@
 //! One product process, one OpenRaft voter and one local tablet storage pool.
 
 use crate::control_plane::socket::{publish, GatewayControlPlane, SocketControlPlane};
-use crate::http_server::serve_cluster_http;
+use crate::http_server::{client_listener_addrs, serve_cluster_http};
 use crate::peer_rpc::{self, PeerRpc};
+use crate::peer_tls::{PeerIdentity, PeerTls};
 use crate::runtime::product::{
     cardinality::{CardinalityConfig, PrimaryCardinality},
     ProductRuntime,
@@ -20,7 +21,6 @@ use hourwing_tablet_contract::Clock;
 use hourwing_tablet_store::{parse_retention_duration_ms, OnlineMaintenance};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -28,17 +28,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub use crate::peer_tls::create_peer_certificates;
+
 mod auth_config;
 
 const MIN_SELF_MONITORING_INTERVAL_MS: u64 = 500;
 
-/// Options controlling node role, retention policy, and built-in self-monitoring.
+/// Options controlling node role, retention policy, built-in self-monitoring and anonymous access.
 #[derive(Clone, Debug, Default)]
 pub struct ProductOpenOptions {
     pub role: NodeRole,
     pub retention_override_ms: Option<u64>,
     pub self_monitoring_override: Option<bool>,
     pub self_monitoring_interval_ms: Option<u64>,
+    /// Serves the relaxed tenant policy on a client listener outside loopback.
+    pub allow_anonymous: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,12 +67,13 @@ struct Manifest {
     self_monitoring_interval: Option<String>,
 }
 
+// Disks written with a shared peer key also store `key_hash`; it is ignored, so they reopen
+// unchanged once the cluster has TLS identities.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct DiskIdentity {
     format: u32,
     node: u64,
     manifest: Manifest,
-    key_hash: [u8; 32],
 }
 
 pub struct ProductNode {
@@ -88,15 +93,16 @@ impl Drop for AbortOnDrop {
 }
 
 impl ProductNode {
-    /// Open a node on its own disk. Bootstrapping a new directory requires an explicit flag.
+    /// Open a node on its own disk with the peer TLS identity in `tls_dir` (`ca.pem`, `cert.pem`,
+    /// `key.pem`). Bootstrapping a new directory requires an explicit flag.
     pub fn open(
         dir: PathBuf,
         manifest: &Path,
-        secret_file: &Path,
+        tls_dir: &Path,
         node: u64,
         bootstrap: bool,
     ) -> Result<Self, String> {
-        Self::open_with_retention(dir, manifest, secret_file, node, bootstrap, None)
+        Self::open_with_retention(dir, manifest, tls_dir, node, bootstrap, None)
     }
 
     /// Open a node with an optional CLI retention override (`retention_override_ms`), which takes
@@ -105,7 +111,7 @@ impl ProductNode {
     pub fn open_with_retention(
         dir: PathBuf,
         manifest: &Path,
-        secret_file: &Path,
+        tls_dir: &Path,
         node: u64,
         bootstrap: bool,
         retention_override_ms: Option<u64>,
@@ -113,7 +119,7 @@ impl ProductNode {
         Self::open_with_options(
             dir,
             manifest,
-            secret_file,
+            tls_dir,
             node,
             bootstrap,
             ProductOpenOptions {
@@ -128,7 +134,7 @@ impl ProductNode {
     pub fn open_with_options(
         dir: PathBuf,
         manifest: &Path,
-        secret_file: &Path,
+        tls_dir: &Path,
         node: u64,
         bootstrap: bool,
         options: ProductOpenOptions,
@@ -145,7 +151,8 @@ impl ProductNode {
             retention_period_ms,
             self_monitoring,
         } = load_and_validate_manifest(manifest, Some(node), &options)?;
-        let key = load_peer_secret(secret_file)?;
+        let peer_ids: Vec<u64> = manifest.peers.keys().copied().collect();
+        let tls = Arc::new(PeerTls::load(tls_dir, PeerIdentity::Node(node), &peer_ids)?);
 
         if bootstrap {
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -160,7 +167,6 @@ impl ProductNode {
             format: 1,
             node,
             manifest,
-            key_hash: Sha256::digest(key).into(),
         };
         let identity_path = dir.join("tablet-identity.json");
         let state_path = dir.join("raft-state.json");
@@ -172,9 +178,7 @@ impl ProductNode {
                 let stored: DiskIdentity =
                     serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
                 if stored != identity {
-                    return Err(
-                        "node identity, topology or peer key differs from the existing disk".into(),
-                    );
+                    return Err("node identity or topology differs from the existing disk".into());
                 }
             }
             Err(e) if bootstrap && !enrolled && e.kind() == io::ErrorKind::NotFound => {
@@ -204,7 +208,7 @@ impl ProductNode {
             return Err("initial tablet enrollment requires --tablet-bootstrap".into());
         }
         let cluster_name = identity.manifest.cluster.clone();
-        let rpc = PeerRpc::new(node, Arc::new(identity.manifest.peers), key);
+        let rpc = PeerRpc::new(node, Arc::new(identity.manifest.peers), tls);
         let specs = build_uniform_shared_specs(3, identity.manifest.tablets)?;
         let clock = Arc::new(SystemMonoClock::new());
         let control = SocketControlPlane::open(
@@ -216,6 +220,7 @@ impl ProductNode {
         )?;
         let mut cfg = ClusterRuntimeConfig::new(dir);
         cfg.auth_policy = auth_policy;
+        cfg.allow_anonymous = options.allow_anonymous;
         cfg.node_count = 3;
         cfg.tablet_count = identity.manifest.tablets;
         // Keep production rotation and reclaim from being dominated by tiny simulator segments.
@@ -311,6 +316,8 @@ impl ProductNode {
         listen: &str,
         step: impl Fn(&ClusterRuntime, &mut OnlineMaintenance) + Send + Sync + 'static,
     ) -> Result<(), String> {
+        // Refuse a client listener the auth policy may not serve before genesis or peer RPC.
+        client_listener_addrs(&self.runtime, listen).await?;
         let addr = self.rpc.peers[&self.rpc.id];
         let listener = tokio::net::TcpListener::bind(addr)
             .await
@@ -460,7 +467,7 @@ impl ProductNode {
 ///
 /// Requires zero local disk, zero node ID, zero bootstrap, and zero Raft voter participation.
 /// Routes all client writes, PromQL queries, discovery requests, and cluster status fanout
-/// over authenticated `PeerRpc` directly to the storage cluster.
+/// over mutually authenticated TLS `PeerRpc` directly to the storage cluster.
 pub struct GatewayNode {
     cluster_name: String,
     peer_count: usize,
@@ -468,9 +475,10 @@ pub struct GatewayNode {
 }
 
 impl GatewayNode {
+    /// Opens a gateway with the shared gateway TLS identity in `tls_dir`.
     pub fn open(
         manifest_path: &Path,
-        secret_file: &Path,
+        tls_dir: &Path,
         mut options: ProductOpenOptions,
     ) -> Result<Self, String> {
         options.role = NodeRole::Gateway;
@@ -481,15 +489,17 @@ impl GatewayNode {
             retention_period_ms,
             self_monitoring,
         } = load_and_validate_manifest(manifest_path, None, &options)?;
-        let key = load_peer_secret(secret_file)?;
+        let peer_ids: Vec<u64> = manifest.peers.keys().copied().collect();
+        let tls = Arc::new(PeerTls::load(tls_dir, PeerIdentity::Gateway, &peer_ids)?);
         let cluster_name = manifest.cluster.clone();
         let peer_count = manifest.peers.len();
-        let rpc = PeerRpc::new(peer_rpc::GATEWAY_SENDER_ID, Arc::new(manifest.peers), key);
+        let rpc = PeerRpc::new(peer_rpc::GATEWAY_SENDER_ID, Arc::new(manifest.peers), tls);
         let specs = build_uniform_shared_specs(3, manifest.tablets)?;
         let clock = Arc::new(SystemMonoClock::new());
         let control = GatewayControlPlane::new(rpc.clone());
         let mut cfg = ClusterRuntimeConfig::new(PathBuf::new());
         cfg.auth_policy = auth_policy;
+        cfg.allow_anonymous = options.allow_anonymous;
         cfg.node_count = 3;
         cfg.tablet_count = manifest.tablets;
         cfg.pool_config.retention_period_ms = retention_period_ms;
@@ -530,6 +540,7 @@ impl GatewayNode {
     }
 
     pub async fn serve(&self, listen: &str) -> Result<(), String> {
+        client_listener_addrs(&self.runtime, listen).await?;
         eprintln!(
             "hourwing: stateless gateway role=gateway cluster={} peers={} pid={}",
             self.cluster_name,
@@ -677,38 +688,6 @@ fn load_and_validate_manifest(
     })
 }
 
-fn load_peer_secret(secret_file: &Path) -> Result<[u8; 32], String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        if let Ok(meta) = std::fs::metadata(secret_file) {
-            let mode = meta.permissions().mode() & 0o777;
-            if mode & 0o077 != 0 {
-                eprintln!(
-                    "hourwing: warning: tablet peer key file {} has mode {:04o} (group/other accessible); recommend chmod 0600",
-                    secret_file.display(),
-                    mode
-                );
-            }
-        }
-    }
-    let secret =
-        std::fs::read_to_string(secret_file).map_err(|e| format!("read tablet peer key: {e}"))?;
-    let secret = secret.trim().as_bytes();
-    if secret.len() != 64 || !secret.iter().all(u8::is_ascii_hexdigit) {
-        return Err("tablet peer key must be 64 hexadecimal digits".into());
-    }
-    let mut key = [0; 32];
-    for (byte, digits) in key.iter_mut().zip(secret.chunks_exact(2)) {
-        let digits = std::str::from_utf8(digits).map_err(|e| e.to_string())?;
-        *byte = u8::from_str_radix(digits, 16).map_err(|e| e.to_string())?;
-    }
-    if key.iter().all(|&b| b == 0) {
-        return Err("tablet peer key must not be all zeros".into());
-    }
-    Ok(key)
-}
-
 fn private(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
@@ -725,7 +704,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("disk");
         let manifest = temp.path().join("config.json");
-        let key = temp.path().join("key");
+        let tls = temp.path().join("tls");
+        create_peer_certificates(&tls).unwrap();
         let listeners: Vec<_> = (0..3)
             .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
             .collect();
@@ -749,8 +729,9 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        std::fs::write(&key, "17".repeat(32)).unwrap();
-        let node = Arc::new(ProductNode::open(dir.clone(), &manifest, &key, 2, true).unwrap());
+        let node = Arc::new(
+            ProductNode::open(dir.clone(), &manifest, &tls.join("node-2"), 2, true).unwrap(),
+        );
         drop(listeners);
 
         let (entered, active) = tokio::sync::oneshot::channel();
@@ -802,13 +783,14 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("disk");
         let manifest_path = temp.path().join("config.json");
-        let key_path = temp.path().join("key");
+        let tls_dir = temp.path().join("tls");
+        create_peer_certificates(&tls_dir).unwrap();
+        let tls_dir = tls_dir.join("node-1");
         let peers = BTreeMap::from([
             (1, "127.0.0.1:19101".parse().unwrap()),
             (2, "127.0.0.1:19102".parse().unwrap()),
             (3, "127.0.0.1:19103".parse().unwrap()),
         ]);
-        std::fs::write(&key_path, "2a".repeat(32)).unwrap();
 
         let write_manifest = |retention: Option<&str>| {
             std::fs::write(
@@ -831,13 +813,13 @@ mod tests {
         };
 
         write_manifest(Some("7d"));
-        let node = ProductNode::open(dir.clone(), &manifest_path, &key_path, 1, true).unwrap();
+        let node = ProductNode::open(dir.clone(), &manifest_path, &tls_dir, 1, true).unwrap();
         assert_eq!(node.runtime.retention_period_ms(), Some(7 * 86_400_000));
         node.close().unwrap();
         drop(node);
 
         write_manifest(Some("30d"));
-        let node = ProductNode::open(dir.clone(), &manifest_path, &key_path, 1, false).unwrap();
+        let node = ProductNode::open(dir.clone(), &manifest_path, &tls_dir, 1, false).unwrap();
         assert_eq!(node.runtime.retention_period_ms(), Some(30 * 86_400_000));
         node.close().unwrap();
         drop(node);
@@ -845,7 +827,7 @@ mod tests {
         let node = ProductNode::open_with_retention(
             dir.clone(),
             &manifest_path,
-            &key_path,
+            &tls_dir,
             1,
             false,
             Some(900_000),
@@ -858,7 +840,7 @@ mod tests {
         let node = ProductNode::open_with_options(
             dir.clone(),
             &manifest_path,
-            &key_path,
+            &tls_dir,
             1,
             false,
             ProductOpenOptions {
@@ -866,6 +848,7 @@ mod tests {
                 retention_override_ms: Some(900_000),
                 self_monitoring_override: Some(true),
                 self_monitoring_interval_ms: Some(5_000),
+                allow_anonymous: false,
             },
         )
         .unwrap();
@@ -876,21 +859,14 @@ mod tests {
         drop(node);
     }
 
-    #[test]
-    fn peer_secret_rejects_all_zero_key() {
-        let temp = tempfile::tempdir().unwrap();
-        let key_path = temp.path().join("zero.key");
-        std::fs::write(&key_path, "00".repeat(32)).unwrap();
-        let err = load_peer_secret(&key_path).unwrap_err();
-        assert!(err.contains("all zeros"), "unexpected error: {err}");
-    }
-
     #[tokio::test]
     async fn node1_recovers_genesis_initialization_after_crash_before_serve() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("disk");
         let manifest_path = temp.path().join("config.json");
-        let key_path = temp.path().join("key");
+        let tls_dir = temp.path().join("tls");
+        create_peer_certificates(&tls_dir).unwrap();
+        let tls_dir = tls_dir.join("node-1");
         let listeners: Vec<_> = (0..3)
             .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
             .collect();
@@ -914,11 +890,10 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        std::fs::write(&key_path, "3b".repeat(32)).unwrap();
         drop(listeners);
 
         // Simulate crash right after open(--tablet-bootstrap) before serve() ran initialize_genesis_voter().
-        let first = ProductNode::open(dir.clone(), &manifest_path, &key_path, 1, true).unwrap();
+        let first = ProductNode::open(dir.clone(), &manifest_path, &tls_dir, 1, true).unwrap();
         assert!(dir.join("tablet-enrolled").exists());
         assert!(dir.join("tablet-genesis-pending").exists());
         assert!(
@@ -929,7 +904,7 @@ mod tests {
         drop(first);
 
         // Reopen WITHOUT --tablet-bootstrap (as entrypoint.sh does once tablet-enrolled exists).
-        let reopened = ProductNode::open(dir.clone(), &manifest_path, &key_path, 1, false).unwrap();
+        let reopened = ProductNode::open(dir.clone(), &manifest_path, &tls_dir, 1, false).unwrap();
         assert!(reopened.genesis_pending_path.is_some());
         assert!(!reopened.control.voter.is_raft_initialized().await);
         reopened.ensure_genesis_initialized().await.unwrap();

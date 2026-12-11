@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Standalone 3-node RF=2 distributed tablet cluster runner compatible with `replay.py`
-//! (`--data-dir DIR [--listen ADDR] [--threads N] [--nodes 3] [--tablets 8]`).
+//! (`--data-dir DIR [--listen ADDR] [--allow-anonymous] [--threads N] [--nodes 3] [--tablets 8]`).
 
 use hourwing_cluster::http_server::serve_cluster_http;
 use hourwing_cluster::runtime::{ClusterRuntime, ClusterRuntimeConfig};
@@ -9,7 +9,7 @@ use std::process::ExitCode;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: hourwing-tablet-cluster --data-dir DIR [--listen ADDR] [--threads N] [--nodes 3] [--tablets 8]"
+        "usage: hourwing-tablet-cluster --data-dir DIR [--listen ADDR] [--allow-anonymous] [--threads N] [--nodes 3] [--tablets 8]"
     );
     std::process::exit(2);
 }
@@ -20,6 +20,7 @@ static ALLOCATOR: hourwing_cluster::ProcessAllocator = hourwing_cluster::Process
 fn main() -> ExitCode {
     let mut data_dir: Option<PathBuf> = None;
     let mut listen = "127.0.0.1:9201".to_owned();
+    let mut allow_anonymous = false;
     let mut threads: usize = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
@@ -41,6 +42,7 @@ fn main() -> ExitCode {
         match key.as_str() {
             "--data-dir" | "--tablet-cluster-dir" => data_dir = Some(PathBuf::from(next_val())),
             "--listen" => listen = next_val(),
+            "--allow-anonymous" if inline_val.is_none() => allow_anonymous = true,
             "--threads" => threads = next_val().parse().unwrap_or_else(|_| usage()),
             "--nodes" | "--tablet-nodes" => nodes = next_val().parse().unwrap_or_else(|_| usage()),
             "--tablets" | "--tablet-count" => {
@@ -58,6 +60,7 @@ fn main() -> ExitCode {
     let mut config = ClusterRuntimeConfig::new(cluster_dir);
     config.node_count = nodes;
     config.tablet_count = tablets;
+    config.allow_anonymous = allow_anonymous;
 
     let runtime = match ClusterRuntime::open(config) {
         Ok(rt) => rt,

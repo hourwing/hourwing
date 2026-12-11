@@ -425,6 +425,7 @@ impl ReadWatermark {
 ///
 /// Derived `Ord` compares `(epoch, tablet_seq, ordinal)` lexicographically so Last-Write-Wins on
 /// identical `(SeriesId, timestamp_ms)` produces bit-identical winners across independently compacted replicas.
+/// `ordinal` is assigned by [`SubBatchOrdinals`].
 #[derive(
     Clone,
     Copy,
@@ -467,6 +468,33 @@ impl OriginSeq {
     #[inline]
     pub const fn is_visible_at(self, watermark: ReadWatermark) -> bool {
         self.tablet_seq <= watermark.committed_seq.0 && self.epoch <= watermark.epoch.0
+    }
+}
+
+/// Assigns [`OriginSeq::ordinal`] to the rows of one sub-batch, in row order.
+///
+/// The ordinal is the 0-based occurrence rank of the row's `(SeriesId, timestamp_ms)` within the
+/// sub-batch, so a point written once gets ordinal 0. All rows of a sub-batch share
+/// `(epoch, tablet_seq)` and LWW only compares rows of the same point, so ranking repeated writes
+/// by occurrence picks the same winner as ranking them by row position: the last write wins.
+/// Visibility and sequence-range selection do not read the ordinal.
+pub struct SubBatchOrdinals {
+    seen: hashbrown::HashMap<(SeriesId, i64), u32, foldhash::fast::RandomState>,
+}
+
+impl SubBatchOrdinals {
+    pub fn with_capacity(rows: usize) -> Self {
+        Self {
+            seen: hashbrown::HashMap::with_capacity_and_hasher(rows, Default::default()),
+        }
+    }
+
+    /// Returns the ordinal of the next row of the sub-batch.
+    pub fn assign(&mut self, series_id: SeriesId, timestamp_ms: i64) -> u32 {
+        let count = self.seen.entry((series_id, timestamp_ms)).or_insert(0);
+        let ordinal = *count;
+        *count = count.saturating_add(1);
+        ordinal
     }
 }
 
@@ -598,6 +626,75 @@ mod tests {
 
         let wm_e1 = ReadWatermark::new(Epoch(1), TabletSeq(10));
         assert!(!d.is_visible_at(wm_e1));
+    }
+
+    #[test]
+    fn sub_batch_ordinals_rank_repeated_points() {
+        let s1 = SeriesId::encode(SlotId(1), 1).expect("s1");
+        let s2 = SeriesId::encode(SlotId(1), 2).expect("s2");
+        let mut ordinals = SubBatchOrdinals::with_capacity(5);
+        let rows = [(s1, 10), (s2, 10), (s1, 10), (s1, 20), (s1, 10)];
+        let assigned: Vec<u32> = rows
+            .iter()
+            .map(|&(sid, ts)| ordinals.assign(sid, ts))
+            .collect();
+        assert_eq!(assigned, [0, 0, 1, 0, 2]);
+    }
+
+    /// Occurrence-rank ordinals pick the same LWW winner as positional ordinals for every point and
+    /// every watermark, across sub-batches from several epochs.
+    #[test]
+    fn sub_batch_ordinals_preserve_positional_lww_winners() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        for _ in 0..200 {
+            // (row id, series, timestamp, positional origin, occurrence origin)
+            let mut rows = Vec::new();
+            for seq in 1..=1 + next(6) {
+                let epoch = Epoch(1 + next(2));
+                let len = 1 + next(12) as usize;
+                let mut ordinals = SubBatchOrdinals::with_capacity(len);
+                for position in 0..len {
+                    let sid = SeriesId::encode(SlotId(0), 1 + next(3)).expect("sid");
+                    let ts = next(4) as i64;
+                    let positional = OriginSeq::new(epoch, TabletSeq(seq), position as u32);
+                    let rank = OriginSeq::new(epoch, TabletSeq(seq), ordinals.assign(sid, ts));
+                    rows.push((rows.len(), sid, ts, positional, rank));
+                }
+            }
+            let watermarks = [
+                None,
+                Some(ReadWatermark::new(Epoch(1), TabletSeq(next(7)))),
+                Some(ReadWatermark::new(Epoch(2), TabletSeq(next(7)))),
+            ];
+            for watermark in watermarks {
+                let winners =
+                    |pick: fn(&(usize, SeriesId, i64, OriginSeq, OriginSeq)) -> OriginSeq| {
+                        let mut best = std::collections::BTreeMap::new();
+                        for row in rows
+                            .iter()
+                            .filter(|row| watermark.is_none_or(|wm| pick(row).is_visible_at(wm)))
+                        {
+                            best.entry((row.1, row.2))
+                                .and_modify(|cur: &mut (OriginSeq, usize)| {
+                                    if pick(row) >= cur.0 {
+                                        *cur = (pick(row), row.0);
+                                    }
+                                })
+                                .or_insert((pick(row), row.0));
+                        }
+                        best.into_iter()
+                            .map(|(key, (_, id))| (key, id))
+                            .collect::<Vec<_>>()
+                    };
+                assert_eq!(winners(|row| row.3), winners(|row| row.4));
+            }
+        }
     }
 
     #[test]

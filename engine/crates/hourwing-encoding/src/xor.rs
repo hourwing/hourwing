@@ -53,6 +53,25 @@ pub fn decode(r: &mut Reader<'_>, n: usize, out: &mut Vec<f64>) -> Result<(), De
     Ok(())
 }
 
+/// Consumes exactly the bytes [`decode`] reads for `n` values.
+pub fn skip(r: &mut Reader<'_>, n: usize) -> Result<(), DecodeError> {
+    if n == 0 {
+        return Ok(());
+    }
+    r.bytes(8)?;
+    for _ in 1..n {
+        let c = r.u8()? as usize;
+        if c != 0 {
+            let (lead, trail) = ((c - 1) / 8, (c - 1) % 8);
+            if lead + trail >= 8 {
+                return Err(DecodeError::new("bad xor control byte"));
+            }
+            r.bytes(8 - lead - trail)?;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -70,6 +89,9 @@ mod tests {
             prop_assert!(r.is_empty());
             let got: Vec<u64> = out.iter().map(|v| v.to_bits()).collect();
             prop_assert_eq!(got, bits);
+            let mut skipped = Reader::new(&buf);
+            skip(&mut skipped, vals.len()).unwrap();
+            prop_assert!(skipped.is_empty());
         }
     }
 }

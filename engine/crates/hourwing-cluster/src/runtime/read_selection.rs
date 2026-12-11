@@ -4,6 +4,7 @@
 //! selectors to query text. Each conjunction has its own inclusive window.
 
 use super::*;
+use hourwing_tablet_contract::{LabelTerm, ValuePredicate, ValueSelector};
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub(super) enum ReadSelection {
@@ -76,16 +77,16 @@ struct WireMatcher {
 }
 
 impl WireMatcher {
-    fn compile(self, engine: MatcherEngine) -> Result<EngineMatcher, ClusterHttpError> {
+    fn compile(self, engine: MatcherEngine) -> Result<SeriesMatcher, ClusterHttpError> {
         match engine {
-            MatcherEngine::Export => EngineMatcher::new(&self.name, self.op.into(), &self.value),
+            MatcherEngine::Export => SeriesMatcher::new(&self.name, self.op.into(), &self.value),
             // This is also the existing compiler for storage lookups driven by
             // PromQL plan_reads and for later evaluator lookups of info series.
             MatcherEngine::BoundedEngine | MatcherEngine::PromqlStorage => {
-                EngineMatcher::remote_read(&self.name, self.op.into(), &self.value, REGEX_DFA_BYTES)
+                SeriesMatcher::remote_read(&self.name, self.op.into(), &self.value, REGEX_DFA_BYTES)
             }
         }
-        .map_err(ClusterHttpError::from_engine_error)
+        .map_err(ClusterHttpError::from_request_error)
     }
 }
 
@@ -98,14 +99,14 @@ pub(super) struct ReadClause {
 }
 
 pub(super) struct CompiledReadSelection {
-    clauses: Vec<(Vec<EngineMatcher>, TimeRange, bool)>,
+    clauses: Vec<(Vec<SeriesMatcher>, TimeRange, bool)>,
     windows: Vec<TimeRange>,
 }
 
 impl ReadSelection {
     pub(super) fn engine(
         engine: MatcherEngine,
-        selectors: &[Vec<EngineMatcher>],
+        selectors: &[Vec<SeriesMatcher>],
         min_ts: i64,
         max_ts: i64,
     ) -> Self {
@@ -145,7 +146,7 @@ impl ReadSelection {
     /// only check whether a series has at least one sample in `[min_ts, max_ts]`, so fetching at
     /// most one latest sample per series avoids scanning and transferring the entire window while
     /// honoring `DISCOVERY_MAX_CANDIDATES` on 100k+ series clusters.
-    pub(super) fn discovery(selectors: &[Vec<EngineMatcher>], min_ts: i64, max_ts: i64) -> Self {
+    pub(super) fn discovery(selectors: &[Vec<SeriesMatcher>], min_ts: i64, max_ts: i64) -> Self {
         let window = TimeRange { min_ts, max_ts };
         let mut clauses: Vec<_> = selectors
             .iter()
@@ -292,6 +293,20 @@ impl CompiledReadSelection {
         &self.windows
     }
 
+    /// Label-index terms of each clause. A series matching a clause satisfies all its terms.
+    pub(super) fn label_terms(&self) -> Vec<Vec<LabelTerm<'_>>> {
+        self.clauses
+            .iter()
+            .map(|(matchers, _, _)| {
+                let mut terms = Vec::with_capacity(matchers.len());
+                for matcher in matchers {
+                    push_label_terms(matcher, &mut terms);
+                }
+                terms
+            })
+            .collect()
+    }
+
     /// Populates `out` with the windows matched by `labels` and returns `true` when EVERY matched
     /// clause only requires the single latest visible sample per window.
     pub(super) fn matching_windows(
@@ -333,6 +348,39 @@ fn merge_windows(windows: &mut Vec<TimeRange>) {
     windows.truncate(kept);
 }
 
+impl ValuePredicate for SeriesMatcher {
+    fn accepts(&self, value: &[u8]) -> bool {
+        self.matches(value)
+    }
+}
+
+/// Indexed label values are never empty, and a series lacking a label reads as the empty value.
+/// A matcher that accepts the empty value cannot require its label; it can at most exclude values.
+fn push_label_terms<'a>(m: &'a SeriesMatcher, out: &mut Vec<LabelTerm<'a>>) {
+    let name = m.name.as_slice();
+    let require = |values| LabelTerm::Require { name, values };
+    let accepts_absent = m.matches(b"");
+    match m.op {
+        Op::Eq if !accepts_absent => out.push(require(ValueSelector::Exact(&m.value))),
+        Op::Ne if !accepts_absent => out.push(require(ValueSelector::Matching(m))),
+        Op::Ne => out.push(LabelTerm::Exclude {
+            name,
+            value: &m.value,
+        }),
+        Op::Re if !accepts_absent => out.push(require(match m.literal_values() {
+            Some(values) => ValueSelector::AnyOf(values),
+            None => ValueSelector::Matching(m),
+        })),
+        Op::Nre if !accepts_absent => out.push(require(ValueSelector::Matching(m))),
+        Op::Nre => {
+            for value in m.literal_values().unwrap_or_default() {
+                out.push(LabelTerm::Exclude { name, value });
+            }
+        }
+        Op::Eq | Op::Re => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,20 +407,20 @@ mod tests {
 
     #[test]
     fn export_or_preserves_missing_labels_and_regex_dialect() {
-        // Text export uses the native Engine matcher, whose Unicode \w differs
+        // Text export uses the unbounded Rust-dialect matcher, whose Unicode \w differs
         // from the bounded Prometheus compiler used by discovery and remote read.
         let regex = |flavor: MatcherEngine| {
             let op = match flavor {
-                MatcherEngine::Export => EngineMatcher::new(b"id", Op::Re, br"\w+"),
+                MatcherEngine::Export => SeriesMatcher::new(b"id", Op::Re, br"\w+"),
                 MatcherEngine::BoundedEngine | MatcherEngine::PromqlStorage => {
-                    EngineMatcher::remote_read(b"id", Op::Re, br"\w+", REGEX_DFA_BYTES)
+                    SeriesMatcher::remote_read(b"id", Op::Re, br"\w+", REGEX_DFA_BYTES)
                 }
             };
             op.expect("regex")
         };
         let selectors = [
             vec![
-                EngineMatcher::new(b"__name__", Op::Eq, b"word").expect("metric"),
+                SeriesMatcher::new(b"__name__", Op::Eq, b"word").expect("metric"),
                 regex(MatcherEngine::Export),
             ],
             parse_selector(r#"other{zone=""}"#).expect("absent label selector"),

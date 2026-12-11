@@ -2,7 +2,7 @@
 
 **状态：定稿（2026-11-30 · 门禁 `M1-G1` 权威契约）。** 本文档把 [集群架构决策文档（D1–D12）](cluster-architecture-decisions.md)、[RouteKey 隔离、自适应块管理与高基数规格](product-partitioning-and-adaptive-compaction.md) 及 [定稿架构复审](../reviews/architecture-final-review-2026-11-30.md)（H1–H4、M1–M6）要求的 **10 项核心契约 + 确定性仿真边界** 固化为无歧义工程规格，并与零循环依赖契约包 [`hourwing-tablet-contract`](../../engine/crates/hourwing-tablet-contract/src/lib.rs) 一一映射。**轨道 1（分布式控制面与 PacificA 复制骨架）** 与 **轨道 2（Tablet 存储与流式算子内核）** 共同依赖该 crate，按本契约解耦并行演进。
 
-相关材料：[集群架构决策（D1–D12）](cluster-architecture-decisions.md) · [RouteKey 与自适应块规格](product-partitioning-and-adaptive-compaction.md) · [M1-G2 TLA+ 形式化规约与 TLC 检验](../../specs/tla/README.md) · [定稿架构复审](../reviews/architecture-final-review-2026-11-30.md) · [路线图 M1–M3](../../ROADMAP.md) · [引擎设计](../../engine/DESIGN.md) · [贡献与工程原则](../../CONTRIBUTING.md)
+相关材料：[集群架构决策（D1–D12）](cluster-architecture-decisions.md) · [RouteKey 与自适应块规格](product-partitioning-and-adaptive-compaction.md) · [M1-G2 TLA+ 形式化规约与 TLC 检验](../../specs/tla/README.md) · [定稿架构复审](../reviews/architecture-final-review-2026-11-30.md) · [路线图 M1–M3](../../ROADMAP.md) · [引擎设计](https://github.com/hourwing/hourwing/blob/29416b9111746173f263aa857f0b48970889c520/engine/DESIGN.md) · [贡献与工程原则](../../CONTRIBUTING.md)
 
 ---
 
@@ -120,7 +120,7 @@ Offset  Size  Type     Field             Constraint / Description
 
 1. **全序冲突版本 `OriginSeq`**：
    - 彻底废除基于单机物理 WAL `lsn` 的冲突裁决；
-   - 每个写入样本携带 `OriginSeq { epoch: u64, tablet_seq: u64, ordinal: u32 }`（其中 `ordinal` 为样本在该 `tablet_seq` 子批次内的 0 基确定性序号，`ordinal < header.ordinal_count`）；
+   - 每个写入样本携带 `OriginSeq { epoch: u64, tablet_seq: u64, ordinal: u32 }`（其中 `ordinal` 为该样本的 `(SeriesId, timestamp_ms)` 在本 `tablet_seq` 子批次内第几次出现，0 基，由主副本按行序以 `SubBatchOrdinals` 分配，`ordinal < header.ordinal_count`；同一子批次的行共享 `(epoch, tablet_seq)`，后写胜出只比较同一数据点的行，因此按出现次数排序与按行位置排序选出的胜者相同。只写一次的数据点 `ordinal = 0`，页格式据此在整页为 0 时省掉该列）；
    - 对同一 `(scope_id, SeriesId, timestamp_ms)` 的重复写入，主备内存查询、Checkpoint 落盘与后台块合并统一按 **`OriginSeq` 严格字典序全序（先比 `epoch`，再比 `tablet_seq`，最后比 `ordinal`）取最大者胜出（Last-Write-Wins）**。因主备看到的 `OriginSeq` 完全一致，即使主备各自独立执行后台块合并（D8），跨副本裁决结果逐位相同。
 2. **连续 `tablet_seq` 顺序应用**：
    - 存储引擎追加数据帧时强制校验 `frame.tablet_seq == durable_seq + 1`（否则拒绝并返回 `ContractError::NonContiguousTabletSeq`）；

@@ -597,6 +597,35 @@ impl ClusterRuntime {
             "hourwing_active_series {}",
             product.maintenance_backlog.active_series()
         );
+        if let Ok((_, node)) = self.product_node() {
+            let (directories, pages) = {
+                let pool = node.pool.read();
+                (pool.series_directories(), pool.part_pages_stats())
+            };
+            let mut index = hourwing_tablet_contract::LabelIndexStats::default();
+            for directory in &directories {
+                index += directory.label_index_stats();
+            }
+            for (name, value) in [
+                ("series", index.series),
+                ("postings", index.postings),
+                ("entries", index.entries),
+                ("heap_bytes", index.heap_bytes),
+            ] {
+                let _ = writeln!(out, "# TYPE hourwing_label_index_{name} gauge");
+                let _ = writeln!(out, "hourwing_label_index_{name} {value}");
+            }
+            for (name, kind, value) in [
+                ("entries", "gauge", pages.entries as u64),
+                ("bytes", "gauge", pages.bytes as u64),
+                ("budget_bytes", "gauge", pages.budget as u64),
+                ("hits_total", "counter", pages.hits),
+                ("misses_total", "counter", pages.misses),
+            ] {
+                let _ = writeln!(out, "# TYPE hourwing_part_pages_cache_{name} {kind}");
+                let _ = writeln!(out, "hourwing_part_pages_cache_{name} {value}");
+            }
+        }
         let status = *product.maintenance.lock();
         for (name, value) in [
             ("checkpoint_rows_total", status.checkpoint_rows),
@@ -790,16 +819,15 @@ impl ClusterRuntime {
         subs: &[RoutedTabletWrite],
     ) -> Result<Vec<PinnedReadTicket>, ClusterHttpError> {
         let sent = Instant::now();
-        let (addr, frame) = rpc
+        let frame = rpc
             .encode_raw_with(
-                nid.0,
                 peer_rpc::PRIMARY_WRITE,
                 wire::estimate_primary_writes_len(subs),
                 |out, limit| wire::encode_primary_writes_into(subs, out, limit),
             )
             .map_err(|e| ClusterHttpError::unavailable(format!("primary RPC: {e}")))?;
         let leases = match rpc
-            .call_encoded_keepalive::<PrimaryReply>(addr, peer_rpc::PRIMARY_WRITE, &frame)
+            .call_frame::<PrimaryReply>(nid.0, frame)
             .map_err(|e| ClusterHttpError::unavailable(format!("primary RPC: {e}")))?
         {
             PrimaryReply::Accepted(leases) => leases,
@@ -1255,8 +1283,10 @@ impl ClusterRuntime {
                     let selection = selection.as_ref().ok_or_else(|| {
                         ClusterHttpError::internal("selected read missing its matchers")
                     })?;
+                    let candidates = disk.label_candidates(&selection.label_terms());
                     disk.visit_series_selected(
                         selection.windows(),
+                        candidates.as_deref(),
                         |def, windows| selection.matching_windows(&def.canonical_labels, windows),
                         |e| ClusterHttpError::unavailable(e.to_string()),
                         |definition, rows| {

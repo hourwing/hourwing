@@ -16,10 +16,10 @@ use hourwing_tablet_contract::{
     LogicalSliceSelector, MemTabletEngine, MonoInstant, MonotonicReadLease, NodeId,
     NodeReplicateBatch, NodeReplicateOutcome, NodeWriteBatch, OriginSeq, ReadExecutionTicket,
     ReadWatermark, RejoinDisposition, Result, RetryLedgerConfig, RetryLedgerKey, ScopeGroupId,
-    ScopeId, SeqRange, SeriesDef, SimStepEngine, SlotRange, SubBatchId, SubBatchReceipt,
-    TabletEnrollment, TabletId, TabletRegistration, TabletReplicateAck, TabletReplicateFrame,
-    TabletRole, TabletSeq, TabletStorageEngine, TabletWriteSubBatch, TimeRange, TimedSample,
-    WireEnvelope,
+    ScopeId, SeqRange, SeriesDef, SimStepEngine, SlotRange, SubBatchId, SubBatchOrdinals,
+    SubBatchReceipt, TabletEnrollment, TabletId, TabletRegistration, TabletReplicateAck,
+    TabletReplicateFrame, TabletRole, TabletSeq, TabletStorageEngine, TabletWriteSubBatch,
+    TimeRange, TimedSample, WireEnvelope,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -1537,7 +1537,7 @@ impl<C: Clock> ReplicaNodeFsm<C> {
         let mut all_defs_by_id = BTreeMap::new();
         let mut raw_samples = Vec::new();
         let mut timed_samples = Vec::new();
-        let mut ordinal: u32 = 0;
+        let mut ordinals = SubBatchOrdinals::with_capacity(0);
 
         for item in sub.series {
             let alloc_origin = OriginSeq::new(sub.epoch, tentative_seq, 0);
@@ -1575,9 +1575,12 @@ impl<C: Clock> ReplicaNodeFsm<C> {
                     timestamp_ms: ts,
                     start_timestamp_ms: 0,
                     value: val,
-                    origin: OriginSeq::new(sub.epoch, tentative_seq, ordinal),
+                    origin: OriginSeq::new(
+                        sub.epoch,
+                        tentative_seq,
+                        ordinals.assign(def.series_id, ts),
+                    ),
                 });
-                ordinal = ordinal.saturating_add(1);
             }
         }
 

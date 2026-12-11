@@ -1,25 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Snapshot a selected read without cloning the series directory or opening
-//! unrelated parts. Discover candidate IDs from the time indexes, then apply
-//! the caller's matchers before decoding their sample pages.
+//! unrelated parts. Take candidate IDs from the label index when the matchers
+//! restrict them, otherwise from the time indexes, then apply the caller's
+//! matchers before decoding their sample pages.
+//!
+//! Part time indexes come from the pinned catalog and page indexes from the
+//! pool's [`PartPagesCache`], so a read decodes only the pages it visits.
 
 use super::*;
-use crate::l0_part::{L0DecodedSectionIndex, L0SectionSummary};
-use hourwing_tablet_contract::parts::SeriesTimeBounds;
+use crate::codec::PageIndexEntry;
+use crate::l1_part::hash_shard_for_series;
+use crate::part_pages::{keep_listed, PageBuffers, PartPages};
+use hourwing_tablet_contract::parts::{SeriesIdBitmap, SeriesTimeBounds};
+use hourwing_tablet_contract::LabelTerm;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 mod inspection;
 pub use inspection::InspectionRead;
 
+type L0Catalog = Arc<BTreeMap<u64, L0PartMeta>>;
+type L1Catalog = Arc<BTreeMap<u64, SingleScopePartMeta>>;
+
 pub struct SelectedReadView<F: Fs> {
     scope: ScopeId,
     watermark: ReadWatermark,
     directory: Arc<ReplicaSeriesDirectory>,
     staging: StagingRows,
-    l0: Vec<F::File>,
-    l1: Vec<F::File>,
+    /// The pinned catalogs, which describe every pinned part below.
+    l0_parts: L0Catalog,
+    l1_parts: L1Catalog,
+    l0: Vec<(u64, F::File)>,
+    l1: Vec<(u64, F::File)>,
+    part_pages: Arc<PartPagesCache>,
 }
 
 impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
@@ -72,7 +86,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                             watermark,
                         )
                 }) {
-                    l0.push(open(l0_part_filename(part.part_id))?);
+                    l0.push((part.part_id, open(l0_part_filename(part.part_id))?));
                 }
             }
             for part in state.l1_parts.values() {
@@ -85,7 +99,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                         watermark,
                     )
                 {
-                    l1.push(open(l1_part_filename(part.part_id))?);
+                    l1.push((part.part_id, open(l1_part_filename(part.part_id))?));
                 }
             }
         }
@@ -98,8 +112,11 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             } else {
                 StagingRows::new()
             },
+            l0_parts: Arc::clone(&state.l0_parts),
+            l1_parts: Arc::clone(&state.l1_parts),
             l0,
             l1,
+            part_pages: Arc::clone(&self.part_pages),
         })
     }
 }
@@ -130,9 +147,19 @@ fn visible_def(
         .filter(|def| def.scope_id == scope && def.first_origin.is_visible_at(watermark))
 }
 
+fn missing_part() -> ContractError {
+    ContractError::CorruptFormat("pinned part missing from its catalog")
+}
+
 impl<F: Fs> SelectedReadView<F> {
     pub fn has_label_aliases(&self) -> bool {
         self.directory.has_label_aliases()
+    }
+
+    /// Ascending label-index candidates for the disjunction of `clauses`, a superset of the
+    /// matching series. `None` when a clause cannot be restricted.
+    pub fn label_candidates(&self, clauses: &[Vec<LabelTerm<'_>>]) -> Option<Vec<SeriesId>> {
+        self.directory.label_candidates(self.scope, clauses)
     }
 
     /// `select` supplies the sorted, disjoint windows for this definition.
@@ -146,6 +173,7 @@ impl<F: Fs> SelectedReadView<F> {
     ) -> std::result::Result<(), E> {
         self.visit_series_selected(
             windows,
+            None,
             |def, out| {
                 select(def, out);
                 false
@@ -158,102 +186,105 @@ impl<F: Fs> SelectedReadView<F> {
     /// Visits matching series. When `select` returns `true`, every window written into `out`
     /// requires only the single latest visible LWW sample per window (instant-vector pushdown),
     /// allowing older L0/L1 parts and pages to be skipped without decompression.
+    ///
+    /// `candidates`, ascending, limits the visit to those IDs. It must contain every series
+    /// `select` accepts; [`Self::label_candidates`] provides such a set.
     pub fn visit_series_selected<E>(
         self,
         windows: &[TimeRange],
+        candidates: Option<&[SeriesId]>,
         select: impl Fn(&SeriesDef, &mut Vec<TimeRange>) -> bool,
         storage_error: impl Fn(ContractError) -> E,
         mut visit: impl FnMut(&SeriesDef, Vec<TimedSample>) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
-        let mut l0 = Vec::new();
-        for file in self.l0 {
-            let reader = L0PartReader::open(file).map_err(&storage_error)?;
-            if let Some(section) = reader.summary_for_scope(self.scope).copied() {
-                let index = reader
-                    .read_section_index(self.scope)
+        let Self {
+            scope,
+            watermark,
+            directory,
+            staging: staged_rows,
+            l0_parts,
+            l1_parts,
+            l0: l0_files,
+            l1: l1_files,
+            part_pages,
+        } = self;
+        let mut l0 = Vec::with_capacity(l0_files.len());
+        for (part_id, file) in l0_files {
+            let meta = l0_parts
+                .get(&part_id)
+                .ok_or_else(missing_part)
+                .map_err(&storage_error)?;
+            if let Some(cursor) =
+                SeriesCursor::l0(meta, scope, file, &part_pages, watermark, candidates)
                     .map_err(&storage_error)?
-                    .ok_or(ContractError::CorruptFormat(
-                        "missing selected L0 section index",
-                    ))
-                    .map_err(&storage_error)?;
-                l0.push(L0SeriesCursor::new(reader, section, index, self.watermark));
+            {
+                l0.push(cursor);
             }
         }
+        let mut l1 = Vec::with_capacity(l1_files.len());
+        for (part_id, file) in l1_files {
+            let meta = l1_parts
+                .get(&part_id)
+                .ok_or_else(missing_part)
+                .map_err(&storage_error)?;
+            l1.push(
+                SeriesCursor::l1(meta, file, &part_pages, watermark, candidates)
+                    .map_err(&storage_error)?,
+            );
+        }
         // Scan newest parts first so latest-only instant reads can skip older parts/pages.
-        l0.sort_unstable_by(|a, b| {
-            b.section
-                .section_time_range
-                .max_ts
-                .cmp(&a.section.section_time_range.max_ts)
-        });
-        let mut l1 = self
-            .l1
-            .into_iter()
-            .map(|file| {
-                L1PartReader::open(file).map(|reader| L1SeriesCursor::new(reader, self.watermark))
-            })
-            .collect::<Result<Vec<_>>>()
-            .map_err(&storage_error)?;
-        l1.sort_unstable_by(|a, b| {
-            b.reader
-                .meta()
-                .time_window
-                .max_ts
-                .cmp(&a.reader.meta().time_window.max_ts)
-        });
+        l0.sort_unstable_by(|a, b| b.time_range.max_ts.cmp(&a.time_range.max_ts));
+        l1.sort_unstable_by(|a, b| b.time_range.max_ts.cmp(&a.time_range.max_ts));
 
         // Staging is in WAL order. Group borrowed in-window rows by ID first without cloning
         // `SeriesDef` from the compacted directory per sample row; matcher checks run once per ID.
         let mut staging: BTreeMap<SeriesId, Vec<&TimedSample>> = BTreeMap::new();
-        for (scope, sample) in self.staging.iter() {
-            if *scope != self.scope
-                || !sample.origin.is_visible_at(self.watermark)
+        for (row_scope, sample) in staged_rows.iter() {
+            if *row_scope != scope
+                || !sample.origin.is_visible_at(watermark)
                 || !contains(windows, sample.timestamp_ms)
+                || candidates.is_some_and(|ids| ids.binary_search(&sample.series_id).is_err())
             {
                 continue;
             }
             staging.entry(sample.series_id).or_default().push(sample);
         }
 
-        // Collect all candidate IDs in strictly ascending order across parts and staging so
-        // each L0/L1 page cursor advances monotonically and decompresses each page at most once.
-        let mut sources: Vec<Box<dyn Iterator<Item = SeriesId> + '_>> = Vec::new();
-        for cursor in &l0 {
-            sources.push(Box::new(candidate_ids(
-                &cursor.index.series_time_bounds,
-                windows,
-            )));
-        }
-        for cursor in &l1 {
-            sources.push(Box::new(candidate_ids(
-                &cursor.reader.meta().series_time_bounds,
-                windows,
-            )));
-        }
-        sources.push(Box::new(staging.keys().copied()));
-        let mut heap: BinaryHeap<Reverse<(SeriesId, usize)>> = sources
-            .iter_mut()
-            .enumerate()
-            .filter_map(|(number, ids)| ids.next().map(|id| Reverse((id, number))))
-            .collect();
-        let mut previous = None;
-        let mut candidate_order = Vec::new();
-        while let Some(Reverse((id, source))) = heap.pop() {
-            if let Some(next) = sources[source].next() {
-                heap.push(Reverse((next, source)));
+        // Candidate IDs in strictly ascending order, so each L0/L1 page cursor advances
+        // monotonically and decompresses each page at most once.
+        let indexed_rows = l0
+            .iter()
+            .chain(&l1)
+            .map(|cursor| cursor.bounds.len())
+            .sum::<usize>()
+            + staging.len();
+        let probes_per_id = l0.len() + l1.len() + 1;
+        let candidate_order = match candidates {
+            // Probing every part per candidate is cheaper than merging the time indexes.
+            Some(ids) if ids.len().saturating_mul(probes_per_id) < indexed_rows => ids
+                .iter()
+                .copied()
+                .filter(|id| {
+                    staging.contains_key(id)
+                        || l0
+                            .iter()
+                            .chain(&l1)
+                            .any(|cursor| cursor.may_have_rows(*id, windows))
+                })
+                .collect(),
+            _ => {
+                let mut order = merged_candidate_ids(l0.iter().chain(&l1), &staging, windows);
+                if let Some(ids) = candidates {
+                    retain_sorted_intersection(&mut order, ids);
+                }
+                order
             }
-            if previous.replace(id) == Some(id) {
-                continue;
-            }
-            candidate_order.push(id);
-        }
-        drop(heap);
-        drop(sources);
+        };
 
         let mut selected = Vec::new();
         let mut best_multi: Vec<Option<TimedSample>> = Vec::new();
         for id in candidate_order {
-            let Some(def) = visible_def(&self.directory, self.scope, self.watermark, id) else {
+            let Some(def) = visible_def(&directory, scope, watermark, id) else {
                 continue;
             };
             selected.clear();
@@ -271,14 +302,9 @@ impl<F: Fs> SelectedReadView<F> {
                         }
                     }
                 }
-                for cursor in &mut l0 {
+                for cursor in l0.iter_mut().chain(&mut l1) {
                     cursor
-                        .scan_latest_single(id, self.watermark, win, &mut best)
-                        .map_err(&storage_error)?;
-                }
-                for cursor in &mut l1 {
-                    cursor
-                        .scan_latest_single(id, self.watermark, win, &mut best)
+                        .scan_latest_single(id, watermark, win, &mut best)
                         .map_err(&storage_error)?;
                 }
                 if let Some(row) = best {
@@ -292,14 +318,9 @@ impl<F: Fs> SelectedReadView<F> {
                         consider_latest_multi(&mut best_multi, &selected, row);
                     }
                 }
-                for cursor in &mut l0 {
+                for cursor in l0.iter_mut().chain(&mut l1) {
                     cursor
-                        .scan_latest_multi(id, self.watermark, &selected, &mut best_multi)
-                        .map_err(&storage_error)?;
-                }
-                for cursor in &mut l1 {
-                    cursor
-                        .scan_latest_multi(id, self.watermark, &selected, &mut best_multi)
+                        .scan_latest_multi(id, watermark, &selected, &mut best_multi)
                         .map_err(&storage_error)?;
                 }
                 let mut dedup: BTreeMap<i64, TimedSample> = BTreeMap::new();
@@ -319,15 +340,11 @@ impl<F: Fs> SelectedReadView<F> {
                     visit(&def, dedup.into_values().collect())?;
                 }
             } else {
+                // Later sources win exact origin ties: L1, then L0, then staging.
                 let mut rows = BTreeMap::new();
-                for cursor in &mut l1 {
+                for cursor in l1.iter_mut().chain(&mut l0) {
                     cursor
-                        .append_series(id, self.watermark, &selected, &mut rows)
-                        .map_err(&storage_error)?;
-                }
-                for cursor in &mut l0 {
-                    cursor
-                        .append_series(id, self.watermark, &selected, &mut rows)
+                        .append_series(id, watermark, &selected, &mut rows)
                         .map_err(&storage_error)?;
                 }
                 if let Some(staged) = staging.get(&id) {
@@ -344,6 +361,44 @@ impl<F: Fs> SelectedReadView<F> {
         }
         Ok(())
     }
+}
+
+/// All IDs with rows in `windows`, ascending, from the part time indexes and staging.
+fn merged_candidate_ids<'a, Fl: File + 'a>(
+    cursors: impl Iterator<Item = &'a SeriesCursor<'a, Fl>>,
+    staging: &BTreeMap<SeriesId, Vec<&TimedSample>>,
+    windows: &[TimeRange],
+) -> Vec<SeriesId> {
+    let mut sources: Vec<Box<dyn Iterator<Item = SeriesId> + '_>> = Vec::new();
+    for cursor in cursors {
+        sources.push(Box::new(candidate_ids(cursor.bounds, windows)));
+    }
+    sources.push(Box::new(staging.keys().copied()));
+    let mut heap: BinaryHeap<Reverse<(SeriesId, usize)>> = sources
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(number, ids)| ids.next().map(|id| Reverse((id, number))))
+        .collect();
+    let mut previous = None;
+    let mut order = Vec::new();
+    while let Some(Reverse((id, source))) = heap.pop() {
+        if let Some(next) = sources[source].next() {
+            heap.push(Reverse((next, source)));
+        }
+        if previous.replace(id) != Some(id) {
+            order.push(id);
+        }
+    }
+    order
+}
+
+/// Keeps the IDs of ascending `order` that also occur in ascending `allowed`.
+fn retain_sorted_intersection(order: &mut Vec<SeriesId>, allowed: &[SeriesId]) {
+    let mut rest = allowed;
+    order.retain(|id| {
+        rest = &rest[rest.partition_point(|other| other < id)..];
+        rest.first() == Some(id)
+    });
 }
 
 #[inline]
@@ -372,24 +427,142 @@ fn consider_latest_multi(
     }
 }
 
-struct L1SeriesCursor<Fl: File> {
-    reader: L1PartReader<Fl>,
+/// The read scope's rows in one pinned part: the catalog's time index and the cached pages.
+struct SeriesCursor<'a, Fl: File> {
+    file: Fl,
+    pages: Arc<PartPages>,
+    time_range: TimeRange,
+    bitmap: &'a SeriesIdBitmap,
+    bounds: &'a [SeriesTimeBounds],
+    /// `(shard, fanout)` of a hash-split L1 part, `(0, 0)` otherwise.
+    hash_shard: (u16, u8),
     whole_visible: bool,
+    /// The only series the read visits, ascending. Pages decode just their rows.
+    candidates: Option<&'a [SeriesId]>,
     page_hint: usize,
     cached_page: Option<(usize, Vec<TimedSample>)>,
-    scratch: Vec<u8>,
+    buffers: PageBuffers,
 }
 
-impl<Fl: File> L1SeriesCursor<Fl> {
-    fn new(reader: L1PartReader<Fl>, watermark: ReadWatermark) -> Self {
-        let whole_visible = reader.meta().is_fully_visible_at(watermark);
-        Self {
-            reader,
-            whole_visible,
+impl<'a, Fl: File> SeriesCursor<'a, Fl> {
+    /// `None` when the part has no rows of `scope`.
+    fn l0(
+        meta: &'a L0PartMeta,
+        scope: ScopeId,
+        file: Fl,
+        cache: &PartPagesCache,
+        watermark: ReadWatermark,
+        candidates: Option<&'a [SeriesId]>,
+    ) -> Result<Option<Self>> {
+        let Some(section) = meta.section_for_scope(scope) else {
+            return Ok(None);
+        };
+        let (pages, file) = cache.l0(meta, scope, file)?;
+        Ok(Some(Self {
+            file,
+            pages,
+            time_range: section.section_time_range,
+            bitmap: &section.series_bitmap,
+            bounds: &section.series_time_bounds,
+            hash_shard: (0, 0),
+            whole_visible: section.is_fully_visible_at(watermark),
+            candidates,
             page_hint: 0,
             cached_page: None,
-            scratch: Vec::new(),
+            buffers: PageBuffers::default(),
+        }))
+    }
+
+    fn l1(
+        meta: &'a SingleScopePartMeta,
+        file: Fl,
+        cache: &PartPagesCache,
+        watermark: ReadWatermark,
+        candidates: Option<&'a [SeriesId]>,
+    ) -> Result<Self> {
+        let (pages, file) = cache.l1(meta, file)?;
+        Ok(Self {
+            file,
+            pages,
+            time_range: meta.time_window,
+            bitmap: &meta.series_bitmap,
+            bounds: &meta.series_time_bounds,
+            hash_shard: meta.hash_shard,
+            whole_visible: meta.is_fully_visible_at(watermark),
+            candidates,
+            page_hint: 0,
+            cached_page: None,
+            buffers: PageBuffers::default(),
+        })
+    }
+
+    /// Whether a part holds rows of `series_id`, from its hash shard and series bitmap.
+    fn may_contain(&self, series_id: SeriesId) -> bool {
+        let (shard, fanout) = self.hash_shard;
+        (fanout == 0 || hash_shard_for_series(series_id, fanout) == shard)
+            && self.bitmap.contains(series_id)
+    }
+
+    fn series_bounds(&self, series_id: SeriesId) -> Option<TimeRange> {
+        self.bounds
+            .binary_search_by_key(&series_id, |bound| bound.series_id)
+            .ok()
+            .map(|at| self.bounds[at].time_range)
+    }
+
+    /// Whether this part's time index places `series_id` in one of `windows`.
+    fn may_have_rows(&self, series_id: SeriesId, windows: &[TimeRange]) -> bool {
+        overlaps(windows, self.time_range)
+            && self.may_contain(series_id)
+            && self
+                .series_bounds(series_id)
+                .is_some_and(|bounds| overlaps(windows, bounds))
+    }
+
+    /// Whether the time index rules out rows of `series_id` in `windows`.
+    fn skips(&self, series_id: SeriesId, windows: &[TimeRange]) -> bool {
+        !overlaps(windows, self.time_range)
+            || !self.may_contain(series_id)
+            || self
+                .series_bounds(series_id)
+                .is_some_and(|bounds| !overlaps(windows, bounds))
+    }
+
+    /// The rows of `series_id` in page `idx`, decoding the page unless it is cached. With
+    /// candidates, only their runs are decoded.
+    fn page_rows(
+        &mut self,
+        idx: usize,
+        page: &PageIndexEntry,
+        series_id: SeriesId,
+    ) -> Result<&[TimedSample]> {
+        if self
+            .cached_page
+            .as_ref()
+            .is_none_or(|&(cached, _)| cached != idx)
+        {
+            let mut decoded = self
+                .cached_page
+                .take()
+                .map(|(_, rows)| rows)
+                .unwrap_or_default();
+            decoded.clear();
+            self.pages.read_rows(
+                &self.file,
+                page,
+                &mut self.buffers,
+                keep_listed(self.candidates, page.first_sid),
+                &mut decoded,
+            )?;
+            self.cached_page = Some((idx, decoded));
         }
+        let rows = self
+            .cached_page
+            .as_ref()
+            .map_or(&[][..], |(_, rows)| rows.as_slice());
+        let start = rows.partition_point(|s| s.series_id < series_id);
+        let len = rows[start..].partition_point(|s| s.series_id == series_id);
+        Ok(&rows[start..start + len])
     }
 
     fn append_series(
@@ -399,59 +572,24 @@ impl<Fl: File> L1SeriesCursor<Fl> {
         selected: &[TimeRange],
         rows: &mut BTreeMap<(SeriesId, i64), TimedSample>,
     ) -> Result<()> {
-        if !self.reader.may_contain_series_shard(series_id)
-            || !overlaps(selected, self.reader.meta().time_window)
-            || !self.reader.meta().series_bitmap.contains(series_id)
-        {
+        if self.skips(series_id, selected) {
             return Ok(());
         }
-        if let Ok(pos) = self
-            .reader
-            .meta()
-            .series_time_bounds
-            .binary_search_by_key(&series_id, |b| b.series_id)
-        {
-            if !overlaps(
-                selected,
-                self.reader.meta().series_time_bounds[pos].time_range,
-            ) {
-                return Ok(());
-            }
-        }
-        let page_count = self.reader.pages().len();
-        while self.page_hint < page_count
-            && self.reader.pages()[self.page_hint].last_sid < series_id
-        {
-            self.page_hint += 1;
-        }
-        for idx in self.page_hint..page_count {
-            let page = self.reader.pages()[idx];
+        let pages = Arc::clone(&self.pages);
+        self.page_hint = first_page_from(pages.pages(), self.page_hint, series_id);
+        for (idx, page) in pages.pages().iter().enumerate().skip(self.page_hint) {
             if page.first_sid > series_id {
                 break;
             }
-            if !page.contains_sid(series_id) || !page_overlaps_any(&page, selected) {
+            if !page.contains_sid(series_id) || !page_overlaps_any(page, selected) {
                 continue;
             }
             let page_visible = self.whole_visible || page.is_fully_visible_at(watermark);
-            let need_decode = self
-                .cached_page
-                .as_ref()
-                .is_none_or(|&(cached_idx, _)| cached_idx != idx);
-            if need_decode {
-                let decoded = self.reader.read_page(&page, &mut self.scratch)?;
-                self.cached_page = Some((idx, decoded));
-            }
-            if let Some((_, decoded)) = &self.cached_page {
-                let start = decoded.partition_point(|s| s.series_id < series_id);
-                for s in &decoded[start..] {
-                    if s.series_id != series_id {
-                        break;
-                    }
-                    if contains(selected, s.timestamp_ms)
-                        && (page_visible || s.origin.is_visible_at(watermark))
-                    {
-                        upsert_lww(rows, s.clone());
-                    }
+            for s in self.page_rows(idx, page, series_id)? {
+                if contains(selected, s.timestamp_ms)
+                    && (page_visible || s.origin.is_visible_at(watermark))
+                {
+                    upsert_lww(rows, s.clone());
                 }
             }
         }
@@ -465,76 +603,37 @@ impl<Fl: File> L1SeriesCursor<Fl> {
         win: TimeRange,
         best: &mut Option<TimedSample>,
     ) -> Result<()> {
-        let meta_window = self.reader.meta().time_window;
-        if meta_window.intersect(win).is_none() {
-            return Ok(());
-        }
-        if let Some(cur) = best.as_ref() {
-            if meta_window.max_ts < cur.timestamp_ms {
-                return Ok(());
-            }
-        }
-        if !self.reader.may_contain_series_shard(series_id)
-            || !self.reader.meta().series_bitmap.contains(series_id)
+        let older = |max_ts: i64, best: &Option<TimedSample>| {
+            best.as_ref().is_some_and(|cur| max_ts < cur.timestamp_ms)
+        };
+        if self.time_range.intersect(win).is_none()
+            || older(self.time_range.max_ts, best)
+            || !self.may_contain(series_id)
         {
             return Ok(());
         }
-        if let Ok(pos) = self
-            .reader
-            .meta()
-            .series_time_bounds
-            .binary_search_by_key(&series_id, |b| b.series_id)
-        {
-            let bounds = self.reader.meta().series_time_bounds[pos].time_range;
-            if bounds.intersect(win).is_none() {
+        if let Some(bounds) = self.series_bounds(series_id) {
+            if bounds.intersect(win).is_none() || older(bounds.max_ts, best) {
                 return Ok(());
             }
-            if let Some(cur) = best.as_ref() {
-                if bounds.max_ts < cur.timestamp_ms {
-                    return Ok(());
-                }
-            }
         }
-        let page_count = self.reader.pages().len();
-        while self.page_hint < page_count
-            && self.reader.pages()[self.page_hint].last_sid < series_id
-        {
-            self.page_hint += 1;
-        }
-        for idx in self.page_hint..page_count {
-            let page = self.reader.pages()[idx];
+        let pages = Arc::clone(&self.pages);
+        self.page_hint = first_page_from(pages.pages(), self.page_hint, series_id);
+        for (idx, page) in pages.pages().iter().enumerate().skip(self.page_hint) {
             if page.first_sid > series_id {
                 break;
             }
-            if !page.contains_sid(series_id) || !page.overlaps_time(win) {
+            if !page.contains_sid(series_id) || !page.overlaps_time(win) || older(page.max_ts, best)
+            {
                 continue;
             }
-            if let Some(cur) = best.as_ref() {
-                if page.max_ts < cur.timestamp_ms {
-                    continue;
-                }
-            }
             let page_visible = self.whole_visible || page.is_fully_visible_at(watermark);
-            let need_decode = self
-                .cached_page
-                .as_ref()
-                .is_none_or(|&(cached_idx, _)| cached_idx != idx);
-            if need_decode {
-                let decoded = self.reader.read_page(&page, &mut self.scratch)?;
-                self.cached_page = Some((idx, decoded));
-            }
-            if let Some((_, decoded)) = &self.cached_page {
-                let start = decoded.partition_point(|s| s.series_id < series_id);
-                for s in &decoded[start..] {
-                    if s.series_id != series_id {
-                        break;
-                    }
-                    if win.min_ts <= s.timestamp_ms
-                        && s.timestamp_ms <= win.max_ts
-                        && (page_visible || s.origin.is_visible_at(watermark))
-                    {
-                        consider_latest(best, s);
-                    }
+            for s in self.page_rows(idx, page, series_id)? {
+                if win.min_ts <= s.timestamp_ms
+                    && s.timestamp_ms <= win.max_ts
+                    && (page_visible || s.origin.is_visible_at(watermark))
+                {
+                    consider_latest(best, s);
                 }
             }
         }
@@ -548,57 +647,22 @@ impl<Fl: File> L1SeriesCursor<Fl> {
         selected: &[TimeRange],
         slots: &mut [Option<TimedSample>],
     ) -> Result<()> {
-        if !self.reader.may_contain_series_shard(series_id)
-            || !overlaps(selected, self.reader.meta().time_window)
-            || !self.reader.meta().series_bitmap.contains(series_id)
-        {
+        if self.skips(series_id, selected) {
             return Ok(());
         }
-        if let Ok(pos) = self
-            .reader
-            .meta()
-            .series_time_bounds
-            .binary_search_by_key(&series_id, |b| b.series_id)
-        {
-            if !overlaps(
-                selected,
-                self.reader.meta().series_time_bounds[pos].time_range,
-            ) {
-                return Ok(());
-            }
-        }
-        let page_count = self.reader.pages().len();
-        while self.page_hint < page_count
-            && self.reader.pages()[self.page_hint].last_sid < series_id
-        {
-            self.page_hint += 1;
-        }
-        for idx in self.page_hint..page_count {
-            let page = self.reader.pages()[idx];
+        let pages = Arc::clone(&self.pages);
+        self.page_hint = first_page_from(pages.pages(), self.page_hint, series_id);
+        for (idx, page) in pages.pages().iter().enumerate().skip(self.page_hint) {
             if page.first_sid > series_id {
                 break;
             }
-            if !page.contains_sid(series_id) || !page_overlaps_any(&page, selected) {
+            if !page.contains_sid(series_id) || !page_overlaps_any(page, selected) {
                 continue;
             }
             let page_visible = self.whole_visible || page.is_fully_visible_at(watermark);
-            let need_decode = self
-                .cached_page
-                .as_ref()
-                .is_none_or(|&(cached_idx, _)| cached_idx != idx);
-            if need_decode {
-                let decoded = self.reader.read_page(&page, &mut self.scratch)?;
-                self.cached_page = Some((idx, decoded));
-            }
-            if let Some((_, decoded)) = &self.cached_page {
-                let start = decoded.partition_point(|s| s.series_id < series_id);
-                for s in &decoded[start..] {
-                    if s.series_id != series_id {
-                        break;
-                    }
-                    if page_visible || s.origin.is_visible_at(watermark) {
-                        consider_latest_multi(slots, selected, s);
-                    }
+            for s in self.page_rows(idx, page, series_id)? {
+                if page_visible || s.origin.is_visible_at(watermark) {
+                    consider_latest_multi(slots, selected, s);
                 }
             }
         }
@@ -606,237 +670,12 @@ impl<Fl: File> L1SeriesCursor<Fl> {
     }
 }
 
-struct L0SeriesCursor<Fl: File> {
-    reader: L0PartReader<Fl>,
-    section: L0SectionSummary,
-    index: L0DecodedSectionIndex,
-    whole_visible: bool,
-    page_hint: usize,
-    cached_page: Option<(usize, Vec<TimedSample>)>,
-    scratch: Vec<u8>,
+/// Index of the first page that can hold `series_id`, starting the search at `from`.
+fn first_page_from(pages: &[PageIndexEntry], from: usize, series_id: SeriesId) -> usize {
+    from + pages[from..].partition_point(|page| page.last_sid < series_id)
 }
 
-impl<Fl: File> L0SeriesCursor<Fl> {
-    fn new(
-        reader: L0PartReader<Fl>,
-        section: L0SectionSummary,
-        index: L0DecodedSectionIndex,
-        watermark: ReadWatermark,
-    ) -> Self {
-        let whole_visible = section.is_fully_visible_at(watermark);
-        Self {
-            reader,
-            section,
-            index,
-            whole_visible,
-            page_hint: 0,
-            cached_page: None,
-            scratch: Vec::new(),
-        }
-    }
-
-    fn append_series(
-        &mut self,
-        series_id: SeriesId,
-        watermark: ReadWatermark,
-        selected: &[TimeRange],
-        rows: &mut BTreeMap<(SeriesId, i64), TimedSample>,
-    ) -> Result<()> {
-        if !overlaps(selected, self.section.section_time_range)
-            || !self.index.series_bitmap.contains(series_id)
-        {
-            return Ok(());
-        }
-        if let Ok(pos) = self
-            .index
-            .series_time_bounds
-            .binary_search_by_key(&series_id, |b| b.series_id)
-        {
-            if !overlaps(selected, self.index.series_time_bounds[pos].time_range) {
-                return Ok(());
-            }
-        }
-        let page_count = self.index.pages.len();
-        while self.page_hint < page_count && self.index.pages[self.page_hint].last_sid < series_id {
-            self.page_hint += 1;
-        }
-        for idx in self.page_hint..page_count {
-            let page = self.index.pages[idx];
-            if page.first_sid > series_id {
-                break;
-            }
-            if !page.contains_sid(series_id) || !page_overlaps_any(&page, selected) {
-                continue;
-            }
-            let page_visible = self.whole_visible || page.is_fully_visible_at(watermark);
-            let need_decode = self
-                .cached_page
-                .as_ref()
-                .is_none_or(|&(cached_idx, _)| cached_idx != idx);
-            if need_decode {
-                let decoded = self
-                    .reader
-                    .read_page(&self.section, &page, &mut self.scratch)?;
-                self.cached_page = Some((idx, decoded));
-            }
-            if let Some((_, decoded)) = &self.cached_page {
-                let start = decoded.partition_point(|s| s.series_id < series_id);
-                for s in &decoded[start..] {
-                    if s.series_id != series_id {
-                        break;
-                    }
-                    if contains(selected, s.timestamp_ms)
-                        && (page_visible || s.origin.is_visible_at(watermark))
-                    {
-                        upsert_lww(rows, s.clone());
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn scan_latest_single(
-        &mut self,
-        series_id: SeriesId,
-        watermark: ReadWatermark,
-        win: TimeRange,
-        best: &mut Option<TimedSample>,
-    ) -> Result<()> {
-        let sec_range = self.section.section_time_range;
-        if sec_range.intersect(win).is_none() {
-            return Ok(());
-        }
-        if let Some(cur) = best.as_ref() {
-            if sec_range.max_ts < cur.timestamp_ms {
-                return Ok(());
-            }
-        }
-        if !self.index.series_bitmap.contains(series_id) {
-            return Ok(());
-        }
-        if let Ok(pos) = self
-            .index
-            .series_time_bounds
-            .binary_search_by_key(&series_id, |b| b.series_id)
-        {
-            let bounds = self.index.series_time_bounds[pos].time_range;
-            if bounds.intersect(win).is_none() {
-                return Ok(());
-            }
-            if let Some(cur) = best.as_ref() {
-                if bounds.max_ts < cur.timestamp_ms {
-                    return Ok(());
-                }
-            }
-        }
-        let page_count = self.index.pages.len();
-        while self.page_hint < page_count && self.index.pages[self.page_hint].last_sid < series_id {
-            self.page_hint += 1;
-        }
-        for idx in self.page_hint..page_count {
-            let page = self.index.pages[idx];
-            if page.first_sid > series_id {
-                break;
-            }
-            if !page.contains_sid(series_id) || !page.overlaps_time(win) {
-                continue;
-            }
-            if let Some(cur) = best.as_ref() {
-                if page.max_ts < cur.timestamp_ms {
-                    continue;
-                }
-            }
-            let page_visible = self.whole_visible || page.is_fully_visible_at(watermark);
-            let need_decode = self
-                .cached_page
-                .as_ref()
-                .is_none_or(|&(cached_idx, _)| cached_idx != idx);
-            if need_decode {
-                let decoded = self
-                    .reader
-                    .read_page(&self.section, &page, &mut self.scratch)?;
-                self.cached_page = Some((idx, decoded));
-            }
-            if let Some((_, decoded)) = &self.cached_page {
-                let start = decoded.partition_point(|s| s.series_id < series_id);
-                for s in &decoded[start..] {
-                    if s.series_id != series_id {
-                        break;
-                    }
-                    if win.min_ts <= s.timestamp_ms
-                        && s.timestamp_ms <= win.max_ts
-                        && (page_visible || s.origin.is_visible_at(watermark))
-                    {
-                        consider_latest(best, s);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn scan_latest_multi(
-        &mut self,
-        series_id: SeriesId,
-        watermark: ReadWatermark,
-        selected: &[TimeRange],
-        slots: &mut [Option<TimedSample>],
-    ) -> Result<()> {
-        if !overlaps(selected, self.section.section_time_range)
-            || !self.index.series_bitmap.contains(series_id)
-        {
-            return Ok(());
-        }
-        if let Ok(pos) = self
-            .index
-            .series_time_bounds
-            .binary_search_by_key(&series_id, |b| b.series_id)
-        {
-            if !overlaps(selected, self.index.series_time_bounds[pos].time_range) {
-                return Ok(());
-            }
-        }
-        let page_count = self.index.pages.len();
-        while self.page_hint < page_count && self.index.pages[self.page_hint].last_sid < series_id {
-            self.page_hint += 1;
-        }
-        for idx in self.page_hint..page_count {
-            let page = self.index.pages[idx];
-            if page.first_sid > series_id {
-                break;
-            }
-            if !page.contains_sid(series_id) || !page_overlaps_any(&page, selected) {
-                continue;
-            }
-            let page_visible = self.whole_visible || page.is_fully_visible_at(watermark);
-            let need_decode = self
-                .cached_page
-                .as_ref()
-                .is_none_or(|&(cached_idx, _)| cached_idx != idx);
-            if need_decode {
-                let decoded = self
-                    .reader
-                    .read_page(&self.section, &page, &mut self.scratch)?;
-                self.cached_page = Some((idx, decoded));
-            }
-            if let Some((_, decoded)) = &self.cached_page {
-                let start = decoded.partition_point(|s| s.series_id < series_id);
-                for s in &decoded[start..] {
-                    if s.series_id != series_id {
-                        break;
-                    }
-                    if page_visible || s.origin.is_visible_at(watermark) {
-                        consider_latest_multi(slots, selected, s);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-fn page_overlaps_any(page: &crate::codec::PageIndexEntry, windows: &[TimeRange]) -> bool {
+fn page_overlaps_any(page: &PageIndexEntry, windows: &[TimeRange]) -> bool {
     windows.iter().any(|&range| page.overlaps_time(range))
 }
 
@@ -850,7 +689,162 @@ fn contains(windows: &[TimeRange], timestamp: i64) -> bool {
 mod tests {
     use super::*;
     use hourwing_faultfs::CrashFs;
-    use hourwing_tablet_contract::{SampleValue, SlotRange};
+    use hourwing_tablet_contract::{SampleValue, SlotRange, ValueSelector};
+    use proptest::prelude::*;
+
+    type Visited = Vec<(SeriesId, Vec<TimedSample>)>;
+
+    /// A view pinning the given part files and catalog entries, like `pin_selected_parts`.
+    fn pinned_view(
+        fs: &CrashFs,
+        (scope, watermark): (ScopeId, ReadWatermark),
+        directory: Arc<ReplicaSeriesDirectory>,
+        staging: StagingRows,
+        l0: &[(&Path, &L0PartMeta)],
+        l1: &[(&Path, &SingleScopePartMeta)],
+        part_pages: &Arc<PartPagesCache>,
+    ) -> SelectedReadView<CrashFs> {
+        let pin = |path: &Path| fs.open(path, Open::READ).expect("pin part");
+        SelectedReadView {
+            scope,
+            watermark,
+            directory,
+            staging,
+            l0_parts: Arc::new(l0.iter().map(|(_, m)| (m.part_id, (*m).clone())).collect()),
+            l1_parts: Arc::new(l1.iter().map(|(_, m)| (m.part_id, (*m).clone())).collect()),
+            l0: l0.iter().map(|(path, m)| (m.part_id, pin(path))).collect(),
+            l1: l1.iter().map(|(path, m)| (m.part_id, pin(path))).collect(),
+            part_pages: Arc::clone(part_pages),
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(96))]
+
+        /// Index candidates may only skip work: every read returns what the full scan returns.
+        #[test]
+        fn label_candidates_return_exactly_the_full_scan_result(
+            defs in prop::collection::vec((0u8..3, 0u8..2, any::<bool>()), 1..40),
+            rows in prop::collection::vec((0usize..64, 0i64..100, 1u64..8, 0u8..3), 0..160),
+            metric in 0u8..3,
+            job in prop::option::of(0u8..2),
+            bounds in (0i64..100, 0i64..100),
+            latest_only in any::<bool>(),
+        ) {
+            let fs = CrashFs::new();
+            let dir = Path::new("/indexed");
+            fs.mkdir(dir).expect("directory");
+            let (scope, quiet, tablet) = (ScopeId(1), ScopeId(2), TabletId(1));
+            let watermark = ReadWatermark::new(Epoch(1), TabletSeq(5));
+            let id = |n: usize| SeriesId::encode(SlotId((n % 3) as u16), 1 + n as u64).expect("id");
+            let mut directory = ReplicaSeriesDirectory::new(tablet, SlotRange::new(0, 127).unwrap());
+            let mut scope_of = Vec::new();
+            for (n, &(m, j, other)) in defs.iter().enumerate() {
+                let def_scope = if other { quiet } else { scope };
+                scope_of.push(def_scope);
+                let labels = vec![
+                    CanonicalLabel::new("__name__", format!("m{m}")).unwrap(),
+                    CanonicalLabel::new("job", format!("j{j}")).unwrap(),
+                ];
+                let origin = OriginSeq::new(Epoch(1), TabletSeq(1), 0);
+                directory
+                    .apply_series_def(SeriesDef::new(def_scope, id(n), labels, origin).unwrap())
+                    .unwrap();
+            }
+            let mut l0_rows: BTreeMap<ScopeId, Vec<TimedSample>> = BTreeMap::new();
+            let mut l1_rows = Vec::new();
+            let mut staging = StagingRows::new();
+            for &(n, ts, seq, place) in &rows {
+                let n = n % defs.len();
+                let row = TimedSample {
+                    series_id: id(n),
+                    timestamp_ms: ts,
+                    start_timestamp_ms: 0,
+                    value: SampleValue::Float(seq as f64 * 1000.0 + ts as f64),
+                    origin: OriginSeq::new(Epoch(1), TabletSeq(seq), 0),
+                };
+                match place {
+                    0 => l0_rows.entry(scope_of[n]).or_default().push(row),
+                    1 if scope_of[n] == scope => l1_rows.push(row),
+                    _ => staging.push_back((scope_of[n], row)),
+                }
+            }
+            let l0_path = dir.join("l0.part");
+            let l1_path = dir.join("l1.part");
+            let l0_meta = (!l0_rows.is_empty())
+                .then(|| write_l0_part_file(&fs, &l0_path, 1, tablet, l0_rows, 1).unwrap());
+            let l1_meta = (!l1_rows.is_empty()).then(|| {
+                let params = L1PartBuildParams {
+                    part_id: 2,
+                    level: 1,
+                    tablet_id: tablet,
+                    scope_id: scope,
+                    hash_shard: (0, 0),
+                    zstd_level: 1,
+                };
+                write_l1_part_file(&fs, &l1_path, params, l1_rows).unwrap()
+            });
+            let directory = Arc::new(directory);
+            // Reads share the cache, so later reads use pages an earlier one decoded.
+            let part_pages = Arc::new(PartPagesCache::new(DEFAULT_PART_PAGES_CACHE_BYTES));
+            let l0_pins: Vec<_> = l0_meta.iter().map(|m| (l0_path.as_path(), m)).collect();
+            let l1_pins: Vec<_> = l1_meta.iter().map(|m| (l1_path.as_path(), m)).collect();
+            let view = || {
+                pinned_view(
+                    &fs,
+                    (scope, watermark),
+                    Arc::clone(&directory),
+                    staging.clone(),
+                    &l0_pins,
+                    &l1_pins,
+                    &part_pages,
+                )
+            };
+            let windows = [TimeRange { min_ts: bounds.0.min(bounds.1), max_ts: bounds.0.max(bounds.1) }];
+            let (metric, job) = (format!("m{metric}"), job.map(|j| format!("j{j}")));
+            let read = |candidates: Option<&[SeriesId]>| {
+                let mut visited: Visited = Vec::new();
+                view()
+                    .visit_series_selected(
+                        &windows,
+                        candidates,
+                        |def, out| {
+                            let value = |name: &str| {
+                                def.canonical_labels
+                                    .iter()
+                                    .find(|l| l.name == name)
+                                    .map(|l| l.value.clone())
+                            };
+                            if value("__name__").as_ref() == Some(&metric)
+                                && job.as_ref().is_none_or(|j| value("job").as_ref() == Some(j))
+                            {
+                                out.extend_from_slice(&windows);
+                            }
+                            latest_only
+                        },
+                        |e| e,
+                        |def, rows| {
+                            visited.push((def.series_id, rows));
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                visited
+            };
+            let mut terms = vec![LabelTerm::Require {
+                name: b"__name__",
+                values: ValueSelector::Exact(metric.as_bytes()),
+            }];
+            if let Some(job) = &job {
+                terms.push(LabelTerm::Require {
+                    name: b"job",
+                    values: ValueSelector::Exact(job.as_bytes()),
+                });
+            }
+            let candidates = view().label_candidates(&[terms]).expect("restricting terms");
+            prop_assert_eq!(read(Some(&candidates)), read(None));
+        }
+    }
 
     #[test]
     fn indexed_selection_keeps_historical_ids_and_emits_only_in_window_committed_rows() {
@@ -891,7 +885,7 @@ mod tests {
         };
         let l0_path = dir.join("l0.part");
         let l1_path = dir.join("l1.part");
-        write_l0_part_file(
+        let l0_meta = write_l0_part_file(
             &fs,
             &l0_path,
             1,
@@ -906,7 +900,7 @@ mod tests {
             1,
         )
         .expect("write L0");
-        write_l1_part_file(
+        let l1_meta = write_l1_part_file(
             &fs,
             &l1_path,
             L1PartBuildParams {
@@ -921,17 +915,15 @@ mod tests {
         )
         .expect("write L1");
 
-        let snapshot = SelectedReadView::<CrashFs> {
-            scope,
-            watermark,
-            directory: Arc::new(directory),
-            staging: StagingRows::from_iter([
-                (scope, row(1, 5, 50.0, 3)),
-                (scope, row(2, 30, 31.0, 5)),
-            ]),
-            l0: vec![fs.open(&l0_path, Open::READ).expect("pin L0")],
-            l1: vec![fs.open(&l1_path, Open::READ).expect("pin L1")],
-        };
+        let snapshot = pinned_view(
+            &fs,
+            (scope, watermark),
+            Arc::new(directory),
+            StagingRows::from_iter([(scope, row(1, 5, 50.0, 3)), (scope, row(2, 30, 31.0, 5))]),
+            &[(&l0_path, &l0_meta)],
+            &[(&l1_path, &l1_meta)],
+            &Arc::new(PartPagesCache::new(DEFAULT_PART_PAGES_CACHE_BYTES)),
+        );
         assert!(snapshot.has_label_aliases());
         fs.unlink(&l0_path).expect("retire L0 after pin");
         fs.unlink(&l1_path).expect("retire L1 after pin");
@@ -1004,7 +996,7 @@ mod tests {
         };
         let l1_old = dir.join("l1_old.part");
         let l0_new = dir.join("l0_new.part");
-        write_l1_part_file(
+        let l1_meta = write_l1_part_file(
             &fs,
             &l1_old,
             L1PartBuildParams {
@@ -1023,7 +1015,7 @@ mod tests {
             ],
         )
         .expect("write L1");
-        write_l0_part_file(
+        let l0_meta = write_l0_part_file(
             &fs,
             &l0_new,
             2,
@@ -1040,16 +1032,20 @@ mod tests {
         )
         .expect("write L0");
 
-        let make_view = || SelectedReadView::<CrashFs> {
-            scope,
-            watermark,
-            directory: Arc::new(directory.clone()),
-            staging: StagingRows::from_iter([
-                (scope, row(1, 300, 3.9, 7)),  // LWW tie at 300 beats L0 seq 5
-                (scope, row(1, 300, 9.9, 11)), // Above watermark — invisible!
-            ]),
-            l0: vec![fs.open(&l0_new, Open::READ).expect("open L0")],
-            l1: vec![fs.open(&l1_old, Open::READ).expect("open L1")],
+        let part_pages = Arc::new(PartPagesCache::new(DEFAULT_PART_PAGES_CACHE_BYTES));
+        let make_view = || {
+            pinned_view(
+                &fs,
+                (scope, watermark),
+                Arc::new(directory.clone()),
+                StagingRows::from_iter([
+                    (scope, row(1, 300, 3.9, 7)),  // LWW tie at 300 beats L0 seq 5
+                    (scope, row(1, 300, 9.9, 11)), // Above watermark — invisible!
+                ]),
+                &[(&l0_new, &l0_meta)],
+                &[(&l1_old, &l1_meta)],
+                &part_pages,
+            )
         };
 
         // Single-window latest-only: must return ONLY ts=300 with exact LWW winners.
@@ -1061,6 +1057,7 @@ mod tests {
         make_view()
             .visit_series_selected(
                 &single_win,
+                None,
                 |_, out| {
                     out.extend_from_slice(&single_win);
                     true
@@ -1095,6 +1092,7 @@ mod tests {
         make_view()
             .visit_series_selected(
                 &multi_win,
+                None,
                 |_, out| {
                     out.extend_from_slice(&multi_win);
                     true

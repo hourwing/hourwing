@@ -7,7 +7,7 @@ use crate::peer_rpc::{METADATA_READ, METADATA_WRITE};
 pub(super) type Families = BTreeMap<String, Vec<PersistedMetricRecord>>;
 
 pub(super) fn records(cat: &MetadataCatalog, metric: Option<&str>) -> Families {
-    let entries = |(name, infos): (&String, &Vec<hourwing_engine::metric_metadata::MetricInfo>)| {
+    let entries = |(name, infos): (&String, &Vec<crate::metric_catalog::MetricInfo>)| {
         (
             name.clone(),
             infos

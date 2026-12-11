@@ -8,7 +8,7 @@ use crate::fence::{NodeWalCheckpointTracker, TabletFenceState, TabletRole};
 use crate::format::{protocol_digest, L0_PART_MAGIC, PART_MAGIC};
 use crate::ids::{
     Epoch, NodeId, OriginSeq, ReadWatermark, ScopeGroupId, ScopeId, SeriesId, SlotId, SlotRange,
-    SubBatchId, TabletId, TabletSeq,
+    SubBatchId, SubBatchOrdinals, TabletId, TabletSeq,
 };
 use crate::lease::Clock;
 use crate::parts::{
@@ -124,7 +124,8 @@ pub struct TabletWriteSubBatch {
     pub payload_sha256: [u8; 32],
     /// Series definitions allocated by the primary in this sub-batch (or attached inline for a backfilling peer, M1).
     pub series_defs: Vec<SeriesDef>,
-    /// Samples to persist; `origin.ordinal` gives intra-batch deterministic ordering.
+    /// Samples to persist; repeated `(SeriesId, timestamp_ms)` points are ordered by
+    /// `origin.ordinal` ([`SubBatchOrdinals`]).
     pub samples: Vec<(SeriesId, i64, SampleValue)>,
 }
 
@@ -604,11 +605,11 @@ impl<C: Clock> MemTabletEngine<C> {
         }
 
         let mut staged = Vec::with_capacity(sub.samples.len());
-        for (ord, (sid, ts, val)) in sub.samples.into_iter().enumerate() {
+        let mut ordinals = SubBatchOrdinals::with_capacity(sub.samples.len());
+        for (row, (sid, ts, val)) in sub.samples.into_iter().enumerate() {
             candidate_dir.require_known_series(sub.scope_id, sid)?;
-            let ordinal = u32::try_from(ord)
-                .map_err(|_| ContractError::InvalidArgument("sub-batch ordinal overflow"))?;
-            let start_timestamp_ms = starts.get(ord).copied().unwrap_or(0);
+            let ordinal = ordinals.assign(sid, ts);
+            let start_timestamp_ms = starts.get(row).copied().unwrap_or(0);
             staged.push((
                 sub.scope_id,
                 TimedSample {

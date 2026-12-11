@@ -2165,11 +2165,15 @@ impl PacificaSimulator {
             if batch.scope_id != scope_id {
                 continue;
             }
-            let mut ordinal = 0u32;
+            // Ordinal = occurrence rank of the point within its sub-batch (contract item 4).
+            let mut occurrences: BTreeMap<(&[CanonicalLabel], i64), u32> = BTreeMap::new();
             for item in &batch.series {
                 for (ts, val) in &item.samples {
-                    let origin = OriginSeq::new(batch.origin_epoch, seq, ordinal);
-                    ordinal = ordinal.saturating_add(1);
+                    let rank = occurrences
+                        .entry((item.canonical_labels.as_slice(), *ts))
+                        .or_insert(0);
+                    let origin = OriginSeq::new(batch.origin_epoch, seq, *rank);
+                    *rank += 1;
                     if *ts < query_range.min_ts || *ts > query_range.max_ts {
                         continue;
                     }

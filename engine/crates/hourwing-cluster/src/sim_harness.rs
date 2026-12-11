@@ -30,7 +30,7 @@ use hourwing_tablet_contract::{
     LogicalSliceSelector, MonoInstant, MonotonicReadLease, NodeId, NodeReplicateBatch,
     NodeWriteBatch, OriginSeq, ReadWatermark, RetryLedgerConfig, RetryLedgerKey, SampleValue,
     ScopeGroupId, ScopeId, SeqRange, SeriesDef, SeriesId, SimClock, SimStepEngine, SlotRange,
-    SubBatchId, SubBatchReceipt, TabletEnrollment, TabletId, TabletRegistration,
+    SubBatchId, SubBatchOrdinals, SubBatchReceipt, TabletEnrollment, TabletId, TabletRegistration,
     TabletReplicateFrame, TabletRole, TabletSeq, TabletStorageEngine, TabletWriteSubBatch,
     TimeRange, TimedSample, L0_PART_MAGIC, MANIFEST_MAGIC, PART_MAGIC, SLOTS_PER_GROUP, WAL_MAGIC,
 };
@@ -1099,7 +1099,7 @@ impl DiskClusterSimHarness {
                 let mut all_defs_by_id = BTreeMap::new();
                 let mut raw_samples = Vec::new();
                 let mut timed_samples = Vec::new();
-                let mut ordinal = 0u32;
+                let mut ordinals = SubBatchOrdinals::with_capacity(0);
 
                 for s_item in &sb.series {
                     let alloc_origin = OriginSeq::new(sb.epoch, tentative_seq, 0);
@@ -1124,9 +1124,12 @@ impl DiskClusterSimHarness {
                             timestamp_ms: smp.timestamp_ms,
                             start_timestamp_ms: smp.start_timestamp_ms,
                             value: smp.value.clone(),
-                            origin: OriginSeq::new(sb.epoch, tentative_seq, ordinal),
+                            origin: OriginSeq::new(
+                                sb.epoch,
+                                tentative_seq,
+                                ordinals.assign(def.series_id, smp.timestamp_ms),
+                            ),
                         });
-                        ordinal = ordinal.saturating_add(1);
                     }
                 }
 

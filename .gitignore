@@ -29,7 +29,6 @@ bench/**/bin/
 *.pfx
 *.secret
 *.hex
-!deploy/docker-compose/config/dev-peer-secret.hex
 tenant-tokens.json
 cluster.local.json
 *.local.json

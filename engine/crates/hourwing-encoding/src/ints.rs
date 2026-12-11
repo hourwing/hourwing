@@ -106,6 +106,25 @@ pub fn decode_run(
     Ok(())
 }
 
+/// Consumes exactly the bytes [`decode_run`] reads for `n` values and returns the first value.
+pub fn skip_run(r: &mut Reader<'_>, mode: u8, n: usize, base: i64) -> Result<i64, DecodeError> {
+    if n == 0 {
+        return Err(DecodeError::new("empty run"));
+    }
+    let first = base.wrapping_add(r.varint()?);
+    let rest = match mode {
+        MODE_CONST => 0,
+        MODE_DELTA_CONST => 1,
+        MODE_DELTA => n - 1,
+        MODE_DOD => (n - 1).max(1),
+        _ => return Err(DecodeError::new("bad int mode")),
+    };
+    for _ in 0..rest {
+        r.uvarint()?;
+    }
+    Ok(first)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,6 +138,9 @@ mod tests {
         decode_run(&mut r, mode, a.len(), base, &mut out).unwrap();
         assert!(r.is_empty());
         assert_eq!(out, a);
+        let mut skipped = Reader::new(&b);
+        assert_eq!(skip_run(&mut skipped, mode, a.len(), base).unwrap(), a[0]);
+        assert!(skipped.is_empty());
         mode
     }
 

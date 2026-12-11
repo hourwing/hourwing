@@ -40,7 +40,8 @@ use std::path::Path;
 
 /// Fixed byte length of the `HWTBL0P1` trailing footer.
 pub const L0_FOOTER_LEN: usize = 32;
-const L0_FORMAT_VERSION: u32 = 1;
+/// Version 2: columnar sample pages.
+const L0_FORMAT_VERSION: u32 = 2;
 
 /// Error returned when a windowed query's active series in `[start - lookback, end]` exceeds `max_series_quota` (§5.4 / V2).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -520,6 +521,10 @@ impl<Fl: File> L0PartReader<Fl> {
     #[inline]
     pub fn section_summaries(&self) -> &[L0SectionSummary] {
         &self.sections
+    }
+
+    pub fn into_file(self) -> Fl {
+        self.file
     }
 
     pub fn summary_for_scope(&self, scope_id: ScopeId) -> Option<&L0SectionSummary> {

@@ -1,8 +1,0 @@
-# Keep these archived bytes. ../pins.json records each SHA-256 under runner.
-/bench_checks.py -text whitespace=-blank-at-eof
-/cold_checks.py -text whitespace=-blank-at-eof
-/common.py -text whitespace=-blank-at-eof
-/corpus_checks.py -text whitespace=-blank-at-eof
-/replay_checks.py -text whitespace=-blank-at-eof
-/run.py -text whitespace=-blank-at-eof
-/suite.py -text whitespace=-blank-at-eof

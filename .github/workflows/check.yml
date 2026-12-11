@@ -24,10 +24,6 @@ jobs:
           workspaces: engine
       - name: tools/check.sh
         run: tools/check.sh
-      - name: Check historical replay inputs
-        run: |
-          python3 -B tools/test_history_candidate.py
-          python3 -B tools/history/legacy/replay.py --verify
 
   promql:
     runs-on: ubuntu-latest
@@ -49,18 +45,14 @@ jobs:
           gh release download promql-corpus-3.16.0-126c74ea --pattern prometheus-3.16.0-rw2-custom.jsonl.gz --output .cache/promql/corpus.jsonl.gz
           echo '126c74ea6bbbbf64182c7fab4b87926f6ef67f6004e2fc8eb0b0a176d7cbdba6  .cache/promql/corpus.jsonl.gz' | sha256sum -c -
           python3 -B engine/bench/promql/compatibility.py --corpus .cache/promql/corpus.jsonl.gz
-      - name: Build single-node and distributed binaries
+      - name: Build server binaries
         working-directory: engine
         run: cargo build --release --locked -p hourwing --bin hourwing --bin hourwing-tablet-cluster
-      - name: Full replay and commitment audit
-        run: |
-          python3 -B engine/bench/promql/replay.py --binary engine/target/release/hourwing --corpus .cache/promql/corpus.jsonl.gz --output .cache/promql/full.json
-          python3 -B engine/bench/promql/audit_replay.py --binary engine/target/release/hourwing --corpus .cache/promql/corpus.jsonl.gz --report .cache/promql/full.json --require-commitments --output .cache/promql/audit.json
       - name: Distributed-entry full replay and commitment audit
         run: |
           python3 -B engine/bench/promql/replay.py --binary engine/target/release/hourwing-tablet-cluster --corpus .cache/promql/corpus.jsonl.gz --output .cache/promql/cluster-full.json
           python3 -B engine/bench/promql/audit_replay.py --binary engine/target/release/hourwing-tablet-cluster --corpus .cache/promql/corpus.jsonl.gz --report .cache/promql/cluster-full.json --require-commitments --output .cache/promql/cluster-audit.json
-      - name: Verify the Linux allocator in both services and the scale probe
+      - name: Verify the Linux allocator in both server binaries
         working-directory: engine
         shell: bash
         run: |
@@ -69,70 +61,19 @@ jobs:
             set --
             if [[ "$allocator" == system ]]; then set -- --no-default-features; fi
             cargo build --release --locked -p hourwing --bin hourwing --bin hourwing-tablet-cluster "$@"
-            cargo build --release --locked -p hourwing-cluster --example m1_p1_scale_probe "$@"
-            hits=()
-            for binary in target/release/hourwing target/release/hourwing-tablet-cluster target/release/examples/m1_p1_scale_probe; do
+            for binary in target/release/hourwing target/release/hourwing-tablet-cluster; do
               count=$(nm --defined-only "$binary" | awk '$3 ~ /^_rjem_(malloc|mallocx)$/ {n++} END {print n+0}')
-              hits+=("$count")
+              echo "$allocator $binary jemalloc_symbols=$count"
               if [[ "$allocator" == jemalloc ]]; then test "$count" -gt 0; else test "$count" -eq 0; fi
             done
-            receipt="$RUNNER_TEMP/allocator-$allocator.json"
-            target/release/examples/m1_p1_scale_probe --worker-threads 2 --max-active-series 4096 --scale-points 1024,4096 --churn-windows 3 --churn-rate 0.5 --query-rounds 1 --query-iters-per-round 3 --no-auto-2m --json-out "$receipt" >"$RUNNER_TEMP/probe-$allocator.log" 2>&1
-            python3 -I - "$receipt" "$allocator" "${hits[@]}" <<'PYTHON'
-          import hashlib
-          import json
-          import sys
-          from pathlib import Path
-
-          raw_path, arm, *counts = sys.argv[1:]
-          raw = Path(raw_path).read_bytes()
-          report = json.loads(raw)
-          binaries = ("hourwing", "hourwing-tablet-cluster", "m1_p1_scale_probe")
-          assert len(counts) == len(binaries)
-          hits = dict(zip(binaries, map(int, counts)))
-          assert arm in ("jemalloc", "system") and report["allocator"] == arm
-          assert all(n > 0 if arm == "jemalloc" else n == 0 for n in hits.values())
-          assert report["os"] == "linux" and report["arch"] in ("x86_64", "aarch64")
-          curve = report["part_b_churn_curve"]
-          epochs = [row["epoch"] for row in curve]
-          cumulative = [row["cumulative_series"] for row in curve]
-          assert all(type(n) is int for n in epochs + cumulative)
-          assert epochs == [0, 1, 2, 3] and cumulative == [4096, 6144, 8192, 10240]
-          cold = report["part_b_cold_return_probe"]
-          assert cold["identity_basis"] == "first_active_full_series_id"
-          totals = {k: cold[k] for k in ("probed_historical_series", "cold_recovered", "recovered_exact_series_id")}
-          assert all(type(n) is int and n == 1000 for n in totals.values())
-          pair = cold["cross_window_sample"]
-          assert type(pair["gid"]) is int and pair["gid"] == 4098 and pair["cold_recovered"] is True
-          assert pair["original_id"] == pair["returned_id"] == str(int(pair["original_id"]))
-          sid = int(pair["original_id"])
-          assert 0 <= sid >> 48 < 4096 and sid & ((1 << 48) - 1)
-
-          summary = {
-              "raw_sha256": hashlib.sha256(raw).hexdigest(),
-              "allocator": arm, "os": report["os"], "arch": report["arch"],
-              "symbol_hits": hits,
-              "identity_basis": cold["identity_basis"], **totals,
-              "cross_window_sample": {k: pair[k] for k in ("gid", "original_id", "returned_id", "cold_recovered")},
-              "churn_windows": len(curve) - 1, "cumulative_series_by_epoch": cumulative,
-          }
-          dest = Path("../.cache/promql") / f"allocator-{arm}.json"
-          pending = dest.with_suffix(".tmp")
-          pending.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-          pending.replace(dest)
-          PYTHON
           done
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: promql-replay
           path: |
-            .cache/promql/full.json
-            .cache/promql/audit.json
             .cache/promql/cluster-full.json
             .cache/promql/cluster-audit.json
-            .cache/promql/allocator-jemalloc.json
-            .cache/promql/allocator-system.json
           if-no-files-found: ignore
           retention-days: 30
 

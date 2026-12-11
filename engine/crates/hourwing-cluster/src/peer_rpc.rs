@@ -1,16 +1,44 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Bounded, authenticated RPC on a separate private listener.
+//! Bounded, multiplexed RPC between cluster processes over mutual TLS on a private listener.
+//!
+//! Every connection is TLS 1.3 with certificates from the cluster CA ([`crate::peer_tls`]). The
+//! client checks that it reached `node-<target>`, and the server takes the sender from the client
+//! certificate.
+//!
+//! A client keeps two long-lived connections to each peer: one for Raft and control-plane calls
+//! and one for data-plane calls, so a saturated data plane never delays an election or a
+//! heartbeat. A connection starts with the preface `HWPEER04` and then carries any number of
+//! concurrent streams as frames (integers are big-endian):
+//!
+//! ```text
+//! frame   = stream:u32 kind:u8 len:u32 payload[len]       len <= 64 KiB + 5
+//! REQUEST = method:u8 body_len:u32 first body bytes         client
+//! REPLY   = body_len:u32 first body bytes                   server
+//! DATA    = further body bytes                              both
+//! CANCEL, GRANT, PING, PONG = empty
+//! ```
+//!
+//! Writers interleave bodies in 64 KiB chunks, so a large write never holds up a small call. A
+//! primary write announces its length and sends its body only after the server reserved memory
+//! for it (`GRANT`). A server answers work it cannot admit with an error on that stream and keeps
+//! reading the connection. A client that gives up sends `CANCEL`, which aborts a primary write
+//! and drops any other reply. A client pings every second and the server answers; when a peer
+//! stops answering for eight seconds, every stream of the connection fails at once.
 
+use crate::peer_tls::{self, PeerIdentity, PeerTls};
 use parking_lot::Mutex;
 use serde::{de::DeserializeOwned, Serialize};
-use std::collections::BTreeMap;
-use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::future::Future;
+use std::io::{self, Write};
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream as AsyncStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, TryAcquireError};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 pub(crate) const VOTE: u8 = 1;
 pub(crate) const APPEND: u8 = 2;
@@ -32,42 +60,92 @@ pub(crate) const REBUILD_INSTALLED: u8 = 15;
 pub(crate) const METADATA_WRITE: u8 = 28;
 pub(crate) const METADATA_READ: u8 = 29;
 
-/// Reserved sender ID for stateless compute/query gateways (`--role=gateway`).
-/// Gateways authenticate with the cluster shared peer secret and are restricted
-/// strictly to client-coordinator and status RPCs (never Raft or replication).
+/// Sender ID of stateless gateways (`--role=gateway`). Gateways prove the shared gateway
+/// certificate and may call only client-coordinator and status RPCs (never Raft or replication).
 pub(crate) const GATEWAY_SENDER_ID: u64 = 0;
 
-const MAGIC: &[u8; 8] = b"HWPEER01";
-const MAGIC_KEEPALIVE: &[u8; 8] = b"HWPEER02";
-// Magic, key, sender, recipient, method, then the four-byte body length.
-const REQUEST_PREFIX_LEN: usize = 8 + 32 + 8 + 8 + 1;
-const REQUEST_HEADER_LEN: usize = REQUEST_PREFIX_LEN + 4;
+const PREFACE: &[u8; 8] = b"HWPEER04";
+const FRAME_HEADER_LEN: usize = 4 + 1 + 4;
+const REQUEST_PREFIX_LEN: usize = 1 + 4;
+const REPLY_PREFIX_LEN: usize = 4;
+/// Body bytes per frame: the unit in which writers interleave streams.
+const CHUNK: usize = 64 << 10;
+const MAX_FRAME: usize = CHUNK + REQUEST_PREFIX_LEN;
+/// Bytes a writer gathers before one write, so small frames share TLS records.
+const BATCH: usize = 256 << 10;
+
+const KIND_REQUEST: u8 = 1;
+const KIND_REPLY: u8 = 2;
+const KIND_DATA: u8 = 3;
+const KIND_CANCEL: u8 = 4;
+const KIND_GRANT: u8 = 5;
+const KIND_PING: u8 = 6;
+const KIND_PONG: u8 = 7;
+
 const MAX_BODY: usize = 96 << 20;
 const MAX_RAFT_BODY: usize = 8 << 20;
 const MAX_RATE_RPC_BODY: usize = 8 << 20;
 const TIMEOUT: Duration = Duration::from_secs(4);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const DATA_TIMEOUT: Duration = Duration::from_secs(10);
-const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-const POOL_IDLE_LIMIT: Duration = Duration::from_secs(20);
-const POOL_MAX_IDLE_PER_PEER: usize = 16;
+const KEEPALIVE: Keepalive = Keepalive {
+    interval: Duration::from_secs(1),
+    timeout: Duration::from_secs(8),
+};
 pub(crate) const PRIMARY_REPLY_WAIT: Duration = Duration::from_secs(12);
 const PRIMARY_SERVER_TIMEOUT: Duration = Duration::from_secs(17);
 const PRIMARY_CLIENT_TIMEOUT: Duration = Duration::from_secs(18);
-const PRIMARY_CONNECTIONS: usize = 64;
-const PRIMARY_BODY_BYTES: usize = 192 << 20;
-const PRIMARY_DECODERS: usize = 4;
-const CONTROL_CONNECTIONS: usize = 64;
-const DATA_CONNECTIONS: usize = 64;
-const REPLICA_CONCURRENCY: usize = 16;
-const READ_CONCURRENCY: usize = 16;
-const READ_WAITERS: usize = 16;
 const HANDSHAKES: usize = 128;
 const MAX_OPEN_SOCKETS: usize = 512;
+const IO_THREADS: usize = 2;
+const BUSY: &str = "peer busy: lane is full";
+
+/// Admission limits of one server, shared by all its connections.
+#[derive(Clone, Copy)]
+struct Limits {
+    control: usize,
+    data: usize,
+    primary_streams: usize,
+    primary_bytes: usize,
+    decoders: usize,
+    replicas: usize,
+    reads: usize,
+    read_waiters: usize,
+    /// Buffered request bodies per lane; primary writes have their own budget.
+    raft_bytes: usize,
+    control_bytes: usize,
+    data_bytes: usize,
+    streams_per_connection: usize,
+    /// A connection closes when a whole frame, even a ping, takes longer than this.
+    idle: Duration,
+}
+
+const LIMITS: Limits = Limits {
+    control: 64,
+    data: 64,
+    primary_streams: 64,
+    primary_bytes: 192 << 20,
+    decoders: 4,
+    replicas: 16,
+    reads: 16,
+    read_waiters: 16,
+    raft_bytes: 256 << 20,
+    control_bytes: 64 << 20,
+    data_bytes: 512 << 20,
+    streams_per_connection: 256,
+    idle: Duration::from_secs(30),
+};
+
+#[derive(Clone, Copy)]
+struct Keepalive {
+    interval: Duration,
+    timeout: Duration,
+}
 
 pub(crate) struct PeerBody {
     bytes: Vec<u8>,
-    _credits: Option<(OwnedSemaphorePermit, OwnedSemaphorePermit)>,
+    /// Memory and decoder reservations that end with the body.
+    _held: [Option<OwnedSemaphorePermit>; 2],
 }
 
 impl std::ops::Deref for PeerBody {
@@ -78,60 +156,22 @@ impl std::ops::Deref for PeerBody {
     }
 }
 
-struct IdleConn {
-    stream: TcpStream,
-    stored_at: Instant,
-    socket_timeout: Option<Duration>,
+/// The body of one request, encoded and checked against the limit of its method.
+pub(crate) struct Frame {
+    method: u8,
+    body: Vec<u8>,
 }
 
-#[derive(Default)]
-struct PeerPool {
-    idle: Mutex<BTreeMap<SocketAddr, Vec<IdleConn>>>,
-}
-
-impl PeerPool {
-    fn checkout(&self, addr: SocketAddr, method: u8) -> Option<(TcpStream, Option<Duration>)> {
-        let retryable = is_retryable_on_stale_pool(method);
-        loop {
-            let conn = {
-                let mut idle = self.idle.lock();
-                idle.get_mut(&addr)?.pop()
-            }?;
-            let elapsed = conn.stored_at.elapsed();
-            if elapsed >= POOL_IDLE_LIMIT {
-                continue;
-            }
-            if (retryable && elapsed < Duration::from_secs(5)) || is_stream_clean_idle(&conn.stream)
-            {
-                return Some((conn.stream, conn.socket_timeout));
-            }
+impl Frame {
+    fn new(method: u8, body: Vec<u8>) -> io::Result<Self> {
+        if body.len() > body_limit(method) {
+            return Err(too_large());
         }
-    }
-
-    fn checkin(&self, addr: SocketAddr, stream: TcpStream, socket_timeout: Option<Duration>) {
-        let mut idle = self.idle.lock();
-        let entry = idle.entry(addr).or_default();
-        if entry.len() < POOL_MAX_IDLE_PER_PEER {
-            entry.push(IdleConn {
-                stream,
-                stored_at: Instant::now(),
-                socket_timeout,
-            });
+        if body.is_empty() {
+            return Err(invalid("empty peer request"));
         }
+        Ok(Self { method, body })
     }
-}
-
-fn is_stream_clean_idle(stream: &TcpStream) -> bool {
-    if stream.set_nonblocking(true).is_err() {
-        return false;
-    }
-    let mut probe = [0u8; 1];
-    let alive = matches!(
-        stream.peek(&mut probe),
-        Err(err) if err.kind() == io::ErrorKind::WouldBlock
-    );
-    let restored = stream.set_nonblocking(false).is_ok();
-    alive && restored
 }
 
 fn is_known_method(method: u8) -> bool {
@@ -139,6 +179,10 @@ fn is_known_method(method: u8) -> bool {
         method,
         VOTE..=REBUILD_INSTALLED | METADATA_WRITE | METADATA_READ
     )
+}
+
+fn is_raft_method(method: u8) -> bool {
+    matches!(method, VOTE | APPEND | SNAPSHOT)
 }
 
 fn is_control_method(method: u8) -> bool {
@@ -164,11 +208,27 @@ pub(crate) fn is_gateway_method(method: u8) -> bool {
     )
 }
 
-fn is_retryable_on_stale_pool(method: u8) -> bool {
+/// Idempotent methods a client resends once when their connection is lost.
+fn is_retryable(method: u8) -> bool {
     matches!(
         method,
         ROUTING | HEARTBEAT | READ | READ_PARTIAL_RATE | VERIFY | VERIFY_BATCH | STATUS
     )
+}
+
+/// Methods whose body waits for the server to reserve memory.
+fn needs_grant(method: u8) -> bool {
+    method == PRIMARY_WRITE
+}
+
+fn client_timeout(method: u8) -> Duration {
+    if method == PRIMARY_WRITE {
+        PRIMARY_CLIENT_TIMEOUT
+    } else if is_control_method(method) {
+        TIMEOUT
+    } else {
+        DATA_TIMEOUT
+    }
 }
 
 fn is_connection_closed_err(err: &io::Error) -> bool {
@@ -181,130 +241,137 @@ fn is_connection_closed_err(err: &io::Error) -> bool {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Lane {
+    Control,
+    Data,
+}
+
+fn lane(method: u8) -> Lane {
+    if is_control_method(method) {
+        Lane::Control
+    } else {
+        Lane::Data
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct PeerRpc {
     pub id: u64,
     pub peers: Arc<BTreeMap<u64, SocketAddr>>,
-    pub secret: [u8; 32],
-    pool: Arc<PeerPool>,
+    tls: Arc<PeerTls>,
+    mux: Arc<Mux>,
+}
+
+/// The client connections of one process and the small runtime that drives them.
+struct Mux {
+    state: Mutex<MuxState>,
+    keepalive: Keepalive,
+    opened: AtomicU64,
+}
+
+#[derive(Default)]
+struct MuxState {
+    runtime: Option<tokio::runtime::Runtime>,
+    links: HashMap<(u64, Lane), Arc<Link>>,
+}
+
+impl Mux {
+    fn new(keepalive: Keepalive) -> Self {
+        Self {
+            state: Mutex::new(MuxState::default()),
+            keepalive,
+            opened: AtomicU64::new(0),
+        }
+    }
+}
+
+impl Drop for Mux {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.state.get_mut().runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
 }
 
 impl PeerRpc {
-    pub(crate) fn new(id: u64, peers: Arc<BTreeMap<u64, SocketAddr>>, secret: [u8; 32]) -> Self {
+    pub(crate) fn new(id: u64, peers: Arc<BTreeMap<u64, SocketAddr>>, tls: Arc<PeerTls>) -> Self {
         Self {
             id,
             peers,
-            secret,
-            pool: Arc::new(PeerPool::default()),
+            tls,
+            mux: Arc::new(Mux::new(KEEPALIVE)),
         }
+    }
+
+    /// A client or server with the shared test certificate of its identity.
+    #[cfg(test)]
+    pub(crate) fn for_test(id: u64, peers: Arc<BTreeMap<u64, SocketAddr>>) -> Self {
+        let identity = if id == GATEWAY_SENDER_ID {
+            PeerIdentity::Gateway
+        } else {
+            PeerIdentity::Node(id)
+        };
+        Self::new(id, peers, peer_tls::test_tls(identity))
     }
 
     #[cfg(test)]
     pub(crate) fn with_id(&self, id: u64) -> Self {
-        Self::new(id, Arc::clone(&self.peers), self.secret)
+        Self::for_test(id, Arc::clone(&self.peers))
     }
 
     pub(crate) fn max_body_len(method: u8) -> usize {
         body_limit(method)
     }
 
-    pub(crate) fn encode<Q: Serialize + ?Sized>(
-        &self,
-        target: u64,
-        method: u8,
-        request: &Q,
-    ) -> io::Result<(SocketAddr, Vec<u8>)> {
-        self.encode_json_with_magic(MAGIC, target, method, request)
+    fn addr(&self, target: u64) -> io::Result<SocketAddr> {
+        self.peers
+            .get(&target)
+            .copied()
+            .ok_or_else(|| invalid("unknown peer"))
     }
 
-    fn encode_json_with_magic<Q: Serialize + ?Sized>(
+    pub(crate) fn encode_json<Q: Serialize + ?Sized>(
         &self,
-        magic: &[u8; 8],
-        target: u64,
         method: u8,
         request: &Q,
-    ) -> io::Result<(SocketAddr, Vec<u8>)> {
-        let addr = self
-            .peers
-            .get(&target)
-            .ok_or_else(|| invalid("unknown peer"))?;
-        let mut frame = Vec::from(magic.as_slice());
-        frame.extend_from_slice(&self.secret);
-        frame.extend_from_slice(&self.id.to_be_bytes());
-        frame.extend_from_slice(&target.to_be_bytes());
-        frame.push(method);
-        frame.extend_from_slice(&[0; 4]);
-        let limit = REQUEST_HEADER_LEN + body_limit(method);
+    ) -> io::Result<Frame> {
+        let mut body = Vec::with_capacity(64);
         let mut sink = BoundedFrame {
-            frame: &mut frame,
-            limit,
+            frame: &mut body,
+            limit: body_limit(method),
             oversized: false,
         };
         if let Err(error) = serde_json::to_writer(&mut sink, request) {
             if sink.oversized {
-                return Err(io::Error::new(
-                    io::ErrorKind::FileTooLarge,
-                    "peer request exceeds frame limit",
-                ));
+                return Err(too_large());
             }
             return Err(error.into());
         }
-        let len = frame.len() - REQUEST_HEADER_LEN;
-        checked_len(len, body_limit(method))?;
-        frame[REQUEST_PREFIX_LEN..REQUEST_HEADER_LEN].copy_from_slice(&(len as u32).to_be_bytes());
-        Ok((*addr, frame))
+        Frame::new(method, body)
     }
 
     pub(crate) fn encode_raw_with<F>(
         &self,
-        target: u64,
         method: u8,
         estimated_payload_len: usize,
         write_payload: F,
-    ) -> io::Result<(SocketAddr, Vec<u8>)>
+    ) -> io::Result<Frame>
     where
         F: FnOnce(&mut Vec<u8>, usize) -> io::Result<()>,
     {
-        let addr = self
-            .peers
-            .get(&target)
-            .ok_or_else(|| invalid("unknown peer"))?;
-        let max_body = body_limit(method);
-        let cap = REQUEST_HEADER_LEN.saturating_add(estimated_payload_len.min(max_body));
-        let mut frame = Vec::with_capacity(cap);
-        frame.extend_from_slice(MAGIC_KEEPALIVE);
-        frame.extend_from_slice(&self.secret);
-        frame.extend_from_slice(&self.id.to_be_bytes());
-        frame.extend_from_slice(&target.to_be_bytes());
-        frame.push(method);
-        frame.extend_from_slice(&[0; 4]);
-        write_payload(&mut frame, max_body)?;
-        let len = frame.len().saturating_sub(REQUEST_HEADER_LEN);
-        if len > max_body {
-            return Err(io::Error::new(
-                io::ErrorKind::FileTooLarge,
-                "peer request exceeds frame limit",
-            ));
-        }
-        checked_len(len, max_body)?;
-        frame[REQUEST_PREFIX_LEN..REQUEST_HEADER_LEN].copy_from_slice(&(len as u32).to_be_bytes());
-        Ok((*addr, frame))
+        let limit = body_limit(method);
+        let mut body = Vec::with_capacity(estimated_payload_len.min(limit));
+        write_payload(&mut body, limit)?;
+        Frame::new(method, body)
     }
 
-    pub(crate) fn encode_raw(
-        &self,
-        target: u64,
-        method: u8,
-        payload: &[u8],
-    ) -> io::Result<(SocketAddr, Vec<u8>)> {
-        self.encode_raw_with(target, method, payload.len(), |frame, limit| {
+    pub(crate) fn encode_raw(&self, method: u8, payload: &[u8]) -> io::Result<Frame> {
+        self.encode_raw_with(method, payload.len(), |body, limit| {
             if payload.len() > limit {
-                return Err(io::Error::new(
-                    io::ErrorKind::FileTooLarge,
-                    "peer request exceeds frame limit",
-                ));
+                return Err(too_large());
             }
-            frame.extend_from_slice(payload);
+            body.extend_from_slice(payload);
             Ok(())
         })
     }
@@ -315,9 +382,8 @@ impl PeerRpc {
         method: u8,
         request: &Q,
     ) -> io::Result<R> {
-        let (addr, frame) =
-            self.encode_json_with_magic(MAGIC_KEEPALIVE, target, method, request)?;
-        self.call_encoded_keepalive(addr, method, &frame)
+        let frame = self.encode_json(method, request)?;
+        self.call_frame(target, frame)
     }
 
     pub(crate) fn call_reply_bytes<Q: Serialize + ?Sized>(
@@ -326,11 +392,11 @@ impl PeerRpc {
         method: u8,
         request: &Q,
     ) -> io::Result<Vec<u8>> {
-        let (addr, frame) =
-            self.encode_json_with_magic(MAGIC_KEEPALIVE, target, method, request)?;
-        self.call_encoded_keepalive_bytes(addr, method, &frame)
+        let frame = self.encode_json(method, request)?;
+        self.call_frame_bytes(target, frame)
     }
 
+    /// Calls with a caller-chosen deadline instead of the method's default.
     pub(crate) fn call_with_timeout<Q: Serialize + ?Sized, R: DeserializeOwned>(
         &self,
         target: u64,
@@ -338,13 +404,8 @@ impl PeerRpc {
         request: &Q,
         timeout: Duration,
     ) -> io::Result<R> {
-        let (addr, frame) = self.encode(target, method, request)?;
-        let mut socket = TcpStream::connect_timeout(&addr, timeout)?;
-        let _ = socket.set_nodelay(true);
-        socket.set_read_timeout(Some(timeout))?;
-        socket.set_write_timeout(Some(timeout))?;
-        let body = Self::exchange_bytes(&mut socket, method, &frame)?;
-        decode_reply(&body)
+        let frame = self.encode_json(method, request)?;
+        decode_reply(&self.exchange(target, frame, timeout)?)
     }
 
     #[cfg(test)]
@@ -354,395 +415,1242 @@ impl PeerRpc {
         method: u8,
         payload: &[u8],
     ) -> io::Result<R> {
-        let (addr, frame) = self.encode_raw(target, method, payload)?;
-        self.call_encoded_keepalive(addr, method, &frame)
+        let frame = self.encode_raw(method, payload)?;
+        self.call_frame(target, frame)
     }
 
-    pub(crate) fn call_encoded_keepalive<R: DeserializeOwned>(
+    pub(crate) fn call_frame<R: DeserializeOwned>(
         &self,
-        addr: SocketAddr,
-        method: u8,
-        frame: &[u8],
+        target: u64,
+        frame: Frame,
     ) -> io::Result<R> {
-        let body = self.call_encoded_keepalive_bytes(addr, method, frame)?;
-        decode_reply(&body)
+        decode_reply(&self.call_frame_bytes(target, frame)?)
     }
 
-    pub(crate) fn call_encoded_keepalive_bytes(
-        &self,
-        addr: SocketAddr,
-        method: u8,
-        frame: &[u8],
-    ) -> io::Result<Vec<u8>> {
-        if let Some((mut socket, cached_timeout)) = self.pool.checkout(addr, method) {
-            match Self::exchange_stream_bytes(&mut socket, method, frame, cached_timeout) {
-                Ok((reply, next_timeout)) => {
-                    self.pool.checkin(addr, socket, next_timeout);
-                    return Ok(reply);
-                }
-                Err(err)
-                    if is_retryable_on_stale_pool(method) && is_connection_closed_err(&err) =>
-                {
-                    drop(socket);
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        let mut socket = TcpStream::connect_timeout(&addr, TIMEOUT)?;
-        let _ = socket.set_nodelay(true);
-        let (reply, next_timeout) = Self::exchange_stream_bytes(&mut socket, method, frame, None)?;
-        self.pool.checkin(addr, socket, next_timeout);
-        Ok(reply)
+    /// Sends `frame` from a blocking thread and returns the raw reply body.
+    pub(crate) fn call_frame_bytes(&self, target: u64, frame: Frame) -> io::Result<Vec<u8>> {
+        let timeout = client_timeout(frame.method);
+        self.exchange(target, frame, timeout)
     }
 
-    fn exchange_stream_bytes(
-        socket: &mut TcpStream,
-        method: u8,
-        frame: &[u8],
-        cached_timeout: Option<Duration>,
-    ) -> io::Result<(Vec<u8>, Option<Duration>)> {
-        if method == PRIMARY_WRITE {
-            let deadline = Instant::now() + PRIMARY_CLIENT_TIMEOUT;
-            let body = Self::exchange_bytes(DeadlineSocket { socket, deadline }, method, frame)?;
-            return Ok((body, None));
-        }
-        let target_timeout = if is_control_method(method) {
-            TIMEOUT
-        } else {
-            DATA_TIMEOUT
-        };
-        if cached_timeout != Some(target_timeout) {
-            socket.set_read_timeout(Some(target_timeout))?;
-            socket.set_write_timeout(Some(target_timeout))?;
-        }
-        let body = Self::exchange_bytes(socket, method, frame)?;
-        Ok((body, Some(target_timeout)))
-    }
-
-    fn exchange_bytes(
-        mut socket: impl Read + Write,
-        method: u8,
-        frame: &[u8],
-    ) -> io::Result<Vec<u8>> {
-        socket.write_all(frame)?;
-        let mut len = [0; 4];
-        socket.read_exact(&mut len)?;
-        let mut body = vec![0; checked_len(u32::from_be_bytes(len) as usize, reply_limit(method))?];
-        socket.read_exact(&mut body)?;
-        Ok(body)
-    }
-
-    pub async fn call_async<Q: Serialize, R: DeserializeOwned>(
+    #[cfg(test)]
+    pub(crate) async fn call_async<Q: Serialize, R: DeserializeOwned>(
         &self,
         target: u64,
         method: u8,
         request: &Q,
         timeout: Duration,
     ) -> io::Result<R> {
-        let (addr, frame) = self.encode(target, method, request)?;
-        tokio::time::timeout(timeout, async {
-            let mut socket = AsyncStream::connect(addr).await?;
-            let _ = socket.set_nodelay(true);
-            socket.write_all(&frame).await?;
-            let len = socket.read_u32().await?;
-            let mut body = vec![0; checked_len(len as usize, MAX_RAFT_BODY)?];
-            socket.read_exact(&mut body).await?;
-            decode_reply(&body)
-        })
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Raft RPC timed out"))?
+        let frame = self.encode_json(method, request)?;
+        self.call_frame_async(target, frame, timeout).await
+    }
+
+    /// Sends `frame` from async code and returns before `timeout`.
+    pub(crate) async fn call_frame_async<R: DeserializeOwned>(
+        &self,
+        target: u64,
+        frame: Frame,
+        timeout: Duration,
+    ) -> io::Result<R> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let Frame { method, body } = frame;
+        let body = Arc::new(body);
+        let mut retry = is_retryable(method);
+        loop {
+            let (tx, rx) = oneshot::channel();
+            let mut started = self.start(target, method, &body, Waiter::Async(tx))?;
+            let result = match tokio::time::timeout_at(deadline, rx).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) => Err(lost()),
+                Err(_) => return Err(timed_out()),
+            };
+            started.armed = false;
+            match result {
+                Err(err)
+                    if retry
+                        && is_connection_closed_err(&err)
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    retry = false;
+                }
+                result => return decode_reply(&result?),
+            }
+        }
+    }
+
+    fn exchange(&self, target: u64, frame: Frame, timeout: Duration) -> io::Result<Vec<u8>> {
+        let deadline = Instant::now() + timeout;
+        let Frame { method, body } = frame;
+        let body = Arc::new(body);
+        let mut retry = is_retryable(method);
+        loop {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let mut started = self.start(target, method, &body, Waiter::Sync(tx))?;
+            let result = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(result) => result,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Err(timed_out()),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(lost()),
+            };
+            started.armed = false;
+            match result {
+                Err(err)
+                    if retry && is_connection_closed_err(&err) && Instant::now() < deadline =>
+                {
+                    retry = false;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    /// Opens a stream on the live connection of the method's lane.
+    fn start(
+        &self,
+        target: u64,
+        method: u8,
+        body: &Arc<Vec<u8>>,
+        mut waiter: Waiter,
+    ) -> io::Result<Started> {
+        for _ in 0..2 {
+            let link = self.link(target, lane(method))?;
+            match link.open(method, Arc::clone(body), waiter) {
+                Ok(stream) => {
+                    return Ok(Started {
+                        link,
+                        stream,
+                        armed: true,
+                    })
+                }
+                // The connection closed meanwhile; the next lookup replaces it.
+                Err(returned) => waiter = returned,
+            }
+        }
+        Err(lost())
+    }
+
+    fn link(&self, target: u64, lane: Lane) -> io::Result<Arc<Link>> {
+        let addr = self.addr(target)?;
+        let mut state = self.mux.state.lock();
+        if let Some(link) = state.links.get(&(target, lane)) {
+            if link.shared.is_alive() {
+                return Ok(Arc::clone(link));
+            }
+        }
+        let handle = match &state.runtime {
+            Some(runtime) => runtime.handle().clone(),
+            None => {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(IO_THREADS)
+                    .thread_name("hourwing-peer-io")
+                    .enable_all()
+                    .build()?;
+                let handle = runtime.handle().clone();
+                state.runtime = Some(runtime);
+                handle
+            }
+        };
+        self.mux.opened.fetch_add(1, Ordering::Relaxed);
+        let link = Link::spawn(
+            &handle,
+            addr,
+            target,
+            Arc::clone(&self.tls.client),
+            self.mux.keepalive,
+        );
+        state.links.insert((target, lane), Arc::clone(&link));
+        Ok(link)
     }
 
     pub async fn serve<F, Fut>(self, listener: TcpListener, handle: F)
     where
         F: Fn(u64, u8, PeerBody) -> Fut + Clone + Send + Sync + 'static,
-        Fut: std::future::Future<Output = Result<Vec<u8>, String>> + Send + 'static,
+        Fut: Future<Output = Result<Vec<u8>, String>> + Send + 'static,
     {
+        self.serve_with(listener, handle, LIMITS).await
+    }
+
+    async fn serve_with<F, Fut>(self, listener: TcpListener, handle: F, limits: Limits)
+    where
+        F: Fn(u64, u8, PeerBody) -> Fut + Clone + Send + Sync + 'static,
+        Fut: Future<Output = Result<Vec<u8>, String>> + Send + 'static,
+    {
+        let handler: Handler =
+            Arc::new(move |sender, method, body| Box::pin(handle(sender, method, body)));
+        let server = Arc::new(Server::new(
+            handler,
+            self.peers.keys().copied().collect(),
+            limits,
+        ));
         let open_sockets = Arc::new(Semaphore::new(MAX_OPEN_SOCKETS));
-        let control_connections = Arc::new(Semaphore::new(CONTROL_CONNECTIONS));
-        let connections = Arc::new(Semaphore::new(DATA_CONNECTIONS));
         let handshakes = Arc::new(Semaphore::new(HANDSHAKES));
-        let writes = Arc::new(Semaphore::new(PRIMARY_CONNECTIONS));
-        let primary_bytes = Arc::new(Semaphore::new(PRIMARY_BODY_BYTES));
-        let primary_decoders = Arc::new(Semaphore::new(PRIMARY_DECODERS));
-        let replicas = Arc::new(Semaphore::new(REPLICA_CONCURRENCY));
-        let rebuilds = Arc::new(Semaphore::new(1));
-        let reads = Arc::new(Semaphore::new(READ_CONCURRENCY));
-        let read_waiters = Arc::new(Semaphore::new(READ_WAITERS));
         let mut tasks = tokio::task::JoinSet::new();
         loop {
             while tasks.try_join_next().is_some() {}
             let Ok(open_permit) = open_sockets.clone().acquire_owned().await else {
                 break;
             };
-            let Ok((mut socket, _)) = listener.accept().await else {
+            let Ok((socket, _)) = listener.accept().await else {
                 break;
             };
             // Shed excess unauthenticated handshakes after accept so idle TCP connections
-            // cannot stall `listener.accept()` for authenticated peers and Raft heartbeats.
+            // cannot stall `listener.accept()` for authenticated peers.
             let Ok(handshake) = handshakes.clone().try_acquire_owned() else {
                 drop(socket);
                 continue;
             };
             let _ = socket.set_nodelay(true);
-            let rpc = self.clone();
-            let handle = handle.clone();
-            let control_connections = control_connections.clone();
-            let connections = connections.clone();
-            let writes = writes.clone();
-            let primary_bytes = primary_bytes.clone();
-            let primary_decoders = primary_decoders.clone();
-            let replicas = replicas.clone();
-            let rebuilds = rebuilds.clone();
-            let reads = reads.clone();
-            let read_waiters = read_waiters.clone();
+            let acceptor = self.tls.acceptor.clone();
+            let server = Arc::clone(&server);
             tasks.spawn(async move {
                 let _open_permit = open_permit;
-                let mut first_handshake = Some(handshake);
-                loop {
-                    let wait = if first_handshake.is_some() {
-                        HANDSHAKE_TIMEOUT
-                    } else {
-                        IDLE_TIMEOUT
-                    };
-                    let mut prefix = [0u8; REQUEST_PREFIX_LEN];
-                    let read_prefix =
-                        tokio::time::timeout(wait, socket.read_exact(&mut prefix)).await;
-                    if !matches!(read_prefix, Ok(Ok(_))) {
-                        return;
-                    }
-                    let accepted = tokio::time::Instant::now();
-                    let control_by = accepted + TIMEOUT;
-                    let data_by = accepted + DATA_TIMEOUT;
-                    let keep_alive = if &prefix[..8] == MAGIC {
-                        false
-                    } else if &prefix[..8] == MAGIC_KEEPALIVE {
-                        true
-                    } else {
-                        return;
-                    };
-                    let mismatch = rpc
-                        .secret
-                        .iter()
-                        .zip(&prefix[8..40])
-                        .fold(0u8, |diff, (a, b)| diff | (a ^ b));
-                    if mismatch != 0 {
-                        return;
-                    }
-                    let Ok(sender_bytes) = prefix[40..48].try_into() else {
-                        return;
-                    };
-                    let Ok(target_bytes) = prefix[48..56].try_into() else {
-                        return;
-                    };
-                    let sender = u64::from_be_bytes(sender_bytes);
-                    let target = u64::from_be_bytes(target_bytes);
-                    let method = prefix[56];
-                    if !is_known_method(method) {
-                        return;
-                    }
-                    let sender_allowed = if sender == GATEWAY_SENDER_ID {
-                        is_gateway_method(method)
-                    } else {
-                        rpc.peers.contains_key(&sender)
-                    };
-                    if target != rpc.id || !sender_allowed {
-                        return;
-                    }
-
-                    let ok = if method == PRIMARY_WRITE {
-                        let Ok(_permit) = writes.clone().try_acquire_owned() else {
-                            return;
-                        };
-                        first_handshake.take();
-                        let body = tokio::time::timeout_at(data_by, async {
-                            let len = checked_len(socket.read_u32().await? as usize, MAX_BODY)?;
-                            let credit = primary_bytes
-                                .clone()
-                                .acquire_many_owned(len as u32)
-                                .await
-                                .map_err(io::Error::other)?;
-                            let mut bytes = vec![0; len];
-                            socket.read_exact(&mut bytes).await?;
-                            let decoder = primary_decoders
-                                .clone()
-                                .acquire_owned()
-                                .await
-                                .map_err(io::Error::other)?;
-                            Ok::<_, io::Error>(PeerBody {
-                                bytes,
-                                _credits: Some((credit, decoder)),
-                            })
-                        })
-                        .await;
-                        let Ok(Ok(body)) = body else {
-                            return;
-                        };
-                        let outcome =
-                            tokio::time::timeout_at(accepted + PRIMARY_SERVER_TIMEOUT, async {
-                                // On HWPEER01, EOF can mean a valid write-half-close.
-                                // On HWPEER02 keep-alive streams, any EOF or extra byte cancels.
-                                let mut unexpected = [0; 1];
-                                let result = tokio::select! {
-                                    _ = async {
-                                        let read = socket.read(&mut unexpected).await;
-                                        if !keep_alive && matches!(read, Ok(0)) {
-                                            std::future::pending::<()>().await;
-                                        }
-                                    } => return Err(io::Error::new(
-                                        io::ErrorKind::ConnectionAborted,
-                                        "peer cancelled primary write",
-                                    )),
-                                    result = handle(sender, method, body) => result,
-                                };
-                                send_reply(&mut socket, method, result).await
-                            })
-                            .await;
-                        matches!(outcome, Ok(Ok(())))
-                    } else if is_control_method(method) {
-                        let outcome = tokio::time::timeout_at(control_by, async {
-                            let _permit = control_connections
-                                .clone()
-                                .acquire_owned()
-                                .await
-                                .map_err(io::Error::other)?;
-                            first_handshake.take();
-                            let len = socket.read_u32().await?;
-                            let mut bytes = vec![0; checked_len(len as usize, body_limit(method))?];
-                            socket.read_exact(&mut bytes).await?;
-                            let body = PeerBody {
-                                bytes,
-                                _credits: None,
-                            };
-                            let result = handle(sender, method, body).await;
-                            send_reply(&mut socket, method, result).await
-                        })
-                        .await;
-                        matches!(outcome, Ok(Ok(())))
-                    } else {
-                        let outcome = tokio::time::timeout_at(data_by, async {
-                            let _permit = connections
-                                .clone()
-                                .acquire_owned()
-                                .await
-                                .map_err(io::Error::other)?;
-                            first_handshake.take();
-                            let data_permit = match method {
-                                REBUILD_CHUNK => Some(
-                                    rebuilds
-                                        .clone()
-                                        .try_acquire_owned()
-                                        .map_err(io::Error::other)?,
-                                ),
-                                REPLICATE => Some(
-                                    replicas
-                                        .clone()
-                                        .try_acquire_owned()
-                                        .map_err(io::Error::other)?,
-                                ),
-                                READ | READ_PARTIAL_RATE => {
-                                    Some(match reads.clone().try_acquire_owned() {
-                                        Ok(permit) => permit,
-                                        Err(TryAcquireError::NoPermits) => {
-                                            // Allow one extra socket to wait before reading its body.
-                                            let _waiting = read_waiters
-                                                .clone()
-                                                .try_acquire_owned()
-                                                .map_err(io::Error::other)?;
-                                            reads
-                                                .clone()
-                                                .acquire_owned()
-                                                .await
-                                                .map_err(io::Error::other)?
-                                        }
-                                        Err(err) => return Err(io::Error::other(err)),
-                                    })
-                                }
-                                _ => None,
-                            };
-                            let len = socket.read_u32().await?;
-                            let mut bytes = vec![0; checked_len(len as usize, body_limit(method))?];
-                            socket.read_exact(&mut bytes).await?;
-                            let body = PeerBody {
-                                bytes,
-                                _credits: None,
-                            };
-                            let (result, _data_permit) = if matches!(
-                                method,
-                                REPLICATE | READ | READ_PARTIAL_RATE | REBUILD_CHUNK
-                            ) {
-                                // A socket timeout must not release the slot while blocking work runs.
-                                let handle = handle.clone();
-                                tokio::spawn(async move {
-                                    (handle(sender, method, body).await, data_permit)
-                                })
-                                .await
-                                .map_err(io::Error::other)?
-                            } else {
-                                (handle(sender, method, body).await, data_permit)
-                            };
-                            send_reply(&mut socket, method, result).await
-                        })
-                        .await;
-                        matches!(outcome, Ok(Ok(())))
-                    };
-
-                    if !keep_alive || !ok {
-                        return;
-                    }
-                }
+                let Some((tls, sender)) = accept_peer(acceptor, socket, &server.nodes).await else {
+                    return;
+                };
+                drop(handshake);
+                let _ = server.connection(tls, sender).await;
             });
         }
     }
 }
 
-async fn send_reply(
-    socket: &mut AsyncStream,
-    method: u8,
-    result: Result<Vec<u8>, String>,
-) -> io::Result<()> {
-    let reply = match result {
-        Ok(bytes) if bytes.len() <= reply_limit(method) => bytes,
-        Ok(_) => reply::<()>(Err("peer response exceeds frame limit".into()))?,
-        Err(err) => reply::<()>(Err(err))?,
-    };
-    socket.write_u32(reply.len() as u32).await?;
-    socket.write_all(&reply).await
+#[cfg(test)]
+impl PeerRpc {
+    fn with_keepalive(mut self, interval: Duration, timeout: Duration) -> Self {
+        self.mux = Arc::new(Mux::new(Keepalive { interval, timeout }));
+        self
+    }
+
+    fn links_opened(&self) -> u64 {
+        self.mux.opened.load(Ordering::Relaxed)
+    }
 }
 
-struct DeadlineSocket<'a> {
-    socket: &'a mut TcpStream,
-    deadline: Instant,
+/// A stream a caller waits on; dropping it before the reply cancels the stream.
+struct Started {
+    link: Arc<Link>,
+    stream: u32,
+    armed: bool,
 }
 
-impl DeadlineSocket<'_> {
-    fn remaining(&self) -> io::Result<Duration> {
-        let time = self.deadline.saturating_duration_since(Instant::now());
-        if time.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "primary RPC timed out",
-            ));
+impl Drop for Started {
+    fn drop(&mut self) {
+        if self.armed {
+            self.link.cancel(self.stream);
         }
-        Ok(time)
     }
 }
 
-impl Read for DeadlineSocket<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.socket.set_read_timeout(Some(self.remaining()?))?;
-        self.socket.read(buf)
+enum Waiter {
+    Sync(std::sync::mpsc::SyncSender<io::Result<Vec<u8>>>),
+    Async(oneshot::Sender<io::Result<Vec<u8>>>),
+}
+
+impl Waiter {
+    fn finish(self, result: io::Result<Vec<u8>>) {
+        match self {
+            Self::Sync(tx) => {
+                let _ = tx.try_send(result);
+            }
+            Self::Async(tx) => {
+                let _ = tx.send(result);
+            }
+        }
     }
 }
 
-impl Write for DeadlineSocket<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.socket.set_write_timeout(Some(self.remaining()?))?;
-        self.socket.write(buf)
+struct Pending {
+    method: u8,
+    waiter: Waiter,
+}
+
+/// One client connection to a peer, multiplexing the streams of one lane.
+struct Link {
+    shared: Arc<LinkShared>,
+    out: mpsc::UnboundedSender<Out>,
+}
+
+struct LinkShared {
+    state: Mutex<LinkState>,
+    next_stream: AtomicU32,
+    born: Instant,
+    last_frame_ms: AtomicU64,
+}
+
+struct LinkState {
+    alive: bool,
+    pending: HashMap<u32, Pending>,
+}
+
+impl Link {
+    fn spawn(
+        runtime: &tokio::runtime::Handle,
+        addr: SocketAddr,
+        target: u64,
+        config: Arc<rustls::ClientConfig>,
+        keepalive: Keepalive,
+    ) -> Arc<Self> {
+        let (out, rx) = mpsc::unbounded_channel();
+        let shared = Arc::new(LinkShared {
+            state: Mutex::new(LinkState {
+                alive: true,
+                pending: HashMap::new(),
+            }),
+            next_stream: AtomicU32::new(1),
+            born: Instant::now(),
+            last_frame_ms: AtomicU64::new(0),
+        });
+        runtime.spawn(run_link(
+            addr,
+            target,
+            config,
+            keepalive,
+            Arc::clone(&shared),
+            out.clone(),
+            rx,
+        ));
+        Arc::new(Self { shared, out })
     }
 
-    fn flush(&mut self) -> io::Result<()> {
-        self.socket.flush()
+    /// Registers a stream and queues its request; hands the waiter back once the link closed.
+    fn open(&self, method: u8, body: Arc<Vec<u8>>, waiter: Waiter) -> Result<u32, Waiter> {
+        let stream = {
+            let mut state = self.shared.state.lock();
+            if !state.alive {
+                return Err(waiter);
+            }
+            let mut stream = self.shared.next_stream.fetch_add(1, Ordering::Relaxed);
+            while stream == 0 || state.pending.contains_key(&stream) {
+                stream = self.shared.next_stream.fetch_add(1, Ordering::Relaxed);
+            }
+            state.pending.insert(stream, Pending { method, waiter });
+            stream
+        };
+        let _ = self.out.send(Out::Message {
+            stream,
+            method: Some(method),
+            body,
+            grant: needs_grant(method),
+        });
+        Ok(stream)
+    }
+
+    fn cancel(&self, stream: u32) {
+        if self.shared.take(stream).is_some() {
+            let _ = self.out.send(Out::Abandon {
+                stream,
+                always: true,
+            });
+        }
+    }
+}
+
+impl LinkShared {
+    fn is_alive(&self) -> bool {
+        self.state.lock().alive
+    }
+
+    fn touch(&self) {
+        let now = self.born.elapsed().as_millis() as u64;
+        self.last_frame_ms.store(now, Ordering::Relaxed);
+    }
+
+    fn quiet(&self) -> Duration {
+        let last = Duration::from_millis(self.last_frame_ms.load(Ordering::Relaxed));
+        self.born.elapsed().saturating_sub(last)
+    }
+
+    fn method(&self, stream: u32) -> Option<u8> {
+        self.state.lock().pending.get(&stream).map(|p| p.method)
+    }
+
+    fn take(&self, stream: u32) -> Option<Pending> {
+        self.state.lock().pending.remove(&stream)
+    }
+
+    fn fail(&self, error: &io::Error) {
+        let pending = {
+            let mut state = self.state.lock();
+            state.alive = false;
+            std::mem::take(&mut state.pending)
+        };
+        for pending in pending.into_values() {
+            let error = io::Error::new(error.kind(), format!("peer connection lost: {error}"));
+            pending.waiter.finish(Err(error));
+        }
+    }
+}
+
+type ClientTls = tokio_rustls::client::TlsStream<BufReader<TcpStream>>;
+type ServerTls = tokio_rustls::server::TlsStream<BufReader<TcpStream>>;
+
+async fn run_link(
+    addr: SocketAddr,
+    target: u64,
+    config: Arc<rustls::ClientConfig>,
+    keepalive: Keepalive,
+    shared: Arc<LinkShared>,
+    out: mpsc::UnboundedSender<Out>,
+    rx: mpsc::UnboundedReceiver<Out>,
+) {
+    let error = match drive_link(addr, target, config, keepalive, &shared, out, rx).await {
+        Ok(()) => io::Error::new(io::ErrorKind::ConnectionAborted, "peer connection closed"),
+        Err(error) => error,
+    };
+    shared.fail(&error);
+}
+
+async fn drive_link(
+    addr: SocketAddr,
+    target: u64,
+    config: Arc<rustls::ClientConfig>,
+    keepalive: Keepalive,
+    shared: &Arc<LinkShared>,
+    out: mpsc::UnboundedSender<Out>,
+    rx: mpsc::UnboundedReceiver<Out>,
+) -> io::Result<()> {
+    let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, connect_peer(addr, target, config))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "peer connection timed out"))??;
+    shared.touch();
+    let (rd, wr) = tokio::io::split(tls);
+    let mut reader = AbortOnDrop(tokio::spawn(read_replies(
+        rd,
+        Arc::clone(shared),
+        out.clone(),
+    )));
+    let mut writer = AbortOnDrop(tokio::spawn(write_frames(wr, rx)));
+    let mut tick = tokio::time::interval(keepalive.interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            joined = &mut reader.0 => break joined.map_err(io::Error::other).and_then(|r| r),
+            joined = &mut writer.0 => break joined.map_err(io::Error::other).and_then(|r| r),
+            _ = tick.tick() => {
+                if shared.quiet() >= keepalive.timeout {
+                    break Err(io::Error::new(io::ErrorKind::TimedOut, "peer stopped answering"));
+                }
+                let _ = out.send(Out::Signal { stream: 0, kind: KIND_PING });
+            }
+        }
+    }
+}
+
+/// Aborts a connection task when its owner ends, so the socket always closes with it.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn connect_peer(
+    addr: SocketAddr,
+    target: u64,
+    config: Arc<rustls::ClientConfig>,
+) -> io::Result<ClientTls> {
+    let socket = TcpStream::connect(addr).await?;
+    let _ = socket.set_nodelay(true);
+    // Batch small TLS record reads from the kernel.
+    let socket = BufReader::with_capacity(64 << 10, socket);
+    let mut tls = tokio_rustls::TlsConnector::from(config)
+        .connect(PeerIdentity::Node(target).server_name()?, socket)
+        .await?;
+    tls.write_all(PREFACE).await?;
+    tls.flush().await?;
+    Ok(tls)
+}
+
+async fn read_replies<R: AsyncRead + Unpin>(
+    mut rd: R,
+    shared: Arc<LinkShared>,
+    out: mpsc::UnboundedSender<Out>,
+) -> io::Result<()> {
+    let mut incoming: HashMap<u32, Inbound> = HashMap::new();
+    loop {
+        let (stream, kind, len) = read_header(&mut rd).await?;
+        shared.touch();
+        match kind {
+            KIND_REPLY => {
+                if len < REPLY_PREFIX_LEN || incoming.contains_key(&stream) {
+                    return Err(invalid("invalid peer reply frame"));
+                }
+                let total = rd.read_u32().await? as usize;
+                let chunk = len - REPLY_PREFIX_LEN;
+                let method = shared.method(stream);
+                if total == 0 || total > method.map_or(MAX_BODY, reply_limit) || chunk > total {
+                    return Err(invalid("invalid peer reply length"));
+                }
+                // A reply for a stream its caller gave up on is read and dropped.
+                let mut inbound = match method {
+                    Some(_) => Inbound::Body {
+                        total,
+                        body: Vec::new(),
+                    },
+                    None => Inbound::Discard { remaining: total },
+                };
+                if inbound.receive(&mut rd, chunk).await? {
+                    complete_reply(&shared, &out, stream, inbound);
+                } else {
+                    incoming.insert(stream, inbound);
+                }
+            }
+            KIND_DATA => {
+                let inbound = incoming
+                    .get_mut(&stream)
+                    .ok_or_else(|| invalid("peer data for an unknown stream"))?;
+                if inbound.receive(&mut rd, len).await? {
+                    if let Some(inbound) = incoming.remove(&stream) {
+                        complete_reply(&shared, &out, stream, inbound);
+                    }
+                }
+            }
+            KIND_GRANT if len == 0 => {
+                let _ = out.send(Out::Granted(stream));
+            }
+            KIND_PONG if len == 0 => {}
+            _ => return Err(invalid("unexpected peer frame")),
+        }
+    }
+}
+
+fn complete_reply(
+    shared: &LinkShared,
+    out: &mpsc::UnboundedSender<Out>,
+    stream: u32,
+    inbound: Inbound,
+) {
+    if let (Inbound::Body { body, .. }, Some(pending)) = (inbound, shared.take(stream)) {
+        pending.waiter.finish(Ok(body));
+    }
+    // A server may answer before it read the whole request, e.g. when it is busy.
+    let _ = out.send(Out::Abandon {
+        stream,
+        always: false,
+    });
+}
+
+/// The body of a stream being received, or the bytes of one that is dropped.
+enum Inbound {
+    Body { total: usize, body: Vec<u8> },
+    Discard { remaining: usize },
+}
+
+impl Inbound {
+    /// Reads `n` more body bytes and reports whether the body is complete.
+    async fn receive<R: AsyncRead + Unpin>(&mut self, rd: &mut R, n: usize) -> io::Result<bool> {
+        match self {
+            Self::Body { total, body } => {
+                if n > *total - body.len() {
+                    return Err(invalid("peer frame exceeds its body length"));
+                }
+                if n == 0 {
+                    return Ok(body.len() == *total);
+                }
+                if body.capacity() == 0 {
+                    body.reserve_exact(*total);
+                }
+                let start = body.len();
+                body.resize(start + n, 0);
+                rd.read_exact(&mut body[start..]).await?;
+                Ok(body.len() == *total)
+            }
+            Self::Discard { remaining } => {
+                if n > *remaining {
+                    return Err(invalid("peer frame exceeds its body length"));
+                }
+                skip(rd, n).await?;
+                *remaining -= n;
+                Ok(*remaining == 0)
+            }
+        }
+    }
+}
+
+async fn skip<R: AsyncRead + Unpin>(rd: &mut R, mut n: usize) -> io::Result<()> {
+    let mut scratch = [0u8; 8 << 10];
+    while n > 0 {
+        let step = n.min(scratch.len());
+        rd.read_exact(&mut scratch[..step]).await?;
+        n -= step;
+    }
+    Ok(())
+}
+
+async fn read_header<R: AsyncRead + Unpin>(rd: &mut R) -> io::Result<(u32, u8, usize)> {
+    let mut head = [0u8; FRAME_HEADER_LEN];
+    rd.read_exact(&mut head).await?;
+    let stream = u32::from_be_bytes([head[0], head[1], head[2], head[3]]);
+    let len = u32::from_be_bytes([head[5], head[6], head[7], head[8]]) as usize;
+    if len > MAX_FRAME {
+        return Err(invalid("oversized peer frame"));
+    }
+    Ok((stream, head[4], len))
+}
+
+/// Work for the writer of one connection.
+enum Out {
+    /// A request (with its method) or a reply body.
+    Message {
+        stream: u32,
+        method: Option<u8>,
+        body: Arc<Vec<u8>>,
+        grant: bool,
+    },
+    /// An empty control frame.
+    Signal { stream: u32, kind: u8 },
+    /// The server reserved memory for the parked body of `stream`.
+    Granted(u32),
+    /// `stream` ended: drop what is left of its request, telling the server when it already saw
+    /// the stream and either part of the body is unsent or `always` is set.
+    Abandon { stream: u32, always: bool },
+}
+
+struct Outgoing {
+    stream: u32,
+    method: Option<u8>,
+    body: Arc<Vec<u8>>,
+    offset: usize,
+    head_sent: bool,
+    grant: bool,
+}
+
+/// Messages waiting to be written, interleaved chunk by chunk.
+#[derive(Default)]
+struct Outbox {
+    signals: VecDeque<(u32, u8)>,
+    active: VecDeque<Outgoing>,
+    parked: HashMap<u32, Outgoing>,
+}
+
+impl Outbox {
+    fn push(&mut self, out: Out) {
+        match out {
+            Out::Message {
+                stream,
+                method,
+                body,
+                grant,
+            } => self.active.push_back(Outgoing {
+                stream,
+                method,
+                body,
+                offset: 0,
+                head_sent: false,
+                grant,
+            }),
+            Out::Signal { stream, kind } => self.signals.push_back((stream, kind)),
+            Out::Granted(stream) => {
+                if let Some(mut message) = self.parked.remove(&stream) {
+                    message.grant = false;
+                    self.active.push_back(message);
+                }
+            }
+            Out::Abandon { stream, always } => {
+                // `Some(seen)` while part of the request is still queued: the server needs a
+                // cancel only when it has seen the stream. A request sent whole is `None`.
+                let seen = if self.parked.remove(&stream).is_some() {
+                    Some(true)
+                } else {
+                    self.active
+                        .iter()
+                        .position(|m| m.stream == stream)
+                        .and_then(|i| self.active.remove(i))
+                        .map(|m| m.head_sent)
+                };
+                if seen.unwrap_or(always) {
+                    self.signals.push_back((stream, KIND_CANCEL));
+                }
+            }
+        }
+    }
+
+    /// Appends control frames, then one chunk per message in turn until `batch` is full.
+    fn fill(&mut self, batch: &mut Vec<u8>) {
+        while let Some((stream, kind)) = self.signals.pop_front() {
+            put_frame(batch, stream, kind, &[], &[]);
+        }
+        while batch.len() < BATCH {
+            let Some(mut message) = self.active.pop_front() else {
+                break;
+            };
+            let end = message.body.len().min(message.offset + CHUNK);
+            let chunk = &message.body[message.offset..end];
+            if message.head_sent {
+                put_frame(batch, message.stream, KIND_DATA, &[], chunk);
+            } else {
+                let total = (message.body.len() as u32).to_be_bytes();
+                match message.method {
+                    Some(method) if message.grant => {
+                        let prefix = [method, total[0], total[1], total[2], total[3]];
+                        put_frame(batch, message.stream, KIND_REQUEST, &prefix, &[]);
+                        message.head_sent = true;
+                        self.parked.insert(message.stream, message);
+                        continue;
+                    }
+                    Some(method) => {
+                        let prefix = [method, total[0], total[1], total[2], total[3]];
+                        put_frame(batch, message.stream, KIND_REQUEST, &prefix, chunk);
+                    }
+                    None => put_frame(batch, message.stream, KIND_REPLY, &total, chunk),
+                }
+                message.head_sent = true;
+            }
+            message.offset = end;
+            if message.offset < message.body.len() {
+                self.active.push_back(message);
+            }
+        }
+    }
+}
+
+fn put_frame(batch: &mut Vec<u8>, stream: u32, kind: u8, prefix: &[u8], payload: &[u8]) {
+    batch.extend_from_slice(&stream.to_be_bytes());
+    batch.push(kind);
+    batch.extend_from_slice(&((prefix.len() + payload.len()) as u32).to_be_bytes());
+    batch.extend_from_slice(prefix);
+    batch.extend_from_slice(payload);
+}
+
+async fn write_frames<W: AsyncWrite + Unpin>(
+    mut wr: W,
+    mut rx: mpsc::UnboundedReceiver<Out>,
+) -> io::Result<()> {
+    let mut outbox = Outbox::default();
+    let mut batch = Vec::with_capacity(BATCH + FRAME_HEADER_LEN + MAX_FRAME);
+    let mut unflushed = false;
+    loop {
+        while let Ok(out) = rx.try_recv() {
+            outbox.push(out);
+        }
+        outbox.fill(&mut batch);
+        if !batch.is_empty() {
+            wr.write_all(&batch).await?;
+            batch.clear();
+            unflushed = true;
+            continue;
+        }
+        if unflushed {
+            wr.flush().await?;
+            unflushed = false;
+            continue;
+        }
+        match rx.recv().await {
+            Some(out) => outbox.push(out),
+            None => return Ok(()),
+        }
+    }
+}
+
+type Reply = Result<Vec<u8>, String>;
+type Handler =
+    Arc<dyn Fn(u64, u8, PeerBody) -> Pin<Box<dyn Future<Output = Reply> + Send>> + Send + Sync>;
+
+/// State one server shares between its connections.
+struct Server {
+    handle: Handler,
+    nodes: Arc<[u64]>,
+    streams_per_connection: usize,
+    idle: Duration,
+    control: Arc<Semaphore>,
+    data: Arc<Semaphore>,
+    primary: Arc<Semaphore>,
+    primary_bytes: Arc<Semaphore>,
+    decoders: Arc<Semaphore>,
+    replicas: Arc<Semaphore>,
+    rebuilds: Arc<Semaphore>,
+    reads: Arc<Semaphore>,
+    read_waiters: Arc<Semaphore>,
+    raft_bytes: Arc<Semaphore>,
+    control_bytes: Arc<Semaphore>,
+    data_bytes: Arc<Semaphore>,
+}
+
+/// What a stream holds from admission until it ends.
+enum Gate {
+    None,
+    Permit(OwnedSemaphorePermit),
+    /// A read waiting for a read permit.
+    Waiter(OwnedSemaphorePermit),
+}
+
+/// One accepted connection: its writer and the streams whose handlers run.
+struct Conn {
+    out: mpsc::UnboundedSender<Out>,
+    /// Dropping a sender cancels its stream: a primary write aborts, others lose their reply.
+    running: Mutex<HashMap<u32, oneshot::Sender<()>>>,
+}
+
+impl Conn {
+    fn reply(&self, stream: u32, method: u8, result: Reply) {
+        let body = match result {
+            Ok(bytes) if bytes.is_empty() => error_reply("empty peer response".into()),
+            Ok(bytes) if bytes.len() <= reply_limit(method) => bytes,
+            Ok(_) => error_reply("peer response exceeds frame limit".into()),
+            Err(error) => error_reply(error),
+        };
+        let _ = self.out.send(Out::Message {
+            stream,
+            method: None,
+            body: Arc::new(body),
+            grant: false,
+        });
+    }
+
+    /// Answers a stream that its client has not cancelled.
+    fn finish(&self, stream: u32, method: u8, outcome: Option<Reply>) {
+        let live = self.running.lock().remove(&stream).is_some();
+        if let (true, Some(result)) = (live, outcome) {
+            self.reply(stream, method, result);
+        }
+    }
+}
+
+fn error_reply(message: String) -> Vec<u8> {
+    reply::<()>(Err(message)).unwrap_or_else(|_| br#"{"Err":"peer error"}"#.to_vec())
+}
+
+/// A request body being received by the reader of a connection.
+struct Receiving {
+    inbound: Inbound,
+    deliver: Option<oneshot::Sender<Vec<u8>>>,
+    granted: Option<Arc<AtomicBool>>,
+}
+
+impl Receiving {
+    fn complete(self) {
+        if let (Inbound::Body { body, .. }, Some(deliver)) = (self.inbound, self.deliver) {
+            let _ = deliver.send(body);
+        }
+    }
+}
+
+async fn accept_peer(
+    acceptor: tokio_rustls::TlsAcceptor,
+    socket: TcpStream,
+    nodes: &[u64],
+) -> Option<(ServerTls, u64)> {
+    let accept = async {
+        // Batch small TLS record reads from the kernel.
+        let socket = BufReader::with_capacity(64 << 10, socket);
+        let mut tls = acceptor.accept(socket).await.ok()?;
+        let sender = {
+            let leaf = tls.get_ref().1.peer_certificates().and_then(<[_]>::first)?;
+            match peer_tls::identify(leaf, nodes)? {
+                PeerIdentity::Node(id) => id,
+                PeerIdentity::Gateway => GATEWAY_SENDER_ID,
+            }
+        };
+        let mut preface = [0u8; PREFACE.len()];
+        tls.read_exact(&mut preface).await.ok()?;
+        (&preface == PREFACE).then_some((tls, sender))
+    };
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, accept)
+        .await
+        .ok()
+        .flatten()
+}
+
+impl Server {
+    fn new(handle: Handler, nodes: Arc<[u64]>, limits: Limits) -> Self {
+        let semaphore = |permits| Arc::new(Semaphore::new(permits));
+        Self {
+            handle,
+            nodes,
+            streams_per_connection: limits.streams_per_connection,
+            idle: limits.idle,
+            control: semaphore(limits.control),
+            data: semaphore(limits.data),
+            primary: semaphore(limits.primary_streams),
+            primary_bytes: semaphore(limits.primary_bytes),
+            decoders: semaphore(limits.decoders),
+            replicas: semaphore(limits.replicas),
+            rebuilds: semaphore(1),
+            reads: semaphore(limits.reads),
+            read_waiters: semaphore(limits.read_waiters),
+            raft_bytes: semaphore(limits.raft_bytes),
+            control_bytes: semaphore(limits.control_bytes),
+            data_bytes: semaphore(limits.data_bytes),
+        }
+    }
+
+    async fn connection(self: Arc<Self>, tls: ServerTls, sender: u64) -> io::Result<()> {
+        let (rd, wr) = tokio::io::split(tls);
+        let (out, rx) = mpsc::unbounded_channel();
+        let conn = Arc::new(Conn {
+            out,
+            running: Mutex::new(HashMap::new()),
+        });
+        let mut writer = AbortOnDrop(tokio::spawn(write_frames(wr, rx)));
+        let result = tokio::select! {
+            result = Arc::clone(&self).read_requests(rd, sender, Arc::clone(&conn)) => result,
+            joined = &mut writer.0 => joined.map_err(io::Error::other).and_then(|r| r),
+        };
+        // Cancels every primary write of the connection; other replies have nowhere to go.
+        conn.running.lock().clear();
+        result
+    }
+
+    async fn read_requests<R: AsyncRead + Unpin>(
+        self: Arc<Self>,
+        mut rd: R,
+        sender: u64,
+        conn: Arc<Conn>,
+    ) -> io::Result<()> {
+        let mut receiving: HashMap<u32, Receiving> = HashMap::new();
+        loop {
+            // A whole frame must arrive in time, so a stalled peer cannot hold the reader.
+            let frame = self.read_frame(&mut rd, sender, &conn, &mut receiving);
+            tokio::time::timeout(self.idle, frame)
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "idle peer connection"))??;
+        }
+    }
+
+    async fn read_frame<R: AsyncRead + Unpin>(
+        self: &Arc<Self>,
+        rd: &mut R,
+        sender: u64,
+        conn: &Arc<Conn>,
+        receiving: &mut HashMap<u32, Receiving>,
+    ) -> io::Result<()> {
+        let (stream, kind, len) = read_header(rd).await?;
+        match kind {
+            KIND_REQUEST => {
+                if len < REQUEST_PREFIX_LEN {
+                    return Err(invalid("short peer request frame"));
+                }
+                let mut prefix = [0u8; REQUEST_PREFIX_LEN];
+                rd.read_exact(&mut prefix).await?;
+                let method = prefix[0];
+                let total = u32::from_be_bytes([prefix[1], prefix[2], prefix[3], prefix[4]]);
+                let total = total as usize;
+                let chunk = len - REQUEST_PREFIX_LEN;
+                let reused =
+                    receiving.contains_key(&stream) || conn.running.lock().contains_key(&stream);
+                if total == 0 || total > body_limit(method) || chunk > total || reused {
+                    return Err(invalid("invalid peer request frame"));
+                }
+                if needs_grant(method) && chunk > 0 {
+                    return Err(invalid("peer sent a body before its grant"));
+                }
+                let accepted = tokio::time::Instant::now();
+                let Some(mut entry) = self.admit(conn, stream, sender, method, total, accepted)
+                else {
+                    return Ok(());
+                };
+                if entry.inbound.receive(rd, chunk).await? {
+                    entry.complete();
+                } else {
+                    receiving.insert(stream, entry);
+                }
+            }
+            KIND_DATA => {
+                // The stream was cancelled or answered early: drop the rest of its body.
+                let Some(entry) = receiving.get_mut(&stream) else {
+                    return skip(rd, len).await;
+                };
+                if entry
+                    .granted
+                    .as_ref()
+                    .is_some_and(|granted| !granted.load(Ordering::Acquire))
+                {
+                    return Err(invalid("peer sent a body before its grant"));
+                }
+                if entry.inbound.receive(rd, len).await? {
+                    if let Some(entry) = receiving.remove(&stream) {
+                        entry.complete();
+                    }
+                }
+            }
+            KIND_CANCEL if len == 0 => {
+                receiving.remove(&stream);
+                conn.running.lock().remove(&stream);
+            }
+            KIND_PING if len == 0 => {
+                let _ = conn.out.send(Out::Signal {
+                    stream,
+                    kind: KIND_PONG,
+                });
+            }
+            _ => return Err(invalid("unexpected peer frame")),
+        }
+        Ok(())
+    }
+
+    /// Admits a stream without waiting, or answers it with an error. A rejected primary write
+    /// never sends its body; the body of another rejected stream is read and dropped.
+    fn admit(
+        self: &Arc<Self>,
+        conn: &Arc<Conn>,
+        stream: u32,
+        sender: u64,
+        method: u8,
+        total: usize,
+        accepted: tokio::time::Instant,
+    ) -> Option<Receiving> {
+        let (gate, credit) = match self.gate(conn, sender, method, total) {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                conn.reply(stream, method, Err(error));
+                return (!needs_grant(method)).then_some(Receiving {
+                    inbound: Inbound::Discard { remaining: total },
+                    deliver: None,
+                    granted: None,
+                });
+            }
+        };
+        let (deliver, body) = oneshot::channel();
+        let granted = needs_grant(method).then(|| Arc::new(AtomicBool::new(false)));
+        let (cancel, cancelled) = oneshot::channel();
+        conn.running.lock().insert(stream, cancel);
+        let task = StreamTask {
+            server: Arc::clone(self),
+            conn: Arc::clone(conn),
+            stream,
+            sender,
+            method,
+            total,
+            accepted,
+            gate,
+            credit,
+            body,
+            granted: granted.clone(),
+            cancelled,
+        };
+        tokio::spawn(task.run());
+        Some(Receiving {
+            inbound: Inbound::Body {
+                total,
+                body: Vec::new(),
+            },
+            deliver: Some(deliver),
+            granted,
+        })
+    }
+
+    fn gate(
+        &self,
+        conn: &Conn,
+        sender: u64,
+        method: u8,
+        total: usize,
+    ) -> Result<(Gate, Option<OwnedSemaphorePermit>), String> {
+        if !is_known_method(method) {
+            return Err("unknown peer RPC method".into());
+        }
+        if sender == GATEWAY_SENDER_ID && !is_gateway_method(method) {
+            return Err("peer RPC method is not allowed for gateways".into());
+        }
+        if conn.running.lock().len() >= self.streams_per_connection {
+            return Err(BUSY.into());
+        }
+        let try_permit = |semaphore: &Arc<Semaphore>| {
+            Arc::clone(semaphore)
+                .try_acquire_owned()
+                .map_err(|_| BUSY.to_string())
+        };
+        // Every buffered body holds memory from the budget of its lane until it is dropped, so
+        // gateways and data traffic cannot exhaust the memory Raft needs. A primary write
+        // reserves its memory later, before its body is sent.
+        let budget = if needs_grant(method) {
+            None
+        } else if is_raft_method(method) {
+            Some(&self.raft_bytes)
+        } else if is_control_method(method) {
+            Some(&self.control_bytes)
+        } else {
+            Some(&self.data_bytes)
+        };
+        let credit = match budget {
+            Some(budget) => {
+                let bytes = u32::try_from(total).map_err(|_| BUSY.to_string())?;
+                let permit = Arc::clone(budget).try_acquire_many_owned(bytes);
+                Some(permit.map_err(|_| BUSY.to_string())?)
+            }
+            None => None,
+        };
+        let gate = match method {
+            PRIMARY_WRITE => Gate::Permit(try_permit(&self.primary)?),
+            REBUILD_CHUNK => Gate::Permit(try_permit(&self.rebuilds)?),
+            REPLICATE => Gate::Permit(try_permit(&self.replicas)?),
+            READ | READ_PARTIAL_RATE => match Arc::clone(&self.reads).try_acquire_owned() {
+                Ok(permit) => Gate::Permit(permit),
+                // A few reads may wait for a read slot; any more are busy.
+                Err(TryAcquireError::NoPermits) => Gate::Waiter(try_permit(&self.read_waiters)?),
+                Err(TryAcquireError::Closed) => return Err(BUSY.into()),
+            },
+            _ => Gate::None,
+        };
+        Ok((gate, credit))
+    }
+}
+
+/// The server side of one admitted stream.
+struct StreamTask {
+    server: Arc<Server>,
+    conn: Arc<Conn>,
+    stream: u32,
+    sender: u64,
+    method: u8,
+    total: usize,
+    accepted: tokio::time::Instant,
+    gate: Gate,
+    /// Memory reserved for the buffered body; it moves into the [`PeerBody`].
+    credit: Option<OwnedSemaphorePermit>,
+    body: oneshot::Receiver<Vec<u8>>,
+    granted: Option<Arc<AtomicBool>>,
+    cancelled: oneshot::Receiver<()>,
+}
+
+fn deadline_outcome(result: Result<Option<Reply>, tokio::time::error::Elapsed>) -> Option<Reply> {
+    result.unwrap_or_else(|_| Some(Err("peer RPC deadline exceeded".into())))
+}
+
+impl StreamTask {
+    async fn run(self) {
+        let (conn, stream, method) = (Arc::clone(&self.conn), self.stream, self.method);
+        let outcome = if method == PRIMARY_WRITE {
+            self.primary().await
+        } else if is_control_method(method) {
+            self.control().await
+        } else {
+            self.data().await
+        };
+        conn.finish(stream, method, outcome);
+    }
+
+    async fn control(self) -> Option<Reply> {
+        let Self {
+            server,
+            sender,
+            method,
+            accepted,
+            credit,
+            body,
+            ..
+        } = self;
+        // A full Raft snapshot is one request and may take longer than other control calls.
+        let limit = if method == SNAPSHOT {
+            DATA_TIMEOUT
+        } else {
+            TIMEOUT
+        };
+        let work = async move {
+            let bytes = body.await.ok()?;
+            // Raft calls are short and never wait behind control calls that need Raft.
+            let _permit = if is_raft_method(method) {
+                None
+            } else {
+                Some(server.control.acquire().await.ok()?)
+            };
+            let body = PeerBody {
+                bytes,
+                _held: [credit, None],
+            };
+            Some((server.handle)(sender, method, body).await)
+        };
+        deadline_outcome(tokio::time::timeout_at(accepted + limit, work).await)
+    }
+
+    async fn data(self) -> Option<Reply> {
+        let Self {
+            server,
+            sender,
+            method,
+            accepted,
+            gate,
+            credit,
+            body,
+            ..
+        } = self;
+        let work = async move {
+            let bytes = body.await.ok()?;
+            // A stream waits for its method permit before a data slot, never the reverse.
+            let permit = match gate {
+                Gate::Waiter(waiting) => {
+                    let permit = Arc::clone(&server.reads).acquire_owned().await.ok()?;
+                    drop(waiting);
+                    Some(permit)
+                }
+                Gate::Permit(permit) => Some(permit),
+                Gate::None => None,
+            };
+            let slot = Arc::clone(&server.data).acquire_owned().await.ok()?;
+            let body = PeerBody {
+                bytes,
+                _held: [credit, None],
+            };
+            let call = (server.handle)(sender, method, body);
+            if matches!(method, REPLICATE | READ | READ_PARTIAL_RATE | REBUILD_CHUNK) {
+                // A deadline must not release the slots while blocking work runs.
+                let task = tokio::spawn(async move {
+                    let result = call.await;
+                    drop((slot, permit));
+                    result
+                });
+                Some(
+                    task.await
+                        .unwrap_or_else(|_| Err("peer RPC handler failed".into())),
+                )
+            } else {
+                let result = call.await;
+                drop((slot, permit));
+                Some(result)
+            }
+        };
+        deadline_outcome(tokio::time::timeout_at(accepted + DATA_TIMEOUT, work).await)
+    }
+
+    async fn primary(self) -> Option<Reply> {
+        let Self {
+            server,
+            conn,
+            stream,
+            sender,
+            total,
+            accepted,
+            gate,
+            body,
+            granted,
+            mut cancelled,
+            ..
+        } = self;
+        let admit = async {
+            let credit = Arc::clone(&server.primary_bytes)
+                .acquire_many_owned(u32::try_from(total).ok()?)
+                .await
+                .ok()?;
+            if let Some(granted) = &granted {
+                granted.store(true, Ordering::Release);
+            }
+            let _ = conn.out.send(Out::Signal {
+                stream,
+                kind: KIND_GRANT,
+            });
+            let bytes = body.await.ok()?;
+            let decoder = Arc::clone(&server.decoders).acquire_owned().await.ok()?;
+            Some(PeerBody {
+                bytes,
+                _held: [Some(credit), Some(decoder)],
+            })
+        };
+        let run = async {
+            let body = match tokio::time::timeout_at(accepted + DATA_TIMEOUT, admit).await {
+                Ok(Some(body)) => body,
+                Ok(None) => return None,
+                Err(_) => return Some(Err("primary write was not admitted in time".into())),
+            };
+            let work = async { Some((server.handle)(sender, PRIMARY_WRITE, body).await) };
+            deadline_outcome(tokio::time::timeout_at(accepted + PRIMARY_SERVER_TIMEOUT, work).await)
+        };
+        // The client gave up or the connection ended: the write must not happen.
+        let outcome = tokio::select! {
+            _ = &mut cancelled => None,
+            outcome = run => outcome,
+        };
+        drop(gate);
+        outcome
     }
 }
 
@@ -771,26 +1679,20 @@ impl Write for BoundedFrame<'_> {
 }
 
 fn body_limit(method: u8) -> usize {
-    if matches!(method, REBUILD_CHUNK | REBUILD_INSTALLED) {
-        return 4096;
-    }
-    if method == READ_PARTIAL_RATE {
-        MAX_RATE_RPC_BODY
-    } else if (PRIMARY_WRITE..=READ).contains(&method) {
-        MAX_BODY
-    } else {
-        MAX_RAFT_BODY
+    match method {
+        REBUILD_CHUNK | REBUILD_INSTALLED => 4096,
+        READ_PARTIAL_RATE => MAX_RATE_RPC_BODY,
+        // A Raft snapshot travels whole, so it shares the largest data limit.
+        SNAPSHOT | PRIMARY_WRITE | REPLICATE | READ => MAX_BODY,
+        _ => MAX_RAFT_BODY,
     }
 }
 
 fn reply_limit(method: u8) -> usize {
-    if method == REBUILD_CHUNK {
-        return REBUILD_CHUNK_BYTES + 64;
-    }
-    if method == READ_PARTIAL_RATE {
-        MAX_RATE_RPC_BODY
-    } else {
-        MAX_BODY
+    match method {
+        REBUILD_CHUNK => REBUILD_CHUNK_BYTES + 64,
+        READ_PARTIAL_RATE => MAX_RATE_RPC_BODY,
+        _ => MAX_BODY,
     }
 }
 
@@ -798,11 +1700,19 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-fn checked_len(len: usize, max: usize) -> io::Result<usize> {
-    if len == 0 || len > max {
-        return Err(invalid("invalid peer frame length"));
-    }
-    Ok(len)
+fn too_large() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::FileTooLarge,
+        "peer request exceeds frame limit",
+    )
+}
+
+fn timed_out() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "peer RPC timed out")
+}
+
+fn lost() -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionAborted, "peer connection lost")
 }
 
 pub(crate) fn reply<T: Serialize>(response: Result<T, String>) -> io::Result<Vec<u8>> {
@@ -816,9 +1726,23 @@ pub(crate) fn decode_reply<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::sync::mpsc;
     use tokio::time::timeout;
+
+    const TEST_LIMITS: Limits = Limits {
+        control: 8,
+        data: 8,
+        primary_streams: 2,
+        primary_bytes: 1 << 20,
+        decoders: 2,
+        replicas: 2,
+        reads: 2,
+        read_waiters: 2,
+        raft_bytes: 64 << 20,
+        control_bytes: 64 << 20,
+        data_bytes: 64 << 20,
+        streams_per_connection: 64,
+        idle: Duration::from_secs(30),
+    };
 
     #[test]
     fn frame_writer_stops_at_its_bound_before_sending() {
@@ -837,201 +1761,504 @@ mod tests {
         assert_eq!(bytes, [0, 1, 2]);
     }
 
-    async fn send_read(rpc: &PeerRpc) -> AsyncStream {
-        let (addr, request) = rpc.encode(2, READ, &()).unwrap();
-        let mut socket = AsyncStream::connect(addr).await.unwrap();
-        socket.write_all(&request).await.unwrap();
-        socket
+    /// Splits a writer batch into `(stream, kind, payload)` frames.
+    fn frames(mut bytes: &[u8]) -> Vec<(u32, u8, Vec<u8>)> {
+        let mut out = Vec::new();
+        while !bytes.is_empty() {
+            let stream = u32::from_be_bytes(bytes[0..4].try_into().unwrap());
+            let len = u32::from_be_bytes(bytes[5..9].try_into().unwrap()) as usize;
+            out.push((stream, bytes[4], bytes[9..9 + len].to_vec()));
+            bytes = &bytes[9 + len..];
+        }
+        out
+    }
+
+    fn message(stream: u32, method: u8, len: usize) -> Out {
+        Out::Message {
+            stream,
+            method: Some(method),
+            body: Arc::new(vec![7; len]),
+            grant: needs_grant(method),
+        }
+    }
+
+    #[test]
+    fn writer_interleaves_large_bodies_with_small_requests() {
+        let mut outbox = Outbox::default();
+        outbox.push(message(1, REPLICATE, 8 * CHUNK));
+        outbox.push(message(3, VERIFY, 10));
+        outbox.push(Out::Signal {
+            stream: 0,
+            kind: KIND_PING,
+        });
+        let mut batch = Vec::new();
+        outbox.fill(&mut batch);
+        let first = frames(&batch);
+        // Control frames go first and the small request does not wait for the large body.
+        assert_eq!((first[0].0, first[0].1), (0, KIND_PING));
+        assert_eq!((first[1].0, first[1].1), (1, KIND_REQUEST));
+        assert_eq!(
+            (first[2].0, first[2].1, first[2].2.len()),
+            (3, KIND_REQUEST, REQUEST_PREFIX_LEN + 10)
+        );
+        assert!(first[3..].iter().all(|f| (f.0, f.1) == (1, KIND_DATA)));
+        let mut sent = first[1].2.len() - REQUEST_PREFIX_LEN;
+        sent += first[3..].iter().map(|f| f.2.len()).sum::<usize>();
+        loop {
+            batch.clear();
+            outbox.fill(&mut batch);
+            if batch.is_empty() {
+                break;
+            }
+            for (stream, kind, payload) in frames(&batch) {
+                assert_eq!((stream, kind), (1, KIND_DATA));
+                assert!(payload.len() <= CHUNK);
+                sent += payload.len();
+            }
+        }
+        assert_eq!(sent, 8 * CHUNK);
+    }
+
+    #[test]
+    fn writer_parks_primary_bodies_until_granted_and_cancels_unsent_bodies() {
+        let mut outbox = Outbox::default();
+        outbox.push(message(1, PRIMARY_WRITE, 3 * CHUNK));
+        let mut batch = Vec::new();
+        outbox.fill(&mut batch);
+        let head = frames(&batch);
+        assert_eq!(head.len(), 1);
+        assert_eq!((head[0].0, head[0].1), (1, KIND_REQUEST));
+        assert_eq!(head[0].2, [PRIMARY_WRITE, 0, 3, 0, 0]);
+        batch.clear();
+        outbox.fill(&mut batch);
+        assert!(batch.is_empty(), "the body waits for its grant");
+        outbox.push(Out::Granted(1));
+        outbox.fill(&mut batch);
+        let body = frames(&batch);
+        assert!(body.iter().all(|f| (f.0, f.1) == (1, KIND_DATA)));
+        assert_eq!(body.iter().map(|f| f.2.len()).sum::<usize>(), 3 * CHUNK);
+
+        // A stream that ends with part of its body unsent tells the server; a stream whose
+        // request was never written ends silently.
+        outbox.push(message(5, REPLICATE, 8 * CHUNK));
+        batch.clear();
+        outbox.fill(&mut batch);
+        outbox.push(message(7, VERIFY, 10));
+        for stream in [5, 7] {
+            outbox.push(Out::Abandon {
+                stream,
+                always: false,
+            });
+        }
+        batch.clear();
+        outbox.fill(&mut batch);
+        let ended: Vec<_> = frames(&batch).iter().map(|f| (f.0, f.1)).collect();
+        assert_eq!(ended, [(5, KIND_CANCEL)]);
+    }
+
+    fn pair(addr: SocketAddr) -> (PeerRpc, PeerRpc) {
+        let client = PeerRpc::for_test(1, Arc::new(BTreeMap::from([(1, addr), (2, addr)])));
+        let server = client.with_id(2);
+        (client, server)
+    }
+
+    async fn serve_test<F, Fut>(limits: Limits, handle: F) -> (PeerRpc, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(u64, u8, PeerBody) -> Fut + Clone + Send + Sync + 'static,
+        Fut: Future<Output = Reply> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, server) = pair(listener.local_addr().unwrap());
+        (
+            client,
+            tokio::spawn(server.serve_with(listener, handle, limits)),
+        )
+    }
+
+    fn echo(method: u8, len: usize) -> Reply {
+        reply(Ok((method, len))).map_err(|e| e.to_string())
     }
 
     #[tokio::test]
-    async fn fifth_read_waits_while_peer_heartbeat_progresses() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let client = PeerRpc::new(1, Arc::new(BTreeMap::from([(1, addr), (2, addr)])), [7; 32]);
-        let server = client.with_id(2);
+    async fn concurrent_calls_share_one_connection_per_lane() {
+        let (client, server) = serve_test(LIMITS, |_, method, body| async move {
+            if method == READ {
+                // A reply of several frames.
+                return reply(Ok(vec![9u8; 3 * CHUNK + 17])).map_err(|e| e.to_string());
+            }
+            echo(method, body.len())
+        })
+        .await;
+        let big = vec![0x42u8; 5 * CHUNK + 3];
+        let mut calls = tokio::task::JoinSet::new();
+        for i in 0..48usize {
+            let (client, big) = (client.clone(), big.clone());
+            calls.spawn_blocking(move || match i % 4 {
+                0 => {
+                    let reply: (u8, usize) = client.call_raw(2, REPLICATE, &big).unwrap();
+                    assert_eq!(reply, (REPLICATE, big.len()));
+                }
+                1 => {
+                    let reply: Vec<u8> = client.call(2, READ, &i).unwrap();
+                    assert_eq!(reply.len(), 3 * CHUNK + 17);
+                }
+                2 => {
+                    let reply: (u8, usize) = client.call(2, HEARTBEAT, &i).unwrap();
+                    assert_eq!(reply.0, HEARTBEAT);
+                }
+                _ => {
+                    let reply: (u8, usize) =
+                        client.call_with_timeout(2, STATUS, &(), TIMEOUT).unwrap();
+                    assert_eq!(reply.0, STATUS);
+                }
+            });
+        }
+        for _ in 0..16 {
+            let client = client.clone();
+            calls.spawn(async move {
+                let reply: (u8, usize) = client.call_async(2, VOTE, &(), TIMEOUT).await.unwrap();
+                assert_eq!(reply.0, VOTE);
+            });
+        }
+        while let Some(joined) = calls.join_next().await {
+            joined.unwrap();
+        }
+        assert_eq!(
+            client.links_opened(),
+            2,
+            "one control and one data connection"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn full_primary_lane_answers_busy_while_other_methods_proceed() {
         let (entered, mut admitted) = mpsc::unbounded_channel();
         let release = Arc::new(Semaphore::new(0));
-        let read_gate = release.clone();
-        let server = tokio::spawn(server.serve(listener, move |_, method, _| {
-            let entered = entered.clone();
-            let read_gate = read_gate.clone();
+        let gate = release.clone();
+        let (client, server) = serve_test(TEST_LIMITS, move |_, method, body| {
+            let (entered, gate) = (entered.clone(), gate.clone());
+            async move {
+                if method == PRIMARY_WRITE {
+                    entered.send(()).unwrap();
+                    gate.acquire().await.unwrap().forget();
+                }
+                echo(method, body.len())
+            }
+        })
+        .await;
+        let mut writes = Vec::new();
+        for _ in 0..TEST_LIMITS.primary_streams {
+            let client = client.clone();
+            writes.push(tokio::spawn(async move {
+                client
+                    .call_async::<_, (u8, usize)>(2, PRIMARY_WRITE, &"w", PRIMARY_CLIENT_TIMEOUT)
+                    .await
+            }));
+            assert_eq!(timeout(TIMEOUT, admitted.recv()).await.unwrap(), Some(()));
+        }
+        let busy = client
+            .call_async::<_, (u8, usize)>(2, PRIMARY_WRITE, &"w", TIMEOUT)
+            .await
+            .unwrap_err();
+        assert!(busy.to_string().contains("busy"), "{busy}");
+        for method in [READ, REPLICATE, HEARTBEAT, VOTE] {
+            let reply: (u8, usize) = client.call_async(2, method, &(), TIMEOUT).await.unwrap();
+            assert_eq!(reply.0, method);
+        }
+        release.add_permits(TEST_LIMITS.primary_streams);
+        for write in writes {
+            assert_eq!(write.await.unwrap().unwrap().0, PRIMARY_WRITE);
+        }
+        assert_eq!(client.links_opened(), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn reads_beyond_the_waiters_are_busy_while_heartbeats_progress() {
+        let (entered, mut admitted) = mpsc::unbounded_channel();
+        let release = Arc::new(Semaphore::new(0));
+        let gate = release.clone();
+        let (client, server) = serve_test(TEST_LIMITS, move |_, method, body| {
+            let (entered, gate) = (entered.clone(), gate.clone());
             async move {
                 if method == READ {
                     entered.send(()).unwrap();
-                    read_gate.acquire().await.unwrap().forget();
+                    gate.acquire().await.unwrap().forget();
                 }
-                reply(Ok(method)).map_err(|err| err.to_string())
+                echo(method, body.len())
             }
-        }));
-
+        })
+        .await;
+        let read = |client: &PeerRpc| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                client
+                    .call_async::<_, (u8, usize)>(2, READ, &(), DATA_TIMEOUT)
+                    .await
+            })
+        };
         let mut reads = Vec::new();
-        for _ in 0..READ_CONCURRENCY {
-            reads.push(send_read(&client).await);
-        }
-        for _ in 0..READ_CONCURRENCY {
+        for _ in 0..TEST_LIMITS.reads {
+            reads.push(read(&client));
             assert_eq!(timeout(TIMEOUT, admitted.recv()).await.unwrap(), Some(()));
         }
-
-        let mut waiting = Vec::new();
-        for _ in 0..READ_WAITERS {
-            waiting.push(send_read(&client).await);
-        }
-        assert!(
-            timeout(Duration::from_millis(50), waiting[0].peek(&mut [0; 1]))
-                .await
-                .is_err(),
-            "queued read sockets must stay open with no response while all active reads are held"
-        );
-        let overflow = send_read(&client).await;
-        let closed = timeout(Duration::from_secs(1), overflow.peek(&mut [0; 1]))
+        let waiting: Vec<_> = (0..TEST_LIMITS.read_waiters)
+            .map(|_| read(&client))
+            .collect();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(admitted.try_recv().is_err(), "waiting reads must not run");
+        assert!(waiting.iter().all(|read| !read.is_finished()));
+        let busy = client
+            .call_async::<_, (u8, usize)>(2, READ, &(), TIMEOUT)
             .await
-            .expect("an overflow read must be rejected while all waiting slots are occupied");
-        assert!(matches!(closed, Ok(0) | Err(_)));
-        let heartbeat: u8 = client.call_async(2, HEARTBEAT, &(), TIMEOUT).await.unwrap();
-        assert_eq!(heartbeat, HEARTBEAT);
-        assert_eq!(admitted.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+            .unwrap_err();
+        assert!(busy.to_string().contains("busy"), "{busy}");
+        let reply: (u8, usize) = client.call_async(2, HEARTBEAT, &(), TIMEOUT).await.unwrap();
+        assert_eq!(reply.0, HEARTBEAT);
 
-        release.add_permits(READ_WAITERS);
-        for _ in 0..READ_WAITERS {
+        release.add_permits(TEST_LIMITS.reads);
+        for _ in 0..TEST_LIMITS.read_waiters {
             assert_eq!(timeout(TIMEOUT, admitted.recv()).await.unwrap(), Some(()));
         }
-        release.add_permits(READ_CONCURRENCY);
-        reads.extend(waiting);
-        for mut socket in reads {
-            let len = socket.read_u32().await.unwrap();
-            let mut body = vec![0; checked_len(len as usize, MAX_BODY).unwrap()];
-            socket.read_exact(&mut body).await.unwrap();
-            assert_eq!(decode_reply::<u8>(&body).unwrap(), READ);
+        release.add_permits(TEST_LIMITS.read_waiters);
+        for read in reads.into_iter().chain(waiting) {
+            assert_eq!(read.await.unwrap().unwrap().0, READ);
         }
         server.abort();
     }
 
     #[tokio::test]
-    async fn full_primary_lane_preserves_other_peer_methods_and_half_closed_reply() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let client = PeerRpc::new(1, Arc::new(BTreeMap::from([(1, addr), (2, addr)])), [7; 32]);
-        let server = client.with_id(2);
+    async fn primary_bodies_wait_for_memory_without_blocking_their_connection() {
         let (entered, mut admitted) = mpsc::unbounded_channel();
         let release = Arc::new(Semaphore::new(0));
-        let server = tokio::spawn(server.serve(listener, {
-            let release = release.clone();
-            move |_, method, body| {
-                drop(body);
-                let release = release.clone();
-                let entered = entered.clone();
-                async move {
-                    if method == PRIMARY_WRITE {
-                        entered.send(()).unwrap();
-                        release.acquire().await.unwrap().forget();
-                    }
-                    reply(Ok(method)).map_err(|error| error.to_string())
+        let gate = release.clone();
+        let (client, server) = serve_test(TEST_LIMITS, move |_, method, body| {
+            let (entered, gate) = (entered.clone(), gate.clone());
+            async move {
+                if method == PRIMARY_WRITE {
+                    entered.send(body.len()).unwrap();
+                    gate.acquire().await.unwrap().forget();
                 }
+                echo(method, body.len())
             }
-        }));
-
-        let (_, frame) = client.encode(2, PRIMARY_WRITE, &()).unwrap();
-        let mut writes = Vec::new();
-        for _ in 0..PRIMARY_CONNECTIONS {
-            let mut socket = AsyncStream::connect(addr).await.unwrap();
-            socket.write_all(&frame).await.unwrap();
-            assert_eq!(timeout(TIMEOUT, admitted.recv()).await.unwrap(), Some(()));
-            writes.push(socket);
-        }
-        writes[0].shutdown().await.unwrap();
-        let mut overflow = AsyncStream::connect(addr).await.unwrap();
-        let _ = overflow.write_all(&frame).await;
-        let closed = timeout(TIMEOUT, overflow.peek(&mut [0; 1])).await.unwrap();
-        assert!(matches!(closed, Ok(0) | Err(_)));
-
-        for method in [READ, REPLICATE, HEARTBEAT, VOTE] {
-            let reply: u8 = client.call_async(2, method, &(), TIMEOUT).await.unwrap();
-            assert_eq!(reply, method);
-        }
-        release.add_permits(PRIMARY_CONNECTIONS);
-        for mut socket in writes {
-            let response = timeout(TIMEOUT, async {
-                let len = socket.read_u32().await.unwrap();
-                let mut body = vec![0; checked_len(len as usize, MAX_BODY).unwrap()];
-                socket.read_exact(&mut body).await.unwrap();
-                decode_reply::<u8>(&body).unwrap()
+        })
+        .await;
+        // Two bodies fit in the 1 MiB budget only one at a time.
+        let len = 700 << 10;
+        let write = |client: &PeerRpc| {
+            let client = client.clone();
+            tokio::task::spawn_blocking(move || {
+                client.call_raw::<(u8, usize)>(2, PRIMARY_WRITE, &vec![1; len])
             })
-            .await
-            .unwrap();
-            assert_eq!(response, PRIMARY_WRITE);
-        }
+        };
+        let first = write(&client);
+        assert_eq!(timeout(TIMEOUT, admitted.recv()).await.unwrap(), Some(len));
+        let second = write(&client);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            admitted.try_recv().is_err(),
+            "the second body waits for memory"
+        );
+        let reply: (u8, usize) = client.call_async(2, READ, &(), TIMEOUT).await.unwrap();
+        assert_eq!(reply.0, READ);
+
+        release.add_permits(1);
+        assert_eq!(first.await.unwrap().unwrap(), (PRIMARY_WRITE, len));
+        assert_eq!(timeout(TIMEOUT, admitted.recv()).await.unwrap(), Some(len));
+        release.add_permits(1);
+        assert_eq!(second.await.unwrap().unwrap(), (PRIMARY_WRITE, len));
+        assert_eq!(client.links_opened(), 1);
         server.abort();
     }
 
     #[tokio::test]
-    async fn keepalive_reuses_pooled_connections_and_isolates_control_from_data_saturation() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let client = PeerRpc::new(1, Arc::new(BTreeMap::from([(1, addr), (2, addr)])), [9; 32]);
-        let server = client.with_id(2);
-        let calls = Arc::new(AtomicUsize::new(0));
-        let (verify_entered, mut verify_admitted) = mpsc::unbounded_channel();
-        let verify_release = Arc::new(Semaphore::new(0));
-        let server_task = tokio::spawn(server.serve(listener, {
-            let calls = calls.clone();
-            let verify_release = verify_release.clone();
-            move |_, method, body| {
-                let calls = calls.clone();
-                let verify_entered = verify_entered.clone();
-                let verify_release = verify_release.clone();
-                async move {
-                    calls.fetch_add(1, Ordering::Relaxed);
-                    if method == VERIFY {
-                        verify_entered.send(()).unwrap();
-                        verify_release.acquire().await.unwrap().forget();
-                    }
-                    reply(Ok((method, body.len()))).map_err(|e| e.to_string())
+    async fn a_cancelled_primary_write_aborts_its_handler() {
+        struct Dropped(Option<oneshot::Sender<()>>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
                 }
             }
-        }));
-
-        // Sequential calls reuse the single pooled connection for both JSON and binary payloads.
-        let c = client.clone();
-        tokio::task::spawn_blocking(move || {
-            for i in 0..8usize {
-                let (m, n): (u8, usize) = c.call(2, ROUTING, &()).unwrap();
-                assert_eq!((m, n), (ROUTING, 4));
-                let payload = vec![0x42u8; 32 + i];
-                let (m, n): (u8, usize) = c.call_raw(2, REPLICATE, &payload).unwrap();
-                assert_eq!((m, n), (REPLICATE, 32 + i));
+        }
+        let (dropped, aborted) = oneshot::channel();
+        let slot = Arc::new(Mutex::new(Some(dropped)));
+        let (client, server) = serve_test(TEST_LIMITS, move |_, method, body| {
+            let guard = Dropped(if method == PRIMARY_WRITE {
+                slot.lock().take()
+            } else {
+                None
+            });
+            async move {
+                if guard.0.is_some() {
+                    let _guard = guard;
+                    std::future::pending::<()>().await;
+                }
+                echo(method, body.len())
             }
-            assert_eq!(c.pool.idle.lock().get(&addr).map(Vec::len), Some(1));
         })
-        .await
-        .unwrap();
-        assert_eq!(calls.load(Ordering::Relaxed), 16);
+        .await;
+        let err = client
+            .call_async::<_, (u8, usize)>(2, PRIMARY_WRITE, &"w", Duration::from_millis(300))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        timeout(TIMEOUT, aborted).await.unwrap().unwrap();
+        // The connection outlives the cancelled stream.
+        let reply: (u8, usize) = client.call_async(2, VERIFY, &(), TIMEOUT).await.unwrap();
+        assert_eq!(reply.0, VERIFY);
+        assert_eq!(client.links_opened(), 1);
+        server.abort();
+    }
 
-        // Saturate every data-plane slot with VERIFY; Raft/control methods must still succeed.
-        let (_, verify_frame) = client.encode(2, VERIFY, &()).unwrap();
-        let mut holders = Vec::new();
-        for _ in 0..DATA_CONNECTIONS {
-            let mut s = AsyncStream::connect(addr).await.unwrap();
-            s.write_all(&verify_frame).await.unwrap();
-            assert_eq!(
-                timeout(TIMEOUT, verify_admitted.recv()).await.unwrap(),
-                Some(())
-            );
-            holders.push(s);
-        }
-        for method in [VOTE, APPEND, HEARTBEAT, ROUTING] {
-            let (m, _): (u8, usize) = client.call_async(2, method, &(), TIMEOUT).await.unwrap();
-            assert_eq!(m, method);
-        }
-        verify_release.add_permits(DATA_CONNECTIONS);
-        for mut s in holders {
-            let len = s.read_u32().await.unwrap();
-            let mut body = vec![0; checked_len(len as usize, MAX_BODY).unwrap()];
-            s.read_exact(&mut body).await.unwrap();
-            let (m, _): (u8, usize) = decode_reply(&body).unwrap();
-            assert_eq!(m, VERIFY);
-        }
-        server_task.abort();
+    #[tokio::test]
+    async fn a_silent_peer_fails_its_streams_after_the_keepalive_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (client, _) = pair(listener.local_addr().unwrap());
+        let client = client.with_keepalive(Duration::from_millis(50), Duration::from_millis(400));
+        let acceptor = peer_tls::test_tls(PeerIdentity::Node(2)).acceptor.clone();
+        let silent = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(socket).await.unwrap();
+            let _ = tls.read_to_end(&mut Vec::new()).await;
+        });
+        let started = Instant::now();
+        let err = client
+            .call_async::<_, u64>(2, STATUS, &(), Duration::from_secs(10))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        assert!(err.to_string().contains("stopped answering"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        silent.abort();
+    }
+
+    #[tokio::test]
+    async fn a_lost_connection_is_replaced_on_the_next_call() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (client, server) = pair(addr);
+        let handle = |peer: u64, _: u8, _: PeerBody| async move {
+            reply(Ok(peer)).map_err(|e| e.to_string())
+        };
+        let first = tokio::spawn(server.clone().serve(listener, handle));
+        assert_eq!(
+            client
+                .call_async::<_, u64>(2, STATUS, &(), TIMEOUT)
+                .await
+                .unwrap(),
+            1
+        );
+        first.abort();
+        let _ = first.await;
+        let second = tokio::spawn(server.serve(TcpListener::bind(addr).await.unwrap(), handle));
+        // The dead connection fails, and an idempotent call moves to a new one.
+        assert_eq!(
+            client
+                .call_async::<_, u64>(2, STATUS, &(), TIMEOUT)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(client.links_opened(), 2);
+        second.abort();
+    }
+
+    #[tokio::test]
+    async fn oversized_frames_fail_before_they_are_sent() {
+        let (client, server) = serve_test(LIMITS, |_, _, _| async move {
+            Ok(vec![b'x'; REBUILD_CHUNK_BYTES + 65])
+        })
+        .await;
+        let err = client
+            .encode_raw(VOTE, &vec![0; MAX_RAFT_BODY + 1])
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::FileTooLarge);
+        let err = client
+            .encode_json(REBUILD_INSTALLED, &vec![0u8; 4096])
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::FileTooLarge);
+        let err = client
+            .call_async::<_, ()>(2, REBUILD_CHUNK, &(), TIMEOUT)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("exceeds frame limit"), "{err}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn lane_budgets_answer_busy_while_raft_proceeds() {
+        let limits = Limits {
+            control_bytes: 1024,
+            data_bytes: 1 << 20,
+            ..TEST_LIMITS
+        };
+        let (client, server) =
+            serve_test(
+                limits,
+                |_, method, body| async move { echo(method, body.len()) },
+            )
+            .await;
+        let big = vec![b'7'; 2 << 20];
+        let err = client
+            .call_frame_async::<(u8, usize)>(
+                2,
+                client.encode_raw(REPLICATE, &big).unwrap(),
+                TIMEOUT,
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("busy"), "{err}");
+        let large = "x".repeat(2048);
+        let err = client
+            .call_async::<_, (u8, usize)>(2, HEARTBEAT, &large, TIMEOUT)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("busy"), "{err}");
+        let reply: (u8, usize) = client.call_async(2, APPEND, &large, TIMEOUT).await.unwrap();
+        assert_eq!(reply, (APPEND, large.len() + 2));
+        // Rejected bodies are read and dropped; the connection serves later calls.
+        let small = client.encode_raw(REPLICATE, &big[..1000]).unwrap();
+        let reply: (u8, usize) = client.call_frame_async(2, small, TIMEOUT).await.unwrap();
+        assert_eq!(reply, (REPLICATE, 1000));
+        assert_eq!(client.links_opened(), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_stalled_frame_closes_its_connection() {
+        let limits = Limits {
+            idle: Duration::from_millis(300),
+            ..TEST_LIMITS
+        };
+        let (client, server) =
+            serve_test(
+                limits,
+                |_, method, body| async move { echo(method, body.len()) },
+            )
+            .await;
+        let addr = client.addr(2).unwrap();
+        let socket = TcpStream::connect(addr).await.unwrap();
+        let mut tls = tokio_rustls::TlsConnector::from(Arc::clone(&client.tls.client))
+            .connect(PeerIdentity::Node(2).server_name().unwrap(), socket)
+            .await
+            .unwrap();
+        // A request whose first frame announces ten body bytes and sends four.
+        let mut bytes = raw_request(STATUS, b"null");
+        let frame_len = PREFACE.len() + 5;
+        bytes[frame_len..frame_len + 4].copy_from_slice(&15u32.to_be_bytes());
+        let body_len = PREFACE.len() + FRAME_HEADER_LEN + 1;
+        bytes[body_len..body_len + 4].copy_from_slice(&10u32.to_be_bytes());
+        tls.write_all(&bytes).await.unwrap();
+        tls.flush().await.unwrap();
+        let started = Instant::now();
+        let read = timeout(Duration::from_secs(5), tls.read_to_end(&mut Vec::new())).await;
+        assert!(read.is_ok(), "the server must close a stalled connection");
+        assert!(started.elapsed() >= Duration::from_millis(250));
+        server.abort();
     }
 
     #[tokio::test]
@@ -1039,8 +2266,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let peers = Arc::new(BTreeMap::from([(1, addr), (2, addr)]));
-        let server = PeerRpc::new(2, Arc::clone(&peers), [5; 32]);
-        let gateway = PeerRpc::new(GATEWAY_SENDER_ID, Arc::clone(&peers), [5; 32]);
+        let server = PeerRpc::for_test(2, Arc::clone(&peers));
+        let gateway = PeerRpc::for_test(GATEWAY_SENDER_ID, Arc::clone(&peers));
         let server_task = tokio::spawn(server.serve(listener, |_, method, _| async move {
             reply(Ok(method)).map_err(|e| e.to_string())
         }));
@@ -1077,8 +2304,108 @@ mod tests {
                 .call_async::<_, u8>(2, forbidden, &(), TIMEOUT)
                 .await
                 .expect_err("gateway must not invoke Raft/replication methods");
-            assert_ne!(err.kind(), io::ErrorKind::TimedOut);
+            assert!(err.to_string().contains("not allowed"), "{err}");
         }
+        server_task.abort();
+    }
+
+    /// The preface and one request on stream 1, as a client sends them.
+    fn raw_request(method: u8, body: &[u8]) -> Vec<u8> {
+        let mut bytes = PREFACE.to_vec();
+        let total = (body.len() as u32).to_be_bytes();
+        let prefix = [method, total[0], total[1], total[2], total[3]];
+        put_frame(&mut bytes, 1, KIND_REQUEST, &prefix, body);
+        bytes
+    }
+
+    /// Sends STATUS to node 2 with a hand-built client configuration.
+    async fn status_with(config: rustls::ClientConfig, addr: SocketAddr) -> io::Result<u64> {
+        let socket = TcpStream::connect(addr).await?;
+        let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(PeerIdentity::Node(2).server_name()?, socket)
+            .await?;
+        tls.write_all(&raw_request(STATUS, b"null")).await?;
+        tls.flush().await?;
+        let (stream, kind, len) = read_header(&mut tls).await?;
+        assert_eq!((stream, kind), (1, KIND_REPLY));
+        let total = tls.read_u32().await? as usize;
+        assert_eq!(total + REPLY_PREFIX_LEN, len);
+        let mut body = vec![0; total];
+        tls.read_exact(&mut body).await?;
+        decode_reply(&body)
+    }
+
+    #[tokio::test]
+    async fn requests_are_bound_to_certificate_identities() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peers = Arc::new(BTreeMap::from([(1, addr), (2, addr), (3, addr)]));
+        let server = PeerRpc::for_test(2, Arc::clone(&peers));
+        let server_task = tokio::spawn(server.serve(listener, |peer, _, _| async move {
+            reply(Ok(peer)).map_err(|e| e.to_string())
+        }));
+
+        // The handler sees the identity proven by the client certificate.
+        for id in [1, 3, GATEWAY_SENDER_ID] {
+            let rpc = PeerRpc::for_test(id, Arc::clone(&peers));
+            let peer: u64 = rpc.call_async(2, STATUS, &(), TIMEOUT).await.unwrap();
+            assert_eq!(peer, id);
+            let blocking = tokio::task::spawn_blocking(move || rpc.call::<_, u64>(2, STATUS, &()));
+            assert_eq!(blocking.await.unwrap().unwrap(), id);
+        }
+
+        // A client checks the server certificate: node 2 cannot answer as node 3.
+        let client = PeerRpc::for_test(1, Arc::clone(&peers));
+        let err = client
+            .call_async::<_, u64>(3, STATUS, &(), TIMEOUT)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+
+        // Certificates from another cluster CA are refused.
+        let other = tempfile::tempdir().unwrap();
+        peer_tls::create_peer_certificates(other.path()).unwrap();
+        let foreign_dir = other.path().join("node-1");
+        let foreign = PeerTls::load(&foreign_dir, PeerIdentity::Node(1), &[1, 2, 3]).unwrap();
+        let foreign = PeerRpc::new(1, Arc::clone(&peers), Arc::new(foreign));
+        assert!(foreign
+            .call_async::<_, u64>(2, STATUS, &(), TIMEOUT)
+            .await
+            .is_err());
+
+        // The server itself refuses clients without a certificate of its CA.
+        let provider = peer_tls::crypto_provider();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(peer_tls::test_ca()).unwrap();
+        let trusting = || {
+            rustls::ClientConfig::builder_with_provider(provider.clone())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots.clone())
+        };
+        let anonymous = trusting().with_no_client_auth();
+        assert!(status_with(anonymous, addr).await.is_err());
+        use rustls::pki_types::{pem::PemObject as _, CertificateDer, PrivateKeyDer};
+        let foreign_cert = CertificateDer::from_pem_file(foreign_dir.join("cert.pem")).unwrap();
+        let foreign_key = PrivateKeyDer::from_pem_file(foreign_dir.join("key.pem")).unwrap();
+        let impostor = trusting()
+            .with_client_auth_cert(vec![foreign_cert], foreign_key)
+            .unwrap();
+        assert!(status_with(impostor, addr).await.is_err());
+
+        // A cleartext frame never reaches the handler.
+        let mut plain = TcpStream::connect(addr).await.unwrap();
+        plain
+            .write_all(&raw_request(STATUS, b"null"))
+            .await
+            .unwrap();
+        let mut reply = Vec::new();
+        let _ = timeout(TIMEOUT, plain.read_to_end(&mut reply))
+            .await
+            .unwrap();
+        let at = FRAME_HEADER_LEN + REPLY_PREFIX_LEN;
+        let answered = reply.len() > at && decode_reply::<u64>(&reply[at..]).is_ok();
+        assert!(!answered, "{reply:?}");
         server_task.abort();
     }
 }

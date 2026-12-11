@@ -39,7 +39,7 @@ import threading
 import time
 from urllib.parse import urlencode
 
-from r3_support import Cluster, NODES, event, http_request, poll, require, save, sha256
+from cluster import Cluster, NODES, event, http_request, poll, require, save, sha256
 import wire
 
 ROUTE = "/r/soak30m"
@@ -215,7 +215,7 @@ class RetentionCluster(Cluster):
             self.binary,
             "--tablet-cluster-dir", str(self.disk(node)),
             "--tablet-config", str(self.config),
-            "--tablet-peer-key-file", str(self.keyfile),
+            "--peer-tls-dir", str(self.tls / f"node-{node}"),
             "--tablet-node", str(node),
             "--retention-period", self.retention_spec,
             "--listen", f"127.0.0.1:{self.http_ports[node]}",

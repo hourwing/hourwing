@@ -11,8 +11,9 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 
 ## Architecture & Formal Verification
 
-- **[Engine Design (`engine/DESIGN.md`)](../engine/DESIGN.md)** — Storage engine internals, WAL group commit, columnar encoding, generational head, and replication hooks.
-- **[Engine Developer Guide (`engine/README.md`)](../engine/README.md)** — Crate map, PromQL API details, Remote Write 1.0/2.0, Remote Read, and regression test commands.
+- **[Engine Developer Guide (`engine/README.md`)](../engine/README.md)** — Crate map, build and test commands, local three-process cluster, and PromQL conformance replay.
+- **[Tablet Engine Contract](design-proposals/tablet-engine-contract.md)** and **[Cluster Architecture Decisions (D1–D12)](design-proposals/cluster-architecture-decisions.md)** — Storage contract, replication protocol, and architecture rationale (Chinese).
+- **[Temporal Entity Correlation & Open-Collector Design Proposal](design-proposals/entity-correlation-and-open-collectors.md)** — Post-M1 (`M3–M4`, design-only) architecture for open-source collector ingestion, temporal alias resolution, COS/Parquet cold tiering, and bounded AI-ready context queries.
 - **[TLA+ Formal Specification & TLC Model Checking](../specs/tla/README.md)** — `PacificATablet.tla`, 10 core safety invariants (`Inv1`–`Inv10`), exhaustive BFS state counts, and 6 anti-vacuity mutation checks.
 - **[PromQL 3.16.0 Compatibility Report](../engine/bench/promql/compatibility.md)** — Upstream evaluation corpus methodology and reproduction instructions (`2,434/2,434`, 0 skipped).
 
@@ -20,9 +21,14 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 
 - **[v8 Benchmark Report (2M-Series Ingest & 10× Tenant Isolation)](evidence/2026-12-08-m1-g7-v8-compaction-throughput-and-cvm-readiness.md)** — Three-round interleaved comparison against VictoriaMetrics `v1.158.0-cluster`, prefilled 5m instant `sum()` isolation, preflight fault recovery, and SHA-256 receipts.
 - **[v9 30-Minute Soak & Live Retention TTL Report](evidence/2026-12-08-m1-g7-v9-retention-ttl-and-30m-soak.md)** — Continuous 30-minute mixed workload with 15-minute Retention TTL, `SIGTERM`/`SIGKILL` recovery, exact ledger reconciliation, and mutually exclusive error accounting.
-- **[Product-Path Benchmark Harness](../bench/product-path/README.md)** — Repeatable scripts for 2M-series baselines, isolation probes, and `soak_30m.py`.
+- **[Label Inverted Index Query Latency Report](evidence/2026-12-11-m1-label-index-query-latency.md)** — Fixed-rate dashboard PromQL mix at 1M and 3M series on a single-host 3-process cluster, before/after A/B with identical answer hashes, ingest A/B, memory and startup cost.
+- **[Peer Mutual TLS & Readiness Gate Report](evidence/2026-12-11-m1-peer-mtls-and-readiness.md)** — Certificate-bound peer RPC checks, shared-key vs TLS ingest and query A/B, and write availability around `/-/ready` after restarts.
+- **[Peer RPC Multiplexing & OpenRaft 0.10 Report](evidence/2026-12-11-m1-peer-mux-and-openraft-0.10.md)** — Peer connection counts, ingest A/B with CPU per sample, query and restart A/B, and the upgrade from 0.9 Raft state.
+- **[Product-Path Benchmark Harness](../bench/product-path/README.md)** — Repeatable scripts for 2M-series baselines, isolation probes, `soak_30m.py`, query latency and restart readiness.
 - **[Gate Definitions & Receipts (`docs/gates.json`)](gates.json)** — Machine-readable English verification ledger for all milestone gates.
 
 ## Historical Engineering Archive
 
 Earlier internal design proposals (`docs/design-proposals/`), glossary (`docs/GLOSSARY.md`), independent review logs (`docs/reviews/`), and milestone build receipts (`docs/evidence/2026-11-*` through `2026-12-07-*`) are preserved in their original Chinese alongside machine-readable English JSON summaries in [`docs/gates.json`](gates.json) for full audit traceability.
+
+The removed single-node engine (`hourwing-engine`), its design notes (`engine/DESIGN.md`, `engine/DESIGN-REVIEW.md`), benchmark harnesses and results (`engine/bench/`), and history replay tooling (`tools/history/`, `tools/powerloss/`) remain available at commit [`29416b9`](https://github.com/hourwing/hourwing/tree/29416b9111746173f263aa857f0b48970889c520). Evidence reports that link to those paths resolve at that commit.

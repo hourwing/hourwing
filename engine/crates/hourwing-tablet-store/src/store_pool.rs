@@ -15,6 +15,7 @@ use crate::manifest::{
     remove_obsolete_files, restore_retry_ledger, snapshot_retry_ledger, CatalogRoot,
     NodeManifestSnapshot, TabletManifestEntry,
 };
+use crate::part_pages::{PartPagesCache, PartPagesCacheStats, DEFAULT_PART_PAGES_CACHE_BYTES};
 use crate::wal::{
     encode_wal_batch, parse_wal_segment_filename, scan_wal_segment, wal_segment_filename,
     ClosedWalSegmentMeta, DecodedWalRecord, SegmentScanOutcome, SharedWalWriter, WalFlushMeta,
@@ -38,8 +39,8 @@ use hourwing_tablet_contract::fence::{
 };
 use hourwing_tablet_contract::format::WAL_SEGMENT_HEADER_LEN;
 use hourwing_tablet_contract::ids::{
-    Epoch, OriginSeq, ReadWatermark, ScopeGroupId, ScopeId, SeriesId, SlotId, SlotRange, TabletId,
-    TabletSeq,
+    Epoch, OriginSeq, ReadWatermark, ScopeGroupId, ScopeId, SeriesId, SlotId, SlotRange,
+    SubBatchOrdinals, TabletId, TabletSeq,
 };
 use hourwing_tablet_contract::lease::Clock;
 use hourwing_tablet_contract::parts::{
@@ -898,6 +899,8 @@ pub struct PersistentTabletPool<F: Fs, C: Clock> {
     online_maintenance: bool,
     catalog_v2_enabled: bool,
     catalog_root: Option<Arc<CatalogRoot>>,
+    /// Decoded page indexes of live parts, shared by reads.
+    part_pages: Arc<PartPagesCache>,
 }
 
 impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
@@ -1467,6 +1470,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             online_maintenance: false,
             catalog_v2_enabled: catalog_root.is_some(),
             catalog_root,
+            part_pages: Arc::new(PartPagesCache::new(DEFAULT_PART_PAGES_CACHE_BYTES)),
         })
     }
 
@@ -2197,6 +2201,29 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             .map(|tablet| tablet.staging_samples.len() as u64)
             .sum();
         (rows, self.published_closed_segments.len() as u64)
+    }
+
+    /// The series directory of every tablet, for metrics computed outside the pool lock.
+    pub fn series_directories(&self) -> Vec<Arc<ReplicaSeriesDirectory>> {
+        self.tablets
+            .values()
+            .map(|tablet| Arc::clone(&tablet.directory))
+            .collect()
+    }
+
+    pub fn part_pages_stats(&self) -> PartPagesCacheStats {
+        self.part_pages.stats()
+    }
+
+    /// Drops cached page indexes of parts that no tablet references.
+    fn sweep_part_pages(&self) {
+        let live: BTreeSet<u64> = self
+            .tablets
+            .values()
+            .flat_map(|state| state.l0_parts.keys().chain(state.l1_parts.keys()))
+            .copied()
+            .collect();
+        self.part_pages.retain_parts(|id| live.contains(&id));
     }
 
     #[inline]
@@ -3314,11 +3341,11 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         let verify_dir: &ReplicaSeriesDirectory =
             candidate_dir.as_deref().unwrap_or(&state.directory);
         let mut timed_samples = Vec::with_capacity(sub.samples.len());
-        for (ord, (sid, ts, val)) in sub.samples.into_iter().enumerate() {
+        let mut ordinals = SubBatchOrdinals::with_capacity(sub.samples.len());
+        for (row, (sid, ts, val)) in sub.samples.into_iter().enumerate() {
             verify_dir.verify_known_series(sub.scope_id, sid)?;
-            let ordinal = u32::try_from(ord)
-                .map_err(|_| ContractError::InvalidArgument("sub-batch ordinal overflow"))?;
-            let start_timestamp_ms = starts.get(ord).copied().unwrap_or(0);
+            let ordinal = ordinals.assign(sid, ts);
+            let start_timestamp_ms = starts.get(row).copied().unwrap_or(0);
             timed_samples.push(TimedSample {
                 series_id: sid,
                 timestamp_ms: ts,

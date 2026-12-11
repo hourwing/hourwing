@@ -1,6 +1,6 @@
 # Hourwing Configuration Reference
 
-This document is the authoritative reference for configuring Hourwing in single-binary distributed cluster mode (`--tablet-config`), standalone mode (`--data-dir`), stateless gateway mode (`--role gateway`), and Docker containers.
+This document is the authoritative reference for configuring Hourwing in single-binary distributed cluster mode (`--tablet-config`), stateless gateway mode (`--role gateway`), the single-process development cluster (`--tablet-cluster-dir` alone), and Docker containers.
 
 ---
 
@@ -14,7 +14,7 @@ Hourwing ships as a single binary (`hourwing`) supporting multiple runtime roles
 hourwing \
   --tablet-cluster-dir /var/lib/hourwing \
   --tablet-config /etc/hourwing/cluster.json \
-  --tablet-peer-key-file /etc/hourwing/peer.key \
+  --peer-tls-dir /etc/hourwing/tls/node-1 \
   --tablet-node 1 \
   --role all \
   --listen 0.0.0.0:9201 \
@@ -30,16 +30,28 @@ Zero local disk, zero Raft voting, zero node ID — scale horizontally behind a 
 hourwing \
   --role gateway \
   --tablet-config /etc/hourwing/cluster.json \
-  --tablet-peer-key-file /etc/hourwing/peer.key \
+  --peer-tls-dir /etc/hourwing/tls/gateway \
   --listen 0.0.0.0:9200 \
   --threads 4
 ```
 
-### Single-Node Local Store (Development / Standalone)
+### Peer TLS Identities
 
 ```bash
-hourwing --data-dir /var/lib/hourwing-local --listen 127.0.0.1:9201 --threads 4
+hourwing cert --out DIR
 ```
+
+Creates `DIR/ca.pem` and `DIR/ca.key` (a private ECDSA P-256 CA valid for 10 years) and one directory per identity: `node-1`, `node-2`, `node-3` and `gateway`, each holding `ca.pem`, `cert.pem` and `key.pem` (5-year certificates, keys written `0600`). Node certificates name `node-N.hourwing` and work as server and client; the shared gateway certificate names `gateway.hourwing` and works only as a client. Existing files are never overwritten. Deleting one identity directory and running the command again reissues that identity from the same CA, which is how a single certificate is rotated without restarting the other processes.
+
+All peer RPC (Raft, replication, primary writes, reads, status) uses TLS 1.3 with mandatory client certificates from this CA. A client checks that the server is `node-<target>`, and a server takes the caller's identity from its certificate, so a request cannot name another sender. Gateways may only call client and status methods. At startup a process refuses a certificate that does not chain to its `ca.pem` or does not name exactly its own identity.
+
+### Single-Process Development Cluster
+
+```bash
+hourwing --tablet-cluster-dir /tmp/hourwing-dev --listen 127.0.0.1:9201 --threads 4
+```
+
+Runs three in-process storage nodes (`--tablet-nodes`, default `3`) and `--tablet-count` tablets (default `8`) under one directory. Use it for local development and PromQL conformance replays; it is not a production topology. The removed single-node engine's `--data-dir` flag is rejected with an explanatory error.
 
 ### Operator Inspection CLI
 
@@ -57,14 +69,16 @@ hourwing status [--url http://127.0.0.1:9201] [--json] [--bearer-token-file /etc
 | `--tablet-cluster-dir` | Path | — | `all`, `storage` | Persistent data directory for WAL, L0/L1 parts, catalogs, manifests, and Raft state. |
 | `--tablet-config` | Path (`cluster.json`) | — | Cluster | Path to the JSON cluster manifest shared across all nodes and gateways. |
 | `--tablet-node` | `1` \| `2` \| `3` | — | `all`, `storage` | Local storage node ID; must match a key in `cluster.json` `peers`. |
-| `--tablet-peer-key-file` | Path (`peer.key`) | — | Cluster | File containing a 256-bit shared secret (64 hex chars, non-zero). Recommend `chmod 0600`. |
+| `--peer-tls-dir` | Path | — | Cluster | This process's identity from `hourwing cert`: `ca.pem`, `cert.pem` and `key.pem` (`node-N` for storage node N, `gateway` for gateways). |
 | `--tablet-bootstrap` | Boolean flag | `false` | `all`, `storage` | Required **only on first boot** of an empty `--tablet-cluster-dir` to initialize disk identity and Raft genesis. Omit on restarts. |
 | `--retention-period` | Duration (`ms`/`s`/`m`/`h`/`d`/`w`) | From `cluster.json` (none = infinite) | `all`, `storage` | Overrides `retention_period` in `cluster.json`. Safe to change across restarts; expires parts atomically via manifest publication. |
 | `--self-monitoring` | Boolean flag | From `cluster.json` (`false`) | Cluster | Enables built-in self-monitoring emission into the isolated `hourwing-internal` RouteKey. |
 | `--self-monitoring-interval` | Duration (`>= 500ms`) | `15s` | Cluster | Overrides `self_monitoring_interval` in `cluster.json`. Minimum `500ms`. |
 | `--listen` | `IP:PORT` | `127.0.0.1:9201` | All | HTTP listener address for Remote Write, PromQL, status, and `/metrics`. |
+| `--allow-anonymous` | Boolean flag | `false` | All | Allows a non-loopback `--listen` while strict authentication is off. Without it, such a process exits at startup with `refusing anonymous HTTP access`. Use only when every client that can reach the listener is trusted, for example behind an authenticating proxy. |
 | `--threads` | Positive integer | Available CPU cores (fallback `4`) | All | Tokio multi-thread worker count. |
-| `--data-dir` | Path | — | Standalone | Starts Hourwing in single-node non-replicated mode (mutually exclusive with `--tablet-*`). |
+| `--tablet-nodes` | Positive integer | `3` | Development | In-process node count for the single-process development cluster (only without `--tablet-config`). |
+| `--tablet-count` | Power of two | `8` | Development | Tablet count for the single-process development cluster (only without `--tablet-config`). |
 
 ---
 
@@ -127,10 +141,7 @@ Hourwing persists topology identity in `tablet-identity.json` on first boot to p
 | `auth_tokens_file` | When strict | Path string | **Mutable** | Path to Bearer token credentials JSON (resolved relative to `cluster.json`'s parent directory). Rejected if `require_route_key` is `false`. |
 | `cardinality_quotas` | No | Object (`scopes`, `tenants`) | **Mutable** | Per-RouteKey (`scopes`) and per-namespace (`tenants`) cardinality caps enforced on the storage primary. |
 
-> **Security & Network Note**: `peer.key` authenticates inter-node RPCs on a trusted private network, while peer traffic itself is cleartext. Always deploy peer sockets on an isolated private VPC/VLAN or encrypted tunnel (WireGuard / IPsec / SSH port-forwarding) and generate the key with:
-> ```bash
-> (umask 077 && openssl rand -hex 32 > /etc/hourwing/peer.key)
-> ```
+> **Security & Network Note**: Peer RPC is encrypted and mutually authenticated with the TLS identities above. Hourwing still requires private or loopback peer addresses; keep peer ports off untrusted networks and keep `ca.key` offline. Certificates are not part of the disk identity, so a cluster can move to a new CA by issuing new identities and restarting every process.
 
 ---
 
@@ -145,6 +156,8 @@ Clients specify their tenant scope using any of three standard mechanisms (evalu
 3. Prometheus/Mimir-compatible header: `X-Scope-OrgID: <route_key>`
 
 A user `RouteKey` takes the form `<namespace>` or `<namespace>:<subkey>` (for example, `checkout` or `checkout:staging`). In relaxed mode (`require_route_key: false`), requests without an explicit RouteKey map to the `default` scope.
+
+Relaxed mode accepts reads and writes without credentials, so a process serves it only on loopback listeners. A non-loopback `--listen` such as `0.0.0.0:9201` requires strict mode below or `--allow-anonymous`. Health and readiness probes stay public in both modes.
 
 ### Strict Mode (`require_route_key: true`) & `tokens.json`
 
@@ -206,6 +219,7 @@ Exceeding any configured limit rejects the write batch with HTTP `429 Too Many R
 
 - **Synchronous RF=2 Write ACK**: Every Remote Write returns HTTP `204 No Content` only after both the tablet primary and secondary durably append and `fdatasync` their shared group-commit WAL.
 - **Under-Replicated Fail-Closed Behavior**: If a tablet lacks a second durable replica (for example, two nodes are down or a replacement replica is unreachable), writes touching that tablet fail closed (HTTP `503`) rather than silently downgrading to RF=1.
+- **Readiness (`/-/ready`)**: A storage node or gateway answers `200` only after it has seen every tablet served by a healthy primary that holds a valid lease. This covers the catalog bootstrap, the first lease heartbeats and, after a restart, the post-election lease silence window (the 3-second election timeout plus the 6-second lease, widened for 1% clock drift: about 9.2 seconds), during which writes would fail with HTTP `503`. Once it has answered `200`, a process stays ready while its storage is healthy and it can reach the control-plane catalog, so a later failover of single tablets does not withdraw every process from the load balancer. `/-/healthy` reports only local storage health.
 - **Physical Fault Domains**: Deploying three processes or Docker volumes on one physical machine verifies protocol logic and process-crash recovery (`SIGKILL`/`SIGTERM`), not physical disk or host failure. Production RF=2 durability requires placing nodes `1`, `2`, and `3` on three independent hosts with separate physical disks.
 
 ---
@@ -220,8 +234,9 @@ The official container entrypoint ([`deploy/docker-compose/entrypoint.sh`](../de
 | `HOURWING_NODE_ID` | *(required for `all`/`storage`)* | `--tablet-node` (`1`, `2`, or `3`) |
 | `HOURWING_DATA_DIR` | `/var/lib/hourwing` | `--tablet-cluster-dir` |
 | `HOURWING_CONFIG` | `/etc/hourwing/cluster.json` | `--tablet-config` |
-| `HOURWING_PEER_KEY_FILE` | `/etc/hourwing/peer.key` | `--tablet-peer-key-file` |
+| `HOURWING_PEER_TLS_DIR` | `/etc/hourwing/tls/node-$HOURWING_NODE_ID`, or `/etc/hourwing/tls/gateway` for gateways | `--peer-tls-dir` |
 | `HOURWING_LISTEN` | `0.0.0.0:9201` | `--listen` |
+| `HOURWING_ALLOW_ANONYMOUS` | *(unset)* | `--allow-anonymous` (`true` or `1`). Required with the default `HOURWING_LISTEN` unless `cluster.json` enables strict mode. |
 | `HOURWING_THREADS` | `2` | `--threads` |
 | `HOURWING_RETENTION_PERIOD` | *(unset — uses `cluster.json`)* | `--retention-period` |
 | `HOURWING_SELF_MONITORING` | *(unset — uses `cluster.json`)* | `--self-monitoring` (`true` or `1`) |

@@ -75,8 +75,20 @@ class Quickstart(unittest.TestCase):
         self.assertEqual(grafana["GF_AUTH_DISABLE_LOGIN_FORM"], "false")
         self.assertTrue(any(volume["source"] == "grafana-data" and volume["target"] == "/var/lib/grafana"
                             for volume in config["grafana"]["volumes"]))
+        certs = config["hourwing-certs"]
+        self.assertEqual(certs["entrypoint"], ["hourwing", "cert", "--out", "/etc/hourwing/tls"])
+        self.assertEqual(certs["network_mode"], "none")
+        for name in ("hourwing-1", "hourwing-2", "hourwing-3", "hourwing-gateway"):
+            tls = [v for v in config[name]["volumes"] if v["target"] == "/etc/hourwing/tls"]
+            self.assertEqual(len(tls), 1, name)
+            self.assertTrue(tls[0]["read_only"], name)
+            self.assertEqual(config[name]["environment"]["HOURWING_ALLOW_ANONYMOUS"], "true", name)
         for node in range(1, 4):
-            self.assertFalse(config[f"hourwing-{node}"]["environment"].get("HOURWING_RETENTION_PERIOD"))
+            name = f"hourwing-{node}"
+            self.assertEqual(config[name]["depends_on"]["hourwing-certs"]["condition"],
+                             "service_completed_successfully")
+            self.assertEqual(config["hourwing-gateway"]["depends_on"][name]["condition"], "service_healthy")
+            self.assertFalse(config[name]["environment"].get("HOURWING_RETENTION_PERIOD"))
 
     def test_interrupted_first_boot_and_retention_change(self):
         binary = shutil.which("hourwing")
@@ -95,17 +107,20 @@ class Quickstart(unittest.TestCase):
             config_path.write_text(json.dumps(manifest))
             base_env = {k: v for k, v in os.environ.items() if not k.startswith("HOURWING_")}
             base_env["PATH"] = str(root) + os.pathsep + os.environ["PATH"]
+            tls = root / "tls"
+            subprocess.run([root / "hourwing", "cert", "--out", tls], check=True, capture_output=True)
             names = ["hourwing-1", "hourwing-2", "hourwing-3", "hourwing-gateway"]
+            identities = ["node-1", "node-2", "node-3", "gateway"]
             envs = [
                 {
                     **base_env,
                     **config[name]["environment"],
                     "HOURWING_CONFIG": str(config_path),
-                    "HOURWING_PEER_KEY_FILE": str(HERE / "config/dev-peer-secret.hex"),
+                    "HOURWING_PEER_TLS_DIR": str(tls / identity),
                     "HOURWING_DATA_DIR": str(root / name),
                     "HOURWING_LISTEN": f"127.0.0.1:{port}",
                 }
-                for name, port in zip(names, ports[3:])
+                for name, identity, port in zip(names, identities, ports[3:])
             ]
 
             def rejected(env, message):
@@ -121,14 +136,15 @@ class Quickstart(unittest.TestCase):
             self.assertTrue((disk / "tablet-enrolled").is_file())
             raft = disk / "raft-state.json"
             self.assertFalse(json.loads(raft.read_text())["log"])
-            # A retry must still reject a foreign identity or missing enrolled Raft state.
-            wrong_key = root / "wrong-key"
-            wrong_key.write_text("34" * 32)
-            rejected(dict(envs[0], HOURWING_PEER_KEY_FILE=str(wrong_key)), "differs from the existing disk")
+            # A retry must still reject another node's TLS identity or missing enrolled Raft state.
+            rejected(dict(envs[0], HOURWING_PEER_TLS_DIR=str(tls / "node-2")), "node-1.hourwing")
             raft.rename(root / "saved-raft")
             rejected(envs[0], "open raft-state.json")
             self.assertFalse(raft.exists())
             (root / "saved-raft").rename(raft)
+            # Without the opt-in, a process refuses anonymous access outside loopback before binding.
+            rejected(dict(envs[3], HOURWING_LISTEN="0.0.0.0:0", HOURWING_ALLOW_ANONYMOUS=""),
+                     "refusing anonymous HTTP access on 0.0.0.0:0")
             for sock in sockets:
                 sock.close()
 

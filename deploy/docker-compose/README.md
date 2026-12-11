@@ -23,7 +23,7 @@ The first run downloads images and builds Hourwing. Compose waits for both inter
 
 To check the stored Prometheus samples directly, [run the `up` query through Hourwing](http://localhost:9200/r/quickstart/api/v1/query?query=up%7Bjob%3D%22hourwing-cluster%22%7D). Each storage node that was successfully scraped returns `1`.
 
-All published ports bind to `127.0.0.1`. Grafana grants anonymous visitors the Viewer role.
+All published ports bind to `127.0.0.1`. Grafana grants anonymous visitors the Viewer role. The Hourwing containers run with `HOURWING_ALLOW_ANONYMOUS=true`, so Prometheus, Grafana and the console reach them over the Compose network without credentials. Do not publish these ports beyond loopback without enabling strict authentication (see [`SECURITY.md`](../../SECURITY.md)).
 
 ## Sign In to Grafana
 
@@ -81,11 +81,11 @@ for port in 9201 9202 9203; do
 done
 ```
 
-> **Security note**: `config/dev-peer-secret.hex` is for local development only. For any non-local deployment, replace it with a freshly generated 256-bit hex secret (`openssl rand -hex 32`) owned by the container user (UID `10001`) with `0600` permissions.
+> **Security note**: Before the nodes start, the one-shot `hourwing-certs` service runs `hourwing cert` and creates a CA and mutual-TLS identities for this installation in the `hourwing-tls` volume; later runs reuse them. Every container mounts that volume read-only, including the CA key, so treat this setup as local evaluation only. In production, give each process only its own identity directory and keep `ca.key` offline (see [SECURITY.md](../../SECURITY.md)).
 
 ## Verify Cross-Entry RF=2 Writes & Reads
 
-Prometheus scrapes all three Hourwing nodes every 5 seconds and Remote Writes to **Node 1** (`http://172.28.0.11:9201/r/quickstart/api/v1/write`). Query **Node 2** or **Node 3** directly:
+Prometheus scrapes all three Hourwing nodes every 5 seconds and Remote Writes to **Node 1** (`http://hourwing-1:9201/r/quickstart/api/v1/write`). Query **Node 2** or **Node 3** directly:
 
 ```bash
 # Health and readiness probes for the gateway and the storage nodes

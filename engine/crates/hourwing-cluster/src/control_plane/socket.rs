@@ -3,6 +3,8 @@
 use super::*;
 use crate::peer_rpc::{self, PeerRpc};
 use hourwing_faultfs::{write_all_at, File as _, Fs, Open, RealFs};
+use openraft::error::Fatal;
+use openraft::raft::{StreamAppendError, StreamAppendResult};
 use openraft::SnapshotPolicy;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -34,6 +36,38 @@ pub(crate) fn publish(path: &Path, fs: &RealFs, bytes: &[u8]) -> io::Result<()> 
 }
 
 impl RaftDisk {
+    /// Opens the durable voter state at `path`. A voter that never enrolled starts empty.
+    fn open_store(path: PathBuf, enrolled: bool) -> Result<CpRaftStore, String> {
+        let disk = Arc::new(RaftDisk {
+            fs: RealFs::default(),
+            path,
+            failed: AtomicBool::new(false),
+        });
+        let inner = match std::fs::read(&disk.path) {
+            Ok(bytes) => {
+                // Stabilize a visible rename following a process crash.
+                disk.fs
+                    .sync_dir(disk.path.parent().ok_or("missing Raft parent")?)
+                    .map_err(|e| e.to_string())?;
+                serde_json::from_slice::<CpStoreInner>(&bytes)
+                    .map_err(|e| format!("load raft-state.json: {e}"))?
+            }
+            Err(err) if !enrolled && err.kind() == io::ErrorKind::NotFound => {
+                let state = CpStoreInner::default();
+                disk.persist(&state).map_err(|e| e.to_string())?;
+                state
+            }
+            Err(e) => return Err(format!("open raft-state.json: {e}")),
+        };
+        Ok(CpRaftStore {
+            committed_mutations_atomic: Arc::new(AtomicU64::new(
+                inner.catalog.committed_client_mutations,
+            )),
+            inner: Arc::new(RwLock::new(inner)),
+            disk: Some(disk),
+        })
+    }
+
     pub(super) fn is_failed(&self) -> bool {
         self.failed.load(Ordering::Acquire)
     }
@@ -97,69 +131,121 @@ impl RaftNetworkFactory<CpTypeConfig> for SocketNetwork {
 }
 
 impl SocketConnection {
-    async fn call<Q, R, E>(
+    /// Sends one Raft RPC and returns before `timeout`, as `RaftNetworkV2` requires.
+    async fn call<R: serde::de::DeserializeOwned>(
         &self,
-        method: u8,
-        req: &Q,
-        option: RPCOption,
-    ) -> Result<R, RPCError<u64, BasicNode, RaftError<u64, E>>>
-    where
-        Q: Serialize,
-        R: serde::de::DeserializeOwned,
-        E: std::error::Error + serde::de::DeserializeOwned,
-    {
-        let resp: Result<R, RaftError<u64, E>> = self
-            .network
+        frame: io::Result<peer_rpc::Frame>,
+        timeout: Duration,
+    ) -> Result<R, Unreachable<CpTypeConfig>> {
+        let frame = frame.map_err(|err| Unreachable::new(&err))?;
+        self.network
             .rpc
-            .call_async(self.target, method, req, option.hard_ttl())
+            .call_frame_async(self.target, frame, timeout)
             .await
-            .map_err(|err| RPCError::Unreachable(Unreachable::new(&err)))?;
-        resp.map_err(|err| RPCError::RemoteError(RemoteError::new(self.target, err)))
+            .map_err(|err| Unreachable::new(&err))
     }
 }
 
-impl RaftNetwork<CpTypeConfig> for SocketConnection {
+/// A full snapshot travels as one `SNAPSHOT` request: a four-byte header length, the JSON
+/// [`SnapshotHeader`] and the raw snapshot bytes.
+#[derive(Serialize, Deserialize)]
+struct SnapshotHeader {
+    vote: CpVote,
+    meta: CpSnapshotMeta,
+}
+
+fn encode_snapshot(
+    rpc: &PeerRpc,
+    vote: CpVote,
+    snapshot: &CpSnapshot,
+) -> io::Result<peer_rpc::Frame> {
+    let header = serde_json::to_vec(&SnapshotHeader {
+        vote,
+        meta: snapshot.meta.clone(),
+    })?;
+    let header_len = u32::try_from(header.len()).map_err(io::Error::other)?;
+    rpc.encode_raw_with(
+        peer_rpc::SNAPSHOT,
+        4 + header.len() + snapshot.snapshot.len(),
+        |out, _| {
+            out.extend_from_slice(&header_len.to_be_bytes());
+            out.extend_from_slice(&header);
+            out.extend_from_slice(&snapshot.snapshot);
+            Ok(())
+        },
+    )
+}
+
+fn decode_snapshot(body: &[u8]) -> Result<(CpVote, CpSnapshot), String> {
+    let (len, rest) = body
+        .split_first_chunk::<4>()
+        .ok_or("truncated snapshot header")?;
+    let len = u32::from_be_bytes(*len) as usize;
+    if len > rest.len() {
+        return Err("truncated snapshot header".into());
+    }
+    let (header, data) = rest.split_at(len);
+    let SnapshotHeader { vote, meta } = parse(header)?;
+    Ok((
+        vote,
+        CpSnapshot {
+            meta,
+            snapshot: data.to_vec(),
+        },
+    ))
+}
+
+impl RaftNetworkV2<CpTypeConfig> for SocketConnection {
+    type SnapshotData = Vec<u8>;
+
     async fn append_entries(
         &mut self,
         req: AppendEntriesRequest<CpTypeConfig>,
         option: RPCOption,
-    ) -> Result<AppendEntriesResponse<u64>, RPCError<u64, BasicNode, RaftError<u64>>> {
+    ) -> Result<AppendResult<CpTypeConfig>, RPCError<CpTypeConfig>> {
         let sent = self.network.clock.now();
-        let result = self.call(peer_rpc::APPEND, &req, option).await?;
-        if req.vote.is_committed()
-            && matches!(
-                result,
-                AppendEntriesResponse::Success | AppendEntriesResponse::PartialSuccess(_)
-            )
-        {
-            self.network
-                .contacts
-                .record(self.target, req.vote.leader_id().term, sent);
+        let committed_term = req.vote.committed.then_some(req.vote.leader_id.term);
+        let frame = self.network.rpc.encode_json(peer_rpc::APPEND, &req);
+        let reply: Result<StreamAppendResult<CpTypeConfig>, RaftError<CpTypeConfig>> =
+            self.call(frame, option.soft_ttl()).await?;
+        let result = reply.map_err(|err| Unreachable::new(&err))?;
+        if let (Some(term), Ok(_)) = (committed_term, &result) {
+            self.network.contacts.record(self.target, term, sent);
         }
-        Ok(result)
-    }
-
-    async fn install_snapshot(
-        &mut self,
-        req: InstallSnapshotRequest<CpTypeConfig>,
-        option: RPCOption,
-    ) -> Result<
-        InstallSnapshotResponse<u64>,
-        RPCError<u64, BasicNode, RaftError<u64, InstallSnapshotError>>,
-    > {
-        self.call(peer_rpc::SNAPSHOT, &req, option).await
+        Ok(result.map_err(Into::into))
     }
 
     async fn vote(
         &mut self,
-        req: VoteRequest<u64>,
+        req: VoteRequest<CpTypeConfig>,
         option: RPCOption,
-    ) -> Result<VoteResponse<u64>, RPCError<u64, BasicNode, RaftError<u64>>> {
-        self.call(peer_rpc::VOTE, &req, option).await
+    ) -> Result<VoteResponse<CpTypeConfig>, RPCError<CpTypeConfig>> {
+        let frame = self.network.rpc.encode_json(peer_rpc::VOTE, &req);
+        let reply: Result<VoteResponse<CpTypeConfig>, RaftError<CpTypeConfig>> =
+            self.call(frame, option.soft_ttl()).await?;
+        Ok(reply.map_err(|err| Unreachable::new(&err))?)
     }
 
-    fn backoff(&self) -> openraft::network::Backoff {
-        openraft::network::Backoff::new(std::iter::repeat(Duration::from_millis(150)))
+    async fn full_snapshot(
+        &mut self,
+        vote: CpVote,
+        snapshot: CpSnapshot,
+        cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
+        option: RPCOption,
+    ) -> Result<SnapshotResponse<CpTypeConfig>, StreamingError<CpTypeConfig>> {
+        let frame = encode_snapshot(&self.network.rpc, vote, &snapshot);
+        let call = self.call::<Result<SnapshotResponse<CpTypeConfig>, Fatal<CpTypeConfig>>>(
+            frame,
+            option.soft_ttl(),
+        );
+        tokio::select! {
+            closed = cancel => Err(StreamingError::Closed(closed)),
+            reply = call => Ok(reply?.map_err(|err| Unreachable::new(&err))?),
+        }
+    }
+
+    fn backoff(&self) -> Option<Backoff> {
+        Some(Backoff::new(std::iter::repeat(Duration::from_millis(150))))
     }
 }
 
@@ -197,34 +283,7 @@ impl SocketControlPlane {
         enrolled: bool,
         route_key_shared_k: BTreeMap<String, u16>,
     ) -> Result<Arc<Self>, String> {
-        let disk = Arc::new(RaftDisk {
-            fs: RealFs::default(),
-            path,
-            failed: AtomicBool::new(false),
-        });
-        let inner = match std::fs::read(&disk.path) {
-            Ok(bytes) => {
-                // Stabilize a visible rename following a process crash.
-                disk.fs
-                    .sync_dir(disk.path.parent().ok_or("missing Raft parent")?)
-                    .map_err(|e| e.to_string())?;
-                serde_json::from_slice::<CpStoreInner>(&bytes)
-                    .map_err(|e| format!("load raft-state.json: {e}"))?
-            }
-            Err(err) if !enrolled && err.kind() == io::ErrorKind::NotFound => {
-                let state = CpStoreInner::default();
-                disk.persist(&state).map_err(|e| e.to_string())?;
-                state
-            }
-            Err(e) => return Err(format!("open raft-state.json: {e}")),
-        };
-        let store = CpRaftStore {
-            committed_mutations_atomic: Arc::new(AtomicU64::new(
-                inner.catalog.committed_client_mutations,
-            )),
-            inner: Arc::new(RwLock::new(inner)),
-            disk: Some(disk),
-        };
+        let store = RaftDisk::open_store(path, enrolled)?;
         let lease_timing = LeaseTimingConfig::default();
         const SOCKET_ELECTION_TIMEOUT_MIN_MS: u64 = 1600;
         let config = Arc::new(
@@ -233,9 +292,9 @@ impl SocketControlPlane {
                 heartbeat_interval: 500,
                 election_timeout_min: SOCKET_ELECTION_TIMEOUT_MIN_MS,
                 election_timeout_max: lease_timing.t_election_timeout_ns / 1_000_000,
+                // A full snapshot is one RPC; it must finish within three quarters of this.
+                install_snapshot_timeout: 10_000,
                 snapshot_policy: SnapshotPolicy::LogsSinceLast(16),
-                // JSON represents a snapshot byte with up to four bytes including its separator.
-                snapshot_max_chunk_size: 1 << 20,
                 max_in_snapshot_log_to_keep: 0,
                 replication_lag_threshold: 32,
                 purge_batch_size: 1,
@@ -251,7 +310,7 @@ impl SocketControlPlane {
             clock: clock.clone(),
             contacts: contacts.clone(),
         };
-        let (log, sm) = Adaptor::new(store.clone());
+        let (log, sm) = (store.clone(), store.clone());
         let id = rpc.id;
         let raft = executor
             .run_sync(async move { Raft::new(id, config, net, log, sm).await })
@@ -333,25 +392,30 @@ impl SocketControlPlane {
         let raft = &self.voter.raft;
         let bytes = match method {
             peer_rpc::VOTE => {
-                let req: VoteRequest<u64> = parse(body)?;
-                if req.vote.leader_id().node_id != from {
+                let req: VoteRequest<CpTypeConfig> = parse(body)?;
+                if req.vote.leader_id.node_id != from {
                     return Err("vote sender mismatch".into());
                 }
                 peer_rpc::reply(Ok(raft.vote(req).await))
             }
             peer_rpc::APPEND => {
                 let req: AppendEntriesRequest<CpTypeConfig> = parse(body)?;
-                if req.vote.leader_id().node_id != from {
+                if req.vote.leader_id.node_id != from {
                     return Err("append sender mismatch".into());
                 }
-                peer_rpc::reply(Ok(raft.append_entries(req).await))
+                // The conflict hint is dropped; the leader then finds the match by search.
+                let result = raft
+                    .append_entries(req)
+                    .await
+                    .map(|append| append.map_err(StreamAppendError::from));
+                peer_rpc::reply(Ok(result))
             }
             peer_rpc::SNAPSHOT => {
-                let req: InstallSnapshotRequest<CpTypeConfig> = parse(body)?;
-                if req.vote.leader_id().node_id != from {
+                let (vote, snapshot) = decode_snapshot(body)?;
+                if vote.leader_id.node_id != from {
                     return Err("snapshot sender mismatch".into());
                 }
-                peer_rpc::reply(Ok(raft.install_snapshot(req).await))
+                peer_rpc::reply(Ok(raft.install_full_snapshot(vote, snapshot).await))
             }
             _ => return Err("unknown Raft RPC".into()),
         };
@@ -751,5 +815,113 @@ impl ControlPlaneService for GatewayControlPlane {
         _: MonoInstant,
     ) -> Result<(), ControlPlaneError> {
         Err(unsupported())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openraft::testing::log::{StoreBuilder, Suite};
+    use openraft::type_config::TypeConfigExt;
+    use openraft::StorageError;
+
+    /// A fresh durable store per run of the openraft storage suite.
+    struct DiskStores;
+
+    impl StoreBuilder<CpTypeConfig, CpRaftStore, CpRaftStore, tempfile::TempDir> for DiskStores {
+        async fn build(
+            &self,
+        ) -> Result<(tempfile::TempDir, CpRaftStore, CpRaftStore), StorageError<CpTypeConfig>>
+        {
+            let dir = tempfile::tempdir()
+                .map_err(|e| StorageError::write(CpTypeConfig::err_from_error(&e)))?;
+            let store = RaftDisk::open_store(dir.path().join("raft-state.json"), false)
+                .map_err(|e| StorageError::write(CpTypeConfig::err_from_string(e)))?;
+            Ok((dir, store.clone(), store))
+        }
+    }
+
+    #[tokio::test]
+    async fn durable_store_passes_the_openraft_storage_suite() {
+        Suite::test_all(DiskStores).await.unwrap();
+    }
+
+    fn log_id(term: u64, index: u64) -> CpLogId {
+        CpLogId::new(
+            openraft::impls::leader_id_adv::LeaderId { term, node_id: 1 },
+            index,
+        )
+    }
+
+    /// `testdata/openraft-0.9-raft-state.json` was written by a 0.9 voter after 20 route keys:
+    /// it holds a snapshot at index 15, purged logs and log entries 16..=22.
+    #[tokio::test]
+    async fn voter_state_written_by_openraft_0_9_opens_and_restarts_raft() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("raft-state.json");
+        std::fs::write(
+            &path,
+            include_bytes!("testdata/openraft-0.9-raft-state.json"),
+        )
+        .unwrap();
+        let store = RaftDisk::open_store(path.clone(), true).unwrap();
+        let (meta, bytes) = {
+            let state = store.inner.read();
+            assert_eq!(
+                state.vote.map(|v| (v.leader_id.term, v.committed)),
+                Some((1, true))
+            );
+            assert_eq!(state.committed, Some(log_id(1, 22)));
+            assert_eq!(state.last_purged_log_id, Some(log_id(1, 15)));
+            assert_eq!(
+                state.log.keys().copied().collect::<Vec<_>>(),
+                (16..=22).collect::<Vec<_>>()
+            );
+            assert_eq!(state.last_applied_log, Some(log_id(1, 22)));
+            assert_eq!(state.catalog.route_key_to_scope.len(), 20);
+            state.current_snapshot.clone().unwrap()
+        };
+        assert_eq!(meta.last_log_id, Some(log_id(1, 15)));
+        // The 0.9 snapshot image installs on a 0.10 state machine.
+        let mut fresh = CpRaftStore::new();
+        fresh.install_snapshot(&meta, bytes).await.unwrap();
+        assert_eq!(fresh.catalog_snapshot().route_key_to_scope.len(), 13);
+
+        // Raft 0.10 accepts the log, vote and snapshot positions as they are.
+        let config = Arc::new(Config::default().validate().unwrap());
+        let network = InMemoryRaftNodeNetwork {
+            from: 1,
+            hub: InMemoryRaftNetworkHub::new(),
+        };
+        let raft = Raft::new(1, config, network, store.clone(), store.clone())
+            .await
+            .unwrap();
+        let metrics = raft
+            .wait(Some(Duration::from_secs(5)))
+            .applied_index(Some(22), "replayed 0.9 state")
+            .await
+            .unwrap();
+        assert_eq!(metrics.last_log_index, Some(22));
+        assert_eq!(metrics.snapshot, Some(log_id(1, 15)));
+        assert_eq!(metrics.purged, Some(log_id(1, 15)));
+        assert_eq!(
+            metrics.membership_config.voter_ids().collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        raft.trigger().snapshot().await.unwrap();
+        raft.wait(Some(Duration::from_secs(5)))
+            .snapshot(log_id(1, 22), "snapshot in the 0.10 format")
+            .await
+            .unwrap();
+        raft.shutdown().await.unwrap();
+
+        // The rewritten image opens again, now without 0.9 snapshot IDs.
+        let reopened = RaftDisk::open_store(path, true).unwrap();
+        let state = reopened.inner.read();
+        assert_eq!(
+            state.current_snapshot.as_ref().map(|(m, _)| m.last_log_id),
+            Some(Some(log_id(1, 22)))
+        );
+        assert_eq!(state.catalog, store.catalog_snapshot());
     }
 }

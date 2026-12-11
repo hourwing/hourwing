@@ -12,6 +12,7 @@ pub mod error;
 pub mod fence;
 pub mod format;
 pub mod ids;
+pub mod label_index;
 pub mod lease;
 pub mod parts;
 pub mod retry_ledger;
@@ -45,10 +46,11 @@ pub use hourwing_remote::histogram::{Histogram, HistogramCounts, ResetHint, Span
 pub use hourwing_remote::SampleValue;
 pub use ids::{
     route_dedicated_slot, route_shared_slot, select_shared_macro_subset, Epoch, NodeId, OriginSeq,
-    ReadWatermark, ScopeGroupId, ScopeId, SeriesId, SlotId, SlotRange, SubBatchId, TabletId,
-    TabletSeq, DEFAULT_MACRO_SEGMENTS, MAX_LOCAL_SERIES_ID, MAX_SLOT_ID, SLOTS_PER_GROUP,
-    SLOTS_PER_MACRO_SEGMENT,
+    ReadWatermark, ScopeGroupId, ScopeId, SeriesId, SlotId, SlotRange, SubBatchId,
+    SubBatchOrdinals, TabletId, TabletSeq, DEFAULT_MACRO_SEGMENTS, MAX_LOCAL_SERIES_ID,
+    MAX_SLOT_ID, SLOTS_PER_GROUP, SLOTS_PER_MACRO_SEGMENT,
 };
+pub use label_index::{LabelIndexStats, LabelTerm, ValuePredicate, ValueSelector};
 pub use lease::{
     Clock, ControlPlaneEpochGate, LeaseTimingConfig, MonotonicReadLease, ReadExecutionTicket,
     RevokeLeaseAck, SimClock, DEFAULT_ELECTION_TIMEOUT_NS, DEFAULT_HEARTBEAT_INTERVAL_NS,

@@ -765,7 +765,7 @@
       "evidence": ["docs/evidence/2026-12-02-m1-g6-cluster-progress.md", "docs/evidence/2026-12-02-m1-p1-linux-scale-probe.md", "docs/evidence/2026-12-02-m1-p1-allocator.md", "docs/evidence/2026-12-03-m1-p1-allocator-builds.md"],
       "verified_commit": null,
       "verifier_session": null,
-      "notes": "Cloud runs need cost approval first; the fixed host is prepaid and needs none. Open risks for M1-G7: RSS is 2.6-3.4x engine-tracked memory and grows under churn; cold sealed-postings lookup takes about 4 s at 10M, traced to cold random disk reads (one tablet: 12.5 ms warm, 180 ms cold); reading only the matched series-table ranges was slower on cloud disk and was not merged. Raising glibc trim and mmap thresholds cut 2M post-churn RSS from 2.77 to 2.33 GiB; the rest needs allocator stats"
+      "notes": "Cloud runs need cost approval first; the fixed host is prepaid and needs none. All M1-P1 measurements used the legacy single-node engine (hourwing_engine, removed after 29416b9); the product engine is not yet measured at 10M series. Legacy-engine observations: RSS is 2.6-3.4x engine-tracked memory and grows under churn; cold sealed-postings lookup takes about 4 s at 10M, traced to cold random disk reads (one tablet: 12.5 ms warm, 180 ms cold); reading only the matched series-table ranges was slower on cloud disk and was not merged. Raising glibc trim and mmap thresholds cut 2M post-churn RSS from 2.77 to 2.33 GiB; the rest needs allocator stats"
     }
   ]
 }

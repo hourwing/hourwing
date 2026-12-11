@@ -3,10 +3,7 @@ name = "hourwing-encoding"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Hourwing sample encodings: varints, lossless decimal, XOR, columnar pages"
-
-[dependencies]
-zstd = { workspace = true }
+description = "Hourwing sample encodings: varints, lossless decimal, integer runs, XOR"
 
 [dev-dependencies]
 proptest = { workspace = true }

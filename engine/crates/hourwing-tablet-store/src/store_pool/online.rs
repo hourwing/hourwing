@@ -815,6 +815,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         self.wal_tracker = std::mem::take(&mut manifest.tracker);
         self.manifest_seq = manifest.snapshot.manifest_seq;
         self.next_part_id = manifest.snapshot.next_part_id;
+        self.sweep_part_pages();
         Ok((retired_rows, retired_catalogs))
     }
 }

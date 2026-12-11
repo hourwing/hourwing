@@ -7,9 +7,9 @@ use super::*;
 use crate::codec::{
     PageIndexEntry, MAX_DECOMPRESSED_META_BYTES, MAX_DECOMPRESSED_PAGE_BYTES, MAX_SAMPLES_PER_PAGE,
 };
-use crate::l0_part::{L0DecodedSectionIndex, L0SectionSummary};
+use crate::part_pages::{keep_listed, PageBuffers, PartPages, PartPagesCache};
 use hourwing_faultfs::read_exact_at;
-use hourwing_tablet_contract::SampleValue;
+use hourwing_tablet_contract::{LabelTerm, SampleValue, ValueSelector};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::mem::size_of;
@@ -41,8 +41,13 @@ pub struct RateReadView<F: Fs> {
     scope: ScopeId,
     watermark: ReadWatermark,
     range: TimeRange,
-    l0: Vec<(F::File, u64, u64)>,
-    l1: Vec<F::File>,
+    /// The pinned catalogs, which describe every pinned part below.
+    l0_parts: Arc<BTreeMap<u64, L0PartMeta>>,
+    l1_parts: Arc<BTreeMap<u64, SingleScopePartMeta>>,
+    /// `(part ID, file, section index offset, section index length)`.
+    l0: Vec<(u64, F::File, u64, u64)>,
+    l1: Vec<(u64, F::File)>,
+    part_pages: Arc<PartPagesCache>,
 }
 
 impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
@@ -84,6 +89,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     return Err(RateReadError::Budget);
                 }
                 l0.push((
+                    part.part_id,
                     open(l0_part_filename(part.part_id))?,
                     section.index_offset,
                     section.index_len,
@@ -95,7 +101,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 if l0.len() + l1.len() == MAX_PARTS {
                     return Err(RateReadError::Budget);
                 }
-                l1.push(open(l1_part_filename(part.part_id))?);
+                l1.push((part.part_id, open(l1_part_filename(part.part_id))?));
             }
         }
         Ok(RateReadView {
@@ -104,8 +110,11 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             scope,
             watermark,
             range,
+            l0_parts: Arc::clone(&state.l0_parts),
+            l1_parts: Arc::clone(&state.l1_parts),
             l0,
             l1,
+            part_pages: Arc::clone(&self.part_pages),
         })
     }
 }
@@ -124,25 +133,32 @@ impl Row {
     }
 }
 
-enum Part<F: File> {
-    L0(L0PartReader<F>, L0SectionSummary, L0DecodedSectionIndex),
-    L1(L1PartReader<F>),
+struct Part<F: File> {
+    file: F,
+    pages: Arc<PartPages>,
 }
 
 impl<F: File> Part<F> {
     fn pages(&self) -> &[PageIndexEntry] {
-        match self {
-            Self::L0(_, _, index) => &index.pages,
-            Self::L1(reader) => reader.pages(),
-        }
+        self.pages.pages()
     }
 
-    fn read(&self, page: &PageIndexEntry, scratch: &mut Vec<u8>) -> Result<Vec<TimedSample>> {
-        match self {
-            Self::L0(reader, section, _) => reader.read_page(section, page, scratch),
-            Self::L1(reader) => reader.read_page(page, scratch),
-        }
+    /// The rows of `page`, only those of `candidates` when given.
+    fn read(
+        &self,
+        page: &PageIndexEntry,
+        candidates: Option<&[SeriesId]>,
+        buffers: &mut PageBuffers,
+        out: &mut Vec<TimedSample>,
+    ) -> Result<()> {
+        out.clear();
+        let keep = keep_listed(candidates, page.first_sid);
+        self.pages.read_rows(&self.file, page, buffers, keep, out)
     }
+}
+
+fn missing_part() -> ContractError {
+    ContractError::CorruptFormat("pinned rate scan part missing from its catalog")
 }
 
 struct PartScan<F: File> {
@@ -165,7 +181,7 @@ impl<F: File> PartScan<F> {
     fn ensure_head(
         &mut self,
         filter: &RateFilter,
-        scratch: &mut Vec<u8>,
+        scratch: &mut ScanBuffers,
         time_expired: &impl Fn() -> bool,
     ) -> ReadResult<Option<Row>> {
         while self.rows.is_empty() {
@@ -179,14 +195,23 @@ impl<F: File> PartScan<F> {
             if !page.overlaps_time(filter.range) {
                 continue;
             }
+            if !filter.page_may_match(page) {
+                continue;
+            }
             if page.sample_count as usize > MAX_SAMPLES_PER_PAGE
                 || page.byte_len as usize > MAX_DECOMPRESSED_PAGE_BYTES + (1 << 20)
             {
                 return Err(RateReadError::Budget);
             }
             let mut match_cache = None;
-            for sample in self.part.read(page, scratch)? {
-                let Some(row) = filter.row(&sample, &mut match_cache)? else {
+            let ScanBuffers {
+                page: buffers,
+                rows,
+            } = scratch;
+            self.part
+                .read(page, filter.candidates.as_deref(), buffers, rows)?;
+            for sample in rows.iter() {
+                let Some(row) = filter.row(sample, &mut match_cache)? else {
                     continue;
                 };
                 let key = row.key();
@@ -204,6 +229,13 @@ impl<F: File> PartScan<F> {
     }
 }
 
+/// Reusable page buffers and decoded rows of one scan.
+#[derive(Default)]
+struct ScanBuffers {
+    page: PageBuffers,
+    rows: Vec<TimedSample>,
+}
+
 struct RateFilter {
     directory: Arc<ReplicaSeriesDirectory>,
     scope: ScopeId,
@@ -211,9 +243,18 @@ struct RateFilter {
     range: TimeRange,
     metric: String,
     use_start_timestamps: bool,
+    /// Ascending label-index candidates for the metric name, a superset of its series.
+    candidates: Option<Vec<SeriesId>>,
 }
 
 impl RateFilter {
+    fn page_may_match(&self, page: &PageIndexEntry) -> bool {
+        self.candidates.as_ref().is_none_or(|ids| {
+            let at = ids.partition_point(|id| *id < page.first_sid);
+            ids.get(at).is_some_and(|id| *id <= page.last_sid)
+        })
+    }
+
     fn row(
         &self,
         sample: &TimedSample,
@@ -229,12 +270,17 @@ impl RateFilter {
         let (id, matched) = known
             .filter(|(id, _)| *id == sample.series_id)
             .unwrap_or_else(|| {
-                let matches = self.directory.matches_metric_visible(
-                    sample.series_id,
-                    self.scope,
-                    self.watermark,
-                    &self.metric,
-                );
+                let indexed = self
+                    .candidates
+                    .as_ref()
+                    .is_none_or(|ids| ids.binary_search(&sample.series_id).is_ok());
+                let matches = indexed
+                    && self.directory.matches_metric_visible(
+                        sample.series_id,
+                        self.scope,
+                        self.watermark,
+                        &self.metric,
+                    );
                 (sample.series_id, matches)
             });
         *known = Some((id, matched));
@@ -261,7 +307,7 @@ pub struct RateReadScan<F: Fs> {
     parts: Vec<PartScan<F::File>>,
     staging: std::vec::IntoIter<Row>,
     head_by_part: BinaryHeap<Reverse<(SeriesId, i64, usize)>>,
-    scratch: Vec<u8>,
+    scratch: ScanBuffers,
 }
 
 fn storage_io(action: &str, error: std::io::Error) -> ContractError {
@@ -329,15 +375,17 @@ impl<F: Fs> RateReadView<F> {
         )?;
         let mut parts = Vec::new();
         // Preserve the L1, then L0, then staging tie order of the normal read.
-        for file in self.l1 {
+        for (part_id, file) in self.l1 {
             if time_expired() {
                 return Err(RateReadError::Timeout);
             }
             let (at, len) = footer_span(&file)?;
             reserve_frame(&file, at, len, &mut left)?;
-            parts.push(PartScan::new(Part::L1(L1PartReader::open(file)?)));
+            let meta = self.l1_parts.get(&part_id).ok_or_else(missing_part)?;
+            let (pages, file) = self.part_pages.l1(meta, file)?;
+            parts.push(PartScan::new(Part { file, pages }));
         }
-        for (file, at, len) in self.l0 {
+        for (part_id, file, at, len) in self.l0 {
             if time_expired() {
                 return Err(RateReadError::Timeout);
             }
@@ -349,24 +397,18 @@ impl<F: Fs> RateReadView<F> {
                     .saturating_mul(3),
             )?;
             reserve_frame(&file, at, len, &mut left)?;
-            let reader = L0PartReader::open(file)?;
-            let section = reader
-                .summary_for_scope(self.scope)
-                .copied()
-                .ok_or(ContractError::CorruptFormat("rate scan section missing"))?;
-            if section.index_offset != at || section.index_len != len {
-                return Err(
-                    ContractError::CorruptFormat("rate scan section index mismatch").into(),
-                );
-            }
-            let index =
-                reader
-                    .read_section_index(self.scope)?
-                    .ok_or(ContractError::CorruptFormat(
-                        "rate scan section index missing",
-                    ))?;
-            parts.push(PartScan::new(Part::L0(reader, section, index)));
+            let meta = self.l0_parts.get(&part_id).ok_or_else(missing_part)?;
+            // A miss checks the section summary, including this index span, against the catalog.
+            let (pages, file) = self.part_pages.l0(meta, self.scope, file)?;
+            parts.push(PartScan::new(Part { file, pages }));
         }
+        let candidates = self.directory.label_candidates(
+            self.scope,
+            &[vec![LabelTerm::Require {
+                name: b"__name__",
+                values: ValueSelector::Exact(metric.as_bytes()),
+            }]],
+        );
         let filter = RateFilter {
             directory: self.directory,
             scope: self.scope,
@@ -374,6 +416,7 @@ impl<F: Fs> RateReadView<F> {
             range: self.range,
             metric,
             use_start_timestamps,
+            candidates,
         };
         let mut staging = Vec::new();
         let mut match_cache = None;
@@ -394,7 +437,7 @@ impl<F: Fs> RateReadView<F> {
             filter,
             parts,
             staging: staging.into_iter(),
-            scratch: Vec::new(),
+            scratch: ScanBuffers::default(),
             head_by_part: BinaryHeap::new(),
         };
         for source in 0..=scan.parts.len() {
@@ -502,6 +545,7 @@ mod tests {
             range: TimeRange::inclusive(1, 1000).unwrap(),
             metric: "requests_total".to_owned(),
             use_start_timestamps: true,
+            candidates: None,
         };
         let sample = TimedSample {
             series_id: id,
@@ -579,7 +623,7 @@ mod tests {
             1,
         )
         .unwrap();
-        write_l1_part_file(
+        let l1 = write_l1_part_file(
             &fs,
             &l1_name,
             L1PartBuildParams {
@@ -609,11 +653,15 @@ mod tests {
             watermark,
             range,
             l0: vec![(
+                l0.part_id,
                 fs.open(&l0_name, Open::READ).unwrap(),
                 section.index_offset,
                 section.index_len,
             )],
-            l1: vec![fs.open(&l1_name, Open::READ).unwrap()],
+            l1: vec![(l1.part_id, fs.open(&l1_name, Open::READ).unwrap())],
+            l0_parts: Arc::new(BTreeMap::from([(l0.part_id, l0.clone())])),
+            l1_parts: Arc::new(BTreeMap::from([(l1.part_id, l1.clone())])),
+            part_pages: Arc::new(PartPagesCache::new(1 << 20)),
         };
         fs.unlink(&l0_name).unwrap();
         fs.unlink(&l1_name).unwrap();

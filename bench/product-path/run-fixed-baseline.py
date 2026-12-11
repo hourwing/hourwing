@@ -14,7 +14,6 @@ from cluster import save, sha256
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
-BASELINE = "989b5a0732166206b09779f531cbbaf9c51f9a12"
 
 
 def build(source, run, target, env, binary, label):
@@ -94,7 +93,7 @@ def run_baseline(args, work):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work-dir", type=Path, required=True, help="existing build directory shared with the fixed-host slot")
-    parser.add_argument("--commit", default=BASELINE, help="product Git revision for both the server and load generator")
+    parser.add_argument("--commit", default="HEAD", help="product Git revision for both the server and load generator; it must include peer TLS (`hourwing cert`)")
     parser.add_argument("--series", type=int, nargs="+", default=[1_000_000, 2_000_000])
     parser.add_argument("--diagnostic", action="store_true", help="also run the profiled server against the stock corpus")
     args = parser.parse_args()

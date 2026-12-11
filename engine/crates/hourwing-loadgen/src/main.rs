@@ -1,12 +1,13 @@
 //! hourwing-loadgen: benchmark load generator and harness helpers for Hourwing phase 1.
 //!
-//! Subcommands: `gen`, `replay`, `sink`, `verify`. See `engine/bench/README.md`.
+//! Subcommands: `gen`, `replay`, `sink`, `verify`, `query`.
 
 mod args;
 mod counter_state;
 mod dataset;
 mod gen;
 mod http;
+mod query;
 mod replay;
 mod sink;
 mod util;
@@ -40,6 +41,12 @@ sink    null remote-write receiver (snappy-decompresses, replies 204)
         [--listen 127.0.0.1:9301] [--threads N] [--decode]
 verify  export random series and compare with the generator's expected samples
         --url http://HOST:PORT --dir DIR [--series 20] [--seed S] [--result FILE]
+query   open-loop HTTP query load at a fixed rate with per-query latency percentiles
+        --url http://HOST:PORT --queries FILE [--qps 40] [--duration 60] [--warmup 5]
+        [--concurrency 64] [--timeout 30] [--threads 2] [--result FILE]
+        FILE: one JSON object per line: {\"name\": ..., \"path\": \"/api/v1/query\", \"params\": {...}}.
+        Latency counts from each request's scheduled send time. The first 200 response of
+        each query is canonicalized and hashed so runs over the same data can be compared.
 ";
 
 fn main() {
@@ -54,6 +61,7 @@ fn main() {
         "replay" => replay::run(rest),
         "sink" => sink::run(rest),
         "verify" => verify::run(rest),
+        "query" => query::run(rest),
         "help" | "-h" | "--help" => {
             print!("{USAGE}");
             Ok(())

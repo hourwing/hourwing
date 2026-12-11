@@ -6,8 +6,9 @@ import http.client
 import json
 import os
 from pathlib import Path
-import secrets
+import shutil
 import socket
+import ssl
 import struct
 import subprocess
 import time
@@ -67,6 +68,31 @@ def read_exact(sock, size):
     return buf
 
 
+def peer_status(tls, node, port, timeout=2):
+    """Peer RPC STATUS over mutual TLS with the gateway identity issued by `hourwing cert`."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    context.load_verify_locations(tls / 'ca.pem')
+    context.load_cert_chain(tls / 'gateway' / 'cert.pem', tls / 'gateway' / 'key.pem')
+    with socket.create_connection(('127.0.0.1', port), timeout=timeout) as raw:
+        with context.wrap_socket(raw, server_hostname=f'node-{node}.hourwing') as conn:
+            # The HWPEER04 preface, then a REQUEST frame on stream 1: STATUS (11), JSON null.
+            conn.sendall(b'HWPEER04' + struct.pack('>IBIBI', 1, 1, 9, 11, 4) + b'null')
+            body, size = bytearray(), None
+            while size is None or len(body) < size:
+                _, kind, length = struct.unpack('>IBI', read_exact(conn, 9))
+                payload = read_exact(conn, length)
+                if kind == 2 and size is None:  # REPLY: body length, first bytes
+                    size, = struct.unpack('>I', payload[:4])
+                    require(0 < size <= 4_000_000, 'unexpected STATUS length')
+                    body += payload[4:]
+                elif kind == 3 and size is not None:  # DATA: more body bytes
+                    body += payload
+                else:
+                    raise OSError(f'unexpected peer frame {kind}')
+            return json.loads(body)['Ok']
+
+
 def poll(label, check, seconds=45):
     end = time.monotonic() + seconds
     while time.monotonic() < end:
@@ -91,17 +117,15 @@ class Cluster:
             ports = [sock.getsockname()[1] for sock in sockets]
         self.http_ports = dict(zip(NODES, ports[:3]))
         self.peer_ports = dict(zip(NODES, ports[3:]))
-        self.key = secrets.token_bytes(32)
-        self.keyfile = root / 'peer.fixture-key'
+        self.tls = root / 'tls'
         self.config = root / 'cluster.json'
         root.mkdir(mode=0o700)
         save(self.config, {'cluster': 'g7-engineering', 'tablets': 32,
                            'peers': {i: f'127.0.0.1:{p}' for i, p in self.peer_ports.items()}})
         for node in NODES:
             self.disk(node).mkdir()
-        fd = os.open(self.keyfile, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, 'w') as handle:
-            handle.write(self.key.hex())
+        subprocess.run([binary, 'cert', '--out', str(self.tls)], check=True,
+                       stdout=subprocess.DEVNULL)
 
     def disk(self, node):
         return self.root / f'data-{node}'
@@ -111,7 +135,8 @@ class Cluster:
         require(not bootstrap or not any(self.disk(node).iterdir()), 'bootstrap disk is not empty')
         st = 'boot' if bootstrap else 'reopen'
         command = [self.binary, '--tablet-cluster-dir', str(self.disk(node)),
-                   '--tablet-config', str(self.config), '--tablet-peer-key-file', str(self.keyfile),
+                   '--tablet-config', str(self.config),
+                   '--peer-tls-dir', str(self.tls / f'node-{node}'),
                    '--tablet-node', str(node), '--listen', f'127.0.0.1:{self.http_ports[node]}',
                    '--threads', str(self.threads)]
         if bootstrap:
@@ -156,16 +181,12 @@ class Cluster:
                 self.stop(node)
         finally:
             if not self.children:
-                self.keyfile.unlink(missing_ok=True)
+                shutil.rmtree(self.tls, ignore_errors=True)
 
     def status(self, node):
         proc = self.children[node]
         require(proc.poll() is None, f'node {node} exited with {proc.returncode}')
-        with socket.create_connection(('127.0.0.1', self.peer_ports[node]), timeout=2) as conn:
-            conn.sendall(b'HWPEER01' + self.key + struct.pack('>QQBI', node, node, 11, 4) + b'null')
-            size, = struct.unpack('>I', read_exact(conn, 4))
-            require(0 < size <= 4_000_000, 'unexpected STATUS length')
-            info = json.loads(read_exact(conn, size))['Ok']
+        info = peer_status(self.tls, node, self.peer_ports[node])
         storage = info['storage']
         require(storage['pid'] == proc.pid and storage['node'] == node, 'STATUS process binding failed')
         require(Path(storage['directory']) == self.disk(node), 'STATUS disk binding failed')
