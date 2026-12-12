@@ -56,12 +56,13 @@ Use your existing Prometheus remote write configuration and query the data with 
 
 | Response | Cause | What to do |
 | --- | --- | --- |
-| Write `503` | A tablet has no second durable copy, its primary is moving, the node is overloaded, or the outcome is unknown. After a storage node crashes, writes to tablets with a replica on it fail for about 8 s, until an interim replica takes over. A planned shutdown (`SIGTERM`) pauses writes to its tablets twice, for under 0.5 s each. | Retry the same request. Hourwing recognizes an exact retry, and resent samples only rewrite the same values at the same timestamps. |
+| Write `503` | A tablet has no second durable copy, its primary is moving, the node is overloaded, or the outcome is unknown. After a storage node crashes, writes to tablets with a replica on it fail for about 8 s, until an interim replica takes over. A planned restart (`SIGTERM`, then start) refuses writes to its tablets for under 0.5 s twice: when it stops and when it takes its tablets back. | Retry the same request. Hourwing recognizes an exact retry, and resent samples only rewrite the same values at the same timestamps. |
 | Connection closed without a reply | The write may or may not have been stored. | Retry the same request. |
-| Write `429` | The tenant reached a series quota. Remote Write 2.0 replies report how many samples were written. | Retry later or raise the quota. |
+| Write `429` | The tenant exceeded a write quota, such as its active series limit. Remote Write 2.0 replies report how many samples were written. | Raise the quota. Prometheus drops rejected samples unless `retry_on_http_429` is set. |
 | Write `400` or `413` | The payload is malformed or too large. | Fix the request. Retrying does not help. |
 | Query `503` | No replica holds all of the requested history (`coverage gap`), too many queries are running, or the query timed out. Queries fail instead of returning partial results. | Retry. |
 | Query `422` | The query exceeds a sample, series or memory budget (`cost_limit`). | Narrow the query or its time range. |
+| Query `429` | The tenant exceeded a query quota: concurrent queries, scanned series or memory. | Retry later or raise the quota. |
 
 See the [fail-closed contract](docs/configuration.md#5-durability--fail-closed-contract) for how replicas are repaired.
 
