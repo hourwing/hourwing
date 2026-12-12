@@ -3,7 +3,7 @@
 - **Status**: Implemented: per-connection peer protocol negotiation, the replicated cluster version, its barriers and the raise. The public promises are in the [compatibility policy](../compatibility.md).
 - **Roadmap**: M1 P0 availability ([`ROADMAP.md`](../../ROADMAP.md)): "Rolling Upgrades" and the exit criterion "A rolling upgrade from the previous release meets the same bounds".
 - **Builds on**: [cluster architecture decisions](cluster-architecture-decisions.md) D1 (what the Raft log holds) and the [interim WAL replica design](interim-wal-replicas.md) (planned shutdown and return).
-- **Verified in**: TLA+ `ClusterVersion.tla` (two positive configurations, eight mutations, two reachability probes), unit tests of the handshake, the state machine and the voter image, a three-process rolling upgrade test and a four-process test of an online join across a raise.
+- **Verified in**: TLA+ `ClusterVersion.tla` (two positive configurations, eight mutations, two reachability probes), unit tests of the handshake, the state machine and the voter image, a three-process rolling upgrade test, a four-process test of an online join across a raise and the [rolling-upgrade probe](../../bench/product-path/README.md#rolling-upgrade-gate-rolling-upgradepy), a release gate ([report](../evidence/2026-12-13-rolling-upgrade.md)).
 
 ## 1. Problem
 
@@ -81,4 +81,4 @@ Within one negotiated peer protocol version, message bodies are either binary fo
 2. Handshake with version ranges, `deny_unknown_fields`, `cluster_version` and `RaiseClusterVersion`, barriers, `PRESENCE` with build reports, status fields.
 3. Three-process rolling upgrade test with a process that acts as the next release (`HOURWING_TEST_VERSIONS`, debug builds only).
 4. Join check on the online-expansion path and a four-process test: a node of the previous release cannot join after the raise and joins from the same disk on the next release.
-5. The rolling-upgrade probe (P0 exit criterion) against the previous tag, as a release gate.
+5. The rolling-upgrade probe (P0 exit criterion) against the previous tag, as a release gate: `bench/product-path/rolling-upgrade.py`, run by `release.yml` with 1 s and 10 s outages before publishing and by CI from the newest release.

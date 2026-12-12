@@ -39,6 +39,7 @@ jobs:
           python3 -B -m unittest discover -s tools/backup
           python3 -B -m unittest discover -s bench/product-path -p test_churn.py
           python3 -B -m unittest discover -s bench/product-path -p test_return_prefix.py
+          python3 -B -m unittest discover -s bench/product-path -p test_rolling_upgrade.py
       - name: Check query rejection, budget release and continued dual-replica writes
         run: python3 -B bench/product-path/query-budget.py engine/target/debug/hourwing
       - name: Restore a stopped cluster and verify history after another restart
@@ -52,3 +53,16 @@ jobs:
         run: PATH="$GITHUB_WORKSPACE/engine/target/debug:$PATH" python3 -B test_quickstart.py -v
       - name: Lint the Helm chart and check the values it refuses
         run: sh deploy/helm/test/lint.sh
+      # The release gate in release.yml, run on every change once a release exists.
+      - name: Roll the newest release up to this build under writes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          old="$(sh tools/previous-release.sh "${GITHUB_REF_NAME}" "${RUNNER_TEMP}/previous")"
+          if [ -z "${old}" ]; then
+            echo "::notice::No release yet; the planned-restart checks above cover this build."
+            exit 0
+          fi
+          python3 -B bench/product-path/rolling-upgrade.py "${old}" engine/target/debug/hourwing \
+            "${RUNNER_TEMP}/rolling-upgrade" --down 10 > /dev/null

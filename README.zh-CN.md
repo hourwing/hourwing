@@ -71,7 +71,7 @@ hourwing join --cluster ./hourwing-data --node 4
 
 - 如果某个分片找不到第二个能落盘的副本，写入这个分片会收到 `HTTP 503`。在[首页示意图](https://hourwing.com/?lang=zh)上切换副本状态，就能看到确认条件的变化，不会影响真实集群。
 - [有界模型检查](specs/tla/README.md)覆盖特定故障场景。到目前为止，所有故障实测（包括下表里的时间）都来自同一台主机上的三个进程（[故障切换探针](bench/product-path/failover-probe.py)），说明不了整台机器、一块磁盘或机器之间的网络出故障时会怎样。
-- Hourwing 目前是**开发预览版**。[兼容策略](docs/compatibility.md)说明了节点如何协商协议版本、通过 Raft 维护集群版本。按[路线图](ROADMAP.md)，`v0.1` 之后会优先控制内存用量、支持重启后主副本回迁，并验证持续写入下的滚动升级。目前在 [Kubernetes 上逐台重启](docs/evidence/2026-12-12-helm-elasticity-on-kind.md)一轮后，大部分主副本会集中到一个节点上。发布 `v1.0` 前，还要在独立主机上完成千万序列测试（G7）和三台扩至六台的在线扩容测试（G8）。
+- Hourwing 目前是**开发预览版**。[兼容策略](docs/compatibility.md)说明了节点如何协商协议版本、通过 Raft 维护集群版本。按[路线图](ROADMAP.md)，`v0.1` 之后会优先控制内存用量、支持重启后主副本回迁，并验证持续写入下的滚动升级。目前在 [Kubernetes 上逐台重启](docs/evidence/2026-12-12-helm-elasticity-on-kind.md)一轮后，大部分主副本会集中到一个节点上。每次发版都要先通过从上一版开始的[滚动升级门槛](docs/evidence/2026-12-13-rolling-upgrade.md)：每台停 1 秒已经通过，控制面 leader 停 10 秒仍然失败。发布 `v1.0` 前，还要在独立主机上完成千万序列测试（G7）和三台扩至六台的在线扩容测试（G8）。
 
 #### 故障时客户端会看到什么
 

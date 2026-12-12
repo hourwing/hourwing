@@ -1,8 +1,9 @@
 name: Release Binaries & Container Image
 
 # A version tag builds, checks and publishes the archives, the multi-architecture image, the
-# Helm chart and the GitHub Release. A manual run builds the same archives, images and chart
-# package without publishing anything.
+# Helm chart and the GitHub Release. Nothing is published unless the new Linux binary passes the
+# rolling-upgrade gate from the previous release. A manual run builds the same archives, images
+# and chart package and runs the gate without publishing anything.
 
 on:
   push:
@@ -101,7 +102,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     # Announce the release last, once every archive built and the image is tagged.
-    needs: [build-binaries, chart, publish-image]
+    needs: [build-binaries, chart, rolling-upgrade, publish-image]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     steps:
@@ -153,6 +154,59 @@ jobs:
             dist/*.tar.gz
             dist/*.tgz
             dist/SHA256SUMS
+
+  rolling-upgrade:
+    name: Rolling upgrade with ${{ matrix.down }} s outages
+    # The release gate (docs/compatibility.md): starting from the newest earlier release, each
+    # process of a three-process cluster is stopped with SIGTERM, kept down and restarted on the
+    # new binary while writes continue. No refusal burst may reach one second, every returning
+    # process must keep its history, both roles must be balanced after each step and every
+    # acknowledged write must be read back. Without an earlier release the build replaces itself.
+    needs: build-binaries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        down: ["1", "10"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download the new Linux archive
+        uses: actions/download-artifact@v4
+        with:
+          name: release-x86_64-unknown-linux-gnu
+          path: dist
+
+      - name: Replace every process of the previous release under writes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.tag }}
+          DOWN: ${{ matrix.down }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then tag="${INPUT_TAG}"; fi
+          tar -xzf "dist/hourwing-${tag}-x86_64-unknown-linux-gnu.tar.gz" -C dist
+          new="dist/hourwing-${tag}-x86_64-unknown-linux-gnu/hourwing"
+          old="$(sh tools/previous-release.sh "${tag}" "${RUNNER_TEMP}/previous")"
+          if [ -z "${old}" ]; then
+            echo "::notice::No release precedes ${tag}; the new binary replaces itself."
+            old="${new}"
+          fi
+          "${old}" --version || true
+          python3 -B bench/product-path/rolling-upgrade.py "${old}" "${new}" \
+            "${RUNNER_TEMP}/rolling-upgrade" --down "${DOWN}" > /dev/null
+
+      # WORK holds generated credentials; publish only the measurements.
+      - name: Upload the measurements
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rolling-upgrade-${{ matrix.down }}s
+          path: ${{ runner.temp }}/rolling-upgrade/rolling-upgrade.json
+          if-no-files-found: warn
 
   chart:
     name: Package the Helm chart
@@ -249,7 +303,7 @@ jobs:
 
   publish-image:
     name: Publish GHCR Container Image
-    needs: [build-binaries, chart, build-image]
+    needs: [build-binaries, chart, rolling-upgrade, build-image]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     steps:

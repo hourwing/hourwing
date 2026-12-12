@@ -63,3 +63,7 @@ Configuration follows the same rules: `cluster.json` keys and command-line flags
 | After the raise | Not supported. The previous release refuses to start (`raft-state.json is at cluster version N, and this build runs cluster versions …`). Restore from a backup taken before the raise |
 
 To keep the option to roll back for longer, leave at least one storage node on the previous release: the leader does not raise the cluster version while any storage node runs a release that cannot run the next one.
+
+## How It Is Tested
+
+Nothing is published until the new release passes the rolling-upgrade gate in [`release.yml`](../.github/workflows/release.yml). The gate starts a three-process cluster on the newest earlier release and replaces one process at a time with the new binary under continuous writes: `SIGTERM`, an outage of 1 s in one run and 10 s in another, then a restart on the same disk. It fails if a burst of refused writes lasts more than one second, a returning node copies history it already holds, primary and secondary counts differ by more than one after a step, or an acknowledged write is missing ([probe](../bench/product-path/README.md#rolling-upgrade-gate-rolling-upgradepy), [report](evidence/2026-12-13-rolling-upgrade.md)). CI runs the 10-second case from the newest release on every change. All three processes share one host, so the gate checks the protocol and the formats, not the network or separate disks.
