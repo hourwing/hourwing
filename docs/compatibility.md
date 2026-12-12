@@ -13,7 +13,16 @@ Hourwing follows [Semantic Versioning](https://semver.org/). Before `1.0`, a min
 | Patch to patch within a minor release | Rolling upgrade, rollback at any time |
 | One minor release to the next (`0.y` to `0.y+1`) | Rolling upgrade, rollback until the cluster version is raised |
 | Skipping a minor release | Not supported: upgrade through each release in turn |
-| Builds before `v0.1.0` | Not supported: they use the fixed `HWPEER05` handshake and older disk formats |
+| Builds before `v0.1.0` | Use one revision across the cluster. Neither rolling upgrades nor downgrade safety are supported between development snapshots. |
+
+Some development builds negotiate the same protocol number while supporting
+different Raft commands. A successful handshake between two such builds
+cannot guarantee log compatibility. For example, a node without
+`CancelRebalance` stops on that command, which can cost the cluster quorum
+if another member is already down. For preview upgrades, stop all members
+and back up the whole cluster before changing binaries. Test recovery on a
+copy first. After the first release, new commands require a cluster version
+gate.
 
 Container images at `ghcr.io/hourwing/hourwing` are tagged with the release (`0.1.0`) and its minor line (`0.1`), never `latest`, so pulling an image cannot skip a minor release.
 

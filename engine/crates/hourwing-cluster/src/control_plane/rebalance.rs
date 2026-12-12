@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Restore the distribution after failover. No membership or tablet identity changes.
-//! The leader selects a bounded batch. Followers validate the source, destination
-//! and batch size against their own catalog before recording the placement intent.
+//! Only the leader chooses a placement. Raft apply checks the replicated intent
+//! against the catalog, independently of load, skew and the leader's scoring rules.
 use super::*;
 
-const MAX_MOVES: usize = 32;
+// Cluster version 1 wire limit. A planner can choose a smaller batch without
+// changing what a follower accepts on replay.
+const MAX_REBALANCE_MOVES_V1: usize = 32;
 
 #[derive(Debug, PartialEq, Eq)]
 struct Transfer {
@@ -71,7 +73,7 @@ impl Transfer {
                 let limit = ((high - low) / 2)
                     .min(high - tablets / counts.len())
                     .min(tablets.div_ceil(counts.len()) - low)
-                    .min(MAX_MOVES);
+                    .min(MAX_REBALANCE_MOVES_V1);
                 return Some(Self {
                     from,
                     to,
@@ -159,36 +161,115 @@ impl Transfer {
 }
 
 impl CpReplicatedCatalog {
+    /// The plan names tablets without a scope. Each requested ID must resolve
+    /// exactly once, even if two scopes happen to use the same ID.
+    fn valid_rebalance_moves(&self, plan: &StorageExpansion) -> bool {
+        let count = plan.primaries.len().max(plan.secondaries.len());
+        if !plan.is_rebalance()
+            || count > MAX_REBALANCE_MOVES_V1
+            || plan.node == 0
+            || !self.storage_nodes.contains_key(&plan.node)
+        {
+            return false;
+        }
+        let mut seen = BTreeSet::new();
+        for tablet in self.tablets.values() {
+            let Some(secondary) = tablet.secondary else {
+                return false;
+            };
+            // Both current owners must be distinct, live storage members.
+            if tablet.primary == 0
+                || secondary == 0
+                || tablet.primary == secondary
+                || self.storage_nodes.get(&tablet.primary) != Some(&true)
+                || self.storage_nodes.get(&secondary) != Some(&true)
+            {
+                return false;
+            }
+            let id = tablet.tablet_id;
+            // A primary move may promote the existing secondary or first copy
+            // to a spare. A secondary move can only target a spare.
+            if plan.includes(id)
+                && (id == 0
+                    || !seen.insert(id)
+                    || tablet.primary == plan.node
+                    || (secondary == plan.node && plan.secondaries.contains(&id)))
+            {
+                return false;
+            }
+        }
+        seen.len() == count
+    }
+
     pub(super) fn start_rebalance(&mut self, version: u64, plan: StorageExpansion) -> CpResponse {
-        let valid = self.catalog_version == version
-            && self.expansion.is_none()
-            && self.stable_pairs()
-            && Transfer::choose(self).is_some_and(|transfer| {
-                plan.node == transfer.to
-                    && plan.primaries.len() == if transfer.primary { transfer.limit } else { 0 }
-                    && plan.secondaries.len() == if transfer.primary { 0 } else { transfer.limit }
-                    && self
-                        .tablets
-                        .values()
-                        .filter(|tablet| {
-                            transfer.accepts(tablet) && plan.includes(tablet.tablet_id)
-                        })
-                        .count()
-                        == transfer.limit
-            });
-        if !valid {
+        if self.catalog_version != version
+            || self.expansion.is_some()
+            || !self.stable_pairs()
+            || !self.valid_rebalance_moves(&plan)
+        {
             return CpResponse::Rejected("stale or invalid rebalance placement".into());
         }
         self.expansion = Some(plan);
         self.catalog_version += 1;
         CpResponse::CatalogVersion(self.catalog_version)
     }
+
+    /// A failed destination can be forgotten only after ordinary repair has
+    /// evacuated it. Revalidating every current owner as healthy excludes the
+    /// failed node from both roles. No copy, donor or handoff can depend on it.
+    fn can_cancel_rebalance(&self, plan: &StorageExpansion) -> bool {
+        self.storage_nodes.get(&plan.node) == Some(&false)
+            && plan.is_rebalance()
+            && self.settled_pairs()
+            && self.valid_rebalance_moves(plan)
+    }
+
+    pub(super) fn cancel_rebalance(&mut self, version: u64, node: u64) -> CpResponse {
+        if self.catalog_version != version
+            || self
+                .expansion
+                .as_ref()
+                .is_none_or(|plan| plan.node != node || !self.can_cancel_rebalance(plan))
+        {
+            return CpResponse::Rejected("stale or unsafe rebalance cancellation".into());
+        }
+        self.expansion = None;
+        self.catalog_version += 1;
+        CpResponse::CatalogVersion(self.catalog_version)
+    }
 }
 
 impl socket::SocketControlPlane {
+    /// The placement watch runs even when a failed peer cannot answer probes.
+    /// Retire a stranded intent here, before asking any peer for load data.
+    pub(crate) fn rebalance_candidate(&self) -> Option<(u64, u64, usize)> {
+        if !self.voter.is_raft_leader() {
+            return None;
+        }
+        let _planning = self.planning.lock();
+        let state = self.voter.store.inner.read();
+        if let Some(plan) = &state.catalog.expansion {
+            if state.catalog.can_cancel_rebalance(plan) {
+                let node = plan.node;
+                let version = state.catalog.catalog_version;
+                drop(state);
+                match self
+                    .voter
+                    .propose(CpRequest::CancelRebalance { version, node })
+                {
+                    Ok(_) => eprintln!("hourwing: cancelled rebalance to failed node {node}"),
+                    Err(error) => eprintln!("hourwing: cannot cancel rebalance to {node}: {error}"),
+                }
+            }
+            return None;
+        }
+        drop(state);
+        self.ready_for_rebalance()
+    }
+
     /// A probe is only advisory. Recheck the same version, term and installed
     /// epochs after collecting loads and before committing the plan.
-    pub(crate) fn rebalance_candidate(&self) -> Option<(u64, u64, usize)> {
+    fn ready_for_rebalance(&self) -> Option<(u64, u64, usize)> {
         let voter = &self.voter;
         if !voter.is_raft_leader() {
             return None;
@@ -244,7 +325,7 @@ impl socket::SocketControlPlane {
         if !majority
             || term != expected.0
             || silence != 0
-            || self.rebalance_candidate() != Some(expected)
+            || self.ready_for_rebalance() != Some(expected)
         {
             return Ok(());
         }
@@ -291,53 +372,375 @@ mod tests {
         catalog
     }
 
-    #[test]
-    fn even_roles_do_not_move_and_stale_or_unverified_plans_are_rejected() {
-        let mut state = initial(3, 16);
-        assert!(Transfer::choose(&state).is_none());
+    fn skewed(tablets: u16) -> CpReplicatedCatalog {
+        let mut state = initial(3, tablets);
         for tablet in state.tablets.values_mut() {
             tablet.primary = 1;
             tablet.secondary = Some(2);
         }
+        state
+    }
+
+    fn moves(
+        node: u64,
+        primaries: impl IntoIterator<Item = u64>,
+        secondaries: impl IntoIterator<Item = u64>,
+    ) -> StorageExpansion {
+        StorageExpansion {
+            node,
+            primaries: primaries.into_iter().collect(),
+            secondaries: secondaries.into_iter().collect(),
+        }
+    }
+
+    fn rejected(state: &CpReplicatedCatalog, req: CpRequest) {
+        let mut copy = state.clone();
+        assert!(matches!(copy.apply_one(req), CpResponse::Rejected(_)));
+        assert_eq!(&copy, state);
+    }
+
+    #[test]
+    fn apply_accepts_legal_moves_even_when_the_local_planner_would_do_nothing() {
+        let state = initial(3, 16);
+        assert!(Transfer::choose(&state).is_none());
+        // On node 2, tablet 1 is already a full secondary and tablet 3
+        // needs a copy first. Their primaries belong to different donors.
+        for plan in [moves(2, [1, 3], []), moves(3, [], [1])] {
+            let mut follower = state.clone();
+            let version = state.catalog_version;
+            assert_eq!(
+                follower.apply_request(CpRequest::BeginRebalance {
+                    version,
+                    plan: plan.clone(),
+                }),
+                CpResponse::CatalogVersion(version + 1)
+            );
+            assert_eq!(follower.expansion, Some(plan));
+            assert_eq!(follower.storage_nodes, state.storage_nodes);
+            assert_eq!(follower.tablets, state.tablets);
+        }
+    }
+
+    #[test]
+    fn apply_checks_the_wire_limit_not_the_preferred_target_or_batch_size() {
+        let state = skewed(128);
         let selected = Transfer::choose(&state).unwrap();
-        let plan = selected.select(&state, &BTreeMap::new());
-        assert_eq!(plan.node, 2, "prefer the full replica");
+        assert_eq!(selected.to, 2, "prefer the full replica");
         let version = state.catalog_version;
-        assert!(matches!(
-            state.start_rebalance(version + 1, plan.clone()),
-            CpResponse::Rejected(_)
-        ));
-        let mut wrong = plan.clone();
-        wrong.node = 1;
-        assert!(matches!(
-            state.start_rebalance(version, wrong),
-            CpResponse::Rejected(_)
-        ));
+        for plan in [
+            moves(3, [7], []),
+            moves(3, 1..=32, []),
+            moves(3, [], 1..=32),
+        ] {
+            assert_eq!(
+                state.clone().start_rebalance(version, plan),
+                CpResponse::CatalogVersion(version + 1)
+            );
+        }
+        for plan in [moves(3, 1..=33, []), moves(3, [], 1..=33)] {
+            rejected(&state, CpRequest::BeginRebalance { version, plan });
+        }
+    }
+
+    #[test]
+    fn malformed_or_ambiguous_moves_cannot_change_the_catalog() {
+        let mut state = skewed(8);
+        let version = state.catalog_version;
+        for plan in [
+            moves(3, [], []),
+            moves(3, [1], [1]),
+            moves(3, [1], [2]),
+            moves(0, [1], []),
+            moves(4, [], [1]),
+            moves(3, [1, 9], []),
+            moves(1, [1], []),
+            moves(1, [], [1]),
+            moves(2, [], [1]),
+        ] {
+            rejected(&state, CpRequest::BeginRebalance { version, plan });
+        }
+        let mut duplicate = state.tablets.values().next().unwrap().clone();
+        duplicate.scope_group += 1;
         state
             .tablets
+            .insert((duplicate.scope_group, duplicate.tablet_id), duplicate);
+        // Two matches for 1 must not hide the missing 9.
+        for plan in [moves(3, [1], []), moves(3, [], [1, 9])] {
+            rejected(&state, CpRequest::BeginRebalance { version, plan });
+        }
+    }
+
+    #[test]
+    fn stale_overlapping_and_unverified_plans_are_rejected() {
+        let mut state = skewed(8);
+        let version = state.catalog_version;
+        let plan = moves(2, [1], []);
+        let begin = |version| CpRequest::BeginRebalance {
+            version,
+            plan: plan.clone(),
+        };
+        rejected(&state, begin(version + 1));
+        let mut bad = state.clone();
+        bad.storage_nodes.remove(&1);
+        rejected(&bad, begin(version));
+        let mut bad = state.clone();
+        bad.tablets.values_mut().next().unwrap().secondary = Some(1);
+        rejected(&bad, begin(version));
+        let mut bad = state.clone();
+        bad.tablets
             .values_mut()
-            .next()
+            .next_back()
             .unwrap()
             .secondary_caught_up = false;
-        assert!(matches!(
-            state.start_rebalance(version, plan.clone()),
-            CpResponse::Rejected(_)
-        ));
-        state
-            .tablets
-            .values_mut()
-            .next()
-            .unwrap()
-            .secondary_caught_up = true;
-        let members = state.storage_nodes.clone();
-        assert!(
-            matches!(state.start_rebalance(version,plan.clone()),CpResponse::CatalogVersion(next) if next==version+1)
+        rejected(&bad, begin(version));
+        let mut bad = state.clone();
+        bad.storage_nodes.insert(2, false);
+        rejected(&bad, begin(version));
+        assert_eq!(
+            state.apply_one(begin(version)),
+            CpResponse::CatalogVersion(version + 1)
         );
-        assert_eq!(members, state.storage_nodes);
-        assert!(matches!(
-            state.start_rebalance(version + 1, plan),
-            CpResponse::Rejected(_)
-        ));
+        rejected(&state, begin(version + 1));
+    }
+
+    #[test]
+    fn legacy_rebalance_entries_replay_with_the_same_leader_selection() {
+        let mut state = skewed(8);
+        let version = state.catalog_version;
+        // The original leader prefers node 2's full copies and donates
+        // ceil(8 / 3) tablets, breaking equal load ties by tablet ID.
+        let begin = serde_json::json!({"BeginRebalance": {
+            "version": version,
+            "plan": {"node": 2, "primaries": [1, 2, 3], "secondaries": []}
+        }});
+        let request: CpRequest = serde_json::from_value(begin).unwrap();
+        let plan = Transfer::choose(&state)
+            .unwrap()
+            .select(&state, &BTreeMap::new());
+        assert_eq!(
+            request,
+            CpRequest::BeginRebalance {
+                version,
+                plan: plan.clone()
+            }
+        );
+        assert_eq!(
+            state.apply_request(request),
+            CpResponse::CatalogVersion(version + 1)
+        );
+
+        let finish: CpRequest = serde_json::from_str(r#"{"FinishExpansion":{"node":2}}"#).unwrap();
+        rejected(&state, finish.clone());
+        // Model the verified pairs after all three handoffs.
+        for tablet in state.tablets.values_mut() {
+            if plan.primaries.contains(&tablet.tablet_id) {
+                tablet.secondary = Some(tablet.primary);
+                tablet.primary = plan.node;
+            }
+        }
+        rejected(
+            &state,
+            CpRequest::CancelRebalance {
+                version: state.catalog_version,
+                node: 2,
+            },
+        );
+        assert_eq!(
+            state.apply_request(finish),
+            CpResponse::CatalogVersion(version + 2)
+        );
+        assert!(state.expansion.is_none());
+    }
+
+    #[test]
+    fn cancellation_has_a_distinct_tag_unknown_to_legacy_placement_readers() {
+        // Model the old externally tagged placement commands. Even a reader
+        // that ignores every payload field must reject the new variant.
+        #[derive(Debug, Deserialize)]
+        enum LegacyPlacement {
+            BeginExpansion(serde::de::IgnoredAny),
+            FinishExpansion(serde::de::IgnoredAny),
+            BeginRebalance(serde::de::IgnoredAny),
+        }
+
+        let finish = serde_json::to_vec(&CpRequest::FinishExpansion { node: 3 }).unwrap();
+        assert!(serde_json::from_slice::<LegacyPlacement>(&finish).is_ok());
+        let cancel = CpRequest::CancelRebalance {
+            version: 17,
+            node: 3,
+        };
+        assert_eq!(cancel.to_string(), "CancelRebalance");
+        let bytes = serde_json::to_vec(&cancel).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            serde_json::json!({"CancelRebalance": {"version": 17, "node": 3}})
+        );
+        assert_eq!(serde_json::from_slice::<CpRequest>(&bytes).unwrap(), cancel);
+        let error = serde_json::from_slice::<LegacyPlacement>(&bytes).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("unknown variant `CancelRebalance`"));
+    }
+
+    #[test]
+    fn cancellation_waits_for_evacuation_and_rechecks_health_on_apply() {
+        let mut state = skewed(8);
+        let plan = moves(3, [1], []);
+        let old_version = state.catalog_version;
+        let begin = CpRequest::BeginRebalance {
+            version: old_version,
+            plan,
+        };
+        assert_eq!(
+            state.apply_one(begin.clone()),
+            CpResponse::CatalogVersion(old_version + 1)
+        );
+        let cancel = |version| CpRequest::CancelRebalance { version, node: 3 };
+        let membership = |healthy| CpRequest::SetNodeMembership {
+            node_id: 3,
+            healthy,
+        };
+        rejected(&state, cancel(state.catalog_version));
+        state.apply_one(membership(false));
+        let first_attempt = cancel(state.catalog_version);
+        rejected(
+            &state,
+            CpRequest::CancelRebalance {
+                version: state.catalog_version,
+                node: 2,
+            },
+        );
+        // Even an evacuated, failed destination cannot turn an old finish
+        // entry into a cancellation on replay.
+        let finish = serde_json::from_str(r#"{"FinishExpansion":{"node":3}}"#).unwrap();
+        rejected(&state, finish);
+        let blockers: [fn(&mut CpTabletRecord); 6] = [
+            |t| t.secondary = Some(3),
+            |t| t.primary = 3,
+            |t| t.secondary_verified_seq = None,
+            |t| t.allocated_epoch += 1,
+            |t| {
+                t.active_migration = Some(CpMigrationRecord {
+                    source_node: 2,
+                    target_node: 3,
+                    companion_node: 1,
+                    migrating_primary: false,
+                    start_epoch: t.epoch,
+                    phase: CpMigrationPhase::LearnerCatchingUp {
+                        snapshot_cut_seq: 0,
+                    },
+                });
+            },
+            |t| {
+                t.retained_donors.insert(
+                    3,
+                    CpRetainedDonor {
+                        node_id: 3,
+                        max_donatable_seq: 0,
+                        covered_time_bounds: None,
+                        is_migration_source: false,
+                        from_seq: 1,
+                    },
+                );
+            },
+        ];
+        for block in blockers {
+            let mut repairing = state.clone();
+            block(repairing.tablets.values_mut().next().unwrap());
+            rejected(&repairing, first_attempt.clone());
+        }
+        state.apply_one(membership(true));
+        rejected(&state, cancel(state.catalog_version));
+        state.apply_one(membership(false));
+        // Same target and health as before, but a different catalog version.
+        rejected(&state, first_attempt);
+        let retry = cancel(state.catalog_version);
+        let mut expected = state.clone();
+        expected.expansion = None;
+        expected.catalog_version += 1;
+        assert_eq!(
+            state.apply_one(retry.clone()),
+            CpResponse::CatalogVersion(expected.catalog_version)
+        );
+        assert_eq!(state, expected);
+        rejected(&state, retry);
+        rejected(&state, cancel(state.catalog_version));
+        state.apply_one(membership(true));
+        rejected(&state, begin);
+    }
+
+    #[test]
+    fn a_failed_planned_join_keeps_its_intent_and_original_format() {
+        let mut state = initial(3, 8);
+        let plan = StorageExpansion::placement(&state, 4, &BTreeMap::new());
+        let version = state.catalog_version;
+        assert_eq!(
+            state.start_expansion(version, plan.clone()),
+            CpResponse::CatalogVersion(version + 1)
+        );
+        state.apply_one(CpRequest::SetNodeMembership {
+            node_id: 4,
+            healthy: false,
+        });
+        rejected(&state, CpRequest::FinishExpansion { node: 4 });
+        rejected(
+            &state,
+            CpRequest::CancelRebalance {
+                version: state.catalog_version,
+                node: 4,
+            },
+        );
+        assert_eq!(
+            serde_json::to_value(&state.expansion).unwrap(),
+            serde_json::json!({"node": 4, "primaries": plan.primaries, "secondaries": plan.secondaries})
+        );
+    }
+
+    #[test]
+    fn placement_kind_appears_only_in_status() {
+        use serde_json::json;
+
+        let status = |state: &CpReplicatedCatalog| {
+            json!(state.expansion.as_ref().map(StorageExpansion::status))
+        };
+        assert_eq!(status(&CpReplicatedCatalog::default()), json!(null));
+        for (operation, kind, mut plan) in [
+            (
+                "BeginExpansion",
+                "expansion",
+                json!({"node": 4, "primaries": [1, 2], "secondaries": [3, 4]}),
+            ),
+            (
+                "BeginRebalance",
+                "rebalance",
+                json!({"node": 3, "primaries": [1], "secondaries": []}),
+            ),
+            (
+                "BeginRebalance",
+                "rebalance",
+                json!({"node": 3, "primaries": [], "secondaries": [1]}),
+            ),
+        ] {
+            let mut state = skewed(8);
+            let command = json!({(operation): {"version": state.catalog_version, "plan": plan}});
+            let request: CpRequest = serde_json::from_value(command.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&request).unwrap(), command);
+            assert!(matches!(
+                state.apply_one(request),
+                CpResponse::CatalogVersion(_)
+            ));
+
+            let snapshot = serde_json::to_value(&state).unwrap();
+            assert_eq!(snapshot["expansion"], plan);
+            assert_eq!(
+                serde_json::from_value::<CpReplicatedCatalog>(snapshot).unwrap(),
+                state
+            );
+
+            plan["kind"] = kind.into();
+            assert_eq!(status(&state), plan);
+            assert!(serde_json::from_value::<StorageExpansion>(plan).is_err());
+        }
     }
 
     #[test]

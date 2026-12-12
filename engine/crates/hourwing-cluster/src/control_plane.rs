@@ -630,6 +630,24 @@ pub enum CpRequest {
         version: u16,
         checked: BTreeSet<u64>,
     },
+    /// Discard an evacuated rebalance at the observed catalog version.
+    /// The distinct tag makes older readers reject it during decoding.
+    CancelRebalance {
+        version: u64,
+        node: u64,
+    },
+}
+
+impl CpRequest {
+    fn changes_epoch(&self) -> bool {
+        match self {
+            Self::ReconfigureTablets(_)
+            | Self::FailoverTablet { .. }
+            | Self::CutoverMigration { .. } => true,
+            Self::Batch(entries) => entries.iter().any(Self::changes_epoch),
+            _ => false,
+        }
+    }
 }
 
 impl std::fmt::Display for CpRequest {
@@ -654,6 +672,7 @@ impl std::fmt::Display for CpRequest {
             Self::FinishExpansion { .. } => "FinishExpansion",
             Self::BeginRebalance { .. } => "BeginRebalance",
             Self::RaiseClusterVersion { .. } => "RaiseClusterVersion",
+            Self::CancelRebalance { .. } => "CancelRebalance",
         };
         f.write_str(name)
     }
@@ -872,6 +891,7 @@ impl CpReplicatedCatalog {
             CpRequest::BeginExpansion { version, plan } => self.start_expansion(version, plan),
             CpRequest::FinishExpansion { node } => self.finish_expansion(node),
             CpRequest::BeginRebalance { version, plan } => self.start_rebalance(version, plan),
+            CpRequest::CancelRebalance { version, node } => self.cancel_rebalance(version, node),
             CpRequest::Batch(_) => CpResponse::Rejected("nested batch".into()),
             CpRequest::RaiseClusterVersion { .. } => {
                 CpResponse::Rejected("a cluster version raise must be an entry of its own".into())
@@ -2334,6 +2354,18 @@ struct PrimaryLeaseEntry {
     revoked_at_mono: Option<MonoInstant>,
 }
 
+type LeaseKey = (TabletId, NodeId, Epoch);
+
+/// The identity is local to one submission, including all tablets in a batch.
+/// A late completion or barrier must never unlock another attempt at the same epoch.
+#[derive(Clone)]
+struct PendingTransfer {
+    term: u64,
+    group: ScopeGroupId,
+    attempt: Arc<()>,
+    uncertain: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LeaderRoutingKey {
     term: u64,
@@ -2352,13 +2384,23 @@ struct LeaderVolatileMemory {
     epoch_gate: Option<ControlPlaneEpochGate>,
     quorum_ack_sent_mono: BTreeMap<u64, MonoInstant>,
     heartbeat_seen_mono: BTreeMap<NodeId, MonoInstant>,
+    /// Explicit storage presence accepting placement in this leader's term. Never seeded
+    /// from the failure detector or updated by a lease renewal.
+    placement_seen_mono: BTreeMap<NodeId, MonoInstant>,
     watermarks: BTreeMap<(ScopeGroupId, TabletId, NodeId), u64>,
     primary_leases: BTreeMap<TabletId, PrimaryLeaseEntry>,
-    /// `(tablet, primary)` pairs whose missing primary gets no renewal while its last lease runs
-    /// out, so a late heartbeat cannot extend a lease the planner has counted as expiring.
-    draining: BTreeSet<(TabletId, NodeId)>,
+    /// A delayed or inherited revocation still forbids renewal but cannot
+    /// prove that an intervening lease has already stopped serving.
+    wait_for_expiry: BTreeSet<LeaseKey>,
+    // At most one challenge per tablet. None can survive a change of leader.
+    revoke_challenges: BTreeMap<TabletId, (NodeId, Epoch, [u64; 2])>,
+    /// Temporary failure-detector suspicion, recomputed on every pass.
+    draining: BTreeSet<LeaseKey>,
+    /// A transfer that may still apply outlives the failure-detector suspicion.
+    transfers: BTreeMap<LeaseKey, PendingTransfer>,
     /// Nodes that announced a planned shutdown.
     departing: BTreeSet<NodeId>,
+    departure_seen: BTreeMap<NodeId, MonoInstant>,
     /// When this leader first saw each tablet with a secondary that lacks history.
     interim_since: BTreeMap<TabletId, (u64, MonoInstant)>,
     /// The epoch each node last reported installed for each tablet.
@@ -2375,10 +2417,15 @@ impl LeaderVolatileMemory {
             epoch_gate: None,
             quorum_ack_sent_mono: BTreeMap::new(),
             heartbeat_seen_mono: BTreeMap::new(),
+            placement_seen_mono: BTreeMap::new(),
             watermarks: BTreeMap::new(),
             primary_leases: BTreeMap::new(),
+            wait_for_expiry: BTreeSet::new(),
+            revoke_challenges: BTreeMap::new(),
             draining: BTreeSet::new(),
+            transfers: BTreeMap::new(),
             departing: BTreeSet::new(),
+            departure_seen: BTreeMap::new(),
             interim_since: BTreeMap::new(),
             installed: BTreeMap::new(),
         }
@@ -2391,12 +2438,221 @@ impl LeaderVolatileMemory {
         self.epoch_gate = None;
         self.quorum_ack_sent_mono.clear();
         self.heartbeat_seen_mono.clear();
+        self.placement_seen_mono.clear();
         self.watermarks.clear();
-        self.primary_leases.clear();
+        self.primary_leases
+            .retain(|_, lease| lease.revoked_at_mono.is_some());
+        self.wait_for_expiry.extend(
+            self.primary_leases
+                .iter()
+                .map(|(&id, lease)| (id, lease.holder, lease.epoch)),
+        );
+        self.revoke_challenges.clear();
         self.draining.clear();
         self.departing.clear();
+        self.departure_seen.clear();
         self.interim_since.clear();
         self.installed.clear();
+    }
+
+    fn begin_leader_term(&mut self, term: u64, now: MonoInstant, presence: &election::Presence) {
+        self.generation = self.generation.wrapping_add(1);
+        self.observed_leader_term = term;
+        self.elected_at = now;
+        // Term 1 is pristine cluster genesis (no prior leaseholders existed in earlier terms).
+        self.silence_bypassed = term <= 1;
+        self.quorum_ack_sent_mono.clear();
+        // Follower observations continue the failure detector only.
+        self.heartbeat_seen_mono = presence.snapshot();
+        self.placement_seen_mono.clear();
+        self.departing.clear();
+        self.departure_seen.clear();
+        self.draining.clear();
+        self.watermarks.clear();
+        self.installed.clear();
+        self.primary_leases
+            .retain(|_, lease| lease.revoked_at_mono.is_some());
+        self.revoke_challenges.clear();
+        self.wait_for_expiry = self
+            .primary_leases
+            .iter()
+            .map(|(&id, lease)| (id, lease.holder, lease.epoch))
+            .collect();
+    }
+
+    fn observe_heartbeat(
+        &mut self,
+        node: NodeId,
+        received: MonoInstant,
+        reports: &[ReplicaWatermark],
+    ) {
+        let seen = self.heartbeat_seen_mono.entry(node).or_insert(received);
+        *seen = (*seen).max(received);
+        for wm in reports {
+            let seq = self
+                .watermarks
+                .entry((wm.group, wm.tablet, node))
+                .or_insert(0);
+            *seq = (*seq).max(wm.committed);
+            self.installed.insert((wm.tablet, node), wm.epoch);
+        }
+    }
+
+    /// Only this leader's applied log prefix can retire earlier terms. A
+    /// role change, vote or quorum read alone says nothing about their tail.
+    fn applied_as_leader(&mut self, voter: NodeId, log: Option<CpLogId>) -> bool {
+        let term = self.observed_leader_term;
+        if !applied_by(log, term, voter) {
+            return false;
+        }
+        self.transfers.retain(|_, transfer| transfer.term >= term);
+        true
+    }
+
+    /// Called under the same lock as the outgoing lease check, before submitting to Raft.
+    fn reserve_transfers(
+        &mut self,
+        term: u64,
+        outgoing: impl IntoIterator<Item = (ScopeGroupId, LeaseKey)>,
+    ) -> Result<Arc<()>, ControlPlaneError> {
+        if self.observed_leader_term != term {
+            return Err(ControlPlaneError::NotLeader { leader_hint: None });
+        }
+        let outgoing: Vec<_> = outgoing.into_iter().collect();
+        if outgoing
+            .iter()
+            .any(|(_, key)| self.transfers.contains_key(key))
+        {
+            return Err(ControlPlaneError::QuorumUnavailable(
+                "previous primary transfer is unresolved".into(),
+            ));
+        }
+        let attempt = Arc::new(());
+        if !outgoing.is_empty() {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        for (group, key) in outgoing {
+            self.transfers.insert(
+                key,
+                PendingTransfer {
+                    term,
+                    group,
+                    attempt: attempt.clone(),
+                    uncertain: false,
+                },
+            );
+        }
+        Ok(attempt)
+    }
+
+    fn record_transfer_result(
+        &mut self,
+        attempt: &Arc<()>,
+        result: &Result<CpResponse, ControlPlaneError>,
+    ) {
+        // apply() publishes the durable catalog before sending any reply,
+        // including rejection. ForwardToLeader is a pre-append refusal.
+        let definitive = matches!(result, Ok(_) | Err(ControlPlaneError::NotLeader { .. }));
+        self.finish_transfers(attempt, definitive);
+    }
+
+    fn finish_transfers(&mut self, attempt: &Arc<()>, definitive: bool) {
+        let before = self.transfers.len();
+        self.transfers.retain(|_, transfer| {
+            if !Arc::ptr_eq(&transfer.attempt, attempt) {
+                return true;
+            }
+            transfer.uncertain = !definitive;
+            !definitive
+        });
+        if self.transfers.len() != before {
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+
+    /// Snapshot only submissions whose send future has already finished or
+    /// been dropped. A concurrent submission can still be behind our barrier.
+    fn uncertain_transfers(&mut self, catalog: &CpReplicatedCatalog) -> Vec<Arc<()>> {
+        self.transfers.retain(|&(tid, owner, epoch), transfer| {
+            catalog
+                .tablets
+                .get(&(transfer.group.0, tid.0))
+                .is_some_and(|t| t.primary == owner.0 && t.epoch == epoch.0)
+        });
+        let mut attempts = Vec::new();
+        for transfer in self.transfers.values().filter(|t| t.uncertain) {
+            if !attempts.iter().any(|a| Arc::ptr_eq(a, &transfer.attempt)) {
+                attempts.push(transfer.attempt.clone());
+            }
+        }
+        attempts
+    }
+
+    fn finish_transfer_barrier(
+        &mut self,
+        term: u64,
+        voter: NodeId,
+        log: CpLogId,
+        attempts: &[Arc<()>],
+    ) {
+        if self.observed_leader_term == term && applied_by(Some(log), term, voter) {
+            for attempt in attempts {
+                self.finish_transfers(attempt, true);
+            }
+        }
+    }
+
+    fn revoke_primary(&mut self, key: LeaseKey, at: MonoInstant, wait: bool) {
+        let (tablet, holder, epoch) = key;
+        let Some(lease) = self.primary_leases.get_mut(&tablet) else {
+            self.primary_leases.insert(
+                tablet,
+                PrimaryLeaseEntry {
+                    holder,
+                    epoch,
+                    last_grant_mono: MonoInstant::ZERO,
+                    revoked_at_mono: Some(at),
+                },
+            );
+            self.generation = self.generation.wrapping_add(1);
+            return;
+        };
+        if lease.epoch > epoch || (lease.epoch == epoch && lease.holder != holder) {
+            return;
+        }
+        if lease.epoch < epoch {
+            self.wait_for_expiry
+                .remove(&(tablet, lease.holder, lease.epoch));
+            lease.holder = holder;
+            lease.epoch = epoch;
+            lease.revoked_at_mono = None;
+        }
+        if lease.revoked_at_mono.is_none() && wait {
+            self.wait_for_expiry.insert(key);
+        }
+        lease.revoked_at_mono.get_or_insert(at);
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// A heartbeat or revoke can overtake the response from Raft. Never
+    /// replace its newer timestamp, revocation, term or catalog assignment.
+    fn seed_primary(
+        &mut self,
+        term: u64,
+        current: Option<&CpTabletRecord>,
+        owner: NodeId,
+        epoch: Epoch,
+        at: MonoInstant,
+    ) {
+        let Some(t) = current else { return };
+        if self.observed_leader_term == term
+            && t.primary == owner.0
+            && t.epoch == epoch.0
+            && t.epoch == t.allocated_epoch
+            && self.renew_primary_lease(TabletId(t.tablet_id), owner, epoch, at)
+        {
+            self.generation = self.generation.wrapping_add(1);
+        }
     }
 
     fn renew_primary_lease(
@@ -2404,8 +2660,12 @@ impl LeaderVolatileMemory {
         tablet: TabletId,
         holder: NodeId,
         epoch: Epoch,
-        received: MonoInstant,
+        mut received: MonoInstant,
     ) -> bool {
+        let key = (tablet, holder, epoch);
+        if self.draining.contains(&key) || self.transfers.contains_key(&key) {
+            return false;
+        }
         if let Some(lease) = self.primary_leases.get_mut(&tablet) {
             if lease.epoch > epoch
                 || (lease.epoch == epoch
@@ -2419,6 +2679,13 @@ impl LeaderVolatileMemory {
                 lease.last_grant_mono = lease.last_grant_mono.max(received);
                 return true;
             }
+            // A secondary-only change keeps the same primary. A delayed
+            // response must not shorten the bound on its last real grant.
+            if lease.holder == holder {
+                received = received.max(lease.last_grant_mono);
+            }
+            self.wait_for_expiry
+                .remove(&(tablet, lease.holder, lease.epoch));
         }
         self.primary_leases.insert(
             tablet,
@@ -2440,6 +2707,10 @@ impl LeaderVolatileMemory {
             .as_ref()
             .map_or(0, |g| g.silence_ready_at().0.saturating_sub(now_mono.0))
     }
+}
+
+fn applied_by(log: Option<CpLogId>, term: u64, voter: NodeId) -> bool {
+    log.is_some_and(|id| id.leader_id.term == term && id.leader_id.node_id == voter.0)
 }
 
 /// Configuration for [`OpenRaftCluster`].
@@ -2539,11 +2810,13 @@ impl OpenRaftVoterHandle {
 
     /// Whether this voter's durable vote is still its own committed leadership of `term`.
     fn holds_leader_vote(&self, term: u64) -> bool {
-        self.store.inner.read().vote.is_some_and(|vote| {
-            vote.committed
-                && vote.leader_id.term == term
-                && vote.leader_id.node_id == self.voter_id.0
-        })
+        let state = self.store.inner.read();
+        applied_by(state.last_applied_log, term, self.voter_id)
+            && state.vote.is_some_and(|vote| {
+                vote.committed
+                    && vote.leader_id.term == term
+                    && vote.leader_id.node_id == self.voter_id.0
+            })
     }
 
     /// The age of this voter's newest contact by a leader of a term before `term`, for the
@@ -2571,17 +2844,7 @@ impl OpenRaftVoterHandle {
 
         let term = metrics.current_term;
         if vol.observed_leader_term != term {
-            vol.generation = vol.generation.wrapping_add(1);
-            vol.observed_leader_term = term;
-            vol.elected_at = now_mono;
-            // Term 1 is pristine cluster genesis (no prior leaseholders existed in earlier terms).
-            vol.silence_bypassed = term <= 1;
-            vol.quorum_ack_sent_mono.clear();
-            // Continue the failure detector from what this voter heard as a follower.
-            vol.heartbeat_seen_mono = self.presence.snapshot();
-            vol.watermarks.clear();
-            vol.installed.clear();
-            vol.primary_leases.clear();
+            vol.begin_leader_term(term, now_mono, &self.presence);
 
             // Every lease of an older term ends within one check-quorum window plus one lease of
             // the newest contact among a majority of voters. Without reports from a majority,
@@ -2655,10 +2918,7 @@ impl OpenRaftVoterHandle {
             .count();
 
         let silence_rem = vol.silence_remaining_ns(now_mono);
-        let applied_in_term = matches!(self.quorum_source, QuorumSource::Simulation { .. })
-            || metrics
-                .last_applied
-                .is_some_and(|id| id.leader_id.term == term);
+        let applied_in_term = vol.applied_as_leader(self.voter_id, metrics.last_applied);
         (
             applied_in_term && valid_contacts >= quorum_needed,
             term,
@@ -2759,7 +3019,10 @@ impl OpenRaftVoterHandle {
             let grant_local = self.lease_timing.effective_local_lease_ns();
             for (&tid, le) in &vol.primary_leases {
                 let deadline = le.last_grant_mono.0.saturating_add(grant_local);
-                let active = quorum_ok && le.revoked_at_mono.is_none() && now_mono.0 <= deadline;
+                let active = quorum_ok
+                    && le.revoked_at_mono.is_none()
+                    && now_mono.0 <= deadline
+                    && !vol.transfers.contains_key(&(tid, le.holder, le.epoch));
                 if active {
                     valid_until_ns = valid_until_ns.min(deadline);
                 }
@@ -2821,6 +3084,13 @@ impl OpenRaftVoterHandle {
     }
 
     pub fn propose(&self, req: CpRequest) -> Result<CpResponse, ControlPlaneError> {
+        // Epoch changes must go through the lease check and reservation. A
+        // raw command (including one inside a batch) cannot bypass them.
+        if req.changes_epoch() {
+            return Err(ControlPlaneError::InvalidMutation(
+                "epoch change requires a fenced proposal".into(),
+            ));
+        }
         let now_mono = self.clock.now();
         let _ = self.require_leader_with_quorum(now_mono)?;
         let raft = self.raft.clone();
@@ -2845,6 +3115,112 @@ impl OpenRaftVoterHandle {
                 "openraft client_write timed out waiting for majority quorum".into(),
             )),
         }
+    }
+
+    /// Admit the write only in the term that checked the leases. Checking
+    /// metrics before enqueue alone misses a step-down and re-election
+    /// between enqueue and RaftCore actually appending the entry.
+    fn propose_epoch(
+        &self,
+        term: u64,
+        attempt: &Arc<()>,
+        req: CpRequest,
+    ) -> Result<CpResponse, ControlPlaneError> {
+        let result = self.write_epoch_in_term(term, req);
+        self.volatile
+            .lock()
+            .record_transfer_result(attempt, &result);
+        match result? {
+            CpResponse::Rejected(msg) => Err(ControlPlaneError::InvalidMutation(msg)),
+            response => Ok(response),
+        }
+    }
+
+    fn write_epoch_in_term(
+        &self,
+        term: u64,
+        req: CpRequest,
+    ) -> Result<CpResponse, ControlPlaneError> {
+        if self.require_leader_with_quorum(self.clock.now())? != term
+            || !self.holds_leader_vote(term)
+        {
+            return Err(ControlPlaneError::NotLeader { leader_hint: None });
+        }
+        let raft = self.raft.clone();
+        let expected = openraft::impls::leader_id_adv::LeaderId {
+            term,
+            node_id: self.voter_id.0,
+        };
+        self.executor.run_sync(async move {
+            tokio::time::timeout(Duration::from_secs(4), async {
+                let mut replies = raft
+                    .client_write_many([req], openraft::raft::WriteOption::expect_leader(expected))
+                    .await
+                    .map_err(|e| ControlPlaneError::QuorumUnavailable(e.to_string()))?;
+                match replies.next().await {
+                    Some(Ok(Ok(reply))) => Ok(reply.response),
+                    Some(Ok(Err(ClientWriteError::ForwardToLeader(fwd)))) => {
+                        Err(ControlPlaneError::NotLeader {
+                            leader_hint: fwd.leader_id.map(NodeId),
+                        })
+                    }
+                    Some(Ok(Err(e))) => Err(ControlPlaneError::QuorumUnavailable(e.to_string())),
+                    Some(Err(e)) => Err(ControlPlaneError::QuorumUnavailable(e.to_string())),
+                    None => Err(ControlPlaneError::QuorumUnavailable(
+                        "missing epoch write result".into(),
+                    )),
+                }
+            })
+            .await
+            .unwrap_or_else(|_| {
+                Err(ControlPlaneError::QuorumUnavailable(
+                    "openraft epoch write timed out".into(),
+                ))
+            })
+        })?
+    }
+
+    /// A timeout drops the submitting future before it is marked uncertain.
+    /// Both writes use the same Raft API queue. A subsequently applied blank
+    /// entry from this leader orders even an earlier uncommitted write; a
+    /// ReadIndex could still name the prefix preceding that write.
+    fn settle_transfers(&self, term: u64) -> Result<bool, ControlPlaneError> {
+        let attempts = {
+            let mut vol = self.volatile.lock();
+            if vol.observed_leader_term != term {
+                return Err(ControlPlaneError::NotLeader { leader_hint: None });
+            }
+            vol.uncertain_transfers(&self.store.inner.read().catalog)
+        };
+        if attempts.is_empty() {
+            return Ok(false);
+        }
+        let raft = self.raft.clone();
+        let applied = self
+            .executor
+            .run_sync(async move {
+                tokio::time::timeout(Duration::from_secs(4), raft.write_blank()).await
+            })?
+            .map_err(|_| ControlPlaneError::QuorumUnavailable("epoch barrier timed out".into()))?
+            .map_err(|e| ControlPlaneError::QuorumUnavailable(e.to_string()))?;
+        self.volatile.lock().finish_transfer_barrier(
+            term,
+            self.voter_id,
+            applied.log_id,
+            &attempts,
+        );
+        // Discard pre-barrier plans and timestamps. The next pass starts fresh.
+        Ok(true)
+    }
+
+    fn epoch_write_term(&self, now: MonoInstant) -> Result<u64, ControlPlaneError> {
+        let term = self.require_leader_with_quorum(now)?;
+        if self.settle_transfers(term)? {
+            return Err(ControlPlaneError::QuorumUnavailable(
+                "previous transfer ordered; retry against the current catalog".into(),
+            ));
+        }
+        Ok(term)
     }
 
     /// Confirms linearizable Raft leadership with a ReadIndex round to a quorum.
@@ -2989,7 +3365,7 @@ impl OpenRaftVoterHandle {
         cutover_seq: TabletSeq,
         now_mono: MonoInstant,
     ) -> Result<(Epoch, u64), ControlPlaneError> {
-        let _ = self.require_leader_with_quorum(now_mono)?;
+        let term = self.epoch_write_term(now_mono)?;
         let catalog = self.store.catalog_snapshot();
         let Some(t) = catalog.tablets.get(&(scope_group.0, tablet_id.0)) else {
             return Err(ControlPlaneError::InvalidMutation(format!(
@@ -3031,39 +3407,56 @@ impl OpenRaftVoterHandle {
         }
 
         // Check planned lease revocation / natural expiry if migrating Primary:
-        if mig.migrating_primary {
-            let vol = self.volatile.lock();
-            let lease = vol.primary_leases.get(&tablet_id).filter(|le| {
-                le.holder == NodeId(mig.source_node) && le.epoch == expected_start_epoch
-            });
-            let revoked = lease.is_some_and(|le| le.revoked_at_mono.is_some());
-            if !revoked {
-                let silence_rem = vol.silence_remaining_ns(now_mono);
-                if silence_rem > 0 {
-                    return Err(ControlPlaneError::SilenceWindowActive {
-                        remaining_ns: silence_rem,
-                    });
-                }
-                if let Some(le) = lease {
-                    let hold_bound = self.lease_timing.planned_switch_lease_wait_ns();
-                    if now_mono.0 < le.last_grant_mono.0.saturating_add(hold_bound) {
-                        return Err(ControlPlaneError::OldPrimaryLeaseActive {
-                            tablet_id,
-                            holder: le.holder,
+        let attempt = {
+            let mut vol = self.volatile.lock();
+            if mig.migrating_primary {
+                let lease = vol.primary_leases.get(&tablet_id).filter(|le| {
+                    le.holder == NodeId(mig.source_node) && le.epoch == expected_start_epoch
+                });
+                // Revocation survives re-election as a ban on renewal. A prior
+                // term's acknowledgment cannot bypass this term's silence.
+                let revoked = lease.is_some_and(|le| {
+                    le.revoked_at_mono.is_some()
+                        && !vol
+                            .wait_for_expiry
+                            .contains(&(tablet_id, le.holder, le.epoch))
+                });
+                if !revoked {
+                    let silence_rem = vol.silence_remaining_ns(now_mono);
+                    if silence_rem > 0 {
+                        return Err(ControlPlaneError::SilenceWindowActive {
+                            remaining_ns: silence_rem,
                         });
+                    }
+                    if let Some(le) = lease {
+                        let hold_bound = self.lease_timing.planned_switch_lease_wait_ns();
+                        if now_mono.0 < le.last_grant_mono.0.saturating_add(hold_bound) {
+                            return Err(ControlPlaneError::OldPrimaryLeaseActive {
+                                tablet_id,
+                                holder: le.holder,
+                            });
+                        }
                     }
                 }
             }
-        }
-
+            vol.reserve_transfers(
+                term,
+                mig.migrating_primary
+                    .then_some((scope_group, (tablet_id, NodeId(t.primary), Epoch(t.epoch)))),
+            )?
+        };
         let next_epoch = t.allocated_epoch.saturating_add(1);
-        let resp = self.propose(CpRequest::CutoverMigration {
-            scope_group: scope_group.0,
-            tablet_id: tablet_id.0,
-            expected_start_epoch: expected_start_epoch.0,
-            new_epoch: next_epoch,
-            cutover_seq: cutover_seq.0,
-        })?;
+        let resp = self.propose_epoch(
+            term,
+            &attempt,
+            CpRequest::CutoverMigration {
+                scope_group: scope_group.0,
+                tablet_id: tablet_id.0,
+                expected_start_epoch: expected_start_epoch.0,
+                new_epoch: next_epoch,
+                cutover_seq: cutover_seq.0,
+            },
+        )?;
 
         match resp {
             CpResponse::EpochTransition {
@@ -3077,16 +3470,14 @@ impl OpenRaftVoterHandle {
                     NodeId(mig.companion_node)
                 };
                 let mut vol = self.volatile.lock();
-                vol.primary_leases.insert(
-                    tablet_id,
-                    PrimaryLeaseEntry {
-                        holder: new_primary,
-                        epoch: Epoch(epoch),
-                        last_grant_mono: now_mono,
-                        revoked_at_mono: None,
-                    },
+                let state = self.store.inner.read();
+                vol.seed_primary(
+                    term,
+                    state.catalog.tablets.get(&(scope_group.0, tablet_id.0)),
+                    new_primary,
+                    Epoch(epoch),
+                    now_mono,
                 );
-                vol.generation = vol.generation.wrapping_add(1);
                 Ok((Epoch(epoch), catalog_version))
             }
             other => Err(ControlPlaneError::Internal(format!(
@@ -3130,7 +3521,7 @@ impl OpenRaftVoterHandle {
         retain_old_donor: Option<CpRetainedDonor>,
         now_mono: MonoInstant,
     ) -> Result<(Epoch, u64), ControlPlaneError> {
-        let _ = self.require_leader_with_quorum(now_mono)?;
+        let term = self.epoch_write_term(now_mono)?;
         let catalog = self.store.catalog_snapshot();
         let Some(t) = catalog.tablets.get(&(scope_group.0, tablet_id.0)) else {
             return Err(ControlPlaneError::InvalidMutation(format!(
@@ -3139,8 +3530,8 @@ impl OpenRaftVoterHandle {
         };
 
         let changing_primary = new_primary.0 != t.primary;
-        {
-            let vol = self.volatile.lock();
+        let attempt = {
+            let mut vol = self.volatile.lock();
             let silence_rem = vol.silence_remaining_ns(now_mono);
             if silence_rem > 0 {
                 return Err(ControlPlaneError::SilenceWindowActive {
@@ -3171,7 +3562,12 @@ impl OpenRaftVoterHandle {
             }
             if changing_primary {
                 if let Some(le) = vol.primary_leases.get(&tablet_id) {
-                    if le.holder == NodeId(t.primary) && le.revoked_at_mono.is_none() {
+                    if le.holder == NodeId(t.primary)
+                        && (le.revoked_at_mono.is_none()
+                            || vol
+                                .wait_for_expiry
+                                .contains(&(tablet_id, le.holder, le.epoch)))
+                    {
                         let hold_bound = self.lease_timing.planned_switch_lease_wait_ns();
                         if now_mono.0 < le.last_grant_mono.0.saturating_add(hold_bound) {
                             return Err(ControlPlaneError::OldPrimaryLeaseActive {
@@ -3182,26 +3578,34 @@ impl OpenRaftVoterHandle {
                     }
                 }
             }
-        }
-
-        t.validate_failover_members(
-            new_primary.0,
-            new_secondary.map(|n| n.0),
-            backfill_cut_seq.0,
-        )
-        .map_err(ControlPlaneError::InvalidMutation)?;
+            t.validate_failover_members(
+                new_primary.0,
+                new_secondary.map(|n| n.0),
+                backfill_cut_seq.0,
+            )
+            .map_err(ControlPlaneError::InvalidMutation)?;
+            vol.reserve_transfers(
+                term,
+                changing_primary
+                    .then_some((scope_group, (tablet_id, NodeId(t.primary), Epoch(t.epoch)))),
+            )?
+        };
         let next_epoch = t.allocated_epoch.saturating_add(1);
-        let resp = self.propose(CpRequest::FailoverTablet {
-            scope_group: scope_group.0,
-            tablet_id: tablet_id.0,
-            new_epoch: next_epoch,
-            new_primary: new_primary.0,
-            new_secondary: new_secondary.map(|n| n.0),
-            backfill_cut_seq: backfill_cut_seq.0,
-            backfill_time_range: backfill_time_range.map(|r| (r.min_ts, r.max_ts)),
-            donor_node: donor_node.map(|n| n.0),
-            retain_old_donor,
-        })?;
+        let resp = self.propose_epoch(
+            term,
+            &attempt,
+            CpRequest::FailoverTablet {
+                scope_group: scope_group.0,
+                tablet_id: tablet_id.0,
+                new_epoch: next_epoch,
+                new_primary: new_primary.0,
+                new_secondary: new_secondary.map(|n| n.0),
+                backfill_cut_seq: backfill_cut_seq.0,
+                backfill_time_range: backfill_time_range.map(|r| (r.min_ts, r.max_ts)),
+                donor_node: donor_node.map(|n| n.0),
+                retain_old_donor,
+            },
+        )?;
 
         match resp {
             CpResponse::EpochTransition {
@@ -3209,16 +3613,14 @@ impl OpenRaftVoterHandle {
                 catalog_version,
             } => {
                 let mut vol = self.volatile.lock();
-                vol.primary_leases.insert(
-                    tablet_id,
-                    PrimaryLeaseEntry {
-                        holder: new_primary,
-                        epoch: Epoch(epoch),
-                        last_grant_mono: now_mono,
-                        revoked_at_mono: None,
-                    },
+                let state = self.store.inner.read();
+                vol.seed_primary(
+                    term,
+                    state.catalog.tablets.get(&(scope_group.0, tablet_id.0)),
+                    new_primary,
+                    Epoch(epoch),
+                    now_mono,
                 );
-                vol.generation = vol.generation.wrapping_add(1);
                 Ok((Epoch(epoch), catalog_version))
             }
             other => Err(ControlPlaneError::Internal(format!(
@@ -3275,8 +3677,9 @@ impl OpenRaftVoterHandle {
         if metrics.state != ServerState::Leader {
             return None;
         }
-        let (quorum_valid, _, _) = self.refresh_quorum_contact(now_mono);
-        if !quorum_valid {
+        let (quorum_valid, term, _) = self.refresh_quorum_contact(now_mono);
+        let vol = self.volatile.lock();
+        if !quorum_valid || vol.observed_leader_term != term {
             return None;
         }
         let catalog = self.store.catalog_snapshot();
@@ -3294,11 +3697,10 @@ impl OpenRaftVoterHandle {
         if t.primary != node_id.0 || t.epoch != epoch.0 || t.epoch != t.allocated_epoch {
             return Some(false);
         }
-        let vol = self.volatile.lock();
         let already_revoked = vol.primary_leases.get(&tablet_id).is_some_and(|cur| {
             cur.holder == node_id && cur.epoch == epoch && cur.revoked_at_mono.is_some()
         });
-        Some(!already_revoked)
+        Some(!already_revoked && !vol.transfers.contains_key(&(tablet_id, node_id, epoch)))
     }
 
     pub fn verify_active_primary_for_write(
@@ -3444,7 +3846,6 @@ impl ControlPlaneService for OpenRaftVoterHandle {
         let (quorum_valid, term, _) = self.refresh_quorum_contact(received_mono);
         self.presence.record(node_id, received_mono);
         let mut vol = self.volatile.lock();
-        let catalog = self.store.catalog_snapshot();
         vol.generation = vol.generation.wrapping_add(1);
         // A grant is recorded as this voter's own contact before it is made, and never after
         // this voter voted for a newer term, so the report of that vote covers it.
@@ -3453,20 +3854,8 @@ impl ControlPlaneService for OpenRaftVoterHandle {
             && self
                 .contacts
                 .touch_if(term, || self.holds_leader_vote(term));
-        vol.heartbeat_seen_mono
-            .entry(node_id)
-            .and_modify(|seen| *seen = (*seen).max(received_mono))
-            .or_insert(received_mono);
-        for wm in committed_watermarks {
-            let e = vol
-                .watermarks
-                .entry((wm.group, wm.tablet, node_id))
-                .or_insert(0);
-            if wm.committed > *e {
-                *e = wm.committed;
-            }
-            vol.installed.insert((wm.tablet, node_id), wm.epoch);
-        }
+        let catalog = self.store.catalog_snapshot();
+        vol.observe_heartbeat(node_id, received_mono, committed_watermarks);
 
         let mut granted_tablets = Vec::new();
         let node_healthy = catalog
@@ -3476,10 +3865,7 @@ impl ControlPlaneService for OpenRaftVoterHandle {
             .unwrap_or(true);
         if quorum_valid && node_healthy {
             for t in catalog.tablets.values() {
-                if t.primary == node_id.0
-                    && t.epoch == t.allocated_epoch
-                    && !vol.draining.contains(&(TabletId(t.tablet_id), node_id))
-                {
+                if t.primary == node_id.0 && t.epoch == t.allocated_epoch {
                     let sg = ScopeGroupId(t.scope_group);
                     let tid = TabletId(t.tablet_id);
                     let ep = Epoch(t.epoch);
@@ -3519,20 +3905,7 @@ impl ControlPlaneService for OpenRaftVoterHandle {
             });
         }
         let mut vol = self.volatile.lock();
-        vol.generation = vol.generation.wrapping_add(1);
-        vol.primary_leases
-            .entry(tablet_id)
-            .and_modify(|e| {
-                if e.holder == node_id && e.epoch <= epoch {
-                    e.revoked_at_mono = Some(at_mono);
-                }
-            })
-            .or_insert(PrimaryLeaseEntry {
-                holder: node_id,
-                epoch,
-                last_grant_mono: MonoInstant::ZERO,
-                revoked_at_mono: Some(at_mono),
-            });
+        vol.revoke_primary((tablet_id, node_id, epoch), at_mono, false);
         Ok(())
     }
 
@@ -3764,7 +4137,9 @@ impl OpenRaftCluster {
         let mut best: Option<(u64, OpenRaftVoterHandle)> = None;
         for handle in self.voters.values() {
             let m = handle.raft_metrics();
-            if m.state == ServerState::Leader {
+            if m.state == ServerState::Leader
+                && applied_by(m.last_applied, m.current_term, handle.voter_id)
+            {
                 let connected_peers = self
                     .voter_ids
                     .iter()
@@ -3798,7 +4173,9 @@ impl OpenRaftCluster {
                 let mut best: Option<(u64, OpenRaftVoterHandle)> = None;
                 for h in &voters {
                     let m = h.raft_metrics();
-                    if m.state == ServerState::Leader {
+                    if m.state == ServerState::Leader
+                        && applied_by(m.last_applied, m.current_term, h.voter_id)
+                    {
                         let connected = voters
                             .iter()
                             .filter(|o| {

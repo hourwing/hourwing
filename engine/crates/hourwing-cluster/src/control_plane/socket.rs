@@ -698,9 +698,59 @@ impl RoutingCache {
     }
 }
 
+/// Keep the build fields at the top level for older PRESENCE readers. A node
+/// still serving during shutdown advertises no term in which it accepts work.
+#[derive(Clone, Serialize, Deserialize)]
+struct StoragePresence {
+    #[serde(flatten)]
+    build: crate::version::BuildReport,
+    #[serde(default)]
+    placement: PlacementIntent,
+}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+enum PlacementIntent {
+    #[default]
+    Legacy,
+    Unavailable,
+    Term(u64),
+}
+
+impl StoragePresence {
+    fn new(build: crate::version::BuildReport, leader_term: Option<u64>, leaving: bool) -> Self {
+        Self {
+            build,
+            placement: match leader_term {
+                Some(term) if !leaving => PlacementIntent::Term(term),
+                _ => PlacementIntent::Unavailable,
+            },
+        }
+    }
+}
+
+impl PlacementIntent {
+    fn record(self, vol: &mut LeaderVolatileMemory, node: NodeId, at: MonoInstant, detect: u64) {
+        let term = match self {
+            Self::Term(term) => {
+                vol.reconcile_departure(node, term, at, detect);
+                Some(term)
+            }
+            Self::Unavailable => None,
+            // Older senders cannot echo the term. Require a real announcement
+            // received after every pre-election observation has aged out.
+            Self::Legacy if at.0.saturating_sub(vol.elected_at.0) > detect => {
+                Some(vol.observed_leader_term)
+            }
+            Self::Legacy => None,
+        };
+        vol.record_placement_presence(node, term, at);
+    }
+}
+
 pub(crate) struct SocketControlPlane {
     pub(crate) voter: OpenRaftVoterHandle,
     pub(super) rpc: PeerRpc,
+    leaving: AtomicBool,
     pub(super) dead_node_delay_ns: u64,
     /// Serializes planning passes on the leader and remembers what it last logged.
     pub(super) planning: Mutex<super::repair::PlannerLog>,
@@ -771,6 +821,7 @@ impl SocketControlPlane {
                 version_gate: Arc::default(),
             },
             rpc,
+            leaving: AtomicBool::new(false),
             dead_node_delay_ns,
             planning: Mutex::new(Default::default()),
             handoff_ready: tokio::sync::Notify::new(),
@@ -928,18 +979,42 @@ impl SocketControlPlane {
         moved.current_leader
     }
 
-    /// Tells every voter that this storage node is alive. The leader also learns it from the
-    /// heartbeat; the others keep it for when one of them leads. Each announcement carries this
-    /// node's build.
+    pub(crate) fn begin_departure(&self) {
+        self.leaving.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_departing(&self) -> bool {
+        self.leaving.load(Ordering::Acquire)
+    }
+
+    fn storage_presence(&self, node: NodeId, presence: StoragePresence) {
+        let now = self.voter.clock.now();
+        self.voter.record_build(node, presence.build);
+        presence.placement.record(
+            &mut self.voter.volatile.lock(),
+            node,
+            now,
+            self.voter.lease_timing.t_detect_ns,
+        );
+    }
+
+    /// Tell every voter we are alive, including while handing off leadership.
+    /// Sample the term before the shutdown flag so an in-flight announcement
+    /// from before departure cannot volunteer us to the successor.
     pub(crate) async fn announce_presence(&self) {
-        let build = self.voter.build_report();
-        self.voter.record_build(NodeId(self.rpc.id), build.clone());
-        let build = &build;
+        let metrics = self.voter.raft_metrics();
+        let presence = StoragePresence::new(
+            self.voter.build_report(),
+            metrics.current_leader.map(|_| metrics.current_term),
+            self.is_departing(),
+        );
+        self.storage_presence(NodeId(self.rpc.id), presence.clone());
+        let presence = &presence;
         let calls = VOTERS
             .iter()
             .filter(|&&id| id != self.rpc.id)
             .map(|&id| async move {
-                let Ok(frame) = self.rpc.encode_json(peer_rpc::PRESENCE, build) else {
+                let Ok(frame) = self.rpc.encode_json(peer_rpc::PRESENCE, presence) else {
                     return;
                 };
                 let _: io::Result<()> =
@@ -1075,8 +1150,8 @@ impl SocketControlPlane {
             }
             peer_rpc::PRESENCE => {
                 // Liveness counts even when the build report cannot be read.
-                match parse::<crate::version::BuildReport>(body) {
-                    Ok(build) => self.voter.record_build(NodeId(from), build),
+                match parse::<StoragePresence>(body) {
+                    Ok(presence) => self.storage_presence(NodeId(from), presence),
                     Err(_) => self.voter.record_presence(NodeId(from)),
                 }
                 peer_rpc::reply(Ok(())).map_err(|e| e.to_string())
@@ -1110,7 +1185,7 @@ impl SocketControlPlane {
             "builds": builds,
             "members": state.last_membership.membership().voter_ids().collect::<Vec<_>>(),
             "storage_nodes": state.catalog.storage_nodes.keys().collect::<Vec<_>>(),
-            "expansion": state.catalog.expansion,
+            "expansion": state.catalog.expansion.as_ref().map(StorageExpansion::status),
             "learners": state.last_membership.membership().non_write_voter_ids().collect::<Vec<_>>(),
             "routes": state.catalog.route_key_to_scope,
         })
@@ -1537,6 +1612,91 @@ mod tests {
     }
 
     const SECOND: u64 = 1_000_000_000;
+
+    #[test]
+    fn presence_keeps_build_reporting_during_departure_without_volunteering_for_placement() {
+        let build = crate::version::BuildReport::new(cluster_versions());
+        let mut vol = LeaderVolatileMemory::new();
+        let detect = LeaseTimingConfig::default().t_detect_ns;
+        let elected = MonoInstant(1);
+        vol.begin_leader_term(5, elected, &election::Presence::default());
+        let node = NodeId(2);
+        let after = MonoInstant(elected.0 + detect + 1);
+        for (term, leaving, expected) in [
+            (Some(5), false, true),
+            (Some(5), true, false),
+            (None, false, false),
+        ] {
+            let message = StoragePresence::new(build.clone(), term, leaving);
+            let bytes = serde_json::to_vec(&message).unwrap();
+            assert_eq!(parse::<crate::version::BuildReport>(&bytes).unwrap(), build);
+            let decoded: StoragePresence = parse(&bytes).unwrap();
+            assert_eq!(decoded.build, build);
+            decoded.placement.record(&mut vol, node, after, detect);
+            assert_eq!(vol.placement_seen_mono.contains_key(&node), expected);
+        }
+        let legacy: StoragePresence = parse(&serde_json::to_vec(&build).unwrap()).unwrap();
+        assert_eq!(legacy.build, build);
+        legacy
+            .placement
+            .record(&mut vol, node, MonoInstant(elected.0 + detect), detect);
+        vol.observe_heartbeat(node, after, &[]);
+        assert!(!vol.placement_seen_mono.contains_key(&node));
+        legacy.placement.record(&mut vol, node, after, detect);
+        assert_eq!(vol.placement_seen_mono[&node], after);
+    }
+
+    #[test]
+    fn a_late_departure_needs_a_new_heartbeat_and_explicit_term_offer_to_clear() {
+        use crate::control_plane::repair::Departure;
+
+        let catalog = routing_reply(true, true, SECOND).catalog;
+        let mut vol = LeaderVolatileMemory::new();
+        let detect = LeaseTimingConfig::default().t_detect_ns;
+        vol.begin_leader_term(5, MonoInstant(1), &election::Presence::default());
+        let node = NodeId(1);
+        let leader = NodeId(3);
+        let leaving = Departure {
+            leaving: true,
+            confirmation: None,
+            revoked: vec![(0, 1, 1)],
+        };
+        assert!(vol.record_departure(&catalog, node, &leaving, MonoInstant(2), leader));
+        vol.record_departure(
+            &catalog,
+            node,
+            &Departure::default(),
+            MonoInstant(3),
+            leader,
+        );
+        vol.observe_heartbeat(node, MonoInstant(4), &[]);
+        PlacementIntent::Term(5).record(&mut vol, node, MonoInstant(4), detect);
+        assert!(vol.up_nodes(&catalog, MonoInstant(4), detect).contains(&1));
+        let late = Departure {
+            leaving: true,
+            confirmation: None,
+            revoked: vec![],
+        };
+        assert!(vol.record_departure(&catalog, node, &late, MonoInstant(5), leader));
+        let limit = MonoInstant(5 + detect);
+        let after = MonoInstant(limit.0 + 1);
+        PlacementIntent::Term(5).record(&mut vol, node, after, detect);
+        assert!(vol.departing.contains(&node));
+        vol.observe_heartbeat(node, limit, &[]);
+        PlacementIntent::Term(5).record(&mut vol, node, limit, detect);
+        for intent in [
+            PlacementIntent::Term(4),
+            PlacementIntent::Unavailable,
+            PlacementIntent::Legacy,
+        ] {
+            intent.record(&mut vol, node, after, detect);
+            assert!(vol.departing.contains(&node));
+            assert!(!vol.up_nodes(&catalog, after, detect).contains(&1));
+        }
+        PlacementIntent::Term(5).record(&mut vol, node, after, detect);
+        assert!(vol.up_nodes(&catalog, after, detect).contains(&1));
+        assert!(!vol.renew_primary_lease(TabletId(1), node, Epoch(1), after));
+    }
 
     #[test]
     fn reconfiguration_is_advisory_even_for_an_unhealthy_or_unleased_primary() {

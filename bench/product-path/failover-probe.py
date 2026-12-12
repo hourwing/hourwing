@@ -44,7 +44,13 @@ parser.add_argument('scenario', choices=('leader', 'follower'))
 parser.add_argument('down_s', type=float)
 parser.add_argument('mode', nargs='?', choices=('stop', 'kill'), default='stop')
 parser.add_argument('--return-prefix', action='store_true')
+parser.add_argument('--planned-gate', action='store_true',
+                    help='check a clean handoff, a sub-500ms refusal window and balanced recovery')
+parser.add_argument('--retry-uncertain', action='store_true',
+                    help='after auditing the original ACKs, resend failed writes through two ingresses')
 args = parser.parse_args()
+if args.planned_gate and args.mode != 'stop':
+    parser.error('--planned-gate requires a planned stop')
 binary, work, scenario, down_s, mode = args.binary, args.work, args.scenario, args.down_s, args.mode
 api = online.mixed.API if args.return_prefix else '/api/v1'
 
@@ -114,22 +120,27 @@ target = next(n for n in ql.NODES if n != victim)
 records, stop, t0 = [], threading.Event(), time.monotonic()
 errors = {}
 acknowledged = set()
+uncertain = set()
 base_ms = (int(time.time()) - 7200) * 1000
+
+
+def sample_payload(k, seq):
+    labels = {'__name__': 'failover_probe', 'w': str(k), 's': str(seq % 32)}
+    return payload(labels, base_ms + seq * 1000, float(seq))
 
 
 def writer(k):
     seq = 0
     while not stop.is_set():
-        labels = {'__name__': 'failover_probe', 'w': str(k), 's': str(seq % 32)}
         started = time.monotonic()
         try:
-            code, reply = ql.post(c.http[target], api + '/write',
-                                  payload(labels, base_ms + seq * 1000, float(seq)), timeout=15)
+            code, reply = ql.post(c.http[target], api + '/write', sample_payload(k, seq), timeout=15)
         except OSError:
             code, reply = -1, b'connection error'
         if code == 204:
             acknowledged.add((k, seq))
         else:
+            uncertain.add((k, seq))
             msg = reply.decode(errors='replace')[:120]
             now = round(time.monotonic() - t0, 2)
             first, _, count = errors.get(msg, (now, now, 0))
@@ -139,7 +150,7 @@ def writer(k):
         time.sleep(0.02)
 
 
-def verify_acknowledgements(port):
+def verify_acknowledgements(port, expected):
     code, body = ql.get(port, api + '/export?match[]=failover_probe', timeout=30)
     if code != 200:
         raise RuntimeError(f'export failed with HTTP {code}')
@@ -156,11 +167,32 @@ def verify_acknowledgements(port):
                     or labels['__name__'] != 'failover_probe'):
                 raise RuntimeError(f'invalid or duplicate point {key}')
             actual.add(key)
-    missing = acknowledged - actual
-    if missing or not acknowledged:
-        raise RuntimeError(f'{len(missing)} missing out of {len(acknowledged)} acknowledged')
+    missing = expected - actual
+    if missing or not expected or actual - (acknowledged | uncertain):
+        raise RuntimeError(f'{len(missing)} missing out of {len(expected)}, '
+                           f'{len(actual - (acknowledged | uncertain))} unexpected')
     # A failed request can have taken effect if its response was lost.
-    return dict(verified=len(acknowledged), unacknowledged_visible=len(actual - acknowledged))
+    return dict(verified=len(expected), unacknowledged_visible=len(actual - expected))
+
+
+def replay_uncertain():
+    # Keep the original refusal counts and audit intact. A retry may finish
+    # an ambiguous write. The second pass must consume no new tablet sequence.
+    first_cut = None
+    for ingress in (victim, target):
+        for key in sorted(uncertain):
+            code, _ = ql.post(c.http[ingress], api + '/write', sample_payload(*key), timeout=15)
+            if code != 204:
+                raise RuntimeError(f'uncertain write {key} returned HTTP {code} on retry')
+        result = verify_acknowledgements(c.http[ingress], acknowledged | uncertain)
+        result['pairs'] = online.verify_replicas(c, online.status(c), expected=32)
+        cut = {(node, item['tablet']): (item['epoch'], item['committed'])
+               for node in sorted(c.procs) for item in local_storage(c, node)['tablets']
+               if item['role'].lower() in ('primary', 'secondary')}
+        if len(cut) != 64 or (first_cut is not None and cut != first_cut):
+            raise RuntimeError('a repeated retry changed the durable replica set or watermark')
+        first_cut = cut
+    return dict(result, original_failures=len(uncertain), passes=2)
 
 
 threads = [threading.Thread(target=writer, args=(k,), daemon=True) for k in range(6)]
@@ -208,9 +240,13 @@ try:
     status_body = ql.get(c.http[target], '/api/v1/status/cluster', timeout=3)[1]
     (work / 'status-after.json').write_bytes(status_body)
     status_data = json.loads(status_body)['data']
-    ledger = verify_acknowledgements(c.http[target])
+    ledger = verify_acknowledgements(c.http[target], acknowledged)
     ledger['pairs'] = online.verify_replicas(c, status_data, expected=32)
     ledger['primaries'] = [node['primary_tablets'] for node in status_data['nodes']]
+    ledger['secondaries'] = [sum(route['secondary_node'] == node for route in status_data['tablets'])
+                             for node in sorted(c.procs)]
+    if args.retry_uncertain:
+        ledger['replay'] = replay_uncertain()
 except Exception as error:
     ledger = {'verification_failed': str(error)}
 finally:
@@ -238,6 +274,9 @@ for start, _, code in records:
     ok, total = series.get(b, (0, 0))
     series[b] = (ok + (code == 204), total + 1)
 fails = [(s, d, code) for s, d, code in records if code != 204 and s >= t_signal - 1]
+rejected = [(s, s + duration) for s, duration, code in records if code != 204]
+refusal_span = max((end for _, end in rejected), default=0) - min(
+    (start for start, _ in rejected), default=0)
 full = [b * bucket for b, (ok, total) in sorted(series.items()) if total and ok == 0]
 partial = [b * bucket for b, (ok, total) in sorted(series.items()) if total and 0 < ok < total]
 codes = {}
@@ -254,6 +293,7 @@ summary = {
     'all_failing_buckets_s': len(full) * bucket, 'partly_failing_buckets_s': len(partial) * bucket,
     'all_failing_window': full and [round(full[0] - t_signal, 1), round(full[-1] + bucket - t_signal, 1)],
     'max_write_latency_s': round(max(d for _, d, _ in records), 2),
+    'refusal_span_s': refusal_span,
     'errors': {message: [round(first - t_signal, 2), round(last - t_signal, 2), count]
                for message, (first, last, count) in errors.items()},
     'victim_repair': repair,
@@ -270,5 +310,19 @@ timeline = [[round(b * bucket - t_signal, 1), ok, total] for b, (ok, total) in s
 print(json.dumps(summary))
 if 'verification_failed' in ledger or ledger['verified'] != codes.get('204', 0):
     sys.exit(f'acknowledgement check failed: {ledger}')
+if args.planned_gate:
+    if status != 0 or t_ready is None or not after or not after['leader']:
+        sys.exit('did not complete a clean handoff and restart')
+    if not any(code == 204 and start >= t_exit and start + elapsed <= t_launch
+               for start, elapsed, code in records):
+        sys.exit('no confirmed write during downtime')
+    if refusal_span >= 0.5 or set(codes) - {'204', '503'}:
+        sys.exit(f'planned handoff write failures: {codes}, span {refusal_span:.6f}s')
+    if (status_data['raft']['expansion'] is not None
+            or not all(route['primary_caught_up'] and route['secondary_caught_up']
+                       for route in status_data['tablets'])
+            or any(len(row) != 3 or sum(row) != 32 or max(row) - min(row) > 1
+                   for row in (ledger['primaries'], ledger['secondaries']))):
+        sys.exit(f'planned handoff did not restore placement: {ledger}')
 if args.return_prefix and audit['issues']:
     sys.exit(f'return prefix check failed: {audit["issues"]}')

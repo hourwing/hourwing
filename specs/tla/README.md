@@ -30,7 +30,9 @@ This directory contains the TLA+ formal protocol specification, bounded exhausti
 | `ClusterVersionDowngrade.cfg` | Positive config 7: every node on build 2 at cluster version 1, with rollbacks to build 1 before and after the raise. |
 | `MutV1_NoFormatGate.cfg` … `MutV8_NoJoinOrder.cfg` | Cluster-version mutations: writing the build's newest format (`FormatGate`), applying past a raise beyond the build, installing an unreadable snapshot, starting on an unreadable disk (`NoMisread`), a raise that ignores learners, a raise applied after a learner joined, a join of an old build after the raise, and a join checked by a proposer that has not applied a raise (`RaiseCoversMembers`). |
 | `ProbeV1_CompleteUpgrade.cfg`, `ProbeV2_Rollback.cfg` | Reachability probes: a complete upgrade (learner joined, every node on build 2, version raised, a new-format entry applied everywhere) and a rollback before the raise. |
-| `run_tlc.py` | Offline one-command runner: runs static audit-variable zero-leakage analysis (`verify_zero_audit_leakage`, `verify_cluster_version_ghosts`) and `LedgerLookup := 0` anti-vacuity verification, then executes all 7 positive exhaustive BFS configs, 18 negative mutation configs and 2 reachability probes sequentially (`-workers 1`), verifying 0 deadlocks, full action coverage (`ClientRetryWriteHit > 0`), and clean temp cleanup. Supports `--json-out`. |
+| `PacificAPlacement.tla`, `PacificAPlacement.cfg` | A bounded schedule over `PacificATablet` for a planned leader departure. It checks the ten core invariants and placement safety across both return paths. |
+| `ProbeB1_RetainedReturn.cfg`, `ProbeB2_RestoredPrimary.cfg` | Reachability probes for returning a retained donor and restoring the original primary after the interim pair has completed its copy. |
+| `run_tlc.py` | The offline runner checks audit isolation and the retry ledger, then runs 8 positive BFS configs, 18 mutations and 4 reachability probes with one worker. The scheduled placement paths contribute no action counts to the unrestricted models' coverage gate. Supports `--placement-only` and `--json-out`. |
 | `check_retained_witness.py` | Targeted retained-donor re-enrollment and multi-generation same-label witness/mutation verification suite (85 cases + `--same-label` subset). |
 
 ---
@@ -48,6 +50,30 @@ This directory contains the TLA+ formal protocol specification, bounded exhausti
    - Clients may retry any batch `b \in AllClientBatches` (including already `204`-ACKed batches) at any time. `PrimaryPrepareWrite` deduplicates retries strictly via the bounded `retryLedger[p]`. Retries within `LedgerCap` hit `ClientRetryWriteHit` idempotently even after failover; late retries after FIFO eviction receive a new `seq` resolved deterministically by `(epoch, tablet_seq)` LWW.
 5. **Backfill `SeriesDef` Propagation & Transient vs Permanent Secondary Faults**:
    - A `Backfilling` secondary immediately participates in RF=2 dual-disk ACKs for new writes while receiving `SeriesDef` records alongside samples for older series. Out-of-order frames are buffered in `reorderBuf`. During backfill, transient `NodeDown` preserves disk state and fails closed with `CoverageGap` on uncovered reads; only permanent dual-disk `DiskLost` records lost ranges in `cpDeclaredLostSeqs`.
+
+---
+
+### Planned departure and return
+
+`PacificAPlacement` extends `PacificATablet`. Every tablet transition uses an existing action of `Next`. Observing a heartbeat or a placement offer leaves the base state unchanged. The runner checks that the two probe configs use exactly the safety config plus their respective negated goals.
+
+The initial CP leader is `ThirdNode`, while `FirstNode` owns the primary. An election first puts both roles on `FirstNode`. It renews and revokes a live lease, then `PlannedPrimaryDepart` promotes `SecondNode` with `ThirdNode` as interim. The outgoing leader votes in the election of `SecondNode`. Only then does `NodeCrash` model the process stopping with its disk intact.
+
+The successor last heard from the departing node at tick 3 and takes office at tick 4. At tick 6 its election silence has ended, it has a current quorum lease, and that old observation is still inside the four-tick detector window. `PlacementSafety` checks the following distinctions.
+
+- While the donor is down, the base action `ReturnRetainedSecondary` is disabled even though the detector still counts it as recently heard.
+- After reboot with an incomplete interim, the base action is already enabled. The successor still withholds placement through a heartbeat and a delayed previous-term offer. An explicit current-term offer after election makes the donor eligible. The schedule checks the actual transition outcomes separately from the eligibility guard.
+- Once the interim has full history, the base action stays disabled even for a live, eligible donor. The old disk can be retired only under the model's coverage barrier.
+
+Both paths commit `b1` at sequence 2 while the departing node is down and the interim lacks `b0` at sequence 1.
+
+| Run | Required outcome |
+| --- | --- |
+| `PacificAPlacement.cfg` | Exhaust the scheduled graph without a deadlock or invariant failure, including both orders of the two historical slices. Only the two completed states may stutter indefinitely via an explicit terminal step. |
+| `ProbeB1_RetainedReturn.cfg` | Violate only `ProbeNoRetainedReturn`. The donor copies the missed tail with `CatchUpRetainedTail`, returns as secondary in epoch 3, and the interim is reclaimed. |
+| `ProbeB2_RestoredPrimary.cfg` | Violate only `ProbeNoRestoredPrimary`. The interim pair becomes dual covered while the node is away. The retired node rejoins via `PlannedReplaceSecondary` and two `BackfillHistoricalSlice` actions. After reclaim, `PlannedRevokePrimaryLease`, `PlannedPrimaryHandoff` and `InstallHandoffSecondary` restore the original roles in epoch 4. |
+
+Both goals require matching entries on two installed, fenced replicas, a live primary lease and an empty, idle interim. The safety run explores this schedule to completion. Each probe only establishes that its goal can be reached. The observations abstract the successor's local evidence for one node. Ticks are model units. Backfill timing, transport, Raft internals, placement heuristics, throughput and equivalence to the Rust implementation remain outside this check.
 
 ---
 
@@ -69,6 +95,8 @@ This directory contains the TLA+ formal protocol specification, bounded exhausti
 ---
 
 ## 4. Exhaustive Bounded BFS Results
+
+These recorded results predate the placement schedule. A TLC result for `PacificAPlacement`, B1 and B2 is still pending.
 
 Verified with `-XX:+UseParallelGC -Xmx2g -workers 1 -coverage 1` (all 10 invariants, static audit zero-leakage check, deadlock detection, and `states_left_on_queue = 0`):
 
@@ -109,6 +137,9 @@ From the repository root (runs fully offline, isolating TLC `-metadir` under `/t
 ```bash
 python3 -B specs/tla/run_tlc.py
 
+# Just the placement safety check and B1/B2, with a separate receipt label
+python3 -B specs/tla/run_tlc.py --placement-only
+
 # Optional JSON receipt output outside the working tree:
 python3 -B specs/tla/run_tlc.py --json-out /tmp/m1-g2-tlc-receipt.json
 
@@ -133,10 +164,11 @@ TLC exhaustively checks all reachable states strictly within the finite constant
 | `PacificADataPlaneIdem` | 2 | 2 | 3 | 2 | 1 | 0 | 1 | 1 | 0 | 0 | 1 |
 | `PacificAMigrationRepair` | 2 | 1 | 2 | 3 | 1 | 0 | 1 | 2 | 1 | 0 | 2 |
 | `PacificAInterimReplica` | 1 | 1 | 2 | 4 | 2 | 0 | 1 | 0 | 0 | 2 | 2 |
+| `PacificAPlacement` and B1/B2 | 1 | 1 | 2 | 4 | 8 | 2 | 1 | 0 | 0 | 3 | 2 |
 
 `ClusterVersion.tla` uses its own constants: three nodes (two genesis voters, one possible learner), builds 1 and 2 (build `b` runs cluster versions `b - 1` and `b`), a log of at most 3 entries, and at most 3 stops and 3 build changes (`ClusterVersion.cfg`) or 2 and 2 starting from build 2 (`ClusterVersionDowngrade.cfg`).
 
 What bounded TLA+ checking **does not** prove by itself:
 - Unbounded safety for arbitrary node counts, unbounded sequence lengths, or arbitrary consecutive failures beyond the modeled constants.
 - Code-level equivalence between the TLA+ spec and the Rust implementation (validated separately via `M1-G4`, `M1-G5`, and the 23,000-seed `M1-G6` deterministic fault matrix in [`docs/gates.json`](../../docs/gates.json)).
-- Performance, liveness, or recovery time objectives (RTO); this suite verifies safety invariants only.
+- Performance, liveness, or recovery time objectives (RTO). A reachability witness establishes the existence of a path.

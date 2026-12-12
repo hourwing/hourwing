@@ -40,6 +40,8 @@ const DEPARTURE_WAIT: Duration = Duration::from_secs(15);
 const DEPARTURE_RESEND: Duration = Duration::from_millis(500);
 /// A repeated error for the same tablet is logged at most this often.
 const ERROR_LOG_INTERVAL: Duration = Duration::from_secs(10);
+/// Several short races with the primary installing its role are normal.
+const INSTALL_STALL_AFTER: Duration = Duration::from_secs(10);
 /// How long a primary waits for its own install of an epoch when a secondary asks to enroll
 /// first, which is common because both see the catalog change at about the same time.
 const ENROLL_WAIT: Duration = Duration::from_secs(1);
@@ -294,9 +296,17 @@ pub(crate) struct RepairStats {
     backfill_bytes: AtomicU64,
     backfill_received_bytes: AtomicU64,
     prefix: Mutex<PrefixStats>,
+    install_failures: Mutex<BTreeMap<TabletId, InstallFailure>>,
     last_backfill_success_ms: AtomicU64,
     last_backfill_failure: Mutex<Option<BackfillFailure>>,
     last_departure_ms: AtomicU64,
+}
+
+struct InstallFailure {
+    epoch: Epoch,
+    role: Assignment,
+    since: Instant,
+    attempts: u64,
 }
 
 #[derive(Serialize)]
@@ -314,6 +324,57 @@ fn unix_millis() -> u64 {
 }
 
 impl RepairStats {
+    /// Track only failed role changes and enrollments, before coverage reports.
+    /// A new assignment starts a new streak. The detailed error stays in the
+    /// node log because it can contain peer addresses or filesystem paths.
+    fn record_installs(&self, assignments: &[TabletAssignment], pass: &Pass, now: Instant) {
+        let mut failures = self.install_failures.lock();
+        if pass.failed.is_empty() {
+            failures.clear();
+            return;
+        }
+        let mut current = BTreeMap::new();
+        for a in assignments {
+            if !matches!(a.assignment, Assignment::Primary | Assignment::Secondary)
+                || !pass.failed.contains_key(&a.tablet)
+            {
+                continue;
+            }
+            let mut failure = failures
+                .remove(&a.tablet)
+                .filter(|f| f.epoch == a.epoch && f.role == a.assignment)
+                .unwrap_or(InstallFailure {
+                    epoch: a.epoch,
+                    role: a.assignment,
+                    since: now,
+                    attempts: 0,
+                });
+            failure.attempts += 1;
+            current.insert(a.tablet, failure);
+        }
+        *failures = current;
+    }
+
+    fn stalled_installations(&self, now: Instant) -> Vec<serde_json::Value> {
+        self.install_failures
+            .lock()
+            .iter()
+            .filter_map(|(tablet, failure)| {
+                let age = now.saturating_duration_since(failure.since);
+                if failure.attempts < 2 || age < INSTALL_STALL_AFTER {
+                    return None;
+                }
+                Some(serde_json::json!({
+                    "tablet": tablet.0,
+                    "epoch": failure.epoch.0,
+                    "role": if failure.role == Assignment::Primary { "primary" } else { "secondary" },
+                    "failed_attempts": failure.attempts,
+                    "age_seconds": age.as_secs(),
+                }))
+            })
+            .collect()
+    }
+
     fn bump(counter: &AtomicU64, by: u64) {
         counter.fetch_add(by, Ordering::Relaxed);
     }
@@ -368,6 +429,10 @@ impl RepairStats {
             "last_backfill_failure".into(),
             serde_json::json!(&*self.last_backfill_failure.lock()),
         );
+        status.insert(
+            "stalled_installations".into(),
+            self.stalled_installations(Instant::now()).into(),
+        );
         let events = self.prefix.lock().recent.clone();
         status.insert("prefix_events".into(), serde_json::json!(events));
         status.into()
@@ -381,13 +446,14 @@ impl RepairStats {
     }
 }
 
-/// A token bucket shared by all tablets a node copies.
+/// A token bucket and per-source retry times shared by all tablets a node copies.
 struct CopyBudget {
     bytes_per_sec: u64,
     started: Instant,
     spent: u64,
     slow_syncs: u64,
     reduce_until: Option<Instant>,
+    retry_source_at: BTreeMap<NodeId, Instant>,
 }
 
 impl CopyBudget {
@@ -398,6 +464,24 @@ impl CopyBudget {
             spent: 0,
             slow_syncs: crate::latency::slow_syncs(),
             reduce_until: None,
+            retry_source_at: BTreeMap::new(),
+        }
+    }
+
+    /// A failed peer RPC would otherwise be repeated for every tablet in
+    /// this pass. Bad data, selector mismatches and local errors are specific
+    /// to one copy and must not block other tablets from the same source.
+    fn defer_unavailable(&self, sources: &mut Vec<NodeId>, now: Instant) -> bool {
+        if sources.is_empty() {
+            return false;
+        }
+        sources.retain(|node| self.retry_source_at.get(node).is_none_or(|at| now >= *at));
+        sources.is_empty()
+    }
+
+    fn source_failed(&mut self, node: NodeId, stage: &str, now: Instant) {
+        if stage == "rpc" {
+            self.retry_source_at.insert(node, now + RECONCILE_INTERVAL);
         }
     }
 
@@ -815,6 +899,11 @@ impl ClusterRuntime {
             self.product_heartbeat();
         }
         self.enroll_secondaries(node, &assignments, catalog_version, &mut pass);
+        if let Ok(product) = self.product() {
+            product
+                .repair
+                .record_installs(&assignments, &pass, Instant::now());
+        }
         if pass.enrolled {
             // A planned handoff waits for installed epochs on both hosts.
             // Report the durable enrollment before the next periodic heartbeat.
@@ -836,6 +925,7 @@ impl ClusterRuntime {
                     &Departure {
                         leaving: false,
                         revoked,
+                        confirmation: None,
                     },
                 )
                 .is_err()
@@ -1257,7 +1347,7 @@ impl ClusterRuntime {
             return Outcome::Idle;
         };
         let mut outcome = Outcome::Idle;
-        for a in control.assignments(me) {
+        for mut a in control.assignments(me) {
             let member = matches!(a.assignment, Assignment::Primary | Assignment::Secondary);
             if !member || !a.backfill || a.verified {
                 continue;
@@ -1268,6 +1358,11 @@ impl ClusterRuntime {
                     && matches!(f.role, TabletRole::Primary | TabletRole::Secondary)
             });
             if !installed {
+                continue;
+            }
+            if budget.defer_unavailable(&mut a.sources, Instant::now()) {
+                // No request was made. Preserve the last error and its timestamp.
+                outcome = outcome.max(Outcome::Retry);
                 continue;
             }
             match self.backfill(node, &a, budget) {
@@ -1351,6 +1446,7 @@ impl ClusterRuntime {
                     return Ok(true);
                 }
                 Err((stage, error)) => {
+                    budget.source_failed(source, stage, Instant::now());
                     sources.insert(source.0, stage);
                     failures.push(format!("backfill from node {}: {error}", source.0));
                 }
@@ -1518,9 +1614,21 @@ impl ClusterRuntime {
         me: NodeId,
         departure: &Departure,
     ) -> Result<DepartureReply, ControlPlaneError> {
-        control.call_leader(peer_rpc::DEPART, departure, || {
-            control.leader_departure(me, departure)
-        })
+        let send = |request: &Departure| {
+            control.call_leader(peer_rpc::DEPART, request, || {
+                control.leader_departure(me, request)
+            })
+        };
+        let reply = send(departure)?;
+        if !departure.revoked.is_empty() && reply.challenge.is_some() {
+            // Only this process, in this call after irreversible local
+            // revocation, may confirm. A retry starts a new exchange.
+            return send(&Departure {
+                confirmation: reply.challenge,
+                ..departure.clone()
+            });
+        }
+        Ok(reply)
     }
 
     /// Planned shutdown, TLA+ `PlannedRevokePrimaryLease` then `PlannedPrimaryHandoff`. The node
@@ -1532,6 +1640,7 @@ impl ClusterRuntime {
         let Ok((me, _)) = self.product_node() else {
             return Duration::ZERO;
         };
+        control.begin_departure();
         let call = |departure: Departure| {
             let control = control.clone();
             tokio::task::spawn_blocking(move || Self::announce(&control, me, &departure))
@@ -1549,6 +1658,7 @@ impl ClusterRuntime {
             let reply = call(Departure {
                 leaving: true,
                 revoked: Vec::new(),
+                confirmation: None,
             })
             .await;
             if let Ok(Ok(reply)) = reply {
@@ -1563,6 +1673,7 @@ impl ClusterRuntime {
             let departure = Departure {
                 leaving: true,
                 revoked: self.revoke_primary_leases(),
+                confirmation: None,
             };
             let mut sent: Option<Instant> = None;
             while movable && needed() && started.elapsed() < DEPARTURE_WAIT {
@@ -1625,6 +1736,9 @@ impl ClusterRuntime {
 
     /// Tells the leader this node is serving again. Returns whether a leader heard it.
     pub(crate) fn announce_return(&self, control: &SocketControlPlane) -> bool {
+        if control.is_departing() {
+            return false;
+        }
         let Ok((me, _)) = self.product_node() else {
             return true;
         };
@@ -1638,6 +1752,71 @@ mod prefix_tests {
 
     fn range(start: u64, end: u64) -> SeqRange {
         SeqRange::new(TabletSeq(start), TabletSeq(end)).unwrap()
+    }
+
+    #[test]
+    fn installation_stalls_are_local_to_one_assignment_and_clear_after_recovery() {
+        let stats = RepairStats::default();
+        let mut assignments = [TabletAssignment {
+            group: ScopeGroupId::SHARED,
+            tablet: TabletId(7),
+            slot_start: 0,
+            slot_end_inclusive: 1,
+            epoch: Epoch(4),
+            assignment: Assignment::Secondary,
+            primary: NodeId(1),
+            verified: false,
+            backfill: false,
+            sources: vec![NodeId(1)],
+            pair_covered: false,
+            handoff: false,
+            expansion_copy: false,
+        }];
+        let start = Instant::now();
+        let at = start + INSTALL_STALL_AFTER;
+        let mut pass = Pass::default();
+        pass.fail(&assignments[0], "enrollment failed");
+        stats.record_installs(&assignments, &pass, start);
+        assert!(stats.stalled_installations(at).is_empty());
+        stats.record_installs(&assignments, &pass, start + RETRY_FIRST);
+        assert!(stats
+            .stalled_installations(at - Duration::from_nanos(1))
+            .is_empty());
+        assert_eq!(
+            stats.stalled_installations(at),
+            vec![serde_json::json!({
+                "tablet": 7, "epoch": 4, "role": "secondary", "failed_attempts": 2,
+                "age_seconds": INSTALL_STALL_AFTER.as_secs(),
+            })]
+        );
+        assignments[0].epoch = Epoch(5);
+        stats.record_installs(&assignments, &pass, at);
+        assert!(stats.stalled_installations(at).is_empty());
+        stats.record_installs(&assignments, &pass, at + RETRY_FIRST);
+        assert_eq!(
+            stats.stalled_installations(at + INSTALL_STALL_AFTER)[0]["epoch"],
+            5
+        );
+        stats.record_installs(&assignments, &Pass::default(), at + INSTALL_STALL_AFTER);
+        assert!(stats
+            .stalled_installations(at + INSTALL_STALL_AFTER)
+            .is_empty());
+    }
+
+    #[test]
+    fn failed_copy_rpc_backs_off_only_that_peer_across_tablets() {
+        let mut budget = CopyBudget::new(BACKFILL_BYTES_PER_SEC);
+        let now = Instant::now();
+        let source = NodeId(2);
+        budget.source_failed(source, "export", now);
+        assert!(!budget.defer_unavailable(&mut vec![source], now));
+        budget.source_failed(source, "rpc", now);
+        let mut sources = vec![source, NodeId(3), NodeId(1)];
+        assert!(!budget.defer_unavailable(&mut sources, now));
+        assert_eq!(sources, vec![NodeId(3), NodeId(1)]);
+        assert!(budget.defer_unavailable(&mut vec![source], now + RETRY_FIRST));
+        assert!(!budget.defer_unavailable(&mut vec![source], now + RECONCILE_INTERVAL));
+        assert!(!budget.defer_unavailable(&mut Vec::new(), now));
     }
 
     #[test]

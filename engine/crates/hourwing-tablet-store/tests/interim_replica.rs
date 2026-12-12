@@ -6,10 +6,11 @@
 
 use hourwing_faultfs::{CrashFs, CrashLimits, Fs, RealFs};
 use hourwing_tablet_contract::{
-    CanonicalLabel, CommittedReadView, CoverageManifest, Epoch, EpochSeqSpan, LineageHistory,
-    LogicalSliceSelector, NodeId, NodeWriteBatch, OriginSeq, ReadWatermark, SampleValue,
-    ScopeGroupId, ScopeId, SeqRange, SimClock, SlotId, SlotRange, SubBatchId, TabletId,
-    TabletRegistration, TabletRole, TabletSeq, TabletStorageEngine, TabletWriteSubBatch, TimeRange,
+    CanonicalLabel, CommittedReadView, ContractError, CoverageManifest, Epoch, EpochSeqSpan,
+    LineageHistory, LogicalSliceSelector, NodeId, NodeReplicateBatch, NodeWriteBatch, OriginSeq,
+    ReadWatermark, SampleValue, ScopeGroupId, ScopeId, SeqRange, SimClock, SlotId, SlotRange,
+    SubBatchId, TabletId, TabletRegistration, TabletRole, TabletSeq, TabletStorageEngine,
+    TabletWriteSubBatch, TimeRange,
 };
 use hourwing_tablet_store::{
     CatalogChange, OnlineMaintenance, PersistentTabletPool, Rejoin, RoleChange, TabletPoolConfig,
@@ -511,6 +512,293 @@ fn clean_handoff_keeps_the_wal_until_checkpoint_and_replays_each_receipt() {
 }
 
 #[test]
+fn retained_secondary_rejoins_across_a_stale_cut_and_resumes_after_restart() {
+    let clock = Arc::new(SimClock::new(5_000_000));
+    let mut source = primary(&CrashFs::new(), "/source", &clock);
+    write(&mut source, Epoch(1), 1, 2, 1000, false);
+    source.advance_incumbent_epoch(TID, Epoch(2)).unwrap();
+    for round in 2..=5 {
+        // The last frame introduces a series that must not survive clipping to the cut.
+        let series = if round == 5 { 3 } else { 2 };
+        write(
+            &mut source,
+            Epoch(2),
+            round,
+            series,
+            round as i64 * 1000,
+            false,
+        );
+    }
+    let frames = source.pending_primary_replication(TID, Epoch(2)).unwrap();
+    let cut = TabletSeq(4);
+    source.advance_committed_seq(TID, Epoch(2), cut).unwrap();
+    let epoch = Epoch(4);
+    source.advance_incumbent_epoch(TID, epoch).unwrap();
+    let enrollment = source.export_enrollment(TID, epoch).unwrap();
+    assert_eq!(enrollment.cut, cut);
+    let first = EpochSeqSpan::new(Epoch(1), TabletSeq::FIRST, TabletSeq(1)).unwrap();
+    assert_eq!(
+        enrollment.lineage.spans(),
+        [
+            first,
+            EpochSeqSpan::new(Epoch(2), TabletSeq(2), TabletSeq(5)).unwrap()
+        ]
+    );
+
+    // Exactly at the cut, a shared tail past it (with and without a commit), and a
+    // nonempty gap. In the last case the same epoch crosses both ends of (keep, cut].
+    for (received, committed) in [(4, 4), (5, 3), (5, 5), (2, 2)] {
+        let fs = CrashFs::new();
+        let mut target = open(&fs, "/retained", &clock);
+        target.enable_catalog_v2();
+        register(&mut target, TID.0, TabletRole::Secondary);
+        target.advance_incumbent_epoch(TID, Epoch(2)).unwrap();
+        let mut batch = NodeReplicateBatch {
+            frames: frames[..received].to_vec(),
+        };
+        for frame in &mut batch.frames {
+            frame.piggybacked_committed_seq = frame.tablet_seq.min(TabletSeq(committed));
+        }
+        let ack = target.apply_node_replicate_batch(batch);
+        assert_eq!(ack.results.len(), received);
+        assert!(ack.results.iter().all(Result::is_ok), "{ack:?}");
+        target
+            .apply_role_changes(&[RoleChange::Retain(TID, Epoch(3))])
+            .unwrap()
+            .pop()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            target.tablet_fence_state(TID).unwrap().role,
+            TabletRole::RetainedSource
+        );
+
+        let fresh = TabletRegistration::backfilling_secondary(
+            GROUP,
+            TID,
+            slots(),
+            epoch,
+            cut,
+            enrollment.max_local_by_slot.clone(),
+            CoverageManifest::new_enrolling_with_backfill(
+                GROUP,
+                TID,
+                slots(),
+                epoch,
+                cut,
+                Some(CoverageManifest::ALL_TIME),
+                NodeId(1),
+            )
+            .unwrap(),
+        )
+        .with_retry_ledger(enrollment.retry_ledger.clone());
+        let report = target
+            .apply_catalog_changes_with_report(vec![CatalogChange::Enroll {
+                rejoin: Some(Box::new(Rejoin {
+                    epoch,
+                    cut,
+                    authoritative: enrollment.lineage.clone(),
+                    max_local_by_slot: enrollment.max_local_by_slot.clone(),
+                    retry_ledger: enrollment.retry_ledger.clone(),
+                    source: NodeId(1),
+                })),
+                fresh: Box::new(fresh),
+            }])
+            .unwrap()
+            .pop()
+            .unwrap()
+            .unwrap();
+        let keep = TabletSeq(received as u64).min(cut);
+        assert_eq!(report.previous_prefix, TabletSeq(committed));
+        assert_eq!(report.kept_through, Some(keep));
+        assert_eq!(report.kept_prefix, keep);
+        let expected = rows(&source, ReadWatermark::new(epoch, keep));
+        assert_eq!(expected.len(), keep.0 as usize * 2);
+        let check = |pool: &Pool| {
+            let fence = pool.tablet_fence_state(TID).unwrap();
+            assert_eq!(fence.role, TabletRole::Secondary);
+            assert_eq!((fence.installed_epoch, fence.fenced_epoch), (epoch, epoch));
+            assert_eq!(
+                (
+                    fence.committed_seq,
+                    fence.durable_seq,
+                    fence.checkpoint_cut_seq
+                ),
+                (cut, cut, cut)
+            );
+            assert_eq!(fence.lineage.base_seq(), TabletSeq::ZERO);
+            assert_eq!(
+                fence.lineage.spans(),
+                [
+                    first,
+                    EpochSeqSpan::new(Epoch(2), TabletSeq(2), cut).unwrap()
+                ]
+            );
+            let cov = pool.tablet_coverage(TID).unwrap();
+            assert_eq!(cov.committed_seq, cut);
+            assert_eq!(
+                cov.covered_seqs(),
+                [SeqRange::new(TabletSeq::FIRST, keep).unwrap()]
+            );
+            assert_eq!(cov.is_fully_caught_up(), keep == cut);
+            if keep < cut {
+                assert_eq!(
+                    cov.pending_seq_ranges(),
+                    [SeqRange::new(keep.checked_next().unwrap(), cut).unwrap()]
+                );
+            }
+            assert_eq!(pool.series_directories().pop().unwrap().len(), 2);
+            assert_eq!(rows(pool, ReadWatermark::new(epoch, cut)), expected);
+        };
+        check(&target);
+        drop(target);
+        let recovered = fs.crash_image().recover();
+        let mut target = open(&recovered, "/retained", &clock);
+        check(&target);
+        assert_eq!(copy_one_slice(&source, &mut target, epoch, 64), keep < cut);
+        assert!(target.tablet_coverage(TID).unwrap().is_fully_caught_up());
+        let wm = ReadWatermark::new(epoch, cut);
+        assert_eq!(rows(&target, wm), rows(&source, wm));
+
+        // The clipped frame must still be accepted at cut + 1 with its original epoch.
+        let tail = source.pending_primary_replication(TID, epoch).unwrap();
+        let ack = target.apply_node_replicate_batch(NodeReplicateBatch { frames: tail });
+        assert!(matches!(ack.results.as_slice(), [Ok(_)]), "{ack:?}");
+        drop(target);
+        let replayed = open(&recovered.crash_image().recover(), "/retained", &clock);
+        assert_eq!(
+            replayed.tablet_fence_state(TID).unwrap().lineage,
+            enrollment.lineage
+        );
+        assert_eq!(rows(&replayed, wm), rows(&source, wm));
+        assert_eq!(
+            rows(&replayed, ReadWatermark::new(epoch, TabletSeq(5))).len(),
+            11
+        );
+    }
+}
+
+#[test]
+fn rejoin_checks_committed_overlap_and_rejects_invalid_splices_before_publication() {
+    let clock = Arc::new(SimClock::new(5_000_000));
+    let fs = CrashFs::new();
+    let mut pool = primary(&fs, "/overlap", &clock);
+    write(&mut pool, Epoch(1), 1, 2, 1000, true);
+    write(&mut pool, Epoch(1), 2, 2, 2000, true);
+    pool.advance_incumbent_epoch(TID, Epoch(2)).unwrap();
+    write(&mut pool, Epoch(2), 3, 2, 3000, true);
+    let before = pool.tablet_fence_state(TID).unwrap().clone();
+    let manifest = pool.manifest_seq();
+    let wm = ReadWatermark::new(Epoch(2), TabletSeq(3));
+    let expected = rows(&pool, wm);
+    let mut rejoin = Rejoin {
+        epoch: Epoch(3),
+        cut: TabletSeq(3),
+        // Both endpoints agree, but sequence 2 came from a different epoch.
+        authoritative: LineageHistory::from_spans(
+            TabletSeq::ZERO,
+            vec![
+                EpochSeqSpan::new(Epoch(1), TabletSeq(1), TabletSeq(1)).unwrap(),
+                EpochSeqSpan::new(Epoch(2), TabletSeq(2), TabletSeq(4)).unwrap(),
+            ],
+        )
+        .unwrap(),
+        max_local_by_slot: BTreeMap::new(),
+        retry_ledger: Vec::new(),
+        source: NodeId(1),
+    };
+    assert!(!pool.rejoin_secondary(TID, &rejoin).unwrap());
+
+    // Agreement through cut does not waive the remaining enrollment checks.
+    rejoin.authoritative = before.lineage.clone();
+    rejoin
+        .authoritative
+        .record_seq(Epoch(2), TabletSeq(4))
+        .unwrap();
+    rejoin.max_local_by_slot.insert(SlotId(128), 1);
+    assert!(matches!(
+        pool.rejoin_secondary(TID, &rejoin),
+        Err(ContractError::SlotOutOfRange { .. })
+    ));
+    rejoin.max_local_by_slot.clear();
+
+    // A missing suffix requires fresh enrollment. A backwards epoch at the
+    // boundary and an origin from a future epoch are invalid histories.
+    rejoin.cut = TabletSeq(5);
+    assert!(!pool.rejoin_secondary(TID, &rejoin).unwrap());
+    for origin in [Epoch(1), Epoch(4)] {
+        rejoin.authoritative = LineageHistory::from_spans(
+            TabletSeq(3),
+            vec![EpochSeqSpan::new(origin, TabletSeq(4), TabletSeq(6)).unwrap()],
+        )
+        .unwrap();
+        assert!(matches!(
+            pool.rejoin_secondary(TID, &rejoin),
+            Err(ContractError::InvalidArgument(_))
+        ));
+    }
+    assert_eq!(pool.manifest_seq(), manifest);
+    assert_eq!(pool.tablet_fence_state(TID).unwrap(), &before);
+    assert_eq!(rows(&pool, wm), expected);
+    drop(pool);
+    let reopened = open(&fs.crash_image().recover(), "/overlap", &clock);
+    assert_eq!(reopened.tablet_fence_state(TID).unwrap(), &before);
+    assert_eq!(rows(&reopened, wm), expected);
+}
+
+#[test]
+fn rejoin_handles_the_last_sequence_without_advancing_past_it() {
+    let clock = Arc::new(SimClock::new(5_000_000));
+    let fs = CrashFs::new();
+    let mut pool = primary(&fs, "/limit", &clock);
+    let last = TabletSeq(u64::MAX);
+    let span = EpochSeqSpan::new(Epoch(1), TabletSeq::FIRST, last).unwrap();
+    let authoritative = LineageHistory::from_spans(TabletSeq::ZERO, vec![span]).unwrap();
+    // A gap ending just before MAX, a one-sequence gap, then an empty one.
+    // The pending history is metadata only, and must never count as covered.
+    for (epoch, cut) in [(2, TabletSeq(u64::MAX - 1)), (3, last), (4, last)] {
+        assert!(pool
+            .rejoin_secondary(
+                TID,
+                &Rejoin {
+                    epoch: Epoch(epoch),
+                    cut,
+                    authoritative: authoritative.clone(),
+                    max_local_by_slot: BTreeMap::new(),
+                    retry_ledger: Vec::new(),
+                    source: NodeId(1),
+                }
+            )
+            .unwrap());
+        let fence = pool.tablet_fence_state(TID).unwrap();
+        assert_eq!(
+            fence.lineage.spans(),
+            [EpochSeqSpan {
+                end_seq: cut,
+                ..span
+            }]
+        );
+        assert_eq!(fence.durable_seq, cut);
+        let coverage = pool.tablet_coverage(TID).unwrap();
+        assert!(coverage.covered_seqs().is_empty());
+        assert_eq!(
+            coverage.pending_seq_ranges(),
+            [SeqRange::new(TabletSeq::FIRST, cut).unwrap()]
+        );
+    }
+    drop(pool);
+    let reopened = open(&fs.crash_image().recover(), "/limit", &clock);
+    assert_eq!(
+        reopened.tablet_fence_state(TID).unwrap().lineage,
+        authoritative
+    );
+    assert_eq!(
+        reopened.tablet_coverage(TID).unwrap().pending_seq_ranges(),
+        [SeqRange::new(TabletSeq::FIRST, last).unwrap()]
+    );
+}
+
+#[test]
 fn rejoin_keeps_the_shared_prefix_and_drops_an_unacknowledged_tail() {
     let clock = Arc::new(SimClock::new(5_000_000));
     let config = TabletPoolConfig {
@@ -560,7 +848,7 @@ fn rejoin_keeps_the_shared_prefix_and_drops_an_unacknowledged_tail() {
                 &Rejoin {
                     epoch: Epoch(3),
                     cut: TabletSeq(6),
-                    authoritative,
+                    authoritative: authoritative.clone(),
                     max_local_by_slot: BTreeMap::new(),
                     retry_ledger: Vec::new(),
                     source: NodeId(2),
@@ -587,6 +875,7 @@ fn rejoin_keeps_the_shared_prefix_and_drops_an_unacknowledged_tail() {
         let expected = keep as usize * 2 + usize::from(tail_shared);
         let wm = ReadWatermark::new(Epoch(3), TabletSeq(6));
         let check = |pool: &Pool| {
+            assert_eq!(pool.tablet_fence_state(TID).unwrap().lineage, authoritative);
             let directory = pool.series_directories().pop().unwrap();
             assert_eq!(directory.len(), 2 + usize::from(tail_shared));
             assert_eq!(

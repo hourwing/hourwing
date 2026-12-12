@@ -234,8 +234,9 @@ The HTTP path can refresh stale routing and retry unavailable operations within 
 
 ### Placement after a return
 
-The leader advertises a short retry hint during a planned departure or replica
-change. An ingress that sees an unavailable route can ask the leader once for a
+The leader advertises a short retry hint during a planned departure, a replica
+change or the last three seconds before detecting a missing owner when a
+replacement is feasible. An ingress that sees an unavailable route can ask the leader once for a
 fresh snapshot even on a fixed-size cluster. When it detects a transition, it
 uses the same four-second retry budget as an online join. This hint conveys no
 read or write authority. Attempts still use current leases, the same write
@@ -259,7 +260,29 @@ repairs the distribution of secondaries. A batch moves at most 32 tablets to one
 The replicated plan uses the existing copy, coverage verification, lease revocation
 and epoch change protocol. The three voters and the identity of each tablet stay fixed.
 
-During a move `data.raft.expansion` can name an **existing** node. Check membership,
+The status field `data.raft.expansion.kind` identifies an addition (`expansion`)
+or a redistribution among existing nodes (`rebalance`). A new leader can use
+earlier heartbeats for failure detection. Assigning an owner or returning a
+copy requires a fresh placement announcement in its own term. A departing node
+opts out. For senders without a term, a new announcement must arrive after
+the detection interval has elapsed. Check `data.nodes[].repair.stalled_installations`
+for assignments failing to install for at least ten seconds. The warning does
+not authorize a promotion or change any coverage requirement.
+
+During a planned handoff the old primary revokes its local lease permanently
+for that epoch. For a remote primary, the leader first blocks renewals and
+returns a fresh challenge. Only the still-running caller can echo it for the
+same tablet, owner and epoch. A delayed shutdown message alone cannot cut
+short a lease granted to a restarted process. Losing the reply or changing
+leaders can cost a full lease wait. A timed-out Raft ownership change also
+keeps renewals fenced until the change is visible or a later log entry has
+applied in the same leadership term.
+
+If a rebalance target goes offline, the leader can cancel the intent after
+the replicated catalog marks that member unavailable and every affected
+tablet has two healthy, fully covered owners elsewhere. Pending donors,
+epoch changes and migrations prevent cancellation. An interrupted admission
+keeps its plan. Check membership,
 both role counts, valid leases and both copies' coverage before declaring a rollout
 complete. Readiness alone only establishes that primaries can serve traffic.
 Skew in series count or request rate alone does not trigger a move. The planner does

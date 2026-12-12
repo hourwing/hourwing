@@ -15,12 +15,14 @@ pub(crate) const DEFAULT_DEAD_NODE_DELAY_NS: u64 = 300_000_000_000;
 
 /// A storage node announces that it is leaving or back. A leaving node first asks without
 /// revoking anything and keeps serving until the leader is ready to move its tablets; then it
-/// revokes its primary leases and lists them, which lets their secondaries take over at once.
+/// revokes its primary leases and lists them. A remote notice can be delayed across restarts.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Departure {
     pub leaving: bool,
     /// `(scope_group, tablet, epoch)` of every primary lease the node revoked and will not renew.
     pub revoked: Vec<(u32, u64, u64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<[u64; 2]>,
 }
 
 /// The leader's answer to a [`Departure`]: whether it can reconfigure tablets right now, which
@@ -32,6 +34,8 @@ pub(crate) struct DepartureReply {
     pub ready: bool,
     #[serde(default)]
     pub movable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub challenge: Option<[u64; 2]>,
 }
 
 /// A member reports that its local copy covers everything through `committed`.
@@ -269,8 +273,209 @@ impl CpTabletRecord {
 }
 
 impl LeaderVolatileMemory {
-    /// Storage nodes heard from within failure detection that have not announced a departure.
-    pub(super) fn up_nodes(
+    /// A returning process announces only once. Its return can overtake a
+    /// delayed DEPART. Only a new, explicit current-term placement offer
+    /// after a full detector interval and a newer heartbeat can repair that
+    /// ordering. This never changes a tablet lease.
+    pub(super) fn reconcile_departure(
+        &mut self,
+        node: NodeId,
+        term: u64,
+        at: MonoInstant,
+        detect: u64,
+    ) {
+        if term == 0 || self.observed_leader_term != term || at <= self.elected_at {
+            return;
+        }
+        if self.departure_seen.get(&node).is_some_and(|&left| {
+            at.0.saturating_sub(left.0) > detect
+                && self
+                    .heartbeat_seen_mono
+                    .get(&node)
+                    .is_some_and(|&seen| seen > left && at.0.saturating_sub(seen.0) <= detect)
+        }) {
+            self.departing.remove(&node);
+            self.departure_seen.remove(&node);
+        }
+    }
+
+    pub(super) fn record_departure(
+        &mut self,
+        catalog: &CpReplicatedCatalog,
+        from: NodeId,
+        departure: &Departure,
+        now: MonoInstant,
+        local: NodeId,
+    ) -> bool {
+        let mut relevant = departure.revoked.is_empty();
+        // Neither a prior empty DEPART nor a repeated list proves this is
+        // the same process as the last grantee. Only the in-process call
+        // follows a known local revoke. Remote lists still stop renewal.
+        for &(group, tablet, epoch) in &departure.revoked {
+            if catalog
+                .tablets
+                .get(&(group, tablet))
+                .is_some_and(|t| t.primary == from.0 && t.epoch == epoch)
+            {
+                relevant = true;
+                self.revoke_primary((TabletId(tablet), from, Epoch(epoch)), now, from != local);
+            }
+        }
+        if departure.leaving && relevant {
+            self.departing.insert(from);
+            let seen = self.departure_seen.entry(from).or_insert(now);
+            *seen = (*seen).max(now);
+            self.placement_seen_mono.remove(&from);
+            true
+        } else {
+            if !departure.leaving && departure.revoked.is_empty() {
+                self.departing.remove(&from);
+                self.departure_seen.remove(&from);
+            }
+            false
+        }
+    }
+
+    /// Run only after record_departure has disabled renewals at these epochs.
+    /// A delayed message from a dead process cannot answer a fresh challenge.
+    /// If an answer was delayed instead, renewal has stayed disabled since
+    /// that process revoked its local lease. Lost answers cost a lease wait.
+    fn confirm_or_challenge(&mut self, from: NodeId, departure: &Departure) -> Option<[u64; 2]> {
+        let mut challenge = None;
+        for &(_, tablet, epoch) in &departure.revoked {
+            let key = (TabletId(tablet), from, Epoch(epoch));
+            if !self.wait_for_expiry.contains(&key) {
+                continue;
+            }
+            if departure.confirmation.is_some_and(|token| {
+                self.revoke_challenges.get(&key.0) == Some(&(from, key.2, token))
+            }) {
+                self.wait_for_expiry.remove(&key);
+                self.revoke_challenges.remove(&key.0);
+                self.generation = self.generation.wrapping_add(1);
+            } else {
+                let token = *challenge.get_or_insert_with(rand::random);
+                self.revoke_challenges.insert(key.0, (from, key.2, token));
+            }
+        }
+        challenge
+    }
+
+    /// Only an explicit PRESENCE can volunteer a node. Heartbeats (including
+    /// lease requests during shutdown) and the election snapshot cannot.
+    pub(super) fn record_placement_presence(
+        &mut self,
+        node: NodeId,
+        term: Option<u64>,
+        at: MonoInstant,
+    ) {
+        if term == Some(self.observed_leader_term)
+            && self.observed_leader_term != 0
+            && at > self.elected_at
+            && !self.departing.contains(&node)
+        {
+            let seen = self.placement_seen_mono.entry(node).or_insert(at);
+            *seen = (*seen).max(at);
+        } else if term.is_none() {
+            self.placement_seen_mono.remove(&node);
+        }
+    }
+
+    /// Unheard nodes get the full detection interval from election. Absence
+    /// of placement evidence alone never declares a node missing.
+    fn missing_nodes(
+        &self,
+        catalog: &CpReplicatedCatalog,
+        now: MonoInstant,
+        t_detect_ns: u64,
+    ) -> BTreeSet<u64> {
+        catalog
+            .storage_nodes
+            .keys()
+            .copied()
+            .filter(|&n| {
+                let seen = self
+                    .heartbeat_seen_mono
+                    .get(&NodeId(n))
+                    .unwrap_or(&self.elected_at);
+                now.0.saturating_sub(seen.0) > t_detect_ns
+            })
+            .collect()
+    }
+
+    fn refresh_draining(&mut self, catalog: &CpReplicatedCatalog, missing: &BTreeSet<u64>) {
+        self.draining = catalog
+            .tablets
+            .values()
+            .filter(|t| missing.contains(&t.primary))
+            .map(|t| (TabletId(t.tablet_id), NodeId(t.primary), Epoch(t.epoch)))
+            .collect();
+    }
+
+    fn reserve_reconfigurations(
+        &mut self,
+        term: u64,
+        catalog: &CpReplicatedCatalog,
+        changes: &[CpFailover],
+    ) -> Result<Arc<()>, ControlPlaneError> {
+        self.reserve_transfers(
+            term,
+            changes.iter().filter_map(|change| {
+                let t = &catalog.tablets[&(change.scope_group, change.tablet_id)];
+                (change.new_primary != t.primary).then_some((
+                    ScopeGroupId(t.scope_group),
+                    (TabletId(t.tablet_id), NodeId(t.primary), Epoch(t.epoch)),
+                ))
+            }),
+        )
+    }
+
+    /// A 503 near the end of detection may survive the switch within the
+    /// existing four-second retry budget. Leave a second for planning and
+    /// installation. This hint never changes health, routing or lease grants.
+    fn approaching_failover(
+        &self,
+        catalog: &CpReplicatedCatalog,
+        up: &BTreeSet<u64>,
+        now: MonoInstant,
+        timing: LeaseTimingConfig,
+        silence: u64,
+    ) -> bool {
+        const LOOKAHEAD_NS: u64 = 3_000_000_000;
+        let recent = timing.heartbeat_interval_ns.saturating_mul(2);
+        if silence > LOOKAHEAD_NS {
+            return false;
+        }
+        self.heartbeat_seen_mono.iter().any(|(&node, seen)| {
+            let age = now.0.saturating_sub(seen.0);
+            if age <= recent
+                || age > timing.t_detect_ns
+                || timing.t_detect_ns - age > LOOKAHEAD_NS
+                || self.departing.contains(&node)
+                || catalog.storage_nodes.get(&node.0) != Some(&true)
+            {
+                return false;
+            }
+            // Only an actual observation can start this window. An unheard
+            // node's election-time grace period is not an impending move.
+            let staying: BTreeSet<_> = up
+                .iter()
+                .copied()
+                .filter(|&id| {
+                    catalog.storage_nodes.get(&id) == Some(&true)
+                        && self
+                            .heartbeat_seen_mono
+                            .get(&NodeId(id))
+                            .is_some_and(|at| now.0.saturating_sub(at.0) <= recent)
+                })
+                .collect();
+            staying.len() >= 2 && catalog.can_move_off(node.0, &staying)
+        })
+    }
+
+    /// Existing primaries still need to install their roles during a handoff,
+    /// even if they have yet to volunteer for new work in this term.
+    fn live_nodes(
         &self,
         catalog: &CpReplicatedCatalog,
         now: MonoInstant,
@@ -288,6 +493,23 @@ impl LeaderVolatileMemory {
                         .is_some_and(|seen| now.0.saturating_sub(seen.0) <= t_detect_ns)
             })
             .collect()
+    }
+
+    /// Require both recent liveness and an independent current-term placement
+    /// announcement for returns, interim spares and planned placement.
+    pub(super) fn up_nodes(
+        &self,
+        catalog: &CpReplicatedCatalog,
+        now: MonoInstant,
+        t_detect_ns: u64,
+    ) -> BTreeSet<u64> {
+        let mut up = self.live_nodes(catalog, now, t_detect_ns);
+        up.retain(|&n| {
+            self.placement_seen_mono
+                .get(&NodeId(n))
+                .is_some_and(|seen| now.0.saturating_sub(seen.0) <= t_detect_ns)
+        });
+        up
     }
 }
 
@@ -450,6 +672,20 @@ impl CpReplicatedCatalog {
                 .filter(|le| le.holder == NodeId(t.primary) && le.epoch == Epoch(t.epoch));
             // A revoked lease never renews at its epoch, so its tablet always moves to a new one.
             let revoked = lease.is_some_and(|le| le.revoked_at_mono.is_some());
+            if revoked
+                && vol
+                    .wait_for_expiry
+                    .contains(&(tid, NodeId(t.primary), Epoch(t.epoch)))
+                && lease.is_some_and(|le| {
+                    now.0
+                        < le.last_grant_mono
+                            .0
+                            .saturating_add(timing.planned_switch_lease_wait_ns())
+                })
+            {
+                // Also covers the fallback that re-epochs a returning primary.
+                continue;
+            }
             if revoked && batch_wait && expansion.is_some_and(|plan| plan.needs_handoff(t)) {
                 continue;
             }
@@ -605,39 +841,26 @@ impl socket::SocketControlPlane {
         let mut planner_log = self.planning.lock();
         let now = v.clock.now();
         let (majority, term, silence) = v.refresh_quorum_contact(now);
-        if !majority {
+        if !majority || v.settle_transfers(term)? {
             return Ok(());
         }
         let timing = v.lease_timing;
-        let (changes, backfills, retirements, membership, summary, finished) = {
+        let (changes, attempt, backfills, retirements, membership, summary, finished) = {
             let mut vol = v.volatile.lock();
             let state = v.store.inner.read();
             let catalog = &state.catalog;
             if vol.observed_leader_term != term || vol.epoch_gate.is_none() {
                 return Ok(());
             }
-            // A node this voter never heard from counts as seen at the election.
-            let elected = vol.elected_at.0;
-            let mut live = BTreeSet::new();
-            let mut missing = BTreeSet::new();
-            for &nid in catalog.storage_nodes.keys() {
-                let seen = vol.heartbeat_seen_mono.get(&NodeId(nid));
-                if now.0.saturating_sub(seen.map_or(elected, |s| s.0)) > timing.t_detect_ns {
-                    missing.insert(nid);
-                } else if seen.is_some() {
-                    live.insert(nid);
-                }
-            }
+            let missing = vol.missing_nodes(catalog, now, timing.t_detect_ns);
             let departing: BTreeSet<u64> = vol.departing.iter().map(|n| n.0).collect();
             let up = vol.up_nodes(catalog, now, timing.t_detect_ns);
+            if vol.approaching_failover(catalog, &up, now, timing, silence) {
+                self.rpc.note_reconfiguration();
+            }
             // A missing primary's lease is not renewed while its tablets move. A departing node
             // keeps renewing until it revokes; a revoked lease never renews.
-            vol.draining = catalog
-                .tablets
-                .values()
-                .filter(|t| missing.contains(&t.primary))
-                .map(|t| (TabletId(t.tablet_id), NodeId(t.primary)))
-                .collect();
+            vol.refresh_draining(catalog, &missing);
             // Epoch changes wait out the silence window; leases keep renewing meanwhile.
             let (changes, stuck) = if silence == 0 {
                 catalog.plan_reconfigurations(&up, &missing, &departing, &vol, now, timing)
@@ -680,7 +903,7 @@ impl socket::SocketControlPlane {
                 .storage_nodes
                 .iter()
                 .filter_map(|(&id, &healthy)| {
-                    ((healthy && missing.contains(&id)) || (!healthy && live.contains(&id)))
+                    ((healthy && missing.contains(&id)) || (!healthy && up.contains(&id)))
                         .then_some((id, !healthy))
                 })
                 .collect();
@@ -701,8 +924,10 @@ impl socket::SocketControlPlane {
                         })
                 })
                 .map(|plan| plan.node);
+            let attempt = vol.reserve_reconfigurations(term, catalog, &changes)?;
             (
                 changes,
+                attempt,
                 backfills,
                 retirements,
                 membership,
@@ -717,24 +942,29 @@ impl socket::SocketControlPlane {
         if !changes.is_empty() {
             self.rpc.note_reconfiguration();
             eprintln!("hourwing: reconfiguring {summary}");
-            let resp = v.propose(CpRequest::ReconfigureTablets(changes.clone()))?;
+            let resp = v.propose_epoch(
+                term,
+                &attempt,
+                CpRequest::ReconfigureTablets(changes.clone()),
+            )?;
             if let CpResponse::Reconfigured { epochs, .. } = resp {
                 let mut vol = v.volatile.lock();
+                let state = v.store.inner.read();
                 for (change, epoch) in changes.iter().zip(epochs) {
                     let Some(epoch) = epoch else { continue };
                     // The leader vouches for the new primary at once; storage still checks its
                     // own lease, which its first write or heartbeat requests.
-                    vol.primary_leases.insert(
-                        TabletId(change.tablet_id),
-                        PrimaryLeaseEntry {
-                            holder: NodeId(change.new_primary),
-                            epoch: Epoch(epoch),
-                            last_grant_mono: now,
-                            revoked_at_mono: None,
-                        },
+                    vol.seed_primary(
+                        term,
+                        state
+                            .catalog
+                            .tablets
+                            .get(&(change.scope_group, change.tablet_id)),
+                        NodeId(change.new_primary),
+                        Epoch(epoch),
+                        now,
                     );
                 }
-                vol.generation = vol.generation.wrapping_add(1);
             }
         }
         // Everything else in one entry: each committed entry wakes every storage node.
@@ -782,9 +1012,7 @@ impl socket::SocketControlPlane {
             .assignments_for(node.0)
     }
 
-    /// Leader side of `DEPART`. A leaving node has already revoked the listed primary leases;
-    /// recording the revocation lets its secondaries take over without waiting for the leases
-    /// to run out.
+    /// Stop renewing the listed leases before asking the planner to move them.
     pub(crate) fn leader_departure(
         &self,
         from: NodeId,
@@ -796,43 +1024,19 @@ impl socket::SocketControlPlane {
             });
         }
         let now = self.voter.clock.now();
-        let (majority, _, silence) = self.voter.refresh_quorum_contact(now);
-        {
+        let (majority, term, silence) = self.voter.refresh_quorum_contact(now);
+        let (leaving, challenge) = {
             let mut vol = self.voter.volatile.lock();
-            if departure.leaving {
-                vol.departing.insert(from);
-                self.rpc.note_reconfiguration();
-            } else if departure.revoked.is_empty() {
-                vol.departing.remove(&from);
+            if vol.observed_leader_term != term {
+                return Err(ControlPlaneError::NotLeader { leader_hint: None });
             }
-            for &(_, tablet, epoch) in &departure.revoked {
-                let revoked = PrimaryLeaseEntry {
-                    holder: from,
-                    epoch: Epoch(epoch),
-                    last_grant_mono: MonoInstant::ZERO,
-                    revoked_at_mono: Some(now),
-                };
-                match vol.primary_leases.entry(TabletId(tablet)) {
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        entry.insert(revoked);
-                    }
-                    // A lease of a newer epoch, or another holder's, is not this node's to revoke.
-                    std::collections::btree_map::Entry::Occupied(mut entry) => {
-                        let le = entry.get_mut();
-                        if le.epoch < Epoch(epoch) {
-                            *le = PrimaryLeaseEntry {
-                                last_grant_mono: le.last_grant_mono,
-                                ..revoked
-                            };
-                        } else if le.epoch == Epoch(epoch) && le.holder == from {
-                            le.revoked_at_mono.get_or_insert(now);
-                        }
-                    }
-                }
-            }
-            vol.generation = vol.generation.wrapping_add(1);
-        }
-        if departure.leaving {
+            let state = self.voter.store.inner.read();
+            let leaving =
+                vol.record_departure(&state.catalog, from, departure, now, self.voter.voter_id);
+            (leaving, vol.confirm_or_challenge(from, departure))
+        };
+        if leaving {
+            self.rpc.note_reconfiguration();
             self.plan_tablet_repairs()?;
         }
         let movable = {
@@ -846,12 +1050,20 @@ impl socket::SocketControlPlane {
                 // leases. It rechecks quorum, epoch, installation and coverage as usual.
                 self.handoff_ready.notify_one();
             }
-            let up = vol.up_nodes(&state.catalog, now, self.voter.lease_timing.t_detect_ns);
+            // During election silence this answer only asks the sender to
+            // keep waiting. Give live peers time to announce the new term.
+            let detect = self.voter.lease_timing.t_detect_ns;
+            let up = if silence > 0 {
+                vol.live_nodes(&state.catalog, now, detect)
+            } else {
+                vol.up_nodes(&state.catalog, now, detect)
+            };
             state.catalog.can_move_off(from.0, &up)
         };
         Ok(DepartureReply {
             ready: majority && silence == 0,
             movable,
+            challenge,
         })
     }
 
@@ -874,7 +1086,7 @@ impl socket::SocketControlPlane {
         let now = v.clock.now();
         let vol = v.volatile.lock();
         let state = v.store.inner.read();
-        let up = vol.up_nodes(&state.catalog, now, v.lease_timing.t_detect_ns);
+        let up = vol.live_nodes(&state.catalog, now, v.lease_timing.t_detect_ns);
         state.catalog.tablets.values().all(|t| {
             !up.contains(&t.primary)
                 || vol
@@ -992,6 +1204,7 @@ impl socket::SocketControlPlane {
     }
 }
 
+mod g6_planner;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1228,6 +1441,161 @@ mod tests {
     }
 
     #[test]
+    fn elected_leader_keeps_the_interim_until_the_donor_volunteers_in_its_term() {
+        let mut catalog = catalog();
+        let mut vol = LeaderVolatileMemory::new();
+        let changes = plan(&catalog, &[1, 2, 3], &[2], &vol, 1);
+        assert_eq!(apply(&mut catalog, changes), vec![Some(2); 4]);
+
+        let timing = LeaseTimingConfig::default();
+        let elected = MonoInstant(10_000_000_000);
+        let donor = NodeId(2);
+        let last = MonoInstant(elected.0 - 500_000_000);
+        let presence = election::Presence::default();
+        vol.begin_leader_term(2, MonoInstant(1), &presence);
+        presence.record(donor, last);
+        vol.record_placement_presence(donor, Some(2), last);
+        // The voter may observe two leadership terms without observing step-down.
+        vol.begin_leader_term(3, elected, &presence);
+        let gate =
+            ControlPlaneEpochGate::after_last_contact(elected, 1_000_000_000, timing).unwrap();
+        let now = gate.silence_ready_at();
+        vol.epoch_gate = Some(gate);
+        assert_eq!(vol.silence_remaining_ns(now), 0);
+        assert!(now.0 - last.0 < timing.t_detect_ns);
+        assert_eq!(vol.heartbeat_seen_mono[&donor], last);
+        assert!(vol
+            .live_nodes(&catalog, now, timing.t_detect_ns)
+            .contains(&2));
+        for node in [NodeId(1), NodeId(3)] {
+            let reports: Vec<_> = catalog
+                .tablets
+                .values()
+                .map(|t| ReplicaWatermark {
+                    group: ScopeGroupId(t.scope_group),
+                    tablet: TabletId(t.tablet_id),
+                    committed: t.committed_seq,
+                    epoch: Epoch(t.epoch),
+                })
+                .collect();
+            vol.observe_heartbeat(node, now, &reports);
+            vol.record_placement_presence(node, Some(3), now);
+        }
+        // Use the production detector and planner. The plan() fixture above
+        // deliberately supplies its own live nodes and installed epochs.
+        let repairs = |vol: &LeaderVolatileMemory| {
+            let missing = vol.missing_nodes(&catalog, now, timing.t_detect_ns);
+            assert!(missing.is_empty());
+            let up = vol.up_nodes(&catalog, now, timing.t_detect_ns);
+            let departing = vol.departing.iter().map(|id| id.0).collect();
+            catalog
+                .plan_reconfigurations(&up, &missing, &departing, vol, now, timing)
+                .0
+        };
+        assert!(repairs(&vol).is_empty(), "pre-election presence");
+        vol.record_placement_presence(donor, Some(3), elected);
+        vol.record_placement_presence(donor, Some(2), now);
+        assert!(
+            repairs(&vol).is_empty(),
+            "equal timestamp or delayed old term"
+        );
+        vol.observe_heartbeat(donor, now, &[]);
+        assert!(repairs(&vol).is_empty(), "synthetic lease heartbeat");
+        vol.record_placement_presence(donor, None, now);
+        assert!(repairs(&vol).is_empty(), "still serving during shutdown");
+        vol.departing.insert(donor);
+        vol.record_placement_presence(donor, Some(3), now);
+        vol.departing.remove(&donor);
+        assert!(repairs(&vol).is_empty(), "return notice alone");
+        vol.record_placement_presence(donor, Some(3), now);
+        let returns = repairs(&vol);
+        assert_eq!(returns.len(), 4);
+        assert!(returns
+            .iter()
+            .all(|c| c.new_primary == 1 && c.new_secondary == Some(2)));
+        vol.record_placement_presence(donor, None, now);
+        assert!(repairs(&vol).is_empty(), "withdrawn presence");
+        assert_eq!(apply(&mut catalog, returns), vec![Some(3); 4]);
+    }
+
+    #[test]
+    fn election_grace_and_heartbeat_renewals_cannot_keep_a_spare_eligible() {
+        let catalog = catalog();
+        let detect = LeaseTimingConfig::default().t_detect_ns;
+        let mut vol = LeaderVolatileMemory::new();
+        let elected = MonoInstant(10);
+        vol.begin_leader_term(4, elected, &election::Presence::default());
+        let at_limit = MonoInstant(elected.0 + detect);
+        let after = MonoInstant(at_limit.0 + 1);
+        assert!(vol.up_nodes(&catalog, at_limit, detect).is_empty());
+        assert!(vol.missing_nodes(&catalog, at_limit, detect).is_empty());
+        assert_eq!(vol.missing_nodes(&catalog, after, detect).len(), 3);
+        let spare = NodeId(3);
+        vol.record_placement_presence(spare, Some(4), MonoInstant(elected.0 + 1));
+        assert!(vol.up_nodes(&catalog, after, detect).is_empty());
+        vol.observe_heartbeat(spare, after, &[]);
+        assert!(vol.up_nodes(&catalog, after, detect).contains(&3));
+        let expired = MonoInstant(after.0 + 1);
+        assert!(!vol.up_nodes(&catalog, expired, detect).contains(&3));
+        assert!(!vol.missing_nodes(&catalog, expired, detect).contains(&3));
+        vol.reset_on_step_down();
+        assert!(vol.placement_seen_mono.is_empty());
+    }
+
+    #[test]
+    fn retry_hint_only_precedes_a_possible_move_and_never_advances_detection() {
+        let catalog = catalog();
+        let timing = LeaseTimingConfig::default();
+        let detect = timing.t_detect_ns;
+        let last = MonoInstant(1_000_000_000);
+        let now = MonoInstant(last.0 + detect - 3_000_000_000);
+        let presence = election::Presence::default();
+        let hint = |vol: &LeaderVolatileMemory, now, silence| {
+            let up = vol.up_nodes(&catalog, now, detect);
+            vol.approaching_failover(&catalog, &up, now, timing, silence)
+        };
+        let before = MonoInstant(now.0 - 1);
+        let elect = |presence: &election::Presence| {
+            let mut vol = LeaderVolatileMemory::new();
+            vol.begin_leader_term(2, MonoInstant(last.0 + 1), presence);
+            for id in [1, 3] {
+                vol.observe_heartbeat(NodeId(id), before, &[]);
+                vol.record_placement_presence(NodeId(id), Some(2), before);
+            }
+            vol
+        };
+        assert!(
+            !hint(&elect(&presence), MonoInstant(now.0 + 1), 0),
+            "never heard from node 2"
+        );
+        presence.record(NodeId(2), last);
+        let mut vol = elect(&presence);
+        assert!(!hint(&vol, before, 0));
+        assert!(!hint(&vol, now, 3_000_000_001));
+        assert!(hint(&vol, now, 0), "failed secondary");
+        assert!(vol.missing_nodes(&catalog, now, detect).is_empty());
+        vol.departing.insert(NodeId(3));
+        assert!(!hint(&vol, now, 0), "no spare");
+        vol.departing.clear();
+        vol.observe_heartbeat(NodeId(2), now, &[]);
+        assert!(!hint(&vol, now, 0), "heartbeat recovered");
+
+        let limit = MonoInstant(before.0 + detect);
+        for id in [2, 3] {
+            vol.observe_heartbeat(NodeId(id), limit, &[]);
+            vol.record_placement_presence(NodeId(id), Some(2), limit);
+        }
+        assert!(hint(&vol, limit, 0), "failed primary");
+        assert!(vol.missing_nodes(&catalog, limit, detect).is_empty());
+        let lost = MonoInstant(limit.0 + 1);
+        assert!(!hint(&vol, lost, 0));
+        assert_eq!(
+            vol.missing_nodes(&catalog, lost, detect),
+            BTreeSet::from([1])
+        );
+    }
+
+    #[test]
     fn absent_secondary_gets_an_interim_replica_and_stays_a_donor() {
         let mut catalog = catalog();
         let vol = LeaderVolatileMemory::new();
@@ -1278,6 +1646,285 @@ mod tests {
             !interim.holds_history(),
             "the interim replica held only the tail"
         );
+    }
+
+    fn applied(term: u64, node_id: u64, index: u64) -> CpLogId {
+        CpLogId::new(
+            openraft::impls::leader_id_adv::LeaderId { term, node_id },
+            index,
+        )
+    }
+
+    #[test]
+    fn timed_out_transfer_fences_a_recovered_primary_until_late_apply() {
+        let mut catalog = catalog();
+        let timing = LeaseTimingConfig::default();
+        let mut vol = LeaderVolatileMemory::new();
+        vol.begin_leader_term(4, MonoInstant(1), &election::Presence::default());
+        let at = MonoInstant(2 + timing.t_detect_ns);
+        let primary = NodeId(1);
+        for node in [NodeId(2), NodeId(3)] {
+            vol.observe_heartbeat(node, at, &[]);
+        }
+        let missing = vol.missing_nodes(&catalog, at, timing.t_detect_ns);
+        assert_eq!(missing, BTreeSet::from([1]));
+        vol.refresh_draining(&catalog, &missing);
+        let changes = plan(&catalog, &[2, 3], &[], &vol, at.0);
+        assert_eq!(changes.len(), 4);
+        let attempt = vol.reserve_reconfigurations(4, &catalog, &changes).unwrap();
+        vol.record_transfer_result(
+            &attempt,
+            &Err(ControlPlaneError::QuorumUnavailable("timeout".into())),
+        );
+
+        // The planner recomputes missing from scratch. Even current-term
+        // quorum contact at the earlier committed prefix cannot release us.
+        let back = MonoInstant(at.0 + 1);
+        vol.observe_heartbeat(primary, back, &[]);
+        let missing = vol.missing_nodes(&catalog, back, timing.t_detect_ns);
+        assert!(missing.is_empty());
+        vol.refresh_draining(&catalog, &missing);
+        assert!(vol.draining.is_empty());
+        assert!(vol.applied_as_leader(NodeId(3), Some(applied(4, 3, 10))));
+        assert_eq!(vol.uncertain_transfers(&catalog).len(), 1);
+        for id in 1..=4 {
+            assert!(!vol.renew_primary_lease(TabletId(id), primary, Epoch(1), back));
+        }
+        assert!(vol.reserve_reconfigurations(4, &catalog, &changes).is_err());
+        assert_eq!(apply(&mut catalog, changes), vec![Some(2); 4]);
+        assert!(vol.uncertain_transfers(&catalog).is_empty());
+        assert!(vol.transfers.is_empty());
+        assert_eq!(catalog.tablets[&(0, 1)].primary, 2);
+        assert!(vol.renew_primary_lease(TabletId(1), NodeId(2), Epoch(2), back));
+        vol.seed_primary(4, catalog.tablets.get(&(0, 1)), NodeId(2), Epoch(2), at);
+        assert_eq!(vol.primary_leases[&TabletId(1)].last_grant_mono, back);
+    }
+
+    #[test]
+    fn only_a_subsequent_same_leader_barrier_releases_the_exact_attempt() {
+        let catalog = catalog();
+        let mut vol = LeaderVolatileMemory::new();
+        vol.begin_leader_term(4, MonoInstant(1), &election::Presence::default());
+        let changes = plan(&catalog, &[2, 3], &[], &vol, 2);
+        let first = vol
+            .reserve_reconfigurations(4, &catalog, &changes[..1])
+            .unwrap();
+        let other = vol
+            .reserve_reconfigurations(4, &catalog, &changes[1..])
+            .unwrap();
+        let timeout = Err(ControlPlaneError::QuorumUnavailable("timeout".into()));
+        vol.record_transfer_result(&first, &timeout);
+        let snapshot = vol.uncertain_transfers(&catalog);
+        assert_eq!(snapshot.len(), 1);
+        // The second send was still running when the barrier was queued.
+        vol.record_transfer_result(&other, &timeout);
+        let leader = NodeId(3);
+        let blocked = |vol: &mut LeaderVolatileMemory, index: usize| {
+            !vol.renew_primary_lease(
+                TabletId(changes[index].tablet_id),
+                NodeId(1),
+                Epoch(1),
+                MonoInstant(5),
+            )
+        };
+        for log in [applied(3, 3, 11), applied(4, 2, 12), applied(5, 3, 13)] {
+            vol.finish_transfer_barrier(4, leader, log, &snapshot);
+            assert!(blocked(&mut vol, 0));
+        }
+        vol.finish_transfer_barrier(4, leader, applied(4, 3, 14), &snapshot);
+        assert!(blocked(&mut vol, 1));
+        assert_eq!(vol.transfers.len(), changes.len() - 1);
+        let retry = vol
+            .reserve_reconfigurations(4, &catalog, &changes[..1])
+            .unwrap();
+        vol.finish_transfer_barrier(4, leader, applied(4, 3, 15), &snapshot);
+        vol.record_transfer_result(&first, &Ok(CpResponse::Rejected("late reply".into())));
+        assert!(blocked(&mut vol, 0));
+        vol.record_transfer_result(&retry, &Ok(CpResponse::Rejected("rejected".into())));
+        assert!(!blocked(&mut vol, 0));
+        assert!(blocked(&mut vol, 1));
+    }
+
+    #[test]
+    fn a_new_vote_alone_cannot_discard_the_previous_leaders_pending_transfer() {
+        let catalog = catalog();
+        let mut vol = LeaderVolatileMemory::new();
+        let presence = election::Presence::default();
+        vol.begin_leader_term(4, MonoInstant(1), &presence);
+        let changes = plan(&catalog, &[2, 3], &[], &vol, 2);
+        let old = vol.reserve_reconfigurations(4, &catalog, &changes).unwrap();
+        vol.reset_on_step_down();
+        vol.begin_leader_term(6, MonoInstant(3), &presence);
+        assert!(!vol.applied_as_leader(NodeId(3), Some(applied(4, 3, 10))));
+        assert!(!vol.applied_as_leader(NodeId(3), Some(applied(6, 2, 11))));
+        assert!(!vol.renew_primary_lease(TabletId(1), NodeId(1), Epoch(1), MonoInstant(4)));
+        assert!(vol.reserve_reconfigurations(4, &catalog, &changes).is_err());
+        assert!(vol.applied_as_leader(NodeId(3), Some(applied(6, 3, 12))));
+        let current = vol.reserve_reconfigurations(6, &catalog, &changes).unwrap();
+        vol.record_transfer_result(
+            &old,
+            &Err(ControlPlaneError::NotLeader { leader_hint: None }),
+        );
+        assert!(!vol.renew_primary_lease(TabletId(1), NodeId(1), Epoch(1), MonoInstant(5)));
+        vol.record_transfer_result(
+            &current,
+            &Err(ControlPlaneError::NotLeader { leader_hint: None }),
+        );
+        assert!(vol.renew_primary_lease(TabletId(1), NodeId(1), Epoch(1), MonoInstant(6)));
+    }
+
+    #[test]
+    fn revoke_confirmation_requires_this_leader_owner_epoch_and_current_challenge() {
+        let catalog = catalog();
+        let mut vol = LeaderVolatileMemory::new();
+        let leader = NodeId(3);
+        let owner = NodeId(1);
+        let tablet = TabletId(1);
+        let epoch = Epoch(1);
+        let key = (tablet, owner, epoch);
+        vol.begin_leader_term(4, MonoInstant(1), &election::Presence::default());
+        assert!(vol.renew_primary_lease(tablet, owner, epoch, MonoInstant(10)));
+        let mut notice = Departure {
+            revoked: vec![(0, 1, 1)],
+            ..Departure::default()
+        };
+        vol.record_departure(&catalog, owner, &notice, MonoInstant(11), leader);
+        let original = vol.confirm_or_challenge(owner, &notice).unwrap();
+        assert!(vol.wait_for_expiry.contains(&key));
+        assert!(!vol.renew_primary_lease(tablet, owner, epoch, MonoInstant(12)));
+        notice.confirmation = Some(original);
+        assert!(vol.confirm_or_challenge(NodeId(2), &notice).is_none());
+        notice.revoked[0].2 = 2;
+        assert!(vol.confirm_or_challenge(owner, &notice).is_none());
+        assert!(vol.wait_for_expiry.contains(&key));
+        notice.revoked[0].2 = 1;
+        vol.reset_on_step_down();
+        vol.begin_leader_term(6, MonoInstant(15), &election::Presence::default());
+        let replacement = vol.confirm_or_challenge(owner, &notice).unwrap();
+        assert!(vol.wait_for_expiry.contains(&key));
+        notice.confirmation = Some(replacement);
+        assert!(vol.confirm_or_challenge(owner, &notice).is_none());
+        assert!(!vol.wait_for_expiry.contains(&key));
+        assert!(!vol.renew_primary_lease(tablet, owner, epoch, MonoInstant(16)));
+        assert!(vol.revoke_challenges.is_empty());
+    }
+
+    #[test]
+    fn remote_revoke_cannot_shortcut_a_grant_even_after_an_opening_departure() {
+        let mut catalog = catalog();
+        let mut vol = LeaderVolatileMemory::new();
+        let leader = NodeId(3);
+        let owner = NodeId(1);
+        let tablet = TabletId(1);
+        let epoch = Epoch(1);
+        let grant = MonoInstant(10);
+        vol.begin_leader_term(4, MonoInstant(1), &election::Presence::default());
+        assert!(vol.renew_primary_lease(tablet, owner, epoch, grant));
+        let opening = Departure {
+            leaving: true,
+            confirmation: None,
+            revoked: vec![],
+        };
+        let ack = Departure {
+            leaving: true,
+            confirmation: None,
+            revoked: vec![(0, 1, 1)],
+        };
+        let returned = Departure::default();
+        // A pair of delayed shutdown messages can arrive in order, after
+        // the new process has received a lease at the very same epoch.
+        for (i, message) in [&opening, &ack, &ack, &returned].into_iter().enumerate() {
+            vol.record_departure(&catalog, owner, message, MonoInstant(11 + i as u64), leader);
+        }
+        assert!(!vol.departing.contains(&owner));
+        assert!(!vol.renew_primary_lease(tablet, owner, epoch, MonoInstant(20)));
+        let end = grant.0 + LeaseTimingConfig::default().planned_switch_lease_wait_ns();
+        assert!(plan(&catalog, &[1, 2, 3], &[], &vol, end - 1).is_empty());
+        assert!(plan(&catalog, &[1, 3], &[], &vol, end - 1)
+            .iter()
+            .all(|c| c.tablet_id != tablet.0));
+        let changes = plan(&catalog, &[1, 2, 3], &[], &vol, end);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].new_primary, 2);
+        assert_eq!(apply(&mut catalog, changes), vec![Some(2)]);
+        assert!(vol.renew_primary_lease(tablet, NodeId(2), Epoch(2), MonoInstant(end)));
+        for stale in [
+            ack,
+            Departure {
+                leaving: true,
+                confirmation: None,
+                revoked: vec![(0, 1, 2)],
+            },
+            Departure {
+                leaving: true,
+                confirmation: None,
+                revoked: vec![(1, 2, 1), (0, 2, 3)],
+            },
+        ] {
+            assert!(!vol.record_departure(&catalog, owner, &stale, MonoInstant(end + 1), leader));
+        }
+        assert!(!vol.departing.contains(&owner));
+        assert!(vol.renew_primary_lease(tablet, NodeId(2), Epoch(2), MonoInstant(end + 2)));
+        assert!(vol.renew_primary_lease(TabletId(2), owner, epoch, MonoInstant(end + 2)));
+    }
+
+    #[test]
+    fn early_local_revocation_survives_a_barrier_late_seeding_and_re_election() {
+        let catalog = catalog();
+        let mut vol = LeaderVolatileMemory::new();
+        let owner = NodeId(1);
+        let tablet = TabletId(1);
+        let epoch = Epoch(1);
+        let presence = election::Presence::default();
+        vol.begin_leader_term(4, MonoInstant(1), &presence);
+        assert!(vol.renew_primary_lease(tablet, owner, epoch, MonoInstant(10)));
+        let ack = Departure {
+            leaving: false,
+            confirmation: None,
+            revoked: vec![(0, 1, 1)],
+        };
+        vol.record_departure(&catalog, owner, &ack, MonoInstant(11), owner);
+        let changes = plan(&catalog, &[1, 2, 3], &[], &vol, 12);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].new_primary, 2);
+        let attempt = vol.reserve_reconfigurations(4, &catalog, &changes).unwrap();
+        vol.record_transfer_result(
+            &attempt,
+            &Err(ControlPlaneError::Internal("cancelled".into())),
+        );
+        let snapshot = vol.uncertain_transfers(&catalog);
+        vol.finish_transfer_barrier(4, owner, applied(4, 1, 20), &snapshot);
+        assert!(vol.transfers.is_empty());
+        vol.seed_primary(
+            4,
+            catalog.tablets.get(&(0, 1)),
+            owner,
+            epoch,
+            MonoInstant(14),
+        );
+        assert!(!vol.renew_primary_lease(tablet, owner, epoch, MonoInstant(15)));
+        vol.reset_on_step_down();
+        vol.begin_leader_term(6, MonoInstant(16), &presence);
+        assert!(vol.applied_as_leader(owner, Some(applied(6, 1, 21))));
+        vol.record_departure(
+            &catalog,
+            owner,
+            &Departure::default(),
+            MonoInstant(17),
+            owner,
+        );
+        assert!(!vol.renew_primary_lease(tablet, owner, epoch, MonoInstant(18)));
+        assert!(vol.wait_for_expiry.contains(&(tablet, owner, epoch)));
+        assert!(vol.renew_primary_lease(tablet, owner, Epoch(2), MonoInstant(19)));
+        assert!(vol.wait_for_expiry.is_empty());
+        vol.seed_primary(
+            4,
+            catalog.tablets.get(&(0, 1)),
+            owner,
+            epoch,
+            MonoInstant(20),
+        );
+        assert_eq!(vol.primary_leases[&tablet].epoch, Epoch(2));
     }
 
     #[test]

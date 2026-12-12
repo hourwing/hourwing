@@ -16,6 +16,24 @@ pub struct StorageExpansion {
 }
 
 impl StorageExpansion {
+    /// Version 1 joins require a positive share of *both* roles. Rebalances
+    /// require exactly one nonempty role.
+    pub(super) fn is_rebalance(&self) -> bool {
+        self.primaries.is_empty() != self.secondaries.is_empty()
+    }
+
+    /// Keep the display label out of Raft entries, snapshots and routing replies.
+    pub(super) fn status(&self) -> serde_json::Value {
+        let mut status = serde_json::json!(self);
+        let kind = if self.is_rebalance() {
+            "rebalance"
+        } else {
+            "expansion"
+        };
+        status["kind"] = kind.into();
+        status
+    }
+
     pub(super) fn includes(&self, tablet: u64) -> bool {
         self.primaries.contains(&tablet) || self.secondaries.contains(&tablet)
     }
@@ -105,14 +123,17 @@ impl StorageExpansion {
 }
 
 impl CpReplicatedCatalog {
+    pub(super) fn settled_pairs(&self) -> bool {
+        self.tablets.values().all(|tablet| {
+            tablet.is_dual_covered()
+                && tablet.retained_donors.is_empty()
+                && tablet.active_migration.is_none()
+                && tablet.allocated_epoch == tablet.epoch
+        })
+    }
+
     pub(super) fn stable_pairs(&self) -> bool {
-        self.storage_nodes.values().all(|healthy| *healthy)
-            && self.tablets.values().all(|tablet| {
-                tablet.is_dual_covered()
-                    && tablet.retained_donors.is_empty()
-                    && tablet.active_migration.is_none()
-                    && tablet.allocated_epoch == tablet.epoch
-            })
+        self.storage_nodes.values().all(|healthy| *healthy) && self.settled_pairs()
     }
 
     pub(super) fn start_expansion(&mut self, version: u64, plan: StorageExpansion) -> CpResponse {

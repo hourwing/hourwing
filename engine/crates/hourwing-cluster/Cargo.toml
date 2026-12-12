@@ -14,6 +14,7 @@ jemalloc = ["dep:tikv-jemallocator"]
 tikv-jemallocator = { version = "0.7", optional = true }
 
 [dependencies]
+rand = { workspace = true }
 bytes = { workspace = true }
 crc32c = { workspace = true }
 form_urlencoded = "1"
@@ -49,5 +50,4 @@ zstd = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
-rand = { workspace = true }
 tempfile = { workspace = true }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Automated offline TLC model-checking suite for Hourwing M1-G2 (PacificATablet, ClusterVersion).
+"""Automated offline TLC suite for PacificATablet, PacificAPlacement and ClusterVersion.
 
 Performs:
   0. Static protocol/ghost isolation audit (`verify_zero_audit_leakage`) ensuring
@@ -7,7 +7,7 @@ Performs:
      action enabling guards, `IF` branch conditions, or non-audit state updates.
      The same holds for the ghost variables of `ClusterVersion.tla`
      (`verify_cluster_version_ghosts`).
-  1. Every positive exhaustive BFS configuration of both specs (verifying their
+  1. Every positive exhaustive BFS configuration (verifying their
      invariants, deadlock freedom, full queue exhaustion, and non-zero action
      coverage including `ClientRetryWriteHit > 0`).
   2. Every negative anti-vacuity mutation configuration (verifying that disabling
@@ -40,6 +40,7 @@ SPEC_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SPEC_DIR.parents[1]
 SPEC_FILE = SPEC_DIR / "PacificATablet.tla"
 CLUSTER_VERSION_SPEC = SPEC_DIR / "ClusterVersion.tla"
+PLACEMENT_SPEC = SPEC_DIR / "PacificAPlacement.tla"
 
 # Ghost variables of ClusterVersion.tla: written by actions, read only by invariants.
 CLUSTER_VERSION_GHOSTS: Set[str] = {"misread", "downgraded"}
@@ -283,6 +284,13 @@ POSITIVE_MODELS: List[PositiveSuiteEntry] = [
         required_actions=CLUSTER_VERSION_ACTIONS,
         spec=CLUSTER_VERSION_SPEC,
     ),
+    PositiveSuiteEntry(
+        name="PacificAPlacement",
+        cfg_file="PacificAPlacement.cfg",
+        description="Exhaust the two planned-departure schedules and check placement safety",
+        required_actions=[],  # B1 and B2 separately require both complete paths.
+        spec=PLACEMENT_SPEC,
+    ),
 ]
 
 NEGATIVE_MODELS: List[NegativeSuiteEntry] = [
@@ -439,6 +447,20 @@ PROBES: List[ProbeSuiteEntry] = [
         expected_invariant="ProbeNoRollback",
         description="A node rolls back before the raise and applies the log again",
         spec=CLUSTER_VERSION_SPEC,
+    ),
+    ProbeSuiteEntry(
+        name="ProbeB1_RetainedReturn",
+        cfg_file="ProbeB1_RetainedReturn.cfg",
+        expected_invariant="ProbeNoRetainedReturn",
+        description="After a planned leader departure the donor catches up and returns",
+        spec=PLACEMENT_SPEC,
+    ),
+    ProbeSuiteEntry(
+        name="ProbeB2_RestoredPrimary",
+        cfg_file="ProbeB2_RestoredPrimary.cfg",
+        expected_invariant="ProbeNoRestoredPrimary",
+        description="After dual coverage the former primary is rebuilt and promoted back",
+        spec=PLACEMENT_SPEC,
     ),
 ]
 
@@ -640,6 +662,28 @@ def verify_cluster_version_ghosts(spec_path: Path) -> None:
         raise AssertionError(f"Ghost variables leaked into ClusterVersion actions: {leaked}")
 
 
+def verify_placement_inputs() -> None:
+    """Keep the placement schedule independent of audit state and all three runs in sync."""
+    source = strip_tla_comments(PLACEMENT_SPEC.read_text(encoding="utf-8"))
+    leaked = sorted(set(IDENT_TOKEN_RE.findall(source)) & AUDIT_IDENTIFIERS)
+    if leaked:
+        raise AssertionError(f"Audit variables referenced by the placement schedule: {leaked}")
+
+    def config_tokens(path: Path) -> list[str]:
+        return strip_tla_comments(path.read_text(encoding="utf-8")).split()
+
+    safety = config_tokens(PLACEMENT_SPEC.with_suffix(".cfg"))
+    if safety[-3:] != ["INVARIANTS", "AllCoreInvariants", "PlacementSafety"]:
+        raise AssertionError("Placement safety must check core and placement invariants")
+    if "FALSE" in safety:
+        raise AssertionError("All placement protocol guards must remain enabled")
+    for probe in PROBES:
+        if probe.spec != PLACEMENT_SPEC:
+            continue
+        if config_tokens(SPEC_DIR / probe.cfg_file) != safety + [probe.expected_invariant]:
+            raise AssertionError(f"{probe.name} must extend the placement safety config")
+
+
 def resolve_java_bin() -> str:
     env_java = os.environ.get("JAVA_BIN")
     if env_java:
@@ -807,6 +851,11 @@ def main() -> int:
         description="Run Hourwing M1-G2 TLA+/TLC exhaustive & mutation verification suite."
     )
     parser.add_argument(
+        "--placement-only",
+        action="store_true",
+        help="Run only the placement safety schedule and probes B1 and B2.",
+    )
+    parser.add_argument(
         "--json-out",
         type=Path,
         default=None,
@@ -814,30 +863,39 @@ def main() -> int:
     )
     args = parser.parse_args()
 
+    positives, mutations, probes = POSITIVE_MODELS, NEGATIVE_MODELS, PROBES
+    modules = [SPEC_FILE, CLUSTER_VERSION_SPEC, PLACEMENT_SPEC]
+    if args.placement_only:
+        positives = [entry for entry in positives if entry.spec == PLACEMENT_SPEC]
+        mutations = []
+        probes = [entry for entry in probes if entry.spec == PLACEMENT_SPEC]
+        modules = [SPEC_FILE, PLACEMENT_SPEC]
+
     java_bin = resolve_java_bin()
     jar_path = resolve_tla2tools_jar()
 
     print(f"[M1-G2 TLC] Java binary : {java_bin}")
     print(f"[M1-G2 TLC] TLC jar     : {jar_path}")
-    print(f"[M1-G2 TLC] Spec modules: {SPEC_FILE}, {CLUSTER_VERSION_SPEC}")
+    print("[M1-G2 TLC] Spec modules:", *modules)
     verify_zero_audit_leakage(SPEC_FILE)
-    verify_cluster_version_ghosts(CLUSTER_VERSION_SPEC)
-    print(
-        "[M1-G2 TLC] Static check: PASS (zero auditVars/authLog/ackedBySeq and ClusterVersion ghost leakage in protocol guards)"
-    )
-    verify_ledger_lookup_antivacuity(java_bin, jar_path)
-    print(
-        "[M1-G2 TLC] Anti-vacuity: PASS (hardcoding LedgerLookup := 0 immediately violates Inv6)"
-    )
+    if not args.placement_only:
+        verify_cluster_version_ghosts(CLUSTER_VERSION_SPEC)
+    verify_placement_inputs()
+    print("[M1-G2 TLC] Static checks passed for audit isolation and placement configs")
+    if not args.placement_only:
+        verify_ledger_lookup_antivacuity(java_bin, jar_path)
+        print(
+            "[M1-G2 TLC] Anti-vacuity: PASS (hardcoding LedgerLookup := 0 immediately violates Inv6)"
+        )
     print("=" * 78)
 
     results: List[ModelRunResult] = []
-    all_actions = ALL_SPEC_ACTIONS + CLUSTER_VERSION_ACTIONS
+    all_actions = [] if args.placement_only else ALL_SPEC_ACTIONS + CLUSTER_VERSION_ACTIONS
     suite_action_totals: Dict[str, int] = {a: 0 for a in all_actions}
     suite_start = time.monotonic()
 
     # 1. Execute all positive exhaustive BFS configurations
-    for entry in POSITIVE_MODELS:
+    for entry in positives:
         cfg_path = SPEC_DIR / entry.cfg_file
         print(f"[POSITIVE] Running {entry.name} ({entry.cfg_file}) ...", flush=True)
         rc, out, wall_sec = run_single_tlc(
@@ -874,8 +932,10 @@ def main() -> int:
                 f"Positive config {entry.name} had zero trigger count for required actions: {missing_req}"
             )
 
-        for a in all_actions:
-            suite_action_totals[a] += act_totals.get(a, 0)
+        # A scheduled witness must never mask a dead action in the unrestricted suite.
+        if entry.spec != PLACEMENT_SPEC:
+            for a in all_actions:
+                suite_action_totals[a] += act_totals.get(a, 0)
 
         res = ModelRunResult(
             name=entry.name,
@@ -903,13 +963,13 @@ def main() -> int:
         raise AssertionError(
             f"Suite-wide dead actions detected (0 firings across all positive configs): {never_fired}"
         )
-    if suite_action_totals["ClientRetryWriteHit"] <= 0:
+    if not args.placement_only and suite_action_totals["ClientRetryWriteHit"] <= 0:
         raise AssertionError("ClientRetryWriteHit had 0 firings across positive suite!")
 
     print("-" * 78)
 
     # 2. Execute all negative mutation configurations
-    for mut in NEGATIVE_MODELS:
+    for mut in mutations:
         cfg_path = SPEC_DIR / mut.cfg_file
         print(
             f"[MUTATION] Running {mut.name} ({mut.disabled_guard}) -> expecting {mut.expected_invariant} ...",
@@ -960,7 +1020,7 @@ def main() -> int:
     print("-" * 78)
 
     # 3. Execute all reachability probes: each must reach its intended end state.
-    for probe in PROBES:
+    for probe in probes:
         cfg_path = SPEC_DIR / probe.cfg_file
         print(f"[PROBE] Running {probe.name} -> expecting {probe.expected_invariant} ...", flush=True)
         rc, out, wall_sec = run_single_tlc(
@@ -1012,11 +1072,8 @@ def main() -> int:
 
     total_wall = round(time.monotonic() - suite_start, 2)
     summary = {
-        "gate": "M1-G2",
-        "spec_modules": [
-            str(SPEC_FILE.relative_to(REPO_ROOT)),
-            str(CLUSTER_VERSION_SPEC.relative_to(REPO_ROOT)),
-        ],
+        "gate": "M1-G2-placement-only" if args.placement_only else "M1-G2",
+        "spec_modules": [str(module.relative_to(REPO_ROOT)) for module in modules],
         "java_bin": java_bin,
         "tla2tools_jar": str(Path(jar_path).relative_to(REPO_ROOT))
         if Path(jar_path).is_relative_to(REPO_ROOT)
@@ -1026,7 +1083,7 @@ def main() -> int:
         "all_passed": True,
         "total_wall_time_sec": total_wall,
         "positive_totals": {
-            "models": len(POSITIVE_MODELS),
+            "models": len(positives),
             "states_generated": sum(
                 r.states_generated for r in results if r.kind == "positive_exhaustive_bfs"
             ),
@@ -1035,8 +1092,8 @@ def main() -> int:
             ),
             "suite_action_totals": suite_action_totals,
         },
-        "negative_mutations_caught": len(NEGATIVE_MODELS),
-        "reachability_probes_reached": len(PROBES),
+        "negative_mutations_caught": len(mutations),
+        "reachability_probes_reached": len(probes),
         "models": [asdict(r) for r in results],
     }
 
@@ -1050,8 +1107,8 @@ def main() -> int:
 
     print("=" * 78)
     print(
-        f"[M1-G2 TLC] ALL {len(POSITIVE_MODELS)} POSITIVE EXHAUSTIVE BFS MODELS & "
-        f"{len(NEGATIVE_MODELS)} NEGATIVE MUTATIONS PASSED, {len(PROBES)} PROBES REACHED "
+        f"[M1-G2 TLC] ALL {len(positives)} POSITIVE EXHAUSTIVE BFS MODELS & "
+        f"{len(mutations)} NEGATIVE MUTATIONS PASSED, {len(probes)} PROBES REACHED "
         f"in {total_wall:.2f}s."
     )
     return 0

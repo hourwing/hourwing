@@ -43,8 +43,6 @@ struct Proposal {
 struct Ready {
     learner_applied: bool,
     loads: BTreeMap<u64, u64>,
-    #[serde(default)]
-    supports_rebalance: bool,
 }
 
 type StablePlacement = ((u64, u64, usize), std::time::Instant);
@@ -212,7 +210,6 @@ impl PeerExpansion {
         peer_rpc::reply(Ok(Ready {
             learner_applied: control.has_learner(target),
             loads: runtime.expansion_loads()?,
-            supports_rebalance: true,
         }))
         .map_err(|error| error.to_string())
     }
@@ -263,9 +260,6 @@ impl PeerExpansion {
                 )
                 .map_err(|error| format!("waiting for storage peer {id}: {error}"))?;
             applied &= ready.learner_applied;
-            if candidate.is_some() && !ready.supports_rebalance {
-                return Err("waiting for all members to support replica redistribution".into());
-            }
             for (tablet, weight) in ready.loads {
                 if loads.insert(tablet, weight).is_some() {
                     return Err("waiting for the previous primary to release series".into());

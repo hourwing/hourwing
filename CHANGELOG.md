@@ -64,6 +64,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Docker Compose Local Evaluation Kit**: 3-node RF=2 cluster + Prometheus + Grafana under `deploy/docker-compose/`.
 
 ### Fixed
+- **Long planned restarts.** A new leader requires fresh placement evidence before returning a replica. Rejoining copies intersect the authoritative lineage with the missing range, including an empty range at the cut. Replica installation stalls appear in cluster status.
+- **Placement replay.** Raft validates the recorded moves independently of the leader's load-balancing heuristic. A failed redistribution can end once repair has safely evacuated the offline target. The status response distinguishes redistribution from an admission.
 
 - Group small catalog reads and writes into bounded windows without changing pack
   checksums, commit order or disk format. Release active-series state by tablet

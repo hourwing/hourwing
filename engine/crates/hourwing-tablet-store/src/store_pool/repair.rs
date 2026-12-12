@@ -377,19 +377,87 @@ pub struct Rejoin {
     pub source: NodeId,
 }
 
-/// The longest local prefix that a replica may keep when it rejoins. Committed entries are
-/// authoritative; an entry above the commit point is kept only while its originating epoch
-/// matches the authoritative lineage, because one primary per epoch assigns each sequence once.
+/// The longest local prefix that agrees with the primary. Historical entries below either
+/// lineage's base are trusted only through the local commit point. A conflict within the
+/// committed prefix disqualifies the copy for reuse.
 pub fn rejoin_keep(local: &TabletFenceState, authoritative: &LineageHistory) -> TabletSeq {
-    let mut keep = local.committed_seq;
-    while keep < local.durable_seq {
-        let next = TabletSeq(keep.0 + 1);
-        match (local.lineage.epoch_of(next), authoritative.epoch_of(next)) {
-            (Some(mine), Some(theirs)) if mine == theirs => keep = next,
-            _ => break,
+    let mut keep = local.lineage.base_seq().max(authoritative.base_seq());
+    if keep > local.committed_seq {
+        return local.committed_seq;
+    }
+    // Either side can split an epoch into multiple spans. Advance by whole overlaps
+    // so even a span ending at u64::MAX needs no successor.
+    let mut mine = local.lineage.spans();
+    let mut theirs = authoritative.spans();
+    while let (Some(a), Some(b)) = (mine.first(), theirs.first()) {
+        let end = a.end_seq.min(b.end_seq);
+        if end > keep {
+            if a.epoch != b.epoch {
+                break;
+            }
+            keep = end;
+        }
+        if a.end_seq == end {
+            mine = &mine[1..];
+        }
+        if b.end_seq == end {
+            theirs = &theirs[1..];
         }
     }
-    keep
+    keep.min(local.durable_seq)
+}
+
+/// A secondary can have made a frame visible before the primary received its ack.
+/// When rejoining at an older cut, CoverageManifest::rejoin lowers the watermark
+/// but still lists the discarded frames in covered_seqs. Keep historical holes.
+fn clip_rejoined_coverage(coverage: &CoverageManifest, source: NodeId) -> Result<CoverageManifest> {
+    let cut = coverage.committed_seq;
+    let mut clipped = if coverage.is_fully_caught_up() {
+        CoverageManifest::new_full(
+            coverage.scope_group,
+            coverage.tablet_id,
+            coverage.slot_range,
+            coverage.epoch,
+        )
+    } else {
+        let pending = coverage.pending_time_ranges();
+        let bounds = pending
+            .first()
+            .zip(pending.last())
+            .map(|(first, last)| TimeRange {
+                min_ts: first.min_ts,
+                max_ts: last.max_ts,
+            });
+        let mut partial = CoverageManifest::new_enrolling_with_backfill(
+            coverage.scope_group,
+            coverage.tablet_id,
+            coverage.slot_range,
+            coverage.epoch,
+            cut,
+            bounds,
+            source,
+        )?;
+        // Restore completed windows between disjoint pending intervals.
+        for pair in pending.windows(2) {
+            let window = TimeRange::half_open(pair[0].max_ts.saturating_add(1), pair[1].min_ts)?;
+            partial.install_backfill_slice(None, window)?;
+        }
+        partial
+    };
+    for range in coverage.covered_seqs() {
+        if range.start > cut {
+            break;
+        }
+        clipped.record_committed_write(
+            SeqRange::new(range.start, range.end_inclusive.min(cut))?,
+            None,
+        )?;
+    }
+    for &time in coverage.covered_time_ranges() {
+        clipped.record_committed_time_range(time);
+    }
+    clipped.committed_seq = cut;
+    Ok(clipped)
 }
 
 impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
@@ -445,14 +513,14 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 fenced_epoch: old.fence.fenced_epoch,
             });
         }
-        let keep = rejoin_keep(&old.fence, &rejoin.authoritative).min(rejoin.cut);
         let auth = &rejoin.authoritative;
-        let auth_covers_gap =
-            keep == rejoin.cut || (auth.base_seq() <= keep && auth.durable_seq() >= rejoin.cut);
+        let keep = rejoin_keep(&old.fence, auth).min(rejoin.cut);
         if matches!(old.fence.role, TabletRole::Learner)
+            || keep < old.fence.committed_seq.min(rejoin.cut)
             || keep < old.fence.checkpoint_cut_seq
             || old.fence.lineage.base_seq() > keep
-            || !auth_covers_gap
+            || auth.base_seq() > keep
+            || auth.durable_seq() < rejoin.cut
         {
             return Ok(None);
         }
@@ -467,18 +535,34 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 sp.end_seq.min(keep),
             )?);
         }
-        for sp in auth.spans() {
-            if sp.end_seq <= keep || sp.start_seq > rejoin.cut {
-                continue;
-            }
-            let start = sp.start_seq.max(TabletSeq(keep.0 + 1));
-            let piece = EpochSeqSpan::new(sp.epoch, start, sp.end_seq.min(rejoin.cut))?;
-            match spans.last_mut() {
-                Some(last) if last.epoch == piece.epoch => last.end_seq = piece.end_seq,
-                _ => spans.push(piece),
+        // The primary's durable tail can cross the enrollment cut. Only (keep, cut]
+        // belongs here, and an empty gap needs no successor even at u64::MAX.
+        if keep < rejoin.cut {
+            let first = keep.checked_next()?;
+            for sp in auth.spans() {
+                let start = sp.start_seq.max(first);
+                let end = sp.end_seq.min(rejoin.cut);
+                if start > end {
+                    continue;
+                }
+                let piece = EpochSeqSpan::new(sp.epoch, start, end)?;
+                match spans.last_mut() {
+                    Some(last) if last.epoch == piece.epoch => last.end_seq = piece.end_seq,
+                    _ => spans.push(piece),
+                }
             }
         }
         let lineage = LineageHistory::from_spans(old.fence.lineage.base_seq(), spans)?;
+        if lineage.durable_seq() != rejoin.cut
+            || lineage
+                .spans()
+                .last()
+                .is_some_and(|sp| sp.epoch > rejoin.epoch)
+        {
+            return Err(ContractError::InvalidArgument(
+                "rejoin lineage must end at cut without exceeding the installed epoch",
+            ));
+        }
 
         let mut state = old.clone();
         let now = self.clock.now_millis();
@@ -548,6 +632,9 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             rejoin.cut,
             rejoin.source,
         )?;
+        if state.fence.committed_seq > rejoin.cut {
+            coverage = clip_rejoined_coverage(&coverage, rejoin.source)?;
+        }
         if let Some(tr) = kept_bounds {
             coverage.record_committed_time_range(tr);
         }
@@ -1303,6 +1390,37 @@ fn decode_observed(
 #[cfg(test)]
 mod prefix_tests {
     use super::*;
+
+    #[test]
+    fn clipping_a_visible_tail_preserves_partial_backfill() {
+        let mut old = CoverageManifest::new_enrolling_with_backfill(
+            ScopeGroupId(0),
+            TabletId(1),
+            SlotRange::ALL,
+            Epoch(1),
+            TabletSeq(3),
+            Some(CoverageManifest::ALL_TIME),
+            NodeId(1),
+        )
+        .unwrap();
+        old.install_backfill_slice(None, TimeRange::inclusive(-20, 20).unwrap())
+            .unwrap();
+        old.record_committed_write(SeqRange::new(TabletSeq(4), TabletSeq(7)).unwrap(), None)
+            .unwrap();
+        let cut = TabletSeq(5);
+        let next = old
+            .rejoin(Epoch(2), TabletSeq(7), cut, cut, NodeId(2))
+            .unwrap();
+        let clipped = clip_rejoined_coverage(&next, NodeId(2)).unwrap();
+        assert_eq!(
+            clipped.covered_seqs(),
+            [SeqRange::new(TabletSeq(4), cut).unwrap()]
+        );
+        assert_eq!(clipped.pending_seq_ranges(), old.pending_seq_ranges());
+        assert_eq!(clipped.pending_time_ranges(), old.pending_time_ranges());
+        assert_eq!(clipped.covered_time_ranges(), old.covered_time_ranges());
+        assert_eq!(clipped.backfill_source(), next.backfill_source());
+    }
 
     #[test]
     fn prefix_stops_at_first_hole_and_at_keep() {

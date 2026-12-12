@@ -26,6 +26,8 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 
 ## Benchmarks & Machine-Readable Evidence
 
+- [Long planned leader stops, rolling restarts and crash retries](evidence/2026-12-13-planned-return.md) and [receipts](evidence/2026-12-13-planned-return.json). A 20-second stop under writes, three sequential ten-second stops and two passes of identical retries after a forced exit.
+
 - [Local memory pressure, online joins, replica reuse and offline restore](evidence/2026-12-13-local-pressure.md) and [receipts](evidence/2026-12-13-local-pressure.json). The one-million-ID short run met the scrape deadlines. Two million missed both deadlines. Both label-rotation workloads exceeded the RSS band.
 
 - [Rolling upgrade gate](evidence/2026-12-13-rolling-upgrade.md) and [receipts](evidence/2026-12-13-rolling-upgrade.json). Rolling restarts and an upgrade with one-second outages pass; ten-second outages of the leader fail. The gate runs before every release.

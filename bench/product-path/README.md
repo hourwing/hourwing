@@ -161,7 +161,7 @@ Each command creates a fresh loopback cluster with temporary data and certificat
 ```sh
 (cd engine && cargo build --release --locked -p hourwing --bin hourwing)
 binary=engine/target/release/hourwing
-python3 -B bench/product-path/rebalance.py "$binary" --nodes 3 --restarts 3
+python3 -B bench/product-path/rebalance.py "$binary" --nodes 3 --restarts 3 --down 10
 python3 -B bench/product-path/rebalance.py "$binary" --nodes 6 --restarts 6
 python3 -B bench/product-path/managed-scale.py "$binary" --series 200000
 python3 -B bench/product-path/capacity.py "$binary" --series 200000 --out capacity.json
@@ -208,9 +208,17 @@ The probe reports HTTP 503 responses during promotion in `promotion_read_retries
 The local writer ledger records each HTTP 204. After the node returns the probe checks those exact worker IDs, sequence numbers, timestamps and values through `/api/v1/export`. It also checks the node identities and both durable and committed positions over mTLS for all 32 tablets. A missing acknowledgement or divergent pair fails the command. The summary separately counts any visible points without a 204. Look at `writes` for availability, since this diagnostic also supports intentional crashes.
 
 ```bash
-python3 bench/product-path/failover-probe.py "$HOURWING_BINARY" "$WORK_DIR" leader 1
-python3 bench/product-path/failover-probe.py "$HOURWING_BINARY" "$WORK_DIR" follower 20 kill
+python3 bench/product-path/failover-probe.py "$HOURWING_BINARY" "$WORK_DIR" leader 20 stop --planned-gate
+python3 bench/product-path/failover-probe.py "$HOURWING_BINARY" "$OTHER_EMPTY_DIR" leader 12 kill --return-prefix --retry-uncertain
 ```
+
+`--planned-gate` requires an acknowledged write while the process is absent,
+a clean exit and restart, less than 500 ms between the start of the first
+refused request and the end of the last one, and both roles balanced after
+recovery. In a crash run, `--retry-uncertain` first audits the original ACKs.
+It then resends the original unsuccessful requests through the returning node
+and a surviving ingress. It requires an exact export and stable disk watermarks
+on the second pass. Retries never contribute to the original success count.
 
 `failover-probe.py` measures write availability while one node stops and restarts. It creates a fresh loopback 3-process RF=2 cluster with 32 tablets in an empty or absent `WORK_DIR` and runs six writers, one single-sample write every 20 ms each, against a node that stays up. After 10 seconds it stops the Raft leader (`leader`) or another node (`follower`), with `SIGTERM` (`stop`, the default, a planned shutdown) or `SIGKILL` (`kill`, a crash), keeps it down for the given number of seconds, restarts it on its data and keeps writing until 45 seconds after the restart. `timeline.json` records the exit, restart and readiness times, the HTTP status counts, the first and last failed write, every distinct error with its first and last time and count, in seconds after the signal, the restarted node's repair counters (whether it kept its data and how many rows it copied), plus acknowledged and attempted writes per half second. See the [leader change report](../../docs/evidence/2026-12-11-m1-leader-change-availability.md) and the [interim replica report](../../docs/evidence/2026-12-12-m1-interim-wal-replicas.md).
 

@@ -3,6 +3,7 @@
 
 import argparse
 import importlib.util
+import math
 import tempfile
 import time
 from pathlib import Path
@@ -60,6 +61,7 @@ def run(args, root):
             proc.terminate()
             if proc.wait(timeout=30) != 0:
                 raise RuntimeError("node exited uncleanly")
+            time.sleep(args.down)
             cluster.launch(False, f"restart-{index}", nodes=[node])
             cluster.wait_ready(timeout_s=60)
             wait_balanced(cluster, args.nodes, args.timeout)
@@ -73,7 +75,11 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--nodes", type=int, choices=range(3, 7), default=3)
     parser.add_argument("--restarts", type=int, default=3)
+    parser.add_argument("--down", type=float, default=0,
+                        help="seconds between a clean exit and restarting the same disk")
     parser.add_argument("--timeout", type=int, default=120)
     options = parser.parse_args()
+    if not math.isfinite(options.down) or options.down < 0 or options.restarts <= 0 or options.timeout <= 0:
+        parser.error("down must be finite and nonnegative, restarts and timeout must be positive")
     with tempfile.TemporaryDirectory(prefix="rebalance-") as directory:
         run(options, Path(directory))
