@@ -59,6 +59,7 @@ const I18N = {
     "partial_status": "状态不完整",
     "not_reported": "同步状态未上报",
     "matching": "主备提交位置一致",
+    "different": "提交位置不同",
     "inspect": "查看分片",
     "alerts": "需关注",
     "tablet_id": "分片 ID",
@@ -134,6 +135,7 @@ const I18N = {
     "partial_status": "Partial data",
     "not_reported": "sync status unknown",
     "matching": "matching commit positions",
+    "different": "Commit positions differ",
     "inspect": "Inspect",
     "alerts": "need attention",
     "tablet_id": "Tablet ID",
@@ -296,13 +298,18 @@ function pairState(tablet) {
   const positionsKnown = Number.isSafeInteger(tablet.primary_committed_seq) &&
     Number.isSafeInteger(tablet.secondary_committed_seq);
   if (tablet.primary_node == null || tablet.secondary_node == null ||
-      tablet.primary_node === tablet.secondary_node || reported.includes(false) ||
-      (positionsKnown && tablet.primary_committed_seq !== tablet.secondary_committed_seq)) return "issue";
+      tablet.primary_node === tablet.secondary_node || reported.includes(false)) return "issue";
+  if (positionsKnown && tablet.primary_committed_seq !== tablet.secondary_committed_seq) return "different";
   return positionsKnown && reported.every(value => value === true) ? "ok" : "unknown";
 }
 
+function needsAttention(tablet) {
+  const state = pairState(tablet);
+  return state === "issue" || state === "different";
+}
+
 function selectTablets(tablets, filter, alertsOnly, requestedPage) {
-  const visible = tablets.filter(tablet => (!alertsOnly || pairState(tablet) === "issue") &&
+  const visible = tablets.filter(tablet => (!alertsOnly || needsAttention(tablet)) &&
     (!filter || String(tablet.tablet_id) === filter));
   const last = Math.max(Math.ceil(visible.length / pageSize) - 1, 0);
   const current = Math.max(0, Math.min(requestedPage, last));
@@ -313,30 +320,34 @@ function renderOverview(nodes, tablets) {
   const dict = I18N[activeLang];
   const states = tablets.map(pairState);
   const errors = states.filter(state => state === "issue").length;
+  const different = states.filter(state => state === "different").length;
   const ready = states.filter(state => state === "ok").length;
-  const unknown = tablets.length - ready - errors;
+  const unknown = tablets.length - ready - errors - different;
   const tally = $("coverage-tally");
-  if (unknown === tablets.length && unknown > 0) {
+  const positionsOnly = tablets.length > 0 && tablets.every(tablet =>
+    tablet.primary_caught_up == null && tablet.secondary_caught_up == null);
+  if (positionsOnly) {
     const matching = tablets.filter(tablet => Number.isSafeInteger(tablet.primary_committed_seq) &&
       tablet.primary_committed_seq === tablet.secondary_committed_seq).length;
     tally.replaceChildren(el("strong", "", fmtInt(matching)), " / " + fmtInt(tablets.length) + " " + dict.matching);
   } else {
     tally.replaceChildren(el("strong", "", fmtInt(ready)), " / " + fmtInt(tablets.length) + " " + dict.synced);
   }
-  $("alerts").hidden = !errors;
-  $("alerts").textContent = fmtInt(errors);
+  $("alerts").hidden = !(errors + different);
+  $("alerts").textContent = fmtInt(errors + different);
   const map = $("coverage-map");
   map.replaceChildren();
   const groupSize = Math.max(1, Math.ceil(tablets.length / 64));
   for (let offset = 0; offset < tablets.length; offset += groupSize) {
     const group = tablets.slice(offset, offset + groupSize);
     const groupStates = states.slice(offset, offset + groupSize);
-    const state = groupStates.includes("issue") ? "issue" : groupStates.includes("unknown") ? "unknown" : "ok";
+    const state = ["issue", "different", "unknown", "ok"].find(key => groupStates.includes(key));
     const label = groupSize === 1 ? "#" + group[0].tablet_id :
       "#" + group[0].tablet_id + " – #" + group[group.length - 1].tablet_id;
     const block = el("button", state);
     block.type = "button";
-    block.title = label + " · " + (state === "issue" ? dict.alerts : state === "unknown" ? dict.not_reported : dict.synced);
+    const titles = {issue: dict.alerts, different: dict.different, unknown: dict.not_reported, ok: dict.synced};
+    block.title = label + " · " + titles[state];
     block.setAttribute("aria-label", block.title);
     block.addEventListener("click", () => {
       $("tablet-filter").value = group[groupStates.indexOf(state)].tablet_id;
@@ -347,9 +358,11 @@ function renderOverview(nodes, tablets) {
   }
   const legend = $("coverage-legend");
   legend.replaceChildren();
-  if (ready || !unknown) legend.append(el("span", "ok-key", fmtInt(ready) + " " + dict.synced));
-  if (unknown) legend.append(el("span", "unknown-key", fmtInt(unknown) + " " + dict.not_reported));
-  if (errors || !unknown) legend.append(el("span", "warn-key", fmtInt(errors) + " " + dict.alerts));
+  if (ready) legend.append(el("span", "ok-key", fmtInt(ready) + " " + dict.synced));
+  if (positionsOnly) legend.append(el("span", "unknown-key", dict.not_reported));
+  else if (unknown) legend.append(el("span", "unknown-key", fmtInt(unknown) + " " + dict.not_reported));
+  if (different) legend.append(el("span", "different-key", fmtInt(different) + " " + dict.different));
+  if (errors) legend.append(el("span", "warn-key", fmtInt(errors) + " " + dict.alerts));
   const field = showMemory ? "rss_bytes" : "active_series";
   const max = Math.max(1, ...nodes.map(node => Number(node[field]) || 0));
   const chart = $("load-chart");
@@ -368,7 +381,7 @@ function renderOverview(nodes, tablets) {
     row.append(el("span", "", name), bar, el("strong", "", value));
     chart.append(row);
   }
-  return {errors, unknown};
+  return {errors, partial: positionsOnly || unknown > 0, different};
 }
 
 function setQueryScope(value) {
@@ -399,7 +412,7 @@ function renderTablets(tablets) {
   const grid = $("tablets-grid");
   grid.replaceChildren();
   for (const tablet of selected.items) {
-    const card = el("article", "tablet-card" + (pairState(tablet) === "issue" ? " warn" : ""));
+    const card = el("article", "tablet-card" + (needsAttention(tablet) ? " warn" : ""));
     const head = el("div", "tablet-head");
     head.append(el("strong", "", "Tablet #" + tablet.tablet_id),
       el("span", "", tablet.slot_start + "–" + tablet.slot_end + " · e" + tablet.epoch));
@@ -408,7 +421,7 @@ function renderTablets(tablets) {
       tablet.primary_lease_valid === false ? dict.no_lease :
       tablet.primary_healthy === true && tablet.primary_lease_valid === true && tablet.primary_caught_up === true
         ? dict.lease_ok : dict.incomplete;
-    const state = secondaryState(tablet);
+    const state = pairState(tablet) === "different" ? "different" : secondaryState(tablet);
     for (const [role, id, detail, seq] of [
       ["PRI", tablet.primary_node, primary, tablet.primary_committed_seq],
       ["SEC", tablet.secondary_node, dict[state] || state, tablet.secondary_committed_seq]
@@ -437,10 +450,10 @@ function renderCluster(data) {
   const activeKnown = nodes.length > 0 && nodes.every(node => node.reachable) && summary.total_active_series != null;
   const clusterName = data.cluster || "hourwing";
   $("console-title").textContent = clusterName;
-  const {errors, unknown} = renderOverview(nodes, tablets);
-  const degraded = errors > 0 || selfInfo.healthy === false ||
+  const coverage = renderOverview(nodes, tablets);
+  const degraded = coverage.errors > 0 || selfInfo.healthy === false ||
     nodes.some(node => node.healthy === false || node.reachable === false || node.poisoned);
-  const partial = unknown > 0 || !tablets.length || !nodes.length ||
+  const partial = coverage.partial || !tablets.length || !nodes.length ||
     selfInfo.healthy !== true || healthyNodes !== nodes.length;
   const moving = $("moving");
   moving.hidden = !raft.expansion;
@@ -471,8 +484,8 @@ function renderCluster(data) {
   const pill = $("health-pill");
   if (pill) {
     pill.textContent = degraded ? (activeLang === "en" ? "Degraded" : "异常") :
-      partial ? dict.partial_status : (activeLang === "en" ? "Healthy" : "健康");
-    pill.className = "status-pill " + (degraded ? "pill-warn" : partial ? "pill-muted" : "pill-ok");
+      partial ? dict.partial_status : coverage.different ? dict.different : (activeLang === "en" ? "Healthy" : "健康");
+    pill.className = "status-pill " + (degraded || coverage.different ? "pill-warn" : partial ? "pill-muted" : "pill-ok");
   }
 
   const rssKnown = nodes.filter(node => node.reachable && Number(node.rss_bytes) > 0);
