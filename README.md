@@ -48,7 +48,7 @@ Hourwing combines an embedded OpenRaft control plane, PacificA RF=2 tablet repli
 
 - **Write ACK contract**: `HTTP 204` is returned only after dual-replica WAL `fdatasync`. If a tablet lacks a second durable replica, writes touching that tablet fail closed (`HTTP 503`) rather than silently downgrading to RF=1.
 - **What is verified today**: Bounded TLA+/TLC model checking ([`specs/tla/README.md`](specs/tla/README.md)), a 23,000-seed deterministic fault simulation matrix (`M1-G6`), single-host 3-process benchmarks against VictoriaMetrics `v1.158.0-cluster`, and 30-minute soak + `SIGKILL`/`SIGTERM` original-disk restart recovery.
-- **What is next**: The rest of the availability work that one host can verify: primaries moving back after restarts, and rolling upgrades. Leader changes no longer pause writes, interim WAL replicas keep writes on two disks while a node is away, and when the control-plane leader's own node crashes, its tablets accept writes again after about 8 seconds. Then scale-out: control-plane voters decoupled from storage membership and time-partitioned placement, so storage nodes can be added under load. The `v1.0` release gates are the formal three-host, 10-million-series `M1-G7` and the `M1-G8` scale-out test, which grows a loaded cluster from three to six hosts one node at a time ([`ROADMAP.md`](ROADMAP.md)).
+- **What is next**: The rest of the availability work that one host can verify: primaries moving back after restarts, and rolling upgrades. Leader changes no longer pause writes, interim WAL replicas keep writes on two disks while a node is away, and when the control-plane leader's own node crashes, its tablets accept writes again after about 8 seconds. Experimental [online storage expansion](docs/configuration.md#online-storage-expansion) moves existing tablets under load. Independent-host scaling, drain and removal remain open. The `v1.0` release gates are the formal three-host, 10-million-series `M1-G7` and the `M1-G8` scale-out test, which grows a loaded cluster from three to six hosts one node at a time ([`ROADMAP.md`](ROADMAP.md)).
 
 ### Measured Highlights (Single-Host Linux Reference)
 
@@ -73,7 +73,7 @@ Hourwing `v8` and VictoriaMetrics `v1.158.0-cluster` ran on the same fixed Linux
 ## Core Capabilities
 
 - **Synchronous RF=2 Dual-Disk Durability**: Every Remote Write returns HTTP 204 only after both primary and secondary replicas durably `fdatasync` their shared group-commit WAL. Verified via [TLA+/TLC model checking](specs/tla/README.md) and a 23,000-seed deterministic fault matrix (`M1-G6`), with `#![forbid(unsafe_code)]` across all distributed storage and cluster crates.
-- **Prometheus 3.16.0 PromQL Eval Corpus (2,434/2,434) + Native Histograms**: Passes 100% of upstream PromQL compliance tests (23,312 checks, 0 diffs, 0 skipped) with both exponential and custom-bucket native histograms (Remote Write 1.0 & 2.0). Storage nodes compute partials for instant `sum by (namespace) (rate(<counter>_total[5m]))`; other queries fetch bounded raw rows and aggregate on the query coordinator.
+- **Prometheus 3.16.0 PromQL Eval Corpus (2,434/2,434) + Native Histograms**. Passes the upstream PromQL compliance tests (23,312 checks, 0 diffs, 0 skipped) with both exponential and custom-bucket native histograms (Remote Write 1.0 & 2.0). Storage nodes can compute subtotals for `sum(rate(requests_total[5m]))` and `sum by (instance) (rate(requests_total[5m]))`. See [eligibility and limits](docs/evidence/2026-12-12-mixed-scale.md).
 - **First-Class Multi-Tenant Isolation (`RouteKey`)**: Route tenants via `/r/<tenant>/api/v1/...`, `X-Hourwing-Route-Key`, or `X-Scope-OrgID`, with optional strict Bearer-token RBAC (`require_route_key: true`) and per-scope/per-tenant cardinality quotas (`HTTP 429`). Each tenant has isolated L0 sections and single-scope L1 parts.
 - **Manifest-Atomic Retention TTL**: Configure `--retention-period 30d` or `retention_period` in `cluster.json` (mutable across restarts) to atomically expire and unlink old L0/L1 parts without write amplification.
 - **Single Binary, Optional Compute/Storage Separation (`--role`)**: Start simple with `--role all` (default), or split stateless compute/query gateways (`--role gateway`, zero disk, zero Raft voter) from dedicated storage nodes (`--role storage`) using the exact same executable.
@@ -141,7 +141,7 @@ Copy only `node-N/` to storage node N and `gateway/` to each gateway (each holds
 }
 ```
 
-- **Immutable disk identity fields**: `cluster`, `tablets` (power of 2 in `2..=4096`), `peers` (nodes `1..=3` private/loopback sockets), and `route_key_shared_k`. Certificates are not bound to the disk, so they can be reissued or rotated.
+- **Immutable disk identity fields** include `cluster`, `tablets`, `peers` and `route_key_shared_k`. [New clusters](docs/configuration.md#fixed-size-storage-clusters) can start with three to six storage nodes and three voters. Four to six nodes are experimental. Existing clusters can [add one storage node at a time](docs/configuration.md#online-storage-expansion) through six using `join_peers`. Certificates can be rotated separately.
 - **Restart-mutable policy fields**: `retention_period`, `self_monitoring`, `self_monitoring_interval`, `cardinality_quotas`, `require_route_key`, and `auth_tokens_file` (see [docs/configuration.md](docs/configuration.md#3-multi-tenant-routing-routekey--strict-authentication) for strict Bearer auth).
 - **Client authentication**: `require_route_key` with `auth_tokens_file` requires a Bearer token on every client request ([`tokens.json` format](docs/configuration.md#3-multi-tenant-routing-routekey--strict-authentication)). Without it, a process serves anonymous clients only on a loopback `--listen` address and refuses to start on any other address unless run with `--allow-anonymous`.
 
@@ -175,12 +175,19 @@ hourwing status --url http://127.0.0.1:9200
 
 ### Key CLI Flags
 
+The [high-cardinality design](docs/design-proposals/high-cardinality.md) divides work by tablet, time range, access frequency and query operation. The goal is steady memory use at a fixed active load as historical identities accumulate. Paging the series directory remains open.
+
+Choose [local memory targets](docs/configuration.md#process-memory-targets) per process. The default sizes caches and request concurrency from 60% of visible capacity. On a shared host, divide that allowance among processes. Series directories and other allocations can push RSS above the target. See the [hot and historical workload](docs/evidence/2026-12-12-memory-tiers.md).
+
 | Flag | Default | Description |
 | --- | --- | --- |
+| `--memory-percent N` | `60` | Use 1–90 percent of visible capacity to size local budgets. |
+| `--memory-budget-mib N` | Unset | Lower the target in MiB. |
+| `--label-cache-mib N` | Unset | Lower the shared label cache allowance. Zero uses time-index scans. |
 | `--role all\|storage\|gateway` | `all` | Selects converged node, dedicated storage node, or stateless compute gateway. |
 | `--tablet-cluster-dir DIR` | — | Persistent data directory (`all` / `storage` modes). |
 | `--tablet-config FILE` | — | Shared `cluster.json` manifest path. |
-| `--tablet-node 1\|2\|3` | — | Local storage node ID matching `peers` (`all` / `storage` modes). |
+| `--tablet-node ID` | — | Local storage node ID matching `peers` (`all` / `storage` modes). |
 | `--peer-tls-dir DIR` | — | This process's peer TLS identity from `hourwing cert` (`ca.pem`, `cert.pem`, `key.pem`). |
 | `--tablet-bootstrap` | `false` | First-boot disk & Raft genesis flag (omit on restarts). |
 | `--retention-period DUR` | From `cluster.json` | Overrides `retention_period` (`ms`/`s`/`m`/`h`/`d`/`w`, e.g. `30d`). |

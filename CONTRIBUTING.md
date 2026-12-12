@@ -10,6 +10,7 @@ Hourwing is a distributed Prometheus-compatible time series database built aroun
 2. **100% Prometheus 3.16.0 PromQL Compatibility**: Every query-engine optimization must preserve all 2,434/2,434 Prometheus 3.16.0 compliance replay tests (0 diffs, 0 blocked).
 3. **Tenant Isolation (`RouteKey`)**: Per-tenant data, compaction, and query execution must remain strictly isolated so a 10× noisy-neighbor surge stays within the `≤ 1.10×` latency gate.
 4. **Strict Safety in M1 Distributed Crates**: Core distributed storage and cluster crates (`hourwing-cluster`, `hourwing-pacifica`, `hourwing-router`, `hourwing-tablet-contract`, `hourwing-tablet-store`) enforce `#![forbid(unsafe_code)]` and `#![cfg_attr(not(test), deny(clippy::unwrap_used))]`. Do not introduce new `unsafe` blocks or unchecked panics on untrusted request paths in other workspace crates (`hourwing-promql`, `hourwing-remote`, `hourwing-encoding`, `hourwing`).
+5. **[Design for high cardinality under a memory budget](docs/design-proposals/high-cardinality.md)** by keeping resident work proportional to the active workload and the node's budget. When reviewing a new index, queue or cache, identify what grows with historical identities, what can be evicted, and how a cold miss or restart recovers the same answer. For changes to these paths, compare fixed and rotating IDs at equal active load and report actual memory, backlog and tail latency.
 
 ## Development Workflow
 

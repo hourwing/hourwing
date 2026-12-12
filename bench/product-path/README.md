@@ -96,6 +96,55 @@ python3 bench/product-path/query-latency.py restart \
 
 `restart` measures readiness on existing data. Each round restarts the three nodes and polls `/-/ready` on every node every 20 ms. Once all of them answer 200, it writes 256 new series through node 1 in a loop for `--probe-s` seconds (default 3), and keeps going until the first HTTP 204 for at most 30 seconds. `restart-<label>.json` records, per round, the Raft term, the time to ready and to the first 204, the count of each HTTP status and the first error messages. A write that fails after ready means `/-/ready` let traffic in too early. See the [peer TLS and readiness report](../../docs/evidence/2026-12-11-m1-peer-mtls-and-readiness.md).
 
+## Mixed scale probe
+
+Run each case separately on a quiet development host. Each creates an independent temporary cluster, issues local certificates and removes its own data on exit.
+
+```bash
+python3 -B bench/product-path/mixed-scale.py "$HOURWING_BINARY" --nodes 3 --waves 4 --qps 1
+python3 -B bench/product-path/mixed-scale.py "$HOURWING_BINARY" --nodes 6 --waves 4 --qps 1
+python3 -B bench/product-path/mixed-scale.py "$HOURWING_BINARY" --nodes 6 --batch 10000 --period 4 --waves 6 --range-panel
+```
+
+Defaults are 200,000 series under one exact counter in a named scope striped across all 64 tablets, two seed waves, then six waves with a 15-second period, 2,000 samples per request and two queries/s. The generator pre-encodes the labels in memory. Use this to reproduce a wide selection on one host. Do not use it as a 100M-series generator.
+
+The logical timestamps advance by 15 seconds even when `--period` compresses wall time. Requests are evenly paced within the period. The last batch has only one batch interval to finish before the deadline. Larger batches reduce the number of RF=2 commits and give that batch more time. Report both the batch size and any missed deadlines. Queries rotate among a single series, five-minute rates grouped by instance and namespace, and optionally a rolling sum of rates over up to six steps. Every read targets the preceding fully acknowledged wave. Latencies include queueing from the scheduled time.
+
+The JSON records per-wave backlog, write latency, query errors and latency by shape, primary imbalance and post-load checkpoint time. A non-204 write aborts immediately. Incorrect results, failed reads, reads taking a full period, a late wave, maintenance failure, incomplete replica counts, more than 10% primary series imbalance or failure to checkpoint both copies within 60 seconds produce a nonzero exit. A pass covers only the requested duration and fixed layout. See [results and limits](../../docs/evidence/2026-12-12-mixed-scale.md).
+
+## Hot and historical memory probe
+
+Run `python3 -B memory-tiers.py /path/to/hourwing --out tiers.json` for a three-process RF=2 comparison. The default load writes the same 200,000 series every five seconds, with 90% current samples and 10% timestamps three hours older. Each cycle also schedules nine current dashboard queries and one historical query. All requests count, including client queueing. There are no client retries.
+
+Each entry in `--targets 512 256:4 256:0` starts a fresh cluster. The first number sets the process target in MiB and the optional second number caps the label cache in MiB. Zero forces scans. The probe validates each query, audits raw histories through a third ingress and checks both replicas of every tablet before and after reopening the same disks. After restart it records any additional wait for dual coverage. The receipt records the high-water RSS of each original server process separately. See the [measured results and limits](../../docs/evidence/2026-12-12-memory-tiers.md).
+
+Use `--rotate-archive --targets 256:4` to give each historical batch fresh IDs while the active set stays fixed. The historical panel checks one ID from the preceding wave, and both export passes audit every individual point. This accelerates directory growth. It does not simulate waiting for a full retention window.
+
+## Online scale probe
+
+Run the product on one idle host with enough free space for two copies and temporary backfill parts. The probe bootstraps three processes with 64 tablets, starts a tenant at shared width 32, then adds exactly one new process per step. It keeps all original processes and their disks, issues certificates from the same CA, and publishes `join_peers` to the live configuration. Use `--work DIR` to retain the disposable test cluster, including test keys. Keep that directory private.
+
+```bash
+python3 -B bench/product-path/online-scale.py "$HOURWING_BINARY" \
+  --series 200000 --batch 20000 --period 15 --waves 3 --qps 2 --out online-15s.json
+python3 -B bench/product-path/online-scale.py "$HOURWING_BINARY" \
+  --series 200000 --batch 20000 --period 5 --waves 5 --qps 2 --out online-5s.json
+```
+
+Each run writes the same IDs at every stage. Two warm-up waves precede the timed phases. `--waves` counts steady rounds at each size. During each join, rounds continue until the catalog reports completion and all nodes are ready. Timing includes waiting from the scheduled start of each request. Queries rotate between one series, rates by instance and the rolling sum of rates. Checks use the most recent fully acknowledged wave.
+
+The default logical sample interval is 15 seconds, preserving the original accelerated workload. Use `--period 5 --sample-step 5` for five seconds on both clocks. Add `--fail-on-late` to return a nonzero exit code after saving the receipt if any write wave missed its deadline. Between stages the probe also reads each storage process over mTLS and requires exactly one primary and one secondary on different nodes per tablet. Both must match the assigned epoch and have identical durable and committed sequence numbers.
+
+`during_joins` pools the individual request latencies from the three transitions. Each stage includes `write_ms` and `read_ms` in scheduling order and one `lag_ms` per wave. For repeated runs combine the samples before calculating a percentile. Short stages with fewer than 100 observations report their maximum as P99.
+
+The client does not retry. A rejected batch, wrong query result, missing history or incomplete convergence aborts the run. The last node exports raw series in 20 groups. The probe compares every ID, timestamp and value with the acknowledged waves. Inspect `within_deadlines`, each stage's `late_waves`, `max_lag_ms`, placement and telemetry separately. An on-time average rate can hide a delayed scrape. See the [original measurements](../../docs/evidence/2026-12-12-online-scale.md) and the [five-second latency comparison](../../docs/evidence/2026-12-12-online-scale-latency.md).
+
+## Large backfill regression (`backfill-probe.py`)
+
+Run `python3 -B bench/product-path/backfill-probe.py "$HOURWING_BINARY"` on a machine with room for three local processes and 52,000 series. The probe uses an isolated temporary cluster, writes 26 batches at the same timestamp, stops the secondary, waits for the replacement to report full coverage, restarts the original secondary, then stops the primary and checks all 52,000 series through the promoted replica. Ten disjoint queries keep each label selection under 16 MiB. Use `--label-bytes 1855` and `--label-bytes 1856` to exercise the two sides of the 96 MiB reply boundary.
+
+The probe reports HTTP 503 responses during promotion in `promotion_read_retries` and retries them for up to 60 seconds across all ten queries. A successful response with a wrong count fails immediately. Use the failover probe below to measure availability.
+
 ## Failover probe (`failover-probe.py`)
 
 ```bash

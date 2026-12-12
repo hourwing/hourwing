@@ -1,0 +1,1595 @@
+{
+  "binary_sha256": "8c573a3dc6fe0876d82d03d88b1bac7450711f6ac469feb15d2ba7b958bda913",
+  "series": 200000,
+  "waves": 10,
+  "period_s": 5,
+  "archived_share": 0.1,
+  "age_s": 10800,
+  "rotate_archive": false,
+  "runs": [
+    {
+      "target_mib": 512,
+      "label_cap_mib": null,
+      "before": {
+        "memory_capacity_bytes": [
+          1073741824,
+          1073741824,
+          1073741824
+        ],
+        "memory_capacity_detected": [
+          0,
+          0,
+          0
+        ],
+        "memory_percent": [
+          60,
+          60,
+          60
+        ],
+        "memory_target_bytes": [
+          536870912,
+          536870912,
+          536870912
+        ],
+        "memory_http_query_slots": [
+          2,
+          2,
+          2
+        ],
+        "memory_http_read_slots": [
+          1,
+          1,
+          1
+        ],
+        "memory_primary_write_credits_bytes": [
+          33554432,
+          33554432,
+          33554432
+        ],
+        "memory_http_write_credits_bytes": [
+          67108864,
+          67108864,
+          67108864
+        ],
+        "series_directory_entries": [
+          134350,
+          134765,
+          130885
+        ],
+        "active_series": [
+          62204,
+          59137,
+          58659
+        ],
+        "label_index_heap_bytes": [
+          7491095,
+          7507479,
+          7330386
+        ],
+        "label_cache_budget_bytes": [
+          67108864,
+          67108864,
+          67108864
+        ],
+        "label_cache_eager_charge_bytes": [
+          9757059,
+          9226416,
+          9777915
+        ],
+        "label_cache_hot_charge_bytes": [
+          0,
+          0,
+          0
+        ],
+        "label_cache_demotions_total": [
+          0,
+          0,
+          0
+        ],
+        "label_cache_hits_total": [
+          0,
+          0,
+          0
+        ],
+        "label_cache_misses_total": [
+          0,
+          0,
+          0
+        ],
+        "label_cache_evictions_total": [
+          0,
+          0,
+          0
+        ],
+        "label_cache_scans_total": [
+          0,
+          0,
+          0
+        ],
+        "part_pages_cache_budget_bytes": [
+          16777216,
+          16777216,
+          16777216
+        ],
+        "part_pages_cache_bytes": [
+          0,
+          0,
+          0
+        ],
+        "tablet_maintenance_pending_durable_staging_rows": [
+          268700,
+          269530,
+          261770
+        ],
+        "tablet_maintenance_failed": [
+          0,
+          0,
+          0
+        ]
+      },
+      "lag_ms": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "write": {
+        "p50_ms": 80.39,
+        "p99_ms": 108.38
+      },
+      "write_count": 100,
+      "read": {
+        "p50_ms": 63.55,
+        "p99_ms": 125.99
+      },
+      "read_count": 100,
+      "panels": {
+        "archive": {
+          "p50_ms": 53.28,
+          "p99_ms": 63.6
+        },
+        "instance": {
+          "p50_ms": 88.38,
+          "p99_ms": 127.08
+        },
+        "range": {
+          "p50_ms": 94.93,
+          "p99_ms": 125.99
+        },
+        "single": {
+          "p50_ms": 22.93,
+          "p99_ms": 48.78
+        }
+      },
+      "request_errors": 0,
+      "after": {
+        "memory_capacity_bytes": [
+          1073741824,
+          1073741824,
+          1073741824
+        ],
+        "memory_capacity_detected": [
+          0,
+          0,
+          0
+        ],
+        "memory_percent": [
+          60,
+          60,
+          60
+        ],
+        "memory_target_bytes": [
+          536870912,
+          536870912,
+          536870912
+        ],
+        "memory_http_query_slots": [
+          2,
+          2,
+          2
+        ],
+        "memory_http_read_slots": [
+          1,
+          1,
+          1
+        ],
+        "memory_primary_write_credits_bytes": [
+          33554432,
+          33554432,
+          33554432
+        ],
+        "memory_http_write_credits_bytes": [
+          67108864,
+          67108864,
+          67108864
+        ],
+        "series_directory_entries": [
+          134350,
+          134765,
+          130885
+        ],
+        "active_series": [
+          62204,
+          59137,
+          58659
+        ],
+        "label_index_heap_bytes": [
+          7491095,
+          7507479,
+          7330386
+        ],
+        "label_cache_budget_bytes": [
+          67108864,
+          67108864,
+          67108864
+        ],
+        "label_cache_eager_charge_bytes": [
+          9757059,
+          9226416,
+          9777915
+        ],
+        "label_cache_hot_charge_bytes": [
+          0,
+          0,
+          0
+        ],
+        "label_cache_demotions_total": [
+          0,
+          0,
+          0
+        ],
+        "label_cache_hits_total": [
+          0,
+          0,
+          0
+        ],
+        "label_cache_misses_total": [
+          0,
+          0,
+          0
+        ],
+        "label_cache_evictions_total": [
+          0,
+          0,
+          0
+        ],
+        "label_cache_scans_total": [
+          0,
+          0,
+          0
+        ],
+        "part_pages_cache_budget_bytes": [
+          16777216,
+          16777216,
+          16777216
+        ],
+        "part_pages_cache_bytes": [
+          48752,
+          43304,
+          50880
+        ],
+        "tablet_maintenance_pending_durable_staging_rows": [
+          88099,
+          84914,
+          85738
+        ],
+        "tablet_maintenance_failed": [
+          0,
+          0,
+          0
+        ]
+      },
+      "verified": {
+        "points": 2400000,
+        "coverage_wait_s": 0.0,
+        "pairs": 64,
+        "metrics": {
+          "memory_capacity_bytes": [
+            1073741824,
+            1073741824,
+            1073741824
+          ],
+          "memory_capacity_detected": [
+            0,
+            0,
+            0
+          ],
+          "memory_percent": [
+            60,
+            60,
+            60
+          ],
+          "memory_target_bytes": [
+            536870912,
+            536870912,
+            536870912
+          ],
+          "memory_http_query_slots": [
+            2,
+            2,
+            2
+          ],
+          "memory_http_read_slots": [
+            1,
+            1,
+            1
+          ],
+          "memory_primary_write_credits_bytes": [
+            33554432,
+            33554432,
+            33554432
+          ],
+          "memory_http_write_credits_bytes": [
+            67108864,
+            67108864,
+            67108864
+          ],
+          "series_directory_entries": [
+            134350,
+            134765,
+            130885
+          ],
+          "active_series": [
+            62204,
+            59137,
+            58659
+          ],
+          "label_index_heap_bytes": [
+            7491095,
+            7507479,
+            7330386
+          ],
+          "label_cache_budget_bytes": [
+            67108864,
+            67108864,
+            67108864
+          ],
+          "label_cache_eager_charge_bytes": [
+            9757059,
+            9226416,
+            9777915
+          ],
+          "label_cache_hot_charge_bytes": [
+            0,
+            0,
+            0
+          ],
+          "label_cache_demotions_total": [
+            0,
+            0,
+            0
+          ],
+          "label_cache_hits_total": [
+            0,
+            0,
+            0
+          ],
+          "label_cache_misses_total": [
+            0,
+            0,
+            0
+          ],
+          "label_cache_evictions_total": [
+            0,
+            0,
+            0
+          ],
+          "label_cache_scans_total": [
+            0,
+            0,
+            0
+          ],
+          "part_pages_cache_budget_bytes": [
+            16777216,
+            16777216,
+            16777216
+          ],
+          "part_pages_cache_bytes": [
+            54696,
+            49768,
+            49664
+          ],
+          "tablet_maintenance_pending_durable_staging_rows": [
+            57918,
+            55539,
+            33050
+          ],
+          "tablet_maintenance_failed": [
+            0,
+            0,
+            0
+          ]
+        }
+      },
+      "peak_rss_bytes": {
+        "1": 214908928,
+        "2": 206684160,
+        "3": 259964928
+      },
+      "reopened": {
+        "points": 2400000,
+        "coverage_wait_s": 3.474,
+        "pairs": 64,
+        "metrics": {
+          "memory_capacity_bytes": [
+            1073741824,
+            1073741824,
+            1073741824
+          ],
+          "memory_capacity_detected": [
+            0,
+            0,
+            0
+          ],
+          "memory_percent": [
+            60,
+            60,
+            60
+          ],
+          "memory_target_bytes": [
+            536870912,
+            536870912,
+            536870912
+          ],
+          "memory_http_query_slots": [
+            2,
+            2,
+            2
+          ],
+          "memory_http_read_slots": [
+            1,
+            1,
+            1
+          ],
+          "memory_primary_write_credits_bytes": [
+            33554432,
+            33554432,
+            33554432
+          ],
+          "memory_http_write_credits_bytes": [
+            67108864,
+            67108864,
+            67108864
+          ],
+          "series_directory_entries": [
+            134350,
+            134765,
+            130885
+          ],
+          "active_series": [
+            62204,
+            59137,
+            58659
+          ],
+          "label_index_heap_bytes": [
+            7491095,
+            7507479,
+            7330386
+          ],
+          "label_cache_budget_bytes": [
+            67108864,
+            67108864,
+            67108864
+          ],
+          "label_cache_eager_charge_bytes": [
+            9752289,
+            9219518,
+            9772281
+          ],
+          "label_cache_hot_charge_bytes": [
+            0,
+            0,
+            0
+          ],
+          "label_cache_demotions_total": [
+            0,
+            0,
+            0
+          ],
+          "label_cache_hits_total": [
+            0,
+            0,
+            0
+          ],
+          "label_cache_misses_total": [
+            0,
+            0,
+            0
+          ],
+          "label_cache_evictions_total": [
+            0,
+            0,
+            0
+          ],
+          "label_cache_scans_total": [
+            0,
+            0,
+            0
+          ],
+          "part_pages_cache_budget_bytes": [
+            16777216,
+            16777216,
+            16777216
+          ],
+          "part_pages_cache_bytes": [
+            43032,
+            43256,
+            39944
+          ],
+          "tablet_maintenance_pending_durable_staging_rows": [
+            0,
+            9981,
+            625
+          ],
+          "tablet_maintenance_failed": [
+            0,
+            0,
+            0
+          ]
+        }
+      }
+    },
+    {
+      "target_mib": 256,
+      "label_cap_mib": 4,
+      "before": {
+        "memory_capacity_bytes": [
+          1073741824,
+          1073741824,
+          1073741824
+        ],
+        "memory_capacity_detected": [
+          0,
+          0,
+          0
+        ],
+        "memory_percent": [
+          60,
+          60,
+          60
+        ],
+        "memory_target_bytes": [
+          268435456,
+          268435456,
+          268435456
+        ],
+        "memory_http_query_slots": [
+          1,
+          1,
+          1
+        ],
+        "memory_http_read_slots": [
+          1,
+          1,
+          1
+        ],
+        "memory_primary_write_credits_bytes": [
+          16777216,
+          16777216,
+          16777216
+        ],
+        "memory_http_write_credits_bytes": [
+          33554432,
+          33554432,
+          33554432
+        ],
+        "series_directory_entries": [
+          134350,
+          134765,
+          130885
+        ],
+        "active_series": [
+          62204,
+          59137,
+          58659
+        ],
+        "label_index_heap_bytes": [
+          2624651,
+          2625163,
+          2624139
+        ],
+        "label_cache_budget_bytes": [
+          4194304,
+          4194304,
+          4194304
+        ],
+        "label_cache_eager_charge_bytes": [
+          3081124,
+          2974662,
+          3034873
+        ],
+        "label_cache_hot_charge_bytes": [
+          0,
+          0,
+          0
+        ],
+        "label_cache_demotions_total": [
+          28,
+          28,
+          27
+        ],
+        "label_cache_hits_total": [
+          0,
+          0,
+          0
+        ],
+        "label_cache_misses_total": [
+          0,
+          0,
+          0
+        ],
+        "label_cache_evictions_total": [
+          0,
+          0,
+          0
+        ],
+        "label_cache_scans_total": [
+          0,
+          0,
+          0
+        ],
+        "part_pages_cache_budget_bytes": [
+          8388608,
+          8388608,
+          8388608
+        ],
+        "part_pages_cache_bytes": [
+          0,
+          0,
+          0
+        ],
+        "tablet_maintenance_pending_durable_staging_rows": [
+          256211,
+          269530,
+          261770
+        ],
+        "tablet_maintenance_failed": [
+          0,
+          0,
+          0
+        ]
+      },
+      "lag_ms": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "write": {
+        "p50_ms": 78.56,
+        "p99_ms": 128.22
+      },
+      "write_count": 100,
+      "read": {
+        "p50_ms": 69.34,
+        "p99_ms": 130.66
+      },
+      "read_count": 100,
+      "panels": {
+        "archive": {
+          "p50_ms": 52.11,
+          "p99_ms": 73.51
+        },
+        "instance": {
+          "p50_ms": 83.99,
+          "p99_ms": 117.56
+        },
+        "range": {
+          "p50_ms": 89.53,
+          "p99_ms": 134.4
+        },
+        "single": {
+          "p50_ms": 21.38,
+          "p99_ms": 38.23
+        }
+      },
+      "request_errors": 0,
+      "after": {
+        "memory_capacity_bytes": [
+          1073741824,
+          1073741824,
+          1073741824
+        ],
+        "memory_capacity_detected": [
+          0,
+          0,
+          0
+        ],
+        "memory_percent": [
+          60,
+          60,
+          60
+        ],
+        "memory_target_bytes": [
+          268435456,
+          268435456,
+          268435456
+        ],
+        "memory_http_query_slots": [
+          1,
+          1,
+          1
+        ],
+        "memory_http_read_slots": [
+          1,
+          1,
+          1
+        ],
+        "memory_primary_write_credits_bytes": [
+          16777216,
+          16777216,
+          16777216
+        ],
+        "memory_http_write_credits_bytes": [
+          33554432,
+          33554432,
+          33554432
+        ],
+        "series_directory_entries": [
+          134350,
+          134765,
+          130885
+        ],
+        "active_series": [
+          62204,
+          59137,
+          58659
+        ],
+        "label_index_heap_bytes": [
+          2624651,
+          2625163,
+          2624139
+        ],
+        "label_cache_budget_bytes": [
+          4194304,
+          4194304,
+          4194304
+        ],
+        "label_cache_eager_charge_bytes": [
+          3081124,
+          2974662,
+          3034873
+        ],
+        "label_cache_hot_charge_bytes": [
+          254374,
+          203296,
+          226083
+        ],
+        "label_cache_demotions_total": [
+          28,
+          28,
+          27
+        ],
+        "label_cache_hits_total": [
+          980,
+          784,
+          882
+        ],
+        "label_cache_misses_total": [
+          20,
+          16,
+          18
+        ],
+        "label_cache_evictions_total": [
+          0,
+          0,
+          0
+        ],
+        "label_cache_scans_total": [
+          0,
+          0,
+          0
+        ],
+        "part_pages_cache_budget_bytes": [
+          8388608,
+          8388608,
+          8388608
+        ],
+        "part_pages_cache_bytes": [
+          53968,
+          46704,
+          40112
+        ],
+        "tablet_maintenance_pending_durable_staging_rows": [
+          87262,
+          79883,
+          80343
+        ],
+        "tablet_maintenance_failed": [
+          0,
+          0,
+          0
+        ]
+      },
+      "verified": {
+        "points": 2400000,
+        "coverage_wait_s": 0.0,
+        "pairs": 64,
+        "metrics": {
+          "memory_capacity_bytes": [
+            1073741824,
+            1073741824,
+            1073741824
+          ],
+          "memory_capacity_detected": [
+            0,
+            0,
+            0
+          ],
+          "memory_percent": [
+            60,
+            60,
+            60
+          ],
+          "memory_target_bytes": [
+            268435456,
+            268435456,
+            268435456
+          ],
+          "memory_http_query_slots": [
+            1,
+            1,
+            1
+          ],
+          "memory_http_read_slots": [
+            1,
+            1,
+            1
+          ],
+          "memory_primary_write_credits_bytes": [
+            16777216,
+            16777216,
+            16777216
+          ],
+          "memory_http_write_credits_bytes": [
+            33554432,
+            33554432,
+            33554432
+          ],
+          "series_directory_entries": [
+            134350,
+            134765,
+            130885
+          ],
+          "active_series": [
+            62204,
+            59137,
+            58659
+          ],
+          "label_index_heap_bytes": [
+            2624651,
+            2625163,
+            2624139
+          ],
+          "label_cache_budget_bytes": [
+            4194304,
+            4194304,
+            4194304
+          ],
+          "label_cache_eager_charge_bytes": [
+            3081124,
+            2974662,
+            3034873
+          ],
+          "label_cache_hot_charge_bytes": [
+            556378,
+            444696,
+            495033
+          ],
+          "label_cache_demotions_total": [
+            28,
+            28,
+            27
+          ],
+          "label_cache_hits_total": [
+            980,
+            784,
+            882
+          ],
+          "label_cache_misses_total": [
+            220,
+            176,
+            198
+          ],
+          "label_cache_evictions_total": [
+            0,
+            0,
+            0
+          ],
+          "label_cache_scans_total": [
+            0,
+            0,
+            0
+          ],
+          "part_pages_cache_budget_bytes": [
+            8388608,
+            8388608,
+            8388608
+          ],
+          "part_pages_cache_bytes": [
+            52856,
+            52648,
+            48936
+          ],
+          "tablet_maintenance_pending_durable_staging_rows": [
+            34971,
+            52065,
+            51802
+          ],
+          "tablet_maintenance_failed": [
+            0,
+            0,
+            0
+          ]
+        }
+      },
+      "peak_rss_bytes": {
+        "1": 231686144,
+        "2": 209813504,
+        "3": 239157248
+      },
+      "reopened": {
+        "points": 2400000,
+        "coverage_wait_s": 3.416,
+        "pairs": 64,
+        "metrics": {
+          "memory_capacity_bytes": [
+            1073741824,
+            1073741824,
+            1073741824
+          ],
+          "memory_capacity_detected": [
+            0,
+            0,
+            0
+          ],
+          "memory_percent": [
+            60,
+            60,
+            60
+          ],
+          "memory_target_bytes": [
+            268435456,
+            268435456,
+            268435456
+          ],
+          "memory_http_query_slots": [
+            1,
+            1,
+            1
+          ],
+          "memory_http_read_slots": [
+            1,
+            1,
+            1
+          ],
+          "memory_primary_write_credits_bytes": [
+            16777216,
+            16777216,
+            16777216
+          ],
+          "memory_http_write_credits_bytes": [
+            33554432,
+            33554432,
+            33554432
+          ],
+          "series_directory_entries": [
+            134350,
+            134765,
+            130885
+          ],
+          "active_series": [
+            62204,
+            59137,
+            58659
+          ],
+          "label_index_heap_bytes": [
+            2449094,
+            2449606,
+            2273025
+          ],
+          "label_cache_budget_bytes": [
+            4194304,
+            4194304,
+            4194304
+          ],
+          "label_cache_eager_charge_bytes": [
+            3129835,
+            3104205,
+            3141530
+          ],
+          "label_cache_hot_charge_bytes": [
+            455674,
+            425796,
+            452010
+          ],
+          "label_cache_demotions_total": [
+            29,
+            29,
+            29
+          ],
+          "label_cache_hits_total": [
+            0,
+            0,
+            0
+          ],
+          "label_cache_misses_total": [
+            300,
+            280,
+            300
+          ],
+          "label_cache_evictions_total": [
+            0,
+            0,
+            0
+          ],
+          "label_cache_scans_total": [
+            0,
+            0,
+            0
+          ],
+          "part_pages_cache_budget_bytes": [
+            8388608,
+            8388608,
+            8388608
+          ],
+          "part_pages_cache_bytes": [
+            40688,
+            47992,
+            40456
+          ],
+          "tablet_maintenance_pending_durable_staging_rows": [
+            0,
+            951,
+            1889
+          ],
+          "tablet_maintenance_failed": [
+            0,
+            0,
+            0
+          ]
+        }
+      }
+    },
+    {
+      "target_mib": 256,
+      "label_cap_mib": 0,
+      "before": {
+        "memory_capacity_bytes": [
+          1073741824,
+          1073741824,
+          1073741824
+        ],
+        "memory_capacity_detected": [
+          0,
+          0,
+          0
+        ],
+        "memory_percent": [
+          60,
+          60,
+          60
+        ],
+        "memory_target_bytes": [
+          268435456,
+          268435456,
+          268435456
+        ],
+        "memory_http_query_slots": [
+          1,
+          1,
+          1
+        ],
+        "memory_http_read_slots": [
+          1,
+          1,
+          1
+        ],
+        "memory_primary_write_credits_bytes": [
+          16777216,
+          16777216,
+          16777216
+        ],
+        "memory_http_write_credits_bytes": [
+          33554432,
+          33554432,
+          33554432
+        ],
+        "series_directory_entries": [
+          134350,
+          134765,
+          130885
+        ],
+        "active_series": [
+          62204,
+          59137,
+          58659
+        ],
+        "label_index_heap_bytes": [
+          0,
+          0,
+          0
+        ],
+        "label_cache_budget_bytes": [
+          0,
+          0,
+          0
+        ],
+        "label_cache_eager_charge_bytes": [
+          0,
+          0,
+          0
+        ],
+        "label_cache_hot_charge_bytes": [
+          0,
+          0,
+          0
+        ],
+        "label_cache_demotions_total": [
+          43,
+          43,
+          42
+        ],
+        "label_cache_hits_total": [
+          0,
+          0,
+          0
+        ],
+        "label_cache_misses_total": [
+          0,
+          0,
+          0
+        ],
+        "label_cache_evictions_total": [
+          0,
+          0,
+          0
+        ],
+        "label_cache_scans_total": [
+          0,
+          0,
+          0
+        ],
+        "part_pages_cache_budget_bytes": [
+          8388608,
+          8388608,
+          8388608
+        ],
+        "part_pages_cache_bytes": [
+          0,
+          0,
+          0
+        ],
+        "tablet_maintenance_pending_durable_staging_rows": [
+          256211,
+          257098,
+          251978
+        ],
+        "tablet_maintenance_failed": [
+          0,
+          0,
+          0
+        ]
+      },
+      "lag_ms": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "write": {
+        "p50_ms": 88.7,
+        "p99_ms": 250.38
+      },
+      "write_count": 100,
+      "read": {
+        "p50_ms": 85.28,
+        "p99_ms": 264.09
+      },
+      "read_count": 100,
+      "panels": {
+        "archive": {
+          "p50_ms": 55.43,
+          "p99_ms": 169.38
+        },
+        "instance": {
+          "p50_ms": 90.36,
+          "p99_ms": 268.05
+        },
+        "range": {
+          "p50_ms": 105.91,
+          "p99_ms": 258.14
+        },
+        "single": {
+          "p50_ms": 57.7,
+          "p99_ms": 201.21
+        }
+      },
+      "request_errors": 0,
+      "after": {
+        "memory_capacity_bytes": [
+          1073741824,
+          1073741824,
+          1073741824
+        ],
+        "memory_capacity_detected": [
+          0,
+          0,
+          0
+        ],
+        "memory_percent": [
+          60,
+          60,
+          60
+        ],
+        "memory_target_bytes": [
+          268435456,
+          268435456,
+          268435456
+        ],
+        "memory_http_query_slots": [
+          1,
+          1,
+          1
+        ],
+        "memory_http_read_slots": [
+          1,
+          1,
+          1
+        ],
+        "memory_primary_write_credits_bytes": [
+          16777216,
+          16777216,
+          16777216
+        ],
+        "memory_http_write_credits_bytes": [
+          33554432,
+          33554432,
+          33554432
+        ],
+        "series_directory_entries": [
+          134350,
+          134765,
+          130885
+        ],
+        "active_series": [
+          62204,
+          59137,
+          58659
+        ],
+        "label_index_heap_bytes": [
+          0,
+          0,
+          0
+        ],
+        "label_cache_budget_bytes": [
+          0,
+          0,
+          0
+        ],
+        "label_cache_eager_charge_bytes": [
+          0,
+          0,
+          0
+        ],
+        "label_cache_hot_charge_bytes": [
+          0,
+          0,
+          0
+        ],
+        "label_cache_demotions_total": [
+          43,
+          43,
+          42
+        ],
+        "label_cache_hits_total": [
+          0,
+          0,
+          0
+        ],
+        "label_cache_misses_total": [
+          0,
+          0,
+          0
+        ],
+        "label_cache_evictions_total": [
+          0,
+          0,
+          0
+        ],
+        "label_cache_scans_total": [
+          2200,
+          2100,
+          2100
+        ],
+        "part_pages_cache_budget_bytes": [
+          8388608,
+          8388608,
+          8388608
+        ],
+        "part_pages_cache_bytes": [
+          52360,
+          59832,
+          53448
+        ],
+        "tablet_maintenance_pending_durable_staging_rows": [
+          89709,
+          101902,
+          94162
+        ],
+        "tablet_maintenance_failed": [
+          0,
+          0,
+          0
+        ]
+      },
+      "verified": {
+        "points": 2400000,
+        "coverage_wait_s": 0.0,
+        "pairs": 64,
+        "metrics": {
+          "memory_capacity_bytes": [
+            1073741824,
+            1073741824,
+            1073741824
+          ],
+          "memory_capacity_detected": [
+            0,
+            0,
+            0
+          ],
+          "memory_percent": [
+            60,
+            60,
+            60
+          ],
+          "memory_target_bytes": [
+            268435456,
+            268435456,
+            268435456
+          ],
+          "memory_http_query_slots": [
+            1,
+            1,
+            1
+          ],
+          "memory_http_read_slots": [
+            1,
+            1,
+            1
+          ],
+          "memory_primary_write_credits_bytes": [
+            16777216,
+            16777216,
+            16777216
+          ],
+          "memory_http_write_credits_bytes": [
+            33554432,
+            33554432,
+            33554432
+          ],
+          "series_directory_entries": [
+            134350,
+            134765,
+            130885
+          ],
+          "active_series": [
+            62204,
+            59137,
+            58659
+          ],
+          "label_index_heap_bytes": [
+            0,
+            0,
+            0
+          ],
+          "label_cache_budget_bytes": [
+            0,
+            0,
+            0
+          ],
+          "label_cache_eager_charge_bytes": [
+            0,
+            0,
+            0
+          ],
+          "label_cache_hot_charge_bytes": [
+            0,
+            0,
+            0
+          ],
+          "label_cache_demotions_total": [
+            43,
+            43,
+            42
+          ],
+          "label_cache_hits_total": [
+            0,
+            0,
+            0
+          ],
+          "label_cache_misses_total": [
+            0,
+            0,
+            0
+          ],
+          "label_cache_evictions_total": [
+            0,
+            0,
+            0
+          ],
+          "label_cache_scans_total": [
+            2640,
+            2520,
+            2520
+          ],
+          "part_pages_cache_budget_bytes": [
+            8388608,
+            8388608,
+            8388608
+          ],
+          "part_pages_cache_bytes": [
+            53480,
+            53376,
+            50496
+          ],
+          "tablet_maintenance_pending_durable_staging_rows": [
+            18218,
+            21697,
+            16831
+          ],
+          "tablet_maintenance_failed": [
+            0,
+            0,
+            0
+          ]
+        }
+      },
+      "peak_rss_bytes": {
+        "1": 179077120,
+        "2": 193331200,
+        "3": 225820672
+      },
+      "reopened": {
+        "points": 2400000,
+        "coverage_wait_s": 2.874,
+        "pairs": 64,
+        "metrics": {
+          "memory_capacity_bytes": [
+            1073741824,
+            1073741824,
+            1073741824
+          ],
+          "memory_capacity_detected": [
+            0,
+            0,
+            0
+          ],
+          "memory_percent": [
+            60,
+            60,
+            60
+          ],
+          "memory_target_bytes": [
+            268435456,
+            268435456,
+            268435456
+          ],
+          "memory_http_query_slots": [
+            1,
+            1,
+            1
+          ],
+          "memory_http_read_slots": [
+            1,
+            1,
+            1
+          ],
+          "memory_primary_write_credits_bytes": [
+            16777216,
+            16777216,
+            16777216
+          ],
+          "memory_http_write_credits_bytes": [
+            33554432,
+            33554432,
+            33554432
+          ],
+          "series_directory_entries": [
+            134350,
+            134765,
+            130885
+          ],
+          "active_series": [
+            62204,
+            59137,
+            58659
+          ],
+          "label_index_heap_bytes": [
+            0,
+            0,
+            0
+          ],
+          "label_cache_budget_bytes": [
+            0,
+            0,
+            0
+          ],
+          "label_cache_eager_charge_bytes": [
+            0,
+            0,
+            0
+          ],
+          "label_cache_hot_charge_bytes": [
+            0,
+            0,
+            0
+          ],
+          "label_cache_demotions_total": [
+            43,
+            43,
+            42
+          ],
+          "label_cache_hits_total": [
+            0,
+            0,
+            0
+          ],
+          "label_cache_misses_total": [
+            0,
+            0,
+            0
+          ],
+          "label_cache_evictions_total": [
+            0,
+            0,
+            0
+          ],
+          "label_cache_scans_total": [
+            440,
+            420,
+            420
+          ],
+          "part_pages_cache_budget_bytes": [
+            8388608,
+            8388608,
+            8388608
+          ],
+          "part_pages_cache_bytes": [
+            51008,
+            44432,
+            43984
+          ],
+          "tablet_maintenance_pending_durable_staging_rows": [
+            0,
+            0,
+            0
+          ],
+          "tablet_maintenance_failed": [
+            0,
+            0,
+            0
+          ]
+        }
+      }
+    }
+  ]
+}

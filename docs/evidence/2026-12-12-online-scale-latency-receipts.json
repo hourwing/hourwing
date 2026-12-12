@@ -1,0 +1,3068 @@
+{
+  "date": "2026-12-12",
+  "base_commit": "cab6825",
+  "profile": "optimized cargo test, two threads per storage process",
+  "deployment": "one Apple silicon host, 48 GiB, loopback mTLS, real disk sync",
+  "voters": [1, 2, 3],
+  "replication_factor": 2,
+  "route_key_shared_k": 32,
+  "warmup_waves": 2,
+  "steady_waves_per_size": 5,
+  "percentile": "nearest rank over pooled request latencies, milliseconds from schedule",
+  "summary": [
+    {
+      "step_s": 15,
+      "variant": "before",
+      "runs": 2,
+      "points": 12000000,
+      "joins": {
+        "n": 16,
+        "late": 2,
+        "maxLag": 616.34,
+        "w": {
+          "count": 160,
+          "p50": 133.77,
+          "p95": 1087.91,
+          "p99": 2058.75,
+          "max": 2558.42,
+          "over500": 26
+        },
+        "r": {
+          "count": 160,
+          "p50": 97.52,
+          "p95": 1171.58,
+          "p99": 2058.39,
+          "max": 2531.41,
+          "over500": 21
+        }
+      },
+      "phases": [
+        {
+          "node": 4,
+          "join": [10.11, 9.26],
+          "n": 5,
+          "late": 0,
+          "maxLag": 0,
+          "w": {
+            "count": 50,
+            "p50": 105.96,
+            "p95": 733.49,
+            "p99": 1392.69,
+            "max": 1392.69,
+            "over500": 5
+          },
+          "r": {
+            "count": 50,
+            "p50": 89.52,
+            "p95": 647.58,
+            "p99": 1523.4,
+            "max": 1523.4,
+            "over500": 4
+          }
+        },
+        {
+          "node": 5,
+          "join": [10.071, 11.219],
+          "n": 6,
+          "late": 1,
+          "maxLag": 559.52,
+          "w": {
+            "count": 60,
+            "p50": 139.76,
+            "p95": 1293.13,
+            "p99": 2558.42,
+            "max": 2558.42,
+            "over500": 11
+          },
+          "r": {
+            "count": 60,
+            "p50": 101.08,
+            "p95": 1512.2,
+            "p99": 2531.41,
+            "max": 2531.41,
+            "over500": 9
+          }
+        },
+        {
+          "node": 6,
+          "join": [9.977, 11.123],
+          "n": 5,
+          "late": 1,
+          "maxLag": 616.34,
+          "w": {
+            "count": 50,
+            "p50": 147.86,
+            "p95": 1457.49,
+            "p99": 1941.92,
+            "max": 1941.92,
+            "over500": 10
+          },
+          "r": {
+            "count": 50,
+            "p50": 102.12,
+            "p95": 1324.12,
+            "p99": 1694.54,
+            "max": 1694.54,
+            "over500": 8
+          }
+        }
+      ],
+      "stable": {
+        "n": 40,
+        "late": 0,
+        "maxLag": 0,
+        "w": {
+          "count": 400,
+          "p50": 102.42,
+          "p95": 153.62,
+          "p99": 196.71,
+          "max": 221.02,
+          "over500": 0
+        },
+        "r": {
+          "count": 400,
+          "p50": 86.31,
+          "p95": 120.25,
+          "p99": 129.3,
+          "max": 130.75,
+          "over500": 0
+        }
+      },
+      "total": {
+        "n": 56,
+        "late": 2,
+        "maxLag": 616.34,
+        "w": {
+          "count": 560,
+          "p50": 106.11,
+          "p95": 439.42,
+          "p99": 1457.49,
+          "max": 2558.42,
+          "over500": 26
+        },
+        "r": {
+          "count": 560,
+          "p50": 89.6,
+          "p95": 286.92,
+          "p99": 1512.2,
+          "max": 2531.41,
+          "over500": 21
+        }
+      }
+    },
+    {
+      "step_s": 15,
+      "variant": "after",
+      "runs": 2,
+      "points": 11200000,
+      "joins": {
+        "n": 12,
+        "late": 0,
+        "maxLag": 0,
+        "w": {
+          "count": 120,
+          "p50": 99.35,
+          "p95": 248.26,
+          "p99": 378.92,
+          "max": 667.69,
+          "over500": 1
+        },
+        "r": {
+          "count": 120,
+          "p50": 87.73,
+          "p95": 180.69,
+          "p99": 469.46,
+          "max": 717.06,
+          "over500": 1
+        }
+      },
+      "phases": [
+        {
+          "node": 4,
+          "join": [5.905, 6.381],
+          "n": 4,
+          "late": 0,
+          "maxLag": 0,
+          "w": {
+            "count": 40,
+            "p50": 92.64,
+            "p95": 248.26,
+            "p99": 277.07,
+            "max": 277.07,
+            "over500": 0
+          },
+          "r": {
+            "count": 40,
+            "p50": 79.21,
+            "p95": 133.72,
+            "p99": 309.85,
+            "max": 309.85,
+            "over500": 0
+          }
+        },
+        {
+          "node": 5,
+          "join": [7.099, 7.07],
+          "n": 4,
+          "late": 0,
+          "maxLag": 0,
+          "w": {
+            "count": 40,
+            "p50": 97.76,
+            "p95": 272.14,
+            "p99": 378.92,
+            "max": 378.92,
+            "over500": 0
+          },
+          "r": {
+            "count": 40,
+            "p50": 94.49,
+            "p95": 217.1,
+            "p99": 717.06,
+            "max": 717.06,
+            "over500": 1
+          }
+        },
+        {
+          "node": 6,
+          "join": [7.752, 7.323],
+          "n": 4,
+          "late": 0,
+          "maxLag": 0,
+          "w": {
+            "count": 40,
+            "p50": 108.05,
+            "p95": 208.87,
+            "p99": 667.69,
+            "max": 667.69,
+            "over500": 1
+          },
+          "r": {
+            "count": 40,
+            "p50": 94.04,
+            "p95": 124.71,
+            "p99": 469.46,
+            "max": 469.46,
+            "over500": 0
+          }
+        }
+      ],
+      "stable": {
+        "n": 40,
+        "late": 0,
+        "maxLag": 0,
+        "w": {
+          "count": 400,
+          "p50": 103.06,
+          "p95": 167.53,
+          "p99": 204.39,
+          "max": 308.79,
+          "over500": 0
+        },
+        "r": {
+          "count": 400,
+          "p50": 84.15,
+          "p95": 115.53,
+          "p99": 125.48,
+          "max": 163.76,
+          "over500": 0
+        }
+      },
+      "total": {
+        "n": 52,
+        "late": 0,
+        "maxLag": 0,
+        "w": {
+          "count": 520,
+          "p50": 101.64,
+          "p95": 185.72,
+          "p99": 272.14,
+          "max": 667.69,
+          "over500": 1
+        },
+        "r": {
+          "count": 520,
+          "p50": 85,
+          "p95": 117.14,
+          "p99": 217.1,
+          "max": 717.06,
+          "over500": 1
+        }
+      }
+    },
+    {
+      "step_s": 5,
+      "variant": "before",
+      "runs": 1,
+      "points": 6200000,
+      "joins": {
+        "n": 9,
+        "late": 2,
+        "maxLag": 743.83,
+        "w": {
+          "count": 90,
+          "p50": 118.71,
+          "p95": 1309.8,
+          "p99": 1727.42,
+          "max": 1727.42,
+          "over500": 12
+        },
+        "r": {
+          "count": 90,
+          "p50": 97.32,
+          "p95": 981.74,
+          "p99": 1493.25,
+          "max": 1493.25,
+          "over500": 10
+        }
+      },
+      "phases": [
+        {
+          "node": 4,
+          "join": [10.021],
+          "n": 3,
+          "late": 0,
+          "maxLag": 0,
+          "w": {
+            "count": 30,
+            "p50": 96.46,
+            "p95": 1005.55,
+            "p99": 1505.57,
+            "max": 1505.57,
+            "over500": 2
+          },
+          "r": {
+            "count": 30,
+            "p50": 86.92,
+            "p95": 778.98,
+            "p99": 1278.86,
+            "max": 1278.86,
+            "over500": 2
+          }
+        },
+        {
+          "node": 5,
+          "join": [10.912],
+          "n": 3,
+          "late": 1,
+          "maxLag": 309.89,
+          "w": {
+            "count": 30,
+            "p50": 123.71,
+            "p95": 1327.2,
+            "p99": 1727.42,
+            "max": 1727.42,
+            "over500": 5
+          },
+          "r": {
+            "count": 30,
+            "p50": 97.88,
+            "p95": 981.74,
+            "p99": 1482.2,
+            "max": 1482.2,
+            "over500": 4
+          }
+        },
+        {
+          "node": 6,
+          "join": [11.273],
+          "n": 3,
+          "late": 1,
+          "maxLag": 743.83,
+          "w": {
+            "count": 30,
+            "p50": 137.08,
+            "p95": 1243.8,
+            "p99": 1610.37,
+            "max": 1610.37,
+            "over500": 5
+          },
+          "r": {
+            "count": 30,
+            "p50": 114.17,
+            "p95": 1110.46,
+            "p99": 1493.25,
+            "max": 1493.25,
+            "over500": 4
+          }
+        }
+      ],
+      "stable": {
+        "n": 20,
+        "late": 0,
+        "maxLag": 0,
+        "w": {
+          "count": 200,
+          "p50": 103.2,
+          "p95": 170.93,
+          "p99": 215.63,
+          "max": 292.36,
+          "over500": 0
+        },
+        "r": {
+          "count": 200,
+          "p50": 86.56,
+          "p95": 122.06,
+          "p99": 132.99,
+          "max": 142.19,
+          "over500": 0
+        }
+      },
+      "total": {
+        "n": 29,
+        "late": 2,
+        "maxLag": 743.83,
+        "w": {
+          "count": 290,
+          "p50": 105.1,
+          "p95": 402.87,
+          "p99": 1505.57,
+          "max": 1727.42,
+          "over500": 12
+        },
+        "r": {
+          "count": 290,
+          "p50": 92.69,
+          "p95": 392.25,
+          "p99": 1278.86,
+          "max": 1493.25,
+          "over500": 10
+        }
+      }
+    },
+    {
+      "step_s": 5,
+      "variant": "after",
+      "runs": 1,
+      "points": 5600000,
+      "joins": {
+        "n": 6,
+        "late": 0,
+        "maxLag": 0,
+        "w": {
+          "count": 60,
+          "p50": 97.21,
+          "p95": 278.36,
+          "p99": 450.99,
+          "max": 450.99,
+          "over500": 0
+        },
+        "r": {
+          "count": 60,
+          "p50": 87.78,
+          "p95": 194.91,
+          "p99": 840.97,
+          "max": 840.97,
+          "over500": 1
+        }
+      },
+      "phases": [
+        {
+          "node": 4,
+          "join": [6.345],
+          "n": 2,
+          "late": 0,
+          "maxLag": 0,
+          "w": {
+            "count": 20,
+            "p50": 88.61,
+            "p95": 363.34,
+            "p99": 450.99,
+            "max": 450.99,
+            "over500": 0
+          },
+          "r": {
+            "count": 20,
+            "p50": 79.36,
+            "p95": 334.97,
+            "p99": 840.97,
+            "max": 840.97,
+            "over500": 1
+          }
+        },
+        {
+          "node": 5,
+          "join": [6.529],
+          "n": 2,
+          "late": 0,
+          "maxLag": 0,
+          "w": {
+            "count": 20,
+            "p50": 100.01,
+            "p95": 182.08,
+            "p99": 372.71,
+            "max": 372.71,
+            "over500": 0
+          },
+          "r": {
+            "count": 20,
+            "p50": 88.41,
+            "p95": 118.9,
+            "p99": 174.6,
+            "max": 174.6,
+            "over500": 0
+          }
+        },
+        {
+          "node": 6,
+          "join": [7.091],
+          "n": 2,
+          "late": 0,
+          "maxLag": 0,
+          "w": {
+            "count": 20,
+            "p50": 97.21,
+            "p95": 209.45,
+            "p99": 278.36,
+            "max": 278.36,
+            "over500": 0
+          },
+          "r": {
+            "count": 20,
+            "p50": 97.18,
+            "p95": 194.91,
+            "p99": 205.53,
+            "max": 205.53,
+            "over500": 0
+          }
+        }
+      ],
+      "stable": {
+        "n": 20,
+        "late": 0,
+        "maxLag": 0,
+        "w": {
+          "count": 200,
+          "p50": 101.76,
+          "p95": 168.35,
+          "p99": 196.88,
+          "max": 200.52,
+          "over500": 0
+        },
+        "r": {
+          "count": 200,
+          "p50": 84.77,
+          "p95": 118.42,
+          "p99": 123.2,
+          "max": 124.29,
+          "over500": 0
+        }
+      },
+      "total": {
+        "n": 26,
+        "late": 0,
+        "maxLag": 0,
+        "w": {
+          "count": 260,
+          "p50": 100.01,
+          "p95": 182.08,
+          "p99": 363.34,
+          "max": 450.99,
+          "over500": 0
+        },
+        "r": {
+          "count": 260,
+          "p50": 85.26,
+          "p95": 120.24,
+          "p99": 205.53,
+          "max": 840.97,
+          "over500": 1
+        }
+      }
+    }
+  ],
+  "runs": [
+    {
+      "variant": "before",
+      "sha256": "144282ad442377547ef29006eb1dd400df818bae8435cf882c2e8142164f0dfc",
+      "series": 200000,
+      "step_s": 15,
+      "period_s": 5,
+      "batch": 20000,
+      "tablets": 64,
+      "during_joins": {
+        "read": {
+          "p50_ms": 97.52,
+          "p99_ms": 1694.54
+        },
+        "write": {
+          "p50_ms": 119.68,
+          "p99_ms": 1941.92
+        }
+      },
+      "offered_samples_s": 40000,
+      "qps": 2,
+      "stages": [
+        {
+          "nodes": 3,
+          "join_s": null,
+          "duration_s": 25.006,
+          "first_wave": 2,
+          "waves": 5,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 50,
+          "write": {
+            "p50_ms": 81.34,
+            "p99_ms": 114.55
+          },
+          "acked_samples_s": 39990,
+          "queries": 50,
+          "read": {
+            "p50_ms": 70.59,
+            "p99_ms": 112.95
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 37.94,
+              "p99_ms": 50.75
+            },
+            "instance": {
+              "p50_ms": 81.59,
+              "p99_ms": 108.33
+            },
+            "range": {
+              "p50_ms": 87.9,
+              "p99_ms": 112.95
+            }
+          },
+          "active_series": [69115, 65650, 65235],
+          "primaries": [22, 21, 21],
+          "secondaries": [21, 22, 21],
+          "max_imbalance_pct": 3.67,
+          "telemetry": {
+            "hourwing_active_series": [69115, 65650, 65235],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0],
+            "hourwing_label_index_series": [134350, 134765, 130885],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [841191, 871816, 824579],
+            "hourwing_primary_write_replica_calls_total": [58, 59, 59],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [99259, 71539, 91616],
+            "hourwing_tablet_maintenance_closed_wal_segments": [5, 5, 6],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0],
+            "hourwing_storage_rate_queries_total": [10, 11, 12],
+            "hourwing_tablet_maintenance_steps_total": [22, 23, 23],
+            "hourwing_tablet_maintenance_busy_steps_total": [0, 0, 0]
+          },
+          "lag_ms": [0, 0, 0, 0, 0],
+          "write_ms": [68.5, 87.76, 82.05, 114.45, 69.01, 84.83, 84.8, 77.59, 67.41, 81.58, 96.96, 81.43, 76.78, 77.19, 73.57, 82.69, 61.81, 80.28, 74.07, 79.61, 87.6, 100.25, 102.95, 82.92, 92.81, 93.72, 79.2, 73.78, 78.06, 81.34, 85.27, 71.38, 78.22, 63.35, 76.77, 90.44, 71.6, 67.4, 114.55, 82.73, 77.8, 61.28, 82.5, 101.93, 77.8, 94.28, 87.12, 78.37, 94.19, 88.46],
+          "read_ms": [21.58, 81.59, 75.64, 49.11, 57.95, 69.55, 48.5, 77.2, 56.61, 40.35, 78.27, 83.4, 34.83, 70.3, 70.59, 37.94, 67.17, 67.59, 37.59, 67.31, 75.67, 38.66, 92.11, 95.02, 45.56, 88.78, 87.9, 34.76, 77.92, 93.4, 33.76, 83.86, 88.04, 37.25, 92.47, 92.22, 36.36, 77.63, 94.71, 37.86, 97.79, 91.31, 44.69, 94.79, 100.46, 50.75, 87.77, 112.95, 46.05, 108.33]
+        },
+        {
+          "nodes": 4,
+          "join_s": 10.11,
+          "duration_s": 15.013,
+          "first_wave": 7,
+          "waves": 3,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 30,
+          "write": {
+            "p50_ms": 97.45,
+            "p99_ms": 1392.69
+          },
+          "acked_samples_s": 39964,
+          "queries": 30,
+          "read": {
+            "p50_ms": 90.26,
+            "p99_ms": 1523.4
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 18.19,
+              "p99_ms": 647.58
+            },
+            "instance": {
+              "p50_ms": 91.14,
+              "p99_ms": 402.03
+            },
+            "range": {
+              "p50_ms": 97.49,
+              "p99_ms": 1523.4
+            }
+          },
+          "active_series": [50001, 50018, 49988, 49993],
+          "primaries": [16, 16, 16, 16],
+          "secondaries": [16, 16, 16, 16],
+          "max_imbalance_pct": 0.04,
+          "telemetry": {
+            "hourwing_active_series": [50001, 50018, 49988, 49993],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0],
+            "hourwing_label_index_series": [100261, 100073, 99462, 100204],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [1153936, 1179177, 1144850, 210257],
+            "hourwing_primary_write_replica_calls_total": [115, 117, 116, 36],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [56909, 44949, 42409, 60031],
+            "hourwing_tablet_maintenance_closed_wal_segments": [3, 3, 3, 5],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [16, 18, 19, 0],
+            "hourwing_tablet_maintenance_steps_total": [34, 35, 35, 9],
+            "hourwing_tablet_maintenance_busy_steps_total": [1, 1, 0, 0]
+          },
+          "lag_ms": [0, 0, 0],
+          "write_ms": [74.02, 193.08, 85.33, 665.21, 141.12, 69.06, 73.05, 255.95, 82.92, 143.83, 85.73, 89.42, 234.1, 85.71, 111.52, 77.9, 97.31, 1392.69, 733.49, 401.94, 148.11, 97.45, 105.96, 100.8, 85.78, 110.57, 85.63, 79.13, 86.96, 107.04],
+          "read_ms": [35.84, 249.12, 123.4, 447.77, 97.52, 89.52, 14.57, 90.26, 86.98, 15.4, 82.1, 95.22, 24.52, 87.13, 85.38, 8.92, 110.21, 1523.4, 647.58, 402.03, 143.45, 15.67, 91.14, 99.03, 18.75, 95.23, 97.49, 18.19, 85.53, 103.67]
+        },
+        {
+          "nodes": 4,
+          "join_s": null,
+          "duration_s": 25.009,
+          "first_wave": 10,
+          "waves": 5,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 50,
+          "write": {
+            "p50_ms": 100.03,
+            "p99_ms": 180.01
+          },
+          "acked_samples_s": 39986,
+          "queries": 50,
+          "read": {
+            "p50_ms": 93.97,
+            "p99_ms": 130.46
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 19.62,
+              "p99_ms": 39.7
+            },
+            "instance": {
+              "p50_ms": 97.83,
+              "p99_ms": 130.46
+            },
+            "range": {
+              "p50_ms": 106.14,
+              "p99_ms": 125.99
+            }
+          },
+          "active_series": [50001, 50018, 49988, 49993],
+          "primaries": [16, 16, 16, 16],
+          "secondaries": [16, 16, 16, 16],
+          "max_imbalance_pct": 0.04,
+          "telemetry": {
+            "hourwing_active_series": [50001, 50018, 49988, 49993],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0],
+            "hourwing_label_index_series": [100261, 100073, 99462, 100204],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [1662058, 1672153, 1639673, 718769],
+            "hourwing_primary_write_replica_calls_total": [215, 217, 216, 186],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [50092, 52338, 44896, 52539],
+            "hourwing_tablet_maintenance_closed_wal_segments": [3, 3, 3, 2],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [16, 35, 35, 0],
+            "hourwing_tablet_maintenance_steps_total": [54, 54, 55, 29],
+            "hourwing_tablet_maintenance_busy_steps_total": [1, 1, 0, 0]
+          },
+          "lag_ms": [0, 0, 0, 0, 0],
+          "write_ms": [94.54, 104.88, 94.59, 99.65, 92.6, 115.86, 88.34, 85.31, 96.35, 84.64, 106.97, 97.77, 90.26, 107.46, 82.22, 82.92, 106.69, 78.16, 89.45, 116.61, 101.43, 105.92, 117.14, 106.14, 105.95, 97.83, 97.88, 125.8, 101.57, 102.24, 154.9, 128.77, 106.75, 127.87, 86.9, 100.08, 106.95, 93.02, 98.8, 100.03, 81.88, 90.59, 86.22, 118.93, 116.52, 101.13, 180.01, 98.69, 84.13, 120.67],
+          "read_ms": [12.19, 99.25, 104.32, 23.26, 95.38, 111.72, 13.77, 94.28, 95.14, 17.49, 89.25, 93.97, 19.01, 130.46, 89.05, 19.36, 75.66, 90.28, 20.3, 86.63, 106.14, 28.1, 96.91, 113.52, 19.62, 79.39, 115.52, 22.77, 98.9, 112.8, 17.88, 101.59, 116.31, 39.7, 91.53, 101.39, 14.83, 102.73, 102.17, 15.51, 97.83, 118.14, 20.07, 107.23, 125.99, 32.16, 105.86, 120.63, 19.62, 107.09]
+        },
+        {
+          "nodes": 5,
+          "join_s": 10.071,
+          "duration_s": 15.01,
+          "first_wave": 15,
+          "waves": 3,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 30,
+          "write": {
+            "p50_ms": 139.76,
+            "p99_ms": 1293.13
+          },
+          "acked_samples_s": 39973,
+          "queries": 30,
+          "read": {
+            "p50_ms": 101.08,
+            "p99_ms": 1512.2
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 17.54,
+              "p99_ms": 529.88
+            },
+            "instance": {
+              "p50_ms": 104.5,
+              "p99_ms": 1512.2
+            },
+            "range": {
+              "p50_ms": 106.02,
+              "p99_ms": 1162.97
+            }
+          },
+          "active_series": [40366, 40398, 40422, 40406, 38408],
+          "primaries": [13, 13, 13, 13, 12],
+          "secondaries": [13, 13, 13, 13, 12],
+          "max_imbalance_pct": 3.98,
+          "telemetry": {
+            "hourwing_active_series": [40366, 40398, 40422, 40406, 38408],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0, 0],
+            "hourwing_label_index_series": [81129, 81213, 80703, 81192, 75763],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [1899774, 1913535, 1872099, 960120, 166552],
+            "hourwing_primary_write_replica_calls_total": [302, 304, 303, 303, 52],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [44548, 44832, 44752, 44227, 38060],
+            "hourwing_tablet_maintenance_closed_wal_segments": [4, 4, 3, 4, 2],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [16, 45, 45, 0, 0],
+            "hourwing_tablet_maintenance_steps_total": [64, 64, 65, 39, 7],
+            "hourwing_tablet_maintenance_busy_steps_total": [1, 1, 0, 0, 0]
+          },
+          "lag_ms": [0, 0, 0],
+          "write_ms": [92.21, 354.56, 94.27, 966.34, 515.18, 210.3, 79.44, 324.19, 131.67, 125.81, 249.48, 123.81, 105.69, 247.39, 105.43, 119.68, 1293.13, 1012.29, 512.22, 219.63, 151.35, 114.61, 152.47, 114.28, 93.19, 159.48, 90.65, 180.84, 139.76, 91.72],
+          "read_ms": [17.54, 246.7, 113.55, 529.88, 106.8, 99.89, 8.19, 82.21, 101.08, 10.37, 96.18, 106.02, 14.73, 116.09, 127.3, 22.64, 1512.2, 1162.97, 512.01, 154.85, 157.62, 25.88, 89.87, 120.66, 22.76, 104.5, 101.07, 17.44, 89.6, 104.07]
+        },
+        {
+          "nodes": 5,
+          "join_s": null,
+          "duration_s": 25.001,
+          "first_wave": 18,
+          "waves": 5,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 50,
+          "write": {
+            "p50_ms": 108.06,
+            "p99_ms": 156.88
+          },
+          "acked_samples_s": 39999,
+          "queries": 50,
+          "read": {
+            "p50_ms": 91.32,
+            "p99_ms": 130.75
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 20.7,
+              "p99_ms": 26.76
+            },
+            "instance": {
+              "p50_ms": 93.53,
+              "p99_ms": 129.3
+            },
+            "range": {
+              "p50_ms": 111.65,
+              "p99_ms": 130.75
+            }
+          },
+          "active_series": [40366, 40398, 40422, 40406, 38408],
+          "primaries": [13, 13, 13, 13, 12],
+          "secondaries": [13, 13, 13, 13, 12],
+          "max_imbalance_pct": 3.98,
+          "telemetry": {
+            "hourwing_active_series": [40366, 40398, 40422, 40406, 38408],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0, 0],
+            "hourwing_label_index_series": [81129, 81213, 80703, 81192, 75763],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [2313840, 2328214, 2284256, 1374236, 553229],
+            "hourwing_primary_write_replica_calls_total": [452, 454, 453, 503, 252],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [36127, 36218, 36110, 36071, 30198],
+            "hourwing_tablet_maintenance_closed_wal_segments": [0, 0, 2, 4, 3],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [23, 52, 52, 6, 6],
+            "hourwing_tablet_maintenance_steps_total": [81, 81, 82, 57, 26],
+            "hourwing_tablet_maintenance_busy_steps_total": [1, 1, 0, 0, 0]
+          },
+          "lag_ms": [0, 0, 0, 0, 0],
+          "write_ms": [88, 143.75, 131, 101.41, 130.7, 120.55, 106.54, 140.53, 81.81, 107.04, 124.72, 93.82, 103.74, 129.34, 106.18, 107.89, 146.41, 86.55, 105.62, 126.99, 101.27, 81.73, 105.83, 119.57, 108.06, 91.62, 88.24, 99.73, 136.85, 112.76, 110.66, 128.83, 109, 102.95, 120.05, 123.97, 119.48, 153.23, 109.17, 87.93, 156.88, 96.42, 102.92, 150.37, 96.06, 104.92, 148.49, 108.69, 105.66, 138.5],
+          "read_ms": [6.4, 99.8, 125.65, 21, 87.34, 116.19, 22.59, 78.86, 96.31, 20.7, 83.91, 110.18, 17.88, 84.72, 110.16, 26.76, 91.32, 105.61, 19.01, 101.55, 111.65, 17.3, 99.47, 106.53, 22.13, 93.53, 102.78, 21.34, 127.87, 121.13, 17.41, 129.3, 129.68, 21.18, 100.8, 117.2, 26.63, 105.95, 117.63, 17.11, 83.29, 111.56, 20.75, 85.88, 118.8, 18.75, 90.6, 130.75, 17.19, 120.54]
+        },
+        {
+          "nodes": 6,
+          "join_s": 9.977,
+          "duration_s": 10.009,
+          "first_wave": 23,
+          "waves": 2,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 20,
+          "write": {
+            "p50_ms": 133.77,
+            "p99_ms": 1941.92
+          },
+          "acked_samples_s": 39963,
+          "queries": 20,
+          "read": {
+            "p50_ms": 111.59,
+            "p99_ms": 1694.54
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 17.81,
+              "p99_ms": 1694.54
+            },
+            "instance": {
+              "p50_ms": 101.22,
+              "p99_ms": 1467.35
+            },
+            "range": {
+              "p50_ms": 122.36,
+              "p99_ms": 999.27
+            }
+          },
+          "active_series": [34080, 34046, 31288, 34047, 35156, 31383],
+          "primaries": [11, 11, 10, 11, 11, 10],
+          "secondaries": [9, 11, 12, 11, 11, 10],
+          "max_imbalance_pct": 6.14,
+          "telemetry": {
+            "hourwing_active_series": [34080, 34046, 31288, 34047, 35156, 31383],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0, 0, 0],
+            "hourwing_label_index_series": [62384, 68510, 68203, 68662, 69455, 62786],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [2438402, 2450830, 2415530, 1499549, 673419, 70364],
+            "hourwing_primary_write_replica_calls_total": [524, 526, 525, 591, 343, 21],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [29591, 42303, 32469, 40858, 43791, 30023],
+            "hourwing_tablet_maintenance_closed_wal_segments": [2, 2, 3, 2, 3, 1],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [26, 55, 55, 8, 8, 0],
+            "hourwing_tablet_maintenance_steps_total": [87, 87, 88, 63, 32, 6],
+            "hourwing_tablet_maintenance_busy_steps_total": [1, 1, 0, 0, 0, 0]
+          },
+          "lag_ms": [0, 0],
+          "write_ms": [105.58, 191.39, 150.79, 133.77, 589.68, 507.87, 92.8, 80.25, 364, 101.02, 93.74, 118.75, 111.82, 95.62, 408.81, 1941.92, 1457.49, 942.29, 441.52, 106.72],
+          "read_ms": [17.81, 231.47, 122.36, 20.01, 584.64, 156.21, 14.68, 88.42, 111.59, 15.56, 94.91, 122.28, 14.87, 101.22, 485.47, 1694.54, 1467.35, 999.27, 356.89, 77.86]
+        },
+        {
+          "nodes": 6,
+          "join_s": null,
+          "duration_s": 25.006,
+          "first_wave": 25,
+          "waves": 5,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 50,
+          "write": {
+            "p50_ms": 116.2,
+            "p99_ms": 221.02
+          },
+          "acked_samples_s": 39990,
+          "queries": 50,
+          "read": {
+            "p50_ms": 93.61,
+            "p99_ms": 130.47
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 22.27,
+              "p99_ms": 27.95
+            },
+            "instance": {
+              "p50_ms": 94.48,
+              "p99_ms": 106.42
+            },
+            "range": {
+              "p50_ms": 103.28,
+              "p99_ms": 130.47
+            }
+          },
+          "active_series": [34080, 34046, 31288, 34047, 35156, 31383],
+          "primaries": [11, 11, 10, 11, 11, 10],
+          "secondaries": [9, 11, 12, 11, 11, 10],
+          "max_imbalance_pct": 6.14,
+          "telemetry": {
+            "hourwing_active_series": [34080, 34046, 31288, 34047, 35156, 31383],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0, 0, 0],
+            "hourwing_label_index_series": [62384, 68510, 68203, 68662, 69455, 62786],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [2758555, 2792067, 2745564, 1840104, 1020272, 377828],
+            "hourwing_primary_write_replica_calls_total": [724, 726, 725, 791, 593, 271],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [21358, 43616, 43450, 43613, 44213, 36489],
+            "hourwing_tablet_maintenance_closed_wal_segments": [1, 4, 4, 3, 3, 3],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [31, 61, 61, 13, 13, 6],
+            "hourwing_tablet_maintenance_steps_total": [104, 103, 104, 80, 49, 23],
+            "hourwing_tablet_maintenance_busy_steps_total": [1, 1, 0, 0, 0, 1]
+          },
+          "lag_ms": [0, 0, 0, 0, 0],
+          "write_ms": [96.78, 221.02, 158.33, 108.48, 142, 106.15, 123.79, 142.31, 159.64, 105.6, 110.91, 132.04, 103.34, 156.47, 181.29, 128.1, 116.2, 114.56, 102.42, 129.87, 108.83, 103.28, 165.28, 145.99, 100.42, 164.33, 169.41, 91.54, 119.64, 138.44, 106.38, 130.53, 122.57, 105.48, 160.98, 96.74, 81.44, 160.4, 101.42, 101.9, 208.09, 145.71, 108.7, 196.71, 134.44, 100.27, 101.52, 109.8, 114.04, 100.21],
+          "read_ms": [8.32, 93.03, 96.65, 25.4, 98.66, 88.59, 23.57, 83.2, 100.73, 19.18, 84.64, 103.28, 14.71, 93.61, 118.24, 23.65, 106.42, 113.52, 22.7, 96.47, 110.63, 20.27, 97.77, 120.41, 13.54, 105.71, 130.47, 22.65, 105.26, 105.43, 27.95, 91.78, 99.35, 16.53, 84.04, 99.3, 16.7, 101.79, 116.56, 23.71, 94.43, 106.33, 22.27, 97.65, 100.9, 22.34, 78.28, 99.7, 19.68, 94.48]
+        }
+      ],
+      "acknowledged_points": 6000000,
+      "verified_points": 6000000,
+      "query_errors": 0,
+      "write_errors": 0,
+      "within_deadlines": true
+    },
+    {
+      "variant": "before",
+      "sha256": "144282ad442377547ef29006eb1dd400df818bae8435cf882c2e8142164f0dfc",
+      "series": 200000,
+      "step_s": 15,
+      "period_s": 5,
+      "batch": 20000,
+      "tablets": 64,
+      "during_joins": {
+        "read": {
+          "p50_ms": 96.56,
+          "p99_ms": 2531.41
+        },
+        "write": {
+          "p50_ms": 146.19,
+          "p99_ms": 2558.42
+        }
+      },
+      "offered_samples_s": 40000,
+      "qps": 2,
+      "stages": [
+        {
+          "nodes": 3,
+          "join_s": null,
+          "duration_s": 25.009,
+          "first_wave": 2,
+          "waves": 5,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 50,
+          "write": {
+            "p50_ms": 80.89,
+            "p99_ms": 118.46
+          },
+          "acked_samples_s": 39986,
+          "queries": 50,
+          "read": {
+            "p50_ms": 71.12,
+            "p99_ms": 121.98
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 40.92,
+              "p99_ms": 56.62
+            },
+            "instance": {
+              "p50_ms": 81.25,
+              "p99_ms": 107.36
+            },
+            "range": {
+              "p50_ms": 85.7,
+              "p99_ms": 121.98
+            }
+          },
+          "active_series": [69115, 65650, 65235],
+          "primaries": [22, 21, 21],
+          "secondaries": [21, 22, 21],
+          "max_imbalance_pct": 3.67,
+          "telemetry": {
+            "hourwing_active_series": [69115, 65650, 65235],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0],
+            "hourwing_label_index_series": [134350, 134765, 130885],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [845074, 846390, 848994],
+            "hourwing_primary_write_replica_calls_total": [58, 58, 58],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [95376, 96965, 67201],
+            "hourwing_tablet_maintenance_closed_wal_segments": [4, 6, 5],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0],
+            "hourwing_storage_rate_queries_total": [10, 11, 12],
+            "hourwing_tablet_maintenance_steps_total": [23, 23, 23],
+            "hourwing_tablet_maintenance_busy_steps_total": [0, 1, 0]
+          },
+          "lag_ms": [0, 0, 0, 0, 0],
+          "write_ms": [59.88, 89.31, 61.86, 60.45, 80.89, 73.22, 73.13, 68.16, 81.4, 80.53, 81.99, 83.21, 118.46, 69.43, 81.64, 80.16, 71.68, 77.51, 88.48, 85.58, 79.85, 81.97, 98.75, 78.76, 71.78, 90.28, 63.9, 89.06, 80.48, 78.14, 67.85, 85.73, 115.89, 114.72, 85.09, 90.88, 71.55, 70.72, 97.61, 90.75, 101.5, 108.71, 83.05, 83.06, 80.68, 90.47, 71.6, 67.28, 104.86, 69.35],
+          "read_ms": [18.86, 80.53, 52.1, 25.23, 77.27, 63.43, 28.48, 62.55, 60.24, 54.8, 70.6, 85.7, 40.92, 68.88, 77.01, 31.1, 71.12, 65.11, 48.56, 81.05, 97.73, 41.12, 78.69, 82.09, 39.14, 81.25, 78.27, 42.25, 85.65, 89.09, 31.84, 89.33, 106.27, 56.62, 95.73, 100.74, 39.04, 84.57, 90.3, 46.57, 107.36, 121.98, 48.09, 98.43, 99.13, 52.25, 91.92, 103.84, 36.43, 91.42]
+        },
+        {
+          "nodes": 4,
+          "join_s": 9.26,
+          "duration_s": 10,
+          "first_wave": 7,
+          "waves": 2,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 20,
+          "write": {
+            "p50_ms": 114.34,
+            "p99_ms": 1087.91
+          },
+          "acked_samples_s": 39999,
+          "queries": 20,
+          "read": {
+            "p50_ms": 86.05,
+            "p99_ms": 983.04
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 23.77,
+              "p99_ms": 983.04
+            },
+            "instance": {
+              "p50_ms": 86.05,
+              "p99_ms": 587.97
+            },
+            "range": {
+              "p50_ms": 92.44,
+              "p99_ms": 196.67
+            }
+          },
+          "active_series": [50001, 50018, 49988, 49993],
+          "primaries": [16, 16, 16, 16],
+          "secondaries": [16, 16, 16, 16],
+          "max_imbalance_pct": 0.04,
+          "telemetry": {
+            "hourwing_active_series": [50001, 50018, 49988, 49993],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0],
+            "hourwing_label_index_series": [100261, 100073, 99462, 100204],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [1037929, 1044642, 1051945, 129684],
+            "hourwing_primary_write_replica_calls_total": [95, 95, 95, 14],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [69645, 70798, 45573, 40400],
+            "hourwing_tablet_maintenance_closed_wal_segments": [5, 5, 4, 2],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [14, 16, 16, 0],
+            "hourwing_tablet_maintenance_steps_total": [30, 30, 31, 5],
+            "hourwing_tablet_maintenance_busy_steps_total": [0, 1, 0, 0]
+          },
+          "lag_ms": [0, 0],
+          "write_ms": [88.03, 96.23, 193.77, 314.03, 186.61, 153.29, 94.13, 146.19, 77.47, 114.34, 94.15, 279.79, 154.73, 78.83, 110.77, 1087.91, 626.91, 198.94, 77.74, 92.53],
+          "read_ms": [38.07, 104.88, 196.67, 321.51, 95.62, 84.78, 12.84, 76.08, 86.58, 23.77, 80.63, 95, 20.33, 86.05, 92.44, 983.04, 587.97, 144.46, 18.49, 75.2]
+        },
+        {
+          "nodes": 4,
+          "join_s": null,
+          "duration_s": 25.006,
+          "first_wave": 9,
+          "waves": 5,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 50,
+          "write": {
+            "p50_ms": 98.84,
+            "p99_ms": 135.04
+          },
+          "acked_samples_s": 39991,
+          "queries": 50,
+          "read": {
+            "p50_ms": 87.68,
+            "p99_ms": 118
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 21.09,
+              "p99_ms": 33.72
+            },
+            "instance": {
+              "p50_ms": 91.08,
+              "p99_ms": 110.08
+            },
+            "range": {
+              "p50_ms": 100.77,
+              "p99_ms": 118
+            }
+          },
+          "active_series": [50001, 50018, 49988, 49993],
+          "primaries": [16, 16, 16, 16],
+          "secondaries": [16, 16, 16, 16],
+          "max_imbalance_pct": 0.04,
+          "telemetry": {
+            "hourwing_active_series": [50001, 50018, 49988, 49993],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0],
+            "hourwing_label_index_series": [100261, 100073, 99462, 100204],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [1551159, 1550883, 1549985, 623523],
+            "hourwing_primary_write_replica_calls_total": [195, 195, 195, 164],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [57720, 64922, 44843, 47581],
+            "hourwing_tablet_maintenance_closed_wal_segments": [4, 3, 4, 4],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [14, 33, 32, 0],
+            "hourwing_tablet_maintenance_steps_total": [50, 50, 51, 25],
+            "hourwing_tablet_maintenance_busy_steps_total": [0, 1, 0, 0]
+          },
+          "lag_ms": [0, 0, 0, 0, 0],
+          "write_ms": [77.72, 91.59, 133.52, 118.86, 89.53, 95.84, 91.07, 114.61, 121.62, 124.27, 94.48, 83.95, 135.04, 123.4, 99.77, 101.69, 99.53, 102.25, 106.11, 92.58, 85.82, 100.89, 95.05, 98.84, 93.86, 92.35, 93.88, 107.47, 130.5, 87.1, 88.37, 97.52, 93.22, 116.6, 83.58, 97.17, 114.33, 80.87, 99.89, 92.41, 107.03, 119.43, 88.22, 99.33, 101.81, 96.86, 103.83, 133.8, 85.53, 108.92],
+          "read_ms": [9.12, 92.61, 103.41, 33.72, 91.08, 104.4, 16.71, 74.16, 93.17, 29.16, 98.75, 100.77, 22.07, 78.56, 98.73, 29.06, 102.68, 87.68, 16.86, 81.89, 101.3, 19.8, 88.15, 80.51, 18.43, 92.11, 91.88, 31.57, 80.22, 83.79, 21.2, 89.16, 102.75, 16.49, 90.78, 110.97, 27.39, 85.33, 95.88, 21.09, 103.35, 102.43, 14.58, 110.08, 104.83, 17.88, 106.66, 118, 23.34, 98]
+        },
+        {
+          "nodes": 5,
+          "join_s": 11.219,
+          "duration_s": 15.005,
+          "first_wave": 14,
+          "waves": 3,
+          "late_waves": 1,
+          "max_lag_ms": 559.52,
+          "write_batches": 30,
+          "write": {
+            "p50_ms": 127.33,
+            "p99_ms": 2558.42
+          },
+          "acked_samples_s": 39986,
+          "queries": 30,
+          "read": {
+            "p50_ms": 99.95,
+            "p99_ms": 2531.41
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 19.62,
+              "p99_ms": 1525.51
+            },
+            "instance": {
+              "p50_ms": 99.95,
+              "p99_ms": 2531.41
+            },
+            "range": {
+              "p50_ms": 108.21,
+              "p99_ms": 2058.39
+            }
+          },
+          "active_series": [40366, 40398, 40422, 40406, 38408],
+          "primaries": [13, 13, 13, 13, 12],
+          "secondaries": [13, 13, 13, 13, 12],
+          "max_imbalance_pct": 3.98,
+          "telemetry": {
+            "hourwing_active_series": [40366, 40398, 40422, 40406, 38408],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0, 0],
+            "hourwing_label_index_series": [81129, 81213, 80703, 81192, 75763],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [1801966, 1807474, 1792131, 867315, 156686],
+            "hourwing_primary_write_replica_calls_total": [278, 275, 275, 280, 49],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [42850, 47478, 35363, 39661, 40209],
+            "hourwing_tablet_maintenance_closed_wal_segments": [4, 5, 3, 4, 3],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [14, 43, 42, 0, 0],
+            "hourwing_tablet_maintenance_steps_total": [61, 61, 61, 36, 8],
+            "hourwing_tablet_maintenance_busy_steps_total": [1, 1, 0, 0, 0]
+          },
+          "lag_ms": [0, 559.52, 0],
+          "write_ms": [105.45, 92.7, 143.66, 192.73, 439.42, 614.74, 387.11, 90.66, 265.74, 116.95, 111.04, 211.46, 86.73, 318.81, 76.68, 81.85, 2558.42, 2058.75, 1524.72, 1059.51, 683.99, 179.33, 144.63, 116.26, 104.25, 110.5, 108.16, 127.33, 97.78, 92.46],
+          "read_ms": [13.79, 108.12, 122.87, 138.77, 468.31, 103.81, 120.46, 90.72, 96.56, 18.91, 95.68, 132.47, 8.6, 87.21, 94.78, 16.12, 2531.41, 2058.39, 1525.51, 1025.44, 635.93, 66.79, 102.1, 116.08, 24.95, 99.95, 108.21, 19.62, 93.7, 98.34]
+        },
+        {
+          "nodes": 5,
+          "join_s": null,
+          "duration_s": 25.01,
+          "first_wave": 17,
+          "waves": 5,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 50,
+          "write": {
+            "p50_ms": 109.57,
+            "p99_ms": 177.92
+          },
+          "acked_samples_s": 39984,
+          "queries": 50,
+          "read": {
+            "p50_ms": 89.15,
+            "p99_ms": 127.34
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 20.98,
+              "p99_ms": 24.64
+            },
+            "instance": {
+              "p50_ms": 90.57,
+              "p99_ms": 110.12
+            },
+            "range": {
+              "p50_ms": 110.49,
+              "p99_ms": 127.34
+            }
+          },
+          "active_series": [40366, 40398, 40422, 40406, 38408],
+          "primaries": [13, 13, 13, 13, 12],
+          "secondaries": [13, 13, 13, 13, 12],
+          "max_imbalance_pct": 3.98,
+          "telemetry": {
+            "hourwing_active_series": [40366, 40398, 40422, 40406, 38408],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0, 0],
+            "hourwing_label_index_series": [81129, 81213, 80703, 81192, 75763],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [2214177, 2236611, 2194882, 1276798, 545387],
+            "hourwing_primary_write_replica_calls_total": [428, 425, 425, 480, 249],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [36284, 24406, 36127, 36138, 30323],
+            "hourwing_tablet_maintenance_closed_wal_segments": [4, 3, 4, 2, 1],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [21, 50, 49, 6, 6],
+            "hourwing_tablet_maintenance_steps_total": [80, 81, 80, 55, 27],
+            "hourwing_tablet_maintenance_busy_steps_total": [1, 1, 0, 0, 0]
+          },
+          "lag_ms": [0, 0, 0, 0, 0],
+          "write_ms": [118.36, 95.98, 131.39, 142.54, 120.3, 112.68, 131.6, 92.72, 124.64, 108.37, 100.93, 105.75, 151.48, 100.44, 109.92, 140.98, 93, 108.96, 113.3, 101.12, 106.74, 99.93, 116.71, 118.78, 105.05, 98.7, 126.73, 124.88, 101.03, 105.34, 108.08, 122.8, 116.69, 109.57, 143.96, 129.82, 116.09, 103.13, 92.98, 96.76, 177.92, 86.94, 104.28, 122.02, 105.87, 127.5, 116.85, 118.15, 92.91, 95.91],
+          "read_ms": [10.57, 83.77, 112.18, 15.77, 101.45, 115.53, 18.94, 92.85, 107, 6.8, 80.74, 118.12, 13.51, 79.37, 110.5, 20.98, 86.81, 94.56, 18.81, 90.57, 110.49, 21.39, 100.53, 107.27, 24.64, 93.95, 107.55, 19.76, 102.12, 105.96, 22.46, 106.25, 106.32, 24.57, 110.12, 127.34, 22.42, 103.18, 124.3, 21.2, 89.15, 124.11, 23.83, 86.31, 120.66, 24.02, 85.21, 109.29, 19.63, 84.53]
+        },
+        {
+          "nodes": 6,
+          "join_s": 11.123,
+          "duration_s": 15.006,
+          "first_wave": 22,
+          "waves": 3,
+          "late_waves": 1,
+          "max_lag_ms": 616.34,
+          "write_batches": 30,
+          "write": {
+            "p50_ms": 147.86,
+            "p99_ms": 1616.31
+          },
+          "acked_samples_s": 39984,
+          "queries": 30,
+          "read": {
+            "p50_ms": 101.87,
+            "p99_ms": 1324.12
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 13.78,
+              "p99_ms": 1324.12
+            },
+            "instance": {
+              "p50_ms": 88.37,
+              "p99_ms": 1171.58
+            },
+            "range": {
+              "p50_ms": 110.28,
+              "p99_ms": 717.11
+            }
+          },
+          "active_series": [34080, 34046, 31288, 34047, 35156, 31383],
+          "primaries": [11, 11, 10, 11, 11, 10],
+          "secondaries": [9, 11, 12, 11, 11, 10],
+          "max_imbalance_pct": 6.14,
+          "telemetry": {
+            "hourwing_active_series": [34080, 34046, 31288, 34047, 35156, 31383],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0, 0, 0],
+            "hourwing_label_index_series": [62384, 68510, 68203, 68662, 69455, 62786],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [2409212, 2423529, 2400845, 1470003, 739814, 127112],
+            "hourwing_primary_write_replica_calls_total": [545, 542, 542, 614, 396, 58],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [27452, 37697, 32367, 44231, 43943, 36061],
+            "hourwing_tablet_maintenance_closed_wal_segments": [3, 3, 2, 2, 2, 3],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [25, 54, 53, 10, 10, 0],
+            "hourwing_tablet_maintenance_steps_total": [90, 90, 89, 64, 36, 9],
+            "hourwing_tablet_maintenance_busy_steps_total": [2, 1, 0, 0, 0, 0]
+          },
+          "lag_ms": [0, 616.34, 0],
+          "write_ms": [94.54, 126.7, 180.14, 135.5, 779.98, 366.38, 102.26, 89.18, 553.12, 125.36, 217.25, 467.68, 221.63, 146.54, 228.64, 86.15, 103.03, 332.77, 1616.31, 1008.5, 860.93, 231.1, 266.19, 92.05, 147.86, 172.24, 105.58, 146.95, 132.93, 111.22],
+          "read_ms": [11.93, 110.62, 177.07, 12.28, 807.99, 329.31, 13.78, 88.37, 101.53, 51.18, 85.47, 126.33, 10.97, 87.66, 103.67, 10.23, 101.87, 286.92, 1324.12, 1171.58, 717.11, 134.93, 172.59, 102.12, 14.68, 77.56, 110.15, 20.82, 72.68, 110.28]
+        },
+        {
+          "nodes": 6,
+          "join_s": null,
+          "duration_s": 25.004,
+          "first_wave": 25,
+          "waves": 5,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 50,
+          "write": {
+            "p50_ms": 121.32,
+            "p99_ms": 211.6
+          },
+          "acked_samples_s": 39994,
+          "queries": 50,
+          "read": {
+            "p50_ms": 92.34,
+            "p99_ms": 127.79
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 19.87,
+              "p99_ms": 34.4
+            },
+            "instance": {
+              "p50_ms": 94.42,
+              "p99_ms": 102.99
+            },
+            "range": {
+              "p50_ms": 115.53,
+              "p99_ms": 127.79
+            }
+          },
+          "active_series": [34080, 34046, 31288, 34047, 35156, 31383],
+          "primaries": [11, 11, 10, 11, 11, 10],
+          "secondaries": [9, 11, 12, 11, 11, 10],
+          "max_imbalance_pct": 6.14,
+          "telemetry": {
+            "hourwing_active_series": [34080, 34046, 31288, 34047, 35156, 31383],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0, 0, 0],
+            "hourwing_label_index_series": [62384, 68510, 68203, 68662, 69455, 62786],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [2721156, 2771204, 2743796, 1836499, 1100675, 449557],
+            "hourwing_primary_write_replica_calls_total": [745, 742, 742, 814, 646, 308],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [27428, 32572, 30431, 21045, 30357, 27546],
+            "hourwing_tablet_maintenance_closed_wal_segments": [3, 3, 2, 2, 2, 2],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [30, 60, 59, 15, 15, 6],
+            "hourwing_tablet_maintenance_steps_total": [108, 108, 107, 83, 55, 27],
+            "hourwing_tablet_maintenance_busy_steps_total": [2, 1, 0, 0, 0, 0]
+          },
+          "lag_ms": [0, 0, 0, 0, 0],
+          "write_ms": [129.01, 164.45, 119.5, 142.71, 115.65, 100.4, 153.16, 199.04, 114.41, 114.55, 118.15, 106.28, 117.74, 106.43, 148.13, 120.51, 150.93, 149.45, 118.33, 150.24, 91.34, 130.97, 138.44, 115.8, 108.87, 150.14, 93.29, 114.87, 146.01, 123.41, 103.89, 153.62, 122.19, 137.56, 94.32, 114.61, 135.94, 140.89, 106.34, 149.38, 111.6, 93.26, 144.63, 121.33, 98.22, 142.05, 94.65, 121.32, 157.55, 211.6],
+          "read_ms": [33.62, 101.17, 117.6, 16.56, 90.43, 110.31, 34.4, 101.32, 119.96, 17.5, 97.03, 127.79, 19.87, 102.99, 120.4, 18.33, 100.69, 115.53, 23.81, 98.68, 104.94, 23.07, 94.39, 117.09, 22.59, 76.18, 86.91, 15.52, 76.8, 119.39, 10.26, 89.65, 103.92, 15.7, 97.87, 120.25, 20.26, 99.9, 108.93, 20.13, 92.34, 98.42, 24.58, 94.42, 104.12, 19.66, 74.02, 122.3, 17.35, 84.48]
+        }
+      ],
+      "acknowledged_points": 6000000,
+      "verified_points": 6000000,
+      "query_errors": 0,
+      "write_errors": 0,
+      "within_deadlines": false
+    },
+    {
+      "variant": "after",
+      "sha256": "e52163ff7b5e5a2dfe90608a47a2dd76017cf9f15a8a59593b2f0e8f7b122a72",
+      "series": 200000,
+      "step_s": 15,
+      "period_s": 5,
+      "batch": 20000,
+      "tablets": 64,
+      "during_joins": {
+        "read": {
+          "p50_ms": 85.96,
+          "p99_ms": 717.06
+        },
+        "write": {
+          "p50_ms": 100.9,
+          "p99_ms": 667.69
+        }
+      },
+      "offered_samples_s": 40000,
+      "qps": 2,
+      "stages": [
+        {
+          "nodes": 3,
+          "join_s": null,
+          "duration_s": 25.01,
+          "first_wave": 2,
+          "waves": 5,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 50,
+          "write": {
+            "p50_ms": 81.01,
+            "p99_ms": 166.6
+          },
+          "acked_samples_s": 39984,
+          "queries": 50,
+          "read": {
+            "p50_ms": 62.58,
+            "p99_ms": 109.1
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 19.67,
+              "p99_ms": 31.72
+            },
+            "instance": {
+              "p50_ms": 73.87,
+              "p99_ms": 104.15
+            },
+            "range": {
+              "p50_ms": 81.68,
+              "p99_ms": 109.1
+            }
+          },
+          "active_series": [69115, 65650, 65235],
+          "primaries": [22, 21, 21],
+          "secondaries": [21, 22, 21],
+          "max_imbalance_pct": 3.67,
+          "telemetry": {
+            "hourwing_active_series": [69115, 65650, 65235],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0],
+            "hourwing_label_index_series": [134350, 134765, 130885],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [849967, 852339, 851505],
+            "hourwing_primary_write_replica_calls_total": [58, 60, 56],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [90483, 91016, 64690],
+            "hourwing_tablet_maintenance_closed_wal_segments": [6, 4, 5],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0],
+            "hourwing_storage_rate_queries_total": [10, 11, 12],
+            "hourwing_tablet_maintenance_steps_total": [23, 22, 24],
+            "hourwing_tablet_maintenance_busy_steps_total": [0, 0, 1],
+            "hourwing_tablet_maintenance_expansion_deferrals_total": [0, 0, 0]
+          },
+          "verified_pairs": 64,
+          "lag_ms": [0, 0, 0, 0, 0],
+          "write_ms": [56.22, 99.49, 77.04, 59, 60.96, 66.12, 79.92, 92.01, 89.96, 76.19, 91.29, 79.22, 79.5, 81.01, 89.03, 115.38, 75.37, 91.53, 87.67, 75.03, 92.25, 66.36, 88.14, 166.6, 82.21, 85.08, 83.21, 83.4, 104.12, 79.92, 79.08, 95.26, 83.59, 72.05, 67.99, 79.94, 108.19, 75.75, 79.96, 89.08, 77.01, 95.23, 74.14, 79.72, 83.86, 70.09, 76.79, 82.25, 84.34, 90.09],
+          "read_ms": [5.3, 75.78, 60.57, 14.6, 41.5, 37.56, 20.01, 71.68, 65.46, 23.68, 73.87, 57.05, 19.67, 67.23, 68.63, 17.64, 52.39, 79.01, 20.32, 62.14, 62.58, 14.46, 74.35, 92.22, 19.17, 79.76, 84.15, 16.7, 79.85, 81.68, 19.89, 66.68, 88.3, 19.35, 60.9, 86.4, 24.69, 73.38, 86.84, 25.91, 85.49, 102.93, 22.16, 85.95, 107.25, 14.51, 79.98, 109.1, 31.72, 104.15]
+        },
+        {
+          "nodes": 4,
+          "join_s": 5.905,
+          "duration_s": 10.003,
+          "first_wave": 7,
+          "waves": 2,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 20,
+          "write": {
+            "p50_ms": 92.64,
+            "p99_ms": 212.02
+          },
+          "acked_samples_s": 39987,
+          "queries": 20,
+          "read": {
+            "p50_ms": 75.92,
+            "p99_ms": 133.72
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 19.92,
+              "p99_ms": 133.72
+            },
+            "instance": {
+              "p50_ms": 79.21,
+              "p99_ms": 91.62
+            },
+            "range": {
+              "p50_ms": 85.96,
+              "p99_ms": 98.34
+            }
+          },
+          "active_series": [50001, 50018, 49988, 49993],
+          "primaries": [16, 16, 16, 16],
+          "secondaries": [16, 16, 16, 16],
+          "max_imbalance_pct": 0.04,
+          "telemetry": {
+            "hourwing_active_series": [50001, 50018, 49988, 49993],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0],
+            "hourwing_label_index_series": [100261, 100073, 99462, 100204],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [927057, 930654, 920414, 39878],
+            "hourwing_primary_write_replica_calls_total": [95, 97, 93, 27],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [191898, 192527, 177214, 130206],
+            "hourwing_tablet_maintenance_closed_wal_segments": [5, 3, 4, 1],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [14, 16, 16, 0],
+            "hourwing_tablet_maintenance_steps_total": [24, 23, 25, 1],
+            "hourwing_tablet_maintenance_busy_steps_total": [0, 0, 1, 0],
+            "hourwing_tablet_maintenance_expansion_deferrals_total": [9, 8, 8, 5]
+          },
+          "verified_pairs": 64,
+          "lag_ms": [0, 0],
+          "write_ms": [74.76, 74.69, 77.72, 197.89, 83.64, 94.79, 131.69, 105.58, 96.79, 72, 99.48, 78.93, 94.84, 92.64, 73.78, 212.02, 78, 85.77, 96.14, 127.92],
+          "read_ms": [25.91, 82.67, 98.34, 21.39, 77.81, 87.49, 14.79, 74.09, 88.19, 19.92, 91.62, 72.13, 16.48, 79.21, 75.92, 133.72, 74.95, 85.96, 15.54, 82.87]
+        },
+        {
+          "nodes": 4,
+          "join_s": null,
+          "duration_s": 25.01,
+          "first_wave": 9,
+          "waves": 5,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 50,
+          "write": {
+            "p50_ms": 101,
+            "p99_ms": 167.53
+          },
+          "acked_samples_s": 39984,
+          "queries": 50,
+          "read": {
+            "p50_ms": 89.05,
+            "p99_ms": 116.94
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 20.69,
+              "p99_ms": 32.48
+            },
+            "instance": {
+              "p50_ms": 89.06,
+              "p99_ms": 110.28
+            },
+            "range": {
+              "p50_ms": 103.21,
+              "p99_ms": 116.94
+            }
+          },
+          "active_series": [50001, 50018, 49988, 49993],
+          "primaries": [16, 16, 16, 16],
+          "secondaries": [16, 16, 16, 16],
+          "max_imbalance_pct": 0.04,
+          "telemetry": {
+            "hourwing_active_series": [50001, 50018, 49988, 49993],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0],
+            "hourwing_label_index_series": [100261, 100073, 99462, 100204],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [1565488, 1576174, 1545088, 625934],
+            "hourwing_primary_write_replica_calls_total": [195, 197, 193, 177],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [54772, 47372, 49850, 45170],
+            "hourwing_tablet_maintenance_closed_wal_segments": [3, 3, 3, 3],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [14, 33, 32, 0],
+            "hourwing_tablet_maintenance_steps_total": [43, 43, 45, 22],
+            "hourwing_tablet_maintenance_busy_steps_total": [0, 0, 1, 1],
+            "hourwing_tablet_maintenance_expansion_deferrals_total": [9, 8, 8, 5]
+          },
+          "verified_pairs": 64,
+          "lag_ms": [0, 0, 0, 0, 0],
+          "write_ms": [79.35, 101.2, 95.19, 77, 111.47, 127.48, 104.36, 89.01, 129.12, 103.56, 122.23, 89.95, 129.63, 167.53, 117.05, 119.24, 126.12, 101, 95.35, 88.04, 117.79, 121.98, 88.92, 100.69, 85.7, 97.93, 97.69, 132.11, 105.9, 89.79, 118.29, 113.6, 90.73, 110.11, 87.85, 93.03, 87.36, 105.03, 95.99, 99.94, 96.41, 114.98, 83.65, 89.71, 112.14, 98.1, 105.96, 103.84, 115.76, 99.9],
+          "read_ms": [9.77, 93.46, 103.56, 18.3, 69.86, 97.71, 24.94, 89.05, 100.38, 20.69, 84.73, 94.84, 18.34, 89.06, 108.48, 27.26, 88.26, 106.18, 19.62, 83.54, 110.86, 19.21, 95.43, 103.21, 22.92, 86.52, 108.96, 22.69, 110.28, 97.63, 21.5, 104.38, 100.91, 32.48, 84.71, 98.04, 15.26, 84.79, 105.22, 20.2, 98.41, 111.62, 10.8, 89.17, 98.94, 27.18, 90.76, 116.94, 21.82, 92.27]
+        },
+        {
+          "nodes": 5,
+          "join_s": 7.099,
+          "duration_s": 10.004,
+          "first_wave": 14,
+          "waves": 2,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 20,
+          "write": {
+            "p50_ms": 100.9,
+            "p99_ms": 378.92
+          },
+          "acked_samples_s": 39983,
+          "queries": 20,
+          "read": {
+            "p50_ms": 100.01,
+            "p99_ms": 717.06
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 18.81,
+              "p99_ms": 217.1
+            },
+            "instance": {
+              "p50_ms": 101.06,
+              "p99_ms": 115.65
+            },
+            "range": {
+              "p50_ms": 106.91,
+              "p99_ms": 717.06
+            }
+          },
+          "active_series": [40366, 40398, 40422, 40406, 38408],
+          "primaries": [13, 13, 13, 13, 12],
+          "secondaries": [13, 13, 13, 13, 12],
+          "max_imbalance_pct": 3.98,
+          "telemetry": {
+            "hourwing_active_series": [40366, 40398, 40422, 40406, 38408],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0, 0],
+            "hourwing_label_index_series": [81129, 81213, 80703, 81192, 75763],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [1590550, 1576174, 1545088, 625934, 0],
+            "hourwing_primary_write_replica_calls_total": [252, 254, 250, 254, 36],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [186890, 202309, 201963, 129613, 128849],
+            "hourwing_tablet_maintenance_closed_wal_segments": [4, 4, 3, 4, 0],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [14, 40, 38, 0, 0],
+            "hourwing_tablet_maintenance_steps_total": [44, 43, 45, 22, 0],
+            "hourwing_tablet_maintenance_busy_steps_total": [0, 0, 1, 1, 0],
+            "hourwing_tablet_maintenance_expansion_deferrals_total": [18, 16, 18, 13, 7]
+          },
+          "verified_pairs": 64,
+          "lag_ms": [0, 0],
+          "write_ms": [84.37, 99.77, 83.21, 135.25, 140.92, 85.71, 78.95, 91.78, 86.92, 86.07, 136.94, 378.92, 284.2, 91.13, 104.75, 120.72, 104, 100.9, 108.23, 108.99],
+          "read_ms": [11.32, 115.65, 109.55, 45.87, 85.61, 100.91, 14.32, 85.44, 100.01, 16.32, 114.16, 717.06, 217.1, 89.73, 110.48, 24.45, 101.06, 106.91, 18.81, 102.61]
+        },
+        {
+          "nodes": 5,
+          "join_s": null,
+          "duration_s": 25.01,
+          "first_wave": 16,
+          "waves": 5,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 50,
+          "write": {
+            "p50_ms": 111.57,
+            "p99_ms": 208.77
+          },
+          "acked_samples_s": 39984,
+          "queries": 50,
+          "read": {
+            "p50_ms": 96.49,
+            "p99_ms": 163.76
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 21.01,
+              "p99_ms": 39.63
+            },
+            "instance": {
+              "p50_ms": 100.31,
+              "p99_ms": 163.76
+            },
+            "range": {
+              "p50_ms": 113.21,
+              "p99_ms": 145.97
+            }
+          },
+          "active_series": [40366, 40398, 40422, 40406, 38408],
+          "primaries": [13, 13, 13, 13, 12],
+          "secondaries": [13, 13, 13, 13, 12],
+          "max_imbalance_pct": 3.98,
+          "telemetry": {
+            "hourwing_active_series": [40366, 40398, 40422, 40406, 38408],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0, 0],
+            "hourwing_label_index_series": [81129, 81213, 80703, 81192, 75763],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [2141977, 2137631, 2101437, 1187724, 485050],
+            "hourwing_primary_write_replica_calls_total": [402, 404, 400, 454, 236],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [41108, 46917, 49129, 43432, 22614],
+            "hourwing_tablet_maintenance_closed_wal_segments": [2, 3, 3, 3, 3],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [21, 47, 45, 6, 6],
+            "hourwing_tablet_maintenance_steps_total": [63, 62, 63, 41, 20],
+            "hourwing_tablet_maintenance_busy_steps_total": [0, 0, 1, 1, 0],
+            "hourwing_tablet_maintenance_expansion_deferrals_total": [18, 16, 18, 13, 7]
+          },
+          "verified_pairs": 64,
+          "lag_ms": [0, 0, 0, 0, 0],
+          "write_ms": [91.51, 97.27, 120.56, 86.39, 121.5, 191.17, 100.66, 111.57, 193.91, 119.61, 103.32, 100.31, 104.23, 98.44, 139.82, 100.71, 121.35, 129.4, 101.48, 100.24, 136.79, 99.56, 99.21, 106.17, 120.57, 152.06, 99.58, 145.44, 132.63, 116.13, 121.26, 103.08, 125.55, 148.91, 86.1, 90.43, 130.85, 134.37, 119.01, 112.04, 116.13, 104.55, 92.28, 103.92, 142.15, 204.39, 96.18, 111.11, 208.77, 95.91],
+          "read_ms": [11.89, 85.52, 96.31, 16.23, 97.73, 111.16, 26, 114.48, 108.31, 20.08, 100.74, 106.76, 16.14, 104.84, 95.61, 28.49, 87.21, 135.07, 20.95, 78.43, 123.08, 21.67, 83.56, 117, 21.01, 97.41, 104.64, 24.62, 114.37, 118.01, 26.29, 100.31, 114.91, 29.3, 82.21, 104.68, 39.63, 163.76, 124.19, 28.64, 103.17, 145.97, 17.94, 117.33, 113.21, 17.26, 96.49, 122.63, 15.27, 105.14]
+        },
+        {
+          "nodes": 6,
+          "join_s": 7.752,
+          "duration_s": 10.003,
+          "first_wave": 21,
+          "waves": 2,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 20,
+          "write": {
+            "p50_ms": 108.06,
+            "p99_ms": 667.69
+          },
+          "acked_samples_s": 39988,
+          "queries": 20,
+          "read": {
+            "p50_ms": 91.63,
+            "p99_ms": 469.46
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 15.44,
+              "p99_ms": 469.46
+            },
+            "instance": {
+              "p50_ms": 94.04,
+              "p99_ms": 180.69
+            },
+            "range": {
+              "p50_ms": 101.65,
+              "p99_ms": 119.81
+            }
+          },
+          "active_series": [34080, 34046, 31288, 34047, 35156, 31383],
+          "primaries": [11, 11, 10, 11, 11, 10],
+          "secondaries": [9, 11, 12, 11, 11, 10],
+          "max_imbalance_pct": 6.14,
+          "telemetry": {
+            "hourwing_active_series": [34080, 34046, 31288, 34047, 35156, 31383],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0, 0, 0],
+            "hourwing_label_index_series": [62384, 68510, 68203, 68662, 69455, 62786],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [2163658, 2161790, 2125497, 1211506, 485050, 0],
+            "hourwing_primary_write_replica_calls_total": [478, 480, 476, 542, 332, 40],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [139717, 154649, 157691, 152961, 157798, 100387],
+            "hourwing_tablet_maintenance_closed_wal_segments": [2, 3, 3, 4, 3, 0],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [24, 50, 48, 8, 8, 0],
+            "hourwing_tablet_maintenance_steps_total": [64, 63, 64, 42, 20, 0],
+            "hourwing_tablet_maintenance_busy_steps_total": [0, 0, 1, 1, 0, 0],
+            "hourwing_tablet_maintenance_expansion_deferrals_total": [26, 25, 27, 22, 16, 8]
+          },
+          "verified_pairs": 64,
+          "lag_ms": [0, 0],
+          "write_ms": [67.8, 177.2, 110.94, 89.91, 209.28, 195.83, 116.74, 101.73, 115.8, 113.82, 75.92, 104.79, 667.69, 113.95, 79.08, 108.05, 108.06, 107.06, 113.92, 84.17],
+          "read_ms": [8.32, 94.04, 97.26, 15.44, 180.69, 101.69, 10.7, 78.37, 91.63, 15.11, 88.7, 115.61, 469.46, 95.7, 101.65, 21.91, 108.04, 119.81, 23.23, 87.73]
+        },
+        {
+          "nodes": 6,
+          "join_s": null,
+          "duration_s": 25.008,
+          "first_wave": 23,
+          "waves": 5,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 50,
+          "write": {
+            "p50_ms": 124.43,
+            "p99_ms": 202.41
+          },
+          "acked_samples_s": 39987,
+          "queries": 50,
+          "read": {
+            "p50_ms": 91.75,
+            "p99_ms": 127.7
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 16.99,
+              "p99_ms": 31.21
+            },
+            "instance": {
+              "p50_ms": 93.99,
+              "p99_ms": 106.52
+            },
+            "range": {
+              "p50_ms": 105.47,
+              "p99_ms": 127.7
+            }
+          },
+          "active_series": [34080, 34046, 31288, 34047, 35156, 31383],
+          "primaries": [11, 11, 10, 11, 11, 10],
+          "secondaries": [9, 11, 12, 11, 11, 10],
+          "max_imbalance_pct": 6.14,
+          "telemetry": {
+            "hourwing_active_series": [34080, 34046, 31288, 34047, 35156, 31383],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0, 0, 0],
+            "hourwing_label_index_series": [62384, 68510, 68203, 68662, 69455, 62786],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [2590269, 2637659, 2591853, 1682095, 957168, 393099],
+            "hourwing_primary_write_replica_calls_total": [678, 680, 676, 742, 582, 290],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [25026, 21330, 32350, 25682, 32955, 21218],
+            "hourwing_tablet_maintenance_closed_wal_segments": [3, 2, 3, 2, 3, 3],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [29, 56, 54, 13, 13, 6],
+            "hourwing_tablet_maintenance_steps_total": [81, 81, 82, 60, 37, 19],
+            "hourwing_tablet_maintenance_busy_steps_total": [0, 0, 2, 1, 0, 0],
+            "hourwing_tablet_maintenance_expansion_deferrals_total": [26, 25, 27, 22, 16, 8]
+          },
+          "verified_pairs": 64,
+          "lag_ms": [0, 0, 0, 0, 0],
+          "write_ms": [78.22, 100.3, 174.53, 116.69, 115.15, 139.4, 117.2, 112.33, 161.23, 128.48, 116.14, 155.34, 119.2, 102.45, 152.32, 140.78, 114.09, 173.04, 124.43, 112.12, 147.05, 104.18, 96.2, 120.42, 151.09, 126.09, 147.29, 147.01, 89.43, 140.51, 138.86, 100.29, 130.43, 121.15, 106.25, 119.18, 153.66, 102.12, 172.65, 167.59, 105.63, 116.44, 162.97, 155.49, 124.35, 155.1, 202.41, 102.04, 143.09, 151.73],
+          "read_ms": [7.5, 95.87, 119.41, 12.76, 102.73, 100.26, 19.37, 84.73, 93.11, 31.21, 106.52, 101.45, 25.31, 98.01, 101.28, 20.78, 103.38, 116.08, 16.79, 98.82, 127.7, 14.52, 77.01, 105.37, 13.75, 87.43, 119.21, 12.65, 82.25, 113.19, 28.83, 94.85, 105.47, 18.57, 91.75, 102.79, 20.85, 96.73, 115.07, 16.99, 93.99, 110.79, 15.47, 85, 125.38, 26.18, 90.57, 101.08, 14.48, 81.59]
+        }
+      ],
+      "acknowledged_points": 5600000,
+      "verified_points": 5600000,
+      "query_errors": 0,
+      "write_errors": 0,
+      "within_deadlines": true
+    },
+    {
+      "variant": "after",
+      "sha256": "e52163ff7b5e5a2dfe90608a47a2dd76017cf9f15a8a59593b2f0e8f7b122a72",
+      "series": 200000,
+      "step_s": 15,
+      "period_s": 5,
+      "batch": 20000,
+      "tablets": 64,
+      "during_joins": {
+        "read": {
+          "p50_ms": 90.25,
+          "p99_ms": 309.85
+        },
+        "write": {
+          "p50_ms": 97.54,
+          "p99_ms": 277.07
+        }
+      },
+      "offered_samples_s": 40000,
+      "qps": 2,
+      "stages": [
+        {
+          "nodes": 3,
+          "join_s": null,
+          "duration_s": 25.006,
+          "first_wave": 2,
+          "waves": 5,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 50,
+          "write": {
+            "p50_ms": 78.5,
+            "p99_ms": 118.95
+          },
+          "acked_samples_s": 39990,
+          "queries": 50,
+          "read": {
+            "p50_ms": 58.43,
+            "p99_ms": 102.23
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 18.5,
+              "p99_ms": 27.18
+            },
+            "instance": {
+              "p50_ms": 67.49,
+              "p99_ms": 99.97
+            },
+            "range": {
+              "p50_ms": 83.69,
+              "p99_ms": 102.23
+            }
+          },
+          "active_series": [69115, 65650, 65235],
+          "primaries": [22, 21, 21],
+          "secondaries": [21, 22, 21],
+          "max_imbalance_pct": 3.67,
+          "telemetry": {
+            "hourwing_active_series": [69115, 65650, 65235],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0],
+            "hourwing_label_index_series": [134350, 134765, 130885],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [842079, 863367, 825218],
+            "hourwing_primary_write_replica_calls_total": [56, 57, 59],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [98371, 79988, 90977],
+            "hourwing_tablet_maintenance_closed_wal_segments": [5, 5, 5],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0],
+            "hourwing_storage_rate_queries_total": [10, 11, 12],
+            "hourwing_tablet_maintenance_steps_total": [22, 23, 23],
+            "hourwing_tablet_maintenance_busy_steps_total": [0, 0, 0],
+            "hourwing_tablet_maintenance_expansion_deferrals_total": [0, 0, 0]
+          },
+          "verified_pairs": 64,
+          "lag_ms": [0, 0, 0, 0, 0],
+          "write_ms": [59.73, 77.91, 85.91, 83.01, 80.9, 81.01, 70.71, 78.8, 76.73, 83.8, 74.82, 74.94, 81.37, 82.05, 89.15, 93.84, 73.71, 65.6, 68.73, 66.02, 89.57, 89.75, 76.99, 91.68, 65.72, 71.47, 91.72, 73.04, 78.5, 81.87, 118.95, 75.08, 82.61, 91.1, 75.6, 74.8, 72.84, 77.55, 98.73, 66.84, 87.88, 98.85, 76.18, 111.24, 71.82, 71.99, 81.95, 74.78, 82.98, 96.23],
+          "read_ms": [7.23, 63.58, 63.75, 27.18, 62.97, 58.43, 22.95, 56.63, 53.67, 22.24, 55.25, 58.42, 20.4, 69.98, 50.6, 15.01, 60.96, 48.44, 12.85, 52.08, 86.04, 17.66, 62.63, 86.95, 16.27, 70.92, 67.31, 13.1, 65.67, 83.69, 16.69, 67.49, 91.96, 21.31, 77.43, 87.23, 16.48, 77.28, 94.09, 18.5, 96.23, 102.23, 19.37, 85.47, 95.04, 20.88, 81.63, 88.69, 18.52, 99.97]
+        },
+        {
+          "nodes": 4,
+          "join_s": 6.381,
+          "duration_s": 10.004,
+          "first_wave": 7,
+          "waves": 2,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 20,
+          "write": {
+            "p50_ms": 92.31,
+            "p99_ms": 277.07
+          },
+          "acked_samples_s": 39985,
+          "queries": 20,
+          "read": {
+            "p50_ms": 81.47,
+            "p99_ms": 309.85
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 17.62,
+              "p99_ms": 220.3
+            },
+            "instance": {
+              "p50_ms": 81.47,
+              "p99_ms": 99.39
+            },
+            "range": {
+              "p50_ms": 90.64,
+              "p99_ms": 309.85
+            }
+          },
+          "active_series": [50001, 50018, 49988, 49993],
+          "primaries": [16, 16, 16, 16],
+          "secondaries": [16, 16, 16, 16],
+          "max_imbalance_pct": 0.04,
+          "telemetry": {
+            "hourwing_active_series": [50001, 50018, 49988, 49993],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0],
+            "hourwing_label_index_series": [100261, 100073, 99462, 100204],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [948821, 940019, 930962, 39878],
+            "hourwing_primary_write_replica_calls_total": [93, 94, 96, 27],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [177015, 181927, 167868, 130206],
+            "hourwing_tablet_maintenance_closed_wal_segments": [5, 4, 5, 1],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [14, 16, 16, 0],
+            "hourwing_tablet_maintenance_steps_total": [24, 24, 25, 1],
+            "hourwing_tablet_maintenance_busy_steps_total": [0, 0, 0, 0],
+            "hourwing_tablet_maintenance_expansion_deferrals_total": [8, 8, 8, 5]
+          },
+          "verified_pairs": 64,
+          "lag_ms": [0, 0],
+          "write_ms": [78.34, 125.13, 77.93, 248.26, 89.7, 277.07, 72.83, 221.66, 114.55, 66.68, 74.4, 232.18, 260.4, 86.66, 87.36, 100.1, 97.5, 92.31, 85.69, 99.63],
+          "read_ms": [18.51, 99.39, 107.69, 51.27, 79.48, 82.4, 16.03, 73.2, 90.25, 11.38, 81.47, 309.85, 220.3, 73.82, 90.64, 17.62, 91.02, 93.17, 15.23, 81.89]
+        },
+        {
+          "nodes": 4,
+          "join_s": null,
+          "duration_s": 25.009,
+          "first_wave": 9,
+          "waves": 5,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 50,
+          "write": {
+            "p50_ms": 98.86,
+            "p99_ms": 154.1
+          },
+          "acked_samples_s": 39985,
+          "queries": 50,
+          "read": {
+            "p50_ms": 89.81,
+            "p99_ms": 115.5
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 20.24,
+              "p99_ms": 27.22
+            },
+            "instance": {
+              "p50_ms": 91.69,
+              "p99_ms": 106.69
+            },
+            "range": {
+              "p50_ms": 99.74,
+              "p99_ms": 115.5
+            }
+          },
+          "active_series": [50001, 50018, 49988, 49993],
+          "primaries": [16, 16, 16, 16],
+          "secondaries": [16, 16, 16, 16],
+          "max_imbalance_pct": 0.04,
+          "telemetry": {
+            "hourwing_active_series": [50001, 50018, 49988, 49993],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0],
+            "hourwing_label_index_series": [100261, 100073, 99462, 100204],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [1574525, 1567267, 1546439, 636205],
+            "hourwing_primary_write_replica_calls_total": [193, 194, 196, 177],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [52616, 55044, 49701, 34899],
+            "hourwing_tablet_maintenance_closed_wal_segments": [3, 4, 4, 3],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [14, 33, 32, 0],
+            "hourwing_tablet_maintenance_steps_total": [44, 43, 45, 22],
+            "hourwing_tablet_maintenance_busy_steps_total": [0, 0, 0, 0],
+            "hourwing_tablet_maintenance_expansion_deferrals_total": [8, 8, 8, 5]
+          },
+          "verified_pairs": 64,
+          "lag_ms": [0, 0, 0, 0, 0],
+          "write_ms": [75.46, 84.34, 98.86, 106.01, 97.53, 102.35, 96.71, 81.22, 101.2, 122.31, 93.2, 82.28, 99.8, 95.19, 94.47, 116.3, 96.36, 89.21, 99.26, 101.64, 105.16, 102.62, 104.42, 125.42, 117.72, 99.56, 123.6, 98.73, 89.68, 113.84, 91.8, 96.29, 92.5, 99.91, 144.43, 88.66, 83.62, 119.71, 90.51, 93.19, 100.47, 104.33, 97.96, 126.46, 95.48, 103.66, 104.19, 96.79, 89.67, 154.1],
+          "read_ms": [8.29, 82.79, 97.01, 25.79, 67.09, 101.57, 16.21, 72.62, 100.28, 27.22, 95.65, 96.5, 25.73, 83.19, 102.13, 21.62, 89.81, 91.86, 26.17, 88.29, 97.98, 15.29, 91.69, 105.38, 22.34, 97.99, 115.5, 25.14, 81.49, 104.84, 18.38, 84.74, 99.74, 18.87, 93.17, 95.37, 20.24, 98.63, 97.04, 20.61, 97.32, 111.38, 18.55, 98.26, 97.56, 19.44, 94.63, 111.56, 15.14, 106.69]
+        },
+        {
+          "nodes": 5,
+          "join_s": 7.07,
+          "duration_s": 10.001,
+          "first_wave": 14,
+          "waves": 2,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 20,
+          "write": {
+            "p50_ms": 96.66,
+            "p99_ms": 272.14
+          },
+          "acked_samples_s": 39995,
+          "queries": 20,
+          "read": {
+            "p50_ms": 88.61,
+            "p99_ms": 253.49
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 23.25,
+              "p99_ms": 253.49
+            },
+            "instance": {
+              "p50_ms": 88.61,
+              "p99_ms": 108.42
+            },
+            "range": {
+              "p50_ms": 101.58,
+              "p99_ms": 160.93
+            }
+          },
+          "active_series": [40366, 40398, 40422, 40406, 38408],
+          "primaries": [13, 13, 13, 13, 12],
+          "secondaries": [13, 13, 13, 13, 12],
+          "max_imbalance_pct": 3.98,
+          "telemetry": {
+            "hourwing_active_series": [40366, 40398, 40422, 40406, 38408],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0, 0],
+            "hourwing_label_index_series": [81129, 81213, 80703, 81192, 75763],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [1574525, 1640709, 1546439, 636205, 0],
+            "hourwing_primary_write_replica_calls_total": [250, 251, 253, 254, 36],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [205572, 132635, 204224, 188780, 128849],
+            "hourwing_tablet_maintenance_closed_wal_segments": [4, 4, 5, 3, 0],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [14, 40, 38, 0, 0],
+            "hourwing_tablet_maintenance_steps_total": [44, 44, 45, 22, 0],
+            "hourwing_tablet_maintenance_busy_steps_total": [0, 0, 0, 0, 0],
+            "hourwing_tablet_maintenance_expansion_deferrals_total": [17, 17, 17, 14, 6]
+          },
+          "verified_pairs": 64,
+          "lag_ms": [0, 0],
+          "write_ms": [89.36, 99.35, 111.21, 118.75, 94.58, 86.57, 97.76, 83.25, 124.45, 100.46, 96.66, 171.65, 272.14, 98.37, 97.54, 95.8, 95.66, 94.47, 91.19, 85.26],
+          "read_ms": [10.25, 88.61, 109.66, 25.14, 80.79, 94.83, 12.34, 98.11, 96.91, 23.25, 108.42, 160.93, 253.49, 94.49, 101.58, 27.52, 87.39, 103.83, 21.66, 82.77]
+        },
+        {
+          "nodes": 5,
+          "join_s": null,
+          "duration_s": 25.003,
+          "first_wave": 16,
+          "waves": 5,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 50,
+          "write": {
+            "p50_ms": 113.39,
+            "p99_ms": 188.53
+          },
+          "acked_samples_s": 39996,
+          "queries": 50,
+          "read": {
+            "p50_ms": 95.5,
+            "p99_ms": 125.48
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 20.25,
+              "p99_ms": 27.8
+            },
+            "instance": {
+              "p50_ms": 101.84,
+              "p99_ms": 111.79
+            },
+            "range": {
+              "p50_ms": 103.86,
+              "p99_ms": 125.48
+            }
+          },
+          "active_series": [40366, 40398, 40422, 40406, 38408],
+          "primaries": [13, 13, 13, 13, 12],
+          "secondaries": [13, 13, 13, 13, 12],
+          "max_imbalance_pct": 3.98,
+          "telemetry": {
+            "hourwing_active_series": [40366, 40398, 40422, 40406, 38408],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0, 0],
+            "hourwing_label_index_series": [81129, 81213, 80703, 81192, 75763],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [2133219, 2126957, 2105042, 1178441, 482447],
+            "hourwing_primary_write_replica_calls_total": [400, 401, 403, 454, 236],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [52523, 52452, 49136, 52504, 25217],
+            "hourwing_tablet_maintenance_closed_wal_segments": [2, 4, 4, 5, 2],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [21, 47, 45, 6, 6],
+            "hourwing_tablet_maintenance_steps_total": [62, 62, 64, 40, 19],
+            "hourwing_tablet_maintenance_busy_steps_total": [1, 0, 0, 0, 0],
+            "hourwing_tablet_maintenance_expansion_deferrals_total": [17, 17, 17, 14, 6]
+          },
+          "verified_pairs": 64,
+          "lag_ms": [0, 0, 0, 0, 0],
+          "write_ms": [160.13, 97.69, 114.26, 125.87, 96.84, 112.64, 119.19, 94.38, 188.53, 115.61, 100.74, 129.46, 131.45, 104.53, 113.36, 111.66, 93.31, 150.95, 117.39, 87.34, 121.57, 117.5, 97.13, 129.19, 161, 118.48, 111.22, 97.4, 95.54, 135.57, 111.82, 118.45, 139.6, 84.41, 106.34, 168.52, 112.73, 98.4, 158.13, 125.65, 101.56, 126.58, 108.97, 122.42, 162.43, 97.83, 113.39, 163, 100.26, 97.34],
+          "read_ms": [6.02, 102.24, 103.29, 20.17, 101.84, 94.52, 20.08, 83.59, 106.75, 20.54, 101.24, 115, 20.25, 92.1, 93.51, 27.78, 89.88, 103.46, 19.02, 82.72, 103.86, 27.54, 96.62, 108.98, 21.32, 102.3, 111.56, 22, 95.5, 97.87, 27.2, 107.43, 101, 17.25, 107.91, 125.48, 27.8, 105.37, 110.99, 25.33, 104.04, 115.67, 14.39, 107.93, 103.28, 15.92, 111.79, 106.32, 18.14, 91.12]
+        },
+        {
+          "nodes": 6,
+          "join_s": 7.323,
+          "duration_s": 10.002,
+          "first_wave": 21,
+          "waves": 2,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 20,
+          "write": {
+            "p50_ms": 102.37,
+            "p99_ms": 208.87
+          },
+          "acked_samples_s": 39992,
+          "queries": 20,
+          "read": {
+            "p50_ms": 95.47,
+            "p99_ms": 124.71
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 19.43,
+              "p99_ms": 114.79
+            },
+            "instance": {
+              "p50_ms": 96.93,
+              "p99_ms": 109.24
+            },
+            "range": {
+              "p50_ms": 110.77,
+              "p99_ms": 124.71
+            }
+          },
+          "active_series": [34080, 34046, 31288, 34047, 35156, 31383],
+          "primaries": [11, 11, 10, 11, 11, 10],
+          "secondaries": [9, 11, 12, 11, 11, 10],
+          "max_imbalance_pct": 6.14,
+          "telemetry": {
+            "hourwing_active_series": [34080, 34046, 31288, 34047, 35156, 31383],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0, 0, 0],
+            "hourwing_label_index_series": [62384, 68510, 68203, 68662, 69455, 62786],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [2157583, 2151166, 2127003, 1202847, 482447, 0],
+            "hourwing_primary_write_replica_calls_total": [476, 477, 479, 542, 332, 40],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [141699, 159492, 160745, 160746, 162225, 100387],
+            "hourwing_tablet_maintenance_closed_wal_segments": [2, 4, 3, 4, 2, 0],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [24, 50, 48, 8, 8, 0],
+            "hourwing_tablet_maintenance_steps_total": [63, 63, 65, 41, 19, 0],
+            "hourwing_tablet_maintenance_busy_steps_total": [1, 0, 0, 0, 0, 0],
+            "hourwing_tablet_maintenance_expansion_deferrals_total": [26, 25, 26, 23, 16, 8]
+          },
+          "verified_pairs": 64,
+          "lag_ms": [0, 0],
+          "write_ms": [133.26, 95.05, 97.43, 112.55, 132.2, 135.17, 95.17, 79.09, 116.09, 81.17, 99.76, 92.01, 208.87, 102.37, 124.3, 104.5, 110.11, 90.23, 110.14, 93.83],
+          "read_ms": [12.09, 107.49, 110.77, 21.44, 96.93, 95.47, 15.82, 80.75, 100.53, 14.47, 109.24, 115.33, 114.79, 91.57, 124.71, 19.43, 100.58, 117.14, 21.95, 93.35]
+        },
+        {
+          "nodes": 6,
+          "join_s": null,
+          "duration_s": 25.001,
+          "first_wave": 23,
+          "waves": 5,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 50,
+          "write": {
+            "p50_ms": 126.39,
+            "p99_ms": 308.79
+          },
+          "acked_samples_s": 39998,
+          "queries": 50,
+          "read": {
+            "p50_ms": 89.91,
+            "p99_ms": 122.01
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 22.96,
+              "p99_ms": 34.41
+            },
+            "instance": {
+              "p50_ms": 91.33,
+              "p99_ms": 106.95
+            },
+            "range": {
+              "p50_ms": 107.6,
+              "p99_ms": 122.01
+            }
+          },
+          "active_series": [34080, 34046, 31288, 34047, 35156, 31383],
+          "primaries": [11, 11, 10, 11, 11, 10],
+          "secondaries": [9, 11, 12, 11, 11, 10],
+          "max_imbalance_pct": 6.14,
+          "telemetry": {
+            "hourwing_active_series": [34080, 34046, 31288, 34047, 35156, 31383],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0, 0, 0],
+            "hourwing_label_index_series": [62384, 68510, 68203, 68662, 69455, 62786],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [2589988, 2633810, 2600789, 1683081, 956631, 384331],
+            "hourwing_primary_write_replica_calls_total": [676, 677, 679, 742, 582, 290],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [21214, 19398, 27974, 23822, 35316, 29986],
+            "hourwing_tablet_maintenance_closed_wal_segments": [3, 2, 2, 1, 3, 2],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [29, 56, 54, 13, 13, 6],
+            "hourwing_tablet_maintenance_steps_total": [81, 81, 83, 60, 36, 18],
+            "hourwing_tablet_maintenance_busy_steps_total": [1, 0, 0, 1, 0, 0],
+            "hourwing_tablet_maintenance_expansion_deferrals_total": [26, 25, 26, 23, 16, 8]
+          },
+          "verified_pairs": 64,
+          "lag_ms": [0, 0, 0, 0, 0],
+          "write_ms": [84.17, 168.52, 150.4, 126.39, 128.99, 122.94, 139.85, 166.27, 102.99, 109.41, 221.52, 204.27, 99.43, 133.12, 193.6, 113.76, 127.13, 181.12, 119.5, 113.05, 138.02, 104.11, 104.03, 114.31, 111.1, 308.79, 108.98, 107.38, 137.7, 206.35, 130.69, 119.52, 106.44, 185.72, 200.18, 118.18, 113.04, 116.47, 140.97, 162.98, 94.16, 103.06, 159.49, 98.29, 114.92, 127.55, 156.21, 145.65, 121.72, 137.34],
+          "read_ms": [10.95, 89.29, 103.75, 18.06, 104.22, 118.61, 23.64, 102.1, 95.61, 19.52, 106.95, 103.74, 13.2, 101.5, 102.05, 23.12, 103.28, 110.73, 31.39, 89.91, 104.17, 28.5, 81.21, 109.15, 17.92, 80.6, 107.6, 17.89, 91.33, 112.17, 17.72, 103.73, 95.75, 22.96, 94.48, 115.53, 24.73, 92.92, 112.06, 25.8, 89.19, 116.62, 34.41, 81.32, 122.01, 24.17, 89.28, 97.63, 15.29, 80.39]
+        }
+      ],
+      "acknowledged_points": 5600000,
+      "verified_points": 5600000,
+      "query_errors": 0,
+      "write_errors": 0,
+      "within_deadlines": true
+    },
+    {
+      "variant": "before",
+      "sha256": "144282ad442377547ef29006eb1dd400df818bae8435cf882c2e8142164f0dfc",
+      "series": 200000,
+      "step_s": 5,
+      "period_s": 5,
+      "batch": 20000,
+      "tablets": 64,
+      "during_joins": {
+        "read": {
+          "p50_ms": 97.32,
+          "p99_ms": 1493.25
+        },
+        "write": {
+          "p50_ms": 118.71,
+          "p99_ms": 1727.42
+        }
+      },
+      "offered_samples_s": 40000,
+      "qps": 2,
+      "stages": [
+        {
+          "nodes": 3,
+          "join_s": null,
+          "duration_s": 25.003,
+          "first_wave": 2,
+          "waves": 5,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 50,
+          "write": {
+            "p50_ms": 81.7,
+            "p99_ms": 143.36
+          },
+          "acked_samples_s": 39995,
+          "queries": 50,
+          "read": {
+            "p50_ms": 73.03,
+            "p99_ms": 113.31
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 41.39,
+              "p99_ms": 50.2
+            },
+            "instance": {
+              "p50_ms": 81.54,
+              "p99_ms": 102.88
+            },
+            "range": {
+              "p50_ms": 84.01,
+              "p99_ms": 113.31
+            }
+          },
+          "active_series": [69115, 65650, 65235],
+          "primaries": [22, 21, 21],
+          "secondaries": [21, 22, 21],
+          "max_imbalance_pct": 3.67,
+          "telemetry": {
+            "hourwing_active_series": [69115, 65650, 65235],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0],
+            "hourwing_label_index_series": [134350, 134765, 130885],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [845121, 844724, 830887],
+            "hourwing_primary_write_replica_calls_total": [57, 59, 58],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [95329, 98631, 85308],
+            "hourwing_tablet_maintenance_closed_wal_segments": [5, 5, 5],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0],
+            "hourwing_storage_rate_queries_total": [10, 11, 12],
+            "hourwing_tablet_maintenance_steps_total": [23, 23, 24],
+            "hourwing_tablet_maintenance_busy_steps_total": [0, 1, 1],
+            "hourwing_tablet_maintenance_expansion_deferrals_total": [0, 0, 0]
+          },
+          "verified_pairs": 64,
+          "lag_ms": [0, 0, 0, 0, 0],
+          "write_ms": [55.71, 69.15, 63.88, 73.63, 77.48, 75.41, 88.56, 92.99, 64.52, 143.36, 83.05, 90.89, 67.38, 79.03, 85.79, 74.72, 81.9, 90.14, 97.58, 75.68, 82.05, 82.23, 77.77, 89.22, 85.97, 75.24, 69.61, 87.54, 82.33, 92.57, 84.5, 93.47, 76.94, 73.02, 68.47, 65.85, 81.7, 71.83, 103.2, 76.86, 79.75, 90.21, 72.59, 91.71, 80.42, 74.06, 99.1, 90.25, 88.86, 113.58],
+          "read_ms": [21.35, 65.16, 48.35, 35.57, 63.87, 61.7, 47.89, 84.65, 58.48, 49.47, 81.54, 78.67, 33.22, 70.47, 82.66, 30.18, 76.97, 86.46, 43.18, 76.55, 77.45, 36.99, 67.24, 84.01, 44.68, 80.61, 73.03, 45.03, 77.59, 94.6, 50.2, 96.39, 105.84, 34.81, 83.6, 86.56, 49.42, 86.25, 99.44, 41.83, 98.44, 111.97, 36.68, 100.67, 113.31, 38.1, 100.82, 112.63, 41.39, 102.88]
+        },
+        {
+          "nodes": 4,
+          "join_s": 10.021,
+          "duration_s": 15.01,
+          "first_wave": 7,
+          "waves": 3,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 30,
+          "write": {
+            "p50_ms": 96.46,
+            "p99_ms": 1505.57
+          },
+          "acked_samples_s": 39973,
+          "queries": 30,
+          "read": {
+            "p50_ms": 86.92,
+            "p99_ms": 1278.86
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 20.84,
+              "p99_ms": 1278.86
+            },
+            "instance": {
+              "p50_ms": 87.46,
+              "p99_ms": 778.98
+            },
+            "range": {
+              "p50_ms": 95.42,
+              "p99_ms": 477.75
+            }
+          },
+          "active_series": [50001, 50018, 49988, 49993],
+          "primaries": [16, 16, 16, 16],
+          "secondaries": [16, 16, 16, 16],
+          "max_imbalance_pct": 0.04,
+          "telemetry": {
+            "hourwing_active_series": [50001, 50018, 49988, 49993],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0],
+            "hourwing_label_index_series": [100261, 100073, 99462, 100204],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [1153877, 1170286, 1144277, 226804],
+            "hourwing_primary_write_replica_calls_total": [115, 116, 116, 45],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [52735, 52612, 48946, 43484],
+            "hourwing_tablet_maintenance_closed_wal_segments": [3, 2, 3, 4],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [16, 18, 19, 0],
+            "hourwing_tablet_maintenance_steps_total": [34, 35, 36, 8],
+            "hourwing_tablet_maintenance_busy_steps_total": [0, 1, 1, 0],
+            "hourwing_tablet_maintenance_expansion_deferrals_total": [0, 0, 0, 0]
+          },
+          "verified_pairs": 64,
+          "lag_ms": [0, 0, 0],
+          "write_ms": [73.34, 86.27, 85.23, 295.85, 212.52, 80.54, 73.61, 108.59, 67.94, 74, 74.29, 180.35, 100.34, 76.4, 91.17, 1505.57, 1005.55, 471.45, 92.53, 78.19, 85.26, 116.5, 96.46, 107.29, 129.12, 96.41, 119.53, 115.4, 105.02, 119.11],
+          "read_ms": [30, 104.5, 116.27, 220.65, 100.7, 85.43, 13.05, 74.98, 86.22, 16.2, 76.59, 91.87, 14.03, 84.62, 117.59, 1278.86, 778.98, 477.75, 14.32, 66.52, 97.32, 26.69, 87.46, 86.92, 23.3, 92.67, 95.42, 20.84, 97.77, 102.74]
+        },
+        {
+          "nodes": 4,
+          "join_s": null,
+          "duration_s": 25.01,
+          "first_wave": 10,
+          "waves": 5,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 50,
+          "write": {
+            "p50_ms": 102.46,
+            "p99_ms": 175.01
+          },
+          "acked_samples_s": 39984,
+          "queries": 50,
+          "read": {
+            "p50_ms": 90.14,
+            "p99_ms": 142.19
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 19.1,
+              "p99_ms": 30.68
+            },
+            "instance": {
+              "p50_ms": 93.31,
+              "p99_ms": 113.7
+            },
+            "range": {
+              "p50_ms": 106.13,
+              "p99_ms": 142.19
+            }
+          },
+          "active_series": [50001, 50018, 49988, 49993],
+          "primaries": [16, 16, 16, 16],
+          "secondaries": [16, 16, 16, 16],
+          "max_imbalance_pct": 0.04,
+          "telemetry": {
+            "hourwing_active_series": [50001, 50018, 49988, 49993],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0],
+            "hourwing_label_index_series": [100261, 100073, 99462, 100204],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [1645249, 1673345, 1648026, 729009],
+            "hourwing_primary_write_replica_calls_total": [215, 216, 216, 195],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [62668, 49918, 42507, 42299],
+            "hourwing_tablet_maintenance_closed_wal_segments": [5, 3, 3, 2],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [16, 35, 35, 0],
+            "hourwing_tablet_maintenance_steps_total": [52, 54, 54, 27],
+            "hourwing_tablet_maintenance_busy_steps_total": [0, 1, 1, 0],
+            "hourwing_tablet_maintenance_expansion_deferrals_total": [0, 0, 0, 0]
+          },
+          "verified_pairs": 64,
+          "lag_ms": [0, 0, 0, 0, 0],
+          "write_ms": [72.88, 102.59, 103.55, 100.71, 97.59, 93.56, 84.61, 122.57, 108.4, 90.54, 175.01, 99.96, 85.88, 136.75, 106.6, 110.15, 147.9, 86.58, 138.07, 94.89, 108.5, 97.88, 95.78, 97.38, 100, 136.77, 108.08, 92.83, 104.95, 112.79, 139.74, 85.01, 102.85, 163.04, 91.08, 90.96, 107.37, 104.99, 102.89, 110.63, 86.43, 90.9, 94.7, 96.26, 121.39, 80.78, 102.46, 167.18, 119.32, 70.45],
+          "read_ms": [7.31, 81.92, 107.93, 22, 101.55, 106.94, 18.11, 94.08, 108.07, 19.1, 85.14, 96.77, 13.27, 76.29, 94.98, 17.69, 84.75, 90.85, 30.68, 85.92, 98.38, 19.19, 85.14, 106.13, 20.83, 98.24, 102.91, 19.1, 99.29, 112.74, 17.13, 90.14, 101.36, 23.53, 93.31, 107.35, 21.81, 113.7, 116.69, 19.73, 98.62, 104.07, 14.6, 108.19, 108.3, 14.13, 104.03, 142.19, 26.05, 82.68]
+        },
+        {
+          "nodes": 5,
+          "join_s": 10.912,
+          "duration_s": 15.01,
+          "first_wave": 15,
+          "waves": 3,
+          "late_waves": 1,
+          "max_lag_ms": 309.89,
+          "write_batches": 30,
+          "write": {
+            "p50_ms": 123.71,
+            "p99_ms": 1727.42
+          },
+          "acked_samples_s": 39973,
+          "queries": 30,
+          "read": {
+            "p50_ms": 97.88,
+            "p99_ms": 1482.2
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 17.44,
+              "p99_ms": 981.74
+            },
+            "instance": {
+              "p50_ms": 97.7,
+              "p99_ms": 828.97
+            },
+            "range": {
+              "p50_ms": 105.02,
+              "p99_ms": 1482.2
+            }
+          },
+          "active_series": [40366, 40398, 40422, 40406, 38408],
+          "primaries": [13, 13, 13, 13, 12],
+          "secondaries": [13, 13, 13, 13, 12],
+          "max_imbalance_pct": 3.98,
+          "telemetry": {
+            "hourwing_active_series": [40366, 40398, 40422, 40406, 38408],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0, 0],
+            "hourwing_label_index_series": [81129, 81213, 80703, 81192, 75763],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [1912483, 1941248, 1895794, 981644, 179269],
+            "hourwing_primary_write_replica_calls_total": [303, 300, 307, 312, 53],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [33020, 21985, 33667, 24816, 25343],
+            "hourwing_tablet_maintenance_closed_wal_segments": [3, 3, 3, 4, 3],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [16, 45, 45, 0, 0],
+            "hourwing_tablet_maintenance_steps_total": [64, 66, 65, 39, 8],
+            "hourwing_tablet_maintenance_busy_steps_total": [0, 2, 1, 0, 0],
+            "hourwing_tablet_maintenance_expansion_deferrals_total": [0, 0, 0, 0, 0]
+          },
+          "verified_pairs": 64,
+          "lag_ms": [0, 309.89, 0],
+          "write_ms": [86.78, 90.8, 113.88, 1327.2, 762.92, 327.18, 89.78, 147.98, 250.68, 194.06, 124.41, 122.28, 128.51, 84.29, 69.15, 132.54, 108.07, 1727.42, 1309.8, 809.72, 402.87, 101.04, 117.75, 90.52, 123.71, 124.7, 126.68, 88.36, 100.95, 118.27],
+          "read_ms": [15.23, 107.86, 117.58, 830.17, 468.17, 111.3, 9.66, 97.88, 109.47, 15.61, 92.56, 96.73, 17.44, 95.12, 98.58, 25.43, 120.36, 1482.2, 981.74, 828.97, 392.25, 14.67, 95.04, 98.74, 33.43, 97.08, 105.02, 22.76, 97.7, 102.35]
+        },
+        {
+          "nodes": 5,
+          "join_s": null,
+          "duration_s": 25,
+          "first_wave": 18,
+          "waves": 5,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 50,
+          "write": {
+            "p50_ms": 105.7,
+            "p99_ms": 292.36
+          },
+          "acked_samples_s": 40000,
+          "queries": 50,
+          "read": {
+            "p50_ms": 93.04,
+            "p99_ms": 128.65
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 18.84,
+              "p99_ms": 22.76
+            },
+            "instance": {
+              "p50_ms": 97.5,
+              "p99_ms": 120.85
+            },
+            "range": {
+              "p50_ms": 115.17,
+              "p99_ms": 128.65
+            }
+          },
+          "active_series": [40366, 40398, 40422, 40406, 38408],
+          "primaries": [13, 13, 13, 13, 12],
+          "secondaries": [13, 13, 13, 13, 12],
+          "max_imbalance_pct": 3.98,
+          "telemetry": {
+            "hourwing_active_series": [40366, 40398, 40422, 40406, 38408],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0, 0],
+            "hourwing_label_index_series": [81129, 81213, 80703, 81192, 75763],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [2310247, 2331805, 2292498, 1376364, 552991],
+            "hourwing_primary_write_replica_calls_total": [453, 450, 457, 512, 253],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [40901, 37493, 40478, 36056, 30436],
+            "hourwing_tablet_maintenance_closed_wal_segments": [3, 2, 3, 2, 2],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [23, 52, 52, 6, 6],
+            "hourwing_tablet_maintenance_steps_total": [82, 84, 83, 57, 26],
+            "hourwing_tablet_maintenance_busy_steps_total": [0, 2, 1, 0, 0],
+            "hourwing_tablet_maintenance_expansion_deferrals_total": [0, 0, 0, 0, 0]
+          },
+          "verified_pairs": 64,
+          "lag_ms": [0, 0, 0, 0, 0],
+          "write_ms": [94.57, 94.25, 292.36, 99.31, 106.5, 128.35, 98.51, 102.93, 144.78, 87.94, 118.97, 153.09, 98.32, 105.24, 113.15, 100.77, 114.8, 113.36, 99.1, 119.21, 111.06, 104.3, 101.74, 104.51, 109.86, 151.28, 99.41, 104.84, 161.97, 98.33, 103.96, 142.72, 86.46, 108.06, 142.19, 96.27, 105.7, 130.27, 120.02, 110.45, 104.21, 90.19, 86.5, 169.41, 88.98, 113.45, 152.13, 104.31, 134.21, 162.51],
+          "read_ms": [8.29, 99.08, 96.08, 21.55, 108.62, 95.69, 22.62, 87.08, 92.86, 13.68, 84.48, 103.1, 18.67, 97.5, 115.86, 21.58, 86.13, 120.61, 17.74, 86.73, 115.17, 20.89, 101.86, 117.58, 17.05, 120.85, 122.06, 11.65, 101.69, 116.74, 16.93, 113.78, 108.04, 20.67, 110.6, 118.15, 18.84, 103.81, 118.76, 21.01, 93.04, 113.8, 16.71, 88.24, 110.8, 22.76, 95.43, 128.65, 19.58, 88.62]
+        },
+        {
+          "nodes": 6,
+          "join_s": 11.273,
+          "duration_s": 15.01,
+          "first_wave": 23,
+          "waves": 3,
+          "late_waves": 1,
+          "max_lag_ms": 743.83,
+          "write_batches": 30,
+          "write": {
+            "p50_ms": 137.08,
+            "p99_ms": 1610.37
+          },
+          "acked_samples_s": 39973,
+          "queries": 30,
+          "read": {
+            "p50_ms": 114.17,
+            "p99_ms": 1493.25
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 15.63,
+              "p99_ms": 1493.25
+            },
+            "instance": {
+              "p50_ms": 108.02,
+              "p99_ms": 1110.46
+            },
+            "range": {
+              "p50_ms": 122.22,
+              "p99_ms": 835.54
+            }
+          },
+          "active_series": [34080, 34046, 31288, 34047, 35156, 31383],
+          "primaries": [11, 11, 10, 11, 11, 10],
+          "secondaries": [9, 11, 12, 11, 11, 10],
+          "max_imbalance_pct": 6.14,
+          "telemetry": {
+            "hourwing_active_series": [34080, 34046, 31288, 34047, 35156, 31383],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0, 0, 0],
+            "hourwing_label_index_series": [62384, 68510, 68203, 68662, 69455, 62786],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [2499932, 2528862, 2495220, 1588820, 744983, 143328],
+            "hourwing_primary_write_replica_calls_total": [571, 568, 575, 652, 394, 55],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [27488, 43769, 32357, 21098, 20565, 19845],
+            "hourwing_tablet_maintenance_closed_wal_segments": [3, 4, 3, 2, 2, 2],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [27, 56, 56, 10, 10, 0],
+            "hourwing_tablet_maintenance_steps_total": [92, 93, 92, 67, 35, 9],
+            "hourwing_tablet_maintenance_busy_steps_total": [1, 2, 1, 0, 1, 0],
+            "hourwing_tablet_maintenance_expansion_deferrals_total": [0, 0, 0, 0, 0, 0]
+          },
+          "verified_pairs": 64,
+          "lag_ms": [0, 743.83, 0],
+          "write_ms": [96.24, 299.86, 123.9, 92.78, 896.62, 523.6, 93.76, 102.54, 304.77, 133.39, 132.62, 348.79, 85.5, 108.86, 189.41, 96.54, 472.88, 205.25, 1610.37, 1243.8, 879.8, 338.7, 227.08, 100.86, 161.95, 104.87, 118.71, 137.08, 99.44, 139.78],
+          "read_ms": [12.53, 239.91, 127.68, 15.63, 929.05, 404.66, 16.53, 89.02, 122.22, 13.26, 108.02, 126.75, 17.74, 92.69, 110.48, 27.35, 468.81, 135.27, 1493.25, 1110.46, 835.54, 252.76, 160.57, 114.17, 11.12, 85.55, 115.59, 13.37, 94.34, 114.57]
+        },
+        {
+          "nodes": 6,
+          "join_s": null,
+          "duration_s": 25.009,
+          "first_wave": 26,
+          "waves": 5,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 50,
+          "write": {
+            "p50_ms": 117,
+            "p99_ms": 215.82
+          },
+          "acked_samples_s": 39986,
+          "queries": 50,
+          "read": {
+            "p50_ms": 103.04,
+            "p99_ms": 134.76
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 16.88,
+              "p99_ms": 34.21
+            },
+            "instance": {
+              "p50_ms": 104.75,
+              "p99_ms": 119.59
+            },
+            "range": {
+              "p50_ms": 121.56,
+              "p99_ms": 134.76
+            }
+          },
+          "active_series": [34080, 34046, 31288, 34047, 35156, 31383],
+          "primaries": [11, 11, 10, 11, 11, 10],
+          "secondaries": [9, 11, 12, 11, 11, 10],
+          "max_imbalance_pct": 6.14,
+          "telemetry": {
+            "hourwing_active_series": [34080, 34046, 31288, 34047, 35156, 31383],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0, 0, 0],
+            "hourwing_label_index_series": [62384, 68510, 68203, 68662, 69455, 62786],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [2818194, 2886996, 2844960, 1925286, 1111122, 455753],
+            "hourwing_primary_write_replica_calls_total": [771, 768, 775, 852, 644, 305],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [21146, 28185, 23632, 27942, 26013, 21350],
+            "hourwing_tablet_maintenance_closed_wal_segments": [2, 2, 2, 1, 2, 1],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [32, 62, 62, 15, 15, 6],
+            "hourwing_tablet_maintenance_steps_total": [109, 110, 110, 83, 52, 25],
+            "hourwing_tablet_maintenance_busy_steps_total": [1, 2, 2, 0, 1, 0],
+            "hourwing_tablet_maintenance_expansion_deferrals_total": [0, 0, 0, 0, 0, 0]
+          },
+          "verified_pairs": 64,
+          "lag_ms": [0, 0, 0, 0, 0],
+          "write_ms": [135.61, 109.61, 139.61, 109.52, 114.04, 149.07, 86.97, 102.16, 178.72, 112.03, 119.61, 215.63, 130.77, 112.36, 159.92, 119.59, 117, 181.5, 126.79, 111.55, 130.71, 119.3, 98.26, 101.19, 108.45, 105.52, 95.9, 124.52, 113.47, 91.84, 173.25, 99.71, 108.73, 171.31, 109.98, 105.1, 191.08, 170.93, 120.66, 150.52, 189.43, 115.93, 116.86, 152.51, 112.7, 107.06, 215.82, 136.18, 121.68, 115.3],
+          "read_ms": [8.99, 113.41, 110.59, 16.72, 106.53, 121.56, 14.86, 102.14, 119.26, 22.65, 119.59, 118.76, 18.49, 115.33, 132.99, 21.86, 112.46, 132.88, 15.54, 104.75, 134.76, 20.44, 102.54, 122.46, 24.91, 111.81, 119.93, 16.35, 113.81, 108.09, 16.88, 89.73, 116.53, 7.4, 114.98, 121.07, 16.87, 102.96, 126.39, 19.72, 93.26, 129.05, 34.21, 99.02, 123.87, 27.33, 82.51, 127.29, 12.33, 103.04]
+        }
+      ],
+      "acknowledged_points": 6200000,
+      "verified_points": 6200000,
+      "query_errors": 0,
+      "write_errors": 0,
+      "within_deadlines": false
+    },
+    {
+      "variant": "after",
+      "sha256": "e52163ff7b5e5a2dfe90608a47a2dd76017cf9f15a8a59593b2f0e8f7b122a72",
+      "series": 200000,
+      "step_s": 5,
+      "period_s": 5,
+      "batch": 20000,
+      "tablets": 64,
+      "during_joins": {
+        "read": {
+          "p50_ms": 87.78,
+          "p99_ms": 840.97
+        },
+        "write": {
+          "p50_ms": 97.21,
+          "p99_ms": 450.99
+        }
+      },
+      "offered_samples_s": 40000,
+      "qps": 2,
+      "stages": [
+        {
+          "nodes": 3,
+          "join_s": null,
+          "duration_s": 25.005,
+          "first_wave": 2,
+          "waves": 5,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 50,
+          "write": {
+            "p50_ms": 81.31,
+            "p99_ms": 116.39
+          },
+          "acked_samples_s": 39992,
+          "queries": 50,
+          "read": {
+            "p50_ms": 63.67,
+            "p99_ms": 108.24
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 16.64,
+              "p99_ms": 28.49
+            },
+            "instance": {
+              "p50_ms": 72.21,
+              "p99_ms": 88.39
+            },
+            "range": {
+              "p50_ms": 73.43,
+              "p99_ms": 108.24
+            }
+          },
+          "active_series": [69115, 65650, 65235],
+          "primaries": [22, 21, 21],
+          "secondaries": [21, 22, 21],
+          "max_imbalance_pct": 3.67,
+          "telemetry": {
+            "hourwing_active_series": [69115, 65650, 65235],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0],
+            "hourwing_label_index_series": [134350, 134765, 130885],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [838700, 868989, 820211],
+            "hourwing_primary_write_replica_calls_total": [57, 56, 57],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [101750, 74366, 95984],
+            "hourwing_tablet_maintenance_closed_wal_segments": [5, 6, 3],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0],
+            "hourwing_storage_rate_queries_total": [10, 11, 12],
+            "hourwing_tablet_maintenance_steps_total": [22, 23, 23],
+            "hourwing_tablet_maintenance_busy_steps_total": [0, 0, 0],
+            "hourwing_tablet_maintenance_expansion_deferrals_total": [0, 0, 0]
+          },
+          "verified_pairs": 64,
+          "lag_ms": [0, 0, 0, 0, 0],
+          "write_ms": [93.23, 70.81, 91.77, 66.7, 77.39, 89.54, 91.47, 73.99, 66.28, 68.05, 76.98, 86, 94.29, 83.29, 93.74, 78.15, 74.54, 99.33, 72.38, 85.53, 88.78, 72.36, 116.39, 78.34, 94.09, 80.86, 94.05, 81.31, 77.92, 73.13, 63.43, 75.32, 104.53, 68.78, 77.02, 86.08, 83.55, 85.49, 65.16, 81.63, 105.4, 79.22, 82.9, 82.83, 82.37, 85.4, 76.14, 66.89, 102.94, 76.53],
+          "read_ms": [8.23, 43.41, 66.07, 10.84, 63.67, 60.99, 28.49, 47, 46.36, 15.82, 54.12, 73.33, 21.31, 71.49, 69.15, 15.98, 56.88, 60.66, 15.08, 65.29, 88.93, 14.27, 73.2, 73.43, 26.63, 78.25, 84.77, 16.64, 73.88, 78.01, 9.55, 81.09, 92.72, 15.4, 72.21, 73.13, 26.38, 71.07, 80.75, 20.6, 80.31, 96.41, 23.23, 80.67, 108.24, 22.9, 84.92, 87.84, 17.45, 88.39]
+        },
+        {
+          "nodes": 4,
+          "join_s": 6.345,
+          "duration_s": 10.006,
+          "first_wave": 7,
+          "waves": 2,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 20,
+          "write": {
+            "p50_ms": 88.61,
+            "p99_ms": 450.99
+          },
+          "acked_samples_s": 39977,
+          "queries": 20,
+          "read": {
+            "p50_ms": 79.36,
+            "p99_ms": 840.97
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 23,
+              "p99_ms": 334.97
+            },
+            "instance": {
+              "p50_ms": 79.36,
+              "p99_ms": 95
+            },
+            "range": {
+              "p50_ms": 92.56,
+              "p99_ms": 840.97
+            }
+          },
+          "active_series": [50001, 50018, 49988, 49993],
+          "primaries": [16, 16, 16, 16],
+          "secondaries": [16, 16, 16, 16],
+          "max_imbalance_pct": 0.04,
+          "telemetry": {
+            "hourwing_active_series": [50001, 50018, 49988, 49993],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0],
+            "hourwing_label_index_series": [100261, 100073, 99462, 100204],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [987995, 938391, 927808, 0],
+            "hourwing_primary_write_replica_calls_total": [93, 92, 93, 26],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [133564, 158011, 170370, 160150],
+            "hourwing_tablet_maintenance_closed_wal_segments": [3, 4, 3, 0],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [14, 16, 16, 0],
+            "hourwing_tablet_maintenance_steps_total": [24, 24, 25, 0],
+            "hourwing_tablet_maintenance_busy_steps_total": [0, 0, 0, 0],
+            "hourwing_tablet_maintenance_expansion_deferrals_total": [8, 8, 7, 6]
+          },
+          "verified_pairs": 64,
+          "lag_ms": [0, 0],
+          "write_ms": [67.83, 66.52, 85.75, 93.36, 79.39, 77.51, 77.19, 164.97, 66.13, 93.36, 86.66, 450.99, 363.34, 107.62, 91.79, 88.61, 99.01, 98.08, 100.47, 88.36],
+          "read_ms": [11.15, 85.94, 107.89, 23, 79.36, 85.32, 9.91, 75.84, 82.01, 26.88, 94.22, 840.97, 334.97, 95, 92.78, 21.93, 77.32, 92.56, 27.43, 73.05]
+        },
+        {
+          "nodes": 4,
+          "join_s": null,
+          "duration_s": 25.006,
+          "first_wave": 9,
+          "waves": 5,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 50,
+          "write": {
+            "p50_ms": 98.56,
+            "p99_ms": 182.66
+          },
+          "acked_samples_s": 39990,
+          "queries": 50,
+          "read": {
+            "p50_ms": 87.41,
+            "p99_ms": 116.95
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 19.56,
+              "p99_ms": 31.26
+            },
+            "instance": {
+              "p50_ms": 92.83,
+              "p99_ms": 108.44
+            },
+            "range": {
+              "p50_ms": 97.02,
+              "p99_ms": 116.95
+            }
+          },
+          "active_series": [50001, 50018, 49988, 49993],
+          "primaries": [16, 16, 16, 16],
+          "secondaries": [16, 16, 16, 16],
+          "max_imbalance_pct": 0.04,
+          "telemetry": {
+            "hourwing_active_series": [50001, 50018, 49988, 49993],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0],
+            "hourwing_label_index_series": [100261, 100073, 99462, 100204],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [1575417, 1541667, 1545787, 591028],
+            "hourwing_primary_write_replica_calls_total": [193, 192, 193, 176],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [47447, 55100, 49701, 70142],
+            "hourwing_tablet_maintenance_closed_wal_segments": [4, 3, 3, 3],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [14, 33, 32, 0],
+            "hourwing_tablet_maintenance_steps_total": [43, 42, 44, 20],
+            "hourwing_tablet_maintenance_busy_steps_total": [0, 0, 1, 1],
+            "hourwing_tablet_maintenance_expansion_deferrals_total": [8, 8, 7, 6]
+          },
+          "verified_pairs": 64,
+          "lag_ms": [0, 0, 0, 0, 0],
+          "write_ms": [72.73, 73.79, 129.82, 109.35, 102.6, 86.05, 95.65, 111.07, 87.22, 96.97, 135.24, 117.61, 96.53, 134.2, 100.05, 103.67, 149.99, 136.91, 83.99, 83.71, 94.7, 124.19, 98.67, 90.62, 151.77, 82.9, 97.78, 124.29, 95.65, 100.81, 146.46, 84.62, 85.9, 105.01, 94.84, 123.68, 80.54, 96.85, 182.66, 99.71, 88.73, 107.96, 93.83, 95.74, 98.56, 99.75, 116.03, 90.7, 95.26, 116.12],
+          "read_ms": [6.95, 65.94, 89.31, 31.26, 76.86, 84.13, 22.92, 92, 88.01, 26.23, 84.8, 106, 20.04, 101.47, 98.59, 20.28, 86.44, 87.9, 16.59, 87.41, 97.02, 22.94, 95.54, 105.56, 19.56, 79.7, 108.22, 29.26, 94.06, 105.34, 20.62, 92.83, 99.44, 17.98, 95.48, 95.72, 10.96, 94.51, 94.52, 14.58, 98.49, 101.67, 19.1, 93.39, 116.95, 18.91, 85.26, 93.74, 15.76, 108.44]
+        },
+        {
+          "nodes": 5,
+          "join_s": 6.529,
+          "duration_s": 10.01,
+          "first_wave": 14,
+          "waves": 2,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 20,
+          "write": {
+            "p50_ms": 100.01,
+            "p99_ms": 372.71
+          },
+          "acked_samples_s": 39959,
+          "queries": 20,
+          "read": {
+            "p50_ms": 88.41,
+            "p99_ms": 174.6
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 18.76,
+              "p99_ms": 118.9
+            },
+            "instance": {
+              "p50_ms": 93.47,
+              "p99_ms": 110.59
+            },
+            "range": {
+              "p50_ms": 97.15,
+              "p99_ms": 174.6
+            }
+          },
+          "active_series": [40366, 40398, 40422, 40406, 38408],
+          "primaries": [13, 13, 13, 13, 12],
+          "secondaries": [13, 13, 13, 13, 12],
+          "max_imbalance_pct": 3.98,
+          "telemetry": {
+            "hourwing_active_series": [40366, 40398, 40422, 40406, 38408],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0, 0],
+            "hourwing_label_index_series": [81129, 81213, 80703, 81192, 75763],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [1645801, 1627884, 1614024, 690923, 40837],
+            "hourwing_primary_write_replica_calls_total": [250, 249, 250, 253, 36],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [132671, 124754, 132897, 130376, 88012],
+            "hourwing_tablet_maintenance_closed_wal_segments": [3, 3, 3, 4, 1],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [14, 40, 38, 0, 0],
+            "hourwing_tablet_maintenance_steps_total": [44, 44, 45, 22, 1],
+            "hourwing_tablet_maintenance_busy_steps_total": [0, 0, 1, 1, 0],
+            "hourwing_tablet_maintenance_expansion_deferrals_total": [17, 16, 15, 13, 6]
+          },
+          "verified_pairs": 64,
+          "lag_ms": [0, 0],
+          "write_ms": [123.15, 89.56, 112.88, 138.33, 89.74, 90.36, 92.39, 112.75, 71.86, 90.09, 97.43, 182.08, 372.71, 100.01, 109.87, 97.81, 109.04, 100.31, 89.68, 120.07],
+          "read_ms": [15.32, 100.6, 115.72, 24.25, 88.41, 87.78, 16.14, 81.94, 94.58, 15.69, 110.59, 174.6, 118.9, 93.47, 107.7, 23.75, 93.82, 97.15, 18.76, 82.95]
+        },
+        {
+          "nodes": 5,
+          "join_s": null,
+          "duration_s": 25.001,
+          "first_wave": 16,
+          "waves": 5,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 50,
+          "write": {
+            "p50_ms": 107.48,
+            "p99_ms": 196.88
+          },
+          "acked_samples_s": 39998,
+          "queries": 50,
+          "read": {
+            "p50_ms": 92.37,
+            "p99_ms": 121.52
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 21.89,
+              "p99_ms": 31.62
+            },
+            "instance": {
+              "p50_ms": 95.68,
+              "p99_ms": 106.27
+            },
+            "range": {
+              "p50_ms": 112.16,
+              "p99_ms": 121.52
+            }
+          },
+          "active_series": [40366, 40398, 40422, 40406, 38408],
+          "primaries": [13, 13, 13, 13, 12],
+          "secondaries": [13, 13, 13, 13, 12],
+          "max_imbalance_pct": 3.98,
+          "telemetry": {
+            "hourwing_active_series": [40366, 40398, 40422, 40406, 38408],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0, 0],
+            "hourwing_label_index_series": [81129, 81213, 80703, 81192, 75763],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [2147952, 2098156, 2114287, 1191100, 477466],
+            "hourwing_primary_write_replica_calls_total": [400, 399, 400, 453, 236],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [36165, 36217, 36149, 36159, 30198],
+            "hourwing_tablet_maintenance_closed_wal_segments": [2, 4, 4, 4, 3],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [21, 47, 45, 6, 6],
+            "hourwing_tablet_maintenance_steps_total": [61, 61, 63, 40, 19],
+            "hourwing_tablet_maintenance_busy_steps_total": [0, 0, 1, 1, 0],
+            "hourwing_tablet_maintenance_expansion_deferrals_total": [17, 16, 15, 13, 6]
+          },
+          "verified_pairs": 64,
+          "lag_ms": [0, 0, 0, 0, 0],
+          "write_ms": [93.55, 98.59, 107.09, 95.12, 122.88, 118.88, 89.45, 103.83, 111.37, 105.79, 137.09, 109.1, 128, 167.55, 91.58, 113.03, 152.97, 99.94, 104.27, 145.83, 107.48, 111.46, 132.78, 108.66, 104.96, 104.71, 98.28, 107.31, 134.23, 103.73, 100.98, 196.88, 109.01, 112.76, 153.13, 105.52, 90.6, 161.88, 94.47, 100.76, 183.58, 96.61, 110.65, 189.92, 99.51, 126.5, 168.35, 97.9, 106.46, 166.56],
+          "read_ms": [10.68, 94.42, 91.2, 12.22, 98.88, 98.86, 23.66, 106.27, 92.37, 13.8, 100.24, 121.52, 31.62, 95.68, 94.54, 27.77, 87.04, 97.53, 29.63, 90.41, 107.3, 18.86, 84.08, 117.72, 21.36, 90.01, 112.16, 24.47, 88.31, 101.72, 12.71, 102.38, 117.28, 21.01, 101.14, 120.42, 21.89, 96.15, 114.04, 24.72, 97.98, 118.93, 24.14, 99.91, 121.17, 24.3, 92.37, 112.17, 17.07, 89.66]
+        },
+        {
+          "nodes": 6,
+          "join_s": 7.091,
+          "duration_s": 10.008,
+          "first_wave": 21,
+          "waves": 2,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 20,
+          "write": {
+            "p50_ms": 97.21,
+            "p99_ms": 278.36
+          },
+          "acked_samples_s": 39969,
+          "queries": 20,
+          "read": {
+            "p50_ms": 97.18,
+            "p99_ms": 205.53
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 16.3,
+              "p99_ms": 205.53
+            },
+            "instance": {
+              "p50_ms": 100.58,
+              "p99_ms": 194.91
+            },
+            "range": {
+              "p50_ms": 108.72,
+              "p99_ms": 119.34
+            }
+          },
+          "active_series": [34080, 34046, 31288, 34047, 35156, 31383],
+          "primaries": [11, 11, 10, 11, 11, 10],
+          "secondaries": [9, 11, 12, 11, 11, 10],
+          "max_imbalance_pct": 6.14,
+          "telemetry": {
+            "hourwing_active_series": [34080, 34046, 31288, 34047, 35156, 31383],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0, 0, 0],
+            "hourwing_label_index_series": [62384, 68510, 68203, 68662, 69455, 62786],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [2147952, 2122486, 2114287, 1191100, 477466, 0],
+            "hourwing_primary_write_replica_calls_total": [476, 475, 477, 541, 332, 40],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [153532, 170021, 164713, 163798, 166608, 100387],
+            "hourwing_tablet_maintenance_closed_wal_segments": [2, 4, 4, 3, 3, 0],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [24, 50, 48, 8, 8, 0],
+            "hourwing_tablet_maintenance_steps_total": [61, 62, 63, 40, 19, 0],
+            "hourwing_tablet_maintenance_busy_steps_total": [0, 0, 1, 1, 0, 0],
+            "hourwing_tablet_maintenance_expansion_deferrals_total": [27, 24, 25, 23, 16, 7]
+          },
+          "verified_pairs": 64,
+          "lag_ms": [0, 0],
+          "write_ms": [89.63, 90.34, 87.66, 97.21, 209.45, 115.78, 94.62, 127.61, 99.22, 85.28, 80.81, 87.23, 278.36, 194.7, 122.58, 112.05, 96.43, 92.05, 109.79, 114.36],
+          "read_ms": [10.76, 100.58, 108.72, 17.79, 111.2, 97.18, 15.21, 81.26, 98.54, 11.94, 83.24, 111.15, 205.53, 194.91, 119.34, 16.3, 96.87, 109.42, 22.36, 109.93]
+        },
+        {
+          "nodes": 6,
+          "join_s": null,
+          "duration_s": 25.01,
+          "first_wave": 23,
+          "waves": 5,
+          "late_waves": 0,
+          "max_lag_ms": 0,
+          "write_batches": 50,
+          "write": {
+            "p50_ms": 117.67,
+            "p99_ms": 200.52
+          },
+          "acked_samples_s": 39984,
+          "queries": 50,
+          "read": {
+            "p50_ms": 101.42,
+            "p99_ms": 124.29
+          },
+          "panels": {
+            "single": {
+              "p50_ms": 16.55,
+              "p99_ms": 42.81
+            },
+            "instance": {
+              "p50_ms": 103.03,
+              "p99_ms": 111.63
+            },
+            "range": {
+              "p50_ms": 112.02,
+              "p99_ms": 124.29
+            }
+          },
+          "active_series": [34080, 34046, 31288, 34047, 35156, 31383],
+          "primaries": [11, 11, 10, 11, 11, 10],
+          "secondaries": [9, 11, 12, 11, 11, 10],
+          "max_imbalance_pct": 6.14,
+          "telemetry": {
+            "hourwing_active_series": [34080, 34046, 31288, 34047, 35156, 31383],
+            "hourwing_primary_write_queue_bytes": [0, 0, 0, 0, 0, 0],
+            "hourwing_label_index_series": [62384, 68510, 68203, 68662, 69455, 62786],
+            "hourwing_tablet_maintenance_checkpoint_rows_total": [2592064, 2609431, 2594522, 1672532, 965388, 392967],
+            "hourwing_primary_write_replica_calls_total": [676, 675, 677, 741, 582, 290],
+            "hourwing_tablet_maintenance_pending_durable_staging_rows": [21340, 25626, 25493, 25676, 25961, 21350],
+            "hourwing_tablet_maintenance_closed_wal_segments": [1, 2, 2, 2, 2, 2],
+            "hourwing_tablet_maintenance_failed": [0, 0, 0, 0, 0, 0],
+            "hourwing_storage_rate_queries_total": [29, 56, 54, 13, 13, 6],
+            "hourwing_tablet_maintenance_steps_total": [77, 78, 79, 57, 35, 18],
+            "hourwing_tablet_maintenance_busy_steps_total": [0, 0, 1, 1, 0, 0],
+            "hourwing_tablet_maintenance_expansion_deferrals_total": [27, 25, 25, 23, 16, 7]
+          },
+          "verified_pairs": 64,
+          "lag_ms": [0, 0, 0, 0, 0],
+          "write_ms": [76.46, 117.67, 149.19, 103.01, 114.29, 159.52, 171.56, 104.03, 169.53, 200.3, 108.81, 122.8, 90.87, 115.41, 150.87, 139.22, 117.77, 125.44, 126.63, 103.35, 103.57, 122.63, 111.21, 114.6, 130.08, 120.44, 101.76, 156.76, 91.66, 99.54, 139.66, 104.75, 100, 170.29, 131.29, 101.55, 149.71, 133.56, 87.34, 126.14, 139.49, 92.6, 91.56, 150.36, 103.68, 109, 189.76, 112.68, 105.58, 200.52],
+          "read_ms": [7.25, 111.63, 103.35, 12.78, 107.52, 108.52, 20.18, 98.62, 100.41, 15.05, 103.49, 102.73, 17.72, 101.42, 121.49, 42.81, 99.2, 111.81, 16.28, 103.33, 124.16, 42.26, 104.36, 123.2, 10.47, 103.03, 120.24, 16.55, 83.75, 113.18, 15.09, 90.79, 120.53, 18.34, 102.15, 118.42, 16.39, 100.13, 106.89, 26.15, 94.42, 112.02, 17.21, 111.23, 108.69, 23.24, 111.22, 124.29, 11.81, 110.25]
+        }
+      ],
+      "acknowledged_points": 5600000,
+      "verified_points": 5600000,
+      "query_errors": 0,
+      "write_errors": 0,
+      "within_deadlines": true
+    }
+  ]
+}

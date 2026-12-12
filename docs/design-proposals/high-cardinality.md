@@ -1,0 +1,41 @@
+# High cardinality under a memory budget
+
+**The goal is steady memory use at a fixed active load.** When the number of active series and the request rate stay steady, adding historical identities should primarily consume disk space. A node's resident memory should settle after warm-up, even if labels keep changing. A larger budget should buy more cache hits and concurrency. A smaller one can mean more disk reads and longer waits. Every configuration keeps the same RF=2 acknowledgement and read completeness rules.
+
+## Divide the work
+
+| Divide by | How it helps | What must survive the split |
+| --- | --- | --- |
+| Tablet | Spread ownership and write traffic across storage nodes. The current online expansion path copies whole replicas. | Move existing series as well as new writes. Verify coverage before handoff. A replica is a second copy, never a second contribution to a query. |
+| Time | Read only the parts overlapping the requested interval and the operator's lookback. Merge them with visible staging rows. | Include late arrivals and resolve duplicates consistently across checkpoints, backfill and restart. |
+| Access frequency | Spend the local budget on frequent lookups. Read missing entries from a slower, complete source. | A cache miss or eviction says nothing about whether a series exists. Old samples can be hot, and a recent series can be cold. |
+| Computation | For supported expressions, compute per-series rates at storage and merge grouped subtotals at the coordinator. | Preserve counter resets, timestamps and grouping. Use the complete evaluation path for unsupported expressions. Report an error if the complete answer exceeds a limit. |
+
+Time-based pruning works with today's placement. Splitting ownership at a future timestamp is a separate [placement proposal](../../ROADMAP.md). It would need evidence that the cost of moving history warrants the extra routing and recovery rules.
+
+## Size the workload
+
+Record distinct retained identities, active identities, samples per second and series matched per query separately. Also record output groups, evaluation steps and concurrent panels. For example, a five-second scrape of 1 million active series offers 200,000 samples/s whether there are 1 million or 100 million retained identities. If **all 100 million** are active, the same interval offers 20 million samples/s and requires 40 million replica sample writes/s at RF=2, before repair. Caching cannot supply missing disk, CPU or network capacity.
+
+Size each process from [visible host or container memory](../configuration.md#process-memory-targets). On shared hosts, divide the budget among processes and leave room for the OS, WAL, staging, queries, maintenance and recovery. Measure actual RSS and queue growth. Under overload, bound waiting and return an explicit error when work cannot finish. Never acknowledge before both replicas have synced or silently omit a cold range.
+
+## Current boundary and next change
+
+The current engine budgets label postings, part-page caching and some foreground concurrency. A miss can still scan a resident series directory. Both that directory and the primary's reverse identity map grow as distinct identities accumulate. The target does not cap process RSS.
+
+In the [local churn probe](../evidence/2026-12-12-memory-tiers.md), 180,000 series stayed active while the logical directory grew from 220,000 to 420,000 entries. One process peaked at 340.8 MiB with a 256 MiB target. The peak includes a raw export and staging. This short run cannot attribute the excess to a single structure. The 90% recent and 10% historical mix is one test case, never a sizing assumption.
+
+### Next storage change
+
+Page both directions of the tablet's identity mapping. Start by measuring resident bytes for each direction, pending definitions and pinned pages separately. Then exercise the following design with a small cache before scaling the workload.
+
+1. Look up the scoped canonical labels on disk after a hot miss. Compare full labels even when hashes match. Concurrent cold writes for the same identity must resolve to one ID.
+2. Resolve an ID back to its labels at the reader's snapshot. Keep pages needed by readers and replicas available across checkpoint publication, compaction and handoff. Budget the memory held by pins and outstanding loads.
+3. Preserve the ID allocator and replay rules across restart and backfill. A returning series with retained history must reuse its identity. Eviction only releases memory. Deleting expired definitions needs a separate proof that no live reader, retained sample or recovery path still depends on them.
+
+## How to verify progress
+
+- Hold the active set, scrape rate and query mix constant. Compare fixed IDs with rotating IDs across several activity and retention windows. Vary the historical share, cache budget and working set. Include scans, late writes, repeated cold lookups and a hot dashboard during backfill.
+- Track peak and steady RSS per process, RSS trend after warm-up, pending and pinned bytes, disk reads, cache hits, staging and WAL backlog. Compare like phases and report export and recovery peaks separately. A flat cache counter alone cannot establish a plateau.
+- Count offered and acknowledged samples, rejections, missed five-second deadlines, and read and write p99 including queueing. Check raw identities, timestamps and values against an external acknowledgement ledger before and after restart and expansion. Inspect both replica watermarks. Count a wrong answer, missing point or unexpected rejection as a failed run.
+- Repeat at increasing active counts. [M1-G7 and M1-G8](../../ROADMAP.md) require independent hosts. Keep the 30M and 100M investigations distinct from the 10M milestone and from experiments with many historical IDs.

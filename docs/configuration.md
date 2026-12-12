@@ -38,10 +38,10 @@ hourwing \
 ### Peer TLS Identities
 
 ```bash
-hourwing cert --out DIR
+hourwing cert --out DIR [--nodes N]
 ```
 
-Creates `DIR/ca.pem` and `DIR/ca.key` (a private ECDSA P-256 CA valid for 10 years) and one directory per identity: `node-1`, `node-2`, `node-3` and `gateway`, each holding `ca.pem`, `cert.pem` and `key.pem` (5-year certificates, keys written `0600`). Node certificates name `node-N.hourwing` and work as server and client; the shared gateway certificate names `gateway.hourwing` and works only as a client. Existing files are never overwritten. Deleting one identity directory and running the command again reissues that identity from the same CA, which is how a single certificate is rotated without restarting the other processes.
+The default is three storage nodes. For a new six-node cluster, run `hourwing cert --out DIR --nodes 6`. This creates `DIR/ca.pem` and `DIR/ca.key` (a private ECDSA P-256 CA valid for 10 years) and directories `node-1` through `node-N` and `gateway`. Each contains `ca.pem`, `cert.pem` and `key.pem` (5-year certificates, keys written `0600`). Node certificates name `node-N.hourwing` and work as server and client. The shared gateway certificate names `gateway.hourwing` and works only as a client. Existing files are never overwritten. Repeating the command with the same node count reissues any missing identity directory from the same CA. Issuing a certificate does not change membership.
 
 All peer RPC (Raft, replication, primary writes, reads, status) uses TLS 1.3 with mandatory client certificates from this CA. A client checks that the server is `node-<target>`, and a server takes the caller's identity from its certificate, so a request cannot name another sender. Gateways may only call client and status methods. At startup a process refuses a certificate that does not chain to its `ca.pem` or does not name exactly its own identity.
 
@@ -65,10 +65,10 @@ hourwing status [--url http://127.0.0.1:9201] [--json] [--bearer-token-file /etc
 
 | Flag | Values / Format | Default | Scope | Description |
 | --- | --- | --- | --- | --- |
-| `--role` | `all` \| `storage` \| `gateway` | `all` | Cluster | `all`: storage + Raft voter + client HTTP; `storage`: dedicated storage + Raft voter; `gateway`: stateless HTTP/PromQL compute gateway (no disk, no `--tablet-node`, no `--retention-period`). |
+| `--role` | `all` \| `storage` \| `gateway` | `all` | Cluster | `all` accepts client traffic. Dedicated `storage` nodes reject client data requests with HTTP 403. Both run a Raft voter or learner according to node ID. `gateway` is stateless and uses no disk, node ID or retention period. |
 | `--tablet-cluster-dir` | Path | — | `all`, `storage` | Persistent data directory for WAL, L0/L1 parts, catalogs, manifests, and Raft state. |
 | `--tablet-config` | Path (`cluster.json`) | — | Cluster | Path to the JSON cluster manifest shared across all nodes and gateways. |
-| `--tablet-node` | `1` \| `2` \| `3` | — | `all`, `storage` | Local storage node ID; must match a key in `cluster.json` `peers`. |
+| `--tablet-node` | `1..=6` | — | `all`, `storage` | Local storage ID listed in `peers` or `join_peers`. |
 | `--peer-tls-dir` | Path | — | Cluster | This process's identity from `hourwing cert`: `ca.pem`, `cert.pem` and `key.pem` (`node-N` for storage node N, `gateway` for gateways). |
 | `--tablet-bootstrap` | Boolean flag | `false` | `all`, `storage` | Required **only on first boot** of an empty `--tablet-cluster-dir` to initialize disk identity and Raft genesis. Omit on restarts. |
 | `--retention-period` | Duration (`ms`/`s`/`m`/`h`/`d`/`w`) | From `cluster.json` (none = infinite) | `all`, `storage` | Overrides `retention_period` in `cluster.json`. Safe to change across restarts; expires parts atomically via manifest publication. |
@@ -77,14 +77,79 @@ hourwing status [--url http://127.0.0.1:9201] [--json] [--bearer-token-file /etc
 | `--listen` | `IP:PORT` | `127.0.0.1:9201` | All | HTTP listener address for Remote Write, PromQL, status, and `/metrics`. |
 | `--allow-anonymous` | Boolean flag | `false` | All | Allows a non-loopback `--listen` while strict authentication is off. Without it, such a process exits at startup with `refusing anonymous HTTP access`. Use only when every client that can reach the listener is trusted, for example behind an authenticating proxy. |
 | `--threads` | Positive integer | Available CPU cores (fallback `4`) | All | Tokio multi-thread worker count. |
+| `--memory-percent` | `1..=90` | `60` | All | Fraction of detected memory used to size local caches and admission controls. |
+| `--memory-budget-mib` | Positive integer | Unset | All | Lower the process target on shared hosts. |
+| `--label-cache-mib` | Nonnegative integer | Unset | Storage | Lower the label index target. Zero exercises the time-index scan path. |
 | `--tablet-nodes` | Positive integer | `3` | Development | In-process node count for the single-process development cluster (only without `--tablet-config`). |
 | `--tablet-count` | Power of two | `8` | Development | Tablet count for the single-process development cluster (only without `--tablet-config`). |
+
+### Process memory targets
+
+For capacity planning, measure the active working set, distinct historical identities, scrape rate and series matched per dashboard separately. The [high-cardinality design](design-proposals/high-cardinality.md) describes which costs can move to disk and how to test cache pressure without losing historical results.
+
+The server calculates a target once at startup. Linux uses the smaller of physical RAM and the lowest visible finite memory limit in the standard cgroup v2 or v1 memory hierarchy. macOS uses physical RAM. When detection fails, the server uses a 1 GiB capacity and sets `hourwing_memory_capacity_detected` to zero. The target is the selected percentage of this capacity, capped by `--memory-budget-mib`. Targets below 16 MiB are invalid.
+
+The target controls **cache and request admission**. The process allocates on demand. The target does not cap RSS. Durable series definitions, the primary identity map, active-series tracking, part metadata, temporary query buffers, replication and allocator overhead can take extra memory. Check `process_resident_memory_bytes` on Linux and leave room for those costs, file cache and other services. A request larger than its estimated write credit pool can still run alone within the existing protocol limits.
+
+Each independent process calculates its own target. For three processes sharing a 16 GiB host, `--memory-percent 20 --memory-budget-mib 3072` on each would give three 3 GiB targets if no tighter cgroup applies. Measure the actual workload before sizing a deployment. The single-process development cluster splits its cache targets among its local storage pools. These options stay out of the replicated manifest and can change on restart.
+
+| Component | Share of the process target | Behavior under pressure |
+| --- | ---: | --- |
+| Label indexes | 1/8, optionally capped | Three quarters of the label budget covers incremental indexes. The rest holds frequently requested exact postings with LRU eviction. |
+| Part page indexes | 1/32 | Evict least recently used entries and decode from the pinned part on a miss. |
+| HTTP write credits | 1/8, up to 1 GiB | Wait under existing admission deadlines. |
+| Primary queue credits | 1/16, up to 192 MiB | Limit concurrent retained batches. The existing overload error applies when full. |
+| HTTP PromQL | 1/4 in 64 MiB slots | Run 1–32 queries. Waiting counts against the query deadline. |
+| HTTP reads and peer reads | 1/8 in 64 MiB slots per lane | Each lane has 1–16 slots. Keep separate replication and control capacity. |
+
+When a tablet exhausts the shared incremental index allowance it drops that accelerator for the lifetime of the directory. Single-clause equality queries can cache a complete posting for one required label. The cache is scoped to a specific directory version and tenant. A new definition invalidates that directory's posting keys. Earlier snapshots remain usable. Other selectors and oversized postings can scan the time indexes and staging rows. All paths check the actual labels and visibility. Cold data remains subject to the same retention policy, read fences, and dual-replica write acknowledgements.
+
+Inspect `hourwing_memory_*`, `hourwing_label_cache_*`, `hourwing_part_pages_cache_*` and `hourwing_series_directory_entries` on `/metrics`. Cache charges estimate retained bytes. `hourwing_label_index_series` counts entries in the incremental indexes only. Use the directory count and the replica watermarks for storage checks. See the [mixed hot and historical probe](evidence/2026-12-12-memory-tiers.md).
 
 ---
 
 ## 2. Cluster Manifest (`cluster.json`)
 
 Every storage node and stateless gateway loads the same `cluster.json`. Unknown JSON keys are rejected (`deny_unknown_fields`) to catch configuration typos early.
+
+### Fixed-size storage clusters
+
+New clusters can start with three to six storage processes. Four to six are experimental. Nodes 1–3 vote and elect the control-plane leader. Later nodes follow the catalog as non-voting Raft learners. Every storage node can own primaries and secondaries and serve reads and writes. A storage learner counts toward RF=2 durability when it holds a data replica. It cannot supply a missing control-plane vote. Inspect `data.raft.members`, `data.raft.learners` and `data.nodes` in `/api/v1/status/cluster`.
+
+For a large tenant on six fresh nodes, use 64 tablets and set `"route_key_shared_k": {"large": 32}` before bootstrap. Use the same named route on writes and reads, e.g. `/r/large/api/v1/write` and `/r/large/api/v1/query`. This spreads the route across all tablets, increasing fanout for each batch. Measure the batch size and per-node headroom, including during failover. The anonymous default scope still uses four macro-segments. The bundled Compose example starts three storage nodes.
+
+### Online storage expansion
+
+Experimental, one node per step from three through six. Run the same expansion-capable build everywhere, including gateways. Keep the original `peers`, `cluster`, `tablets` and `route_key_shared_k` unchanged. A fresh deployment needs at least eight tablets to reach six nodes. For a wide tenant, 64 tablets give finer placement choices. A narrow tenant or a single hot tablet can still concentrate work on a subset of machines.
+
+1. Check both replicas of every tablet are healthy and caught up and all primaries hold leases. Leave disk and I/O headroom for temporary third copies and ongoing WAL writes. Keep all existing processes running.
+2. On the CA host, use `hourwing cert --out "$CA_DIR" --nodes 4` with the existing certificate directory. Give the new host only its own `node-4` directory. Keep the CA signing key off the storage hosts.
+3. Add the following top-level field to the existing manifest. Replace the example socket with the new host's reachable private RPC address. Publish the complete file atomically to each gateway first, then each storage process and the new host. The watcher polls every 500 ms. Existing storage disks pin accepted additions in `tablet-joins.json`. Removing or renumbering a peer, or changing an accepted address, is unsupported.
+
+```json
+{
+  "join_peers": {
+    "4": "10.0.0.4:9300"
+  }
+}
+```
+
+4. Start only node 4 with a fresh data directory, the shared manifest and the new certificate. For example, use a private peer socket in the manifest and a loopback HTTP listener on the new machine.
+
+```bash
+hourwing --tablet-cluster-dir "$NEW_DATA_DIR" --tablet-config "$CLUSTER_JSON" \
+  --tablet-node 4 --peer-tls-dir "$NODE_TLS_DIR" --role all \
+  --listen 127.0.0.1:9201 --tablet-bootstrap
+```
+
+5. Check `/api/v1/status/cluster` on an existing ingress. Wait for `data.raft.storage_nodes` to include 4, `data.raft.expansion` to be null, `data.raft.members` to remain `[1,2,3]`, and `data.raft.learners` to include 4. Confirm the original and new nodes are healthy, the new node has primaries and active series, and the tablets have two caught-up replicas. A configured address or a learner alone does not indicate completion.
+6. Repeat with `--nodes 5` and then `--nodes 6`, appending one entry per step and keeping all earlier entries in `join_peers`. Use the matching `--tablet-node` and certificate on each new host. Restart enrolled nodes from their original disks without `--tablet-bootstrap`.
+
+The leader checks peer agreement over mutual TLS before admitting each learner. Its placement plan uses active series per tablet at admission and primary counts. The target first takes secondary writes while streaming retained history under the repair budget. The incumbent continues to serve reads. The old backup remains a donor until the active pair verifies coverage. For a primary move the old holder revokes its lease, the leader advances the epoch and the old primary becomes the backup. Stable tablet IDs keep queries and late samples on the same history. The metadata quorum stays on the original peers. The cluster can resume the plan from Raft after a restart.
+
+During an addition each node can defer a scheduled checkpoint and compaction pass for up to 12 seconds while it has fewer than 250,000 staged rows and fewer than 24 closed WAL segments. The next pass is eligible as soon as either threshold is reached. The WAL still syncs for every group commit. Monitor `hourwing_tablet_maintenance_expansion_deferrals_total`, `hourwing_tablet_maintenance_pending_durable_staging_rows` and `hourwing_tablet_maintenance_closed_wal_segments` during and after the move. Keep room for temporary WAL growth alongside the retained replica.
+
+The HTTP path can refresh stale routing and retry unavailable operations within a four-second retry budget, respecting shorter query deadlines and the original write identity. Every write still requires two durable copies. A slow or failed peer can still cause errors. Check per-stage latency, lag and coverage before each step. If admission stalls, compare manifest prefixes, certificates and node logs. Keep the accepted addresses and disks in place. There is no online removal or rollback command.
 
 ### Full Annotated Example
 
@@ -133,8 +198,9 @@ Hourwing persists topology identity in `tablet-identity.json` on first boot to p
 | --- | :---: | --- | :---: | --- |
 | `cluster` | Yes | String | **Immutable** | Non-empty cluster name recorded in disk identity and status APIs. |
 | `tablets` | Yes | Integer (`u16`) | **Immutable** | Power of two in `2..=4096` (e.g. `16`, `32`, `64`). `32` is recommended for 3-node clusters. |
-| `peers` | Yes | Map `{"1".."3": "IP:PORT"}` | **Immutable** | Exactly three distinct private or loopback IPv4/IPv6 socket addresses (`port != 0`) for nodes `1`, `2`, and `3`. |
-| `route_key_shared_k` | No | Map `RouteKey -> u16` | **Immutable** | Number of shared macro-segments (`1..=32`) assigned to a newly created user RouteKey. Default is `4`. Set to `32` for high-throughput keys that should stripe across all 32 tablets. |
+| `peers` | Yes | Map from ID to socket address | **Immutable** | Three to six consecutive IDs starting at 1 with distinct private or loopback IPv4/IPv6 sockets (`port != 0`). Above three nodes, provide at least as many tablets as nodes. |
+| `join_peers` | No | Map from ID to socket address | **Append only, live** | Consecutive IDs after `peers`, distinct private or loopback sockets. Six total storage nodes maximum. See [online storage expansion](#online-storage-expansion). |
+| `route_key_shared_k` | No | Map `RouteKey -> u16` | **Immutable** | Number of shared macro-segments (`1..=32`) assigned to a newly created user RouteKey. Default is `4`. Set to `32` to stripe that route across the entire slot space. |
 | `retention_period` | No | Duration string | **Mutable** | Human-readable TTL (`ms`, `s`, `m`, `h`, `d`, `w`; e.g. `"7d"`, `"30d"`, `"15m"`). Omitting disables TTL expiration. Overridden by `--retention-period`. |
 | `self_monitoring` | No | Boolean | **Mutable** | Default `false`. When `true`, nodes periodically emit runtime & storage metrics into `hourwing-internal`. Overridden by `--self-monitoring`. |
 | `self_monitoring_interval` | No | Duration string | **Mutable** | Default `"15s"`, minimum `"500ms"`. Overridden by `--self-monitoring-interval`. |
@@ -213,7 +279,7 @@ Each storage primary enforces cardinality limits per exact RouteKey (`scopes`) a
 - `max_new_series_per_hour`: `10,000,000`
 - `new_series_burst`: `2,000,000`
 
-Exceeding any configured limit rejects the write batch with HTTP `429 Too Many Requests` without impacting other RouteKeys on the same node.
+Exceeding a cardinality limit returns HTTP `429 Too Many Requests`. Tablets commit independently. A batch spanning several tablets can be partially written. Remote Write 2.0 reports the confirmed sample and histogram counts in its written headers, including on a quota rejection. A zero count means no items of that type were accepted. A 5xx response can leave the outcome uncertain.
 
 ---
 
@@ -222,6 +288,9 @@ Exceeding any configured limit rejects the write batch with HTTP `429 Too Many R
 - **Synchronous RF=2 Write ACK**: Every Remote Write returns HTTP `204 No Content` only after both the tablet primary and secondary durably append and `fdatasync` their shared group-commit WAL.
 - **Under-Replicated Fail-Closed Behavior**: If a tablet lacks a second durable replica (for example, two nodes are down or a replacement replica is unreachable), writes touching that tablet fail closed (HTTP `503`) rather than silently downgrading to RF=1.
 - **Replica Repair**: When a storage node stops sending heartbeats for 8 seconds, or announces a planned shutdown, the control-plane leader gives each tablet with a replica on it an interim replica on another live node. The interim replica holds no history but accepts new writes at once, so every acknowledgement still lands on two disks; the absent node keeps its data as a read-only donor. A node that returns within `dead_node_delay` copies only the writes it missed and takes its tablets back. After `dead_node_delay` the interim replica copies the history in bounded, resumable slices at up to 32 MiB/s per node and becomes a full replica. Reads of older data never use an interim replica; while the only full replica is unavailable they fail closed with a coverage error.
+- **Backfill progress** is saved with each page. A reply is limited to 96 MiB even when all samples have the same timestamp. The limit applies to the encoded reply, not the process's memory. The cluster status API reports `primary_caught_up`, `secondary_caught_up` and `secondary_backfill_started` per tablet. Matching committed sequence numbers alone do not prove historical coverage.
+- **Repair diagnostics** in `nodes[].repair` include rows, bytes and pages copied since process start, the last successful page time (`last_backfill_success_ms`, Unix milliseconds, zero before the first success), and the most recent failed attempt (`last_backfill_failure`). The failure records the tablet and the failed stage per source. An empty source map means no donor was available. A later success does not erase this history. Use the per-tablet coverage flags for current readiness and node logs for full error details.
+- **Development builds** should run the same revision on every node. Peer messages and the on-disk progress record for unfinished backfills can change between builds. Mixed-version operation and downgrade are untested.
 - **Planned Shutdown**: `SIGTERM` moves the node's primaries to their secondaries (revoking its leases first, so the switch does not wait for them to expire), sets up interim replicas, hands Raft leadership to another voter and drains HTTP requests before the process exits. A crash waits for failure detection and lease expiry instead.
 - **Readiness (`/-/ready`)**: A storage node or gateway answers `200` only after it has seen every tablet served by a healthy primary that holds a valid lease. This covers the catalog bootstrap and the first lease heartbeats. A newly elected control-plane leader keeps renewing current leases during its post-election silence window, so readiness does not wait for it. Once it has answered `200`, a process stays ready while its storage is healthy and it can reach the control-plane catalog, so a later failover of single tablets does not withdraw every process from the load balancer. `/-/healthy` reports only local storage health.
 - **Physical Fault Domains**: Deploying three processes or Docker volumes on one physical machine verifies protocol logic and process-crash recovery (`SIGKILL`/`SIGTERM`), not physical disk or host failure. Production RF=2 durability requires placing nodes `1`, `2`, and `3` on three independent hosts with separate physical disks.
@@ -235,13 +304,16 @@ The official container entrypoint ([`deploy/docker-compose/entrypoint.sh`](../de
 | Environment Variable | Default | Maps To |
 | --- | --- | --- |
 | `HOURWING_ROLE` | `all` | `--role` (`all`, `storage`, or `gateway`) |
-| `HOURWING_NODE_ID` | *(required for `all`/`storage`)* | `--tablet-node` (`1`, `2`, or `3`) |
+| `HOURWING_NODE_ID` | *(required for `all`/`storage`)* | `--tablet-node` (a storage ID from `peers`) |
 | `HOURWING_DATA_DIR` | `/var/lib/hourwing` | `--tablet-cluster-dir` |
 | `HOURWING_CONFIG` | `/etc/hourwing/cluster.json` | `--tablet-config` |
 | `HOURWING_PEER_TLS_DIR` | `/etc/hourwing/tls/node-$HOURWING_NODE_ID`, or `/etc/hourwing/tls/gateway` for gateways | `--peer-tls-dir` |
 | `HOURWING_LISTEN` | `0.0.0.0:9201` | `--listen` |
 | `HOURWING_ALLOW_ANONYMOUS` | *(unset)* | `--allow-anonymous` (`true` or `1`). Required with the default `HOURWING_LISTEN` unless `cluster.json` enables strict mode. |
 | `HOURWING_THREADS` | `2` | `--threads` |
+| `HOURWING_MEMORY_PERCENT` | `60` | `--memory-percent` |
+| `HOURWING_MEMORY_BUDGET_MIB` | Unset | `--memory-budget-mib` |
+| `HOURWING_LABEL_CACHE_MIB` | Unset | `--label-cache-mib` |
 | `HOURWING_RETENTION_PERIOD` | *(unset — uses `cluster.json`)* | `--retention-period` |
 | `HOURWING_SELF_MONITORING` | *(unset — uses `cluster.json`)* | `--self-monitoring` (`true` or `1`) |
 | `HOURWING_SELF_MONITORING_INTERVAL` | *(unset — uses `cluster.json`)* | `--self-monitoring-interval` |

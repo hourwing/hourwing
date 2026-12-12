@@ -48,7 +48,7 @@ Hourwing 在单个 Rust 可执行文件中集成 OpenRaft 控制面、PacificA R
 
 - **写入确认契约**：仅在主备双副本完成 WAL `fdatasync` 后返回 `HTTP 204`。当某个 Tablet 缺少第二个可持久化副本时，触及该 Tablet 的写入将 fail-closed 拒绝（`HTTP 503`），绝不静默降级为单副本。
 - **当前已验证范围**：有界 TLA+/TLC 形式化检验（[`specs/tla/README.md`](specs/tla/README.md)）、23,000 种子确定性故障仿真矩阵（`M1-G6`）、同机三进程对照 VictoriaMetrics `v1.158.0-cluster` 基准，以及 30 分钟长测与 `SIGKILL`/`SIGTERM` 原盘重启恢复。
-- **下一阶段**：继续做单机就能验证的可用性：重启后把主副本迁回、滚动升级。换 leader 已不再中断写入，节点离开期间临时 WAL 副本让写入继续落两块盘，控制面 leader 所在节点崩溃后，它的 Tablet 约 8 秒恢复写入。随后做扩容：控制面投票成员与存储成员解耦、按时间切分布局，让集群在有写入时加机器。`v1.0` 的发布门槛是三台独立主机上的千万序列 `M1-G7` 正式对照，以及在写入负载下逐台从三台扩到六台的 `M1-G8` 扩容测试（[`ROADMAP.md`](ROADMAP.md)）。
+- **下一阶段**：继续做单机就能验证的可用性：重启后把主副本迁回、滚动升级。换 leader 已不再中断写入，节点离开期间临时 WAL 副本让写入继续落两块盘，控制面 leader 所在节点崩溃后，它的 Tablet 约 8 秒恢复写入。[在线扩容](docs/configuration.md#online-storage-expansion)已支持逐台加入新机器并迁移已有分片，仍需验证独立主机上的吞吐和节点下线。`v1.0` 的发布门槛是三台独立主机上的千万序列 `M1-G7` 正式对照，以及在写入负载下逐台从三台扩到六台的 `M1-G8` 扩容测试（[`ROADMAP.md`](ROADMAP.md)）。
 
 ### 同机实测对照（固定 Linux 参考环境）
 
@@ -73,7 +73,7 @@ Hourwing `v8` 与 VictoriaMetrics `v1.158.0-cluster` 在同一台 Linux 主机�
 ## 核心特性
 
 - **RF=2 双盘强一致零丢数**：写入必须在主备双副本完成共享 WAL 组提交与 `fdatasync` 后才返回 HTTP 204；经 [TLA+/TLC 形式化验证](specs/tla/README.md) 与 23,000 种子确定性故障矩阵验证，分布式存储与集群核心 crate 全量执行 `#![forbid(unsafe_code)]`。
-- **Prometheus 3.16.0 官方求值语料 2,434/2,434 全通 + 原生直方图**：100% 通过上游求值语料（23,312 次逐点比对、0 跳过），支持指数桶、自定义桶原生直方图（RW1 + RW2）。存储节点只为 instant 查询 `sum by (namespace) (rate(<counter>_total[5m]))` 计算局部结果；其余查询拉取有界原始行，在查询协调节点上聚合。
+- **Prometheus 3.16.0 官方求值语料 2,434/2,434 全通 + 原生直方图**。通过上游求值语料（23,312 次逐点比对、0 跳过），支持指数桶、自定义桶原生直方图（RW1 + RW2）。存储节点可以为 `sum(rate(requests_total[5m]))` 和 `sum by (instance) (rate(requests_total[5m]))` 先算小计，详见[适用条件和限制](docs/evidence/2026-12-12-mixed-scale.md)。
 - **`RouteKey` 多租户物理隔离与严格鉴权**：支持 `/r/<tenant>/api/v1/...`、`X-Hourwing-Route-Key` 和 `X-Scope-OrgID`，可选严格 Bearer 鉴权（`require_route_key: true`）与按租户/范围基数限额（`HTTP 429`）；各租户拥有独立 L0 分段与单租户 L1 块。
 - **原子 Retention TTL**：通过 `--retention-period 30d` 或 `cluster.json` 中的 `retention_period`（支持重启热改），由后台维护协程通过原子 manifest 发布自动回收过期 L0/L1 分片，零写放大。
 - **单二进制，按需存算分离（`--role`）**：默认 `--role all` 极简部署；生产扩容时可使用同一二进制拆分为无状态计算/查询网关（`--role gateway`，零本地盘、零 Raft 投票）与专用存储节点（`--role storage`）。
@@ -136,7 +136,7 @@ hourwing cert --out ./hourwing-tls   # ca.pem、ca.key、node-1/、node-2/、nod
 }
 ```
 
-- **磁盘身份不可变字段**：`cluster`、`tablets`（`2..=4096` 的 2 次幂）、`peers`（节点 `1..=3` 私网/回环地址）、`route_key_shared_k`。证书不绑定磁盘，可以重新签发或轮换。
+- **磁盘身份不可变字段**包括 `cluster`、`tablets`、`peers` 和 `route_key_shared_k`。[新集群](docs/configuration.md#fixed-size-storage-clusters)可在首次启动时配置 3 至 6 个存储节点，投票节点固定为 3 个。4 至 6 节点仍处于实验阶段。已有集群可在 `join_peers` 追加地址，[逐台扩至 6 个存储节点](docs/configuration.md#online-storage-expansion)。证书可单独轮换。
 - **支持重启热改的运维策略字段**：`retention_period`、`self_monitoring`、`self_monitoring_interval`、`cardinality_quotas`、`require_route_key`、`auth_tokens_file`。
 - **客户端鉴权**：`require_route_key` 配合 `auth_tokens_file` 后，每个客户端请求都必须携带 Bearer 令牌（[`tokens.json` 格式](docs/configuration.md#3-multi-tenant-routing-routekey--strict-authentication)）。未开启时，进程只在回环地址的 `--listen` 上允许匿名访问；监听其他地址会拒绝启动，除非显式加 `--allow-anonymous`（仅在能访问该地址的客户端都可信时使用，例如位于带鉴权的代理之后）。
 
@@ -169,6 +169,14 @@ hourwing status --url http://127.0.0.1:9200
 ```
 
 ---
+
+### 3. 设置单进程内存预算
+
+高基数场景采用[分治与冷热分层](docs/design-proposals/high-cardinality.md)。按分片分摊读写，按时间筛选数据，把常用的匹配结果留在内存里，让存储节点先算可安全合并的小计。目标是活跃序列数和负载稳定时，新增历史序列主要占用磁盘，常驻内存逐渐趋稳。完整序列目录仍驻留内存，这个目标尚未达成。
+
+默认用可见内存的 60% 计算缓存和读写并发额度，Linux 下会考虑可见的容器内存限制。多进程共用一台机器时要分别分配。例如 16 GiB 的主机上运行三个存储进程，可以给每个进程设置 `--memory-percent 20 --memory-budget-mib 3072`。参数调整后重启生效。
+
+还可用 `--label-cache-mib` 单独调低标签索引预算。空间紧张时，查询会使用常用标签的匹配结果或扫描时间索引，并合并未落盘样本。序列目录等开销仍会占用额外内存，实际进程内存可以超过预算。详见[配置说明](docs/configuration.md#process-memory-targets)和[冷热混合压测](docs/evidence/2026-12-12-memory-tiers.md)。
 
 ## 文档、贡献与安全
 

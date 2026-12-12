@@ -1,0 +1,1886 @@
+{
+  "date": "2026-12-12",
+  "base_commit": "cab6825",
+  "host": "one Apple silicon host, 48 GiB, real local disk and loopback mTLS",
+  "voters": [
+    1,
+    2,
+    3
+  ],
+  "replication_factor": 2,
+  "shared_k": 32,
+  "steady_15s": {
+    "series": 200000,
+    "step_s": 15,
+    "batch": 20000,
+    "tablets": 64,
+    "offered_samples_s": 13333.333333333334,
+    "qps": 2,
+    "stages": [
+      {
+        "nodes": 3,
+        "join_s": null,
+        "duration_s": 45.003,
+        "first_wave": 2,
+        "waves": 3,
+        "late_waves": 0,
+        "max_lag_ms": 0,
+        "write_batches": 30,
+        "write": {
+          "p50_ms": 82.87,
+          "p99_ms": 143.45
+        },
+        "acked_samples_s": 13333,
+        "queries": 90,
+        "read": {
+          "p50_ms": 71.71,
+          "p99_ms": 105.63
+        },
+        "panels": {
+          "single": {
+            "p50_ms": 44.25,
+            "p99_ms": 51.84
+          },
+          "instance": {
+            "p50_ms": 80.41,
+            "p99_ms": 105.35
+          },
+          "range": {
+            "p50_ms": 77.19,
+            "p99_ms": 105.63
+          }
+        },
+        "active_series": [
+          69115,
+          65650,
+          65235
+        ],
+        "primaries": [
+          22,
+          21,
+          21
+        ],
+        "secondaries": [
+          21,
+          22,
+          21
+        ],
+        "max_imbalance_pct": 3.67,
+        "telemetry": {
+          "hourwing_active_series": [
+            69115,
+            65650,
+            65235
+          ],
+          "hourwing_primary_write_queue_bytes": [
+            0,
+            0,
+            0
+          ],
+          "hourwing_label_index_series": [
+            134350,
+            134765,
+            130885
+          ],
+          "hourwing_tablet_maintenance_checkpoint_rows_total": [
+            650425,
+            644054,
+            626089
+          ],
+          "hourwing_primary_write_replica_calls_total": [
+            39,
+            39,
+            39
+          ],
+          "hourwing_tablet_maintenance_pending_durable_staging_rows": [
+            21325,
+            29771,
+            28336
+          ],
+          "hourwing_tablet_maintenance_closed_wal_segments": [
+            4,
+            5,
+            5
+          ],
+          "hourwing_tablet_maintenance_failed": [
+            0,
+            0,
+            0
+          ],
+          "hourwing_storage_rate_queries_total": [
+            20,
+            20,
+            20
+          ],
+          "hourwing_tablet_maintenance_steps_total": [
+            40,
+            39,
+            39
+          ],
+          "hourwing_tablet_maintenance_busy_steps_total": [
+            0,
+            0,
+            0
+          ]
+        }
+      },
+      {
+        "nodes": 4,
+        "join_s": 10.532,
+        "duration_s": 15.003,
+        "first_wave": 5,
+        "waves": 1,
+        "late_waves": 0,
+        "max_lag_ms": 0,
+        "write_batches": 10,
+        "write": {
+          "p50_ms": 127.16,
+          "p99_ms": 785.17
+        },
+        "acked_samples_s": 13331,
+        "queries": 30,
+        "read": {
+          "p50_ms": 62.08,
+          "p99_ms": 1300.26
+        },
+        "panels": {
+          "single": {
+            "p50_ms": 16.85,
+            "p99_ms": 727.17
+          },
+          "instance": {
+            "p50_ms": 60.94,
+            "p99_ms": 1300.26
+          },
+          "range": {
+            "p50_ms": 73.29,
+            "p99_ms": 799.68
+          }
+        },
+        "active_series": [
+          50001,
+          50018,
+          49988,
+          49993
+        ],
+        "primaries": [
+          16,
+          16,
+          16,
+          16
+        ],
+        "secondaries": [
+          16,
+          16,
+          16,
+          16
+        ],
+        "max_imbalance_pct": 0.04,
+        "telemetry": {
+          "hourwing_active_series": [
+            50001,
+            50018,
+            49988,
+            49993
+          ],
+          "hourwing_primary_write_queue_bytes": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "hourwing_label_index_series": [
+            100261,
+            100073,
+            99462,
+            100204
+          ],
+          "hourwing_tablet_maintenance_checkpoint_rows_total": [
+            745376,
+            754430,
+            732183,
+            76071
+          ],
+          "hourwing_primary_write_replica_calls_total": [
+            62,
+            58,
+            58,
+            12
+          ],
+          "hourwing_tablet_maintenance_pending_durable_staging_rows": [
+            17521,
+            15120,
+            14943,
+            14041
+          ],
+          "hourwing_tablet_maintenance_closed_wal_segments": [
+            3,
+            3,
+            3,
+            3
+          ],
+          "hourwing_tablet_maintenance_failed": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "hourwing_storage_rate_queries_total": [
+            26,
+            27,
+            27,
+            0
+          ],
+          "hourwing_tablet_maintenance_steps_total": [
+            50,
+            50,
+            50,
+            6
+          ],
+          "hourwing_tablet_maintenance_busy_steps_total": [
+            0,
+            0,
+            0,
+            0
+          ]
+        }
+      },
+      {
+        "nodes": 4,
+        "join_s": null,
+        "duration_s": 45.01,
+        "first_wave": 6,
+        "waves": 3,
+        "late_waves": 0,
+        "max_lag_ms": 0,
+        "write_batches": 30,
+        "write": {
+          "p50_ms": 103.92,
+          "p99_ms": 155.62
+        },
+        "acked_samples_s": 13330,
+        "queries": 90,
+        "read": {
+          "p50_ms": 68.97,
+          "p99_ms": 98
+        },
+        "panels": {
+          "single": {
+            "p50_ms": 17.72,
+            "p99_ms": 27.64
+          },
+          "instance": {
+            "p50_ms": 70.85,
+            "p99_ms": 81.75
+          },
+          "range": {
+            "p50_ms": 81.89,
+            "p99_ms": 98
+          }
+        },
+        "active_series": [
+          50001,
+          50018,
+          49988,
+          49993
+        ],
+        "primaries": [
+          16,
+          16,
+          16,
+          16
+        ],
+        "secondaries": [
+          16,
+          16,
+          16,
+          16
+        ],
+        "max_imbalance_pct": 0.04,
+        "telemetry": {
+          "hourwing_active_series": [
+            50001,
+            50018,
+            49988,
+            49993
+          ],
+          "hourwing_primary_write_queue_bytes": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "hourwing_label_index_series": [
+            100261,
+            100073,
+            99462,
+            100204
+          ],
+          "hourwing_tablet_maintenance_checkpoint_rows_total": [
+            1048757,
+            1057350,
+            1030601,
+            375727
+          ],
+          "hourwing_primary_write_replica_calls_total": [
+            122,
+            118,
+            118,
+            102
+          ],
+          "hourwing_tablet_maintenance_pending_durable_staging_rows": [
+            14923,
+            12419,
+            14911,
+            14997
+          ],
+          "hourwing_tablet_maintenance_closed_wal_segments": [
+            3,
+            2,
+            3,
+            3
+          ],
+          "hourwing_tablet_maintenance_failed": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "hourwing_storage_rate_queries_total": [
+            26,
+            57,
+            57,
+            0
+          ],
+          "hourwing_tablet_maintenance_steps_total": [
+            85,
+            84,
+            84,
+            39
+          ],
+          "hourwing_tablet_maintenance_busy_steps_total": [
+            0,
+            0,
+            1,
+            0
+          ]
+        }
+      },
+      {
+        "nodes": 5,
+        "join_s": 7.646,
+        "duration_s": 15.01,
+        "first_wave": 9,
+        "waves": 1,
+        "late_waves": 0,
+        "max_lag_ms": 0,
+        "write_batches": 10,
+        "write": {
+          "p50_ms": 136.26,
+          "p99_ms": 1111.37
+        },
+        "acked_samples_s": 13324,
+        "queries": 30,
+        "read": {
+          "p50_ms": 79.62,
+          "p99_ms": 1080.96
+        },
+        "panels": {
+          "single": {
+            "p50_ms": 21.67,
+            "p99_ms": 1080.96
+          },
+          "instance": {
+            "p50_ms": 80.82,
+            "p99_ms": 618.14
+          },
+          "range": {
+            "p50_ms": 81.45,
+            "p99_ms": 970.51
+          }
+        },
+        "active_series": [
+          40366,
+          40398,
+          40422,
+          40406,
+          38408
+        ],
+        "primaries": [
+          13,
+          13,
+          13,
+          13,
+          12
+        ],
+        "secondaries": [
+          13,
+          13,
+          13,
+          13,
+          12
+        ],
+        "max_imbalance_pct": 3.98,
+        "telemetry": {
+          "hourwing_active_series": [
+            40366,
+            40398,
+            40422,
+            40406,
+            38408
+          ],
+          "hourwing_primary_write_queue_bytes": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "hourwing_label_index_series": [
+            81129,
+            81213,
+            80703,
+            81192,
+            75763
+          ],
+          "hourwing_tablet_maintenance_checkpoint_rows_total": [
+            1136155,
+            1130320,
+            1114079,
+            453988,
+            53051
+          ],
+          "hourwing_primary_write_replica_calls_total": [
+            151,
+            150,
+            150,
+            141,
+            24
+          ],
+          "hourwing_tablet_maintenance_pending_durable_staging_rows": [
+            9253,
+            17532,
+            9331,
+            17398,
+            15098
+          ],
+          "hourwing_tablet_maintenance_closed_wal_segments": [
+            3,
+            4,
+            3,
+            4,
+            3
+          ],
+          "hourwing_tablet_maintenance_failed": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "hourwing_storage_rate_queries_total": [
+            26,
+            67,
+            67,
+            0,
+            0
+          ],
+          "hourwing_tablet_maintenance_steps_total": [
+            95,
+            93,
+            94,
+            48,
+            9
+          ],
+          "hourwing_tablet_maintenance_busy_steps_total": [
+            0,
+            0,
+            1,
+            0,
+            0
+          ]
+        }
+      },
+      {
+        "nodes": 5,
+        "join_s": null,
+        "duration_s": 45.006,
+        "first_wave": 10,
+        "waves": 3,
+        "late_waves": 0,
+        "max_lag_ms": 0,
+        "write_batches": 30,
+        "write": {
+          "p50_ms": 106.11,
+          "p99_ms": 228.07
+        },
+        "acked_samples_s": 13331,
+        "queries": 90,
+        "read": {
+          "p50_ms": 70.2,
+          "p99_ms": 117.65
+        },
+        "panels": {
+          "single": {
+            "p50_ms": 21.72,
+            "p99_ms": 31.78
+          },
+          "instance": {
+            "p50_ms": 71.08,
+            "p99_ms": 117.65
+          },
+          "range": {
+            "p50_ms": 83.54,
+            "p99_ms": 97.06
+          }
+        },
+        "active_series": [
+          40366,
+          40398,
+          40422,
+          40406,
+          38408
+        ],
+        "primaries": [
+          13,
+          13,
+          13,
+          13,
+          12
+        ],
+        "secondaries": [
+          13,
+          13,
+          13,
+          13,
+          12
+        ],
+        "max_imbalance_pct": 3.98,
+        "telemetry": {
+          "hourwing_active_series": [
+            40366,
+            40398,
+            40422,
+            40406,
+            38408
+          ],
+          "hourwing_primary_write_queue_bytes": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "hourwing_label_index_series": [
+            81129,
+            81213,
+            80703,
+            81192,
+            75763
+          ],
+          "hourwing_tablet_maintenance_checkpoint_rows_total": [
+            1379437,
+            1382170,
+            1355182,
+            703740,
+            280568
+          ],
+          "hourwing_primary_write_replica_calls_total": [
+            241,
+            240,
+            240,
+            261,
+            144
+          ],
+          "hourwing_tablet_maintenance_pending_durable_staging_rows": [
+            9358,
+            9321,
+            10337,
+            11222,
+            14870
+          ],
+          "hourwing_tablet_maintenance_closed_wal_segments": [
+            3,
+            3,
+            3,
+            3,
+            3
+          ],
+          "hourwing_tablet_maintenance_failed": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "hourwing_storage_rate_queries_total": [
+            38,
+            79,
+            79,
+            12,
+            12
+          ],
+          "hourwing_tablet_maintenance_steps_total": [
+            126,
+            124,
+            125,
+            80,
+            41
+          ],
+          "hourwing_tablet_maintenance_busy_steps_total": [
+            0,
+            0,
+            1,
+            0,
+            0
+          ]
+        }
+      },
+      {
+        "nodes": 6,
+        "join_s": 9.621,
+        "duration_s": 15.009,
+        "first_wave": 13,
+        "waves": 1,
+        "late_waves": 0,
+        "max_lag_ms": 0,
+        "write_batches": 10,
+        "write": {
+          "p50_ms": 104.93,
+          "p99_ms": 1057.79
+        },
+        "acked_samples_s": 13326,
+        "queries": 30,
+        "read": {
+          "p50_ms": 72.61,
+          "p99_ms": 1603.19
+        },
+        "panels": {
+          "single": {
+            "p50_ms": 20.78,
+            "p99_ms": 914.65
+          },
+          "instance": {
+            "p50_ms": 74.9,
+            "p99_ms": 882.57
+          },
+          "range": {
+            "p50_ms": 77.79,
+            "p99_ms": 1603.19
+          }
+        },
+        "active_series": [
+          34080,
+          34046,
+          31288,
+          34047,
+          35156,
+          31383
+        ],
+        "primaries": [
+          11,
+          11,
+          10,
+          11,
+          11,
+          10
+        ],
+        "secondaries": [
+          9,
+          11,
+          12,
+          11,
+          11,
+          10
+        ],
+        "max_imbalance_pct": 6.14,
+        "telemetry": {
+          "hourwing_active_series": [
+            34080,
+            34046,
+            31288,
+            34047,
+            35156,
+            31383
+          ],
+          "hourwing_primary_write_queue_bytes": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "hourwing_label_index_series": [
+            62384,
+            68510,
+            68203,
+            68662,
+            69455,
+            62786
+          ],
+          "hourwing_tablet_maintenance_checkpoint_rows_total": [
+            1447246,
+            1454081,
+            1426548,
+            781813,
+            357568,
+            45170
+          ],
+          "hourwing_primary_write_replica_calls_total": [
+            279,
+            278,
+            278,
+            304,
+            192,
+            25
+          ],
+          "hourwing_tablet_maintenance_pending_durable_staging_rows": [
+            4922,
+            6262,
+            6251,
+            1815,
+            6360,
+            4945
+          ],
+          "hourwing_tablet_maintenance_closed_wal_segments": [
+            2,
+            2,
+            2,
+            1,
+            2,
+            2
+          ],
+          "hourwing_tablet_maintenance_failed": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "hourwing_storage_rate_queries_total": [
+            42,
+            83,
+            83,
+            16,
+            16,
+            0
+          ],
+          "hourwing_tablet_maintenance_steps_total": [
+            137,
+            134,
+            135,
+            91,
+            51,
+            9
+          ],
+          "hourwing_tablet_maintenance_busy_steps_total": [
+            1,
+            0,
+            1,
+            0,
+            0,
+            0
+          ]
+        }
+      },
+      {
+        "nodes": 6,
+        "join_s": null,
+        "duration_s": 45.006,
+        "first_wave": 14,
+        "waves": 3,
+        "late_waves": 0,
+        "max_lag_ms": 0,
+        "write_batches": 30,
+        "write": {
+          "p50_ms": 116.19,
+          "p99_ms": 175.99
+        },
+        "acked_samples_s": 13331,
+        "queries": 90,
+        "read": {
+          "p50_ms": 76.24,
+          "p99_ms": 102.68
+        },
+        "panels": {
+          "single": {
+            "p50_ms": 21.27,
+            "p99_ms": 26.58
+          },
+          "instance": {
+            "p50_ms": 79.7,
+            "p99_ms": 102.68
+          },
+          "range": {
+            "p50_ms": 86.74,
+            "p99_ms": 97.28
+          }
+        },
+        "active_series": [
+          34080,
+          34046,
+          31288,
+          34047,
+          35156,
+          31383
+        ],
+        "primaries": [
+          11,
+          11,
+          10,
+          11,
+          11,
+          10
+        ],
+        "secondaries": [
+          9,
+          11,
+          12,
+          11,
+          11,
+          10
+        ],
+        "max_imbalance_pct": 6.14,
+        "telemetry": {
+          "hourwing_active_series": [
+            34080,
+            34046,
+            31288,
+            34047,
+            35156,
+            31383
+          ],
+          "hourwing_primary_write_queue_bytes": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "hourwing_label_index_series": [
+            62384,
+            68510,
+            68203,
+            68662,
+            69455,
+            62786
+          ],
+          "hourwing_tablet_maintenance_checkpoint_rows_total": [
+            1634398,
+            1659548,
+            1631163,
+            983396,
+            566052,
+            233490
+          ],
+          "hourwing_primary_write_replica_calls_total": [
+            399,
+            398,
+            398,
+            424,
+            342,
+            175
+          ],
+          "hourwing_tablet_maintenance_pending_durable_staging_rows": [
+            4922,
+            6325,
+            6245,
+            6218,
+            6241,
+            4983
+          ],
+          "hourwing_tablet_maintenance_closed_wal_segments": [
+            2,
+            2,
+            2,
+            2,
+            2,
+            2
+          ],
+          "hourwing_tablet_maintenance_failed": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "hourwing_storage_rate_queries_total": [
+            52,
+            93,
+            93,
+            26,
+            26,
+            10
+          ],
+          "hourwing_tablet_maintenance_steps_total": [
+            167,
+            166,
+            166,
+            121,
+            82,
+            40
+          ],
+          "hourwing_tablet_maintenance_busy_steps_total": [
+            1,
+            1,
+            1,
+            0,
+            0,
+            0
+          ]
+        }
+      }
+    ],
+    "acknowledged_points": 3400000,
+    "verified_points": 3400000,
+    "query_errors": 0,
+    "write_errors": 0,
+    "within_deadlines": true,
+    "binary_sha256": "144282ad442377547ef29006eb1dd400df818bae8435cf882c2e8142164f0dfc"
+  },
+  "accelerated_5s": {
+    "series": 200000,
+    "step_s": 15,
+    "batch": 20000,
+    "tablets": 64,
+    "offered_samples_s": 40000,
+    "qps": 2,
+    "stages": [
+      {
+        "nodes": 3,
+        "join_s": null,
+        "duration_s": 25.006,
+        "first_wave": 2,
+        "waves": 5,
+        "late_waves": 0,
+        "max_lag_ms": 0,
+        "write_batches": 50,
+        "write": {
+          "p50_ms": 83.07,
+          "p99_ms": 109.8
+        },
+        "acked_samples_s": 39990,
+        "queries": 50,
+        "read": {
+          "p50_ms": 76.61,
+          "p99_ms": 123.92
+        },
+        "panels": {
+          "single": {
+            "p50_ms": 41.74,
+            "p99_ms": 54.94
+          },
+          "instance": {
+            "p50_ms": 90.44,
+            "p99_ms": 105.79
+          },
+          "range": {
+            "p50_ms": 91.45,
+            "p99_ms": 123.92
+          }
+        },
+        "active_series": [
+          69115,
+          65650,
+          65235
+        ],
+        "primaries": [
+          22,
+          21,
+          21
+        ],
+        "secondaries": [
+          21,
+          22,
+          21
+        ],
+        "max_imbalance_pct": 3.67,
+        "telemetry": {
+          "hourwing_active_series": [
+            69115,
+            65650,
+            65235
+          ],
+          "hourwing_primary_write_queue_bytes": [
+            0,
+            0,
+            0
+          ],
+          "hourwing_label_index_series": [
+            134350,
+            134765,
+            130885
+          ],
+          "hourwing_tablet_maintenance_checkpoint_rows_total": [
+            849967,
+            874538,
+            829816
+          ],
+          "hourwing_primary_write_replica_calls_total": [
+            58,
+            58,
+            57
+          ],
+          "hourwing_tablet_maintenance_pending_durable_staging_rows": [
+            90483,
+            68817,
+            86379
+          ],
+          "hourwing_tablet_maintenance_closed_wal_segments": [
+            4,
+            6,
+            5
+          ],
+          "hourwing_tablet_maintenance_failed": [
+            0,
+            0,
+            0
+          ],
+          "hourwing_storage_rate_queries_total": [
+            10,
+            11,
+            12
+          ],
+          "hourwing_tablet_maintenance_steps_total": [
+            23,
+            24,
+            24
+          ],
+          "hourwing_tablet_maintenance_busy_steps_total": [
+            0,
+            0,
+            0
+          ]
+        }
+      },
+      {
+        "nodes": 4,
+        "join_s": 9.485,
+        "duration_s": 10.002,
+        "first_wave": 7,
+        "waves": 2,
+        "late_waves": 0,
+        "max_lag_ms": 0,
+        "write_batches": 20,
+        "write": {
+          "p50_ms": 108.58,
+          "p99_ms": 1495.4
+        },
+        "acked_samples_s": 39991,
+        "queries": 20,
+        "read": {
+          "p50_ms": 84.88,
+          "p99_ms": 1466.92
+        },
+        "panels": {
+          "single": {
+            "p50_ms": 54.22,
+            "p99_ms": 1466.92
+          },
+          "instance": {
+            "p50_ms": 84.1,
+            "p99_ms": 995.61
+          },
+          "range": {
+            "p50_ms": 105.61,
+            "p99_ms": 584.56
+          }
+        },
+        "active_series": [
+          50001,
+          50018,
+          49988,
+          49993
+        ],
+        "primaries": [
+          16,
+          16,
+          16,
+          16
+        ],
+        "secondaries": [
+          16,
+          16,
+          16,
+          16
+        ],
+        "max_imbalance_pct": 0.04,
+        "telemetry": {
+          "hourwing_active_series": [
+            50001,
+            50018,
+            49988,
+            49993
+          ],
+          "hourwing_primary_write_queue_bytes": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "hourwing_label_index_series": [
+            100261,
+            100073,
+            99462,
+            100204
+          ],
+          "hourwing_tablet_maintenance_checkpoint_rows_total": [
+            1063028,
+            1056016,
+            1017330,
+            102568
+          ],
+          "hourwing_primary_write_replica_calls_total": [
+            95,
+            94,
+            95,
+            13
+          ],
+          "hourwing_tablet_maintenance_pending_durable_staging_rows": [
+            51981,
+            66890,
+            70124,
+            67516
+          ],
+          "hourwing_tablet_maintenance_closed_wal_segments": [
+            3,
+            4,
+            5,
+            2
+          ],
+          "hourwing_tablet_maintenance_failed": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "hourwing_storage_rate_queries_total": [
+            14,
+            16,
+            16,
+            0
+          ],
+          "hourwing_tablet_maintenance_steps_total": [
+            31,
+            31,
+            31,
+            4
+          ],
+          "hourwing_tablet_maintenance_busy_steps_total": [
+            0,
+            0,
+            1,
+            0
+          ]
+        }
+      },
+      {
+        "nodes": 4,
+        "join_s": null,
+        "duration_s": 25.008,
+        "first_wave": 9,
+        "waves": 5,
+        "late_waves": 0,
+        "max_lag_ms": 0,
+        "write_batches": 50,
+        "write": {
+          "p50_ms": 97.08,
+          "p99_ms": 151.27
+        },
+        "acked_samples_s": 39987,
+        "queries": 50,
+        "read": {
+          "p50_ms": 89.86,
+          "p99_ms": 121.76
+        },
+        "panels": {
+          "single": {
+            "p50_ms": 18.59,
+            "p99_ms": 31.21
+          },
+          "instance": {
+            "p50_ms": 91.55,
+            "p99_ms": 105.53
+          },
+          "range": {
+            "p50_ms": 102.7,
+            "p99_ms": 121.76
+          }
+        },
+        "active_series": [
+          50001,
+          50018,
+          49988,
+          49993
+        ],
+        "primaries": [
+          16,
+          16,
+          16,
+          16
+        ],
+        "secondaries": [
+          16,
+          16,
+          16,
+          16
+        ],
+        "max_imbalance_pct": 0.04,
+        "telemetry": {
+          "hourwing_active_series": [
+            50001,
+            50018,
+            49988,
+            49993
+          ],
+          "hourwing_primary_write_queue_bytes": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "hourwing_label_index_series": [
+            100261,
+            100073,
+            99462,
+            100204
+          ],
+          "hourwing_tablet_maintenance_checkpoint_rows_total": [
+            1563713,
+            1577272,
+            1509892,
+            625460
+          ],
+          "hourwing_primary_write_replica_calls_total": [
+            195,
+            194,
+            195,
+            163
+          ],
+          "hourwing_tablet_maintenance_pending_durable_staging_rows": [
+            52601,
+            45999,
+            74872,
+            45644
+          ],
+          "hourwing_tablet_maintenance_closed_wal_segments": [
+            3,
+            3,
+            4,
+            3
+          ],
+          "hourwing_tablet_maintenance_failed": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "hourwing_storage_rate_queries_total": [
+            14,
+            33,
+            32,
+            0
+          ],
+          "hourwing_tablet_maintenance_steps_total": [
+            50,
+            51,
+            50,
+            24
+          ],
+          "hourwing_tablet_maintenance_busy_steps_total": [
+            0,
+            1,
+            1,
+            0
+          ]
+        }
+      },
+      {
+        "nodes": 5,
+        "join_s": 10.98,
+        "duration_s": 15.01,
+        "first_wave": 14,
+        "waves": 3,
+        "late_waves": 1,
+        "max_lag_ms": 369.86,
+        "write_batches": 30,
+        "write": {
+          "p50_ms": 171.97,
+          "p99_ms": 1617.44
+        },
+        "acked_samples_s": 39973,
+        "queries": 30,
+        "read": {
+          "p50_ms": 95.83,
+          "p99_ms": 1586.91
+        },
+        "panels": {
+          "single": {
+            "p50_ms": 16.22,
+            "p99_ms": 1087.04
+          },
+          "instance": {
+            "p50_ms": 94.19,
+            "p99_ms": 617.84
+          },
+          "range": {
+            "p50_ms": 106.87,
+            "p99_ms": 1586.91
+          }
+        },
+        "active_series": [
+          40366,
+          40398,
+          40422,
+          40406,
+          38408
+        ],
+        "primaries": [
+          13,
+          13,
+          13,
+          13,
+          12
+        ],
+        "secondaries": [
+          13,
+          13,
+          13,
+          13,
+          12
+        ],
+        "max_imbalance_pct": 3.98,
+        "telemetry": {
+          "hourwing_active_series": [
+            40366,
+            40398,
+            40422,
+            40406,
+            38408
+          ],
+          "hourwing_primary_write_queue_bytes": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "hourwing_label_index_series": [
+            81129,
+            81213,
+            80703,
+            81192,
+            75763
+          ],
+          "hourwing_tablet_maintenance_checkpoint_rows_total": [
+            1807362,
+            1814668,
+            1766103,
+            864427,
+            171920
+          ],
+          "hourwing_primary_write_replica_calls_total": [
+            282,
+            283,
+            284,
+            282,
+            48
+          ],
+          "hourwing_tablet_maintenance_pending_durable_staging_rows": [
+            47470,
+            48714,
+            52219,
+            47379,
+            32692
+          ],
+          "hourwing_tablet_maintenance_closed_wal_segments": [
+            3,
+            3,
+            3,
+            2,
+            2
+          ],
+          "hourwing_tablet_maintenance_failed": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "hourwing_storage_rate_queries_total": [
+            14,
+            43,
+            42,
+            0,
+            0
+          ],
+          "hourwing_tablet_maintenance_steps_total": [
+            61,
+            61,
+            61,
+            34,
+            8
+          ],
+          "hourwing_tablet_maintenance_busy_steps_total": [
+            0,
+            1,
+            2,
+            0,
+            0
+          ]
+        }
+      },
+      {
+        "nodes": 5,
+        "join_s": null,
+        "duration_s": 25.01,
+        "first_wave": 17,
+        "waves": 5,
+        "late_waves": 0,
+        "max_lag_ms": 0,
+        "write_batches": 50,
+        "write": {
+          "p50_ms": 116.58,
+          "p99_ms": 199.68
+        },
+        "acked_samples_s": 39983,
+        "queries": 50,
+        "read": {
+          "p50_ms": 96.35,
+          "p99_ms": 123.89
+        },
+        "panels": {
+          "single": {
+            "p50_ms": 20.76,
+            "p99_ms": 34.47
+          },
+          "instance": {
+            "p50_ms": 99.12,
+            "p99_ms": 109.84
+          },
+          "range": {
+            "p50_ms": 110.72,
+            "p99_ms": 123.89
+          }
+        },
+        "active_series": [
+          40366,
+          40398,
+          40422,
+          40406,
+          38408
+        ],
+        "primaries": [
+          13,
+          13,
+          13,
+          13,
+          12
+        ],
+        "secondaries": [
+          13,
+          13,
+          13,
+          13,
+          12
+        ],
+        "max_imbalance_pct": 3.98,
+        "telemetry": {
+          "hourwing_active_series": [
+            40366,
+            40398,
+            40422,
+            40406,
+            38408
+          ],
+          "hourwing_primary_write_queue_bytes": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "hourwing_label_index_series": [
+            81129,
+            81213,
+            80703,
+            81192,
+            75763
+          ],
+          "hourwing_tablet_maintenance_checkpoint_rows_total": [
+            2222162,
+            2244473,
+            2176547,
+            1276577,
+            552991
+          ],
+          "hourwing_primary_write_replica_calls_total": [
+            432,
+            433,
+            434,
+            482,
+            248
+          ],
+          "hourwing_tablet_maintenance_pending_durable_staging_rows": [
+            38315,
+            24974,
+            45290,
+            41189,
+            30436
+          ],
+          "hourwing_tablet_maintenance_closed_wal_segments": [
+            4,
+            3,
+            4,
+            2,
+            3
+          ],
+          "hourwing_tablet_maintenance_failed": [
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "hourwing_storage_rate_queries_total": [
+            21,
+            50,
+            49,
+            6,
+            6
+          ],
+          "hourwing_tablet_maintenance_steps_total": [
+            79,
+            79,
+            79,
+            52,
+            27
+          ],
+          "hourwing_tablet_maintenance_busy_steps_total": [
+            0,
+            1,
+            3,
+            0,
+            2
+          ]
+        }
+      },
+      {
+        "nodes": 6,
+        "join_s": 13.517,
+        "duration_s": 15.004,
+        "first_wave": 22,
+        "waves": 3,
+        "late_waves": 1,
+        "max_lag_ms": 2364.51,
+        "write_batches": 30,
+        "write": {
+          "p50_ms": 192.91,
+          "p99_ms": 2864.45
+        },
+        "acked_samples_s": 39990,
+        "queries": 30,
+        "read": {
+          "p50_ms": 108.37,
+          "p99_ms": 3190.19
+        },
+        "panels": {
+          "single": {
+            "p50_ms": 19.25,
+            "p99_ms": 2202.08
+          },
+          "instance": {
+            "p50_ms": 99.18,
+            "p99_ms": 3190.19
+          },
+          "range": {
+            "p50_ms": 125.81,
+            "p99_ms": 2734.32
+          }
+        },
+        "active_series": [
+          34080,
+          34046,
+          31288,
+          34047,
+          35156,
+          31383
+        ],
+        "primaries": [
+          11,
+          11,
+          10,
+          11,
+          11,
+          10
+        ],
+        "secondaries": [
+          9,
+          11,
+          12,
+          11,
+          11,
+          10
+        ],
+        "max_imbalance_pct": 6.14,
+        "telemetry": {
+          "hourwing_active_series": [
+            34080,
+            34046,
+            31288,
+            34047,
+            35156,
+            31383
+          ],
+          "hourwing_primary_write_queue_bytes": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "hourwing_label_index_series": [
+            62384,
+            68510,
+            68203,
+            68662,
+            69455,
+            62786
+          ],
+          "hourwing_tablet_maintenance_checkpoint_rows_total": [
+            2399926,
+            2425054,
+            2392798,
+            1494488,
+            761921,
+            124973
+          ],
+          "hourwing_primary_write_replica_calls_total": [
+            534,
+            543,
+            536,
+            602,
+            376,
+            30
+          ],
+          "hourwing_tablet_maintenance_pending_durable_staging_rows": [
+            47421,
+            50529,
+            31226,
+            28726,
+            28936,
+            36356
+          ],
+          "hourwing_tablet_maintenance_closed_wal_segments": [
+            2,
+            2,
+            2,
+            2,
+            2,
+            2
+          ],
+          "hourwing_tablet_maintenance_failed": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "hourwing_storage_rate_queries_total": [
+            25,
+            54,
+            53,
+            10,
+            10,
+            0
+          ],
+          "hourwing_tablet_maintenance_steps_total": [
+            88,
+            88,
+            89,
+            62,
+            37,
+            8
+          ],
+          "hourwing_tablet_maintenance_busy_steps_total": [
+            0,
+            1,
+            3,
+            0,
+            2,
+            0
+          ]
+        }
+      },
+      {
+        "nodes": 6,
+        "join_s": null,
+        "duration_s": 25.006,
+        "first_wave": 25,
+        "waves": 5,
+        "late_waves": 0,
+        "max_lag_ms": 0,
+        "write_batches": 50,
+        "write": {
+          "p50_ms": 118.61,
+          "p99_ms": 262.17
+        },
+        "acked_samples_s": 39990,
+        "queries": 50,
+        "read": {
+          "p50_ms": 95.74,
+          "p99_ms": 153.71
+        },
+        "panels": {
+          "single": {
+            "p50_ms": 17.18,
+            "p99_ms": 41.16
+          },
+          "instance": {
+            "p50_ms": 96.94,
+            "p99_ms": 114.76
+          },
+          "range": {
+            "p50_ms": 104.75,
+            "p99_ms": 153.71
+          }
+        },
+        "active_series": [
+          34080,
+          34046,
+          31288,
+          34047,
+          35156,
+          31383
+        ],
+        "primaries": [
+          11,
+          11,
+          10,
+          11,
+          11,
+          10
+        ],
+        "secondaries": [
+          9,
+          11,
+          12,
+          11,
+          11,
+          10
+        ],
+        "max_imbalance_pct": 6.14,
+        "telemetry": {
+          "hourwing_active_series": [
+            34080,
+            34046,
+            31288,
+            34047,
+            35156,
+            31383
+          ],
+          "hourwing_primary_write_queue_bytes": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "hourwing_label_index_series": [
+            62384,
+            68510,
+            68203,
+            68662,
+            69455,
+            62786
+          ],
+          "hourwing_tablet_maintenance_checkpoint_rows_total": [
+            2726686,
+            2778926,
+            2725999,
+            1827057,
+            1098502,
+            441465
+          ],
+          "hourwing_primary_write_replica_calls_total": [
+            734,
+            743,
+            736,
+            802,
+            626,
+            280
+          ],
+          "hourwing_tablet_maintenance_pending_durable_staging_rows": [
+            32581,
+            39207,
+            39040,
+            39467,
+            39630,
+            33794
+          ],
+          "hourwing_tablet_maintenance_closed_wal_segments": [
+            2,
+            1,
+            2,
+            2,
+            0,
+            2
+          ],
+          "hourwing_tablet_maintenance_failed": [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0
+          ],
+          "hourwing_storage_rate_queries_total": [
+            30,
+            60,
+            59,
+            15,
+            15,
+            6
+          ],
+          "hourwing_tablet_maintenance_steps_total": [
+            105,
+            104,
+            104,
+            78,
+            53,
+            24
+          ],
+          "hourwing_tablet_maintenance_busy_steps_total": [
+            0,
+            1,
+            3,
+            0,
+            2,
+            0
+          ]
+        }
+      }
+    ],
+    "acknowledged_points": 6000000,
+    "verified_points": 6000000,
+    "query_errors": 0,
+    "write_errors": 0,
+    "within_deadlines": false,
+    "binary_sha256": "3fbd323b371e74a1b382d89818d87b67db7add357bf5c7917b74e6faef05353e"
+  },
+  "post_shutdown_restart": {
+    "source_run": "accelerated_5s",
+    "binary_sha256": "144282ad442377547ef29006eb1dd400df818bae8435cf882c2e8142164f0dfc",
+    "dual_pairs_at_shutdown": 53,
+    "dual_pairs_after_restart": 64,
+    "verified_points": 6000000,
+    "ingress": 2
+  }
+}
