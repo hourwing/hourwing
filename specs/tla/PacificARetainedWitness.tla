@@ -19,7 +19,7 @@ DirectPromotion ==
 WitnessInit == Init /\ step = 0
 WitnessNext ==
     \/ /\ step \notin {8, 11, 13}
-       /\ TickClock \/ CpRefreshQuorumLease
+       /\ TickClock \/ \E q \in SUBSET Nodes : CpRefreshQuorumLease(q)
        /\ UNCHANGED step
     \/ /\ step' = step + 1
        /\ CASE step = 0 -> NodeCrash(Old)

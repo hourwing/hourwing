@@ -6,9 +6,10 @@
 (* Tablet Engine Contract (§1-§10), and all 2026-11-30 review fixes        *)
 (* (H1, H2, M1, M2, M3, M6):                                               *)
 (*   1. Control plane Raft leader check-quorum lease, failover silence     *)
-(*      window (SilenceWindow >= ElectionTimeout + TabletLeaseDuration),   *)
-(*      planned lease revocation, and two-phase strong read pre-return     *)
-(*      monotonic clock recheck (D1, D3, H1, Contract §10).                *)
+(*      window (ElectionTimeout + TabletLeaseDuration after the newest     *)
+(*      contact any voter reports), planned lease revocation, and          *)
+(*      two-phase strong read pre-return monotonic clock recheck (D1, D3,  *)
+(*      H1, Contract §10).                                                 *)
 (*   2. PacificA dual-disk write commit, storage epoch fencing, surviving  *)
 (*      secondary roll-forward, clamped pre-divergence prefix donation &   *)
 (*      divergent old primary whole-replica Learner rebuild, bounded       *)
@@ -29,6 +30,10 @@
 (*      committed prefix, drops its uncommitted tail, catches up from the  *)
 (*      primary and replaces the interim replica at a new epoch. Planned   *)
 (*      handoffs revoke the primary's lease with an acknowledgement.       *)
+(*   6. Election reports: every voter reports how long ago a leader of an  *)
+(*      older term could last have counted it in a quorum. A new leader    *)
+(*      waits one check-quorum lease plus one tablet lease after the most  *)
+(*      recent such contact among its voters, not after its own election.  *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets, TLC, PacificACommon
 
@@ -47,9 +52,9 @@ CONSTANTS
     LedgerCap,                      \* Bounded retry_ledger FIFO window capacity (M6)
     ElectionTimeout,                \* Control-plane Raft check-quorum lease duration
     TabletLeaseDuration,            \* Tablet primary monotonic read lease duration
-    SilenceWindow,                  \* Post-CP-election silence window (>= ElectionTimeout + TabletLeaseDuration)
     \* --- Anti-vacuity mutation switches (all TRUE in production design) ---
-    EnableCheckQuorumSilence,       \* H1: CP check-quorum + full SilenceWindow + planned revoke wait
+    EnableCheckQuorumSilence,       \* H1: CP check-quorum + post-election silence + planned revoke wait
+    EnableElectionReports,          \* Inv10: Silence counts from the newest older-term contact among all voters
     EnableReadPreReturnRecheck,     \* H1/D3: Two-phase strong read rechecks clock < leaseExpiry before 200
     EnableCommittedOnlyVisibility,  \* H2/D2.5: ReadView filters <= committedSeq & hides Divergent/Learner
     EnableRepairSeriesDefs,         \* M1/D2.6: Attach SeriesDef for pre-existing series during Backfilling
@@ -61,7 +66,6 @@ CONSTANTS
 
 ASSUME Cardinality(Nodes) >= 3
 ASSUME Cardinality(Scopes) >= 1
-ASSUME SilenceWindow >= ElectionTimeout + TabletLeaseDuration
 ASSUME TabletLeaseDuration >= 1 /\ ElectionTimeout >= 1
 
 -----------------------------------------------------------------------------
@@ -131,6 +135,7 @@ VARIABLES
     cpLeaderLeaseExpiry,    \* CP leader check-quorum lease expiry in clock[cpLeader]
     cpSilenceUntil,         \* CP failover silence deadline in clock[cpLeader]
     cpIssuedLeaseBound,     \* Upper bound in clock[cpLeader] of last issued tablet lease
+    cpContact,              \* [Nodes -> Nat] when a CP leader last counted n in a check-quorum, in clock[n]
     oldCpLeader,            \* Deposed/isolated old CP leader \in Nodes \cup {"None"}
     oldCpLeaseExpiry,       \* Frozen check-quorum expiry of isolated oldCpLeader
     oldCpEpoch,             \* Frozen tablet epoch in isolated oldCpLeader's Raft view
@@ -184,7 +189,7 @@ VARIABLES
     readMonoViolated        \* Ghost latch: strong read watermark retreated or saw unauth data (Inv9)
 
 cpVars      == <<clock, ticks, cpLeader, cpLeaderLeaseExpiry, cpSilenceUntil,
-                 cpIssuedLeaseBound, oldCpLeader, oldCpLeaseExpiry,
+                 cpIssuedLeaseBound, cpContact, oldCpLeader, oldCpLeaseExpiry,
                  oldCpEpoch, oldCpPrimary, cpElectionsUsed,
                  cpEpoch, cpPrimary, cpSecondary,
                  cpEpochCutSeq, cpMilestoneSeq, cpDeclaredLostSeqs>>
@@ -207,6 +212,8 @@ vars == <<cpVars, migVars, faultVars, storageVars, auditVars>>
 UpNodes == {n \in Nodes : nodeState[n] = "Up"}
 IntactNodes == {n \in Nodes : diskState[n] = "Intact"}
 HasCpQuorum == Cardinality(UpNodes) * 2 > Cardinality(Nodes)
+\* A check-quorum contact older than this bounds no tablet lease.
+ContactHorizon == ElectionTimeout + TabletLeaseDuration
 
 \* Logical sequence coverage of node n (D8)
 Coverage(n) == DOMAIN entries[n]
@@ -339,6 +346,7 @@ Init ==
     /\ cpLeaderLeaseExpiry = BootOffset(ThirdNode) + ElectionTimeout
     /\ cpSilenceUntil      = BootOffset(ThirdNode)
     /\ cpIssuedLeaseBound  = BootOffset(ThirdNode) + TabletLeaseDuration
+    /\ cpContact           = [n \in Nodes |-> BootOffset(n)]
     /\ oldCpLeader         = "None"
     /\ oldCpLeaseExpiry    = 0
     /\ oldCpEpoch          = 0
@@ -414,6 +422,11 @@ TickClock ==
        /\ cpLeaderLeaseExpiry' = ClampExpired(cpLeaderLeaseExpiry, nextClock[cpLeader])
        /\ cpSilenceUntil'      = ClampExpired(cpSilenceUntil, nextClock[cpLeader])
        /\ cpIssuedLeaseBound'  = ClampExpired(cpIssuedLeaseBound, nextClock[cpLeader])
+       \* A contact older than one check-quorum lease plus one tablet lease bounds nothing.
+       /\ cpContact'           = [n \in Nodes |->
+                                     IF nextClock[n] - cpContact[n] > ContactHorizon
+                                     THEN nextClock[n] - ContactHorizon
+                                     ELSE cpContact[n]]
        /\ oldCpLeaseExpiry'    = IF oldCpLeader = "None" THEN 0
                                  ELSE ClampExpired(oldCpLeaseExpiry, nextClock[oldCpLeader])
        /\ leaseExpiry'         = [n \in Nodes |-> ClampExpired(leaseExpiry[n], nextClock[n])]
@@ -425,42 +438,54 @@ TickClock ==
                    durableSeq, committedSeq, seriesDefs, maxSeriesId,
                    retryLedger, inFlightReadNode, auditVars>>
 
-\* Current CP leader refreshes its check-quorum leader lease via majority heartbeat
-CpRefreshQuorumLease ==
+\* Current CP leader refreshes its check-quorum leader lease through the heartbeat
+\* acknowledgements of a majority q, each of which records the contact on its own clock.
+\* Only elections read contacts, so they stay fixed once no election remains.
+CpRefreshQuorumLease(q) ==
     /\ nodeState[cpLeader] = "Up"
-    /\ HasCpQuorum
+    /\ cpLeader \in q
+    /\ q \subseteq UpNodes
+    /\ Cardinality(q) * 2 > Cardinality(Nodes)
     /\ cpLeaderLeaseExpiry < clock[cpLeader] + ElectionTimeout
     /\ cpLeaderLeaseExpiry' = clock[cpLeader] + ElectionTimeout
+    /\ cpContact' = IF cpElectionsUsed < MaxCpFailovers
+                     THEN [n \in Nodes |-> IF n \in q THEN clock[n] ELSE cpContact[n]]
+                     ELSE cpContact
     /\ UNCHANGED <<clock, ticks, cpLeader, cpSilenceUntil, cpIssuedLeaseBound,
                    oldCpLeader, oldCpLeaseExpiry, oldCpEpoch, oldCpPrimary,
                    cpElectionsUsed, cpEpoch, cpPrimary, cpSecondary,
                    cpEpochCutSeq, cpMilestoneSeq, cpDeclaredLostSeqs,
                    migVars, faultVars, storageVars, auditVars>>
 
-\* CP Raft leader switch (D3, H1):
-\* Old CP leader is isolated from the new quorum (cannot refresh oldCpLeaseExpiry,
-\* which remains valid for its residual ElectionTimeout window). New CP leader
-\* enforces SilenceWindow = ElectionTimeout + TabletLeaseDuration when
-\* EnableCheckQuorumSilence = TRUE (or only TabletLeaseDuration when FALSE).
-CpFailoverElection(newCp) ==
+\* CP Raft leader switch (D3, H1): a majority `voters` elects newCp. Each voter reports
+\* how long ago a leader of an older term last counted it in a check-quorum. Every
+\* check-quorum of an older leader contains a voter, so that leader's lease ends within
+\* ElectionTimeout of the newest reported contact, and every tablet lease it renewed ends
+\* one TabletLeaseDuration later. An old leader that votes steps down; one outside
+\* `voters` stays isolated and keeps renewing its frozen primary until its lease ends.
+CpFailoverElection(newCp, voters) ==
     /\ cpElectionsUsed < MaxCpFailovers
     /\ newCp \in Nodes \ {cpLeader}
-    /\ nodeState[newCp] = "Up"
-    /\ HasCpQuorum
-    /\ LET win == IF EnableCheckQuorumSilence
-                  THEN SilenceWindow
-                  ELSE TabletLeaseDuration
+    /\ newCp \in voters
+    /\ voters \subseteq UpNodes
+    /\ Cardinality(voters) * 2 > Cardinality(Nodes)
+    /\ LET reporters == IF EnableElectionReports THEN voters ELSE {newCp}
+           newest    == SetMin({clock[v] - cpContact[v] : v \in reporters})
+           win       == IF EnableCheckQuorumSilence
+                        THEN ContactHorizon - newest
+                        ELSE TabletLeaseDuration
+           isolated  == cpLeader \notin voters
        IN
-       /\ oldCpLeader'         = cpLeader
-       /\ oldCpLeaseExpiry'    = cpLeaderLeaseExpiry
-       /\ oldCpEpoch'          = cpEpoch
-       /\ oldCpPrimary'        = cpPrimary
+       /\ oldCpLeader'         = IF isolated THEN cpLeader ELSE "None"
+       /\ oldCpLeaseExpiry'    = IF isolated THEN cpLeaderLeaseExpiry ELSE 0
+       /\ oldCpEpoch'          = IF isolated THEN cpEpoch ELSE 0
+       /\ oldCpPrimary'        = IF isolated THEN cpPrimary ELSE "None"
        /\ cpLeader'            = newCp
        /\ cpLeaderLeaseExpiry' = clock[newCp] + ElectionTimeout
        /\ cpSilenceUntil'      = clock[newCp] + win
        /\ cpIssuedLeaseBound'  = clock[newCp] + win
        /\ cpElectionsUsed'     = cpElectionsUsed + 1
-    /\ UNCHANGED <<clock, ticks, cpEpoch, cpPrimary, cpSecondary,
+    /\ UNCHANGED <<clock, ticks, cpContact, cpEpoch, cpPrimary, cpSecondary,
                    cpEpochCutSeq, cpMilestoneSeq, cpDeclaredLostSeqs,
                    migVars, faultVars, storageVars, auditVars>>
 
@@ -478,7 +503,7 @@ RenewTabletLeaseFromCurrentCp ==
     /\ leaseExpiry' = [leaseExpiry EXCEPT ![cpPrimary] = clock[cpPrimary] + TabletLeaseDuration]
     /\ cpIssuedLeaseBound' = clock[cpLeader] + TabletLeaseDuration
     /\ UNCHANGED <<clock, ticks, cpLeader, cpLeaderLeaseExpiry, cpSilenceUntil,
-                   oldCpLeader, oldCpLeaseExpiry, oldCpEpoch, oldCpPrimary,
+                   cpContact, oldCpLeader, oldCpLeaseExpiry, oldCpEpoch, oldCpPrimary,
                    cpElectionsUsed, cpEpoch, cpPrimary, cpSecondary,
                    cpEpochCutSeq, cpMilestoneSeq, cpDeclaredLostSeqs,
                    migVars, faultVars, localRole, nodeEpoch, fencedEpoch,
@@ -920,7 +945,7 @@ ConfirmPermanentRangeLoss ==
        /\ lostNow # {}
        /\ cpDeclaredLostSeqs' = cpDeclaredLostSeqs \cup lostNow
     /\ UNCHANGED <<clock, ticks, cpLeader, cpLeaderLeaseExpiry, cpSilenceUntil,
-                   cpIssuedLeaseBound, oldCpLeader, oldCpLeaseExpiry,
+                   cpIssuedLeaseBound, cpContact, oldCpLeader, oldCpLeaseExpiry,
                    oldCpEpoch, oldCpPrimary, cpElectionsUsed,
                    cpEpoch, cpPrimary, cpSecondary, cpEpochCutSeq, cpMilestoneSeq,
                    migVars, faultVars, storageVars, auditVars>>
@@ -1013,7 +1038,7 @@ PromoteCore(newS) ==
        /\ seriesCorrupted'    = (seriesCorrupted \/ ~regOk)
        /\ prefixViolated'     = (prefixViolated \/ conflict \/ missedAck)
     /\ UNCHANGED <<clock, ticks, cpLeader, cpLeaderLeaseExpiry, cpSilenceUntil,
-                   oldCpLeader, oldCpLeaseExpiry, oldCpEpoch, oldCpPrimary,
+                   cpContact, oldCpLeader, oldCpLeaseExpiry, oldCpEpoch, oldCpPrimary,
                    cpElectionsUsed, cpDeclaredLostSeqs,
                    migration, migrationsUsed, faultVars, inFlightReadNode,
                    ackedBySeq, strongReadWatermark, fenceViolated,
@@ -1100,7 +1125,7 @@ ReplaceSecondaryWith(newS) ==
        /\ retryLedger'        = [retryLedger EXCEPT ![newS] = syncedLedger]
        /\ primaryByEpoch'     = MapPut(primaryByEpoch, newE, p)
     /\ UNCHANGED <<clock, ticks, cpLeader, cpLeaderLeaseExpiry, cpSilenceUntil,
-                   oldCpLeader, oldCpLeaseExpiry, oldCpEpoch, oldCpPrimary,
+                   cpContact, oldCpLeader, oldCpLeaseExpiry, oldCpEpoch, oldCpPrimary,
                    cpElectionsUsed, cpPrimary, cpDeclaredLostSeqs,
                    migration, migrationsUsed, handoff, faultVars, inFlightReadNode,
                    ackedBySeq, authLog, globalSeriesRegistry, everEvictedBatches,
@@ -1175,7 +1200,7 @@ BackfillHistoricalSlice(donor, target, hSeq) ==
           /\ seriesCorrupted' = (seriesCorrupted \/ ~consistent)
           /\ prefixViolated'  = (prefixViolated \/ badDonate)
     /\ UNCHANGED <<clock, ticks, cpLeader, cpLeaderLeaseExpiry, cpSilenceUntil,
-                   cpIssuedLeaseBound, oldCpLeader, oldCpLeaseExpiry,
+                   cpIssuedLeaseBound, cpContact, oldCpLeader, oldCpLeaseExpiry,
                    oldCpEpoch, oldCpPrimary, cpElectionsUsed,
                    cpEpoch, cpPrimary, cpSecondary, cpEpochCutSeq, cpDeclaredLostSeqs,
                    migVars, faultVars,
@@ -1252,7 +1277,7 @@ ReconcileStaleReplica(n) ==
            /\ maxSeriesId'  = [maxSeriesId EXCEPT ![n] = 0]
            /\ retryLedger'  = [retryLedger EXCEPT ![n] = <<>>]
     /\ UNCHANGED <<clock, ticks, cpLeader, cpLeaderLeaseExpiry, cpSilenceUntil,
-                   cpIssuedLeaseBound, oldCpLeader, oldCpLeaseExpiry,
+                   cpIssuedLeaseBound, cpContact, oldCpLeader, oldCpLeaseExpiry,
                    oldCpEpoch, oldCpPrimary, cpElectionsUsed,
                    cpEpoch, cpPrimary, cpEpochCutSeq, cpMilestoneSeq, cpDeclaredLostSeqs,
                    migVars, faultVars, inFlightReadNode, auditVars>>
@@ -1286,7 +1311,7 @@ RebuildDivergentAsLearner(n) ==
        /\ maxSeriesId'  = [maxSeriesId EXCEPT ![n] = IF rejoinAsSec THEN maxSeriesId[p] ELSE 0]
        /\ retryLedger'  = [retryLedger EXCEPT ![n] = syncedLedger]
     /\ UNCHANGED <<clock, ticks, cpLeader, cpLeaderLeaseExpiry, cpSilenceUntil,
-                   cpIssuedLeaseBound, oldCpLeader, oldCpLeaseExpiry,
+                   cpIssuedLeaseBound, cpContact, oldCpLeader, oldCpLeaseExpiry,
                    oldCpEpoch, oldCpPrimary, cpElectionsUsed,
                    cpEpoch, cpPrimary, cpEpochCutSeq, cpMilestoneSeq, cpDeclaredLostSeqs,
                    migVars, faultVars, leaseExpiry, inFlightReadNode, auditVars>>
@@ -1386,7 +1411,7 @@ ReturnRetainedSecondary(n) ==
     /\ retryLedger'        = [retryLedger EXCEPT ![n] = syncedLedger]
     /\ primaryByEpoch'     = MapPut(primaryByEpoch, newE, p)
     /\ UNCHANGED <<clock, ticks, cpLeader, cpLeaderLeaseExpiry, cpSilenceUntil,
-                   oldCpLeader, oldCpLeaseExpiry, oldCpEpoch, oldCpPrimary,
+                   cpContact, oldCpLeader, oldCpLeaseExpiry, oldCpEpoch, oldCpPrimary,
                    cpElectionsUsed, cpPrimary, cpDeclaredLostSeqs,
                    migration, migrationsUsed, handoff, faultVars,
                    seriesDefs, inFlightReadNode,
@@ -1470,7 +1495,7 @@ PlannedPrimaryHandoff ==
     /\ primaryByEpoch'     = MapPut(primaryByEpoch, newE, s)
     /\ everEvictedBatches' = everEvictedBatches \cup ledAfter.evicted
     /\ UNCHANGED <<clock, ticks, cpLeader, cpLeaderLeaseExpiry, cpSilenceUntil,
-                   oldCpLeader, oldCpLeaseExpiry, oldCpEpoch, oldCpPrimary,
+                   cpContact, oldCpLeader, oldCpLeaseExpiry, oldCpEpoch, oldCpPrimary,
                    cpElectionsUsed, cpDeclaredLostSeqs,
                    migration, migrationsUsed, faultVars,
                    entries, durableSeq, seriesDefs, inFlightReadNode,
@@ -1674,7 +1699,7 @@ MigrationSwitchEpoch ==
        /\ leaseExpiry'        = [leaseExpiry EXCEPT ![newP] = clock[newP] + TabletLeaseDuration]
        /\ primaryByEpoch'     = MapPut(primaryByEpoch, newE, newP)
     /\ UNCHANGED <<clock, ticks, cpLeader, cpLeaderLeaseExpiry, cpSilenceUntil,
-                   oldCpLeader, oldCpLeaseExpiry, oldCpEpoch, oldCpPrimary,
+                   cpContact, oldCpLeader, oldCpLeaseExpiry, oldCpEpoch, oldCpPrimary,
                    cpElectionsUsed, cpDeclaredLostSeqs, migrationsUsed, handoff, plannedUsed,
                    faultVars, entries, reorderBuf, durableSeq, committedSeq,
                    seriesDefs, maxSeriesId, retryLedger, inFlightReadNode,
@@ -1748,8 +1773,8 @@ BoundedHorizonQuiesce ==
 
 Next ==
     \/ TickClock
-    \/ CpRefreshQuorumLease
-    \/ \E n \in Nodes : CpFailoverElection(n)
+    \/ \E q \in SUBSET Nodes : CpRefreshQuorumLease(q)
+    \/ \E n \in Nodes, v \in SUBSET Nodes : CpFailoverElection(n, v)
     \/ RenewTabletLeaseFromCurrentCp
     \/ \E p \in Nodes : RenewTabletLeaseFromIsolatedOldCp(p)
     \/ \E n \in Nodes : BeginStrongRead(n)

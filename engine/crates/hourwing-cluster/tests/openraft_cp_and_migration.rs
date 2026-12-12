@@ -339,15 +339,21 @@ fn test_partitioned_openraft_leader_quorum_lease_stop_and_d3_silence_window() {
     assert_ne!(new_leader.voter_id(), l1_id);
     assert!(new_leader.current_term() > term1);
 
-    // Newly elected L2 in `term > 1` MUST enforce the full D3 post-election silence window!
+    // L2 counts its silence from the newest contact by an older leader that its voters report:
+    // the remaining voter was last counted by L1 at `now0` and reported the age when it voted,
+    // which L2 deflates for clock drift. The window covers one check-quorum window plus one
+    // lease after that contact, not after the election.
     let election_mono = harness.clock().now();
-    let expected_silence = SimClusterConfig::default()
-        .lease_timing
-        .leader_silence_duration_ns();
+    let timing = SimClusterConfig::default().lease_timing;
+    let reported_age = election_mono.0 - now0.0;
+    let expected_silence = timing.contact_silence_duration_ns(timing.t_election_timeout_ns)
+        - timing.drift_deflated_ns(reported_age);
+    assert!(expected_silence < timing.leader_silence_duration_ns());
     let rem0 = new_leader.silence_window_remaining_ns(election_mono);
     assert_eq!(
-        rem0, expected_silence,
-        "newly elected L2 in term {} must start full D3 crystal-drift silence window ({expected_silence} ns)",
+        rem0,
+        expected_silence,
+        "L2 in term {} must count its silence from the newest reported contact",
         new_leader.current_term()
     );
 
@@ -394,7 +400,7 @@ fn test_partitioned_openraft_leader_quorum_lease_stop_and_d3_silence_window() {
         other => panic!("expected SilenceWindowActive immediately after election, got {other:?}"),
     }
 
-    // Halfway through silence window (4.5s < ~9.19s): STILL blocked by `SilenceWindowActive`!
+    // Inside the window: still blocked by `SilenceWindowActive`.
     let half_mono = harness.advance_clock_ns(4_500_000_000);
     match new_leader.failover_tablet_unplanned(
         ScopeGroupId::SHARED,
@@ -408,12 +414,12 @@ fn test_partitioned_openraft_leader_quorum_lease_stop_and_d3_silence_window() {
         half_mono,
     ) {
         Err(ControlPlaneError::SilenceWindowActive { remaining_ns }) => {
-            assert!(remaining_ns > 4_000_000_000);
+            assert_eq!(remaining_ns, expected_silence - 4_500_000_000);
         }
         other => panic!("expected SilenceWindowActive at +4.5s, got {other:?}"),
     }
 
-    // Advance past full D3 silence window (+5.0s => +9.5s > ~9.19s): unplanned failover now succeeds!
+    // Past the window and past the lease L2 granted at the election: unplanned failover succeeds.
     let ready_mono = harness.advance_clock_ns(5_000_000_000);
     assert_eq!(new_leader.silence_window_remaining_ns(ready_mono), 0);
     let (bumped_epoch, _) = new_leader

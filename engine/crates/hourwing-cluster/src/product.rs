@@ -350,7 +350,8 @@ impl ProductNode {
                     | peer_rpc::ENSURE_ROUTE
                     | peer_rpc::HEARTBEAT
                     | peer_rpc::DEPART
-                    | peer_rpc::COVERAGE => control.receive_control(peer, method, &body),
+                    | peer_rpc::COVERAGE
+                    | peer_rpc::PRESENCE => control.receive_control(peer, method, &body),
                     peer_rpc::ENROLL => runtime.receive_enroll(&control, &body),
                     peer_rpc::BACKFILL => runtime.receive_backfill(&body),
                     peer_rpc::STATUS => peer_rpc::reply(Ok(serde_json::json!({
@@ -386,12 +387,13 @@ impl ProductNode {
                         timer.reset();
                     }
                 }
+                let presence = control.clone();
                 let (control, runtime, specs) = (control.clone(), runtime.clone(), specs.clone());
-                let _ = tokio::task::spawn_blocking(move || {
+                let heartbeat = tokio::task::spawn_blocking(move || {
                     control.bootstrap_catalog_if_needed(&specs);
                     runtime.product_heartbeat();
-                })
-                .await;
+                });
+                let _ = tokio::join!(heartbeat, presence.announce_presence());
             }
         });
         let _abort_heartbeat = AbortOnDrop(heartbeat.abort_handle());

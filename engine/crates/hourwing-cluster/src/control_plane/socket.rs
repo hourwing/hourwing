@@ -12,6 +12,18 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
+/// Raft heartbeat interval.
+const RAFT_HEARTBEAT_MS: u64 = 250;
+/// A follower campaigns this long after its leader's lease ends, which openraft sets to
+/// `ELECTION_TIMEOUT_MAX_MS` after the last heartbeat: 2.5 to 3 seconds in all. Elections then
+/// finish before the tablet leases that the failed leader granted run out.
+const ELECTION_TIMEOUT_MIN_MS: u64 = 1000;
+const ELECTION_TIMEOUT_MAX_MS: u64 = 1500;
+/// A leader grants tablet leases only while a majority acknowledged an append it sent within
+/// this window. Its successor's silence ends this window plus one lease after the newest
+/// contact its voters report.
+const CHECK_QUORUM_WINDOW_MS: u64 = 1000;
+
 pub(super) struct RaftDisk {
     fs: RealFs,
     path: PathBuf,
@@ -114,6 +126,15 @@ struct SocketNetwork {
     rpc: PeerRpc,
     clock: Arc<dyn Clock>,
     contacts: QuorumContacts,
+    reports: Arc<election::ContactLog>,
+}
+
+/// A vote reply: the voter's response and, read after its vote was durable, the age of its
+/// newest contact by a leader of an older term (TLA+ `CpFailoverElection`).
+#[derive(Serialize, Deserialize)]
+struct VoteReply {
+    response: Result<VoteResponse<CpTypeConfig>, RaftError<CpTypeConfig>>,
+    contact_age_ns: u64,
 }
 
 struct SocketConnection {
@@ -222,10 +243,20 @@ impl RaftNetworkV2<CpTypeConfig> for SocketConnection {
         req: VoteRequest<CpTypeConfig>,
         option: RPCOption,
     ) -> Result<VoteResponse<CpTypeConfig>, RPCError<CpTypeConfig>> {
+        let vote = req.vote;
         let frame = self.network.rpc.encode_json(peer_rpc::VOTE, &req);
-        let reply: Result<VoteResponse<CpTypeConfig>, RaftError<CpTypeConfig>> =
-            self.call(frame, option.soft_ttl()).await?;
-        Ok(reply.map_err(|err| Unreachable::new(&err))?)
+        let reply: VoteReply = self.call(frame, option.soft_ttl()).await?;
+        let response = reply.response.map_err(|err| Unreachable::new(&err))?;
+        // Recorded before Raft counts the grant, so a leader always finds the reports of the
+        // majority that elected it.
+        if response.vote_granted && response.vote == vote {
+            self.network.reports.record_report(
+                vote.leader_id.term,
+                self.target,
+                reply.contact_age_ns,
+            );
+        }
+        Ok(response)
     }
 
     async fn full_snapshot(
@@ -302,6 +333,9 @@ struct CachedLeaderRouting {
 /// Refresh a snapshot that still has a missing lease or an unhealthy replica this often, because
 /// those claims can turn true at any heartbeat.
 const ROUTING_RECHECK_NS: u64 = 250_000_000;
+/// Refresh any snapshot at least this often, so the one in use when the leader fails stays
+/// valid until a successor is elected.
+const ROUTING_REFRESH_NS: u64 = 1_000_000_000;
 /// After the leader could not be reached, keep serving a valid snapshot this long before trying
 /// again.
 const ROUTING_RETRY_NS: u64 = 100_000_000;
@@ -310,6 +344,8 @@ const ROUTING_RETRY_NS: u64 = 100_000_000;
 const ROUTING_MIN_REFRESH_NS: u64 = 50_000_000;
 /// A routing fetch gives up early when a valid snapshot can stand in for its answer.
 const ROUTING_FETCH_TIMEOUT: Duration = Duration::from_secs(1);
+/// A presence announcement that takes longer than one heartbeat interval is dropped.
+const PRESENCE_TIMEOUT: Duration = Duration::from_millis(900);
 
 /// True when every primary holds a lease and every replica is healthy, so no claim in the
 /// snapshot is waiting to turn true.
@@ -483,7 +519,7 @@ impl RoutingCache {
         let snapshot = Arc::new(state.snapshot()?);
         // Refresh halfway through the validity, so a valid snapshot can stand in while the
         // refresh runs.
-        let mut fresh_for_ns = valid_until.0.saturating_sub(sent.0) / 2;
+        let mut fresh_for_ns = (valid_until.0.saturating_sub(sent.0) / 2).min(ROUTING_REFRESH_NS);
         if !settled(&snapshot) {
             fresh_for_ns = fresh_for_ns.min(ROUTING_RECHECK_NS);
         }
@@ -630,13 +666,12 @@ impl SocketControlPlane {
     ) -> Result<Arc<Self>, String> {
         let store = RaftDisk::open_store(path, enrolled)?;
         let lease_timing = LeaseTimingConfig::default();
-        const SOCKET_ELECTION_TIMEOUT_MIN_MS: u64 = 1600;
         let config = Arc::new(
             Config {
                 cluster_name: "hourwing-tablet".into(),
-                heartbeat_interval: 500,
-                election_timeout_min: SOCKET_ELECTION_TIMEOUT_MIN_MS,
-                election_timeout_max: lease_timing.t_election_timeout_ns / 1_000_000,
+                heartbeat_interval: RAFT_HEARTBEAT_MS,
+                election_timeout_min: ELECTION_TIMEOUT_MIN_MS,
+                election_timeout_max: ELECTION_TIMEOUT_MAX_MS,
                 // A full snapshot is one RPC; it must finish within three quarters of this.
                 install_snapshot_timeout: 10_000,
                 snapshot_policy: SnapshotPolicy::LogsSinceLast(16),
@@ -650,10 +685,12 @@ impl SocketControlPlane {
         );
         let executor = Arc::new(DedicatedRaftExecutor::new().map_err(|e| e.to_string())?);
         let contacts = QuorumContacts::default();
+        let reports = Arc::new(election::ContactLog::new(clock.clone(), lease_timing));
         let net = SocketNetwork {
             rpc: rpc.clone(),
             clock: clock.clone(),
             contacts: contacts.clone(),
+            reports: reports.clone(),
         };
         let (log, sm) = (store.clone(), store.clone());
         let id = rpc.id;
@@ -670,9 +707,11 @@ impl SocketControlPlane {
                 quorum_source: QuorumSource::Socket(contacts),
                 clock,
                 lease_timing,
-                quorum_lease_window_ns: SOCKET_ELECTION_TIMEOUT_MIN_MS * 1_000_000,
+                quorum_lease_window_ns: CHECK_QUORUM_WINDOW_MS * 1_000_000,
                 volatile: Arc::new(Mutex::new(LeaderVolatileMemory::new())),
                 executor,
+                contacts: reports,
+                presence: election::Presence::default(),
             },
             rpc,
             dead_node_delay_ns,
@@ -743,13 +782,23 @@ impl SocketControlPlane {
                 if req.vote.leader_id.node_id != from {
                     return Err("vote sender mismatch".into());
                 }
-                peer_rpc::reply(Ok(raft.vote(req).await))
+                let term = req.vote.leader_id.term;
+                // Raft replies once the vote is durable, so the report is read after it.
+                let response = raft.vote(req).await;
+                let contact_age_ns = self.voter.vote_report(term);
+                peer_rpc::reply(Ok(VoteReply {
+                    response,
+                    contact_age_ns,
+                }))
             }
             peer_rpc::APPEND => {
                 let req: AppendEntriesRequest<CpTypeConfig> = parse(body)?;
                 if req.vote.leader_id.node_id != from {
                     return Err("append sender mismatch".into());
                 }
+                // Recorded before Raft can accept the append, whose acknowledgement lets the
+                // sender count this voter in its check-quorum.
+                self.voter.contacts.touch(req.vote.leader_id.term);
                 // The conflict hint is dropped; the leader then finds the match by search.
                 let result = raft
                     .append_entries(req)
@@ -803,6 +852,25 @@ impl SocketControlPlane {
             .await
             .ok()?;
         moved.current_leader
+    }
+
+    /// Tells every voter that this storage node is alive. The leader also learns it from the
+    /// heartbeat; the others keep it for when one of them leads.
+    pub(crate) async fn announce_presence(&self) {
+        self.voter.record_presence(NodeId(self.rpc.id));
+        let calls = self
+            .rpc
+            .peers
+            .keys()
+            .filter(|&&id| id != self.rpc.id)
+            .map(|&id| async move {
+                let Ok(frame) = self.rpc.encode_json(peer_rpc::PRESENCE, &()) else {
+                    return;
+                };
+                let _: io::Result<()> =
+                    self.rpc.call_frame_async(id, frame, PRESENCE_TIMEOUT).await;
+            });
+        futures_util::future::join_all(calls).await;
     }
 
     /// Resolves once this voter knows of a leader other than `known`. A new leader counts every
@@ -927,6 +995,10 @@ impl SocketControlPlane {
                 let reports: Vec<super::repair::CoverageReport> = parse(body)?;
                 peer_rpc::reply(Ok(self.leader_coverage(NodeId(from), &reports)))
                     .map_err(|e| e.to_string())
+            }
+            peer_rpc::PRESENCE => {
+                self.voter.record_presence(NodeId(from));
+                peer_rpc::reply(Ok(())).map_err(|e| e.to_string())
             }
             _ => Err("unknown control-plane RPC".into()),
         }
@@ -1330,13 +1402,12 @@ mod tests {
             Err(ControlPlaneError::QuorumUnavailable("leader down".into()))
         };
         assert!(primary(&cache.get(&clock, 0, timing, reply).unwrap()).read_lease_valid);
-        // A settled snapshot is served without a fetch for half its validity.
-        clock.advance_ns(SECOND);
+        clock.advance_ns(ROUTING_REFRESH_NS - 1);
         cache.get(&clock, 0, timing, down).unwrap();
         assert_eq!(fetches.load(Ordering::SeqCst), 1);
         // Later a fetch is due; when it fails, the valid snapshot stands in, and the cache
         // waits before asking again.
-        clock.advance_ns(SECOND + SECOND / 2);
+        clock.advance_ns(1);
         assert!(primary(&cache.get(&clock, 0, timing, down).unwrap()).read_lease_valid);
         cache.get(&clock, 0, timing, down).unwrap();
         assert_eq!(fetches.load(Ordering::SeqCst), 2);
@@ -1344,7 +1415,7 @@ mod tests {
         cache.get(&clock, 0, timing, down).unwrap();
         assert_eq!(fetches.load(Ordering::SeqCst), 3);
         // The leader vouched for 4 s on its clock, which is less here after drift.
-        clock.advance_ns(SECOND + SECOND / 2 - ROUTING_RETRY_NS - SECOND / 10);
+        clock.advance_ns(4 * SECOND - ROUTING_REFRESH_NS - ROUTING_RETRY_NS - SECOND / 10);
         cache.get(&clock, 0, timing, down).unwrap();
         clock.advance_ns(SECOND / 10);
         assert!(cache.get(&clock, 0, timing, down).is_err());

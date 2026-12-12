@@ -126,8 +126,8 @@ impl Node {
         socket.set_read_timeout(Some(Duration::from_secs(2)))?;
         socket.set_write_timeout(Some(Duration::from_secs(2)))?;
         let mut stream = rustls::StreamOwned::new(conn, socket);
-        // The HWPEER04 preface, then on stream 1 a REQUEST frame: STATUS with a JSON null body.
-        stream.write_all(b"HWPEER04\0\0\0\x01\x01\0\0\0\x09\x0b\0\0\0\x04null")?;
+        // The HWPEER05 preface, then on stream 1 a REQUEST frame: STATUS with a JSON null body.
+        stream.write_all(b"HWPEER05\0\0\0\x01\x01\0\0\0\x09\x0b\0\0\0\x04null")?;
         stream.flush()?;
         // A REPLY frame announces the body length; DATA frames carry any remaining bytes.
         let mut data = Vec::new();
@@ -512,7 +512,8 @@ fn tablet_product_leader_stop_keeps_surviving_tablets_writable() {
     let mut signalled = None;
     let mut failures = Vec::new();
     let mut writes = 0;
-    // Cover the new leader's silence window, about 9.2 seconds, with a margin.
+    // Cover the new leader's silence window, about 7 seconds after the last lease grant of the
+    // stopped leader, with a margin.
     while started.elapsed() < Duration::from_secs(15) {
         if signalled.is_none() && started.elapsed() >= Duration::from_secs(2) {
             let kill = Command::new("kill")
@@ -559,6 +560,98 @@ fn tablet_product_leader_stop_keeps_surviving_tablets_writable() {
         let status = node.status().unwrap();
         assert_eq!(status["raft"]["leader"], successor, "node {}", node.id);
         assert!(status["raft"]["term"].as_u64() > Some(1));
+    }
+}
+
+/// A crash of the control-plane leader's node: tablets without a replica on it never refuse a
+/// write, because routing snapshots outlast the election, and its tablets move within the
+/// failover bound, because the successor continues the failure detector from what it heard as a
+/// follower and counts its silence from the newest contact its voters report.
+#[test]
+fn tablet_product_leader_crash_moves_its_tablets_within_the_failover_bound() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut nodes, _, _) = start_nodes(temp.path(), json!({"cluster": "leader-crash"}));
+    let leader = eventually("three ready voters agree on a leader", || {
+        let states = nodes
+            .iter()
+            .map(|n| n.status().ok())
+            .collect::<Option<Vec<_>>>()?;
+        let lead = states[0]["raft"]["leader"].as_u64()?;
+        let agreed = states.iter().all(|s| {
+            s["raft"]["leader"] == lead && s["raft"]["catalog_version"].as_u64() >= Some(2)
+        });
+        let ready = nodes.iter().all(|n| {
+            n.http("GET", "/-/ready", &[])
+                .is_ok_and(|(status, _)| status == 200)
+        });
+        (agreed && ready).then_some(lead)
+    });
+    let ingress = (leader % 3) as usize;
+    let pick = |keep: &dyn Fn(u64, u64) -> bool| -> Vec<String> {
+        (0..2000)
+            .map(|i| i.to_string())
+            .filter(|id| {
+                let (primary, secondary) = pair(tablet(ScopeId::DEFAULT, "leader_crash_probe", id));
+                keep(primary, secondary)
+            })
+            .take(2)
+            .collect()
+    };
+    let surviving = pick(&|p, s| p != leader && s != leader);
+    let mut moved = pick(&|p, _| p == leader);
+    moved.extend(pick(&|_, s| s == leader));
+    assert!(surviving.len() == 2 && moved.len() == 4);
+
+    let started = Instant::now();
+    let mut crashed = None;
+    let mut surviving_failures = Vec::new();
+    let mut moved_failures = Vec::new();
+    let mut writes = 0;
+    while started.elapsed() < Duration::from_secs(22) {
+        if crashed.is_none() && started.elapsed() >= Duration::from_secs(2) {
+            nodes[(leader - 1) as usize].kill();
+            crashed = Some(Instant::now());
+        }
+        let timestamp = TIME_MS + writes * 1000;
+        for (group, failures) in [
+            (&surviving, &mut surviving_failures),
+            (&moved, &mut moved_failures),
+        ] {
+            for id in group {
+                let sample = [("leader_crash_probe", id.as_str(), timestamp, writes as f64)];
+                let (status, body) = push(&nodes[ingress], "", &sample).unwrap();
+                if status != 204 {
+                    let after = crashed.map(|at| at.elapsed());
+                    failures.push((
+                        after,
+                        format!("{id}: HTTP {status} {}", String::from_utf8_lossy(&body)),
+                    ));
+                }
+            }
+        }
+        writes += 1;
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        surviving_failures.is_empty(),
+        "writes to tablets without a replica on the crashed leader failed: {surviving_failures:#?}"
+    );
+    let last = moved_failures
+        .iter()
+        .map(|(after, _)| after.expect("no write failed before the crash"))
+        .max();
+    assert!(
+        last.is_some_and(|last| last < Duration::from_secs(12)),
+        "tablets with a replica on the crashed leader refused writes until {last:?}: {moved_failures:#?}"
+    );
+    let survivors: Vec<_> = nodes.iter().filter(|n| n.id != leader).collect();
+    let term = survivors[0].status().unwrap()["raft"]["term"]
+        .as_u64()
+        .unwrap();
+    assert!(term > 1);
+    for node in survivors {
+        let status = node.status().unwrap();
+        assert_ne!(status["raft"]["leader"], leader, "node {}", node.id);
     }
 }
 

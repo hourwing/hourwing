@@ -480,16 +480,11 @@ impl socket::SocketControlPlane {
             let mut vol = v.volatile.lock();
             let state = v.store.inner.read();
             let catalog = &state.catalog;
-            if vol.observed_leader_term != term {
+            if vol.observed_leader_term != term || vol.epoch_gate.is_none() {
                 return Ok(());
             }
-            let Some(gate) = &vol.epoch_gate else {
-                return Ok(());
-            };
-            let elected = gate
-                .silence_ready_at()
-                .0
-                .saturating_sub(timing.leader_silence_duration_ns());
+            // A node this voter never heard from counts as seen at the election.
+            let elected = vol.elected_at.0;
             let mut live = BTreeSet::new();
             let mut missing = BTreeSet::new();
             for &nid in catalog.storage_nodes.keys() {

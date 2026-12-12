@@ -137,6 +137,15 @@ impl LeaseTimingConfig {
         num.div_ceil(den) as u64
     }
 
+    /// Conservative lower bound `floor(nominal_ns * (1 - ε) / (1 + ε))` on a duration that another
+    /// node measured as `nominal_ns`, counted on this node's clock (DEF-6).
+    #[inline]
+    pub const fn drift_deflated_ns(self, nominal_ns: u64) -> u64 {
+        let num = (nominal_ns as u128) * (1_000_000u64.saturating_sub(self.max_drift_ppm) as u128);
+        let den = (1_000_000u64 + self.max_drift_ppm) as u128;
+        (num / den) as u64
+    }
+
     /// Drift-discounted local lease duration `floor(T_lease * (1 - ε))` (`5.94s` for `6s` at `1%` drift).
     #[inline]
     pub const fn effective_local_lease_ns(self) -> u64 {
@@ -152,6 +161,15 @@ impl LeaseTimingConfig {
             .t_election_timeout_ns
             .saturating_add(self.t_lease_nominal_ns);
         self.drift_inflated_ns(base)
+    }
+
+    /// Silence after the newest check-quorum contact that any voter of a new control-plane leader
+    /// reports, `drift_inflated(quorum_window + T_lease)`: a leader of an older term renewed a
+    /// tablet lease only within `quorum_window` of a contact with one of these voters, and the
+    /// lease ends one `T_lease` later (TLA+ `CpFailoverElection`).
+    #[inline]
+    pub const fn contact_silence_duration_ns(self, quorum_window_ns: u64) -> u64 {
+        self.drift_inflated_ns(quorum_window_ns.saturating_add(self.t_lease_nominal_ns))
     }
 
     /// Conservative wait duration `drift_inflated(T_lease)` after `last_lease_grant_at` when `RevokeLeaseAck` is absent (DEF-6).
@@ -412,22 +430,38 @@ impl MonotonicReadLease {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ControlPlaneEpochGate {
     config: LeaseTimingConfig,
-    leader_elected_at: MonoInstant,
+    silence_ready_at: MonoInstant,
 }
 
 impl ControlPlaneEpochGate {
+    /// Silence counted from the election: `drift_inflated(T_election + T_lease)`.
     pub fn new(leader_elected_at: MonoInstant, config: LeaseTimingConfig) -> Result<Self> {
         config.validate()?;
         Ok(Self {
             config,
-            leader_elected_at,
+            silence_ready_at: leader_elected_at
+                .saturating_add_ns(config.leader_silence_duration_ns()),
+        })
+    }
+
+    /// Silence counted from `last_contact`, the newest check-quorum contact reported by the
+    /// voters that elected this leader, translated to this leader's clock.
+    pub fn after_last_contact(
+        last_contact: MonoInstant,
+        quorum_window_ns: u64,
+        config: LeaseTimingConfig,
+    ) -> Result<Self> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            silence_ready_at: last_contact
+                .saturating_add_ns(config.contact_silence_duration_ns(quorum_window_ns)),
         })
     }
 
     #[inline]
     pub fn silence_ready_at(&self) -> MonoInstant {
-        self.leader_elected_at
-            .saturating_add_ns(self.config.leader_silence_duration_ns())
+        self.silence_ready_at
     }
 
     /// Verifies that the control-plane Leader holds `leader_lease_valid`, has exited its post-election
@@ -487,6 +521,13 @@ mod tests {
         assert_eq!(cfg.leader_silence_duration_ns(), 9_181_818_182);
         // ceil(6_000_000_000 * 1_010_000 / 990_000) = 6_121_212_122 ns
         assert_eq!(cfg.planned_switch_lease_wait_ns(), 6_121_212_122);
+        // ceil(7_000_000_000 * 1_010_000 / 990_000) = 7_141_414_142 ns
+        assert_eq!(
+            cfg.contact_silence_duration_ns(1_000_000_000),
+            7_141_414_142
+        );
+        // floor(5_000_000_000 * 990_000 / 1_010_000) = 4_900_990_099 ns
+        assert_eq!(cfg.drift_deflated_ns(5_000_000_000), 4_900_990_099);
 
         // Tightened T_detect check rejects 7.1s (since drift_inflated(6s + 1s) = 7.1414s >= 7.1s!)
         let unsafe_detect = LeaseTimingConfig {

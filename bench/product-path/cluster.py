@@ -76,8 +76,8 @@ def peer_status(tls, node, port, timeout=2):
     context.load_cert_chain(tls / 'gateway' / 'cert.pem', tls / 'gateway' / 'key.pem')
     with socket.create_connection(('127.0.0.1', port), timeout=timeout) as raw:
         with context.wrap_socket(raw, server_hostname=f'node-{node}.hourwing') as conn:
-            # The HWPEER04 preface, then a REQUEST frame on stream 1: STATUS (11), JSON null.
-            conn.sendall(b'HWPEER04' + struct.pack('>IBIBI', 1, 1, 9, 11, 4) + b'null')
+            # The HWPEER05 preface, then a REQUEST frame on stream 1: STATUS (11), JSON null.
+            conn.sendall(b'HWPEER05' + struct.pack('>IBIBI', 1, 1, 9, 11, 4) + b'null')
             body, size = bytearray(), None
             while size is None or len(body) < size:
                 _, kind, length = struct.unpack('>IBI', read_exact(conn, 9))

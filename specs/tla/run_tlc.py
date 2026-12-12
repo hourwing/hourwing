@@ -8,7 +8,7 @@ Performs:
   1. All 5 positive exhaustive BFS configurations (verifying Invariants 1-10,
      deadlock freedom, full queue exhaustion, and non-zero action coverage
      including `ClientRetryWriteHit > 0`).
-  2. All 9 negative anti-vacuity mutation configurations (verifying that disabling
+  2. All 10 negative anti-vacuity mutation configurations (verifying that disabling
      each protocol guard triggers its exact expected invariant counterexample).
 
 All TLC metadata directories are isolated under /tmp/tlc-meta-* and cleaned up
@@ -124,7 +124,8 @@ POSITIVE_MODELS: List[PositiveSuiteEntry] = [
         name="PacificACpLeaseRead",
         cfg_file="PacificACpLeaseRead.cfg",
         description=(
-            "CP check-quorum lease, failover SilenceWindow (H1), two-phase strong "
+            "CP check-quorum lease, silence counted from the newest reported contact "
+            "(H1), two-phase strong "
             "reads, fencing, roll-forward, clamped divergent prefix donation & "
             "rebuild (H2/DEF-1), and M1 SeriesDef"
         ),
@@ -297,6 +298,16 @@ NEGATIVE_MODELS: List[NegativeSuiteEntry] = [
         disabled_guard="EnablePlannedRevokeAck = FALSE",
         expected_invariant="Inv10_LeaseMutualExclusion",
         description="Planned handoff: promoting the secondary without the revocation acknowledgement",
+    ),
+    NegativeSuiteEntry(
+        name="Mut10_NoElectionReports",
+        cfg_file="Mut10_NoElectionReports.cfg",
+        disabled_guard="EnableElectionReports = FALSE",
+        expected_invariant="Inv10_LeaseMutualExclusion",
+        description=(
+            "Election reports: counting the silence from the new leader's own last contact "
+            "ignores a voter the old leader counted later"
+        ),
     ),
 ]
 

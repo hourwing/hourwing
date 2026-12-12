@@ -7,7 +7,7 @@
 //!
 //! A client keeps two long-lived connections to each peer: one for Raft and control-plane calls
 //! and one for data-plane calls, so a saturated data plane never delays an election or a
-//! heartbeat. A connection starts with the preface `HWPEER04` and then carries any number of
+//! heartbeat. A connection starts with the preface `HWPEER05` and then carries any number of
 //! concurrent streams as frames (integers are big-endian):
 //!
 //! ```text
@@ -63,6 +63,9 @@ pub(crate) const BACKFILL: u8 = 18;
 pub(crate) const DEPART: u8 = 19;
 /// A replica reports its coverage milestone to the control-plane leader.
 pub(crate) const COVERAGE: u8 = 20;
+/// A storage node tells a voter that it is alive, so a voter that becomes leader continues the
+/// failure detector instead of restarting it.
+pub(crate) const PRESENCE: u8 = 21;
 
 pub(crate) const METADATA_WRITE: u8 = 28;
 pub(crate) const METADATA_READ: u8 = 29;
@@ -71,7 +74,7 @@ pub(crate) const METADATA_READ: u8 = 29;
 /// certificate and may call only client-coordinator and status RPCs (never Raft or replication).
 pub(crate) const GATEWAY_SENDER_ID: u64 = 0;
 
-const PREFACE: &[u8; 8] = b"HWPEER04";
+const PREFACE: &[u8; 8] = b"HWPEER05";
 const FRAME_HEADER_LEN: usize = 4 + 1 + 4;
 const REQUEST_PREFIX_LEN: usize = 1 + 4;
 const REPLY_PREFIX_LEN: usize = 4;
@@ -184,7 +187,7 @@ impl Frame {
 fn is_known_method(method: u8) -> bool {
     matches!(
         method,
-        VOTE..=VERIFY_BATCH | TRANSFER_LEADER..=COVERAGE | METADATA_WRITE | METADATA_READ
+        VOTE..=VERIFY_BATCH | TRANSFER_LEADER..=PRESENCE | METADATA_WRITE | METADATA_READ
     )
 }
 
@@ -205,6 +208,7 @@ fn is_control_method(method: u8) -> bool {
             | ENROLL
             | DEPART
             | COVERAGE
+            | PRESENCE
     )
 }
 
@@ -2318,6 +2322,7 @@ mod tests {
             BACKFILL,
             DEPART,
             COVERAGE,
+            PRESENCE,
         ] {
             let err = gateway
                 .call_async::<_, u8>(2, forbidden, &(), TIMEOUT)

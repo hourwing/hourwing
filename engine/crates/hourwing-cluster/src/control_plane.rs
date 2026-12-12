@@ -17,6 +17,7 @@
 //!   - Planned lease revocation acknowledgements (`confirm_lease_revoked`),
 //!   - Steady-state `committed_seq` watermark observations.
 
+pub(crate) mod election;
 pub(crate) mod repair;
 pub(crate) mod socket;
 
@@ -1995,6 +1996,7 @@ pub struct InMemoryRaftNetworkHub {
     peers: Arc<RwLock<BTreeMap<u64, CpRaft>>>,
     blocked_links: Arc<RwLock<BTreeSet<(u64, u64)>>>,
     isolated_nodes: Arc<RwLock<BTreeSet<u64>>>,
+    contacts: Arc<RwLock<BTreeMap<u64, Arc<election::ContactLog>>>>,
 }
 
 impl InMemoryRaftNetworkHub {
@@ -2004,6 +2006,26 @@ impl InMemoryRaftNetworkHub {
 
     pub fn register_peer(&self, node_id: u64, raft: CpRaft) {
         self.peers.write().insert(node_id, raft);
+    }
+
+    fn register_contacts(&self, node_id: u64, log: Arc<election::ContactLog>) {
+        self.contacts.write().insert(node_id, log);
+    }
+
+    fn touch_contact(&self, node_id: u64, term: u64) {
+        if let Some(log) = self.contacts.read().get(&node_id) {
+            log.touch(term);
+        }
+    }
+
+    /// Passes the report of `voter`, which granted `candidate` its vote for `term`.
+    fn report_vote(&self, candidate: u64, voter: u64, term: u64) {
+        let contacts = self.contacts.read();
+        if let (Some(voter_log), Some(candidate_log)) =
+            (contacts.get(&voter), contacts.get(&candidate))
+        {
+            candidate_log.record_report(term, voter, voter_log.report(term));
+        }
     }
 
     pub fn block_directed(&self, from: u64, to: u64) {
@@ -2126,8 +2148,13 @@ impl RaftNetworkV2<CpTypeConfig> for InMemoryRaftConnection {
         _option: RPCOption,
     ) -> Result<VoteResponse<CpTypeConfig>, RPCError<CpTypeConfig>> {
         let peer = self.hub.lookup_reachable_peer(self.from, self.target)?;
+        let vote = rpc.vote;
         let resp = peer.vote(rpc).await.map_err(|e| Unreachable::new(&e))?;
         self.hub.reply_path(self.from, self.target)?;
+        if resp.vote_granted && resp.vote == vote {
+            self.hub
+                .report_vote(self.from, self.target, vote.leader_id.term);
+        }
         Ok(resp)
     }
 
@@ -2223,6 +2250,8 @@ struct LeaderRoutingKey {
 struct LeaderVolatileMemory {
     generation: u64,
     observed_leader_term: u64,
+    /// When this voter first saw itself lead `observed_leader_term`.
+    elected_at: MonoInstant,
     silence_bypassed: bool,
     epoch_gate: Option<ControlPlaneEpochGate>,
     quorum_ack_sent_mono: BTreeMap<u64, MonoInstant>,
@@ -2245,6 +2274,7 @@ impl LeaderVolatileMemory {
         Self {
             generation: 0,
             observed_leader_term: 0,
+            elected_at: MonoInstant::ZERO,
             silence_bypassed: false,
             epoch_gate: None,
             quorum_ack_sent_mono: BTreeMap::new(),
@@ -2355,6 +2385,10 @@ pub struct OpenRaftVoterHandle {
     quorum_lease_window_ns: u64,
     volatile: Arc<Mutex<LeaderVolatileMemory>>,
     executor: Arc<DedicatedRaftExecutor>,
+    /// When leaders could last count this voter, and what its voters reported while it campaigned.
+    contacts: Arc<election::ContactLog>,
+    /// When this voter last heard from each storage node.
+    presence: election::Presence,
 }
 
 #[derive(Clone)]
@@ -2401,6 +2435,26 @@ impl OpenRaftVoterHandle {
         self.raft.metrics().borrow_watched().current_term
     }
 
+    /// Whether this voter's durable vote is still its own committed leadership of `term`.
+    fn holds_leader_vote(&self, term: u64) -> bool {
+        self.store.inner.read().vote.is_some_and(|vote| {
+            vote.committed
+                && vote.leader_id.term == term
+                && vote.leader_id.node_id == self.voter_id.0
+        })
+    }
+
+    /// The age of this voter's newest contact by a leader of a term before `term`, for the
+    /// reply to a vote for `term` that Raft already handled.
+    pub(crate) fn vote_report(&self, term: u64) -> u64 {
+        self.contacts.report(term)
+    }
+
+    /// Records that `node` announced itself, for the failure detector of a later leader.
+    pub(crate) fn record_presence(&self, node: NodeId) {
+        self.presence.record(node, self.clock.now());
+    }
+
     /// Refreshes D3 leader term state & majority check-quorum contact timestamps against
     /// reachable peers that have NOT voted for any higher term.
     pub fn refresh_quorum_contact(&self, now_mono: MonoInstant) -> (bool, u64, u64) {
@@ -2417,17 +2471,44 @@ impl OpenRaftVoterHandle {
         if vol.observed_leader_term != term {
             vol.generation = vol.generation.wrapping_add(1);
             vol.observed_leader_term = term;
+            vol.elected_at = now_mono;
             // Term 1 is pristine cluster genesis (no prior leaseholders existed in earlier terms).
-            // Any election in `term > 1` MUST enforce the full D3 bidirectional crystal-drift silence window!
             vol.silence_bypassed = term <= 1;
             vol.quorum_ack_sent_mono.clear();
-            vol.heartbeat_seen_mono.clear();
+            // Continue the failure detector from what this voter heard as a follower.
+            vol.heartbeat_seen_mono = self.presence.snapshot();
             vol.watermarks.clear();
             vol.installed.clear();
             vol.primary_leases.clear();
 
-            if let Ok(gate) = ControlPlaneEpochGate::new(now_mono, self.lease_timing) {
-                vol.epoch_gate = Some(gate);
+            // Every lease of an older term ends within one check-quorum window plus one lease of
+            // the newest contact among a majority of voters. Without reports from a majority,
+            // the election itself bounds every such contact.
+            let newest = self
+                .contacts
+                .newest_contact(term, self.voter_id.0, &self.all_voters)
+                .unwrap_or(now_mono)
+                .min(now_mono);
+            vol.epoch_gate = ControlPlaneEpochGate::after_last_contact(
+                newest,
+                self.quorum_lease_window_ns,
+                self.lease_timing,
+            )
+            .ok();
+            if matches!(self.quorum_source, QuorumSource::Socket(_)) {
+                let heard = vol
+                    .heartbeat_seen_mono
+                    .iter()
+                    .map(|(node, seen)| {
+                        let ago = now_mono.0.saturating_sub(seen.0) as f64 / 1e9;
+                        format!("{} {ago:.1} s ago", node.0)
+                    })
+                    .collect::<Vec<_>>();
+                eprintln!(
+                    "hourwing: leading the control plane in term {term}; epoch changes wait {:.1} s for leases of earlier terms; storage nodes last heard: {}",
+                    vol.silence_remaining_ns(now_mono) as f64 / 1e9,
+                    if heard.is_empty() { "none".to_owned() } else { heard.join(", ") }
+                );
             }
         }
 
@@ -2441,6 +2522,9 @@ impl OpenRaftVoterHandle {
                     if !hub.is_link_blocked(self.voter_id.0, peer_id)
                         && !hub.is_link_blocked(peer_id, self.voter_id.0)
                     {
+                        // The peer records the contact before its vote is read, as a socket voter
+                        // records an append before Raft accepts it.
+                        hub.touch_contact(peer_id, term);
                         let peer_term_ok = stores
                             .get(&peer_id)
                             .and_then(|s| s.inner.read().vote)
@@ -3256,10 +3340,17 @@ impl ControlPlaneService for OpenRaftVoterHandle {
         // lease of the older epoch had ended, so its live grants can name only the same holder.
         // The silence window keeps guarding every epoch change.
         let (quorum_valid, term, _) = self.refresh_quorum_contact(received_mono);
+        self.presence.record(node_id, received_mono);
         let mut vol = self.volatile.lock();
         let catalog = self.store.catalog_snapshot();
         vol.generation = vol.generation.wrapping_add(1);
-        let quorum_valid = quorum_valid && vol.observed_leader_term == term;
+        // A grant is recorded as this voter's own contact before it is made, and never after
+        // this voter voted for a newer term, so the report of that vote covers it.
+        let quorum_valid = quorum_valid
+            && vol.observed_leader_term == term
+            && self
+                .contacts
+                .touch_if(term, || self.holds_leader_vote(term));
         vol.heartbeat_seen_mono
             .entry(node_id)
             .and_modify(|seen| *seen = (*seen).max(received_mono))
@@ -3400,6 +3491,21 @@ impl OpenRaftCluster {
             stores_map.insert(vid, CpRaftStore::new());
         }
         let all_stores = Arc::new(stores_map);
+        let voter_clock = |vid: u64| -> Arc<dyn Clock> {
+            clocks
+                .get(&NodeId(vid))
+                .cloned()
+                .unwrap_or_else(|| Arc::new(SimClock::new(1_000_000_000)))
+        };
+        let mut contact_logs = BTreeMap::new();
+        for &vid in &raw_voters {
+            let log = Arc::new(election::ContactLog::new(
+                voter_clock(vid),
+                config.lease_timing,
+            ));
+            hub.register_contacts(vid, Arc::clone(&log));
+            contact_logs.insert(vid, log);
+        }
 
         let hub_clone = hub.clone();
         let all_stores_clone = Arc::clone(&all_stores);
@@ -3465,10 +3571,7 @@ impl OpenRaftCluster {
         for &vid in &raw_voters {
             let nid = NodeId(vid);
             voter_ids.push(nid);
-            let clock = clocks
-                .get(&nid)
-                .cloned()
-                .unwrap_or_else(|| Arc::new(SimClock::new(1_000_000_000)));
+            let clock = voter_clock(vid);
             let Some(raft) = rafts.get(&vid).cloned() else {
                 return Err(ControlPlaneError::Internal("missing raft instance".into()));
             };
@@ -3491,6 +3594,8 @@ impl OpenRaftCluster {
                     quorum_lease_window_ns: config.lease_timing.t_election_timeout_ns,
                     volatile: Arc::new(Mutex::new(LeaderVolatileMemory::new())),
                     executor: Arc::clone(&executor),
+                    contacts: Arc::clone(&contact_logs[&vid]),
+                    presence: election::Presence::default(),
                 },
             );
         }
@@ -3816,6 +3921,13 @@ impl ControlPlaneService for OpenRaftControlPlane {
         received_mono: MonoInstant,
         committed_watermarks: &[ReplicaWatermark],
     ) -> Result<HeartbeatLeaseGrant, ControlPlaneError> {
+        // A storage node announces itself to every voter it can reach, as product nodes do.
+        let hub = self.cluster.network_hub();
+        for (&voter, handle) in &self.cluster.voters {
+            if !hub.is_link_blocked(node_id.0, voter.0) {
+                handle.record_presence(node_id);
+            }
+        }
         self.active_leader()?.process_heartbeat_in_memory(
             node_id,
             sent_mono,

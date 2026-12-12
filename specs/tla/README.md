@@ -9,8 +9,8 @@ This directory contains the TLA+ formal protocol specification, bounded exhausti
 | File | Responsibility |
 | --- | --- |
 | `PacificACommon.tla` | Pure helper operators: finite-map utilities, lexicographic `(epoch, tablet_seq)` version ordering and LWW conflict resolution, `SeriesID` consistency checks (`Inv4`), bounded FIFO `retry_ledger` lookup/append/eviction, and bisimulation state compression for expired monotonic deadlines. |
-| `PacificATablet.tla` | Main protocol state machine and all 10 core safety invariants (`Inv1`–`Inv10`). Models control-plane Raft leader failover and check-quorum silence windows, two-phase linearizable reads, PacificA primary/backup dual-disk commits, epoch fencing, secondary roll-forward promotion, authority-clamped divergent prefix donation and full-replica learner rebuild, `SeriesDef` piggybacking during backfill, transient `NodeDown` vs permanent `DiskLost` secondary failures, per-`scope_id` compaction, 5-step whole-tablet learner migration, and interim WAL replicas (planned and unplanned replacement, donor catch-up and return, planned primary handoff). |
-| `PacificACpLeaseRead.cfg` | Positive exhaustive BFS config 1: control-plane Raft failover, `cpLeaderLease` check-quorum, `SilenceWindow >= ElectionTimeout + TabletLeaseDuration`, pre-return read-lease recheck, epoch fencing, roll-forward promotion, clamped divergent prefix donation, and learner rebuild. |
+| `PacificATablet.tla` | Main protocol state machine and all 10 core safety invariants (`Inv1`–`Inv10`). Models control-plane Raft leader failover, check-quorum leases and the post-election silence that counts from the newest contact the electing voters report (`cpContact`), two-phase linearizable reads, PacificA primary/backup dual-disk commits, epoch fencing, secondary roll-forward promotion, authority-clamped divergent prefix donation and full-replica learner rebuild, `SeriesDef` piggybacking during backfill, transient `NodeDown` vs permanent `DiskLost` secondary failures, per-`scope_id` compaction, 5-step whole-tablet learner migration, and interim WAL replicas (planned and unplanned replacement, donor catch-up and return, planned primary handoff). |
+| `PacificACpLeaseRead.cfg` | Positive exhaustive BFS config 1: control-plane Raft failover, `cpLeaderLease` check-quorum over any majority, a silence of `ElectionTimeout + TabletLeaseDuration` after the newest check-quorum contact among the voters that elect the new leader, pre-return read-lease recheck, epoch fencing, roll-forward promotion, clamped divergent prefix donation, and learner rebuild. |
 | `PacificADataPlaneIdem.cfg` | Positive exhaustive BFS config 2: multi-`scope_id` (`s1`/`s2`) pipelining, out-of-order frame reorder buffer with `(epoch, tablet_seq)` LWW resolution, bounded `retry_ledger` cross-failover idempotence and post-eviction LWW replay, single-disk replacement backfill with `SeriesDef`, and per-scope block compaction. |
 | `PacificAMigrationRepair.cfg` | Positive exhaustive BFS config 3: 5-step whole-tablet learner migration (including planned `RevokeLease` handshake and `PendingGC` dual-coverage verification barrier) plus secondary failures during backfill distinguishing transient `NodeDown` from permanent `DiskLost`. |
 | `PacificAMultiGeneration.cfg` | Positive exhaustive BFS config 4: multi-generation physical `SeriesID` coexistence, retained-donor reuse on failover (`TabletFailoverReuseRetained`), historical slice backfill (`BackfillHistoricalSlice`), and per-scope compaction (`CompactLocalBlocks`). |
@@ -24,7 +24,8 @@ This directory contains the TLA+ formal protocol specification, bounded exhausti
 | `Mut7_NoRetainedDonorBarrier.cfg` | Negative mutation 7: sets `EnableRetainedDonorBarrier = FALSE` (reclaiming the returning donor while the interim secondary still lacks history) → must trigger `Inv2_DualDiskDurabilityZeroLoss`. |
 | `Mut8_NoReturnCatchUpCheck.cfg` | Negative mutation 8: sets `EnableReturnCatchUpCheck = FALSE` (returning a donor as a full secondary before it holds the entries committed while it was away) → must trigger `Inv2_DualDiskDurabilityZeroLoss`. |
 | `Mut9_NoPlannedRevokeAck.cfg` | Negative mutation 9: sets `EnablePlannedRevokeAck = FALSE` (promoting the secondary without the primary's revocation acknowledgement) → must trigger `Inv10_LeaseMutualExclusion`. |
-| `run_tlc.py` | Offline one-command runner: runs static audit-variable zero-leakage analysis (`verify_zero_audit_leakage`) and `LedgerLookup := 0` anti-vacuity verification, then executes all 5 positive exhaustive BFS configs and 9 negative mutation configs sequentially (`-workers 1`), verifying 0 deadlocks, full action coverage (`ClientRetryWriteHit > 0`), and clean temp cleanup. Supports `--json-out`. |
+| `Mut10_NoElectionReports.cfg` | Negative mutation 10: sets `EnableElectionReports = FALSE` (the new leader counts its silence from its own last contact and ignores its voters' reports) → must trigger `Inv10_LeaseMutualExclusion`. |
+| `run_tlc.py` | Offline one-command runner: runs static audit-variable zero-leakage analysis (`verify_zero_audit_leakage`) and `LedgerLookup := 0` anti-vacuity verification, then executes all 5 positive exhaustive BFS configs and 10 negative mutation configs sequentially (`-workers 1`), verifying 0 deadlocks, full action coverage (`ClientRetryWriteHit > 0`), and clean temp cleanup. Supports `--json-out`. |
 | `check_retained_witness.py` | Targeted retained-donor re-enrollment and multi-generation same-label witness/mutation verification suite (85 cases + `--same-label` subset). |
 
 ---
@@ -34,7 +35,7 @@ This directory contains the TLA+ formal protocol specification, bounded exhausti
 1. **Strict One-Way Isolation of Ghost Audit Variables (`auditVars`)**:
    - Ghost audit variables (`primaryByEpoch`, `ackedBySeq`, `authLog`, `globalSeriesRegistry`, `everEvictedBatches`, `strongReadWatermark`, and violation latches) are **write-only** inside protocol actions and read **only** inside `Inv1`–`Inv10`. They never appear in protocol guards, helper operators, branches, or state transitions. `run_tlc.py` enforces zero leakage via static taint analysis before invoking TLC.
 2. **Monotonic-Clock Leases Without Cross-Host Wall-Clock Comparison**:
-   - Every node starts with a distinct local monotonic clock offset `BootOffset(n)`. Control-plane failover (`TabletFailoverPromoteSecondary`) never inspects an isolated old primary's private `leaseExpiry[oldP]`; it advances epochs solely when `clock[cpLeader] >= cpSilenceUntil /\ clock[cpLeader] >= cpIssuedLeaseBound`. Thus `Inv10_LeaseMutualExclusion` is a non-trivial consequence of `SilenceWindow >= ElectionTimeout + TabletLeaseDuration` and check-quorum.
+   - Every node starts with a distinct local monotonic clock offset `BootOffset(n)`. Control-plane failover (`TabletFailoverPromoteSecondary`) never inspects an isolated old primary's private `leaseExpiry[oldP]`; it advances epochs solely when `clock[cpLeader] >= cpSilenceUntil /\ clock[cpLeader] >= cpIssuedLeaseBound`. Each voter records, on its own clock, when a leader last counted it in a check-quorum (`cpContact`), and reports the age of that contact when it votes. Every check-quorum of an older leader shares a voter with the electing majority, so the new leader sets `cpSilenceUntil` to `ElectionTimeout + TabletLeaseDuration` after the newest reported contact (`ContactHorizon`). Thus `Inv10_LeaseMutualExclusion` is a non-trivial consequence of check-quorum and the reports; `Mut10` shows that counting only the new leader's own contact is unsafe.
 3. **Authority-Clamped Divergent Prefix Donation & Learner Rebuild**:
    - Nodes decide lineage strictly from persisted `(epoch, seq)` entries and control-plane authoritative epoch cuts (`cpEpochCutSeq`), never from the global oracle `authLog`.
    - A reconnecting former primary holding uncommitted divergent entries beyond `cpEpochCutSeq` while `~ClusterDualCovered` enters read-only clamped donor state (`Divergent`, `ReadView = {}`): it never truncates its WAL in place or drops disk early, exports only the committed prefix strictly within `cpEpochCutSeq`, and transitions via `RebuildDivergentAsLearner` only after dual-replica coverage is verified.
@@ -66,21 +67,23 @@ This directory contains the TLA+ formal protocol specification, bounded exhausti
 
 Verified with `-XX:+UseParallelGC -Xmx2g -workers 1 -coverage 1` (all 10 invariants, static audit zero-leakage check, deadlock detection, and `states_left_on_queue = 0`):
 
-- **Baseline 3-config suite (`PacificACpLeaseRead`, `PacificADataPlaneIdem`, `PacificAMigrationRepair`)**: **6,413,760** generated states, **551,386** distinct states, max depth **23**, **667,061** `ClientRetryWriteHit` transitions, **0 errors / 0 deadlocks**.
-- **Full official 5-config suite (adding `PacificAMultiGeneration.cfg` and `PacificAInterimReplica.cfg`)**: **17,973,805** generated and **1,569,484** distinct states across all 5 exhaustive positive configs (`PacificAInterimReplica`: **9,956,851** generated, **852,584** distinct, depth **25**, 367 s), **42/42** audited actions non-zero, **9/9** negative mutations caught cleanly, in **707 s** on an Apple silicon laptop (Temurin 17, `tla2tools.jar` SHA-256 `71c10e61…`, `-workers 1`). Adding the interim-replica actions left the state counts of the first four configs unchanged, because those configs allow no planned reconfiguration (`MaxPlannedSwitches = 0`).
+- **Baseline 3-config suite (`PacificACpLeaseRead`, `PacificADataPlaneIdem`, `PacificAMigrationRepair`)**: **11,723,784** generated states, **963,628** distinct states, max depth **23**, **1,437,449** `ClientRetryWriteHit` transitions, **0 errors / 0 deadlocks**.
+- **Full official 5-config suite (adding `PacificAMultiGeneration.cfg` and `PacificAInterimReplica.cfg`)**: **23,923,193** generated and **1,981,726** distinct states across all 5 exhaustive positive configs (`PacificACpLeaseRead`: **7,121,827** generated, **580,702** distinct, depth **22**, 334 s; `PacificAInterimReplica`: **10,562,615** generated, **852,584** distinct, depth **25**, 424 s), **42/42** audited actions non-zero, **10/10** negative mutations caught cleanly, in **1,028 s** on an Apple silicon laptop (Temurin 17, `tla2tools.jar` SHA-256 `71c10e61…`, `-workers 1`). Election reports grew `PacificACpLeaseRead`, the only config with a leader election, from 168,460 to 580,702 distinct states, because the model now tracks each voter's last contact and lets any majority refresh the check-quorum lease; the distinct counts of the other four configs are unchanged.
+- **Election-report reachability**: a separate probe within the `PacificACpLeaseRead` bounds reaches an epoch change in the step right after an election, at the same clock reading (a 6-state trace), when every voter's last contact is already a full `ContactHorizon` old; a silence counted from the election would have delayed it by `ContactHorizon`.
 - **Interim-replica reachability**: separate probes reach the intended end states within the `PacificAInterimReplica` bounds: a committed write, a planned replacement, the donor's catch-up and its return as a full secondary with the interim replica reclaimed (8 steps); the donor returning with a write it missed (8 steps); and a complete planned handoff (revoke, promote, reinstall the old primary as secondary, 4 steps).
 
 | Mutation Config | Disabled Safety Guard | Caught Invariant | Trace Steps | Distinct States | Elapsed |
 | --- | --- | --- | ---: | ---: | ---: |
-| `Mut1_NoCheckQuorumSilence.cfg` | `EnableCheckQuorumSilence = FALSE` | `Inv10_LeaseMutualExclusion` | 5 | 341 | 0.46 s |
-| `Mut2_UncommittedVisibility.cfg` | `EnableCommittedOnlyVisibility = FALSE` | `Inv8_CommittedOnlyVisibility` | 2 | 5 | 0.33 s |
-| `Mut3_MissingRepairSeriesDef.cfg` | `EnableRepairSeriesDefs = FALSE` | `Inv4_GlobalSeriesIdUniqueness` | 5 | 624 | 0.59 s |
-| `Mut4_NoSourceGcBarrier.cfg` | `EnableSourceGcBarrier = FALSE` | `Inv7_MigrationSafetyAndScopeIsolation` | 7 | 5,543 | 1.09 s |
-| `Mut5_NoReadPreReturnRecheck.cfg` | `EnableReadPreReturnRecheck = FALSE` | `Inv5_ReadCompletenessFailClosed` | 11 | 30,106 | 4.47 s |
-| `Mut6_BrokenRetryLedgerSync.cfg` | `EnableRetryLedger = FALSE` | `Inv6_CrossFailoverIdempotence` | 7 | 2,688 | 0.83 s |
-| `Mut7_NoRetainedDonorBarrier.cfg` | `EnableRetainedDonorBarrier = FALSE` | `Inv2_DualDiskDurabilityZeroLoss` | 6 | 871 | 0.58 s |
-| `Mut8_NoReturnCatchUpCheck.cfg` | `EnableReturnCatchUpCheck = FALSE` | `Inv2_DualDiskDurabilityZeroLoss` | 9 | 10,357 | 2.49 s |
-| `Mut9_NoPlannedRevokeAck.cfg` | `EnablePlannedRevokeAck = FALSE` | `Inv10_LeaseMutualExclusion` | 2 | 8 | 0.31 s |
+| `Mut1_NoCheckQuorumSilence.cfg` | `EnableCheckQuorumSilence = FALSE` | `Inv10_LeaseMutualExclusion` | 5 | 638 | 0.72 s |
+| `Mut2_UncommittedVisibility.cfg` | `EnableCommittedOnlyVisibility = FALSE` | `Inv8_CommittedOnlyVisibility` | 2 | 5 | 0.49 s |
+| `Mut3_MissingRepairSeriesDef.cfg` | `EnableRepairSeriesDefs = FALSE` | `Inv4_GlobalSeriesIdUniqueness` | 5 | 624 | 0.67 s |
+| `Mut4_NoSourceGcBarrier.cfg` | `EnableSourceGcBarrier = FALSE` | `Inv7_MigrationSafetyAndScopeIsolation` | 7 | 5,543 | 1.38 s |
+| `Mut5_NoReadPreReturnRecheck.cfg` | `EnableReadPreReturnRecheck = FALSE` | `Inv5_ReadCompletenessFailClosed` | 10 | 52,386 | 8.69 s |
+| `Mut6_BrokenRetryLedgerSync.cfg` | `EnableRetryLedger = FALSE` | `Inv6_CrossFailoverIdempotence` | 7 | 2,688 | 1.02 s |
+| `Mut7_NoRetainedDonorBarrier.cfg` | `EnableRetainedDonorBarrier = FALSE` | `Inv2_DualDiskDurabilityZeroLoss` | 6 | 871 | 0.65 s |
+| `Mut8_NoReturnCatchUpCheck.cfg` | `EnableReturnCatchUpCheck = FALSE` | `Inv2_DualDiskDurabilityZeroLoss` | 9 | 10,357 | 2.75 s |
+| `Mut9_NoPlannedRevokeAck.cfg` | `EnablePlannedRevokeAck = FALSE` | `Inv10_LeaseMutualExclusion` | 2 | 8 | 0.43 s |
+| `Mut10_NoElectionReports.cfg` | `EnableElectionReports = FALSE` | `Inv10_LeaseMutualExclusion` | 8 | 7,767 | 1.66 s |
 
 ---
 
@@ -107,7 +110,7 @@ Environment overrides:
 
 ## 6. Verification Bounds & Caveats
 
-TLC exhaustively checks all reachable states strictly within the finite constants below (`ElectionTimeout = 2`, `TabletLeaseDuration = 1`, `SilenceWindow = 3`, 3 nodes `n1`–`n3`):
+TLC exhaustively checks all reachable states strictly within the finite constants below (`ElectionTimeout = 2`, `TabletLeaseDuration = 1`, so a new leader is silent for up to 3 ticks after the newest reported contact, 3 nodes `n1`–`n3`):
 
 | Config | Scopes | ClientBatches | MaxSeq | MaxEpoch | MaxTicks | MaxCpFailovers | MaxNodeFails | MaxDiskLosses | MaxMigrations | MaxPlannedSwitches | LedgerCap |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
