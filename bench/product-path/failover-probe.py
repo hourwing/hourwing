@@ -12,17 +12,26 @@ and keeps writing until 45 seconds after the restart. Each writer posts one samp
 last failure after the signal, every distinct error with its first and last time and count, and
 the restarted node's repair counters: whether it kept its history and how much it copied) and
 per-0.5-second buckets of acknowledged and attempted writes; times are seconds after the signal.
+The probe also checks that all acknowledged samples can be exported after the return
+and the two durable copies agree on role, epoch and committed position per tablet.
 `status-after.json` is the cluster status after the run.
 """
-import importlib.util, json, struct, subprocess, sys, threading, time
+import importlib.util
+import json
+import struct
+import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 
-BENCH = Path(__file__).resolve().parent
-sys.path.insert(0, str(BENCH))
-spec = importlib.util.spec_from_file_location('ql', BENCH / 'query-latency.py')
-ql = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(ql)
 from wire import field, snappy_literal, varint
+
+BENCH = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location('online', BENCH / 'online-scale.py')
+online = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(online)
+ql = online.latency
 
 binary, work, scenario, down_s = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], float(sys.argv[4])
 mode = sys.argv[5] if len(sys.argv) > 5 else 'stop'
@@ -67,6 +76,7 @@ target = next(n for n in ql.NODES if n != victim)
 
 records, stop, t0 = [], threading.Event(), time.monotonic()
 errors = {}
+acknowledged = set()
 base_ms = (int(time.time()) - 7200) * 1000
 
 
@@ -80,7 +90,9 @@ def writer(k):
                                   payload(labels, base_ms + seq * 1000, float(seq)), timeout=15)
         except OSError:
             code, reply = -1, b'connection error'
-        if code != 204:
+        if code == 204:
+            acknowledged.add((k, seq))
+        else:
             msg = reply.decode(errors='replace')[:120]
             now = round(time.monotonic() - t0, 2)
             first, _, count = errors.get(msg, (now, now, 0))
@@ -88,6 +100,30 @@ def writer(k):
         records.append((started - t0, time.monotonic() - started, code))
         seq += 1
         time.sleep(0.02)
+
+
+def verify_acknowledgements(port):
+    code, body = ql.get(port, '/api/v1/export?match[]=failover_probe', timeout=30)
+    if code != 200:
+        raise RuntimeError(f'export failed with HTTP {code}')
+    actual = set()
+    for line in body.splitlines():
+        row = json.loads(line)
+        labels = row['metric']
+        if len(row['timestamps']) != len(row['values']):
+            raise RuntimeError('mismatched timestamps and values')
+        for ms, value in zip(row['timestamps'], row['values']):
+            seq, remainder = divmod(ms - base_ms, 1000)
+            key = int(labels['w']), seq
+            if (key in actual or remainder or value != seq or labels['s'] != str(seq % 32)
+                    or labels['__name__'] != 'failover_probe'):
+                raise RuntimeError(f'invalid or duplicate point {key}')
+            actual.add(key)
+    missing = acknowledged - actual
+    if missing or not acknowledged:
+        raise RuntimeError(f'{len(missing)} missing out of {len(acknowledged)} acknowledged')
+    # A failed request can have taken effect if its response was lost.
+    return dict(verified=len(acknowledged), unacknowledged_visible=len(actual - acknowledged))
 
 
 threads = [threading.Thread(target=writer, args=(k,), daemon=True) for k in range(6)]
@@ -124,9 +160,17 @@ try:
               for k, v in ql.metrics(c.http[victim]).items() if k.startswith('hourwing_repair_')}
 except (OSError, RuntimeError):
     repair = None
-status_body = ql.get(c.http[target], '/api/v1/status/cluster', timeout=3)[1]
-(work / 'status-after.json').write_bytes(status_body)
-c.stop()
+try:
+    status_body = ql.get(c.http[target], '/api/v1/status/cluster', timeout=3)[1]
+    (work / 'status-after.json').write_bytes(status_body)
+    status_data = json.loads(status_body)['data']
+    ledger = verify_acknowledgements(c.http[target])
+    ledger['pairs'] = online.verify_replicas(c, status_data, expected=32)
+    ledger['primaries'] = [node['primary_tablets'] for node in status_data['nodes']]
+except Exception as error:
+    ledger = {'verification_failed': str(error)}
+finally:
+    c.stop()
 
 records.sort()
 bucket = 0.5
@@ -152,9 +196,13 @@ summary = {
     'all_failing_buckets_s': len(full) * bucket, 'partly_failing_buckets_s': len(partial) * bucket,
     'all_failing_window': full and [round(full[0] - t_signal, 1), round(full[-1] + bucket - t_signal, 1)],
     'max_write_latency_s': round(max(d for _, d, _ in records), 2),
-    'errors': {m: [round(f - t_signal, 2), round(l - t_signal, 2), n] for m, (f, l, n) in errors.items()},
+    'errors': {message: [round(first - t_signal, 2), round(last - t_signal, 2), count]
+               for message, (first, last, count) in errors.items()},
     'victim_repair': repair,
+    'ledger': ledger,
 }
 timeline = [[round(b * bucket - t_signal, 1), ok, total] for b, (ok, total) in sorted(series.items())]
 (work / 'timeline.json').write_text(json.dumps({'summary': summary, 'timeline': timeline}))
 print(json.dumps(summary))
+if 'verification_failed' in ledger or ledger['verified'] != codes.get('204', 0):
+    sys.exit(f'acknowledgement check failed: {ledger}')

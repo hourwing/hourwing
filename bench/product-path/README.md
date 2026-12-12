@@ -164,6 +164,8 @@ python3 -B bench/product-path/capacity.py "$binary" --series 200000 --out capaci
   write percentile excludes the rotating batch, which still counts towards the deadline.
   A read-only watermark recheck allows for concurrent internal monitoring writes.
   Add `--out joins.json` to capture per-request timings and each stage's replica checks.
+  `ack_lag_ms` measures the latest HTTP acknowledgment including rotating IDs.
+  `lag_ms` also includes the coordinating thread collecting the results and logging progress.
 - `capacity.py` holds the queried metric at 200,000 series and increases the number
   of other metrics. Each additional metric also has 200,000 series. Two warmup waves
   precede the timed workload. Use `--warmup-rate` in samples/s to pace only this
@@ -188,6 +190,8 @@ Run `python3 -B bench/product-path/backfill-probe.py "$HOURWING_BINARY"` on a ma
 The probe reports HTTP 503 responses during promotion in `promotion_read_retries` and retries them for up to 60 seconds across all ten queries. A successful response with a wrong count fails immediately. Use the failover probe below to measure availability.
 
 ## Failover probe (`failover-probe.py`)
+
+The local writer ledger records each HTTP 204. After the node returns the probe checks those exact worker IDs, sequence numbers, timestamps and values through `/api/v1/export`. It also checks the node identities and both durable and committed positions over mTLS for all 32 tablets. A missing acknowledgement or divergent pair fails the command. The summary separately counts any visible points without a 204. Look at `writes` for availability, since this diagnostic also supports intentional crashes.
 
 ```bash
 python3 bench/product-path/failover-probe.py "$HOURWING_BINARY" "$WORK_DIR" leader 1

@@ -1255,6 +1255,21 @@ mod tests {
             assert_eq!(rejected.error_type, error.error_type);
         };
         assert_single_attempt(None, changed());
+        rpc.note_reconfiguration();
+        assert!(!rpc.has_joins());
+        assert!(!rpc.moving_tablets());
+        let mut returns = 0;
+        primary
+            .retry_during_handoff(None, || {
+                returns += 1;
+                if returns == 1 {
+                    Err(changed())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap();
+        assert_eq!(returns, 2);
         rpc.note_expansion();
         assert_single_attempt(Some(Instant::now()), changed());
         assert_single_attempt(None, ClusterHttpError::timeout());

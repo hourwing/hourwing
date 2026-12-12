@@ -227,6 +227,13 @@ The HTTP path can refresh stale routing and retry unavailable operations within 
 
 ### Placement after a return
 
+The leader advertises a short retry hint during a planned departure or replica
+change. An ingress that sees an unavailable route can ask the leader once for a
+fresh snapshot even on a fixed-size cluster. When it detects a transition, it
+uses the same four-second retry budget as an online join. This hint conveys no
+read or write authority. Attempts still use current leases, the same write
+identity and two durable copies. Quota failures are returned immediately.
+
 An explicit join takes priority. Otherwise the leader waits for four seconds of stable
 placement in the same term. Every storage member must be healthy, installed at the
 catalog epochs and able to participate in redistribution. A pending learner, retained
@@ -246,6 +253,13 @@ Skew in series count or request rate alone does not trigger a move. The planner 
 not drain disks or track free space. Leave capacity for the additional copy.
 Use the same pre-release revision on all nodes. Earlier development builds cannot
 replay the new redistribution command after it has entered the Raft log.
+
+Active-series accounting is scoped to the current primary tablets. A handoff drops
+the outgoing tablet's activity index and rebuilds only newly promoted tablets.
+Expiry releases empty indexes and shrinks sparse ones. Durable historical definitions
+and primary identity mappings can still grow with distinct historical IDs. A cold
+catalog traversal uses up to eight 64 KiB read windows for immutable packs. A writer
+buffers up to 64 KiB before writing sequentially and syncing the pack.
 
 ### Diagnosing storage latency
 

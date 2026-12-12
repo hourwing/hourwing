@@ -293,6 +293,7 @@ pub(crate) struct PeerRpc {
     pub peers: Arc<BTreeMap<u64, PeerAddr>>,
     directory: PeerDirectory,
     moving: Arc<Mutex<Option<Instant>>>,
+    reconfiguring: Arc<Mutex<Option<Instant>>>,
     tls: Arc<PeerTls>,
     mux: Arc<Mux>,
 }
@@ -351,6 +352,18 @@ impl PeerRpc {
         *self.moving.lock() = Some(Instant::now());
     }
 
+    /// A short retry hint for planned departures and replica reconfiguration.
+    /// Keep it separate from expansion so ordinary recovery never defers checkpoints.
+    pub(crate) fn note_reconfiguration(&self) {
+        *self.reconfiguring.lock() = Some(Instant::now());
+    }
+
+    pub(crate) fn recent_reconfiguration(&self) -> bool {
+        self.reconfiguring
+            .lock()
+            .is_some_and(|started| started.elapsed() < Duration::from_secs(3))
+    }
+
     #[cfg(test)]
     pub(crate) fn clear_expansion_hint(&self) {
         *self.moving.lock() = None;
@@ -367,6 +380,7 @@ impl PeerRpc {
             id,
             directory: Arc::new(RwLock::new((*peers).clone())),
             moving: Arc::default(),
+            reconfiguring: Arc::default(),
             peers,
             tls,
             mux: Arc::new(Mux::new(KEEPALIVE)),

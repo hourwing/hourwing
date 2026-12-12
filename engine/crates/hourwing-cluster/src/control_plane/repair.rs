@@ -715,6 +715,7 @@ impl socket::SocketControlPlane {
             eprintln!("hourwing: placement for storage node {node} complete");
         }
         if !changes.is_empty() {
+            self.rpc.note_reconfiguration();
             eprintln!("hourwing: reconfiguring {summary}");
             let resp = v.propose(CpRequest::ReconfigureTablets(changes.clone()))?;
             if let CpResponse::Reconfigured { epochs, .. } = resp {
@@ -800,6 +801,7 @@ impl socket::SocketControlPlane {
             let mut vol = self.voter.volatile.lock();
             if departure.leaving {
                 vol.departing.insert(from);
+                self.rpc.note_reconfiguration();
             } else if departure.revoked.is_empty() {
                 vol.departing.remove(&from);
             }

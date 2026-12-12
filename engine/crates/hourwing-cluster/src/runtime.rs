@@ -2592,7 +2592,8 @@ impl ClusterRuntime {
         let mut refreshed = false;
         // The hint lives for three seconds. Expiring during this operation
         // must not cut short its existing retry budget or affect later calls.
-        let mut moving = product.rpc.moving_tablets();
+        let transitioning = || product.rpc.moving_tablets() || product.rpc.recent_reconfiguration();
+        let mut moving = transitioning();
         loop {
             match attempt() {
                 Err(error)
@@ -2600,8 +2601,8 @@ impl ClusterRuntime {
                         && error.error_type == "unavailable"
                         && Instant::now() + pause < until =>
                 {
-                    moving |= product.rpc.moving_tablets();
-                    if !moving && (refreshed || !product.rpc.has_joins()) {
+                    moving |= transitioning();
+                    if !moving && refreshed {
                         return Err(error);
                     }
                     let _retry = crate::latency::RETRY.timer();
@@ -2611,7 +2612,13 @@ impl ClusterRuntime {
                             .control_plane
                             .current_routing_snapshot(self.clock.now());
                         refreshed = true;
-                        moving |= product.rpc.moving_tablets();
+                        // A fixed-size cluster may be handing tablets back to a
+                        // returning replica. Check the leader before declining
+                        // the first retry. A stable cluster still gets no retry.
+                        moving |= transitioning();
+                        if !moving && !product.rpc.has_joins() {
+                            return Err(error);
+                        }
                     }
                     if Instant::now() + pause >= until {
                         return Err(error);

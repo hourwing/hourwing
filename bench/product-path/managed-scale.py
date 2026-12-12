@@ -179,6 +179,7 @@ def churn(w):
     )
     code, body = probe.latency.post(port, mixed.API + "/write", data, timeout=30)
     assert code == 204, (code, body[:120])
+    return time.monotonic()
 
 
 def check_history():
@@ -217,7 +218,12 @@ def wave(w, begin):
         mixed.pause(due)
         pending.append(writes.submit(mixed.write, port, prefix, point, due))
     received = [f.result() for f in pending]
-    rotated.result()
+    rotated_ms = (rotated.result() - begin) * 1000
+    # Measure each ACK at receipt. Keep the coordinator deadline independently,
+    # including any delay observing the futures or writing the progress log.
+    latest_ms = max(rotated_ms, max(i * 500 + duration for i, duration in enumerate(received)))
+    rotating_ms.append(round(rotated_ms, 3))
+    ack_lags.append(round(max(0, latest_ms - 5000), 3))
     print("wave", w, "last ack", time.time(), "write ms peak", round(max(received), 2), flush=True)
     lag = max(0, time.monotonic() - begin - 5)
     lags.append(round(1000 * lag, 2))
@@ -244,6 +250,8 @@ try:
             mixed.write(port, chunk, mixed.sample(wave_index, start), time.monotonic())
     wave_index = 2
     lags = []
+    ack_lags = []
+    rotating_ms = []
     writems = []
     readms = []
     verify(3)
@@ -282,7 +290,8 @@ try:
     verify(6)
     report["restarted"] = check_history()
     print("after restart points", report["restarted"])
-    report.update(lag_ms=lags, write_ms=[round(value, 3) for value in writems],
+    report.update(lag_ms=lags, ack_lag_ms=ack_lags, rotating_ms=rotating_ms,
+                  write_ms=[round(value, 3) for value in writems],
                   read_ms=[round(value, 3) for value in readms],
                   write=mixed.percentiles(writems), read=mixed.percentiles(readms))
     if args.out:

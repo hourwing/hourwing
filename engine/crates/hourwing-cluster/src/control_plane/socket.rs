@@ -315,6 +315,9 @@ impl RaftNetworkV2<CpTypeConfig> for SocketConnection {
 #[derive(Clone, Serialize, Deserialize)]
 struct RoutingState {
     catalog: CpReplicatedCatalog,
+    /// Advisory only. This cannot grant a lease or change replica eligibility.
+    #[serde(default)]
+    reconfiguring: bool,
     healthy: BTreeMap<NodeId, bool>,
     watermarks: Vec<((ScopeGroupId, TabletId, NodeId), u64)>,
     leases: Vec<((TabletId, Epoch, NodeId), bool)>,
@@ -425,6 +428,9 @@ fn fetch_routing(
     }
     if state.catalog.expansion.is_some() {
         rpc.note_expansion();
+    }
+    if state.reconfiguring {
+        rpc.note_reconfiguration();
     }
     Ok(FetchedRouting { sent, state })
 }
@@ -988,6 +994,7 @@ impl SocketControlPlane {
         let snapshot = Arc::new(catalog.build_routing_snapshot(&overlay)?);
         let state = RoutingState {
             catalog,
+            reconfiguring: false,
             healthy: overlay.heartbeat_healthy_override,
             watermarks: overlay.watermarks.into_iter().collect(),
             leases: overlay.primary_lease_valid.into_iter().collect(),
@@ -1009,6 +1016,7 @@ impl SocketControlPlane {
         let cached = self.leader_cached_routing()?;
         let now = self.voter.clock.now();
         let mut state = (*cached.state).clone();
+        state.reconfiguring = self.rpc.recent_reconfiguration();
         state.valid_for_ns = cached
             .valid_until_mono
             .0
@@ -1511,6 +1519,7 @@ mod tests {
         }
         RoutingState {
             catalog,
+            reconfiguring: false,
             healthy: (1..=3).map(|n| (NodeId(n), healthy)).collect(),
             watermarks: vec![((ScopeGroupId::SHARED, TabletId(1), NodeId(1)), 5)],
             leases: vec![((TabletId(1), Epoch(1), NodeId(1)), leased)],
@@ -1528,6 +1537,21 @@ mod tests {
     }
 
     const SECOND: u64 = 1_000_000_000;
+
+    #[test]
+    fn reconfiguration_is_advisory_even_for_an_unhealthy_or_unleased_primary() {
+        let mut reply = routing_reply(false, false, SECOND);
+        reply.reconfiguring = true;
+        let current: RoutingState =
+            serde_json::from_slice(&serde_json::to_vec(&reply).unwrap()).unwrap();
+        assert!(current.reconfiguring);
+        assert!(!primary(&current.snapshot().unwrap()).read_lease_valid);
+        let mut legacy = serde_json::to_value(&current).unwrap();
+        legacy.as_object_mut().unwrap().remove("reconfiguring");
+        let previous: RoutingState = serde_json::from_value(legacy).unwrap();
+        assert!(!previous.reconfiguring);
+        assert!(!primary(&previous.snapshot().unwrap()).read_lease_valid);
+    }
 
     #[test]
     fn routing_cache_stands_in_for_an_unreachable_leader_until_its_claims_end() {

@@ -61,7 +61,7 @@ def ready(data, count):
                 for tablet in data["tablets"]))
 
 
-def verify_replicas(cluster, data):
+def verify_replicas(cluster, data, expected=64):
     """Inspect both disks' local watermarks between stages, after the last write ACK."""
     peers = json.loads((cluster.work / "layout.json").read_text())["peer"]
     copies = {}
@@ -81,12 +81,13 @@ def verify_replicas(cluster, data):
     for route in data["tablets"]:
         tablet = route["tablet_id"]
         primary, epoch, committed = copies[tablet, "primary"]
-        if (primary != route["primary_node"] or epoch != route["epoch"]
+        if (primary != route["primary_node"] or primary == route["secondary_node"]
+                or epoch != route["epoch"]
                 or copies[tablet, "secondary"] != (route["secondary_node"], epoch, committed)):
             raise RuntimeError(f"divergent replica watermarks on tablet {tablet}")
         verified[tablet] = committed
-    if len(verified) != 64 or len(copies) != 128:
-        raise RuntimeError("expected 64 distinct primary and secondary pairs")
+    if len(verified) != expected or len(copies) != 2 * expected:
+        raise RuntimeError(f"expected {expected} distinct primary and secondary pairs")
     return len(verified)
 
 
