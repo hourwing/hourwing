@@ -31,7 +31,7 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 
 - [Local memory pressure, online joins, replica reuse and offline restore](evidence/2026-12-13-local-pressure.md) and [receipts](evidence/2026-12-13-local-pressure.json). The one-million-ID short run met the scrape deadlines. Two million missed both deadlines. Both label-rotation workloads exceeded the RSS band.
 
-- [Rolling upgrade gate](evidence/2026-12-13-rolling-upgrade.md) and [receipts](evidence/2026-12-13-rolling-upgrade.json). Rolling restarts and an upgrade with one-second outages pass; ten-second outages of the leader fail. The gate runs before every release.
+- [Rolling upgrade gate](evidence/2026-12-13-rolling-upgrade.md) and [receipts](evidence/2026-12-13-rolling-upgrade.json). Since the planned-leader-stop fix, rolling restarts with one- and ten-second outages refuse no write; an upgrade between two development snapshots still refuses writes for up to 4.3 s. The gate runs before every release.
 
 - [Structured logs and fuzzing](evidence/2026-12-13-structured-logs-and-fuzzing.md). What the logs show around a planned leader stop with the default filter, the noise that remains, and the first runs of the Remote Write, remote read and PromQL fuzz targets.
 
