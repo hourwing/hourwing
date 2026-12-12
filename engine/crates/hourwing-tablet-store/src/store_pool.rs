@@ -4839,7 +4839,9 @@ fn verify_slice(
                 last = Some(key);
             }
         }
-        if last == after
+        // Retention may have removed the remaining rows since the previous page.
+        // Only a terminal reply bound to this exact cursor may be empty.
+        if (last == after && (more || !chunks.is_empty()))
             || previous.is_some_and(|cursor| cursor.window != header.selector.time_range)
         {
             return Err(ContractError::InvalidArgument(

@@ -2318,19 +2318,38 @@ impl ReplicaSeriesDirectory {
         self.store.get_slot(series_id).is_some()
     }
 
+    // A lexicographically earlier epoch can still have a later sequence. A single
+    // first_origin must be visible at both cuts, including when a page is staged.
+    fn no_later(first: OriginSeq, second: OriginSeq) -> bool {
+        first.tablet_seq <= second.tablet_seq && first <= second
+    }
+
+    fn replaces_origin(def: &SeriesDef, current: OriginSeq) -> Result<bool> {
+        if Self::no_later(current, def.first_origin) {
+            return Ok(false);
+        }
+        if Self::no_later(def.first_origin, current) {
+            return Ok(true);
+        }
+        Err(ContractError::SeriesDefinitionConflict {
+            series_id: def.series_id,
+            reason: "first origins disagree on epoch and sequence order",
+        })
+    }
+
     /// Zero-allocation check that `def` is already durably present with identical
     /// `(scope_id, canonical_labels)` and an equal or earlier `first_origin`.
     pub fn has_exact_definition_at_or_earlier(&self, def: &SeriesDef) -> bool {
         if !self.delta.is_empty() {
             if let Some(existing) = self.delta.get(&def.series_id) {
                 return existing.scope_id == def.scope_id
-                    && existing.first_origin <= def.first_origin
+                    && Self::no_later(existing.first_origin, def.first_origin)
                     && existing.canonical_labels == def.canonical_labels;
             }
         }
         self.store.get_slot(def.series_id).is_some_and(|slot| {
             slot.scope_id == def.scope_id
-                && slot.first_origin() <= def.first_origin
+                && Self::no_later(slot.first_origin(), def.first_origin)
                 && self.store.arena.eq_labels(
                     slot.slab_idx(),
                     slot.offset(),
@@ -2535,7 +2554,7 @@ impl ReplicaSeriesDirectory {
                         reason: "duplicate SeriesDef disagrees on scope_id or canonical_labels",
                     });
                 }
-                if def.first_origin < existing.first_origin {
+                if Self::replaces_origin(&def, existing.first_origin)? {
                     self.insert_definition(def);
                 }
                 return Ok(());
@@ -2555,7 +2574,7 @@ impl ReplicaSeriesDirectory {
                     reason: "duplicate SeriesDef disagrees on scope_id or canonical_labels",
                 });
             }
-            if def.first_origin < slot.first_origin() {
+            if Self::replaces_origin(&def, slot.first_origin())? {
                 self.insert_definition(def);
             }
             return Ok(());
@@ -3515,6 +3534,39 @@ mod tests {
         assert!(fresh_other);
         assert_ne!(def_other_scope.series_id, def1.series_id);
         assert_eq!(def_other_scope.series_id.local(), 43);
+    }
+
+    #[test]
+    fn directory_rejects_incomparable_first_origins_in_either_install_order() {
+        let range = SlotRange::new(0, 127).unwrap();
+        let sid = SeriesId::encode(SlotId(5), 1).unwrap();
+        let first = SeriesDef::new(
+            ScopeId(2),
+            sid,
+            sample_labels("http_requests_total", "web-1"),
+            OriginSeq::new(Epoch(1), TabletSeq(2), 0),
+        )
+        .unwrap();
+        let second = SeriesDef {
+            first_origin: OriginSeq::new(Epoch(2), TabletSeq(1), 0),
+            ..first.clone()
+        };
+        for (existing, incoming) in [(&first, &second), (&second, &first)] {
+            for pin in [false, true] {
+                let mut dir = ReplicaSeriesDirectory::new(TabletId(1), range);
+                let _pinned = pin.then(|| dir.clone());
+                dir.apply_series_def(existing.clone()).unwrap();
+                assert!(!dir.has_exact_definition_at_or_earlier(incoming));
+                assert!(matches!(
+                    dir.apply_series_def(incoming.clone()),
+                    Err(ContractError::SeriesDefinitionConflict { .. })
+                ));
+                assert_eq!(
+                    dir.known_series_origin(ScopeId(2), sid).unwrap(),
+                    existing.first_origin
+                );
+            }
+        }
     }
 
     #[test]

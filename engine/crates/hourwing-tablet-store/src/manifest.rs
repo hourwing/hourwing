@@ -922,12 +922,10 @@ pub fn decode_coverage_manifest(r: &mut Reader<'_>) -> Result<CoverageManifest> 
         }
     }
 
+    // A higher rejoin cut can make an already copied window pending again
+    // for new sequences. Restore its bounds without completing that window.
     for &tr in &covered_time_ranges {
-        if let Some(&sr0) = covered_seqs.first() {
-            cm.record_committed_write(sr0, Some(tr))?;
-        } else {
-            cm.install_backfill_slice(None, tr)?;
-        }
+        cm.record_committed_time_range(tr);
     }
     for &sr in &covered_seqs {
         cm.record_committed_write(sr, None)?;

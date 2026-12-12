@@ -64,6 +64,53 @@ fn timestamp_only_cursor_replays_the_whole_unfinished_window() {
     );
 }
 
+#[test]
+fn rejoin_at_higher_cut_preserves_overlapping_covered_and_pending_times() {
+    let old_cut = TabletSeq(1);
+    let new_cut = TabletSeq(2);
+    let all_time = CoverageManifest::ALL_TIME;
+    let mut coverage = CoverageManifest::new_enrolling_with_backfill(
+        ScopeGroupId::SHARED,
+        TABLET,
+        SlotRange::new(0, 127).unwrap(),
+        Epoch(1),
+        old_cut,
+        Some(all_time),
+        NodeId(1),
+    )
+    .unwrap();
+    let prefix = TimeRange::inclusive(i64::MIN, 100).unwrap();
+    coverage.install_backfill_slice(None, prefix).unwrap();
+    let mut rejoined = coverage
+        .rejoin(Epoch(2), old_cut, old_cut, new_cut, NodeId(1))
+        .unwrap();
+    assert!(rejoined.covered_seqs().is_empty());
+    assert_eq!(rejoined.covered_time_ranges(), &[prefix]);
+    assert_eq!(rejoined.pending_time_ranges(), &[all_time]);
+
+    let check_recovery = |expected: &CoverageManifest| {
+        let mut bytes = Vec::new();
+        encode_coverage_manifest(&mut bytes, expected);
+        let decoded = decode_coverage_manifest(&mut Reader::new(&bytes)).unwrap();
+        assert_eq!(&decoded, expected);
+        assert!(matches!(
+            decoded.evaluate_query(new_cut, prefix),
+            CoverageCheck::Gap(_)
+        ));
+    };
+    check_recovery(&rejoined);
+
+    // The first page of the new copy can end inside the old prefix.
+    let series = SeriesId::encode(SlotId(7), 1).unwrap();
+    rejoined
+        .record_backfill_page(BackfillCursor {
+            window: prefix,
+            after: (ScopeId(1), series, 100, 1, 1),
+        })
+        .unwrap();
+    check_recovery(&rejoined);
+}
+
 fn snapshot(generation: u64) -> NodeManifestSnapshot {
     let slots = SlotRange::new(0, 127).expect("slots");
     let mut snapshot = NodeManifestSnapshot::empty();

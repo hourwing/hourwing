@@ -308,6 +308,106 @@ fn byte_limited_backfill_resumes_inside_one_timestamp_without_claiming_coverage(
 }
 
 #[test]
+fn retention_between_pages_allows_an_authenticated_empty_end_only() {
+    let clock = Arc::new(SimClock::new(5_000_000));
+    let mut source = PersistentTabletPool::open(
+        CrashFs::new(),
+        "/origin",
+        clock.clone(),
+        TabletPoolConfig {
+            retention_period_ms: Some(60_000),
+            ..TabletPoolConfig::default()
+        },
+    )
+    .unwrap();
+    source.enable_catalog_v2();
+    source
+        .register_tablet(TabletRegistration::standard(
+            GROUP,
+            TID,
+            slots(),
+            Epoch(1),
+            TabletRole::Primary,
+            CoverageManifest::new_full(GROUP, TID, slots(), Epoch(1)),
+        ))
+        .unwrap();
+    let timestamp = 1_700_000_000_000;
+    write(&mut source, Epoch(1), 1, 8, timestamp, true);
+    let shared = Mutex::new(source);
+    let mut worker = OnlineMaintenance::default();
+    let stats = worker.step_at_wall_ms(&shared, timestamp + 1_000).unwrap();
+    assert_eq!(stats.checkpoint_parts, 1);
+    let epoch = Epoch(2);
+    let disk = CrashFs::new();
+    let mut target = open(&disk, "/paged", &clock);
+    let selector = enroll_backfill(&shared.lock(), &mut target, epoch);
+    let (header, chunks, more) = shared
+        .lock()
+        .prepare_slice_export(&selector)
+        .unwrap()
+        .run_page(3, usize::MAX, None)
+        .unwrap();
+    assert!(more);
+    let staged = target
+        .slice_part_writer(TID, epoch, &chunks)
+        .unwrap()
+        .write_backfill_page(&header, &chunks, None, more)
+        .unwrap();
+    assert!(
+        !target
+            .install_backfill_page(&header, &chunks, staged, None, more)
+            .unwrap()
+            .fully_caught_up
+    );
+    let cursor = target
+        .tablet_coverage(TID)
+        .unwrap()
+        .backfill_cursor()
+        .unwrap();
+    assert_eq!(
+        worker
+            .step_at_wall_ms(&shared, timestamp + 120_000)
+            .unwrap()
+            .expired_l0_parts,
+        1
+    );
+    let (end, empty, more) = shared
+        .lock()
+        .prepare_slice_export(&selector)
+        .unwrap()
+        .run_page(3, usize::MAX, Some(cursor.after))
+        .unwrap();
+    assert!(!more && empty.is_empty());
+    for (position, continuation) in [(None, false), (Some(cursor), true)] {
+        assert!(target
+            .slice_part_writer(TID, epoch, &empty)
+            .unwrap()
+            .write_backfill_page(&end, &empty, position, continuation)
+            .is_err());
+    }
+    let staged = target
+        .slice_part_writer(TID, epoch, &empty)
+        .unwrap()
+        .write_backfill_page(&end, &empty, Some(cursor), false)
+        .unwrap();
+    assert!(
+        target
+            .install_backfill_page(&end, &empty, staged, Some(cursor), false)
+            .unwrap()
+            .fully_caught_up
+    );
+    drop(target);
+    let recovered = open(&disk.crash_image().recover(), "/paged", &clock);
+    let coverage = recovered.tablet_coverage(TID).unwrap();
+    assert!(coverage.is_fully_caught_up());
+    assert!(coverage.backfill_cursor().is_none());
+    assert_eq!(
+        rows(&recovered, ReadWatermark::new(epoch, TabletSeq(1))).len(),
+        3
+    );
+}
+
+#[test]
 fn interim_secondary_copies_history_in_planned_slices_and_resumes_after_reopen() {
     let clock = Arc::new(SimClock::new(5_000_000));
     let source_fs = CrashFs::new();
