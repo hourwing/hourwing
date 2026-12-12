@@ -1058,6 +1058,14 @@ pub async fn serve_cluster_http(runtime: Arc<ClusterRuntime>, listen: &str) -> R
     serve_cluster_http_with_handoff(runtime, listen, || async {}).await
 }
 
+static SUPERVISOR_STOP: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// A supervised process runs exactly one HTTP server. EOF on its private control
+/// pipe uses the same drain and leadership handoff as a termination signal.
+pub fn stop_supervised_server() {
+    SUPERVISOR_STOP.notify_one();
+}
+
 /// Like [`serve_cluster_http`], and runs `handoff` while in-flight requests drain after a stop
 /// signal.
 pub(crate) async fn serve_cluster_http_with_handoff<F, Fut>(
@@ -1124,6 +1132,7 @@ where
                 });
             }
             _ = sigterm.recv() => break,
+            _ = SUPERVISOR_STOP.notified() => break,
             _ = tokio::signal::ctrl_c() => break,
         }
 
@@ -1161,6 +1170,7 @@ where
                     }
                 });
             }
+            _ = SUPERVISOR_STOP.notified() => break,
             _ = tokio::signal::ctrl_c() => break,
         }
     }

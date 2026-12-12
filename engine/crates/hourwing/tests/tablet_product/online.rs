@@ -2,6 +2,9 @@
 
 use super::*;
 
+#[path = "online/managed.rs"]
+mod managed;
+
 const ROUTE: &str = "/r/large";
 const SERIES: usize = 1024;
 const TABLETS: u16 = 16;

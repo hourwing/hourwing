@@ -16,7 +16,26 @@ English | [简体中文](README.zh-CN.md)
 
 ## Quickstart
 
-Hourwing stores metrics collected by Prometheus. Try the [hosted console](https://hourwing.com/console/) in your browser or follow these steps to see it collect and query metrics on your machine.
+Try the [hosted console](https://hourwing.com/console/), start the cluster with the native binary, or use Docker Compose for a local console and Grafana.
+
+### One host with room to grow
+
+Run the [binary built from source](#building-from-source) in the foreground. If you plan to add **other machines**, set a reachable private `--peer IP:PORT` on the **first** start. The default peer addresses stay on loopback.
+
+```bash
+hourwing start --dir ./hourwing-data --wide-tenant large
+```
+
+In another terminal in the same directory, wait for `Hourwing ready`, then inspect the cluster or add a fourth local storage process.
+
+```bash
+hourwing status
+hourwing join --cluster ./hourwing-data --node 4
+```
+
+This starts three storage processes, one gateway and 64 tablets. Use `http://127.0.0.1:9201/r/large/api/v1/write` and `/r/large/api/v1/query` throughout expansion. Repeat with node 5, then 6. Stop with Ctrl-C and restart with `hourwing start --dir ./hourwing-data`. Both replicas and all three voters initially share one host. Losing that machine takes the cluster offline. See [joining another machine](docs/configuration.md#add-a-storage-process-on-another-host) for credentials and network setup.
+
+### Docker Compose with the console
 
 > If you want to keep a running Hourwing cluster while trying a fresh setup, use a [separate Docker environment](deploy/docker-compose/README.md#try-a-second-copy).
 

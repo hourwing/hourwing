@@ -1,12 +1,79 @@
 # Hourwing Configuration Reference
 
-This document is the authoritative reference for configuring Hourwing in single-binary distributed cluster mode (`--tablet-config`), stateless gateway mode (`--role gateway`), the single-process development cluster (`--tablet-cluster-dir` alone), and Docker containers.
+This reference covers the managed cluster (`start` and `join`), individually configured servers (`--tablet-config`), stateless gateways (`--role gateway`), the single-process development cluster (`--tablet-cluster-dir` alone), and Docker containers.
 
 ---
 
 ## 1. CLI Modes & Flags
 
-Hourwing ships as a single binary (`hourwing`) supporting multiple runtime roles and an operator CLI subcommand.
+Hourwing ships as a single binary (`hourwing`) supporting several runtime roles and operator commands.
+
+### Managed cluster
+
+On Linux or macOS, run `hourwing start` in the foreground. It initializes three independent product storage processes with separate directories and mutual TLS, then serves client traffic through one loopback gateway. The storage processes are also the three Raft voters. Each write still needs both replica WALs synced before acknowledgement. **One machine is a single failure domain.** Adding storage leaves the three original voters on that machine.
+
+Choose the network **before** the first start. The example below uses loopback. For remote storage follow [the private-network example](#add-a-storage-process-on-another-host) instead.
+
+```bash
+hourwing start --dir ./hourwing-data --wide-tenant large
+```
+
+After `Hourwing ready`, run in another terminal from the same directory. Give built-in self-monitoring one 15-second interval to write its first samples.
+
+```bash
+hourwing status
+curl -fsS 'http://127.0.0.1:9201/r/hourwing-internal/api/v1/query?query=hourwing_self_up'
+hourwing join --cluster ./hourwing-data --node 4
+hourwing join --cluster ./hourwing-data --node 5
+hourwing join --cluster ./hourwing-data --node 6
+```
+
+Each command waits for the corresponding addition to finish. The supervisor starts a new local process. The leader moves existing series with their tablets, including historical samples, using the [online expansion protocol](#online-storage-expansion). The gateway and existing storage processes stay running. Keep using the same client endpoint throughout. The command requires all expected members, healthy replica pairs, active primary leases and a completed expansion plan. **Repeat the same node number** after a timeout. The 120-second command timeout leaves the replicated plan running. Wait for success before adding another member.
+
+| First start option | Default | Meaning |
+| --- | --- | --- |
+| `--dir` | `./hourwing-data` | New directory or an empty private directory with mode `0700`. Keep its entire contents private, including the signing key and each node's disk. |
+| `--listen` | `127.0.0.1:9201` | Loopback client HTTP address. Use `hourwing status --url http://IP:PORT` for an alternate port. |
+| `--peer` | `127.0.0.1:9301` | First storage RPC address. Reserve six consecutive ports. Only port offsets for locally assigned storage IDs are used. |
+| `--tablet-count` | 64 | Power of two from 8 to 4096. Tablet count stays fixed as storage grows. |
+| `--wide-tenant NAME` | unset | Set `route_key_shared_k` to 32 for one named tenant. Send both writes and reads through `/r/NAME`. Other routes keep their normal shuffle width. |
+| `--retention-period` | unlimited | Set retention for all storage members, including later joins. |
+| `--memory-percent`, `--memory-budget-mib` | 60%, no additional cap | Divide the smaller of the host/container percentage and optional MiB cap into seven equal shares, one for the gateway and up to six local storage processes. Each share needs at least 16 MiB. Unused shares stay available to the host. These [process targets](#process-memory-targets) govern engine allocations and do not bound total RSS. |
+
+Stop the foreground supervisor with Ctrl-C or SIGTERM. Restart with `hourwing start --dir ./hourwing-data`. First-start settings and assigned addresses are pinned. A second supervisor on that directory is refused. Restore a lost member's original directory before restarting. Never delete a member or edit its enrollment marker to force a new bootstrap. Disk loss, drain, removal, voter relocation and automatic changes to the original peer addresses are outside this command's scope.
+
+#### Add a storage process on another host
+
+Use the same build on both machines. In this example the first machine has private address `10.0.0.1` and the new one has `10.0.0.4`. Substitute real private addresses bound to the interfaces. Allow mutual peer connectivity on the chosen RPC ports, restricted to the participating hosts. Keep the gateway on loopback. For a separately managed client endpoint, strict access control or separate voter hosts, use the [manual topology](#distributed-storage--all-in-one-node).
+
+1. Start a **new** cluster on the original host with reachable RPC addresses.
+
+   ```bash
+   hourwing start --dir ./hourwing-data --peer 10.0.0.1:9301 --wide-tenant large
+   ```
+
+2. After readiness, use a second terminal on the original host to authorize exactly one member. Check the destination IP and port first. Publishing the reservation pins that address.
+
+   ```bash
+   hourwing join --cluster ./hourwing-data --node 4 --peer 10.0.0.4:9301 --out ./invite-4
+   ```
+
+3. Transfer **only** the new `invite-4` directory over a trusted private channel, retaining mode `0700` and owner-only key access. It contains topology and the identity of node 4. The CA signing key stays on the original machine. Protect this directory as a credential. Keep it outside version control and give it to a single process on the specified machine. Preparing the invitation does not complete admission.
+
+4. On the new host, run the storage process in the foreground. Use the same invitation and data directory on restarts. Options `--memory-percent` and `--memory-budget-mib` here apply to this individual process.
+
+   ```bash
+   hourwing join --cluster ./invite-4 --dir ./hourwing-data
+   ```
+
+5. Confirm completion on the original host. Use the same procedure with IDs 5 and 6, one at a time. Existing managed learners accept later, append-only peer additions after matching authenticated proposals from two distinct original voters. Each keeps its own updated manifest, so the original invitation can be used again on restart.
+
+   ```bash
+   hourwing join --cluster ./hourwing-data --node 4
+   hourwing status --json
+   ```
+
+The `--cluster` argument names a local private **directory**. There is no public join endpoint. The regression uses separate processes, certificates and data directories on loopback. Independent-machine throughput and resilience remain [M1-G8 work](../ROADMAP.md#current-milestone-m1--distributed-tablet-core-10m-series-and-scale-out).
 
 ### Distributed Storage / All-in-One Node
 

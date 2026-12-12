@@ -35,6 +35,7 @@ pub use crate::peer_tls::{create_peer_certificates, create_peer_certificates_for
 
 mod auth_config;
 mod expansion;
+pub mod managed;
 use expansion::PeerExpansion;
 
 pub(crate) const VOTERS: [u64; 3] = [1, 2, 3];
@@ -400,6 +401,7 @@ impl ProductNode {
                         }
                         peer_rpc::STATUS => peer_rpc::reply(Ok(serde_json::json!({
                             "raft": control.status(), "storage": runtime.product_storage_status(),
+                            "topology": expansion.status_topology(control.peer_rpc()),
                         })))
                         .map_err(|e| e.to_string()),
                         _ => runtime.receive_product_rpc(peer, method, &body),

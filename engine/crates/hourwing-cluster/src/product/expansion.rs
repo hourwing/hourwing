@@ -25,6 +25,11 @@ pub(super) fn validate_additions(base: &Manifest, additions: &Addresses) -> Resu
     Ok(())
 }
 
+pub(super) fn load_additions(path: &Path) -> Result<Addresses, String> {
+    serde_json::from_slice(&std::fs::read(path).map_err(|error| error.to_string())?)
+        .map_err(|error| format!("read persisted join_peers: {error}"))
+}
+
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 struct Proposal {
     cluster: String,
@@ -47,6 +52,7 @@ struct Settings {
     path: PathBuf,
     persisted: Option<PathBuf>,
     base: Manifest,
+    follow_voters: Mutex<bool>,
 }
 
 impl PeerExpansion {
@@ -55,6 +61,7 @@ impl PeerExpansion {
             path: path.to_owned(),
             persisted: dir.map(|dir| dir.join("tablet-joins.json")),
             base: base.clone(),
+            follow_voters: Mutex::new(false),
         }))
     }
 
@@ -64,10 +71,7 @@ impl PeerExpansion {
         existing.retain(|id, _| !rpc.peers.contains_key(id));
         if let Some(path) = &self.0.persisted {
             if existing.is_empty() && path.try_exists().map_err(|error| error.to_string())? {
-                existing = serde_json::from_slice(
-                    &std::fs::read(path).map_err(|error| error.to_string())?,
-                )
-                .map_err(|error| format!("read persisted join_peers: {error}"))?;
+                existing = load_additions(path)?;
             }
         }
         if !joins.iter().take(existing.len()).eq(&existing) {
@@ -118,6 +122,66 @@ impl PeerExpansion {
         }
     }
 
+    pub(super) fn follow_voters(&self) {
+        *self.0.follow_voters.lock() = true;
+    }
+
+    /// Only a managed learner has a writable, private manifest. A probe from one
+    /// voter is a hint. Require independent mTLS confirmation from a second voter
+    /// before the ordinary directory watcher can install a longer address list.
+    fn confirm_extension(
+        &self,
+        rpc: &PeerRpc,
+        sender: u64,
+        proposal: &Proposal,
+    ) -> Result<(), String> {
+        let enabled = self.0.follow_voters.lock();
+        if !*enabled || VOTERS.contains(&rpc.id) || !proposal.additions.contains_key(&rpc.id) {
+            return Err("waiting for identical join configuration".into());
+        }
+        let mut manifest: Manifest = serde_json::from_slice(
+            &std::fs::read(&self.0.path).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+        validate_additions(&self.0.base, &proposal.additions)?;
+        if proposal.cluster != manifest.cluster
+            || proposal.tablets != manifest.tablets
+            || proposal.genesis != manifest.peers
+            || proposal.shared_k != manifest.route_key_shared_k
+            || proposal.additions.len() <= manifest.join_peers.len()
+            || !proposal
+                .additions
+                .iter()
+                .take(manifest.join_peers.len())
+                .eq(&manifest.join_peers)
+        {
+            return Err("waiting for matching append-only topology".into());
+        }
+        let confirmed = VOTERS.into_iter().filter(|id| *id != sender).any(|voter| {
+            rpc.call_with_timeout::<_, serde_json::Value>(
+                voter,
+                peer_rpc::STATUS,
+                &(),
+                Duration::from_millis(350),
+            )
+            .ok()
+            .and_then(|mut status| {
+                serde_json::from_value::<Proposal>(status["topology"].take()).ok()
+            })
+            .is_some_and(|other| other == *proposal)
+        });
+        if !confirmed {
+            return Err("waiting for two voters to agree on the next learner".into());
+        }
+        manifest.join_peers = proposal.additions.clone();
+        let bytes = serde_json::to_vec_pretty(&manifest).map_err(|error| error.to_string())?;
+        publish(&self.0.path, &RealFs::default(), &bytes).map_err(|error| error.to_string())
+    }
+
+    pub(super) fn status_topology(&self, rpc: &PeerRpc) -> impl Serialize {
+        self.proposal(rpc, MAX_STORAGE_NODES as u64)
+    }
+
     pub(super) fn probe(
         &self,
         control: &SocketControlPlane,
@@ -135,6 +199,7 @@ impl PeerExpansion {
             .next_back()
             .ok_or("missing join peer")?;
         if proposal != self.proposal(control.peer_rpc(), target) {
+            self.confirm_extension(control.peer_rpc(), sender, &proposal)?;
             return Err("waiting for identical join configuration".into());
         }
         peer_rpc::reply(Ok(Ready {

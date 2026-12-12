@@ -36,6 +36,8 @@ cluster.local.json
 id_rsa*
 id_ed25519*
 .hourwing/
+hourwing-data/
+invite-[456]/
 .cardinaldb/
 
 # Large benchmark data and raw run artifacts stay on cloud machines or local scratch

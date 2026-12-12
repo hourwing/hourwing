@@ -19,6 +19,7 @@
 //! Without strict authentication in the manifest, `--listen` must be a loopback address unless
 //! `--allow-anonymous` is given.
 
+mod host;
 mod status_cli;
 
 use hourwing_cluster::product::{GatewayNode, ProductNode, ProductOpenOptions};
@@ -38,6 +39,7 @@ fn usage() -> ! {
     );
     eprintln!("       hourwing cert --out DIR [--nodes N]");
     eprintln!("       hourwing --version");
+    eprintln!("{}", host::USAGE);
     eprintln!("Server memory targets: [--memory-percent 1..90] [--memory-budget-mib N] [--label-cache-mib N]");
     std::process::exit(2);
 }
@@ -66,6 +68,26 @@ fn main() -> ExitCode {
         .map(|n| n.get())
         .unwrap_or(4);
     let mut args = std::env::args().skip(1).peekable();
+    if args
+        .peek()
+        .is_some_and(|arg| matches!(arg.as_str(), "start" | "join"))
+    {
+        return match host::run(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("hourwing: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args.peek().is_some_and(|arg| arg == "--supervised") {
+        args.next();
+        std::thread::spawn(|| {
+            use std::io::Read;
+            let _ = std::io::stdin().read(&mut [0]);
+            hourwing_cluster::http_server::stop_supervised_server();
+        });
+    }
     if args.peek().is_some_and(|arg| arg == "status") {
         args.next();
         return match status_cli::run(args) {

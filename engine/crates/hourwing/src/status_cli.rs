@@ -134,7 +134,10 @@ fn parse_http_url(raw: &str) -> Result<(String, u16, String), String> {
     Ok((host, port, path))
 }
 
-fn fetch_cluster_status(url: &str, token: Option<&str>) -> Result<(u16, Vec<u8>), String> {
+pub(super) fn fetch_cluster_status(
+    url: &str,
+    token: Option<&str>,
+) -> Result<(u16, Vec<u8>), String> {
     let (host, port, path) = parse_http_url(url)?;
     let addr_str = format!("{host}:{port}");
     let addr = addr_str

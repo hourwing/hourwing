@@ -16,7 +16,26 @@
 
 ## 快速开始
 
-Hourwing 可以存储 Prometheus 采集的监控指标。想先看看界面，可以打开[线上控制台](https://hourwing.com/console/?lang=zh)。想在自己电脑上跑起来，按下面三步就能看到数据。
+想先看看界面，可以打开[线上控制台](https://hourwing.com/console/?lang=zh)。本机可以直接运行二进制，也可以用 Docker Compose 一起启动控制台和 Grafana。
+
+### 单机起步，在线扩容
+
+用[从源码构建的二进制](#安装与从源码构建)在前台启动集群。如果后续要**加其他机器**，请在**首次启动**时用 `--peer 内网IP:端口` 指定新机器能访问的地址。默认回环地址只支持在本机加节点。
+
+```bash
+hourwing start --dir ./hourwing-data --wide-tenant large
+```
+
+看到 `Hourwing ready` 后，在同一目录另开终端，查看集群状态或在本机增加第 4 个存储进程。
+
+```bash
+hourwing status
+hourwing join --cluster ./hourwing-data --node 4
+```
+
+起步是 3 个独立存储进程、1 个网关和 64 个分片。大租户 `large` 的写入地址为 `http://127.0.0.1:9201/r/large/api/v1/write`，查询路径为 `/r/large/api/v1/query`。逐台加入 5、6 号节点时，客户端地址保持不变。按 Ctrl-C 停止，执行 `hourwing start --dir ./hourwing-data` 用原盘重启。双副本和 3 个投票节点最初都在同一台机器上，整机故障会导致集群不可用。跨机器加节点请看[网络与授权包说明](docs/configuration.md#add-a-storage-process-on-another-host)。
+
+### 用 Docker Compose 启动本地控制台
 
 > 如果想保留正在运行的 Hourwing 集群，同时从头试跑一套，请使用[独立的 Docker 环境](deploy/docker-compose/README.md#try-a-second-copy)。
 
