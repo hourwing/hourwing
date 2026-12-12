@@ -15,7 +15,7 @@ mod metadata;
 
 pub(crate) use catalog::CatalogEdit;
 pub(crate) use files::is_catalog_file_name;
-use files::{corrupt, FileRef, OutputFiles, PackId, PackState, Packs, MAX_PACKS};
+use files::{corrupt, FileRef, OutputFiles, PackId, PackReaders, PackState, Packs, MAX_PACKS};
 
 const MAGIC: &[u8; 8] = b"HWTBMAN2";
 const ROOT_HEADER_BYTES: usize = 64;
@@ -58,10 +58,17 @@ impl CatalogRoot {
             .get(&tablet)
             .copied()
             .ok_or(corrupt("catalog tablet missing"))?;
-        catalog::visit_defs(fs, dir, tablet, catalog::ROOT_DEPTH, 0, root, &mut |def| {
-            def.series_id.validate_in_range(slots)?;
-            visit(def)
-        })
+        catalog::visit_defs(
+            &mut PackReaders::new(fs, dir),
+            tablet,
+            catalog::ROOT_DEPTH,
+            0,
+            root,
+            &mut |def| {
+                def.series_id.validate_in_range(slots)?;
+                visit(def)
+            },
+        )
     }
 
     /// Reconcile pack reference counts before giving the caller any live paths.
@@ -81,8 +88,16 @@ impl CatalogRoot {
             Ok(())
         };
         record(self.metadata)?;
+        let mut readers = PackReaders::new(fs, dir);
         for (&tablet, &root) in &self.roots {
-            catalog::visit_refs(fs, dir, tablet, catalog::ROOT_DEPTH, 0, root, &mut record)?;
+            catalog::visit_refs(
+                &mut readers,
+                tablet,
+                catalog::ROOT_DEPTH,
+                0,
+                root,
+                &mut record,
+            )?;
         }
         if self.packs.len() != observed.len()
             || self
@@ -411,8 +426,7 @@ fn retire_tree<F: Fs>(
 ) -> Result<()> {
     if let Some(root) = old {
         catalog::visit_refs(
-            fs,
-            dir,
+            &mut PackReaders::new(fs, dir),
             tablet,
             catalog::ROOT_DEPTH,
             0,

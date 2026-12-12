@@ -397,6 +397,7 @@ impl ClusterHttpApp {
         );
         self.runtime.config().memory.append_metrics(&mut out);
         self.runtime.append_product_maintenance_metrics(&mut out);
+        crate::latency::append(&mut out);
         let mut resp = plain_reply(StatusCode::OK, out);
         resp.headers_mut().insert(
             header::CONTENT_TYPE,
@@ -410,6 +411,7 @@ impl ClusterHttpApp {
         req: Request<B>,
         raw_uri: String,
     ) -> Response<Full<Bytes>> {
+        let _elapsed = crate::latency::WRITE.timer();
         self.runtime.record_write_request();
         let headers = req.headers();
         if !single_header(headers, header::CONTENT_ENCODING)
@@ -598,6 +600,7 @@ impl ClusterHttpApp {
         raw_uri: String,
         is_range: bool,
     ) -> Response<Full<Bytes>> {
+        let _elapsed = crate::latency::QUERY.timer();
         self.runtime.record_query_request();
         let Ok(admission) = Arc::clone(&self.query_admission).try_acquire_owned() else {
             self.runtime.record_query_error();

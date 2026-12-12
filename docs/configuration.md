@@ -225,6 +225,46 @@ During an addition each node can defer a scheduled checkpoint and compaction pas
 
 The HTTP path can refresh stale routing and retry unavailable operations within a four-second retry budget, respecting shorter query deadlines and the original write identity. Every write still requires two durable copies. A slow or failed peer can still cause errors. Check per-stage latency, lag and coverage before each step. If admission stalls, compare manifest prefixes, certificates and node logs. Keep the accepted addresses and disks in place. There is no online removal or rollback command.
 
+### Placement after a return
+
+An explicit join takes priority. Otherwise the leader waits for four seconds of stable
+placement in the same term. Every storage member must be healthy, installed at the
+catalog epochs and able to participate in redistribution. A pending learner, retained
+donor, departing member, incomplete replica or another move postpones the next batch.
+
+For each role, the target is at most one tablet of difference between the most and
+least loaded members. Primaries move first. The planner prefers promotion of an existing
+complete copy and uses active series counts to choose among eligible tablets. It then
+repairs the distribution of secondaries. A batch moves at most 32 tablets to one node.
+The replicated plan uses the existing copy, coverage verification, lease revocation
+and epoch change protocol. The three voters and the identity of each tablet stay fixed.
+
+During a move `data.raft.expansion` can name an **existing** node. Check membership,
+both role counts, valid leases and both copies' coverage before declaring a rollout
+complete. Readiness alone only establishes that primaries can serve traffic.
+Skew in series count or request rate alone does not trigger a move. The planner does
+not drain disks or track free space. Leave capacity for the additional copy.
+Use the same pre-release revision on all nodes. Earlier development builds cannot
+replay the new redistribution command after it has entered the Raft log.
+
+### Diagnosing storage latency
+
+Scrape `/metrics` on the ingress and storage processes. The fixed `stage` label on
+`hourwing_operation_seconds` identifies request handling, queueing, WAL admission,
+replication, commit, repair and file syncs. Durations overlap. For example, the peer
+round trip includes its disk flush. Do not sum stage percentiles.
+
+```promql
+histogram_quantile(0.99, sum by (instance, stage, le) (rate(hourwing_operation_seconds_bucket[5m])))
+```
+
+`hourwing_operation_max_seconds` records lifetime maxima. Each file or directory
+sync over 100 ms increments `hourwing_storage_slow_syncs_total`. During recovery a
+new slow sync doubles the byte charge on subsequent copied pages for two seconds,
+halving the sustained allowance from 32 to 16 MiB/s while pressure continues.
+The existing one-second burst credit and page boundaries still apply. The foreground
+write acknowledgment rule and the timeouts stay unchanged.
+
 ### Full Annotated Example
 
 ```json

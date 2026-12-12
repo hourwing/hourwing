@@ -227,6 +227,8 @@ struct CopyBudget {
     bytes_per_sec: u64,
     started: Instant,
     spent: u64,
+    slow_syncs: u64,
+    reduce_until: Option<Instant>,
 }
 
 impl CopyBudget {
@@ -235,6 +237,22 @@ impl CopyBudget {
             bytes_per_sec,
             started: Instant::now(),
             spent: 0,
+            slow_syncs: crate::latency::slow_syncs(),
+            reduce_until: None,
+        }
+    }
+
+    /// Apply a bounded penalty only to new work. Repricing the entire copy
+    /// after a slow flush would stop recovery for minutes on large stores.
+    fn charge(&mut self, bytes: u64, now: Instant, slow_syncs: u64) -> u64 {
+        if slow_syncs != self.slow_syncs {
+            self.slow_syncs = slow_syncs;
+            self.reduce_until = Some(now + Duration::from_secs(2));
+        }
+        if self.reduce_until.is_some_and(|until| now < until) {
+            bytes.saturating_mul(2)
+        } else {
+            bytes
         }
     }
 
@@ -247,9 +265,11 @@ impl CopyBudget {
             self.started = Instant::now() - Duration::from_secs(1);
             self.spent = 0;
         }
-        self.spent = self.spent.saturating_add(bytes as u64);
+        let charge = self.charge(bytes as u64, Instant::now(), crate::latency::slow_syncs());
+        self.spent = self.spent.saturating_add(charge);
         let due = Duration::from_secs_f64(self.spent as f64 / self.bytes_per_sec as f64);
         if let Some(ahead) = due.checked_sub(self.started.elapsed()) {
+            let _timer = crate::latency::THROTTLE.timer();
             std::thread::sleep(ahead);
         }
     }
@@ -343,6 +363,7 @@ struct InstallLog(BTreeMap<&'static str, Vec<u64>>);
 struct Pass {
     log: InstallLog,
     failed: BTreeMap<TabletId, String>,
+    enrolled: bool,
     retry: bool,
 }
 
@@ -635,6 +656,11 @@ impl ClusterRuntime {
             self.product_heartbeat();
         }
         self.enroll_secondaries(node, &assignments, catalog_version, &mut pass);
+        if pass.enrolled {
+            // A planned handoff waits for installed epochs on both hosts.
+            // Report the durable enrollment before the next periodic heartbeat.
+            self.product_heartbeat();
+        }
         self.report_coverage(control, me, node, &assignments, &mut pass);
         let handoffs: BTreeSet<_> = assignments
             .iter()
@@ -704,6 +730,18 @@ impl ClusterRuntime {
             return;
         };
         let stats = &product.repair;
+        let mut prepared = BTreeMap::new();
+        for (assignment, role) in &primaries {
+            if *role == TabletRole::Secondary {
+                let seed = node.pool.read().promotion_seed(assignment.tablet);
+                if let Some(seed) = seed {
+                    let _build = crate::latency::PROMOTION_BUILD.timer();
+                    if let Ok(ready) = seed.build() {
+                        prepared.insert(assignment.tablet, ready);
+                    }
+                }
+            }
+        }
         let mut pool = match self.exclusive_pool(node) {
             Ok(pool) => pool,
             Err(e) => {
@@ -735,8 +773,9 @@ impl ClusterRuntime {
             let role = node.fences.get(a.tablet).map(|f| f.role);
             members.push((a, role.unwrap_or(TabletRole::RetainedSource)));
         }
-        let mut promoted = false;
-        match pool.apply_role_changes(&changes) {
+        let mut promoted = BTreeSet::new();
+        let install = crate::latency::ROLE_INSTALL.timer();
+        match pool.apply_prepared_role_changes(&changes, prepared) {
             Ok(results) => {
                 for ((change, result), (a, role)) in changes.iter().zip(results).zip(members) {
                     if let Err(e) = result {
@@ -754,7 +793,9 @@ impl ClusterRuntime {
                             pass.log.add("retained copies", a.tablet);
                         }
                         _ => {
-                            promoted |= matches!(change, RoleChange::Promote(..));
+                            if matches!(change, RoleChange::Promote(..)) {
+                                promoted.insert(a.tablet);
+                            }
                             RepairStats::bump(&stats.primaries_installed, 1);
                             pass.log.add("primaries", a.tablet);
                         }
@@ -767,14 +808,15 @@ impl ClusterRuntime {
                 }
             }
         }
-        if promoted {
+        if !promoted.is_empty() {
             let mut card = product.cardinality.lock();
-            card.recover(&pool);
+            card.recover_selected(&pool, |tablet| promoted.contains(&tablet));
             product
                 .maintenance_backlog
                 .update_active_series(card.active_series_total());
         }
         drop(pool);
+        drop(install);
         self.forget_product_primaries(demoted);
     }
 
@@ -862,6 +904,7 @@ impl ClusterRuntime {
             }
         };
         let mut changes = Vec::with_capacity(prepared.len());
+        let install = crate::latency::ENROLL_INSTALL.timer();
         let mut members = Vec::with_capacity(prepared.len());
         for (a, enrollment, slots) in prepared {
             let role = node.fences.get(a.tablet).map(|f| f.role);
@@ -892,6 +935,7 @@ impl ClusterRuntime {
                                 (&product.repair.enrollments_fresh, "new secondaries")
                             };
                             RepairStats::bump(counter, 1);
+                            pass.enrolled = true;
                             pass.log.add(kind, a.tablet);
                         }
                         Err(e) => pass.fail(a, e),
@@ -915,6 +959,7 @@ impl ClusterRuntime {
             }
         }
         drop(pool);
+        drop(install);
         self.forget_product_primaries(demoted);
     }
 
@@ -1110,7 +1155,11 @@ impl ClusterRuntime {
         let mut failures = Vec::new();
         let mut sources = BTreeMap::new();
         for &source in &a.sources {
-            match self.copy_slice(&product.rpc, node, source, a, &request) {
+            let copied = {
+                let _copy = crate::latency::COPY.timer();
+                self.copy_slice(&product.rpc, node, source, a, &request)
+            };
+            match copied {
                 Ok(bytes) => {
                     budget.spend(bytes);
                     return Ok(true);
@@ -1189,6 +1238,7 @@ impl ClusterRuntime {
             staged.discard(&RealFs::default());
             return Err(("epoch", "epoch changed during backfill".into()));
         }
+        let _publish = crate::latency::PAGE_INSTALL.timer();
         pool.install_backfill_page(&header, &chunks, staged, request.cursor, page.is_some())
             .map_err(|error| ("publish", error.to_string()))?;
         drop(pool);
@@ -1211,6 +1261,7 @@ impl ClusterRuntime {
     /// changes, which publish state the WAL path would otherwise overwrite. New WAL groups wait
     /// while it is held, and online maintenance skips its steps while it is wanted.
     fn exclusive_pool<'a>(&self, node: &'a StorageNode) -> Result<ExclusivePool<'a>, String> {
+        let _waiting_time = crate::latency::REPAIR_WAIT.timer();
         let waiting = Waiting::new(&node.exclusive_waiting);
         let deadline = Instant::now() + EXCLUSIVE_WAIT;
         loop {
@@ -1380,5 +1431,30 @@ impl ClusterRuntime {
             return true;
         };
         Self::announce(control, me, &Departure::default()).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+    #[test]
+    fn slow_disk_only_reduces_new_backfill_work_until_the_quiet_period_ends() {
+        let mut budget = CopyBudget::new(BACKFILL_BYTES_PER_SEC);
+        let initial = budget.slow_syncs;
+        let now = Instant::now();
+        assert_eq!(budget.charge(64, now, initial), 64);
+        assert_eq!(budget.charge(64, now, initial + 1), 128);
+        assert_eq!(
+            budget.charge(64, now + Duration::from_secs(1), initial + 1),
+            128
+        );
+        assert_eq!(
+            budget.charge(64, now + Duration::from_secs(2), initial + 1),
+            64
+        );
+        assert_eq!(
+            budget.charge(64, now + Duration::from_secs(3), initial + 2),
+            128
+        );
     }
 }

@@ -505,11 +505,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             }
         }
         state.uncommitted_seq_bounds.clear();
-        if state
-            .directory
-            .all_defs()
-            .any(|def| def.first_origin.tablet_seq > keep.0)
-        {
+        if state.directory.has_definition_after(keep) {
             let defs: Vec<SeriesDef> = state
                 .directory
                 .all_defs()
@@ -631,16 +627,56 @@ pub enum CatalogChange {
     Remove(TabletId),
 }
 
+/// Copy-on-write identity inputs for building an allocator outside the WAL gate.
+/// Only the exclusive install may advance a fence or publish the allocator.
+pub struct PromotionSeed {
+    directory: Arc<ReplicaSeriesDirectory>,
+    tablet: TabletId,
+    slots: SlotRange,
+    maxima: BTreeMap<SlotId, u64>,
+}
+
+pub struct PreparedPromotion {
+    seed: PromotionSeed,
+    allocator: PrimarySeriesAllocator,
+}
+
+impl PromotionSeed {
+    pub fn build(self) -> Result<PreparedPromotion> {
+        let mut allocator =
+            PrimarySeriesAllocator::from_max_local_ids(self.tablet, self.slots, &self.maxima)?;
+        for definition in self.directory.all_defs() {
+            allocator.restore_existing(definition)?;
+        }
+        Ok(PreparedPromotion {
+            seed: self,
+            allocator,
+        })
+    }
+}
+
 impl DiskTabletState {
     pub(super) fn stage_promotion(
         &mut self,
         tablet_id: TabletId,
         new_epoch: Epoch,
+        prepared: Option<PreparedPromotion>,
     ) -> Result<RoleRecord> {
         let prev_committed = self.fence.committed_seq;
         let mut alloc = self.fence.promote_to_primary(new_epoch)?;
-        for def in self.directory.all_defs() {
-            alloc.restore_existing(def)?;
+        // A concurrent write can register an ID or advance a slot high-water
+        // mark. A different allocation, even with the same length, is stale.
+        if let Some(valid) = prepared.filter(|ready| {
+            ready.seed.tablet == tablet_id
+                && ready.seed.slots == self.fence.slot_range
+                && ready.seed.maxima == self.fence.max_local_by_slot
+                && Arc::ptr_eq(&ready.seed.directory, &self.directory)
+        }) {
+            alloc = valid.allocator;
+        } else {
+            for def in self.directory.all_defs() {
+                alloc.restore_existing(def)?;
+            }
         }
         self.allocator = Some(Arc::new(alloc));
         Arc::make_mut(&mut self.coverage).advance_epoch(new_epoch)?;
@@ -750,6 +786,25 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
     /// change, in order: a change that fails its checks leaves its tablet as it was and does not
     /// hold back the others. A failed append fails the call and poisons the pool.
     pub fn apply_role_changes(&mut self, changes: &[RoleChange]) -> Result<Vec<Result<()>>> {
+        self.apply_prepared_role_changes(changes, BTreeMap::new())
+    }
+
+    pub fn promotion_seed(&self, tablet: TabletId) -> Option<PromotionSeed> {
+        let state = self.tablets.get(&tablet)?;
+        (state.fence.role == TabletRole::Secondary).then(|| PromotionSeed {
+            directory: state.directory.clone(),
+            tablet,
+            slots: state.fence.slot_range,
+            maxima: state.fence.max_local_by_slot.clone(),
+        })
+    }
+
+    /// A stale or missing precomputation falls back to the normal fenced rebuild.
+    pub fn apply_prepared_role_changes(
+        &mut self,
+        changes: &[RoleChange],
+        mut promotions: BTreeMap<TabletId, PreparedPromotion>,
+    ) -> Result<Vec<Result<()>>> {
         self.check_exclusive_storage()?;
         let mut staged: BTreeMap<TabletId, DiskTabletState> = BTreeMap::new();
         let mut records = Vec::new();
@@ -765,9 +820,9 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             };
             let mut state = current.clone();
             let staged_records = match change {
-                RoleChange::Promote(_, epoch) => {
-                    state.stage_promotion(tablet_id, epoch).map(|r| vec![r])
-                }
+                RoleChange::Promote(_, epoch) => state
+                    .stage_promotion(tablet_id, epoch, promotions.remove(&tablet_id))
+                    .map(|r| vec![r]),
                 RoleChange::AdvanceIncumbent(_, epoch) => state
                     .stage_incumbent_advance(tablet_id, epoch)
                     .map(|r| vec![r]),

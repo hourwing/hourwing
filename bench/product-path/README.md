@@ -139,6 +139,48 @@ The default logical sample interval is 15 seconds, preserving the original accel
 
 The client does not retry. A rejected batch, wrong query result, missing history or incomplete convergence aborts the run. The last node exports raw series in 20 groups. The probe compares every ID, timestamp and value with the acknowledged waves. Inspect `within_deadlines`, each stage's `late_waves`, `max_lag_ms`, placement and telemetry separately. An on-time average rate can hide a delayed scrape. See the [original measurements](../../docs/evidence/2026-12-12-online-scale.md) and the [five-second latency comparison](../../docs/evidence/2026-12-12-online-scale-latency.md).
 
+## Restart and capacity checks
+
+Build a release binary from the repository root and run one experiment at a time.
+Each command creates a fresh loopback cluster with temporary data and certificates.
+
+```sh
+(cd engine && cargo build --release --locked -p hourwing --bin hourwing)
+binary=engine/target/release/hourwing
+python3 -B bench/product-path/rebalance.py "$binary" --nodes 3 --restarts 3
+python3 -B bench/product-path/rebalance.py "$binary" --nodes 6 --restarts 6
+python3 -B bench/product-path/managed-scale.py "$binary" --series 200000
+python3 -B bench/product-path/capacity.py "$binary" --series 200000 --out capacity.json
+```
+
+- `rebalance.py` restarts one storage process at a time on its own disk. It checks
+  primary and secondary count spread, all 64 pairs' epochs and committed watermarks,
+  and every sample after each step. Writes occur between steps. Use the failover
+  probe below to measure availability during the shutdown itself.
+- `managed-scale.py` runs `hourwing start`, joins 4, 5 and 6 in order, and sends a
+  fresh 1,000 IDs plus the same ten batches of counters every five seconds. It reads
+  a dashboard twice per second through the gateway and exports all samples before
+  and after a full restart. Latencies include client schedule delay. The fixed-series
+  write percentile excludes the rotating batch, which still counts towards the deadline.
+  A read-only watermark recheck allows for concurrent internal monitoring writes.
+  Add `--out joins.json` to capture per-request timings and each stage's replica checks.
+- `capacity.py` holds the queried metric at 200,000 series and increases the number
+  of other metrics. Each additional metric also has 200,000 series. Two warmup waves
+  precede the timed workload. Use `--warmup-rate` in samples/s to pace only this
+  initial load on smaller hosts. Every ID is updated in each wave. The client holds one
+  metric's label templates and at most `--writers` outstanding writes. Check both
+  `completed` and `within_deadlines` in the output file. Late waves are reported even
+  when all data is correct. The probe stops on an HTTP write error, failed ledger
+  check or a resource guard. An aborted run is incomplete.
+
+For the next steps, set `--series` to 1000000, 3000000, 5000000 and 10000000,
+using a separate output file each time. Stop increasing the load if memory pressure
+rises. The sampled safety defaults are 6,144 MiB aggregate storage RSS, 512 MiB
+additional swap and 12,288 MiB free disk. macOS also stops on elevated system memory
+pressure. These are test guards. The node's `--node-target-mib` sets a cache and
+admission target, with no hard RSS guarantee. The pressure checks require Linux
+procfs or the macOS `sysctl` and `ps` utilities.
+
 ## Large backfill regression (`backfill-probe.py`)
 
 Run `python3 -B bench/product-path/backfill-probe.py "$HOURWING_BINARY"` on a machine with room for three local processes and 52,000 series. The probe uses an isolated temporary cluster, writes 26 batches at the same timestamp, stops the secondary, waits for the replacement to report full coverage, restarts the original secondary, then stops the primary and checks all 52,000 series through the promoted replica. Ten disjoint queries keep each label selection under 16 MiB. Use `--label-bytes 1855` and `--label-bytes 1856` to exercise the two sides of the 96 MiB reply boundary.

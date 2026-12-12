@@ -447,6 +447,8 @@ impl PrimaryWrites {
             let mut responders = Vec::with_capacity(requests.len());
             for request in requests {
                 let now = Instant::now();
+                crate::latency::PRIMARY_QUEUE
+                    .observe(now.saturating_duration_since(request.queued_at));
                 if request.reply.is_closed() {
                     continue;
                 }
@@ -942,6 +944,7 @@ impl ClusterRuntime {
                 }
                 let receipts = encoded.and_then(|frame| {
                     replica_calls += 1;
+                    let _rpc = crate::latency::REPLICA_RPC.timer();
                     rpc.call_frame::<Vec<DurableReplica>>(secondary.0, frame)
                 });
                 let receipts = match receipts {
@@ -1042,7 +1045,9 @@ impl ClusterRuntime {
             return Ok((failed, None));
         }
         let snapshot = self.refresh_snapshot()?;
+        let gate_wait = crate::latency::WAL_GATE.timer();
         let _wal = node.wal_gate.read();
+        drop(gate_wait);
         let prepared_commit = {
             let mut pool = node.pool.write();
             check_product_storage_health(&pool)?;
@@ -1088,7 +1093,9 @@ impl ClusterRuntime {
         if let PreparedCommitAdvance::Pending(flush) = prepared_commit {
             // WAL commit-advance sync runs outside `node.pool` and can coalesce with
             // concurrent secondary replication frames on the same node!
+            let flush_timer = crate::latency::COMMIT_FLUSH.timer();
             let flush_result = flush.flush_durable();
+            drop(flush_timer);
             {
                 let mut pool = node.pool.write();
                 match flush_result {

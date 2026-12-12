@@ -29,6 +29,11 @@ fn metadata(m: fs::Metadata) -> Metadata {
 }
 
 fn primitive(file: &fs::File, data_only: bool) -> io::Result<()> {
+    let _elapsed = if data_only {
+        crate::latency::DATA_SYNC.timer()
+    } else {
+        crate::latency::FULL_SYNC.timer()
+    };
     #[cfg(target_os = "macos")]
     let result = {
         let _ = data_only; // F_FULLFSYNC includes metadata and the device-cache flush.

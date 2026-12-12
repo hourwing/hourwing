@@ -43,7 +43,11 @@ struct Proposal {
 struct Ready {
     learner_applied: bool,
     loads: BTreeMap<u64, u64>,
+    #[serde(default)]
+    supports_rebalance: bool,
 }
+
+type StablePlacement = ((u64, u64, usize), std::time::Instant);
 
 #[derive(Clone)]
 pub(super) struct PeerExpansion(Arc<Settings>);
@@ -53,6 +57,7 @@ struct Settings {
     persisted: Option<PathBuf>,
     base: Manifest,
     follow_voters: Mutex<bool>,
+    stable_since: Mutex<Option<StablePlacement>>,
 }
 
 impl PeerExpansion {
@@ -62,6 +67,7 @@ impl PeerExpansion {
             persisted: dir.map(|dir| dir.join("tablet-joins.json")),
             base: base.clone(),
             follow_voters: Mutex::new(false),
+            stable_since: Mutex::new(None),
         }))
     }
 
@@ -193,11 +199,12 @@ impl PeerExpansion {
             return Err("expansion probe requires a voter".into());
         }
         let proposal: Proposal = serde_json::from_slice(body).map_err(|error| error.to_string())?;
-        let target = *proposal
+        let target = proposal
             .additions
             .keys()
             .next_back()
-            .ok_or("missing join peer")?;
+            .copied()
+            .unwrap_or(control.peer_rpc().peers.len() as u64);
         if proposal != self.proposal(control.peer_rpc(), target) {
             self.confirm_extension(control.peer_rpc(), sender, &proposal)?;
             return Err("waiting for identical join configuration".into());
@@ -205,6 +212,7 @@ impl PeerExpansion {
         peer_rpc::reply(Ok(Ready {
             learner_applied: control.has_learner(target),
             loads: runtime.expansion_loads()?,
+            supports_rebalance: true,
         }))
         .map_err(|error| error.to_string())
     }
@@ -215,11 +223,32 @@ impl PeerExpansion {
         control: &SocketControlPlane,
         runtime: &ClusterRuntime,
     ) -> Result<(), String> {
-        let Some(target) = control.next_join() else {
-            return Ok(());
+        let addresses = rpc.addresses();
+        let joining = control
+            .next_join()
+            .and_then(|target| addresses.get(&target).cloned().map(|addr| (target, addr)));
+        let candidate = if joining.is_none() {
+            control.rebalance_candidate()
+        } else {
+            None
         };
-        let Some(addr) = rpc.addresses().get(&target).cloned() else {
-            return Ok(());
+        let target = if let Some((target, _)) = &joining {
+            *self.0.stable_since.lock() = None;
+            *target
+        } else {
+            let mut stable = self.0.stable_since.lock();
+            let Some(expected) = candidate else {
+                *stable = None;
+                return Ok(());
+            };
+            if !stable.is_some_and(|(previous, _)| previous == expected) {
+                *stable = Some((expected, std::time::Instant::now()));
+                return Ok(());
+            }
+            if stable.is_some_and(|(_, since)| since.elapsed() < Duration::from_secs(4)) {
+                return Ok(());
+            }
+            expected.2 as u64
         };
         let proposal = self.proposal(rpc, target);
         let mut loads = runtime.expansion_loads()?;
@@ -234,13 +263,19 @@ impl PeerExpansion {
                 )
                 .map_err(|error| format!("waiting for storage peer {id}: {error}"))?;
             applied &= ready.learner_applied;
+            if candidate.is_some() && !ready.supports_rebalance {
+                return Err("waiting for all members to support replica redistribution".into());
+            }
             for (tablet, weight) in ready.loads {
                 if loads.insert(tablet, weight).is_some() {
                     return Err("waiting for the previous primary to release series".into());
                 }
             }
         }
-        if !applied {
+        if let Some(expected) = candidate {
+            return control.begin_rebalance(expected, &loads);
+        }
+        if let Some((_, addr)) = joining.filter(|_| !applied) {
             return control.add_storage_learner(target, addr);
         }
         control.begin_expansion(target, &loads)

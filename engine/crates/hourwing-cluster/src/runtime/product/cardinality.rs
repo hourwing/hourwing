@@ -60,15 +60,33 @@ impl CardinalityLimits {
     }
 }
 
+/// A tablet can be handed off without scanning or retaining the allocations
+/// for the remaining tablets. Series IDs are unique within this shard.
+#[derive(Default)]
+struct ActiveTablet {
+    identities: FastHashMap<SeriesId, (ScopeId, i64)>,
+    expiry: BTreeMap<i64, FastHashSet<SeriesId>>,
+    scopes: FastHashMap<ScopeId, u64>,
+}
+
+fn subtract(counts: &mut FastHashMap<ScopeId, u64>, scope: ScopeId, removed: u64) {
+    if let FastEntry::Occupied(mut count) = counts.entry(scope) {
+        *count.get_mut() -= removed;
+        if *count.get() == 0 {
+            count.remove();
+        }
+    }
+}
+
 pub(crate) struct PrimaryCardinality {
     config: CardinalityConfig,
     defaults: QuotaLimits,
     enforcer: QuotaEnforcer,
     empty_at: Option<MonoMillis>,
-    active: FastHashMap<Identity, (ScopeId, i64)>,
-    expiry: BTreeMap<i64, FastHashSet<Identity>>,
+    tablets: FastHashMap<TabletId, ActiveTablet>,
+    next_expiry: i64,
+    total: u64,
     active_by_scope: FastHashMap<ScopeId, u64>,
-    active_by_tablet: FastHashMap<TabletId, u64>,
     /// In-flight reservations across concurrent disjoint-tablet primary write groups so
     /// per-scope and per-tenant quotas remain strictly enforced while WAL flushes run in parallel.
     in_flight_by_scope: FastHashMap<ScopeId, Projected>,
@@ -86,19 +104,28 @@ impl PrimaryCardinality {
             defaults,
             enforcer: QuotaEnforcer::new(defaults),
             empty_at,
-            active: FastHashMap::new(),
-            expiry: BTreeMap::new(),
+            tablets: FastHashMap::new(),
+            next_expiry: i64::MAX,
+            total: 0,
             active_by_scope: FastHashMap::new(),
-            active_by_tablet: FastHashMap::new(),
             in_flight_by_scope: FastHashMap::new(),
             wall_ms: 0,
         }
     }
 
     pub(super) fn recover(&mut self, pool: &PersistentTabletPool<RealFs, SystemMonoClock>) {
+        self.recover_selected(pool, |_| true);
+    }
+
+    pub(super) fn recover_selected(
+        &mut self,
+        pool: &PersistentTabletPool<RealFs, SystemMonoClock>,
+        include: impl FnMut(TabletId) -> bool,
+    ) {
         self.expire();
-        pool.visit_primary_series_since(
+        pool.visit_selected_primary_series_since(
             self.wall_ms - ACTIVE_WINDOW_MS - EXPIRY_BUCKET_MS,
+            include,
             |tablet, scope, id, ts| {
                 let expiry = expiry_of(ts);
                 if expiry > self.wall_ms {
@@ -111,36 +138,29 @@ impl PrimaryCardinality {
     // A returning old primary may have recovered these identities from its disk.
     // Fencing or installing it as a secondary transfers accounting to the new primary.
     pub(super) fn forget_tablets(&mut self, tablets: &FastHashSet<TabletId>) {
-        for tablet in tablets {
-            self.active_by_tablet.remove(tablet);
-        }
-        self.active.retain(|id, (scope, expiry)| {
-            if !tablets.contains(&id.0) {
-                return true;
-            }
-            if let Some(bucket) = self.expiry.get_mut(expiry) {
-                bucket.remove(id);
-            }
-            if let FastEntry::Occupied(mut count) = self.active_by_scope.entry(*scope) {
-                *count.get_mut() -= 1;
-                if *count.get() == 0 {
-                    count.remove();
+        for id in tablets {
+            if let Some(tablet) = self.tablets.remove(id) {
+                self.total -= tablet.identities.len() as u64;
+                for (scope, count) in tablet.scopes {
+                    subtract(&mut self.active_by_scope, scope, count);
                 }
             }
-            false
-        });
-        self.expiry.retain(|_, bucket| !bucket.is_empty());
+        }
     }
 
     pub(crate) fn active_series_total(&self) -> u64 {
-        self.active.len() as u64
+        self.total
     }
 
     pub(super) fn tablet_loads(&self) -> BTreeMap<u64, u64> {
-        self.active_by_tablet
+        self.tablets
             .iter()
-            .map(|(id, &count)| (id.0, count))
+            .map(|(id, tablet)| (id.0, tablet.identities.len() as u64))
             .collect()
+    }
+
+    fn active_entry(&self, id: Identity) -> Option<&(ScopeId, i64)> {
+        self.tablets.get(&id.0)?.identities.get(&id.1)
     }
 
     pub(crate) fn active_series_by_scope(&self) -> BTreeMap<u32, u64> {
@@ -158,56 +178,59 @@ impl PrimaryCardinality {
         self.wall_ms = self
             .wall_ms
             .max(i64::try_from(now.as_millis()).unwrap_or(i64::MAX));
-        while self
-            .expiry
-            .first_key_value()
-            .is_some_and(|(&expiry, _)| expiry <= self.wall_ms)
-        {
-            let Some((_, identities)) = self.expiry.pop_first() else {
-                break;
-            };
-            for identity in identities {
-                if let Some((scope, _)) = self.active.remove(&identity) {
-                    if let FastEntry::Occupied(mut count) = self.active_by_tablet.entry(identity.0)
-                    {
-                        *count.get_mut() -= 1;
-                        if *count.get() == 0 {
-                            count.remove();
-                        }
-                    }
-                    if let FastEntry::Occupied(mut count) = self.active_by_scope.entry(scope) {
-                        *count.get_mut() -= 1;
-                        if *count.get() == 0 {
-                            count.remove();
-                        }
+        if self.next_expiry > self.wall_ms {
+            return;
+        }
+        self.next_expiry = i64::MAX;
+        self.tablets.retain(|_, tablet| {
+            while let Some((&expiry, _)) = tablet.expiry.first_key_value() {
+                if expiry > self.wall_ms {
+                    self.next_expiry = self.next_expiry.min(expiry);
+                    break;
+                }
+                let (_, ids) = tablet.expiry.pop_first().expect("front bucket");
+                for id in ids {
+                    if let Some((scope, _)) = tablet.identities.remove(&id) {
+                        subtract(&mut tablet.scopes, scope, 1);
+                        subtract(&mut self.active_by_scope, scope, 1);
+                        self.total -= 1;
                     }
                 }
             }
-        }
+            let len = tablet.identities.len();
+            if len > 0 && tablet.identities.capacity() > len.saturating_mul(4).max(4096) {
+                tablet.identities.shrink_to(len.saturating_mul(2));
+            }
+            len > 0
+        });
     }
 
-    fn mark_active(&mut self, id: Identity, scope: ScopeId, expiry: i64) {
-        match self.active.entry(id) {
+    fn mark_active(&mut self, (tablet, id): Identity, scope: ScopeId, expiry: i64) {
+        let shard = self.tablets.entry(tablet).or_default();
+        match shard.identities.entry(id) {
             FastEntry::Occupied(mut entry) => {
-                let (_, previous) = *entry.get();
+                let (previous_scope, previous) = *entry.get();
+                debug_assert_eq!(scope, previous_scope);
                 if expiry <= previous {
                     return;
                 }
                 entry.insert((scope, expiry));
-                if let Some(bucket) = self.expiry.get_mut(&previous) {
+                if let Some(bucket) = shard.expiry.get_mut(&previous) {
                     bucket.remove(&id);
                     if bucket.is_empty() {
-                        self.expiry.remove(&previous);
+                        shard.expiry.remove(&previous);
                     }
                 }
             }
             FastEntry::Vacant(entry) => {
                 entry.insert((scope, expiry));
+                *shard.scopes.entry(scope).or_default() += 1;
                 *self.active_by_scope.entry(scope).or_default() += 1;
-                *self.active_by_tablet.entry(id.0).or_default() += 1;
+                self.total += 1;
             }
         }
-        self.expiry.entry(expiry).or_default().insert(id);
+        self.next_expiry = self.next_expiry.min(expiry);
+        shard.expiry.entry(expiry).or_default().insert(id);
     }
 
     pub(in crate::runtime) fn change(
@@ -219,8 +242,7 @@ impl PrimaryCardinality {
         let expiry = expiry_of(ts);
         let active_until = (expiry > self.wall_ms
             && self
-                .active
-                .get(&id)
+                .active_entry(id)
                 .is_none_or(|&(_, current)| expiry > current))
         .then_some(expiry);
         (new || active_until.is_some()).then_some(SeriesChange {
@@ -280,7 +302,7 @@ impl CardinalityGroup {
             delta.new += u64::from(change.new && !self.new.contains(&change.id));
             delta.active += u64::from(
                 change.active_until.is_some()
-                    && !state.active.contains_key(&change.id)
+                    && state.active_entry(change.id).is_none()
                     && !self.active.contains(&change.id),
             );
         }
@@ -366,7 +388,7 @@ impl CardinalityGroup {
             if change.new {
                 self.new.insert(change.id);
             }
-            if change.active_until.is_some() && !state.active.contains_key(&change.id) {
+            if change.active_until.is_some() && state.active_entry(change.id).is_none() {
                 self.active.insert(change.id);
             }
         }
@@ -414,6 +436,31 @@ impl CardinalityGroup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cooling_one_tablet_releases_its_index_and_preserves_late_extensions() {
+        let mut state = PrimaryCardinality::new(QuotaLimits::default(), Default::default(), None);
+        state.expire();
+        let first = state.wall_ms + ACTIVE_WINDOW_MS;
+        let second = first + EXPIRY_BUCKET_MS;
+        for id in 1..=10000 {
+            state.mark_active((TabletId(1), SeriesId(id)), ScopeId(1), first);
+        }
+        let survivor = (TabletId(1), SeriesId(1));
+        state.mark_active(survivor, ScopeId(1), second);
+        state.mark_active(survivor, ScopeId(1), first);
+        state.mark_active((TabletId(2), SeriesId(1)), ScopeId(2), first);
+        state.wall_ms = first;
+        state.expire();
+        assert_eq!(state.tablet_loads(), BTreeMap::from([(1, 1)]));
+        assert_eq!(state.active_series_by_scope(), BTreeMap::from([(1, 1)]));
+        assert!(state.tablets[&TabletId(1)].identities.capacity() < 100);
+        state.wall_ms = second;
+        state.expire();
+        assert!(state.tablets.is_empty());
+        assert_eq!(state.active_series_total(), 0);
+        assert!(state.active_series_by_scope().is_empty());
+    }
 
     #[test]
     fn fencing_then_expiry_removes_each_tablet_identity_once() {

@@ -5,6 +5,7 @@
 
 mod crash;
 mod fault;
+pub mod latency;
 pub mod protocol;
 mod real;
 

@@ -279,6 +279,71 @@ fn failed_pack_sync_leaves_the_previous_root_and_offers_no_reclaim_receipt() {
 }
 
 #[test]
+fn small_radix_paths_share_one_buffered_pack_write_and_one_read_window() {
+    let (fs, dir) = directory();
+    let path = PathMatch::Exact(dir.join("catalog-0000000000000001-0000000000000001.hwc"));
+    let fail_second = |op| Rule {
+        op,
+        path: path.clone(),
+        action: Action::Eio,
+        nth: Some(2),
+        one_in: 1,
+    };
+    let output = FaultFs::new(fs.clone(), 1, vec![fail_second(Op::WriteAt)]).unwrap();
+    let defs: Vec<_> = (0..16).map(|slot| def(slot, 1, 1)).collect();
+    let first = publish_manifest_v2(
+        &output,
+        dir,
+        &snapshot(1),
+        None,
+        [(TABLET, CatalogEdit::Replace(Box::new(defs.iter().cloned())))],
+        &[],
+        1,
+    )
+    .unwrap();
+    let input = FaultFs::new(
+        fs.clone(),
+        1,
+        vec![fail_second(Op::Open), fail_second(Op::ReadAt)],
+    )
+    .unwrap();
+    assert_eq!(definitions(&input, dir, &first.catalog), defs);
+    // A separate walk must re-open and re-validate the object.
+    assert!(first
+        .catalog
+        .visit_tablet_defs(&input, dir, TABLET, |_| Ok(()))
+        .is_err());
+    let failure = FaultFs::new(
+        fs.clone(),
+        1,
+        vec![Rule::once(
+            Op::WriteAt,
+            PathMatch::Exact(dir.join("catalog-0000000000000002-0000000000000001.hwc")),
+            Action::Enospc,
+        )],
+    )
+    .unwrap();
+    let update = [def(1, 2, 2)];
+    assert!(publish_manifest_v2(
+        &failure,
+        dir,
+        &snapshot(2),
+        Some(&first.catalog),
+        [(TABLET, CatalogEdit::Upsert(Box::new(update.into_iter())))],
+        &[],
+        1
+    )
+    .is_err());
+    let recovered = fs.crash_image().recover();
+    let restored = read_manifest_generation(&recovered, dir).unwrap().unwrap();
+    assert_eq!(restored.snapshot, snapshot(1));
+    assert_eq!(
+        definitions(&recovered, dir, &restored.catalog.unwrap()),
+        defs
+    );
+}
+
+#[test]
 fn an_immutable_pack_is_synced_once_for_many_objects() {
     // CrashFs deliberately limits pending write fragments between syncs. Use
     // the real file backend to exercise a pack larger than that model limit.

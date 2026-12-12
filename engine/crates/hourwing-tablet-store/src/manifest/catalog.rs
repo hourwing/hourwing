@@ -5,7 +5,9 @@
 //! The writer takes sorted dirty definitions and visits only their paths.
 
 use super::super::*;
-use super::files::{corrupt, BlockReader, FileKey, FileRef, OutputFiles, TARGET_RAW_BYTES};
+use super::files::{
+    corrupt, BlockReader, FileKey, FileRef, OutputFiles, PackReaders, TARGET_RAW_BYTES,
+};
 use hourwing_tablet_contract::ids::SeriesId;
 use hourwing_tablet_contract::series::validate_canonical_labels;
 
@@ -30,14 +32,13 @@ fn key(tablet: TabletId, depth: u8, prefix: u64) -> FileKey {
 }
 
 fn read_branch<F: Fs>(
-    fs: &F,
-    dir: &Path,
+    readers: &mut PackReaders<'_, F>,
     reference: FileRef,
     tablet: TabletId,
     depth: u8,
     prefix: u64,
 ) -> Result<BTreeMap<u8, FileRef>> {
-    let mut input = BlockReader::open(fs, dir, reference, key(tablet, depth, prefix))?;
+    let mut input = readers.open(reference, key(tablet, depth, prefix))?;
     let raw = input.required(MAX_BRANCH_RAW)?;
     input.finish()?;
     let mut r = Reader::new(&raw);
@@ -188,6 +189,7 @@ fn encoded_size(def: &SeriesDef) -> Result<usize> {
 
 fn write_leaf<F: Fs>(
     files: &mut OutputFiles<'_, F>,
+    readers: &mut PackReaders<'_, F>,
     tablet: TabletId,
     bucket: u64,
     previous: Option<FileRef>,
@@ -195,7 +197,7 @@ fn write_leaf<F: Fs>(
 ) -> Result<FileRef> {
     let leaf_key = key(tablet, 0, bucket);
     let mut old = previous
-        .map(|reference| BlockReader::open(files.fs, files.dir, reference, leaf_key))
+        .map(|reference| readers.open(reference, leaf_key))
         .transpose()?
         .map(|input| LeafReader::new(input, bucket));
     let mut old_def = match old.as_mut() {
@@ -267,6 +269,7 @@ fn write_leaf<F: Fs>(
 
 fn put_subtree<F: Fs>(
     files: &mut OutputFiles<'_, F>,
+    readers: &mut PackReaders<'_, F>,
     tablet: TabletId,
     depth: u8,
     prefix: u64,
@@ -277,10 +280,10 @@ fn put_subtree<F: Fs>(
         files.retire(reference)?;
     }
     if depth == 0 {
-        return write_leaf(files, tablet, prefix, previous, dirty);
+        return write_leaf(files, readers, tablet, prefix, previous, dirty);
     }
     let mut children = match previous {
-        Some(reference) => read_branch(files.fs, files.dir, reference, tablet, depth, prefix)?,
+        Some(reference) => read_branch(readers, reference, tablet, depth, prefix)?,
         None => BTreeMap::new(),
     };
     while dirty.has_prefix(depth, prefix) {
@@ -291,6 +294,7 @@ fn put_subtree<F: Fs>(
         let digit = child_prefix as u8;
         let child = put_subtree(
             files,
+            readers,
             tablet,
             depth - 1,
             child_prefix,
@@ -321,12 +325,21 @@ pub(super) fn edit<F: Fs>(
     if dirty.next.is_none() {
         return Ok(prior);
     }
-    put_subtree(files, tablet, ROOT_DEPTH, 0, prior, &mut dirty).map(Some)
+    let mut readers = PackReaders::new(files.fs, files.dir);
+    put_subtree(
+        files,
+        &mut readers,
+        tablet,
+        ROOT_DEPTH,
+        0,
+        prior,
+        &mut dirty,
+    )
+    .map(Some)
 }
 
 pub(super) fn visit_defs<F: Fs>(
-    fs: &F,
-    dir: &Path,
+    readers: &mut PackReaders<'_, F>,
     tablet: TabletId,
     depth: u8,
     prefix: u64,
@@ -334,16 +347,15 @@ pub(super) fn visit_defs<F: Fs>(
     visit: &mut impl FnMut(SeriesDef) -> Result<()>,
 ) -> Result<()> {
     if depth == 0 {
-        let block = BlockReader::open(fs, dir, reference, key(tablet, 0, prefix))?;
+        let block = readers.open(reference, key(tablet, 0, prefix))?;
         let mut leaf = LeafReader::new(block, prefix);
         while let Some(def) = leaf.next_def()? {
             visit(def)?;
         }
     } else {
-        for (digit, child) in read_branch(fs, dir, reference, tablet, depth, prefix)? {
+        for (digit, child) in read_branch(readers, reference, tablet, depth, prefix)? {
             visit_defs(
-                fs,
-                dir,
+                readers,
                 tablet,
                 depth - 1,
                 (prefix << 8) | u64::from(digit),
@@ -357,8 +369,7 @@ pub(super) fn visit_defs<F: Fs>(
 
 /// Walk index references without decoding leaf payloads.
 pub(super) fn visit_refs<F: Fs>(
-    fs: &F,
-    dir: &Path,
+    readers: &mut PackReaders<'_, F>,
     tablet: TabletId,
     depth: u8,
     prefix: u64,
@@ -367,10 +378,9 @@ pub(super) fn visit_refs<F: Fs>(
 ) -> Result<()> {
     visit(reference)?;
     if depth > 0 {
-        for (digit, child) in read_branch(fs, dir, reference, tablet, depth, prefix)? {
+        for (digit, child) in read_branch(readers, reference, tablet, depth, prefix)? {
             visit_refs(
-                fs,
-                dir,
+                readers,
                 tablet,
                 depth - 1,
                 (prefix << 8) | u64::from(digit),

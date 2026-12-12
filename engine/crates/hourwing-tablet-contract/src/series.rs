@@ -2610,6 +2610,25 @@ impl ReplicaSeriesDirectory {
         &self.max_local_by_slot
     }
 
+    /// Check a returning replica's retained prefix directly on identity metadata.
+    /// Staged definitions shadow both dense and overflow slots just as in all_defs.
+    pub fn has_definition_after(&self, cut: TabletSeq) -> bool {
+        self.delta
+            .values()
+            .any(|def| def.first_origin.tablet_seq > cut.0)
+            || DenseSlotsIter::new(&self.store.slots)
+                .chain(
+                    self.store
+                        .slots
+                        .overflow
+                        .iter()
+                        .map(|(&id, &slot)| (id, slot)),
+                )
+                .any(|(id, slot)| {
+                    slot.first_origin().tablet_seq > cut.0 && !self.delta.contains_key(&id)
+                })
+    }
+
     pub fn get(&self, series_id: SeriesId) -> Option<SeriesDef> {
         if !self.delta.is_empty() {
             if let Some(d) = self.delta.get(&series_id) {
@@ -3005,6 +3024,39 @@ mod tests {
             .all_defs()
             .map(|def| def.series_id.local())
             .eq(1..=257));
+    }
+
+    #[test]
+    fn retained_prefix_uses_the_visible_origin_even_for_staged_overrides() {
+        let mut directory =
+            ReplicaSeriesDirectory::new(TabletId(1), SlotRange::new(0, 63).unwrap());
+        let mut original = cold_definition(1, 1, "a");
+        original.first_origin = OriginSeq::new(Epoch(1), TabletSeq(40), 0);
+        directory.apply_series_def(original).unwrap();
+        let pinned = directory.clone();
+        directory
+            .apply_series_def(cold_definition(1, 1, "a"))
+            .unwrap();
+        directory
+            .apply_series_def(cold_definition(2, 1, "b"))
+            .unwrap();
+        directory
+            .apply_series_def(cold_definition(1 << 31, 1, "c"))
+            .unwrap();
+        for snapshot in [&directory, &pinned] {
+            for cut in [0, 1, 2, 39, 40, 1 << 31] {
+                assert_eq!(
+                    snapshot.has_definition_after(TabletSeq(cut)),
+                    snapshot
+                        .all_defs()
+                        .any(|def| def.first_origin.tablet_seq > cut)
+                );
+            }
+        }
+        drop(pinned);
+        directory.flush_fast_index_if_unique();
+        assert!(directory.has_definition_after(TabletSeq(40)));
+        assert!(!directory.has_definition_after(TabletSeq(1 << 31)));
     }
 
     #[test]

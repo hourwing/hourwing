@@ -90,7 +90,8 @@ def verify_replicas(cluster, data):
     return len(verified)
 
 
-def verify_history(port, series, start, waves, *, archive_from=None, archive_age=0, rotate=False):
+def verify_history(port, series, start, waves, *, archive_from=None, archive_age=0, rotate=False,
+                   metric="dashboard_requests_total"):
     """Read raw timestamps and values, including every wave before and during each move."""
     seen = set()
     times = [(start + wave * mixed.STEP) * 1000 for wave in range(waves)]
@@ -98,7 +99,7 @@ def verify_history(port, series, start, waves, *, archive_from=None, archive_age
     values = [wave * mixed.STEP for wave in range(waves)]
     total = archive_from + (series - archive_from) * waves if rotate else series
     for group in range(mixed.GROUPS):
-        match = f'dashboard_requests_total{{instance="{group}"}}'
+        match = f'{metric}{{instance="{group}"}}'
         params = urlencode({"match[]": match, "start": start - archive_age, "end": times[-1] // 1000})
         code, body = latency.get(port, mixed.API + "/export?" + params, timeout=60)
         if code != 200:
@@ -112,7 +113,8 @@ def verify_history(port, series, start, waves, *, archive_from=None, archive_age
                 generation = (index - archive_from) // (series - archive_from)
                 expected_times = [previous[generation]]
                 expected_values = [values[generation]]
-            if (index in seen or not 0 <= index < total or index % mixed.GROUPS != group
+            if (row["metric"]["__name__"] != metric or index in seen
+                    or not 0 <= index < total or index % mixed.GROUPS != group
                     or row["timestamps"] != expected_times or row["values"] != expected_values):
                 raise RuntimeError(f"wrong history or duplicate for series {index}, wave count {waves}")
             seen.add(index)

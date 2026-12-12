@@ -353,7 +353,7 @@ pub(super) fn read<F: Fs>(
     manifest_seq: u64,
     manifest_node_lsn: u64,
 ) -> Result<NodeManifestSnapshot> {
-    let mut input = BlockReader::open(fs, dir, reference, KEY)?;
+    let mut input = super::files::PackReaders::new(fs, dir).open(reference, KEY)?;
     let raw = input.required(50)?;
     let mut r = Reader::new(&raw);
     let next_part_id = varint(&mut r, "catalog next part ID")?;

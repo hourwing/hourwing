@@ -34,6 +34,8 @@ jobs:
         run: ./tools/check.sh
       - name: Verify large same-timestamp backfill and promotion
         run: python3 -B bench/product-path/backfill-probe.py engine/target/debug/hourwing
+      - name: Check replica redistribution and exact history after a planned restart
+        run: python3 -B bench/product-path/rebalance.py engine/target/debug/hourwing --restarts 1
       - name: Check the bundled site, read-only routes and native quickstart
         working-directory: deploy/docker-compose
         env:

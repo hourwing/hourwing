@@ -28,6 +28,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The PromQL conformance CI job replays the corpus only against the distributed entry point.
 
 ### Added
+
+- Automatic redistribution of primary and secondary tablets after a node returns.
+  The planner reuses the verified two-replica handoff and waits for all peers to support it.
+  Run matching development builds. An older binary cannot replay the new Raft command.
+- Fixed-stage latency histograms, slow sync counts and temporary backfill throttling
+  on slow disks. New probes cover rolling restarts, the managed launcher and cardinality.
 - **Helm chart** ([`deploy/helm/hourwing`](deploy/helm/hourwing/README.md)): three to six storage nodes in a StatefulSet, optional gateways in a Deployment, peers named through a headless Service, `cluster.json` in a ConfigMap and PodDisruptionBudgets. Raising `storage.replicas` adds storage nodes online; the chart refuses to lower it or to change the fields recorded on every disk. Version tags attach the packaged chart to the GitHub Release and push it to `oci://ghcr.io/hourwing/charts`. CI lints it and checks the values it refuses.
 - **Host names as peer addresses**: `peers` and `join_peers` accept `HOST:PORT` as well as `IP:PORT`. A name is resolved for every new connection and only its private or loopback addresses are used, so a node keeps its identity when its IP changes. IP addresses serialize as before and existing disks open unchanged. `--peer-listen ADDR` (`HOURWING_PEER_LISTEN` in the container image) sets the local peer RPC listener, for example `0.0.0.0:9301` in a Kubernetes pod.
 - **Kubernetes elasticity probe**: [`deploy/helm/test/elasticity-probe.py`](deploy/helm/test/README.md) writes continuously while it deletes, kills and freezes storage pods, adds storage nodes, restarts the StatefulSet and scales gateways on kind, then reads every acknowledged sample back. See the [kind report](docs/evidence/2026-12-12-helm-elasticity-on-kind.md).
@@ -52,6 +58,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Docker Compose Local Evaluation Kit**: 3-node RF=2 cluster + Prometheus + Grafana under `deploy/docker-compose/`.
 
 ### Fixed
+
+- Group small catalog reads and writes into bounded windows without changing pack
+  checksums, commit order or disk format. Release active-series state by tablet
+  and rebuild only newly acquired primaries during a handoff.
 - **Range queries during storage joins**. A stale placement can cause a transient HTTP 503 during a tablet handoff. Rate queries now stop dispatching work against a rejected snapshot and refresh the route. If a primary has persisted the required samples and its writer is still committing them, the query can wait for that commit within its existing deadline. All reads still require complete coverage and valid read tickets.
 - **The release workflow could not publish**: It built the macOS archive on the `macos-14` runner image, which GitHub Actions no longer starts. The cancelled build skipped both publishing jobs, so a tag would have produced no release and no image. The archive now builds on `macos-15`.
 - **Release artifacts**: Linux archives are built on Debian 11 and need glibc 2.31 instead of 2.35, so they run on RHEL 9, Amazon Linux 2023 and Debian 11. The container image is published for `linux/arm64` as well as `linux/amd64`, built natively on each architecture, and tagged only with the release (`0.1.0`) and its minor line (`0.1`), not `latest`, because upgrades may not skip a minor release. Nothing is published unless every archive and image builds, the GitHub Release appears only after the image is tagged, and a tagged build fails when `hourwing --version` does not report the tag's version. Archives include `CHANGELOG.md`, the binaries in Linux archives drop their debug line tables, and the release notes come from the release's section of the changelog.

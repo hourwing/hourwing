@@ -270,7 +270,7 @@ impl CpTabletRecord {
 
 impl LeaderVolatileMemory {
     /// Storage nodes heard from within failure detection that have not announced a departure.
-    fn up_nodes(
+    pub(super) fn up_nodes(
         &self,
         catalog: &CpReplicatedCatalog,
         now: MonoInstant,
@@ -712,7 +712,7 @@ impl socket::SocketControlPlane {
         };
         if let Some(node) = finished {
             v.propose(CpRequest::FinishExpansion { node })?;
-            eprintln!("hourwing: online expansion to {node} storage nodes complete");
+            eprintln!("hourwing: placement for storage node {node} complete");
         }
         if !changes.is_empty() {
             eprintln!("hourwing: reconfiguring {summary}");

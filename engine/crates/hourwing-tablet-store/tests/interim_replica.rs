@@ -284,6 +284,8 @@ fn interim_secondary_copies_history_in_planned_slices_and_resumes_after_reopen()
         .unwrap();
     assert!(!target.tablet_coverage(TID).unwrap().is_fully_caught_up());
 
+    // The slot maxima are already current, but this allocator has no labels yet.
+    let stale = target.promotion_seed(TID).unwrap().build().unwrap();
     // Two slices of at most 20 rows each, then a restart, then the rest.
     assert!(copy_one_slice(&source, &mut target, epoch, 20));
     assert!(copy_one_slice(&source, &mut target, epoch, 20));
@@ -310,9 +312,29 @@ fn interim_secondary_copies_history_in_planned_slices_and_resumes_after_reopen()
     let parts_before = part_files(&fs, "/interim");
     drop(target);
     let fs = fs.crash_image().recover();
-    let target = open(&fs, "/interim", &clock);
+    let mut target = open(&fs, "/interim", &clock);
     assert_eq!(part_files(&fs, "/interim"), parts_before);
     assert_eq!(rows(&target, ReadWatermark::new(epoch, cut)).len(), 48);
+    target
+        .apply_prepared_role_changes(
+            &[RoleChange::Promote(TID, Epoch(3))],
+            BTreeMap::from([(TID, stale)]),
+        )
+        .unwrap()
+        .pop()
+        .unwrap()
+        .unwrap();
+    for id in 0..8 {
+        let labels = vec![
+            CanonicalLabel::new("__name__", "interim").unwrap(),
+            CanonicalLabel::new("id", id.to_string()).unwrap(),
+        ];
+        let (definition, is_new) = target
+            .allocate_series(TID, SCOPE, SlotId(1), labels, OriginSeq::ZERO)
+            .unwrap();
+        assert!(!is_new, "a stale preparation must not allocate a second ID");
+        assert_eq!(definition.series_id.local(), id + 1);
+    }
 }
 
 fn part_files(fs: &CrashFs, root: &str) -> Vec<String> {
@@ -389,8 +411,12 @@ fn clean_handoff_keeps_the_wal_until_checkpoint_and_replays_each_receipt() {
         let recovered = fs.crash_image().recover();
         let mut reopened = open(&recovered, "/handoff", &clock);
         check(&reopened);
+        let prepared = reopened.promotion_seed(TID).unwrap().build().unwrap();
         reopened
-            .apply_role_changes(&[RoleChange::Promote(TID, Epoch(3))])
+            .apply_prepared_role_changes(
+                &[RoleChange::Promote(TID, Epoch(3))],
+                BTreeMap::from([(TID, prepared)]),
+            )
             .unwrap()
             .pop()
             .unwrap()

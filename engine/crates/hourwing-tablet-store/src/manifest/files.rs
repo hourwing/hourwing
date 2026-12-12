@@ -2,6 +2,8 @@
 
 use super::super::*;
 use hourwing_faultfs::write_all_at;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 const MAGIC: &[u8; 8] = b"HWMCAT02";
 const HEADER_LEN: u64 = 53;
@@ -139,6 +141,39 @@ struct OpenPack<F> {
     id: PackId,
     file: F,
     end: u64,
+    written: u64,
+    pending: Vec<u8>,
+}
+
+// A depth-seven radix path has many small objects. Keep one bounded sequential
+// buffer for the open output. The durable publication order stays unchanged.
+const PACK_WINDOW: usize = 64 << 10;
+
+impl<F: File> OpenPack<F> {
+    fn flush(&mut self) -> Result<()> {
+        write_all_at(&self.file, &self.pending, self.written)
+            .map_err(|error| storage("write buffered catalog objects", error))?;
+        self.written += self.pending.len() as u64;
+        self.pending.clear();
+        Ok(())
+    }
+
+    fn append(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
+        if self.written.checked_add(self.pending.len() as u64) != Some(offset) {
+            return Err(corrupt("non-contiguous catalog write"));
+        }
+        if self.pending.len() + bytes.len() > PACK_WINDOW {
+            self.flush()?;
+        }
+        if bytes.len() >= PACK_WINDOW {
+            write_all_at(&self.file, bytes, offset)
+                .map_err(|error| storage("write large catalog object", error))?;
+            self.written += bytes.len() as u64;
+        } else {
+            self.pending.extend_from_slice(bytes);
+        }
+        Ok(())
+    }
 }
 
 pub(super) struct OutputFiles<'a, F: Fs> {
@@ -165,7 +200,11 @@ impl<'a, F: Fs> OutputFiles<'a, F> {
     }
 
     pub fn seal(&mut self) -> Result<()> {
-        if let Some(pack) = self.current.take() {
+        if let Some(mut pack) = self.current.take() {
+            pack.flush()?;
+            if pack.written != pack.end {
+                return Err(corrupt("incomplete catalog pack"));
+            }
             pack.file
                 .sync_all()
                 .map_err(|e| storage("sync catalog pack", e))?;
@@ -221,7 +260,13 @@ impl<'a, F: Fs> OutputFiles<'a, F> {
                 .open(&self.dir.join(id.filename()), Open::NEW)
                 .map_err(|e| storage("create catalog pack", e))?;
             self.packs.insert(id, PackState::default());
-            self.current = Some(OpenPack { id, file, end: 0 });
+            self.current = Some(OpenPack {
+                id,
+                file,
+                end: 0,
+                written: 0,
+                pending: Vec::with_capacity(PACK_WINDOW),
+            });
         }
         let pack = self
             .current
@@ -240,11 +285,9 @@ impl<'a, F: Fs> OutputFiles<'a, F> {
             offset: pack.end,
             len: HEADER_LEN,
         };
-        write_all_at(&pack.file, &header(reference, key), pack.end)
-            .map_err(|e| storage("write catalog header", e))?;
+        pack.append(pack.end, &header(reference, key))?;
         Ok(BlockWriter {
-            file: &pack.file,
-            pack_end: &mut pack.end,
+            pack,
             reference,
             zstd_level: self.zstd_level,
         })
@@ -252,8 +295,7 @@ impl<'a, F: Fs> OutputFiles<'a, F> {
 }
 
 pub(super) struct BlockWriter<'a, F> {
-    file: &'a F,
-    pack_end: &'a mut u64,
+    pack: &'a mut OpenPack<F>,
     reference: FileRef,
     zstd_level: i32,
 }
@@ -276,9 +318,8 @@ impl<F: File> BlockWriter<'_, F> {
         let end = body_at
             .checked_add(u64::from(length))
             .ok_or(corrupt("catalog file offset overflow"))?;
-        write_all_at(self.file, &length.to_le_bytes(), at)
-            .and_then(|()| write_all_at(self.file, &frame, body_at))
-            .map_err(|e| storage("write catalog frame", e))?;
+        self.pack.append(at, &length.to_le_bytes())?;
+        self.pack.append(body_at, &frame)?;
         self.reference.len = end - self.reference.offset;
         Ok(())
     }
@@ -287,44 +328,102 @@ impl<F: File> BlockWriter<'_, F> {
         if self.reference.len == HEADER_LEN {
             return Err(ContractError::InvalidArgument("empty catalog file"));
         }
-        *self.pack_end = self.reference.end()?;
+        self.pack.end = self.reference.end()?;
         Ok(self.reference)
     }
 }
 
-pub(super) struct BlockReader<F> {
+// Packs are immutable. A traversal owns its handles and drops them before
+// cleanup. It never caches successful validation, decoded objects or errors.
+const OPEN_PACK_LIMIT: usize = 8;
+
+struct ReadPack<F> {
     file: F,
+    len: u64,
+    window: RefCell<(u64, Vec<u8>)>,
+}
+
+impl<F: File> ReadPack<F> {
+    fn read(&self, output: &mut [u8], offset: u64) -> std::io::Result<()> {
+        let base = offset / PACK_WINDOW as u64 * PACK_WINDOW as u64;
+        let start = (offset - base) as usize;
+        let available = self.len.saturating_sub(base).min(PACK_WINDOW as u64) as usize;
+        if start + output.len() > available {
+            return read_exact_at(&self.file, output, offset);
+        }
+        let mut window = self.window.borrow_mut();
+        if window.0 != base || window.1.is_empty() {
+            let mut bytes = vec![0; available];
+            read_exact_at(&self.file, &mut bytes, base)?;
+            *window = (base, bytes);
+        }
+        output.copy_from_slice(&window.1[start..start + output.len()]);
+        Ok(())
+    }
+}
+
+pub(super) struct PackReaders<'a, F: Fs> {
+    fs: &'a F,
+    dir: &'a Path,
+    handles: Vec<(PackId, Rc<ReadPack<F::File>>)>,
+}
+
+impl<'a, F: Fs> PackReaders<'a, F> {
+    pub fn new(fs: &'a F, dir: &'a Path) -> Self {
+        Self {
+            fs,
+            dir,
+            handles: Vec::new(),
+        }
+    }
+
+    pub fn open(&mut self, reference: FileRef, key: FileKey) -> Result<BlockReader<F::File>> {
+        let id = reference.pack;
+        let pack = if let Some(index) = self.handles.iter().position(|(known, _)| *known == id) {
+            self.handles.remove(index).1
+        } else {
+            if self.handles.len() == OPEN_PACK_LIMIT {
+                self.handles.remove(0);
+            }
+            let file = self
+                .fs
+                .open(&self.dir.join(id.filename()), Open::READ)
+                .map_err(|error| storage("open referenced catalog file", error))?;
+            let len = file
+                .metadata()
+                .map_err(|error| storage("stat catalog pack", error))?
+                .len;
+            Rc::new(ReadPack {
+                file,
+                len,
+                window: RefCell::default(),
+            })
+        };
+        self.handles.push((id, pack.clone()));
+        BlockReader::from_pack(pack, reference, key)
+    }
+}
+
+pub(super) struct BlockReader<F> {
+    pack: Rc<ReadPack<F>>,
     end: u64,
     offset: u64,
 }
 
 impl<F: File> BlockReader<F> {
-    pub fn open<S: Fs<File = F>>(
-        fs: &S,
-        dir: &Path,
-        reference: FileRef,
-        key: FileKey,
-    ) -> Result<Self> {
-        let file = fs
-            .open(&dir.join(reference.pack.filename()), Open::READ)
-            .map_err(|e| storage("open referenced catalog file", e))?;
+    fn from_pack(pack: Rc<ReadPack<F>>, reference: FileRef, key: FileKey) -> Result<Self> {
         let end = reference.end()?;
-        if file
-            .metadata()
-            .map_err(|e| storage("stat catalog pack", e))?
-            .len
-            < end
-        {
+        if pack.len < end {
             return Err(corrupt("catalog object exceeds pack length"));
         }
         let mut actual = [0; HEADER_LEN as usize];
-        read_exact_at(&file, &mut actual, reference.offset)
+        pack.read(&mut actual, reference.offset)
             .map_err(|e| storage("read catalog header", e))?;
         if actual.as_slice() != header(reference, key).as_slice() {
             return Err(corrupt("catalog file header mismatch"));
         }
         Ok(Self {
-            file,
+            pack,
             end,
             offset: reference.offset + HEADER_LEN,
         })
@@ -338,7 +437,8 @@ impl<F: File> BlockReader<F> {
             return Err(corrupt("truncated catalog frame length"));
         }
         let mut len = [0; 4];
-        read_exact_at(&self.file, &mut len, self.offset)
+        self.pack
+            .read(&mut len, self.offset)
             .map_err(|e| storage("read catalog frame length", e))?;
         let len = u32::from_le_bytes(len) as usize;
         let body = self.offset + 4;
@@ -346,7 +446,8 @@ impl<F: File> BlockReader<F> {
             return Err(corrupt("catalog frame length mismatch"));
         }
         let mut raw_len = [0; 4];
-        read_exact_at(&self.file, &mut raw_len, body)
+        self.pack
+            .read(&mut raw_len, body)
             .map_err(|e| storage("read catalog raw length", e))?;
         let raw_len = u32::from_le_bytes(raw_len) as usize;
         // The writer emits one standard zstd frame. Its worst-case expansion is
@@ -355,7 +456,8 @@ impl<F: File> BlockReader<F> {
             return Err(corrupt("catalog frame raw length out of bounds"));
         }
         let mut frame = vec![0; len];
-        read_exact_at(&self.file, &mut frame, body)
+        self.pack
+            .read(&mut frame, body)
             .map_err(|e| storage("read catalog frame", e))?;
         let decoded = decompress_framed_block(&frame)?;
         if decoded.len() != raw_len {

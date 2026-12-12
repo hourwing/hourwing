@@ -2604,6 +2604,7 @@ impl ClusterRuntime {
                     if !moving && (refreshed || !product.rpc.has_joins()) {
                         return Err(error);
                     }
+                    let _retry = crate::latency::RETRY.timer();
                     self.control_plane.invalidate_routing_cache();
                     if !refreshed {
                         let _ = self
@@ -2641,6 +2642,7 @@ impl ClusterRuntime {
                 None => self.refresh_snapshot()?,
             };
             let mut metadata_updates = MetadataUpdates::default();
+            let decode_timer = crate::latency::DECODE.timer();
             let decoded = decode_and_route_write(
                 protocol,
                 decompressed_pb,
@@ -2650,6 +2652,7 @@ impl ClusterRuntime {
                 &snapshot,
                 Some(&mut |rec| metadata_updates.push(rec)),
             )?;
+            drop(decode_timer);
 
             if !charged {
                 // Ingress still meters request bytes and samples. Only the fenced storage
@@ -2865,7 +2868,9 @@ impl ClusterRuntime {
                     )
                 });
 
+        let gate_wait = crate::latency::WAL_GATE.timer();
         let _wal = primary_node.wal_gate.read();
+        drop(gate_wait);
         let prepared_write = {
             let mut pool = primary_node.pool.write();
             let mut cardinality_guard =
@@ -3053,7 +3058,9 @@ impl ClusterRuntime {
             } => {
                 // WAL frame encoding, write_all_at, and sync_data execute completely outside
                 // `primary_node.pool` and `product.cardinality.lock()`.
+                let flush_timer = crate::latency::PRIMARY_FLUSH.timer();
                 let flush_result = flush.flush_durable_for_replicate();
+                drop(flush_timer);
                 let mut pool = primary_node.pool.write();
                 let (outcome, payloads) =
                     pool.finish_prepared_write_batch(tentative_results, wal_sync_ops, flush_result);

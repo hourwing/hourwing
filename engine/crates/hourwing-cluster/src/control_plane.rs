@@ -26,6 +26,7 @@
 
 pub(crate) mod election;
 mod expansion;
+mod rebalance;
 pub use expansion::StorageExpansion;
 pub(crate) mod repair;
 pub(crate) mod socket;
@@ -617,6 +618,11 @@ pub enum CpRequest {
     FinishExpansion {
         node: u64,
     },
+    /// Reuse the existing copy / revoke / promote protocol without enrolling a new member.
+    BeginRebalance {
+        version: u64,
+        plan: StorageExpansion,
+    },
     /// Raises the cluster version by one (TLA+ `ProposeRaise`). `checked` names the storage
     /// nodes and Raft members whose builds the leader saw support `version`; the raise takes
     /// effect only if they include every current one. It is always an entry of its own.
@@ -646,6 +652,7 @@ impl std::fmt::Display for CpRequest {
             Self::Batch(_) => "Batch",
             Self::BeginExpansion { .. } => "BeginExpansion",
             Self::FinishExpansion { .. } => "FinishExpansion",
+            Self::BeginRebalance { .. } => "BeginRebalance",
             Self::RaiseClusterVersion { .. } => "RaiseClusterVersion",
         };
         f.write_str(name)
@@ -864,6 +871,7 @@ impl CpReplicatedCatalog {
         match req {
             CpRequest::BeginExpansion { version, plan } => self.start_expansion(version, plan),
             CpRequest::FinishExpansion { node } => self.finish_expansion(node),
+            CpRequest::BeginRebalance { version, plan } => self.start_rebalance(version, plan),
             CpRequest::Batch(_) => CpResponse::Rejected("nested batch".into()),
             CpRequest::RaiseClusterVersion { .. } => {
                 CpResponse::Rejected("a cluster version raise must be an entry of its own".into())

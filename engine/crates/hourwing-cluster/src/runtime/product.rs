@@ -907,6 +907,7 @@ impl ClusterRuntime {
             "maintenance": maintenance,
             "repair": product.repair.status(),
             "primary_write": product.writes.status(),
+            "latency": crate::latency::summary(),
             "metrics": {
                 "write_requests": m.write_requests,
                 "write_errors": m.write_errors,
@@ -1021,7 +1022,9 @@ impl ClusterRuntime {
             snap = self.refresh_snapshot()?;
         }
         let mut receipts = Vec::with_capacity(batch.len());
+        let gate_wait = crate::latency::WAL_GATE.timer();
         let _wal = node.wal_gate.read();
+        drop(gate_wait);
         let prepared = {
             let mut pool = node.pool.write();
             check_product_storage_health(&pool)?;
@@ -1069,7 +1072,9 @@ impl ClusterRuntime {
                 wal_sync_ops,
             } => {
                 // WAL encoding, write_all_at, and sync_data run completely outside `node.pool`.
+                let flush_timer = crate::latency::REPLICA_FLUSH.timer();
                 let flush_result = flush.flush_durable();
+                drop(flush_timer);
                 let mut pool = node.pool.write();
                 let outcome = pool.finish_prepared_replicate_batch(
                     tentative_results,

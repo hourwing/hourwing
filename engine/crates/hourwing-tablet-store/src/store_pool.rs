@@ -67,8 +67,8 @@ mod selected_read;
 pub use online::{OnlineMaintenance, OnlineMaintenanceStep, SharedPoolLock};
 pub use rate_read::{RateReadError, RateReadScan, RateReadView};
 pub use repair::{
-    decode_logical_slice, encode_logical_slice, rejoin_keep, CatalogChange, Enrollment, Rejoin,
-    RoleChange, SliceExport,
+    decode_logical_slice, encode_logical_slice, rejoin_keep, CatalogChange, Enrollment,
+    PreparedPromotion, PromotionSeed, Rejoin, RoleChange, SliceExport,
 };
 pub use selected_read::{InspectionRead, SelectedReadView};
 
@@ -2519,10 +2519,21 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
     pub fn visit_primary_series_since(
         &self,
         since_ms: i64,
+        visit: impl FnMut(TabletId, ScopeId, SeriesId, i64),
+    ) {
+        self.visit_selected_primary_series_since(since_ms, |_| true, visit);
+    }
+
+    /// A promotion only needs to rebuild accounting for the newly acquired tablets.
+    /// Filter before traversing their part indexes and WAL tails.
+    pub fn visit_selected_primary_series_since(
+        &self,
+        since_ms: i64,
+        mut include: impl FnMut(TabletId) -> bool,
         mut visit: impl FnMut(TabletId, ScopeId, SeriesId, i64),
     ) {
         for (&tablet, state) in &self.tablets {
-            if state.fence.role != TabletRole::Primary {
+            if state.fence.role != TabletRole::Primary || !include(tablet) {
                 continue;
             }
             for (&scope, bounds) in state
@@ -4174,7 +4185,7 @@ impl<F: Fs, C: Clock> TabletStorageEngine for PersistentTabletPool<F, C> {
             .get(&tablet_id)
             .ok_or(ContractError::UnknownTablet(tablet_id))?
             .clone();
-        let record = staged.stage_promotion(tablet_id, new_epoch)?;
+        let record = staged.stage_promotion(tablet_id, new_epoch, None)?;
         let new_committed = staged.fence.committed_seq;
         self.append_wal_or_poison(&[record])?;
         self.fences.sync_tablet(staged.scope_group, &staged.fence);
