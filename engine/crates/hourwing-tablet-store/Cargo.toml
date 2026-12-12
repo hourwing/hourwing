@@ -22,3 +22,4 @@ sha2 = "0.10.9"
 tempfile = { workspace = true }
 proptest = { workspace = true }
 rand = { workspace = true }
+serde_json = { workspace = true }

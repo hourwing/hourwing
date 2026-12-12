@@ -1,6 +1,6 @@
 {
   "schema": "hourwing-gates/1",
-  "as_of": "2026-12-12",
+  "as_of": "2026-12-13",
   "source": "docs/design-proposals/cluster-architecture-decisions.md section 15; keep this file and that table in sync",
   "threshold_status": {
     "confirmed": "stated in CLAUDE.md, the decision document or the RouteKey spec",
@@ -47,20 +47,20 @@
     {
       "id": "M1-G3",
       "title": "Node-level shared WAL with 16 and 32 tablets (D12)",
-      "status": "passed",
+      "status": "failed",
       "criteria": [
         {"id": "G3-1", "kind": "ratio", "threshold_status": "confirmed", "metric": "samples_per_sec / baseline", "min": 0.95},
         {"id": "G3-2", "kind": "ratio", "threshold_status": "confirmed", "metric": "latency_us.p99 / baseline", "max": 1.10},
         {"id": "G3-3", "kind": "difference", "threshold_status": "confirmed", "metric": "fsync_per_req - baseline", "max": "1 / requests_per_round"}
       ],
       "method": {
-        "tool": "engine/crates/hourwing-engine/examples/shared_wal_bench.rs",
+        "tool": "engine/crates/hourwing-tablet-store/examples/shared_wal_bench.rs",
         "judge": "python3 -B tools/g3_gate.py RECEIPT.json ...",
         "candidates": ["shared_wal_16_coalesced", "shared_wal_32_coalesced"],
-        "baseline": "1_wal_baseline",
-        "reference_baseline": "1_store_head_baseline",
+        "baseline": "1_tablet_baseline",
+        "reference": ["16_separate_wals", "32_separate_wals"],
         "concurrency": [1, 8],
-        "load": "256 requests per round, 2048 samples per request, 64 warmup requests, 3 measured rounds, median per receipt",
+        "load": "256 requests per round, 2048 samples per request over 16384 series, 64 warmup requests, 3 measured rounds, median per receipt; every round in a fresh directory and checked cold afterwards",
         "platform_of_record": "linux, 4 vCPU fixed build host",
         "aggregation": "median ratio across receipts"
       },
@@ -69,12 +69,13 @@
         {"platform": "linux", "host": "same receipts", "commit": "38a7e9f6ad24f014c752cdb0fa88ef20c27011a6", "baseline": "1_wal_baseline", "verdict": "fail", "failed_checks": ["c=8 shared_wal_16_coalesced p99 1.541", "c=8 shared_wal_32_coalesced fsync +0.004"]},
         {"platform": "macos", "host": "Apple M4 Pro, F_FULLFSYNC", "commit": "9f349a3ff15221e4621fb0d77c1c7afec6caf651", "baseline": "1_store_head_baseline", "verdict": "fail", "failed_checks": ["c=1 shared_wal_16_coalesced p99 1.157", "c=8 shared_wal_16_coalesced throughput 0.946"]},
         {"platform": "linux", "host": "fixed build host, 4 vCPU 2.0 GHz, 16 GiB, Ubuntu 24.04 kernel 6.8, ext4 on cloud disk, 3 runs", "commit": "045ccb8", "baseline": "1_wal_baseline", "verdict": "pass"},
-        {"platform": "linux", "host": "same receipts", "commit": "045ccb8", "baseline": "1_store_head_baseline", "verdict": "fail", "failed_checks": ["c=8 shared_wal_16_coalesced p99 1.127"]}
+        {"platform": "linux", "host": "same receipts", "commit": "045ccb8", "baseline": "1_store_head_baseline", "verdict": "fail", "failed_checks": ["c=8 shared_wal_16_coalesced p99 1.127"]},
+        {"platform": "linux", "engine": "product", "host": "fixed build host, 4 vCPU 2.0 GHz, 16 GiB, Ubuntu 24.04 kernel 6.8, ext4 on cloud disk, demonstration cluster running, 3 runs", "commit": "a02073d", "baseline": "1_tablet_baseline", "verdict": "fail", "passed_checks": 3, "failed_checks": ["c=1 shared_wal_16_coalesced throughput 0.912", "c=1 shared_wal_32_coalesced throughput 0.725", "c=1 shared_wal_32_coalesced p99 1.631", "c=8 shared_wal_16_coalesced throughput 0.821", "c=8 shared_wal_16_coalesced p99 1.427", "c=8 shared_wal_16_coalesced fsync +0.047", "c=8 shared_wal_32_coalesced throughput 0.547", "c=8 shared_wal_32_coalesced p99 2.316", "c=8 shared_wal_32_coalesced fsync +0.184"]}
       ],
-      "evidence": ["docs/evidence/2026-12-01-m1-g3-shared-wal-bench.md"],
+      "evidence": ["docs/evidence/2026-12-01-m1-g3-shared-wal-bench.md", "docs/evidence/2026-12-13-m1-g3-product-engine.md"],
       "verified_commit": "9f349a3ff15221e4621fb0d77c1c7afec6caf651",
       "verifier_session": "b61dc425-4c61-49d7-a61d-a471554228ef",
-      "notes": "2026-12-02 owner confirmed the thresholds and chose 1_wal_baseline as the gate baseline; 1_store_head_baseline is a reference only. The gate passes on the fixed Linux build host (12/12). GitHub runners (2 vCPU, noisy) miss c=8 p99 against the pure WAL baseline and are kept as a smoke check. verified_commit and verifier_session are the macOS independent check of the implementation. Physical disk re-run belongs to M1-G7. All results used the shared WAL of the legacy single-node engine (hourwing_engine, removed after 29416b9); the product engine has not been re-measured"
+      "notes": "2026-12-02 owner confirmed the thresholds and chose 1_wal_baseline as the gate baseline; 1_store_head_baseline is a reference only. The gate passes on the fixed Linux build host (12/12). GitHub runners (2 vCPU, noisy) miss c=8 p99 against the pure WAL baseline and are kept as a smoke check. verified_commit and verifier_session are the macOS independent check of the implementation. Physical disk re-run belongs to M1-G7. All results before 2026-12-13 used the shared WAL of the legacy single-node engine (hourwing_engine, removed after 29416b9) and its tool, judge and baselines. 2026-12-13: re-measured on the product engine (PersistentTabletPool three-phase write path) on the same host. The product engine has no WAL writer outside the pool, so the baseline is 1_tablet_baseline, the same pool path with one tablet, which is more lenient than 1_wal_baseline. It fails 9 of 12 checks: each additional sub-batch costs 11-15 us of CPU under the pool lock, and at c=8 a sync covers fewer requests. The shared WAL still beats one WAL per tablet by 4-17x in throughput"
     },
     {
       "id": "M1-G4",

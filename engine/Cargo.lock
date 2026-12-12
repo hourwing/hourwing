@@ -663,6 +663,7 @@ dependencies = [
  "proptest",
  "rand 0.8.8",
  "roaring",
+ "serde_json",
  "sha2",
  "tempfile",
  "xxhash-rust",
