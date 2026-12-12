@@ -15,6 +15,9 @@
 
 use serde::{Deserialize, Serialize};
 
+/// The release of this build, as `hourwing --version` prints it and `PRESENCE` reports it.
+pub const RELEASE: &str = env!("CARGO_PKG_VERSION");
+
 /// A contiguous range of versions, both ends included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionRange {
@@ -116,7 +119,7 @@ pub struct BuildReport {
 impl BuildReport {
     pub(crate) fn new(cluster_versions: VersionRange) -> Self {
         Self {
-            release: env!("CARGO_PKG_VERSION").to_owned(),
+            release: RELEASE.to_owned(),
             cluster_versions,
             peer_protocol: peer_protocol(),
         }

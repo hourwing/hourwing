@@ -85,6 +85,24 @@ fn write_series(nodes: &[Node], ids: std::ops::Range<u32>) {
     });
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn tablet_product_version_flag_names_the_release_and_the_versions_it_runs() {
+    let output = Command::new(env!("CARGO_BIN_EXE_hourwing"))
+        .arg("--version")
+        .env("HOURWING_TEST_VERSIONS", NEXT)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        format!(
+            "hourwing {} (peer protocol 1..=2, cluster versions 1..=2)\n",
+            hourwing_cluster::version::RELEASE
+        )
+    );
+}
+
 #[cfg(all(unix, debug_assertions))]
 #[test]
 fn tablet_product_rolling_upgrade_raises_the_cluster_version_after_the_last_node() {

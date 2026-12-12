@@ -6,12 +6,14 @@
 //! hourwing --tablet-cluster-dir DIR [--tablet-nodes N] [--tablet-count M]
 //! hourwing status [--url URL] [--json] [--bearer-token-file PATH]
 //! hourwing cert --out DIR [--nodes N]
+//! hourwing --version
 //! ```
 //!
 //! The first form runs one storage node of a cluster, the second a stateless query and write
 //! gateway, and the third a single-process development cluster whose nodes share one data
 //! directory. `cert` creates the cluster CA and the mutual TLS identities that nodes and gateways
-//! use for peer RPC. Common options: `--retention-period DUR`, `--self-monitoring`,
+//! use for peer RPC. `--version` prints the release with the peer protocol versions it speaks
+//! and the cluster versions it runs. Common options: `--retention-period DUR`, `--self-monitoring`,
 //! `--self-monitoring-interval DUR`, `--listen ADDR`, `--allow-anonymous`, `--threads N`,
 //! `--memory-percent N`, `--memory-budget-mib N`, `--label-cache-mib N`.
 //! Without strict authentication in the manifest, `--listen` must be a loopback address unless
@@ -35,6 +37,7 @@ fn usage() -> ! {
         "       hourwing status [--url http://127.0.0.1:9201] [--json] [--bearer-token-file PATH]"
     );
     eprintln!("       hourwing cert --out DIR [--nodes N]");
+    eprintln!("       hourwing --version");
     eprintln!("Server memory targets: [--memory-percent 1..90] [--memory-budget-mib N] [--label-cache-mib N]");
     std::process::exit(2);
 }
@@ -110,6 +113,15 @@ fn main() -> ExitCode {
                     "hourwing: --data-dir started the removed single-node engine; use --tablet-cluster-dir DIR for a single-process development cluster"
                 );
                 return ExitCode::from(2);
+            }
+            "-V" | "--version" if v.is_none() => {
+                println!(
+                    "hourwing {} (peer protocol {}, cluster versions {})",
+                    hourwing_cluster::version::RELEASE,
+                    hourwing_cluster::version::peer_protocol(),
+                    hourwing_cluster::version::cluster_versions()
+                );
+                return ExitCode::SUCCESS;
             }
             "-h" | "--help" => usage(),
             _ => {

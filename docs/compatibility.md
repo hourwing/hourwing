@@ -30,7 +30,7 @@ The control plane records a cluster version in its replicated log. It decides wh
 - After the raise, a release that cannot run the new version refuses to start on the cluster's disks, a node that cannot run it stops instead of applying the raise, and a node can join only with a release that runs it. A refused join changes nothing: the leader logs `node N has not announced a build that runs cluster version V`, and the node joins once it restarts on a release that runs it.
 - Persisted control-plane types refuse unknown fields, so a node never applies a command it only partly understands. A node that meets one stops with an error instead of diverging from the others.
 
-`hourwing status` and `GET /api/v1/status/cluster` show the cluster version (`raft.cluster_version`) and each node's release (`nodes[].build`).
+`hourwing status` and `GET /api/v1/status/cluster` show the cluster version (`raft.cluster_version`) and each node's release (`nodes[].build`). `hourwing --version` prints the same for a binary before you install it, for example `hourwing 0.1.0 (peer protocol 1, cluster versions 1)`.
 
 ## On-Disk Formats
 

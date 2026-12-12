@@ -61,6 +61,12 @@ hourwing status [--url http://127.0.0.1:9201] [--json] [--bearer-token-file /etc
 
 > **Note**: `hourwing status` connects over plain HTTP to the node's local listener and returns a non-zero exit code if the cluster reports unhealthy or fail-stop poisoned storage.
 
+```bash
+hourwing --version
+```
+
+Prints the release, the peer protocol versions it speaks and the cluster versions it runs, for example `hourwing 0.1.0 (peer protocol 1, cluster versions 1)`. Check a new binary this way before a [rolling upgrade](compatibility.md).
+
 ### Complete CLI Flag Reference
 
 | Flag | Values / Format | Default | Scope | Description |
