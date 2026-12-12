@@ -496,7 +496,7 @@ impl ProductNode {
             spawn_self_monitoring_if_enabled(self.runtime.clone(), listen.to_owned());
         let control = self.control.clone();
         let runtime = self.runtime.clone();
-        let result = serve_cluster_http_with_handoff(self.runtime.clone(), listen, || async move {
+        let serve = serve_cluster_http_with_handoff(self.runtime.clone(), listen, || async move {
             // Move this node's tablets first, while it still leads if it does, then leadership.
             let departure = runtime.depart(&control).await;
             eprintln!("hourwing: departure took {} ms", departure.as_millis());
@@ -504,8 +504,13 @@ impl ProductNode {
             if let Some(leader) = control.hand_off_leadership(LEADERSHIP_HANDOFF).await {
                 eprintln!("hourwing: handed Raft leadership to node {leader}");
             }
-        })
-        .await;
+        });
+        // A control plane at a cluster version beyond this build applies nothing more, so the
+        // process stops serving too, as after a crash, until a newer build starts on its disk.
+        let result = tokio::select! {
+            result = serve => result,
+            reason = self.control.incompatible() => Err(reason),
+        };
         if let Some(tx) = stop_self_mon {
             let _ = tx.send(());
         }

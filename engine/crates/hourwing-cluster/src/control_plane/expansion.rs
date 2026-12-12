@@ -8,6 +8,7 @@ use crate::product::{MAX_STORAGE_NODES, VOTERS};
 use std::net::SocketAddr;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StorageExpansion {
     pub node: u64,
     pub primaries: BTreeSet<u64>,
@@ -202,18 +203,22 @@ impl socket::SocketControlPlane {
         let node = BasicNode {
             addr: addr.to_string(),
         };
-        self.voter
-            .executor
-            .run_sync(async move {
-                tokio::time::timeout(
-                    Duration::from_secs(4),
-                    raft.add_learner(target, node, false),
-                )
-                .await
-            })
-            .map_err(|error| error.to_string())?
-            .map_err(|_| "learner membership timed out".to_string())?
-            .map_err(|error| error.to_string())?;
+        // A learner must run the cluster version in force: Raft cannot drop it once it is in
+        // the log, and a build that cannot apply the log stops.
+        self.voter.join_learner(NodeId(target), || {
+            self.voter
+                .executor
+                .run_sync(async move {
+                    tokio::time::timeout(
+                        Duration::from_secs(4),
+                        raft.add_learner(target, node, false),
+                    )
+                    .await
+                })
+                .map_err(|error| error.to_string())?
+                .map_err(|_| "learner membership timed out".to_string())?
+                .map_err(|error| error.to_string())
+        })?;
         Ok(())
     }
 

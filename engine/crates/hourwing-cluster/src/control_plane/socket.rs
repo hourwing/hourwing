@@ -3,6 +3,7 @@
 use super::*;
 use crate::peer_rpc::{self, PeerRpc};
 use crate::product::VOTERS;
+use crate::version::cluster_versions;
 use hourwing_faultfs::{write_all_at, File as _, Fs, Open, RealFs};
 use openraft::error::Fatal;
 use openraft::raft::{
@@ -51,8 +52,14 @@ pub(crate) fn publish(path: &Path, fs: &RealFs, bytes: &[u8]) -> io::Result<()> 
 }
 
 impl RaftDisk {
-    /// Opens the durable voter state at `path`. A voter that never enrolled starts empty.
-    fn open_store(path: PathBuf, enrolled: bool) -> Result<CpRaftStore, String> {
+    /// Opens the durable voter state at `path` for a build that runs `versions`. A voter that
+    /// never enrolled starts empty. State at a cluster version the build cannot run is refused
+    /// (TLA+ `Start`).
+    pub(super) fn open_store(
+        path: PathBuf,
+        enrolled: bool,
+        versions: VersionRange,
+    ) -> Result<CpRaftStore, String> {
         let disk = Arc::new(RaftDisk {
             fs: RealFs::default(),
             path,
@@ -64,8 +71,16 @@ impl RaftDisk {
                 disk.fs
                     .sync_dir(disk.path.parent().ok_or("missing Raft parent")?)
                     .map_err(|e| e.to_string())?;
-                serde_json::from_slice::<CpStoreInner>(&bytes)
-                    .map_err(|e| format!("load raft-state.json: {e}"))?
+                let version = super::upgrade::probe_cluster_version(&bytes)
+                    .map_err(|e| format!("load raft-state.json: {e}"))?;
+                if !versions.contains(version) {
+                    return Err(format!(
+                        "raft-state.json is at cluster version {version}, and this build runs cluster versions {versions}; start a build that runs cluster version {version}"
+                    ));
+                }
+                serde_json::from_slice::<CpStoreInner>(&bytes).map_err(|e| {
+                    format!("load raft-state.json, which may hold entries of a newer build: {e}")
+                })?
             }
             Err(err) if !enrolled && err.kind() == io::ErrorKind::NotFound => {
                 let state = CpStoreInner::default();
@@ -74,13 +89,13 @@ impl RaftDisk {
             }
             Err(e) => return Err(format!("open raft-state.json: {e}")),
         };
-        Ok(CpRaftStore {
-            committed_mutations_atomic: Arc::new(AtomicU64::new(
-                inner.catalog.committed_client_mutations,
-            )),
-            inner: Arc::new(RwLock::new(inner)),
-            disk: Some(disk),
-        })
+        let mut store = CpRaftStore::with_versions(versions);
+        store
+            .committed_mutations_atomic
+            .store(inner.catalog.committed_client_mutations, Ordering::SeqCst);
+        store.inner = Arc::new(RwLock::new(inner));
+        store.disk = Some(disk);
+        Ok(store)
     }
 
     pub(super) fn is_failed(&self) -> bool {
@@ -398,18 +413,47 @@ fn fetch_routing(
     clock: &dyn Clock,
 ) -> Result<FetchedRouting, ControlPlaneError> {
     let sent = clock.now();
-    let state = rpc
-        .call_with_timeout::<_, Result<RoutingState, ControlPlaneError>>(
-            target,
-            peer_rpc::ROUTING,
-            &(),
-            ROUTING_FETCH_TIMEOUT,
-        )
-        .map_err(rpc_error)??;
+    let reply = rpc
+        .call_bytes_with_timeout(target, peer_rpc::ROUTING, &(), ROUTING_FETCH_TIMEOUT)
+        .map_err(rpc_error)?;
+    let state = peer_rpc::decode_reply::<Result<RoutingState, ControlPlaneError>>(&reply)
+        .map_err(|error| newer_catalog(&reply).unwrap_or_else(|| rpc_error(error)))??;
+    // A catalog at a cluster version this build cannot run may route by rules it does not know,
+    // even when every field still parses.
+    if let Some(error) = unsupported_cluster_version(state.catalog.cluster_version) {
+        return Err(error);
+    }
     if state.catalog.expansion.is_some() {
         rpc.note_expansion();
     }
     Ok(FetchedRouting { sent, state })
+}
+
+/// The error for a routing reply whose catalog is at a cluster version this build cannot run
+/// and does not parse. Gateways do not take part in raising the cluster version, so one left on
+/// an older build refuses requests with this reason until it is upgraded.
+pub(super) fn newer_catalog(reply: &[u8]) -> Option<ControlPlaneError> {
+    use serde::de::IgnoredAny;
+    #[derive(Deserialize)]
+    struct Catalog {
+        cluster_version: u16,
+    }
+    #[derive(Deserialize)]
+    struct State {
+        catalog: Catalog,
+    }
+    let reply: Result<Result<State, IgnoredAny>, IgnoredAny> =
+        serde_json::from_slice(reply).ok()?;
+    unsupported_cluster_version(reply.ok()?.ok()?.catalog.cluster_version)
+}
+
+fn unsupported_cluster_version(version: u16) -> Option<ControlPlaneError> {
+    let runs = cluster_versions();
+    (!runs.contains(version)).then(|| {
+        ControlPlaneError::Internal(format!(
+            "the cluster runs cluster version {version}, and this build runs cluster versions {runs}; upgrade this process"
+        ))
+    })
 }
 
 impl RoutingState {
@@ -670,7 +714,7 @@ impl SocketControlPlane {
         route_key_shared_k: BTreeMap<String, u16>,
         dead_node_delay_ns: u64,
     ) -> Result<Arc<Self>, String> {
-        let store = RaftDisk::open_store(path, enrolled)?;
+        let store = RaftDisk::open_store(path, enrolled, cluster_versions())?;
         let lease_timing = LeaseTimingConfig::default();
         let config = Arc::new(
             Config {
@@ -718,6 +762,7 @@ impl SocketControlPlane {
                 executor,
                 contacts: reports,
                 presence: election::Presence::default(),
+                version_gate: Arc::default(),
             },
             rpc,
             dead_node_delay_ns,
@@ -806,7 +851,16 @@ impl SocketControlPlane {
                 }))
             }
             peer_rpc::APPEND => {
-                let req: AppendEntriesRequest<CpTypeConfig> = parse(body)?;
+                // A build reads every entry of the cluster versions it runs; entries it cannot
+                // read come from a newer format, so it stops instead of falling behind.
+                let req: AppendEntriesRequest<CpTypeConfig> = parse(body).map_err(|e| {
+                    self.voter
+                        .store
+                        .stop_incompatible(format!(
+                            "node {from} sent Raft entries this build cannot read ({e}); start a build that runs the cluster version in force"
+                        ))
+                        .to_string()
+                })?;
                 if req.vote.leader_id.node_id != from {
                     return Err("append sender mismatch".into());
                 }
@@ -869,14 +923,17 @@ impl SocketControlPlane {
     }
 
     /// Tells every voter that this storage node is alive. The leader also learns it from the
-    /// heartbeat; the others keep it for when one of them leads.
+    /// heartbeat; the others keep it for when one of them leads. Each announcement carries this
+    /// node's build.
     pub(crate) async fn announce_presence(&self) {
-        self.voter.record_presence(NodeId(self.rpc.id));
+        let build = self.voter.build_report();
+        self.voter.record_build(NodeId(self.rpc.id), build.clone());
+        let build = &build;
         let calls = VOTERS
             .iter()
             .filter(|&&id| id != self.rpc.id)
             .map(|&id| async move {
-                let Ok(frame) = self.rpc.encode_json(peer_rpc::PRESENCE, &()) else {
+                let Ok(frame) = self.rpc.encode_json(peer_rpc::PRESENCE, build) else {
                     return;
                 };
                 let _: io::Result<()> =
@@ -1009,7 +1066,11 @@ impl SocketControlPlane {
                     .map_err(|e| e.to_string())
             }
             peer_rpc::PRESENCE => {
-                self.voter.record_presence(NodeId(from));
+                // Liveness counts even when the build report cannot be read.
+                match parse::<crate::version::BuildReport>(body) {
+                    Ok(build) => self.voter.record_build(NodeId(from), build),
+                    Err(_) => self.voter.record_presence(NodeId(from)),
+                }
                 peer_rpc::reply(Ok(())).map_err(|e| e.to_string())
             }
             _ => Err("unknown control-plane RPC".into()),
@@ -1018,17 +1079,44 @@ impl SocketControlPlane {
 
     pub(crate) fn status(&self) -> serde_json::Value {
         let m = self.voter.raft_metrics();
+        let now = self.voter.clock.now();
+        let builds: BTreeMap<u64, serde_json::Value> = self
+            .voter
+            .presence
+            .builds()
+            .into_iter()
+            .map(|(node, (at, build))| {
+                let age = now.0.saturating_sub(at.0) as f64 / 1e9;
+                (
+                    node.0,
+                    serde_json::json!({"build": build, "age_seconds": age}),
+                )
+            })
+            .collect();
         let state = self.voter.store.inner.read();
         serde_json::json!({
             "leader": m.current_leader, "term": m.current_term, "applied": state.last_applied_log,
             "committed": state.committed, "vote": state.vote, "snapshot": state.current_snapshot.as_ref().map(|(m, _)| m),
             "snapshot_installs": state.snapshots_installed, "catalog_version": state.catalog.catalog_version,
+            "cluster_version": state.catalog.cluster_version, "build": self.voter.build_report(),
+            "builds": builds,
             "members": state.last_membership.membership().voter_ids().collect::<Vec<_>>(),
             "storage_nodes": state.catalog.storage_nodes.keys().collect::<Vec<_>>(),
             "expansion": state.catalog.expansion,
             "learners": state.last_membership.membership().non_write_voter_ids().collect::<Vec<_>>(),
             "routes": state.catalog.route_key_to_scope,
         })
+    }
+
+    /// Resolves with the reason once the control plane stopped at a cluster version beyond this
+    /// build; the process must then exit and be started with a newer build.
+    pub(crate) async fn incompatible(&self) -> String {
+        loop {
+            if let Some(reason) = self.voter.store.incompatibility() {
+                return reason;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 }
 
@@ -1360,8 +1448,12 @@ mod tests {
         {
             let dir = tempfile::tempdir()
                 .map_err(|e| StorageError::write(CpTypeConfig::err_from_error(&e)))?;
-            let store = RaftDisk::open_store(dir.path().join("raft-state.json"), false)
-                .map_err(|e| StorageError::write(CpTypeConfig::err_from_string(e)))?;
+            let store = RaftDisk::open_store(
+                dir.path().join("raft-state.json"),
+                false,
+                cluster_versions(),
+            )
+            .map_err(|e| StorageError::write(CpTypeConfig::err_from_string(e)))?;
             Ok((dir, store.clone(), store))
         }
     }
@@ -1375,7 +1467,7 @@ mod tests {
     fn readers_keep_the_last_durable_catalog_until_publication() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("raft-state.json");
-        let store = RaftDisk::open_store(path.clone(), false).unwrap();
+        let store = RaftDisk::open_store(path.clone(), false, cluster_versions()).unwrap();
         let initial = store.inner.read().catalog.catalog_version;
         store
             .update(|next| {
@@ -1396,7 +1488,7 @@ mod tests {
             })
             .is_err());
         assert_eq!(store.inner.read().catalog.catalog_version, initial + 1);
-        let reopened = RaftDisk::open_store(path, true).unwrap();
+        let reopened = RaftDisk::open_store(path, true, cluster_versions()).unwrap();
         assert_eq!(reopened.inner.read().catalog.catalog_version, initial + 1);
     }
 
@@ -1661,7 +1753,7 @@ mod tests {
             include_bytes!("testdata/openraft-0.9-raft-state.json"),
         )
         .unwrap();
-        let store = RaftDisk::open_store(path.clone(), true).unwrap();
+        let store = RaftDisk::open_store(path.clone(), true, cluster_versions()).unwrap();
         let (meta, bytes) = {
             let state = store.inner.read();
             assert_eq!(
@@ -1713,7 +1805,7 @@ mod tests {
         raft.shutdown().await.unwrap();
 
         // The rewritten image opens again, now without 0.9 snapshot IDs.
-        let reopened = RaftDisk::open_store(path, true).unwrap();
+        let reopened = RaftDisk::open_store(path, true, cluster_versions()).unwrap();
         let state = reopened.inner.read();
         assert_eq!(
             state.current_snapshot.as_ref().map(|(m, _)| m.last_log_id),

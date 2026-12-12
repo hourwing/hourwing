@@ -76,8 +76,12 @@ def peer_status(tls, node, port, timeout=2):
     context.load_cert_chain(tls / 'gateway' / 'cert.pem', tls / 'gateway' / 'key.pem')
     with socket.create_connection(('127.0.0.1', port), timeout=timeout) as raw:
         with context.wrap_socket(raw, server_hostname=f'node-{node}.hourwing') as conn:
-            # The HWPEER05 preface, then a REQUEST frame on stream 1: STATUS (11), JSON null.
-            conn.sendall(b'HWPEER05' + struct.pack('>IBIBI', 1, 1, 9, 11, 4) + b'null')
+            # The preface with peer protocol versions 1..=1, then a REQUEST frame on stream 1:
+            # STATUS (11), JSON null. The server answers with the version it picked.
+            conn.sendall(b'HWPEER\r\n' + struct.pack('>HH', 1, 1)
+                         + struct.pack('>IBIBI', 1, 1, 9, 11, 4) + b'null')
+            version, _, _ = struct.unpack('>HHH', read_exact(conn, 6))
+            require(version == 1, f'peer protocol version {version}')
             body, size = bytearray(), None
             while size is None or len(body) < size:
                 _, kind, length = struct.unpack('>IBI', read_exact(conn, 9))

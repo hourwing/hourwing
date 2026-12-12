@@ -131,9 +131,16 @@ impl Node {
         socket.set_read_timeout(Some(Duration::from_secs(2)))?;
         socket.set_write_timeout(Some(Duration::from_secs(2)))?;
         let mut stream = rustls::StreamOwned::new(conn, socket);
-        // The HWPEER05 preface, then on stream 1 a REQUEST frame: STATUS with a JSON null body.
-        stream.write_all(b"HWPEER05\0\0\0\x01\x01\0\0\0\x09\x0b\0\0\0\x04null")?;
+        // The preface and peer protocol versions 1..=1, then on stream 1 a REQUEST frame: STATUS
+        // with a JSON null body.
+        stream.write_all(b"HWPEER\r\n\0\x01\0\x01\0\0\0\x01\x01\0\0\0\x09\x0b\0\0\0\x04null")?;
         stream.flush()?;
+        // The server picks version 1 and states the versions it speaks.
+        let mut answer = [0; 6];
+        stream.read_exact(&mut answer)?;
+        if answer[..2] != [0, 1] {
+            return Err(std::io::Error::other(format!("version answer {answer:?}")));
+        }
         // A REPLY frame announces the body length; DATA frames carry any remaining bytes.
         let mut data = Vec::new();
         let mut total = None;
@@ -1886,3 +1893,6 @@ mod scale;
 
 #[path = "tablet_product/online.rs"]
 mod online;
+
+#[path = "tablet_product/upgrade.rs"]
+mod upgrade;

@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""Automated offline TLC model-checking suite for Hourwing M1-G2 (PacificATablet).
+"""Automated offline TLC model-checking suite for Hourwing M1-G2 (PacificATablet, ClusterVersion).
 
 Performs:
   0. Static protocol/ghost isolation audit (`verify_zero_audit_leakage`) ensuring
      that NO `auditVars` or `Audit*` helpers ever appear in Pure Protocol Helpers,
      action enabling guards, `IF` branch conditions, or non-audit state updates.
-  1. All 5 positive exhaustive BFS configurations (verifying Invariants 1-10,
-     deadlock freedom, full queue exhaustion, and non-zero action coverage
-     including `ClientRetryWriteHit > 0`).
-  2. All 10 negative anti-vacuity mutation configurations (verifying that disabling
+     The same holds for the ghost variables of `ClusterVersion.tla`
+     (`verify_cluster_version_ghosts`).
+  1. Every positive exhaustive BFS configuration of both specs (verifying their
+     invariants, deadlock freedom, full queue exhaustion, and non-zero action
+     coverage including `ClientRetryWriteHit > 0`).
+  2. Every negative anti-vacuity mutation configuration (verifying that disabling
      each protocol guard triggers its exact expected invariant counterexample).
+  3. Every reachability probe (verifying that the intended end state is reachable,
+     reported by TLC as a violation of the probe's negated invariant).
 
 All TLC metadata directories are isolated under /tmp/tlc-meta-* and cleaned up
 automatically so the repository working tree stays spotless.
@@ -35,6 +39,23 @@ from typing import Dict, List, Optional, Set
 SPEC_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SPEC_DIR.parents[1]
 SPEC_FILE = SPEC_DIR / "PacificATablet.tla"
+CLUSTER_VERSION_SPEC = SPEC_DIR / "ClusterVersion.tla"
+
+# Ghost variables of ClusterVersion.tla: written by actions, read only by invariants.
+CLUSTER_VERSION_GHOSTS: Set[str] = {"misread", "downgraded"}
+
+CLUSTER_VERSION_ACTIONS = [
+    "Report",
+    "Stop",
+    "NoticeDown",
+    "Swap",
+    "Start",
+    "Apply",
+    "InstallSnapshot",
+    "ProposeData",
+    "ProposeRaise",
+    "ProposeJoin",
+]
 
 AUDIT_IDENTIFIERS: Set[str] = {
     "auditVars",
@@ -108,6 +129,7 @@ class PositiveSuiteEntry:
     cfg_file: str
     description: str
     required_actions: List[str]
+    spec: Path = SPEC_FILE
 
 
 @dataclass(frozen=True)
@@ -117,6 +139,16 @@ class NegativeSuiteEntry:
     disabled_guard: str
     expected_invariant: str
     description: str
+    spec: Path = SPEC_FILE
+
+
+@dataclass(frozen=True)
+class ProbeSuiteEntry:
+    name: str
+    cfg_file: str
+    expected_invariant: str
+    description: str
+    spec: Path = SPEC_FILE
 
 
 POSITIVE_MODELS: List[PositiveSuiteEntry] = [
@@ -233,6 +265,24 @@ POSITIVE_MODELS: List[PositiveSuiteEntry] = [
             "PlannedHandoffAbort",
         ],
     ),
+    PositiveSuiteEntry(
+        name="ClusterVersion",
+        cfg_file="ClusterVersion.cfg",
+        description=(
+            "Rolling upgrade from build 1: reports from every member including a learner, "
+            "a raise checked against the members, joins checked against the applied cluster "
+            "version, and apply, snapshot and startup barriers"
+        ),
+        required_actions=CLUSTER_VERSION_ACTIONS,
+        spec=CLUSTER_VERSION_SPEC,
+    ),
+    PositiveSuiteEntry(
+        name="ClusterVersionDowngrade",
+        cfg_file="ClusterVersionDowngrade.cfg",
+        description="Every node on build 2 at cluster version 1, with rollbacks before and after a raise",
+        required_actions=CLUSTER_VERSION_ACTIONS,
+        spec=CLUSTER_VERSION_SPEC,
+    ),
 ]
 
 NEGATIVE_MODELS: List[NegativeSuiteEntry] = [
@@ -308,6 +358,87 @@ NEGATIVE_MODELS: List[NegativeSuiteEntry] = [
             "Election reports: counting the silence from the new leader's own last contact "
             "ignores a voter the old leader counted later"
         ),
+    ),
+    NegativeSuiteEntry(
+        name="MutV1_NoFormatGate",
+        cfg_file="MutV1_NoFormatGate.cfg",
+        disabled_guard="EnableFormatGate = FALSE",
+        expected_invariant="FormatGate",
+        description="Cluster version: writing the newest format of the build before the raise",
+        spec=CLUSTER_VERSION_SPEC,
+    ),
+    NegativeSuiteEntry(
+        name="MutV2_NoApplyBarrier",
+        cfg_file="MutV2_NoApplyBarrier.cfg",
+        disabled_guard="EnableApplyBarrier = FALSE",
+        expected_invariant="NoMisread",
+        description="Cluster version: applying past a raise beyond the build",
+        spec=CLUSTER_VERSION_SPEC,
+    ),
+    NegativeSuiteEntry(
+        name="MutV3_NoSnapshotCheck",
+        cfg_file="MutV3_NoSnapshotCheck.cfg",
+        disabled_guard="EnableSnapshotCheck = FALSE",
+        expected_invariant="NoMisread",
+        description="Cluster version: installing a snapshot the build cannot read",
+        spec=CLUSTER_VERSION_SPEC,
+    ),
+    NegativeSuiteEntry(
+        name="MutV4_NoStartupCheck",
+        cfg_file="MutV4_NoStartupCheck.cfg",
+        disabled_guard="EnableStartupCheck = FALSE",
+        expected_invariant="NoMisread",
+        description="Cluster version: starting a rolled-back build on a raised disk",
+        spec=CLUSTER_VERSION_SPEC,
+    ),
+    NegativeSuiteEntry(
+        name="MutV5_NoLearnerReports",
+        cfg_file="MutV5_NoLearnerReports.cfg",
+        disabled_guard="EnableLearnerReports = FALSE",
+        expected_invariant="RaiseCoversMembers",
+        description="Cluster version: a raise that ignores learners",
+        spec=CLUSTER_VERSION_SPEC,
+    ),
+    NegativeSuiteEntry(
+        name="MutV6_NoMembershipCheck",
+        cfg_file="MutV6_NoMembershipCheck.cfg",
+        disabled_guard="EnableMembershipCheck = FALSE",
+        expected_invariant="RaiseCoversMembers",
+        description="Cluster version: applying a raise checked before a learner joined",
+        spec=CLUSTER_VERSION_SPEC,
+    ),
+    NegativeSuiteEntry(
+        name="MutV7_NoJoinCheck",
+        cfg_file="MutV7_NoJoinCheck.cfg",
+        disabled_guard="EnableJoinCheck = FALSE",
+        expected_invariant="RaiseCoversMembers",
+        description="Cluster version: a node of the previous build joining after the raise",
+        spec=CLUSTER_VERSION_SPEC,
+    ),
+    NegativeSuiteEntry(
+        name="MutV8_NoJoinOrder",
+        cfg_file="MutV8_NoJoinOrder.cfg",
+        disabled_guard="EnableJoinOrder = FALSE",
+        expected_invariant="RaiseCoversMembers",
+        description="Cluster version: a join checked by a proposer that has not applied a raise",
+        spec=CLUSTER_VERSION_SPEC,
+    ),
+]
+
+PROBES: List[ProbeSuiteEntry] = [
+    ProbeSuiteEntry(
+        name="ProbeV1_CompleteUpgrade",
+        cfg_file="ProbeV1_CompleteUpgrade.cfg",
+        expected_invariant="ProbeNoCompleteUpgrade",
+        description="A learner joins, every node upgrades, the version is raised and new commands apply",
+        spec=CLUSTER_VERSION_SPEC,
+    ),
+    ProbeSuiteEntry(
+        name="ProbeV2_Rollback",
+        cfg_file="ProbeV2_Rollback.cfg",
+        expected_invariant="ProbeNoRollback",
+        description="A node rolls back before the raise and applies the log again",
+        spec=CLUSTER_VERSION_SPEC,
     ),
 ]
 
@@ -467,6 +598,48 @@ def verify_zero_audit_leakage(spec_path: Path) -> None:
                 )
 
 
+def strip_ghost_updates(src: str) -> str:
+    """Remove `ghost' = [...]` and `ghost = [...]` updates, matching nested brackets."""
+    out = []
+    i = 0
+    pattern = re.compile(r"\b(?:" + "|".join(sorted(CLUSTER_VERSION_GHOSTS)) + r")'?\s*=\s*\[")
+    while True:
+        m = pattern.search(src, i)
+        if not m:
+            out.append(src[i:])
+            return "".join(out)
+        out.append(src[i : m.start()])
+        depth = 0
+        j = m.end() - 1
+        while j < len(src):
+            if src[j] == "[":
+                depth += 1
+            elif src[j] == "]":
+                depth -= 1
+                if depth == 0:
+                    break
+            j += 1
+        if depth != 0:
+            raise AssertionError("Unbalanced ghost update in ClusterVersion.tla")
+        out.append("GHOST_UPDATE")
+        i = j + 1
+
+
+def verify_cluster_version_ghosts(spec_path: Path) -> None:
+    """Verify that ClusterVersion's ghost variables are only written by actions."""
+    raw = strip_tla_comments(spec_path.read_text(encoding="utf-8"))
+    start = raw.find("Init ==")
+    end = raw.find("NoMisread ==")
+    if start < 0 or end < 0 or end <= start:
+        raise AssertionError("Missing Init / invariant markers in ClusterVersion.tla!")
+    actions = strip_ghost_updates(raw[start:end])
+    actions = re.sub(r"UNCHANGED\s*<<.*?>>", "UNCHANGED_OK", actions, flags=re.DOTALL)
+    actions = re.sub(r"UNCHANGED\s+vars\b", "UNCHANGED_OK", actions)
+    leaked = sorted(set(IDENT_TOKEN_RE.findall(actions)) & CLUSTER_VERSION_GHOSTS)
+    if leaked:
+        raise AssertionError(f"Ghost variables leaked into ClusterVersion actions: {leaked}")
+
+
 def resolve_java_bin() -> str:
     env_java = os.environ.get("JAVA_BIN")
     if env_java:
@@ -516,6 +689,7 @@ def run_single_tlc(
     jar_path: str,
     cfg_path: Path,
     with_coverage: bool,
+    spec: Path = SPEC_FILE,
 ) -> tuple[int, str, float]:
     with tempfile.TemporaryDirectory(
         prefix=f"tlc-meta-{cfg_path.stem}-", dir="/tmp"
@@ -536,7 +710,7 @@ def run_single_tlc(
         ]
         if with_coverage:
             cmd.extend(["-coverage", "1"])
-        cmd.extend(["-config", str(cfg_path), str(SPEC_FILE)])
+        cmd.extend(["-config", str(cfg_path), str(spec)])
 
         t0 = time.monotonic()
         proc = subprocess.run(
@@ -645,10 +819,11 @@ def main() -> int:
 
     print(f"[M1-G2 TLC] Java binary : {java_bin}")
     print(f"[M1-G2 TLC] TLC jar     : {jar_path}")
-    print(f"[M1-G2 TLC] Spec module : {SPEC_FILE}")
+    print(f"[M1-G2 TLC] Spec modules: {SPEC_FILE}, {CLUSTER_VERSION_SPEC}")
     verify_zero_audit_leakage(SPEC_FILE)
+    verify_cluster_version_ghosts(CLUSTER_VERSION_SPEC)
     print(
-        "[M1-G2 TLC] Static check: PASS (zero auditVars/authLog/ackedBySeq leakage in protocol guards)"
+        "[M1-G2 TLC] Static check: PASS (zero auditVars/authLog/ackedBySeq and ClusterVersion ghost leakage in protocol guards)"
     )
     verify_ledger_lookup_antivacuity(java_bin, jar_path)
     print(
@@ -657,7 +832,8 @@ def main() -> int:
     print("=" * 78)
 
     results: List[ModelRunResult] = []
-    suite_action_totals: Dict[str, int] = {a: 0 for a in ALL_SPEC_ACTIONS}
+    all_actions = ALL_SPEC_ACTIONS + CLUSTER_VERSION_ACTIONS
+    suite_action_totals: Dict[str, int] = {a: 0 for a in all_actions}
     suite_start = time.monotonic()
 
     # 1. Execute all positive exhaustive BFS configurations
@@ -665,7 +841,7 @@ def main() -> int:
         cfg_path = SPEC_DIR / entry.cfg_file
         print(f"[POSITIVE] Running {entry.name} ({entry.cfg_file}) ...", flush=True)
         rc, out, wall_sec = run_single_tlc(
-            java_bin, jar_path, cfg_path, with_coverage=True
+            java_bin, jar_path, cfg_path, with_coverage=True, spec=entry.spec
         )
         generated, distinct, queue_left, depth, tlc_time = parse_common_metrics(out)
         act_totals = parse_action_totals(out)
@@ -698,7 +874,7 @@ def main() -> int:
                 f"Positive config {entry.name} had zero trigger count for required actions: {missing_req}"
             )
 
-        for a in ALL_SPEC_ACTIONS:
+        for a in all_actions:
             suite_action_totals[a] += act_totals.get(a, 0)
 
         res = ModelRunResult(
@@ -740,7 +916,7 @@ def main() -> int:
             flush=True,
         )
         rc, out, wall_sec = run_single_tlc(
-            java_bin, jar_path, cfg_path, with_coverage=False
+            java_bin, jar_path, cfg_path, with_coverage=False, spec=mut.spec
         )
         generated, distinct, queue_left, depth, tlc_time = parse_common_metrics(out)
         inv_m = INV_VIOLATED_RE.search(out)
@@ -781,7 +957,46 @@ def main() -> int:
             f"generated={generated:,} | distinct={distinct:,} | time={wall_sec:.2f}s"
         )
 
-    # 3. Verify specs/tla cleanliness (no leftover states/, *.dot, *_TTrace_*, MC_out*)
+    print("-" * 78)
+
+    # 3. Execute all reachability probes: each must reach its intended end state.
+    for probe in PROBES:
+        cfg_path = SPEC_DIR / probe.cfg_file
+        print(f"[PROBE] Running {probe.name} -> expecting {probe.expected_invariant} ...", flush=True)
+        rc, out, wall_sec = run_single_tlc(
+            java_bin, jar_path, cfg_path, with_coverage=False, spec=probe.spec
+        )
+        generated, distinct, queue_left, depth, tlc_time = parse_common_metrics(out)
+        inv_m = INV_VIOLATED_RE.search(out)
+        violated = inv_m.group(1) if inv_m else None
+        trace_states = [int(m.group(1)) for m in STATE_TRACE_RE.finditer(out)]
+        trace_len = max(trace_states) if trace_states else None
+        if rc == 0 or violated != probe.expected_invariant:
+            print(out[-3000:], file=sys.stderr)
+            raise AssertionError(
+                f"Probe {probe.name} did not reach its end state (violated={violated})!"
+            )
+        results.append(
+            ModelRunResult(
+                name=probe.name,
+                kind="reachability_probe",
+                cfg_file=probe.cfg_file,
+                exit_code=rc,
+                passed=True,
+                states_generated=generated,
+                distinct_states=distinct,
+                states_left_on_queue=queue_left,
+                search_depth=depth,
+                wall_time_sec=round(wall_sec, 2),
+                tlc_reported_time=tlc_time,
+                violated_invariant=violated,
+                expected_invariant=probe.expected_invariant,
+                trace_length=trace_len,
+            )
+        )
+        print(f"  -> REACHED in {trace_len} states | distinct={distinct:,} | time={wall_sec:.2f}s")
+
+    # 4. Verify specs/tla cleanliness (no leftover states/, *.dot, *_TTrace_*, MC_out*)
     leftover = [
         p.name
         for p in SPEC_DIR.iterdir()
@@ -798,7 +1013,10 @@ def main() -> int:
     total_wall = round(time.monotonic() - suite_start, 2)
     summary = {
         "gate": "M1-G2",
-        "spec_module": str(SPEC_FILE.relative_to(REPO_ROOT)),
+        "spec_modules": [
+            str(SPEC_FILE.relative_to(REPO_ROOT)),
+            str(CLUSTER_VERSION_SPEC.relative_to(REPO_ROOT)),
+        ],
         "java_bin": java_bin,
         "tla2tools_jar": str(Path(jar_path).relative_to(REPO_ROOT))
         if Path(jar_path).is_relative_to(REPO_ROOT)
@@ -818,6 +1036,7 @@ def main() -> int:
             "suite_action_totals": suite_action_totals,
         },
         "negative_mutations_caught": len(NEGATIVE_MODELS),
+        "reachability_probes_reached": len(PROBES),
         "models": [asdict(r) for r in results],
     }
 
@@ -832,7 +1051,8 @@ def main() -> int:
     print("=" * 78)
     print(
         f"[M1-G2 TLC] ALL {len(POSITIVE_MODELS)} POSITIVE EXHAUSTIVE BFS MODELS & "
-        f"{len(NEGATIVE_MODELS)} NEGATIVE MUTATIONS PASSED in {total_wall:.2f}s."
+        f"{len(NEGATIVE_MODELS)} NEGATIVE MUTATIONS PASSED, {len(PROBES)} PROBES REACHED "
+        f"in {total_wall:.2f}s."
     )
     return 0
 

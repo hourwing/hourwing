@@ -36,6 +36,7 @@ pub mod memory;
 pub mod runtime;
 pub mod sim_harness;
 pub mod types;
+pub mod version;
 
 mod metric_catalog;
 mod peer_rpc;

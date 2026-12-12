@@ -25,7 +25,12 @@ This directory contains the TLA+ formal protocol specification, bounded exhausti
 | `Mut8_NoReturnCatchUpCheck.cfg` | Negative mutation 8: sets `EnableReturnCatchUpCheck = FALSE` (returning a donor as a full secondary before it holds the entries committed while it was away) → must trigger `Inv2_DualDiskDurabilityZeroLoss`. |
 | `Mut9_NoPlannedRevokeAck.cfg` | Negative mutation 9: sets `EnablePlannedRevokeAck = FALSE` (promoting the secondary without the primary's revocation acknowledgement) → must trigger `Inv10_LeaseMutualExclusion`. |
 | `Mut10_NoElectionReports.cfg` | Negative mutation 10: sets `EnableElectionReports = FALSE` (the new leader counts its silence from its own last contact and ignores its voters' reports) → must trigger `Inv10_LeaseMutualExclusion`. |
-| `run_tlc.py` | Offline one-command runner: runs static audit-variable zero-leakage analysis (`verify_zero_audit_leakage`) and `LedgerLookup := 0` anti-vacuity verification, then executes all 5 positive exhaustive BFS configs and 10 negative mutation configs sequentially (`-workers 1`), verifying 0 deadlocks, full action coverage (`ClientRetryWriteHit > 0`), and clean temp cleanup. Supports `--json-out`. |
+| `ClusterVersion.tla` | Rolling upgrades ([design](../../docs/design-proposals/rolling-upgrades.md)): the replicated log carries the cluster version; nodes stop, change builds (upgrade or roll back), restart, report their builds and apply entries or snapshots, and any running member proposes from the state it applied. Invariants `NoMisread` (no node reads an entry, snapshot or disk its build cannot read), `FormatGate` (nothing is written newer than the version in force) and `RaiseCoversMembers` (a raise never leaves a member behind that kept or upgraded its build). Ghost variables `misread` and `downgraded` are write-only. |
+| `ClusterVersion.cfg` | Positive config 6: an upgrade from build 1 with two genesis voters and a node that may join as a learner, three stops and three build changes. |
+| `ClusterVersionDowngrade.cfg` | Positive config 7: every node on build 2 at cluster version 1, with rollbacks to build 1 before and after the raise. |
+| `MutV1_NoFormatGate.cfg` … `MutV8_NoJoinOrder.cfg` | Cluster-version mutations: writing the build's newest format (`FormatGate`), applying past a raise beyond the build, installing an unreadable snapshot, starting on an unreadable disk (`NoMisread`), a raise that ignores learners, a raise applied after a learner joined, a join of an old build after the raise, and a join checked by a proposer that has not applied a raise (`RaiseCoversMembers`). |
+| `ProbeV1_CompleteUpgrade.cfg`, `ProbeV2_Rollback.cfg` | Reachability probes: a complete upgrade (learner joined, every node on build 2, version raised, a new-format entry applied everywhere) and a rollback before the raise. |
+| `run_tlc.py` | Offline one-command runner: runs static audit-variable zero-leakage analysis (`verify_zero_audit_leakage`, `verify_cluster_version_ghosts`) and `LedgerLookup := 0` anti-vacuity verification, then executes all 7 positive exhaustive BFS configs, 18 negative mutation configs and 2 reachability probes sequentially (`-workers 1`), verifying 0 deadlocks, full action coverage (`ClientRetryWriteHit > 0`), and clean temp cleanup. Supports `--json-out`. |
 | `check_retained_witness.py` | Targeted retained-donor re-enrollment and multi-generation same-label witness/mutation verification suite (85 cases + `--same-label` subset). |
 
 ---
@@ -69,8 +74,10 @@ Verified with `-XX:+UseParallelGC -Xmx2g -workers 1 -coverage 1` (all 10 invaria
 
 - **Baseline 3-config suite (`PacificACpLeaseRead`, `PacificADataPlaneIdem`, `PacificAMigrationRepair`)**: **11,723,784** generated states, **963,628** distinct states, max depth **23**, **1,437,449** `ClientRetryWriteHit` transitions, **0 errors / 0 deadlocks**.
 - **Full official 5-config suite (adding `PacificAMultiGeneration.cfg` and `PacificAInterimReplica.cfg`)**: **23,923,193** generated and **1,981,726** distinct states across all 5 exhaustive positive configs (`PacificACpLeaseRead`: **7,121,827** generated, **580,702** distinct, depth **22**, 334 s; `PacificAInterimReplica`: **10,562,615** generated, **852,584** distinct, depth **25**, 424 s), **42/42** audited actions non-zero, **10/10** negative mutations caught cleanly, in **1,028 s** on an Apple silicon laptop (Temurin 17, `tla2tools.jar` SHA-256 `71c10e61…`, `-workers 1`). Election reports grew `PacificACpLeaseRead`, the only config with a leader election, from 168,460 to 580,702 distinct states, because the model now tracks each voter's last contact and lets any majority refresh the check-quorum lease; the distinct counts of the other four configs are unchanged.
+- **Full suite with the cluster-version model (7 configs)**: **35,907,372** generated and **3,375,144** distinct states across all 7 exhaustive positive configs (`ClusterVersion`: 7,150,388 generated, 796,529 distinct, depth 22, 70 s; `ClusterVersionDowngrade`: 4,833,791 generated, 596,889 distinct, depth 21, 56 s; the five `PacificATablet` configs unchanged), **52/52** audited actions non-zero, **18/18** mutations caught and **2/2** probes reached, in **1,255 s** on the same laptop.
 - **Election-report reachability**: a separate probe within the `PacificACpLeaseRead` bounds reaches an epoch change in the step right after an election, at the same clock reading (a 6-state trace), when every voter's last contact is already a full `ContactHorizon` old; a silence counted from the election would have delayed it by `ContactHorizon`.
 - **Interim-replica reachability**: separate probes reach the intended end states within the `PacificAInterimReplica` bounds: a committed write, a planned replacement, the donor's catch-up and its return as a full secondary with the interim replica reclaimed (8 steps); the donor returning with a write it missed (8 steps); and a complete planned handoff (revoke, promote, reinstall the old primary as secondary, 4 steps).
+- **Cluster-version reachability**: `ProbeV1_CompleteUpgrade` reaches a complete rolling upgrade in a 20-state trace and `ProbeV2_Rollback` a rollback before the raise in a 7-state trace, both within the `ClusterVersion.cfg` bounds.
 
 | Mutation Config | Disabled Safety Guard | Caught Invariant | Trace Steps | Distinct States | Elapsed |
 | --- | --- | --- | ---: | ---: | ---: |
@@ -84,6 +91,14 @@ Verified with `-XX:+UseParallelGC -Xmx2g -workers 1 -coverage 1` (all 10 invaria
 | `Mut8_NoReturnCatchUpCheck.cfg` | `EnableReturnCatchUpCheck = FALSE` | `Inv2_DualDiskDurabilityZeroLoss` | 9 | 10,357 | 2.75 s |
 | `Mut9_NoPlannedRevokeAck.cfg` | `EnablePlannedRevokeAck = FALSE` | `Inv10_LeaseMutualExclusion` | 2 | 8 | 0.43 s |
 | `Mut10_NoElectionReports.cfg` | `EnableElectionReports = FALSE` | `Inv10_LeaseMutualExclusion` | 8 | 7,767 | 1.66 s |
+| `MutV1_NoFormatGate.cfg` | `EnableFormatGate = FALSE` | `FormatGate` | 2 | 4 | 0.39 s |
+| `MutV2_NoApplyBarrier.cfg` | `EnableApplyBarrier = FALSE` | `NoMisread` | 10 | 20,827 | 1.10 s |
+| `MutV3_NoSnapshotCheck.cfg` | `EnableSnapshotCheck = FALSE` | `NoMisread` | 8 | 3,546 | 0.64 s |
+| `MutV4_NoStartupCheck.cfg` | `EnableStartupCheck = FALSE` | `NoMisread` | 8 | 4,698 | 0.59 s |
+| `MutV5_NoLearnerReports.cfg` | `EnableLearnerReports = FALSE` | `RaiseCoversMembers` | 12 | 108,980 | 3.65 s |
+| `MutV6_NoMembershipCheck.cfg` | `EnableMembershipCheck = FALSE` | `RaiseCoversMembers` | 12 | 108,980 | 3.75 s |
+| `MutV7_NoJoinCheck.cfg` | `EnableJoinCheck = FALSE` | `RaiseCoversMembers` | 12 | 184,561 | 6.41 s |
+| `MutV8_NoJoinOrder.cfg` | `EnableJoinOrder = FALSE` | `RaiseCoversMembers` | 12 | 130,149 | 4.69 s |
 
 ---
 
@@ -118,6 +133,8 @@ TLC exhaustively checks all reachable states strictly within the finite constant
 | `PacificADataPlaneIdem` | 2 | 2 | 3 | 2 | 1 | 0 | 1 | 1 | 0 | 0 | 1 |
 | `PacificAMigrationRepair` | 2 | 1 | 2 | 3 | 1 | 0 | 1 | 2 | 1 | 0 | 2 |
 | `PacificAInterimReplica` | 1 | 1 | 2 | 4 | 2 | 0 | 1 | 0 | 0 | 2 | 2 |
+
+`ClusterVersion.tla` uses its own constants: three nodes (two genesis voters, one possible learner), builds 1 and 2 (build `b` runs cluster versions `b - 1` and `b`), a log of at most 3 entries, and at most 3 stops and 3 build changes (`ClusterVersion.cfg`) or 2 and 2 starting from build 2 (`ClusterVersionDowngrade.cfg`).
 
 What bounded TLA+ checking **does not** prove by itself:
 - Unbounded safety for arbitrary node counts, unbounded sequence lengths, or arbitrary consecutive failures beyond the modeled constants.

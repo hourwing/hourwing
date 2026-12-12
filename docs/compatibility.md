@@ -1,0 +1,63 @@
+# Compatibility and Upgrade Policy
+
+This page states what one Hourwing release promises about the next and the previous one. It applies from `v0.1.0`. The mechanism behind it is described in the [rolling upgrade design](design-proposals/rolling-upgrades.md).
+
+**In short**: upgrade one node at a time to the next minor release while the cluster keeps serving. Until the last storage node runs the new release you can go back the same way. After that the cluster switches on the new release's formats, and going back means restoring a backup.
+
+## Releases
+
+Hourwing follows [Semantic Versioning](https://semver.org/). Before `1.0`, a minor release (`0.y.0`) may contain breaking changes, and a patch release (`0.y.z`) contains fixes only. Breaking changes are listed under **Breaking** in the [changelog](../CHANGELOG.md).
+
+| Upgrade path | Supported |
+| --- | --- |
+| Patch to patch within a minor release | Rolling upgrade, rollback at any time |
+| One minor release to the next (`0.y` to `0.y+1`) | Rolling upgrade, rollback until the cluster version is raised |
+| Skipping a minor release | Not supported: upgrade through each release in turn |
+| Builds before `v0.1.0` | Not supported: they use the fixed `HWPEER05` handshake and older disk formats |
+
+## Peer Protocol (Node to Node, Gateway to Node)
+
+Each peer connection negotiates its protocol version: the client offers the range of versions it speaks and the server picks the newest one both speak. Every release speaks the protocol of the previous minor release, so storage nodes and gateways of two neighbouring releases talk to each other during an upgrade. A pair that shares no version refuses the connection with an error that names both ranges.
+
+The peer protocol is internal. Only Hourwing processes may use it, and its frames may change between releases within these rules.
+
+## Cluster Version (Raft Commands and Disk Formats)
+
+The control plane records a cluster version in its replicated log. It decides which Raft commands and which on-disk formats any node may write.
+
+- A release runs the cluster version of the previous minor release and its own. Until the version is raised, every node writes only what the previous release reads.
+- The control-plane leader raises the cluster version once every storage node, including nodes that joined as Raft learners, has announced within the last 8 seconds a release that runs the new version. A stopped node holds the raise back.
+- After the raise, a release that cannot run the new version refuses to start on the cluster's disks, a node that cannot run it stops instead of applying the raise, and a node can join only with a release that runs it. A refused join changes nothing: the leader logs `node N has not announced a build that runs cluster version V`, and the node joins once it restarts on a release that runs it.
+- Persisted control-plane types refuse unknown fields, so a node never applies a command it only partly understands. A node that meets one stops with an error instead of diverging from the others.
+
+`hourwing status` and `GET /api/v1/status/cluster` show the cluster version (`raft.cluster_version`) and each node's release (`nodes[].build`).
+
+## On-Disk Formats
+
+| Data | Format | Promise |
+| --- | --- | --- |
+| Control-plane state (`raft-state.json`) | JSON image of the Raft log, vote, snapshot and catalog | Read by the next minor release; written in the previous release's format until the cluster version is raised |
+| Tablet storage (WAL segments, L0 and L1 parts, manifests, coverage) | Binary files with a magic number and format version each | Read by the next minor release; a new format is written only after the cluster version that introduces it is raised |
+| Node identity (`tablet-identity.json`) | JSON | Read by every release of the same major version |
+
+A release refuses data it cannot read with an error that names the format and the version it found. It never rewrites data in an older format.
+
+## HTTP API
+
+| Endpoints | Stability |
+| --- | --- |
+| Prometheus-compatible: `/api/v1/write`, `/api/v1/push`, `/api/v1/query`, `/api/v1/query_range`, `/api/v1/series`, `/api/v1/labels`, `/api/v1/label/<name>/values`, `/api/v1/metadata`, `/api/v1/read`, `/api/v1/export`, `/api/v1/status/tsdb` | Follow the Prometheus HTTP API and Remote Write specifications. A change of behaviour is a breaking change and comes only in a minor release, after one release with a deprecation warning in the changelog |
+| Health and telemetry: `/-/healthy`, `/-/ready`, `/metrics` | Status codes are stable. Metrics may be added in any release; a metric is renamed or removed only in a minor release |
+| Operator: `/api/v1/status/cluster`, `/api/v1/series/count`, `/api/v1/notifications` | Fields may be added in any release; a field is renamed or removed only in a minor release |
+| Internal: `/internal/*` | No promise; for tests and operations tooling |
+
+Configuration follows the same rules: `cluster.json` keys and command-line flags are removed or renamed only in a minor release, and the `cluster.json` fields that form a node's disk identity (`cluster`, `peers`, `tablets`) never change meaning.
+
+## Downgrades
+
+| Situation | Downgrade |
+| --- | --- |
+| Before the cluster version is raised | Stop a node with `SIGTERM`, start the previous release on the same disk, as in an upgrade |
+| After the raise | Not supported. The previous release refuses to start (`raft-state.json is at cluster version N, and this build runs cluster versions …`). Restore from a backup taken before the raise |
+
+To keep the option to roll back for longer, leave at least one storage node on the previous release: the leader does not raise the cluster version while any storage node runs a release that cannot run the next one.

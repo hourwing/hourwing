@@ -1983,6 +1983,7 @@ impl ClusterRuntime {
             let peer_statuses = self.collect_product_peer_statuses(product);
             let mut raft_leader: Option<u64> = None;
             let mut raft_term: Option<u64> = None;
+            let mut cluster_version = json!(null);
             let mut raft_members = crate::product::VOTERS.to_vec();
             let mut raft_learners = Vec::<u64>::new();
             let mut expansion = json!(null);
@@ -1994,6 +1995,7 @@ impl ClusterRuntime {
                         expansion = raft["expansion"].clone();
                         storage_nodes = raft["storage_nodes"].clone();
                         raft_term = raft.get("term").and_then(serde_json::Value::as_u64);
+                        cluster_version = raft["cluster_version"].clone();
                         if let Some(arr) = raft.get("members").and_then(serde_json::Value::as_array)
                         {
                             let parsed: Vec<u64> =
@@ -2081,6 +2083,7 @@ impl ClusterRuntime {
                     "maintenance": storage.and_then(|s| s.get("maintenance")).cloned().unwrap_or(json!(null)),
                     "repair": storage.and_then(|value| value.get("repair")),
                     "metrics": storage.and_then(|s| s.get("metrics")).cloned().unwrap_or(json!(null)),
+                    "build": live.and_then(|v| v["raft"].get("build")).cloned().unwrap_or(json!(null)),
                 }));
             }
             let mut scope_name_by_id: BTreeMap<u32, String> =
@@ -2121,6 +2124,7 @@ impl ClusterRuntime {
                     "leader": raft_leader,
                     "term": raft_term,
                     "catalog_version": catalog_version,
+                    "cluster_version": cluster_version,
                     "members": raft_members,
                     "learners": raft_learners,
                     "storage_nodes": storage_nodes,

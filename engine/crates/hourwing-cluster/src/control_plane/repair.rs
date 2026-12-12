@@ -761,7 +761,13 @@ impl socket::SocketControlPlane {
                     .map(|(node_id, healthy)| CpRequest::SetNodeMembership { node_id, healthy }),
             )
             .collect();
-        v.propose_all(rest)
+        v.propose_all(rest)?;
+        if let Some(version) = v.raise_cluster_version_if_ready()? {
+            eprintln!(
+                "hourwing: raised the cluster version to {version}: every storage node runs a build that supports it, and builds that cannot run it no longer start"
+            );
+        }
+        Ok(())
     }
 
     /// The configuration this node must install, read under the store lock without cloning

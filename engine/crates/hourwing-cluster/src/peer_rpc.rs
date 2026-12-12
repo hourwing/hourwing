@@ -7,10 +7,15 @@
 //!
 //! A client keeps two long-lived connections to each peer: one for Raft and control-plane calls
 //! and one for data-plane calls, so a saturated data plane never delays an election or a
-//! heartbeat. A connection starts with the preface `HWPEER05` and then carries any number of
-//! concurrent streams as frames (integers are big-endian):
+//! heartbeat. A connection starts with the preface `HWPEER\r\n`, which never changes, and the
+//! range of peer protocol versions the client speaks. The server answers with the newest version
+//! both speak and its own range, or with version 0 and closes the connection when they share
+//! none. The connection then carries any number of concurrent streams as frames (integers are
+//! big-endian):
 //!
 //! ```text
+//! HELLO   = "HWPEER\r\n" min:u16 max:u16                    client, once
+//! ANSWER  = version:u16 min:u16 max:u16                     server, once
 //! frame   = stream:u32 kind:u8 len:u32 payload[len]       len <= 64 KiB + 5
 //! REQUEST = method:u8 body_len:u32 first body bytes         client
 //! REPLY   = body_len:u32 first body bytes                   server
@@ -26,6 +31,7 @@
 //! stops answering for eight seconds, every stream of the connection fails at once.
 
 use crate::peer_tls::{self, PeerIdentity, PeerTls};
+use crate::version::{peer_protocol, VersionRange};
 use parking_lot::{Mutex, RwLock};
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -75,7 +81,10 @@ pub(crate) const METADATA_READ: u8 = 29;
 /// certificate and may call only client-coordinator and status RPCs (never Raft or replication).
 pub(crate) const GATEWAY_SENDER_ID: u64 = 0;
 
-const PREFACE: &[u8; 8] = b"HWPEER05";
+/// The first bytes of every connection. They never change: versions are negotiated after them.
+const PREFACE: &[u8; 8] = b"HWPEER\r\n";
+const HELLO_LEN: usize = PREFACE.len() + 4;
+const ANSWER_LEN: usize = 6;
 const FRAME_HEADER_LEN: usize = 4 + 1 + 4;
 const REQUEST_PREFIX_LEN: usize = 1 + 4;
 const REPLY_PREFIX_LEN: usize = 4;
@@ -460,8 +469,19 @@ impl PeerRpc {
         request: &Q,
         timeout: Duration,
     ) -> io::Result<R> {
+        decode_reply(&self.call_bytes_with_timeout(target, method, request, timeout)?)
+    }
+
+    /// Calls with a caller-chosen deadline and returns the raw reply body.
+    pub(crate) fn call_bytes_with_timeout<Q: Serialize + ?Sized>(
+        &self,
+        target: u64,
+        method: u8,
+        request: &Q,
+        timeout: Duration,
+    ) -> io::Result<Vec<u8>> {
         let frame = self.encode_json(method, request)?;
-        decode_reply(&self.exchange(target, frame, timeout)?)
+        self.exchange(target, frame, timeout)
     }
 
     #[cfg(test)]
@@ -673,7 +693,7 @@ impl PeerRpc {
             let server = Arc::clone(&server);
             tasks.spawn(async move {
                 let _open_permit = open_permit;
-                let Some((tls, sender)) = accept_peer(acceptor, socket, &server.nodes).await else {
+                let Some((tls, sender)) = accept_peer(acceptor, socket, &server).await else {
                     return;
                 };
                 drop(handshake);
@@ -926,9 +946,131 @@ async fn connect_peer(
     let mut tls = tokio_rustls::TlsConnector::from(config)
         .connect(PeerIdentity::Node(target).server_name()?, socket)
         .await?;
-    tls.write_all(PREFACE).await?;
-    tls.flush().await?;
+    offer_versions(&mut tls, target, peer_protocol()).await?;
     Ok(tls)
+}
+
+/// Client side of the version handshake: sends the preface and the versions this build speaks,
+/// and returns the version the server picked.
+async fn offer_versions<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    target: u64,
+    ours: VersionRange,
+) -> io::Result<u16> {
+    let mut hello = [0u8; HELLO_LEN];
+    hello[..PREFACE.len()].copy_from_slice(PREFACE);
+    hello[PREFACE.len()..PREFACE.len() + 2].copy_from_slice(&ours.min.to_be_bytes());
+    hello[PREFACE.len() + 2..].copy_from_slice(&ours.max.to_be_bytes());
+    stream.write_all(&hello).await?;
+    stream.flush().await?;
+    let mut answer = [0u8; ANSWER_LEN];
+    if let Err(error) = stream.read_exact(&mut answer).await {
+        return Err(if error.kind() == io::ErrorKind::UnexpectedEof {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "node-{target} closed the connection during the version handshake; it may run a build without peer protocol negotiation"
+                ),
+            )
+        } else {
+            error
+        });
+    }
+    let [v0, v1, min0, min1, max0, max1] = answer;
+    let picked = u16::from_be_bytes([v0, v1]);
+    let theirs = VersionRange {
+        min: u16::from_be_bytes([min0, min1]),
+        max: u16::from_be_bytes([max0, max1]),
+    };
+    if !(ours.contains(picked) && theirs.contains(picked)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("node-{target} speaks peer protocol {theirs}; this build speaks {ours}"),
+        ));
+    }
+    Ok(picked)
+}
+
+/// Why a server refused a connection during the version handshake.
+#[derive(Debug, PartialEq, Eq)]
+enum Refusal {
+    /// The connection began with other bytes, as builds before negotiation (`HWPEER05`) send.
+    Preface([u8; PREFACE.len()]),
+    /// The two builds share no peer protocol version.
+    Versions {
+        theirs: VersionRange,
+        ours: VersionRange,
+    },
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Preface(bytes) => write!(
+                f,
+                "it began with {:?} instead of the peer preface, as builds without peer protocol negotiation do; upgrading from such a build restarts every process at once",
+                bytes.escape_ascii().to_string()
+            ),
+            Self::Versions { theirs, ours } => write!(
+                f,
+                "it speaks peer protocol {theirs}, and this build speaks {ours}; upgrade the older process"
+            ),
+        }
+    }
+}
+
+/// Server side of the version handshake: reads the preface and the client's versions and answers
+/// with the newest version both speak, or with 0 when they share none. A connection that does not
+/// start with the preface, such as one from a build before negotiation, gets no answer.
+async fn pick_version<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    ours: VersionRange,
+) -> io::Result<Result<u16, Refusal>> {
+    let mut preface = [0u8; PREFACE.len()];
+    stream.read_exact(&mut preface).await?;
+    if &preface != PREFACE {
+        return Ok(Err(Refusal::Preface(preface)));
+    }
+    let mut offered = [0u8; HELLO_LEN - PREFACE.len()];
+    stream.read_exact(&mut offered).await?;
+    let theirs = VersionRange {
+        min: u16::from_be_bytes([offered[0], offered[1]]),
+        max: u16::from_be_bytes([offered[2], offered[3]]),
+    };
+    let picked = ours.newest_common(theirs);
+    let mut answer = [0u8; ANSWER_LEN];
+    answer[..2].copy_from_slice(&picked.unwrap_or(0).to_be_bytes());
+    answer[2..4].copy_from_slice(&ours.min.to_be_bytes());
+    answer[4..].copy_from_slice(&ours.max.to_be_bytes());
+    stream.write_all(&answer).await?;
+    stream.flush().await?;
+    Ok(picked.ok_or(Refusal::Versions { theirs, ours }))
+}
+
+/// Logs refused handshakes, at most once a minute for each sender, because a refused peer retries
+/// every second.
+#[derive(Default)]
+struct Refusals(Mutex<HashMap<u64, Instant>>);
+
+impl Refusals {
+    fn log(&self, sender: u64, refusal: &Refusal) {
+        let now = Instant::now();
+        {
+            let mut logged = self.0.lock();
+            if logged
+                .get(&sender)
+                .is_some_and(|at| now.duration_since(*at) < Duration::from_secs(60))
+            {
+                return;
+            }
+            logged.insert(sender, now);
+        }
+        let peer = match sender {
+            GATEWAY_SENDER_ID => "a gateway".to_owned(),
+            id => format!("node-{id}"),
+        };
+        eprintln!("hourwing: refused a peer connection from {peer}: {refusal}");
+    }
 }
 
 async fn read_replies<R: AsyncRead + Unpin>(
@@ -1220,6 +1362,7 @@ type Handler =
 struct Server {
     handle: Handler,
     nodes: PeerDirectory,
+    refusals: Refusals,
     streams_per_connection: usize,
     idle: Duration,
     control: Arc<Semaphore>,
@@ -1298,7 +1441,7 @@ impl Receiving {
 async fn accept_peer(
     acceptor: tokio_rustls::TlsAcceptor,
     socket: TcpStream,
-    nodes: &PeerDirectory,
+    server: &Server,
 ) -> Option<(ServerTls, u64)> {
     let accept = async {
         // Batch small TLS record reads from the kernel.
@@ -1306,15 +1449,19 @@ async fn accept_peer(
         let mut tls = acceptor.accept(socket).await.ok()?;
         let sender = {
             let leaf = tls.get_ref().1.peer_certificates().and_then(<[_]>::first)?;
-            let ids = nodes.read().keys().copied().collect::<Vec<_>>();
+            let ids = server.nodes.read().keys().copied().collect::<Vec<_>>();
             match peer_tls::identify(leaf, &ids)? {
                 PeerIdentity::Node(id) => id,
                 PeerIdentity::Gateway => GATEWAY_SENDER_ID,
             }
         };
-        let mut preface = [0u8; PREFACE.len()];
-        tls.read_exact(&mut preface).await.ok()?;
-        (&preface == PREFACE).then_some((tls, sender))
+        match pick_version(&mut tls, peer_protocol()).await.ok()? {
+            Ok(_) => Some((tls, sender)),
+            Err(refusal) => {
+                server.refusals.log(sender, &refusal);
+                None
+            }
+        }
     };
     tokio::time::timeout(HANDSHAKE_TIMEOUT, accept)
         .await
@@ -1328,6 +1475,7 @@ impl Server {
         Self {
             handle,
             nodes,
+            refusals: Refusals::default(),
             streams_per_connection: limits.streams_per_connection,
             idle: limits.idle,
             control: semaphore(limits.control),
@@ -2192,6 +2340,10 @@ mod tests {
         let silent = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut tls = acceptor.accept(socket).await.unwrap();
+            pick_version(&mut tls, peer_protocol())
+                .await
+                .unwrap()
+                .unwrap();
             let _ = tls.read_to_end(&mut Vec::new()).await;
         });
         let started = Instant::now();
@@ -2319,9 +2471,9 @@ mod tests {
             .unwrap();
         // A request whose first frame announces ten body bytes and sends four.
         let mut bytes = raw_request(STATUS, b"null");
-        let frame_len = PREFACE.len() + 5;
+        let frame_len = HELLO_LEN + 5;
         bytes[frame_len..frame_len + 4].copy_from_slice(&15u32.to_be_bytes());
-        let body_len = PREFACE.len() + FRAME_HEADER_LEN + 1;
+        let body_len = HELLO_LEN + FRAME_HEADER_LEN + 1;
         bytes[body_len..body_len + 4].copy_from_slice(&10u32.to_be_bytes());
         tls.write_all(&bytes).await.unwrap();
         tls.flush().await.unwrap();
@@ -2384,9 +2536,11 @@ mod tests {
         server_task.abort();
     }
 
-    /// The preface and one request on stream 1, as a client sends them.
+    /// The version offer and one request on stream 1, as a client sends them.
     fn raw_request(method: u8, body: &[u8]) -> Vec<u8> {
         let mut bytes = PREFACE.to_vec();
+        bytes.extend_from_slice(&peer_protocol().min.to_be_bytes());
+        bytes.extend_from_slice(&peer_protocol().max.to_be_bytes());
         let total = (body.len() as u32).to_be_bytes();
         let prefix = [method, total[0], total[1], total[2], total[3]];
         put_frame(&mut bytes, 1, KIND_REQUEST, &prefix, body);
@@ -2401,6 +2555,9 @@ mod tests {
             .await?;
         tls.write_all(&raw_request(STATUS, b"null")).await?;
         tls.flush().await?;
+        let mut answer = [0u8; ANSWER_LEN];
+        tls.read_exact(&mut answer).await?;
+        assert_eq!(answer[..2], peer_protocol().max.to_be_bytes());
         let (stream, kind, len) = read_header(&mut tls).await?;
         assert_eq!((stream, kind), (1, KIND_REPLY));
         let total = tls.read_u32().await? as usize;
@@ -2482,5 +2639,71 @@ mod tests {
         let answered = reply.len() > at && decode_reply::<u64>(&reply[at..]).is_ok();
         assert!(!answered, "{reply:?}");
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn each_connection_negotiates_the_newest_shared_version() {
+        let range = |min, max| VersionRange { min, max };
+        let negotiate = |client: VersionRange, server: VersionRange| async move {
+            let (mut near, mut far) = tokio::io::duplex(64);
+            let serve = tokio::spawn(async move { pick_version(&mut far, server).await });
+            let offered = offer_versions(&mut near, 2, client).await;
+            (offered, serve.await.unwrap().unwrap())
+        };
+        // A build of the next release talks to one of the previous release either way.
+        let (client, server) = negotiate(range(1, 2), range(1, 1)).await;
+        assert_eq!((client.unwrap(), server), (1, Ok(1)));
+        let (client, server) = negotiate(range(1, 1), range(1, 2)).await;
+        assert_eq!((client.unwrap(), server), (1, Ok(1)));
+        let (client, server) = negotiate(range(2, 3), range(1, 3)).await;
+        assert_eq!((client.unwrap(), server), (3, Ok(3)));
+        // Without a shared version both sides refuse and say why.
+        let (client, server) = negotiate(range(3, 4), range(1, 2)).await;
+        let error = client.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            error.to_string().contains("speaks peer protocol 1..=2"),
+            "{error}"
+        );
+        let refusal = server.unwrap_err();
+        assert_eq!(
+            refusal.to_string(),
+            "it speaks peer protocol 3..=4, and this build speaks 1..=2; upgrade the older process"
+        );
+
+        // A build that predates negotiation sends its old preface first: no answer.
+        let (mut near, mut far) = tokio::io::duplex(64);
+        near.write_all(b"HWPEER05\0\0\0\x01").await.unwrap();
+        let refusal = pick_version(&mut far, peer_protocol())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refusal, Refusal::Preface(*b"HWPEER05"));
+        assert!(
+            refusal
+                .to_string()
+                .starts_with("it began with \"HWPEER05\""),
+            "{refusal}"
+        );
+        drop(far);
+        let mut rest = Vec::new();
+        near.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty());
+        // Such a server reads eight bytes and hangs up; the client names the likely cause.
+        let (mut near, mut far) = tokio::io::duplex(64);
+        let old_server = tokio::spawn(async move {
+            let mut preface = [0u8; 8];
+            far.read_exact(&mut preface).await.unwrap();
+        });
+        let error = offer_versions(&mut near, 3, peer_protocol())
+            .await
+            .unwrap_err();
+        old_server.await.unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("without peer protocol negotiation"),
+            "{error}"
+        );
     }
 }
