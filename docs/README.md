@@ -26,6 +26,8 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 
 ## Benchmarks & Machine-Readable Evidence
 
+- [Local memory pressure, online joins, replica reuse and offline restore](evidence/2026-12-13-local-pressure.md) and [receipts](evidence/2026-12-13-local-pressure.json). The one-million-ID short run met the scrape deadlines. Two million missed both deadlines. Both label-rotation workloads exceeded the RSS band.
+
 - [Recovery, catalog I/O and capacity under dashboard traffic](evidence/2026-12-12-recovery-and-capacity.md) · [Measurements](evidence/2026-12-12-recovery-and-capacity.json). Includes failed deadlines and the host's resource stop.
 
 - **[Earlier expansion run with fixed counters](evidence/2026-12-12-release-expansion.md)** · [Raw measurements](evidence/2026-12-12-release-expansion.json). Includes the source revision, per-stage request latencies, five-second deadlines, verified history and RF=2 replica positions for the three-to-six-node run.

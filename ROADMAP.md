@@ -50,9 +50,9 @@ No release has been tagged, and the unreleased changes include six that require 
 
 ### P0 — Memory: Headroom for 10M Series
 
-On the current host the short five-second workload passed through 1M IDs. At 3M the smaller-target run verified 12M raw points twice but both scrapes finished late. At 5M the host pressure guard stopped the second timed wave. Repeat sustained mixed reads, writes, expiry and restarts at each step before advancing to 10M.
+The [current one-host checks](docs/evidence/2026-12-13-local-pressure.md) verified 4M and 8M raw points before and after restart. The two timed waves at 1M active IDs met their five-second deadlines. At 2M the two waves were late by 101 and 249 ms. The 90/10 rotating workload met all 24 deadlines but missed its RSS band. Reduce the tail at 2M and bound memory during churn before advancing the active set.
 
-The [latest capacity ladder](docs/evidence/2026-12-12-recovery-and-capacity.md) increases the total active set while each dashboard scans 200,000 series. Active tracking now releases a tablet's indexes on handoff and shrinks sparse tables on expiry. Catalog readers use bounded windows. The directory and primary lookup now page older rows into disposable immutable files. Mapped pages, active indexes, writable tails and recovery buffers still consume memory. The [process target](docs/configuration.md#process-memory-targets) controls admission and caches. M1 still requires 10M active series under sustained traffic within a measured memory budget.
+The [earlier capacity ladder](docs/evidence/2026-12-12-recovery-and-capacity.md) increases the total active set while each dashboard scans 200,000 series. Active tracking now releases a tablet's indexes on handoff and shrinks sparse tables on expiry. Catalog readers use bounded windows. The directory and primary lookup now page older rows into disposable immutable files. Mapped pages, active indexes, writable tails and recovery buffers still consume memory. The [process target](docs/configuration.md#process-memory-targets) controls admission and caches. M1 still requires 10M active series under sustained traffic within a measured memory budget.
 
 - [ ] **Peak Ingest Memory**: Keep peak RSS during ingest within 1.5× of steady state ([report](docs/evidence/2026-12-11-m1-label-index-query-latency.md)).
 - [x] **Page the directory and primary lookup.** Each tablet can replace heap entries with immutable identity pages, check full labels on collisions and keep earlier snapshots readable. Tests cover a write between WAL sync and publication, backfill and prefix truncation.
@@ -77,7 +77,7 @@ A local failover probe (fresh loopback 3-process cluster, 32 tablets, six writer
 
 - [ ] Keep planned restart write refusals below one second for every role under sustained load. Repeat the [restart measurements](docs/evidence/2026-12-12-recovery-and-capacity.md) with wide tenants and long histories. Check the return as well as the initial exit.
 - [x] An unplanned node crash refuses writes to the affected tablets for at most failure detection plus lease expiry (about 10 s), regardless of data size: about 8 s for any node, including the one that leads the control plane.
-- [ ] Use the [prefix audit](bench/product-path/return-prefix.md) to verify reuse through recovery and subsequent balancing under sustained load and injected faults. Distinguish missing writes from already retained history in the byte counts.
+- [ ] The [short-outage audit](docs/evidence/2026-12-13-local-pressure.md#replica-reuse) observed full prefix reuse for a graceful one-second stop of each role. Repeat under sustained load, injected faults and subsequent balancing. Distinguish missing writes from already retained history in the byte counts.
 - [ ] A rolling upgrade from `v0.1` meets the same bounds.
 
 ### P1 — Scale-Out: Add Storage Nodes Under Load (`v1.0` Gate)
