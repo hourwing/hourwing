@@ -12,7 +12,7 @@
 use hourwing_faultfs::CrashFs;
 use hourwing_tablet_contract::{
     CanonicalLabel, CommittedReadView, CompactionPolicy, ContractError, CoverageManifest, Epoch,
-    Histogram, HistogramCounts, LogicalSliceSelector, MemTabletEngine, NodeReplicateBatch,
+    Histogram, HistogramCounts, LogicalSliceSelector, MemTabletEngine, NodeId, NodeReplicateBatch,
     NodeWriteBatch, OriginSeq, ReadWatermark, ResetHint, RetryLedgerConfig, SampleValue,
     ScopeGroupId, ScopeId, ScopeTier, SeqRange, SeriesDef, SimClock, SimStepEngine, SlotId,
     SlotRange, Span, SubBatchId, TabletId, TabletRegistration, TabletReplicateFrame, TabletRole,
@@ -726,7 +726,16 @@ fn primary_to_secondary_replication_crashfs_compaction_and_learner_slice_transfe
     let mut disk_learner =
         PersistentTabletPool::open(fs_learner.clone(), "/lrn", Arc::clone(&clock), cfg)
             .expect("dl");
-    let lrn_cov = CoverageManifest::new_full(ScopeGroupId::SHARED, TabletId(7), sr, Epoch(2));
+    let lrn_cov = CoverageManifest::new_enrolling_with_backfill(
+        ScopeGroupId::SHARED,
+        TabletId(7),
+        sr,
+        Epoch(2),
+        selector.seq_range.end_inclusive,
+        Some(selector.time_range),
+        NodeId(1),
+    )
+    .expect("enroll bounded snapshot");
     let reg_lrn = TabletRegistration::standard(
         ScopeGroupId::SHARED,
         TabletId(7),

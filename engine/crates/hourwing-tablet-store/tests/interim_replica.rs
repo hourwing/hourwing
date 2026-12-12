@@ -211,7 +211,7 @@ fn backfilled_replica_pages_without_a_foreground_write_or_restart() {
         let staged = target
             .slice_part_writer(TID, epoch, &chunks)
             .unwrap()
-            .write(&header, &chunks)
+            .write_backfill_page(&header, &chunks, cursor, more)
             .unwrap();
         target
             .install_backfill_page(&header, &chunks, staged, cursor, more)
@@ -269,11 +269,11 @@ fn byte_limited_backfill_resumes_inside_one_timestamp_without_claiming_coverage(
             .iter()
             .map(|chunk| chunk.samples.len())
             .sum::<usize>();
-        assert!(total <= 64);
+        assert!(total <= 64 + 32);
         let staged = target
             .slice_part_writer(TID, epoch, &chunks)
             .unwrap()
-            .write(&header, &chunks)
+            .write_backfill_page(&header, &chunks, cursor, more)
             .unwrap();
         let milestone = target
             .install_backfill_page(&header, &chunks, staged, cursor, more)
@@ -297,7 +297,10 @@ fn byte_limited_backfill_resumes_inside_one_timestamp_without_claiming_coverage(
             .require_local_query_complete(cut, TimeRange::inclusive(123, 123).unwrap())
             .is_err());
     }
-    assert_eq!(total, 64);
+    assert_eq!(total, 64 + 32);
+    let first = ReadWatermark::new(Epoch(1), TabletSeq(1));
+    assert_eq!(rows(&target, first), rows(&source, first));
+    assert_eq!(rows(&target, first).len(), 64);
     assert_eq!(
         rows(&target, ReadWatermark::new(epoch, cut)),
         rows(&source, ReadWatermark::new(Epoch(1), cut))

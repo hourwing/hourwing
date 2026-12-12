@@ -1001,7 +1001,7 @@ impl<C: Clock> SimStepEngine for MemTabletEngine<C> {
                     index_offset: offset_cursor + page_len,
                     index_len,
                     series_bitmap: bm,
-                    series_time_bounds: bounds,
+                    series_time_bounds: bounds.into(),
                     section_time_range: TimeRange::inclusive(sec_min_ts, sec_max_ts)?,
                     sample_count: rows.len() as u64,
                     min_origin,
@@ -1562,8 +1562,8 @@ impl<C: Clock> TabletStorageEngine for MemTabletEngine<C> {
                 .end_inclusive
                 .min(effective_wm.committed_seq),
         );
-        let mut by_scope: BTreeMap<ScopeId, BTreeMap<(SeriesId, i64), TimedSample>> =
-            BTreeMap::new();
+        type Versions = BTreeMap<(SeriesId, i64, u64, u64), TimedSample>;
+        let mut by_scope = BTreeMap::<ScopeId, Versions>::new();
 
         let accept = |scope: ScopeId, s: &TimedSample| -> bool {
             selector.scope_filter.is_none_or(|f| f == scope)
@@ -1580,7 +1580,12 @@ impl<C: Clock> TabletStorageEngine for MemTabletEngine<C> {
                 return;
             }
             let m = by_scope.entry(scope).or_default();
-            let k = (s.series_id, s.timestamp_ms);
+            let k = (
+                s.series_id,
+                s.timestamp_ms,
+                s.origin.epoch,
+                s.origin.tablet_seq,
+            );
             match m.get_mut(&k) {
                 Some(cur) if s.origin >= cur.origin => *cur = s.clone(),
                 None => {
@@ -1610,7 +1615,7 @@ impl<C: Clock> TabletStorageEngine for MemTabletEngine<C> {
         for (scope_id, sample_map) in by_scope {
             let mut defs_map = BTreeMap::new();
             let mut samples = Vec::with_capacity(sample_map.len());
-            for ((sid, _), sample) in sample_map {
+            for ((sid, ..), sample) in sample_map {
                 if let std::collections::btree_map::Entry::Vacant(e) = defs_map.entry(sid) {
                     if let Some(def) = state.directory.get(sid) {
                         if def.first_origin.is_visible_at(slice_wm) {
@@ -1785,7 +1790,7 @@ impl<C: Clock> TabletStorageEngine for MemTabletEngine<C> {
                 time_window: TimeRange::inclusive(min_ts, max_ts)?,
                 hash_shard: (0, 0),
                 series_bitmap: bm,
-                series_time_bounds: bounds,
+                series_time_bounds: bounds.into(),
                 sample_count: chunk.samples.len() as u64,
                 min_origin,
                 max_origin,

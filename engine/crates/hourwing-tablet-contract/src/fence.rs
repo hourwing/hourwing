@@ -746,7 +746,13 @@ impl NodeWalCheckpointTracker {
 
     /// Returns `true` iff every active tablet referenced in `segment` has `checkpoint_cut_seq >= seg_max_seq`.
     pub fn can_reclaim_closed_segment(&self, segment: &WalSegmentSpan) -> bool {
-        for (&tablet_id, &seg_max_seq) in &segment.per_tablet_max_seq {
+        self.covers_tablet_sequences(&segment.per_tablet_max_seq)
+    }
+
+    /// Test only the per-tablet cuts. Reclamation also requires a closed
+    /// segment and a durable manifest covering its last node LSN.
+    pub fn covers_tablet_sequences(&self, maxima: &BTreeMap<TabletId, TabletSeq>) -> bool {
+        for (&tablet_id, &seg_max_seq) in maxima {
             if let Some(&active_cut) = self.active_cuts.get(&tablet_id) {
                 if active_cut < seg_max_seq {
                     return false;

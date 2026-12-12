@@ -11,7 +11,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 #[derive(Debug)]
 pub struct LabelCache {
     budget: usize,
+    /// Admission includes conservative payload reservations.
     eager_bytes: AtomicUsize,
+    /// Resident index buffers plus queued writes, shared across tablets.
+    measured_bytes: AtomicUsize,
     next_version: AtomicU64,
     demotions: AtomicU64,
     scans: AtomicU64,
@@ -97,6 +100,7 @@ impl LabelCache {
         Self {
             budget,
             eager_bytes: AtomicUsize::new(0),
+            measured_bytes: AtomicUsize::new(0),
             next_version: AtomicU64::new(1),
             demotions: AtomicU64::new(0),
             scans: AtomicU64::new(0),
@@ -118,15 +122,51 @@ impl LabelCache {
         }
     }
 
+    /// Pending payload reservations alone must not trigger compaction.
+    pub(crate) fn under_pressure(&self) -> bool {
+        self.measured_bytes() >= self.budget / 4
+    }
+
+    pub(crate) fn measured_bytes(&self) -> usize {
+        self.measured_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Queued writes already own their payloads and count towards both totals.
     pub(crate) fn resize(&self, old: usize, new: usize) -> bool {
+        self.resize_index(old, new, old, new)
+    }
+
+    pub(crate) fn resize_index(
+        &self,
+        old: usize,
+        new: usize,
+        previous_heap: usize,
+        heap: usize,
+    ) -> bool {
+        debug_assert!(previous_heap <= old && heap <= new);
         let limit = self.budget - self.budget / 4;
-        self.eager_bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_sub(old)?
-                    .checked_add(new)
-                    .filter(|&next| next <= limit)
-            })
-            .is_ok()
+        if old != new
+            && self
+                .eager_bytes
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    used.checked_sub(old)?
+                        .checked_add(new)
+                        .filter(|&next| next <= limit)
+                })
+                .is_err()
+        {
+            return false;
+        }
+        // Capacity changes covered by an existing reservation need no
+        // second update of the shared admission counter.
+        if heap > previous_heap {
+            self.measured_bytes
+                .fetch_add(heap - previous_heap, Ordering::Relaxed);
+        } else if heap < previous_heap {
+            self.measured_bytes
+                .fetch_sub(previous_heap - heap, Ordering::Relaxed);
+        }
+        true
     }
 
     pub(crate) fn demote(&self) {

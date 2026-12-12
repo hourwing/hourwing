@@ -24,6 +24,27 @@ and back up the whole cluster before changing binaries. Test recovery on a
 copy first. After the first release, new commands require a cluster version
 gate.
 
+### Rust callers using development snapshots
+
+The storage crates have two source changes before the first release.
+Construct a `SeriesIdBitmap` from an owned `RoaringTreemap` with
+`SeriesIdBitmap::from(tree)`. Snapshots now share the tree until mutation.
+`StagedSliceParts<'a, F>` borrows the header and chunks used to write the
+parts. Keep those objects alive and pass the same inputs back to the same
+open pool when installing. Discard a stale reservation and stage it again
+after a reopen or epoch change. Neither change alters the WAL or part
+encoding.
+
+Backfill progress now includes the epoch and sequence at the last
+timestamp. An upgraded process can reopen a timestamp-only cursor and
+restart its unfinished window. Completed history that a previous build
+already discarded cannot be reconstructed. Older builds cannot resume
+the new cursor. A page digest binds the request position and the reply's
+continuation flag. Use `write_backfill_page` with `install_backfill_page`
+for incremental transfers and keep all nodes on the same preview revision.
+
+### Container images
+
 Container images at `ghcr.io/hourwing/hourwing` are tagged with the release (`0.1.0`) and its minor line (`0.1`), never `latest`, so pulling an image cannot skip a minor release.
 
 ## Peer Protocol (Node to Node, Gateway to Node)

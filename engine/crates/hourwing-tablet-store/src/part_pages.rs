@@ -200,7 +200,11 @@ impl PartPagesCache {
             || summary.min_origin != section.min_origin
             || summary.max_origin != section.max_origin
             || index.series_bitmap != section.series_bitmap
-            || index.series_time_bounds != section.series_time_bounds
+            || !index
+                .series_time_bounds
+                .iter()
+                .copied()
+                .eq(section.series_time_bounds.iter())
         {
             return Err(mismatch());
         }
@@ -423,7 +427,9 @@ mod tests {
 
         // Metadata that disagrees with the file fails closed.
         let mut wrong = parts[2].clone();
-        wrong.series_time_bounds[0].time_range.max_ts += 1;
+        let mut bounds: Vec<_> = wrong.series_time_bounds.iter().collect();
+        bounds[0].time_range.max_ts += 1;
+        wrong.series_time_bounds = bounds.into();
         cache.retain_parts(|id| id != 3);
         assert!(cache.l1(&wrong, open(&fs, &parts[2])).is_err());
         assert!(cache.stats().entries <= 2);

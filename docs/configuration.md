@@ -183,6 +183,12 @@ Storage also builds **temporary identity pages** on the data volume. Each tablet
 
 Compare `hourwing_identity_heap_buffer_bytes` (selected label, hash and slot buffer capacities) with `hourwing_identity_overlay_series` (pending directory and allocator definitions), `hourwing_identity_dirty_definitions` (entries since the manifest cut) and `hourwing_tablet_maintenance_pending_durable_staging_rows` (rows awaiting checkpoint). One series may appear in several counts. The buffer gauge excludes tree nodes, pending definitions, old snapshots and allocator overhead.
 
+**Reading the cold index metrics**
+
+- A lookup charges the entire scratch image once to `hourwing_identity_touched_bytes`. A successful release adds its length to `hourwing_identity_released_bytes_total`. Both include temporary series time indexes. Repeated lookups can fault the same data back in. Compare the gauges with independently sampled RSS.
+- `hourwing_series_bounds_packed_bytes` counts packed per-series time ranges in the live catalog. `hourwing_series_bounds_heap_bytes` counts the portion still backed by heap blocks. A background worker moves blocks to scratch files when this portion exceeds a quarter of the label budget. Read snapshots can keep older blocks alive. Check `hourwing_series_bounds_paged_bytes_total` for progress and `hourwing_series_bounds_failures_total` for failed transfers.
+- At high cardinality the label index can replace individual value strings with compact fingerprints. Exact matches still check the stored labels. Pattern queries may scan more candidates. A cache miss, failed page build or fingerprint collision cannot establish that history is missing.
+
 When a tablet exhausts the shared incremental index allowance it drops that accelerator for the lifetime of the directory. Single-clause equality queries can cache a complete posting for one required label. The cache is scoped to a specific directory version and tenant. A new definition invalidates that directory's posting keys. Earlier snapshots remain usable. Other selectors and oversized postings can scan the time indexes and staging rows. All paths check the actual labels and visibility. Cold data remains subject to the same retention policy, read fences, and dual-replica write acknowledgements.
 
 Inspect `hourwing_memory_*`, `hourwing_label_cache_*`, `hourwing_part_pages_cache_*` and `hourwing_series_directory_entries` on `/metrics`. Cache charges estimate retained bytes. `hourwing_label_index_series` counts entries in the incremental indexes only. Use the directory count and the replica watermarks for storage checks. See the [mixed hot and historical probe](evidence/2026-12-12-memory-tiers.md).
@@ -487,7 +493,7 @@ The official container entrypoint ([`deploy/docker-compose/entrypoint.sh`](../de
 
 ## 7. Build-Time Allocator Configuration
 
-On Linux, `hourwing` enables `jemalloc` by default (`default = ["jemalloc"]` in `engine/crates/hourwing/Cargo.toml`), which reduced peak RSS by ~28–30% at 10M active series in `M1-P1` scale probes. To build with the system allocator instead:
+On Linux and macOS the `hourwing` binary uses `jemalloc` by default. Allocation patterns affect peak RSS and how quickly freed buffers return to the OS. Compare allocator builds with the same load and process targets. To use the system allocator, run the following commands from the repository root.
 
 ```bash
 cd engine

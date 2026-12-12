@@ -16,10 +16,10 @@
 //! ```
 
 use crate::codec::{
-    build_encoded_sample_section, compress_framed_block, decode_origin_seq, decode_samples_page,
-    decode_samples_page_into, decode_series_bitmap, decode_series_time_bounds,
-    decompress_framed_block, encode_origin_seq, encode_series_bitmap, encode_series_time_bounds,
-    upsert_lww, PageIndexEntry,
+    append_framed_block, build_encoded_sample_section, decode_origin_seq, decode_samples_page,
+    decode_series_bitmap, decode_series_time_bounds, decompress_framed_block, encode_origin_seq,
+    encode_series_bitmap, encode_series_time_bounds_iter, part_metadata_buffer, sample_buffer,
+    upsert_lww, PageIndexEntry, SamplePageScratch,
 };
 use crate::l0_part::{WindowQueryError, WindowQueryOutcome};
 use hourwing_encoding::varint::{put_uvarint, put_varint, Reader};
@@ -29,7 +29,7 @@ use hourwing_tablet_contract::engine::TimedSample;
 use hourwing_tablet_contract::error::{ContractError, Result};
 use hourwing_tablet_contract::format::PART_MAGIC;
 use hourwing_tablet_contract::ids::{ReadWatermark, ScopeId, SeriesId, TabletId};
-use hourwing_tablet_contract::parts::SingleScopePartMeta;
+use hourwing_tablet_contract::parts::{origin_bounds_fully_visible, SingleScopePartMeta};
 use std::collections::BTreeMap;
 use std::path::Path;
 use xxhash_rust::xxh3::xxh3_64_with_seed;
@@ -104,7 +104,7 @@ pub fn encode_l1_part_bytes(
         time_window: encoded.time_range,
         hash_shard: params.hash_shard,
         series_bitmap: encoded.series_bitmap,
-        series_time_bounds: encoded.series_time_bounds,
+        series_time_bounds: encoded.series_time_bounds.into(),
         sample_count: encoded.sample_count,
         min_origin: encoded.min_origin,
         max_origin: encoded.max_origin,
@@ -125,29 +125,25 @@ pub fn encode_l1_part_bytes(
     encode_origin_seq(&mut raw_meta, meta.min_origin);
     encode_origin_seq(&mut raw_meta, meta.max_origin);
     encode_series_bitmap(&mut raw_meta, &meta.series_bitmap)?;
-    encode_series_time_bounds(
+    encode_series_time_bounds_iter(
         &mut raw_meta,
         meta.time_window.min_ts,
-        &meta.series_time_bounds,
+        meta.series_time_bounds.iter(),
     )?;
     put_uvarint(&mut raw_meta, encoded.page_entries.len() as u64);
     for p in &encoded.page_entries {
         p.encode(&mut raw_meta);
     }
 
-    let compressed_meta = compress_framed_block(&raw_meta, params.zstd_level)?;
-    let meta_offset = encoded.page_bytes.len() as u64;
-    let meta_len = u32::try_from(compressed_meta.len())
+    let mut file_bytes = encoded.page_bytes;
+    let meta_offset = file_bytes.len();
+    append_framed_block(&mut file_bytes, &raw_meta, params.zstd_level, L1_FOOTER_LEN)?;
+    let meta_len = u32::try_from(file_bytes.len() - meta_offset)
         .map_err(|_| ContractError::InvalidArgument("L1 meta block exceeds u32"))?;
-    let meta_crc = crc32c::crc32c(&compressed_meta);
-
-    let mut file_bytes =
-        Vec::with_capacity(encoded.page_bytes.len() + compressed_meta.len() + L1_FOOTER_LEN);
-    file_bytes.extend_from_slice(&encoded.page_bytes);
-    file_bytes.extend_from_slice(&compressed_meta);
+    let meta_crc = crc32c::crc32c(&file_bytes[meta_offset..]);
 
     let mut footer = [0u8; L1_FOOTER_LEN];
-    footer[0..8].copy_from_slice(&meta_offset.to_le_bytes());
+    footer[0..8].copy_from_slice(&(meta_offset as u64).to_le_bytes());
     footer[8..12].copy_from_slice(&meta_len.to_le_bytes());
     footer[12..16].copy_from_slice(&meta_crc.to_le_bytes());
     footer[16..24].copy_from_slice(PART_MAGIC);
@@ -229,7 +225,7 @@ impl<Fl: File> L1PartReader<Fl> {
             ));
         }
 
-        let mut framed_meta = vec![0u8; meta_len];
+        let mut framed_meta = part_metadata_buffer(meta_len)?;
         read_exact_at(&file, &mut framed_meta, meta_offset)
             .map_err(|e| ContractError::StorageIo(format!("read L1 meta: {e}")))?;
         if crc32c::crc32c(&framed_meta) != expected_meta_crc {
@@ -328,7 +324,7 @@ impl<Fl: File> L1PartReader<Fl> {
             time_window,
             hash_shard: (shard_idx, fanout_pow2),
             series_bitmap,
-            series_time_bounds,
+            series_time_bounds: series_time_bounds.into(),
             sample_count,
             min_origin,
             max_origin,
@@ -376,26 +372,11 @@ impl<Fl: File> L1PartReader<Fl> {
         page: &PageIndexEntry,
         scratch: &mut Vec<u8>,
     ) -> Result<Vec<TimedSample>> {
-        let end = page
-            .rel_offset
-            .checked_add(u64::from(page.byte_len))
-            .ok_or(ContractError::CorruptFormat("L1 page read overflow"))?;
-        if end > self.pages_end {
-            return Err(ContractError::CorruptFormat("L1 page read out of bounds"));
-        }
-        scratch.resize(page.byte_len as usize, 0);
-        read_exact_at(&self.file, scratch, page.rel_offset)
-            .map_err(|e| ContractError::StorageIo(format!("read L1 data page: {e}")))?;
+        self.read_page_frame(page, scratch)?;
         decode_samples_page(page, scratch)
     }
 
-    fn read_page_into(
-        &self,
-        page: &PageIndexEntry,
-        scratch: &mut Vec<u8>,
-        raw_buf: &mut Vec<u8>,
-        out: &mut Vec<TimedSample>,
-    ) -> Result<()> {
+    fn read_page_frame(&self, page: &PageIndexEntry, scratch: &mut Vec<u8>) -> Result<()> {
         let end = page
             .rel_offset
             .checked_add(u64::from(page.byte_len))
@@ -405,24 +386,28 @@ impl<Fl: File> L1PartReader<Fl> {
         }
         scratch.resize(page.byte_len as usize, 0);
         read_exact_at(&self.file, scratch, page.rel_offset)
-            .map_err(|e| ContractError::StorageIo(format!("read L1 data page: {e}")))?;
-        decode_samples_page_into(page, scratch, raw_buf, out)
+            .map_err(|e| ContractError::StorageIo(format!("read L1 data page: {e}")))
     }
 
     /// Reads and verifies ALL samples stored in this L1+ part (used during compaction / hash-splitting).
     pub fn read_all_samples(&self) -> Result<Vec<TimedSample>> {
-        let mut out = Vec::with_capacity(self.meta.sample_count as usize);
-        let mut scratch = Vec::new();
-        let mut raw_buf = Vec::new();
-        for page in &self.pages {
-            self.read_page_into(page, &mut scratch, &mut raw_buf, &mut out)?;
-        }
-        if out.len() as u64 != self.meta.sample_count {
-            return Err(ContractError::CorruptFormat(
-                "L1 decoded sample_count mismatches metadata",
-            ));
-        }
+        let mut out = sample_buffer(std::iter::once(self.meta.sample_count))?;
+        self.read_all_samples_into(&mut out, &mut SamplePageScratch::default())?;
         Ok(out)
+    }
+
+    pub(crate) fn read_all_samples_into(
+        &self,
+        out: &mut Vec<TimedSample>,
+        scratch: &mut SamplePageScratch,
+    ) -> Result<()> {
+        scratch.append_pages(
+            &self.pages,
+            self.meta.sample_count,
+            "L1 decoded sample_count mismatches metadata",
+            out,
+            |page, frame| self.read_page_frame(page, frame),
+        )
     }
 
     /// Queries a single `(series_id, range)` at `watermark`, using O(1) hash-shard + bitmap + `[min_ts, max_ts]`
@@ -442,16 +427,8 @@ impl<Fl: File> L1PartReader<Fl> {
         if !self.meta.series_bitmap.contains(series_id) {
             return Ok(Vec::new());
         }
-        if let Ok(pos) = self
-            .meta
-            .series_time_bounds
-            .binary_search_by_key(&series_id, |b| b.series_id)
-        {
-            if self.meta.series_time_bounds[pos]
-                .time_range
-                .intersect(range)
-                .is_none()
-            {
+        if let Some(bounds) = self.meta.series_time_bounds.view().lookup(series_id) {
+            if bounds.intersect(range).is_none() {
                 return Ok(Vec::new());
             }
         }
@@ -464,7 +441,8 @@ impl<Fl: File> L1PartReader<Fl> {
             if !page.contains_sid(series_id) || !page.overlaps_time(range) {
                 continue;
             }
-            let page_visible = whole_part_visible || page.is_fully_visible_at(watermark);
+            let page_visible = whole_part_visible
+                || origin_bounds_fully_visible(page.min_origin, page.max_origin, watermark);
             let rows = self.read_page(page, &mut scratch)?;
             for s in rows {
                 if s.series_id == series_id
@@ -532,7 +510,8 @@ impl<Fl: File> L1PartReader<Fl> {
             }
 
             decoded_pages += 1;
-            let page_visible = whole_part_visible || page.is_fully_visible_at(watermark);
+            let page_visible = whole_part_visible
+                || origin_bounds_fully_visible(page.min_origin, page.max_origin, watermark);
             let rows = self.read_page(page, &mut scratch)?;
             for s in rows {
                 if s.timestamp_ms >= query_window.min_ts
@@ -574,6 +553,60 @@ mod tests {
     use super::*;
     use hourwing_tablet_contract::ids::{Epoch, OriginSeq, SlotId, TabletSeq};
     use hourwing_tablet_contract::SampleValue;
+
+    #[test]
+    fn l1_append_rolls_back_late_corruption_and_rejects_forged_counts() {
+        use crate::codec::MAX_SAMPLES_PER_PAGE;
+        use hourwing_faultfs::CrashFs;
+
+        let fs = CrashFs::new();
+        let path = Path::new("/pages.part");
+        let params = L1PartBuildParams {
+            part_id: 1,
+            level: 1,
+            tablet_id: TabletId(1),
+            scope_id: ScopeId(2),
+            hash_shard: (0, 0),
+            zstd_level: 1,
+        };
+        let row = |ts| TimedSample {
+            series_id: SeriesId::encode(SlotId(1), 1).unwrap(),
+            timestamp_ms: ts,
+            start_timestamp_ms: 0,
+            value: SampleValue::Float(ts as f64),
+            origin: OriginSeq::new(Epoch(1), TabletSeq(1), 0),
+        };
+        let rows: Vec<_> = (1..=MAX_SAMPLES_PER_PAGE as i64 + 1).map(row).collect();
+        let (mut bytes, meta) = encode_l1_part_bytes(params, rows.clone()).unwrap();
+        let pages = build_encoded_sample_section(rows.clone(), 1).unwrap();
+        assert_eq!(pages.page_entries.len(), 2);
+        assert!(bytes.starts_with(&pages.page_bytes));
+        bytes[pages.page_entries[1].rel_offset as usize] ^= 1;
+        write_all_at(&fs.open(path, Open::NEW).unwrap(), &bytes, 0).unwrap();
+        let mut reader = L1PartReader::open(fs.open(path, Open::READ).unwrap()).unwrap();
+        assert_eq!(reader.meta(), &meta);
+        let mut out = vec![row(0)];
+        let mut scratch = SamplePageScratch::default();
+        assert!(matches!(
+            reader.read_all_samples_into(&mut out, &mut scratch),
+            Err(ContractError::CorruptFormat("page outer CRC32C mismatch"))
+        ));
+        assert_eq!(out, [row(0)]);
+        reader.meta.sample_count = u64::MAX;
+        assert!(matches!(
+            reader.read_all_samples(),
+            Err(ContractError::CorruptFormat(
+                "L1 decoded sample_count mismatches metadata"
+            ))
+        ));
+        reader.meta.sample_count = meta.sample_count;
+        reader.pages[0].byte_len = u32::MAX;
+        assert!(matches!(
+            reader.read_all_samples_into(&mut out, &mut scratch),
+            Err(ContractError::CorruptFormat("page size out of bounds"))
+        ));
+        assert_eq!(out, [row(0)]);
+    }
 
     #[test]
     fn l1_part_validates_level_and_hash_shard_membership() {

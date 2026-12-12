@@ -1239,6 +1239,35 @@ impl<F: Fs> WalIo<F> {
 
     /// Synchronous segment rotation used when no async WAL flushes are in flight.
     pub fn rotate_if_non_empty_sync(&self, fs: &F) -> Result<WalFlushMeta> {
+        self.rotate_if_sync(fs, |_| Ok(true))
+    }
+
+    /// Leave a small, partially checkpointed segment open. A later cut can
+    /// make the entire segment reclaimable. The normal append limit still
+    /// forces rotation independently of maintenance.
+    pub(crate) fn rotate_for_checkpoint_sync(
+        &self,
+        fs: &F,
+        cuts: &NodeWalCheckpointTracker,
+        published_lsn: u64,
+    ) -> Result<WalFlushMeta> {
+        self.rotate_if_sync(fs, |writer| {
+            let threshold = (writer.max_segment_bytes / 2).min(16 << 20);
+            if writer.last_durable_node_lsn() != published_lsn {
+                return Err(ContractError::CorruptFormat(
+                    "checkpoint and WAL disagree on the published node LSN",
+                ));
+            }
+            Ok(writer.active_offset >= threshold
+                || cuts.covers_tablet_sequences(&writer.active_tablet_max_seq))
+        })
+    }
+
+    fn rotate_if_sync(
+        &self,
+        fs: &F,
+        should_rotate: impl FnOnce(&SharedWalWriter<F>) -> Result<bool>,
+    ) -> Result<WalFlushMeta> {
         let pending_reclaimed = {
             let mut coord = self.coord.lock();
             if let Some(err) = &coord.poisoned {
@@ -1253,7 +1282,9 @@ impl<F: Fs> WalIo<F> {
             if !pending_reclaimed.is_empty() {
                 writer.commit_reclaimed_closed_segments(&pending_reclaimed);
             }
-            writer.rotate_if_non_empty(fs)?;
+            if should_rotate(&writer)? {
+                writer.rotate_if_non_empty(fs)?;
+            }
             Ok(writer.flush_meta())
         })();
         let mut coord = self.coord.lock();

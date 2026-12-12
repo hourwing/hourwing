@@ -6,6 +6,7 @@ use super::*;
 use hourwing_faultfs::{PageFile, PageWriter};
 use std::{
     io,
+    mem::{size_of, size_of_val},
     ops::{Deref, Range},
 };
 
@@ -25,6 +26,19 @@ impl Deref for Slab {
     }
 }
 impl Slab {
+    fn unpin(&mut self) {
+        if let Self::File(file, _) = self {
+            file.forget_view();
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Heap(bytes) => bytes.len(),
+            Self::File(_, range) => range.len(),
+        }
+    }
+
     pub(super) fn capacity(&self) -> usize {
         match self {
             Self::Heap(data) => data.capacity(),
@@ -34,7 +48,7 @@ impl Slab {
 }
 
 const SLOT: usize = 32;
-const ENTRY: usize = 48;
+const MAX_ENTRY: usize = 48;
 const ALIAS: usize = 16;
 
 #[inline]
@@ -45,8 +59,14 @@ fn word(data: &[u8], offset: usize) -> u64 {
 }
 
 fn write_words(file: &mut PageWriter, words: &[u64]) -> io::Result<()> {
-    for value in words {
-        file.append(&value.to_le_bytes())?;
+    // Append a slot under one scratch-session check, preserving the
+    // little-endian layout even on hosts with a different native order.
+    let mut bytes = [0_u8; 64];
+    for block in words.chunks(8) {
+        for (dest, value) in bytes.chunks_exact_mut(8).zip(block) {
+            dest.copy_from_slice(&value.to_le_bytes());
+        }
+        file.append(&bytes[..block.len() * 8])?;
     }
     Ok(())
 }
@@ -115,9 +135,22 @@ impl Column {
         }
         &mut self.tail[index - prefix]
     }
-    pub(super) fn extend_to(&mut self, index: usize, entry: CompactSeriesSlot) {
+    pub(super) fn pad_gap(&mut self, gap: usize, copies: &mut usize, limit: usize) -> bool {
+        if gap + 1 > self.tail.capacity() - self.tail.len() {
+            // A jump must not double a large tail. Bound copying too, so
+            // repeated jumps cannot force a reallocation on every insert.
+            if self.tail.len() > limit - *copies {
+                return false;
+            }
+            *copies += self.tail.len();
+            self.tail.reserve_exact(gap + 1);
+        }
         self.tail
-            .resize(index - self.prefix_len(), CompactSeriesSlot::EMPTY);
+            .resize(self.tail.len() + gap, CompactSeriesSlot::EMPTY);
+        true
+    }
+    #[inline]
+    pub(super) fn push(&mut self, entry: CompactSeriesSlot) {
         self.tail.push(entry);
     }
 }
@@ -206,15 +239,61 @@ impl Iterator for SparseIter<'_> {
 /// always checks scope plus the full label bytes, including on a hash collision.
 #[derive(Clone, Debug)]
 pub(super) struct BucketPages {
+    absent_filter: FingerprintFilter,
     data: Slab,
     offsets: Slab,
     shift: u32,
     sealed: usize,
 }
 
+/// A bounded Bloom filter over every row in the immutable bucket stream.
+/// A positive result still goes through the full scope and label comparison.
+/// No space (or a saturated filter) simply means more cold page reads.
+#[derive(Clone, Debug)]
+struct FingerprintFilter(Arc<[u64]>);
+
+impl FingerprintFilter {
+    fn new(entries: usize, budget: usize) -> Self {
+        let words = entries.div_ceil(4).min(budget / size_of::<u64>());
+        Self(vec![0; words].into())
+    }
+
+    fn positions(fingerprint: u64, words: usize) -> impl Iterator<Item = (usize, u64)> {
+        let step = fingerprint.rotate_left(31) | 1;
+        let bits = (words * u64::BITS as usize) as u64;
+        (0..7).map(move |probe| {
+            let offset = fingerprint.wrapping_add(step.wrapping_mul(probe)) % bits;
+            ((offset / 64) as usize, 1u64 << (offset % 64))
+        })
+    }
+
+    fn insert(&mut self, fingerprint: u64) {
+        if !self.0.is_empty() {
+            let words = Arc::get_mut(&mut self.0).expect("private filter under construction");
+            for (word, bit) in Self::positions(fingerprint, words.len()) {
+                words[word] |= bit;
+            }
+        }
+    }
+
+    fn may_contain(&self, fingerprint: u64) -> bool {
+        self.0.is_empty()
+            || Self::positions(fingerprint, self.0.len()).all(|(word, bit)| self.0[word] & bit != 0)
+    }
+}
+
+fn filter_bytes(index: &Option<BucketPages>) -> usize {
+    index
+        .as_ref()
+        .map_or(0, |index| size_of_val(&*index.absent_filter.0))
+}
+
 impl BucketPages {
     #[inline]
     fn bucket(&self, fingerprint: u64) -> &[u8] {
+        if !self.absent_filter.may_contain(fingerprint) {
+            return &[];
+        }
         let pos = ((fingerprint >> self.shift) as usize) * 8;
         let start = word(&self.offsets, pos) as usize;
         let end = word(&self.offsets, pos + 8) as usize;
@@ -232,29 +311,102 @@ impl BucketPages {
     }
 }
 
+// Scratch only. A SeriesId has 12 slot bits and 48 local bits. Use two spare
+// bits to skip unrelated records without decoding their origins or fetching
+// by_id. Identity origins and durability can differ from the by_id row.
+const SHORT: u64 = 1 << 62;
+const MEDIUM: u64 = 2 << 62;
+const WIDTH_TAG: u64 = SHORT | MEDIUM;
+const _: () = assert!(crate::ids::SLOTS_PER_GROUP <= 1 << 14);
+
+fn frozen_rows(mut data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || {
+        if data.is_empty() {
+            return None;
+        }
+        let width = match word(data, 8) & WIDTH_TAG {
+            SHORT => 32,
+            MEDIUM => 40,
+            0 => MAX_ENTRY,
+            _ => unreachable!("invalid allocator scratch width"),
+        };
+        let (row, rest) = data.split_at(width);
+        data = rest;
+        Some(row)
+    })
+}
+
 impl FlatIdentityEntry {
     fn read_from(data: &[u8]) -> Self {
-        let slot = CompactSeriesSlot::read_from(&data[16..]);
+        let id = word(data, 8);
+        let first = word(data, 24);
+        let (origin_epoch, origin_seq, scope, origin_ordinal) = match id & WIDTH_TAG {
+            SHORT => (
+                first >> 56,
+                first & u64::from(u32::MAX),
+                (first >> 48) as u8 as u32,
+                (first >> 32) as u16 as u32,
+            ),
+            MEDIUM => {
+                let tail = word(data, 32);
+                (
+                    first >> 32,
+                    first & u64::from(u32::MAX),
+                    (tail >> 32) as u32,
+                    tail as u32,
+                )
+            }
+            0 => {
+                let tail = word(data, 40);
+                (first, word(data, 32), (tail >> 32) as u32, tail as u32)
+            }
+            _ => unreachable!("invalid allocator scratch width"),
+        };
         Self {
             fingerprint: word(data, 0),
-            series_id: SeriesId(word(data, 8)),
-            origin_epoch: slot.origin_epoch,
-            origin_seq: slot.origin_seq,
-            arena_meta: slot.arena_meta,
-            scope_id: slot.scope_id,
-            origin_ordinal: slot.origin_ordinal,
+            series_id: SeriesId(id & !WIDTH_TAG),
+            arena_meta: word(data, 16),
+            origin_epoch,
+            origin_seq,
+            scope_id: ScopeId(scope),
+            origin_ordinal,
         }
     }
+
     fn store_in(&self, file: &mut PageWriter) -> io::Result<()> {
-        write_words(file, &[self.fingerprint, self.series_id.0])?;
-        CompactSeriesSlot {
-            origin_epoch: self.origin_epoch,
-            origin_seq: self.origin_seq,
-            arena_meta: self.arena_meta,
-            scope_id: self.scope_id,
-            origin_ordinal: self.origin_ordinal,
+        let id = self.series_id.0;
+        if id & WIDTH_TAG != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "allocator series ID out of range",
+            ));
         }
-        .store_in(file)
+        let scope = u64::from(self.scope_id.0);
+        let ordinal = u64::from(self.origin_ordinal);
+        let epoch = self.origin_epoch;
+        let seq = self.origin_seq;
+        let mut words = [
+            self.fingerprint,
+            id,
+            self.arena_meta,
+            epoch,
+            seq,
+            (scope << 32) | ordinal,
+        ];
+        let count = if epoch <= 0xff && scope <= 0xff && ordinal <= 0xffff && seq <= u32::MAX as u64
+        {
+            words[1] |= SHORT;
+            words[3] = (epoch << 56) | (scope << 48) | (ordinal << 32) | seq;
+            4
+        } else if epoch <= u32::MAX as u64 && seq <= u32::MAX as u64 {
+            words[1] |= MEDIUM;
+            words[3] = (epoch << 32) | seq;
+            words[4] = words[5];
+            5
+        } else {
+            6
+        };
+        write_words(file, &words[..count])
     }
 }
 
@@ -266,11 +418,36 @@ impl FlatAllocatorStore {
                     && entry.scope_id == scope
                     && self
                         .arena
-                        .slice(entry.slab_idx(), entry.offset(), entry.len())
-                        == packed
+                        .matches(entry.slab_idx(), entry.offset(), entry.len(), packed)
             })
             .is_some()
     }
+
+    // Probe the writable table before touching a frozen label page. A promoted
+    // entry normally still points to the very same immutable bytes.
+    fn hot_shadows(&self, row: &FlatIdentityEntry) -> bool {
+        self.identity_table
+            .find(row.fingerprint, |entry| {
+                if entry.fingerprint != row.fingerprint
+                    || entry.scope_id != row.scope_id
+                    || entry.len() != row.len()
+                {
+                    return false;
+                }
+                if (entry.arena_meta ^ row.arena_meta) & !ARENA_FLAG_BIT == 0 {
+                    return true;
+                }
+                let bytes = |e: &FlatIdentityEntry| {
+                    self.arena
+                        .parts(e.slab_idx(), e.offset(), e.len())
+                        .into_iter()
+                        .flatten()
+                };
+                bytes(entry).eq(bytes(row))
+            })
+            .is_some()
+    }
+
     #[inline]
     pub(super) fn cold_identity(
         &self,
@@ -278,14 +455,14 @@ impl FlatAllocatorStore {
         scope: ScopeId,
         packed: &[u8],
     ) -> Option<FlatIdentityEntry> {
-        self.cold
-            .as_ref()?
-            .bucket(fp)
-            .chunks_exact(ENTRY)
+        frozen_rows(self.cold.as_ref()?.bucket(fp))
             .filter(|row| word(row, 0) == fp)
             .map(FlatIdentityEntry::read_from)
             .find(|e| {
-                e.scope_id == scope && self.arena.slice(e.slab_idx(), e.offset(), e.len()) == packed
+                e.scope_id == scope
+                    && self
+                        .arena
+                        .matches(e.slab_idx(), e.offset(), e.len(), packed)
             })
     }
 }
@@ -386,8 +563,10 @@ fn visit_ordered<T>(
 
 /// Serialize in one pass. The temporary sort covers only the writable table.
 /// Old buckets are already sorted, so they can be merged as a stream.
+#[allow(clippy::too_many_arguments)]
 fn build_image<T>(
     mut file: PageWriter,
+    filter_budget: usize,
     slabs: &[Slab],
     slots: &DenseSlotTable,
     hot: impl ExactSizeIterator<Item = T> + Clone,
@@ -428,8 +607,11 @@ fn build_image<T>(
     let shift = 64 - buckets.trailing_zeros();
     let mut offsets = scratch::<u64>(buckets + 1)?;
     let mut cold = cold.peekable();
+    let mut absent_filter = FingerprintFilter::new(slots.len, filter_budget);
     let mut emit = |row: T| -> io::Result<()> {
-        let bucket = (key(&row) >> shift) as usize;
+        let fingerprint = key(&row);
+        absent_filter.insert(fingerprint);
+        let bucket = (fingerprint >> shift) as usize;
         offsets.resize(bucket + 1, (file.position() - start) as u64);
         write_record(&row, &mut file)
     };
@@ -468,9 +650,12 @@ fn build_image<T>(
                 prefix: (sparse_start != start).then(|| slice(sparse_start..start)),
                 hot: BTreeMap::new(),
             },
+            dense_holes: slots.dense_holes,
+            gap_copies: slots.gap_copies,
             len: slots.len,
         },
         buckets: BucketPages {
+            absent_filter,
             data: slice(start..end),
             offsets: slice(end..length),
             shift,
@@ -485,7 +670,7 @@ struct DirectoryBase {
 }
 
 impl DirectoryBase {
-    fn page(&self, file: PageWriter) -> io::Result<Self> {
+    fn page(&self, file: PageWriter, filter_budget: usize) -> io::Result<Self> {
         let arena = &self.store.arena;
         let hot = self.aliases.table.iter().map(|(fp, id)| (*fp, id.0));
         let cold = self
@@ -496,6 +681,7 @@ impl DirectoryBase {
             .map(|row| (word(row, 0), word(row, 8)));
         let image = build_image(
             file,
+            filter_budget,
             &arena.slabs,
             &self.store.slots,
             hot,
@@ -510,6 +696,7 @@ impl DirectoryBase {
             value_str: arena.value_str.clone(),
             value_offsets: arena.value_offsets.clone(),
             value_map: arena.value_map.clone(),
+            recent_values: arena.recent_values.clone(),
             slabs: image.slabs,
             scratch: Vec::new(),
         };
@@ -527,22 +714,17 @@ impl DirectoryBase {
 }
 
 impl FlatAllocatorStore {
-    fn page(&self, file: PageWriter) -> io::Result<Self> {
+    fn page(&self, file: PageWriter, filter_budget: usize) -> io::Result<Self> {
         let hot = self.identity_table.iter().copied();
         let cold = self
             .cold
             .iter()
-            .flat_map(|index| index.data.chunks_exact(ENTRY))
+            .flat_map(|index| frozen_rows(&index.data))
             .map(FlatIdentityEntry::read_from)
-            .filter(|row| {
-                !self.hot_contains(
-                    row.fingerprint,
-                    row.scope_id,
-                    self.arena.slice(row.slab_idx(), row.offset(), row.len()),
-                )
-            });
+            .filter(|row| !self.hot_shadows(row));
         let image = build_image(
             file,
+            filter_budget,
             &self.arena.slabs,
             &self.by_id,
             hot,
@@ -551,7 +733,10 @@ impl FlatAllocatorStore {
             FlatIdentityEntry::store_in,
         )?;
         Ok(Self {
-            arena: PackedArena { slabs: image.slabs },
+            arena: PackedArena {
+                slabs: image.slabs,
+                anchor: 0..0,
+            },
             by_id: image.slots,
             identity_table: hashbrown::HashTable::new(),
             cold: Some(image.buckets),
@@ -566,13 +751,33 @@ enum Base {
 
 /// Captures only immutable base indexes. While pinned, concurrent edits go
 /// into their existing copy-on-write deltas and stay visible after install.
-pub struct IdentityPagePlan(Base);
+pub struct IdentityPagePlan(Base, usize);
 pub struct PreparedIdentityPages {
     original: Base,
     paged: Base,
 }
 
 impl DenseSlotTable {
+    fn unpin(&mut self, slabs: &mut [Slab], index: &mut BucketPages) -> Option<PageFile> {
+        for slab in slabs {
+            slab.unpin();
+        }
+        for column in &mut self.by_slot {
+            if let Some(prefix) = &mut column.prefix {
+                prefix.unpin();
+            }
+        }
+        if let Some(prefix) = &mut self.overflow.prefix {
+            prefix.unpin();
+        }
+        index.data.unpin();
+        index.offsets.unpin();
+        match &index.data {
+            Slab::Heap(_) => None,
+            Slab::File(file, _) => Some(file.clone()),
+        }
+    }
+
     fn buffer_bytes(&self) -> usize {
         self.by_slot
             .iter()
@@ -587,7 +792,7 @@ fn sealed(index: &Option<BucketPages>) -> usize {
 fn eligible(slots: &DenseSlotTable, index: &Option<BucketPages>, minimum: usize) -> bool {
     let old = sealed(index);
     // Geometric compaction avoids rewriting a large cold base after every batch.
-    slots.len.saturating_sub(old) >= minimum.max(1).max((old / 3).min(minimum.saturating_mul(4)))
+    slots.len.saturating_sub(old) >= minimum.max(1).max((old / 3).min(minimum.saturating_mul(2)))
         || (old > 0
             && slots
                 .by_slot
@@ -598,11 +803,25 @@ fn eligible(slots: &DenseSlotTable, index: &Option<BucketPages>, minimum: usize)
                 >= minimum.max(1))
 }
 impl ReplicaSeriesDirectory {
+    /// Retire the clean working set only when no reader or builder shares it.
+    pub fn unpin_identity_pages(&mut self) -> Option<PageFile> {
+        if let (Some(store), Some(aliases)) = (
+            Arc::get_mut(&mut self.store),
+            Arc::get_mut(&mut self.fast_identities),
+        ) {
+            if let Some(index) = aliases.cold.as_mut() {
+                return store.slots.unpin(&mut store.arena.slabs, index);
+            }
+        }
+        None
+    }
+
     /// Capacity of current heap-backed payload buffers and the staged row count.
     /// B-tree overhead, readers of older generations and mapped pages are separate.
     pub fn identity_buffers(&self) -> (usize, usize) {
         let arena = &self.store.arena;
         let bytes = arena.heap_bytes_estimate()
+            + filter_bytes(&self.fast_identities.cold)
             + (arena.name_map.capacity() + arena.value_map.capacity()) * std::mem::size_of::<u32>()
             + self.store.slots.buffer_bytes()
             + self.fast_identities.table.capacity() * ALIAS;
@@ -613,17 +832,30 @@ impl ReplicaSeriesDirectory {
     }
     pub fn page_plan(&self, minimum: usize) -> Option<IdentityPagePlan> {
         eligible(&self.store.slots, &self.fast_identities.cold, minimum).then(|| {
-            IdentityPagePlan(Base::Directory(DirectoryBase {
-                store: self.store.clone(),
-                aliases: self.fast_identities.clone(),
-            }))
+            IdentityPagePlan(
+                Base::Directory(DirectoryBase {
+                    store: self.store.clone(),
+                    aliases: self.fast_identities.clone(),
+                }),
+                0,
+            )
         })
     }
 }
 impl PrimarySeriesAllocator {
+    pub fn unpin_identity_pages(&mut self) -> Option<PageFile> {
+        if let Some(flat) = Arc::get_mut(&mut self.flat) {
+            if let Some(index) = flat.cold.as_mut() {
+                return flat.by_id.unpin(&mut flat.arena.slabs, index);
+            }
+        }
+        None
+    }
+
     /// Capacity of heap-backed label, slot and hash-table payloads plus overlay row count.
     pub fn identity_buffers(&self) -> (usize, usize) {
         let bytes = self.flat.arena.heap_bytes_estimate()
+            + filter_bytes(&self.flat.cold)
             + self.flat.by_id.buffer_bytes()
             + self.flat.identity_table.capacity() * std::mem::size_of::<FlatIdentityEntry>();
         (bytes, self.delta_by_id.len())
@@ -633,10 +865,15 @@ impl PrimarySeriesAllocator {
     }
     pub fn page_plan(&self, minimum: usize) -> Option<IdentityPagePlan> {
         eligible(&self.flat.by_id, &self.flat.cold, minimum)
-            .then(|| IdentityPagePlan(Base::Allocator(self.flat.clone())))
+            .then(|| IdentityPagePlan(Base::Allocator(self.flat.clone()), 0))
     }
 }
 impl IdentityPagePlan {
+    pub fn with_filter_budget(mut self, bytes: usize) -> Self {
+        self.1 = bytes;
+        self
+    }
+
     /// Upper bound including stale bucket rows superseded in the hot index.
     pub fn image_bytes(&self) -> usize {
         match &self.0 {
@@ -652,15 +889,15 @@ impl IdentityPagePlan {
                 &base.by_id,
                 base.identity_table.len(),
                 &base.cold,
-                ENTRY,
+                MAX_ENTRY,
             ),
         }
     }
     pub fn prepare(self, file: PageWriter) -> io::Result<PreparedIdentityPages> {
         file.preflight(self.image_bytes())?;
         let paged = match &self.0 {
-            Base::Directory(base) => Base::Directory(base.page(file)?),
-            Base::Allocator(base) => Base::Allocator(Arc::new(base.page(file)?)),
+            Base::Directory(base) => Base::Directory(base.page(file, self.1)?),
+            Base::Allocator(base) => Base::Allocator(Arc::new(base.page(file, self.1)?)),
         };
         Ok(PreparedIdentityPages {
             original: self.0,
@@ -705,8 +942,30 @@ impl PreparedIdentityPages {
     }
 }
 #[cfg(test)]
+#[path = "allocator_tests.rs"]
+mod allocator_tests;
+
+#[cfg(test)]
 mod paging_tests {
     use super::*;
+    #[test]
+    fn rejection_filter_has_no_false_negatives_at_any_capacity() {
+        let hashes = (0..20_000u64).map(|id| id.wrapping_mul(0x9e3779b97f4a7c15));
+        for budget in [0, 7, 8, 4096, 40_000] {
+            let mut filter = FingerprintFilter::new(20_000, budget);
+            for fingerprint in hashes.clone() {
+                filter.insert(fingerprint);
+            }
+            assert!(size_of_val(&*filter.0) <= budget);
+            assert!(hashes
+                .clone()
+                .all(|fingerprint| filter.may_contain(fingerprint)));
+            if budget == 40_000 {
+                assert!((1..1000).filter(|&fp| !filter.may_contain(fp)).count() > 900);
+            }
+        }
+    }
+
     #[test]
     fn oversized_sort_is_rejected_before_allocation() {
         assert!(scratch::<[u8; 48]>(usize::MAX).is_err());

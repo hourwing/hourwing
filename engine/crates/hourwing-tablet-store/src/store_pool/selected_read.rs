@@ -12,7 +12,9 @@ use super::*;
 use crate::codec::PageIndexEntry;
 use crate::l1_part::hash_shard_for_series;
 use crate::part_pages::{keep_listed, PageBuffers, PartPages};
-use hourwing_tablet_contract::parts::{SeriesIdBitmap, SeriesTimeBounds};
+use hourwing_tablet_contract::parts::{
+    origin_bounds_fully_visible, SeriesIdBitmap, SeriesTimeBounds, SeriesTimeView,
+};
 use hourwing_tablet_contract::LabelTerm;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -128,7 +130,7 @@ fn overlaps(windows: &[TimeRange], range: TimeRange) -> bool {
 }
 
 fn candidate_ids<'a>(
-    bounds: &'a [SeriesTimeBounds],
+    bounds: &'a SeriesTimeView<'a>,
     windows: &'a [TimeRange],
 ) -> impl Iterator<Item = SeriesId> + 'a {
     bounds
@@ -371,7 +373,7 @@ fn merged_candidate_ids<'a, Fl: File + 'a>(
 ) -> Vec<SeriesId> {
     let mut sources: Vec<Box<dyn Iterator<Item = SeriesId> + '_>> = Vec::new();
     for cursor in cursors {
-        sources.push(Box::new(candidate_ids(cursor.bounds, windows)));
+        sources.push(Box::new(candidate_ids(&cursor.bounds, windows)));
     }
     sources.push(Box::new(staging.keys().copied()));
     let mut heap: BinaryHeap<Reverse<(SeriesId, usize)>> = sources
@@ -433,7 +435,7 @@ struct SeriesCursor<'a, Fl: File> {
     pages: Arc<PartPages>,
     time_range: TimeRange,
     bitmap: &'a SeriesIdBitmap,
-    bounds: &'a [SeriesTimeBounds],
+    bounds: SeriesTimeView<'a>,
     /// `(shard, fanout)` of a hash-split L1 part, `(0, 0)` otherwise.
     hash_shard: (u16, u8),
     whole_visible: bool,
@@ -463,7 +465,7 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
             pages,
             time_range: section.section_time_range,
             bitmap: &section.series_bitmap,
-            bounds: &section.series_time_bounds,
+            bounds: section.series_time_bounds.view(),
             hash_shard: (0, 0),
             whole_visible: section.is_fully_visible_at(watermark),
             candidates,
@@ -486,7 +488,7 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
             pages,
             time_range: meta.time_window,
             bitmap: &meta.series_bitmap,
-            bounds: &meta.series_time_bounds,
+            bounds: meta.series_time_bounds.view(),
             hash_shard: meta.hash_shard,
             whole_visible: meta.is_fully_visible_at(watermark),
             candidates,
@@ -504,10 +506,7 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
     }
 
     fn series_bounds(&self, series_id: SeriesId) -> Option<TimeRange> {
-        self.bounds
-            .binary_search_by_key(&series_id, |bound| bound.series_id)
-            .ok()
-            .map(|at| self.bounds[at].time_range)
+        self.bounds.lookup(series_id)
     }
 
     /// Whether this part's time index places `series_id` in one of `windows`.
@@ -584,7 +583,8 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
             if !page.contains_sid(series_id) || !page_overlaps_any(page, selected) {
                 continue;
             }
-            let page_visible = self.whole_visible || page.is_fully_visible_at(watermark);
+            let page_visible = self.whole_visible
+                || origin_bounds_fully_visible(page.min_origin, page.max_origin, watermark);
             for s in self.page_rows(idx, page, series_id)? {
                 if contains(selected, s.timestamp_ms)
                     && (page_visible || s.origin.is_visible_at(watermark))
@@ -627,7 +627,8 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
             {
                 continue;
             }
-            let page_visible = self.whole_visible || page.is_fully_visible_at(watermark);
+            let page_visible = self.whole_visible
+                || origin_bounds_fully_visible(page.min_origin, page.max_origin, watermark);
             for s in self.page_rows(idx, page, series_id)? {
                 if win.min_ts <= s.timestamp_ms
                     && s.timestamp_ms <= win.max_ts
@@ -659,7 +660,8 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
             if !page.contains_sid(series_id) || !page_overlaps_any(page, selected) {
                 continue;
             }
-            let page_visible = self.whole_visible || page.is_fully_visible_at(watermark);
+            let page_visible = self.whole_visible
+                || origin_bounds_fully_visible(page.min_origin, page.max_origin, watermark);
             for s in self.page_rows(idx, page, series_id)? {
                 if page_visible || s.origin.is_visible_at(watermark) {
                     consider_latest_multi(slots, selected, s);
@@ -961,6 +963,65 @@ mod tests {
                 (id(2), vec![row(2, 30, 30.0, 2)])
             ]
         );
+    }
+
+    #[test]
+    fn mixed_epoch_l0_page_checks_each_sequence_even_when_the_max_origin_is_visible() {
+        let fs = CrashFs::new();
+        let path = Path::new("/mixed-l0.part");
+        let scope = ScopeId(1);
+        let tablet = TabletId(1);
+        let id = SeriesId::encode(SlotId(0), 1).unwrap();
+        let mut directory = ReplicaSeriesDirectory::new(tablet, SlotRange::new(0, 127).unwrap());
+        let def = SeriesDef::new(
+            scope,
+            id,
+            vec![CanonicalLabel::new("__name__", "gauge").unwrap()],
+            OriginSeq::new(Epoch(1), TabletSeq(1), 0),
+        )
+        .unwrap();
+        directory.apply_series_def(def).unwrap();
+        let row = |epoch, seq, ts| TimedSample {
+            series_id: id,
+            timestamp_ms: ts,
+            start_timestamp_ms: 0,
+            value: SampleValue::Float(ts as f64),
+            origin: OriginSeq::new(Epoch(epoch), TabletSeq(seq), 0),
+        };
+        let visible = row(2, 1, 100);
+        let hidden = row(1, 2, 200);
+        let meta = write_l0_part_file(
+            &fs,
+            path,
+            1,
+            tablet,
+            BTreeMap::from([(scope, vec![visible.clone(), hidden])]),
+            1,
+        )
+        .unwrap();
+        let wm = ReadWatermark::new(Epoch(2), TabletSeq(1));
+        let view = pinned_view(
+            &fs,
+            (scope, wm),
+            Arc::new(directory),
+            StagingRows::new(),
+            &[(path, &meta)],
+            &[],
+            &Arc::new(PartPagesCache::new(DEFAULT_PART_PAGES_CACHE_BYTES)),
+        );
+        let window = TimeRange::inclusive(100, 200).unwrap();
+        let mut rows = Vec::new();
+        view.visit_series(
+            &[window],
+            |_, selected| selected.push(window),
+            std::convert::identity,
+            |_, samples| {
+                rows.extend(samples);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(rows, [visible]);
     }
 
     #[test]

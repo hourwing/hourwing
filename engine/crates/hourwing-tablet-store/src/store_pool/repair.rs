@@ -6,6 +6,7 @@
 use super::*;
 use crate::codec::{decode_timed_sample, encode_timed_sample};
 use hourwing_encoding::varint::{put_uvarint, put_varint, Reader};
+use hourwing_tablet_contract::coverage::BackfillKey;
 use hourwing_tablet_contract::fence::EpochSeqSpan;
 use hourwing_tablet_contract::ids::NodeId;
 
@@ -24,7 +25,10 @@ pub struct SliceExport<F: Fs> {
 }
 
 fn origin_overlaps(min: OriginSeq, max: OriginSeq, seqs: SeqRange) -> bool {
-    max.tablet_seq >= seqs.start.0 && min.tablet_seq <= seqs.end_inclusive.0
+    // Across epochs neither lexicographic endpoint bounds the sequences.
+    // Keep the candidate and let the row selector check the actual origin.
+    min.epoch != max.epoch
+        || (max.tablet_seq >= seqs.start.0 && min.tablet_seq <= seqs.end_inclusive.0)
 }
 
 impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
@@ -119,8 +123,9 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             .export_portable_entries(self.clock.now_millis())
             .into_iter()
             .filter(|e| {
-                e.receipt.epoch <= effective_wm.epoch
-                    && e.receipt.tablet_seq <= effective_wm.committed_seq
+                // A donor can be ahead of the enrollment cut. Keep the retry
+                // prefix, but never certify writes beyond the exported cut.
+                e.receipt.epoch <= slice_wm.epoch && e.receipt.tablet_seq <= slice_wm.committed_seq
             })
             .collect();
         Ok(SliceExport {
@@ -241,7 +246,7 @@ impl<F: Fs> SliceExport<F> {
         self,
         max_samples: usize,
         max_bytes: usize,
-        after: Option<(ScopeId, SeriesId, i64)>,
+        after: Option<BackfillKey>,
     ) -> Result<(LogicalSliceHeader, Vec<LogicalSliceChunk>, bool)> {
         let selector = &self.selector;
         let slice_wm = self.slice_wm;
@@ -250,7 +255,7 @@ impl<F: Fs> SliceExport<F> {
         let mut sample_bytes = 0usize;
         let mut first_omitted = None;
         let mut record = |scope: ScopeId, sample: TimedSample| {
-            let key = (scope, sample.series_id, sample.timestamp_ms);
+            let key = page_key(scope, &sample);
             if after.is_some_and(|previous| key <= previous)
                 || first_omitted.is_some_and(|limit| key >= limit)
                 || selector.scope_filter.is_some_and(|filter| filter != scope)
@@ -318,7 +323,7 @@ impl<F: Fs> SliceExport<F> {
         let mut used = encode_logical_slice(&header, &[]).len() + MAX_VARINT - 1;
         let mut chunks = Vec::<LogicalSliceChunk>::new();
         let mut more = first_omitted.is_some();
-        for ((scope_id, series_id, _), (sample, size)) in rows {
+        for ((scope_id, series_id, ..), (sample, size)) in rows {
             let new_scope = chunks.last().is_none_or(|chunk| chunk.scope_id != scope_id);
             let new_series = new_scope
                 || chunks
@@ -359,9 +364,48 @@ impl<F: Fs> SliceExport<F> {
             ));
         }
         header.chunk_count = chunks.len() as u32;
-        header.content_sha256 = compute_logical_slice_digest(selector, &chunks);
+        header.content_sha256 = page_digest(&header, &chunks, after, more);
         Ok((header, chunks, more))
     }
+}
+
+pub(super) fn page_key(scope: ScopeId, sample: &TimedSample) -> BackfillKey {
+    (
+        scope,
+        sample.series_id,
+        sample.timestamp_ms,
+        sample.origin.epoch,
+        sample.origin.tablet_seq,
+    )
+}
+
+/// The request supplies the previous position and the reply supplies the
+/// continuation flag. Bind both to the ordered data, including the last
+/// row from which the receiver derives the next cursor.
+pub(super) fn page_digest(
+    header: &LogicalSliceHeader,
+    chunks: &[LogicalSliceChunk],
+    after: Option<BackfillKey>,
+    more: bool,
+) -> [u8; 32] {
+    let digest = compute_logical_slice_digest(&header.selector, chunks);
+    if after.is_none() && !more {
+        return digest;
+    }
+    let mut bytes = Vec::from(digest);
+    bytes.push(u8::from(more));
+    bytes.push(u8::from(after.is_some()));
+    if let Some((scope, series, timestamp, epoch, seq)) = after {
+        put_uvarint(&mut bytes, scope.0.into());
+        put_uvarint(&mut bytes, series.0);
+        put_varint(&mut bytes, timestamp);
+        put_uvarint(&mut bytes, epoch);
+        put_uvarint(&mut bytes, seq);
+    }
+    put_uvarint(&mut bytes, header.source_epoch.0);
+    encode_slots(&mut bytes, &header.max_local_by_slot);
+    crate::wal::encode_portable_entries(&mut bytes, &header.retry_ledger_entries);
+    hourwing_tablet_contract::format::protocol_digest(b"backfill-page-v2", &bytes)
 }
 
 /// What a returning replica brings back and what it needs to rejoin as a secondary.
@@ -891,6 +935,16 @@ impl DiskTabletState {
         let mut records = Vec::new();
         if self.fence.fenced_epoch < epoch {
             records.push(self.stage_fence(tablet_id, epoch)?.1);
+        }
+        // None authorizes a clean donor's entire durable tail. An automatic
+        // demotion with no committed prefix has no such authorization.
+        if retain && committed == TabletSeq::ZERO && self.fence.durable_seq > committed {
+            if self.fence.role != TabletRole::FencedIsolate {
+                return Err(ContractError::InvalidArgument(
+                    "retaining an uncommitted tail requires a newer fence",
+                ));
+            }
+            return Ok(records);
         }
         if retain {
             records.push(self.stage_retained_source(tablet_id, clamp)?);

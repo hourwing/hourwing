@@ -122,7 +122,7 @@ hourwing join --cluster ./hourwing-data --node 4
 
 - **预编译包与容器镜像**：正式 Tag（`v*.*.*`）通过 [GitHub Releases](https://github.com/hourwing/hourwing/releases) 自动发布 Linux (`x86_64` / `aarch64`) 与 macOS (`arm64`) 压缩包和 `SHA256SUMS`，并推送 `linux/amd64` 和 `linux/arm64` 镜像 `ghcr.io/hourwing/hourwing:<版本号>`。Linux 压缩包需要 glibc 2.31 或更新，RHEL 9、Amazon Linux 2023、Debian 11 和 Ubuntu 20.04 都可以运行。滚动升级前先用 `hourwing --version` 检查新的二进制（见[兼容策略](docs/compatibility.md)）。
 - **Kubernetes**：[Helm chart](deploy/helm/hourwing/README.md) 用 StatefulSet 运行三到六个存储节点，可选用 Deployment 运行网关。节点之间用 Pod 的 DNS 名互相寻址，Pod 换了 IP 也不受影响。调大 `storage.replicas` 即可在线加存储节点。每次发版也会发布 chart：`oci://ghcr.io/hourwing/charts/hourwing`。想在一台机器上试，参照 [kind 测试说明](deploy/helm/test/README.md)。
-- **源码构建**：需要 Rust `1.88.0`（Linux 发布构建默认启用 `jemalloc`，如需使用系统分配器可加 `--no-default-features`）：
+- **源码构建**：需要 Rust `1.88.0`（Linux 和 macOS 构建默认启用 `jemalloc`，如需使用系统分配器可加 `--no-default-features`）：
 
 ```bash
 cd engine

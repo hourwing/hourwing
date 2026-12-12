@@ -95,12 +95,12 @@ impl CatalogCut {
         Self { prior, edits }
     }
 
-    pub(super) fn publish<F: Fs>(
+    pub(super) fn publish<'p, F: Fs + 'p>(
         &self,
         fs: &F,
         root: &Path,
         snapshot: &NodeManifestSnapshot,
-        new_outputs: &[PathBuf],
+        new_outputs: impl Into<crate::manifest::PartOutputs<'p, F>>,
         zstd_level: i32,
     ) -> Result<CatalogPublication> {
         let mut edits = Vec::with_capacity(self.edits.len());

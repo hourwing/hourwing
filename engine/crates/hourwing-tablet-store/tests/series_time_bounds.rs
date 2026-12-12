@@ -1,0 +1,355 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Exact part indexes across paging, cold queries and recovery.
+use hourwing_faultfs::{CrashFs, Fs, PageFile, RealFs};
+use hourwing_tablet_contract::parts::SeriesTimeBatch;
+use hourwing_tablet_contract::{
+    CanonicalLabel, CoverageManifest, Epoch, NodeWriteBatch, OriginSeq, ReadWatermark, SampleValue,
+    ScopeGroupId, ScopeId, SeriesId, SeriesTimeBounds, SeriesTimeIndex, SimClock, SimStepEngine,
+    SlotId, SlotRange, SubBatchId, TabletId, TabletRegistration, TabletRole, TabletSeq,
+    TabletStorageEngine, TabletWriteSubBatch, TimeRange,
+};
+use hourwing_tablet_store::{
+    OnlineMaintenance, PersistentTabletPool, TabletPoolConfig, WindowQueryError,
+};
+use parking_lot::Mutex;
+use std::sync::Arc;
+
+// PageFile counters are shared within this test binary.
+static MAPPINGS: Mutex<()> = Mutex::new(());
+const SCOPE: ScopeId = ScopeId(2);
+const EPOCH: Epoch = Epoch(1);
+
+#[test]
+fn shared_image_preserves_old_pins_and_faults_back_after_the_last_reader() {
+    let _serial = MAPPINGS.lock();
+    let tmp = tempfile::tempdir().unwrap();
+    let fs = RealFs::default();
+    let rows: Vec<_> = (1..=8200)
+        .map(|i| SeriesTimeBounds {
+            series_id: SeriesId::encode(SlotId(5), i).unwrap(),
+            time_range: TimeRange::inclusive(-(i as i64), i as i64).unwrap(),
+        })
+        .collect();
+    let a = SeriesTimeIndex::from(rows.clone());
+    let b = SeriesTimeIndex::from(rows[..37].to_vec());
+    let old = a.view();
+    let mut batch = SeriesTimeBatch::default();
+    for index in [&a, &b] {
+        for block in 0..index.block_count() {
+            batch.push(index, block);
+        }
+    }
+    let bytes = batch.bytes() as u64;
+    assert!(bytes > 0 && bytes < rows.len() as u64 * 24);
+    assert_eq!(bytes, (a.packed_bytes() + b.packed_bytes()) as u64);
+    let mut stale = SeriesTimeBatch::default();
+    stale.push(&a, 0);
+    let baseline = PageFile::mapped_bytes();
+    let touched = PageFile::touched_bytes();
+    let released = PageFile::released_bytes();
+    batch
+        .seal(fs.page_writer(tmp.path()).unwrap().unwrap())
+        .unwrap();
+    assert_eq!(
+        stale
+            .seal_with_counts(fs.page_writer(tmp.path()).unwrap().unwrap())
+            .unwrap(),
+        (0, 0)
+    );
+    assert_eq!(a.heap_bytes() + b.heap_bytes(), 0);
+    assert_eq!(PageFile::mapped_bytes(), baseline + bytes);
+    assert_eq!(PageFile::touched_bytes(), touched);
+    assert!(old.iter().eq(rows.iter().copied()));
+    let pin = b.view();
+    assert_eq!(pin.lookup(rows[1].series_id), Some(rows[1].time_range));
+    assert_eq!(PageFile::touched_bytes(), touched + bytes);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let read = a.view();
+            for i in [0, 1, 8191, 8192, 8199] {
+                assert_eq!(read.lookup(rows[i].series_id), Some(rows[i].time_range));
+            }
+            assert!(read.lookup(SeriesId(0)).is_none());
+            assert!(read.iter().eq(rows.iter().copied()));
+        });
+    });
+    assert_eq!(PageFile::touched_bytes(), touched + bytes);
+    assert!(pin.iter().eq(rows[..37].iter().copied()));
+    drop(pin);
+    assert_eq!(PageFile::touched_bytes(), touched);
+    assert_eq!(PageFile::released_bytes(), released + bytes);
+    assert_eq!(a, SeriesTimeIndex::from(rows));
+    assert_eq!(PageFile::touched_bytes(), touched);
+    assert_eq!(tmp.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn scratch_failure_keeps_the_entire_batch_readable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fs = RealFs::default();
+    let mut batch = SeriesTimeBatch::default();
+    let indexes: Vec<_> = (1..=3)
+        .map(|id| {
+            let rows: Vec<_> = (1..=5)
+                .map(|local| SeriesTimeBounds {
+                    series_id: SeriesId::encode(SlotId(id), local).unwrap(),
+                    time_range: CoverageManifest::ALL_TIME,
+                })
+                .collect();
+            let index = SeriesTimeIndex::from(rows.clone());
+            batch.push(&index, 0);
+            (index, rows)
+        })
+        .collect();
+    let writer = fs.page_writer(tmp.path()).unwrap().unwrap();
+    // An outstanding scratch writer on a failed session must never publish.
+    assert!(fs.sync_dir(&tmp.path().join("missing")).is_err());
+    assert!(batch.seal(writer).is_err());
+    for (index, rows) in indexes {
+        assert!(index.heap_bytes() > 0);
+        assert_eq!(index.heap_bytes(), index.packed_bytes());
+        assert!(index.iter().eq(rows));
+    }
+}
+
+type Pool<F> = PersistentTabletPool<F, SimClock>;
+
+fn seed<F: Fs>(pool: &mut Pool<F>, tablet: TabletId, slot: SlotId) {
+    let group = ScopeGroupId::SHARED;
+    let slots = SlotRange::new(slot.0, slot.0 + 127).unwrap();
+    pool.register_tablet(TabletRegistration::standard(
+        group,
+        tablet,
+        slots,
+        EPOCH,
+        TabletRole::Primary,
+        CoverageManifest::new_full(group, tablet, slots, EPOCH),
+    ))
+    .unwrap();
+    let mut series_defs = Vec::new();
+    let mut samples = Vec::new();
+    for i in 0..32 {
+        let labels = vec![
+            CanonicalLabel::new("__name__", "test").unwrap(),
+            CanonicalLabel::new("id", i.to_string()).unwrap(),
+        ];
+        let (def, _) = pool
+            .allocate_series(tablet, SCOPE, slot, labels, OriginSeq::ZERO)
+            .unwrap();
+        samples.push((def.series_id, 1000 + i, SampleValue::Float(i as f64)));
+        series_defs.push(def);
+    }
+    let result = pool.submit_node_write_batch(NodeWriteBatch {
+        sub_batches: vec![TabletWriteSubBatch {
+            tablet_id: tablet,
+            epoch: EPOCH,
+            scope_id: SCOPE,
+            sub_batch_id: SubBatchId(tablet.0.into()),
+            payload_sha256: [1; 32],
+            series_defs,
+            samples,
+        }],
+    });
+    assert!(matches!(result.results.as_slice(), [Ok(_)]), "{result:?}");
+    pool.advance_committed_seq(tablet, EPOCH, TabletSeq::FIRST)
+        .unwrap();
+}
+
+fn check_reads<F: Fs>(pool: &Pool<F>) {
+    let wm = ReadWatermark::new(EPOCH, TabletSeq::FIRST);
+    let window = TimeRange::inclusive(1007, 1010).unwrap();
+    for tablet in [TabletId(1), TabletId(2)] {
+        let view = pool
+            .open_selected_read_view(tablet, SCOPE, wm, &[window])
+            .unwrap();
+        let mut times = Vec::new();
+        view.visit_series(
+            &[window],
+            |_, selected| selected.push(window),
+            |e| e,
+            |_, rows| {
+                times.extend(rows.iter().map(|row| row.timestamp_ms));
+                Ok(())
+            },
+        )
+        .unwrap();
+        times.sort_unstable();
+        assert_eq!(times, [1007, 1008, 1009, 1010]);
+        let inspection = pool
+            .open_inspection_read(tablet, SCOPE, wm, Some(CoverageManifest::ALL_TIME))
+            .unwrap();
+        let ranges = inspection.read().unwrap();
+        assert_eq!(ranges.len(), 32);
+        assert!(ranges
+            .iter()
+            .all(|(_, tr)| tr.is_some_and(|tr| tr.min_ts == tr.max_ts)));
+        assert!(matches!(
+            pool.query_scope_window_with_quota(tablet, SCOPE, wm, window, 3),
+            Err(WindowQueryError::SeriesQuotaExceeded { .. })
+        ));
+        assert_eq!(
+            pool.query_scope_window_with_quota(tablet, SCOPE, wm, window, 4)
+                .unwrap()
+                .active_series_in_window,
+            4
+        );
+    }
+    let mut recent = Vec::new();
+    pool.visit_primary_series_since(1030, |_, _, _, ts| recent.push(ts));
+    recent.sort_unstable();
+    assert_eq!(recent, [1030, 1030, 1031, 1031]);
+}
+
+#[test]
+fn l0_and_l1_share_a_recovery_budget_and_survive_cold_reads_in_both_catalogs() {
+    let _serial = MAPPINGS.lock();
+    let clock = Arc::new(SimClock::new(1));
+    for v2 in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let open = |budget| {
+            Pool::open(
+                RealFs::default(),
+                tmp.path(),
+                clock.clone(),
+                TabletPoolConfig {
+                    label_cache_bytes: budget,
+                    ..TabletPoolConfig::default()
+                },
+            )
+            .unwrap()
+        };
+        let mut pool = open(None);
+        if v2 {
+            pool.enable_catalog_v2();
+        }
+        seed(&mut pool, TabletId(1), SlotId(0));
+        seed(&mut pool, TabletId(2), SlotId(128));
+        pool.sim_step_checkpoint_l0().unwrap();
+        let id = pool.l0_parts(TabletId(1)).unwrap()[0].part_id;
+        pool.compact_l0_batch_to_l1(TabletId(1), &[id]).unwrap();
+        let indexes = |pool: &Pool<RealFs>| {
+            [
+                pool.l1_parts(TabletId(1)).unwrap()[0]
+                    .series_time_bounds
+                    .clone(),
+                pool.l0_parts(TabletId(2)).unwrap()[0].sections[0]
+                    .series_time_bounds
+                    .clone(),
+            ]
+        };
+        let original = indexes(&pool);
+        let size = original[0].heap_bytes();
+        assert!(size > 0);
+        assert_eq!(original[1].heap_bytes(), size);
+        let bytes = size as u64;
+        let stats = pool.series_time_bounds_stats();
+        assert_eq!((stats.indexes, stats.created_indexes), (2, 3));
+        assert_eq!(
+            (stats.heap_bytes, stats.created_bytes),
+            (2 * bytes, 3 * bytes)
+        );
+        assert_eq!(stats.recovered_indexes, 0);
+        check_reads(&pool);
+        drop(pool);
+        let baseline = PageFile::mapped_bytes();
+        // The allowance covers exactly one of the two indexes, across tablets.
+        let mixed = open(Some(size * 4));
+        let stats = mixed.series_time_bounds_stats();
+        assert_eq!((stats.recovered_indexes, stats.created_indexes), (2, 0));
+        assert_eq!(
+            (stats.recovered_bytes, stats.packed_bytes),
+            (2 * bytes, 2 * bytes)
+        );
+        assert_eq!((stats.heap_bytes, stats.paged_bytes), (bytes, bytes));
+        assert_eq!((stats.files_created, stats.paged_blocks), (1, 1));
+        let packed = indexes(&mixed);
+        assert_eq!(
+            packed
+                .iter()
+                .map(SeriesTimeIndex::heap_bytes)
+                .sum::<usize>(),
+            size
+        );
+        assert_eq!(packed, original);
+        check_reads(&mixed);
+        drop(mixed);
+        drop(packed);
+        assert_eq!(PageFile::mapped_bytes(), baseline);
+        let cold = open(Some(size));
+        let stats = cold.series_time_bounds_stats();
+        assert_eq!((stats.heap_bytes, stats.paged_bytes), (0, 2 * bytes));
+        assert_eq!((stats.files_created, stats.paged_blocks), (1, 2));
+        assert_eq!((stats.failures, stats.unsupported), (0, 0));
+        let paged = indexes(&cold);
+        assert!(paged.iter().all(|index| index.heap_bytes() == 0));
+        assert_eq!(paged, original);
+        check_reads(&cold);
+        check_reads(&cold);
+        assert_eq!(cold.series_time_bounds_stats(), stats);
+        drop(cold);
+        drop(paged);
+        assert_eq!(PageFile::mapped_bytes(), baseline);
+        let reopened = open(None);
+        assert_eq!(indexes(&reopened), original);
+        let stats = reopened.series_time_bounds_stats();
+        assert_eq!(stats.heap_bytes, 2 * bytes);
+        assert_eq!((stats.files_created, stats.paged_bytes), (0, 0));
+        check_reads(&reopened);
+        // V1 has already sealed its decoded indexes when part verification
+        // fails. V2 must discard the pending L1 batch on a later bad L0.
+        let id = reopened.l0_parts(TabletId(2)).unwrap()[0].part_id;
+        drop(reopened);
+        let path = tmp.path().join(hourwing_tablet_store::l0_part_filename(id));
+        std::fs::write(path, b"truncated").unwrap();
+        let result = Pool::open(
+            RealFs::default(),
+            tmp.path(),
+            clock.clone(),
+            TabletPoolConfig {
+                label_cache_bytes: Some(size),
+                ..TabletPoolConfig::default()
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(PageFile::mapped_bytes(), baseline);
+    }
+}
+
+#[test]
+fn maintenance_pages_new_checkpoint_indexes_and_keeps_unsupported_backends_on_heap() {
+    let _serial = MAPPINGS.lock();
+    fn checkpoint<F: Fs>(mut pool: Pool<F>, paged: bool) {
+        seed(&mut pool, TabletId(1), SlotId(0));
+        let shared = Mutex::new(pool);
+        let mut maintenance = OnlineMaintenance::default();
+        let step = maintenance.step(&shared).unwrap();
+        assert_eq!(step.checkpoint_parts, 1);
+        let pool = shared.lock();
+        let l0 = pool.l0_parts(TabletId(1)).unwrap();
+        let index = &l0[0].sections[0].series_time_bounds;
+        let stats = pool.series_time_bounds_stats();
+        assert_eq!((stats.indexes, stats.created_indexes), (1, 1));
+        assert_eq!(stats.created_bytes, index.packed_bytes() as u64);
+        assert_eq!(stats.heap_bytes, index.heap_bytes() as u64);
+        assert_eq!(stats.files_created, u64::from(paged));
+        assert_eq!(stats.unsupported, u64::from(!paged));
+        assert_eq!(stats.failures, 0);
+        assert_eq!(index.heap_bytes() == 0, paged);
+        assert_eq!(index.len(), 32);
+        assert_eq!(index.iter().count(), 32);
+    }
+    let clock = Arc::new(SimClock::new(1));
+    let config = TabletPoolConfig {
+        label_cache_bytes: Some(64),
+        ..TabletPoolConfig::default()
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    checkpoint(
+        Pool::open(RealFs::default(), tmp.path(), clock.clone(), config).unwrap(),
+        true,
+    );
+    checkpoint(
+        Pool::open(CrashFs::new(), "/bounds", clock, config).unwrap(),
+        false,
+    );
+}

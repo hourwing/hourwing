@@ -4,29 +4,47 @@
 use super::*;
 use hourwing_tablet_contract::series::{IdentityPagePlan, PreparedIdentityPages};
 
-pub(super) fn threshold(config: &TabletPoolConfig, tablets: usize) -> Option<usize> {
-    config
-        .label_cache_bytes
-        .map(|bytes| (bytes / tablets.max(1) / 256).clamp(2048, 65536))
+#[derive(Clone, Copy)]
+pub(super) struct PageBudget {
+    minimum: usize,
+    filter_bytes: usize,
+}
+
+pub(super) fn threshold(config: &TabletPoolConfig, tablets: usize) -> Option<PageBudget> {
+    // Reserve room for the primary allocator as well as the replica
+    // directory. A small node should not wait for both suffixes to grow
+    // to the size of the whole per-tablet allowance before the first cut.
+    config.label_cache_bytes.map(|bytes| {
+        let share = bytes / tablets.max(1);
+        PageBudget {
+            minimum: (share / 512).clamp(1024, 65536),
+            filter_bytes: (share / 16).min(256 << 10),
+        }
+    })
 }
 
 pub(super) type Plans = Vec<(TabletId, IdentityPagePlan)>;
 pub(super) type Ready = Vec<(TabletId, PreparedIdentityPages)>;
 
 impl DiskTabletState {
-    fn plans(&self, min: usize) -> impl Iterator<Item = IdentityPagePlan> {
-        self.directory.page_plan(min).into_iter().chain(
-            self.allocator
-                .as_ref()
-                .and_then(|allocator| allocator.page_plan(min)),
-        )
+    fn plans(&self, budget: PageBudget) -> impl Iterator<Item = IdentityPagePlan> {
+        let min = budget.minimum;
+        self.directory
+            .page_plan(min)
+            .into_iter()
+            .chain(
+                self.allocator
+                    .as_ref()
+                    .and_then(|allocator| allocator.page_plan(min)),
+            )
+            .map(move |plan| plan.with_filter_budget(budget.filter_bytes))
     }
 
     pub(super) fn page_recovered<F: Fs>(
         &mut self,
         fs: &F,
         root: &Path,
-        threshold: Option<usize>,
+        threshold: Option<PageBudget>,
         failures: &mut u64,
     ) {
         let Some(min) = threshold else { return };
@@ -43,6 +61,47 @@ impl DiskTabletState {
 }
 
 impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
+    /// Sweep at most one maintenance batch per turn. Read pins and in-flight
+    /// work can temporarily exceed the target. Never invalidate a live view.
+    pub(super) fn trim_identity_pages(
+        &mut self,
+        after: &mut Option<TabletId>,
+    ) -> Vec<hourwing_faultfs::PageFile> {
+        let mut candidates = Vec::new();
+        let Some(bytes) = self.config.label_cache_bytes else {
+            return candidates;
+        };
+        let target = (bytes / 4) as u64;
+        if hourwing_faultfs::PageFile::touched_bytes() <= target {
+            return candidates;
+        }
+        let start = after.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
+        let ids: Vec<_> = self
+            .tablets
+            .range((start, std::ops::Bound::Unbounded))
+            .chain(
+                self.tablets
+                    .iter()
+                    .take_while(|(id, _)| after.is_some_and(|last| **id <= last)),
+            )
+            .take(8)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in ids {
+            *after = Some(id);
+            let Some(state) = self.tablets.get_mut(&id) else {
+                continue;
+            };
+            if let Some(directory) = Arc::get_mut(&mut state.directory) {
+                candidates.extend(directory.unpin_identity_pages());
+            }
+            if let Some(primary) = state.allocator.as_mut().and_then(Arc::get_mut) {
+                candidates.extend(primary.unpin_identity_pages());
+            }
+        }
+        candidates
+    }
+
     /// Selected live buffer capacity, overlay definitions and definitions since the last cut.
     pub fn identity_buffer_stats(&self) -> (u64, u64, u64) {
         let mut buffers = 0;

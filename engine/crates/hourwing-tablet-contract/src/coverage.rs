@@ -4,10 +4,13 @@
 use crate::error::{ContractError, Result};
 use crate::ids::{Epoch, NodeId, ScopeGroupId, ScopeId, SeriesId, SlotRange, TabletId, TabletSeq};
 
+/// Lexicographic page position. A timestamp may occur at several read cuts.
+pub type BackfillKey = (ScopeId, SeriesId, i64, u64, u64);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BackfillCursor {
     pub window: TimeRange,
-    pub after: (ScopeId, SeriesId, i64),
+    pub after: BackfillKey,
 }
 
 /// Inclusive sequence interval `[start, end_inclusive]` (`1 <= start <= end_inclusive`).
@@ -477,8 +480,12 @@ impl CoverageManifest {
             .first()
             .copied()
             .unwrap_or(Self::ALL_TIME);
-        let (_, series, timestamp) = next.after;
+        let (_, series, timestamp, epoch, seq) = next.after;
         if self.pending_seq_ranges.is_empty()
+            || epoch == 0
+            || epoch > self.epoch.0
+            || seq == 0
+            || seq > self.committed_seq.0
             || next.window.min_ts != pending.min_ts
             || !pending.contains_range(next.window)
             || !(next.window.min_ts..=next.window.max_ts).contains(&timestamp)

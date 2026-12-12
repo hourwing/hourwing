@@ -130,7 +130,7 @@ The [Helm chart](deploy/helm/hourwing/README.md) runs three to six storage nodes
 
 ### Building from Source
 
-Requires Rust `1.88.0` (pinned by `engine/rust-toolchain.toml` and `engine/Cargo.lock`). Linux release builds enable `jemalloc` by default (pass `--no-default-features` to build with the system allocator):
+Requires Rust `1.88.0` (pinned by `engine/rust-toolchain.toml` and `engine/Cargo.lock`). Linux and macOS builds enable `jemalloc` by default (pass `--no-default-features` to build with the system allocator):
 
 ```bash
 cd engine

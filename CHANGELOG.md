@@ -11,6 +11,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Legacy single-node engine**: Deleted the `hourwing-engine` crate (~30k lines) and its single-node, fixed-shard and RF2-successor server modes (`--data-dir`, `--shard-dir`, `--cluster-config`, `--successor-dir`, `hourwing fence`, `hourwing-rf2-pair`, `hourwing-rf2-successor`), together with their benchmark harnesses, replay tooling and results. `hourwing --data-dir` now exits with a pointer to `--tablet-cluster-dir`. The removed code remains in Git history at commit `29416b9`.
 
 ### Changed
+- Storage now pages series time ranges, shares unchanged part bitmaps across snapshots and compacts parts of similar sizes first. The label index can narrow exact lookups with fingerprints and checks the original labels before returning a match. See the [memory counters](docs/configuration.md) and [Rust API changes](docs/compatibility.md#rust-callers-using-development-snapshots).
+- The macOS binary now uses jemalloc by default, as on Linux. Build with `--no-default-features` to use the system allocator.
 - The product engine can rebuild temporary read-only identity pages on the data volume. Earlier query snapshots keep their original rows through repacking and a failed page build retains the live index. A sparse correction to an old row no longer needs a whole mutable column.
 - Coordinators and storage peers share a query buffer allowance. An exhausted node returns a `query_memory` error and releases the reservation as response owners finish.
 - The [offline backup tool](docs/offline-backup.md) checks a stopped local cluster, verifies file hashes and restores into a fresh directory. The backup contains private keys.
@@ -64,6 +66,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Docker Compose Local Evaluation Kit**: 3-node RF=2 cluster + Prometheus + Grafana under `deploy/docker-compose/`.
 
 ### Fixed
+- **Replica history across handoffs.** A paged copy keeps the individual versions of an overwritten point. Reopening a partially copied timestamp resumes at its last version. Automatic handoff isolates an uncommitted first write. A finite window cannot certify a new learner's full history.
+- **Reopening large parts.** Limit checkpoint sections per file and include custom histogram boundaries in page sizing so readers can open the results.
+- **WAL recovery after a failed sync**. A normal process restart can see writes that remain in the kernel cache. Recovery now synchronizes the relevant WAL files and their directory before it can acknowledge a retried write.
+- **Historical backfill**. Compaction preserves versions from distinct sequences and epochs so a later overwrite cannot erase the only copy visible to a recovering replica. Repeated overwrites of the same point can require more disk space. Already discarded versions cannot be reconstructed by upgrading.
+- **Slice publication**. Verify the target, epoch, scope, content and staged files before advancing coverage. Include earlier committed WAL-only rows in the same checkpoint when a slice advances the cut.
 - **Long planned restarts.** A new leader requires fresh placement evidence before returning a replica. Rejoining copies intersect the authoritative lineage with the missing range, including an empty range at the cut. Replica installation stalls appear in cluster status.
 - **Placement replay.** Raft validates the recorded moves independently of the leader's load-balancing heuristic. A failed redistribution can end once repair has safely evacuated the offline target. The status response distinguishes redistribution from an admission.
 

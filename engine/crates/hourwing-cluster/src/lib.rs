@@ -12,14 +12,17 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
-#[cfg(not(all(target_os = "linux", feature = "jemalloc")))]
+#[cfg(not(all(any(target_os = "linux", target_os = "macos"), feature = "jemalloc")))]
 pub use std::alloc::System as ProcessAllocator;
 /// Process allocator selected for Hourwing executables.
-#[cfg(all(target_os = "linux", feature = "jemalloc"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "jemalloc"))]
 pub use tikv_jemallocator::Jemalloc as ProcessAllocator;
 
 /// Allocator linked by the M1 cluster process.
-pub const ALLOCATOR_NAME: &str = if cfg!(all(target_os = "linux", feature = "jemalloc")) {
+pub const ALLOCATOR_NAME: &str = if cfg!(all(
+    any(target_os = "linux", target_os = "macos"),
+    feature = "jemalloc"
+)) {
     "jemalloc"
 } else {
     "system"

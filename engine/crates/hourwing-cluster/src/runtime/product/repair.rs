@@ -1518,7 +1518,7 @@ impl ClusterRuntime {
             .slice_part_writer(a.tablet, a.epoch, &chunks)
             .map_err(|error| ("prepare", error.to_string()))?;
         let staged = writer
-            .write(&header, &chunks)
+            .write_backfill_page(&header, &chunks, request.cursor, page.is_some())
             .map_err(|error| ("write", error.to_string()))?;
         let mut pool = match self.exclusive_pool(node) {
             Ok(pool) => pool,

@@ -566,6 +566,75 @@ fn crashfs_enumerates_crash_and_namespace_images_across_checkpoint_split_and_has
 }
 
 #[test]
+fn online_checkpoint_and_split_sync_each_part_once_before_manifest_rename() {
+    use hourwing_tablet_store::{OnlineMaintenance, MANIFEST_TEMP_FILENAME};
+    use parking_lot::Mutex;
+
+    for v2 in [false, true] {
+        let (clock, oracle, fs, mut pool) = seed_baseline_cluster();
+        if v2 {
+            pool.enable_catalog_v2();
+        }
+        let disk = Mutex::new(pool);
+        let mut worker = OnlineMaintenance::default();
+        let root = Path::new("/v4");
+        for checkpoint in [true, false] {
+            fs.start_recording(128).unwrap();
+            let stats = worker.step(&disk).unwrap();
+            assert!(stats.manifest_published);
+            let steps = fs.steps();
+            let rename = steps
+                .iter()
+                .position(|s| s.op == Op::Rename && s.path == root.join(MANIFEST_TEMP_FILENAME))
+                .unwrap();
+            let dir_sync = steps[..rename]
+                .iter()
+                .rposition(|s| s.op == Op::SyncDir && s.path == root)
+                .expect("new part names must be durable before root publication");
+            assert!(steps[dir_sync + 1..rename]
+                .iter()
+                .any(|s| { s.op == Op::SyncAll && s.path == root.join(MANIFEST_TEMP_FILENAME) }));
+            assert!(steps[rename + 1..]
+                .iter()
+                .any(|s| s.op == Op::SyncDir && s.path == root));
+            let expected: Vec<_> = if checkpoint {
+                assert_eq!(stats.checkpoint_parts, 1);
+                disk.lock()
+                    .l0_part_ids(TabletId(1))
+                    .unwrap()
+                    .into_iter()
+                    .map(hourwing_tablet_store::l0_part_filename)
+                    .collect()
+            } else {
+                assert_eq!(stats.l0_splits, 1);
+                disk.lock()
+                    .l1_parts(TabletId(1))
+                    .unwrap()
+                    .into_iter()
+                    .map(|p| hourwing_tablet_store::l1_part_filename(p.part_id))
+                    .collect()
+            };
+            assert_eq!(expected.len(), if checkpoint { 1 } else { 2 });
+            for file in expected {
+                let path = root.join(file);
+                let syncs: Vec<_> = steps
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| (s.op == Op::SyncAll && s.path == path).then_some(i))
+                    .collect();
+                assert_eq!(syncs.len(), 1, "unexpected part sync count for {path:?}");
+                let write = steps
+                    .iter()
+                    .rposition(|s| s.op == Op::WriteAt && s.path == path)
+                    .unwrap();
+                assert!(write < syncs[0] && syncs[0] < dir_sync);
+            }
+            verify_recovered_matches_oracle(fs.crash_image().recover(), &clock, &oracle);
+        }
+    }
+}
+
+#[test]
 fn online_checkpoint_and_compaction_recover_at_each_directory_barrier() {
     use hourwing_tablet_store::{OnlineMaintenance, OnlineMaintenanceStep};
     use parking_lot::Mutex;

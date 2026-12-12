@@ -8,7 +8,7 @@ use super::files::{
     corrupt, BlockReader, BlockWriter, FileKey, FileRef, OutputFiles, MAX_FRAME_BYTES,
 };
 use crate::compaction::{l0_part_filename, l1_part_filename};
-use crate::l0_part::{L0PartReader, L0_FOOTER_LEN};
+use crate::l0_part::{L0PartReader, L0_FOOTER_LEN, MAX_L0_SECTIONS};
 use crate::l1_part::{L1PartReader, L1_FOOTER_LEN};
 
 const KEY: FileKey = FileKey {
@@ -21,9 +21,8 @@ const MAX_RECORD_FRAME: usize = 256 << 10;
 pub(super) const MAX_TABLETS: usize = 1 << 16;
 const MAX_WAL_TABLETS: usize = MAX_TABLETS;
 const MAX_WAL_FRAME: usize = 30 + MAX_WAL_TABLETS * 20;
-// The L0 section directory contains at most 65,536 sections. Each section
-// takes at most 125 bytes with all of its varints at full width.
-const MAX_L0_DIR_BYTES: usize = 34 + (1 << 16) * 125;
+// Each section takes at most 125 bytes with all of its varints at full width.
+const MAX_L0_DIR_BYTES: usize = 34 + MAX_L0_SECTIONS * 125;
 
 fn varint(r: &mut Reader<'_>, field: &'static str) -> Result<u64> {
     r.uvarint().map_err(|_| corrupt(field))
@@ -272,6 +271,7 @@ fn read_tablet<F: Fs>(
     dir: &Path,
     input: &mut BlockReader<F::File>,
     next_part_id: u64,
+    visit: &mut dyn FnMut(&SeriesTimeIndex),
 ) -> Result<TabletManifestEntry> {
     let raw = input.required(MAX_DECOMPRESSED_META_BYTES)?;
     let mut r = Reader::new(&raw);
@@ -312,7 +312,11 @@ fn read_tablet<F: Fs>(
         {
             return Err(corrupt("V2 L0 section index exceeds the framed size limit"));
         }
-        l0_parts.push(part.read_full_meta()?);
+        let meta = part.read_full_meta()?;
+        for section in &meta.sections {
+            visit(&section.series_time_bounds);
+        }
+        l0_parts.push(meta);
         Ok(())
     })?;
     let mut l1_parts = Vec::new();
@@ -328,11 +332,12 @@ fn read_tablet<F: Fs>(
             L1_FOOTER_LEN,
             MAX_FRAME_BYTES,
         )?)?;
-        let meta = part.meta();
+        let (meta, _, _, _) = part.into_parts();
         if meta.part_id != id || meta.tablet_id != tid || meta.scope_id != scope {
             return Err(corrupt("V2 L1 part reference mismatch"));
         }
-        l1_parts.push(meta.clone());
+        visit(&meta.series_time_bounds);
+        l1_parts.push(meta);
         Ok(())
     })?;
     Ok(TabletManifestEntry {
@@ -352,6 +357,7 @@ pub(super) fn read<F: Fs>(
     reference: FileRef,
     manifest_seq: u64,
     manifest_node_lsn: u64,
+    visit: &mut dyn FnMut(&SeriesTimeIndex),
 ) -> Result<NodeManifestSnapshot> {
     let mut input = super::files::PackReaders::new(fs, dir).open(reference, KEY)?;
     let raw = input.required(50)?;
@@ -398,7 +404,7 @@ pub(super) fn read<F: Fs>(
 
     let mut tablets = Vec::new();
     for _ in 0..tablet_count {
-        tablets.push(read_tablet(fs, dir, &mut input, next_part_id)?);
+        tablets.push(read_tablet(fs, dir, &mut input, next_part_id, visit)?);
     }
     input.finish()?;
     let snapshot = NodeManifestSnapshot {

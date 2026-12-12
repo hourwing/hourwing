@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::manifest::{encode_tablet_fields, publish_encoded_manifest, CatalogPublication};
+use crate::compaction::{execute_l1_compaction_with_writer, split_l0_parts_to_l1_with_writer};
+use crate::l0_part::MAX_L0_SECTIONS;
+use crate::manifest::{
+    encode_tablet_fields, publish_encoded_manifest, CatalogPublication, PartOutputs, SyncedParts,
+};
 use parking_lot::{Mutex, MutexGuard, RwLock, RwLockWriteGuard};
 use std::ops::{
     Bound::{Excluded, Unbounded},
@@ -98,7 +102,9 @@ pub struct OnlineMaintenanceStep {
 #[derive(Default)]
 pub struct OnlineMaintenance {
     after: Option<TabletId>,
+    bounds: bounds::Pager,
     identity_cursor: Option<TabletId>,
+    trim_cursor: Option<TabletId>,
     identity_failure: Option<Instant>,
     last_wal_scan: Option<u64>,
     clean_catalogs: BTreeMap<TabletId, CatalogVersion>,
@@ -113,6 +119,24 @@ enum CompactionKind {
 
 type L0Catalog = Arc<BTreeMap<u64, L0PartMeta>>;
 type L1Catalog = Arc<BTreeMap<u64, SingleScopePartMeta>>;
+type ScopeRows = BTreeMap<ScopeId, Vec<TimedSample>>;
+
+/// Move whole scopes into successive parts without copying sample buffers.
+/// The usual single-part checkpoint reuses the original map.
+fn l0_scope_groups(mut rows: ScopeRows, limit: usize) -> impl Iterator<Item = ScopeRows> {
+    assert!((1..=MAX_L0_SECTIONS).contains(&limit));
+    std::iter::from_fn(move || {
+        if rows.is_empty() {
+            return None;
+        }
+        if rows.len() <= limit {
+            return Some(std::mem::take(&mut rows));
+        }
+        let boundary = *rows.keys().nth(limit).expect("more than limit scopes");
+        let rest = rows.split_off(&boundary);
+        Some(std::mem::replace(&mut rows, rest))
+    })
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CatalogVersion {
@@ -125,6 +149,7 @@ struct CatalogVersion {
 struct Work {
     id: TabletId,
     cut: TabletSeq,
+    durable: TabletSeq,
     watermark: ReadWatermark,
     staging: StagingRows,
     l0: L0Catalog,
@@ -175,6 +200,26 @@ impl<F: Fs, C: Clock, L: SharedPoolLock<F, C>> Drop for MaintenanceGuard<'_, F, 
 }
 
 impl OnlineMaintenance {
+    /// Release clean read views in small batches between checkpoints. A busy
+    /// pool, pinned snapshot or failed remap can always wait for another pass.
+    pub fn trim_clean_pages<F: Fs, C: Clock, L: SharedPoolLock<F, C>>(&mut self, shared_pool: &L) {
+        let Some(mut pool) = shared_pool.try_lock_exclusive() else {
+            return;
+        };
+        if pool.online_maintenance || pool.is_poisoned() {
+            return;
+        }
+        let target = pool.config.label_cache_bytes.unwrap_or_default() / 4;
+        let candidates = pool.trim_identity_pages(&mut self.trim_cursor);
+        drop(pool);
+        for mut image in candidates {
+            if hourwing_faultfs::PageFile::touched_bytes() <= (target - target / 4) as u64 {
+                break;
+            }
+            image.unpin();
+        }
+    }
+
     /// Build and publish outside the storage lock. While a manifest is in flight, ordinary
     /// appends and commits can continue past its captured node LSN. Recovery replays that suffix.
     /// Catalog and role changes are serialized with this step by the pool.
@@ -197,8 +242,17 @@ impl OnlineMaintenance {
         shared_pool: &L,
         now_unix_ms: i64,
     ) -> Result<OnlineMaintenanceStep> {
+        self.step_with_l0_limit(shared_pool, now_unix_ms, MAX_L0_SECTIONS)
+    }
+
+    fn step_with_l0_limit<F: Fs, C: Clock, L: SharedPoolLock<F, C>>(
+        &mut self,
+        shared_pool: &L,
+        now_unix_ms: i64,
+        section_limit: usize,
+    ) -> Result<OnlineMaintenanceStep> {
         let mut stats = OnlineMaintenanceStep::default();
-        let (mut guard, fs, root, mut config, classifier, mut next_part_id, work, pages) = {
+        let (mut guard, fs, root, mut config, classifier, mut next_part_id, work, pages, mut scan) = {
             let Some(mut pool) = shared_pool.try_lock_exclusive() else {
                 stats.busy = true;
                 return Ok(stats);
@@ -229,6 +283,7 @@ impl OnlineMaintenance {
                 .map(|(id, state)| Work {
                     id,
                     cut: state.fence.checkpoint_cut_seq,
+                    durable: state.fence.durable_seq,
                     watermark: ReadWatermark::new(
                         state.fence.installed_epoch,
                         state.fence.committed_seq,
@@ -251,6 +306,7 @@ impl OnlineMaintenance {
             } else {
                 pool.plan_identity_pages(&mut self.identity_cursor)
             };
+            let scan = self.bounds.snapshot(&config, &pool.tablets);
             pool.online_maintenance = true;
             drop(pool);
             stats.max_pool_lock_time = locked_at.elapsed();
@@ -268,6 +324,7 @@ impl OnlineMaintenance {
                 next_part_id,
                 work,
                 pages,
+                scan,
             )
         };
         let (ready, errors) = identity::prepare(fs.as_ref(), &root, pages);
@@ -291,7 +348,7 @@ impl OnlineMaintenance {
             .retention_period_ms
             .map(|ret_ms| i64::try_from((ret_ms / 4).max(1)).unwrap_or(i64::MAX));
         let mut updates = Vec::new();
-        let mut outputs = Vec::new();
+        let mut outputs = SyncedParts::new(fs.as_ref(), &root);
         let mut old_parts = Vec::new();
         for mut work in work {
             let orig_l0 = work.l0.clone();
@@ -308,7 +365,7 @@ impl OnlineMaintenance {
                     .l1
                     .values()
                     .filter(|part| {
-                        part.is_fully_visible_at(work.watermark)
+                        work.can_rewrite(part.min_origin, part.max_origin)
                             && part.time_window.max_ts < cutoff_ms
                     })
                     .map(|part| part.part_id)
@@ -324,7 +381,7 @@ impl OnlineMaintenance {
                     .values()
                     .filter(|part| {
                         part.sections.iter().all(|sec| {
-                            sec.is_fully_visible_at(work.watermark)
+                            work.can_rewrite(sec.min_origin, sec.max_origin)
                                 && sec.section_time_range.max_ts < cutoff_ms
                         })
                     })
@@ -368,19 +425,15 @@ impl OnlineMaintenance {
                 update.cut = cut;
                 update.staged_rows = count;
                 if !by_scope.is_empty() {
-                    let part_id = take_part_id(&mut next_part_id)?;
-                    let path = root.join(l0_part_filename(part_id));
-                    let meta = write_l0_part_file(
-                        fs.as_ref(),
-                        &path,
-                        part_id,
-                        work.id,
-                        by_scope,
-                        L0_FAST_ZSTD_LEVEL,
-                    )?;
-                    Arc::make_mut(&mut update.l0).insert(part_id, meta);
-                    outputs.push(path);
-                    stats.checkpoint_parts += 1;
+                    // One update owns the entire prefix. Publish every part together before
+                    // retiring any of its staging rows or reclaiming the corresponding WAL.
+                    let l0 = Arc::make_mut(&mut update.l0);
+                    for group in l0_scope_groups(by_scope, section_limit) {
+                        let part_id = take_part_id(&mut next_part_id)?;
+                        let meta = outputs.write_l0(part_id, work.id, group, L0_FAST_ZSTD_LEVEL)?;
+                        l0.insert(part_id, meta);
+                        stats.checkpoint_parts += 1;
+                    }
                     stats.checkpoint_rows += count;
                 }
             }
@@ -388,12 +441,19 @@ impl OnlineMaintenance {
                 || !Arc::ptr_eq(&update.l0, &orig_l0)
                 || !Arc::ptr_eq(&update.l1, &orig_l1)
             {
+                if let Some(scan) = &mut scan {
+                    scan.replace(update.id, &update.l0, &update.l1);
+                }
                 updates.push(update);
             }
         }
+        let transfer = scan
+            .map(|scan| self.bounds.run(fs.as_ref(), &root, scan))
+            .unwrap_or_default();
         let mut manifest = {
             let mut pool = shared_pool.lock_exclusive();
             let locked_at = Instant::now();
+            pool.bounds_stats.record(transfer);
             pool.check_not_poisoned()?;
             let upgrading = pool.catalog_v2_enabled && pool.catalog_root.is_none();
             if !upgrading
@@ -436,7 +496,7 @@ impl OnlineMaintenance {
         }
 
         let publish_started = Instant::now();
-        let publication = manifest.publish(fs.as_ref(), &root, &outputs, config.zstd_level)?;
+        let publication = manifest.publish(fs.as_ref(), &root, outputs, config.zstd_level)?;
         let next_catalog = publication
             .as_ref()
             .map(|published| Arc::new(published.catalog.clone()));
@@ -476,7 +536,7 @@ impl OnlineMaintenance {
         work: &Work,
         update: &mut Update,
         next_part_id: &mut u64,
-        outputs: &mut Vec<PathBuf>,
+        outputs: &mut SyncedParts<'_, F>,
         obsolete: &mut Vec<PathBuf>,
     ) -> Result<Option<CompactionKind>> {
         let mut version = CatalogVersion {
@@ -496,19 +556,22 @@ impl OnlineMaintenance {
             .filter(|part| {
                 part.sections
                     .iter()
-                    .all(|sec| sec.is_fully_visible_at(work.watermark))
+                    .all(|sec| work.can_rewrite(sec.min_origin, sec.max_origin))
             })
             .collect();
         let l1: Vec<_> = work
             .l1
             .values()
-            .filter(|part| part.is_fully_visible_at(work.watermark))
+            .filter(|part| work.can_rewrite(part.min_origin, part.max_origin))
             .collect();
         version.blocked_at =
             (l0.len() < work.l0.len() || l1.len() < work.l1.len()).then_some(work.watermark);
         // Give an eligible L1 merge a turn even while the tablet keeps producing checkpoints.
         // Consuming up to two L0s on a normal turn lets the L0 queue catch up afterward.
-        let l0_splits = self.l0_splits.entry(work.id).or_default();
+        let l0_splits = self
+            .l0_splits
+            .entry(work.id)
+            .or_insert_with(|| initial_merge_phase(work.id));
         let l1_turn = *l0_splits >= L0_SPLITS_BEFORE_L1_MERGE;
         let merge = if l1_turn {
             *l0_splits = 0;
@@ -552,7 +615,7 @@ impl OnlineMaintenance {
                     .iter()
                     .map(|&id| root.join(l0_part_filename(id)))
                     .collect();
-                let parts = split_l0_parts_to_l1(
+                let parts = split_l0_parts_to_l1_with_writer(
                     fs,
                     root,
                     work.id,
@@ -560,6 +623,7 @@ impl OnlineMaintenance {
                     next_part_id,
                     None,
                     config.zstd_level,
+                    |path, params, rows| outputs.write_l1(path, params, rows),
                 )?;
                 for id in l0_part_ids {
                     Arc::make_mut(&mut update.l0).remove(&id);
@@ -576,7 +640,7 @@ impl OnlineMaintenance {
                     .mean_window_active_series_w(scope_id)
                     .unwrap_or(policy.s_max.max(1));
                 let inputs = l1_candidates(root, &work.l1, &[part_id])?;
-                let parts = execute_l1_compaction(
+                let parts = execute_l1_compaction_with_writer(
                     fs,
                     root,
                     &inputs,
@@ -585,6 +649,7 @@ impl OnlineMaintenance {
                     next_part_id,
                     None,
                     config.zstd_level,
+                    |path, params, rows| outputs.write_l1(path, params, rows),
                 )?;
                 let kind = parts.online_kind();
                 (inputs, parts.into_online_outputs(), kind)
@@ -610,7 +675,7 @@ impl OnlineMaintenance {
                         (series / count.max(1)).max(1)
                     });
                 let inputs = l1_candidates(root, &work.l1, &candidate_part_ids)?;
-                let parts = execute_l1_compaction(
+                let parts = execute_l1_compaction_with_writer(
                     fs,
                     root,
                     &inputs,
@@ -619,6 +684,7 @@ impl OnlineMaintenance {
                     next_part_id,
                     None,
                     config.zstd_level,
+                    |path, params, rows| outputs.write_l1(path, params, rows),
                 )?;
                 let kind = parts.online_kind();
                 (inputs, parts.into_online_outputs(), kind)
@@ -632,9 +698,8 @@ impl OnlineMaintenance {
             Arc::make_mut(&mut update.l1).remove(&meta.part_id);
             obsolete.push(path);
         }
-        for (path, meta) in new_parts {
+        for (_, meta) in new_parts {
             Arc::make_mut(&mut update.l1).insert(meta.part_id, meta);
-            outputs.push(path);
         }
         self.clean_catalogs.remove(&work.id);
         Ok(Some(kind))
@@ -642,8 +707,16 @@ impl OnlineMaintenance {
 }
 
 impl Work {
-    fn checkpoint_prefix(&self) -> (TabletSeq, usize, BTreeMap<ScopeId, Vec<TimedSample>>) {
-        let mut by_scope: BTreeMap<ScopeId, Vec<TimedSample>> = BTreeMap::new();
+    /// Maintenance captures the entire durable state at a single instant.
+    /// Once the committed prefix covers it, even a mixed-epoch file can be
+    /// compacted or expired. A historical read has no such proof.
+    fn can_rewrite(&self, min: OriginSeq, max: OriginSeq) -> bool {
+        hourwing_tablet_contract::parts::origin_bounds_fully_visible(min, max, self.watermark)
+            || (self.watermark.committed_seq == self.durable && max.epoch <= self.watermark.epoch.0)
+    }
+
+    fn checkpoint_prefix(&self) -> (TabletSeq, usize, ScopeRows) {
+        let mut by_scope = ScopeRows::new();
         let mut count = 0;
         let mut last_seq = self.cut;
         let mut cut = self.watermark.committed_seq;
@@ -691,27 +764,40 @@ impl Work {
     }
 }
 
+// V1 decode_tablet_entry also bounds the number of files per tablet. A split
+// checkpoint can add several L0s, then compaction can emit one L1 per scope.
+fn check_v1_part_counts(l0: usize, l1: usize) -> Result<()> {
+    if l0 > (1 << 16) || l1 > (1 << 18) {
+        return Err(ContractError::InvalidArgument(
+            "HWTBMAN1 tablet part count exceeds the decoder limit",
+        ));
+    }
+    Ok(())
+}
+
 impl ManifestWork {
     fn publish<F: Fs>(
         &mut self,
         fs: &F,
         root: &Path,
-        outputs: &[PathBuf],
+        outputs: SyncedParts<'_, F>,
         zstd_level: i32,
     ) -> Result<Option<CatalogPublication>> {
+        let outputs = PartOutputs::Online(outputs);
         let now = MonoMillis(self.snapshot.saved_at_millis);
         if let Some(cut) = &self.catalog {
             self.snapshot.tablets = self
                 .tablets
                 .iter()
-                .map(|tablet| TabletManifestEntry {
-                    scope_group: tablet.scope_group,
-                    fence: tablet.fence.clone(),
-                    coverage: tablet.coverage.as_ref().clone(),
-                    series_defs: Vec::new(),
-                    retry_ledger_entries: snapshot_retry_ledger(&tablet.ledger, now),
-                    l0_parts: tablet.l0.values().cloned().collect(),
-                    l1_parts: tablet.l1.values().cloned().collect(),
+                .map(|tablet| {
+                    TabletManifestEntry::for_catalog(
+                        tablet.scope_group,
+                        &tablet.fence,
+                        &tablet.coverage,
+                        snapshot_retry_ledger(&tablet.ledger, now),
+                        tablet.l0.values(),
+                        tablet.l1.values(),
+                    )
                 })
                 .collect();
             return cut
@@ -722,6 +808,7 @@ impl ManifestWork {
             self.snapshot
                 .encode_with_tablets(self.tablets.len(), zstd_level, |raw| {
                     for tablet in &self.tablets {
+                        check_v1_part_counts(tablet.l0.len(), tablet.l1.len())?;
                         let directory = tablet.inline_directory.as_ref().ok_or(
                             ContractError::CorruptFormat(
                                 "V1 manifest cut missing inline directory",
@@ -776,7 +863,11 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             });
         }
         if rotate && self.pending_wal_queue.is_empty() {
-            let meta = self.wal.rotate_if_non_empty_sync(self.fs.as_ref())?;
+            let meta = self.wal.rotate_for_checkpoint_sync(
+                self.fs.as_ref(),
+                &tracker,
+                self.published_node_lsn,
+            )?;
             self.sync_published_wal_meta(&meta);
         }
         Ok(ManifestWork {
@@ -827,6 +918,8 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 };
                 retired_rows.push(retired);
             }
+            self.bounds_stats
+                .published(&update.l0, &update.l1, self.next_part_id);
             retired_catalogs.push((
                 std::mem::replace(&mut state.l0_parts, update.l0),
                 std::mem::replace(&mut state.l1_parts, update.l1),
@@ -891,10 +984,238 @@ impl CompactionExecution {
     }
 }
 
+/// Adjacent tablets receive writes together. Stagger their first L1 turns
+/// so one maintenance pass does not start all large merges at once.
+/// Subsequent turns still require the full number of L0 splits.
+fn initial_merge_phase(tablet: TabletId) -> u8 {
+    (tablet.0 % u64::from(L0_SPLITS_BEFORE_L1_MERGE)) as u8
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hourwing_tablet_contract::SampleValue;
+    use hourwing_faultfs::{Action, CrashFs, FaultFs, Op, PathMatch, Rule};
+    use hourwing_tablet_contract::{SampleValue, SimClock, SubBatchId};
+
+    #[test]
+    fn v1_part_counts_accept_the_last_readable_file() {
+        assert!(check_v1_part_counts(65_536, 262_144).is_ok());
+        assert!(check_v1_part_counts(65_537, 0).is_err());
+        assert!(check_v1_part_counts(0, 262_145).is_err());
+    }
+
+    #[test]
+    fn scope_groups_handle_empty_exact_and_partial_boundaries() {
+        for (count, sizes) in [
+            (0, vec![]),
+            (1, vec![1]),
+            (2, vec![2]),
+            (3, vec![2, 1]),
+            (4, vec![2, 2]),
+            (5, vec![2, 2, 1]),
+        ] {
+            let keys: Vec<_> = (0..count).map(|i| ScopeId(2 + 7 * i)).collect();
+            let rows = keys.iter().rev().map(|&key| (key, Vec::new())).collect();
+            let groups: Vec<_> = l0_scope_groups(rows, 2).collect();
+            assert_eq!(groups.iter().map(BTreeMap::len).collect::<Vec<_>>(), sizes);
+            assert_eq!(
+                groups
+                    .into_iter()
+                    .flatten()
+                    .map(|(scope, _)| scope)
+                    .collect::<Vec<_>>(),
+                keys
+            );
+        }
+    }
+
+    const ROOT: &str = "/split-checkpoint";
+    const TABLET: TabletId = TabletId(1);
+    const EPOCH: Epoch = Epoch(1);
+    const SCOPES: [u32; 6] = [7, 3, 5, 2, 9, 3];
+
+    fn open_pool<F: Fs>(fs: F) -> PersistentTabletPool<F, SimClock> {
+        PersistentTabletPool::open(
+            fs,
+            ROOT,
+            Arc::new(SimClock::default()),
+            TabletPoolConfig::default(),
+        )
+        .unwrap()
+    }
+
+    fn seed_scopes(v2: bool) -> CrashFs {
+        let fs = CrashFs::new();
+        let mut pool = open_pool(fs.clone());
+        if v2 {
+            pool.enable_catalog_v2();
+        }
+        let slots = SlotRange::new(0, 63).unwrap();
+        pool.register_tablet(TabletRegistration::standard(
+            ScopeGroupId::SHARED,
+            TABLET,
+            slots,
+            EPOCH,
+            TabletRole::Secondary,
+            CoverageManifest::new_full(ScopeGroupId::SHARED, TABLET, slots, EPOCH),
+        ))
+        .unwrap();
+        let mut frames = Vec::new();
+        for (i, scope) in SCOPES.into_iter().enumerate() {
+            let n = i as u64 + 1;
+            let seq = TabletSeq(n);
+            let scope_id = ScopeId(scope);
+            let origin = OriginSeq::new(EPOCH, seq, 0);
+            let series_id = SeriesId::encode(SlotId(0), n).unwrap();
+            let def = SeriesDef::new(
+                scope_id,
+                series_id,
+                vec![CanonicalLabel::new("__name__", format!("metric_{n}")).unwrap()],
+                origin,
+            )
+            .unwrap();
+            frames.push(TabletReplicateFrame {
+                tablet_id: TABLET,
+                epoch: EPOCH,
+                tablet_seq: seq,
+                scope_id,
+                sub_batch_id: SubBatchId(n.into()),
+                payload_sha256: [n as u8; 32],
+                piggybacked_committed_seq: seq,
+                inline_series_defs: vec![def],
+                samples: vec![TimedSample {
+                    series_id,
+                    timestamp_ms: 100,
+                    start_timestamp_ms: 0,
+                    value: SampleValue::Float(n as f64),
+                    origin,
+                }],
+            });
+        }
+        let result = pool.apply_node_replicate_batch(NodeReplicateBatch { frames });
+        assert!(result.results.iter().all(|ack| ack.is_ok()));
+        fs
+    }
+
+    fn assert_scope_rows(pool: &PersistentTabletPool<CrashFs, SimClock>) {
+        let wm = ReadWatermark::new(EPOCH, TabletSeq(SCOPES.len() as u64));
+        for (i, scope) in SCOPES.into_iter().enumerate() {
+            let n = i as u64 + 1;
+            let id = SeriesId::encode(SlotId(0), n).unwrap();
+            let view = pool.open_read_view(TABLET, ScopeId(scope), wm).unwrap();
+            let rows = view
+                .query_series_samples(id, CoverageManifest::ALL_TIME)
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].value, SampleValue::Float(n as f64));
+            assert_eq!(rows[0].origin, OriginSeq::new(EPOCH, TabletSeq(n), 0));
+        }
+    }
+
+    #[test]
+    fn split_checkpoint_has_one_manifest_cut_and_survives_wal_and_l0_reclamation() {
+        for v2 in [false, true] {
+            let fs = seed_scopes(v2);
+            let pool = Mutex::new(open_pool(fs.clone()));
+            let before = pool.lock().manifest_seq();
+            let step = OnlineMaintenance::default()
+                .step_with_l0_limit(&pool, 0, 2)
+                .unwrap();
+            assert_eq!(step.checkpoint_parts, 3);
+            assert_eq!(step.checkpoint_rows, SCOPES.len());
+            assert_eq!(step.wal_segments_unlinked, 1);
+            assert_eq!(pool.lock().manifest_seq(), before + 1);
+            drop(pool);
+
+            let fs = fs.crash_image().recover();
+            let recovered = open_pool(fs.clone());
+            assert_eq!(recovered.catalog_root.is_some(), v2);
+            assert_eq!(
+                recovered
+                    .tablet_fence_state(TABLET)
+                    .unwrap()
+                    .checkpoint_cut_seq,
+                TabletSeq(SCOPES.len() as u64)
+            );
+            assert_eq!(recovered.maintenance_backlog(), (0, 0));
+            let parts = recovered.l0_parts(TABLET).unwrap();
+            let groups: Vec<Vec<_>> = parts
+                .iter()
+                .map(|p| {
+                    p.sections
+                        .iter()
+                        .map(|s| (s.scope_id.0, s.sample_count))
+                        .collect()
+                })
+                .collect();
+            assert_eq!(
+                groups,
+                [vec![(2, 1), (3, 2)], vec![(5, 1), (7, 1)], vec![(9, 1)]]
+            );
+            assert_scope_rows(&recovered);
+
+            let pool = Mutex::new(recovered);
+            assert_eq!(
+                OnlineMaintenance::default().step(&pool).unwrap().l0_splits,
+                1
+            );
+            drop(pool);
+            let cold = open_pool(fs.crash_image().recover());
+            assert!(cold.l0_part_ids(TABLET).unwrap().is_empty());
+            assert_scope_rows(&cold);
+        }
+    }
+
+    #[test]
+    fn split_checkpoint_failure_keeps_the_old_cut_and_replayable_wal() {
+        for v2 in [false, true] {
+            for (op, name, action) in [
+                (Op::SyncAll, l0_part_filename(2), Action::SyncFailure),
+                (
+                    Op::Rename,
+                    crate::manifest::MANIFEST_TEMP_FILENAME.to_owned(),
+                    Action::Eio,
+                ),
+            ] {
+                let fs = seed_scopes(v2);
+                let rule = Rule::once(op, PathMatch::Exact(Path::new(ROOT).join(name)), action);
+                let faulty = FaultFs::new(fs.clone(), 1, vec![rule]).unwrap();
+                let pool = Mutex::new(open_pool(faulty.clone()));
+                let before = pool.lock().manifest_seq();
+                assert!(matches!(
+                    OnlineMaintenance::default().step_with_l0_limit(&pool, 0, 2),
+                    Err(ContractError::StorageIo(_))
+                ));
+                assert_eq!(faulty.faults().len(), 1);
+                assert!(pool.lock().is_poisoned());
+                drop(pool);
+                for image in [fs.process_restart(), fs.crash_image().recover()] {
+                    let recovered = open_pool(image);
+                    assert_eq!(recovered.manifest_seq(), before);
+                    assert_eq!(
+                        recovered
+                            .tablet_fence_state(TABLET)
+                            .unwrap()
+                            .checkpoint_cut_seq,
+                        TabletSeq::ZERO
+                    );
+                    assert!(recovered.l0_part_ids(TABLET).unwrap().is_empty());
+                    assert_scope_rows(&recovered);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn adjacent_tablets_spread_initial_merge_work_without_starving_any_tablet() {
+        let mut phases = [0usize; L0_SPLITS_BEFORE_L1_MERGE as usize];
+        for id in 1..=TABLETS_PER_STEP as u64 {
+            let phase = initial_merge_phase(TabletId(id));
+            assert!(phase < L0_SPLITS_BEFORE_L1_MERGE);
+            phases[phase as usize] += 1;
+        }
+        assert!(phases.iter().all(|&count| (1..=2).contains(&count)));
+    }
 
     #[test]
     fn checkpoint_budget_finishes_the_last_sequence_and_keeps_the_tail() {
@@ -920,6 +1241,7 @@ mod tests {
         let mut work = Work {
             id: TabletId(1),
             cut: TabletSeq::ZERO,
+            durable: TabletSeq(4),
             watermark: ReadWatermark::new(epoch, TabletSeq(3)),
             staging,
             l0: Arc::default(),

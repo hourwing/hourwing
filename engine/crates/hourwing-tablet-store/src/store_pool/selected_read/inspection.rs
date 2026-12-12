@@ -15,8 +15,6 @@ struct TimeIndexes {
     l1: Arc<BTreeMap<u64, SingleScopePartMeta>>,
 }
 
-// Origin summaries on existing disks are lexicographic. Across epochs they
-// cannot certify the maximum component-wise tablet sequence.
 fn covered(
     window: TimeRange,
     range: TimeRange,
@@ -24,7 +22,7 @@ fn covered(
     max: OriginSeq,
     wm: ReadWatermark,
 ) -> bool {
-    window.contains_range(range) && min.epoch == max.epoch && max.is_visible_at(wm)
+    window.contains_range(range) && origin_bounds_fully_visible(min, max, wm)
 }
 
 impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
@@ -74,7 +72,7 @@ fn include(out: &mut Bounds, id: SeriesId, range: TimeRange) {
 
 fn indexed_bounds(
     out: &mut Bounds,
-    bounds: &[SeriesTimeBounds],
+    bounds: impl Iterator<Item = SeriesTimeBounds>,
     pages: &[PageIndexEntry],
     fully_visible: bool,
     window: TimeRange,
@@ -112,7 +110,8 @@ fn indexed_bounds(
         };
         if page.first_sid == page.last_sid
             && window.intersect(range) == Some(range)
-            && (fully_visible || (same_epoch && page.is_fully_visible_at(watermark)))
+            && (fully_visible
+                || origin_bounds_fully_visible(page.min_origin, page.max_origin, watermark))
         {
             include(out, page.first_sid, range);
             continue;
@@ -174,7 +173,7 @@ impl<F: Fs> InspectionRead<F> {
                         )
                 })
                 .map(|p| &p.series_time_bounds);
-            for bound in l0.chain(l1).flatten() {
+            for bound in l0.chain(l1).flat_map(|bounds| bounds.iter()) {
                 include(&mut out, bound.series_id, bound.time_range);
             }
             let mut scratch = Vec::new();
@@ -191,10 +190,13 @@ impl<F: Fs> InspectionRead<F> {
                     .ok_or(ContractError::CorruptFormat("missing inspection L0 index"))?;
                 indexed_bounds(
                     &mut out,
-                    &index.series_time_bounds,
+                    index.series_time_bounds.iter().copied(),
                     &index.pages,
-                    section.min_origin.epoch == section.max_origin.epoch
-                        && section.is_fully_visible_at(view.watermark),
+                    origin_bounds_fully_visible(
+                        section.min_origin,
+                        section.max_origin,
+                        view.watermark,
+                    ),
                     window,
                     view.watermark,
                     |page| reader.read_page(section, page, &mut scratch),
@@ -205,10 +207,9 @@ impl<F: Fs> InspectionRead<F> {
                 let meta = reader.meta();
                 indexed_bounds(
                     &mut out,
-                    &meta.series_time_bounds,
+                    meta.series_time_bounds.iter(),
                     reader.pages(),
-                    meta.min_origin.epoch == meta.max_origin.epoch
-                        && meta.is_fully_visible_at(view.watermark),
+                    meta.is_fully_visible_at(view.watermark),
                     window,
                     view.watermark,
                     |page| reader.read_page(page, &mut scratch),

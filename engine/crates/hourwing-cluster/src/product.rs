@@ -499,16 +499,27 @@ impl ProductNode {
         let step = Arc::new(step);
         let maintenance = tokio::spawn(async move {
             let mut worker = OnlineMaintenance::default();
+            let mut checkpoint = tokio::time::Instant::now() + Duration::from_secs(1);
             loop {
-                tokio::select! {
+                let run_checkpoint = tokio::select! {
                     biased;
                     _ = &mut stopped => return Ok::<(), String>(()),
-                    _ = tokio::time::sleep(Duration::from_millis(1000)) => {}
+                    _ = tokio::time::sleep_until(checkpoint) => true,
+                    _ = tokio::time::sleep(Duration::from_millis(80)) => false,
+                };
+                if !run_checkpoint && !runtime.product_page_pressure() {
+                    continue;
                 }
+                let started = std::time::Instant::now();
                 let work_runtime = runtime.clone();
                 let step = step.clone();
                 worker = match tokio::task::spawn_blocking(move || {
-                    step(&work_runtime, &mut worker);
+                    if work_runtime.product_page_pressure() {
+                        work_runtime.product_trim_pages(&mut worker);
+                    }
+                    if run_checkpoint {
+                        step(&work_runtime, &mut worker);
+                    }
                     worker
                 })
                 .await
@@ -520,6 +531,10 @@ impl ProductNode {
                         return Err(error);
                     }
                 };
+                if run_checkpoint {
+                    checkpoint = tokio::time::Instant::now()
+                        + runtime.product_maintenance_delay(started.elapsed());
+                }
             }
         });
         let (stop_self_mon, self_mon_task) =

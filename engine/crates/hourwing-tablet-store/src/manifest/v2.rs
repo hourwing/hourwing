@@ -134,9 +134,18 @@ impl CatalogPublication {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn read_manifest_generation<F: Fs>(
     fs: &F,
     dir: &Path,
+) -> Result<Option<OpenedManifest>> {
+    read_manifest_with_bounds(fs, dir, &mut |_| {})
+}
+
+pub(crate) fn read_manifest_with_bounds<F: Fs>(
+    fs: &F,
+    dir: &Path,
+    visit: &mut dyn FnMut(&SeriesTimeIndex),
 ) -> Result<Option<OpenedManifest>> {
     let path = dir.join(MANIFEST_FILENAME);
     let file = match fs.open(&path, Open::READ) {
@@ -149,7 +158,7 @@ pub(crate) fn read_manifest_generation<F: Fs>(
         .map_err(|e| ContractError::StorageIo(format!("read MANIFEST magic: {e}")))?;
     if &magic == MANIFEST_MAGIC {
         drop(file);
-        return read_manifest_if_present(fs, dir).map(|entry| {
+        return read_v1_with_bounds(fs, dir, visit).map(|entry| {
             entry.map(|snapshot| OpenedManifest {
                 snapshot,
                 catalog: None,
@@ -190,6 +199,7 @@ pub(crate) fn read_manifest_generation<F: Fs>(
         catalog.metadata,
         catalog.generation,
         catalog.node_lsn,
+        visit,
     )?;
     catalog.slots = metadata::tablet_slots(&snapshot)?;
     if catalog
@@ -298,13 +308,13 @@ fn encode_root(root: &CatalogRoot) -> Result<Vec<u8>> {
 
 /// Prepare and commit one exact node generation. New packs are synced as they
 /// seal. No reclaim receipt exists until the root's post-rename fsync succeeds.
-pub(crate) fn publish_manifest_v2<'a, F: Fs>(
+pub(crate) fn publish_manifest_v2<'a, 'p, F: Fs + 'p>(
     fs: &F,
     dir: &Path,
     snapshot: &NodeManifestSnapshot,
     prior: Option<&CatalogRoot>,
     updates: impl IntoIterator<Item = (TabletId, CatalogEdit<'a>)>,
-    new_part_outputs: &[PathBuf],
+    new_part_outputs: impl Into<PartOutputs<'p, F>>,
     zstd_level: i32,
 ) -> Result<CatalogPublication> {
     let slots = metadata::tablet_slots(snapshot)?;
@@ -405,7 +415,7 @@ pub(crate) fn publish_manifest_v2<'a, F: Fs>(
     let encoded = encode_root(&catalog)?;
     // Use the same pre-rename directory sync for the already synced packs and
     // any new parts. Their names must all be durable before replacing the root.
-    publish_encoded_manifest_with_synced_files(fs, dir, &encoded, new_part_outputs, true)?;
+    publish_encoded_manifest_with_synced_files(fs, dir, &encoded, new_part_outputs.into(), true)?;
     let retired_packs = prior
         .into_iter()
         .flat_map(|root| root.packs.keys().copied())

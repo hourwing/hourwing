@@ -11,7 +11,7 @@ use crate::compaction::{
 use crate::l0_part::{write_l0_part_file, L0PartReader, WindowQueryError, WindowQueryOutcome};
 use crate::l1_part::{write_l1_part_file, L1PartBuildParams, L1PartReader};
 use crate::manifest::{
-    is_catalog_file_name, publish_manifest_ordered, read_manifest_generation,
+    is_catalog_file_name, publish_manifest_ordered, read_manifest_with_bounds,
     remove_obsolete_files, restore_retry_ledger, snapshot_retry_ledger, CatalogRoot,
     NodeManifestSnapshot, TabletManifestEntry,
 };
@@ -23,6 +23,7 @@ use crate::wal::{
 };
 use hourwing_faultfs::protocol::ensure_dir_durable;
 use hourwing_faultfs::{normalize, File, Fs, Open};
+use hourwing_tablet_contract::coverage::BackfillCursor;
 use hourwing_tablet_contract::coverage::{
     CoverageManifest, CoverageMilestone, SeqRange, TimeRange,
 };
@@ -59,12 +60,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
+mod bounds;
 mod catalog;
 mod identity;
 mod online;
 mod rate_read;
 mod repair;
 mod selected_read;
+pub use bounds::SeriesTimeBoundsStats;
 pub use online::{OnlineMaintenance, OnlineMaintenanceStep, SharedPoolLock};
 pub use rate_read::{RateReadError, RateReadScan, RateReadView};
 pub use repair::{
@@ -577,6 +580,13 @@ fn ensure_root_dir_durable<F: Fs>(fs: &F, root: &Path) -> Result<()> {
     }
 }
 
+/// Changed definitions from one accepted WAL record, in node LSN order.
+/// A batch may update the same series more than once at different LSNs.
+struct StagedDefinitions {
+    node_lsn: u64,
+    ids: Vec<SeriesId>,
+}
+
 /// Delta captured during `prepare_*` and merged into `PersistentTabletPool::tablets` by
 /// `publish_wal_up_to` after `sync_data`, preserving maintenance-owned `checkpoint_cut_seq`,
 /// `l0_parts`, `l1_parts`, and prefix-trimmed `staging_samples` / `dirty_defs`.
@@ -589,7 +599,7 @@ struct PendingTabletDelta {
     uncommitted_seq_bounds: BTreeMap<TabletSeq, TimeRange>,
     staging_has_mismatched_seq: bool,
     appended_staging: StagingRows,
-    added_dirty_defs: Vec<(SeriesId, u64)>,
+    added_dirty_defs: Vec<StagedDefinitions>,
 }
 
 struct PendingWalBatch {
@@ -930,6 +940,7 @@ pub struct PersistentTabletPool<F: Fs, C: Clock> {
     part_pages: Arc<PartPagesCache>,
     label_cache: Option<Arc<LabelCache>>,
     identity_page_failures: u64,
+    bounds_stats: SeriesTimeBoundsStats,
 }
 
 impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
@@ -970,7 +981,11 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
 
         let reopen_now = clock.now_millis();
         let tier_classifier = ScopeTierClassifier::new(config.tier_config)?;
-        let (snapshot, catalog_root) = match read_manifest_generation(fs.as_ref(), &root)? {
+        let mut recovery = bounds::Recovery::new(fs.as_ref(), &root, &config);
+        let opened =
+            read_manifest_with_bounds(fs.as_ref(), &root, &mut |index| recovery.visit(index))?;
+        let bounds_stats = recovery.finish();
+        let (snapshot, catalog_root) = match opened {
             Some(opened) => (opened.snapshot, opened.catalog.map(Arc::new)),
             None => (NodeManifestSnapshot::empty(), None),
         };
@@ -1014,6 +1029,10 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             )?;
 
             let mut uncommitted_seq_bounds: BTreeMap<TabletSeq, TimeRange> = BTreeMap::new();
+            let may_contain_uncommitted = |min: OriginSeq, max: OriginSeq| {
+                entry.fence.durable_seq > entry.fence.committed_seq
+                    && (min.epoch != max.epoch || max.tablet_seq > entry.fence.committed_seq.0)
+            };
 
             // Validate every live L0 and L1+ part referenced by MANIFEST on disk.
             let mut l0_parts = BTreeMap::new();
@@ -1031,10 +1050,10 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 if l0_meta
                     .sections
                     .iter()
-                    .any(|s| s.max_origin.tablet_seq > entry.fence.committed_seq.0)
+                    .any(|s| may_contain_uncommitted(s.min_origin, s.max_origin))
                 {
                     for sec in &l0_meta.sections {
-                        if sec.max_origin.tablet_seq > entry.fence.committed_seq.0 {
+                        if may_contain_uncommitted(sec.min_origin, sec.max_origin) {
                             for s in reader.read_all_scope_samples(sec.scope_id)? {
                                 let seq = TabletSeq(s.origin.tablet_seq);
                                 if seq > entry.fence.committed_seq {
@@ -1069,7 +1088,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                         "L1 on-disk header mismatches HWTBMAN1",
                     ));
                 }
-                if l1_meta.max_origin.tablet_seq > entry.fence.committed_seq.0 {
+                if may_contain_uncommitted(l1_meta.min_origin, l1_meta.max_origin) {
                     for s in reader.read_all_samples()? {
                         let seq = TabletSeq(s.origin.tablet_seq);
                         if seq > entry.fence.committed_seq {
@@ -1521,6 +1540,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             part_pages: Arc::new(PartPagesCache::new(config.page_cache_bytes)),
             label_cache,
             identity_page_failures,
+            bounds_stats,
         })
     }
 
@@ -1666,6 +1686,19 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 donor_clamp,
             } => {
                 let prev = state.fence.committed_seq;
+                // Legacy automatic Retain also wrote None for an empty prefix.
+                // Without a recorded commit, never expose that tail on replay.
+                if donor_clamp.is_none()
+                    && prev == TabletSeq::ZERO
+                    && state.fence.durable_seq > prev
+                {
+                    state.fence.fence_tablet(*min_epoch)?;
+                    if state.fence.role != TabletRole::FencedIsolate {
+                        // A same-epoch marker still revokes the writable role.
+                        state.fence.mark_retained_source(*min_epoch, None)?;
+                    }
+                    return Ok(());
+                }
                 state.fence.mark_retained_source(*min_epoch, *donor_clamp)?;
                 let target_seq = donor_clamp.map_or(state.fence.durable_seq, |c| c.committed_seq);
                 if target_seq > prev {
@@ -1873,11 +1906,10 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     if !delta.appended_staging.is_empty() {
                         live.staging_samples.append(delta.appended_staging);
                     }
-                    if live.track_dirty_defs && !delta.added_dirty_defs.is_empty() {
-                        let dirty = Arc::make_mut(&mut live.dirty_defs);
-                        for (sid, lsn) in delta.added_dirty_defs {
-                            dirty.insert(sid, lsn);
-                        }
+                    // Use the current catalog mode and journal. A cut may have been
+                    // acknowledged or V2 enabled while these records were in flight.
+                    for change in delta.added_dirty_defs {
+                        live.mark_dirty_definitions(change.ids, change.node_lsn);
                     }
                     self.fences.sync_tablet(live.scope_group, &live.fence);
                     touched.insert(tid);
@@ -1921,11 +1953,11 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         &mut self,
         end_lsn: u64,
         staged_tablets: BTreeMap<TabletId, (DiskTabletState, usize)>,
-        mut staged_dirty: BTreeMap<TabletId, Vec<(SeriesId, u64)>>,
+        mut staged_dirty: BTreeMap<TabletId, Vec<StagedDefinitions>>,
         count_as_sync: bool,
     ) {
         let mut deltas = BTreeMap::new();
-        for (tid, (staged, base_staging_len)) in staged_tablets {
+        for (tid, (mut staged, base_staging_len)) in staged_tablets {
             let appended_staging = if staged.staging_samples.len() > base_staging_len {
                 let mut copy = staged.staging_samples.clone();
                 copy.split_off(base_staging_len)
@@ -1933,6 +1965,12 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 StagingRows::new()
             };
             let added_dirty_defs = staged_dirty.remove(&tid).unwrap_or_default();
+            if !added_dirty_defs.is_empty() {
+                // Pending states seed later writes, which only need the directory.
+                // Pinning the live journal here would force a full copy on WAL
+                // publication. Keep it intact on the no-WAL immediate paths.
+                staged.dirty_defs = Arc::default();
+            }
             deltas.insert(
                 tid,
                 PendingTabletDelta {
@@ -1964,18 +2002,27 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
     ) -> Vec<TabletManifestEntry> {
         tablets
             .values()
-            .map(|state| TabletManifestEntry {
-                scope_group: state.scope_group,
-                fence: state.fence.clone(),
-                coverage: state.coverage.as_ref().clone(),
-                series_defs: if inline_definitions {
-                    state.directory.all_defs().collect()
-                } else {
-                    Vec::new()
-                },
-                retry_ledger_entries: snapshot_retry_ledger(&state.retry_ledger, now),
-                l0_parts: state.l0_parts.values().cloned().collect(),
-                l1_parts: state.l1_parts.values().cloned().collect(),
+            .map(|state| {
+                let ledger = snapshot_retry_ledger(&state.retry_ledger, now);
+                if !inline_definitions {
+                    return TabletManifestEntry::for_catalog(
+                        state.scope_group,
+                        &state.fence,
+                        &state.coverage,
+                        ledger,
+                        state.l0_parts.values(),
+                        state.l1_parts.values(),
+                    );
+                }
+                TabletManifestEntry {
+                    scope_group: state.scope_group,
+                    fence: state.fence.clone(),
+                    coverage: state.coverage.as_ref().clone(),
+                    series_defs: state.directory.all_defs().collect(),
+                    retry_ledger_entries: ledger,
+                    l0_parts: state.l0_parts.values().cloned().collect(),
+                    l1_parts: state.l1_parts.values().cloned().collect(),
+                }
             })
             .collect()
     }
@@ -2057,6 +2104,12 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         let publication = publish.inspect_err(|_| self.set_poisoned())?;
         if let Some(publication) = &publication {
             self.catalog_root = Some(Arc::new(publication.catalog.clone()));
+        }
+        if staged_next_part_id > self.next_part_id {
+            for state in staged_tablets.values() {
+                self.bounds_stats
+                    .published(&state.l0_parts, &state.l1_parts, self.next_part_id);
+            }
         }
         self.tablets = staged_tablets;
         self.fences.replace_all(&self.tablets);
@@ -2788,7 +2841,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
 
         let now_ms = self.clock.now_millis();
         let mut staged_tablets: BTreeMap<TabletId, (DiskTabletState, usize)> = BTreeMap::new();
-        let mut staged_dirty: BTreeMap<TabletId, Vec<(SeriesId, u64)>> = BTreeMap::new();
+        let mut staged_dirty: BTreeMap<TabletId, Vec<StagedDefinitions>> = BTreeMap::new();
         let mut tentative_results: Vec<(Result<TabletWriteDurableAck>, bool, Option<usize>)> =
             Vec::with_capacity(sub_count);
         let mut wal_records = Vec::new();
@@ -3369,7 +3422,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         node_lsn: u64,
         sub: TabletWriteSubBatch,
         starts: &[i64],
-        dirty_out: &mut Vec<(SeriesId, u64)>,
+        dirty_out: &mut Vec<StagedDefinitions>,
     ) -> Result<(TabletWriteDurableAck, Option<StagedWalItem>)> {
         if !starts.is_empty() && starts.len() != sub.samples.len() {
             return Err(ContractError::InvalidArgument(
@@ -3466,10 +3519,10 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             state.allocator = alloc;
         }
         if !dirty_ids.is_empty() {
-            if state.track_dirty_defs {
-                dirty_out.extend(dirty_ids.iter().map(|&id| (id, node_lsn)));
-            }
-            state.mark_dirty_definitions(dirty_ids, node_lsn);
+            dirty_out.push(StagedDefinitions {
+                node_lsn,
+                ids: dirty_ids,
+            });
         }
 
         let wal_payload = WalRecordPayload::PrimaryWrite {
@@ -3496,7 +3549,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         durable: &DiskTabletState,
         node_lsn: u64,
         frame: TabletReplicateFrame,
-        dirty_out: &mut Vec<(SeriesId, u64)>,
+        dirty_out: &mut Vec<StagedDefinitions>,
     ) -> Result<StagedSecondaryOutcome> {
         state.fence.check_epoch(frame.epoch)?;
         if !matches!(
@@ -3653,10 +3706,10 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             state.directory = dir;
         }
         if !dirty_ids.is_empty() {
-            if state.track_dirty_defs {
-                dirty_out.extend(dirty_ids.iter().map(|&id| (id, node_lsn)));
-            }
-            state.mark_dirty_definitions(dirty_ids, node_lsn);
+            dirty_out.push(StagedDefinitions {
+                node_lsn,
+                ids: dirty_ids,
+            });
         }
 
         let wal_payload = WalRecordPayload::SecondaryReplicate {
@@ -3822,7 +3875,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
 
         let now_ms = self.clock.now_millis();
         let mut staged_tablets: BTreeMap<TabletId, (DiskTabletState, usize)> = BTreeMap::new();
-        let mut staged_dirty: BTreeMap<TabletId, Vec<(SeriesId, u64)>> = BTreeMap::new();
+        let mut staged_dirty: BTreeMap<TabletId, Vec<StagedDefinitions>> = BTreeMap::new();
         let mut tentative_results: Vec<(Result<TabletReplicateAck>, bool)> =
             Vec::with_capacity(batch.frames.len());
         let mut wal_records = Vec::new();
@@ -4140,8 +4193,27 @@ impl<F: Fs, C: Clock> TabletStorageEngine for PersistentTabletPool<F, C> {
             .get(&tablet_id)
             .ok_or(ContractError::UnknownTablet(tablet_id))?
             .clone();
+        let previous = staged.fence.committed_seq;
         let record = staged.stage_retained_source(tablet_id, donor_clamp)?;
-        self.append_wal_or_poison(&[record])?;
+        if donor_clamp.is_none()
+            && previous == TabletSeq::ZERO
+            && staged.fence.committed_seq > previous
+        {
+            // Explicit clean-donor authorization must survive replay without
+            // being mistaken for a legacy zero-prefix automatic Retain.
+            let commit = (
+                tablet_id,
+                staged.fence.fenced_epoch,
+                TabletSeq::ZERO,
+                ScopeId::DEFAULT,
+                WalRecordPayload::AdvanceCommitted {
+                    committed_seq: staged.fence.committed_seq,
+                },
+            );
+            self.append_wal_or_poison(&[commit, record])?;
+        } else {
+            self.append_wal_or_poison(&[record])?;
+        }
         self.fences.sync_tablet(staged.scope_group, &staged.fence);
         self.tablets.insert(tablet_id, staged);
         Ok(())
@@ -4423,14 +4495,31 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         header: &LogicalSliceHeader,
         chunks: &[LogicalSliceChunk],
         registration: Option<TabletRegistration>,
-        staged: Option<StagedSliceParts>,
+        staged: Option<StagedSliceParts<'_, F>>,
     ) -> Result<CoverageMilestone> {
         self.check_exclusive_storage()?;
         let prewritten = staged.is_some();
         let more_pages = staged.as_ref().is_some_and(|parts| parts.more_pages);
-        if !prewritten {
-            verify_slice(header, chunks)?;
-        }
+        let chunks = if let Some(parts) = &staged {
+            if !parts.owner.ptr_eq(&Arc::downgrade(&self.wal))
+                || !Arc::ptr_eq(&parts.fs, &self.fs)
+                || registration.is_some()
+                || (!std::ptr::eq(parts.header, header) && parts.header != header)
+            {
+                return Err(ContractError::InvalidArgument(
+                    "staged slice identity mismatch",
+                ));
+            }
+            // The shared borrow keeps the verified buffer immutable. A caller
+            // supplying a different allocation must prove its contents too.
+            if !std::ptr::eq(parts.chunks, chunks) {
+                verify_slice(header, chunks, parts.previous, parts.more_pages)?;
+            }
+            parts.chunks
+        } else {
+            verify_slice(header, chunks, None, false)?;
+            chunks
+        };
 
         let tid = header.selector.tablet_id;
         let now_ms = self.clock.now_millis();
@@ -4457,14 +4546,58 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         let state = staged_tablets
             .get_mut(&tid)
             .ok_or(ContractError::UnknownTablet(tid))?;
-        if state.fence.slot_range != header.selector.slot_range {
+        if state.fence.slot_range != header.selector.slot_range
+            || state.scope_group != header.selector.scope_group
+            || header.selector.scope_filter.is_some()
+            || !header.source_epoch.is_nonzero()
+            || header.source_epoch > state.fence.installed_epoch
+        {
             return Err(ContractError::InvalidArgument(
-                "LogicalSliceHeader slot_range mismatch",
+                "slice must cover all scopes of the target tablet at a visible epoch",
             ));
+        }
+        let epoch = staged
+            .as_ref()
+            .map_or(state.fence.installed_epoch, |s| s.epoch);
+        if epoch != state.fence.installed_epoch || epoch != state.fence.fenced_epoch {
+            return Err(ContractError::StaleEpoch {
+                tablet_id: tid,
+                request_epoch: epoch,
+                fenced_epoch: state.fence.fenced_epoch,
+            });
         }
 
         let start = header.selector.seq_range.start;
         let end = header.selector.seq_range.end_inclusive;
+        let window = header.selector.time_range;
+        SeqRange::new(start, end)?;
+        TimeRange::inclusive(window.min_ts, window.max_ts)?;
+        let covers_pending = state
+            .coverage
+            .pending_seq_ranges()
+            .iter()
+            .all(|range| start <= range.start && end >= range.end_inclusive);
+        let previous = staged.as_ref().and_then(|parts| parts.previous);
+        if state.coverage.backfill_cursor() != previous {
+            return Err(ContractError::InvalidArgument(
+                "backfill page no longer current",
+            ));
+        }
+        let paged = more_pages || previous.is_some();
+        let partial = window != CoverageManifest::ALL_TIME || paged;
+        // A time window (including a cursor page) is shared by every pending
+        // sequence range. It cannot certify just one subset of those ranges.
+        // Only enrollment can establish a cut for a bounded initial window.
+        if partial && (!covers_pending || end > state.fence.committed_seq) {
+            return Err(ContractError::InvalidArgument(
+                "partial slice cannot advance the tablet watermark or omit pending sequences",
+            ));
+        }
+        if end > state.fence.committed_seq && state.fence.durable_seq != state.fence.committed_seq {
+            return Err(ContractError::InvalidArgument(
+                "slice cannot commit an unresolved local WAL suffix",
+            ));
+        }
         if end > state.fence.durable_seq && start.0 > state.fence.durable_seq.0 + 1 {
             let skipped = SeqRange::new(
                 TabletSeq(state.fence.durable_seq.0 + 1),
@@ -4493,6 +4626,24 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             .install_portable_entries(&header.retry_ledger_entries, now_ms)?;
 
         // Validate all defs and samples BEFORE writing part files.
+        if let Some(parts) = &staged {
+            for part in &parts.parts {
+                let current = self
+                    .fs
+                    .metadata(&part.path)
+                    .map_err(|e| ContractError::StorageIo(format!("stat staged L1 part: {e}")))?;
+                if current != part.identity {
+                    return Err(ContractError::InvalidArgument("staged L1 part changed"));
+                }
+            }
+            for def in parts.dependencies.values() {
+                if !state.directory.has_exact_definition_at_or_earlier(def) {
+                    return Err(ContractError::InvalidArgument(
+                        "staged slice series definition changed",
+                    ));
+                }
+            }
+        }
         for chunk in chunks {
             for def in &chunk.series_defs {
                 if def.scope_id != chunk.scope_id {
@@ -4506,27 +4657,17 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             }
             if !prewritten {
                 for s in &chunk.samples {
-                    state
+                    verify_slice_sample(header, s)?;
+                    let first = state
                         .directory
-                        .verify_known_series(chunk.scope_id, s.series_id)?;
+                        .known_series_origin(chunk.scope_id, s.series_id)?;
+                    verify_definition_origin(first, s)?;
                 }
             }
         }
 
         let mut staged_next_part_id = self.next_part_id;
         let mut new_part_paths = Vec::new();
-        if let Some(staged) = staged {
-            if staged.tablet_id != tid {
-                return Err(ContractError::InvalidArgument(
-                    "staged slice parts belong to another tablet",
-                ));
-            }
-            staged_next_part_id = staged_next_part_id.max(staged.next_part_id);
-            for (path, meta) in staged.parts {
-                new_part_paths.push(path);
-                Arc::make_mut(&mut state.l1_parts).insert(meta.part_id, meta);
-            }
-        }
         for chunk in chunks {
             if chunk.samples.is_empty() || prewritten {
                 continue;
@@ -4562,18 +4703,46 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         }
 
         if state.fence.durable_seq < end {
+            // The incoming range may begin *after* the live WAL suffix.
+            // Materialize that suffix in the same manifest before advancing
+            // the cut, so recovery never skips rows found only in the WAL.
+            if !state.staging_samples.is_empty() {
+                let part_id = staged_next_part_id;
+                staged_next_part_id = part_id
+                    .checked_add(1)
+                    .ok_or(ContractError::InvalidArgument("part_id overflow"))?;
+                let path = self.root.join(l0_part_filename(part_id));
+                let mut by_scope = BTreeMap::<_, Vec<_>>::new();
+                for (scope, sample) in std::mem::take(&mut state.staging_samples) {
+                    by_scope.entry(scope).or_default().push(sample);
+                }
+                let meta = write_l0_part_file(
+                    self.fs.as_ref(),
+                    &path,
+                    part_id,
+                    tid,
+                    by_scope,
+                    self.config.zstd_level,
+                )
+                .inspect_err(|err| {
+                    if matches!(err, ContractError::StorageIo(_)) {
+                        self.set_poisoned();
+                    }
+                })?;
+                Arc::make_mut(&mut state.l0_parts).insert(part_id, meta);
+                new_part_paths.push(path);
+                state.sealed_staging_count = 0;
+                state.staging_has_mismatched_seq = false;
+            }
             state.fence.durable_seq = end;
             state.fence.committed_seq = state.fence.committed_seq.max(end);
             state.fence.checkpoint_cut_seq = state.fence.checkpoint_cut_seq.max(end);
             state.fence.lineage = LineageHistory::starting_after(end);
             staged_tracker.upsert_tablet_cut(tid, state.fence.checkpoint_cut_seq)?;
-        } else if state.fence.committed_seq < end {
-            state.fence.committed_seq = end;
         }
         state.uncommitted_seq_bounds.retain(|&seq, _| seq > end);
 
         let coverage = Arc::make_mut(&mut state.coverage);
-        let window = header.selector.time_range;
         let milestone = if more_pages {
             let chunk = chunks
                 .last()
@@ -4582,10 +4751,22 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 .samples
                 .last()
                 .ok_or(ContractError::InvalidArgument("empty backfill chunk"))?;
-            coverage.record_backfill_page(hourwing_tablet_contract::coverage::BackfillCursor {
+            coverage.record_backfill_page(BackfillCursor {
                 window,
-                after: (chunk.scope_id, last.series_id, last.timestamp_ms),
+                after: repair::page_key(chunk.scope_id, last),
             })?
+        } else if !covers_pending {
+            // A full-time sequence subset fills only those sequences. Keep
+            // the shared time gaps intact for the remaining history.
+            coverage.record_committed_write(header.selector.seq_range, None)?;
+            CoverageMilestone {
+                scope_group: coverage.scope_group,
+                tablet_id: tid,
+                epoch: coverage.epoch,
+                committed_seq: coverage.committed_seq,
+                remaining_pending_time_ranges: coverage.pending_time_ranges().to_vec(),
+                fully_caught_up: coverage.is_fully_caught_up(),
+            }
         } else {
             coverage.install_backfill_slice(
                 (window == CoverageManifest::ALL_TIME).then_some(header.selector.seq_range),
@@ -4593,6 +4774,17 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             )?
         };
 
+        // Reserved IDs predate this publication. Keep cleanup armed through
+        // all validation, then hand ownership to the publication barrier:
+        // an error after rename does not prove the files are unreferenced.
+        let mut reserved = SeriesTimeBoundsStats::default();
+        if let Some(mut staged) = staged {
+            for StagedSlicePart { path, meta, .. } in staged.parts.drain(..) {
+                reserved.created(&meta.series_time_bounds);
+                new_part_paths.push(path);
+                Arc::make_mut(&mut state.l1_parts).insert(meta.part_id, meta);
+            }
+        }
         self.publish_manifest_with_files(
             staged_tablets,
             Some(staged_tracker),
@@ -4601,6 +4793,8 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             &obsolete_files,
             changed_tablet.as_slice(),
         )?;
+        self.bounds_stats.created_indexes += reserved.created_indexes;
+        self.bounds_stats.created_bytes += reserved.created_bytes;
         // Publication drops the previous state and catalog cut. Fold this tablet's
         // deltas now so an idle replica can page them without a subsequent write.
         if let Some(state) = self.tablets.get_mut(&tid) {
@@ -4612,13 +4806,19 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
 }
 
 /// Checks a slice's chunk count and content digest.
-fn verify_slice(header: &LogicalSliceHeader, chunks: &[LogicalSliceChunk]) -> Result<()> {
+fn verify_slice(
+    header: &LogicalSliceHeader,
+    chunks: &[LogicalSliceChunk],
+    previous: Option<BackfillCursor>,
+    more: bool,
+) -> Result<()> {
     if chunks.len() != header.chunk_count as usize {
         return Err(ContractError::CorruptFormat(
             "LogicalSliceHeader chunk_count mismatch",
         ));
     }
-    let actual_digest = compute_logical_slice_digest(&header.selector, chunks);
+    let after = previous.map(|cursor| cursor.after);
+    let actual_digest = repair::page_digest(header, chunks, after, more);
     if actual_digest != header.content_sha256 {
         return Err(ContractError::SliceIntegrityMismatch(Box::new(
             SliceIntegrityMismatchError {
@@ -4628,22 +4828,101 @@ fn verify_slice(header: &LogicalSliceHeader, chunks: &[LogicalSliceChunk]) -> Re
             },
         )));
     }
+    if more || previous.is_some() {
+        let mut last = after;
+        for chunk in chunks {
+            for sample in &chunk.samples {
+                let key = repair::page_key(chunk.scope_id, sample);
+                if last.is_some_and(|prior| prior >= key) {
+                    return Err(ContractError::InvalidArgument("unordered backfill page"));
+                }
+                last = Some(key);
+            }
+        }
+        if last == after
+            || previous.is_some_and(|cursor| cursor.window != header.selector.time_range)
+        {
+            return Err(ContractError::InvalidArgument(
+                "invalid backfill page boundary",
+            ));
+        }
+    }
     Ok(())
 }
 
-/// Part files of a slice written outside the pool lock, waiting to be installed.
-pub struct StagedSliceParts {
-    more_pages: bool,
-    tablet_id: TabletId,
-    parts: Vec<(PathBuf, SingleScopePartMeta)>,
-    next_part_id: u64,
+fn verify_definition_origin(first: OriginSeq, sample: &TimedSample) -> Result<()> {
+    let cut = ReadWatermark::new(
+        Epoch(sample.origin.epoch),
+        TabletSeq(sample.origin.tablet_seq),
+    );
+    if !first.is_visible_at(cut) {
+        return Err(ContractError::InvalidArgument(
+            "slice sample precedes its series definition",
+        ));
+    }
+    Ok(())
 }
 
-impl StagedSliceParts {
-    /// Deletes the files after a failed install; the next open would remove them anyway.
-    pub fn discard<F: Fs>(self, fs: &F) {
-        for (path, _) in self.parts {
-            let _ = fs.unlink(&path);
+fn verify_slice_sample(header: &LogicalSliceHeader, sample: &TimedSample) -> Result<()> {
+    let selector = &header.selector;
+    let range = selector.seq_range;
+    if sample.origin.epoch == 0
+        || sample.origin.tablet_seq < range.start.0
+        || !selector.slot_range.contains(sample.series_id.slot())
+        || !sample
+            .origin
+            .is_visible_at(ReadWatermark::new(header.source_epoch, range.end_inclusive))
+        || !(selector.time_range.min_ts..=selector.time_range.max_ts).contains(&sample.timestamp_ms)
+    {
+        return Err(ContractError::InvalidArgument(
+            "sample outside slice selector",
+        ));
+    }
+    Ok(())
+}
+
+struct StagedSlicePart {
+    path: PathBuf,
+    identity: hourwing_faultfs::Metadata,
+    meta: SingleScopePartMeta,
+}
+
+/// Verified, immutable input and its unpublished files. The WAL coordinator
+/// uniquely identifies one open pool, even across reopen at the same path.
+pub struct StagedSliceParts<'a, F: Fs> {
+    owner: std::sync::Weak<WalIo<F>>,
+    fs: Arc<F>,
+    epoch: Epoch,
+    header: &'a LogicalSliceHeader,
+    chunks: &'a [LogicalSliceChunk],
+    dependencies: BTreeMap<SeriesId, SeriesDef>,
+    previous: Option<BackfillCursor>,
+    more_pages: bool,
+    parts: Vec<StagedSlicePart>,
+}
+
+impl<F: Fs> StagedSliceParts<'_, F> {
+    /// Keep the existing call shape, but never unlink via a caller-supplied filesystem.
+    pub fn discard(self, _fs: &F) {
+        drop(self);
+    }
+}
+
+impl<F: Fs> Drop for StagedSliceParts<'_, F> {
+    fn drop(&mut self) {
+        // Reopen can reclaim and reuse these names. Never clean up an old
+        // reservation after its owner is gone, or once publication has begun.
+        let Some(_owner) = self.owner.upgrade() else {
+            return;
+        };
+        for part in &self.parts {
+            if self
+                .fs
+                .metadata(&part.path)
+                .is_ok_and(|m| m == part.identity)
+            {
+                let _ = self.fs.unlink(&part.path);
+            }
         }
     }
 }
@@ -4651,6 +4930,7 @@ impl StagedSliceParts {
 /// Writes a slice's part files without the pool lock, under part ids reserved while no
 /// online maintenance step held them (see [`PersistentTabletPool::slice_part_writer`]).
 pub struct SlicePartWriter<F: Fs> {
+    owner: std::sync::Weak<WalIo<F>>,
     fs: Arc<F>,
     root: PathBuf,
     zstd_level: i32,
@@ -4673,34 +4953,76 @@ impl<F: Fs> SlicePartWriter<F> {
     }
 
     /// Verifies the slice and writes one L1 part per non-empty chunk.
-    pub fn write(
+    pub fn write<'a>(
         self,
-        header: &LogicalSliceHeader,
-        chunks: &[LogicalSliceChunk],
-    ) -> Result<StagedSliceParts> {
-        verify_slice(header, chunks)?;
+        header: &'a LogicalSliceHeader,
+        chunks: &'a [LogicalSliceChunk],
+    ) -> Result<StagedSliceParts<'a, F>> {
+        self.write_backfill_page(header, chunks, None, false)
+    }
+
+    /// Check the request and response boundaries before creating any files.
+    pub fn write_backfill_page<'a>(
+        self,
+        header: &'a LogicalSliceHeader,
+        chunks: &'a [LogicalSliceChunk],
+        previous: Option<BackfillCursor>,
+        more: bool,
+    ) -> Result<StagedSliceParts<'a, F>> {
+        if self.owner.upgrade().is_none()
+            || header.selector.tablet_id != self.tablet_id
+            || chunks.iter().filter(|c| !c.samples.is_empty()).count() as u64 != self.reserved
+        {
+            return Err(ContractError::InvalidArgument(
+                "slice part reservation mismatch",
+            ));
+        }
+        verify_slice(header, chunks, previous, more)?;
+        let mut dependencies = BTreeMap::new();
         for chunk in chunks {
-            let known: BTreeSet<SeriesId> =
-                chunk.series_defs.iter().map(|def| def.series_id).collect();
+            let known: BTreeMap<_, _> = chunk
+                .series_defs
+                .iter()
+                .map(|def| (def.series_id, def.first_origin))
+                .collect();
             for sample in &chunk.samples {
-                if !known.contains(&sample.series_id) {
-                    self.directory
-                        .verify_known_series(chunk.scope_id, sample.series_id)?;
+                verify_slice_sample(header, sample)?;
+                if let Some(&first) = known.get(&sample.series_id) {
+                    verify_definition_origin(first, sample)?;
+                } else {
+                    let first = self
+                        .directory
+                        .known_series_origin(chunk.scope_id, sample.series_id)?;
+                    verify_definition_origin(first, sample)?;
+                    if let std::collections::btree_map::Entry::Vacant(entry) =
+                        dependencies.entry(sample.series_id)
+                    {
+                        entry.insert(self.directory.get(sample.series_id).ok_or(
+                            ContractError::UnknownSeriesId {
+                                tablet_id: self.tablet_id,
+                                scope_id: chunk.scope_id,
+                                series_id: sample.series_id,
+                            },
+                        )?);
+                    }
                 }
             }
         }
         let mut staged = StagedSliceParts {
-            more_pages: false,
-            tablet_id: self.tablet_id,
+            owner: self.owner,
+            fs: self.fs.clone(),
+            epoch: self.epoch,
+            header,
+            chunks,
+            dependencies,
+            previous,
+            more_pages: more,
             parts: Vec::new(),
-            next_part_id: self.first_part_id + self.reserved,
         };
         let mut part_id = self.first_part_id;
         for chunk in chunks.iter().filter(|chunk| !chunk.samples.is_empty()) {
             let path = self.root.join(l1_part_filename(part_id));
-            let written = write_l1_part_file(
-                self.fs.as_ref(),
-                &path,
+            let (bytes, meta) = crate::l1_part::encode_l1_part_bytes(
                 L1PartBuildParams {
                     part_id,
                     level: 1,
@@ -4710,14 +5032,30 @@ impl<F: Fs> SlicePartWriter<F> {
                     zstd_level: self.zstd_level,
                 },
                 chunk.samples.clone(),
-            );
-            match written {
-                Ok(meta) => staged.parts.push((path, meta)),
-                Err(e) => {
-                    let _ = self.fs.unlink(&path);
-                    staged.discard(self.fs.as_ref());
-                    return Err(e);
-                }
+            )?;
+            // Capture identity from our exclusive-create handle, never by
+            // reopening a path that might already belong to another writer.
+            let file = self
+                .fs
+                .open(&path, Open::NEW)
+                .map_err(|e| ContractError::StorageIo(format!("create staged L1 part: {e}")))?;
+            let persisted =
+                hourwing_faultfs::write_all_at(&file, &bytes, 0).and_then(|()| file.sync_all());
+            // Even a short write can leave a file behind. Arm cleanup only
+            // when the handle proves which file we created.
+            let identity = file
+                .metadata()
+                .map_err(|e| ContractError::StorageIo(format!("stat staged L1 part: {e}")))?;
+            let complete = !identity.is_dir && identity.len == bytes.len() as u64;
+            staged.parts.push(StagedSlicePart {
+                path,
+                identity,
+                meta,
+            });
+            persisted
+                .map_err(|e| ContractError::StorageIo(format!("persist staged L1 part: {e}")))?;
+            if !complete {
+                return Err(ContractError::StorageIo("incomplete staged L1 part".into()));
             }
             part_id += 1;
         }
@@ -4745,11 +5083,11 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             .tablets
             .get(&tablet_id)
             .ok_or(ContractError::UnknownTablet(tablet_id))?;
-        if state.fence.installed_epoch != epoch {
+        if state.fence.installed_epoch != epoch || state.fence.fenced_epoch != epoch {
             return Err(ContractError::StaleEpoch {
                 tablet_id,
                 request_epoch: epoch,
-                fenced_epoch: state.fence.installed_epoch,
+                fenced_epoch: state.fence.fenced_epoch,
             });
         }
         let reserved = chunks.iter().filter(|c| !c.samples.is_empty()).count() as u64;
@@ -4758,6 +5096,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             .checked_add(reserved)
             .ok_or(ContractError::InvalidArgument("part_id overflow"))?;
         Ok(SlicePartWriter {
+            owner: Arc::downgrade(&self.wal),
             fs: Arc::clone(&self.fs),
             root: self.root.clone(),
             zstd_level: self.config.zstd_level,
@@ -4775,8 +5114,11 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         &mut self,
         header: &LogicalSliceHeader,
         chunks: &[LogicalSliceChunk],
-        staged: StagedSliceParts,
+        staged: StagedSliceParts<'_, F>,
     ) -> Result<CoverageMilestone> {
+        if staged.previous.is_some() || staged.more_pages {
+            return Err(ContractError::InvalidArgument("expected a complete slice"));
+        }
         self.install_slice_with_registration(header, chunks, None, Some(staged))
     }
 
@@ -4784,21 +5126,16 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         &mut self,
         header: &LogicalSliceHeader,
         chunks: &[LogicalSliceChunk],
-        mut staged: StagedSliceParts,
-        previous: Option<hourwing_tablet_contract::coverage::BackfillCursor>,
+        staged: StagedSliceParts<'_, F>,
+        previous: Option<BackfillCursor>,
         more: bool,
     ) -> Result<CoverageMilestone> {
-        let coverage = self.tablet_coverage(header.selector.tablet_id)?;
-        if coverage.backfill_cursor() != previous
-            || previous.is_some_and(|cursor| cursor.window != header.selector.time_range)
-        {
-            staged.discard(self.fs.as_ref());
+        if staged.previous != previous || staged.more_pages != more {
             return Err(ContractError::InvalidArgument(
-                "backfill page no longer current",
+                "backfill page boundary mismatch",
             ));
         }
-        staged.more_pages = more;
-        self.install_staged_slice(header, chunks, staged)
+        self.install_slice_with_registration(header, chunks, None, Some(staged))
     }
 }
 
@@ -4863,6 +5200,66 @@ mod tests {
     }
 
     #[test]
+    fn v2_checkpoint_preserves_mixed_part_indexes_through_online_publish_and_recovery() {
+        let fs = CrashFs::new();
+        let dir = "/catalog-checkpoint";
+        let clock = Arc::new(SimClock::new(0));
+        let config = TabletPoolConfig::default();
+        let mut pool = PersistentTabletPool::open(fs.clone(), dir, clock.clone(), config).unwrap();
+        let [first, second] = seed_commit_batch(&mut pool);
+        pool.advance_committed_batch(&COMMIT_BATCH).unwrap();
+        pool.enable_catalog_v2();
+        let l0 = pool.sim_step_checkpoint_l0().unwrap();
+        assert_eq!(l0.len(), 2);
+        let l1 = pool
+            .compact_l0_batch_to_l1(TabletId(1), &[l0[0].part_id])
+            .unwrap();
+        assert_eq!(l1.len(), 1);
+        assert!(l1[0].series_bitmap.contains(first));
+        assert!(l0[1].sections[0].series_bitmap.contains(second));
+
+        // An unchanged tablet must survive a publication triggered by a different tablet.
+        let now = clock.now_millis();
+        let entries = PersistentTabletPool::<CrashFs, SimClock>::manifest_tablet_entries(
+            &pool.tablets,
+            now,
+            false,
+        );
+        assert!(entries[0].l1_parts[0].series_bitmap.is_empty());
+        let bounds = &entries[0].l1_parts[0].series_time_bounds;
+        assert!(bounds.is_empty());
+        assert_eq!(bounds.block_count(), 0);
+        assert_eq!(bounds.heap_bytes(), 0);
+        assert_eq!(entries[1].l0_parts[0].sections.capacity(), 0);
+        let inline = PersistentTabletPool::<CrashFs, SimClock>::manifest_tablet_entries(
+            &pool.tablets,
+            now,
+            true,
+        );
+        assert_eq!(inline[0].l1_parts, l1);
+        assert_eq!(inline[1].l0_parts, l0[1..]);
+        assert_eq!(inline[0].series_defs[0].series_id, first);
+
+        drop(pool);
+        let fs = fs.crash_image().recover();
+        let pool = PersistentTabletPool::open(fs.clone(), dir, clock.clone(), config).unwrap();
+        assert_eq!(pool.l1_parts(TabletId(1)).unwrap(), l1);
+        assert_eq!(pool.l0_parts(TabletId(2)).unwrap(), l0[1..]);
+        let pool = parking_lot::Mutex::new(pool);
+        let step = OnlineMaintenance::default().step(&pool).unwrap();
+        assert!(step.manifest_published);
+        assert_eq!(step.l0_splits, 1);
+        let second_l1 = pool.lock().l1_parts(TabletId(2)).unwrap();
+        assert!(second_l1[0].series_bitmap.contains(second));
+        drop(pool);
+        let reopened =
+            PersistentTabletPool::open(fs.crash_image().recover(), dir, clock, config).unwrap();
+        assert_eq!(reopened.l1_parts(TabletId(1)).unwrap(), l1);
+        assert_eq!(reopened.l1_parts(TabletId(2)).unwrap(), second_l1);
+        assert!(reopened.l0_parts(TabletId(2)).unwrap().is_empty());
+    }
+
+    #[test]
     fn commit_batch_syncs_both_tablets_once_and_reopens_with_committed_rows() {
         let fs = CrashFs::new();
         let clock = Arc::new(SimClock::new(0));
@@ -4923,6 +5320,242 @@ mod tests {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].value, SampleValue::Float(value));
         }
+    }
+
+    #[test]
+    fn staged_primary_definitions_keep_the_live_journal_unique_until_durable() {
+        let fs = CrashFs::new();
+        let clock = Arc::new(SimClock::new(0));
+        let config = TabletPoolConfig::default();
+        let dir = "/primary-dirty";
+        let mut pool = PersistentTabletPool::open(fs.clone(), dir, clock.clone(), config).unwrap();
+        pool.enable_catalog_v2();
+        let [first, _] = seed_commit_batch(&mut pool);
+        let tid = TabletId(1);
+        let id = |local| SeriesId::encode(SlotId(0), local).unwrap();
+        let sub = |local: u64, sample| TabletWriteSubBatch {
+            tablet_id: tid,
+            epoch: Epoch(1),
+            scope_id: ScopeId(2),
+            sub_batch_id: SubBatchId(u128::from(local)),
+            payload_sha256: [local as u8; 32],
+            series_defs: vec![SeriesDef::new(
+                ScopeId(2),
+                id(local),
+                vec![CanonicalLabel::new("__name__", format!("series_{local}")).unwrap()],
+                OriginSeq::ZERO,
+            )
+            .unwrap()],
+            samples: vec![(sample, 2_000, SampleValue::Float(2.0))],
+        };
+        let before = &pool.tablets[&tid].dirty_defs;
+        let first_lsn = before[&first];
+        let journal = Arc::as_ptr(before);
+        let next = pool.next_reserved_node_lsn;
+        let second = sub(2, id(2));
+        let batch = NodeWriteBatch {
+            // A retry and an unknown sample between accepted writes consume no LSN.
+            sub_batches: vec![
+                second.clone(),
+                second.clone(),
+                sub(9, id(10)),
+                sub(3, id(3)),
+            ],
+        };
+        let PreparedWriteBatch::Pending {
+            flush,
+            tentative_results,
+            wal_sync_ops,
+        } = pool.prepare_node_write_batch_for_replicate(batch, &[])
+        else {
+            panic!("expected a WAL batch");
+        };
+        assert_eq!(pool.next_reserved_node_lsn, next + 2);
+        let pending = &pool.pending_tablets[&tid].1;
+        assert!(pending.dirty_defs.is_empty());
+        assert!(pending.directory.contains_series(id(3)));
+        assert!(!pending.directory.contains_series(id(9)));
+        assert_eq!(Arc::strong_count(&pool.tablets[&tid].dirty_defs), 1);
+        let synced = flush.flush_durable_for_replicate();
+        assert_eq!(pool.tablets[&tid].dirty_defs.len(), 1);
+        assert!(!pool.tablets[&tid].directory.contains_series(id(2)));
+        let (outcome, payloads) =
+            pool.finish_prepared_write_batch(tentative_results, wal_sync_ops, synced);
+        assert!(
+            outcome.results[1]
+                .as_ref()
+                .unwrap()
+                .deduplicated_from_ledger
+        );
+        assert!(outcome.results[2].is_err());
+        assert_eq!(payloads[0].as_ref().unwrap().0[0].series_id, id(2));
+        assert!(payloads[1].is_none() && payloads[2].is_none());
+        assert_eq!(payloads[3].as_ref().unwrap().0[0].series_id, id(3));
+
+        let expected = BTreeMap::from([(first, first_lsn), (id(2), next), (id(3), next + 1)]);
+        assert_eq!(Arc::as_ptr(&pool.tablets[&tid].dirty_defs), journal);
+        assert_eq!(*pool.tablets[&tid].dirty_defs, expected);
+        let retry = pool.submit_node_write_batch(NodeWriteBatch {
+            sub_batches: vec![second],
+        });
+        assert_eq!(retry.wal_sync_ops, 0);
+        assert!(retry.results[0].as_ref().unwrap().deduplicated_from_ledger);
+        assert_eq!(*pool.tablets[&tid].dirty_defs, expected);
+        drop(pool);
+        let recovered =
+            PersistentTabletPool::open(fs.crash_image().recover(), dir, clock, config).unwrap();
+        assert_eq!(*recovered.tablets[&tid].dirty_defs, expected);
+        assert!(!recovered.tablets[&tid].directory.contains_series(id(9)));
+    }
+
+    #[test]
+    fn staged_replica_definitions_survive_v2_upgrade_and_an_older_catalog_cut() {
+        let fs = CrashFs::new();
+        let clock = Arc::new(SimClock::new(0));
+        let config = TabletPoolConfig::default();
+        let dir = Path::new("/replica-dirty");
+        let tid = TabletId(1);
+        let scope = ScopeId(2);
+        let epoch = Epoch(3);
+        let slots = SlotRange::new(0, 63).unwrap();
+        let mut pool = PersistentTabletPool::open(fs.clone(), dir, clock.clone(), config).unwrap();
+        pool.register_tablet(TabletRegistration::standard(
+            ScopeGroupId::SHARED,
+            tid,
+            slots,
+            epoch,
+            TabletRole::Secondary,
+            CoverageManifest::new_full(ScopeGroupId::SHARED, tid, slots, epoch),
+        ))
+        .unwrap();
+        let id = |local| SeriesId::encode(SlotId(0), local).unwrap();
+        let definition = |local, first_epoch| {
+            SeriesDef::new(
+                scope,
+                id(local),
+                vec![CanonicalLabel::new("__name__", format!("series_{local}")).unwrap()],
+                OriginSeq::new(Epoch(first_epoch), TabletSeq::FIRST, 0),
+            )
+            .unwrap()
+        };
+        let frame = |seq: u64, local, first_epoch| TabletReplicateFrame {
+            tablet_id: tid,
+            epoch,
+            tablet_seq: TabletSeq(seq),
+            scope_id: scope,
+            sub_batch_id: SubBatchId(u128::from(seq)),
+            payload_sha256: [seq as u8; 32],
+            piggybacked_committed_seq: TabletSeq(seq),
+            inline_series_defs: vec![definition(local, first_epoch)],
+            samples: vec![TimedSample {
+                series_id: id(local),
+                timestamp_ms: seq as i64,
+                start_timestamp_ms: 0,
+                value: SampleValue::Float(seq as f64),
+                origin: OriginSeq::new(epoch, TabletSeq(seq), 0),
+            }],
+        };
+        let prepare = |pool: &mut PersistentTabletPool<CrashFs, SimClock>, frames| {
+            let PreparedReplicateBatch::Pending {
+                flush,
+                tentative_results,
+                ..
+            } = pool.prepare_node_replicate_batch(NodeReplicateBatch { frames })
+            else {
+                panic!("expected a replica WAL batch");
+            };
+            assert!(tentative_results.iter().all(|(ack, _)| ack.is_ok()));
+            flush
+        };
+        let initial = prepare(&mut pool, vec![frame(1, 1, 3)]);
+        pool.publish_wal_up_to(&initial.flush_durable().unwrap());
+        assert!(pool.tablets[&tid].dirty_defs.is_empty());
+
+        // The first V2 manifest covers seq 1 only. Both pending records were
+        // prepared under V1 and must still be journaled when published under V2.
+        let next = pool.next_reserved_node_lsn;
+        let correction = prepare(&mut pool, vec![frame(2, 1, 2)]);
+        let addition = prepare(&mut pool, vec![frame(3, 2, 3)]);
+        pool.enable_catalog_v2();
+        let shared = parking_lot::Mutex::new(pool);
+        assert!(
+            OnlineMaintenance::default()
+                .step(&shared)
+                .unwrap()
+                .manifest_published
+        );
+        let mut pool = shared.into_inner();
+        assert_eq!(
+            pool.tablets[&tid].directory.get(id(1)),
+            Some(definition(1, 3))
+        );
+        assert!(!pool.tablets[&tid].directory.contains_series(id(2)));
+        pool.publish_wal_up_to(&correction.flush_durable().unwrap());
+        assert_eq!(
+            *pool.tablets[&tid].dirty_defs,
+            BTreeMap::from([(id(1), next)])
+        );
+        assert!(!pool.tablets[&tid].directory.contains_series(id(2)));
+        assert!(pool.pending_tablets[&tid]
+            .1
+            .directory
+            .contains_series(id(2)));
+        pool.publish_wal_up_to(&addition.flush_durable().unwrap());
+        let expected = BTreeMap::from([(id(1), next), (id(2), next + 1)]);
+        assert_eq!(*pool.tablets[&tid].dirty_defs, expected);
+
+        // Pin the seq 3 cut while an earlier origin for the same ID is in flight.
+        let suffix = prepare(&mut pool, vec![frame(4, 1, 1), frame(5, 1, 1)]);
+        assert!(pool.pending_tablets[&tid].1.dirty_defs.is_empty());
+        assert_eq!(Arc::strong_count(&pool.tablets[&tid].dirty_defs), 1);
+        let cut = catalog::CatalogCut::capture(pool.catalog_root.clone(), &pool.tablets, &[]);
+        let now = clock.now_millis();
+        let snapshot = NodeManifestSnapshot {
+            manifest_seq: pool.manifest_seq + 1,
+            manifest_node_lsn: pool.published_node_lsn,
+            next_part_id: pool.next_part_id,
+            active_wal_segment_seq: pool.published_active_segment_seq,
+            saved_at_millis: now.0,
+            closed_wal_segments: pool.published_closed_segments.clone(),
+            tablets: PersistentTabletPool::<CrashFs, SimClock>::manifest_tablet_entries(
+                &pool.tablets,
+                now,
+                false,
+            ),
+        };
+        assert_eq!(snapshot.manifest_node_lsn, next + 1);
+        pool.publish_wal_up_to(&suffix.flush_durable().unwrap());
+        // Seq 5 repeats the exact definition and must not advance its dirty LSN.
+        let remaining = BTreeMap::from([(id(1), next + 2)]);
+        let published = cut
+            .publish(&fs, dir, &snapshot, &[], config.zstd_level)
+            .unwrap();
+        let mut stored = Vec::new();
+        published
+            .catalog
+            .visit_tablet_defs(&fs, dir, tid, |def| {
+                stored.push(def);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(stored, [definition(1, 2), definition(2, 3)]);
+        cut.acknowledge(&mut pool.tablets, snapshot.manifest_node_lsn);
+        assert_eq!(*pool.tablets[&tid].dirty_defs, remaining);
+        drop(pool);
+
+        let fs = fs.crash_image().recover();
+        let mut recovered =
+            PersistentTabletPool::open(fs.clone(), dir, clock.clone(), config).unwrap();
+        assert_eq!(*recovered.tablets[&tid].dirty_defs, remaining);
+        assert_eq!(recovered.tablets[&tid].fence.durable_seq, TabletSeq(5));
+        recovered.sim_step_checkpoint_l0().unwrap();
+        drop(recovered);
+        let reopened =
+            PersistentTabletPool::open(fs.crash_image().recover(), dir, clock, config).unwrap();
+        let state = &reopened.tablets[&tid];
+        assert!(state.dirty_defs.is_empty());
+        assert_eq!(state.directory.get(id(1)), Some(definition(1, 1)));
+        assert_eq!(state.directory.get(id(2)), Some(definition(2, 3)));
     }
 
     #[test]
@@ -5017,8 +5650,15 @@ mod tests {
         .unwrap();
         let mut secondary =
             PersistentTabletPool::open(faults, "/secondary", clock, config).unwrap();
+        secondary.enable_catalog_v2();
+        let series = frames[0].samples[0].series_id;
         let outcome = secondary.apply_node_replicate_batch(NodeReplicateBatch { frames });
         assert!(secondary.is_poisoned());
+        assert!(secondary.pending_wal_queue.is_empty());
+        assert!(secondary.pending_tablets.is_empty());
+        let state = &secondary.tablets[&TabletId(1)];
+        assert!(state.dirty_defs.is_empty());
+        assert!(!state.directory.contains_series(series));
         assert_eq!(outcome.wal_sync_ops, 0);
         assert!(outcome
             .results

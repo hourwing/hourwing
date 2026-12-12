@@ -6,6 +6,10 @@ use crate::error::{ContractError, Result};
 use crate::format::{L0_PART_MAGIC, PART_MAGIC};
 use crate::ids::{OriginSeq, ReadWatermark, ScopeId, SeriesId, TabletId};
 use roaring::{RoaringBitmap, RoaringTreemap};
+use std::sync::Arc;
+
+mod bounds;
+pub use bounds::{SeriesTimeBatch, SeriesTimeIndex, SeriesTimeView};
 
 /// Automatic hysteresis tier for a `ScopeId` based on 7-day 2h-window p95 active series (Spec §5.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -19,19 +23,27 @@ pub enum ScopeTier {
 }
 
 /// 64-bit `SeriesId` bitmap backed by `roaring::RoaringTreemap` (partitioning `[slot:16][local_hi:16]` into `RoaringBitmap`s).
+/// Cloning part metadata shares the treemap. The first write to a shared bitmap
+/// detaches the writer, leaving existing snapshots unchanged.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct SeriesIdBitmap(pub RoaringTreemap);
+pub struct SeriesIdBitmap(pub Arc<RoaringTreemap>);
 
 impl Eq for SeriesIdBitmap {}
 
+impl From<RoaringTreemap> for SeriesIdBitmap {
+    fn from(bitmap: RoaringTreemap) -> Self {
+        Self(Arc::new(bitmap))
+    }
+}
+
 impl SeriesIdBitmap {
     pub fn new() -> Self {
-        Self(RoaringTreemap::new())
+        Self::default()
     }
 
     #[inline]
     pub fn insert(&mut self, series_id: SeriesId) -> bool {
-        self.0.insert(series_id.0)
+        Arc::make_mut(&mut self.0).insert(series_id.0)
     }
 
     #[inline]
@@ -70,7 +82,7 @@ impl SeriesIdBitmap {
     pub fn union_cardinality<'a>(bitmaps: impl IntoIterator<Item = &'a Self>) -> u64 {
         let mut acc = RoaringTreemap::new();
         for bm in bitmaps {
-            acc |= &bm.0;
+            acc |= bm.0.as_ref();
         }
         acc.len()
     }
@@ -83,6 +95,18 @@ pub struct SeriesTimeBounds {
     pub time_range: TimeRange,
 }
 
+/// Origin extrema are lexicographic. Across epochs the last origin does not
+/// bound every sequence, e.g. (1, 2) precedes (2, 1). Only a single epoch
+/// lets the maximum prove both components of the read watermark at once.
+#[inline]
+pub const fn origin_bounds_fully_visible(
+    min: OriginSeq,
+    max: OriginSeq,
+    watermark: ReadWatermark,
+) -> bool {
+    min.epoch == max.epoch && max.is_visible_at(watermark)
+}
+
 /// Isolated per-`ScopeId` section inside an L0 checkpoint file (`HWTBL0P1`, Spec §5.1 / H4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct L0ScopeSection {
@@ -92,7 +116,7 @@ pub struct L0ScopeSection {
     pub index_offset: u64,
     pub index_len: u64,
     pub series_bitmap: SeriesIdBitmap,
-    pub series_time_bounds: Vec<SeriesTimeBounds>,
+    pub series_time_bounds: SeriesTimeIndex,
     pub section_time_range: TimeRange,
     pub sample_count: u64,
     pub min_origin: OriginSeq,
@@ -100,10 +124,10 @@ pub struct L0ScopeSection {
 }
 
 impl L0ScopeSection {
-    /// O(1) whole-section visibility check: if `max_origin.is_visible_at(watermark)`, no row-level filtering is needed.
+    /// Returns true when the section bounds alone prove every row is visible.
     #[inline]
     pub const fn is_fully_visible_at(&self, watermark: ReadWatermark) -> bool {
-        self.max_origin.is_visible_at(watermark)
+        origin_bounds_fully_visible(self.min_origin, self.max_origin, watermark)
     }
 
     /// Counts ONLY series that actually have samples overlapping `query_window` (`[start - lookback, end]`, §5.4).
@@ -212,7 +236,7 @@ pub struct SingleScopePartMeta {
     /// Hash-split shard `(shard_idx, fanout_pow2)` (`(0, 0)` when unsplit; `2^fanout_pow2` shards when split).
     pub hash_shard: (u16, u8),
     pub series_bitmap: SeriesIdBitmap,
-    pub series_time_bounds: Vec<SeriesTimeBounds>,
+    pub series_time_bounds: SeriesTimeIndex,
     pub sample_count: u64,
     pub min_origin: OriginSeq,
     pub max_origin: OriginSeq,
@@ -245,10 +269,10 @@ impl SingleScopePartMeta {
         Ok(())
     }
 
-    /// O(1) whole-part visibility check: once `max_origin <= watermark`, read path skips per-row filtering (Contract Item 2).
+    /// Returns true when the part bounds alone prove every row is visible.
     #[inline]
     pub const fn is_fully_visible_at(&self, watermark: ReadWatermark) -> bool {
-        self.max_origin.is_visible_at(watermark)
+        origin_bounds_fully_visible(self.min_origin, self.max_origin, watermark)
     }
 
     /// Counts ONLY series with samples inside `query_window` for `MAX_SERIES` enforcement (§5.4).
@@ -299,61 +323,96 @@ pub fn evaluate_compaction(
     mean_window_active_series_w: u64,
     policy: CompactionPolicy,
 ) -> Result<CompactionDecision> {
-    if candidates.is_empty() {
-        return Err(ContractError::InvalidArgument(
+    let (first, rest) = candidates
+        .split_first()
+        .ok_or(ContractError::InvalidArgument(
             "compaction requires at least one candidate part",
-        ));
+        ))?;
+    let mut window = CompactionWindow::new(first)?;
+    for part in rest {
+        window.push(part)?;
     }
-    let first = &candidates[0];
-    first.validate()?;
-    let mut min_ts = first.time_window.min_ts;
-    let mut max_ts = first.time_window.max_ts;
-    let mut total_samples = 0u64;
+    Ok(window.evaluate(mean_window_active_series_w, policy))
+}
 
-    for part in candidates {
+/// Exact union for a growing run of parts. Each new candidate is validated
+/// once, without cloning earlier bitmaps or rebuilding the previous union.
+pub struct CompactionWindow {
+    tablet_id: TabletId,
+    scope_id: ScopeId,
+    series: RoaringTreemap,
+    min_ts: i64,
+    max_ts: i64,
+    total_samples: u64,
+}
+
+impl CompactionWindow {
+    pub fn new(first: &SingleScopePartMeta) -> Result<Self> {
+        let mut window = Self {
+            tablet_id: first.tablet_id,
+            scope_id: first.scope_id,
+            series: RoaringTreemap::new(),
+            min_ts: first.time_window.min_ts,
+            max_ts: first.time_window.max_ts,
+            total_samples: 0,
+        };
+        window.push(first)?;
+        Ok(window)
+    }
+
+    pub fn push(&mut self, part: &SingleScopePartMeta) -> Result<()> {
         part.validate()?;
-        if part.tablet_id != first.tablet_id || part.scope_id != first.scope_id {
+        if part.tablet_id != self.tablet_id || part.scope_id != self.scope_id {
             return Err(ContractError::CrossScopePartViolation(
                 "cannot evaluate or merge parts across different tablet_id or scope_id",
             ));
         }
-        min_ts = min_ts.min(part.time_window.min_ts);
-        max_ts = max_ts.max(part.time_window.max_ts);
-        total_samples = total_samples.saturating_add(part.sample_count);
+        self.series |= part.series_bitmap.0.as_ref();
+        self.min_ts = self.min_ts.min(part.time_window.min_ts);
+        self.max_ts = self.max_ts.max(part.time_window.max_ts);
+        self.total_samples = self.total_samples.saturating_add(part.sample_count);
+        Ok(())
     }
 
-    let union_series =
-        SeriesIdBitmap::union_cardinality(candidates.iter().map(|p| &p.series_bitmap));
-    let w = mean_window_active_series_w.max(1);
-    let amplification_bps =
-        ((u128::from(union_series) * 10_000u128).div_ceil(u128::from(w))) as u64;
-    let span_ms = max_ts.saturating_sub(min_ts).saturating_add(1);
+    pub fn evaluate(
+        &self,
+        mean_window_active_series_w: u64,
+        policy: CompactionPolicy,
+    ) -> CompactionDecision {
+        let union_series = self.series.len();
+        let total_samples = self.total_samples;
+        let (min_ts, max_ts) = (self.min_ts, self.max_ts);
+        let w = mean_window_active_series_w.max(1);
+        let amplification_bps =
+            ((u128::from(union_series) * 10_000u128).div_ceil(u128::from(w))) as u64;
+        let span_ms = max_ts.saturating_sub(min_ts).saturating_add(1);
 
-    if union_series > policy.s_max {
-        let s_max = policy.s_max.max(1);
-        let needed_shards = union_series.div_ceil(s_max).next_power_of_two();
-        let fanout_pow2 = (needed_shards.trailing_zeros() as u8).clamp(1, 15);
-        return Ok(CompactionDecision::HashSplit {
-            union_series,
-            fanout_pow2,
-        });
-    }
+        if union_series > policy.s_max {
+            let s_max = policy.s_max.max(1);
+            let needed_shards = union_series.div_ceil(s_max).next_power_of_two();
+            let fanout_pow2 = (needed_shards.trailing_zeros() as u8).clamp(1, 15);
+            return CompactionDecision::HashSplit {
+                union_series,
+                fanout_pow2,
+            };
+        }
 
-    if amplification_bps <= policy.a_max_bps
-        && total_samples <= policy.samples_max
-        && span_ms <= policy.t_max_ms
-    {
-        Ok(CompactionDecision::Merge {
-            union_series,
-            amplification_bps,
-            total_samples,
-            span_ms,
-        })
-    } else {
-        Ok(CompactionDecision::HoldSeparate {
-            union_series,
-            amplification_bps,
-        })
+        if amplification_bps <= policy.a_max_bps
+            && total_samples <= policy.samples_max
+            && span_ms <= policy.t_max_ms
+        {
+            CompactionDecision::Merge {
+                union_series,
+                amplification_bps,
+                total_samples,
+                span_ms,
+            }
+        } else {
+            CompactionDecision::HoldSeparate {
+                union_series,
+                amplification_bps,
+            }
+        }
     }
 }
 
@@ -377,12 +436,64 @@ mod tests {
             series_time_bounds: vec![SeriesTimeBounds {
                 series_id: sid,
                 time_range: tr,
-            }],
+            }]
+            .into(),
             section_time_range: tr,
             sample_count: 10,
             min_origin: OriginSeq::new(Epoch(1), TabletSeq(1), 0),
             max_origin: OriginSeq::new(Epoch(1), TabletSeq(5), 0),
         }
+    }
+
+    #[test]
+    fn section_visibility_requires_a_single_epoch_and_both_watermark_components() {
+        let mut section = make_section(2, 0, 1);
+        let wm = |epoch, seq| ReadWatermark::new(Epoch(epoch), TabletSeq(seq));
+        assert!(section.is_fully_visible_at(wm(1, 5)));
+        assert!(section.is_fully_visible_at(wm(2, 5)));
+        assert!(!section.is_fully_visible_at(wm(2, 4)));
+
+        section.min_origin = OriginSeq::new(Epoch(1), TabletSeq(2), 0);
+        section.max_origin = OriginSeq::new(Epoch(2), TabletSeq(1), 0);
+        assert!(!section.is_fully_visible_at(wm(2, 1)));
+        assert!(!section.is_fully_visible_at(wm(1, 2)));
+        // Even increasing endpoints can surround an earlier epoch's higher sequence.
+        section.max_origin = OriginSeq::new(Epoch(2), TabletSeq(5), 0);
+        assert!(!section.is_fully_visible_at(wm(2, 5)));
+        section.min_origin = OriginSeq::new(Epoch(2), TabletSeq(1), 0);
+        assert!(!section.is_fully_visible_at(wm(1, 5)));
+        assert!(section.is_fully_visible_at(wm(2, 5)));
+    }
+
+    #[test]
+    fn series_bitmap_metadata_clones_share_until_each_writer_detaches() {
+        let snapshot = make_section(2, 0, 1);
+        let mut left = snapshot.clone();
+        let mut right = snapshot.clone();
+        let original = &snapshot.series_bitmap;
+        let first = SeriesId::encode(SlotId(1), 1).unwrap();
+        let same_bucket = SeriesId::encode(SlotId(1), 2).unwrap();
+        let last = SeriesId::encode(SlotId(4095), SeriesId::MAX_LOCAL_ID).unwrap();
+        assert!(Arc::ptr_eq(&original.0, &left.series_bitmap.0));
+        assert!(Arc::ptr_eq(&original.0, &right.series_bitmap.0));
+
+        assert!(left.series_bitmap.insert(same_bucket));
+        assert!(!left.series_bitmap.insert(same_bucket));
+        assert!(!Arc::ptr_eq(&original.0, &left.series_bitmap.0));
+        assert!(Arc::ptr_eq(&original.0, &right.series_bitmap.0));
+        assert!(right.series_bitmap.insert(last));
+        assert!(!Arc::ptr_eq(&original.0, &right.series_bitmap.0));
+
+        assert_eq!(original, &make_section(2, 0, 1).series_bitmap);
+        assert!(original.contains(first));
+        assert!(!original.contains(same_bucket));
+        assert!(!original.contains(last));
+        assert!(left.series_bitmap.contains(first));
+        assert!(!left.series_bitmap.contains(last));
+        assert!(right.series_bitmap.contains(first));
+        assert!(!right.series_bitmap.contains(same_bucket));
+        let bitmaps = [original, &left.series_bitmap, &right.series_bitmap];
+        assert_eq!(SeriesIdBitmap::union_cardinality(bitmaps), 3);
     }
 
     #[test]
@@ -444,7 +555,7 @@ mod tests {
                 time_window: tr,
                 hash_shard: (0, 0),
                 series_bitmap: bm,
-                series_time_bounds: bounds,
+                series_time_bounds: bounds.into(),
                 sample_count: 500,
                 min_origin: OriginSeq::new(Epoch(1), TabletSeq(1), 0),
                 max_origin: OriginSeq::new(Epoch(1), TabletSeq(10), 0),

@@ -57,6 +57,22 @@ pub(crate) struct MaintenanceBacklog {
 }
 
 impl MaintenanceBacklog {
+    /// A pass can take a significant fraction of the normal one-second
+    /// interval. Under staging pressure, count that work towards the next
+    /// interval, but always yield time for foreground WAL and replica work.
+    fn delay(&self, target: usize, elapsed: Duration) -> Duration {
+        let (rows, segments) = self.snapshot();
+        let bytes = rows.saturating_mul(size_of::<(ScopeId, TimedSample)>() as u64);
+        let interval = Duration::from_secs(1);
+        if segments >= 24 || bytes >= (target / 32) as u64 {
+            interval
+                .saturating_sub(elapsed)
+                .max(Duration::from_millis(250))
+        } else {
+            interval
+        }
+    }
+
     fn update(&self, (staging_rows, closed_wals): (u64, u64)) {
         self.staging_rows.store(staging_rows, Ordering::Relaxed);
         self.closed_wals.store(closed_wals, Ordering::Relaxed);
@@ -573,6 +589,28 @@ impl ClusterRuntime {
         }
     }
 
+    pub(crate) fn product_page_pressure(&self) -> bool {
+        hourwing_faultfs::PageFile::touched_bytes() > (self.config.memory.label_bytes() / 4) as u64
+    }
+
+    pub(crate) fn product_trim_pages(&self, worker: &mut OnlineMaintenance) {
+        if let Ok((_, node)) = self.product_node() {
+            if node.exclusive_waiting.load(Ordering::Acquire) == 0 {
+                worker.trim_clean_pages(&node.pool);
+            }
+        }
+    }
+
+    pub(crate) fn product_maintenance_delay(&self, elapsed: Duration) -> Duration {
+        self.product
+            .as_ref()
+            .map_or(Duration::from_secs(1), |product| {
+                product
+                    .maintenance_backlog
+                    .delay(self.config.memory.target, elapsed)
+            })
+    }
+
     /// Runs on a blocking worker with its own cadence, independently of lease renewal.
     pub(crate) fn product_maintenance_step(&self, worker: &mut OnlineMaintenance) {
         let (Ok(product), Ok((_, node))) = (self.product(), self.product_node()) else {
@@ -679,6 +717,7 @@ impl ClusterRuntime {
                 cache,
                 (directory_paged, allocator_paged, page_failures),
                 (heap_buffers, overlay, dirty),
+                bounds,
             ) = {
                 let pool = node.pool.read();
                 // A busy maintenance worker can miss every try_read. Sample staging under
@@ -692,6 +731,7 @@ impl ClusterRuntime {
                     pool.label_cache_stats(),
                     pool.identity_page_stats(),
                     pool.identity_buffer_stats(),
+                    pool.series_time_bounds_stats(),
                 )
             };
             for (name, kind, value) in [
@@ -714,12 +754,41 @@ impl ClusterRuntime {
                     hourwing_faultfs::PageFile::mapped_bytes(),
                 ),
                 (
+                    "hourwing_identity_touched_bytes",
+                    "gauge",
+                    hourwing_faultfs::PageFile::touched_bytes(),
+                ),
+                (
+                    "hourwing_identity_released_bytes_total",
+                    "counter",
+                    hourwing_faultfs::PageFile::released_bytes(),
+                ),
+                (
                     "hourwing_identity_page_failures_total",
                     "counter",
                     page_failures,
                 ),
             ] {
                 let _ = writeln!(out, "# TYPE {name} {kind}\n{name} {value}");
+            }
+            for (name, kind, value) in [
+                ("indexes", "gauge", bounds.indexes),
+                ("packed_bytes", "gauge", bounds.packed_bytes),
+                ("heap_bytes", "gauge", bounds.heap_bytes),
+                (
+                    "recovery_peak_heap_bytes",
+                    "gauge",
+                    bounds.recovery_peak_heap_bytes,
+                ),
+                ("created_bytes_total", "counter", bounds.created_bytes),
+                ("recovered_bytes_total", "counter", bounds.recovered_bytes),
+                ("paged_bytes_total", "counter", bounds.paged_bytes),
+                ("paged_blocks_total", "counter", bounds.paged_blocks),
+                ("files_created_total", "counter", bounds.files_created),
+                ("failures_total", "counter", bounds.failures),
+                ("unsupported_total", "counter", bounds.unsupported),
+            ] {
+                let _ = writeln!(out, "# TYPE hourwing_series_bounds_{name} {kind}\nhourwing_series_bounds_{name} {value}");
             }
             if let Some(cache) = cache {
                 for (name, kind, value) in [
@@ -1772,6 +1841,23 @@ fn check_product_storage_health(
 #[cfg(test)]
 mod maintenance_tests {
     use super::*;
+
+    #[test]
+    fn maintenance_accounts_for_work_only_under_pressure_and_never_spins() {
+        let backlog = MaintenanceBacklog::default();
+        let target = 256 * 1024 * 1024;
+        let elapsed = Duration::from_millis(400);
+        assert_eq!(backlog.delay(target, elapsed), Duration::from_secs(1));
+        backlog.update((1, 24));
+        assert_eq!(backlog.delay(target, elapsed), Duration::from_millis(600));
+        backlog.update((u64::MAX, 0));
+        assert_eq!(
+            backlog.delay(target, Duration::from_secs(4)),
+            Duration::from_millis(250)
+        );
+        backlog.update((0, 23));
+        assert_eq!(backlog.delay(target, elapsed), Duration::from_secs(1));
+    }
 
     #[test]
     fn online_deferral_ends_on_pressure_timeout_or_completed_expansion() {

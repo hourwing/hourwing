@@ -3,6 +3,7 @@
 //! oversized `2^k` deterministic hash splitting, and `1.2x` / `0.5x` hysteresis `ScopeTierClassifier`
 //! (Spec §5.1–§5.5, H4, M3).
 
+use crate::codec::{sample_buffer, SamplePageScratch};
 use crate::l0_part::L0PartReader;
 use crate::l1_part::{hash_shard_for_series, write_l1_part_file, L1PartBuildParams, L1PartReader};
 use hourwing_faultfs::{Fs, Open};
@@ -10,7 +11,7 @@ use hourwing_tablet_contract::engine::TimedSample;
 use hourwing_tablet_contract::error::{ContractError, Result};
 use hourwing_tablet_contract::ids::{ReadWatermark, ScopeId, SeriesId, TabletId};
 use hourwing_tablet_contract::parts::{
-    evaluate_compaction, CompactionDecision, CompactionPolicy, L0PartMeta, ScopeTier,
+    CompactionDecision, CompactionPolicy, CompactionWindow, L0PartMeta, ScopeTier,
     SingleScopePartMeta,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -312,9 +313,29 @@ pub fn dedup_samples_lww(
     samples
 }
 
+/// A later enrollment cut or donor clamp can select any earlier sequence.
+/// Only ordinals of the same point in the same (epoch, sequence) are always
+/// visible together. Put the winning ordinal first so dedup keeps its entire
+/// row, including the value and start timestamp. The result is still sorted
+/// by (series, timestamp, origin) for the part encoder.
+fn compact_versions(mut samples: Vec<TimedSample>) -> Vec<TimedSample> {
+    let version = |s: &TimedSample| {
+        (
+            s.series_id,
+            s.timestamp_ms,
+            s.origin.epoch,
+            s.origin.tablet_seq,
+        )
+    };
+    samples.sort_unstable_by_key(|s| (version(s), std::cmp::Reverse(s.origin.ordinal)));
+    samples.dedup_by_key(|s| version(s));
+    samples
+}
+
 /// Splits and merges 1..N `HWTBL0P1` L0 multi-scope files of the same `TabletId` into isolated
 /// per-`ScopeId` `HWPART01` L1 files on `fs` (Spec §5.1 / H4).
 ///
+/// Retains every sequence version regardless of the caller's current commit watermark.
 /// Each output file is written and `sync_all()`d in `dir`, but neither `MANIFEST` nor old L0 files
 /// are touched here so the caller can execute the atomic `MANIFEST` publication barrier cleanly.
 pub fn split_l0_parts_to_l1<F: Fs>(
@@ -325,6 +346,33 @@ pub fn split_l0_parts_to_l1<F: Fs>(
     next_part_id: &mut u64,
     committed_watermark: Option<ReadWatermark>,
     zstd_level: i32,
+) -> Result<Vec<(PathBuf, SingleScopePartMeta)>> {
+    split_l0_parts_to_l1_with_writer(
+        fs,
+        dir,
+        tablet_id,
+        l0_paths,
+        next_part_id,
+        committed_watermark,
+        zstd_level,
+        |path, params, samples| write_l1_part_file(fs, path, params, samples),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn split_l0_parts_to_l1_with_writer<F: Fs>(
+    fs: &F,
+    dir: &Path,
+    tablet_id: TabletId,
+    l0_paths: &[PathBuf],
+    next_part_id: &mut u64,
+    _committed_watermark: Option<ReadWatermark>,
+    zstd_level: i32,
+    mut write_part: impl FnMut(
+        &Path,
+        L1PartBuildParams,
+        Vec<TimedSample>,
+    ) -> Result<SingleScopePartMeta>,
 ) -> Result<Vec<(PathBuf, SingleScopePartMeta)>> {
     if !tablet_id.is_valid() || l0_paths.is_empty() {
         return Err(ContractError::InvalidArgument(
@@ -353,12 +401,17 @@ pub fn split_l0_parts_to_l1<F: Fs>(
 
     let mut outputs = Vec::with_capacity(scopes.len());
     for scope_id in scopes {
-        let mut combined = Vec::new();
+        let mut combined = sample_buffer(
+            readers
+                .iter()
+                .filter_map(|r| r.summary_for_scope(scope_id).map(|s| s.sample_count)),
+        )?;
+        let mut scratch = SamplePageScratch::default();
         for reader in &readers {
-            let rows = reader.read_all_scope_samples(scope_id)?;
-            combined.extend(rows);
+            reader.read_all_scope_samples_into(scope_id, &mut combined, &mut scratch)?;
         }
-        let merged = dedup_samples_lww(combined, committed_watermark);
+        drop(scratch);
+        let merged = compact_versions(combined);
         if merged.is_empty() {
             continue;
         }
@@ -367,8 +420,7 @@ pub fn split_l0_parts_to_l1<F: Fs>(
             .checked_add(1)
             .ok_or(ContractError::InvalidArgument("part_id overflow"))?;
         let out_path = dir.join(l1_part_filename(part_id));
-        let meta = write_l1_part_file(
-            fs,
+        let meta = write_part(
             &out_path,
             L1PartBuildParams {
                 part_id,
@@ -407,8 +459,9 @@ pub enum CompactionExecution {
     },
 }
 
-/// Evaluates [`evaluate_compaction`] on `candidates` and executes either `Merge`, `HoldSeparate`,
+/// Evaluates a [`CompactionWindow`] on `candidates` and executes either `Merge`, `HoldSeparate`,
 /// or `HashSplit` into `2^k` disjoint `HWPART01` files on `fs` (Spec §5.3, M3).
+/// Both rewrites preserve earlier sequence cuts even for fully committed inputs.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_l1_compaction<F: Fs>(
     fs: &F,
@@ -420,13 +473,82 @@ pub fn execute_l1_compaction<F: Fs>(
     committed_watermark: Option<ReadWatermark>,
     zstd_level: i32,
 ) -> Result<CompactionExecution> {
-    if candidates.is_empty() {
+    execute_l1_compaction_with_writer(
+        fs,
+        dir,
+        candidates,
+        mean_window_active_series_w,
+        policy,
+        next_part_id,
+        committed_watermark,
+        zstd_level,
+        |path, params, samples| write_l1_part_file(fs, path, params, samples),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_l1_compaction_with_writer<F: Fs>(
+    fs: &F,
+    dir: &Path,
+    candidates: &[(PathBuf, SingleScopePartMeta)],
+    mean_window_active_series_w: u64,
+    policy: CompactionPolicy,
+    next_part_id: &mut u64,
+    _committed_watermark: Option<ReadWatermark>,
+    zstd_level: i32,
+    mut write_part: impl FnMut(
+        &Path,
+        L1PartBuildParams,
+        Vec<TimedSample>,
+    ) -> Result<SingleScopePartMeta>,
+) -> Result<CompactionExecution> {
+    let Some(((_, first), rest)) = candidates.split_first() else {
         return Err(ContractError::InvalidArgument(
             "execute_l1_compaction requires at least one candidate",
         ));
-    }
-    let metas: Vec<SingleScopePartMeta> = candidates.iter().map(|(_, m)| m.clone()).collect();
-    let decision = evaluate_compaction(&metas, mean_window_active_series_w, policy)?;
+    };
+    let tablet_id = first.tablet_id;
+    let scope_id = first.scope_id;
+    let mut max_level = first.level;
+    let mut preserve_shard = first.hash_shard;
+    // Use the same evaluation as evaluate_compaction without cloning the
+    // candidates' bitmaps. Drop the union before decoding any samples.
+    let decision = {
+        let mut window = CompactionWindow::new(first)?;
+        for (_, meta) in rest {
+            window.push(meta)?;
+            max_level = max_level.max(meta.level);
+            if meta.hash_shard != first.hash_shard {
+                preserve_shard = (0, 0);
+            }
+        }
+        window.evaluate(mean_window_active_series_w, policy)
+    };
+
+    // Both rewrite paths append directly to one vector. Keep the readers
+    // short-lived and release page scratch before sorting and encoding.
+    let read_inputs = |kind: &str| -> Result<Vec<TimedSample>> {
+        let mut all_samples = sample_buffer(candidates.iter().map(|(_, m)| m.sample_count))?;
+        let mut scratch = SamplePageScratch::default();
+        for (path, expected_meta) in candidates {
+            let file = fs.open(path, Open::READ).map_err(|e| {
+                ContractError::StorageIo(format!("open L1 {kind} {}: {e}", path.display()))
+            })?;
+            let reader = L1PartReader::open(file)?;
+            if reader.meta().tablet_id != tablet_id || reader.meta().scope_id != scope_id {
+                return Err(ContractError::CrossScopePartViolation(
+                    "on-disk L1 part metadata disagrees on (tablet_id, scope_id)",
+                ));
+            }
+            if reader.meta().part_id != expected_meta.part_id {
+                return Err(ContractError::CorruptFormat(
+                    "on-disk L1 part_id mismatches manifest",
+                ));
+            }
+            reader.read_all_samples_into(&mut all_samples, &mut scratch)?;
+        }
+        Ok(all_samples)
+    };
 
     match decision {
         CompactionDecision::HoldSeparate {
@@ -437,44 +559,14 @@ pub fn execute_l1_compaction<F: Fs>(
             amplification_bps,
         }),
         CompactionDecision::Merge { .. } => {
-            let tablet_id = metas[0].tablet_id;
-            let scope_id = metas[0].scope_id;
-            let max_level = metas.iter().map(|m| m.level).max().unwrap_or(1);
             let next_level = max_level.saturating_add(1);
-            let common_shard = metas[0].hash_shard;
-            let preserve_shard = if metas.iter().all(|m| m.hash_shard == common_shard) {
-                common_shard
-            } else {
-                (0, 0)
-            };
-
-            let mut all_samples = Vec::new();
-            for (path, expected_meta) in candidates {
-                let file = fs.open(path, Open::READ).map_err(|e| {
-                    ContractError::StorageIo(format!("open L1 input {}: {e}", path.display()))
-                })?;
-                let reader = L1PartReader::open(file)?;
-                if reader.meta().tablet_id != tablet_id || reader.meta().scope_id != scope_id {
-                    return Err(ContractError::CrossScopePartViolation(
-                        "on-disk L1 part metadata disagrees on (tablet_id, scope_id)",
-                    ));
-                }
-                if reader.meta().part_id != expected_meta.part_id {
-                    return Err(ContractError::CorruptFormat(
-                        "on-disk L1 part_id mismatches manifest",
-                    ));
-                }
-                all_samples.extend(reader.read_all_samples()?);
-            }
-
-            let merged = dedup_samples_lww(all_samples, committed_watermark);
+            let merged = compact_versions(read_inputs("input")?);
             let part_id = *next_part_id;
             *next_part_id = next_part_id
                 .checked_add(1)
                 .ok_or(ContractError::InvalidArgument("part_id overflow"))?;
             let out_path = dir.join(l1_part_filename(part_id));
-            let out_meta = write_l1_part_file(
-                fs,
+            let out_meta = write_part(
                 &out_path,
                 L1PartBuildParams {
                     part_id,
@@ -496,30 +588,8 @@ pub fn execute_l1_compaction<F: Fs>(
             union_series,
             fanout_pow2,
         } => {
-            let tablet_id = metas[0].tablet_id;
-            let scope_id = metas[0].scope_id;
-            let out_level = metas.iter().map(|m| m.level).max().unwrap_or(1).max(1);
-
-            let mut all_samples = Vec::new();
-            for (path, expected_meta) in candidates {
-                let file = fs.open(path, Open::READ).map_err(|e| {
-                    ContractError::StorageIo(format!("open L1 split input {}: {e}", path.display()))
-                })?;
-                let reader = L1PartReader::open(file)?;
-                if reader.meta().tablet_id != tablet_id || reader.meta().scope_id != scope_id {
-                    return Err(ContractError::CrossScopePartViolation(
-                        "on-disk L1 part metadata disagrees on (tablet_id, scope_id)",
-                    ));
-                }
-                if reader.meta().part_id != expected_meta.part_id {
-                    return Err(ContractError::CorruptFormat(
-                        "on-disk L1 part_id mismatches manifest",
-                    ));
-                }
-                all_samples.extend(reader.read_all_samples()?);
-            }
-
-            let merged = dedup_samples_lww(all_samples, committed_watermark);
+            let out_level = max_level.max(1);
+            let merged = compact_versions(read_inputs("split input")?);
             let shard_count = 1usize << fanout_pow2;
             let mut buckets: Vec<Vec<TimedSample>> = vec![Vec::new(); shard_count];
             for sample in merged {
@@ -537,8 +607,7 @@ pub fn execute_l1_compaction<F: Fs>(
                     .checked_add(1)
                     .ok_or(ContractError::InvalidArgument("part_id overflow"))?;
                 let out_path = dir.join(l1_part_filename(part_id));
-                let out_meta = write_l1_part_file(
-                    fs,
+                let out_meta = write_part(
                     &out_path,
                     L1PartBuildParams {
                         part_id,
@@ -556,15 +625,15 @@ pub fn execute_l1_compaction<F: Fs>(
             // Defense-in-depth invariant check: shards are strictly pairwise disjoint in SeriesId!
             let mut seen = roaring::RoaringTreemap::new();
             for (_, m) in &outputs {
-                let overlap = &seen & &m.series_bitmap.0;
-                if !overlap.is_empty() {
+                let bitmap = m.series_bitmap.0.as_ref();
+                if !seen.is_disjoint(bitmap) {
                     return Err(ContractError::CorruptFormat(
                         "hash-split shards produced overlapping SeriesIds",
                     ));
                 }
-                seen |= &m.series_bitmap.0;
+                seen |= bitmap;
             }
-            if committed_watermark.is_none() && seen.len() != union_series {
+            if seen.len() != union_series {
                 return Err(ContractError::CorruptFormat(
                     "hash-split union series cardinality mismatch",
                 ));
@@ -729,30 +798,45 @@ pub(crate) fn plan_l1_merge_from_refs(
             .mean_window_active_series_w(scope_id)
             .unwrap_or(avg_part_series);
 
-        for start in 0..parts.len() {
-            let shard = parts[start].hash_shard;
-            let mut window: Vec<SingleScopePartMeta> = Vec::new();
-            let mut best_ids: Option<Vec<u64>> = None;
-            for cand in &parts[start..] {
-                if cand.hash_shard != shard || window.len() >= max_w {
+        // Stop repeatedly rewriting a large historical part for a small
+        // trailing batch. Preserve age order among balanced runs. If file
+        // count requires progress, remember the smallest legal fallback.
+        let pressure = parts.len() > planner_cfg.max_parts_per_scope;
+        let mut fallback: Option<(u64, usize, usize)> = None;
+        let ids =
+            |start: usize, end: usize| parts[start..end].iter().map(|part| part.part_id).collect();
+        for start in 0..=parts.len() - min_w {
+            let first = parts[start];
+            let mut window = CompactionWindow::new(first)?;
+            let mut largest = first.sample_count;
+            let mut balanced = None;
+            let upper = start.saturating_add(max_w).min(parts.len());
+            for (offset, &part) in parts[start + 1..upper].iter().enumerate() {
+                if part.hash_shard != first.hash_shard {
                     break;
                 }
-                window.push((*cand).clone());
-                if window.len() >= min_w {
-                    if let CompactionDecision::Merge { .. } =
-                        evaluate_compaction(&window, w, policy)?
-                    {
-                        best_ids = Some(window.iter().map(|p| p.part_id).collect());
-                    } else {
-                        break;
-                    }
+                window.push(part)?;
+                largest = largest.max(part.sample_count);
+                let end = start + offset + 2;
+                if end - start < min_w {
+                    continue;
+                }
+                let CompactionDecision::Merge { total_samples, .. } = window.evaluate(w, policy)
+                else {
+                    break;
+                };
+                let rest = total_samples.saturating_sub(largest);
+                if largest <= rest.saturating_mul(2) {
+                    balanced = Some(end);
+                } else if pressure && fallback.is_none_or(|(cost, _, _)| total_samples < cost) {
+                    fallback = Some((total_samples, start, end));
                 }
             }
-            if best_ids.is_some() {
-                return Ok(best_ids);
+            if let Some(end) = balanced {
+                return Ok(Some(ids(start, end)));
             }
         }
-        Ok(None)
+        Ok(fallback.map(|(_, start, end)| ids(start, end)))
     };
 
     // Priority 3: Scope exceeding `max_parts_per_scope`.
@@ -769,6 +853,9 @@ pub(crate) fn plan_l1_merge_from_refs(
 
     // Priority 4: Regular adaptive union merge.
     for (&scope_id, parts) in &by_scope {
+        if parts.len() > planner_cfg.max_parts_per_scope {
+            continue;
+        }
         if let Some(ids) = find_mergeable_run(scope_id, parts)? {
             return Ok(Some(CompactionTask::RegularUnionMerge {
                 scope_id,
@@ -790,7 +877,7 @@ pub fn active_series_across_parts(
         if p.time_window.intersect(query_window).is_none() {
             continue;
         }
-        for b in &p.series_time_bounds {
+        for b in p.series_time_bounds.iter() {
             if b.time_range.intersect(query_window).is_some() {
                 set.insert(b.series_id);
             }
@@ -828,11 +915,48 @@ mod tests {
             time_window: tr,
             hash_shard: (0, 0),
             series_bitmap: bm,
-            series_time_bounds: bounds,
+            series_time_bounds: bounds.into(),
             sample_count: count,
             min_origin: OriginSeq::new(Epoch(1), TabletSeq(1), 0),
             max_origin: OriginSeq::new(Epoch(1), TabletSeq(2), 0),
         }
+    }
+
+    #[test]
+    fn l1_planner_defers_large_history_until_the_tail_can_pay_for_the_rewrite() {
+        let classifier = ScopeTierClassifier::new(ScopeTierConfig::default()).unwrap();
+        let mut cfg = CompactionPlannerConfig::default();
+        let scope = ScopeId(2);
+        let mut oldest = synth_l1(1, scope, 5, 0, 100);
+        oldest.sample_count = 1000;
+        let mut middle = synth_l1(2, scope, 5, 200, 300);
+        middle.sample_count = 40;
+        let mut newest = synth_l1(3, scope, 5, 400, 500);
+        newest.sample_count = 30;
+        let plan = |parts: &[&SingleScopePartMeta], cfg| {
+            plan_l1_merge_from_refs(parts, &classifier, None, cfg, None).unwrap()
+        };
+        assert!(plan(&[&oldest, &middle], cfg).is_none());
+        assert!(matches!(
+            plan(&[&newest, &oldest, &middle], cfg),
+            Some(CompactionTask::RegularUnionMerge {candidate_part_ids, ..})
+                if candidate_part_ids == [2,3]
+        ));
+        cfg.max_parts_per_scope = 2;
+        newest.sample_count = 5;
+        assert!(matches!(
+            plan(&[&newest, &oldest, &middle], cfg),
+            Some(CompactionTask::PartCountPressureMerge {candidate_part_ids, ..})
+                if candidate_part_ids == [2,3]
+        ));
+        newest.hash_shard = (1, 1);
+        assert!(matches!(
+            plan(&[&newest, &oldest, &middle], cfg),
+            Some(CompactionTask::PartCountPressureMerge {candidate_part_ids, ..})
+                if candidate_part_ids == [1,2]
+        ));
+        middle.hash_shard = (0, 1);
+        assert!(plan(&[&newest, &oldest, &middle], cfg).is_none());
     }
 
     #[test]
@@ -869,7 +993,8 @@ mod tests {
                 series_time_bounds: vec![SeriesTimeBounds {
                     series_id: sid,
                     time_range: tr,
-                }],
+                }]
+                .into(),
                 section_time_range: tr,
                 sample_count: 1,
                 min_origin: OriginSeq::new(Epoch(1), TabletSeq(1), 0),
@@ -933,6 +1058,110 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn compaction_appends_inputs_and_preserves_versions_across_both_rewrites() {
+        use crate::l0_part::write_l0_part_file;
+        use hourwing_faultfs::CrashFs;
+        use hourwing_tablet_contract::SampleValue;
+
+        let fs = CrashFs::new();
+        let dir = Path::new("/");
+        let tablet = TabletId(1);
+        let scope = ScopeId(2);
+        let cut = Some(ReadWatermark::new(Epoch(2), TabletSeq(9)));
+        let row = |sid, epoch, seq, ordinal, start| TimedSample {
+            series_id: SeriesId::encode(SlotId(1), sid).unwrap(),
+            timestamp_ms: 100,
+            start_timestamp_ms: start,
+            value: SampleValue::Float(start as f64),
+            origin: OriginSeq::new(Epoch(epoch), TabletSeq(seq), ordinal),
+        };
+        let mut inputs = Vec::new();
+        for (id, rows) in [
+            (1, vec![row(1, 1, 1, 0, 10), row(1, 1, 2, 0, 20)]),
+            (2, vec![row(1, 1, 1, 1, 11), row(1, 2, 2, 0, 30)]),
+        ] {
+            let path = dir.join(l0_part_filename(id));
+            write_l0_part_file(&fs, &path, id, tablet, BTreeMap::from([(scope, rows)]), -3)
+                .unwrap();
+            inputs.push(path);
+        }
+        let read = |path: &Path| {
+            L1PartReader::open(fs.open(path, Open::READ).unwrap())
+                .unwrap()
+                .read_all_samples()
+                .unwrap()
+        };
+        let mut next = 3;
+        let mut parts = split_l0_parts_to_l1(&fs, dir, tablet, &inputs, &mut next, cut, 1).unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(
+            read(&parts[0].0),
+            [
+                row(1, 1, 1, 1, 11),
+                row(1, 1, 2, 0, 20),
+                row(1, 2, 2, 0, 30)
+            ]
+        );
+        let path = dir.join(l1_part_filename(next));
+        let params = L1PartBuildParams {
+            part_id: next,
+            level: 1,
+            tablet_id: tablet,
+            scope_id: scope,
+            hash_shard: (0, 0),
+            zstd_level: 1,
+        };
+        next += 1;
+        let rows = vec![row(1, 1, 2, 3, 23), row(2, 1, 2, 0, 40)];
+        let meta = write_l1_part_file(&fs, &path, params, rows).unwrap();
+        parts.push((path, meta));
+        let expected = [
+            row(1, 1, 1, 1, 11),
+            row(1, 1, 2, 3, 23),
+            row(1, 2, 2, 0, 30),
+            row(2, 1, 2, 0, 40),
+        ];
+        let mut policy = ScopeTierConfig::default().default_policy_for_tier(ScopeTier::Small);
+        let merged = execute_l1_compaction(&fs, dir, &parts, 2, policy, &mut next, cut, 1).unwrap();
+        let CompactionExecution::Merged { output, .. } = merged else {
+            panic!("expected merge");
+        };
+        assert_eq!(read(&output.0), expected);
+        policy.s_max = 1;
+        let split = execute_l1_compaction(&fs, dir, &parts, 2, policy, &mut next, cut, 1).unwrap();
+        let CompactionExecution::HashSplit { outputs, .. } = split else {
+            panic!("expected hash split");
+        };
+        let mut actual: Vec<_> = outputs.iter().flat_map(|(path, _)| read(path)).collect();
+        actual.sort_unstable_by_key(|s| (s.series_id, s.origin));
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn compaction_keeps_one_complete_winner_per_epoch_and_sequence() {
+        let id = SeriesId::encode(SlotId(1), 1).unwrap();
+        let row = |epoch, seq, ordinal, start| TimedSample {
+            series_id: id,
+            timestamp_ms: 100,
+            start_timestamp_ms: start,
+            value: hourwing_tablet_contract::SampleValue::Float(start as f64),
+            origin: OriginSeq::new(Epoch(epoch), TabletSeq(seq), ordinal),
+        };
+        let input = vec![
+            row(2, 2, 0, 30),
+            row(1, 1, 2, 12),
+            row(1, 2, 0, 20),
+            row(1, 1, 0, 10),
+            row(1, 1, 2, 12),
+            row(1, 1, 1, 11),
+        ];
+        let expected = vec![row(1, 1, 2, 12), row(1, 2, 0, 20), row(2, 2, 0, 30)];
+        let compacted = compact_versions(input);
+        assert_eq!(compacted, expected);
+        assert_eq!(compact_versions(compacted), expected);
     }
 
     #[test]

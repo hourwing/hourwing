@@ -26,7 +26,7 @@ pub const TARGET_PAGE_RAW_BYTES: usize = 48 * 1024;
 pub const MAX_DECOMPRESSED_PAGE_BYTES: usize = 16 * 1024 * 1024;
 /// Hard upper bound on decompressed index/manifest payloads (`64 MiB`).
 pub const MAX_DECOMPRESSED_META_BYTES: usize = 64 * 1024 * 1024;
-/// Maximum histogram spans/buckets accepted during decoding.
+/// Inclusive limit per histogram vector (spans, custom bounds, deltas or counts).
 const MAX_HISTOGRAM_ELEMENTS: usize = 1 << 16;
 
 thread_local! {
@@ -111,7 +111,11 @@ pub struct PageIndexEntry {
 impl PageIndexEntry {
     #[inline]
     pub const fn is_fully_visible_at(&self, watermark: ReadWatermark) -> bool {
-        self.max_origin.is_visible_at(watermark)
+        hourwing_tablet_contract::parts::origin_bounds_fully_visible(
+            self.min_origin,
+            self.max_origin,
+            watermark,
+        )
     }
 
     #[inline]
@@ -527,6 +531,53 @@ pub fn decode_timed_sample(r: &mut Reader<'_>) -> Result<TimedSample> {
     })
 }
 
+struct HistogramPageBytes {
+    estimate: usize,
+    minimum: usize,
+}
+
+// Match decode_sample_value's per-vector limits. In particular, custom bounds
+// are stored even if there are no spans or observations.
+fn histogram_page_bytes(h: &Histogram) -> Result<HistogramPageBytes> {
+    let (positive, negative, min_bucket_bytes) = match &h.counts {
+        HistogramCounts::Integer {
+            positive_deltas,
+            negative_deltas,
+            ..
+        } => (positive_deltas.len(), negative_deltas.len(), 1),
+        HistogramCounts::Float {
+            positive_counts,
+            negative_counts,
+            ..
+        } => (positive_counts.len(), negative_counts.len(), 8),
+    };
+    let pos_spans = h.positive_spans.len();
+    let neg_spans = h.negative_spans.len();
+    let bounds = h.custom_values.len();
+    if [pos_spans, neg_spans, bounds, positive, negative]
+        .into_iter()
+        .any(|n| n > MAX_HISTOGRAM_ELEMENTS)
+    {
+        return Err(ContractError::InvalidArgument(
+            "histogram vector exceeds page decoder limit",
+        ));
+    }
+    let spans = pos_spans + neg_spans;
+    let buckets = positive + negative;
+    Ok(HistogramPageBytes {
+        estimate: 64 + (spans + buckets + bounds) * 8,
+        // Two varints per span, signed varints or doubles for buckets.
+        minimum: spans * 2 + buckets * min_bucket_bytes + bounds * 8,
+    })
+}
+
+fn checked_page_raw_len(len: usize) -> Result<u32> {
+    if !(1..=MAX_DECOMPRESSED_PAGE_BYTES).contains(&len) {
+        return Err(ContractError::InvalidArgument("page raw_len out of bounds"));
+    }
+    Ok(len as u32)
+}
+
 /// Encodes a slice of sorted `(series_id, timestamp_ms, origin)` samples into a zstd-compressed,
 /// CRC32C-protected page frame holding a columnar [`page`] body and appends it to `sink`.
 ///
@@ -541,6 +592,15 @@ pub fn encode_samples_page(
     zstd_level: i32,
     sink: &mut Vec<u8>,
 ) -> Result<PageIndexEntry> {
+    // Direct callers bypass section splitting. Avoid materializing both the
+    // values column and the raw page when the vectors alone cannot fit.
+    let mut minimum = 1; // At least the run count.
+    for sample in samples {
+        if let SampleValue::Histogram(h) = &sample.value {
+            minimum += histogram_page_bytes(h)?.minimum;
+            checked_page_raw_len(minimum)?;
+        }
+    }
     let mut compressor = zstd::bulk::Compressor::new(normalize_zstd_level(zstd_level))
         .map_err(|_| ContractError::CorruptFormat("zstd compressor init failed"))?;
     let mut raw = Vec::with_capacity(samples.len().saturating_mul(24));
@@ -564,8 +624,9 @@ fn encode_samples_page_with_ctx(
     sink: &mut Vec<u8>,
 ) -> Result<PageIndexEntry> {
     let bounds = encoder.encode(samples, raw)?;
-    let raw_len = u32::try_from(raw.len())
-        .map_err(|_| ContractError::InvalidArgument("raw page exceeds u32"))?;
+    // The splitting estimate is a soft target. Check the complete columnar
+    // body against the reader's hard limit before compression or sink mutation.
+    let raw_len = checked_page_raw_len(raw.len())?;
     let comp_len = zstd_compress_with(compressor, raw, compressed)?;
 
     let rel_offset = sink.len() as u64;
@@ -598,9 +659,89 @@ fn encode_samples_page_with_ctx(
 /// Verifies page CRC32C, decompresses the zstd payload, and decodes all [`TimedSample`]s in the page.
 pub fn decode_samples_page(entry: &PageIndexEntry, frame_bytes: &[u8]) -> Result<Vec<TimedSample>> {
     let mut raw = Vec::new();
-    let mut out = Vec::with_capacity(entry.sample_count as usize);
+    let mut out = Vec::with_capacity((entry.sample_count as usize).min(MAX_SAMPLES_PER_PAGE));
     decode_samples_page_into(entry, frame_bytes, &mut raw, &mut out)?;
     Ok(out)
+}
+
+/// Bound disk-supplied lengths before allocating the L0 directory, a section
+/// index or the L1 metadata. Allow the same Zstd overhead as the rate reader.
+/// The uncompressed L0 directory has at most 2^16 fixed-field entries.
+pub(crate) fn part_metadata_buffer(len: usize) -> Result<Vec<u8>> {
+    if len > MAX_DECOMPRESSED_META_BYTES + (1 << 20) {
+        return Err(ContractError::CorruptFormat("part metadata too large"));
+    }
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len)
+        .map_err(|_| ContractError::StorageIo("reserve part metadata".into()))?;
+    buf.resize(len, 0);
+    Ok(buf)
+}
+
+// A manifest or directory count is only a hint. Skip speculative allocation on
+// overflow or large inputs and let the verified page runs grow the vector.
+const MAX_SAMPLE_HINT_BYTES: usize = 4 << 20;
+
+pub(crate) fn sample_buffer(mut counts: impl Iterator<Item = u64>) -> Result<Vec<TimedSample>> {
+    let mut out = Vec::new();
+    let limit = MAX_SAMPLE_HINT_BYTES / std::mem::size_of::<TimedSample>();
+    if let Some(rows) = counts
+        .try_fold(0u64, u64::checked_add)
+        .filter(|&n| n <= limit as u64)
+    {
+        out.try_reserve_exact(rows as usize)
+            .map_err(|_| ContractError::StorageIo("reserve sample buffer".into()))?;
+    }
+    Ok(out)
+}
+
+/// Reuse only the two page buffers across inputs of one compaction.
+#[derive(Default)]
+pub(crate) struct SamplePageScratch {
+    frame: Vec<u8>,
+    raw: Vec<u8>,
+}
+
+impl SamplePageScratch {
+    /// Each input must independently match its count. A late read or decode
+    /// error must leave earlier inputs intact, even on a partially decoded page.
+    pub(crate) fn append_pages(
+        &mut self,
+        pages: &[PageIndexEntry],
+        expected: u64,
+        mismatch: &'static str,
+        out: &mut Vec<TimedSample>,
+        mut read: impl FnMut(&PageIndexEntry, &mut Vec<u8>) -> Result<()>,
+    ) -> Result<()> {
+        // PageIndexEntry::decode bounds each count and both readers cap the
+        // index at 2^20 pages. Never reserve an entire index's claimed rows.
+        if pages.iter().map(|p| u64::from(p.sample_count)).sum::<u64>() != expected {
+            return Err(ContractError::CorruptFormat(mismatch));
+        }
+        let start = out.len();
+        let result = pages.iter().try_for_each(|page| {
+            // Same compressed frame allowance as the bounded rate reader.
+            if !(1..=MAX_SAMPLES_PER_PAGE).contains(&(page.sample_count as usize))
+                || !(8..=MAX_DECOMPRESSED_PAGE_BYTES + (1 << 20))
+                    .contains(&(page.byte_len as usize))
+            {
+                return Err(ContractError::CorruptFormat("page size out of bounds"));
+            }
+            read(page, &mut self.frame)?;
+            out.try_reserve(page.sample_count as usize)
+                .map_err(|_| ContractError::StorageIo("grow sample buffer".into()))?;
+            decode_samples_page_into(page, &self.frame, &mut self.raw, out)
+        });
+        if let Err(err) = result {
+            out.truncate(start);
+            return Err(err);
+        }
+        if (out.len() - start) as u64 != expected {
+            out.truncate(start);
+            return Err(ContractError::CorruptFormat(mismatch));
+        }
+        Ok(())
+    }
 }
 
 /// Verifies page CRC32C, reuses `raw_buf` and the thread-local zstd decompressor, and appends
@@ -676,8 +817,18 @@ pub struct EncodedSampleSection {
 }
 
 pub fn build_encoded_sample_section(
+    samples: Vec<TimedSample>,
+    zstd_level: i32,
+) -> Result<EncodedSampleSection> {
+    build_encoded_sample_section_in(samples, zstd_level, Vec::new())
+}
+
+/// Append pages to a partially built file. The returned buffer includes the
+/// prefix, but each page offset is relative to the start of this section.
+pub(crate) fn build_encoded_sample_section_in(
     mut samples: Vec<TimedSample>,
     zstd_level: i32,
+    mut page_bytes: Vec<u8>,
 ) -> Result<EncodedSampleSection> {
     if samples.is_empty() {
         return Err(ContractError::InvalidArgument(
@@ -695,7 +846,8 @@ pub fn build_encoded_sample_section(
         samples.sort_unstable_by(cmp_sample);
     }
 
-    let mut series_bitmap = SeriesIdBitmap::new();
+    // Build with exclusive ownership and share only the completed bitmap.
+    let mut series_bitmap = RoaringTreemap::new();
     let mut series_time_bounds = Vec::new();
     let mut min_ts = samples[0].timestamp_ms;
     let mut max_ts = samples[0].timestamp_ms;
@@ -720,7 +872,7 @@ pub fn build_encoded_sample_section(
         let run_max_ts = samples[run_end - 1].timestamp_ms;
         min_ts = min_ts.min(run_min_ts);
         max_ts = max_ts.max(run_max_ts);
-        series_bitmap.insert(sid);
+        series_bitmap.insert(sid.0);
         series_time_bounds.push(SeriesTimeBounds {
             series_id: sid,
             time_range: TimeRange::inclusive(run_min_ts, run_max_ts)?,
@@ -735,7 +887,10 @@ pub fn build_encoded_sample_section(
         Vec::with_capacity(TARGET_PAGE_RAW_BYTES + (TARGET_PAGE_RAW_BYTES >> 7) + 128);
     let mut encoder = PageEncoder::default();
 
-    let mut page_bytes = Vec::with_capacity(samples.len().saturating_mul(12));
+    let section_start = page_bytes.len() as u64;
+    page_bytes
+        .try_reserve(samples.len().saturating_mul(12))
+        .map_err(|_| ContractError::StorageIo("reserve encoded pages".into()))?;
     let mut page_entries = Vec::with_capacity(samples.len().div_ceil(MAX_SAMPLES_PER_PAGE).max(1));
     let mut start = 0usize;
     let mut approx_bytes = 0usize;
@@ -743,9 +898,7 @@ pub fn build_encoded_sample_section(
     for (idx, s) in samples.iter().enumerate() {
         let sample_est = match &s.value {
             SampleValue::Float(_) => 24,
-            SampleValue::Histogram(h) => {
-                64 + (h.positive_spans.len() + h.negative_spans.len() + h.bucket_count()) * 8
-            }
+            SampleValue::Histogram(h) => histogram_page_bytes(h)?.estimate,
         };
         if idx > start
             && (idx - start >= MAX_SAMPLES_PER_PAGE
@@ -777,10 +930,15 @@ pub fn build_encoded_sample_section(
         page_entries.push(entry);
     }
 
+    if section_start != 0 {
+        for entry in &mut page_entries {
+            entry.rel_offset -= section_start;
+        }
+    }
     Ok(EncodedSampleSection {
         page_bytes,
         page_entries,
-        series_bitmap,
+        series_bitmap: series_bitmap.into(),
         series_time_bounds,
         time_range: TimeRange::inclusive(min_ts, max_ts)?,
         sample_count: samples.len() as u64,
@@ -810,7 +968,7 @@ pub fn decode_series_bitmap(r: &mut Reader<'_>) -> Result<SeriesIdBitmap> {
     for id in treemap.iter() {
         SeriesId::try_from_raw(id)?;
     }
-    Ok(SeriesIdBitmap(treemap))
+    Ok(SeriesIdBitmap::from(treemap))
 }
 
 /// Compact delta+uvarint encoding of per-series `[min_ts, max_ts]` relative to `base_ts` (Spec §5.4).
@@ -819,9 +977,17 @@ pub fn encode_series_time_bounds(
     base_ts: i64,
     bounds: &[SeriesTimeBounds],
 ) -> Result<()> {
+    encode_series_time_bounds_iter(out, base_ts, bounds.iter().copied())
+}
+
+pub(crate) fn encode_series_time_bounds_iter(
+    out: &mut Vec<u8>,
+    base_ts: i64,
+    bounds: impl ExactSizeIterator<Item = SeriesTimeBounds>,
+) -> Result<()> {
     put_uvarint(out, bounds.len() as u64);
     let mut prev_sid = 0u64;
-    for (idx, b) in bounds.iter().enumerate() {
+    for (idx, b) in bounds.enumerate() {
         if idx > 0 && b.series_id.0 <= prev_sid {
             return Err(ContractError::InvalidArgument(
                 "series_time_bounds must be sorted by strictly ascending SeriesId",
@@ -899,6 +1065,19 @@ pub fn decode_series_time_bounds(
 
 /// Compresses a metadata/index block with zstd and wraps it as `raw_len: u32 LE | zstd_bytes | crc32c: u32 LE`.
 pub fn compress_framed_block(raw: &[u8], zstd_level: i32) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    append_framed_block(&mut out, raw, zstd_level, 0)?;
+    Ok(out)
+}
+
+/// Append one independently checksummed frame. A final block can reserve the
+/// footer in the same allocation without doubling the whole file's capacity.
+pub(crate) fn append_framed_block(
+    out: &mut Vec<u8>,
+    raw: &[u8],
+    zstd_level: i32,
+    footer_len: usize,
+) -> Result<()> {
     if raw.len() > MAX_DECOMPRESSED_META_BYTES {
         return Err(ContractError::InvalidArgument(
             "framed block raw_len exceeds limit",
@@ -908,12 +1087,19 @@ pub fn compress_framed_block(raw: &[u8], zstd_level: i32) -> Result<Vec<u8>> {
         .map_err(|_| ContractError::InvalidArgument("framed block exceeds u32"))?;
     let compressed = zstd::bulk::compress(raw, normalize_zstd_level(zstd_level))
         .map_err(|_| ContractError::CorruptFormat("zstd block compression failed"))?;
-    let mut out = Vec::with_capacity(8 + compressed.len());
+    let start = out.len();
+    let frame_len = 8 + compressed.len();
+    if footer_len == 0 {
+        out.try_reserve(frame_len)
+    } else {
+        out.try_reserve_exact(frame_len + footer_len)
+    }
+    .map_err(|_| ContractError::StorageIo("reserve framed metadata".into()))?;
     out.extend_from_slice(&raw_len.to_le_bytes());
     out.extend_from_slice(&compressed);
-    let crc = crc32c::crc32c(&out);
+    let crc = crc32c::crc32c(&out[start..]);
     out.extend_from_slice(&crc.to_le_bytes());
-    Ok(out)
+    Ok(())
 }
 
 /// Verifies CRC32C and decompresses a framed zstd metadata/index block.
@@ -1103,6 +1289,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sample_buffer_skips_oversized_and_overflowing_hints() {
+        assert!(matches!(
+            part_metadata_buffer(usize::MAX),
+            Err(ContractError::CorruptFormat(_))
+        ));
+        let limit = (MAX_SAMPLE_HINT_BYTES / std::mem::size_of::<TimedSample>()) as u64;
+        assert!(sample_buffer([3, 5].into_iter()).unwrap().capacity() >= 8);
+        for counts in [[limit, 1], [u64::MAX, 2]] {
+            assert_eq!(sample_buffer(counts.into_iter()).unwrap().capacity(), 0);
+        }
+    }
+
+    #[test]
+    fn appended_metadata_reuses_capacity_and_matches_standalone_wire_bytes() {
+        let raw = b"framed part metadata";
+        let mut expected = (raw.len() as u32).to_le_bytes().to_vec();
+        expected.extend(zstd::bulk::compress(raw, 1).unwrap());
+        let crc = crc32c::crc32c(&expected);
+        expected.extend(crc.to_le_bytes());
+
+        let mut file = Vec::with_capacity(512);
+        file.extend_from_slice(b"pages");
+        let ptr = file.as_ptr();
+        append_framed_block(&mut file, raw, 1, 32).unwrap();
+        assert_eq!(file.as_ptr(), ptr);
+        assert_eq!(&file[..5], b"pages");
+        assert_eq!(&file[5..], expected.as_slice());
+        assert_eq!(decompress_framed_block(&file[5..]).unwrap(), raw);
+    }
+
+    #[test]
     fn framed_block_encoder_rejects_oversize_metadata() {
         let raw = vec![0; MAX_DECOMPRESSED_META_BYTES + 1];
         assert!(matches!(
@@ -1113,6 +1330,31 @@ mod tests {
         ));
     }
     use hourwing_tablet_contract::ids::SlotId;
+
+    #[test]
+    fn series_bitmap_preserves_owned_treemap_wire_bytes() {
+        let first = SeriesId::encode(SlotId(0), 1).unwrap();
+        let last = SeriesId::encode(SlotId(4095), SeriesId::MAX_LOCAL_ID).unwrap();
+        let mut owned = RoaringTreemap::new();
+        owned.insert(first.0);
+        owned.insert(last.0);
+        let mut raw = Vec::new();
+        owned.serialize_into(&mut raw).unwrap();
+        let mut legacy = Vec::new();
+        put_len_bytes(&mut legacy, &raw);
+
+        let mut reader = Reader::new(&legacy);
+        let decoded = decode_series_bitmap(&mut reader).unwrap();
+        assert!(reader.is_empty());
+        assert_eq!(decoded.len(), 2);
+        assert!(decoded.contains(first));
+        assert!(decoded.contains(last));
+        let mut writer = decoded.clone();
+        assert!(writer.insert(SeriesId::encode(SlotId(0), 2).unwrap()));
+        let mut encoded = Vec::new();
+        encode_series_bitmap(&mut encoded, &decoded).unwrap();
+        assert_eq!(encoded, legacy);
+    }
 
     #[test]
     fn series_time_bounds_handles_i64_min_max_extremes_without_overflow() {
@@ -1130,10 +1372,231 @@ mod tests {
         ];
         let mut buf = Vec::new();
         encode_series_time_bounds(&mut buf, i64::MIN, &bounds).expect("encode");
+        let index = hourwing_tablet_contract::SeriesTimeIndex::from(bounds.clone());
+        let mut packed = Vec::new();
+        encode_series_time_bounds_iter(&mut packed, i64::MIN, index.iter()).unwrap();
+        assert_eq!(packed, buf);
         let mut r = Reader::new(&buf);
         let decoded = decode_series_time_bounds(&mut r, i64::MIN).expect("decode");
         assert_eq!(decoded, bounds);
         assert!(r.is_empty());
+    }
+
+    #[test]
+    fn packed_bounds_preserve_wire_bytes_and_encoder_checks() {
+        use hourwing_tablet_contract::SeriesTimeIndex;
+        let row = |id, min_ts, max_ts| SeriesTimeBounds {
+            series_id: SeriesId(id),
+            time_range: TimeRange { min_ts, max_ts },
+        };
+        let first = row(1, -10, 0);
+        let second = row(4, 0, 2);
+        let encode = |rows: Vec<_>| {
+            let mut bytes = Vec::new();
+            encode_series_time_bounds_iter(&mut bytes, -10, SeriesTimeIndex::from(rows).iter())?;
+            Ok::<_, ContractError>(bytes)
+        };
+        assert_eq!(
+            encode(vec![first, second]).unwrap(),
+            [2, 1, 0, 10, 3, 10, 2]
+        );
+        for rows in [
+            vec![first, first],
+            vec![second, first],
+            vec![row(1, -11, 0)],
+            vec![row(1, 5, 4)],
+        ] {
+            assert!(matches!(
+                encode(rows),
+                Err(ContractError::InvalidArgument(_))
+            ));
+        }
+    }
+
+    fn custom_histogram_rows(bounds: u32, points: i64) -> Vec<TimedSample> {
+        let h = Histogram {
+            schema: -53,
+            zero_threshold: 0.0,
+            sum: 0.0,
+            reset_hint: ResetHint::Unknown,
+            positive_spans: Vec::new(),
+            negative_spans: Vec::new(),
+            custom_values: (0..bounds).map(f64::from).collect(),
+            counts: HistogramCounts::Integer {
+                count: 0,
+                zero_count: 0,
+                positive_deltas: Vec::new(),
+                negative_deltas: Vec::new(),
+            },
+        };
+        h.validate().unwrap();
+        assert_eq!(h.bucket_count(), 0);
+        let value = SampleValue::Histogram(Arc::new(h));
+        (1..=points)
+            .map(|timestamp_ms| TimedSample {
+                series_id: SeriesId::encode(SlotId(0), 1).unwrap(),
+                timestamp_ms,
+                start_timestamp_ms: 0,
+                origin: OriginSeq::new(Epoch(1), TabletSeq(1), 0),
+                value: value.clone(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn custom_histogram_page_limits_match_the_decoder_without_appending_on_error() {
+        let limit = 16 * 1024 * 1024;
+        assert_eq!(checked_page_raw_len(limit).unwrap() as usize, limit);
+        assert!(checked_page_raw_len(limit + 1).is_err());
+
+        // The bounds alone fill 16 MiB, leaving no room for even the run count.
+        let mut sink = b"prefix".to_vec();
+        let rows = custom_histogram_rows(65_536, 32);
+        assert!(matches!(
+            encode_samples_page(&rows, 1, &mut sink),
+            Err(ContractError::InvalidArgument("page raw_len out of bounds"))
+        ));
+        assert_eq!(sink.as_slice(), b"prefix");
+
+        // Structurally valid for remote write, but outside the per-vector
+        // storage limit even as a singleton well below 16 MiB.
+        let oversized = custom_histogram_rows(65_537, 1);
+        assert!(matches!(
+            encode_samples_page(&oversized, 1, &mut sink),
+            Err(ContractError::InvalidArgument(_))
+        ));
+        assert_eq!(sink.as_slice(), b"prefix");
+        assert!(matches!(
+            build_encoded_sample_section(oversized, 1),
+            Err(ContractError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn custom_histogram_max_bounds_reopen_in_l0_and_l1() {
+        use crate::l0_part::{write_l0_part_file, L0PartReader};
+        use crate::l1_part::{write_l1_part_file, L1PartBuildParams, L1PartReader};
+        use hourwing_faultfs::{CrashFs, CrashLimits, Fs, Open};
+        use hourwing_tablet_contract::ids::{ScopeId, TabletId};
+        use std::path::Path;
+
+        let fs = CrashFs::with_limits(CrashLimits {
+            max_file_bytes: 20 << 20,
+            max_total_bytes: 40 << 20,
+            ..CrashLimits::default()
+        });
+        let (l0, l1) = (Path::new("/custom.l0"), Path::new("/custom.l1"));
+        let scope = ScopeId(2);
+        let rows = custom_histogram_rows(65_536, 32);
+        write_l0_part_file(
+            &fs,
+            l0,
+            1,
+            TabletId(1),
+            BTreeMap::from([(scope, rows.clone())]),
+            1,
+        )
+        .unwrap();
+        let params = L1PartBuildParams {
+            part_id: 2,
+            level: 1,
+            tablet_id: TabletId(1),
+            scope_id: scope,
+            hash_shard: (0, 0),
+            zstd_level: 1,
+        };
+        write_l1_part_file(&fs, l1, params, rows.clone()).unwrap();
+        fs.sync_dir(Path::new("/")).unwrap();
+        let recovered = fs.crash_image().recover();
+        let l0 = L0PartReader::open(recovered.open(l0, Open::READ).unwrap()).unwrap();
+        let l1 = L1PartReader::open(recovered.open(l1, Open::READ).unwrap()).unwrap();
+        let index = l0.read_section_index(scope).unwrap().unwrap();
+        assert_eq!(index.pages.len(), rows.len());
+        assert_eq!(index.pages.as_slice(), l1.pages());
+
+        // Read one point at a time so only one decoded boundary vector is live.
+        let watermark = ReadWatermark::new(Epoch(1), TabletSeq(1));
+        for row in &rows {
+            let range = TimeRange::inclusive(row.timestamp_ms, row.timestamp_ms).unwrap();
+            let expected = std::slice::from_ref(row);
+            let ts = row.timestamp_ms;
+            assert!(
+                l0.query_scope_series(scope, row.series_id, watermark, range)
+                    .unwrap()
+                    == expected,
+                "L0 mismatch at {ts}"
+            );
+            assert!(
+                l1.query_series(row.series_id, watermark, range).unwrap() == expected,
+                "L1 mismatch at {ts}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_histogram_reopens_legacy_l1_page_above_the_soft_target() {
+        use crate::l1_part::L1PartReader;
+        use hourwing_faultfs::{write_all_at, CrashFs, File, Fs, Open};
+        use std::path::Path;
+
+        // Reconstruct a v2 file independently of the section packer. The old
+        // estimate put both points in one valid ~64 KiB page. Today they split.
+        let rows = custom_histogram_rows(4096, 2);
+        let section = build_encoded_sample_section(rows.clone(), 1).unwrap();
+        assert_eq!(section.page_entries.len(), 2);
+        let mut bytes = Vec::new();
+        let page = encode_samples_page(&rows, 1, &mut bytes).unwrap();
+
+        // Pin the old column layout and the histogram wire bytes independently
+        // of zstd's choice of compressed representation.
+        let mut value = vec![1, 105]; // histogram, zigzag(-53)
+        value.extend([0; 19]); // threshold, sum, reset hint, no spans
+        put_uvarint(&mut value, 4096);
+        for i in 0..4096 {
+            value.extend(f64::from(i).to_le_bytes());
+        }
+        value.extend([0; 5]); // integer counts, no observations or deltas
+        let mut raw = vec![1, 0, 4, 2]; // one run, no flags, meta and timestamp lengths
+        put_uvarint(&mut raw, 2 * value.len() as u64);
+        raw.push(1); // sequence length
+        raw.extend([0, 2, (5 << 3) | 1, 0]); // row values, constant timestamp delta
+        raw.extend([2, 2]); // first timestamp 1, delta 1
+        raw.extend_from_slice(&value);
+        raw.extend_from_slice(&value);
+        raw.push(2); // constant sequence 1
+        assert!(raw.len() > TARGET_PAGE_RAW_BYTES);
+        assert!(decompress_framed_block(&bytes).unwrap() == raw);
+
+        let mut meta = 2u32.to_le_bytes().to_vec();
+        meta.extend([1, 1, 1, 2, 0, 0, 0]); // part, level, tablet, scope, unsharded
+        meta.extend([2, 4, 2]); // time range [1, 2], two samples
+        encode_origin_seq(&mut meta, page.min_origin);
+        encode_origin_seq(&mut meta, page.max_origin);
+        encode_series_bitmap(&mut meta, &section.series_bitmap).unwrap();
+        encode_series_time_bounds(&mut meta, 1, &section.series_time_bounds).unwrap();
+        meta.push(1);
+        page.encode(&mut meta);
+        let offset = bytes.len() as u64;
+        let framed = compress_framed_block(&meta, 1).unwrap();
+        bytes.extend_from_slice(&framed);
+        let footer = bytes.len();
+        bytes.extend(offset.to_le_bytes());
+        bytes.extend((framed.len() as u32).to_le_bytes());
+        bytes.extend(crc32c::crc32c(&framed).to_le_bytes());
+        bytes.extend_from_slice(b"HWPART01");
+        bytes.extend([0; 4]);
+        bytes.extend(crc32c::crc32c(&bytes[footer..]).to_le_bytes());
+
+        let fs = CrashFs::new();
+        let path = Path::new("/legacy.l1");
+        let file = fs.open(path, Open::NEW).unwrap();
+        write_all_at(&file, &bytes, 0).unwrap();
+        file.sync_all().unwrap();
+        fs.sync_dir(Path::new("/")).unwrap();
+        let recovered = fs.crash_image().recover();
+        let reader = L1PartReader::open(recovered.open(path, Open::READ).unwrap()).unwrap();
+        assert_eq!(reader.pages(), &[page]);
+        assert!(reader.read_all_samples().unwrap() == rows);
     }
 
     #[test]

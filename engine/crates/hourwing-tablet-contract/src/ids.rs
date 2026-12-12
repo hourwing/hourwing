@@ -498,12 +498,30 @@ impl SubBatchOrdinals {
     }
 }
 
+// Keep short keys off the heap without retaining large tenant labels between calls.
+// The hash input is exactly scope LE32 followed by packed labels, with no padding.
+const ROUTE_KEY_STACK_BYTES: usize = 256;
+
+#[inline]
+fn with_route_key<T>(scope_id: ScopeId, labels: &[u8], hash: impl FnOnce(&[u8]) -> T) -> T {
+    let scope = scope_id.0.to_le_bytes();
+    let len = scope.len() + labels.len();
+    if len <= ROUTE_KEY_STACK_BYTES {
+        let mut buf = [0u8; ROUTE_KEY_STACK_BYTES];
+        buf[..scope.len()].copy_from_slice(&scope);
+        buf[scope.len()..len].copy_from_slice(labels);
+        hash(&buf[..len])
+    } else {
+        let mut buf = Vec::with_capacity(len);
+        buf.extend_from_slice(&scope);
+        buf.extend_from_slice(labels);
+        hash(&buf)
+    }
+}
+
 /// Deterministic slot mapping for a dedicated scope group: `hash(scope_id, canonical_labels) mod 4096` (D4).
 pub fn route_dedicated_slot(scope_id: ScopeId, canonical_label_bytes: &[u8]) -> SlotId {
-    let mut buf = Vec::with_capacity(4 + canonical_label_bytes.len());
-    buf.extend_from_slice(&scope_id.0.to_le_bytes());
-    buf.extend_from_slice(canonical_label_bytes);
-    let h = xxh3_128(&buf);
+    let h = with_route_key(scope_id, canonical_label_bytes, xxh3_128);
     SlotId((h % u128::from(SLOTS_PER_GROUP)) as u16)
 }
 
@@ -542,11 +560,12 @@ pub fn route_shared_slot(
             "macro_subset and slots_per_macro must be non-empty",
         ));
     }
-    let mut buf = Vec::with_capacity(4 + canonical_label_bytes.len());
-    buf.extend_from_slice(&scope_id.0.to_le_bytes());
-    buf.extend_from_slice(canonical_label_bytes);
-    let h1 = xxh3_64_with_seed(&buf, 0x4857_4d41_4352_4f31);
-    let h2 = xxh3_64_with_seed(&buf, 0x4857_534c_4f54_3032);
+    let (h1, h2) = with_route_key(scope_id, canonical_label_bytes, |key| {
+        (
+            xxh3_64_with_seed(key, 0x4857_4d41_4352_4f31),
+            xxh3_64_with_seed(key, 0x4857_534c_4f54_3032),
+        )
+    });
     let macro_id = macro_subset[(h1 as usize) % macro_subset.len()];
     let offset = (h2 % u64::from(slots_per_macro)) as u16;
     let raw_slot = macro_id
@@ -695,6 +714,72 @@ mod tests {
                 assert_eq!(winners(|row| row.3), winners(|row| row.4));
             }
         }
+    }
+
+    #[test]
+    fn routing_matches_legacy_vec_keys_and_slots() {
+        let labels: Vec<_> = (0..=u8::MAX).cycle().take(16_385).collect();
+        let packed = b"__name__\xffdashboard_requests_total\xffid\xff12345\xffinstance\xff7\xffnamespace\xff3\xff";
+        for scope in [
+            ScopeId::DEFAULT,
+            ScopeId::PLATFORM,
+            ScopeId::FIRST_ALLOCATABLE,
+            ScopeId(0x0102_80ff),
+            ScopeId(u32::MAX),
+        ] {
+            let all = select_shared_macro_subset(scope, 32, 32).unwrap();
+            let layouts: &[(&[u16], u16)] = &[
+                (&[31], 128),
+                (&[0, 5, 11, 30], 128),
+                (&[17, 3, 9], 73),
+                (&all, 128),
+            ];
+            // Cover every short length, both sides of the stack boundary and long inputs.
+            let cases = (0..=ROUTE_KEY_STACK_BYTES + 1)
+                .chain([511, 1024, 4097, labels.len()])
+                .map(|len| &labels[..len])
+                .chain([packed.as_slice()]);
+            for bytes in cases {
+                let mut old = Vec::with_capacity(4 + bytes.len());
+                old.extend_from_slice(&scope.0.to_le_bytes());
+                old.extend_from_slice(bytes);
+                // Check exact bytes too. Different keys can map to the same slot.
+                with_route_key(scope, bytes, |key| assert_eq!(key, old.as_slice()));
+                assert_eq!(
+                    route_dedicated_slot(scope, bytes),
+                    SlotId((xxh3_128(&old) % 4096) as u16)
+                );
+                let h1 = xxh3_64_with_seed(&old, 0x4857_4d41_4352_4f31);
+                let h2 = xxh3_64_with_seed(&old, 0x4857_534c_4f54_3032);
+                for &(subset, width) in layouts {
+                    let segment = subset[h1 as usize % subset.len()];
+                    let offset = (h2 % u64::from(width)) as u16;
+                    assert_eq!(
+                        route_shared_slot(scope, bytes, subset, width),
+                        Ok(SlotId(segment * width + offset))
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_routing_preserves_invalid_layout_errors() {
+        let route =
+            |subset: &[u16], width| route_shared_slot(ScopeId(42), b"id\xff1\xff", subset, width);
+        let empty = Err(ContractError::InvalidArgument(
+            "macro_subset and slots_per_macro must be non-empty",
+        ));
+        assert_eq!(route(&[], 128), empty);
+        assert_eq!(route(&[0], 0), empty);
+        assert_eq!(
+            route(&[u16::MAX], 2),
+            Err(ContractError::InvalidArgument("computed slot overflow"))
+        );
+        assert_eq!(
+            route(&[32], 128),
+            Err(ContractError::InvalidArgument("slot_id must be < 4096"))
+        );
     }
 
     #[test]

@@ -8,24 +8,51 @@ use std::io::{self, BufWriter, Write};
 use std::os::unix::{fs::MetadataExt, io::AsRawFd};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 static MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
+static TOUCHED_BYTES: AtomicU64 = AtomicU64::new(0);
+static RELEASED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug)]
 struct Mapping {
-    pages: Mmap,
+    #[cfg(target_os = "macos")]
+    backing: Option<ReopenFile>,
+    len: usize,
+    state: Mutex<PageState>,
+}
+
+#[derive(Debug)]
+struct PageState {
+    pages: Arc<Mmap>,
+    touched: bool,
 }
 
 impl Drop for Mapping {
     fn drop(&mut self) {
-        MAPPED_BYTES.fetch_sub(self.pages.len() as u64, Ordering::Relaxed);
+        MAPPED_BYTES.fetch_sub(self.len as u64, Ordering::Relaxed);
+        if self.state.get_mut().is_ok_and(|state| state.touched) {
+            TOUCHED_BYTES.fetch_sub(self.len as u64, Ordering::Relaxed);
+        }
     }
 }
 
-/// A read-only pin on a sealed scratch file.
-#[derive(Clone, Debug)]
-pub struct PageFile(Arc<Mapping>);
+/// A handle to a sealed scratch file. A view pins the mapping on first
+/// access and needs no further locks while borrowed, including by snapshots.
+#[derive(Debug)]
+pub struct PageFile {
+    view: OnceLock<Arc<Mmap>>,
+    mapping: Arc<Mapping>,
+}
+
+impl Clone for PageFile {
+    fn clone(&self) -> Self {
+        Self {
+            view: OnceLock::new(),
+            mapping: self.mapping.clone(),
+        }
+    }
+}
 
 impl PageFile {
     /// Process-wide sum of the file lengths pinned by live mappings. Clones
@@ -33,11 +60,137 @@ impl PageFile {
     pub fn mapped_bytes() -> u64 {
         MAPPED_BYTES.load(Ordering::Relaxed)
     }
+
+    /// Conservative working-set charge. A single read charges the entire
+    /// image once, irrespective of how many slabs and snapshots reference it.
+    pub fn touched_bytes() -> u64 {
+        TOUCHED_BYTES.load(Ordering::Relaxed)
+    }
+
+    /// Logical image lengths successfully retired, including untouched
+    /// subranges. Use independent RSS measurements for actual residency.
+    pub fn released_bytes() -> u64 {
+        RELEASED_BYTES.load(Ordering::Relaxed)
+    }
+
+    /// Drop this handle's read pin. Only the last reader can retire pages.
+    /// An unpinned handle can subsequently read the same immutable image.
+    pub fn unpin(&mut self) -> bool {
+        self.retire(Mapping::retire)
+    }
+
+    /// Drop only this handle's view. A maintenance worker can later
+    /// unpin a single handle per file outside the tablet pool lock.
+    pub fn forget_view(&mut self) {
+        self.view.take();
+    }
+
+    fn retire(&mut self, release: impl FnOnce(&Mapping, &mut Mmap) -> bool) -> bool {
+        self.forget_view();
+        let mut state = self.mapping.state.lock().expect("scratch mapping poisoned");
+        if !state.touched {
+            return false;
+        }
+        let Some(pages) = Arc::get_mut(&mut state.pages) else {
+            return false;
+        };
+        if !release(&self.mapping, pages) {
+            return false;
+        }
+        state.touched = false;
+        TOUCHED_BYTES.fetch_sub(self.mapping.len as u64, Ordering::Relaxed);
+        RELEASED_BYTES.fetch_add(self.mapping.len as u64, Ordering::Relaxed);
+        true
+    }
 }
 
 impl AsRef<[u8]> for PageFile {
     fn as_ref(&self) -> &[u8] {
-        &self.0.pages
+        self.view.get_or_init(|| {
+            let mut state = self.mapping.state.lock().expect("scratch mapping poisoned");
+            if !state.touched {
+                TOUCHED_BYTES.fetch_add(self.mapping.len as u64, Ordering::Relaxed);
+                state.touched = true;
+            }
+            state.pages.clone()
+        })
+    }
+}
+
+// Darwin's MADV_DONTNEED only lowers reclamation priority. Keep a bounded
+// number of private descriptors so a fresh read-only view can be created
+// before the old one is dropped. Never reopen by name or change protection.
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+struct ReopenFile(File);
+
+#[cfg(target_os = "macos")]
+static DESCRIPTORS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "macos")]
+impl ReopenFile {
+    fn capture(file: &File) -> Option<Self> {
+        static LIMIT: OnceLock<u64> = OnceLock::new();
+        let limit = *LIMIT.get_or_init(|| {
+            let mut limit = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            // SAFETY: getrlimit writes into one initialized rlimit value.
+            if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+                return 0;
+            }
+            (limit.rlim_cur / 4).min(1024)
+        });
+        DESCRIPTORS
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < limit).then_some(n + 1)
+            })
+            .ok()?;
+        match file.try_clone() {
+            Ok(copy) => Some(Self(copy)),
+            Err(_) => {
+                DESCRIPTORS.fetch_sub(1, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for ReopenFile {
+    fn drop(&mut self) {
+        DESCRIPTORS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Mapping {
+    #[cfg(target_os = "macos")]
+    fn retire(&self, pages: &mut Mmap) -> bool {
+        let Some(file) = &self.backing else {
+            return false;
+        };
+        // SAFETY: same sealed, unnamed file. Its only remaining descriptor
+        // is private here. No writes, truncation or writable views exist.
+        let replacement = unsafe { MmapOptions::new().len(self.len).map_copy_read_only(&file.0) };
+        match replacement {
+            Ok(new_view) => {
+                *pages = new_view;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn retire(&self, pages: &mut Mmap) -> bool {
+        // SAFETY: exclusive access, a clean private mapping of a sealed file
+        // and no writable aliases. Refaults read identical bytes.
+        unsafe {
+            pages
+                .unchecked_advise(memmap2::UncheckedAdvice::DontNeed)
+                .is_ok()
+        }
     }
 }
 
@@ -153,8 +306,8 @@ impl PageWriter {
         if metadata.nlink() != 0 || metadata.len() != self.length as u64 {
             return Err(io::Error::other("incomplete identity page file"));
         }
-        // SAFETY: the temporary file has no directory entry. Its sole descriptor
-        // is owned here, has never been shared and is dropped after mapping.
+        // SAFETY: this process owns the unnamed file exclusively. Only
+        // Mapping can keep a private descriptor to remap the sealed bytes.
         // No method exposes the file for further writes or truncation.
         let pages = unsafe {
             MmapOptions::new()
@@ -162,7 +315,18 @@ impl PageWriter {
                 .map_copy_read_only(file)?
         };
         MAPPED_BYTES.fetch_add(pages.len() as u64, Ordering::Relaxed);
-        Ok(PageFile(Arc::new(Mapping { pages })))
+        Ok(PageFile {
+            view: OnceLock::new(),
+            mapping: Arc::new(Mapping {
+                #[cfg(target_os = "macos")]
+                backing: ReopenFile::capture(file),
+                len: pages.len(),
+                state: Mutex::new(PageState {
+                    pages: Arc::new(pages),
+                    touched: false,
+                }),
+            }),
+        })
     }
 
     fn discard(&mut self) {
@@ -201,7 +365,11 @@ mod tests {
         old.append(b" data").unwrap();
         assert_eq!(PageFile::mapped_bytes(), baseline);
         let first = old.seal().unwrap();
-        let pin = first.clone();
+        let mut pin = first.clone();
+        let borrowed = first.as_ref();
+        assert_eq!(pin.as_ref(), borrowed);
+        assert!(!pin.unpin());
+        assert_eq!(borrowed, b"old data");
         assert_eq!(PageFile::mapped_bytes(), baseline + 8);
         let mut new = writer(&RealFs::default(), root.path());
         new.append(b"new").unwrap();
@@ -211,6 +379,39 @@ mod tests {
         assert!(fs.sync_dir(&root.path().join("missing")).is_err());
         assert_eq!(root.path().read_dir().unwrap().count(), 0);
         drop(root);
+        assert!(!pin.retire(|_, _| false));
+        assert_eq!(pin.as_ref(), b"old data");
+        assert!(pin.unpin());
+        assert!(!pin.unpin());
+        let not_yet_read = pin.clone();
+        std::thread::scope(|scope| {
+            let mut reader = pin.clone();
+            let (ready, pin_state) = std::sync::mpsc::sync_channel(0);
+            let (done, resume) = std::sync::mpsc::sync_channel(0);
+            scope.spawn(move || {
+                for _ in 0..32 {
+                    let view = reader.as_ref();
+                    ready.send(()).unwrap();
+                    resume.recv().unwrap();
+                    assert_eq!(view, b"old data");
+                    reader.forget_view();
+                    ready.send(()).unwrap();
+                    resume.recv().unwrap();
+                }
+            });
+            for _ in 0..32 {
+                pin_state.recv().unwrap();
+                assert!(!pin.unpin());
+                done.send(()).unwrap();
+                pin_state.recv().unwrap();
+                assert!(pin.unpin());
+                done.send(()).unwrap();
+            }
+        });
+        assert_eq!(not_yet_read.as_ref(), b"old data");
+        drop(not_yet_read);
+        assert_eq!(pin.as_ref(), b"old data");
+        assert!(pin.unpin());
         assert_eq!(pin.as_ref(), b"old data");
         drop(pin);
         assert_eq!(PageFile::mapped_bytes(), baseline + 3);

@@ -59,7 +59,7 @@ pub use lease::{
 };
 pub use parts::{
     evaluate_compaction, CompactionDecision, CompactionPolicy, L0PartMeta, L0ScopeSection,
-    ScopeTier, SeriesIdBitmap, SeriesTimeBounds, SingleScopePartMeta,
+    ScopeTier, SeriesIdBitmap, SeriesTimeBounds, SeriesTimeIndex, SingleScopePartMeta,
 };
 pub use retry_ledger::{
     ExportedRetryLedgerEntry, LedgerLookup, MonoInstant, MonoMillis, RetryLedger,

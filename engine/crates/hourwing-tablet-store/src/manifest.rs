@@ -4,8 +4,8 @@
 
 use crate::codec::{
     compress_framed_block, decode_origin_seq, decode_series_bitmap, decode_series_time_bounds,
-    decompress_framed_block, encode_origin_seq, encode_series_bitmap, encode_series_time_bounds,
-    MAX_DECOMPRESSED_META_BYTES,
+    decompress_framed_block, encode_origin_seq, encode_series_bitmap,
+    encode_series_time_bounds_iter, MAX_DECOMPRESSED_META_BYTES,
 };
 use crate::wal::ClosedWalSegmentMeta;
 use hourwing_encoding::varint::{put_uvarint, put_varint, Reader};
@@ -23,7 +23,9 @@ use hourwing_tablet_contract::ids::{
     Epoch, NodeId, ReadWatermark, ScopeGroupId, ScopeId, SeriesId, SlotId, SlotRange, SubBatchId,
     TabletId, TabletSeq,
 };
-use hourwing_tablet_contract::parts::{L0PartMeta, L0ScopeSection, SingleScopePartMeta};
+use hourwing_tablet_contract::parts::{
+    L0PartMeta, L0ScopeSection, SeriesTimeIndex, SingleScopePartMeta,
+};
 use hourwing_tablet_contract::retry_ledger::{
     ExportedRetryLedgerEntry, MonoMillis, RetryLedger, RetryLedgerEntry, RetryLedgerKey,
     SubBatchReceipt,
@@ -38,11 +40,16 @@ pub const MANIFEST_FILENAME: &str = "MANIFEST";
 pub const MANIFEST_TEMP_FILENAME: &str = "MANIFEST.tmp";
 const MANIFEST_FORMAT_VERSION: u32 = 1;
 
+mod parts;
+pub(crate) use parts::{PartOutputs, SyncedParts};
+
 #[path = "manifest/v2.rs"]
 mod v2;
 
+#[cfg(test)]
+pub(crate) use v2::read_manifest_generation;
 pub(crate) use v2::{
-    is_catalog_file_name, publish_manifest_v2, read_manifest_generation, CatalogEdit,
+    is_catalog_file_name, publish_manifest_v2, read_manifest_with_bounds, CatalogEdit,
     CatalogPublication, CatalogRoot,
 };
 
@@ -66,6 +73,42 @@ pub struct TabletManifestEntry {
     pub retry_ledger_entries: Vec<PersistedRetryLedgerEntry>,
     pub l0_parts: Vec<L0PartMeta>,
     pub l1_parts: Vec<SingleScopePartMeta>,
+}
+
+impl TabletManifestEntry {
+    /// V2 writes only part membership. Keep the original ownership fields for
+    /// validation, but never clone a section, bitmap or per-series time index.
+    /// Only the V2 publisher may consume this projection. On recovery the part
+    /// readers reconstruct the full metadata from the immutable files.
+    pub(crate) fn for_catalog<'a>(
+        scope_group: ScopeGroupId,
+        fence: &TabletFenceState,
+        coverage: &CoverageManifest,
+        retry_ledger_entries: Vec<PersistedRetryLedgerEntry>,
+        l0: impl Iterator<Item = &'a L0PartMeta>,
+        l1: impl Iterator<Item = &'a SingleScopePartMeta>,
+    ) -> Self {
+        Self {
+            scope_group,
+            fence: fence.clone(),
+            coverage: coverage.clone(),
+            series_defs: Vec::new(),
+            retry_ledger_entries,
+            l0_parts: l0
+                .map(|part| L0PartMeta {
+                    sections: Vec::new(),
+                    ..*part
+                })
+                .collect(),
+            l1_parts: l1
+                .map(|part| SingleScopePartMeta {
+                    series_bitmap: Default::default(),
+                    series_time_bounds: Default::default(),
+                    ..*part
+                })
+                .collect(),
+        }
+    }
 }
 
 /// Node-wide multi-tablet atomic manifest (`HWTBMAN1`).
@@ -152,6 +195,10 @@ impl NodeManifestSnapshot {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
+        Self::decode_with_bounds(bytes, &mut |_| {})
+    }
+
+    fn decode_with_bounds(bytes: &[u8], visit: &mut dyn FnMut(&SeriesTimeIndex)) -> Result<Self> {
         if bytes.len() < MANIFEST_HEADER_LEN {
             return Err(ContractError::CorruptFormat(
                 "HWTBMAN1 shorter than 32B header",
@@ -268,7 +315,7 @@ impl NodeManifestSnapshot {
         }
         let mut tablets = Vec::with_capacity(tablet_count.min(256));
         for _ in 0..tablet_count {
-            tablets.push(decode_tablet_entry(&mut r)?);
+            tablets.push(decode_tablet_entry(&mut r, visit)?);
         }
         if !r.is_empty() {
             return Err(ContractError::CorruptFormat("trailing bytes in HWTBMAN1"));
@@ -656,15 +703,17 @@ pub fn encode_coverage_manifest(out: &mut Vec<u8>, cm: &CoverageManifest) {
             )
         };
     out.push(
-        u8::from(unknown_time_bounds_pending) | (u8::from(cm.backfill_cursor().is_some()) << 1),
+        u8::from(unknown_time_bounds_pending) | (u8::from(cm.backfill_cursor().is_some()) << 2),
     );
     if let Some(cursor) = cm.backfill_cursor() {
-        let (scope, series, timestamp) = cursor.after;
+        let (scope, series, timestamp, epoch, seq) = cursor.after;
         put_varint(out, cursor.window.min_ts);
         put_varint(out, cursor.window.max_ts);
         put_uvarint(out, u64::from(scope.0));
         put_uvarint(out, series.0);
         put_varint(out, timestamp);
+        put_uvarint(out, epoch);
+        put_uvarint(out, seq);
     }
 
     match cm.backfill_source() {
@@ -722,11 +771,11 @@ pub fn decode_coverage_manifest(r: &mut Reader<'_>) -> Result<CoverageManifest> 
     let flags = r
         .u8()
         .map_err(|_| ContractError::CorruptFormat("coverage flags"))?;
-    if flags > 3 {
+    if flags > 5 {
         return Err(ContractError::CorruptFormat("invalid coverage flags"));
     }
     let unknown_time_bounds_pending = flags & 1 != 0;
-    let cursor = if flags & 2 != 0 {
+    let cursor = if flags & 6 != 0 {
         let invalid = |_| ContractError::CorruptFormat("backfill cursor");
         let window =
             TimeRange::inclusive(r.varint().map_err(invalid)?, r.varint().map_err(invalid)?)?;
@@ -741,10 +790,18 @@ pub fn decode_coverage_manifest(r: &mut Reader<'_>) -> Result<CoverageManifest> 
                 "backfill cursor without pending history",
             ));
         }
-        Some(BackfillCursor {
-            window,
-            after: (scope, series, timestamp),
-        })
+        if flags & 4 != 0 {
+            let epoch = r.uvarint().map_err(invalid)?;
+            let seq = r.uvarint().map_err(invalid)?;
+            Some(BackfillCursor {
+                window,
+                after: (scope, series, timestamp, epoch, seq),
+            })
+        } else {
+            // Old cursors only identify a timestamp. Re-read the unfinished
+            // window from its start so no older version can be skipped.
+            None
+        }
     } else {
         None
     };
@@ -912,7 +969,11 @@ fn encode_l0_part_meta(out: &mut Vec<u8>, m: &L0PartMeta) -> Result<()> {
         encode_origin_seq(out, sec.min_origin);
         encode_origin_seq(out, sec.max_origin);
         encode_series_bitmap(out, &sec.series_bitmap)?;
-        encode_series_time_bounds(out, sec.section_time_range.min_ts, &sec.series_time_bounds)?;
+        encode_series_time_bounds_iter(
+            out,
+            sec.section_time_range.min_ts,
+            sec.series_time_bounds.iter(),
+        )?;
     }
     Ok(())
 }
@@ -977,7 +1038,7 @@ fn decode_l0_part_meta(r: &mut Reader<'_>) -> Result<L0PartMeta> {
             index_offset,
             index_len,
             series_bitmap,
-            series_time_bounds,
+            series_time_bounds: series_time_bounds.into(),
             section_time_range,
             sample_count,
             min_origin,
@@ -1008,7 +1069,7 @@ fn encode_l1_part_meta(out: &mut Vec<u8>, m: &SingleScopePartMeta) -> Result<()>
     encode_origin_seq(out, m.min_origin);
     encode_origin_seq(out, m.max_origin);
     encode_series_bitmap(out, &m.series_bitmap)?;
-    encode_series_time_bounds(out, m.time_window.min_ts, &m.series_time_bounds)?;
+    encode_series_time_bounds_iter(out, m.time_window.min_ts, m.series_time_bounds.iter())?;
     Ok(())
 }
 
@@ -1060,7 +1121,7 @@ fn decode_l1_part_meta(r: &mut Reader<'_>) -> Result<SingleScopePartMeta> {
         time_window,
         hash_shard: (shard_idx, fanout_pow2),
         series_bitmap,
-        series_time_bounds,
+        series_time_bounds: series_time_bounds.into(),
         sample_count,
         min_origin,
         max_origin,
@@ -1136,7 +1197,10 @@ where
     Ok(())
 }
 
-fn decode_tablet_entry(r: &mut Reader<'_>) -> Result<TabletManifestEntry> {
+fn decode_tablet_entry(
+    r: &mut Reader<'_>,
+    visit: &mut dyn FnMut(&SeriesTimeIndex),
+) -> Result<TabletManifestEntry> {
     let scope_group = ScopeGroupId(
         u32::try_from(
             r.uvarint()
@@ -1225,7 +1289,11 @@ fn decode_tablet_entry(r: &mut Reader<'_>) -> Result<TabletManifestEntry> {
     }
     let mut l0_parts = Vec::with_capacity(l0_count.min(256));
     for _ in 0..l0_count {
-        l0_parts.push(decode_l0_part_meta(r)?);
+        let part = decode_l0_part_meta(r)?;
+        for section in &part.sections {
+            visit(&section.series_time_bounds);
+        }
+        l0_parts.push(part);
     }
 
     let l1_count = usize::try_from(
@@ -1238,7 +1306,9 @@ fn decode_tablet_entry(r: &mut Reader<'_>) -> Result<TabletManifestEntry> {
     }
     let mut l1_parts = Vec::with_capacity(l1_count.min(256));
     for _ in 0..l1_count {
-        l1_parts.push(decode_l1_part_meta(r)?);
+        let part = decode_l1_part_meta(r)?;
+        visit(&part.series_time_bounds);
+        l1_parts.push(part);
     }
 
     Ok(TabletManifestEntry {
@@ -1254,6 +1324,14 @@ fn decode_tablet_entry(r: &mut Reader<'_>) -> Result<TabletManifestEntry> {
 
 /// Stabilizes and loads `MANIFEST` from `dir` if present (`None` when initializing an empty directory).
 pub fn read_manifest_if_present<F: Fs>(fs: &F, dir: &Path) -> Result<Option<NodeManifestSnapshot>> {
+    read_v1_with_bounds(fs, dir, &mut |_| {})
+}
+
+fn read_v1_with_bounds<F: Fs>(
+    fs: &F,
+    dir: &Path,
+    visit: &mut dyn FnMut(&SeriesTimeIndex),
+) -> Result<Option<NodeManifestSnapshot>> {
     let manifest_path = dir.join(MANIFEST_FILENAME);
     let file = match fs.open(&manifest_path, Open::READ) {
         Ok(f) => f,
@@ -1279,7 +1357,7 @@ pub fn read_manifest_if_present<F: Fs>(fs: &F, dir: &Path) -> Result<Option<Node
     stabilize_manifest(fs, &manifest_path)
         .map_err(|e| ContractError::StorageIo(format!("stabilize MANIFEST: {e}")))?;
 
-    let snapshot = NodeManifestSnapshot::decode(&bytes)?;
+    let snapshot = NodeManifestSnapshot::decode_with_bounds(&bytes, visit)?;
     Ok(Some(snapshot))
 }
 
@@ -1302,13 +1380,13 @@ pub fn publish_manifest_ordered<F: Fs>(
     Ok(())
 }
 
-pub(crate) fn publish_encoded_manifest<F: Fs>(
+pub(crate) fn publish_encoded_manifest<'p, F: Fs + 'p>(
     fs: &F,
     dir: &Path,
     encoded: &[u8],
-    new_outputs: &[PathBuf],
+    new_outputs: impl Into<PartOutputs<'p, F>>,
 ) -> Result<()> {
-    publish_encoded_manifest_with_synced_files(fs, dir, encoded, new_outputs, false)
+    publish_encoded_manifest_with_synced_files(fs, dir, encoded, new_outputs.into(), false)
 }
 
 /// Like the ordinary barrier, with additional immutable files whose data sync
@@ -1317,18 +1395,15 @@ fn publish_encoded_manifest_with_synced_files<F: Fs>(
     fs: &F,
     dir: &Path,
     encoded: &[u8],
-    new_outputs: &[PathBuf],
+    new_outputs: PartOutputs<'_, F>,
     has_synced_files: bool,
 ) -> Result<()> {
     let manifest_path = dir.join(MANIFEST_FILENAME);
     let temp_path = dir.join(MANIFEST_TEMP_FILENAME);
 
-    for out in new_outputs {
-        fs.open(out, Open::READ)
-            .and_then(|f| f.sync_all())
-            .map_err(|e| ContractError::StorageIo(format!("sync output {}: {e}", out.display())))?;
-    }
-    if has_synced_files || !new_outputs.is_empty() {
+    // Verify parts even when V2 catalog packs already require a directory sync.
+    let has_parts = new_outputs.verify(fs, dir)?;
+    if has_synced_files || has_parts {
         fs.sync_dir(dir).map_err(|e| {
             ContractError::StorageIo(format!("sync_dir before manifest {}: {e}", dir.display()))
         })?;

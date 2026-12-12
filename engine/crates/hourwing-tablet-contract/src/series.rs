@@ -394,6 +394,7 @@ struct CompactLabelArena {
     value_str: String,
     value_offsets: Vec<u32>,
     value_map: hashbrown::HashTable<u32>,
+    recent_values: Option<Box<[u32; 512]>>,
     slabs: Vec<Slab>,
     scratch: Vec<u8>,
 }
@@ -407,6 +408,7 @@ impl Default for CompactLabelArena {
             value_str: String::new(),
             value_offsets: vec![0],
             value_map: hashbrown::HashTable::new(),
+            recent_values: None,
             slabs: Vec::new(),
             scratch: Vec::new(),
         }
@@ -414,9 +416,11 @@ impl Default for CompactLabelArena {
 }
 
 impl CompactLabelArena {
-    const SLAB_BYTES: usize = 256 << 10;
-    const MAX_INTERNED_NAMES: usize = 32_767;
+    const SLAB_BYTES: usize = 64 << 10;
+    const MAX_INTERNED_NAMES: usize = 4_096;
     const MAX_INTERNED_VALUES: usize = 4_096;
+    const MAX_DICTIONARY_BYTES: usize = 64 << 10;
+    const EAGER_VALUES: usize = 32;
     const MAX_INTERNED_VALUE_LEN: usize = 128;
 
     #[inline]
@@ -441,6 +445,9 @@ impl CompactLabelArena {
             return None;
         }
         let next_end = self.name_str.len().checked_add(s.len())?;
+        if next_end > Self::MAX_DICTIONARY_BYTES {
+            return None;
+        }
         let next_end_u32 = u32::try_from(next_end).ok()?;
         let id = u32::try_from(count).ok()?;
         self.name_str.push_str(s);
@@ -473,6 +480,20 @@ impl CompactLabelArena {
             return None;
         }
         let next_end = self.value_str.len().checked_add(s.len())?;
+        if next_end > Self::MAX_DICTIONARY_BYTES {
+            return None;
+        }
+        // A stream of unique IDs should remain inline in the pageable slabs.
+        // The sketch only controls admission. Even a collision inserts the
+        // original bytes and never supplies a dictionary ID for a lookup.
+        if count >= Self::EAGER_VALUES {
+            let recent = self.recent_values.get_or_insert_with(|| Box::new([0; 512]));
+            let slot = h as usize % recent.len();
+            let tag = (h >> 32) as u32 | 1;
+            if std::mem::replace(&mut recent[slot], tag) != tag {
+                return None;
+            }
+        }
         let next_end_u32 = u32::try_from(next_end).ok()?;
         let id = u32::try_from(count).ok()?;
         self.value_str.push_str(s);
@@ -707,6 +728,10 @@ impl CompactLabelArena {
             + self.name_offsets.capacity() * std::mem::size_of::<u32>()
             + self.value_str.capacity()
             + self.value_offsets.capacity() * std::mem::size_of::<u32>()
+            + self
+                .recent_values
+                .as_deref()
+                .map_or(0, std::mem::size_of_val)
             + self.slabs.iter().map(|s| s.capacity()).sum::<usize>()
             + self.scratch.capacity()
     }
@@ -869,7 +894,9 @@ struct IdentityHit {
     durable: bool,
 }
 
-const MAX_DENSE_GAP: usize = 4096;
+// A few out-of-order definitions can still use the dense path. Bound holes
+// across all slots, including the frozen prefixes, even for repeated strides.
+const MAX_DENSE_HOLES: usize = (32 << 10) / std::mem::size_of::<CompactSeriesSlot>();
 
 /// Dense per-slot `SeriesId -> CompactSeriesSlot` table with sparse `BTreeMap` overflow.
 #[derive(Clone, Debug)]
@@ -877,6 +904,9 @@ struct DenseSlotTable {
     slot_start: u16,
     by_slot: Vec<Column>,
     overflow: pages::SparseRows,
+    dense_holes: usize,
+    /// Bound extra copying by exact reservations for gaps to one slot per row.
+    gap_copies: usize,
     len: usize,
 }
 
@@ -886,6 +916,8 @@ impl DenseSlotTable {
             slot_start: slot_range.start,
             by_slot: vec![Column::default(); usize::from(slot_range.len())],
             overflow: pages::SparseRows::default(),
+            dense_holes: 0,
+            gap_copies: 0,
             len: 0,
         }
     }
@@ -944,13 +976,23 @@ impl DenseSlotTable {
             .checked_sub(1)
             .and_then(|v| usize::try_from(v).ok());
         if let (Some(slot_vec), Some(local_idx)) = (self.by_slot.get_mut(slot_idx), local_idx) {
-            if local_idx < slot_vec.len() {
+            let end = slot_vec.len();
+            if local_idx < end {
+                // get_mut already handled replacements, including sparse rows
+                // underneath holes in a subsequently extended dense column.
                 *slot_vec.existing_mut(local_idx) = entry;
+                self.dense_holes -= 1;
                 self.len += 1;
                 return;
             }
-            if local_idx <= slot_vec.len().saturating_add(MAX_DENSE_GAP) {
-                slot_vec.extend_to(local_idx, entry);
+            let gap = local_idx - end;
+            // Allow eight initial holes, then one more per four real rows.
+            if gap == 0
+                || (self.dense_holes.saturating_add(gap) <= MAX_DENSE_HOLES.min(8 + self.len / 4)
+                    && slot_vec.pad_gap(gap, &mut self.gap_copies, self.len))
+            {
+                slot_vec.push(entry);
+                self.dense_holes += gap;
                 self.len += 1;
                 return;
             }
@@ -1127,15 +1169,47 @@ impl Iterator for SortedCompactDefsIter<'_> {
     }
 }
 
-/// Chunked contiguous arena storing raw packed canonical label bytes (`name \xFF value \xFF ...`)
-/// for O(1) single-`memcmp` warm lookups in [`PrimarySeriesAllocator`].
+/// Each allocator key is either literal or shares two ends with one nearby
+/// literal. References stay inside the same slab and never form chains.
 #[derive(Clone, Debug, Default)]
 struct PackedArena {
     slabs: Vec<Slab>,
+    // Only the writable suffix needs an anchor. Sealed slabs are self-contained.
+    anchor: std::ops::Range<usize>,
 }
 
 impl PackedArena {
-    const SLAB_BYTES: usize = 256 << 10;
+    const SLAB_BYTES: usize = 64 << 10;
+    // Private to allocator coordinates. The stored length is always the logical
+    // packed length, so mismatched lengths can be rejected before a page fault.
+    const SHARED: u32 = 1 << (ARENA_OFFSET_BITS - 1);
+    const WINDOW: usize = 4096;
+    const HEADER: usize = 8;
+
+    fn append_shared(slab: &mut Vec<u8>, anchor: std::ops::Range<usize>, packed: &[u8]) -> bool {
+        let distance = slab.len() - anchor.start;
+        if packed.len() <= Self::HEADER || distance + packed.len() > Self::WINDOW {
+            return false;
+        }
+        let base = &slab[anchor];
+        let prefix = base.iter().zip(packed).take_while(|(a, b)| a == b).count();
+        let suffix = base[prefix..]
+            .iter()
+            .rev()
+            .zip(packed[prefix..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        if prefix + suffix <= Self::HEADER {
+            return false;
+        }
+        // All four quantities fit inside WINDOW. Prefix and suffix are byte
+        // ranges, so even a split within a UTF-8 code point is lossless.
+        for value in [distance, base.len(), prefix, suffix] {
+            slab.extend_from_slice(&(value as u16).to_le_bytes());
+        }
+        slab.extend_from_slice(&packed[prefix..packed.len() - suffix]);
+        true
+    }
 
     fn push(&mut self, packed: &[u8]) -> Option<(u32, u32, u32)> {
         let len = packed.len();
@@ -1149,6 +1223,10 @@ impl PackedArena {
                 && offset <= ARENA_MAX_OFFSET as usize
                 && last_idx <= ARENA_MAX_SLAB as usize
             {
+                if Self::append_shared(last, self.anchor.clone(), packed) {
+                    return Some((last_idx as u32, offset as u32 | Self::SHARED, len as u32));
+                }
+                self.anchor = offset..offset + len;
                 last.extend_from_slice(packed);
                 return Some((last_idx as u32, offset as u32, len as u32));
             }
@@ -1160,22 +1238,51 @@ impl PackedArena {
         let mut slab = Vec::with_capacity(len.max(Self::SLAB_BYTES));
         slab.extend_from_slice(packed);
         self.slabs.push(Slab::Heap(slab));
+        self.anchor = 0..len;
         Some((slab_idx as u32, 0, len as u32))
     }
 
     #[inline]
-    fn slice(&self, slab_idx: u32, offset: u32, len: u32) -> &[u8] {
-        let start = offset as usize;
-        let end = start + len as usize;
-        self.slabs
-            .get(slab_idx as usize)
-            .and_then(|slab| slab.get(start..end))
-            .unwrap_or(&[])
+    fn parts(&self, slab_idx: u32, offset: u32, len: u32) -> [&[u8]; 3] {
+        let slab = &self.slabs[slab_idx as usize];
+        let start = (offset & !Self::SHARED) as usize;
+        if offset & Self::SHARED == 0 {
+            return [&[], &slab[start..start + len as usize], &[]];
+        }
+        let header = &slab[start..start + Self::HEADER];
+        let field = |i: usize| u16::from_le_bytes([header[i], header[i + 1]]) as usize;
+        let base = start - field(0);
+        let end = base + field(2);
+        let prefix = field(4);
+        let suffix = field(6);
+        let middle = start + Self::HEADER;
+        [
+            &slab[base..base + prefix],
+            &slab[middle..middle + (len as usize - prefix - suffix)],
+            &slab[end - suffix..end],
+        ]
+    }
+
+    #[inline]
+    fn matches(&self, slab_idx: u32, offset: u32, len: u32, packed: &[u8]) -> bool {
+        if len as usize != packed.len() {
+            return false;
+        }
+        let [prefix, middle, suffix] = self.parts(slab_idx, offset, len);
+        packed
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(suffix))
+            == Some(middle)
     }
 
     #[inline]
     fn eq_labels(&self, slab_idx: u32, offset: u32, len: u32, labels: &[CanonicalLabel]) -> bool {
-        let packed = self.slice(slab_idx, offset, len);
+        if offset & Self::SHARED != 0 {
+            return with_packed_canonical_labels(labels, |packed| {
+                self.matches(slab_idx, offset, len, packed)
+            });
+        }
+        let packed = self.parts(slab_idx, offset, len)[1];
         let mut pos = 0usize;
         for lbl in labels {
             let nb = lbl.name.as_bytes();
@@ -1195,7 +1302,15 @@ impl PackedArena {
     }
 
     fn decode_labels(&self, slab_idx: u32, offset: u32, len: u32) -> Vec<CanonicalLabel> {
-        decode_packed_canonical_labels(self.slice(slab_idx, offset, len)).unwrap_or_default()
+        let parts = self.parts(slab_idx, offset, len);
+        let joined;
+        let packed = if offset & Self::SHARED != 0 {
+            joined = parts.concat();
+            joined.as_slice()
+        } else {
+            parts[1]
+        };
+        decode_packed_canonical_labels(packed).unwrap_or_default()
     }
 
     fn heap_bytes_estimate(&self) -> usize {
@@ -1269,8 +1384,10 @@ impl Iterator for SortedPackedDefsIter<'_> {
     }
 }
 
-/// Unified O(1) identity hash table + dense `by_id` index sharing one raw [`PackedArena`] for
-/// single-`memcmp` warm lookups without any `OrdMap<SeriesId, Arc<SeriesDef>>` overhead.
+const _: () = assert!(PackedArena::SLAB_BYTES <= PackedArena::SHARED as usize);
+const _: () = assert!(PackedArena::WINDOW <= u16::MAX as usize);
+
+/// The identity hash table and dense `by_id` index share one [`PackedArena`].
 #[derive(Clone, Debug)]
 struct FlatAllocatorStore {
     identity_table: hashbrown::HashTable<FlatIdentityEntry>,
@@ -1296,7 +1413,7 @@ impl FlatAllocatorStore {
             .find(fingerprint, |e| {
                 e.fingerprint == fingerprint
                     && e.scope_id == scope_id
-                    && arena.slice(e.slab_idx(), e.offset(), e.len()) == packed
+                    && arena.matches(e.slab_idx(), e.offset(), e.len(), packed)
             })
             .copied()
             .or_else(|| self.cold_identity(fingerprint, scope_id, packed))
@@ -1346,7 +1463,7 @@ impl FlatAllocatorStore {
         if let Some(existing) = self.identity_table.find_mut(fingerprint, |e| {
             e.fingerprint == fingerprint
                 && e.scope_id == scope_id
-                && arena.slice(e.slab_idx(), e.offset(), e.len()) == packed
+                && arena.matches(e.slab_idx(), e.offset(), e.len(), packed)
         }) {
             let (slab_idx, offset, len) = (existing.slab_idx(), existing.offset(), existing.len());
             if series_id > existing.series_id {
@@ -1375,11 +1492,12 @@ impl FlatAllocatorStore {
         }
         let coords = if let Some(existing_slot) = self.by_id.get(series_id) {
             if existing_slot.scope_id == scope_id
-                && self.arena.slice(
+                && self.arena.matches(
                     existing_slot.slab_idx(),
                     existing_slot.offset(),
                     existing_slot.len(),
-                ) == packed
+                    packed,
+                )
             {
                 Some((
                     existing_slot.slab_idx(),
@@ -2462,17 +2580,28 @@ impl ReplicaSeriesDirectory {
     /// Fast O(1) check that `series_id` is durably known under `scope_id` (M1 fail-closed).
     #[inline]
     pub fn verify_known_series(&self, scope_id: ScopeId, series_id: SeriesId) -> Result<()> {
+        self.known_series_origin(scope_id, series_id).map(|_| ())
+    }
+
+    /// Return the first visible version without decoding a paged label set.
+    #[inline]
+    pub fn known_series_origin(&self, scope_id: ScopeId, series_id: SeriesId) -> Result<OriginSeq> {
         series_id.validate_in_range(self.slot_range)?;
+        let stored = || {
+            self.store
+                .get_slot(series_id)
+                .map(|slot| (slot.scope_id, slot.first_origin()))
+        };
         let found = if !self.delta.is_empty() {
             self.delta
                 .get(&series_id)
-                .map(|d| d.scope_id)
-                .or_else(|| self.store.get_slot(series_id).map(|s| s.scope_id))
+                .map(|def| (def.scope_id, def.first_origin))
+                .or_else(stored)
         } else {
-            self.store.get_slot(series_id).map(|s| s.scope_id)
+            stored()
         };
         match found {
-            Some(registered) if registered == scope_id => Ok(()),
+            Some((registered, origin)) if registered == scope_id => Ok(origin),
             Some(_) => Err(ContractError::SeriesDefinitionConflict {
                 series_id,
                 reason: "sample scope_id does not match registered SeriesDef.scope_id",

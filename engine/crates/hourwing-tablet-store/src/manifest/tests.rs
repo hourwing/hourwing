@@ -15,6 +15,55 @@ use hourwing_tablet_contract::{CanonicalLabel, SampleValue};
 
 const TABLET: TabletId = TabletId(1);
 
+#[test]
+fn timestamp_only_cursor_replays_the_whole_unfinished_window() {
+    let slots = SlotRange::new(0, 127).unwrap();
+    let window = TimeRange::inclusive(10, 20).unwrap();
+    let mut coverage = CoverageManifest::new_enrolling_with_backfill(
+        ScopeGroupId::SHARED,
+        TABLET,
+        slots,
+        Epoch(2),
+        TabletSeq(3),
+        Some(window),
+        NodeId(1),
+    )
+    .unwrap();
+    let mut legacy = Vec::new();
+    encode_coverage_manifest(&mut legacy, &coverage);
+    // No flags, healthy source, node one. Insert the pre-version cursor.
+    assert!(legacy.ends_with(&[0, 1, 1]));
+    legacy.truncate(legacy.len() - 3);
+    let flags = legacy.len();
+    legacy.push(2);
+    let series = SeriesId::encode(SlotId(7), 1).unwrap();
+    put_varint(&mut legacy, 10);
+    put_varint(&mut legacy, 20);
+    put_uvarint(&mut legacy, 1);
+    put_uvarint(&mut legacy, series.0);
+    put_varint(&mut legacy, 14);
+    legacy.extend_from_slice(&[1, 1]);
+    let decoded = decode_coverage_manifest(&mut Reader::new(&legacy)).unwrap();
+    assert_eq!(decoded, coverage);
+    assert!(!decoded.is_fully_caught_up());
+    assert_eq!(decoded.pending_time_ranges(), &[window]);
+    assert_eq!(decoded.backfill_cursor(), None);
+    legacy[flags] = 6;
+    assert!(decode_coverage_manifest(&mut Reader::new(&legacy)).is_err());
+    coverage
+        .record_backfill_page(BackfillCursor {
+            window,
+            after: (ScopeId(1), series, 14, 1, 2),
+        })
+        .unwrap();
+    let mut current = Vec::new();
+    encode_coverage_manifest(&mut current, &coverage);
+    assert_eq!(
+        decode_coverage_manifest(&mut Reader::new(&current)).unwrap(),
+        coverage
+    );
+}
+
 fn snapshot(generation: u64) -> NodeManifestSnapshot {
     let slots = SlotRange::new(0, 127).expect("slots");
     let mut snapshot = NodeManifestSnapshot::empty();
@@ -379,8 +428,7 @@ fn an_immutable_pack_is_synced_once_for_many_objects() {
     assert_eq!(definitions(&fault, dir, &published.catalog), defs);
 }
 
-#[test]
-fn part_references_restore_verified_metadata() {
+fn mixed_parts() -> (CrashFs, &'static Path, NodeManifestSnapshot, TimedSample) {
     let (fs, dir) = directory();
     let row = TimedSample {
         series_id: def(0, 1, 1).series_id,
@@ -419,10 +467,95 @@ fn part_references_restore_verified_metadata() {
     snapshot.next_part_id = 3;
     snapshot.tablets[0].l0_parts.push(l0);
     snapshot.tablets[0].l1_parts.push(l1);
+    (fs, dir, snapshot, row)
+}
+
+fn project_parts(snapshot: &mut NodeManifestSnapshot) {
+    for tablet in &mut snapshot.tablets {
+        *tablet = TabletManifestEntry::for_catalog(
+            tablet.scope_group,
+            &tablet.fence,
+            &tablet.coverage,
+            tablet.retry_ledger_entries.clone(),
+            tablet.l0_parts.iter(),
+            tablet.l1_parts.iter(),
+        );
+    }
+}
+
+#[test]
+fn projected_part_references_produce_identical_root_and_pack_bytes() {
+    let publish = |project: bool| {
+        let (fs, dir, mut snapshot, _) = mixed_parts();
+        if project {
+            project_parts(&mut snapshot);
+        }
+        publish_manifest_v2(
+            &fs,
+            dir,
+            &snapshot,
+            None,
+            [(TABLET, CatalogEdit::Replace(Box::new(std::iter::empty())))],
+            &[dir.join(l0_part_filename(1)), dir.join(l1_part_filename(2))],
+            1,
+        )
+        .unwrap();
+        let files = fs.crash_image().files();
+        assert!(files.contains_key(&dir.join(MANIFEST_FILENAME)));
+        files
+    };
+    assert_eq!(publish(true), publish(false));
+}
+
+#[test]
+fn projected_part_references_reject_invalid_membership_before_replacing_root() {
+    let (fs, dir, mut original, _) = mixed_parts();
+    let first = publish_manifest_v2(
+        &fs,
+        dir,
+        &original,
+        None,
+        [(TABLET, CatalogEdit::Replace(Box::new(std::iter::empty())))],
+        &[dir.join(l0_part_filename(1)), dir.join(l1_part_filename(2))],
+        1,
+    )
+    .unwrap();
+    let image = fs.crash_image();
+    let previous = original.clone();
+    original.manifest_seq += 1;
+    for case in 0..4 {
+        let fs = image.recover();
+        let mut bad = original.clone();
+        let tablet = &mut bad.tablets[0];
+        match case {
+            0 => tablet.l0_parts[0].tablet_id = TabletId(2),
+            1 => tablet.l1_parts[0].tablet_id = TabletId(2),
+            2 => tablet.l0_parts.push(tablet.l0_parts[0].clone()),
+            _ => tablet.l1_parts[0].part_id = bad.next_part_id,
+        }
+        project_parts(&mut bad);
+        assert!(matches!(
+            publish_manifest_v2(&fs, dir, &bad, Some(&first.catalog), [], &[], 1),
+            Err(ContractError::CorruptFormat(_))
+        ));
+        let reopened = read_manifest_generation(&fs.crash_image().recover(), dir)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reopened.snapshot, previous);
+    }
+}
+
+#[test]
+fn part_references_restore_verified_metadata() {
+    let (fs, dir, snapshot, row) = mixed_parts();
+    let l0_path = dir.join(l0_part_filename(1));
+    let l1_path = dir.join(l1_part_filename(2));
+    let mut projected = snapshot.clone();
+    project_parts(&mut projected);
     publish_manifest_v2(
         &fs,
         dir,
-        &snapshot,
+        &projected,
         None,
         [(TABLET, CatalogEdit::Replace(Box::new(std::iter::empty())))],
         &[l0_path, l1_path.clone()],
