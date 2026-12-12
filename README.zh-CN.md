@@ -35,6 +35,8 @@ hourwing join --cluster ./hourwing-data --node 4
 
 起步是 3 个独立存储进程、1 个网关和 64 个分片。大租户 `large` 的写入地址为 `http://127.0.0.1:9201/r/large/api/v1/write`，查询路径为 `/r/large/api/v1/query`。逐台加入 5、6 号节点时，客户端地址保持不变。按 Ctrl-C 停止，执行 `hourwing start --dir ./hourwing-data` 用原盘重启。双副本和 3 个投票节点最初都在同一台机器上，整机故障会导致集群不可用。跨机器加节点请看[网络与授权包说明](docs/configuration.md#add-a-storage-process-on-another-host)。
 
+迁移本地集群前，先停掉所有进程，再按[离线备份与恢复指南](docs/offline-backup.md)操作。备份里含有私钥，请妥善保管。
+
 ### 用 Docker Compose 启动本地控制台
 
 > 如果想保留正在运行的 Hourwing 集群，同时从头试跑一套，请使用[独立的 Docker 环境](deploy/docker-compose/README.md#try-a-second-copy)。
@@ -211,7 +213,7 @@ hourwing status --url http://127.0.0.1:9200
 
 默认用可见内存的 60% 计算缓存和读写并发额度，Linux 下会考虑可见的容器内存限制。多进程共用一台机器时要分别分配。例如 16 GiB 的主机上运行三个存储进程，可以给每个进程设置 `--memory-percent 20 --memory-budget-mib 3072`。参数调整后重启生效。
 
-还可用 `--label-cache-mib` 单独调低标签索引预算。空间紧张时，查询会使用常用标签的匹配结果或扫描时间索引，并合并未落盘样本。序列目录等开销仍会占用额外内存，实际进程内存可以超过预算。详见[配置说明](docs/configuration.md#process-memory-targets)和[冷热混合压测](docs/evidence/2026-12-12-memory-tiers.md)。
+还可用 `--label-cache-mib` 单独调低标签索引预算。查询会合并历史数据和未落盘样本。每个节点给查询缓冲区留出目标内存的四分之一，额度不足时会返回 `query_memory`，可以缩小筛选范围或减少同时刷新的面板。较大的序列目录和主副本查找表会转成临时文件，操作系统可能继续缓存这些文件页，实际内存仍可能超过预算。详见[配置说明](docs/configuration.md#process-memory-targets)和[冷热轮换测试](bench/product-path/churn.md)。
 
 ## 文档、贡献与安全
 

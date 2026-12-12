@@ -163,7 +163,7 @@ For capacity planning, measure the active working set, distinct historical ident
 
 The server calculates a target once at startup. Linux uses the smaller of physical RAM and the lowest visible finite memory limit in the standard cgroup v2 or v1 memory hierarchy. macOS uses physical RAM. When detection fails, the server uses a 1 GiB capacity and sets `hourwing_memory_capacity_detected` to zero. The target is the selected percentage of this capacity, capped by `--memory-budget-mib`. Targets below 16 MiB are invalid.
 
-The target controls **cache and request admission**. The process allocates on demand. The target does not cap RSS. Durable series definitions, the primary identity map, active-series tracking, part metadata, temporary query buffers, replication and allocator overhead can take extra memory. Check `process_resident_memory_bytes` on Linux and leave room for those costs, file cache and other services. A request larger than its estimated write credit pool can still run alone within the existing protocol limits.
+The target controls **cache, query buffers and request admission**. The process allocates on demand. The target does not cap RSS. Durable series definitions, the primary identity map, active-series tracking, part metadata, temporary query buffers, replication and allocator overhead can take extra memory. Check `process_resident_memory_bytes` on Linux and leave room for those costs, file cache and other services. A request larger than its estimated write credit pool can still run alone within the existing protocol limits.
 
 Each independent process calculates its own target. For three processes sharing a 16 GiB host, `--memory-percent 20 --memory-budget-mib 3072` on each would give three 3 GiB targets if no tighter cgroup applies. Measure the actual workload before sizing a deployment. The single-process development cluster splits its cache targets among its local storage pools. These options stay out of the replicated manifest and can change on restart.
 
@@ -173,8 +173,15 @@ Each independent process calculates its own target. For three processes sharing 
 | Part page indexes | 1/32 | Evict least recently used entries and decode from the pinned part on a miss. |
 | HTTP write credits | 1/8, up to 1 GiB | Wait under existing admission deadlines. |
 | Primary queue credits | 1/16, up to 192 MiB | Limit concurrent retained batches. The existing overload error applies when full. |
-| HTTP PromQL | 1/4 in 64 MiB slots | Run 1–32 queries. Waiting counts against the query deadline. |
+| Accounted query bytes | 1/4 | Shared by local query coordination and storage readers. Reject an over-budget operation with HTTP 503 and `errorType=query_memory`. |
+| HTTP PromQL | Slots derived from the same 1/4 | Run 1–32 queries. Waiting counts against the query deadline. |
 | HTTP reads and peer reads | 1/8 in 64 MiB slots per lane | Each lane has 1–16 slots. Keep separate replication and control capacity. |
+
+The byte pool tracks decoded series, selected merge and evaluation buffers, peer payloads and pending HTTP bodies. A buffer remains charged while a response owns it. Read slots still enforce separate concurrency limits. On a memory rejection, lower concurrency or narrow the selector and time range. Monitor `hourwing_memory_query_limit_bytes`, `hourwing_memory_query_retained_bytes`, `hourwing_memory_query_peak_bytes` and `hourwing_memory_query_rejections_total`. Some library scratch space, allocator overhead and transient allocations before measurement remain outside this pool.
+
+Storage also builds **temporary identity pages** on the data volume. Each tablet keeps a writable tail for new identities. Larger directories and primary lookup tables move into immutable file mappings. Readers keep their previous version until they finish. The system rebuilds these files from durable data after restart. A rejected build leaves the existing index readable. Check disk space and I/O errors if `hourwing_identity_page_failures_total` increases. The two `hourwing_identity_{directory,allocator}_paged_series` gauges count installed rows. `hourwing_identity_mapped_bytes` includes older mappings still held by readers. Mapped size and physical memory use differ, since the operating system can retain or reclaim file pages. Allow free disk space for overlapping generations.
+
+Compare `hourwing_identity_heap_buffer_bytes` (selected label, hash and slot buffer capacities) with `hourwing_identity_overlay_series` (pending directory and allocator definitions), `hourwing_identity_dirty_definitions` (entries since the manifest cut) and `hourwing_tablet_maintenance_pending_durable_staging_rows` (rows awaiting checkpoint). One series may appear in several counts. The buffer gauge excludes tree nodes, pending definitions, old snapshots and allocator overhead.
 
 When a tablet exhausts the shared incremental index allowance it drops that accelerator for the lifetime of the directory. Single-clause equality queries can cache a complete posting for one required label. The cache is scoped to a specific directory version and tenant. A new definition invalidates that directory's posting keys. Earlier snapshots remain usable. Other selectors and oversized postings can scan the time indexes and staging rows. All paths check the actual labels and visibility. Cold data remains subject to the same retention policy, read fences, and dual-replica write acknowledgements.
 
@@ -263,7 +270,7 @@ replay the new redistribution command after it has entered the Raft log.
 Active-series accounting is scoped to the current primary tablets. A handoff drops
 the outgoing tablet's activity index and rebuilds only newly promoted tablets.
 Expiry releases empty indexes and shrinks sparse ones. Durable historical definitions
-and primary identity mappings can still grow with distinct historical IDs. A cold
+and the temporary identity pages grow with distinct historical IDs. A cold
 catalog traversal uses up to eight 64 KiB read windows for immutable packs. A writer
 buffers up to 64 KiB before writing sequentially and syncing the pack.
 

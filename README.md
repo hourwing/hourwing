@@ -35,6 +35,8 @@ hourwing join --cluster ./hourwing-data --node 4
 
 This starts three storage processes, one gateway and 64 tablets. Use `http://127.0.0.1:9201/r/large/api/v1/write` and `/r/large/api/v1/query` throughout expansion. Repeat with node 5, then 6. Stop with Ctrl-C and restart with `hourwing start --dir ./hourwing-data`. Both replicas and all three voters initially share one host. Losing that machine takes the cluster offline. See [joining another machine](docs/configuration.md#add-a-storage-process-on-another-host) for credentials and network setup.
 
+To move a local cluster, follow the [offline backup and restore guide](docs/offline-backup.md). Stop all processes before copying. Store the backup securely because it includes private keys. See [memory targets](docs/configuration.md#process-memory-targets) for query limits and how to measure temporary index pages.
+
 ### Docker Compose with the console
 
 > If you want to keep a running Hourwing cluster while trying a fresh setup, use a [separate Docker environment](deploy/docker-compose/README.md#try-a-second-copy).

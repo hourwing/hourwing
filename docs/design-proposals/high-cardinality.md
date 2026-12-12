@@ -21,9 +21,15 @@ Size each process from [visible host or container memory](../configuration.md#pr
 
 ## Current boundary and next change
 
-The current engine budgets label postings, part-page caching and some foreground concurrency. A miss can still scan a resident series directory. Both that directory and the primary's reverse identity map grow as distinct identities accumulate. The target does not cap process RSS.
+The engine budgets label postings, part pages, retained query buffers and foreground concurrency. The series directory and primary reverse map use read-only temporary files with writable tails. Working memory still includes hot entries, active tracking, staging, page faults, scratch allocations and old snapshots. The process target does not cap RSS.
 
 In the [local churn probe](../evidence/2026-12-12-memory-tiers.md), 180,000 series stayed active while the logical directory grew from 220,000 to 420,000 entries. One process peaked at 340.8 MiB with a 256 MiB target. The peak includes a raw export and staging. This short run cannot attribute the excess to a single structure. The 90% recent and 10% historical mix is one test case, never a sizing assumption.
+
+### Temporary pages in the product engine
+
+Each replica packs ID rows, sparse IDs, the label arena and sorted fingerprint buckets. A primary also packs its reverse lookup. A fingerprint narrows the candidates. Scope and the full label bytes decide equality. Updates to previously sealed rows use a sparse overlay. The old page remains readable while a new one is built. Installation checks that the captured base still belongs to the same directory or allocator.
+
+The builder sorts the hot entries and merges an already ordered previous generation. It checks disk space before sorting and before each additional write window. The hot sort buffer is limited to 32 MiB. A larger hot table is scanned in fingerprint ranges. Equal-key runs can stream without a larger buffer. Background work pauses for 30 seconds after a build error. Very large tablets trade extra scans for a bounded sort. Cold-start replay can still create a whole in-memory tablet. The files are anonymous and disposable. WAL, manifests and recovery rules continue to determine identity and durability.
 
 ### Next storage change
 

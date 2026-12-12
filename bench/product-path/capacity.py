@@ -142,7 +142,8 @@ def run(args, cluster, report):
     report["within_deadlines"] = not any(w["lag_ms"] for w in report["waves"])
     report["storage_metrics"] = [
         {name: value for name, value in latency.metrics(port).items()
-         if name.startswith(("hourwing_operation_max_seconds", "hourwing_storage_slow_syncs_total"))}
+         if name.startswith(("hourwing_operation_max_seconds", "hourwing_storage_slow_syncs_total",
+                             "hourwing_identity_", "hourwing_memory_query_"))}
         for port in ports]
     for label in ("live", "restarted"):
         if label == "restarted":

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write availability while one node of a fresh loopback 3-process cluster stops and restarts.
 
-    failover-probe.py BINARY WORK {leader|follower} DOWN_SECONDS [stop|kill]
+    failover-probe.py BINARY WORK {leader|follower} DOWN_SECONDS [stop|kill] [--return-prefix]
 
 Creates a fresh RF=2 cluster with 32 tablets in WORK and runs six writers against a node that
 stays up. After 10 seconds it stops the Raft leader (`leader`) or a node that is not the leader
@@ -10,12 +10,15 @@ crash. It waits for the process to exit, keeps it down for DOWN_SECONDS, restart
 and keeps writing until 45 seconds after the restart. Each writer posts one sample every 20 ms.
 `timeline.json` holds a summary (exit and readiness times, HTTP status counts, the first and
 last failure after the signal, every distinct error with its first and last time and count, and
-the restarted node's repair counters: whether it kept its history and how much it copied) and
+the restarted node's aggregate repair counters) and
 per-0.5-second buckets of acknowledged and attempted writes; times are seconds after the signal.
 The probe also checks that all acknowledged samples can be exported after the return
 and the two durable copies agree on role, epoch and committed position per tablet.
 `status-after.json` is the cluster status after the run.
+With --return-prefix, use a wide tenant and audit the returning process's enrollment and
+backfill events against its pre-signal watermarks. See return-prefix.md for scope and limits.
 """
+import argparse
 import importlib.util
 import json
 import struct
@@ -25,6 +28,7 @@ import threading
 import time
 from pathlib import Path
 
+from return_prefix import audit_prefix
 from wire import field, snappy_literal, varint
 
 BENCH = Path(__file__).resolve().parent
@@ -33,10 +37,16 @@ online = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(online)
 ql = online.latency
 
-binary, work, scenario, down_s = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], float(sys.argv[4])
-mode = sys.argv[5] if len(sys.argv) > 5 else 'stop'
-if scenario not in ('leader', 'follower') or mode not in ('stop', 'kill'):
-    sys.exit(__doc__)
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('binary', type=Path)
+parser.add_argument('work', type=Path)
+parser.add_argument('scenario', choices=('leader', 'follower'))
+parser.add_argument('down_s', type=float)
+parser.add_argument('mode', nargs='?', choices=('stop', 'kill'), default='stop')
+parser.add_argument('--return-prefix', action='store_true')
+args = parser.parse_args()
+binary, work, scenario, down_s, mode = args.binary, args.work, args.scenario, args.down_s, args.mode
+api = online.mixed.API if args.return_prefix else '/api/v1'
 
 
 def payload(labels, ms, value):
@@ -63,10 +73,37 @@ def launch_one(c, node, label):
     c.procs[node] = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
 
 
+def local_storage(cluster, node):
+    port = json.loads((cluster.work / 'layout.json').read_text())['peer'][str(node)]
+    storage = online.peer_status(cluster.work / 'tls', node, port)['storage']
+    if storage['node'] != node or storage['pid'] != cluster.procs[node].pid or storage['poisoned']:
+        raise RuntimeError(f'invalid storage status on node {node}')
+    return storage
+
+
+def prefix_baseline(cluster, node):
+    # Writers keep running. A local committed watermark is a lower bound at exit.
+    routes = online.status(cluster)['tablets']
+    expected = {r['tablet_id']: r for r in routes if node in (r['primary_node'], r['secondary_node'])}
+    before = {}
+    for t in local_storage(cluster, node)['tablets']:
+        role = t['role'].lower()
+        if role not in ('primary', 'secondary'):
+            continue
+        route = expected[t['tablet']]
+        if (route[role + '_node'] != node or not route[role + '_caught_up']
+                or t['epoch'] != route['epoch'] or t['committed'] > t['durable']):
+            raise RuntimeError(f'incomplete baseline on tablet {t["tablet"]}')
+        before[t['tablet']] = t['committed']
+    if before.keys() != expected.keys() or not any(before.values()):
+        raise RuntimeError('missing populated pre-signal replicas')
+    return before
+
+
 if work.exists() and any(work.iterdir()):
     sys.exit(f'{work} must be empty or absent')
 work.mkdir(parents=True, exist_ok=True)
-ql.Cluster.create(work)
+ql.Cluster.create(work, route_key_shared_k={'large': 32} if args.return_prefix else None)
 c = ql.Cluster(work, binary, 2)
 c.start(True, 'boot')
 info = raft(c.http[1])
@@ -86,7 +123,7 @@ def writer(k):
         labels = {'__name__': 'failover_probe', 'w': str(k), 's': str(seq % 32)}
         started = time.monotonic()
         try:
-            code, reply = ql.post(c.http[target], '/api/v1/write',
+            code, reply = ql.post(c.http[target], api + '/write',
                                   payload(labels, base_ms + seq * 1000, float(seq)), timeout=15)
         except OSError:
             code, reply = -1, b'connection error'
@@ -103,7 +140,7 @@ def writer(k):
 
 
 def verify_acknowledgements(port):
-    code, body = ql.get(port, '/api/v1/export?match[]=failover_probe', timeout=30)
+    code, body = ql.get(port, api + '/export?match[]=failover_probe', timeout=30)
     if code != 200:
         raise RuntimeError(f'export failed with HTTP {code}')
     actual = set()
@@ -130,6 +167,12 @@ threads = [threading.Thread(target=writer, args=(k,), daemon=True) for k in rang
 for th in threads:
     th.start()
 time.sleep(10)
+evidence = {}
+if args.return_prefix:
+    try:
+        evidence['before'] = prefix_baseline(c, victim)
+    except Exception as error:
+        evidence['baseline_error'] = str(error)
 t_signal = time.monotonic() - t0
 if mode == 'kill':
     c.procs[victim].kill()
@@ -155,6 +198,7 @@ stop.set()
 for th in threads:
     th.join()
 after = raft(c.http[target])
+status_data = None
 try:
     repair = {k.removeprefix('hourwing_repair_').removesuffix('_total'): int(v)
               for k, v in ql.metrics(c.http[victim]).items() if k.startswith('hourwing_repair_')}
@@ -170,6 +214,20 @@ try:
 except Exception as error:
     ledger = {'verification_failed': str(error)}
 finally:
+    if args.return_prefix:
+        try:
+            peer_repair = local_storage(c, victim)['repair']
+            evidence['events'] = peer_repair['prefix_events']
+            if 'baseline_error' in evidence:
+                raise RuntimeError(evidence['baseline_error'])
+            if repair is None or any(peer_repair[key] != value for key, value in repair.items()):
+                raise RuntimeError('repair counters unavailable or changed during verification')
+            audit = audit_prefix(evidence['before'], evidence['events'], repair)
+            if (t_ready is None or not status_data or not all(
+                    r['primary_caught_up'] and r['secondary_caught_up'] for r in status_data['tablets'])):
+                audit['issues'].append('return or coverage incomplete')
+        except Exception as error:
+            audit = {'issues': [f'prefix audit unavailable: {error}']}
     c.stop()
 
 records.sort()
@@ -201,8 +259,16 @@ summary = {
     'victim_repair': repair,
     'ledger': ledger,
 }
+if args.return_prefix:
+    if 'verification_failed' in ledger or ledger['verified'] != codes.get('204', 0):
+        audit['issues'].append('acknowledgement or replica verification failed')
+    summary['return_prefix'] = audit
+    evidence.update(victim=victim, metrics=repair, audit=audit, ledger=ledger, http_204=codes.get('204', 0))
+    (work / 'return-prefix.json').write_text(json.dumps(evidence, indent=2))
 timeline = [[round(b * bucket - t_signal, 1), ok, total] for b, (ok, total) in sorted(series.items())]
 (work / 'timeline.json').write_text(json.dumps({'summary': summary, 'timeline': timeline}))
 print(json.dumps(summary))
 if 'verification_failed' in ledger or ledger['verified'] != codes.get('204', 0):
     sys.exit(f'acknowledgement check failed: {ledger}')
+if args.return_prefix and audit['issues']:
+    sys.exit(f'return prefix check failed: {audit["issues"]}')

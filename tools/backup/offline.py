@@ -1,0 +1,579 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Offline, directory-based backups of a stopped, one-host Hourwing supervisor."""
+
+from __future__ import annotations
+
+import argparse
+import codecs
+from contextlib import ExitStack, contextmanager, nullcontext
+import ctypes
+import errno
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import struct
+import sys
+
+
+class BackupError(Exception):
+    """Only constant, operator-safe messages may reach the terminal."""
+
+
+def require(condition, message):
+    if not condition:
+        raise BackupError(message)
+
+
+def check_private(info):
+    require(info.st_uid == os.geteuid() and not info.st_mode & 0o077,
+            "expected owner-only permissions and ownership by this user")
+
+
+@contextmanager
+def directory(parent, name, *, create=False, private=False):
+    if create:
+        os.mkdir(name, 0o700, dir_fd=parent)
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        if private:
+            check_private(os.fstat(fd))
+        yield fd
+        if create:
+            os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def regular(parent, name, *, create=False, private=False, membership=False):
+    # Only membership.lock can legitimately be absent on a stopped source.
+    flags = os.O_NOFOLLOW | os.O_NONBLOCK
+    if create:
+        flags |= os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    else:
+        try:
+            info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            require(stat.S_ISREG(info.st_mode), "expected a regular file")
+        except FileNotFoundError:
+            if not membership:
+                raise
+            flags |= os.O_CREAT
+    fd = os.open(name, flags, 0o600, dir_fd=parent)
+    with os.fdopen(fd, "wb" if create else "rb") as stream:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
+                "links and special files are unsupported")
+        if private:
+            check_private(info)
+        yield stream
+        if create:
+            stream.flush()
+            os.fsync(fd)
+
+
+def lock(stack, parent, name, *, membership=False):
+    stream = stack.enter_context(regular(parent, name, membership=membership))
+    try:
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise BackupError("cluster lock busy, stop the supervisor, joins and all nodes") from None
+    require(os.fstat(stream.fileno()).st_size == 0, "unexpected lock file contents")
+
+
+def small_file(parent, name):
+    with regular(parent, name) as stream:
+        data = stream.read(65537)
+        require(0 < len(data) <= 65536, "invalid managed metadata size")
+        return data
+
+
+def metadata(parent, name):
+    def unique(pairs):
+        result = dict(pairs)
+        require(len(result) == len(pairs), "duplicate field in managed metadata")
+        return result
+
+    return json.loads(small_file(parent, name).decode("utf-8"), object_pairs_hook=unique)
+
+
+def socket_address(value):
+    address, _, port = value.rpartition(":")
+    ip = ipaddress.ip_address(address.strip("[]"))
+    require("%" not in address and address == (f"[{ip}]" if ip.version == 6 else str(ip)) and
+            1 <= int(port) <= 65535 and str(int(port)) == port, "invalid managed address")
+    return ip, int(port)
+
+
+def check_settings(host):
+    # managed::Settings reserves one gateway and six storage slots, even before joins.
+    percent, limit = host["memory_percent"], host.get("memory_mib")
+    require(type(percent) is int and 1 <= percent <= 90 and
+            (limit is None or type(limit) is int and 7 * 16 <= limit < 1 << 44),
+            "invalid memory settings, an explicit budget must allow at least 112 MiB")
+    retention = host.get("retention")
+    if retention is not None:
+        require(isinstance(retention, str), "invalid retention duration")
+        units = {"ms": 1, "s": 1000, "m": 60000, "h": 3600000, "d": 86400000, "w": 604800000}
+        match = re.fullmatch(r"([0-9]+)(ms|s|m|h|d|w)", retention.strip())
+        require(match, "invalid retention duration")
+        digits = match[1].lstrip("0")
+        require(0 < len(digits) <= 19 and int(digits) * units[match[2]] < 1 << 63,
+                "retention must fit a positive signed 64-bit millisecond duration")
+    tenant = host.get("wide_tenant")
+    if tenant is not None:
+        require(isinstance(tenant, str), "invalid wide tenant route key")
+        segments = tenant.split(":")
+        require(len(tenant) <= 128 and len(segments) <= 2 and
+                segments[0].lower() not in ("default", "platform") and
+                all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", part)
+                    and ".." not in part and not part.endswith(".") for part in segments),
+                "invalid wide tenant route key")
+
+
+def topology(root, state):
+    """Mirror managed::Settings::genesis and local_nodes, including local joins."""
+    host = metadata(state, "host.json")
+    config = metadata(state, "cluster.json")
+    cluster = metadata(root, "initialized.json")
+    require(isinstance(cluster, str) and cluster.strip() and host["cluster"] == cluster,
+            "inconsistent host receipt")
+    require(set(host) <= {"cluster", "listen", "first_peer", "tablets", "retention",
+                          "memory_percent", "memory_mib", "wide_tenant"},
+            "unrecognized host settings")
+    check_settings(host)
+    tablets = host["tablets"]
+    require(type(tablets) is int and 8 <= tablets <= 4096 and not tablets & (tablets - 1),
+            "invalid tablet count")
+    listen, port = socket_address(host["listen"])
+    ip, base = socket_address(host["first_peer"])
+    require(listen.is_loopback and (ip != listen or port not in range(base, base + 6)),
+            "invalid gateway listener")
+    # Rust accepts RFC 1918 and IPv6 unique-local, a narrower set than ipaddress.is_private.
+    private = any(ip in ipaddress.ip_network(net) for net in
+                  ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"))
+    require((ip.is_loopback or private) and base <= 65530,
+            "invalid managed peer address")
+    joins = config.get("join_peers", {})
+    require(isinstance(joins, dict) and len(joins) <= 3, "invalid local membership")
+    nodes = range(1, 4 + len(joins))
+    address = host["first_peer"].rpartition(":")[0]
+    peers = {str(i): f"{address}:{base + i - 1}" for i in range(1, 4)}
+    expected = {str(i): f"{address}:{base + i - 1}" for i in range(4, nodes.stop)}
+    require(joins == expected, "only local, consecutive storage joins are supported")
+
+    # DiskIdentity omits the operational settings and the append-only join list.
+    identity = {"cluster": cluster, "tablets": tablets, "peers": peers}
+    if host.get("wide_tenant") is not None:
+        identity["route_key_shared_k"] = {host["wide_tenant"]: 32}
+    genesis = dict(identity, self_monitoring=True)
+    if host.get("retention") is not None:
+        genesis["retention_period"] = host["retention"]
+    if joins:
+        genesis["join_peers"] = joins
+    require(config == genesis and config["self_monitoring"] is True and
+            type(config["tablets"]) is int, "cluster manifest differs from managed settings")
+    return nodes, identity, joins
+
+
+RAFT_CHUNK = 256 * 1024
+
+
+def raft_envelope(stream):
+    """Keep only the outer CpStoreInner object, balancing nested JSON across chunks."""
+    outer, expected = [], []
+    size = 0
+    quoted = False
+    escaped_at = -1
+    chunks = iter(lambda: stream.read(RAFT_CHUNK), b"")
+    for chunk in codecs.iterdecode(chunks, "utf-8"):
+        start = 0
+        for match in re.finditer(r'["\\{}\[\]\x00-\x1f]', chunk):
+            char, pos = match[0], match.start()
+            if pos == escaped_at:
+                continue
+            if char == '"':
+                quoted = not quoted
+            elif quoted:
+                require(char >= " ", "invalid Raft string")
+                if char == "\\":
+                    escaped_at = pos + 1
+            elif char in "{[":
+                require(len(expected) < 128, "excessive Raft nesting")
+                expected.append("}" if char == "{" else "]")
+                if len(expected) == 2:
+                    outer.append(chunk[start:pos + 1])
+                    size += pos + 1 - start
+            elif char in "}]":
+                require(expected and expected.pop() == char, "unbalanced Raft state")
+                if len(expected) == 1:
+                    start = pos
+            else:
+                require(char in "\t\r\n", "invalid Raft state")
+        escaped_at = 0 if escaped_at == len(chunk) else -1
+        if len(expected) <= 1:
+            outer.append(chunk[start:])
+            size += len(chunk) - start
+        require(size <= 65536, "oversized Raft envelope")
+    require(not expected and not quoted, "truncated Raft state")
+    return "".join(outer)
+
+
+def check_raft(stream):
+    # Small images get a full JSON parse. Large logs and snapshot arrays stay on disk.
+    data = stream.read(RAFT_CHUNK)
+    try:
+        if len(data) == RAFT_CHUNK:
+            stream.seek(0)
+            state = json.loads(raft_envelope(stream))
+        else:
+            state = json.loads(data.decode("utf-8"))
+    except (ValueError, RecursionError):
+        raise BackupError("invalid or truncated Raft JSON") from None
+    require(isinstance(state, dict) and
+            all(isinstance(state.get(key), dict) for key in ("log", "last_membership", "catalog")) and
+            all(type(state.get(key)) is int and 0 <= state[key] < 1 << 64
+                for key in ("snapshots_built", "snapshots_installed")),
+            "missing or invalid Raft state fields")
+
+
+def crc_entry(value):
+    # Reflected Castagnoli polynomial. The engine uses CRC32C, not zlib's CRC32.
+    for _ in range(8):
+        value = (value >> 1) ^ (0x82F63B78 if value & 1 else 0)
+    return value
+
+
+CRC_TABLE = tuple(map(crc_entry, range(256)))
+
+
+def crc32c(data, previous=0):
+    value = previous ^ 0xFFFFFFFF
+    for byte in data:
+        value = CRC_TABLE[(value ^ byte) & 255] ^ (value >> 8)
+    return value ^ 0xFFFFFFFF
+
+
+def check_v1(stream, header, size):
+    # manifest.rs and codec::compress_framed_block. Leave zstd decoding to the engine.
+    version, _, length, checksum, header_crc = struct.unpack_from("<IQIII", header, 8)
+    require(version == 1 and crc32c(header[:28]) == header_crc and
+            length == size - 32 and length > 12, "invalid V1 manifest header")
+    prefix = stream.read(8)
+    require(len(prefix) == 8 and prefix[4:] == b"\x28\xb5\x2f\xfd" and
+            6 <= int.from_bytes(prefix[:4], "little") <= 64 << 20,
+            "invalid V1 manifest frame")
+    frame_crc = crc32c(prefix)
+    remaining = length - 12
+    while remaining:
+        chunk = stream.read(min(remaining, 256 * 1024))
+        require(chunk, "truncated V1 manifest")
+        frame_crc = crc32c(chunk, frame_crc)
+        remaining -= len(chunk)
+    trailer = stream.read(4)
+    require(trailer == struct.pack("<I", frame_crc) and crc32c(trailer, frame_crc) == checksum,
+            "invalid V1 manifest checksum")
+
+
+def check_v2(store, stream, header, size):
+    # manifest/v2.rs bounds both tables at 2^16 entries. Validate before allocating.
+    generation, _, tablets, packs = struct.unpack_from("<QQII", header, 8)
+    pack_start = 64 + 40 * tablets
+    require(generation and tablets <= 65536 and 0 < packs <= 65536 and
+            size == pack_start + 32 * packs + 4, "invalid V2 manifest header")
+    root = memoryview(header + stream.read(size - 32))
+    require(len(root) == size and crc32c(root[:-4]) == int.from_bytes(root[-4:], "little"),
+            "invalid V2 manifest checksum")
+    metadata_gen, metadata_id, offset, length = struct.unpack_from("<4Q", root, 32)
+    require(metadata_gen == generation and offset == 0 and length > 53,
+            "invalid V2 metadata reference")
+    metadata_pack = (metadata_gen, metadata_id)
+    lengths = {}
+    for gen, ordinal, total, count in struct.iter_unpack("<4Q", root[pack_start:-4]):
+        key = (gen, ordinal)
+        require(0 < gen <= generation and ordinal and total and count and key not in lengths,
+                "invalid V2 catalog pack")
+        if key == metadata_pack:
+            require(count == 1, "invalid V2 metadata pack")
+        # Derive a single component from integer IDs, never accept an on-disk path.
+        with regular(store, f"catalog-{gen:016x}-{ordinal:016x}.hwc") as pack:
+            require(os.fstat(pack.fileno()).st_size == total and pack.read(8) == b"HWMCAT02",
+                    "missing or invalid V2 catalog pack")
+        lengths[key] = total
+    require(length <= lengths.get(metadata_pack, 0), "missing or short V2 metadata pack")
+    seen = set()
+    for tablet, gen, ordinal, offset, length in struct.iter_unpack("<5Q", root[64:pack_start]):
+        key = (gen, ordinal)
+        require(tablet not in seen and key != metadata_pack and length > 53 and
+                offset + length <= lengths.get(key, 0), "invalid V2 tablet reference")
+        seen.add(tablet)
+
+
+def check_manifest(store, stream):
+    size = os.fstat(stream.fileno()).st_size
+    header = stream.read(32)
+    require(len(header) == 32, "truncated tablet manifest")
+    if header[:8] == b"HWTBMAN1":
+        check_v1(stream, header, size)
+    else:
+        require(header[:8] == b"HWTBMAN2", "invalid tablet manifest")
+        check_v2(store, stream, header, size)
+
+
+BOOTSTRAP_ERROR = (
+    "bootstrap or genesis marker present. Do not delete it or start a backup. "
+    "Keep writes paused, restart the original managed host to finish enrollment, "
+    "check health, stop it cleanly and create a fresh backup"
+)
+
+
+def check_node(node, number, identity, joins):
+    require(small_file(node, "tablet-enrolled") == b"hourwing-tablet-v1\n",
+            "invalid tablet enrollment")
+    disk = metadata(node, "tablet-identity.json")
+    require(type(disk["format"]) is int and disk["format"] == 1 and
+            type(disk["node"]) is int and disk["node"] == number and disk["manifest"] == identity,
+            "node identity differs from managed topology")
+    names = os.listdir(node)
+    require("tablet-genesis-pending" not in names, BOOTSTRAP_ERROR)
+    if joins or "tablet-joins.json" in names:
+        require(metadata(node, "tablet-joins.json") == joins, "unfinished or inconsistent join")
+    with regular(node, "raft-state.json") as raft:
+        check_raft(raft)
+    with directory(node, f"node-{number}") as store, regular(store, "MANIFEST") as manifest:
+        check_manifest(store, manifest)
+
+
+def check_tls(state):
+    with directory(state, "tls", private=True) as tls:
+        ca = small_file(tls, "ca.pem")
+        small_file(tls, "ca.key")
+        # The supervisor pre-provisions identities for future local joins too.
+        for name in ["gateway", *(f"node-{i}" for i in range(1, 7))]:
+            with directory(tls, name, private=True) as peer:
+                require(small_file(peer, "ca.pem") == ca, "inconsistent TLS authorities")
+                small_file(peer, "cert.pem")
+                small_file(peer, "key.pem")
+
+
+@contextmanager
+def managed(root, *, source=False):
+    # Keep all descriptors open through the copy, verification and publication.
+    with ExitStack() as stack:
+        require(set(os.listdir(root)) == {"host.lock", "initialized.json", "state"},
+                "expected a dedicated, initialized managed host directory")
+        lock(stack, root, "host.lock")
+        state = stack.enter_context(directory(root, "state", private=True))
+        lock(stack, state, "membership.lock", membership=source)
+        names = set(os.listdir(state))
+        require(not any(re.fullmatch(r"bootstrap-[0-9]+\.json", name) for name in names),
+                BOOTSTRAP_ERROR)
+        nodes, identity, joins = topology(root, state)
+        expected = {"membership.lock", "host.json", "cluster.json", "tls"}
+        expected.update(f"node-{i}" for i in nodes)
+        require(names == expected, "missing or unexpected state or nonlocal node")
+        for number in nodes:
+            node = stack.enter_context(directory(state, f"node-{number}", private=True))
+            lock(stack, node, "tablet-process.lock")
+            check_node(node, number, identity, joins)
+        check_tls(state)
+        yield
+
+
+def fingerprint(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def entries(src, dst=None, *, private, prefix=""):
+    """Stream the actual tree. Never use paths from a manifest to open anything."""
+    before = fingerprint(os.fstat(src))
+    for name in sorted(os.listdir(src)):
+        path = prefix + name
+        info = os.stat(name, dir_fd=src, follow_symlinks=False)
+        if stat.S_ISDIR(info.st_mode):
+            yield {"dir": path}
+            target = directory(dst, name, create=True) if dst is not None else nullcontext()
+            with directory(src, name, private=private) as child, target as out:
+                yield from entries(child, out, private=private, prefix=path + "/")
+        else:
+            target = regular(dst, name, create=True) if dst is not None else nullcontext()
+            with regular(src, name, private=private) as stream, target as out:
+                digest = hashlib.sha256()
+                size = 0
+                while chunk := stream.read(1024 * 1024):
+                    digest.update(chunk)
+                    size += len(chunk)
+                    if out is not None:
+                        out.write(chunk)
+                after = os.fstat(stream.fileno())
+                require(size == info.st_size and fingerprint(after) == fingerprint(info),
+                        "file changed during backup or verification")
+            yield {"file": path, "size": size, "sha256": digest.hexdigest()}
+    require(fingerprint(os.fstat(src)) == before, "directory changed during backup or verification")
+
+
+def inventory(root, *, copy_to=None, write=None, compare=None, private=True):
+    """Canonical JSON Lines, including empty directories and a final digest."""
+    digest = hashlib.sha256()
+    files = size = 0
+
+    def line(record):
+        data = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode()
+        if write is not None:
+            write.write(data)
+        if compare is not None:
+            require(compare.read(len(data)) == data, "backup manifest or payload mismatch")
+        digest.update(data)
+
+    line({"format": "hourwing-managed-offline-v1"})
+    for entry in entries(root, copy_to, private=private):
+        line(entry)
+        if "file" in entry:
+            files += 1
+            size += entry["size"]
+    checksum = digest.hexdigest()
+    line({"sha256": checksum})
+    if compare is not None:
+        require(not compare.read(1), "unexpected trailing manifest data")
+    return checksum, files, size
+
+
+def verify(bundle, expected=None, copy_to=None):
+    require(set(os.listdir(bundle)) == {"manifest.jsonl", "data"}, "invalid backup layout")
+    with regular(bundle, "manifest.jsonl", private=True) as manifest, \
+            directory(bundle, "data", private=True) as data, managed(data):
+        result = inventory(data, compare=manifest, copy_to=copy_to)
+        require(expected is None or expected == result[0], "backup differs from expected SHA-256")
+        return result
+
+
+def check_entry(parent, name, fd):
+    entry = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    require(os.path.samestat(entry, os.fstat(fd)), "output directory replaced during operation")
+
+
+def discard(parent, name, fd):
+    # Python 3.9 lacks shutil.rmtree(dir_fd=...). Never reopen a stage by absolute path.
+    check_entry(parent, name, fd)
+    for child in os.listdir(fd):
+        if stat.S_ISDIR(os.stat(child, dir_fd=fd, follow_symlinks=False).st_mode):
+            with directory(fd, child, private=True) as subdir:
+                discard(fd, child, subdir)
+        else:
+            os.unlink(child, dir_fd=fd)
+    check_entry(parent, name, fd)
+    os.rmdir(name, dir_fd=parent)
+
+
+def publish(parent, stage, fd, destination):
+    # Ordinary rename can replace an empty directory created after preflight.
+    libc = ctypes.CDLL(None, use_errno=True)
+    old, new = os.fsencode(stage), os.fsencode(destination)
+    if sys.platform == "darwin" and hasattr(libc, "renameatx_np"):
+        rename, flags = libc.renameatx_np, 0x4  # RENAME_EXCL
+    elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        rename, flags = libc.renameat2, 1  # RENAME_NOREPLACE
+    else:
+        raise BackupError("atomic no-replace directory rename unavailable")
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    check_entry(parent, stage, fd)
+    if rename(parent, old, parent, new, flags):
+        raise OSError(ctypes.get_errno(), "cannot publish directory")
+
+
+@contextmanager
+def staging(source, destination):
+    require(destination.name not in ("", ".."), "choose a new destination directory")
+    parent = destination.parent.resolve(strict=True)
+    with directory(None, parent) as parent_fd:
+        info = os.fstat(parent_fd)
+        require(info.st_uid in (0, os.geteuid()) and
+                (not (info.st_mode & 0o022) or info.st_mode & stat.S_ISVTX),
+                "choose an output parent protected against directory replacement")
+        require(not any(os.path.samefile(source, p) for p in (parent_fd, *parent.parents)),
+                "destination inside source")
+        try:
+            os.stat(destination.name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise BackupError("destination already exists")
+        stage = ".hourwing-offline-" + secrets.token_hex(16)
+        os.mkdir(stage, 0o700, dir_fd=parent_fd)
+        with directory(parent_fd, stage, private=True) as fd:
+            try:
+                yield fd
+                os.fsync(fd)
+                require(os.path.samestat(os.stat(destination.parent), info),
+                        "output parent changed before publication")
+                publish(parent_fd, stage, fd, destination.name)
+            except BaseException:
+                discard(parent_fd, stage, fd)
+                raise
+            # After rename never delete anything, even if the durability check fails.
+            try:
+                os.fsync(parent_fd)
+                check_entry(parent_fd, destination.name, fd)
+                require(os.path.samestat(os.stat(destination.parent), info),
+                        "output published but parent changed, isolate and verify before use")
+            except OSError:
+                raise BackupError("output published but sync or path check failed, verify before use") from None
+
+
+def run(args):
+    creating = args.command == "create"
+    source = args.dir if creating else args.backup
+    require(not source.is_symlink(), "expected a real source directory")
+    source = source.resolve(strict=True)
+    with directory(None, source, private=True) as root:
+        if creating:
+            with managed(root, source=True), staging(root, args.backup) as bundle:
+                with regular(bundle, "manifest.jsonl", create=True) as manifest, \
+                        directory(bundle, "data", create=True) as data:
+                    result = inventory(root, copy_to=data, write=manifest, private=False)
+                return verify(bundle, result[0])
+        if args.command == "verify":
+            return verify(root, args.sha256)
+        with staging(root, args.dir) as target:
+            result = verify(root, args.sha256, copy_to=target)
+            require(inventory(target) == result, "restored data differs from backup")
+            return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for command in ("create", "verify", "restore"):
+        sub = commands.add_parser(command, allow_abbrev=False)
+        sub.add_argument("--backup", required=True, type=Path, help="backup directory")
+        if command != "verify":
+            sub.add_argument("--dir", required=True, type=Path, help="managed host directory")
+            sub.add_argument("--stopped", required=True, action="store_true",
+                             help="confirm all cluster processes and joins have stopped")
+        if command != "create":
+            sub.add_argument("--sha256", help="expected digest reported by create")
+    args = parser.parse_args(argv)
+    try:
+        digest, files, size = run(args)
+    except BackupError as error:
+        print(f"offline: {error}", file=sys.stderr)
+        return 1
+    except OSError as error:
+        code = errno.errorcode.get(error.errno, "I/O error")
+        print(f"offline: filesystem error ({code}), check layout, access and space", file=sys.stderr)
+        return 1
+    except (ValueError, TypeError, AttributeError, KeyError, RecursionError, RuntimeError):
+        print("offline: invalid managed metadata or directory structure", file=sys.stderr)
+        return 1
+    print(f"{args.command} OK files={files} bytes={size} sha256={digest}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

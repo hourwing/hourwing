@@ -52,11 +52,13 @@ No release has been tagged, and the unreleased changes include six that require 
 
 On the current host the short five-second workload passed through 1M IDs. At 3M the smaller-target run verified 12M raw points twice but both scrapes finished late. At 5M the host pressure guard stopped the second timed wave. Repeat sustained mixed reads, writes, expiry and restarts at each step before advancing to 10M.
 
-The [latest capacity ladder](docs/evidence/2026-12-12-recovery-and-capacity.md) increases the total active set while each dashboard scans 200,000 series. Active tracking now releases a tablet's indexes on handoff and shrinks sparse tables on expiry. Catalog readers use bounded windows. The resident identity directory and primary lookup map still grow with historical IDs. The [process target](docs/configuration.md#process-memory-targets) controls admission and caches. M1 still requires 10M active series under sustained traffic within a measured memory budget.
+The [latest capacity ladder](docs/evidence/2026-12-12-recovery-and-capacity.md) increases the total active set while each dashboard scans 200,000 series. Active tracking now releases a tablet's indexes on handoff and shrinks sparse tables on expiry. Catalog readers use bounded windows. The directory and primary lookup now page older rows into disposable immutable files. Mapped pages, active indexes, writable tails and recovery buffers still consume memory. The [process target](docs/configuration.md#process-memory-targets) controls admission and caches. M1 still requires 10M active series under sustained traffic within a measured memory budget.
 
 - [ ] **Peak Ingest Memory**: Keep peak RSS during ingest within 1.5× of steady state ([report](docs/evidence/2026-12-11-m1-label-index-query-latency.md)).
-- [ ] **Bound memory during churn**. Start with [process memory targets and hot postings](docs/evidence/2026-12-12-memory-tiers.md). Next, page the series directory and primary identity map, protect pinned readers and replica recovery during reclamation, and account for staging, part metadata and background work. Require a plateau in sustained RSS across multiple active and retention windows with both fixed IDs and bounded active counts under label rotation. Check historical samples and both copies against the acknowledgement ledger.
-- [ ] **Node-Wide Query Memory Budget**. HTTP and peer read slots now scale with the local target. Track actual retained bytes across concurrent coordinator and storage work under a shared limit, including pinned responses and temporary allocations.
+- [x] **Page the directory and primary lookup.** Each tablet can replace heap entries with immutable identity pages, check full labels on collisions and keep earlier snapshots readable. Tests cover a write between WAL sync and publication, backfill and prefix truncation.
+- [ ] **Bound memory during churn.** The [churn probe](bench/product-path/churn.md) checks expiry, late writes, historical samples and both replicas through two restarts. Require a sustained RSS plateau with fixed IDs and with rotating labels over several active and retention windows. Bound staging, metadata, large individual tablets, recovery peaks and generation overlap.
+- [x] **Share a query buffer budget.** Concurrent HTTP and peer work share a byte pool. Responses hold their reservations through delivery. The [small-budget probe](bench/product-path/query-budget.py) checks typed rejection, release and subsequent writes.
+- [ ] Extend admission to evaluator scratch space, metadata merge intermediates and allocations currently measured after construction. Measure peak RSS under multi-panel refreshes.
 - [ ] **10M Series on the Product Engine**: Run the 10M-series ingest and query benchmark on the 48 GiB development host, repeating the `M1-P1` scale probe on the product engine, and publish peak and steady RSS per node. The result sizes the `M1-G7` hosts.
 
 ### P0 — Availability: Writes Keep Flowing Through Restarts, Failures and Upgrades
@@ -75,7 +77,7 @@ A local failover probe (fresh loopback 3-process cluster, 32 tablets, six writer
 
 - [ ] Keep planned restart write refusals below one second for every role under sustained load. Repeat the [restart measurements](docs/evidence/2026-12-12-recovery-and-capacity.md) with wide tenants and long histories. Check the return as well as the initial exit.
 - [x] An unplanned node crash refuses writes to the affected tablets for at most failure detection plus lease expiry (about 10 s), regardless of data size: about 8 s for any node, including the one that leads the control plane.
-- [ ] Verify that short outages reuse every intact prefix across recovery and subsequent balancing. Distinguish missing writes from already retained history in the byte counts.
+- [ ] Use the [prefix audit](bench/product-path/return-prefix.md) to verify reuse through recovery and subsequent balancing under sustained load and injected faults. Distinguish missing writes from already retained history in the byte counts.
 - [ ] A rolling upgrade from `v0.1` meets the same bounds.
 
 ### P1 — Scale-Out: Add Storage Nodes Under Load (`v1.0` Gate)
@@ -116,7 +118,8 @@ These run alongside the gates. Only the compatibility policy is required for `v1
   1. Add an explicit operator entry point (`hourwing scope promote <route_key>` CLI and admin HTTP endpoint) to allocate a dedicated tablet group for high-volume tenants on demand.
   2. Add an optional automated promotion controller on the control-plane leader (configurable active-series threshold, hysteresis window, cluster headroom checks, or recommend-and-confirm mode).
 - [ ] **Expanded PromQL Range & Operator Benchmark Suite**: Publish matched single-host and 3-host benchmarks covering `query_range`, `rate()` over multi-hour windows, vector matching, and native histogram aggregations alongside the existing 5k-series instant `sum()` isolation benchmark.
-- [ ] **Backup & Restore Runbooks**: Ship reproducible end-to-end operator runbooks and automated verification for offline and online backup and restore.
+- [x] **Offline backup for a locally managed cluster.** Follow the [runbook](docs/offline-backup.md) and verify a restored cluster against the acknowledgement ledger after further writes and another restart.
+- [ ] Add online and independent-host backup and restore, including a consistent cross-node cut and key handling.
 - [ ] **Formal 3-Host `M1-G7` Validation (`v1.0` release gate)**: Needs approved hardware: three independent hosts, and six for the `M1-G8` throughput run, with memory sized from the 10M product-engine measurement. Run the full product-path 10M-series ingest, long-running churn RSS, disk bytes/sample, and tenant isolation comparison against VictoriaMetrics Cluster, plus hard power-loss cold-read reconciliation against an external ACK ledger and independent-host failover timings.
 
 ### Completed in M1

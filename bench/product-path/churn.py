@@ -1,0 +1,472 @@
+#!/usr/bin/env python3
+"""Local RF=2 hot/cold churn, active expiry, restart and raw history benchmark."""
+
+import argparse
+import hashlib
+import json
+import math
+import sys
+import tempfile
+import threading
+import time
+from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from pathlib import Path
+from typing import NamedTuple
+from urllib.parse import urlencode
+
+import capacity
+
+online, latency, mixed = capacity.online, capacity.latency, capacity.mixed
+WINDOW = 2 * 3600
+GAP = 3 * 3600
+BUCKET = 60
+METRIC = capacity.metric(0)
+
+
+class Wave(NamedTuple):
+    kind: str
+    first: int
+    count: int
+    seconds: int
+
+
+def churn_waves(series, rounds, anchor, cold=None):
+    cold = cold or series
+    for generation in range(rounds):
+        age = rounds - generation
+        yield Wave("hot", 0, series, anchor - age * mixed.STEP)
+        yield Wave("cold", series + generation * cold, cold, anchor - age * GAP)
+
+
+def late_waves(series, oldest, cold=None):
+    # Older than even the first cold generation. Touch both active and inactive IDs.
+    yield Wave("late_hot", 0, series, oldest - 2)
+    yield Wave("late_cold", series, cold or series, oldest - 1)
+
+
+def labels(index, groups):
+    return {"__name__": METRIC, "id": str(index), "instance": str(index % groups),
+            "namespace": str(index % 4)}
+
+
+def write_batch(port, indices, groups, seconds, base):
+    payload = mixed.wire.write_payload(
+        (labels(index, groups), seconds, base + index) for index in indices)
+    code, body = latency.post(port, mixed.API + "/write", payload, timeout=30)
+    if code != 204:
+        raise RuntimeError(f"write HTTP {code}: {body[:160]!r}")
+    return len(indices)
+
+
+def history_block(index, series, cold):
+    return 0 if index < series else 1 + (index - series) // (cold or series)
+
+
+def verify_group(body, group, groups, series, total, histories, cold=None):
+    seen = set()
+    points = 0
+    for line in body.splitlines():
+        row = json.loads(line)
+        index = int(row["metric"]["id"])
+        if (not 0 <= index < total or index % groups != group or index in seen
+                or row["metric"] != labels(index, groups)):
+            raise RuntimeError(f"unexpected labels or duplicate ID {index} in group {group}")
+        history = histories[history_block(index, series, cold)]
+        if (row["timestamps"] != [stamp for stamp, _ in history]
+                or row["values"] != [base + index for _, base in history]
+                or any(type(value) not in (float, int) for value in row["values"])):
+            raise RuntimeError(f"wrong raw history for ID {index}: {line[:240]!r}")
+        seen.add(index)
+        points += len(history)
+    expected = len(range(group, total, groups))
+    if len(seen) != expected:
+        raise RuntimeError(f"group {group}: expected {expected} IDs, found {len(seen)}")
+    return points
+
+
+def verify_history(ports, report):
+    # Every write covers a complete ID block, including the short final probe.
+    # Keep one history per block and one set of IDs per export partition.
+    series, total, groups = report["series"], report["unique_ids"], report["groups"]
+    cold = report.get("cold_per_period")
+    histories = defaultdict(list)
+    for wave in report["waves"]:
+        histories[history_block(wave["first"], series, cold)].append((wave["seconds"] * 1000, wave["value_base"]))
+    for history in histories.values():
+        history.sort()
+    checked = 0
+    for group in range(groups):
+        match = f'{METRIC}{{instance="{group}"}}'
+        path = mixed.API + "/export?" + urlencode({"match[]": match})
+        code, body = latency.get(ports[group % len(ports)], path, timeout=60)
+        if code != 200:
+            raise RuntimeError(f"export HTTP {code}: {body[:160]!r}")
+        checked += verify_group(body, group, groups, series, total, histories, cold)
+    if checked != report["acknowledged_points"]:
+        raise RuntimeError(f"checked {checked} points, expected {report['acknowledged_points']}")
+    return checked
+
+
+def memory_summary(waves, band):
+    # Compare like with like, after both halves of a round have drained.
+    ends = [wave["rss_mib"] for wave in waves if wave["kind"] == "cold"]
+    totals = [round(sum(nodes), 1) for nodes in ends]
+    tail = totals[-max(1, len(totals) // 2):]
+    result = dict(round_end_mib=totals, growth_mib=round(totals[-1] - totals[0], 1),
+                  node_growth_mib=[round(b - a, 1) for a, b in zip(ends[0], ends[-1])],
+                  tail_rounds=len(tail), tail_span_mib=round(max(tail) - min(tail), 1),
+                  plateau=None)
+    if len(tail) >= 4:
+        x = [i - (len(tail) - 1) / 2 for i in range(len(tail))]
+        result["tail_slope_mib_per_round"] = round(
+            sum(t * y for t, y in zip(x, tail)) / sum(t * t for t in x), 3)
+        result["plateau"] = result["tail_span_mib"] <= band
+    return result
+
+
+@contextmanager
+def stage(report, name):
+    entry = report["stages"][name] = {"completed": False}
+    begin = time.monotonic()
+    try:
+        yield entry
+        entry["completed"] = True
+    finally:
+        entry["elapsed_s"] = round(time.monotonic() - begin, 4)
+        print(name, entry, flush=True)
+
+
+class Guard(capacity.Guard):
+    """Keep sampling during blocking HTTP, readiness, export and expiry waits."""
+
+    def __init__(self, args, cluster, report):
+        super().__init__(args, cluster, report)
+        self.lock = threading.Lock()
+        self.done = threading.Event()
+        self.error = None
+
+    def sample(self):
+        with self.lock:
+            if self.error:
+                raise self.error
+            if sys.platform.startswith("linux"):
+                info = Path("/proc/meminfo").read_text().splitlines()
+                available = next(int(line.split()[1]) for line in info if line.startswith("MemAvailable:"))
+                if available < 1024 * 1024:
+                    raise RuntimeError("resource guard: less than 1 GiB available memory")
+            # A pre-launch check has no PIDs. Preserve the previous per-node peaks.
+            peak = self.peak
+            try:
+                self.check(force=True)
+            finally:
+                if not self.cluster.procs:
+                    self.peak = self.report["peak_sampled_rss_mib"] = peak
+                # Include a reading that trips the RSS limit in the failure receipt.
+                rss = self.report.get("last_rss_mib", [])
+                previous = self.report.get("peak_total_mib", 0)
+                self.report["peak_total_mib"] = max(previous, round(sum(rss), 1))
+            return rss
+
+    def watch(self):
+        while not self.done.wait(0.75):
+            try:
+                self.sample()
+            except Exception as error:
+                self.error = error
+                self.done.set()
+                for proc in self.cluster.procs.values():
+                    proc.terminate()
+
+    def pause(self, seconds):
+        if self.done.wait(max(0, seconds)) and self.error:
+            raise self.error
+
+    @contextmanager
+    def monitoring(self):
+        self.done.clear()
+        worker = threading.Thread(target=self.watch)
+        worker.start()
+        try:
+            yield
+        finally:
+            self.done.set()
+            worker.join()
+            if self.error:
+                raise self.error
+
+
+def write_wave(args, report, guard, writers, wave, due=None, span=None, deadline=None):
+    ports = list(guard.cluster.http.values())
+    base = len(report["waves"]) * report["unique_ids"]
+    entry = dict(wave._asdict(), value_base=base, acknowledged=0)
+    report["waves"].append(entry)
+    pending = deque()
+
+    def collect():
+        count = pending.popleft().result()
+        entry["acknowledged"] += count
+        report["acknowledged_points"] += count
+
+    begin = time.monotonic()
+    end = wave.first + wave.count
+    for number, start in enumerate(range(wave.first, end, args.batch)):
+        if len(pending) == args.writers:
+            collect()
+        target = due + (start - wave.first) * (span or args.period) / wave.count if due is not None else begin
+        guard.pause(target - time.monotonic())
+        indices = range(start, min(start + args.batch, end))
+        pending.append(writers.submit(write_batch, ports[number % len(ports)], indices,
+                                      report["groups"], wave.seconds, base))
+    while pending:
+        collect()
+    finish = time.monotonic()
+    entry["elapsed_s"] = round(finish - begin, 6)
+    if due is not None:
+        lag = finish - (deadline if deadline is not None else due + args.period)
+        entry.update(lag_ms=max(0, lag * 1000), missed_deadline=lag > 0,
+                     start_lag_ms=max(0, (begin - due) * 1000))
+    entry["rss_mib"] = guard.sample()
+    if wave.kind == "cold":
+        metrics = [latency.metrics(port) for port in guard.cluster.http.values()]
+        entry["memory_counters"] = {
+            name: sum(int(node[name]) for node in metrics)
+            for name in ("hourwing_identity_mapped_bytes", "hourwing_identity_heap_buffer_bytes",
+                         "hourwing_identity_directory_paged_series",
+                         "hourwing_identity_allocator_paged_series",
+                         "hourwing_tablet_maintenance_pending_durable_staging_rows",
+                         "hourwing_label_cache_eager_charge_bytes", "hourwing_label_cache_hot_charge_bytes",
+                         "hourwing_identity_overlay_series", "hourwing_identity_dirty_definitions")
+            if all(name in node for node in metrics)
+        }
+    print(entry, flush=True)
+
+
+def timed_churn(args, report, guard, writers):
+    anchor = int(time.time())
+    epoch = time.monotonic()
+    cold = args.cold_per_period
+    periods = args.rounds if cold else 2 * args.rounds
+    for number, wave in enumerate(churn_waves(args.series, args.rounds, anchor, cold)):
+        start = epoch + (number // 2 if cold else number) * args.period
+        deadline = start + args.period
+        if cold:
+            split = start + args.period * args.series / (args.series + cold)
+            due, end = (start, split) if wave.kind == "hot" else (split, deadline)
+        else:
+            due, end = start, deadline
+        guard.pause(due - time.monotonic())
+        write_wave(args, report, guard, writers, wave, due, end - due, deadline)
+    guard.pause(epoch + periods * args.period - time.monotonic())
+    report["ack_samples_s"] = round(report["acknowledged_points"] / (time.monotonic() - epoch), 2)
+    report["within_deadlines"] = not any(w["missed_deadline"] for w in report["waves"])
+    report["memory"] = memory_summary(report["waves"], args.plateau_mib)
+    return anchor - args.rounds * GAP
+
+
+def active_counts(cluster):
+    return [int(latency.metrics(port)["hourwing_active_series"]) for port in cluster.http.values()]
+
+
+def expiry_probe(args, report, guard, writers, entry):
+    # Expiration uses real wall time, not the highest timestamp in the input.
+    entry["baseline"] = active_counts(guard.cluster)
+    if sum(entry["baseline"]) != args.series:
+        raise RuntimeError("expected exactly the hot set before the expiry probe")
+    count = report["probe_ids"]
+    expires = (int(time.time() + 20) // BUCKET + 1) * BUCKET
+    entry["expires_unix_s"] = expires
+    wave = Wave("expiry", report["unique_ids"] - count, count, expires - WINDOW)
+    write_wave(args, report, guard, writers, wave)
+    entry["before"] = active_counts(guard.cluster)
+    entry["before_unix_s"] = time.time()
+    if sum(entry["before"]) != args.series + count or entry["before_unix_s"] >= expires:
+        raise RuntimeError("did not observe the active probe before its expiry")
+    guard.pause(expires - time.time())
+    deadline = time.monotonic() + 30
+    while True:
+        entry["after"] = active_counts(guard.cluster)
+        if sum(entry["after"]) == args.series:
+            entry["after_unix_s"] = time.time()
+            if entry["after_unix_s"] < expires:
+                raise RuntimeError("probe disappeared before its expiry")
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError("active count did not return to the hot set after expiry")
+        guard.pause(0.5)
+
+
+def wait_ready(guard):
+    cluster = guard.cluster
+    cluster.wait_ready(timeout_s=150)
+    deadline = time.monotonic() + 120
+    while True:
+        data = online.status(cluster)
+        if online.ready(data, 3):
+            return data
+        if time.monotonic() >= deadline:
+            raise RuntimeError("replicas not ready")
+        guard.pause(0.5)
+
+
+def audit(report, guard, name):
+    cluster = guard.cluster
+    with stage(report, name) as entry:
+        expected = report["planned_points"]
+        if name in ("live", "restarted"):
+            expected -= report["series"] + (report.get("cold_per_period") or report["series"])
+        if report["acknowledged_points"] != expected:
+            raise RuntimeError(f"expected {expected} acknowledged points in {name}")
+        entry["pairs"] = online.verify_replicas(cluster, wait_ready(guard))
+        ports = list(cluster.http.values())
+        metrics = [latency.metrics(port) for port in ports]
+        entry["active"] = [int(m["hourwing_active_series"]) for m in metrics]
+        entry["directory"] = [int(m["hourwing_series_directory_entries"]) for m in metrics]
+        if all("hourwing_identity_directory_paged_series" in m for m in metrics):
+            for counter in ("directory_paged_series", "allocator_paged_series",
+                            "mapped_bytes", "page_failures_total"):
+                entry[counter] = [int(m["hourwing_identity_" + counter]) for m in metrics]
+            if sum(entry["page_failures_total"]):
+                raise RuntimeError("identity paging fell back to the in-memory index")
+        if (sum(entry["active"]) != report["series"]
+                or sum(entry["directory"]) != 2 * report["unique_ids"]
+                or any(m["hourwing_tablet_maintenance_failed"] for m in metrics)):
+            raise RuntimeError(f"cardinality or maintenance failure in {name}")
+        entry["verified_points"] = verify_history(ports, report)
+        entry["rss_mib"] = guard.sample()
+
+
+@contextmanager
+def running(report, guard, label):
+    cluster = guard.cluster
+    with stage(report, label + "_preflight"):
+        guard.sample()
+    try:
+        with stage(report, label + "_launch"):
+            cluster.launch(label == "fresh", label)
+        with guard.monitoring():
+            with stage(report, label + "_ready") as entry:
+                wait_ready(guard)
+                entry["rss_mib"] = guard.sample()
+            yield
+    finally:
+        failed = sys.exc_info()[0] is not None
+        try:
+            with stage(report, label + "_stop") as entry:
+                peaks = cluster.stop()
+                entry["peak_mib"] = [round(value / capacity.MIB, 1) for value in peaks.values()]
+        except Exception as error:
+            # Cluster.stop can exit early on a failed or already reaped child.
+            report["stop_error"] = str(error)
+            for proc in cluster.procs.values():
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+            if not failed:
+                raise
+
+
+def run(args, cluster, report):
+    guard = Guard(args, cluster, report)
+    with ThreadPoolExecutor(args.writers) as writers:
+        with running(report, guard, "fresh"):
+            with stage(report, "churn"):
+                oldest = timed_churn(args, report, guard, writers)
+            with stage(report, "expiry") as entry:
+                expiry_probe(args, report, guard, writers, entry)
+            audit(report, guard, "live")
+        with running(report, guard, "restart"):
+            audit(report, guard, "restarted")
+            with stage(report, "late_writes"):
+                for wave in late_waves(args.series, oldest, args.cold_per_period):
+                    write_wave(args, report, guard, writers, wave)
+            audit(report, guard, "late_live")
+        with running(report, guard, "late_restart"):
+            audit(report, guard, "late_restarted")
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--series", type=int, default=100_000, help="IDs per hot or cold wave")
+    parser.add_argument("--cold-per-period", type=int,
+                        help="include this many new historical IDs in each hot scrape instead of alternating")
+    parser.add_argument("--rounds", type=int, default=8, help="pairs of hot and cold waves")
+    parser.add_argument("--period", type=float, default=5, help="seconds per wave")
+    parser.add_argument("--batch", type=int, default=10_000)
+    parser.add_argument("--writers", type=int, default=2)
+    parser.add_argument("--plateau-mib", type=float, default=64, help="aggregate tail RSS span limit")
+    parser.add_argument("--node-target-mib", type=int, default=1024)
+    parser.add_argument("--rss-mib", type=int, default=4096)
+    parser.add_argument("--reserve-disk-mib", type=int, default=12288)
+    parser.add_argument("--swap-growth-mib", type=int, default=128)
+    args = parser.parse_args(argv)
+    if not 1 <= args.batch <= 20_000 or not 1 <= args.writers <= 8:
+        parser.error("batch must be 1..20000 and writers 1..8")
+    if args.cold_per_period is not None and not 1 <= args.cold_per_period <= args.series:
+        parser.error("cold-per-period must be between one and the hot set size")
+    periods = 1 if args.cold_per_period else 2
+    if (args.series < 1 or not 1 <= args.rounds <= 256 or not math.isfinite(args.period)
+            or args.period <= 0 or periods * args.period * args.rounds + args.rounds * mixed.STEP >= WINDOW):
+        parser.error("use positive series and period, 1..256 rounds and keep hot samples within two hours")
+    if (min(args.node_target_mib, args.rss_mib, args.reserve_disk_mib) <= 0
+            or args.swap_growth_mib < 0 or not math.isfinite(args.plateau_mib) or args.plateau_mib < 0):
+        parser.error("node, RSS and disk limits must be positive, swap and plateau limits nonnegative")
+    return args
+
+
+def new_report(args):
+    cold = args.cold_per_period or args.series
+    probe = min(1000, args.series, cold)
+    total = args.series + args.rounds * cold + probe
+    points = (args.rounds + 1) * (args.series + cold) + probe
+    if total * (2 * args.rounds + 3) > 2**53:
+        raise ValueError("sample values would exceed exact float64 integers")
+    settings = {k: v for k, v in vars(args).items() if k not in ("binary", "out")}
+    return dict(**settings, probe_ids=probe, unique_ids=total, planned_points=points,
+                groups=math.ceil(points / 20_000), tenant_cap_per_primary=max(2_000_000, total),
+                acknowledged_points=0, completed=False, within_deadlines=None,
+                stages={}, waves=[], memory=None)
+
+
+def local_cluster(root, args, report):
+    latency.Cluster.create(root, tablets=64, route_key_shared_k={"large": 32})
+    path = root / "cluster.json"
+    config = json.loads(path.read_text())
+    cap = report["tenant_cap_per_primary"]
+    limits = {"max_active_series": cap, "new_series_burst": cap, "max_new_series_per_hour": cap}
+    config["cardinality_quotas"] = {kind: {"large": limits} for kind in ("scopes", "tenants")}
+    path.write_text(json.dumps(config))
+    return latency.Cluster(root, args.binary.resolve(), 2,
+                           server_args=["--memory-budget-mib", str(args.node_target_mib)])
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    report = new_report(args)
+    with args.out.open("x") as output:
+        try:
+            digest = hashlib.sha256()
+            with args.binary.open("rb") as binary:
+                for chunk in iter(lambda: binary.read(capacity.MIB), b""):
+                    digest.update(chunk)
+            report["binary_sha256"] = digest.hexdigest()
+            with tempfile.TemporaryDirectory(prefix="hw-churn-") as path:
+                cluster = local_cluster(Path(path), args, report)
+                run(args, cluster, report)
+            report["completed"] = True
+        except BaseException as error:
+            report["error"] = f"{type(error).__name__}: {error}"
+            raise
+        finally:
+            json.dump(report, output, indent=2)
+            output.write("\n")
+    print("within_deadlines", report["within_deadlines"], "memory", report["memory"])
+    if not report["within_deadlines"] or report["memory"]["plateau"] is not True:
+        raise SystemExit("deadline missed, RSS band exceeded or too few rounds to assess a plateau")
+
+
+if __name__ == "__main__":
+    main()

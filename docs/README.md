@@ -4,6 +4,8 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 
 ## Start Here
 
+- [Offline backup and restore](offline-backup.md) for a stopped, locally managed cluster. The archive includes private keys.
+
 - **[Project Overview & Quickstart](../README.md)** ([简体中文](../README.zh-CN.md)) — Durability contract, measured single-host highlights, 30-second Docker Compose evaluation, and HTTP API summary.
 - **[Configuration Reference](configuration.md)** — Complete CLI flags, `cluster.json` manifest schema (immutable disk identity vs restart-mutable policies), strict Bearer RBAC (`tokens.json`), cardinality quotas, `RouteKey` routing, and Docker environment variables.
 - **[3-Node Docker Compose Quickstart](../deploy/docker-compose/README.md)** — Local RF=2 cluster + stateless gateway + Prometheus + Grafana walkthrough and failover test.

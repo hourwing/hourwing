@@ -139,6 +139,20 @@ The default logical sample interval is 15 seconds, preserving the original accel
 
 The client does not retry. A rejected batch, wrong query result, missing history or incomplete convergence aborts the run. The last node exports raw series in 20 groups. The probe compares every ID, timestamp and value with the acknowledged waves. Inspect `within_deadlines`, each stage's `late_waves`, `max_lag_ms`, placement and telemetry separately. An on-time average rate can hide a delayed scrape. See the [original measurements](../../docs/evidence/2026-12-12-online-scale.md) and the [five-second latency comparison](../../docs/evidence/2026-12-12-online-scale-latency.md).
 
+## Memory pressure and recovery checks
+
+Run one workload at a time with a current release binary. The short checks below use new local clusters and temporary directories.
+
+```sh
+python3 -B bench/product-path/query-budget.py engine/target/release/hourwing
+python3 -B bench/product-path/offline-restore.py engine/target/release/hourwing --nodes 4 --series 20000
+```
+
+The first check intentionally exceeds a small query budget, verifies the typed error and tests continued reading and writing after the last buffer drops. The second checks a live backup refusal, offline restore, continued writes and a second restart. Both compare raw history and 64 replica pairs.
+
+- [Churn and expiry](churn.md) records the active set, distinct IDs, resident memory, paged rows and two restarts. A memory miss remains a failed run even when every point matches.
+- [Short-outage audit](return-prefix.md) checks whether a returning replica copies a previously committed prefix again.
+
 ## Restart and capacity checks
 
 Build a release binary from the repository root and run one experiment at a time.
