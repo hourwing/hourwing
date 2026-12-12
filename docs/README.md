@@ -16,7 +16,9 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 - **[Tablet Engine Contract](design-proposals/tablet-engine-contract.md)** and **[Cluster Architecture Decisions (D1–D12)](design-proposals/cluster-architecture-decisions.md)** — Storage contract, replication protocol, and architecture rationale (Chinese).
 - **[Temporal Entity Correlation & Open-Collector Design Proposal](design-proposals/entity-correlation-and-open-collectors.md)** — Post-M1 (`M3–M4`, design-only) architecture for open-source collector ingestion, temporal alias resolution, COS/Parquet cold tiering, and bounded AI-ready context queries.
 - **[Interim WAL Replicas & Streaming Backfill](design-proposals/interim-wal-replicas.md)** — M1 availability design, implemented: writes stay on two disks while a node is down, a returning node catches up without copying history, and backfill streams without freezing writes.
-- **[TLA+ Formal Specification & TLC Model Checking](../specs/tla/README.md)** — `PacificATablet.tla`, 10 core safety invariants (`Inv1`–`Inv10`), exhaustive BFS state counts, and 10 anti-vacuity mutation checks.
+- **[Rolling Upgrades](design-proposals/rolling-upgrades.md)** — Per-connection peer protocol negotiation and the replicated cluster version: when the leader may raise it, what each build refuses, and the TLA+ model `ClusterVersion.tla`.
+- **[Compatibility and Upgrade Policy](compatibility.md)** — What each release promises about the next and previous ones: wire protocol, on-disk formats, HTTP API, configuration and downgrades.
+- **[TLA+ Formal Specification & TLC Model Checking](../specs/tla/README.md)** — `PacificATablet.tla` with 10 core safety invariants (`Inv1`–`Inv10`), `ClusterVersion.tla` for rolling upgrades, exhaustive BFS state counts, 18 anti-vacuity mutation checks and reachability probes.
 - **[PromQL 3.16.0 Compatibility Report](../engine/bench/promql/compatibility.md)** — Upstream evaluation corpus methodology and reproduction instructions (`2,434/2,434`, 0 skipped).
 
 ## Benchmarks & Machine-Readable Evidence
@@ -35,6 +37,7 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 - **[Leader Change Availability Report](evidence/2026-12-11-m1-leader-change-availability.md)** — Write availability while the control-plane leader or another node stops and restarts, before/after A/B, and 1M-series restart readiness.
 - **[Interim WAL Replicas Report](evidence/2026-12-12-m1-interim-wal-replicas.md)** — Planned stops, crashes and long outages against the removed whole-tablet rebuild, TLA+ results and what remains.
 - **[Leader-Node Crash Failover Report](evidence/2026-12-12-m1-leader-crash-failover.md)** — Election reports and storage-node presence, TLA+ results, and write availability when the control-plane leader's node crashes, before/after A/B with planned-stop and follower regressions.
+- **[Version Negotiation Report](evidence/2026-12-12-m1-version-negotiation.md)** — Peer protocol negotiation and the cluster version: TLA+ results, a three-process rolling upgrade with rollback, and failover A/B against the previous build.
 - **[Product-Path Benchmark Harness](../bench/product-path/README.md)** — Repeatable scripts for 2M-series baselines, isolation probes, `soak_30m.py`, query latency and restart readiness.
 - **[Gate Definitions & Receipts (`docs/gates.json`)](gates.json)** — Machine-readable English verification ledger for all milestone gates.
 

@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: Apache-2.0
+//! A rolling upgrade on three real processes. Debug builds let a process act as the next
+//! release through `HOURWING_TEST_VERSIONS`, which speaks peer protocol 1..=2 and runs cluster
+//! versions 1..=2.
+
+use super::*;
+
+const NEXT: &str = "peer=1..=2,cluster=1..=2";
+
+/// Starts `node` on its existing disk as this release (`None`) or as the one `versions` names.
+fn start_release(node: &mut Node, config: &Path, versions: Option<&str>) {
+    start_release_with(node, config, versions, &[]);
+}
+
+fn start_release_with(node: &mut Node, config: &Path, versions: Option<&str>, args: &[&str]) {
+    let log = File::options()
+        .create(true)
+        .append(true)
+        .open(node.dir.join("restart.log"))
+        .unwrap();
+    let mut cmd = Command::new(config.with_file_name("hourwing-test-server"));
+    cmd.arg("--tablet-cluster-dir")
+        .arg(node.dir.join("disk"))
+        .arg("--tablet-config")
+        .arg(config)
+        .arg("--peer-tls-dir")
+        .arg(node.tls.join(format!("node-{}", node.id)))
+        .arg("--tablet-node")
+        .arg(node.id.to_string())
+        .arg("--listen")
+        .arg(node.external.to_string())
+        .args(["--threads", "2"])
+        .args(args)
+        .env_remove("HOURWING_TEST_VERSIONS")
+        .stdout(Stdio::null())
+        .stderr(log);
+    if let Some(versions) = versions {
+        cmd.env("HOURWING_TEST_VERSIONS", versions);
+    }
+    node.child = Some(spawn(&mut cmd));
+}
+
+/// A planned stop: `SIGTERM`, and the process must exit cleanly.
+fn stop(node: &mut Node) {
+    let mut child = node.child.take().unwrap();
+    let signal = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(signal.success());
+    let exit = child.wait().unwrap();
+    assert!(exit.success(), "node {} exit: {exit:?}", node.id);
+}
+
+fn ready(nodes: &[Node]) {
+    eventually("every ingress ready", || {
+        nodes
+            .iter()
+            .all(|n| n.http("GET", "/-/ready", &[]).is_ok_and(|r| r.0 == 200))
+            .then_some(())
+    });
+}
+
+/// The cluster version each node has applied.
+fn applied_versions(nodes: &[Node]) -> Option<Vec<u64>> {
+    nodes
+        .iter()
+        .map(|n| n.status().ok()?["raft"]["cluster_version"].as_u64())
+        .collect()
+}
+
+fn write_series(nodes: &[Node], ids: std::ops::Range<u32>) {
+    let ids: Vec<String> = ids.map(|id| id.to_string()).collect();
+    let samples: Vec<_> = ids
+        .iter()
+        .map(|id| ("upgrade_probe", id.as_str(), TIME_MS, 1.0))
+        .collect();
+    eventually("acknowledged write", || {
+        let (status, body) = push(&nodes[0], "", &samples).ok()?;
+        if status == 503 {
+            return None;
+        }
+        assert_eq!(status, 204, "{}", String::from_utf8_lossy(&body));
+        Some(())
+    });
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn tablet_product_rolling_upgrade_raises_the_cluster_version_after_the_last_node() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut nodes, _, config) = start_nodes(temp.path(), json!({"cluster": "rolling-upgrade"}));
+    ready(&nodes);
+    assert_eq!(
+        eventually("cluster versions", || applied_versions(&nodes)),
+        [1, 1, 1]
+    );
+    write_series(&nodes, 0..8);
+
+    for index in 0..3 {
+        stop(&mut nodes[index]);
+        start_release(&mut nodes[index], &config, Some(NEXT));
+        ready(&nodes);
+        if index == 0 {
+            // Until the cluster version is raised, a node may roll back to this release.
+            stop(&mut nodes[0]);
+            start_release(&mut nodes[0], &config, None);
+            ready(&nodes);
+            write_series(&nodes, 8..12);
+            stop(&mut nodes[0]);
+            start_release(&mut nodes[0], &config, Some(NEXT));
+            ready(&nodes);
+        }
+        if index < 2 {
+            // A node still on this release holds the cluster version back.
+            thread::sleep(Duration::from_secs(2));
+            assert_eq!(applied_versions(&nodes).unwrap(), [1, 1, 1]);
+            let leader = nodes[0].status().unwrap()["raft"]["leader"]
+                .as_u64()
+                .unwrap();
+            let builds = nodes[leader as usize - 1].status().unwrap()["raft"]["builds"].clone();
+            assert_eq!(
+                builds["3"]["build"]["cluster_versions"],
+                json!({"min": 1, "max": 1}),
+                "{builds}"
+            );
+        }
+    }
+    eventually("cluster version 2 everywhere", || {
+        (applied_versions(&nodes)? == [2, 2, 2]).then_some(())
+    });
+    write_series(&nodes, 12..16);
+
+    // After the raise, this release no longer starts on any disk of the cluster.
+    stop(&mut nodes[1]);
+    start_release(&mut nodes[1], &config, None);
+    let exit = nodes[1].child.take().unwrap().wait().unwrap();
+    assert!(!exit.success());
+    let log = fs::read_to_string(nodes[1].dir.join("restart.log")).unwrap();
+    assert!(
+        log.contains(
+            "raft-state.json is at cluster version 2, and this build runs cluster versions 1"
+        ),
+        "{log}"
+    );
+    start_release(&mut nodes[1], &config, Some(NEXT));
+    ready(&nodes);
+    wait_for_query_readiness(&nodes[2], "", "count(upgrade_probe)", &["16"]);
+}
+
+/// Appends `id` to the join list and returns its node, not yet started.
+fn joiner(root: &Path, tls: &Path, config: &Path, id: u64) -> Node {
+    issue_for_nodes(&config.with_file_name("hourwing-test-server"), tls, id);
+    let dir = root.join(format!("process-{id}"));
+    fs::create_dir(&dir).unwrap();
+    let sockets = [0, 1].map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+    let node = Node {
+        id,
+        external: sockets[0].local_addr().unwrap(),
+        peer: sockets[1].local_addr().unwrap(),
+        dir,
+        tls: tls.to_owned(),
+        child: None,
+    };
+    let mut topology: Value = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
+    topology["join_peers"][id.to_string()] = json!(node.peer);
+    let staged = root.join("next.json");
+    fs::write(&staged, serde_json::to_vec(&topology).unwrap()).unwrap();
+    fs::rename(staged, config).unwrap();
+    drop(sockets);
+    node
+}
+
+fn learners(node: &Node) -> Option<Value> {
+    Some(node.status().ok()?["raft"]["learners"].clone())
+}
+
+/// Each tablet's epoch and members, as the catalog `node` persisted records them.
+fn members(node: &Node) -> Vec<(u64, u64, u64, u64)> {
+    raft_disk_state(node)["catalog"]["tablets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            let field = |name: &str| t[name].as_u64().unwrap();
+            (
+                field("tablet_id"),
+                field("epoch"),
+                field("primary"),
+                field("secondary"),
+            )
+        })
+        .collect()
+}
+
+/// After a raise, a storage node that joins on the previous release must not enter Raft: the
+/// leader checks its announced build before it adds the learner. Membership and placement stay
+/// unchanged until the same disk restarts on a build that runs the raised version.
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn tablet_product_join_needs_a_build_that_runs_the_cluster_version() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut nodes, tls, config) =
+        start_storage_cluster(temp.path(), json!({"cluster": "versioned-join"}), 3, 16);
+    ready(&nodes);
+    for index in 0..nodes.len() {
+        stop(&mut nodes[index]);
+        start_release(&mut nodes[index], &config, Some(NEXT));
+        ready(&nodes);
+    }
+    eventually("cluster version 2 everywhere", || {
+        (applied_versions(&nodes)? == [2, 2, 2]).then_some(())
+    });
+    write_series(&nodes, 0..8);
+    wait_for_dual_coverage(&nodes[0], "both copies verified after the upgrade");
+    let before = members(&nodes[0]);
+
+    // The joiner runs this release, which cannot run cluster version 2. Running processes read
+    // the new join list from the manifest.
+    let mut late = joiner(temp.path(), &tls, &config, 4);
+    start_release_with(&mut late, &config, None, &["--tablet-bootstrap"]);
+    let leader = eventually("a leader that heard the joiner", || {
+        let leader = nodes[0].status().ok()?["raft"]["leader"].as_u64()?;
+        let status = nodes[leader as usize - 1].status().ok()?;
+        (status["raft"]["builds"]["4"]["build"]["cluster_versions"] == json!({"min": 1, "max": 1}))
+            .then_some(leader)
+    });
+    thread::sleep(Duration::from_secs(3));
+    for node in &nodes {
+        assert_eq!(learners(node).unwrap(), json!([]), "node {}", node.id);
+    }
+    let state = raft_disk_state(&nodes[leader as usize - 1]);
+    assert_eq!(
+        state["catalog"]["storage_nodes"].as_object().unwrap().len(),
+        3
+    );
+    assert!(state["catalog"]["expansion"].is_null());
+    assert_eq!(members(&nodes[leader as usize - 1]), before);
+    let log = fs::read_to_string(nodes[leader as usize - 1].dir.join("restart.log")).unwrap();
+    assert!(
+        log.contains("node 4 has not announced a build that runs cluster version 2"),
+        "{log}"
+    );
+
+    // The same disk joins once it runs a build of the raised version.
+    late.kill();
+    start_release(&mut late, &config, Some(NEXT));
+    nodes.push(late);
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let catalog = raft_disk_state(&nodes[0])["catalog"].clone();
+        if learners(&nodes[0]) == Some(json!([4]))
+            && catalog["expansion"].is_null()
+            && catalog["storage_nodes"].as_object().unwrap().len() == 4
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "node 4 did not join: {catalog}");
+        thread::sleep(Duration::from_millis(250));
+    }
+    ready(&nodes);
+    wait_for_dual_coverage(&nodes[0], "both copies verified after the join");
+    assert_eq!(applied_versions(&nodes).unwrap(), [2, 2, 2, 2]);
+    write_series(&nodes, 8..16);
+    wait_for_query_readiness(&nodes[3], "", "count(upgrade_probe)", &["16"]);
+}

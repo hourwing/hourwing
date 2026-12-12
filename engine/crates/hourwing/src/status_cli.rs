@@ -275,6 +275,9 @@ fn print_human_status(url: &str, doc: &Value) {
         .as_u64()
         .map_or_else(|| "-".into(), |v| v.to_string());
     let catalog_ver = raft["catalog_version"].as_u64().unwrap_or(0);
+    let cluster_ver = raft["cluster_version"]
+        .as_u64()
+        .map_or_else(|| "-".into(), |v| v.to_string());
     let summary = &data["summary"];
     let active_series = summary["total_active_series"].as_u64().unwrap_or(0);
     let sh = &summary["storage_host"];
@@ -285,7 +288,9 @@ fn print_human_status(url: &str, doc: &Value) {
         sh["arch"].as_str().unwrap_or("-"),
     );
     println!("  Storage  : host={storage_spec} | active_series={active_series}");
-    println!("  Raft     : leader={leader} term={term} catalog_version={catalog_ver}");
+    println!(
+        "  Raft     : leader={leader} term={term} catalog_version={catalog_ver} cluster_version={cluster_ver}"
+    );
 
     let m = &self_v["metrics"];
     println!(

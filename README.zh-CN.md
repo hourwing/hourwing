@@ -48,7 +48,7 @@ Hourwing 在单个 Rust 可执行文件中集成 OpenRaft 控制面、PacificA R
 
 - **写入确认契约**：仅在主备双副本完成 WAL `fdatasync` 后返回 `HTTP 204`。当某个 Tablet 缺少第二个可持久化副本时，触及该 Tablet 的写入将 fail-closed 拒绝（`HTTP 503`），绝不静默降级为单副本。
 - **当前已验证范围**：有界 TLA+/TLC 形式化检验（[`specs/tla/README.md`](specs/tla/README.md)）、23,000 种子确定性故障仿真矩阵（`M1-G6`）、同机三进程对照 VictoriaMetrics `v1.158.0-cluster` 基准，以及 30 分钟长测与 `SIGKILL`/`SIGTERM` 原盘重启恢复。
-- **下一阶段**：先让节点握手协商协议版本并发布 `v0.1`，再压低写入时的内存峰值，让每个节点装得下千万序列中自己那一份，然后完成单机就能验证的可用性：重启后把主副本迁回、从 `v0.1` 滚动升级。换 leader 已不再中断写入，节点离开期间临时 WAL 副本让写入继续落两块盘，控制面 leader 所在节点崩溃后，它的 Tablet 约 8 秒恢复写入。[在线扩容](docs/configuration.md#online-storage-expansion)已支持逐台加入新机器并迁移已有分片，仍需验证独立主机上的吞吐和节点下线。`v1.0` 的发布门槛是三台独立主机上的千万序列 `M1-G7` 正式对照，以及在写入负载下逐台从三台扩到六台的 `M1-G8` 扩容测试（[`ROADMAP.md`](ROADMAP.md)）。
+- **下一阶段**：发布 `v0.1`：节点握手现在会协商协议版本，并共用一个记录在 Raft 里的集群版本，此后升级不再需要同时重启所有进程（[兼容策略](docs/compatibility.md)）。随后压低写入时的内存峰值，让每个节点装得下千万序列中自己那一份，然后完成单机就能验证的可用性：重启后把主副本迁回、持续写入下从 `v0.1` 滚动升级。换 leader 已不再中断写入，节点离开期间临时 WAL 副本让写入继续落两块盘，控制面 leader 所在节点崩溃后，它的 Tablet 约 8 秒恢复写入。[在线扩容](docs/configuration.md#online-storage-expansion)已支持逐台加入新机器并迁移已有分片，仍需验证独立主机上的吞吐和节点下线。`v1.0` 的发布门槛是三台独立主机上的千万序列 `M1-G7` 正式对照，以及在写入负载下逐台从三台扩到六台的 `M1-G8` 扩容测试（[`ROADMAP.md`](ROADMAP.md)）。
 
 ### 同机实测对照（固定 Linux 参考环境）
 

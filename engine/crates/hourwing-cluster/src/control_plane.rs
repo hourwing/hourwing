@@ -16,17 +16,26 @@
 //!   - Monotonic primary read-lease grants/renewals (`T_lease * (1 - epsilon)`),
 //!   - Planned lease revocation acknowledgements (`confirm_lease_revoked`),
 //!   - Steady-state `committed_seq` watermark observations.
+//!
+//! ### Compatibility
+//! Every type persisted in the Raft log, its snapshots or the catalog refuses unknown fields,
+//! so a build never applies a command it only partly understands, which would fork the state
+//! machine. A new field or command may be written only once the cluster version that
+//! introduces it is in force ([`crate::version`]), and a new field is omitted while it holds
+//! its default, so the previous release reads everything written before the raise.
 
 pub(crate) mod election;
 mod expansion;
 pub use expansion::StorageExpansion;
 pub(crate) mod repair;
 pub(crate) mod socket;
+mod upgrade;
 
 use crate::types::{
     ControlPlaneError, ControlPlaneService, HeartbeatLeaseGrant, InitialTabletSpec,
     ReplicaWatermark,
 };
+use crate::version::{cluster_versions, VersionRange, FIRST_CLUSTER_VERSION};
 use futures_util::StreamExt;
 use hourwing_router::{
     PromotedScopePlacement, QuotaLimits, ReplicaRouteState, RouteKey, RoutingTableBuilder,
@@ -93,6 +102,7 @@ pub type CpRaft = Raft<CpTypeConfig, CpRaftStore>;
 
 /// Serializable tablet placement descriptor persisted in `openraft` log entries and snapshots.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SerTabletSpec {
     pub scope_group: u32,
     pub tablet_id: u64,
@@ -119,6 +129,7 @@ impl From<&InitialTabletSpec> for SerTabletSpec {
 
 /// Serializable per-scope [`QuotaLimits`] persisted in `openraft`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SerQuotaLimits {
     pub max_active_series: u64,
     pub max_new_series_per_hour: u64,
@@ -168,6 +179,7 @@ impl From<SerQuotaLimits> for QuotaLimits {
 
 /// Serializable D8 logical coverage milestone persisted in `openraft`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SerCoverageMilestone {
     pub replica_node: Option<u64>,
     pub scope_group: u32,
@@ -198,6 +210,7 @@ impl SerCoverageMilestone {
 
 /// Persisted D5 migration phase for one tablet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum CpMigrationPhase {
     /// Steps 1–3: Target enrolled as `Learner`, pulling snapshot `1..=snapshot_cut_seq` + WAL tail.
     LearnerCatchingUp { snapshot_cut_seq: u64 },
@@ -215,6 +228,7 @@ pub enum CpMigrationPhase {
 
 /// Persisted D5 whole-tablet migration descriptor inside [`CpTabletRecord`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CpMigrationRecord {
     pub source_node: u64,
     pub target_node: u64,
@@ -226,6 +240,7 @@ pub struct CpMigrationRecord {
 
 /// Persisted `RetainedSource` donor descriptor inside [`CpTabletRecord`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CpRetainedDonor {
     pub node_id: u64,
     pub max_donatable_seq: u64,
@@ -239,6 +254,7 @@ pub struct CpRetainedDonor {
 
 /// One tablet reconfiguration: a new epoch with its primary, secondary and retained donor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CpFailover {
     pub scope_group: u32,
     pub tablet_id: u64,
@@ -253,6 +269,7 @@ pub struct CpFailover {
 
 /// Persisted scope placement inside [`CpReplicatedCatalog`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum SerScopePlacement {
     Shared {
         k: u16,
@@ -289,6 +306,7 @@ impl From<SerScopePlacement> for ScopePlacement {
 
 /// Persisted tablet metadata record inside [`CpReplicatedCatalog`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CpTabletRecord {
     pub scope_group: u32,
     pub tablet_id: u64,
@@ -457,8 +475,13 @@ mod serde_tablet_map {
 
 /// Complete deterministic Raft-replicated catalog state machine (`D1`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CpReplicatedCatalog {
     pub catalog_version: u64,
+    /// The cluster version in force: the newest Raft commands and on-disk formats any node may
+    /// write. Catalogs written before cluster versions existed are at the first version.
+    #[serde(default = "upgrade::first_cluster_version")]
+    pub cluster_version: u16,
     pub next_scope_id: u32,
     pub default_shared_k: u16,
     pub storage_nodes: BTreeMap<u64, bool>,
@@ -492,6 +515,7 @@ impl Default for CpReplicatedCatalog {
         );
         Self {
             catalog_version: 1,
+            cluster_version: FIRST_CLUSTER_VERSION,
             next_scope_id: ScopeId::FIRST_ALLOCATABLE.0,
             default_shared_k: DEFAULT_SHARED_SHUFFLE_K,
             storage_nodes: BTreeMap::new(),
@@ -510,6 +534,7 @@ impl Default for CpReplicatedCatalog {
 
 /// Low-frequency consensus commands persisted in `openraft` log entries (`D1`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum CpRequest {
     BootstrapCluster {
         storage_nodes: Vec<u64>,
@@ -592,6 +617,13 @@ pub enum CpRequest {
     FinishExpansion {
         node: u64,
     },
+    /// Raises the cluster version by one (TLA+ `ProposeRaise`). `checked` names the storage
+    /// nodes and Raft members whose builds the leader saw support `version`; the raise takes
+    /// effect only if they include every current one. It is always an entry of its own.
+    RaiseClusterVersion {
+        version: u16,
+        checked: BTreeSet<u64>,
+    },
 }
 
 impl std::fmt::Display for CpRequest {
@@ -614,6 +646,7 @@ impl std::fmt::Display for CpRequest {
             Self::Batch(_) => "Batch",
             Self::BeginExpansion { .. } => "BeginExpansion",
             Self::FinishExpansion { .. } => "FinishExpansion",
+            Self::RaiseClusterVersion { .. } => "RaiseClusterVersion",
         };
         f.write_str(name)
     }
@@ -832,6 +865,9 @@ impl CpReplicatedCatalog {
             CpRequest::BeginExpansion { version, plan } => self.start_expansion(version, plan),
             CpRequest::FinishExpansion { node } => self.finish_expansion(node),
             CpRequest::Batch(_) => CpResponse::Rejected("nested batch".into()),
+            CpRequest::RaiseClusterVersion { .. } => {
+                CpResponse::Rejected("a cluster version raise must be an entry of its own".into())
+            }
             CpRequest::ReconfigureTablets(changes) => {
                 let epochs = changes
                     .into_iter()
@@ -1706,6 +1742,7 @@ struct VolatileLeaderOverlay {
 // ===========================================================================
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PersistedSnapshotImage {
     meta: CpSnapshotMeta,
     catalog: CpReplicatedCatalog,
@@ -1729,11 +1766,15 @@ struct CpStoreInner {
 }
 
 /// Thread-safe embedded `openraft` log + state-machine store for one Control-Plane voter.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct CpRaftStore {
     inner: Arc<RwLock<CpStoreInner>>,
     committed_mutations_atomic: Arc<AtomicU64>,
     disk: Option<Arc<socket::RaftDisk>>,
+    /// Cluster versions this build runs (TLA+ `Supports`).
+    versions: VersionRange,
+    /// Why this store stopped: it reached a cluster version beyond its build.
+    incompatible: Arc<Mutex<Option<String>>>,
 }
 
 impl std::fmt::Debug for CpRaftStore {
@@ -1952,12 +1993,26 @@ impl RaftStateMachine<CpTypeConfig> for CpRaftStore {
         let responses = self.update(|guard| {
             let mut responses = Vec::with_capacity(batch.len());
             for (entry, _) in &batch {
+                // Raft voters and learners at this position in the log.
+                let members: BTreeSet<u64> = guard
+                    .last_membership
+                    .membership()
+                    .nodes()
+                    .map(|(&id, _)| id)
+                    .collect();
+                if let EntryPayload::Normal(req) = &entry.payload {
+                    // TLA+ `Apply`: a build stops at a raise beyond it, before applying it.
+                    self.check_runs(
+                        guard.catalog.cluster_version_after(req, &members),
+                        &format!("Raft entry {}", entry.log_id.index),
+                    )?;
+                }
                 guard.last_applied_log = Some(entry.log_id);
                 let response = match &entry.payload {
                     EntryPayload::Blank => {
                         CpResponse::CatalogVersion(guard.catalog.catalog_version)
                     }
-                    EntryPayload::Normal(req) => guard.catalog.apply_request(req.clone()),
+                    EntryPayload::Normal(req) => guard.catalog.apply_entry(req.clone(), &members),
                     EntryPayload::Membership(mem) => {
                         guard.last_membership =
                             StoredMembership::new(Some(entry.log_id), mem.clone());
@@ -1985,6 +2040,11 @@ impl RaftStateMachine<CpTypeConfig> for CpRaftStore {
         meta: &CpSnapshotMeta,
         snapshot: Vec<u8>,
     ) -> io::Result<()> {
+        // TLA+ `InstallSnapshot`: never install state this build cannot read.
+        self.check_runs(
+            upgrade::probe_cluster_version(&snapshot)?,
+            "the leader's snapshot",
+        )?;
         let decoded: PersistedSnapshotImage = serde_json::from_slice(&snapshot)?;
         if &decoded.meta != meta {
             return Err(io::Error::new(
@@ -2383,6 +2443,8 @@ pub struct OpenRaftClusterConfig {
     pub raft_election_timeout_max_ms: u64,
     pub max_in_snapshot_log_to_keep: u64,
     pub replication_lag_threshold: u64,
+    /// Cluster versions the simulated voters' build runs.
+    pub cluster_versions: VersionRange,
 }
 
 impl Default for OpenRaftClusterConfig {
@@ -2394,6 +2456,7 @@ impl Default for OpenRaftClusterConfig {
             raft_election_timeout_max_ms: 260,
             max_in_snapshot_log_to_keep: 0,
             replication_lag_threshold: 8,
+            cluster_versions: cluster_versions(),
         }
     }
 }
@@ -2417,6 +2480,9 @@ pub struct OpenRaftVoterHandle {
     contacts: Arc<election::ContactLog>,
     /// When this voter last heard from each storage node.
     presence: election::Presence,
+    /// Held while this leader raises the cluster version or adds a Raft learner, so that no
+    /// raise lands between a join's check and its membership change (TLA+ `ProposeJoin`).
+    version_gate: Arc<Mutex<()>>,
 }
 
 #[derive(Clone)]
@@ -3516,7 +3582,7 @@ impl OpenRaftCluster {
 
         let mut stores_map = BTreeMap::new();
         for &vid in &raw_voters {
-            stores_map.insert(vid, CpRaftStore::new());
+            stores_map.insert(vid, CpRaftStore::with_versions(config.cluster_versions));
         }
         let all_stores = Arc::new(stores_map);
         let voter_clock = |vid: u64| -> Arc<dyn Clock> {
@@ -3624,6 +3690,7 @@ impl OpenRaftCluster {
                     executor: Arc::clone(&executor),
                     contacts: Arc::clone(&contact_logs[&vid]),
                     presence: election::Presence::default(),
+                    version_gate: Arc::default(),
                 },
             );
         }

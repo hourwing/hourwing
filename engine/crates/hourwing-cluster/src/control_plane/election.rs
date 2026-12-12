@@ -10,8 +10,10 @@
 //!   it grants a vote. The new leader counts its silence from the newest contact among a
 //!   majority of voters instead of from its own election.
 //! - **Presence**: storage nodes announce themselves to every voter, so a new leader continues
-//!   the failure detector where the previous leader left off.
+//!   the failure detector where the previous leader left off. Each announcement carries the
+//!   node's build, which the leader needs before it raises the cluster version.
 
+use crate::version::BuildReport;
 use hourwing_tablet_contract::{Clock, LeaseTimingConfig, MonoInstant, NodeId};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
@@ -135,19 +137,39 @@ impl ContactLog {
     }
 }
 
-/// When this voter last heard from each storage node, whether or not it led at the time.
+/// When this voter last heard from each storage node, whether or not it led at the time, and
+/// the build each one last announced.
 #[derive(Clone, Default)]
-pub(crate) struct Presence(Arc<Mutex<BTreeMap<NodeId, MonoInstant>>>);
+pub(crate) struct Presence(Arc<Mutex<PresenceState>>);
+
+#[derive(Default)]
+struct PresenceState {
+    seen: BTreeMap<NodeId, MonoInstant>,
+    builds: BTreeMap<NodeId, (MonoInstant, BuildReport)>,
+}
 
 impl Presence {
     pub(crate) fn record(&self, node: NodeId, at: MonoInstant) {
-        let mut seen = self.0.lock();
-        let entry = seen.entry(node).or_insert(at);
+        let mut state = self.0.lock();
+        let entry = state.seen.entry(node).or_insert(at);
         *entry = (*entry).max(at);
     }
 
+    pub(crate) fn record_build(&self, node: NodeId, at: MonoInstant, build: BuildReport) {
+        self.record(node, at);
+        let mut state = self.0.lock();
+        if state.builds.get(&node).is_none_or(|(seen, _)| *seen <= at) {
+            state.builds.insert(node, (at, build));
+        }
+    }
+
     pub(crate) fn snapshot(&self) -> BTreeMap<NodeId, MonoInstant> {
-        self.0.lock().clone()
+        self.0.lock().seen.clone()
+    }
+
+    /// The build each node last announced, and when.
+    pub(crate) fn builds(&self) -> BTreeMap<NodeId, (MonoInstant, BuildReport)> {
+        self.0.lock().builds.clone()
     }
 }
 
