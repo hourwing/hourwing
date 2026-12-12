@@ -16,9 +16,9 @@ cd deploy/docker-compose
 docker compose up -d --build --wait
 ```
 
-The first run downloads images and builds Hourwing. Compose waits for both interfaces to be available.
+The first run downloads images and builds Hourwing. Compose waits for the console and Grafana. The [local home page](http://localhost:18381/) and [benchmark report](http://localhost:18381/bench/) work without a connection to the public demo. The report uses the measurements checked into this revision. It never runs a benchmark against your data.
 
-- [Native console](http://localhost:18381/console/) shows cluster nodes, tablet placement, and internal metrics. Select the `hourwing_self_up` preset and click **Run Query**. Expect four results valued `1`, one for the gateway and each storage node.
+- Open the [PromQL tab](http://localhost:18381/console/#query). It runs `hourwing_self_up` for the `hourwing-internal` tenant. After the first sample, expect four values of `1` for the gateway and three storage nodes. Open [Overview](http://localhost:18381/console/#overview) to check node health or select a tablet to compare both replicas.
 - [Grafana dashboard](http://localhost:3000/d/hourwing-overview) shows write activity, queries, and node memory. The charts populate after the first few Prometheus scrapes.
 
 To check the stored Prometheus samples directly, [run the `up` query through Hourwing](http://localhost:9200/r/quickstart/api/v1/query?query=up%7Bjob%3D%22hourwing-cluster%22%7D). Each storage node that was successfully scraped returns `1`.
@@ -130,8 +130,15 @@ docker compose down -v
 
 ## Updating the Console Assets
 
-Compose serves the bundled [console files](console/) and sends their read requests to the local gateway. The files come from the [Hourwing UI repository](https://github.com/hourwing/hourwing-ui). Refresh the HTML, CSS, JavaScript, referenced brand files, and license together when updating the bundle.
+Compose serves the bundled [site](console/) and forwards console reads to the local gateway. The report is a read-only mount from the engine's evidence directory. To refresh the bundle, check out the reviewed [Hourwing UI revision](https://github.com/hourwing/hourwing-ui) and run the following from this directory.
+
+```bash
+python3 -B sync_ui.py ../../../hourwing-ui
+python3 -B sync_ui.py ../../../hourwing-ui --check
+```
+
+The script checks that both repositories publish the same measurements before writing files. When adding a new report, update the report mount in `docker-compose.yml` first. The bundled report page hides the visitor test because Compose only serves static results.
 
 ## Run the quickstart regression
 
-With the newly built `hourwing` on `PATH`, run `python3 -B test_quickstart.py -v` from this directory. The test renders the Compose configuration and runs its entrypoint with three native nodes and a gateway on temporary loopback ports. It interrupts the first boot, restarts with the same data directories, and verifies that a 30-day policy keeps an eight-day-old sample and expires a 31-day-old sample.
+With the newly built `hourwing` on `PATH`, run `python3 -B test_quickstart.py -v` from this directory. Set `HOURWING_TEST_NGINX=1` with Docker running to exercise all three pages, their assets, the JSON download and blocked write routes in a temporary Nginx container on loopback. The test renders the Compose configuration and runs its entrypoint with three native nodes and a gateway on temporary loopback ports. It interrupts the first boot, restarts with the same data directories, and verifies that a 30-day policy keeps an eight-day-old sample and expires a 31-day-old sample.

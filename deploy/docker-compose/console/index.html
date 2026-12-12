@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Hourwing Benchmarks · Online storage expansion</title>
+  <link rel="icon" href="/brand/favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="/favicon.ico" sizes="32x32">
+  <link rel="apple-touch-icon" href="/brand/apple-touch-icon.png">
+  <meta name="theme-color" content="#fafbf8">
+  <link rel="stylesheet" href="live.css">
+  <script defer src="evolution.js"></script>
+</head>
+<body data-readonly>
+<header class="site-header">
+  <div class="header-inner">
+    <a class="brand" href="../" aria-label="Hourwing"><img class="brand-mark" src="/brand/hourwing-mark.svg" width="36" height="36" alt="">Hourwing</a>
+    <nav class="site-nav" aria-label="Navigation">
+      <a id="home-link" hidden href="../" data-zh="首页">Home</a>
+      <a href="./" class="nav-active" aria-current="page" data-zh="压测报告">Benchmarks</a>
+      <a id="console-link" hidden href="../console/" data-zh="控制台">Console</a>
+      <a id="grafana-link" hidden href="../grafana/" data-zh="Grafana">Grafana</a>
+    </nav>
+    <div class="tools">
+      <button id="bench-lang-toggle" type="button" class="lang-btn" aria-label="Switch language">中文</button>
+      <a class="repo" href="https://github.com/hourwing/hourwing" target="_blank" rel="noopener noreferrer" aria-label="GitHub"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 22v-4c-4 .9-4-2-6-2m12 6v-3.87a3.4 3.4 0 0 0-1-2.63c3.28-.36 6.72-1.61 6.72-7.23A5.65 5.65 0 0 0 19.22 4.4 5.23 5.23 0 0 0 19.08 1S17.9.64 15 2.48a13.38 13.38 0 0 0-6 0C6.1.64 4.92 1 4.92 1a5.23 5.23 0 0 0-.14 3.4 5.65 5.65 0 0 0-1.5 3.87c0 5.62 3.44 6.87 6.72 7.23A3.4 3.4 0 0 0 9 18.13"/></svg><span>GitHub</span></a>
+    </div>
+  </div>
+</header>
+<main class="wrap">
+  <section class="intro">
+    <div>
+      <div class="kicker"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 3v17h16M8 14l4-5 3 2 5-6"/></svg><span data-zh="引擎压测 · 单机多进程">Engine benchmark · One host</span></div>
+      <h1 data-zh="在线扩容时的读写表现">Online storage expansion</h1>
+      <p data-zh="三个存储节点逐个扩到六个。每次加入新节点时，仍在向原有序列写入样本，查询则读取已确认的数据。">Three storage nodes grow to six, one at a time. Writes continue on existing series while queries read acknowledged data.</p>
+    </div>
+    <div class="downloads">
+      <a class="btn btn-primary" href="api/evolution" download="hourwing-online-scale.json"><span data-zh="下载实测数据">Download JSON</span><svg class="icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></a>
+      <a href="#reproduce" class="text-link"><span data-zh="复现实验">Reproduce this run</span><svg class="icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a>
+    </div>
+  </section>
+  <div class="muted" id="loading" role="status" data-zh="正在读取压测记录…">Loading measurements…</div>
+  <div class="error-banner" id="evo-error" role="alert" hidden data-zh="压测记录无法读取或不完整。请查看原始 JSON 或稍后重试。">The run is unavailable or incomplete. Inspect the JSON or try again later.</div>
+  <div id="report" hidden>
+    <div class="context" id="specs"></div>
+    <section class="summary">
+      <div><span data-zh="活跃序列">Active series</span><strong id="total-series"></strong><small id="period"></small></div>
+      <div><span data-zh="扩容写入 P99">Write p99 during joins</span><strong id="write-latency"></strong><small id="batches"></small></div>
+      <div><span data-zh="扩容读取 P99">Read p99 during joins</span><strong id="read-latency"></strong><small id="reads"></small></div>
+      <div><span data-zh="全程逾期轮次">Late collection cycles</span><strong id="deadlines"></strong><small id="lag"></small></div>
+    </section>
+    <section id="comparison-panel" class="panel">
+      <div class="panel-head">
+        <h2 data-zh="各阶段请求延迟">Latency by stage</h2>
+        <div class="segmented" role="group" aria-label="Percentile">
+          <button data-percentile="p50_ms" aria-pressed="false">P50</button>
+          <button data-percentile="p99_ms" aria-pressed="true">P99</button>
+        </div>
+      </div>
+      <div class="legend"><span data-zh="写入">Writes</span><span data-zh="读取">Reads</span><small data-zh="单位为毫秒，含排队时间">Milliseconds, including queue time</small></div>
+      <div id="plot"></div>
+      <p class="muted" data-zh="点选任意阶段查看节点负载。箭头表示加入新节点。顶部的 P99 汇总三次扩容期间的原始请求，单个阶段的样本较少，P99 可能等于最大值。">Select a stage to inspect the load. Arrows mark joins. The headline p99 pools individual requests during all three joins. With few samples, a stage’s p99 can equal its maximum.</p>
+      <div class="stage-detail">
+        <div id="detail" aria-live="polite"></div>
+        <div id="distribution"></div>
+      </div>
+    </section>
+    <section class="panel" id="timeline-panel">
+      <div class="panel-head">
+        <h2 data-zh="写入确认与历史对账">Acknowledgement and readback</h2>
+        <span id="check" role="status"></span>
+      </div>
+      <p id="verify"></p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr>
+            <th data-zh="节点">Nodes</th><th class="num" data-zh="加入耗时">Join time</th>
+            <th class="num" data-zh="已确认样本 / 秒">ACKed samples/s</th>
+            <th class="num" data-zh="查询次数">Queries</th>
+            <th class="num" data-zh="逾期 / 总轮次">Late / cycles</th>
+            <th class="num" data-zh="核对主备组">Pairs verified</th>
+          </tr></thead>
+          <tbody id="stages"></tbody>
+        </table>
+      </div>
+      <p class="muted" data-zh="每阶段结束后，分别核对两份副本的角色、任期、持久化与提交水位。最后从第六个节点导出原始样本，逐条比较序列、时间戳和值。全部进程共用一台主机，测试无法覆盖独立机器故障或跨机网络开销。">After each stage the probe checks replica roles, epoch, and durable and committed positions on both copies. It exports every sample through node 6 and compares series, timestamps, and values. All processes share one host, so the run cannot measure cross-host networking or host loss.</p>
+    </section>
+    <section class="panel" id="reproduce">
+      <h2 data-zh="复现实验">Reproduce this run</h2>
+      <p class="muted" id="source"></p>
+      <p data-zh="在空闲主机上使用干净的检出目录。探针自行启动本地进程并校验数据。负载固定，吞吐量受发压速率限制。">Use an idle host and a clean checkout. The probe starts its own local processes and verifies their data. A fixed offered load limits the throughput measured here.</p>
+      <div class="terminal">
+        <button class="copy-btn"><svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 9h11v12H9zM15 6V3H4v12h2"/></svg><span data-zh="复制">Copy</span></button>
+        <pre tabindex="0"><code id="command"></code></pre>
+      </div>
+      <span role="status" id="copy-note"></span>
+      <a class="text-link" id="source-code" href="https://github.com/hourwing/hourwing/tree/main/bench/product-path"><span data-zh="查看测试代码">View the source</span><svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 18 18 6M6 6h12v12"/></svg></a>
+    </section>
+  </div>
+  <section class="panel" id="visitor-panel" hidden>
+    <h2 data-zh="本地小样本验证">Local sample test</h2>
+    <p data-zh="在临时数据库写入 3 条序列，持续 5 秒，然后查询并重启回读。">Write three series for five seconds in a temporary database, then verify queries and restart readback.</p>
+    <button type="button" class="btn" id="visitor-start" data-zh="开始验证">Start sample test</button>
+    <p role="status" id="visitor-status"></p>
+    <a id="visitor-receipt" href="api/run">Status (JSON)</a>
+  </section>
+</main>
+<footer class="wrap site-footer"><span>Hourwing · Apache 2.0</span><a href="https://github.com/hourwing/hourwing">GitHub</a></footer>
+</body>
+</html>

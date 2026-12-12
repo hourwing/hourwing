@@ -23,6 +23,10 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 
 ## Benchmarks & Machine-Readable Evidence
 
+- **[Current release-profile test](evidence/2026-12-12-release-expansion.md)** · [Raw measurements](evidence/2026-12-12-release-expansion.json). Check the source revision, per-stage request latencies, five-second deadlines, verified history and RF=2 replica positions for the three-to-six-node run.
+
+### Earlier, revision-specific experiments
+
 - **[Memory targets with hot and historical traffic](evidence/2026-12-12-memory-tiers.md)** — Compare full indexes, cached postings and time-index scans, including a restart and raw sample audit.
 
 - **[Online expansion under mixed load](evidence/2026-12-12-online-scale.md)** — In-place joins, per-stage latencies, placement and raw sample reconciliation on one host.

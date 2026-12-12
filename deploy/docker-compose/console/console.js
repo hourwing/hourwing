@@ -3,114 +3,150 @@
 const $ = (id) => document.getElementById(id);
 
 const I18N = {
-  zh: {
-    page_title: "Hourwing Console — 集群拓扑与引擎自监控",
-    nav_home: "首页",
-    nav_bench: "压测报告",
-    nav_grafana: "真实数据 (Grafana)",
-    nav_console: "控制台",
-    kicker: "HOURWING NATIVE CONSOLE · ENGINE SELF-OBSERVABILITY",
-    title: "集群拓扑与引擎自监控控制台",
-    subtitle:
-      "直接读取 Hourwing 引擎原生 /api/v1/status/cluster 与独立自监控租户 hourwing-internal，无需依赖外部 Prometheus 即可实时巡检 Raft 共识、存算角色、主机硬件规格、百万级活跃序列分布与 RF=2 Tablet 水位。",
-    btn_refresh: "立即刷新",
-    auto_refresh: "每 10s 自动刷新",
-    updated_prefix: "更新时间：",
-    nodes_kicker: "TOPOLOGY & ROLES",
-    nodes_title: "节点与存算分离角色（Gateway / Storage）",
-    col_node: "节点",
-    col_role: "角色",
-    col_state: "状态",
-    col_leader: "Raft Leader",
-    col_tablets: "主 / 备 Tablet",
-    col_node_series: "主分片活跃序列",
-    col_rss: "常驻内存 (RSS)",
-    col_compact: "合并 / TTL 过期",
-    col_wal: "活跃 WAL / 已封存",
-    col_peer: "内部通信地址",
-    tablets_kicker: "PACIFICA RF=2 PLACEMENT",
-    tablets_title: "RF=2 Tablet 主备分布与强一致提交水位",
-    routes_kicker: "ROUTEKEY ISOLATION",
-    routes_title: "活跃 RouteKey 租户与自监控策略",
-    tsdb_kicker: "CLUSTER CARDINALITY BY ROUTEKEY",
-    tsdb_title: "全集群活跃序列分布（按 RouteKey 租户）",
-    col_metric: "租户 / 指标",
-    col_series: "活跃序列数",
-    promql_kicker: "BUILT-IN SELF-MONITORING QUERY",
-    promql_title: "自监控与多租户即时查询（PromQL）",
-    open_grafana_explore: "在 Grafana Explore 中做曲线与多维探索 →",
-    label_scope: "作用域",
-    btn_run: "执行查询",
-    col_series_labels: "序列标签",
-    col_value: "最新值",
-    col_ts: "时间戳",
-    cli_kicker: "OPERATOR CLI",
-    cli_title: "命令行巡检与外部无循环依赖采集",
-    cli1_t: "命令行查看集群状态（零依赖）",
-    cli2_t: "自监控指标与独立外部 Prometheus 采集",
-    kpi_cluster: "集群与存算架构",
-    kpi_series: "全集群活跃序列 (RF=2)",
-    kpi_raft: "Raft 共识状态",
-    kpi_nodes: "存储节点在线",
-    kpi_tablets: "RF=2 Tablet 租约",
-    kpi_rss: "集群内存 / 主机规格",
-    no_data: "暂无数据",
-    query_empty: "返回 0 条序列（请确认目标作用域已有数据）",
+  "zh": {
+    "page_title": "Hourwing Console — 集群拓扑与引擎自监控",
+    "nav_home": "首页",
+    "nav_bench": "压测报告",
+    "nav_grafana": "Grafana",
+    "nav_console": "控制台",
+    "kicker": "集群控制台",
+    "btn_refresh": "立即刷新",
+    "auto_refresh": "每 10 秒刷新",
+    "updated_prefix": "更新时间：",
+    "nodes_title": "节点",
+    "col_node": "节点",
+    "col_role": "角色",
+    "col_state": "状态",
+    "col_leader": "Raft Leader",
+    "col_tablets": "主 / 备 Tablet",
+    "col_node_series": "主分片活跃序列",
+    "col_rss": "常驻内存 (RSS)",
+    "col_compact": "合并 / TTL 过期",
+    "col_wal": "活跃 WAL / 已封存",
+    "col_peer": "内部通信地址",
+    "tablets_title": "分片与副本",
+    "routes_title": "选择查询租户",
+    "tsdb_title": "各租户序列数",
+    "col_metric": "租户 / 指标",
+    "col_series": "活跃序列数",
+    "promql_title": "即时查询",
+    "open_grafana_explore": "在 Grafana 中查询",
+    "label_scope": "作用域",
+    "btn_run": "执行查询",
+    "col_series_labels": "序列标签",
+    "col_value": "最新值",
+    "col_ts": "时间戳",
+    "cli_title": "命令行与采集配置",
+    "cli1_t": "命令行查看集群状态（零依赖）",
+    "cli2_t": "自监控指标与独立外部 Prometheus 采集",
+    "kpi_series": "活跃序列",
+    "kpi_nodes": "存储节点",
+    "kpi_tablets": "有效主租约",
+    "kpi_rss": "存储进程内存",
+    "no_data": "暂无数据",
+    "query_empty": "返回 0 条序列（请确认目标作用域已有数据）",
+    "overview": "概览",
+    "replicas": "副本",
+    "tenants": "租户",
+    "query": "查询",
+    "docs": "文档",
+    "load_title": "各节点活跃序列",
+    "memory_title": "各节点内存",
+    "show_ram": "查看内存",
+    "show_series": "查看序列",
+    "coverage_title": "副本健康度",
+    "synced": "已同步",
+    "inspect": "查看分片",
+    "alerts": "需关注",
+    "tablet_id": "分片 ID",
+    "previous": "上一页",
+    "next": "下一页",
+    "examples": "示例",
+    "help": "每个值为 1 的进程都在线。可以点选示例，或输入自己的查询后按回车。",
+    "unavailable": "不可用",
+    "no_lease": "无租约",
+    "lease_ok": "租约有效",
+    "incomplete": "未确认",
+    "Synced": "已同步",
+    "Down": "离线",
+    "Missing": "缺少副本",
+    "Interim": "临时副本",
+    "Backfilling": "回填中",
+    "Unknown": "未知",
+    "Catching up": "追赶中"
   },
-  en: {
-    page_title: "Hourwing Console — Native Cluster & Self-Observability",
-    nav_home: "Home",
-    nav_bench: "Benchmarks",
-    nav_grafana: "Live Data (Grafana)",
-    nav_console: "Console",
-    kicker: "HOURWING NATIVE CONSOLE · ENGINE SELF-OBSERVABILITY",
-    title: "Cluster Topology & Engine Self-Observability Console",
-    subtitle:
-      "Reads Hourwing's native /api/v1/status/cluster and isolated hourwing-internal self-monitoring scope directly — inspect Raft consensus, gateway/storage roles, host hardware specs, multi-million active series, and RF=2 tablet watermarks with zero external dependencies.",
-    btn_refresh: "Refresh",
-    auto_refresh: "Auto-refresh every 10s",
-    updated_prefix: "Updated: ",
-    nodes_kicker: "TOPOLOGY & ROLES",
-    nodes_title: "Nodes & Compute/Storage Separation (Gateway / Storage)",
-    col_node: "Node",
-    col_role: "Role",
-    col_state: "State",
-    col_leader: "Raft Leader",
-    col_tablets: "Primary / Backup",
-    col_node_series: "Active Series",
-    col_rss: "Resident RAM (RSS)",
-    col_compact: "Compactions / TTL Exp",
-    col_wal: "Active WAL / Closed",
-    col_peer: "Peer RPC Address",
-    tablets_kicker: "PACIFICA RF=2 PLACEMENT",
-    tablets_title: "RF=2 Tablet Placement & Committed Watermarks",
-    routes_kicker: "ROUTEKEY ISOLATION",
-    routes_title: "Active RouteKey Scopes & Self-Monitoring Policy",
-    tsdb_kicker: "CLUSTER CARDINALITY BY ROUTEKEY",
-    tsdb_title: "Live Cluster Active Series by RouteKey",
-    col_metric: "RouteKey / Metric",
-    col_series: "Active Series",
-    promql_kicker: "BUILT-IN SELF-MONITORING QUERY",
-    promql_title: "Instant Self-Monitoring & Multi-Tenant PromQL Runner",
-    open_grafana_explore: "Open Grafana Explore for full graphs & analysis →",
-    label_scope: "Scope",
-    btn_run: "Run Query",
-    col_series_labels: "Series Labels",
-    col_value: "Value",
-    col_ts: "Timestamp",
-    cli_kicker: "OPERATOR CLI",
-    cli_title: "Operator CLI & Zero-Circular-Dependency External Scrape",
-    cli1_t: "Inspect cluster status from CLI (zero deps)",
-    cli2_t: "Query built-in self-monitoring & external Prometheus scrape",
-    kpi_cluster: "Cluster & Separation",
-    kpi_series: "Live Active Series (RF=2)",
-    kpi_raft: "Raft Consensus",
-    kpi_nodes: "Storage Nodes Online",
-    kpi_tablets: "RF=2 Active Leases",
-    kpi_rss: "Cluster RSS / Host Spec",
-    no_data: "No data",
-    query_empty: "0 series returned (check scope or wait for next self-monitoring tick)",
-  },
+  "en": {
+    "page_title": "Hourwing Console — Native Cluster & Self-Observability",
+    "nav_home": "Home",
+    "nav_bench": "Benchmarks",
+    "nav_grafana": "Grafana",
+    "nav_console": "Console",
+    "kicker": "Cluster console",
+    "btn_refresh": "Refresh",
+    "auto_refresh": "Auto · 10s",
+    "updated_prefix": "Updated: ",
+    "nodes_title": "Nodes",
+    "col_node": "Node",
+    "col_role": "Role",
+    "col_state": "State",
+    "col_leader": "Raft Leader",
+    "col_tablets": "Primary / Backup",
+    "col_node_series": "Active Series",
+    "col_rss": "Resident RAM (RSS)",
+    "col_compact": "Compactions / TTL Exp",
+    "col_wal": "Active WAL / Closed",
+    "col_peer": "Peer RPC Address",
+    "tablets_title": "Replica placement",
+    "routes_title": "Query by tenant",
+    "tsdb_title": "Series by tenant",
+    "col_metric": "RouteKey / Metric",
+    "col_series": "Active Series",
+    "promql_title": "Instant query",
+    "open_grafana_explore": "Grafana Explore",
+    "label_scope": "Scope",
+    "btn_run": "Run Query",
+    "col_series_labels": "Series Labels",
+    "col_value": "Value",
+    "col_ts": "Timestamp",
+    "cli_title": "CLI and scrape configuration",
+    "cli1_t": "Inspect cluster status from CLI (zero deps)",
+    "cli2_t": "Query built-in self-monitoring & external Prometheus scrape",
+    "kpi_series": "Active series",
+    "kpi_nodes": "Storage nodes",
+    "kpi_tablets": "Valid leases",
+    "kpi_rss": "Storage RSS",
+    "no_data": "No data",
+    "query_empty": "0 series returned (check scope or wait for next self-monitoring tick)",
+    "overview": "Overview",
+    "replicas": "Replicas",
+    "tenants": "Tenants",
+    "query": "PromQL",
+    "docs": "Docs",
+    "load_title": "Active series by node",
+    "memory_title": "Memory by node",
+    "show_ram": "Show memory",
+    "show_series": "Show series",
+    "coverage_title": "Replica health",
+    "synced": "in sync",
+    "inspect": "Inspect",
+    "alerts": "need attention",
+    "tablet_id": "Tablet ID",
+    "previous": "Previous",
+    "next": "Next",
+    "examples": "Examples",
+    "help": "Each process reporting 1 is up. Choose a sample or press Enter to run your own query.",
+    "unavailable": "Unavailable",
+    "no_lease": "No lease",
+    "lease_ok": "Lease OK",
+    "incomplete": "Unverified",
+    "Synced": "Synced",
+    "Down": "Down",
+    "Missing": "Missing",
+    "Interim": "Interim",
+    "Backfilling": "Backfilling",
+    "Unknown": "Unknown",
+    "Catching up": "Catching up"
+  }
 };
 
 let activeLang = "zh";
@@ -125,19 +161,22 @@ function el(tag, className, text) {
   return node;
 }
 
+const LANG_STORAGE_KEY = "hourwing_lang_pref";
+
 function detectLang() {
   try {
+    localStorage.removeItem("hourwing_lang");
     const param = new URLSearchParams(window.location.search).get("lang");
     if (param === "en" || param === "zh") return param;
-    const saved = localStorage.getItem("hourwing_lang");
+    const saved = localStorage.getItem(LANG_STORAGE_KEY);
     if (saved === "en" || saved === "zh") return saved;
   } catch {
     // ignore
   }
-  return "en";
+  return navigator.language.startsWith("zh") ? "zh" : "en";
 }
 
-function applyLang(lang) {
+function applyLang(lang, persist = false) {
   activeLang = lang === "en" ? "en" : "zh";
   const dict = I18N[activeLang];
   document.documentElement.lang = activeLang === "en" ? "en" : "zh-CN";
@@ -148,13 +187,21 @@ function applyLang(lang) {
   });
   const btn = $("console-lang-toggle");
   if (btn) btn.textContent = activeLang === "en" ? "中文" : "EN";
-  try {
-    localStorage.setItem("hourwing_lang", activeLang);
-  } catch {
-    // ignore
+  if (persist) {
+    try {
+      localStorage.setItem(LANG_STORAGE_KEY, activeLang);
+      const url = new URL(location.href);
+      if (url.searchParams.has("lang")) {
+        url.searchParams.set("lang", activeLang);
+        history.replaceState(null, "", url);
+      }
+    } catch {
+      // ignore
+    }
   }
   if (lastClusterData) renderCluster(lastClusterData);
   if (lastTsdbData) renderTsdb(lastTsdbData);
+  updateRefreshState();
 }
 
 function fmtBytes(bytes) {
@@ -229,6 +276,127 @@ function repairSummary(node) {
   return parts.join(" · ");
 }
 
+let selectedPage = 0;
+let showMemory = false;
+let loading = false;
+let lastRefreshError = "";
+let lastUpdated;
+let queryId = 0;
+const pageSize = 24;
+
+function isPairSynced(tablet) {
+  return tablet.primary_healthy === true && tablet.primary_lease_valid === true &&
+    tablet.primary_caught_up === true && tablet.primary_node != null &&
+    tablet.primary_node !== tablet.secondary_node && secondaryState(tablet) === "Synced";
+}
+
+function selectTablets(tablets, filter, alertsOnly, requestedPage) {
+  const visible = tablets.filter(tablet => (!alertsOnly || !isPairSynced(tablet)) &&
+    (!filter || String(tablet.tablet_id) === filter));
+  const last = Math.max(Math.ceil(visible.length / pageSize) - 1, 0);
+  const current = Math.max(0, Math.min(requestedPage, last));
+  return {total: visible.length, last, current, items: visible.slice(current * pageSize, (current + 1) * pageSize)};
+}
+
+function renderOverview(nodes, tablets) {
+  const dict = I18N[activeLang];
+  const errors = tablets.filter(tablet => !isPairSynced(tablet));
+  const ready = tablets.length - errors.length;
+  $("coverage-tally").replaceChildren(el("strong", "", fmtInt(ready)), " / " + fmtInt(tablets.length) + " " + dict.synced);
+  $("alerts").hidden = !errors.length;
+  $("alerts").textContent = fmtInt(errors.length);
+  const map = $("coverage-map");
+  map.replaceChildren();
+  const groupSize = Math.max(1, Math.ceil(tablets.length / 64));
+  for (let offset = 0; offset < tablets.length; offset += groupSize) {
+    const group = tablets.slice(offset, offset + groupSize);
+    const firstIssue = group.find(tablet => !isPairSynced(tablet));
+    const label = groupSize === 1 ? "#" + group[0].tablet_id :
+      "#" + group[0].tablet_id + " – #" + group[group.length - 1].tablet_id;
+    const block = el("button", firstIssue ? "issue" : "ok");
+    block.type = "button";
+    block.title = label + " · " + (firstIssue ? dict.alerts : dict.synced);
+    block.setAttribute("aria-label", block.title);
+    block.addEventListener("click", () => {
+      $("tablet-filter").value = (firstIssue || group[0]).tablet_id;
+      $("needs-attention").checked = false;
+      location.hash = "replicas";
+    });
+    map.append(block);
+  }
+  $("coverage-legend").replaceChildren(
+    el("span", "ok-key", fmtInt(ready) + " " + dict.synced),
+    el("span", "warn-key", fmtInt(errors.length) + " " + dict.alerts)
+  );
+  const field = showMemory ? "rss_bytes" : "active_series";
+  const max = Math.max(1, ...nodes.map(node => Number(node[field]) || 0));
+  const chart = $("load-chart");
+  chart.replaceChildren();
+  $("plot-type").textContent = showMemory ? dict.show_series : dict.show_ram;
+  $("load-title").textContent = showMemory ? dict.memory_title : dict.load_title;
+  for (const node of nodes) {
+    const name = "node-" + node.node_id;
+    const row = el("div", "plot-row");
+    const bar = el("meter");
+    bar.setAttribute("aria-label", name + " " + $("load-title").textContent);
+    bar.max = max;
+    bar.value = node.reachable ? (node[field] || 0) : 0;
+    const value = !node.reachable || node[field] == null || (showMemory && !node[field]) ? "—" :
+      showMemory ? fmtBytes(node[field]) : fmtInt(node[field]);
+    row.append(el("span", "", name), bar, el("strong", "", value));
+    chart.append(row);
+  }
+}
+
+function setQueryScope(value) {
+  const select = $("query-scope");
+  if (!Array.from(select.options).some(option => option.value === value)) select.add(new Option(value, value));
+  select.value = value;
+}
+
+function showView() {
+  const view = ["query", "replicas", "tenants"].includes(location.hash.slice(1)) ? location.hash.slice(1) : "overview";
+  document.querySelectorAll("[data-view]").forEach(block => { block.hidden = block.dataset.view !== view; });
+  document.querySelectorAll(".views a").forEach(link => {
+    if (link.hash === "#" + view) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  });
+  if (view === "query" && queryId === 0) runPromql();
+  if (view === "replicas" && lastClusterData) renderTablets(lastClusterData.tablets || []);
+}
+
+function renderTablets(tablets) {
+  const dict = I18N[activeLang];
+  const selected = selectTablets(tablets, $("tablet-filter").value.trim(), $("needs-attention").checked, selectedPage);
+  selectedPage = selected.current;
+  $("previous").disabled = selectedPage === 0;
+  $("next").disabled = selectedPage === selected.last;
+  $("page-count").textContent = selected.total ?
+    (selectedPage * pageSize + 1) + "–" + (selectedPage * pageSize + selected.items.length) + " / " + selected.total : dict.no_data;
+  const grid = $("tablets-grid");
+  grid.replaceChildren();
+  for (const tablet of selected.items) {
+    const card = el("article", "tablet-card" + (isPairSynced(tablet) ? "" : " warn"));
+    const head = el("div", "tablet-head");
+    head.append(el("strong", "", "Tablet #" + tablet.tablet_id),
+      el("span", "", tablet.slot_start + "–" + tablet.slot_end + " · e" + tablet.epoch));
+    card.append(head);
+    const primary = tablet.primary_healthy !== true ? dict.unavailable :
+      !tablet.primary_lease_valid ? dict.no_lease : !tablet.primary_caught_up ? dict.incomplete : dict.lease_ok;
+    const state = secondaryState(tablet);
+    for (const [role, id, detail, seq] of [
+      ["PRI", tablet.primary_node, primary, tablet.primary_committed_seq],
+      ["SEC", tablet.secondary_node, dict[state] || state, tablet.secondary_committed_seq]
+    ]) {
+      const row = el("div", "replica-row");
+      row.append(el("span", "replica-tag", role), el("span", "", id == null ? "—" : "node-" + id),
+        el("span", "replica-detail", detail + " · " + (seq == null ? "—" : fmtInt(seq))));
+      card.append(row);
+    }
+    grid.append(card);
+  }
+}
+
 function renderCluster(data) {
   const dict = I18N[activeLang];
   const selfInfo = data.self || {};
@@ -241,10 +409,17 @@ function renderCluster(data) {
   const healthyNodes = nodes.filter((n) => n.healthy).length;
   const leasesOk = tablets.filter((t) => t.primary_lease_valid).length;
   const allHealthy = Boolean(selfInfo.healthy) && healthyNodes === nodes.length && nodes.length > 0 &&
-    tablets.length > 0 && tablets.every((tablet) => tablet.primary_caught_up === true &&
-      tablet.primary_healthy && tablet.primary_lease_valid && secondaryState(tablet) === "Synced");
+    tablets.length > 0 && tablets.every(isPairSynced);
   const totalActiveSeries = Number(summary.total_active_series || 0);
+  const activeKnown = nodes.length > 0 && nodes.every(node => node.reachable) && summary.total_active_series != null;
   const clusterName = data.cluster || "hourwing";
+  $("console-title").textContent = clusterName;
+  renderOverview(nodes, tablets);
+  const moving = $("moving");
+  moving.hidden = !raft.expansion;
+  if (raft.expansion) {
+    moving.textContent = (activeLang === "en" ? "Online expansion · Adding node " : "正在在线扩容 · 加入节点 ") + raft.expansion.node;
+  }
   const isGateway = selfInfo.role === "gateway";
   const storageHost = summary.storage_host || nodes[0]?.host || (!isGateway ? selfInfo.host : null);
   const gatewayHost = summary.gateway_host || (isGateway ? selfInfo.host : null);
@@ -268,53 +443,39 @@ function renderCluster(data) {
 
   const pill = $("health-pill");
   if (pill) {
-    pill.textContent = allHealthy ? "HEALTHY" : "DEGRADED";
+    pill.textContent = activeLang === "en" ? (allHealthy ? "Healthy" : "Degraded") : (allHealthy ? "健康" : "异常");
     pill.className = "status-pill " + (allHealthy ? "pill-ok" : "pill-warn");
   }
 
-  let totalRss = Number.isFinite(selfInfo.rss_bytes) && selfInfo.role === "gateway" ? selfInfo.rss_bytes : 0;
-  let storageRss = 0;
-  for (const n of nodes) {
-    if (Number.isFinite(n.rss_bytes)) {
-      totalRss += n.rss_bytes;
-      storageRss += n.rss_bytes;
-    }
-  }
-  const bytesPerSeries = totalActiveSeries > 0 && storageRss > 0
-    ? `${(storageRss / totalActiveSeries / 1024).toFixed(2)} KiB/series (RF=2)`
-    : `gateway=${fmtBytes(selfInfo.rss_bytes)}`;
+  const rssKnown = nodes.filter(node => node.reachable && Number(node.rss_bytes) > 0);
+  const storageRss = rssKnown.reduce((sum, node) => sum + node.rss_bytes, 0);
+  const completeRss = rssKnown.length === nodes.length && storageRss > 0;
+  const en = activeLang === "en";
+  const rssDetail = completeRss && totalActiveSeries > 0
+    ? (storageRss / totalActiveSeries / 1024).toFixed(2) + (en ? " KiB per series" : " KiB / 序列")
+    : (en ? "Processes reporting RSS · " : "上报内存的进程 · ") + rssKnown.length + " / " + nodes.length;
 
   const kpiGrid = $("kpi-grid");
   kpiGrid.replaceChildren();
   const kpis = [
     {
       label: dict.kpi_series,
-      val: totalActiveSeries > 0 ? fmtInt(totalActiveSeries) : "—",
-      sub: totalActiveSeries > 0
+      val: activeKnown ? fmtInt(totalActiveSeries) : "—",
+      sub: !activeKnown ? (en ? "Incomplete data" : "节点数据不完整") : totalActiveSeries > 0
         ? (activeLang === "en"
-            ? `RF=2 target: ${fmtInt(totalActiveSeries * 2)} copies · ${bytesPerSeries}`
-            : `双副本目标 ${fmtInt(totalActiveSeries * 2)} 份 · ${bytesPerSeries}`)
+            ? `RF=2 target: ${fmtInt(totalActiveSeries * 2)} copies`
+            : `双副本目标 ${fmtInt(totalActiveSeries * 2)} 份`)
         : (activeLang === "en" ? "Warming up series..." : "等待序列加载..."),
     },
     {
       label: dict.kpi_rss,
-      val: storageRss > 0 ? fmtBytes(storageRss) : (totalRss > 0 ? fmtBytes(totalRss) : "—"),
-      sub: fmtHostSpec(storageHost),
-    },
-    {
-      label: dict.kpi_cluster,
-      val: clusterName,
-      sub: `role=${selfInfo.role || "all"} · ${data.allocator || "system"} · up ${fmtInt(selfInfo.uptime_seconds || 0)}s`,
-    },
-    {
-      label: dict.kpi_raft,
-      val: raft.leader ? `Leader: node-${raft.leader}` : "No Leader",
-      sub: `term=${raft.term ?? "—"} · catalog v${raft.catalog_version ?? 0}`,
+      val: completeRss ? fmtBytes(storageRss) : "—",
+      sub: rssDetail,
     },
     {
       label: dict.kpi_nodes,
-      val: `${healthyNodes} / ${nodes.length} UP`,
-      sub: selfInfo.role === "gateway" ? "+ stateless gateway (--role=gateway)" : `mode=${data.mode || "product"}`,
+      val: `${healthyNodes} / ${nodes.length}`,
+      sub: selfInfo.role === "gateway" ? "+ gateway" : `mode=${data.mode || "product"}`,
     },
     {
       label: dict.kpi_tablets,
@@ -334,6 +495,7 @@ function renderCluster(data) {
     el("span", "chip", `Leader: node-${raft.leader ?? "—"}`),
     el("span", "chip", `Term: ${raft.term ?? "—"}`),
     el("span", "chip", `Voters: [${(raft.members || []).join(", ")}]`),
+    el("span", "chip", "Version " + (raft.cluster_version ?? "—")),
   );
 
   // Nodes table (show gateway entry first if running separated gateway!)
@@ -371,7 +533,7 @@ function renderCluster(data) {
     if (n.is_raft_leader) {
       tdLeader.append(el("span", "leader-star", "★ Leader"));
     } else {
-      tdLeader.textContent = "Follower";
+      tdLeader.textContent = (raft.learners || []).includes(n.node_id) ? "Learner" : "Follower";
     }
     const maint = n.maintenance || {};
     const compactText = maint.compactions !== undefined ? `${fmtInt(maint.compactions)} / ${fmtInt(maint.expired_parts || 0)}` : "—";
@@ -406,36 +568,17 @@ function renderCluster(data) {
     if (progress) tSummary.append(el("span", "chip", progress));
   }
 
-  const tGrid = $("tablets-grid");
-  tGrid.replaceChildren();
-  for (const t of tablets) {
-    const card = el("article", "tablet-card");
-    const head = el("div", "tablet-head");
-    head.append(
-      el("span", "tablet-id", `Tablet #${t.tablet_id}`),
-      el("span", "tablet-slots", `slots ${t.slot_start}..${t.slot_end} · e${t.epoch}`),
-    );
-    const priRow = el("div", "replica-row");
-    const priLeft = el("span");
-    priLeft.append(el("span", "replica-tag tag-pri", "PRI"), document.createTextNode(` node-${t.primary_node}`));
-    priRow.append(
-      priLeft,
-      el("span", "", `${t.primary_lease_valid ? "Lease OK" : "No Lease"}${t.primary_caught_up === false ? " · Backfilling" : ""} · seq=${fmtInt(t.primary_committed_seq || 0)}`),
-    );
-
-    const secRow = el("div", "replica-row");
-    if (t.secondary_node !== null && t.secondary_node !== undefined) {
-      const secLeft = el("span");
-      secLeft.append(el("span", "replica-tag tag-sec", "SEC"), document.createTextNode(` node-${t.secondary_node}`));
-      secRow.append(
-        secLeft,
-        el("span", "", `${secondaryState(t)} · seq=${fmtInt(t.secondary_committed_seq || 0)}`),
-      );
-    } else {
-      secRow.append(el("span", "replica-tag tag-sec", "SEC"), el("span", "", "Missing"));
-    }
-    card.append(head, priRow, secRow);
-    tGrid.append(card);
+  if (location.hash === "#replicas") renderTablets(tablets);
+  const selectedScope = $("query-scope").value;
+  const scopes = new Set(["hourwing-internal", "default", ...routes.map(route => route.route_key)]);
+  const selector = $("query-scope");
+  if (Array.from(selector.options, option => option.value).join("\n") !== Array.from(scopes).join("\n")) {
+    selector.replaceChildren(...Array.from(scopes, scope => new Option(scope, scope)));
+    setQueryScope(selectedScope);
+  }
+  for (const button of document.querySelectorAll(".preset-chip")) {
+    button.hidden = !scopes.has(button.dataset.scope) ||
+      (button.dataset.scope === "default" && !routes.some(route => route.route_key === "default"));
   }
 
   // RouteKeys & self-monitoring policy
@@ -447,16 +590,14 @@ function renderCluster(data) {
     btn.append(document.createTextNode(key + " "), el("span", "route-scope", `scope=${sid}`));
     btn.addEventListener("click", () => {
       setQueryScope(key);
-      if (isInternal) {
-        $("query-input").value = "hourwing_self_up";
-      } else if (key === "default") {
-        $("query-input").value = 'hourwing_demo_signal{instance="s0000"}';
-      }
+      const example = Array.from(document.querySelectorAll(".preset-chip")).find(item => item.dataset.scope === key);
+      $("query-input").value = example?.dataset.expr || "up";
+      location.hash = "query";
       runPromql();
     });
     return btn;
   };
-  rList.append(makeRouteBtn("default", 0, false));
+  if (!routes.some(route => route.route_key === "default")) rList.append(makeRouteBtn("default", 0, false));
   for (const r of routes) {
     rList.append(makeRouteBtn(r.route_key, r.scope_id, r.route_key === "hourwing-internal"));
   }
@@ -475,9 +616,8 @@ function renderCluster(data) {
     ? `Retention TTL: ${fmtDurationMs(selfInfo.retention_period_ms ?? nodes[0]?.retention_period_ms)} · External Prometheus scrapes /metrics independently (zero circular dependency).`
     : `Retention TTL 保留期：${fmtDurationMs(selfInfo.retention_period_ms ?? nodes[0]?.retention_period_ms)} · 外部独立 Prometheus 从旁路抓取 /metrics，彻底消除循环依赖。`;
   pBox.append(el("div", "", smText), el("div", "", retText));
-  // Render per-RouteKey active series breakdown right in the Cardinality panel (O(1) works at 4M+ series!)
   const byRoute = Array.isArray(summary.active_series_by_route) ? summary.active_series_by_route : [];
-  if (byRoute.length > 0) {
+  if (Array.isArray(summary.active_series_by_route)) {
     renderCardinalityByRoute(totalActiveSeries, byRoute);
   }
 }
@@ -487,7 +627,7 @@ function renderCardinalityByRoute(totalActive, byRoute) {
   stats.replaceChildren();
   const pairs = [
     [activeLang === "en" ? "Total Active Series" : "全集群活跃序列", fmtInt(totalActive)],
-    [activeLang === "en" ? "RF=2 Replica Series" : "RF=2 物理副本序列", fmtInt(totalActive * 2)],
+    [activeLang === "en" ? "Target copies (RF=2)" : "目标副本数 (RF=2)", fmtInt(totalActive * 2)],
     [activeLang === "en" ? "Active RouteKeys" : "活跃租户数", fmtInt(byRoute.length)],
   ];
   for (const [label, val] of pairs) {
@@ -497,7 +637,7 @@ function renderCardinalityByRoute(totalActive, byRoute) {
   }
   const tbody = $("tsdb-top-tbody");
   tbody.replaceChildren();
-  for (const row of byRoute.slice(0, 8)) {
+  for (const row of byRoute) {
     const tr = el("tr");
     tr.append(el("td", "wrap-cell", `${row.route_key} (scope=${row.scope_id})`), el("td", "num", fmtInt(row.active_series)));
     tbody.append(tr);
@@ -505,7 +645,7 @@ function renderCardinalityByRoute(totalActive, byRoute) {
 }
 
 function renderTsdb(data) {
-  if (lastClusterData?.summary?.active_series_by_route?.length > 0) {
+  if (Array.isArray(lastClusterData?.summary?.active_series_by_route)) {
     return;
   }
   const head = data.headStats || {};
@@ -539,8 +679,24 @@ function renderTsdb(data) {
   }
 }
 
-async function fetchStatus() {
+function updateRefreshState() {
+  const en = activeLang === "en";
   const errEl = $("console-error");
+  errEl.hidden = !lastRefreshError;
+  if (lastRefreshError) {
+    errEl.textContent = (en ? "Could not refresh cluster status. " : "无法刷新集群状态。") + lastRefreshError;
+    const pill = $("health-pill");
+    pill.textContent = lastClusterData ? (en ? "Stale" : "数据已过期") : (en ? "Error" : "获取失败");
+    pill.className = "status-pill " + (lastClusterData ? "pill-warn" : "pill-err");
+  }
+  if (lastUpdated) $("last-updated").textContent = I18N[activeLang].updated_prefix +
+    lastUpdated.toLocaleTimeString(en ? "en-US" : "zh-CN", {hour12: false});
+}
+
+async function fetchStatus() {
+  if (loading) return;
+  loading = true;
+  $("refresh-btn").disabled = true;
   try {
     const cResp = await fetch("/api/v1/status/cluster", { cache: "no-store", signal: AbortSignal.timeout(12000) });
     if (!cResp.ok) throw new Error(`HTTP ${cResp.status} from /api/v1/status/cluster`);
@@ -549,8 +705,7 @@ async function fetchStatus() {
     lastClusterData = cJson.data;
     renderCluster(lastClusterData);
 
-    // Only fall back to legacy /api/v1/status/tsdb when the engine does not expose O(1) active_series_by_route.
-    if (!(lastClusterData.summary?.active_series_by_route?.length > 0)) {
+    if (!Array.isArray(lastClusterData.summary?.active_series_by_route)) {
       try {
         const tResp = await fetch("/api/v1/status/tsdb?limit=6", { cache: "no-store", signal: AbortSignal.timeout(8000) });
         if (tResp.ok) {
@@ -561,20 +716,17 @@ async function fetchStatus() {
           }
         }
       } catch (_) {
-        // Optional legacy fallback; ignore when O(1) cluster status already succeeded.
+        // The cluster view remains available if the optional metric table fails.
       }
     }
-    errEl.hidden = true;
-    const nowStr = new Date().toLocaleTimeString(activeLang === "en" ? "en-US" : "zh-CN", { hour12: false });
-    $("last-updated").textContent = I18N[activeLang].updated_prefix + nowStr;
+    lastRefreshError = "";
+    lastUpdated = new Date();
   } catch (err) {
-    errEl.hidden = false;
-    errEl.textContent = (activeLang === "en" ? "Failed to load cluster status: " : "获取集群状态失败：") + err.message;
-    const pill = $("health-pill");
-    if (pill) {
-      pill.textContent = lastClusterData ? "STALE" : "ERROR";
-      pill.className = "status-pill " + (lastClusterData ? "pill-warn" : "pill-err");
-    }
+    lastRefreshError = err.message;
+  } finally {
+    loading = false;
+    $("refresh-btn").disabled = false;
+    updateRefreshState();
   }
 }
 
@@ -584,7 +736,7 @@ function formatMetricLabels(metricObj) {
   const rest = Object.entries(metricObj)
     .filter(([k]) => k !== "__name__")
     .sort(([a], [b]) => a.localeCompare(b))
-    .map(([k, v]) => `${k}="${v}"`);
+    .map(([k, v]) => `${k}=${JSON.stringify(v)}`);
   return rest.length > 0 ? `${name}{${rest.join(", ")}}` : (name || "{}");
 }
 
@@ -594,7 +746,13 @@ async function runPromql() {
   const errEl = $("query-error");
   const metaEl = $("query-meta");
   const tbody = $("query-tbody");
+  const request = ++queryId;
+  $("query-help").hidden = expr !== "hourwing_self_up" || scope !== "hourwing-internal";
+  errEl.hidden = true;
+  tbody.replaceChildren();
+  metaEl.textContent = "";
   if (!expr) return;
+  metaEl.textContent = activeLang === "en" ? "Running…" : "正在查询…";
 
   const base = scope === "default" ? "/api/v1/query" : `/r/${encodeURIComponent(scope)}/api/v1/query`;
   const url = `${base}?query=${encodeURIComponent(expr)}`;
@@ -606,15 +764,18 @@ async function runPromql() {
         : `此入口未提供 ${scope} 的查询路由。`);
     }
     const payload = await resp.json();
+    if (request !== queryId) return;
     const dt = (performance.now() - t0).toFixed(1);
     if (!resp.ok || payload.status !== "success") {
       throw new Error(payload.error || `HTTP ${resp.status}`);
     }
     errEl.hidden = true;
-    const result = payload.data?.result || [];
     const rType = payload.data?.resultType || "vector";
-    metaEl.textContent = `scope=${scope} · type=${rType} · ${result.length} series · ${dt} ms`;
-
+    const result = queryRows(payload.data);
+    const count = result.length.toLocaleString("en-US");
+    const limit = result.length > 50 ? (activeLang === "en" ? " · first 50 shown" : " · 仅展示前 50 条") : "";
+    const rows = activeLang === "en" ? count + " results" : count + " 条结果";
+    metaEl.textContent = [scope, rType, rows, dt + " ms"].join(" · ") + limit;
     tbody.replaceChildren();
     if (result.length === 0) {
       const tr = el("tr");
@@ -640,6 +801,7 @@ async function runPromql() {
       tbody.append(tr);
     }
   } catch (err) {
+    if (request !== queryId) return;
     errEl.hidden = false;
     errEl.textContent = (activeLang === "en" ? "Query error: " : "查询失败：") + err.message;
     metaEl.textContent = "";
@@ -657,79 +819,44 @@ function resetAutoRefresh() {
   }
 }
 
-function setQueryScope(scopeVal) {
-  const input = $("query-scope");
-  const textEl = $("query-scope-text");
-  const menu = $("query-scope-menu");
-  if (!input || !menu) return;
-  let matched = null;
-  for (const opt of menu.querySelectorAll(".hw-select-option")) {
-    const isMatch = opt.dataset.value === scopeVal;
-    opt.setAttribute("aria-selected", isMatch ? "true" : "false");
-    if (isMatch) matched = opt;
-  }
-  if (!matched) {
-    const opt = el("button", "hw-select-option", scopeVal);
-    opt.type = "button";
-    opt.setAttribute("role", "option");
-    opt.dataset.value = scopeVal;
-    opt.setAttribute("aria-selected", "true");
-    opt.addEventListener("click", () => {
-      setQueryScope(scopeVal);
-      closeScopeMenu();
-    });
-    menu.append(opt);
-    matched = opt;
-  }
-  input.value = scopeVal;
-  if (textEl) textEl.textContent = matched.textContent;
-}
-
-function closeScopeMenu() {
-  const btn = $("query-scope-btn");
-  const menu = $("query-scope-menu");
-  if (menu) menu.hidden = true;
-  if (btn) btn.setAttribute("aria-expanded", "false");
-}
-
-function initScopeDropdown() {
-  const wrap = $("query-scope-wrap");
-  const btn = $("query-scope-btn");
-  const menu = $("query-scope-menu");
-  if (!wrap || !btn || !menu) return;
-  btn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    const opening = menu.hidden;
-    menu.hidden = !opening;
-    btn.setAttribute("aria-expanded", opening ? "true" : "false");
-  });
-  for (const opt of menu.querySelectorAll(".hw-select-option")) {
-    opt.addEventListener("click", () => {
-      setQueryScope(opt.dataset.value || "hourwing-internal");
-      closeScopeMenu();
-    });
-  }
-  document.addEventListener("click", (e) => {
-    if (!wrap.contains(e.target)) closeScopeMenu();
-  });
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") closeScopeMenu();
-  });
+function queryRows(data) {
+  if (!Array.isArray(data?.result)) throw new Error("Invalid query response");
+  if (["scalar", "string"].includes(data.resultType)) return [{metric: {}, value: data.result}];
+  return data.result;
 }
 
 document.addEventListener("DOMContentLoaded", () => {
   applyLang(detectLang());
-  initScopeDropdown();
+  window.addEventListener("hashchange", showView);
+  showView();
   fetchStatus();
-  runPromql();
   resetAutoRefresh();
+  $("plot-type").addEventListener("click", () => {
+    showMemory = !showMemory;
+    if (lastClusterData) renderOverview(lastClusterData.nodes || [], lastClusterData.tablets || []);
+  });
+  for (const id of ["tablet-filter", "needs-attention", "previous", "next"]) {
+    $(id).addEventListener(id === "tablet-filter" ? "input" : "click", () => {
+      selectedPage = id === "previous" ? selectedPage - 1 : id === "next" ? selectedPage + 1 : 0;
+      renderTablets(lastClusterData?.tablets || []);
+    });
+  }
+  function clearQuery() {
+    ++queryId;
+    $("query-tbody").replaceChildren();
+    $("query-error").hidden = true;
+    $("query-help").hidden = true;
+    $("query-meta").textContent = "";
+  }
+  $("query-input").addEventListener("input", clearQuery);
+  $("query-scope").addEventListener("change", clearQuery);
 
   $("console-lang-toggle")?.addEventListener("click", () => {
-    applyLang(activeLang === "en" ? "zh" : "en");
+    applyLang(activeLang === "en" ? "zh" : "en", true);
   });
   $("refresh-btn")?.addEventListener("click", () => {
     fetchStatus();
-    runPromql();
+    if (location.hash === "#query") runPromql();
   });
   $("auto-refresh")?.addEventListener("change", resetAutoRefresh);
   $("promql-form")?.addEventListener("submit", (e) => {

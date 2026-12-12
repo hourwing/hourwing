@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Hourwing · Distributed time series database</title>
+  <meta name="description" content="An open source time series database for Prometheus. Run a three-node cluster locally and see how Hourwing confirms writes on two replicas.">
+  <link rel="icon" href="/brand/favicon.svg" type="image/svg+xml">
+  <link rel="icon" href="/favicon.ico" sizes="32x32">
+  <link rel="apple-touch-icon" href="/brand/apple-touch-icon.png">
+  <meta name="theme-color" content="#f8faf6">
+  <meta property="og:title" content="Hourwing · Distributed time series database">
+  <meta property="og:description" content="An open source time series database for Prometheus. Run a three-node cluster locally and see how Hourwing confirms writes on two replicas.">
+  <meta property="og:image" content="/brand/hourwing-og.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="stylesheet" href="/portal.css">
+  <script defer src="/portal.js"></script>
+</head>
+<body>
+<header class="site-header">
+  <div class="header-inner">
+    <a class="brand" href="/" aria-label="Hourwing"><img class="brand-mark" src="/brand/hourwing-mark.svg" width="36" height="36" alt="">Hourwing</a>
+    <nav class="site-nav" aria-label="Navigation">
+      <a href="/" data-zh="首页" class="nav-active" aria-current="page">Home</a>
+      <a href="/bench/" data-zh="压测报告">Benchmarks</a>
+      <a href="/console/" data-zh="控制台">Console</a>
+      <a href="/grafana/" data-zh="Grafana">Grafana</a>
+    </nav>
+    <div class="tools">
+      <button id="lang-toggle" type="button" class="lang-btn" aria-label="Switch language">中文</button>
+      <a class="repo" href="https://github.com/hourwing/hourwing" target="_blank" rel="noopener noreferrer" aria-label="GitHub"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 22v-4c-4 .9-4-2-6-2m12 6v-3.87a3.4 3.4 0 0 0-1-2.63c3.28-.36 6.72-1.61 6.72-7.23A5.65 5.65 0 0 0 19.22 4.4 5.23 5.23 0 0 0 19.08 1S17.9.64 15 2.48a13.38 13.38 0 0 0-6 0C6.1.64 4.92 1 4.92 1a5.23 5.23 0 0 0-.14 3.4 5.65 5.65 0 0 0-1.5 3.87c0 5.62 3.44 6.87 6.72 7.23A3.4 3.4 0 0 0 9 18.13"/></svg><span>GitHub</span></a>
+    </div>
+  </div>
+</header>
+<main>
+  <section class="wrap hero" aria-labelledby="hero-title">
+    <div class="intro">
+      <div class="eyebrow"><svg class="icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 13h4l3-9 5 16 3-9 2 2h3"/></svg><span data-zh="开源分布式时序数据库">Open source time series database</span></div>
+      <h1 id="hero-title"><span data-zh="一次写入，">One write.</span><br><em data-zh="两份落盘。">Two replicas.</em></h1>
+      <p data-zh="Hourwing 用 Rust 构建，接收 Prometheus 指标，支持 PromQL 查询。主备副本都把写入日志同步到磁盘后，才会确认写入。">A distributed database for Prometheus, built in Rust. Hourwing confirms each write only after both replicas sync their logs to disk.</p>
+      <div class="actions">
+        <a class="button primary" href="#quickstart"><span data-zh="开始使用">Get started</span><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a>
+        <a class="button" href="/console/#query"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 5 7 7-7 7m9-1h7"/></svg><span data-zh="试用 PromQL">Try PromQL</span></a>
+      </div>
+      <div class="footnote"><a href="https://github.com/hourwing/hourwing/blob/main/LICENSE">Apache 2.0</a><span data-zh="开发预览版">Developer preview</span></div>
+    </div>
+    <figure id="architecture" aria-labelledby="demo-title">
+        <svg class="machine" viewBox="0 0 600 402" fill="none" aria-hidden="true">
+          <defs>
+            <pattern id="mesh" width="56" height="32" patternUnits="userSpaceOnUse">
+              <path d="M0 0 56 32M56 0 0 32" stroke="#aac6b8" stroke-width=".75"/>
+              <circle cx="28" cy="16" r="1.45" fill="#92b8a5"/>
+            </pattern>
+            <radialGradient id="falloff"><stop offset=".2" stop-color="white"/><stop offset="1" stop-color="white" stop-opacity="0"/></radialGradient>
+            <mask id="edge"><ellipse cx="300" cy="202" rx="310" ry="212" fill="url(#falloff)"/></mask>
+            <linearGradient id="top" x2="1" y2="1"><stop stop-color="#e3fff2"/><stop offset=".52" stop-color="#94efc3"/><stop offset="1" stop-color="#2ecb91"/></linearGradient>
+            <linearGradient id="face"><stop stop-color="#135245"/><stop offset=".93" stop-color="#062f27"/><stop offset="1" stop-color="#176650"/></linearGradient>
+            <linearGradient id="side"><stop stop-color="#0a493b"/><stop offset="1" stop-color="#188264"/></linearGradient>
+            <linearGradient id="glass"><stop stop-color="#62ebae"/><stop offset=".48" stop-color="#2dbc81"/><stop offset=".54" stop-color="#71dfae"/><stop offset="1" stop-color="#b2f7d8"/></linearGradient>
+            <filter id="shade" x="-55%" y="-80%" width="210%" height="260%"><feGaussianBlur stdDeviation="11"/></filter>
+            <g id="chassis">
+              <path d="M-110 0 0 60 110 0 0-60Z" fill="#c4e3d5" stroke="#126651" stroke-linejoin="round" stroke-width="2"/>
+              <path d="M-110 0 0 60V85L-110 25Z" fill="url(#face)" stroke="#073e32"/>
+              <path d="M0 60 110 0V25L0 85Z" fill="url(#side)" stroke="#0d5343"/>
+              <path d="M-110 1 0 61 110 1" stroke="#62c79d" stroke-width="1.6"/>
+              <path d="M-98 19l16 9" stroke="#8efac3" stroke-linecap="round" stroke-width="3"/>
+              <path d="M-29 55l3 1.6m5 2.7 3 1.6m5 2.8 3 1.6" stroke="#ffce62" stroke-linecap="round" stroke-width="3"/>
+              <path d="M12 61v10m5-13v10m5-13v10m5-13v10m5-13v10m5-13v10m5-13v10m5-13v10m5-13v10m5-13v10m5-13v10m5-13v10m5-13v10m5-13v10m5-13v10m5-13v10m5-13v10m5-13v10" stroke="#082f2a" stroke-width="2.3"/>
+            </g>
+            <g id="storage">
+              <path d="M-119 89 0 153 119 89 0 24Z" fill="#105a4390" filter="url(#shade)"/>
+              <path d="M-128 75 0 145 128 75 0 5Z" stroke="#6f9b89" stroke-dasharray="4 5"/>
+              <use href="#chassis" y="40"/>
+              <use href="#chassis" y="9"/>
+              <path d="M-109 -9 0 51 109 -9V6L0 65-109 6Z" fill="url(#glass)" stroke="#138260"/>
+              <path d="M-109 -9 0 50 109 -9 0-69Z" fill="url(#top)" stroke="#1c956b" stroke-linejoin="round" stroke-width="1.8"/>
+              <path d="M-100 -9 0 45 100 -9 0-64Z" stroke="white" opacity=".94"/>
+              <path d="M0 50v14m-109-68L0 55 109-4" stroke="white" opacity=".52"/>
+              <g transform="matrix(1.14 .62 -1.14 .62 0 -9)" stroke="#0e6148" stroke-width="4" stroke-linecap="round">
+                <path d="M-19 3h7l6-15L2 14 9-5l4 8h7"/>
+              </g>
+            </g>
+            <g id="plug">
+              <circle r="6.5" fill="#f1faf0" stroke="#087457" stroke-width="2"/>
+              <circle r="2.8" fill="#087457"/>
+            </g>
+          </defs>
+          <path fill="url(#mesh)" mask="url(#edge)" d="M0 0h600v402H0z"/>
+          <g class="trace" stroke="#148664" stroke-linejoin="round" stroke-width="2">
+            <path d="M300 67v13l-135 74v26m0 98v18l135 74"/>
+            <path class="secondary-line" d="M300 80l135 74v26m0 98v18l-135 74"/>
+          </g>
+          <path d="M300 80 165 154v26m135-100 135 74v26" stroke="#fff" stroke-width="3" stroke-dasharray="5 170" class="pulse"/>
+          <use href="#plug" x="300" y="80"/>
+          <use href="#storage" x="165" y="186"/>
+          <use href="#storage" x="435" y="186" class="secondary"/>
+          <g class="packet">
+            <rect x="213" y="20" width="174" height="44" rx="8" fill="#fff" stroke="#abc5b8"/>
+            <path d="M228 42h5l4-10 5 19 4-11 3 2h5" stroke="#117b57" stroke-width="2.4" stroke-linejoin="round"/>
+            <text x="265" y="47">remote_write</text>
+          </g>
+          <g class="rack-caption">
+            <text x="165" y="115">WAL · 01</text>
+            <text x="435" y="115">WAL · 02</text>
+          </g>
+          <g class="reply">
+            <rect x="220" y="348" width="160" height="43" rx="8"/>
+            <path class="yes" d="m242 369 5 5 10-11" stroke="#91f5c5" stroke-width="2.6"/>
+            <path class="no" d="m243 363 12 12m0-12-12 12" stroke="#ffd999" stroke-width="2.6"/>
+            <text id="ack-code" x="268" y="375">HTTP 204</text>
+          </g>
+        </svg>
+      <figcaption>
+        <span class="sr-only" id="demo-title" data-zh="写入流程演示">Write simulation</span>
+        <button class="sim" type="button" aria-pressed="false" id="simulate">
+          <span class="switch" aria-hidden="true"></span><span data-zh="模拟仅一个副本可用">Simulate one replica offline</span>
+        </button>
+        <span id="ack-status" role="status" data-zh="204 · 两份日志已落盘">204 · Both logs synced</span>
+      </figcaption>
+    </figure>
+  </section>
+  <section class="start" id="quickstart" aria-labelledby="quick-title">
+    <div class="wrap split">
+      <div class="guide">
+        <div class="eyebrow"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 5 7 7-7 7m9-1h7"/></svg><span data-zh="快速开始">Quickstart</span></div>
+        <h2 id="quick-title" data-zh="在本机跑起来">Run it locally</h2>
+        <p data-zh="准备好 Git、Docker Compose v2 和至少 4 GiB 内存。首次启动会编译引擎，启动三个存储节点、一个网关和监控组件。">Start three storage nodes, a gateway, and monitoring with Git, Docker Compose v2, and 4 GiB of free memory. The first run builds Hourwing.</p>
+        <a href="https://github.com/hourwing/hourwing/tree/main/deploy/docker-compose" class="text-link"><span data-zh="查看部署指南">Read the setup guide</span><svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 18 18 6M6 6h12v12"/></svg></a>
+      </div>
+      <div class="tutorial">
+        <div class="quick-tabs" role="group" aria-label="Quickstart">
+          <button type="button" aria-pressed="true" data-step="launch"><span>01</span> <b data-zh="启动集群">Start cluster</b></button>
+          <button type="button" aria-pressed="false" data-step="query"><span>02</span> <b data-zh="查询指标">Run query</b></button>
+          <button type="button" aria-pressed="false" data-step="stop"><span>03</span> <b data-zh="停止">Stop</b></button>
+        </div>
+        <div class="terminal">
+          <div class="toolbar"><span>Shell</span><button type="button" class="copy-btn"><svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 9h11v12H9zM15 6V3H4v12h2"/></svg><span data-zh="复制">Copy</span></button></div>
+          <pre tabindex="0" id="cmd-compose-start" data-command="launch"><code>git clone https://github.com/hourwing/hourwing.git
+cd hourwing/deploy/docker-compose
+docker compose up -d --build --wait</code></pre>
+          <pre tabindex="0" id="cmd-compose-verify" data-command="query" hidden><code>curl -fsSG http://localhost:9200/r/quickstart/api/v1/query \
+  --data-urlencode 'query=up{job="hourwing-cluster"}'</code></pre>
+          <pre tabindex="0" data-command="stop" hidden><code>docker compose stop</code></pre>
+        </div>
+        <div id="copy-note" class="sr-only" role="status"></div>
+        <p class="tip" data-tip="launch"><span data-zh="集群就绪后打开">When ready, open</span> <a href="http://localhost:18381/console/#query" target="_blank" rel="noopener noreferrer">localhost:18381/console/</a> <svg class="icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 18 18 6M6 6h12v12"/></svg></p>
+        <p class="tip" data-tip="query" hidden data-zh="第一次抓取后，每个在线存储节点都应返回 1。">After the first scrape, each reachable storage node should return 1.</p>
+        <p class="tip" data-tip="stop" hidden data-zh="在刚才的目录中停止服务。数据卷会保留，下次启动可以继续使用。">Run this in the same directory. Compose keeps your data volumes for the next start.</p>
+      </div>
+    </div>
+  </section>
+  <section id="compare" class="wrap evidence" aria-labelledby="evidence-title">
+    <div class="eyebrow"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 3v17h16M8 14l4-5 3 2 5-6"/></svg><span data-zh="当前引擎实测">Engine benchmark</span></div>
+    <div class="row">
+      <h2 id="evidence-title" data-zh="带着负载，从 3 个节点扩到 6 个">From 3 nodes to 6, under load</h2>
+      <a class="text-link" href="/bench/"><span data-zh="完整压测报告">Full benchmark report</span><svg class="icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a>
+    </div>
+    <p data-zh="在同一台主机上逐个加入存储进程，持续读写同一批活跃序列。下表列出三次扩容期间的合并延迟和全程对账结果。">One host, three additions, and the same active series throughout. Latencies cover the three joins together. Verification covers the entire run.</p>
+    <div class="outcomes" id="results" hidden>
+      <div><span data-zh="活跃序列">Active series</span><strong id="series"></strong></div>
+      <div><span data-zh="扩容写入 P99">Write p99 during joins</span><strong id="write"></strong></div>
+      <div><span data-zh="扩容读取 P99">Read p99 during joins</span><strong id="read"></strong></div>
+      <div><span data-zh="逐点对账">Samples verified</span><strong id="verified"></strong></div>
+    </div>
+    <p id="bench-error" role="status" hidden data-zh="结果暂时无法加载，请下载原始记录查看。">Results unavailable. Download the raw data to inspect the run.</p>
+    <div class="row notes">
+      <a href="/bench/#reproduce"><span data-zh="复现实验">Reproduce this run</span><svg class="icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a>
+      <a href="/bench/api/evolution" download="hourwing-online-scale.json" data-zh="下载原始结果 JSON">Download results (JSON)</a>
+    </div>
+  </section>
+  <section class="wrap split deeper" aria-labelledby="read-more">
+    <div>
+      <div class="eyebrow"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 6C9 4 5 4 2 5v14c3-1 7-1 10 1 3-2 7-2 10-1V5c-3-1-7-1-10 1v14"/></svg><span data-zh="架构与文档">Architecture &amp; docs</span></div>
+      <h2 id="read-more" data-zh="深入了解 Hourwing">Inside Hourwing</h2>
+      <p data-zh="查看设计取舍、复现实验，或参与下一个版本的开发。">Inspect the design, reproduce a test, or contribute to the next release.</p>
+      <a class="text-link" href="https://github.com/hourwing/hourwing/blob/main/CONTRIBUTING.md"><span data-zh="参与贡献">Contributing guide</span><svg class="icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a>
+    </div>
+    <div class="faq">
+      <details><summary data-zh="哪些组件是必需的？">What do I need to run?</summary>
+        <p data-zh="存储节点使用同一个 Rust 二进制，前三个节点同时承担控制面投票。网关可选。既可以在节点上读写，也可以把流量发给无状态网关。Prometheus 和 Grafana 用于采集和展示指标。">One Rust binary runs the storage nodes. The first three also vote in the control plane. Send reads and writes to a serving node or use a stateless gateway. Prometheus and Grafana are optional.</p>
+        <a href="https://github.com/hourwing/hourwing/blob/main/docs/configuration.md" data-zh="从源码构建与集群配置">Build and configure a cluster</a>
+      </details>
+      <details><summary data-zh="只有一个副本可用时会怎样？">What happens if only one copy is available?</summary>
+        <p data-zh="如果受影响的分片没有第二个副本可持久化日志，写入会返回 HTTP 503。确认写入需要两份日志。历史回填进度需要另外核对。在同一台机器上启动两个副本无法抵御整机损坏。">A write to an affected tablet returns HTTP 503 if a second replica cannot persist the log. Acknowledgement covers that write. Check historical backfill separately. Two local replicas share a host failure domain.</p>
+        <a href="https://github.com/hourwing/hourwing/tree/main/specs/tla" data-zh="查看一致性模型">Explore the consistency models</a>
+      </details>
+      <details><summary data-zh="如何接入 Prometheus？">Can I keep using Prometheus?</summary>
+        <p data-zh="把 Remote Write 指向网关，并在查询 PromQL 时使用相同的租户路径。Compose 示例用 quickstart 作为租户。">Point remote write at a gateway and run PromQL through the same tenant path. The Compose example uses the quickstart tenant.</p>
+        <a href="https://github.com/hourwing/hourwing/tree/main/deploy/docker-compose" data-zh="接入自己的指标">Connect your metrics</a>
+      </details>
+      <details><summary data-zh="现在能做到多大规模？">How far does it scale?</summary>
+        <p data-zh="目前已在单机多进程环境验证逐台从 3 个节点扩到 6 个。独立机器千万级序列验证仍在计划中。">Online expansion from three to six storage processes has been tested on one host. Independent-host tests at ten million series are still ahead.</p>
+        <a href="https://github.com/hourwing/hourwing/blob/main/ROADMAP.md" data-zh="查看路线图">Read the roadmap</a>
+      </details>
+    </div>
+  </section>
+</main>
+<footer class="wrap site-footer">
+  <a class="brand" href="/"><img src="/brand/hourwing-mark.svg" width="27" height="27" alt="">Hourwing</a>
+  <a href="https://github.com/hourwing/hourwing/blob/main/LICENSE">Apache 2.0</a>
+  <a href="https://github.com/hourwing/hourwing/tree/main/docs" data-zh="文档">Docs</a>
+  <a href="https://github.com/hourwing/hourwing/issues" data-zh="反馈问题">Issues</a>
+  <a href="https://github.com/hourwing/hourwing">GitHub</a>
+</footer>
+</body>
+</html>

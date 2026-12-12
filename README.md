@@ -1,6 +1,6 @@
-# Hourwing
+# <img src="deploy/docker-compose/console/brand/hourwing-mark.svg" width="36" alt=""> Hourwing
 
-**A strong-durability, Prometheus-compatible distributed time series database written in Rust — packaged as a single binary.**
+**An open source time series database for Prometheus, written in Rust.** Query with PromQL. Each write waits for both replicas to sync their logs to disk before Hourwing acknowledges it.
 
 English | [简体中文](README.zh-CN.md)
 
@@ -10,7 +10,7 @@ English | [简体中文](README.zh-CN.md)
 [![PromQL 3.16.0](https://img.shields.io/badge/PromQL%203.16.0%20Eval-2%2C434%2F2%2C434%20(100%25)-0b6856.svg)](engine/bench/promql/compatibility.md)
 [![Durability](https://img.shields.io/badge/Durability-RF%3D2%20Dual--Disk%20fdatasync-0b6856.svg)](specs/tla/README.md)
 
-**Live Demo & Benchmarks:** [Portal](https://hourwing.com/) · [Benchmark Report](https://hourwing.com/bench/) · [Native Console](https://hourwing.com/console/) · [Grafana Explore](https://hourwing.com/grafana/explore)
+[**Try PromQL**](https://hourwing.com/console/#query) · [Run locally](#quickstart) · [Benchmarks](https://hourwing.com/bench/) · [Documentation](docs/README.md) · [Roadmap](ROADMAP.md)
 
 ---
 
@@ -32,7 +32,7 @@ Hourwing stores metrics collected by Prometheus. Try the [hosted console](https:
 
 2. **Open the two interfaces.** Use the [native console](http://localhost:18381/console/) to view cluster nodes and run queries. Use the [Grafana dashboard](http://localhost:3000/d/hourwing-overview) to see metrics after Prometheus collects its first samples.
 
-3. **Run your first query.** In the native console, select `hourwing_self_up` and click **Run Query**. Expect four results with value `1`, one for the gateway and one for each of the three storage nodes.
+3. **Check the first query.** Open [PromQL](http://localhost:18381/console/#query) to run `hourwing_self_up`. After the first scrape, expect four rows with a value of `1`, one for the gateway and three for storage. Open **Overview** to check node load and select a tablet to inspect both replicas.
 
 To manage the local Grafana, open the [sign-in page](http://localhost:3000/login). The initial username and password are both `admin`. After changing the password, go to **Connections → Data sources** to find the preconfigured Hourwing data source.
 
@@ -47,26 +47,26 @@ Hourwing combines an embedded OpenRaft control plane, PacificA RF=2 tablet repli
 ### Durability & Verification Boundary
 
 - **Write ACK contract**: `HTTP 204` is returned only after dual-replica WAL `fdatasync`. If a tablet lacks a second durable replica, writes touching that tablet fail closed (`HTTP 503`) rather than silently downgrading to RF=1.
-- **What is verified today**: Bounded TLA+/TLC model checking ([`specs/tla/README.md`](specs/tla/README.md)), a 23,000-seed deterministic fault simulation matrix (`M1-G6`), single-host 3-process benchmarks against VictoriaMetrics `v1.158.0-cluster`, and 30-minute soak + `SIGKILL`/`SIGTERM` original-disk restart recovery.
+- [Bounded model checking](specs/tla/README.md) covers specific fault scenarios. The expansion test below checks the running engine. Processes on a single host share a failure domain.
 - **What is next**: Tag `v0.1`: peers now negotiate their protocol version and share a replicated cluster version, so later upgrades no longer restart every process at once ([compatibility policy](docs/compatibility.md)). Then cut peak ingest memory so each node can hold its share of 10 million series, then finish the availability work that one host can verify: primaries moving back after restarts, and a rolling-upgrade test under writes from `v0.1`. Leader changes no longer pause writes, interim WAL replicas keep writes on two disks while a node is away, and when the control-plane leader's own node crashes, its tablets accept writes again after about 8 seconds. Experimental [online storage expansion](docs/configuration.md#online-storage-expansion) moves existing tablets under load. Independent-host scaling, drain and removal remain open. The `v1.0` release gates are the formal three-host, 10-million-series `M1-G7` and the `M1-G8` scale-out test, which grows a loaded cluster from three to six hosts one node at a time ([`ROADMAP.md`](ROADMAP.md)).
 
-### Measured Highlights (Single-Host Linux Reference)
+### Online expansion under load
 
-Hourwing `v8` and VictoriaMetrics `v1.158.0-cluster` ran on the same fixed Linux host with separate data directories on one ext4 SSD and a `12 GiB` cgroup memory limit. The 2M-series ingest comparison used a 4-vCPU quota (3 interleaved rounds, medians reported); the 10× multi-tenant isolation test used a 3-vCPU quota. Full structured results are also published at [hourwing.com/bench/api/evolution](https://hourwing.com/bench/api/evolution).
+Revision 0aa1d76 ran in release mode on one Apple M4 Pro with 48 GiB of memory. The probe wrote the same 200,000 active series every five seconds and ran two dashboard queries per second while adding one storage process at a time.
 
-| Metric | Hourwing (RF=2, dual-replica WAL `fdatasync` before ACK) | VictoriaMetrics `v1.158.0-cluster` (RF=2, async memory ACK) | Result (this configuration & window) |
-| --- | ---: | ---: | --- |
-| 2M-series post-cold-write ingest, full 60 s | 529,467 samples/s | 429,733 samples/s | Hourwing +23.2% |
-| Same run, trailing 30 s sub-window | 504,267 samples/s | 574,667 samples/s | Hourwing reached 87.7% of VM |
-| Write p99, full 60 s | 301.9 ms | 3,462.9 ms | Hourwing p99 was 91.3% lower |
-| CPU per sample (60 s window) | 6.80 µs | 9.06 µs | Hourwing used 24.9% less CPU |
-| End-of-window RSS (3 processes) | 4.28 GiB | 4.90 GiB | Hourwing used 12.7% less memory |
-| Prefilled 5m instant `sum()` p99 (5k series, `/api/v1/query`), alone → 10× neighbor | 12.86 → 13.79 ms (1.072×) | 55.08 → 55.41 ms (1.006×) | Hourwing met the `≤ 1.10×` query gate (4.28× faster baseline) |
-| Write p99, tenant alone → 10× neighbor | 16.08 → 20.60 ms (1.281×) | 1.30 → 2.81 ms (2.173×) | Exceeded `1.10×` on shared single disk (less degradation than VM) |
-| Prometheus 3.16.0 PromQL official eval corpus | 2,434 / 2,434 passed | — | 0 skipped, 23,312 checks |
-| 30 min soak (100k series, 15m Retention TTL) | 12M samples ACKed, 43,723 / 44,011 queries OK (99.35%) | — | 255 non-fault HTTP 503s (0.58%), 33 disjoint fault-window errors (0.07%), 0 steady errors, 0 ledger mismatches |
+| Stage | Write p99 | Query p99 | Replica pairs verified |
+| --- | ---: | ---: | ---: |
+| 3 nodes | 125.51 ms | 75.84 ms | 64 / 64 |
+| 3 → 4 | 135.31 ms | 76.28 ms | 64 / 64 |
+| 4 nodes | 182.24 ms | 97.14 ms | 64 / 64 |
+| 4 → 5 | 431.37 ms | 195.84 ms | 64 / 64 |
+| 5 nodes | 431.46 ms | 358.60 ms | 64 / 64 |
+| 5 → 6 | 909.23 ms | 542.06 ms | 64 / 64 |
+| 6 nodes | 354.33 ms | 292.92 ms | 64 / 64 |
 
-> Full methodology, per-round receipts, caveats, and SHA-256 fingerprints live in [v8 Benchmark Report](docs/evidence/2026-12-08-m1-g7-v8-compaction-throughput-and-cvm-readiness.md), [30m Soak & Retention TTL Report](docs/evidence/2026-12-08-m1-g7-v9-retention-ttl-and-30m-soak.md), [docs/gates.json](docs/gates.json), and [bench/product-path/README.md](bench/product-path/README.md).
+Across the three joins, write p99 was **909.23 ms** and read p99 was **542.06 ms**. Of 26 scheduled cycles, 0 missed the deadline. No read or write requests failed. All 5,600,000 acknowledged samples matched on readback, including two warm-up cycles.
+
+Offered load was fixed at 40,000 samples/s. Each stage had fewer than 100 requests of each type, so each stage’s p99 is its maximum. Peak multi-host throughput and the 10M-series target remain open. [Reproduce the run](docs/evidence/2026-12-12-release-expansion.md) · [Raw measurements](docs/evidence/2026-12-12-release-expansion.json)
 
 ---
 

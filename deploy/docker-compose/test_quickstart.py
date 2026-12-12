@@ -67,8 +67,13 @@ class Quickstart(unittest.TestCase):
         [assets] = [volume for volume in console["volumes"] if volume["target"] == "/srv/hourwing-ui"]
         self.assertTrue(assets["read_only"])
         self.assertEqual(Path(assets["source"]).resolve(), HERE / "console")
-        for name in ("console.html", "console.js", "console.css", "LICENSE"):
+        from sync_ui import ASSETS
+        for name in ASSETS:
             self.assertTrue((HERE / "console" / name).is_file(), name)
+        [report] = [volume for volume in console["volumes"] if volume["target"] == "/srv/report.json"]
+        self.assertTrue(report["read_only"])
+        self.assertEqual(json.loads(Path(report["source"]).read_bytes())["schema_version"], 2)
+        self.assertIn(b"<body data-readonly>", (HERE / "console/index.html").read_bytes())
         grafana = config["grafana"]["environment"]
         self.assertEqual(grafana["GF_AUTH_ANONYMOUS_ENABLED"], "true")
         self.assertEqual(grafana["GF_AUTH_ANONYMOUS_ORG_ROLE"], "Viewer")
@@ -89,6 +94,35 @@ class Quickstart(unittest.TestCase):
                              "service_completed_successfully")
             self.assertEqual(config["hourwing-gateway"]["depends_on"][name]["condition"], "service_healthy")
             self.assertFalse(config[name]["environment"].get("HOURWING_RETENTION_PERIOD"))
+
+    @unittest.skipUnless(os.environ.get("HOURWING_TEST_NGINX") == "1", "requires a local Docker daemon")
+    def test_local_site_with_nginx(self):
+        config = services()["console"]
+        command = ["docker", "run", "--detach", "--rm", "--add-host", "hourwing-gateway:127.0.0.1",
+                   "--publish", "127.0.0.1::8080"]
+        for key, value in config["environment"].items():
+            command.extend(["--env", f"{key}={value}"])
+        for volume in config["volumes"]:
+            self.assertTrue(volume["read_only"])
+            command.extend(["--volume", f'{volume["source"]}:{volume["target"]}:ro'])
+        container = subprocess.check_output(command + [config["image"]], text=True).strip()
+        self.addCleanup(subprocess.check_call, ["docker", "stop", "--timeout", "3", container], stdout=subprocess.DEVNULL)
+        address = subprocess.check_output(["docker", "port", container, "8080/tcp"], text=True).strip()
+        host, port = address.split(":")
+        self.assertEqual(host, "127.0.0.1")
+        port = int(port)
+        eventually(lambda: self.assertEqual(http(port, "/")[0], 200))
+        assets = HERE / "console"
+        paths = {"/": "portal.html", "/portal.css": "portal.css", "/portal.js": "portal.js",
+                 "/bench/": "index.html", "/bench/evolution.js": "evolution.js", "/bench/live.css": "live.css",
+                 "/console/": "console.html", "/console/console.js": "console.js", "/console/console.css": "console.css"}
+        for route, name in paths.items():
+            with self.subTest(route=route):
+                self.assertEqual(http(port, route), (200, (assets / name).read_bytes()))
+        [report] = [volume for volume in config["volumes"] if volume["target"] == "/srv/report.json"]
+        self.assertEqual(http(port, "/bench/api/evolution"), (200, Path(report["source"]).read_bytes()))
+        self.assertEqual(http(port, "/bench/api/run", b"{}")[0], 404)
+        self.assertEqual(http(port, "/api/v1/write", b"")[0], 404)
 
     def test_interrupted_first_boot_and_retention_change(self):
         binary = shutil.which("hourwing")

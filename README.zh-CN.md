@@ -1,6 +1,6 @@
-# Hourwing
+# <img src="deploy/docker-compose/console/brand/hourwing-mark.svg" width="36" alt=""> Hourwing
 
-**强一致、高兼容、单二进制的 Rust 分布式时序数据库。**
+**开源的分布式时序数据库，用 Rust 编写。** 接收 Prometheus 写入，用 PromQL 查询。主备副本都将日志同步到磁盘后，Hourwing 才确认写入。
 
 [English](README.md) | 简体中文
 
@@ -10,7 +10,7 @@
 [![PromQL 3.16.0](https://img.shields.io/badge/PromQL%203.16.0%20Eval-2%2C434%2F2%2C434%20(100%25)-0b6856.svg)](engine/bench/promql/compatibility.md)
 [![Durability](https://img.shields.io/badge/Durability-RF%3D2%20Dual--Disk%20fdatasync-0b6856.svg)](specs/tla/README.md)
 
-**在线演示与公开证据：** [产品首页](https://hourwing.com/) · [交互压测报告](https://hourwing.com/bench/) · [原生控制台](https://hourwing.com/console/) · [Grafana Explore](https://hourwing.com/grafana/explore)
+[**试用 PromQL**](https://hourwing.com/console/?lang=zh#query) · [本地启动](#快速开始) · [压测报告](https://hourwing.com/bench/?lang=zh) · [文档](docs/README.md) · [路线图](ROADMAP.md)
 
 ---
 
@@ -32,7 +32,7 @@ Hourwing 可以存储 Prometheus 采集的监控指标。想先看看界面，�
 
 2. **打开界面。** [原生控制台](http://localhost:18381/console/?lang=zh) 可以查看集群节点和运行查询。[Grafana 看板](http://localhost:3000/d/hourwing-overview) 会在 Prometheus 采集后显示写入速率、节点内存等指标。
 
-3. **查询第一条数据。** 在原生控制台选择 `hourwing_self_up`，点击 **执行查询**。预期看到四行，值都是 `1`，分别对应一个网关和三个存储节点。
+3. **查看第一条查询。** 打开[查询页](http://localhost:18381/console/?lang=zh#query)，浏览器会运行 `hourwing_self_up`。第一次采样后应看到四行 `1`，分别对应网关和三个存储节点。点击「概览」查看负载，选择分片核对两份副本。
 
 要管理本机的 Grafana，请打开 [Grafana 登录页](http://localhost:3000/login)。初始用户名和密码都是 `admin`。首次登录修改密码后，从侧栏进入 **Connections → Data sources**，就能看到预置的 Hourwing 数据源。
 
@@ -47,26 +47,26 @@ Hourwing 在单个 Rust 可执行文件中集成 OpenRaft 控制面、PacificA R
 ### 持久化契约与验证边界
 
 - **写入确认契约**：仅在主备双副本完成 WAL `fdatasync` 后返回 `HTTP 204`。当某个 Tablet 缺少第二个可持久化副本时，触及该 Tablet 的写入将 fail-closed 拒绝（`HTTP 503`），绝不静默降级为单副本。
-- **当前已验证范围**：有界 TLA+/TLC 形式化检验（[`specs/tla/README.md`](specs/tla/README.md)）、23,000 种子确定性故障仿真矩阵（`M1-G6`）、同机三进程对照 VictoriaMetrics `v1.158.0-cluster` 基准，以及 30 分钟长测与 `SIGKILL`/`SIGTERM` 原盘重启恢复。
+- [有界模型检查](specs/tla/README.md)覆盖若干故障场景。实际运行结果见下方在线扩容测试。所有进程共用一台主机，无法隔离整机故障。
 - **下一阶段**：发布 `v0.1`：节点握手现在会协商协议版本，并共用一个记录在 Raft 里的集群版本，此后升级不再需要同时重启所有进程（[兼容策略](docs/compatibility.md)）。随后压低写入时的内存峰值，让每个节点装得下千万序列中自己那一份，然后完成单机就能验证的可用性：重启后把主副本迁回、持续写入下从 `v0.1` 滚动升级。换 leader 已不再中断写入，节点离开期间临时 WAL 副本让写入继续落两块盘，控制面 leader 所在节点崩溃后，它的 Tablet 约 8 秒恢复写入。[在线扩容](docs/configuration.md#online-storage-expansion)已支持逐台加入新机器并迁移已有分片，仍需验证独立主机上的吞吐和节点下线。`v1.0` 的发布门槛是三台独立主机上的千万序列 `M1-G7` 正式对照，以及在写入负载下逐台从三台扩到六台的 `M1-G8` 扩容测试（[`ROADMAP.md`](ROADMAP.md)）。
 
-### 同机实测对照（固定 Linux 参考环境）
+### 在线扩容实测
 
-Hourwing `v8` 与 VictoriaMetrics `v1.158.0-cluster` 在同一台 Linux 主机、同一块 ext4 SSD 上测试，各进程使用独立数据目录，内存上限均为 `12 GiB`。200 万序列写入对照使用 4 vCPU 配额（3 轮交错中位数）；10× 租户隔离实验使用 3 vCPU 配额。结构化结果 JSON 同步发布于 [hourwing.com/bench/api/evolution](https://hourwing.com/bench/api/evolution)。
+在一台 48 GiB 的 Apple M4 Pro 上，以 release 模式运行 0aa1d76。同一批 20 万条活跃序列每 5 秒写入一次，每秒发起 2 次看板查询。存储节点从 3 个逐台增加到 6 个。
 
-| 指标 | Hourwing（RF=2，双副本 WAL `fdatasync` 后确认） | VictoriaMetrics `v1.158.0-cluster`（RF=2，异步内存确认） | 结果（本次配置与测量窗口） |
-| --- | ---: | ---: | --- |
-| 200 万序列冷写后 60 秒平均吞吐 | 529,467 点/秒 | 429,733 点/秒 | Hourwing 高 23.2% |
-| 同轮测试，后 30 秒子窗口平均吞吐 | 504,267 点/秒 | 574,667 点/秒 | Hourwing 达到 VM 的 87.7% |
-| 写入 p99，完整 60 秒 | 301.9 ms | 3,462.9 ms | Hourwing 降低 91.3% |
-| 每样本 CPU 开销（60 秒窗口） | 6.80 µs | 9.06 µs | Hourwing 少用 24.9% CPU |
-| 窗口末常驻内存 RSS（三进程） | 4.28 GiB | 4.90 GiB | Hourwing 少用 12.7% 内存 |
-| 预填 5 分钟历史瞬时 `sum()` p99（5,000 序列，`/api/v1/query`），独占 → 邻居 10× | 12.86 → 13.79 ms（1.072×） | 55.08 → 55.41 ms（1.006×） | Hourwing 查询达到 `≤ 1.10×` 目标（基线快 4.28×） |
-| 写入 p99，租户独占 → 邻居 10× | 16.08 → 20.60 ms（1.281×） | 1.30 → 2.81 ms（2.173×） | 同盘场景超出 `1.10×` 目标（抗干扰优于 VM） |
-| Prometheus 3.16.0 官方 PromQL 求值语料 | 2,434 / 2,434 通过 | — | 0 跳过，共 23,312 项检查 |
-| 30 分钟长测（10 万序列、15 分钟 Retention TTL） | 确认 1,200 万样本，43,723 / 44,011 次查询成功（99.35%） | — | 255 次非故障窗 HTTP 503（0.58%）、33 次故障窗错误（0.07%，互斥）、0 稳态意外错、账本核对 0 差异 |
+| 阶段 | 写入 P99 | 查询 P99 | 核对的主备分片 |
+| --- | ---: | ---: | ---: |
+| 3 节点 | 125.51 ms | 75.84 ms | 64 / 64 |
+| 3 → 4 | 135.31 ms | 76.28 ms | 64 / 64 |
+| 4 节点 | 182.24 ms | 97.14 ms | 64 / 64 |
+| 4 → 5 | 431.37 ms | 195.84 ms | 64 / 64 |
+| 5 节点 | 431.46 ms | 358.60 ms | 64 / 64 |
+| 5 → 6 | 909.23 ms | 542.06 ms | 64 / 64 |
+| 6 节点 | 354.33 ms | 292.92 ms | 64 / 64 |
 
-> 完整逐轮明细、条件说明与 SHA-256 证据指纹见 [v8 基准对照报告](docs/evidence/2026-12-08-m1-g7-v8-compaction-throughput-and-cvm-readiness.md)、[30 分钟稳态与 Retention TTL 长测报告](docs/evidence/2026-12-08-m1-g7-v9-retention-ttl-and-30m-soak.md)、[docs/gates.json](docs/gates.json) 与 [bench/product-path/README.md](bench/product-path/README.md)。
+三次扩容合计写入 P99 为 **909.23 ms**，读取 P99 为 **542.06 ms**。共 26 轮定时采集，0 轮逾期。没有读写请求失败。全部 5,600,000 个已确认样本逐点对账一致，含两轮预写。
+
+本次负载固定为每秒 4 万个样本。各阶段样本较少，P99 等于该阶段最大值。跨主机吞吐上限与千万级规模仍待验证。[复现实验](docs/evidence/2026-12-12-release-expansion.md) · [原始数据](docs/evidence/2026-12-12-release-expansion.json)
 
 ---
 

@@ -23,6 +23,8 @@ jobs:
         with:
           workspaces: engine
       - name: tools/check.sh
+        env:
+          RUST_TEST_THREADS: "1"
         run: tools/check.sh
 
   promql:

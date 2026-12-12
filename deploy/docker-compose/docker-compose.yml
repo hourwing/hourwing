@@ -243,6 +243,12 @@ services:
         read_only: true
         bind:
           create_host_path: false
+      - type: bind
+        source: ../../docs/evidence/2026-12-12-release-expansion.json
+        target: /srv/report.json
+        read_only: true
+        bind:
+          create_host_path: false
     networks:
       - hourwing-net
     healthcheck:

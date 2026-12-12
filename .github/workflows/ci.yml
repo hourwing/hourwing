@@ -28,6 +28,14 @@ jobs:
         with:
           workspaces: engine
       - name: Run repository checks (fmt, clippy, workspace tests)
+        # Each product integration test starts and fsyncs its own cluster.
+        env:
+          RUST_TEST_THREADS: "1"
         run: ./tools/check.sh
       - name: Verify large same-timestamp backfill and promotion
         run: python3 -B bench/product-path/backfill-probe.py engine/target/debug/hourwing
+      - name: Check the bundled site, read-only routes and native quickstart
+        working-directory: deploy/docker-compose
+        env:
+          HOURWING_TEST_NGINX: "1"
+        run: PATH="$GITHUB_WORKSPACE/engine/target/debug:$PATH" python3 -B test_quickstart.py -v
