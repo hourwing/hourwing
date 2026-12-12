@@ -31,6 +31,17 @@ Six writers continued during a graceful stop, a one-second pause and a restart o
 
 All 32 pairs matched after each return. The audit compares per-page origin sequences to a pre-stop watermark and each enrollment. Every copied sample belonged to the missing tail. No event fell out of the bounded log. These runs cannot establish behavior during hard power loss, a long outage, or simultaneous disk stalls. The [accounting notes](../../bench/product-path/return-prefix.md) explain the byte and sequence counters.
 
+### Abrupt process loss
+
+We repeated the two role tests with SIGKILL, waiting 12 seconds before restarting the victim. Writers continued sending one point per request through a surviving ingress. This tests election and repair after process loss. The host, its disk and the OS page cache survived.
+
+| Returning role | HTTP 204 / verified | HTTP 503 | Visible despite 503 | Last observed failed write after signal (s) | Copied tail rows |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Control leader | 4,063 / 4,063 | 750 | 11 | 7.34 | 256 |
+| Follower | 3,821 / 3,821 | 784 | 11 | 7.49 | 278 |
+
+Every acknowledged point was present exactly once. The 22 additional visible points illustrate why a client must preserve the original request bytes, tenant and timestamps when retrying an uncertain write. The probe itself did not resend failed calls. The returning nodes reused 21 and 22 populated prefixes. Neither run reported a copied sample inside a known prefix. Both reached 32 complete pairs. Some shards refused writes during failover, so these runs do not establish uninterrupted availability.
+
 ## Offline recovery
 
 The [offline probe](../../bench/product-path/offline-restore.py) refused a backup of a running cluster. It wrote 20,000 series, expanded to six storage processes, wrote another wave, checked both copies and stopped all processes. Create, verify and restore reported the same digest for 275 files and 16,240,445 bytes. A fresh directory returned all 40,000 points. After another wave, all 60,000 points matched before and after an additional restart, with 64 replica pairs at each audit. This requires downtime. Use the [runbook](../offline-backup.md) to protect the included keys and isolate the original cluster.
@@ -89,6 +100,8 @@ python3 -B "$probes/offline-restore.py" "$binary" --nodes 6 --series 20000
 python3 -B "$probes/managed-scale.py" "$binary" --series 200000 --out managed.json
 python3 -B "$probes/failover-probe.py" "$binary" leader-run leader 1 stop --return-prefix
 python3 -B "$probes/failover-probe.py" "$binary" follower-run follower 1 stop --return-prefix
+python3 -B "$probes/failover-probe.py" "$binary" leader-loss leader 12 kill --return-prefix
+python3 -B "$probes/failover-probe.py" "$binary" follower-loss follower 12 kill --return-prefix
 python3 -B "$probes/capacity.py" "$binary" --series 1000000 --waves 2 --out million.json
 python3 -B "$probes/churn.py" "$binary" --series 100000 --rounds 8 \
   --batch 10000 --period 5 --node-target-mib 256 --out rotate.json

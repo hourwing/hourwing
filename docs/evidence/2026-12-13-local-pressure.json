@@ -1,5 +1,1871 @@
 {
   "schema": 1,
+  "crashLeader": {
+    "scenario": "leader",
+    "mode": "kill",
+    "down_s": 12,
+    "victim": 1,
+    "leader_before": 1,
+    "leader_after": 3,
+    "victim_exit_status": -9,
+    "t_signal": 10.05,
+    "t_exit": 10.11,
+    "t_launch": 22.12,
+    "t_victim_ready": 22.42,
+    "writes": {
+      "204": 4063,
+      "503": 750
+    },
+    "all_failing_buckets_s": 0,
+    "partly_failing_buckets_s": 7.5,
+    "max_write_latency_s": 0.68,
+    "ledger": {
+      "verified": 4063,
+      "unacknowledged_visible": 11,
+      "pairs": 32,
+      "primaries": [
+        11,
+        11,
+        10
+      ]
+    },
+    "metrics": {
+      "primaries_installed": 11,
+      "enrollments_fresh": 0,
+      "enrollments_kept": 21,
+      "replicas_retained": 21,
+      "replicas_reclaimed": 0,
+      "backfill_slices": 21,
+      "backfill_rows": 256,
+      "backfill_bytes": 57129,
+      "backfill_received_bytes": 57129,
+      "kept_prefix_seqs": 453,
+      "rejoin_tail_seqs": 256,
+      "backfill_covered_rows": 0,
+      "backfill_covered_sample_bytes": 0,
+      "backfill_prior_prefix_rows": 0,
+      "backfill_prior_prefix_sample_bytes": 0,
+      "backfill_rejoin_tail_rows": 256,
+      "backfill_rejoin_tail_sample_bytes": 7151,
+      "backfill_fresh_rows": 0,
+      "backfill_fresh_sample_bytes": 0,
+      "backfill_other_rows": 0,
+      "backfill_other_sample_bytes": 0,
+      "prefix_events_evicted": 0
+    },
+    "audit": {
+      "populated_before": 21,
+      "reused_tablets": [
+        1,
+        3,
+        4,
+        6,
+        7,
+        9,
+        10,
+        12,
+        13,
+        15,
+        16,
+        18,
+        19,
+        21,
+        22,
+        24,
+        25,
+        27,
+        28,
+        30,
+        31
+      ],
+      "non_sample_bytes": 49978,
+      "issues": []
+    },
+    "events": [
+      {
+        "cut": 49,
+        "epoch": 3,
+        "kept_prefix": 32,
+        "kept_through": 32,
+        "kind": "change",
+        "known_prefix": 32,
+        "previous_prefix": 32,
+        "tablet": 1
+      },
+      {
+        "cut": 26,
+        "epoch": 3,
+        "kept_prefix": 17,
+        "kept_through": 17,
+        "kind": "change",
+        "known_prefix": 17,
+        "previous_prefix": 17,
+        "tablet": 4
+      },
+      {
+        "cut": 45,
+        "epoch": 3,
+        "kept_prefix": 30,
+        "kept_through": 30,
+        "kind": "change",
+        "known_prefix": 30,
+        "previous_prefix": 30,
+        "tablet": 7
+      },
+      {
+        "cut": 57,
+        "epoch": 3,
+        "kept_prefix": 36,
+        "kept_through": 36,
+        "kind": "change",
+        "known_prefix": 36,
+        "previous_prefix": 36,
+        "tablet": 10
+      },
+      {
+        "cut": 28,
+        "epoch": 3,
+        "kept_prefix": 19,
+        "kept_through": 19,
+        "kind": "change",
+        "known_prefix": 19,
+        "previous_prefix": 19,
+        "tablet": 13
+      },
+      {
+        "cut": 31,
+        "epoch": 3,
+        "kept_prefix": 20,
+        "kept_through": 20,
+        "kind": "change",
+        "known_prefix": 20,
+        "previous_prefix": 20,
+        "tablet": 16
+      },
+      {
+        "cut": 48,
+        "epoch": 3,
+        "kept_prefix": 31,
+        "kept_through": 31,
+        "kind": "change",
+        "known_prefix": 31,
+        "previous_prefix": 31,
+        "tablet": 19
+      },
+      {
+        "cut": 44,
+        "epoch": 3,
+        "kept_prefix": 29,
+        "kept_through": 29,
+        "kind": "change",
+        "known_prefix": 29,
+        "previous_prefix": 29,
+        "tablet": 22
+      },
+      {
+        "cut": 43,
+        "epoch": 3,
+        "kept_prefix": 27,
+        "kept_through": 27,
+        "kind": "change",
+        "known_prefix": 27,
+        "previous_prefix": 27,
+        "tablet": 25
+      },
+      {
+        "cut": 31,
+        "epoch": 3,
+        "kept_prefix": 20,
+        "kept_through": 20,
+        "kind": "change",
+        "known_prefix": 20,
+        "previous_prefix": 20,
+        "tablet": 28
+      },
+      {
+        "cut": 32,
+        "epoch": 3,
+        "kept_prefix": 20,
+        "kept_through": 20,
+        "kind": "change",
+        "known_prefix": 20,
+        "previous_prefix": 20,
+        "tablet": 31
+      },
+      {
+        "cut": 27,
+        "epoch": 3,
+        "kept_prefix": 17,
+        "kept_through": 17,
+        "kind": "change",
+        "known_prefix": 17,
+        "previous_prefix": 17,
+        "tablet": 3
+      },
+      {
+        "cut": 28,
+        "epoch": 3,
+        "kept_prefix": 18,
+        "kept_through": 18,
+        "kind": "change",
+        "known_prefix": 18,
+        "previous_prefix": 18,
+        "tablet": 6
+      },
+      {
+        "cut": 38,
+        "epoch": 3,
+        "kept_prefix": 24,
+        "kept_through": 24,
+        "kind": "change",
+        "known_prefix": 24,
+        "previous_prefix": 24,
+        "tablet": 9
+      },
+      {
+        "cut": 34,
+        "epoch": 3,
+        "kept_prefix": 22,
+        "kept_through": 22,
+        "kind": "change",
+        "known_prefix": 22,
+        "previous_prefix": 22,
+        "tablet": 12
+      },
+      {
+        "cut": 53,
+        "epoch": 3,
+        "kept_prefix": 33,
+        "kept_through": 33,
+        "kind": "change",
+        "known_prefix": 33,
+        "previous_prefix": 33,
+        "tablet": 15
+      },
+      {
+        "cut": 17,
+        "epoch": 3,
+        "kept_prefix": 10,
+        "kept_through": 10,
+        "kind": "change",
+        "known_prefix": 10,
+        "previous_prefix": 10,
+        "tablet": 18
+      },
+      {
+        "cut": 27,
+        "epoch": 3,
+        "kept_prefix": 17,
+        "kept_through": 17,
+        "kind": "change",
+        "known_prefix": 17,
+        "previous_prefix": 17,
+        "tablet": 21
+      },
+      {
+        "cut": 17,
+        "epoch": 3,
+        "kept_prefix": 11,
+        "kept_through": 11,
+        "kind": "change",
+        "known_prefix": 11,
+        "previous_prefix": 11,
+        "tablet": 24
+      },
+      {
+        "cut": 23,
+        "epoch": 3,
+        "kept_prefix": 14,
+        "kept_through": 14,
+        "kind": "change",
+        "known_prefix": 14,
+        "previous_prefix": 14,
+        "tablet": 27
+      },
+      {
+        "cut": 11,
+        "epoch": 3,
+        "kept_prefix": 6,
+        "kept_through": 6,
+        "kind": "change",
+        "known_prefix": 6,
+        "previous_prefix": 6,
+        "tablet": 30
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 49,
+        "min_seq": 33,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 459,
+          "rows": 17
+        },
+        "reply_bytes": 3689,
+        "tablet": 1
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 27,
+        "min_seq": 18,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 280,
+          "rows": 10
+        },
+        "reply_bytes": 2102,
+        "tablet": 3
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 26,
+        "min_seq": 18,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 252,
+          "rows": 9
+        },
+        "reply_bytes": 2021,
+        "tablet": 4
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 28,
+        "min_seq": 19,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 280,
+          "rows": 10
+        },
+        "reply_bytes": 2209,
+        "tablet": 6
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 45,
+        "min_seq": 31,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 420,
+          "rows": 15
+        },
+        "reply_bytes": 3618,
+        "tablet": 7
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 38,
+        "min_seq": 25,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 392,
+          "rows": 14
+        },
+        "reply_bytes": 3009,
+        "tablet": 9
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 57,
+        "min_seq": 37,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 588,
+          "rows": 21
+        },
+        "reply_bytes": 4526,
+        "tablet": 10
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 34,
+        "min_seq": 23,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 336,
+          "rows": 12
+        },
+        "reply_bytes": 2740,
+        "tablet": 12
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 28,
+        "min_seq": 20,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 252,
+          "rows": 9
+        },
+        "reply_bytes": 2181,
+        "tablet": 13
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 53,
+        "min_seq": 34,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 560,
+          "rows": 20
+        },
+        "reply_bytes": 4344,
+        "tablet": 15
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 31,
+        "min_seq": 21,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 308,
+          "rows": 11
+        },
+        "reply_bytes": 2663,
+        "tablet": 16
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 17,
+        "min_seq": 11,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 196,
+          "rows": 7
+        },
+        "reply_bytes": 1438,
+        "tablet": 18
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 48,
+        "min_seq": 32,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 476,
+          "rows": 17
+        },
+        "reply_bytes": 3886,
+        "tablet": 19
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 27,
+        "min_seq": 18,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 280,
+          "rows": 10
+        },
+        "reply_bytes": 2211,
+        "tablet": 21
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 44,
+        "min_seq": 30,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 420,
+          "rows": 15
+        },
+        "reply_bytes": 3517,
+        "tablet": 22
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 17,
+        "min_seq": 12,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 168,
+          "rows": 6
+        },
+        "reply_bytes": 1463,
+        "tablet": 24
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 43,
+        "min_seq": 28,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 448,
+          "rows": 16
+        },
+        "reply_bytes": 3386,
+        "tablet": 25
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 23,
+        "min_seq": 15,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 252,
+          "rows": 9
+        },
+        "reply_bytes": 1918,
+        "tablet": 27
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 31,
+        "min_seq": 21,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 308,
+          "rows": 11
+        },
+        "reply_bytes": 2611,
+        "tablet": 28
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 11,
+        "min_seq": 7,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 140,
+          "rows": 5
+        },
+        "reply_bytes": 1012,
+        "tablet": 30
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 32,
+        "min_seq": 21,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 336,
+          "rows": 12
+        },
+        "reply_bytes": 2585,
+        "tablet": 31
+      }
+    ],
+    "before": {
+      "1": 32,
+      "3": 17,
+      "4": 17,
+      "6": 18,
+      "7": 30,
+      "9": 24,
+      "10": 36,
+      "12": 22,
+      "13": 19,
+      "15": 33,
+      "16": 19,
+      "18": 10,
+      "19": 31,
+      "21": 17,
+      "22": 29,
+      "24": 11,
+      "25": 27,
+      "27": 14,
+      "28": 20,
+      "30": 6,
+      "31": 20
+    },
+    "first_fail_after_signal": -0.04,
+    "last_fail_after_signal": 7.34,
+    "exit_status": 0
+  },
+  "crashFollower": {
+    "scenario": "follower",
+    "mode": "kill",
+    "down_s": 12,
+    "victim": 2,
+    "leader_before": 1,
+    "leader_after": 1,
+    "victim_exit_status": -9,
+    "t_signal": 10.03,
+    "t_exit": 10.09,
+    "t_launch": 22.1,
+    "t_victim_ready": 22.36,
+    "writes": {
+      "204": 3821,
+      "503": 784
+    },
+    "all_failing_buckets_s": 0,
+    "partly_failing_buckets_s": 8.5,
+    "max_write_latency_s": 0.82,
+    "ledger": {
+      "verified": 3821,
+      "unacknowledged_visible": 11,
+      "pairs": 32,
+      "primaries": [
+        11,
+        10,
+        11
+      ]
+    },
+    "metrics": {
+      "primaries_installed": 10,
+      "enrollments_fresh": 0,
+      "enrollments_kept": 22,
+      "replicas_retained": 23,
+      "replicas_reclaimed": 1,
+      "backfill_slices": 22,
+      "backfill_rows": 278,
+      "backfill_bytes": 61414,
+      "backfill_received_bytes": 61414,
+      "kept_prefix_seqs": 482,
+      "rejoin_tail_seqs": 278,
+      "backfill_covered_rows": 0,
+      "backfill_covered_sample_bytes": 0,
+      "backfill_prior_prefix_rows": 0,
+      "backfill_prior_prefix_sample_bytes": 0,
+      "backfill_rejoin_tail_rows": 278,
+      "backfill_rejoin_tail_sample_bytes": 7750,
+      "backfill_fresh_rows": 0,
+      "backfill_fresh_sample_bytes": 0,
+      "backfill_other_rows": 0,
+      "backfill_other_sample_bytes": 0,
+      "prefix_events_evicted": 0
+    },
+    "audit": {
+      "populated_before": 22,
+      "reused_tablets": [
+        1,
+        2,
+        4,
+        5,
+        7,
+        8,
+        10,
+        11,
+        13,
+        14,
+        16,
+        17,
+        19,
+        20,
+        22,
+        23,
+        25,
+        26,
+        28,
+        29,
+        31,
+        32
+      ],
+      "non_sample_bytes": 53664,
+      "issues": []
+    },
+    "events": [
+      {
+        "cut": 50,
+        "epoch": 3,
+        "kept_prefix": 32,
+        "kept_through": 32,
+        "kind": "change",
+        "known_prefix": 32,
+        "previous_prefix": 32,
+        "tablet": 1
+      },
+      {
+        "cut": 28,
+        "epoch": 3,
+        "kept_prefix": 17,
+        "kept_through": 17,
+        "kind": "change",
+        "known_prefix": 17,
+        "previous_prefix": 17,
+        "tablet": 4
+      },
+      {
+        "cut": 49,
+        "epoch": 3,
+        "kept_prefix": 30,
+        "kept_through": 30,
+        "kind": "change",
+        "known_prefix": 30,
+        "previous_prefix": 30,
+        "tablet": 7
+      },
+      {
+        "cut": 56,
+        "epoch": 3,
+        "kept_prefix": 36,
+        "kept_through": 36,
+        "kind": "change",
+        "known_prefix": 36,
+        "previous_prefix": 36,
+        "tablet": 10
+      },
+      {
+        "cut": 29,
+        "epoch": 3,
+        "kept_prefix": 18,
+        "kept_through": 18,
+        "kind": "change",
+        "known_prefix": 18,
+        "previous_prefix": 18,
+        "tablet": 13
+      },
+      {
+        "cut": 30,
+        "epoch": 3,
+        "kept_prefix": 19,
+        "kept_through": 19,
+        "kind": "change",
+        "known_prefix": 19,
+        "previous_prefix": 19,
+        "tablet": 16
+      },
+      {
+        "cut": 48,
+        "epoch": 3,
+        "kept_prefix": 31,
+        "kept_through": 31,
+        "kind": "change",
+        "known_prefix": 31,
+        "previous_prefix": 31,
+        "tablet": 19
+      },
+      {
+        "cut": 41,
+        "epoch": 3,
+        "kept_prefix": 29,
+        "kept_through": 29,
+        "kind": "change",
+        "known_prefix": 29,
+        "previous_prefix": 29,
+        "tablet": 22
+      },
+      {
+        "cut": 45,
+        "epoch": 3,
+        "kept_prefix": 28,
+        "kept_through": 28,
+        "kind": "change",
+        "known_prefix": 28,
+        "previous_prefix": 28,
+        "tablet": 25
+      },
+      {
+        "cut": 32,
+        "epoch": 3,
+        "kept_prefix": 20,
+        "kept_through": 20,
+        "kind": "change",
+        "known_prefix": 20,
+        "previous_prefix": 20,
+        "tablet": 28
+      },
+      {
+        "cut": 33,
+        "epoch": 3,
+        "kept_prefix": 20,
+        "kept_through": 20,
+        "kind": "change",
+        "known_prefix": 20,
+        "previous_prefix": 20,
+        "tablet": 31
+      },
+      {
+        "cut": 45,
+        "epoch": 3,
+        "kept_prefix": 29,
+        "kept_through": 29,
+        "kind": "change",
+        "known_prefix": 29,
+        "previous_prefix": 29,
+        "tablet": 2
+      },
+      {
+        "cut": 41,
+        "epoch": 3,
+        "kept_prefix": 26,
+        "kept_through": 26,
+        "kind": "change",
+        "known_prefix": 26,
+        "previous_prefix": 26,
+        "tablet": 5
+      },
+      {
+        "cut": 22,
+        "epoch": 3,
+        "kept_prefix": 14,
+        "kept_through": 14,
+        "kind": "change",
+        "known_prefix": 14,
+        "previous_prefix": 14,
+        "tablet": 8
+      },
+      {
+        "cut": 22,
+        "epoch": 3,
+        "kept_prefix": 14,
+        "kept_through": 14,
+        "kind": "change",
+        "known_prefix": 14,
+        "previous_prefix": 14,
+        "tablet": 11
+      },
+      {
+        "cut": 21,
+        "epoch": 3,
+        "kept_prefix": 13,
+        "kept_through": 13,
+        "kind": "change",
+        "known_prefix": 13,
+        "previous_prefix": 13,
+        "tablet": 14
+      },
+      {
+        "cut": 22,
+        "epoch": 3,
+        "kept_prefix": 14,
+        "kept_through": 14,
+        "kind": "change",
+        "known_prefix": 14,
+        "previous_prefix": 14,
+        "tablet": 17
+      },
+      {
+        "cut": 20,
+        "epoch": 3,
+        "kept_prefix": 12,
+        "kept_through": 12,
+        "kind": "change",
+        "known_prefix": 12,
+        "previous_prefix": 12,
+        "tablet": 20
+      },
+      {
+        "cut": 27,
+        "epoch": 3,
+        "kept_prefix": 17,
+        "kept_through": 17,
+        "kind": "change",
+        "known_prefix": 17,
+        "previous_prefix": 17,
+        "tablet": 23
+      },
+      {
+        "cut": 31,
+        "epoch": 3,
+        "kept_prefix": 20,
+        "kept_through": 20,
+        "kind": "change",
+        "known_prefix": 20,
+        "previous_prefix": 20,
+        "tablet": 26
+      },
+      {
+        "cut": 32,
+        "epoch": 3,
+        "kept_prefix": 20,
+        "kept_through": 20,
+        "kind": "change",
+        "known_prefix": 20,
+        "previous_prefix": 20,
+        "tablet": 29
+      },
+      {
+        "cut": 36,
+        "epoch": 3,
+        "kept_prefix": 23,
+        "kept_through": 23,
+        "kind": "change",
+        "known_prefix": 23,
+        "previous_prefix": 23,
+        "tablet": 32
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 50,
+        "min_seq": 33,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 486,
+          "rows": 18
+        },
+        "reply_bytes": 3769,
+        "tablet": 1
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 45,
+        "min_seq": 30,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 432,
+          "rows": 16
+        },
+        "reply_bytes": 3410,
+        "tablet": 2
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 28,
+        "min_seq": 18,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 308,
+          "rows": 11
+        },
+        "reply_bytes": 2236,
+        "tablet": 4
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 41,
+        "min_seq": 27,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 420,
+          "rows": 15
+        },
+        "reply_bytes": 3197,
+        "tablet": 5
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 49,
+        "min_seq": 31,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 532,
+          "rows": 19
+        },
+        "reply_bytes": 3942,
+        "tablet": 7
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 22,
+        "min_seq": 15,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 224,
+          "rows": 8
+        },
+        "reply_bytes": 1782,
+        "tablet": 8
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 56,
+        "min_seq": 37,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 560,
+          "rows": 20
+        },
+        "reply_bytes": 4500,
+        "tablet": 10
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 22,
+        "min_seq": 15,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 224,
+          "rows": 8
+        },
+        "reply_bytes": 1780,
+        "tablet": 11
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 29,
+        "min_seq": 19,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 308,
+          "rows": 11
+        },
+        "reply_bytes": 2398,
+        "tablet": 13
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 21,
+        "min_seq": 14,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 224,
+          "rows": 8
+        },
+        "reply_bytes": 1678,
+        "tablet": 14
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 30,
+        "min_seq": 20,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 308,
+          "rows": 11
+        },
+        "reply_bytes": 2504,
+        "tablet": 16
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 22,
+        "min_seq": 15,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 224,
+          "rows": 8
+        },
+        "reply_bytes": 1784,
+        "tablet": 17
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 48,
+        "min_seq": 32,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 476,
+          "rows": 17
+        },
+        "reply_bytes": 3942,
+        "tablet": 19
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 20,
+        "min_seq": 13,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 224,
+          "rows": 8
+        },
+        "reply_bytes": 1572,
+        "tablet": 20
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 41,
+        "min_seq": 30,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 336,
+          "rows": 12
+        },
+        "reply_bytes": 3381,
+        "tablet": 22
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 27,
+        "min_seq": 18,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 280,
+          "rows": 10
+        },
+        "reply_bytes": 2212,
+        "tablet": 23
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 45,
+        "min_seq": 29,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 476,
+          "rows": 17
+        },
+        "reply_bytes": 3628,
+        "tablet": 25
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 31,
+        "min_seq": 21,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 308,
+          "rows": 11
+        },
+        "reply_bytes": 2555,
+        "tablet": 26
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 32,
+        "min_seq": 21,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 336,
+          "rows": 12
+        },
+        "reply_bytes": 2640,
+        "tablet": 28
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 32,
+        "min_seq": 21,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 336,
+          "rows": 12
+        },
+        "reply_bytes": 2693,
+        "tablet": 29
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 33,
+        "min_seq": 21,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 364,
+          "rows": 13
+        },
+        "reply_bytes": 2773,
+        "tablet": 31
+      },
+      {
+        "covered": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "epoch": 3,
+        "fresh": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "kind": "page",
+        "max_seq": 36,
+        "min_seq": 24,
+        "other": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "prior_prefix": {
+          "bytes": 0,
+          "rows": 0
+        },
+        "rejoin_tail": {
+          "bytes": 364,
+          "rows": 13
+        },
+        "reply_bytes": 3038,
+        "tablet": 32
+      },
+      {
+        "cut": null,
+        "epoch": 4,
+        "kept_prefix": 0,
+        "kept_through": null,
+        "kind": "change",
+        "known_prefix": 48,
+        "previous_prefix": 48,
+        "tablet": 4
+      }
+    ],
+    "before": {
+      "1": 32,
+      "2": 29,
+      "4": 17,
+      "5": 26,
+      "7": 30,
+      "8": 14,
+      "10": 36,
+      "11": 14,
+      "13": 18,
+      "14": 13,
+      "16": 19,
+      "17": 14,
+      "19": 31,
+      "20": 12,
+      "22": 28,
+      "23": 17,
+      "25": 28,
+      "26": 20,
+      "28": 20,
+      "29": 20,
+      "31": 20,
+      "32": 23
+    },
+    "first_fail_after_signal": -0.09,
+    "last_fail_after_signal": 7.49,
+    "exit_status": 0
+  },
   "source": "69e50e4820982220c267172fa7bfbecfd1d1dad3",
   "profile": "release",
   "host": "Apple M4 Pro, 48 GiB, macOS, loopback",

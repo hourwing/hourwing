@@ -242,7 +242,7 @@ read or write authority. Attempts still use current leases, the same write
 identity and two durable copies. Quota failures are returned immediately.
 
 An interrupted write can have an uncertain outcome. During a [process crash
-trial](evidence/2026-12-12-recovery-and-capacity.md#writes-during-a-departure-and-return)
+trial](evidence/2026-12-13-local-pressure.md#abrupt-process-loss)
 some requests returned 503 even though the points were visible after recovery.
 Preserve the original payload, tenant and timestamps when retrying. The
 per-tablet write identity includes a digest of the original request bytes.
