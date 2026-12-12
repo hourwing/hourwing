@@ -35,6 +35,8 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 
 - [Structured logs and fuzzing](evidence/2026-12-13-structured-logs-and-fuzzing.md). What the logs show around a planned leader stop with the default filter, the noise that remains, and the first runs of the Remote Write, remote read and PromQL fuzz targets.
 
+- [Single-host failure gate](evidence/2026-12-13-single-host-failure-gate.md) and [receipts](evidence/2026-12-13-single-host-failure-gate.json). Power cuts of every disk and of one disk with cold replay, network partitions and a slow disk on a Linux host, checked against an external ledger; includes the election after a healed partition and the cluster-wide slowdown from one slow disk.
+
 - [Recovery, catalog I/O and capacity under dashboard traffic](evidence/2026-12-12-recovery-and-capacity.md) · [Measurements](evidence/2026-12-12-recovery-and-capacity.json). Includes failed deadlines and the host's resource stop.
 
 - **[Earlier expansion run with fixed counters](evidence/2026-12-12-release-expansion.md)** · [Raw measurements](evidence/2026-12-12-release-expansion.json). Includes the source revision, per-stage request latencies, five-second deadlines, verified history and RF=2 replica positions for the three-to-six-node run.
