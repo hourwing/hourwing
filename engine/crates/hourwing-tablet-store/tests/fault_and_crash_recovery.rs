@@ -1018,6 +1018,167 @@ fn online_l1_merges_while_every_visit_produces_a_new_l0() {
 }
 
 #[test]
+fn small_checkpoints_bound_two_scopes_and_drain_after_writes_stop() {
+    check_small_checkpoints(2);
+}
+
+#[test]
+fn small_checkpoints_bound_four_scopes_and_drain_after_writes_stop() {
+    check_small_checkpoints(4);
+}
+
+fn check_small_checkpoints(scope_count: u32) {
+    use hourwing_faultfs::CrashLimits;
+    use hourwing_tablet_store::{plan_next_compaction, OnlineMaintenance};
+    use parking_lot::Mutex;
+
+    const ROUNDS: u64 = 300;
+    const PERIOD_MS: u64 = 15_000;
+    let tid = TabletId(1);
+    let epoch = Epoch(1);
+    let slots = SlotRange::new(0, 63).unwrap();
+    // CrashFs keeps retired inodes for open readers. Bound the retry history
+    // so this exercises the compaction scheduler with small manifests.
+    let fs = CrashFs::with_limits(CrashLimits {
+        max_nodes: 4096,
+        max_total_bytes: 16 << 20,
+        ..Default::default()
+    });
+    let clock = Arc::new(SimClock::default());
+    let cfg = TabletPoolConfig {
+        ledger_config: RetryLedgerConfig {
+            max_entries: 32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut pool = PersistentTabletPool::open(fs.clone(), "/small", clock.clone(), cfg).unwrap();
+    pool.register_tablet(TabletRegistration::standard(
+        ScopeGroupId::SHARED,
+        tid,
+        slots,
+        epoch,
+        TabletRole::Primary,
+        CoverageManifest::new_full(ScopeGroupId::SHARED, tid, slots, epoch),
+    ))
+    .unwrap();
+    let defs: Vec<_> = (2..2 + scope_count)
+        .map(|scope| {
+            pool.allocate_series(
+                tid,
+                ScopeId(scope),
+                SlotId(0),
+                vec![CanonicalLabel::new("__name__", "tiny").unwrap()],
+                OriginSeq::ZERO,
+            )
+            .unwrap()
+            .0
+        })
+        .collect();
+    let disk = Mutex::new(pool);
+    let mut worker = OnlineMaintenance::default();
+    let mut max_files = 0;
+    let mut merged_by_sixty = true;
+    for round in 1..=ROUNDS {
+        clock.advance_ns(PERIOD_MS * 1_000_000);
+        let now_ms = (round * PERIOD_MS) as i64;
+        let sub_batches = defs
+            .iter()
+            .map(|def| TabletWriteSubBatch {
+                tablet_id: tid,
+                epoch,
+                scope_id: def.scope_id,
+                sub_batch_id: SubBatchId(u128::from(round)),
+                payload_sha256: [round as u8; 32],
+                series_defs: (round == 1).then(|| def.clone()).into_iter().collect(),
+                samples: vec![(def.series_id, now_ms, SampleValue::Float(round as f64))],
+            })
+            .collect();
+        {
+            let mut pool = disk.lock();
+            let out = pool.submit_node_write_batch(NodeWriteBatch { sub_batches });
+            assert!(out.results.iter().all(|r| r.is_ok()), "{:?}", out.results);
+            let seq = out
+                .results
+                .last()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .receipt
+                .tablet_seq;
+            pool.advance_committed_seq(tid, epoch, seq).unwrap();
+        }
+        let step = worker.step_at_wall_ms(&disk, now_ms).unwrap();
+        assert_eq!(step.checkpoint_rows, defs.len());
+        assert_eq!(step.checkpoint_parts, 1);
+        assert!(step.compactions <= 1);
+        let pool = disk.lock();
+        assert!(pool.l0_part_ids(tid).unwrap().len() <= 4);
+        let parts = pool.l1_parts(tid).unwrap();
+        if round % 100 == 0 {
+            let counts: Vec<_> = defs
+                .iter()
+                .map(|def| parts.iter().filter(|p| p.scope_id == def.scope_id).count())
+                .collect();
+            eprintln!("round {round}, L1+ file counts {counts:?}");
+        }
+        for def in &defs {
+            let scope = def.scope_id;
+            let count = parts.iter().filter(|p| p.scope_id == scope).count();
+            max_files = max_files.max(count);
+            if round == 60 {
+                merged_by_sixty &= parts.iter().any(|p| p.scope_id == scope && p.level > 1);
+            }
+        }
+    }
+    assert!(
+        max_files <= 2 * cfg.planner_config.max_parts_per_scope,
+        "one scope accumulated {max_files} files"
+    );
+    assert!(merged_by_sixty, "a scope did not merge within 60 turns");
+
+    // Quiescence means no legal merge remains. Uneven historical runs can
+    // legitimately stay separate under the rewrite amplification guard.
+    let now_ms = (ROUNDS * PERIOD_MS) as i64;
+    let drained = (0..128).any(|_| {
+        let step = worker.step_at_wall_ms(&disk, now_ms).unwrap();
+        !step.busy && step.compactions == 0 && !step.manifest_published
+    });
+    assert!(
+        drained,
+        "{scope_count} scopes did not drain after writes stopped"
+    );
+    drop(disk);
+    let recovered =
+        PersistentTabletPool::open(fs.crash_image().recover(), "/small", clock, cfg).unwrap();
+    assert!(recovered.l0_part_ids(tid).unwrap().is_empty());
+    let parts = recovered.l1_parts(tid).unwrap();
+    assert!(plan_next_compaction(
+        &[],
+        &parts,
+        recovered.tier_classifier(),
+        None,
+        cfg.planner_config,
+    )
+    .unwrap()
+    .is_none());
+    let wm = ReadWatermark::new(epoch, TabletSeq(ROUNDS * u64::from(scope_count)));
+    for def in &defs {
+        let count = parts.iter().filter(|p| p.scope_id == def.scope_id).count();
+        assert!(count <= cfg.planner_config.max_parts_per_scope);
+        let view = recovered.open_read_view(tid, def.scope_id, wm).unwrap();
+        let rows = view
+            .query_series_samples(def.series_id, CoverageManifest::ALL_TIME)
+            .unwrap();
+        assert_eq!(rows.len(), ROUNDS as usize);
+        for (i, row) in rows.into_iter().enumerate() {
+            assert_eq!(row.timestamp_ms, (i as i64 + 1) * PERIOD_MS as i64);
+            assert_eq!(row.value, SampleValue::Float((i + 1) as f64));
+        }
+    }
+}
+
+#[test]
 fn v2_conversion_root_rename_failure_preserves_v1_definitions_and_parts() {
     use hourwing_tablet_store::{OnlineMaintenance, MANIFEST_TEMP_FILENAME};
     use parking_lot::Mutex;

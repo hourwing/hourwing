@@ -15,6 +15,7 @@ use hourwing_tablet_contract::parts::{
     SingleScopePartMeta,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Bound::{Excluded, Unbounded};
 use std::path::{Path, PathBuf};
 
 /// Maximum 2-hour window observations retained per `ScopeId` (`7 days * 12 windows/day = 84`).
@@ -702,7 +703,15 @@ pub fn plan_next_compaction(
 ) -> Result<Option<CompactionTask>> {
     let l0: Vec<_> = l0_parts.iter().collect();
     let l1: Vec<_> = l1_parts.iter().collect();
-    plan_compaction_from_refs(&l0, &l1, classifier, policy_override, planner_cfg, None)
+    plan_compaction_from_refs(
+        &l0,
+        &l1,
+        classifier,
+        policy_override,
+        planner_cfg,
+        None,
+        None,
+    )
 }
 
 pub(crate) fn plan_compaction_from_refs(
@@ -712,6 +721,7 @@ pub(crate) fn plan_compaction_from_refs(
     policy_override: Option<CompactionPolicy>,
     planner_cfg: CompactionPlannerConfig,
     max_part_span_ms: Option<i64>,
+    after_scope: Option<ScopeId>,
 ) -> Result<Option<CompactionTask>> {
     let policy_for = |scope_id: ScopeId| -> CompactionPolicy {
         let mut policy = policy_override.unwrap_or_else(|| classifier.policy_for_scope(scope_id));
@@ -752,6 +762,8 @@ pub(crate) fn plan_compaction_from_refs(
         policy_override,
         planner_cfg,
         max_part_span_ms,
+        after_scope,
+        None,
     )
 }
 
@@ -761,6 +773,9 @@ pub(crate) fn plan_l1_merge_from_refs(
     policy_override: Option<CompactionPolicy>,
     planner_cfg: CompactionPlannerConfig,
     max_part_span_ms: Option<i64>,
+    after_scope: Option<ScopeId>,
+    // Extra turns may only combine balanced, small runs in pressured scopes.
+    extra_turn_rows: Option<u64>,
 ) -> Result<Option<CompactionTask>> {
     // Group L1+ parts by `(scope_id, hash_shard)` sorted by `(min_ts, max_ts, part_id)`.
     let mut by_scope: BTreeMap<ScopeId, Vec<&SingleScopePartMeta>> = BTreeMap::new();
@@ -768,6 +783,9 @@ pub(crate) fn plan_l1_merge_from_refs(
         by_scope.entry(p.scope_id).or_default().push(*p);
     }
     for parts in by_scope.values_mut() {
+        if extra_turn_rows.is_some() && parts.len() <= planner_cfg.max_parts_per_scope {
+            continue;
+        }
         parts.sort_by_key(|p| {
             (
                 p.hash_shard,
@@ -787,6 +805,9 @@ pub(crate) fn plan_l1_merge_from_refs(
             return Ok(None);
         }
         let mut policy = policy_override.unwrap_or_else(|| classifier.policy_for_scope(scope_id));
+        if let Some(limit) = extra_turn_rows {
+            policy.samples_max = policy.samples_max.min(limit);
+        }
         if let Some(cap) = max_part_span_ms {
             policy.t_max_ms = policy.t_max_ms.min(cap.max(1));
         }
@@ -807,12 +828,17 @@ pub(crate) fn plan_l1_merge_from_refs(
             |start: usize, end: usize| parts[start..end].iter().map(|part| part.part_id).collect();
         for start in 0..=parts.len() - min_w {
             let first = parts[start];
+            if extra_turn_rows.is_some_and(|limit| first.sample_count > limit) {
+                continue;
+            }
             let mut window = CompactionWindow::new(first)?;
             let mut largest = first.sample_count;
             let mut balanced = None;
             let upper = start.saturating_add(max_w).min(parts.len());
             for (offset, &part) in parts[start + 1..upper].iter().enumerate() {
-                if part.hash_shard != first.hash_shard {
+                if part.hash_shard != first.hash_shard
+                    || extra_turn_rows.is_some_and(|limit| part.sample_count > limit)
+                {
                     break;
                 }
                 window.push(part)?;
@@ -828,7 +854,10 @@ pub(crate) fn plan_l1_merge_from_refs(
                 let rest = total_samples.saturating_sub(largest);
                 if largest <= rest.saturating_mul(2) {
                     balanced = Some(end);
-                } else if pressure && fallback.is_none_or(|(cost, _, _)| total_samples < cost) {
+                } else if pressure
+                    && extra_turn_rows.is_none()
+                    && fallback.is_none_or(|(cost, _, _)| total_samples < cost)
+                {
                     fallback = Some((total_samples, start, end));
                 }
             }
@@ -839,8 +868,13 @@ pub(crate) fn plan_l1_merge_from_refs(
         Ok(fallback.map(|(_, start, end)| ids(start, end)))
     };
 
+    // Resume after the last successful merge on this tablet, wrapping once
+    // within each priority. The cursor scope may have disappeared meanwhile.
+    let scopes = by_scope
+        .range((after_scope.map_or(Unbounded, Excluded), Unbounded))
+        .chain(after_scope.into_iter().flat_map(|id| by_scope.range(..=id)));
     // Priority 3: Scope exceeding `max_parts_per_scope`.
-    for (&scope_id, parts) in &by_scope {
+    for (&scope_id, parts) in scopes.clone() {
         if parts.len() > planner_cfg.max_parts_per_scope {
             if let Some(ids) = find_mergeable_run(scope_id, parts)? {
                 return Ok(Some(CompactionTask::PartCountPressureMerge {
@@ -851,8 +885,12 @@ pub(crate) fn plan_l1_merge_from_refs(
         }
     }
 
+    if extra_turn_rows.is_some() {
+        return Ok(None);
+    }
+
     // Priority 4: Regular adaptive union merge.
-    for (&scope_id, parts) in &by_scope {
+    for (&scope_id, parts) in scopes {
         if parts.len() > planner_cfg.max_parts_per_scope {
             continue;
         }
@@ -923,6 +961,56 @@ mod tests {
     }
 
     #[test]
+    fn extra_merges_wrap_between_pressured_scopes_and_respect_rewrite_cost() {
+        let classifier = ScopeTierClassifier::new(ScopeTierConfig::default()).unwrap();
+        let cfg = CompactionPlannerConfig {
+            max_parts_per_scope: 2,
+            ..Default::default()
+        };
+        let mut parts = Vec::new();
+        for (scope, sizes) in [
+            (2, [1, 1, 1]),
+            (4, [1, 4, 16]),
+            (6, [5, 5, 5]),
+            (8, [1, 1, 1]),
+        ] {
+            for rows in sizes {
+                let id = parts.len() as u64 + 1;
+                let mut part = synth_l1(id, ScopeId(scope), 1, id as i64, id as i64);
+                part.sample_count = rows;
+                parts.push(part);
+            }
+        }
+        let refs: Vec<_> = parts.iter().collect();
+        let pick = |after, budget| match plan_l1_merge_from_refs(
+            &refs,
+            &classifier,
+            None,
+            cfg,
+            None,
+            Some(ScopeId(after)),
+            budget,
+        )
+        .unwrap()
+        .unwrap()
+        {
+            CompactionTask::PartCountPressureMerge { scope_id, .. } => scope_id.0,
+            _ => panic!("expected a pressure merge"),
+        };
+        // Scope 4 needs the normal unbalanced fallback, 6 exceeds the extra budget.
+        assert_eq!(pick(2, Some(8)), 8);
+        assert_eq!(pick(8, Some(8)), 2);
+        assert_eq!(pick(2, None), 4);
+        assert_eq!(pick(4, None), 6);
+        // Two balanced parts at the threshold can wait for a normal turn.
+        assert!(
+            plan_l1_merge_from_refs(&refs[..2], &classifier, None, cfg, None, None, Some(8))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn l1_planner_defers_large_history_until_the_tail_can_pay_for_the_rewrite() {
         let classifier = ScopeTierClassifier::new(ScopeTierConfig::default()).unwrap();
         let mut cfg = CompactionPlannerConfig::default();
@@ -934,7 +1022,7 @@ mod tests {
         let mut newest = synth_l1(3, scope, 5, 400, 500);
         newest.sample_count = 30;
         let plan = |parts: &[&SingleScopePartMeta], cfg| {
-            plan_l1_merge_from_refs(parts, &classifier, None, cfg, None).unwrap()
+            plan_l1_merge_from_refs(parts, &classifier, None, cfg, None, None, None).unwrap()
         };
         assert!(plan(&[&oldest, &middle], cfg).is_none());
         assert!(matches!(

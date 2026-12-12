@@ -75,6 +75,8 @@ const TABLETS_PER_STEP: usize = 8;
 const CHECKPOINT_ROWS_PER_TABLET: usize = 256 * 1024;
 const L0_INPUTS_PER_TABLET: usize = 4;
 const L0_SPLITS_BEFORE_L1_MERGE: u8 = 6;
+// Limit an opportunistic rewrite to a small fraction of a checkpoint.
+const SMALL_MERGE_ROWS: u64 = (CHECKPOINT_ROWS_PER_TABLET / 16) as u64;
 // Ephemeral L0 checkpoints are split into durable L1 parts shortly after creation; use standard
 // fast Zstd negative level (-3) for L0 while preserving `config.zstd_level` for durable L1+ parts.
 const L0_FAST_ZSTD_LEVEL: i32 = -3;
@@ -108,7 +110,14 @@ pub struct OnlineMaintenance {
     identity_failure: Option<Instant>,
     last_wal_scan: Option<u64>,
     clean_catalogs: BTreeMap<TabletId, CatalogVersion>,
-    l0_splits: BTreeMap<TabletId, u8>,
+    merge_turns: BTreeMap<TabletId, MergeTurns>,
+}
+
+struct MergeTurns {
+    l0_splits: u8,
+    after_scope: Option<ScopeId>,
+    // Small merges must not steer regular turns away from large runs.
+    after_small_scope: Option<ScopeId>,
 }
 
 enum CompactionKind {
@@ -566,21 +575,38 @@ impl OnlineMaintenance {
             .collect();
         version.blocked_at =
             (l0.len() < work.l0.len() || l1.len() < work.l1.len()).then_some(work.watermark);
-        // Give an eligible L1 merge a turn even while the tablet keeps producing checkpoints.
-        // Consuming up to two L0s on a normal turn lets the L0 queue catch up afterward.
-        let l0_splits = self
-            .l0_splits
+        let turns = self
+            .merge_turns
             .entry(work.id)
-            .or_insert_with(|| initial_merge_phase(work.id));
-        let l1_turn = *l0_splits >= L0_SPLITS_BEFORE_L1_MERGE;
-        let merge = if l1_turn {
-            *l0_splits = 0;
+            .or_insert_with(|| MergeTurns {
+                l0_splits: initial_merge_phase(work.id),
+                after_scope: None,
+                after_small_scope: None,
+            });
+        // Keep the staggered cadence for large rewrites. While another small
+        // checkpoint is arriving, let L0s batch up and use the spare turns
+        // to drain pressured scopes. Full batches and quiet tablets skip extra turns.
+        let regular = turns.l0_splits >= L0_SPLITS_BEFORE_L1_MERGE;
+        let extra = !regular
+            && l1.len() > config.planner_config.max_parts_per_scope
+            && work.can_batch_small_l0(&l0, config.planner_config.max_l0_batch);
+        let cursor = if extra {
+            &mut turns.after_small_scope
+        } else {
+            &mut turns.after_scope
+        };
+        let merge = if regular || extra {
+            if regular {
+                turns.l0_splits = 0;
+            }
             crate::compaction::plan_l1_merge_from_refs(
                 &l1,
                 classifier,
                 None,
                 config.planner_config,
                 max_part_span_ms,
+                *cursor,
+                extra.then_some(SMALL_MERGE_ROWS),
             )?
         } else {
             None
@@ -594,6 +620,7 @@ impl OnlineMaintenance {
                 None,
                 config.planner_config,
                 max_part_span_ms,
+                *cursor,
             )?,
         };
         let Some(task) = task else {
@@ -629,7 +656,7 @@ impl OnlineMaintenance {
                     Arc::make_mut(&mut update.l0).remove(&id);
                 }
                 obsolete.extend(paths);
-                *l0_splits = l0_splits.saturating_add(1);
+                turns.l0_splits = turns.l0_splits.saturating_add(1);
                 (Vec::new(), parts, CompactionKind::L0Split)
             }
             CompactionTask::OversizedSplit {
@@ -687,6 +714,9 @@ impl OnlineMaintenance {
                     |path, params, rows| outputs.write_l1(path, params, rows),
                 )?;
                 let kind = parts.online_kind();
+                if matches!(kind, CompactionKind::L1Merge) {
+                    *cursor = Some(scope_id);
+                }
                 (inputs, parts.into_online_outputs(), kind)
             }
         };
@@ -707,6 +737,19 @@ impl OnlineMaintenance {
 }
 
 impl Work {
+    fn can_batch_small_l0(&self, l0: &[&L0PartMeta], max_batch: usize) -> bool {
+        !l0.is_empty()
+            && l0.len() < max_batch
+            && self.watermark.committed_seq > self.cut
+            && !self.staging.is_empty()
+            && self.staging.len() as u64 <= SMALL_MERGE_ROWS
+            && l0
+                .iter()
+                .flat_map(|part| &part.sections)
+                .fold(0u64, |rows, sec| rows.saturating_add(sec.sample_count))
+                <= SMALL_MERGE_ROWS
+    }
+
     /// Maintenance captures the entire durable state at a single instant.
     /// Once the committed prefix covers it, even a mixed-epoch file can be
     /// compacted or expired. A historical read has no such proof.
@@ -986,7 +1029,7 @@ impl CompactionExecution {
 
 /// Adjacent tablets receive writes together. Stagger their first L1 turns
 /// so one maintenance pass does not start all large merges at once.
-/// Subsequent turns still require the full number of L0 splits.
+/// Extra small-file merges do not reset this cadence.
 fn initial_merge_phase(tablet: TabletId) -> u8 {
     (tablet.0 % u64::from(L0_SPLITS_BEFORE_L1_MERGE)) as u8
 }
@@ -1204,6 +1247,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn extra_turns_require_a_small_incomplete_batch_and_new_commits() {
+        let scope = ScopeId(2);
+        let row = TimedSample {
+            series_id: SeriesId::encode(SlotId(0), 1).unwrap(),
+            timestamp_ms: 1,
+            start_timestamp_ms: 0,
+            value: SampleValue::Float(1.0),
+            origin: OriginSeq::new(EPOCH, TabletSeq(1), 0),
+        };
+        let (_, mut part) = crate::l0_part::encode_l0_part_bytes(
+            1,
+            TABLET,
+            BTreeMap::from([(scope, vec![row.clone()])]),
+            L0_FAST_ZSTD_LEVEL,
+        )
+        .unwrap();
+        let mut work = Work {
+            id: TABLET,
+            cut: TabletSeq::ZERO,
+            durable: TabletSeq(1),
+            watermark: ReadWatermark::new(EPOCH, TabletSeq(1)),
+            staging: [(scope, row)].into_iter().collect(),
+            l0: Arc::default(),
+            l1: Arc::default(),
+        };
+        assert!(work.can_batch_small_l0(&[&part], 2));
+        assert!(!work.can_batch_small_l0(&[&part, &part], 2));
+        part.sections[0].sample_count = SMALL_MERGE_ROWS / 2;
+        assert!(work.can_batch_small_l0(&[&part, &part], 3));
+        part.sections[0].sample_count += 1;
+        assert!(!work.can_batch_small_l0(&[&part, &part], 3));
+        part.sections[0].sample_count = SMALL_MERGE_ROWS + 1;
+        assert!(!work.can_batch_small_l0(&[&part], 2));
+        part.sections[0].sample_count = 1;
+        work.cut = work.watermark.committed_seq;
+        assert!(!work.can_batch_small_l0(&[&part], 2));
     }
 
     #[test]
