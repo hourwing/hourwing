@@ -53,9 +53,16 @@ pub(crate) const VERIFY: u8 = 10;
 pub(crate) const STATUS: u8 = 11;
 pub(crate) const READ_PARTIAL_RATE: u8 = 12;
 pub(crate) const VERIFY_BATCH: u8 = 13;
-pub(crate) const REBUILD_CHUNK: u8 = 14;
-pub(crate) const REBUILD_CHUNK_BYTES: usize = 1 << 20;
-pub(crate) const REBUILD_INSTALLED: u8 = 15;
+// 14 and 15 carried the removed whole-tablet rebuild and stay unassigned.
+pub(crate) const TRANSFER_LEADER: u8 = 16;
+/// A new secondary asks its primary for the enrollment cut, allocator and retry ledger.
+pub(crate) const ENROLL: u8 = 17;
+/// A secondary copies one bounded logical slice of history it lacks.
+pub(crate) const BACKFILL: u8 = 18;
+/// A storage node tells the control-plane leader that it is leaving or back.
+pub(crate) const DEPART: u8 = 19;
+/// A replica reports its coverage milestone to the control-plane leader.
+pub(crate) const COVERAGE: u8 = 20;
 
 pub(crate) const METADATA_WRITE: u8 = 28;
 pub(crate) const METADATA_READ: u8 = 29;
@@ -177,18 +184,27 @@ impl Frame {
 fn is_known_method(method: u8) -> bool {
     matches!(
         method,
-        VOTE..=REBUILD_INSTALLED | METADATA_WRITE | METADATA_READ
+        VOTE..=VERIFY_BATCH | TRANSFER_LEADER..=COVERAGE | METADATA_WRITE | METADATA_READ
     )
 }
 
-fn is_raft_method(method: u8) -> bool {
-    matches!(method, VOTE | APPEND | SNAPSHOT)
+pub(crate) fn is_raft_method(method: u8) -> bool {
+    matches!(method, VOTE | APPEND | SNAPSHOT | TRANSFER_LEADER)
 }
 
 fn is_control_method(method: u8) -> bool {
     matches!(
         method,
-        VOTE | APPEND | SNAPSHOT | ROUTING | ENSURE_ROUTE | HEARTBEAT | STATUS
+        VOTE | APPEND
+            | SNAPSHOT
+            | TRANSFER_LEADER
+            | ROUTING
+            | ENSURE_ROUTE
+            | HEARTBEAT
+            | STATUS
+            | ENROLL
+            | DEPART
+            | COVERAGE
     )
 }
 
@@ -1158,7 +1174,7 @@ struct Server {
     primary_bytes: Arc<Semaphore>,
     decoders: Arc<Semaphore>,
     replicas: Arc<Semaphore>,
-    rebuilds: Arc<Semaphore>,
+    backfills: Arc<Semaphore>,
     reads: Arc<Semaphore>,
     read_waiters: Arc<Semaphore>,
     raft_bytes: Arc<Semaphore>,
@@ -1265,7 +1281,7 @@ impl Server {
             primary_bytes: semaphore(limits.primary_bytes),
             decoders: semaphore(limits.decoders),
             replicas: semaphore(limits.replicas),
-            rebuilds: semaphore(1),
+            backfills: semaphore(2),
             reads: semaphore(limits.reads),
             read_waiters: semaphore(limits.read_waiters),
             raft_bytes: semaphore(limits.raft_bytes),
@@ -1472,7 +1488,7 @@ impl Server {
         };
         let gate = match method {
             PRIMARY_WRITE => Gate::Permit(try_permit(&self.primary)?),
-            REBUILD_CHUNK => Gate::Permit(try_permit(&self.rebuilds)?),
+            BACKFILL => Gate::Permit(try_permit(&self.backfills)?),
             REPLICATE => Gate::Permit(try_permit(&self.replicas)?),
             READ | READ_PARTIAL_RATE => match Arc::clone(&self.reads).try_acquire_owned() {
                 Ok(permit) => Gate::Permit(permit),
@@ -1582,7 +1598,7 @@ impl StreamTask {
                 _held: [credit, None],
             };
             let call = (server.handle)(sender, method, body);
-            if matches!(method, REPLICATE | READ | READ_PARTIAL_RATE | REBUILD_CHUNK) {
+            if matches!(method, REPLICATE | READ | READ_PARTIAL_RATE | BACKFILL) {
                 // A deadline must not release the slots while blocking work runs.
                 let task = tokio::spawn(async move {
                     let result = call.await;
@@ -1680,7 +1696,8 @@ impl Write for BoundedFrame<'_> {
 
 fn body_limit(method: u8) -> usize {
     match method {
-        REBUILD_CHUNK | REBUILD_INSTALLED => 4096,
+        // Each lists at most every tablet of the cluster.
+        ENROLL | BACKFILL | DEPART | COVERAGE => 1 << 20,
         READ_PARTIAL_RATE => MAX_RATE_RPC_BODY,
         // A Raft snapshot travels whole, so it shares the largest data limit.
         SNAPSHOT | PRIMARY_WRITE | REPLICATE | READ => MAX_BODY,
@@ -1690,7 +1707,6 @@ fn body_limit(method: u8) -> usize {
 
 fn reply_limit(method: u8) -> usize {
     match method {
-        REBUILD_CHUNK => REBUILD_CHUNK_BYTES + 64,
         READ_PARTIAL_RATE => MAX_RATE_RPC_BODY,
         _ => MAX_BODY,
     }
@@ -2168,7 +2184,7 @@ mod tests {
     #[tokio::test]
     async fn oversized_frames_fail_before_they_are_sent() {
         let (client, server) = serve_test(LIMITS, |_, _, _| async move {
-            Ok(vec![b'x'; REBUILD_CHUNK_BYTES + 65])
+            Ok(vec![b'x'; MAX_RATE_RPC_BODY + 1])
         })
         .await;
         let err = client
@@ -2177,12 +2193,12 @@ mod tests {
             .unwrap();
         assert_eq!(err.kind(), io::ErrorKind::FileTooLarge);
         let err = client
-            .encode_json(REBUILD_INSTALLED, &vec![0u8; 4096])
+            .encode_json(DEPART, &vec![0u8; 1 << 20])
             .err()
             .unwrap();
         assert_eq!(err.kind(), io::ErrorKind::FileTooLarge);
         let err = client
-            .call_async::<_, ()>(2, REBUILD_CHUNK, &(), TIMEOUT)
+            .call_async::<_, ()>(2, READ_PARTIAL_RATE, &(), TIMEOUT)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("exceeds frame limit"), "{err}");
@@ -2297,8 +2313,11 @@ mod tests {
             SNAPSHOT,
             HEARTBEAT,
             REPLICATE,
-            REBUILD_CHUNK,
-            REBUILD_INSTALLED,
+            TRANSFER_LEADER,
+            ENROLL,
+            BACKFILL,
+            DEPART,
+            COVERAGE,
         ] {
             let err = gateway
                 .call_async::<_, u8>(2, forbidden, &(), TIMEOUT)

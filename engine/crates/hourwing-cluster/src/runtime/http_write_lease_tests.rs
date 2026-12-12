@@ -55,7 +55,7 @@ impl ControlPlaneService for TestPlane {
         node: NodeId,
         sent: MonoInstant,
         received: MonoInstant,
-        wms: &[(ScopeGroupId, TabletId, u64)],
+        wms: &[ReplicaWatermark],
     ) -> Result<HeartbeatLeaseGrant, ControlPlaneError> {
         let mut grant = self
             .inner
@@ -69,7 +69,7 @@ impl ControlPlaneService for TestPlane {
                 .granted_local_lease_ns
                 .min(self.cap_ns.load(Ordering::SeqCst));
         }
-        if wms.iter().any(|wm| wm.2 > 0) {
+        if wms.iter().any(|wm| wm.committed > 0) {
             if let Some(action) = self.on_publish.lock().take() {
                 action();
             }

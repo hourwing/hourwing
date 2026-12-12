@@ -24,6 +24,11 @@
 (*   4. Strict separation of protocol state vs ghost audit state:          *)
 (*      `auditVars` are write-only in actions and read ONLY in Inv1-Inv10, *)
 (*      never in any protocol guard or non-audit state transition.         *)
+(*   5. Interim WAL replicas: a failed member is replaced by an interim    *)
+(*      secondary without history; a returning donor keeps its clamped     *)
+(*      committed prefix, drops its uncommitted tail, catches up from the  *)
+(*      primary and replaces the interim replica at a new epoch. Planned   *)
+(*      handoffs revoke the primary's lease with an acknowledgement.       *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets, TLC, PacificACommon
 
@@ -38,6 +43,7 @@ CONSTANTS
     MaxNodeFails,                   \* Maximum transient node crash events (NodeDown)
     MaxDiskLosses,                  \* Maximum permanent disk loss events (DiskLost)
     MaxMigrations,                  \* Maximum whole-tablet Learner migrations
+    MaxPlannedSwitches,             \* Maximum planned reconfigurations (revoke, replace, return)
     LedgerCap,                      \* Bounded retry_ledger FIFO window capacity (M6)
     ElectionTimeout,                \* Control-plane Raft check-quorum lease duration
     TabletLeaseDuration,            \* Tablet primary monotonic read lease duration
@@ -48,7 +54,10 @@ CONSTANTS
     EnableCommittedOnlyVisibility,  \* H2/D2.5: ReadView filters <= committedSeq & hides Divergent/Learner
     EnableRepairSeriesDefs,         \* M1/D2.6: Attach SeriesDef for pre-existing series during Backfilling
     EnableSourceGcBarrier,          \* D5.5/Inv7: Verify dual-replica coverage before dropping PendingGC source
-    EnableRetryLedger               \* D6/M6/Inv6: Sync & enforce bounded retry_ledger across failover
+    EnableRetryLedger,              \* D6/M6/Inv6: Sync & enforce bounded retry_ledger across failover
+    EnableRetainedDonorBarrier,     \* Inv2: Keep a RetainedSource donor until the active pair is dual covered
+    EnableReturnCatchUpCheck,       \* Inv2: A returning donor must be caught up before it replaces the interim replica
+    EnablePlannedRevokeAck          \* Inv10: Planned handoff only after the primary acknowledged lease revocation
 
 ASSUME Cardinality(Nodes) >= 3
 ASSUME Cardinality(Scopes) >= 1
@@ -134,9 +143,11 @@ VARIABLES
     cpMilestoneSeq,         \* CP Raft low-frequency coverage milestone watermark (D1, D8)
     cpDeclaredLostSeqs,     \* CP Raft confirmed permanent lost seq ranges after double DiskLost (M2)
 
-    \* --- Whole-tablet Learner migration state (D5) ---
+    \* --- Whole-tablet Learner migration & planned reconfiguration state (D5) ---
     migration,              \* Migration state machine record
     migrationsUsed,         \* Count of migrations initiated
+    handoff,                \* Self-fenced primary of a planned handoff until it rejoins as secondary, or "None"
+    plannedUsed,            \* Count of planned reconfigurations started
 
     \* --- Node health & fault budgets (M2) ---
     nodeState,              \* [Nodes -> {"Up", "Down"}]
@@ -177,7 +188,7 @@ cpVars      == <<clock, ticks, cpLeader, cpLeaderLeaseExpiry, cpSilenceUntil,
                  oldCpEpoch, oldCpPrimary, cpElectionsUsed,
                  cpEpoch, cpPrimary, cpSecondary,
                  cpEpochCutSeq, cpMilestoneSeq, cpDeclaredLostSeqs>>
-migVars     == <<migration, migrationsUsed>>
+migVars     == <<migration, migrationsUsed, handoff, plannedUsed>>
 faultVars   == <<nodeState, diskState, nodeFailsUsed, diskLossesUsed>>
 storageVars == <<localRole, nodeEpoch, fencedEpoch, leaseExpiry, entries,
                  reorderBuf, durableSeq, committedSeq, seriesDefs, maxSeriesId,
@@ -341,6 +352,8 @@ Init ==
     /\ cpDeclaredLostSeqs  = {}
     /\ migration           = NoMigration
     /\ migrationsUsed      = 0
+    /\ handoff             = "None"
+    /\ plannedUsed         = 0
     /\ nodeState           = [n \in Nodes |-> "Up"]
     /\ diskState           = [n \in Nodes |-> "Intact"]
     /\ nodeFailsUsed       = 0
@@ -460,6 +473,7 @@ RenewTabletLeaseFromCurrentCp ==
     /\ localRole[cpPrimary] = "Primary"
     /\ nodeEpoch[cpPrimary] = cpEpoch
     /\ ~(migration.phase = "CaughtUp" /\ migration.source = cpPrimary)
+    /\ handoff # cpPrimary
     /\ leaseExpiry[cpPrimary] < clock[cpPrimary] + TabletLeaseDuration
     /\ leaseExpiry' = [leaseExpiry EXCEPT ![cpPrimary] = clock[cpPrimary] + TabletLeaseDuration]
     /\ cpIssuedLeaseBound' = clock[cpLeader] + TabletLeaseDuration
@@ -482,6 +496,7 @@ RenewTabletLeaseFromIsolatedOldCp(p) ==
     /\ diskState[p] = "Intact"
     /\ localRole[p] = "Primary"
     /\ nodeEpoch[p] = oldCpEpoch
+    /\ handoff # p
     /\ leaseExpiry[p] < clock[p] + TabletLeaseDuration
     /\ leaseExpiry' = [leaseExpiry EXCEPT ![p] = clock[p] + TabletLeaseDuration]
     /\ UNCHANGED <<cpVars, migVars, faultVars,
@@ -619,6 +634,7 @@ PrimaryPrepareWrite(p, b) ==
     /\ nodeState[p] = "Up"
     /\ diskState[p] = "Intact"
     /\ localRole[p] = "Primary"
+    /\ handoff # p
     /\ durableSeq[p] < MaxSeq
     \* Authoritative primary pipelines freely; isolated stale primary prepares 1 divergent tail entry
     /\ (nodeEpoch[p] < cpEpoch) => (durableSeq[p] = committedSeq[p])
@@ -926,23 +942,20 @@ RetainedGrant(n) ==
 \* Only the positively qualified returning disk receives this snapshot.
 PromotionSnapshot(source, cut) == MapRestrict(entries[source], 1..cut)
 
-\* Unplanned Failover Option A: Surviving Secondary promotes to Primary & Rolls Forward (D2.3, D2.4, D3, H1, M2)
+\* The promotion transition shared by unplanned failover and planned departure: the
+\* secondary becomes primary at a new epoch, rolls its durable tail forward and pairs
+\* with `newS`, which reinstalls a qualified retained snapshot or joins as Backfilling.
 \* Notice: CP leader NEVER inspects leaseExpiry[cpPrimary] or any auditVars!
-PromoteSecondaryWith(newS) ==
-    LET oldP == cpPrimary
-        s    == cpSecondary
+PromoteCore(newS) ==
+    LET s    == cpSecondary
         newE == cpEpoch + 1
     IN
     /\ cpEpoch < MaxEpoch
     /\ migration.phase = "None"
     /\ nodeState[cpLeader] = "Up" /\ clock[cpLeader] < cpLeaderLeaseExpiry
     /\ clock[cpLeader] >= cpSilenceUntil
-    /\ clock[cpLeader] >= cpIssuedLeaseBound
     /\ nodeState[s] = "Up" /\ diskState[s] = "Intact"
     /\ nodeEpoch[s] = cpEpoch
-    /\ (IF localRole[s] = "Secondary"
-        THEN (nodeState[oldP] = "Down" \/ oldCpLeader # "None")
-        ELSE (localRole[s] = "Backfilling" /\ nodeState[oldP] = "Down"))
     /\ LET rollCommit == durableSeq[s]
            rollSeqs   == {k \in DOMAIN entries[s] : k > committedSeq[s] /\ k <= rollCommit}
            \* Carry rolled-forward batchIds into bounded retryLedger when EnableRetryLedger = TRUE
@@ -1002,9 +1015,19 @@ PromoteSecondaryWith(newS) ==
     /\ UNCHANGED <<clock, ticks, cpLeader, cpLeaderLeaseExpiry, cpSilenceUntil,
                    oldCpLeader, oldCpLeaseExpiry, oldCpEpoch, oldCpPrimary,
                    cpElectionsUsed, cpDeclaredLostSeqs,
-                   migVars, faultVars, inFlightReadNode,
+                   migration, migrationsUsed, faultVars, inFlightReadNode,
                    ackedBySeq, strongReadWatermark, fenceViolated,
                    readViolation, prematureSourceDrop, readMonoViolated>>
+
+\* Unplanned Failover Option A: Surviving Secondary promotes to Primary & Rolls Forward (D2.3, D2.4, D3, H1, M2)
+PromoteSecondaryWith(newS) ==
+    /\ handoff = "None"
+    /\ clock[cpLeader] >= cpIssuedLeaseBound
+    /\ (IF localRole[cpSecondary] = "Secondary"
+        THEN (nodeState[cpPrimary] = "Down" \/ oldCpLeader # "None")
+        ELSE (localRole[cpSecondary] = "Backfilling" /\ nodeState[cpPrimary] = "Down"))
+    /\ PromoteCore(newS)
+    /\ UNCHANGED <<handoff, plannedUsed>>
 
 TabletFailoverPromoteSecondary ==
     /\ cpSecondary # "None"
@@ -1033,19 +1056,21 @@ TabletFailoverReuseRetained(n) ==
     /\ CompleteForRetainedReuse(cpSecondary)
     /\ PromoteSecondaryWith(n)
 
-\* Unplanned Failover Option B: Secondary failed -> Healthy Primary pairs with Idle node as Backfilling (D2.4)
-TabletReplaceFailedSecondary(newS) ==
+\* The healthy primary pairs with an Idle node as an interim Backfilling secondary at a
+\* new epoch (D2.4). The interim replica holds no history and accepts new writes at once,
+\* inheriting the primary's SeriesID allocator and retry ledger (ENROLL).
+ReplaceSecondaryWith(newS) ==
     LET p    == cpPrimary
         oldS == cpSecondary
         newE == cpEpoch + 1
     IN
     /\ cpEpoch < MaxEpoch
     /\ migration.phase = "None"
+    /\ handoff = "None"
     /\ nodeState[cpLeader] = "Up" /\ clock[cpLeader] < cpLeaderLeaseExpiry
     /\ clock[cpLeader] >= cpSilenceUntil
     /\ nodeState[p] = "Up" /\ diskState[p] = "Intact"
     /\ localRole[p] = "Primary" /\ nodeEpoch[p] = cpEpoch
-    /\ (IF oldS = "None" THEN TRUE ELSE nodeState[oldS] = "Down")
     /\ newS \in Nodes \ {p}
     /\ newS # oldS
     /\ nodeState[newS] = "Up" /\ diskState[newS] = "Intact" /\ localRole[newS] = "Idle"
@@ -1077,10 +1102,26 @@ TabletReplaceFailedSecondary(newS) ==
     /\ UNCHANGED <<clock, ticks, cpLeader, cpLeaderLeaseExpiry, cpSilenceUntil,
                    oldCpLeader, oldCpLeaseExpiry, oldCpEpoch, oldCpPrimary,
                    cpElectionsUsed, cpPrimary, cpDeclaredLostSeqs,
-                   migVars, faultVars, inFlightReadNode,
+                   migration, migrationsUsed, handoff, faultVars, inFlightReadNode,
                    ackedBySeq, authLog, globalSeriesRegistry, everEvictedBatches,
                    strongReadWatermark, fenceViolated, prefixViolated,
                    seriesCorrupted, readViolation, prematureSourceDrop, readMonoViolated>>
+
+\* Unplanned Failover Option B: the secondary failed (D2.4)
+TabletReplaceFailedSecondary(newS) ==
+    /\ (IF cpSecondary = "None" THEN TRUE ELSE nodeState[cpSecondary] = "Down")
+    /\ ReplaceSecondaryWith(newS)
+    /\ UNCHANGED plannedUsed
+
+\* Planned shutdown of the secondary's node: the interim replica takes over
+\* before the process exits. The old secondary holds no lease; the epoch fence
+\* rejects its stale frames and it is reconciled as a stale replica.
+PlannedReplaceSecondary(newS) ==
+    /\ plannedUsed < MaxPlannedSwitches
+    /\ cpSecondary # "None"
+    /\ nodeState[cpSecondary] = "Up"
+    /\ ReplaceSecondaryWith(newS)
+    /\ plannedUsed' = plannedUsed + 1
 
 \* DEF-1 / D2.4 / D8 / M1 / M2 / Contract §9.2 Background Historical Slice Backfill:
 \* Copies a missing committed slice `hSeq` (and its SeriesDef) from an Up intact donor
@@ -1150,6 +1191,7 @@ BackfillHistoricalSlice(donor, target, hSeq) ==
 \*      fence n and mark `localRole[n] := "Divergent"` (clamped prefix donor until dual coverage,
 \*      then whole-replica Learner rebuild — NEVER in-place WAL tail truncation!).
 \*   2. Else if `~ClusterDualCovered`, retain n as `"RetainedSource"` (read-only donor).
+\*      Disabling `EnableRetainedDonorBarrier` reclaims the donor at once (mutation).
 \*   3. Once `ClusterDualCovered` holds, retire n cleanly to `"Idle"` (or rejoin if `cpSecondary = "None"`).
 ReconcileStaleReplica(n) ==
     LET singlePrimaryReady ==
@@ -1163,7 +1205,7 @@ ReconcileStaleReplica(n) ==
     /\ (IF localRole[n] \in {"Primary", "Secondary", "Backfilling"}
         THEN nodeEpoch[n] < cpEpoch
         ELSE IF localRole[n] = "RetainedSource"
-        THEN (ClusterDualCovered \/ singlePrimaryReady)
+        THEN (ClusterDualCovered \/ singlePrimaryReady \/ ~EnableRetainedDonorBarrier)
         ELSE FALSE)
     /\ IF HasDivergentTail(n) THEN
            /\ localRole'   = [localRole EXCEPT ![n] = "Divergent"]
@@ -1172,7 +1214,7 @@ ReconcileStaleReplica(n) ==
            /\ leaseExpiry' = [leaseExpiry EXCEPT ![n] = clock[n]]
            /\ UNCHANGED <<cpSecondary, entries, reorderBuf, durableSeq, committedSeq,
                           seriesDefs, maxSeriesId, retryLedger>>
-       ELSE IF ~ClusterDualCovered /\ ~singlePrimaryReady THEN
+       ELSE IF EnableRetainedDonorBarrier /\ ~ClusterDualCovered /\ ~singlePrimaryReady THEN
            /\ localRole'   = [localRole EXCEPT ![n] = "RetainedSource"]
            /\ nodeEpoch'   = [nodeEpoch EXCEPT ![n] = cpEpoch]
            /\ fencedEpoch' = [fencedEpoch EXCEPT ![n] = cpEpoch]
@@ -1250,12 +1292,257 @@ RebuildDivergentAsLearner(n) ==
                    migVars, faultVars, leaseExpiry, inFlightReadNode, auditVars>>
 
 -----------------------------------------------------------------------------
+(* 4b. Interim Replicas: Donor Return & Planned Handoff (P0 availability)  *)
+
+\* A returning donor keeps its clamped committed prefix and drops everything
+\* above it, which was never acknowledged, then copies the committed range
+\* above the prefix from the primary as sequence-range logical slices. It
+\* adopts the primary's SeriesDefs, allocator and retry ledger, and stays a
+\* read-only RetainedSource until a planned switch returns it.
+CatchUpRetainedTail(n) ==
+    LET p     == cpPrimary
+        clamp == DonorClamp(n)
+        cut   == committedSeq[p]
+        kept  == MapRestrict(entries[n], 1..clamp.seq)
+        tail  == MapRestrict(entries[p], (clamp.seq + 1)..cut)
+        syncedLedger == IF EnableRetryLedger THEN retryLedger[p] ELSE <<>>
+    IN
+    /\ plannedUsed < MaxPlannedSwitches
+    /\ cpSecondary # "None"
+    /\ localRole[cpSecondary] = "Backfilling"
+    /\ n \notin {p, cpSecondary}
+    /\ nodeState[n] = "Up" /\ diskState[n] = "Intact"
+    /\ localRole[n] \in {"RetainedSource", "Divergent"}
+    /\ nodeState[p] = "Up" /\ diskState[p] = "Intact"
+    /\ localRole[p] = "Primary" /\ nodeEpoch[p] = cpEpoch
+    /\ RequiredCommittedSeqs(cut) \subseteq Coverage(p)
+    /\ clamp.seq <= cut
+    /\ (localRole[n] = "Divergent" \/ HasDivergentTail(n) \/ durableSeq[n] < cut)
+    /\ entries'      = [entries EXCEPT ![n] = MapMerge(kept, tail)]
+    /\ durableSeq'   = [durableSeq EXCEPT ![n] = cut]
+    /\ committedSeq' = [committedSeq EXCEPT ![n] = cut]
+    /\ seriesDefs'   = [seriesDefs EXCEPT ![n] = seriesDefs[p]]
+    /\ maxSeriesId'  = [maxSeriesId EXCEPT ![n] = maxSeriesId[p]]
+    /\ retryLedger'  = [retryLedger EXCEPT ![n] = syncedLedger]
+    /\ reorderBuf'   = [reorderBuf EXCEPT ![n] = NoBufEntry]
+    /\ localRole'    = [localRole EXCEPT ![n] = "RetainedSource"]
+    /\ UNCHANGED <<cpVars, migVars, faultVars, nodeEpoch, fencedEpoch, leaseExpiry,
+                   inFlightReadNode, auditVars>>
+
+\* Planned switch at a new epoch: a clean donor replaces the interim replica as
+\* the secondary. The primary keeps its role and re-tags its uncommitted tail, as
+\* when replacing a failed secondary. A donor that already covers the committed
+\* history serves as a full Secondary; otherwise it joins as Backfilling and
+\* copies the remaining gap. Disabling `EnableReturnCatchUpCheck` marks it a full
+\* Secondary regardless (mutation). The interim replica is fenced and
+\* reconciled like any stale replica: it stays a donor until the new pair is
+\* dual covered, then it is reclaimed.
+ReturnRetainedSecondary(n) ==
+    LET p          == cpPrimary
+        i          == cpSecondary
+        newE       == cpEpoch + 1
+        cut        == committedSeq[p]
+        caughtUp   == RequiredCommittedSeqs(cut) \subseteq Coverage(n)
+        uncommSeqs == {k \in DOMAIN entries[p] : k > cut}
+        pUpdated   == [k \in DOMAIN entries[p] |->
+                          IF k \in uncommSeqs
+                          THEN [entries[p][k] EXCEPT !.epoch = newE]
+                          ELSE entries[p][k]]
+        syncedLedger == IF EnableRetryLedger THEN retryLedger[p] ELSE <<>>
+        newMilestone == IF cut > cpMilestoneSeq THEN cut ELSE cpMilestoneSeq
+    IN
+    /\ plannedUsed < MaxPlannedSwitches
+    /\ cpEpoch < MaxEpoch
+    /\ migration.phase = "None"
+    /\ handoff = "None"
+    /\ nodeState[cpLeader] = "Up" /\ clock[cpLeader] < cpLeaderLeaseExpiry
+    /\ clock[cpLeader] >= cpSilenceUntil
+    /\ i # "None"
+    /\ localRole[i] = "Backfilling"
+    /\ nodeState[p] = "Up" /\ diskState[p] = "Intact"
+    /\ localRole[p] = "Primary" /\ nodeEpoch[p] = cpEpoch
+    /\ n \notin {p, i}
+    /\ nodeState[n] = "Up" /\ diskState[n] = "Intact"
+    /\ localRole[n] = "RetainedSource"
+    /\ ~HasDivergentTail(n)
+    /\ durableSeq[n] <= cut
+    /\ cpEpoch'            = newE
+    /\ cpSecondary'        = n
+    /\ cpIssuedLeaseBound' = clock[cpLeader] + TabletLeaseDuration
+    /\ cpEpochCutSeq'      = MapPut(cpEpochCutSeq, cpEpoch, cut)
+    /\ cpMilestoneSeq'     = newMilestone
+    /\ plannedUsed'        = plannedUsed + 1
+    /\ localRole'          = [localRole EXCEPT ![n] =
+                                 IF caughtUp \/ ~EnableReturnCatchUpCheck
+                                 THEN "Secondary" ELSE "Backfilling"]
+    /\ nodeEpoch'          = [nodeEpoch EXCEPT ![p] = newE, ![n] = newE]
+    /\ fencedEpoch'        = [fencedEpoch EXCEPT ![p] = newE, ![n] = newE]
+    /\ leaseExpiry'        = [leaseExpiry EXCEPT ![p] = clock[p] + TabletLeaseDuration]
+    /\ entries'            = [entries EXCEPT ![p] = pUpdated]
+    /\ reorderBuf'         = [reorderBuf EXCEPT ![n] = NoBufEntry]
+    /\ durableSeq'         = [durableSeq EXCEPT ![n] = cut]
+    /\ committedSeq'       = [committedSeq EXCEPT ![n] = cut]
+    /\ maxSeriesId'        = [maxSeriesId EXCEPT ![n] = maxSeriesId[p]]
+    /\ retryLedger'        = [retryLedger EXCEPT ![n] = syncedLedger]
+    /\ primaryByEpoch'     = MapPut(primaryByEpoch, newE, p)
+    /\ UNCHANGED <<clock, ticks, cpLeader, cpLeaderLeaseExpiry, cpSilenceUntil,
+                   oldCpLeader, oldCpLeaseExpiry, oldCpEpoch, oldCpPrimary,
+                   cpElectionsUsed, cpPrimary, cpDeclaredLostSeqs,
+                   migration, migrationsUsed, handoff, faultVars,
+                   seriesDefs, inFlightReadNode,
+                   ackedBySeq, authLog, globalSeriesRegistry, everEvictedBatches,
+                   strongReadWatermark, fenceViolated, prefixViolated,
+                   seriesCorrupted, readViolation, prematureSourceDrop, readMonoViolated>>
+
+\* Planned handoff, step 1 (D3 planned switch): the primary of a departing node
+\* revokes its own lease, refuses writes and renewals for this epoch, and
+\* acknowledges. Entries it prepared but has not committed were never
+\* acknowledged; they may still commit, or be dropped when it rejoins.
+PlannedRevokePrimaryLease ==
+    LET p == cpPrimary
+        s == cpSecondary
+    IN
+    /\ plannedUsed < MaxPlannedSwitches
+    /\ handoff = "None"
+    /\ migration.phase = "None"
+    /\ s # "None"
+    /\ nodeState[cpLeader] = "Up" /\ clock[cpLeader] < cpLeaderLeaseExpiry
+    /\ nodeState[p] = "Up" /\ diskState[p] = "Intact"
+    /\ localRole[p] = "Primary" /\ nodeEpoch[p] = cpEpoch
+    /\ nodeState[s] = "Up" /\ diskState[s] = "Intact"
+    /\ localRole[s] = "Secondary" /\ nodeEpoch[s] = cpEpoch
+    /\ handoff'     = p
+    /\ plannedUsed' = plannedUsed + 1
+    /\ leaseExpiry' = [leaseExpiry EXCEPT ![p] = clock[p]]
+    /\ UNCHANGED <<cpVars, migration, migrationsUsed, faultVars,
+                   localRole, nodeEpoch, fencedEpoch, entries, reorderBuf,
+                   durableSeq, committedSeq, seriesDefs, maxSeriesId,
+                   retryLedger, inFlightReadNode, auditVars>>
+
+\* Planned handoff, step 2: after the acknowledgement the secondary becomes
+\* primary at a new epoch without waiting for the lease to run out, rolling its
+\* durable tail forward. The former primary becomes the secondary, stays
+\* self-fenced and learns the epoch in a separate step. Disabling
+\* `EnablePlannedRevokeAck` lets the CP switch without the acknowledgement
+\* (mutation).
+PlannedPrimaryHandoff ==
+    LET p    == cpPrimary
+        s    == cpSecondary
+        newE == cpEpoch + 1
+        rollSeqs == {k \in DOMAIN entries[s] : k > committedSeq[s] /\ k <= durableSeq[s]}
+        ledAfter == IF EnableRetryLedger
+                    THEN LedgerInsertSeqs(retryLedger[s], entries[s], rollSeqs, LedgerCap)
+                    ELSE [ledger |-> <<>>, evicted |-> {}]
+        newMilestone == IF committedSeq[p] > cpMilestoneSeq THEN committedSeq[p] ELSE cpMilestoneSeq
+    IN
+    /\ cpEpoch < MaxEpoch
+    /\ migration.phase = "None"
+    /\ s # "None"
+    /\ nodeState[cpLeader] = "Up" /\ clock[cpLeader] < cpLeaderLeaseExpiry
+    /\ clock[cpLeader] >= cpSilenceUntil
+    /\ \/ handoff = p
+       \/ /\ ~EnablePlannedRevokeAck
+          /\ handoff = "None"
+          /\ plannedUsed < MaxPlannedSwitches
+    /\ nodeState[p] = "Up" /\ diskState[p] = "Intact"
+    /\ localRole[p] = "Primary" /\ nodeEpoch[p] = cpEpoch
+    /\ nodeState[s] = "Up" /\ diskState[s] = "Intact"
+    /\ localRole[s] = "Secondary" /\ nodeEpoch[s] = cpEpoch
+    /\ durableSeq[p] = committedSeq[p]
+    /\ durableSeq[s] = durableSeq[p]
+    /\ cpEpoch'            = newE
+    /\ cpPrimary'          = s
+    /\ cpSecondary'        = p
+    /\ cpIssuedLeaseBound' = clock[cpLeader] + TabletLeaseDuration
+    /\ cpEpochCutSeq'      = MapPut(cpEpochCutSeq, cpEpoch, committedSeq[p])
+    /\ cpMilestoneSeq'     = newMilestone
+    /\ handoff'            = p
+    /\ plannedUsed'        = IF handoff = p THEN plannedUsed ELSE plannedUsed + 1
+    /\ localRole'          = [localRole EXCEPT ![s] = "Primary"]
+    /\ nodeEpoch'          = [nodeEpoch EXCEPT ![s] = newE]
+    /\ fencedEpoch'        = [fencedEpoch EXCEPT ![s] = newE]
+    /\ leaseExpiry'        = [leaseExpiry EXCEPT ![s] = clock[s] + TabletLeaseDuration]
+    /\ committedSeq'       = [committedSeq EXCEPT ![s] = durableSeq[s]]
+    /\ reorderBuf'         = [reorderBuf EXCEPT ![s] = NoBufEntry]
+    /\ maxSeriesId'        = [maxSeriesId EXCEPT ![s] =
+                                 SetMax(DOMAIN seriesDefs[s] \cup {maxSeriesId[s], maxSeriesId[p]})]
+    /\ retryLedger'        = [retryLedger EXCEPT ![s] = ledAfter.ledger]
+    /\ primaryByEpoch'     = MapPut(primaryByEpoch, newE, s)
+    /\ everEvictedBatches' = everEvictedBatches \cup ledAfter.evicted
+    /\ UNCHANGED <<clock, ticks, cpLeader, cpLeaderLeaseExpiry, cpSilenceUntil,
+                   oldCpLeader, oldCpLeaseExpiry, oldCpEpoch, oldCpPrimary,
+                   cpElectionsUsed, cpDeclaredLostSeqs,
+                   migration, migrationsUsed, faultVars,
+                   entries, durableSeq, seriesDefs, inFlightReadNode,
+                   ackedBySeq, authLog, globalSeriesRegistry,
+                   strongReadWatermark, fenceViolated, prefixViolated,
+                   seriesCorrupted, readViolation, prematureSourceDrop, readMonoViolated>>
+
+\* Planned departure, step 2 (the product's path when the primary's node shuts
+\* down): after the acknowledgement the secondary becomes primary at a new epoch
+\* with an interim secondary, as in `PromoteSecondaryWith`, without waiting for
+\* the lease to run out. The departing node is reconciled later as a stale
+\* replica (`ReconcileStaleReplica`), which keeps it as a donor until the new
+\* pair is dual covered, and may return through `CatchUpRetainedTail` and
+\* `ReturnRetainedSecondary`. Disabling `EnablePlannedRevokeAck` lets the CP
+\* switch without the acknowledgement (mutation).
+PlannedPrimaryDepart(newS) ==
+    /\ \/ handoff = cpPrimary
+       \/ /\ ~EnablePlannedRevokeAck
+          /\ handoff = "None"
+          /\ plannedUsed < MaxPlannedSwitches
+    /\ cpSecondary # "None"
+    /\ localRole[cpSecondary] = "Secondary"
+    /\ newS \in Nodes \ {cpPrimary, cpSecondary}
+    /\ nodeState[newS] = "Up" /\ diskState[newS] = "Intact" /\ localRole[newS] = "Idle"
+    /\ PromoteCore(newS)
+    /\ handoff'     = "None"
+    /\ plannedUsed' = IF handoff = cpPrimary THEN plannedUsed ELSE plannedUsed + 1
+
+\* Planned handoff, step 3: the former primary learns the new epoch and serves
+\* as the secondary, ending its self-fence. The acknowledgement waited until
+\* every entry it prepared was committed on both replicas, so its history is
+\* complete.
+InstallHandoffSecondary ==
+    LET s == cpSecondary
+    IN
+    /\ s # "None"
+    /\ handoff = s
+    /\ nodeState[s] = "Up" /\ diskState[s] = "Intact"
+    /\ localRole[s] = "Primary" /\ nodeEpoch[s] < cpEpoch
+    /\ ~HasDivergentTail(s)
+    /\ localRole'   = [localRole EXCEPT ![s] = "Secondary"]
+    /\ nodeEpoch'   = [nodeEpoch EXCEPT ![s] = cpEpoch]
+    /\ fencedEpoch' = [fencedEpoch EXCEPT ![s] = cpEpoch]
+    /\ leaseExpiry' = [leaseExpiry EXCEPT ![s] = clock[s]]
+    /\ reorderBuf'  = [reorderBuf EXCEPT ![s] = NoBufEntry]
+    /\ handoff'     = "None"
+    /\ UNCHANGED <<cpVars, migration, migrationsUsed, plannedUsed, faultVars,
+                   entries, durableSeq, committedSeq,
+                   seriesDefs, maxSeriesId, retryLedger, inFlightReadNode, auditVars>>
+
+\* A handoff is abandoned when the self-fenced node stops, or when the other
+\* replica stops before the switch. Before the switch the revoked primary's
+\* lease is renewed again or an unplanned failover follows; after it, the
+\* stopped former primary is replaced like any failed secondary.
+PlannedHandoffAbort ==
+    /\ handoff # "None"
+    /\ \/ nodeState[handoff] = "Down"
+       \/ /\ handoff = cpPrimary
+          /\ cpSecondary # "None"
+          /\ nodeState[cpSecondary] = "Down"
+    /\ handoff' = "None"
+    /\ UNCHANGED <<cpVars, migration, migrationsUsed, plannedUsed, faultVars,
+                   storageVars, auditVars>>
+
+-----------------------------------------------------------------------------
 (* 5. Whole-Tablet Learner Migration (D5 Steps 1-5 & H1 Planned Revoke)    *)
 
 \* Step 1: Register migration intent and add target node as Learner (D5.1)
 MigrationAddLearner(source, target) ==
     /\ migrationsUsed < MaxMigrations
     /\ migration.phase = "None"
+    /\ handoff = "None"
     /\ cpEpoch < MaxEpoch
     /\ cpSecondary # "None"
     /\ nodeState[cpLeader] = "Up" /\ clock[cpLeader] < cpLeaderLeaseExpiry
@@ -1282,7 +1569,7 @@ MigrationAddLearner(source, target) ==
        /\ seriesDefs'     = [seriesDefs EXCEPT ![target] = EmptyMap]
        /\ maxSeriesId'    = [maxSeriesId EXCEPT ![target] = 0]
        /\ retryLedger'    = [retryLedger EXCEPT ![target] = <<>>]
-    /\ UNCHANGED <<cpVars, faultVars, leaseExpiry, reorderBuf, inFlightReadNode, auditVars>>
+    /\ UNCHANGED <<cpVars, faultVars, handoff, plannedUsed, leaseExpiry, reorderBuf, inFlightReadNode, auditVars>>
 
 \* Step 2: Primary exports consistent per-scope snapshot at committedSeq; Learner installs it (D5.2)
 MigrationInstallSnapshot ==
@@ -1302,7 +1589,7 @@ MigrationInstallSnapshot ==
     /\ maxSeriesId'  = [maxSeriesId EXCEPT ![tgt] = maxSeriesId[p]]
     /\ retryLedger'  = [retryLedger EXCEPT ![tgt] = syncedLedger]
     /\ migration'    = [migration EXCEPT !.phase = "SnapshotInstalled"]
-    /\ UNCHANGED <<cpVars, migrationsUsed, faultVars,
+    /\ UNCHANGED <<cpVars, migrationsUsed, handoff, plannedUsed, faultVars,
                    localRole, nodeEpoch, fencedEpoch, leaseExpiry,
                    reorderBuf, inFlightReadNode, auditVars>>
 
@@ -1324,7 +1611,7 @@ MigrationCatchupTail ==
     /\ maxSeriesId'  = [maxSeriesId EXCEPT ![tgt] = maxSeriesId[p]]
     /\ retryLedger'  = [retryLedger EXCEPT ![tgt] = syncedLedger]
     /\ migration'    = [migration EXCEPT !.phase = "CaughtUp"]
-    /\ UNCHANGED <<cpVars, migrationsUsed, faultVars,
+    /\ UNCHANGED <<cpVars, migrationsUsed, handoff, plannedUsed, faultVars,
                    localRole, nodeEpoch, fencedEpoch, leaseExpiry,
                    reorderBuf, inFlightReadNode, auditVars>>
 
@@ -1339,7 +1626,7 @@ MigrationRevokeSourceLease ==
     /\ nodeState[src] = "Up" /\ diskState[src] = "Intact"
     /\ leaseExpiry' = [leaseExpiry EXCEPT ![src] = clock[src]]
     /\ migration'   = [migration EXCEPT !.revokeAcked = TRUE]
-    /\ UNCHANGED <<cpVars, migrationsUsed, faultVars,
+    /\ UNCHANGED <<cpVars, migrationsUsed, handoff, plannedUsed, faultVars,
                    localRole, nodeEpoch, fencedEpoch, entries, reorderBuf,
                    durableSeq, committedSeq, seriesDefs, maxSeriesId,
                    retryLedger, inFlightReadNode, auditVars>>
@@ -1388,7 +1675,7 @@ MigrationSwitchEpoch ==
        /\ primaryByEpoch'     = MapPut(primaryByEpoch, newE, newP)
     /\ UNCHANGED <<clock, ticks, cpLeader, cpLeaderLeaseExpiry, cpSilenceUntil,
                    oldCpLeader, oldCpLeaseExpiry, oldCpEpoch, oldCpPrimary,
-                   cpElectionsUsed, cpDeclaredLostSeqs, migrationsUsed,
+                   cpElectionsUsed, cpDeclaredLostSeqs, migrationsUsed, handoff, plannedUsed,
                    faultVars, entries, reorderBuf, durableSeq, committedSeq,
                    seriesDefs, maxSeriesId, retryLedger, inFlightReadNode,
                    ackedBySeq, authLog, globalSeriesRegistry, everEvictedBatches,
@@ -1419,7 +1706,7 @@ MigrationDropSource ==
     /\ seriesDefs'     = [seriesDefs EXCEPT ![src] = EmptyMap]
     /\ maxSeriesId'    = [maxSeriesId EXCEPT ![src] = 0]
     /\ retryLedger'    = [retryLedger EXCEPT ![src] = <<>>]
-    /\ UNCHANGED <<cpVars, migrationsUsed, faultVars,
+    /\ UNCHANGED <<cpVars, migrationsUsed, handoff, plannedUsed, faultVars,
                    nodeEpoch, fencedEpoch, leaseExpiry, inFlightReadNode,
                    primaryByEpoch, ackedBySeq, authLog,
                    globalSeriesRegistry, everEvictedBatches,
@@ -1443,7 +1730,7 @@ MigrationAbortPreSwitch ==
     /\ seriesDefs'     = [seriesDefs EXCEPT ![tgt] = EmptyMap]
     /\ maxSeriesId'    = [maxSeriesId EXCEPT ![tgt] = 0]
     /\ retryLedger'    = [retryLedger EXCEPT ![tgt] = <<>>]
-    /\ UNCHANGED <<cpVars, migrationsUsed, faultVars,
+    /\ UNCHANGED <<cpVars, migrationsUsed, handoff, plannedUsed, faultVars,
                    nodeEpoch, fencedEpoch, leaseExpiry, reorderBuf,
                    inFlightReadNode, auditVars>>
 
@@ -1487,6 +1774,14 @@ Next ==
     \/ \E donor, tgt \in Nodes, hSeq \in 1..MaxSeq : BackfillHistoricalSlice(donor, tgt, hSeq)
     \/ \E n \in Nodes : ReconcileStaleReplica(n)
     \/ \E n \in Nodes : RebuildDivergentAsLearner(n)
+    \/ \E newS \in Nodes : PlannedReplaceSecondary(newS)
+    \/ \E n \in Nodes : CatchUpRetainedTail(n)
+    \/ \E n \in Nodes : ReturnRetainedSecondary(n)
+    \/ PlannedRevokePrimaryLease
+    \/ PlannedPrimaryHandoff
+    \/ \E newS \in Nodes : PlannedPrimaryDepart(newS)
+    \/ InstallHandoffSecondary
+    \/ PlannedHandoffAbort
     \/ \E src, tgt \in Nodes : MigrationAddLearner(src, tgt)
     \/ MigrationInstallSnapshot
     \/ MigrationCatchupTail

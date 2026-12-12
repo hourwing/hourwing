@@ -10,6 +10,16 @@ use hourwing_tablet_contract::{
 use std::fmt;
 use std::sync::Arc;
 
+/// What a storage node reports for one local replica in each heartbeat: its committed sequence
+/// and the epoch it has installed, which tells the leader that a new member is in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ReplicaWatermark {
+    pub group: ScopeGroupId,
+    pub tablet: TabletId,
+    pub committed: u64,
+    pub epoch: Epoch,
+}
+
 /// Isolated RouteKey used by Hourwing's built-in engine self-monitoring (`--self-monitoring`).
 /// Stores internal node/cluster observability metrics in Hourwing's own TSDB without polluting
 /// default or user tenant scopes.
@@ -101,8 +111,9 @@ pub struct InitialTabletSpec {
 pub struct HeartbeatLeaseGrant {
     pub leader_node: NodeId,
     pub raft_term: u64,
-    /// `true` iff the Raft Leader holds a live majority check-quorum lease and has exited any
-    /// D3 post-election silence window for epoch promotions.
+    /// `true` iff the Raft Leader holds a live majority check-quorum lease and has applied an
+    /// entry of its term. Renewals continue through the D3 post-election silence window, which
+    /// guards only epoch changes.
     pub leader_quorum_valid: bool,
     /// Local monotonic duration (`T_lease * (1 - epsilon)`) the node may apply from `sent_mono`.
     pub granted_local_lease_ns: u64,
@@ -197,7 +208,7 @@ pub trait ControlPlaneService: Send + Sync {
         node_id: NodeId,
         sent_mono: MonoInstant,
         received_mono: MonoInstant,
-        committed_watermarks: &[(ScopeGroupId, TabletId, u64)],
+        watermarks: &[ReplicaWatermark],
     ) -> Result<HeartbeatLeaseGrant, ControlPlaneError>;
 
     /// Marks a primary's monotonic read lease as explicitly revoked upon D5 step-4 / planned switchover ack.
@@ -211,6 +222,19 @@ pub trait ControlPlaneService: Send + Sync {
 
     /// Returns the total number of client-proposed Raft log entries committed so far (for D1 write-amplification verification).
     fn committed_raft_mutation_count(&self) -> u64;
+
+    /// Asks the next [`Self::routing_snapshot`] to consult the leader even if a cached snapshot
+    /// is still valid, for example after storage refused a write because placement changed.
+    fn invalidate_routing_cache(&self) {}
+
+    /// Like [`Self::routing_snapshot`], but never answers with a cached snapshot: the result
+    /// reflects every catalog change committed before the call. Fails when no leader answers.
+    fn current_routing_snapshot(
+        &self,
+        now_mono: MonoInstant,
+    ) -> Result<Arc<RoutingTableSnapshot>, ControlPlaneError> {
+        self.routing_snapshot(now_mono)
+    }
 
     /// Convenience helper converting wall/monotonic ms if needed by callers.
     fn now_mono_millis(&self, mono: MonoInstant) -> MonoMillis {

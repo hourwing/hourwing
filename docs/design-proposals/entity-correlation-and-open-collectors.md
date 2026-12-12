@@ -1,7 +1,7 @@
 # Design Proposal: Temporal Entity Correlation & Open-Source Collector Integration
 
 - **Status**: Design Proposal (Post-M1 / `M3–M4` Pre-Research — **Not implemented in M1**)
-- **Target Milestones**: [`M3` (Unified Observability Lakehouse) & `M4` (Native Temporal Entity Graph)](../../ROADMAP.md)
+- **Target Milestones**: [`M3` (Record Engine, Events & Entity Context) & `M4` (Native Logs & Traces)](../../ROADMAP.md)
 - **Related Documents**: [Product Roadmap](../../ROADMAP.md) · [Cluster Architecture Decisions (D1–D12)](cluster-architecture-decisions.md) · [Tablet Engine Contract](tablet-engine-contract.md) · [Product Partitioning & Adaptive Compaction](product-partitioning-and-adaptive-compaction.md)
 
 ---
@@ -10,7 +10,7 @@
 
 In AI-assisted operations and Agentic SRE workflows, root-cause investigation fails less from model reasoning limits and more from **fragmented observability context**. Metrics live in Prometheus, logs in Loki/Elasticsearch, traces in Tempo/Jaeger, and service/infrastructure topology in Kubernetes or CMDB—forcing agents to issue slow, brittle, multi-system queries and stitch mismatched identifiers by hand.
 
-Hourwing's long-term goal (`M2–M4`) is to push **COS/S3 cold tiering**, **multi-signal lakehouse storage**, and **time-bounded entity correlation** down into the same durable storage and query substrate—while strictly preserving the invariants that define Hourwing's core engine:
+Hourwing's long-term goal (`M2–M4`) is to push **COS/S3 cold tiering** (`M2`), **time-bounded entity correlation** (`M3`), and **one record engine for events, logs, and traces** (`M3–M4`) down into the same durable storage and query substrate—while strictly preserving the invariants that define Hourwing's core engine:
 
 1. **Zero Proprietary Agent Lock-In**: Hourwing stays a storage and query engine. All telemetry and topology inputs must come from standard open-source collectors rather than requiring users to deploy a monolithic, closed-source OneAgent.
 2. **Zero Hot-Path Metric Regression**: Entity ingestion, alias resolution, and multi-hop graph traversal must remain isolated from hot metric ingestion and PromQL evaluation (`≤ 5%` p99 impact on concurrent metric workloads). `SeriesID` must never embed `trace_id` or unbounded graph edges.
@@ -64,7 +64,7 @@ Open-source collectors already capture **85%+ of the raw observations**, so buil
   │  ┌───────────────────────────────┐   ┌────────────────────────────────────────────┐  │
   │  │ Temporal Entity & Edge Store  │   │ Multi-Signal Store (Shared WAL + COS/S3)   │  │
   │  │  • Canonical Entities         │◄─►│  • Hot NVMe RF=2 Metrics (PromQL)          │  │
-  │  │  • Temporal Alias Index       │   │  • Logs / Traces / Change Events (M3)      │  │
+  │  │  • Temporal Alias Index       │   │  • Change Events (M3), Logs/Traces (M4)    │  │
   │  │  • Owned-By & Traffic Edges   │   │  • Cold Immutable Parquet Parts on COS/S3  │  │
   │  └───────────────┬───────────────┘   └─────────────────────┬──────────────────────┘  │
   │                  └────────────────────┬────────────────────┘                         │
@@ -182,7 +182,7 @@ When an incoming signal or flow edge carries multiple identifying fields, Hourwi
 
 ---
 
-## 6. Bounded Context Query & AI / Agentic SRE Interface (`M4`)
+## 6. Bounded Context Query & AI / Agentic SRE Interface (`M3`)
 
 To serve both UI topology views and AI/SRE agents safely without triggering unbounded graph explosions, Hourwing exposes a single bounded context primitive:
 
@@ -231,11 +231,11 @@ The topology subsystem reuses Hourwing's existing storage and replication primit
 
 ## 8. Phased Implementation & Verification Gates
 
-This proposal remains **design-only until M1 (`G7`) and M1.5/M2 prerequisites close**. When execution starts, progress is governed by four verifiable gates:
+This proposal remains **design-only until M1 closes and the M2 cold-tier format is fixed**. When execution starts, progress is governed by four verifiable gates:
 
 | Gate | Target Phase | Verifiable Pass Criteria |
 | :--- | :--- | :--- |
 | **EC-G1 (Ingest & Temporal Resolution)** | `M3` | Unit & property tests proving deterministic resolution across `k8s_watch`, `prometheus`, `otel_trace`, and `ebpf_flow` inputs—including Pod IP reuse with zero misattribution and late-arriving watch fallback. |
 | **EC-G2 (NAT & Multi-Source Fidelity)** | `M3` | Real K8s cluster test (Kind/3-node) combining OTel Collector (`k8sobjects` + `servicegraph`) and an open-source eBPF collector (Beyla/Hubble), verifying accurate `Pod -> Deployment -> Node` and `Pod -> Service -> Pod` graphs. |
 | **EC-G3 (Isolation & Overhead Budget)** | `M3–M4` | Concurrent benchmark proving topology ingestion + bounded 2-hop `/api/v1/context/query` causes `≤ 5%` metric write/query p99 regression, with `0` cross-`RouteKey` entity or alias leaks under adversarial fuzzing. |
-| **EC-G4 (COS Cold Replay & AI Context)** | `M4` | Historical context reconstruction across local NVMe hot data + COS/S3 Parquet cold segments returning byte-identical bounded neighborhoods with explicit truncation flags and sub-second p99 latency. |
+| **EC-G4 (COS Cold Replay & AI Context)** | `M3` | Historical context reconstruction across local NVMe hot data + COS/S3 Parquet cold segments returning byte-identical bounded neighborhoods with explicit truncation flags and sub-second p99 latency. |

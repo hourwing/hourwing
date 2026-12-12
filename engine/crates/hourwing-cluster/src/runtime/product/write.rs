@@ -639,7 +639,8 @@ impl ClusterRuntime {
         if requests.len() > 1 {
             writes.multi_job_groups.fetch_add(1, Ordering::Relaxed);
         }
-        let snapshot = self.renew_node_leases(id, node)?;
+        let snapshot =
+            self.ensure_node_leases(id, node, requests.iter().flatten().map(|sub| sub.tablet_id))?;
         let mut tickets = WriteTickets::new();
         let mut inputs = Vec::with_capacity(requests.len());
         let mut targets = BTreeMap::new();
@@ -1013,6 +1014,7 @@ impl ClusterRuntime {
             return Ok((failed, None));
         }
         let snapshot = self.refresh_snapshot()?;
+        let _wal = node.wal_gate.read();
         let prepared_commit = {
             let mut pool = node.pool.write();
             check_product_storage_health(&pool)?;
@@ -1127,6 +1129,7 @@ mod tests {
                 cardinality: Mutex::new(cardinality),
                 maintenance: Default::default(),
                 maintenance_backlog: Default::default(),
+                repair: Default::default(),
                 raft_status: None,
                 _dir_lock: Some(Arc::new(lock)),
             },

@@ -95,3 +95,12 @@ python3 bench/product-path/query-latency.py restart \
 ```
 
 `restart` measures readiness on existing data. Each round restarts the three nodes and polls `/-/ready` on every node every 20 ms. Once all of them answer 200, it writes 256 new series through node 1 in a loop for `--probe-s` seconds (default 3), and keeps going until the first HTTP 204 for at most 30 seconds. `restart-<label>.json` records, per round, the Raft term, the time to ready and to the first 204, the count of each HTTP status and the first error messages. A write that fails after ready means `/-/ready` let traffic in too early. See the [peer TLS and readiness report](../../docs/evidence/2026-12-11-m1-peer-mtls-and-readiness.md).
+
+## Failover probe (`failover-probe.py`)
+
+```bash
+python3 bench/product-path/failover-probe.py "$HOURWING_BINARY" "$WORK_DIR" leader 1
+python3 bench/product-path/failover-probe.py "$HOURWING_BINARY" "$WORK_DIR" follower 20 kill
+```
+
+`failover-probe.py` measures write availability while one node stops and restarts. It creates a fresh loopback 3-process RF=2 cluster with 32 tablets in an empty or absent `WORK_DIR` and runs six writers, one single-sample write every 20 ms each, against a node that stays up. After 10 seconds it stops the Raft leader (`leader`) or another node (`follower`), with `SIGTERM` (`stop`, the default, a planned shutdown) or `SIGKILL` (`kill`, a crash), keeps it down for the given number of seconds, restarts it on its data and keeps writing until 45 seconds after the restart. `timeline.json` records the exit, restart and readiness times, the HTTP status counts, the first and last failed write, every distinct error with its first and last time and count, in seconds after the signal, the restarted node's repair counters (whether it kept its data and how many rows it copied), plus acknowledged and attempted writes per half second. See the [leader change report](../../docs/evidence/2026-12-11-m1-leader-change-availability.md) and the [interim replica report](../../docs/evidence/2026-12-12-m1-interim-wal-replicas.md).

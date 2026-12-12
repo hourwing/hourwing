@@ -63,11 +63,11 @@ impl CatalogCut {
     pub(super) fn capture(
         prior: Option<Arc<CatalogRoot>>,
         tablets: &BTreeMap<TabletId, DiskTabletState>,
-        changed_tablet: Option<TabletId>,
+        changed: &[TabletId],
     ) -> Self {
         let mut edits = BTreeMap::new();
         for (&id, tablet) in tablets {
-            if prior.is_none() || changed_tablet == Some(id) {
+            if prior.is_none() || changed.contains(&id) {
                 edits.insert(
                     id,
                     Edit::Replace(
@@ -85,9 +85,11 @@ impl CatalogCut {
                 );
             }
         }
-        if let Some(id) = changed_tablet {
-            if prior.is_some() && !tablets.contains_key(&id) {
-                edits.insert(id, Edit::Remove);
+        if prior.is_some() {
+            for &id in changed {
+                if !tablets.contains_key(&id) {
+                    edits.insert(id, Edit::Remove);
+                }
             }
         }
         Self { prior, edits }
@@ -223,7 +225,7 @@ mod tests {
         tablet.apply_durable_definition(&one, 10).unwrap();
         tablet.apply_durable_definition(&two, 10).unwrap();
         let mut tablets = BTreeMap::from([(tid, tablet)]);
-        let cut = CatalogCut::capture(None, &tablets, None);
+        let cut = CatalogCut::capture(None, &tablets, &[]);
 
         let live = tablets.get_mut(&tid).unwrap();
         let Edit::Replace(directory, captured) = &cut.edits[&tid] else {

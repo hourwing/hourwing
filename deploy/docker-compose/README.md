@@ -105,9 +105,7 @@ curl -sG 'http://localhost:9202/r/other-tenant/api/v1/query' \
 
 ## Test single-node takeover
 
-Use the same Hourwing build on the three storage nodes and gateway for this procedure. After a replacement replica is installed, its manifest contains a recovery receipt that requires a build with rebuild support to reopen the disk.
-
-Keep one storage node offline. The two survivors elect a leader if necessary, let the previous lease expire, and copy affected tablets from the surviving replica. During recovery, requests touching those tablets can return HTTP 503. After takeover, the two remaining disks hold the acknowledged history and confirm new writes. The time needed depends on how much data must be copied.
+Stop one storage node. After 8 seconds without its heartbeat, the control-plane leader gives each tablet with a replica on that node an interim replica on another node, and writes to those tablets are accepted again; until then, requests touching them can return HTTP 503. The stopped node's disk is kept as a read-only donor. When it starts again within the dead-node delay (5 minutes by default), it copies only the writes it missed and takes its tablets back, however much data the tablets hold. `docker compose stop` without `-t 0` sends `SIGTERM`, which moves the node's tablets before it exits, so writes are refused only briefly.
 
 ```bash
 docker compose stop -t 0 hourwing-3

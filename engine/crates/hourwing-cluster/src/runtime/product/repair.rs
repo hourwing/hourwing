@@ -1,0 +1,1312 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Storage side of interim WAL replicas (`docs/design-proposals/interim-wal-replicas.md`).
+//!
+//! Each node installs the configuration the catalog names for it as soon as the catalog
+//! changes: a new primary rolls its durable tail forward, a new secondary enrolls from its
+//! primary and keeps any history it already holds, and a member that lacks history copies it
+//! in bounded, resumable logical slices under a per-node byte budget. Nothing here copies a
+//! whole tablet, and the source reads part files without holding its pool lock.
+
+use super::*;
+use crate::control_plane::repair::{
+    Assignment, CoverageReport, Departure, DepartureReply, TabletAssignment,
+};
+use crate::control_plane::socket::{parse, SocketControlPlane};
+use hourwing_encoding::varint::{put_uvarint, Reader};
+use hourwing_tablet_contract::{LogicalSliceSelector, SeqRange};
+use hourwing_tablet_store::{
+    decode_logical_slice, encode_logical_slice, CatalogChange, Enrollment, Rejoin, RoleChange,
+};
+use std::time::Instant;
+
+/// How often the loop looks for a catalog change; a change is installed at once.
+const RECONCILE_POLL: Duration = Duration::from_millis(50);
+/// Every node reconciles at least this often, which also drives failure detection on the leader.
+const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
+/// After a failed step the loop retries sooner than the interval, backing off to it.
+const RETRY_FIRST: Duration = Duration::from_millis(100);
+/// Rows the source aims to put into one slice; it picks the time window that holds about this many.
+const SLICE_ROWS: u64 = 500_000;
+/// A slice whose window was underestimated is cut in half once it holds more than this.
+const SLICE_ROWS_HARD: usize = 4 * SLICE_ROWS as usize;
+/// Bytes one node copies per second across all tablets.
+pub(crate) const BACKFILL_BYTES_PER_SEC: u64 = 32 << 20;
+/// How long a stopping node waits for the leader to move its tablets. It covers the silence
+/// window of a leader elected just before.
+const DEPARTURE_WAIT: Duration = Duration::from_secs(15);
+/// A stopping node repeats its announcement this often, in case leadership moved.
+const DEPARTURE_RESEND: Duration = Duration::from_millis(500);
+/// A repeated error for the same tablet is logged at most this often.
+const ERROR_LOG_INTERVAL: Duration = Duration::from_secs(10);
+/// How long a primary waits for its own install of an epoch when a secondary asks to enroll
+/// first, which is common because both see the catalog change at about the same time.
+const ENROLL_WAIT: Duration = Duration::from_secs(1);
+
+/// Asks a primary for the enrollment of every listed tablet. `catalog_version` is the catalog
+/// the asking node read its assignments from; the primary answers once it has applied it too.
+#[derive(Serialize, Deserialize)]
+struct EnrollRequest {
+    catalog_version: u64,
+    tablets: Vec<(ScopeGroupId, TabletId, Epoch)>,
+}
+
+const ENROLLMENTS_MAGIC: &[u8; 8] = b"HWENRB01";
+
+/// One enrollment, or why the primary could not give it, per requested tablet, in order.
+fn encode_enrollments(replies: &[Result<Vec<u8>, String>]) -> Vec<u8> {
+    let mut out = ENROLLMENTS_MAGIC.to_vec();
+    put_uvarint(&mut out, replies.len() as u64);
+    for reply in replies {
+        let (tag, bytes) = match reply {
+            Ok(enrollment) => (0, enrollment.as_slice()),
+            Err(reason) => (1, reason.as_bytes()),
+        };
+        out.push(tag);
+        put_uvarint(&mut out, bytes.len() as u64);
+        out.extend_from_slice(bytes);
+    }
+    out
+}
+
+fn decode_enrollments(
+    bytes: &[u8],
+    count: usize,
+) -> Result<Vec<Result<Enrollment, String>>, String> {
+    let body = bytes.strip_prefix(ENROLLMENTS_MAGIC).ok_or_else(|| {
+        peer_rpc::decode_reply::<()>(bytes)
+            .err()
+            .map_or("invalid enrollment reply".into(), |e| e.to_string())
+    })?;
+    let invalid = |_| String::from("invalid enrollment reply");
+    let mut r = Reader::new(body);
+    if r.uvarint().map_err(invalid)? != count as u64 {
+        return Err("enrollment reply does not match the request".into());
+    }
+    let mut replies = Vec::with_capacity(count);
+    for _ in 0..count {
+        let tag = r.u8().map_err(invalid)?;
+        let len = r.uvarint().map_err(invalid)?;
+        let len = usize::try_from(len).map_err(|_| String::from("invalid enrollment reply"))?;
+        let bytes = r.bytes(len).map_err(invalid)?;
+        replies.push(match tag {
+            0 => Enrollment::decode(bytes).map_err(|e| e.to_string()),
+            1 => Err(String::from_utf8_lossy(bytes).into_owned()),
+            _ => return Err("invalid enrollment reply".into()),
+        });
+    }
+    if r.remaining() != 0 {
+        return Err("invalid enrollment reply".into());
+    }
+    Ok(replies)
+}
+
+/// Asks `primary` for the enrollments of `tablets`; a failed request fails every tablet.
+fn fetch_enrollments<'a>(
+    rpc: &PeerRpc,
+    primary: NodeId,
+    catalog_version: u64,
+    tablets: Vec<&'a TabletAssignment>,
+) -> Vec<(&'a TabletAssignment, Result<Enrollment, String>)> {
+    let request = EnrollRequest {
+        catalog_version,
+        tablets: tablets
+            .iter()
+            .map(|a| (a.group, a.tablet, a.epoch))
+            .collect(),
+    };
+    let replies = rpc
+        .call_reply_bytes(primary.0, peer_rpc::ENROLL, &request)
+        .map_err(|e| e.to_string())
+        .and_then(|reply| decode_enrollments(&reply, tablets.len()));
+    match replies {
+        Ok(replies) => tablets.into_iter().zip(replies).collect(),
+        Err(e) => tablets
+            .into_iter()
+            .map(|a| (a, Err(format!("enrollment from node {}: {e}", primary.0))))
+            .collect(),
+    }
+}
+
+/// Asks a source for the rows of `[seq_start, seq_end]` from `min_ts` on. The source picks the
+/// end of the window so that the slice holds about `max_rows` rows.
+#[derive(Serialize, Deserialize)]
+struct BackfillRequest {
+    group: ScopeGroupId,
+    tablet: TabletId,
+    epoch: Epoch,
+    seq_start: TabletSeq,
+    seq_end: TabletSeq,
+    min_ts: i64,
+    max_ts: i64,
+    max_rows: u64,
+}
+
+/// Counters for the work this node did to repair its replicas, in `/metrics` and the status.
+#[derive(Default)]
+pub(crate) struct RepairStats {
+    primaries_installed: AtomicU64,
+    enrollments_fresh: AtomicU64,
+    enrollments_kept: AtomicU64,
+    replicas_retained: AtomicU64,
+    replicas_reclaimed: AtomicU64,
+    backfill_slices: AtomicU64,
+    backfill_rows: AtomicU64,
+    backfill_bytes: AtomicU64,
+    last_departure_ms: AtomicU64,
+}
+
+impl RepairStats {
+    fn bump(counter: &AtomicU64, by: u64) {
+        counter.fetch_add(by, Ordering::Relaxed);
+    }
+
+    fn counters(&self) -> [(&'static str, u64); 8] {
+        let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        [
+            ("primaries_installed", load(&self.primaries_installed)),
+            ("enrollments_fresh", load(&self.enrollments_fresh)),
+            ("enrollments_kept", load(&self.enrollments_kept)),
+            ("replicas_retained", load(&self.replicas_retained)),
+            ("replicas_reclaimed", load(&self.replicas_reclaimed)),
+            ("backfill_slices", load(&self.backfill_slices)),
+            ("backfill_rows", load(&self.backfill_rows)),
+            ("backfill_bytes", load(&self.backfill_bytes)),
+        ]
+    }
+
+    pub(crate) fn status(&self) -> serde_json::Value {
+        let mut status: serde_json::Map<String, serde_json::Value> = self
+            .counters()
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value.into()))
+            .collect();
+        status.insert(
+            "last_departure_ms".into(),
+            self.last_departure_ms.load(Ordering::Relaxed).into(),
+        );
+        status.into()
+    }
+
+    pub(crate) fn append_metrics(&self, out: &mut String) {
+        for (name, value) in self.counters() {
+            let _ = writeln!(out, "# TYPE hourwing_repair_{name}_total counter");
+            let _ = writeln!(out, "hourwing_repair_{name}_total {value}");
+        }
+    }
+}
+
+/// A token bucket shared by all tablets a node copies.
+struct CopyBudget {
+    bytes_per_sec: u64,
+    started: Instant,
+    spent: u64,
+}
+
+impl CopyBudget {
+    fn new(bytes_per_sec: u64) -> Self {
+        Self {
+            bytes_per_sec,
+            started: Instant::now(),
+            spent: 0,
+        }
+    }
+
+    /// Charges `bytes` and sleeps until the average rate is back under the limit. An idle
+    /// period does not bank more than one second of budget.
+    fn spend(&mut self, bytes: usize) {
+        let elapsed = self.started.elapsed();
+        let allowance = Duration::from_secs_f64(self.spent as f64 / self.bytes_per_sec as f64);
+        if elapsed > allowance + Duration::from_secs(1) {
+            self.started = Instant::now() - Duration::from_secs(1);
+            self.spent = 0;
+        }
+        self.spent = self.spent.saturating_add(bytes as u64);
+        let due = Duration::from_secs_f64(self.spent as f64 / self.bytes_per_sec as f64);
+        if let Some(ahead) = due.checked_sub(self.started.elapsed()) {
+            std::thread::sleep(ahead);
+        }
+    }
+}
+
+type PoolGuard<'a> =
+    parking_lot::RwLockWriteGuard<'a, PersistentTabletPool<RealFs, SystemMonoClock>>;
+
+/// How long a role or catalog change waits for in-flight WAL groups and maintenance.
+const EXCLUSIVE_WAIT: Duration = Duration::from_secs(10);
+
+/// Counts a thread waiting for exclusive storage while it exists.
+struct Waiting<'a>(&'a AtomicU64);
+
+impl<'a> Waiting<'a> {
+    fn new(counter: &'a AtomicU64) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// The pool write lock and the WAL gate, held together. The pool lock is released first.
+struct ExclusivePool<'a> {
+    pool: PoolGuard<'a>,
+    _gate: parking_lot::RwLockWriteGuard<'a, ()>,
+    _waiting: Waiting<'a>,
+}
+
+impl std::ops::Deref for ExclusivePool<'_> {
+    type Target = PersistentTabletPool<RealFs, SystemMonoClock>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.pool
+    }
+}
+
+impl std::ops::DerefMut for ExclusivePool<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.pool
+    }
+}
+
+/// What one pass leaves behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Outcome {
+    Idle,
+    /// A step failed; retry after a short backoff.
+    Retry,
+    /// A copy is under way; continue at once.
+    More,
+}
+
+/// Rate-limited error log shared by the loops of one node.
+#[derive(Default)]
+struct ErrorLog {
+    errors: BTreeMap<Option<TabletId>, (String, Instant)>,
+}
+
+impl ErrorLog {
+    fn log(&mut self, tablet: Option<TabletId>, error: String) {
+        let fresh = self
+            .errors
+            .get(&tablet)
+            .is_none_or(|(last, at)| *last != error || at.elapsed() >= ERROR_LOG_INTERVAL);
+        if fresh {
+            match tablet {
+                Some(tid) => eprintln!("hourwing: tablet {}: {error}", tid.0),
+                None => eprintln!("hourwing: {error}"),
+            }
+            self.errors.insert(tablet, (error, Instant::now()));
+        }
+    }
+
+    fn clear(&mut self, tablet: TabletId) {
+        self.errors.remove(&Some(tablet));
+    }
+}
+
+/// The tablets one pass changed, by kind, for one log line.
+#[derive(Default)]
+struct InstallLog(BTreeMap<&'static str, Vec<u64>>);
+
+/// What one install pass did and what failed.
+#[derive(Default)]
+struct Pass {
+    log: InstallLog,
+    failed: BTreeMap<TabletId, String>,
+    retry: bool,
+}
+
+impl Pass {
+    fn fail(&mut self, a: &TabletAssignment, error: impl std::fmt::Display) {
+        self.failed.insert(a.tablet, error.to_string());
+        self.retry = true;
+    }
+}
+
+impl InstallLog {
+    fn add(&mut self, kind: &'static str, tablet: TabletId) {
+        self.0.entry(kind).or_default().push(tablet.0);
+    }
+
+    fn print(&self) {
+        if self.0.is_empty() {
+            return;
+        }
+        let parts: Vec<String> = self
+            .0
+            .iter()
+            .map(|(kind, tablets)| {
+                let mut ids: Vec<String> = tablets.iter().take(16).map(u64::to_string).collect();
+                if tablets.len() > 16 {
+                    ids.push(format!("and {} more", tablets.len() - 16));
+                }
+                format!("{kind} {}", ids.join(", "))
+            })
+            .collect();
+        eprintln!("hourwing: installed tablets: {}", parts.join("; "));
+    }
+}
+
+/// Runs `pass` on a blocking thread whenever the applied catalog changes, and otherwise after
+/// the wait its last outcome asks for.
+async fn run_loop(
+    control: Arc<SocketControlPlane>,
+    mut stopping: tokio::sync::oneshot::Receiver<()>,
+    idle: Duration,
+    pass: impl Fn() -> Outcome + Send + Sync + 'static,
+) {
+    let pass = Arc::new(pass);
+    let mut seen = None;
+    let mut next = Instant::now();
+    let mut backoff = RETRY_FIRST;
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut stopping => return,
+            _ = tokio::time::sleep(RECONCILE_POLL) => {}
+        }
+        let version = control.applied_catalog_version();
+        if seen == Some(version) && Instant::now() < next {
+            continue;
+        }
+        seen = Some(version);
+        let pass = pass.clone();
+        let outcome = tokio::task::spawn_blocking(move || pass())
+            .await
+            .unwrap_or_else(|e| {
+                eprintln!("hourwing: tablet repair worker: {e}");
+                Outcome::Retry
+            });
+        let wait = match outcome {
+            Outcome::More => Duration::ZERO,
+            Outcome::Retry => {
+                let wait = backoff;
+                backoff = (backoff * 2).min(idle);
+                wait
+            }
+            Outcome::Idle => {
+                backoff = RETRY_FIRST;
+                idle
+            }
+        };
+        next = Instant::now() + wait;
+    }
+}
+
+/// How often the control-plane leader plans reconfigurations from heartbeats.
+const PLAN_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Plans tablet reconfigurations while this node leads the control plane. It runs apart from
+/// the storage loops, so a slow copy on the leader's own storage never delays a failover.
+pub(crate) async fn planning_loop(
+    control: Arc<SocketControlPlane>,
+    mut stopping: tokio::sync::oneshot::Receiver<()>,
+) {
+    let mut errors = ErrorLog::default();
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut stopping => return,
+            _ = tokio::time::sleep(PLAN_INTERVAL) => {}
+        }
+        let control = control.clone();
+        match tokio::task::spawn_blocking(move || control.plan_tablet_repairs()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => errors.log(None, format!("planning tablet repairs: {e}")),
+            Err(e) => errors.log(None, format!("planning tablet repairs: {e}")),
+        }
+    }
+}
+
+/// Installs the roles the catalog names for this node as soon as the catalog changes, and at
+/// least every second. The first pass that reaches a leader also tells it this node is back.
+pub(crate) async fn reconcile_loop(
+    runtime: Arc<ClusterRuntime>,
+    control: Arc<SocketControlPlane>,
+    stopping: tokio::sync::oneshot::Receiver<()>,
+) {
+    let errors = Arc::new(Mutex::new(ErrorLog::default()));
+    let returned = Arc::new(AtomicBool::new(false));
+    let loop_control = control.clone();
+    run_loop(loop_control, stopping, RECONCILE_INTERVAL, move || {
+        if !returned.load(Ordering::Acquire) && runtime.announce_return(&control) {
+            returned.store(true, Ordering::Release);
+        }
+        runtime.install_product_tablets(&control, &mut errors.lock())
+    })
+    .await;
+}
+
+/// Copies the history this node's members lack, one bounded slice at a time under the node's
+/// byte budget, in its own loop so that copies never delay a role change.
+pub(crate) async fn backfill_loop(
+    runtime: Arc<ClusterRuntime>,
+    control: Arc<SocketControlPlane>,
+    stopping: tokio::sync::oneshot::Receiver<()>,
+) {
+    let state = Arc::new(Mutex::new((
+        ErrorLog::default(),
+        CopyBudget::new(BACKFILL_BYTES_PER_SEC),
+    )));
+    let loop_control = control.clone();
+    run_loop(loop_control, stopping, RECONCILE_INTERVAL, move || {
+        let (errors, budget) = &mut *state.lock();
+        runtime.backfill_product_tablets(&control, errors, budget)
+    })
+    .await;
+}
+
+impl ClusterRuntime {
+    /// Primary side of `ENROLL`, answered for each tablet this node is the primary of at the
+    /// requested epoch. A secondary often asks before this node has applied or installed the
+    /// epoch; the answer then waits up to [`ENROLL_WAIT`] instead of sending it into a retry.
+    pub(crate) fn receive_enroll(
+        &self,
+        control: &SocketControlPlane,
+        body: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let req: EnrollRequest = parse(body)?;
+        let (me, node) = self.product_node().map_err(|e| e.message)?;
+        let deadline = Instant::now() + ENROLL_WAIT;
+        let mut replies: Vec<Option<Result<Vec<u8>, String>>> = vec![None; req.tablets.len()];
+        loop {
+            {
+                let pool = node.pool.read();
+                check_product_storage_health(&pool).map_err(|e| e.message)?;
+                for (reply, &(group, tablet, epoch)) in replies.iter_mut().zip(&req.tablets) {
+                    if reply.is_some() {
+                        continue;
+                    }
+                    let installed = pool
+                        .tablet_fence_state(tablet)
+                        .ok()
+                        .map(|f| f.installed_epoch);
+                    let in_group = node
+                        .fences
+                        .get(tablet)
+                        .is_some_and(|f| f.scope_group == group);
+                    if in_group && installed == Some(epoch) {
+                        *reply = Some(
+                            pool.export_enrollment(tablet, epoch)
+                                .map(|e| e.encode())
+                                .map_err(|e| e.to_string()),
+                        );
+                    } else if installed.is_some_and(|installed| installed > epoch) {
+                        *reply = Some(Err(format!(
+                            "tablet {} moved past epoch {} here",
+                            tablet.0, epoch.0
+                        )));
+                    }
+                }
+            }
+            let applied = control.applied_catalog_version() >= req.catalog_version;
+            let waiting =
+                replies
+                    .iter()
+                    .zip(&req.tablets)
+                    .any(|(reply, &(group, tablet, epoch))| {
+                        reply.is_none()
+                            && (!applied || control.names_primary(group, tablet, epoch, me))
+                    });
+            if !waiting || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let replies: Vec<_> = replies
+            .into_iter()
+            .zip(&req.tablets)
+            .map(|(reply, &(_, tablet, epoch))| {
+                reply.unwrap_or_else(|| {
+                    Err(format!(
+                        "tablet {} is not installed at epoch {} here",
+                        tablet.0, epoch.0
+                    ))
+                })
+            })
+            .collect();
+        Ok(encode_enrollments(&replies))
+    }
+
+    /// Source side of `BACKFILL`. The window and the part files are chosen under the read lock;
+    /// decoding and encoding run without it.
+    pub(crate) fn receive_backfill(&self, body: &[u8]) -> Result<Vec<u8>, String> {
+        let req: BackfillRequest = parse(body)?;
+        let (_, node) = self.product_node().map_err(|e| e.message)?;
+        let seqs = SeqRange::new(req.seq_start, req.seq_end).map_err(|e| e.to_string())?;
+        let pending = TimeRange::inclusive(req.min_ts, req.max_ts).map_err(|e| e.to_string())?;
+        let mut window = None;
+        loop {
+            let export = {
+                let pool = node.pool.read();
+                check_product_storage_health(&pool).map_err(|e| e.message)?;
+                let fence = pool
+                    .tablet_fence_state(req.tablet)
+                    .map_err(|e| e.to_string())?;
+                if fence.installed_epoch > req.epoch && fence.role != TabletRole::RetainedSource {
+                    return Err("source moved to a newer epoch".into());
+                }
+                let time_range = match window {
+                    Some(window) => window,
+                    None => pool
+                        .plan_slice_window(req.tablet, seqs, pending, req.max_rows)
+                        .map_err(|e| e.to_string())?,
+                };
+                window = Some(time_range);
+                pool.prepare_slice_export(&LogicalSliceSelector {
+                    scope_group: req.group,
+                    tablet_id: req.tablet,
+                    slot_range: fence.slot_range,
+                    scope_filter: None,
+                    seq_range: seqs,
+                    time_range,
+                })
+                .map_err(|e| e.to_string())?
+            };
+            let narrow = window.filter(|w| w.max_ts > w.min_ts);
+            let cap = if narrow.is_some() {
+                SLICE_ROWS_HARD
+            } else {
+                usize::MAX
+            };
+            match export.run(cap).map_err(|e| e.to_string())? {
+                Some((header, chunks)) => return Ok(encode_logical_slice(&header, &chunks)),
+                None => {
+                    // The metadata estimate missed a burst of rows: halve the window.
+                    let w = narrow.ok_or("slice cannot be narrowed")?;
+                    let half = (i128::from(w.max_ts) - i128::from(w.min_ts)) / 2;
+                    window = Some(TimeRange {
+                        min_ts: w.min_ts,
+                        max_ts: (i128::from(w.min_ts) + half) as i64,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Installs this node's part of the catalog in one pass. Role changes that need no peer run
+    /// in one exclusive section, new primaries first because they restore writes; secondaries
+    /// fetch their enrollments with one request per primary and install in a second section.
+    /// Members whose copy is complete report it in one request, which lets the leader return
+    /// donors and retire them.
+    fn install_product_tablets(
+        &self,
+        control: &SocketControlPlane,
+        errors: &mut ErrorLog,
+    ) -> Outcome {
+        let Ok((me, node)) = self.product_node() else {
+            return Outcome::Idle;
+        };
+        let assignments = control.assignments(me);
+        let catalog_version = control.applied_catalog_version();
+        let mut pass = Pass::default();
+        self.install_local_roles(node, &assignments, &mut pass);
+        if pass.log.0.contains_key("primaries") {
+            // New primaries take their first lease now rather than on their first write.
+            self.product_heartbeat();
+        }
+        self.enroll_secondaries(node, &assignments, catalog_version, &mut pass);
+        self.report_coverage(control, me, node, &assignments, &mut pass);
+        for a in &assignments {
+            match pass.failed.remove(&a.tablet) {
+                Some(error) => errors.log(Some(a.tablet), format!("epoch {}: {error}", a.epoch.0)),
+                None => errors.clear(a.tablet),
+            }
+        }
+        pass.log.print();
+        if pass.retry {
+            Outcome::Retry
+        } else {
+            Outcome::Idle
+        }
+    }
+
+    /// New primaries (TLA+ `PromoteSecondaryWith` from a secondary, or the incumbent's epoch
+    /// advance), copies the active pair no longer includes, kept read-only and fenced until the
+    /// pair no longer needs them (TLA+ `ReconcileStaleReplica`), and copies no configuration
+    /// needs, all in one exclusive section.
+    fn install_local_roles(
+        &self,
+        node: &StorageNode,
+        assignments: &[TabletAssignment],
+        pass: &mut Pass,
+    ) {
+        let mut primaries = Vec::new();
+        let mut retain = Vec::new();
+        let mut reclaim = Vec::new();
+        for a in assignments {
+            match (a.assignment, node.fences.get(a.tablet)) {
+                (Assignment::Primary, None) => pass.fail(a, "no local replica to serve as primary"),
+                (Assignment::Primary, Some(f)) if f.installed_epoch < a.epoch => {
+                    primaries.push((a, f.role))
+                }
+                (Assignment::Donor | Assignment::None, Some(f)) => {
+                    if f.fenced_epoch < a.epoch
+                        || matches!(f.role, TabletRole::Primary | TabletRole::Secondary)
+                    {
+                        retain.push(a);
+                    }
+                    if a.assignment == Assignment::None && a.pair_covered {
+                        reclaim.push(a);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if primaries.is_empty() && retain.is_empty() && reclaim.is_empty() {
+            return;
+        }
+        let Ok(product) = self.product() else {
+            return;
+        };
+        let stats = &product.repair;
+        let mut pool = match self.exclusive_pool(node) {
+            Ok(pool) => pool,
+            Err(e) => {
+                let all = primaries
+                    .iter()
+                    .map(|(a, _)| *a)
+                    .chain(retain)
+                    .chain(reclaim);
+                for a in all {
+                    pass.fail(a, &e);
+                }
+                return;
+            }
+        };
+        let mut changes = Vec::new();
+        let mut members = Vec::new();
+        for (a, role) in primaries {
+            match role {
+                TabletRole::Secondary => changes.push(RoleChange::Promote(a.tablet, a.epoch)),
+                TabletRole::Primary => {
+                    changes.push(RoleChange::AdvanceIncumbent(a.tablet, a.epoch))
+                }
+                other => {
+                    pass.fail(a, format!("cannot become primary from {}", other.as_str()));
+                    continue;
+                }
+            }
+            members.push((a, role));
+        }
+        let mut demoted = Vec::new();
+        for a in retain {
+            changes.push(RoleChange::Retain(a.tablet, a.epoch));
+            let role = node.fences.get(a.tablet).map(|f| f.role);
+            members.push((a, role.unwrap_or(TabletRole::RetainedSource)));
+        }
+        let mut promoted = false;
+        match pool.apply_role_changes(&changes) {
+            Ok(results) => {
+                for ((change, result), (a, role)) in changes.iter().zip(results).zip(members) {
+                    if let Err(e) = result {
+                        pass.fail(a, e);
+                        continue;
+                    }
+                    match change {
+                        RoleChange::Retain(..) => {
+                            if role == TabletRole::Primary {
+                                demoted.push(a.tablet);
+                            }
+                            if !matches!(role, TabletRole::RetainedSource | TabletRole::Learner) {
+                                RepairStats::bump(&stats.replicas_retained, 1);
+                            }
+                            pass.log.add("retained copies", a.tablet);
+                        }
+                        _ => {
+                            promoted |= matches!(change, RoleChange::Promote(..));
+                            RepairStats::bump(&stats.primaries_installed, 1);
+                            pass.log.add("primaries", a.tablet);
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                for (a, _) in members {
+                    pass.fail(a, &e);
+                }
+            }
+        }
+        if promoted {
+            let mut card = product.cardinality.lock();
+            card.recover(&pool);
+            product
+                .maintenance_backlog
+                .update_active_series(card.active_series_total());
+        }
+        let reclaim: Vec<_> = reclaim
+            .into_iter()
+            .filter(|a| !pass.failed.contains_key(&a.tablet))
+            .collect();
+        if !reclaim.is_empty() {
+            let removals = reclaim
+                .iter()
+                .map(|a| CatalogChange::Remove(a.tablet))
+                .collect();
+            match pool.apply_catalog_changes(removals) {
+                Ok(results) => {
+                    for (a, result) in reclaim.into_iter().zip(results) {
+                        match result {
+                            Ok(true) => {
+                                RepairStats::bump(&stats.replicas_reclaimed, 1);
+                                pass.log.add("reclaimed copies", a.tablet);
+                            }
+                            Ok(false) => {}
+                            Err(e) => pass.fail(a, e),
+                        }
+                    }
+                }
+                Err(e) => {
+                    for a in reclaim {
+                        pass.fail(a, &e);
+                    }
+                }
+            }
+        }
+        drop(pool);
+        for tablet in demoted {
+            self.forget_product_primary(tablet);
+        }
+    }
+
+    /// Enrolls this node as the secondary of every tablet that names it: one `ENROLL` request
+    /// per primary, sent in parallel, then one exclusive section that installs them all. A
+    /// local copy whose entries are a verified prefix of the primary's history is kept, and
+    /// only the range above it is copied later.
+    fn enroll_secondaries(
+        &self,
+        node: &StorageNode,
+        assignments: &[TabletAssignment],
+        catalog_version: u64,
+        pass: &mut Pass,
+    ) {
+        let mut by_primary: BTreeMap<NodeId, Vec<&TabletAssignment>> = BTreeMap::new();
+        for a in assignments.iter().filter(|a| {
+            a.assignment == Assignment::Secondary
+                && node
+                    .fences
+                    .get(a.tablet)
+                    .is_none_or(|f| f.installed_epoch < a.epoch)
+        }) {
+            by_primary.entry(a.primary).or_default().push(a);
+        }
+        if by_primary.is_empty() {
+            return;
+        }
+        let Ok(product) = self.product() else {
+            return;
+        };
+        let fetched: Vec<(&TabletAssignment, Result<Enrollment, String>)> =
+            std::thread::scope(|scope| {
+                let calls: Vec<_> = by_primary
+                    .into_iter()
+                    .map(|(primary, tablets)| {
+                        let rpc = product.rpc.clone();
+                        scope.spawn(move || {
+                            fetch_enrollments(&rpc, primary, catalog_version, tablets)
+                        })
+                    })
+                    .collect();
+                calls
+                    .into_iter()
+                    .flat_map(|call| call.join().unwrap_or_default())
+                    .collect()
+            });
+        let mut ready = Vec::new();
+        for (a, enrollment) in fetched {
+            match enrollment {
+                Ok(enrollment) => ready.push((a, enrollment)),
+                Err(e) => pass.fail(a, e),
+            }
+        }
+        if ready.is_empty() {
+            return;
+        }
+        let mut prepared = Vec::with_capacity(ready.len());
+        for (a, enrollment) in ready {
+            match self.slot_range_of(a.group, a.tablet) {
+                Ok(slots) => prepared.push((a, enrollment, slots)),
+                Err(e) => pass.fail(a, e),
+            }
+        }
+        let mut pool = match self.exclusive_pool(node) {
+            Ok(pool) => pool,
+            Err(e) => {
+                for (a, _, _) in prepared {
+                    pass.fail(a, &e);
+                }
+                return;
+            }
+        };
+        let mut changes = Vec::with_capacity(prepared.len());
+        let mut members = Vec::with_capacity(prepared.len());
+        for (a, enrollment, slots) in prepared {
+            let role = node.fences.get(a.tablet).map(|f| f.role);
+            changes.push(Self::enrollment_change(a, role, enrollment, slots));
+            members.push((a, role));
+        }
+        let mut demoted = Vec::new();
+        match changes
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .and_then(|changes| pool.apply_catalog_changes(changes))
+        {
+            Ok(results) => {
+                for ((a, role), result) in members.into_iter().zip(results) {
+                    match result {
+                        Ok(kept) => {
+                            if role == Some(TabletRole::Primary) {
+                                demoted.push(a.tablet);
+                            }
+                            let (counter, kind) = if kept {
+                                (
+                                    &product.repair.enrollments_kept,
+                                    "secondaries keeping history",
+                                )
+                            } else {
+                                (&product.repair.enrollments_fresh, "new secondaries")
+                            };
+                            RepairStats::bump(counter, 1);
+                            pass.log.add(kind, a.tablet);
+                        }
+                        Err(e) => pass.fail(a, e),
+                    }
+                }
+            }
+            Err(e) => {
+                for (a, _) in members {
+                    pass.fail(a, &e);
+                }
+            }
+        }
+        drop(pool);
+        for tablet in demoted {
+            self.forget_product_primary(tablet);
+        }
+    }
+
+    /// The catalog change that enrolls this node as the secondary of `a`, keeping a local copy
+    /// other than a learner when its entries are a verified prefix of the primary's history.
+    fn enrollment_change(
+        a: &TabletAssignment,
+        local: Option<TabletRole>,
+        enrollment: Enrollment,
+        slot_range: SlotRange,
+    ) -> Result<CatalogChange, ContractError> {
+        let source = a.sources.first().copied().unwrap_or(a.primary);
+        let rejoin = local.filter(|role| *role != TabletRole::Learner).map(|_| {
+            Box::new(Rejoin {
+                epoch: a.epoch,
+                cut: enrollment.cut,
+                authoritative: enrollment.lineage.clone(),
+                max_local_by_slot: enrollment.max_local_by_slot.clone(),
+                retry_ledger: enrollment.retry_ledger.clone(),
+                source,
+            })
+        });
+        let coverage = CoverageManifest::new_enrolling_with_backfill(
+            a.group,
+            a.tablet,
+            slot_range,
+            a.epoch,
+            enrollment.cut,
+            Some(CoverageManifest::ALL_TIME),
+            source,
+        )?;
+        let fresh = TabletRegistration::backfilling_secondary(
+            a.group,
+            a.tablet,
+            slot_range,
+            a.epoch,
+            enrollment.cut,
+            enrollment.max_local_by_slot,
+            coverage,
+        )
+        .with_retry_ledger(enrollment.retry_ledger);
+        Ok(CatalogChange::Enroll {
+            rejoin,
+            fresh: Box::new(fresh),
+        })
+    }
+
+    fn slot_range_of(
+        &self,
+        group: ScopeGroupId,
+        tablet: TabletId,
+    ) -> Result<SlotRange, ContractError> {
+        self.control_plane
+            .routing_snapshot(self.clock.now())
+            .ok()
+            .and_then(|snap| {
+                snap.group_topology(group).ok().and_then(|topology| {
+                    topology
+                        .tablets()
+                        .iter()
+                        .find(|t| t.tablet_id == tablet)
+                        .map(|t| t.slot_range)
+                })
+            })
+            .ok_or(ContractError::UnknownTablet(tablet))
+    }
+
+    /// Reports, in one request, every member copy that is complete but not yet verified in the
+    /// catalog.
+    fn report_coverage(
+        &self,
+        control: &SocketControlPlane,
+        me: NodeId,
+        node: &StorageNode,
+        assignments: &[TabletAssignment],
+        pass: &mut Pass,
+    ) {
+        let reports: Vec<CoverageReport> = {
+            let pool = node.pool.read();
+            assignments
+                .iter()
+                .filter(|a| {
+                    matches!(a.assignment, Assignment::Primary | Assignment::Secondary)
+                        && !a.verified
+                })
+                .filter_map(|a| {
+                    let fence = pool.tablet_fence_state(a.tablet).ok()?;
+                    let coverage = pool.tablet_coverage(a.tablet).ok()?;
+                    (fence.installed_epoch == a.epoch
+                        && fence.fenced_epoch == a.epoch
+                        && matches!(fence.role, TabletRole::Primary | TabletRole::Secondary)
+                        && coverage.is_fully_caught_up())
+                    .then_some(CoverageReport {
+                        group: a.group.0,
+                        tablet: a.tablet.0,
+                        epoch: a.epoch.0,
+                        committed: coverage.committed_seq.0,
+                    })
+                })
+                .collect()
+        };
+        if reports.is_empty() {
+            return;
+        }
+        if let Err(e) = control.call_leader(peer_rpc::COVERAGE, &reports, || {
+            control.leader_coverage(me, &reports)
+        }) {
+            for a in assignments {
+                if reports.iter().any(|r| r.tablet == a.tablet.0) {
+                    pass.fail(a, format!("coverage report: {e}"));
+                }
+            }
+        }
+    }
+
+    /// Copies one slice for each member that lacks history and may copy now. Returns `More`
+    /// while copies remain.
+    fn backfill_product_tablets(
+        &self,
+        control: &SocketControlPlane,
+        errors: &mut ErrorLog,
+        budget: &mut CopyBudget,
+    ) -> Outcome {
+        let Ok((me, node)) = self.product_node() else {
+            return Outcome::Idle;
+        };
+        let mut outcome = Outcome::Idle;
+        for a in control.assignments(me) {
+            let member = matches!(a.assignment, Assignment::Primary | Assignment::Secondary);
+            if !member || !a.backfill || a.verified {
+                continue;
+            }
+            let installed = node.fences.get(a.tablet).is_some_and(|f| {
+                f.installed_epoch == a.epoch
+                    && f.fenced_epoch == a.epoch
+                    && matches!(f.role, TabletRole::Primary | TabletRole::Secondary)
+            });
+            if !installed {
+                continue;
+            }
+            match self.backfill(node, &a, budget) {
+                Ok(more) => {
+                    errors.clear(a.tablet);
+                    if more {
+                        outcome = Outcome::More;
+                    }
+                }
+                Err(e) => {
+                    errors.log(Some(a.tablet), format!("epoch {}: {e}", a.epoch.0));
+                    outcome = outcome.max(Outcome::Retry);
+                }
+            }
+        }
+        outcome
+    }
+
+    /// Copies one slice of the history this member lacks. Each slice installs atomically and
+    /// durably shrinks the pending range, so a restart resumes where it stopped. Returns whether
+    /// more remains.
+    fn backfill(
+        &self,
+        node: &StorageNode,
+        a: &TabletAssignment,
+        budget: &mut CopyBudget,
+    ) -> Result<bool, String> {
+        let product = self.product().map_err(|e| e.message)?;
+        let Some((seqs, window)) = ({
+            let pool = node.pool.read();
+            let cov = pool.tablet_coverage(a.tablet).map_err(|e| e.to_string())?;
+            let pending = cov.pending_seq_ranges();
+            // Pending time windows apply to every pending range together, so ask for one span
+            // that covers them all; rows this replica already holds arrive again and dedupe.
+            match (pending.first(), pending.last()) {
+                (Some(first), Some(last)) => Some((
+                    SeqRange::new(first.start, last.end_inclusive).map_err(|e| e.to_string())?,
+                    cov.pending_time_ranges()
+                        .first()
+                        .copied()
+                        .unwrap_or(CoverageManifest::ALL_TIME),
+                )),
+                _ => None,
+            }
+        }) else {
+            return Ok(false);
+        };
+        let mut last_error = String::from("no backfill source");
+        for &source in &a.sources {
+            match self.copy_slice(&product.rpc, node, source, a, seqs, window) {
+                Ok(bytes) => {
+                    budget.spend(bytes);
+                    return Ok(true);
+                }
+                Err(e) => last_error = format!("backfill from node {}: {e}", source.0),
+            }
+        }
+        Err(last_error)
+    }
+
+    fn copy_slice(
+        &self,
+        rpc: &PeerRpc,
+        node: &StorageNode,
+        source: NodeId,
+        a: &TabletAssignment,
+        seqs: SeqRange,
+        window: TimeRange,
+    ) -> Result<usize, String> {
+        let request = BackfillRequest {
+            group: a.group,
+            tablet: a.tablet,
+            epoch: a.epoch,
+            seq_start: seqs.start,
+            seq_end: seqs.end_inclusive,
+            min_ts: window.min_ts,
+            max_ts: window.max_ts,
+            max_rows: SLICE_ROWS,
+        };
+        let reply = rpc
+            .call_reply_bytes(source.0, peer_rpc::BACKFILL, &request)
+            .map_err(|e| e.to_string())?;
+        let (header, chunks) = decode_logical_slice(&reply).map_err(|_| {
+            peer_rpc::decode_reply::<()>(&reply)
+                .err()
+                .map_or("invalid backfill reply".into(), |e| e.to_string())
+        })?;
+        let got = header.selector.time_range;
+        if header.selector.seq_range != seqs
+            || header.selector.tablet_id != a.tablet
+            || got.min_ts != window.min_ts
+            || got.max_ts > window.max_ts
+        {
+            return Err("backfill reply does not match the request".into());
+        }
+        // Part files are written without the pool lock; only the manifest is published under it.
+        let writer = self
+            .pool_between_maintenance(node)?
+            .slice_part_writer(a.tablet, a.epoch, &chunks)
+            .map_err(|e| e.to_string())?;
+        let staged = writer.write(&header, &chunks).map_err(|e| e.to_string())?;
+        let mut pool = self.exclusive_pool(node)?;
+        let current = pool
+            .tablet_fence_state(a.tablet)
+            .map(|f| f.installed_epoch == a.epoch);
+        if !matches!(current, Ok(true)) {
+            staged.discard(&RealFs::default());
+            return Err("epoch changed during backfill".into());
+        }
+        pool.install_staged_slice(&header, &chunks, staged)
+            .map_err(|e| e.to_string())?;
+        drop(pool);
+        if let Ok(product) = self.product() {
+            let stats = &product.repair;
+            RepairStats::bump(&stats.backfill_slices, 1);
+            RepairStats::bump(
+                &stats.backfill_rows,
+                chunks.iter().map(|c| c.samples.len() as u64).sum(),
+            );
+            RepairStats::bump(&stats.backfill_bytes, reply.len() as u64);
+        }
+        Ok(reply.len())
+    }
+
+    /// The pool write lock with no WAL group or maintenance step in flight, for role and catalog
+    /// changes, which publish state the WAL path would otherwise overwrite. New WAL groups wait
+    /// while it is held, and online maintenance skips its steps while it is wanted.
+    fn exclusive_pool<'a>(&self, node: &'a StorageNode) -> Result<ExclusivePool<'a>, String> {
+        let waiting = Waiting::new(&node.exclusive_waiting);
+        let deadline = Instant::now() + EXCLUSIVE_WAIT;
+        loop {
+            let gate = node.wal_gate.write();
+            let pool = node.pool.write();
+            check_product_storage_health(&pool).map_err(|e| e.message)?;
+            if !pool.exclusive_busy() {
+                return Ok(ExclusivePool {
+                    pool,
+                    _gate: gate,
+                    _waiting: waiting,
+                });
+            }
+            drop(pool);
+            drop(gate);
+            if Instant::now() >= deadline {
+                return Err("storage stayed busy".into());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// The pool write lock while no online maintenance step holds part ids. WAL groups continue.
+    fn pool_between_maintenance<'a>(&self, node: &'a StorageNode) -> Result<PoolGuard<'a>, String> {
+        let _waiting = Waiting::new(&node.exclusive_waiting);
+        let deadline = Instant::now() + EXCLUSIVE_WAIT;
+        loop {
+            let pool = node.pool.write();
+            check_product_storage_health(&pool).map_err(|e| e.message)?;
+            if !pool.maintenance_running() {
+                return Ok(pool);
+            }
+            drop(pool);
+            if Instant::now() >= deadline {
+                return Err("storage maintenance stayed busy".into());
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn forget_product_primary(&self, tid: TabletId) {
+        if let Some(product) = &self.product {
+            let mut card = product.cardinality.lock();
+            card.forget_tablet(tid);
+            product
+                .maintenance_backlog
+                .update_active_series(card.active_series_total());
+        }
+    }
+
+    fn announce(
+        control: &SocketControlPlane,
+        me: NodeId,
+        departure: &Departure,
+    ) -> Result<DepartureReply, ControlPlaneError> {
+        control.call_leader(peer_rpc::DEPART, departure, || {
+            control.leader_departure(me, departure)
+        })
+    }
+
+    /// Planned shutdown, TLA+ `PlannedRevokePrimaryLease` then `PlannedPrimaryHandoff`. The node
+    /// announces that it is leaving and keeps serving until the leader can reconfigure; then it
+    /// revokes its primary leases, lists them, and waits until the leader has moved every tablet
+    /// that needs this node. Returns how long it took.
+    pub(crate) async fn depart(self: &Arc<Self>, control: &Arc<SocketControlPlane>) -> Duration {
+        let started = Instant::now();
+        let Ok((me, _)) = self.product_node() else {
+            return Duration::ZERO;
+        };
+        let call = |departure: Departure| {
+            let control = control.clone();
+            tokio::task::spawn_blocking(move || Self::announce(&control, me, &departure))
+        };
+        let needed = || {
+            control
+                .assignments(me)
+                .iter()
+                .any(|a| matches!(a.assignment, Assignment::Primary | Assignment::Secondary))
+        };
+        // A node whose tablets have nowhere to go, for example because the other nodes stop
+        // too, keeps its leases and leaves at once; failure detection handles the rest.
+        let mut movable = true;
+        while started.elapsed() < DEPARTURE_WAIT {
+            let reply = call(Departure {
+                leaving: true,
+                revoked: Vec::new(),
+            })
+            .await;
+            if let Ok(Ok(reply)) = reply {
+                movable = reply.movable;
+                if reply.ready || !movable {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if movable {
+            let departure = Departure {
+                leaving: true,
+                revoked: self.revoke_primary_leases(),
+            };
+            let mut sent: Option<Instant> = None;
+            while movable && needed() && started.elapsed() < DEPARTURE_WAIT {
+                if sent.is_none_or(|at| at.elapsed() >= DEPARTURE_RESEND) {
+                    sent = Some(Instant::now());
+                    if let Ok(Ok(reply)) = call(departure.clone()).await {
+                        movable = reply.movable;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        let took = started.elapsed();
+        if let Ok(product) = self.product() {
+            product
+                .repair
+                .last_departure_ms
+                .store(took.as_millis() as u64, Ordering::Relaxed);
+        }
+        took
+    }
+
+    /// Revokes every local primary lease for good: this process never serves those epochs again.
+    fn revoke_primary_leases(&self) -> Vec<(u32, u64, u64)> {
+        let Ok((_, node)) = self.product_node() else {
+            return Vec::new();
+        };
+        let mut leases = node.leases.write();
+        node.fences
+            .watermarks()
+            .iter()
+            .filter_map(|&(group, tid, _)| {
+                let fence = node.fences.get(tid)?;
+                (fence.role == TabletRole::Primary).then(|| {
+                    leases
+                        .entry(tid)
+                        .or_insert_with(|| {
+                            MonotonicReadLease::new(
+                                tid,
+                                fence.installed_epoch,
+                                LeaseTimingConfig::default(),
+                            )
+                            .expect("valid tablet lease")
+                        })
+                        .revoke(fence.installed_epoch);
+                    (group.0, tid.0, fence.installed_epoch.0)
+                })
+            })
+            .collect()
+    }
+
+    /// Tells the leader this node is serving again. Returns whether a leader heard it.
+    pub(crate) fn announce_return(&self, control: &SocketControlPlane) -> bool {
+        let Ok((me, _)) = self.product_node() else {
+            return true;
+        };
+        Self::announce(control, me, &Departure::default()).is_ok()
+    }
+}

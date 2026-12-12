@@ -50,6 +50,8 @@ services:
       hourwing-certs:
         condition: service_completed_successfully
     restart: unless-stopped
+    # SIGTERM moves this node's tablets before it exits; give it time to finish.
+    stop_grace_period: 30s
     environment:
       HOURWING_NODE_ID: "1"
       HOURWING_LISTEN: "0.0.0.0:9201"
@@ -82,6 +84,8 @@ services:
       hourwing-1:
         condition: service_started
     restart: unless-stopped
+    # SIGTERM moves this node's tablets before it exits; give it time to finish.
+    stop_grace_period: 30s
     environment:
       HOURWING_NODE_ID: "2"
       HOURWING_LISTEN: "0.0.0.0:9202"
@@ -114,6 +118,8 @@ services:
       hourwing-1:
         condition: service_started
     restart: unless-stopped
+    # SIGTERM moves this node's tablets before it exits; give it time to finish.
+    stop_grace_period: 30s
     environment:
       HOURWING_NODE_ID: "3"
       HOURWING_LISTEN: "0.0.0.0:9203"

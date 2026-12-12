@@ -55,7 +55,7 @@ impl Node {
         if bootstrap {
             cmd.arg("--tablet-bootstrap");
         }
-        self.child = Some(cmd.spawn().unwrap());
+        self.child = Some(spawn(&mut cmd));
     }
 
     fn kill(&mut self) -> u32 {
@@ -316,12 +316,34 @@ fn register(node: &Node, route: &str) {
     assert_eq!(status, 204, "{route}: {}", String::from_utf8_lossy(&body));
 }
 
+/// Starts the copied server. On Linux a process that another test thread forks while `fs::copy`
+/// still holds the copy open for writing keeps that descriptor until it executes, and executing
+/// the copy fails with `ETXTBSY` until then.
+fn spawn(cmd: &mut Command) -> Child {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match cmd.spawn() {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && Instant::now() < deadline =>
+            {
+                thread::sleep(Duration::from_millis(20));
+            }
+            child => return child.unwrap(),
+        }
+    }
+}
+
 fn issue_certificates(server: &Path, out: &Path) {
-    let created = Command::new(server)
-        .args(["cert", "--out"])
-        .arg(out)
-        .output()
-        .unwrap();
+    let created = spawn(
+        Command::new(server)
+            .args(["cert", "--out"])
+            .arg(out)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .wait_with_output()
+    .unwrap();
     assert!(created.status.success(), "{created:?}");
 }
 
@@ -448,6 +470,205 @@ fn tablet_product_inspection_agrees_across_ingresses() {
             })
         );
     }
+}
+
+/// `SIGTERM` on the Raft leader hands leadership to another voter before the process exits, and
+/// the survivors accept every write to tablets they replicate, through the new leader's
+/// post-election lease silence.
+#[cfg(unix)]
+#[test]
+fn tablet_product_leader_stop_keeps_surviving_tablets_writable() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut nodes, _, _) = start_nodes(temp.path(), json!({"cluster": "leader-stop"}));
+    let leader = eventually("three ready voters agree on a leader", || {
+        let states = nodes
+            .iter()
+            .map(|n| n.status().ok())
+            .collect::<Option<Vec<_>>>()?;
+        let lead = states[0]["raft"]["leader"].as_u64()?;
+        let agreed = states.iter().all(|s| {
+            s["raft"]["leader"] == lead && s["raft"]["catalog_version"].as_u64() >= Some(2)
+        });
+        let ready = nodes.iter().all(|n| {
+            n.http("GET", "/-/ready", &[])
+                .is_ok_and(|(status, _)| status == 200)
+        });
+        (agreed && ready).then_some(lead)
+    });
+    let old = (leader - 1) as usize;
+    let ingress = &nodes[(leader % 3) as usize];
+    let ids: Vec<String> = (0..1000)
+        .map(|i| i.to_string())
+        .filter(|id| {
+            let (primary, secondary) = pair(tablet(ScopeId::DEFAULT, "leader_stop_probe", id));
+            primary != leader && secondary != leader
+        })
+        .take(4)
+        .collect();
+    assert_eq!(ids.len(), 4);
+
+    let pid = nodes[old].child.as_ref().unwrap().id();
+    let started = Instant::now();
+    let mut signalled = None;
+    let mut failures = Vec::new();
+    let mut writes = 0;
+    // Cover the new leader's silence window, about 9.2 seconds, with a margin.
+    while started.elapsed() < Duration::from_secs(15) {
+        if signalled.is_none() && started.elapsed() >= Duration::from_secs(2) {
+            let kill = Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status()
+                .unwrap();
+            assert!(kill.success());
+            signalled = Some(Instant::now());
+        }
+        let timestamp = TIME_MS + writes * 1000;
+        let samples: Vec<_> = ids
+            .iter()
+            .map(|id| ("leader_stop_probe", id.as_str(), timestamp, writes as f64))
+            .collect();
+        let (status, body) = push(ingress, "", &samples).unwrap();
+        if status != 204 {
+            failures.push(format!(
+                "{:?} after start: HTTP {status} {}",
+                started.elapsed(),
+                String::from_utf8_lossy(&body)
+            ));
+        }
+        writes += 1;
+        thread::sleep(Duration::from_millis(50));
+    }
+    let exit = nodes[old].child.take().unwrap().wait().unwrap();
+    assert!(exit.success(), "stopped leader exit: {exit:?}");
+    assert!(
+        failures.is_empty(),
+        "{} of {writes} writes failed: {failures:#?}",
+        failures.len()
+    );
+
+    let log = fs::read_to_string(nodes[old].dir.join("first.log")).unwrap();
+    let successor = log
+        .lines()
+        .find_map(|line| line.strip_prefix("hourwing: handed Raft leadership to node "))
+        .unwrap_or_else(|| panic!("no leadership handoff in the stopped leader's log:\n{log}"))
+        .parse::<u64>()
+        .unwrap();
+    assert_ne!(successor, leader);
+    let survivors = nodes.iter().filter(|n| n.id != leader);
+    for node in survivors {
+        let status = node.status().unwrap();
+        assert_eq!(status["raft"]["leader"], successor, "node {}", node.id);
+        assert!(status["raft"]["term"].as_u64() > Some(1));
+    }
+}
+
+/// A node that stays away longer than the dead-node delay is replaced for good: its interim
+/// replacements copy the history, the cluster stops counting on its disk and reclaims it when it
+/// returns, and the copied history then serves reads after the original primary fails too.
+#[test]
+fn tablet_product_long_outage_backfills_history_onto_the_interim_replica() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut nodes, _, config) = start_nodes(
+        temp.path(),
+        json!({"cluster": "long-outage", "dead_node_delay": "2s"}),
+    );
+    let leader = eventually("three ready voters agree on a leader", || {
+        let states = nodes
+            .iter()
+            .map(|n| n.status().ok())
+            .collect::<Option<Vec<_>>>()?;
+        let lead = states[0]["raft"]["leader"].as_u64()?;
+        let agreed = states.iter().all(|s| {
+            s["raft"]["leader"] == lead && s["raft"]["catalog_version"].as_u64() >= Some(2)
+        });
+        let ready = nodes.iter().all(|n| {
+            n.http("GET", "/-/ready", &[])
+                .is_ok_and(|(status, _)| status == 200)
+        });
+        (agreed && ready).then_some(lead)
+    });
+    // The tablet's primary and secondary are the two nodes that do not lead the control plane,
+    // so neither failure below needs an election; the leader holds the interim replica.
+    let (id, tid) = (0..5000)
+        .map(|i| i.to_string())
+        .find_map(|id| {
+            let tid = tablet(ScopeId::DEFAULT, "outage_probe", &id);
+            let (p, s) = pair(tid);
+            (p != leader && s != leader).then_some((id, tid))
+        })
+        .unwrap();
+    let (primary, secondary) = pair(tid);
+    let node = |id: u64| (id - 1) as usize;
+    let history: Vec<_> = (0..5)
+        .map(|k| {
+            (
+                "outage_probe",
+                id.as_str(),
+                TIME_MS + k * 1000,
+                (k + 1) as f64,
+            )
+        })
+        .collect();
+    let (status, body) =
+        after_takeover("history write", || push(&nodes[node(leader)], "", &history));
+    assert_eq!(status, 204, "{}", String::from_utf8_lossy(&body));
+    let expect_history = |ingress: &Node| {
+        for k in 0..5 {
+            let (status, body) = after_takeover("history read", || {
+                query(ingress, "", "sum(outage_probe)", TIME_MS / 1000 + k)
+            });
+            let values = query_values(
+                ingress,
+                "",
+                "sum(outage_probe)",
+                TIME_MS / 1000 + k,
+                (status, body),
+            );
+            assert_eq!(
+                values,
+                [(k + 1).to_string()],
+                "history at +{k}s through node {}",
+                ingress.id
+            );
+        }
+    };
+    expect_history(&nodes[node(leader)]);
+
+    // The secondary crashes and stays away: after failure detection the leader's node holds an
+    // interim replica, which copies the history once the dead-node delay has passed.
+    nodes[node(secondary)].kill();
+    wait_for_placement(&nodes[node(leader)], tid, (primary, leader));
+    wait_for_dual_coverage(
+        &nodes[node(leader)],
+        "the interim replica holds the history",
+    );
+    let repair = nodes[node(leader)].status().unwrap()["storage"]["repair"].clone();
+    assert!(repair["backfill_rows"].as_u64() >= Some(5), "{repair}");
+
+    // When it returns, nothing needs its copies any more.
+    nodes[node(secondary)].start(&config, false);
+    eventually(
+        "the returned node reclaims the copies it no longer serves",
+        || {
+            let status = nodes[node(secondary)].status().ok()?;
+            let held = status["storage"]["tablets"]
+                .as_array()?
+                .iter()
+                .any(|r| r["tablet"] == tid);
+            (!held).then_some(())
+        },
+    );
+
+    // The original primary fails as well. The leader's backfilled copy takes over and serves the
+    // whole history; the returned node becomes the new interim replica and copies it in turn.
+    nodes[node(primary)].kill();
+    wait_for_placement(&nodes[node(leader)], tid, (leader, secondary));
+    wait_for_dual_coverage(
+        &nodes[node(leader)],
+        "the backfilled replica holds the history",
+    );
+    expect_history(&nodes[node(leader)]);
+    expect_history(&nodes[node(secondary)]);
 }
 
 #[test]
@@ -813,47 +1034,84 @@ fn placement(state: &Value, tablet: u64) -> &Value {
         .unwrap()
 }
 
-// Correlate the public write ACK with both live processes' own durable and
-// committed prefixes and the placement persisted by a live Raft voter.
-fn check_live_receipts(live: [&Node; 2], tablets: [u64; 2], previous: [u64; 2]) -> [u64; 2] {
-    let states = live.map(|n| n.status().unwrap());
-    let raft = raft_disk_state(live[0]);
+// Correlate the public write ACK with both members' own durable and committed
+// prefixes and the placement persisted by a live Raft voter.
+fn check_live_receipts(nodes: &[Node], tablets: [u64; 2], previous: [u64; 2]) -> [u64; 2] {
+    let raft = raft_disk_state(nodes.iter().find(|n| n.child.is_some()).unwrap());
     std::array::from_fn(|i| {
         let tid = tablets[i];
         let t = placement(&raft, tid);
-        let committed = [0, 1].map(|j| {
-            let node = live[j];
-            let state = &states[j];
-            let role = if t["primary"] == node.id {
-                "Primary"
-            } else {
-                assert_eq!(t["secondary"], node.id, "tablet placement {t}");
-                "Secondary"
-            };
-            let replica = state["storage"]["tablets"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|r| r["tablet"] == tid)
-                .expect("live replica");
-            assert_eq!(replica["role"], role, "node {}: {replica}", node.id);
-            assert_eq!(replica["epoch"], t["epoch"], "node {}: {replica}", node.id);
-            let seq = replica["committed"].as_u64().unwrap();
-            assert!(
-                seq > previous[i] && replica["durable"].as_u64().unwrap() >= seq,
-                "node {}: {replica}, prior committed {}",
-                node.id,
-                previous[i]
-            );
-            eprintln!("write receipt node={} tablet={replica}", node.id);
-            seq
-        });
+        let committed =
+            [("primary", "Primary"), ("secondary", "Secondary")].map(|(field, role)| {
+                let id = t[field]
+                    .as_u64()
+                    .unwrap_or_else(|| panic!("tablet placement {t}"));
+                let node = &nodes[(id - 1) as usize];
+                assert!(
+                    node.child.is_some(),
+                    "member {id} of tablet {tid} is stopped"
+                );
+                let state = node.status().unwrap();
+                let replica = state["storage"]["tablets"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r["tablet"] == tid)
+                    .expect("live replica");
+                assert_eq!(replica["role"], role, "node {}: {replica}", node.id);
+                assert_eq!(replica["epoch"], t["epoch"], "node {}: {replica}", node.id);
+                let seq = replica["committed"].as_u64().unwrap();
+                assert!(
+                    seq > previous[i] && replica["durable"].as_u64().unwrap() >= seq,
+                    "node {}: {replica}, prior committed {}",
+                    node.id,
+                    previous[i]
+                );
+                eprintln!("write receipt node={} tablet={replica}", node.id);
+                seq
+            });
         assert_eq!(
             committed[0], committed[1],
             "different committed prefixes for tablet {tid}"
         );
         committed[0]
     })
+}
+
+// RF=2 tolerates one failure at a time. Waits until every tablet has two members that both hold
+// its whole committed history and no former member's copy is still needed.
+fn wait_for_dual_coverage(node: &Node, label: &str) -> Value {
+    eventually(label, || {
+        let raft = raft_disk_state(node);
+        let covered = raft["catalog"]["tablets"].as_array()?.iter().all(|t| {
+            let committed = t["committed_seq"].as_u64().unwrap_or(0);
+            let verified = |role: &str| {
+                t[format!("{role}_caught_up")] == true
+                    && t[format!("{role}_verified_seq")]
+                        .as_u64()
+                        .is_some_and(|seq| seq >= committed)
+            };
+            !t["secondary"].is_null()
+                && verified("primary")
+                && verified("secondary")
+                && t["retained_donors"]
+                    .as_object()
+                    .is_none_or(|donors| donors.is_empty())
+        });
+        covered.then_some(raft)
+    })
+}
+
+/// Waits until the catalog persisted by `node` places `tablet` on `(primary, secondary)`.
+fn wait_for_placement(node: &Node, tablet: u64, (primary, secondary): (u64, u64)) {
+    eventually(
+        &format!("tablet {tablet} on nodes {primary} and {secondary}"),
+        || {
+            let raft = raft_disk_state(node);
+            let t = placement(&raft, tablet);
+            (t["primary"] == primary && t["secondary"] == secondary).then_some(())
+        },
+    );
 }
 
 // The two active probes each belong to one primary. Read metrics first so a
@@ -1276,8 +1534,7 @@ fn tablet_product_three_processes() {
     }
     write_probe_pair(&nodes[ingress], ids, 2, [55., 90.]);
     check_probe_pair(&nodes[query_node], ids, 2, ["55", "90"]);
-    let live = [&nodes[ingress], &nodes[query_node]];
-    let first_seq = check_live_receipts(live, tablets, [3, 2]);
+    let first_seq = check_live_receipts(&nodes, tablets, [3, 2]);
     check_active_primaries(&nodes, ingress, tablets);
 
     // Make the old leader too far behind the retained log for append-only catch-up.
@@ -1346,11 +1603,6 @@ fn tablet_product_three_processes() {
         persisted["catalog"]["catalog_version"],
         restored["raft"]["catalog_version"]
     );
-    for tid in tablets {
-        let t = placement(&persisted, tid);
-        assert_ne!(t["primary"], leader, "{t}");
-        assert_ne!(t["secondary"], leader, "{t}");
-    }
     eprintln!(
         "restarted old leader node={leader} pid={} applied={} installed={} snapshot={}",
         restored["storage"]["pid"],
@@ -1358,6 +1610,19 @@ fn tablet_product_three_processes() {
         restored["raft"]["snapshot_installs"],
         restored["raft"]["snapshot"]
     );
+    // The returned voter takes both tablets back as a secondary that keeps its own history and
+    // copies only the writes it missed; the interim replicas are then dropped.
+    let repaired =
+        wait_for_dual_coverage(&nodes[old], "the returned voter holds its tablets again");
+    for tid in tablets {
+        let t = placement(&repaired, tid);
+        assert!(t["primary"] == leader || t["secondary"] == leader, "{t}");
+    }
+    let status = nodes[old].status().unwrap();
+    let repair = &status["storage"]["repair"];
+    assert!(repair["enrollments_kept"].as_u64() >= Some(2), "{repair}");
+    assert_eq!(repair["enrollments_fresh"], 0, "{repair}");
+    eprintln!("returned voter node={leader} repair={repair}");
     wait_for_query_readiness(&nodes[old], "", "sum(cross_probe)", &["49"]);
     assert_eq!(
         values(
@@ -1371,7 +1636,7 @@ fn tablet_product_three_processes() {
     check_probe_pair(&nodes[old], ids, 2, ["55", "90"]);
     write_probe_pair(&nodes[old], ids, 3, [63., 3.]);
     check_probe_pair(&nodes[query_node], ids, 3, ["63", "3"]);
-    let second_seq = check_live_receipts([&nodes[ingress], &nodes[query_node]], tablets, first_seq);
+    let second_seq = check_live_receipts(&nodes, tablets, first_seq);
     let (status, body) = push(&nodes[query_node], &survivor_route, &live_samples).unwrap();
     assert_eq!(
         status,
@@ -1388,8 +1653,8 @@ fn tablet_product_three_processes() {
         ),
         ["22"]
     );
-    // A different voter now fails. Both tablets must reuse the first voter's
-    // stale disk, preserving the writes it missed while it was offline.
+    // A different voter now fails. The returned voter's disk serves both tablets,
+    // including the writes it missed while it was offline.
     check_active_primaries(&nodes, old, tablets);
     nodes[query_node].kill();
     check_probe_pair(&nodes[old], ids, 0, ["42", "7"]);
@@ -1399,13 +1664,15 @@ fn tablet_product_three_processes() {
     for i in [old, ingress] {
         check_probe_pair(&nodes[i], ids, 4, ["85", "12"]);
     }
-    let third_seq = check_live_receipts([&nodes[old], &nodes[ingress]], tablets, second_seq);
+    let third_seq = check_live_receipts(&nodes, tablets, second_seq);
 
-    // Remove the last continuously running process. The first node's rebuilt
-    // disk is now the only live disk that acknowledged the +4s samples.
+    // Remove the last continuously running process once the restarted node is
+    // back. The first node's disk is now the only live disk that acknowledged
+    // the +4s samples of the tablet the restarted node does not hold.
     nodes[query_node].start(&config, false);
     wait_for_query_readiness(&nodes[query_node], "", "sum(cross_probe)", &["49"]);
     check_probe_pair(&nodes[query_node], ids, 4, ["85", "12"]);
+    wait_for_dual_coverage(&nodes[old], "the restarted node holds its tablets again");
     nodes[ingress].kill();
     for (offset, expected) in [
         (0, ["42", "7"]),
@@ -1417,7 +1684,7 @@ fn tablet_product_three_processes() {
     }
     write_probe_pair(&nodes[query_node], ids, 5, [51., 26.]);
     check_probe_pair(&nodes[old], ids, 5, ["51", "26"]);
-    check_live_receipts([&nodes[old], &nodes[query_node]], tablets, third_seq);
+    check_live_receipts(&nodes, tablets, third_seq);
 
     // Keep the actual primary up and hard-stop its current secondary. Even a
     // write routed directly to that primary cannot obtain a one-disk ACK.

@@ -4,7 +4,9 @@ use super::*;
 use crate::peer_rpc::{self, PeerRpc};
 use hourwing_faultfs::{write_all_at, File as _, Fs, Open, RealFs};
 use openraft::error::Fatal;
-use openraft::raft::{StreamAppendError, StreamAppendResult};
+use openraft::raft::{
+    StreamAppendError, StreamAppendResult, TransferLeaderRequest, TransferLeaderResponse,
+};
 use openraft::SnapshotPolicy;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -244,35 +246,377 @@ impl RaftNetworkV2<CpTypeConfig> for SocketConnection {
         }
     }
 
+    async fn transfer_leader(
+        &mut self,
+        req: TransferLeaderRequest<CpTypeConfig>,
+        option: RPCOption,
+    ) -> Result<TransferLeaderResponse<CpTypeConfig>, RPCError<CpTypeConfig>> {
+        let frame = self
+            .network
+            .rpc
+            .encode_json(peer_rpc::TRANSFER_LEADER, &req);
+        let reply: Result<TransferLeaderResponse<CpTypeConfig>, Fatal<CpTypeConfig>> =
+            self.call(frame, option.soft_ttl()).await?;
+        Ok(reply.map_err(|err| Unreachable::new(&err))?)
+    }
+
     fn backoff(&self) -> Option<Backoff> {
         Some(Backoff::new(std::iter::repeat(Duration::from_millis(150))))
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct RoutingState {
     catalog: CpReplicatedCatalog,
     healthy: BTreeMap<NodeId, bool>,
     watermarks: Vec<((ScopeGroupId, TabletId, NodeId), u64)>,
     leases: Vec<((TabletId, Epoch, NodeId), bool)>,
+    /// How long after the leader replied every health and lease claim stays true, on the
+    /// leader's clock. Zero from builds that did not report it.
+    #[serde(default)]
+    valid_for_ns: u64,
 }
 
-type Watermarks = Vec<(ScopeGroupId, TabletId, u64)>;
+impl RoutingState {
+    fn snapshot(&self) -> Result<RoutingTableSnapshot, ControlPlaneError> {
+        self.catalog.build_routing_snapshot(&VolatileLeaderOverlay {
+            default_genesis_lease_valid: false,
+            heartbeat_healthy_override: self.healthy.clone(),
+            watermarks: self.watermarks.iter().copied().collect(),
+            primary_lease_valid: self.leases.iter().copied().collect(),
+        })
+    }
+}
+
+type Watermarks = Vec<ReplicaWatermark>;
 
 #[derive(Clone)]
 struct CachedLeaderRouting {
     key: LeaderRoutingKey,
     valid_until_mono: MonoInstant,
     snapshot: Arc<RoutingTableSnapshot>,
-    reply_bytes: Arc<Vec<u8>>,
+    state: Arc<RoutingState>,
+    settled: bool,
+}
+
+/// Refresh a snapshot that still has a missing lease or an unhealthy replica this often, because
+/// those claims can turn true at any heartbeat.
+const ROUTING_RECHECK_NS: u64 = 250_000_000;
+/// After the leader could not be reached, keep serving a valid snapshot this long before trying
+/// again.
+const ROUTING_RETRY_NS: u64 = 100_000_000;
+/// A requested refresh waits until the snapshot is at least this old, so a burst of refused
+/// writes costs one fetch.
+const ROUTING_MIN_REFRESH_NS: u64 = 50_000_000;
+/// A routing fetch gives up early when a valid snapshot can stand in for its answer.
+const ROUTING_FETCH_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// True when every primary holds a lease and every replica is healthy, so no claim in the
+/// snapshot is waiting to turn true.
+fn settled(snapshot: &RoutingTableSnapshot) -> bool {
+    snapshot.scope_group_ids().into_iter().all(|group| {
+        snapshot.group_topology(group).is_ok_and(|topology| {
+            topology.tablets().iter().all(|route| {
+                route.primary.healthy
+                    && route.primary.read_lease_valid
+                    && route.secondary.as_ref().is_none_or(|s| s.healthy)
+            })
+        })
+    })
+}
+
+/// Converts a validity measured on the leader's clock into a duration this node may count on
+/// its own clock from before it sent the request: `ns * (1 - ε) / (1 + ε)`.
+fn local_validity_ns(timing: LeaseTimingConfig, leader_ns: u64) -> u64 {
+    let ppm = u128::from(timing.max_drift_ppm);
+    ((u128::from(leader_ns) * (1_000_000 - ppm)) / (1_000_000 + ppm)) as u64
+}
+
+/// The routing state a leader replied with, and when its claims stop holding on this node.
+struct BorrowedRouting {
+    fetched_at: MonoInstant,
+    valid_until: MonoInstant,
+    fresh_until: MonoInstant,
+    state: Arc<RoutingState>,
+    snapshot: Arc<RoutingTableSnapshot>,
+    /// The snapshot built from a leader's own state and these claims, for that state's key.
+    merged: Option<(LeaderRoutingKey, Arc<RoutingTableSnapshot>)>,
+}
+
+impl BorrowedRouting {
+    fn catalog_version(&self) -> u64 {
+        self.state.catalog.catalog_version
+    }
+}
+
+/// A routing reply and the local time its request was sent.
+struct FetchedRouting {
+    sent: MonoInstant,
+    state: RoutingState,
+}
+
+fn fetch_routing(
+    rpc: &PeerRpc,
+    target: u64,
+    clock: &dyn Clock,
+) -> Result<FetchedRouting, ControlPlaneError> {
+    let sent = clock.now();
+    let state = rpc
+        .call_with_timeout::<_, Result<RoutingState, ControlPlaneError>>(
+            target,
+            peer_rpc::ROUTING,
+            &(),
+            ROUTING_FETCH_TIMEOUT,
+        )
+        .map_err(rpc_error)??;
+    Ok(FetchedRouting { sent, state })
+}
+
+impl RoutingState {
+    /// Adds the health, lease and watermark claims of `earlier` that this state lacks. A leader
+    /// learns these only from heartbeats, so right after an election it reports nodes as down
+    /// and leases as missing although the previous leader vouched for them for a while longer.
+    /// Returns whether any claim was added. `earlier` may describe an older catalog, for example
+    /// one from before a stopping leader moved its tablets: a lease claim names its epoch and
+    /// holder and a node marked down in the catalog stays down.
+    fn adopt_claims(&mut self, earlier: &RoutingState) -> bool {
+        let mut adopted = false;
+        for (&node, &healthy) in &earlier.healthy {
+            let known = self.healthy.entry(node).or_insert(false);
+            if healthy && !*known {
+                *known = true;
+                adopted = true;
+            }
+        }
+        let mut leases: BTreeMap<_, _> = self.leases.iter().copied().collect();
+        for &(key, valid) in &earlier.leases {
+            let known = leases.entry(key).or_insert(false);
+            if valid && !*known {
+                *known = true;
+                adopted = true;
+            }
+        }
+        self.leases = leases.into_iter().collect();
+        let mut watermarks: BTreeMap<_, _> = self.watermarks.iter().copied().collect();
+        for &(key, seq) in &earlier.watermarks {
+            let known = watermarks.entry(key).or_insert(0);
+            *known = (*known).max(seq);
+        }
+        self.watermarks = watermarks.into_iter().collect();
+        adopted
+    }
+}
+
+#[derive(Default)]
+struct RoutingCacheState {
+    entry: Option<BorrowedRouting>,
+    retry_at: MonoInstant,
+    refresh_requested: bool,
+    /// No snapshot older than this catalog version may be served: a mutation this node made
+    /// through the leader has committed it.
+    min_version: u64,
+}
+
+impl RoutingCacheState {
+    /// The cached entry while its claims hold, whatever catalog it describes. Every claim names
+    /// its node, or its tablet, epoch and holder, so it applies to a newer catalog only where that
+    /// catalog still agrees.
+    fn holding(&self, now: MonoInstant) -> Option<&BorrowedRouting> {
+        self.entry.as_ref().filter(|e| now.0 < e.valid_until.0)
+    }
+
+    /// The cached entry while its claims hold and no mutation of this node postdates it.
+    fn valid(&self, now: MonoInstant) -> Option<&BorrowedRouting> {
+        self.entry
+            .as_ref()
+            .filter(|e| now.0 < e.valid_until.0 && e.catalog_version() >= self.min_version)
+    }
+}
+
+/// Routing snapshots borrowed from the leader. The data path never waits on the leader while a
+/// snapshot is valid: one caller refreshes at a time and the others keep the valid snapshot, and
+/// a valid snapshot stands in when the leader cannot answer, for example during an election.
+/// Safety never depends on it: storage checks epochs and its own leases on every write and read.
+#[derive(Default)]
+pub(crate) struct RoutingCache {
+    state: Mutex<RoutingCacheState>,
+    refresh: Mutex<()>,
+}
+
+impl RoutingCache {
+    /// A snapshot to serve without consulting the leader: fresh, or valid while backing off
+    /// after a failed fetch.
+    fn fresh(&self, now: MonoInstant, applied_version: u64) -> Option<Arc<RoutingTableSnapshot>> {
+        let state = self.state.lock();
+        let entry = state.valid(now)?;
+        let refresh_due = state.refresh_requested
+            && now.0 >= entry.fetched_at.0.saturating_add(ROUTING_MIN_REFRESH_NS);
+        let fresh = now.0 < entry.fresh_until.0
+            && !refresh_due
+            && entry.catalog_version() >= applied_version;
+        (fresh || now.0 < state.retry_at.0).then(|| Arc::clone(&entry.snapshot))
+    }
+
+    fn valid(&self, now: MonoInstant) -> Option<Arc<RoutingTableSnapshot>> {
+        let state = self.state.lock();
+        state.valid(now).map(|e| Arc::clone(&e.snapshot))
+    }
+
+    /// Caches a reply, filling in claims of the previous reply that still hold.
+    fn install(
+        &self,
+        now: MonoInstant,
+        fetched: FetchedRouting,
+        timing: LeaseTimingConfig,
+    ) -> Result<Arc<RoutingTableSnapshot>, ControlPlaneError> {
+        let FetchedRouting { sent, mut state } = fetched;
+        let mut valid_until = MonoInstant(
+            sent.0
+                .saturating_add(local_validity_ns(timing, state.valid_for_ns)),
+        );
+        let mut cache = self.state.lock();
+        if let Some(previous) = cache.holding(now) {
+            if state.adopt_claims(&previous.state) {
+                valid_until = MonoInstant(valid_until.0.min(previous.valid_until.0));
+            }
+        }
+        let snapshot = Arc::new(state.snapshot()?);
+        // Refresh halfway through the validity, so a valid snapshot can stand in while the
+        // refresh runs.
+        let mut fresh_for_ns = valid_until.0.saturating_sub(sent.0) / 2;
+        if !settled(&snapshot) {
+            fresh_for_ns = fresh_for_ns.min(ROUTING_RECHECK_NS);
+        }
+        cache.entry = Some(BorrowedRouting {
+            fetched_at: sent,
+            valid_until,
+            fresh_until: MonoInstant(sent.0.saturating_add(fresh_for_ns)),
+            state: Arc::new(state),
+            snapshot: Arc::clone(&snapshot),
+            merged: None,
+        });
+        cache.retry_at = MonoInstant::ZERO;
+        cache.refresh_requested = false;
+        Ok(snapshot)
+    }
+
+    fn get(
+        &self,
+        clock: &dyn Clock,
+        applied_version: u64,
+        timing: LeaseTimingConfig,
+        fetch: impl FnOnce() -> Result<FetchedRouting, ControlPlaneError>,
+    ) -> Result<Arc<RoutingTableSnapshot>, ControlPlaneError> {
+        let now = clock.now();
+        if let Some(snapshot) = self.fresh(now, applied_version) {
+            return Ok(snapshot);
+        }
+        let _refreshing = match self.refresh.try_lock() {
+            Some(guard) => guard,
+            None => match self.valid(now) {
+                Some(snapshot) => return Ok(snapshot),
+                None => self.refresh.lock(),
+            },
+        };
+        let now = clock.now();
+        if let Some(snapshot) = self.fresh(now, applied_version) {
+            return Ok(snapshot);
+        }
+        match fetch() {
+            Ok(fetched) => self.install(clock.now(), fetched, timing),
+            Err(err) => {
+                let mut state = self.state.lock();
+                state.retry_at = MonoInstant(now.0.saturating_add(ROUTING_RETRY_NS));
+                state.valid(now).map(|e| Arc::clone(&e.snapshot)).ok_or(err)
+            }
+        }
+    }
+
+    /// Fetches from the leader and never stands in with a cached snapshot, for answers that
+    /// must reflect every committed catalog change, such as "this route key does not exist".
+    fn fetch_now(
+        &self,
+        clock: &dyn Clock,
+        timing: LeaseTimingConfig,
+        fetch: impl FnOnce() -> Result<FetchedRouting, ControlPlaneError>,
+    ) -> Result<Arc<RoutingTableSnapshot>, ControlPlaneError> {
+        let _refreshing = self.refresh.lock();
+        let fetched = fetch()?;
+        self.install(clock.now(), fetched, timing)
+    }
+
+    /// The leader's own snapshot with the still valid claims of the snapshot this node borrowed
+    /// from the previous leader, or `None` when there is nothing to add.
+    fn merge_own(
+        &self,
+        now: MonoInstant,
+        own: &CachedLeaderRouting,
+    ) -> Option<Arc<RoutingTableSnapshot>> {
+        let mut cache = self.state.lock();
+        let borrowed = cache.holding(now)?;
+        if let Some((key, snapshot)) = &borrowed.merged {
+            if *key == own.key {
+                return Some(Arc::clone(snapshot));
+            }
+        }
+        let mut state = (*own.state).clone();
+        if !state.adopt_claims(&borrowed.state) {
+            return None;
+        }
+        let snapshot = Arc::new(state.snapshot().ok()?);
+        if let Some(entry) = cache.entry.as_mut() {
+            entry.merged = Some((own.key, Arc::clone(&snapshot)));
+        }
+        Some(snapshot)
+    }
+
+    fn request_refresh(&self) {
+        self.state.lock().refresh_requested = true;
+    }
+
+    /// After this node committed a catalog change through the leader, no snapshot from before it
+    /// may be served again. Every committed change raises the catalog version, so the next
+    /// snapshot must be newer than the cached one.
+    fn expire(&self) {
+        let mut state = self.state.lock();
+        state.retry_at = MonoInstant::ZERO;
+        if let Some(version) = state.entry.as_ref().map(BorrowedRouting::catalog_version) {
+            state.min_version = state.min_version.max(version + 1);
+        }
+    }
+
+    /// Keeps a leader's own settled snapshot, so it can stand in for a valid while after this
+    /// node hands off leadership. The leader issued every claim in it, so they hold until its
+    /// deadline on this clock.
+    fn keep_own(&self, now: MonoInstant, own: &CachedLeaderRouting) {
+        let mut state = self.state.lock();
+        if state
+            .entry
+            .as_ref()
+            .is_some_and(|e| Arc::ptr_eq(&e.snapshot, &own.snapshot))
+        {
+            return;
+        }
+        state.entry = Some(BorrowedRouting {
+            fetched_at: now,
+            valid_until: own.valid_until_mono,
+            fresh_until: MonoInstant::ZERO,
+            state: Arc::clone(&own.state),
+            snapshot: Arc::clone(&own.snapshot),
+            merged: None,
+        });
+    }
 }
 
 pub(crate) struct SocketControlPlane {
     pub(crate) voter: OpenRaftVoterHandle,
     pub(super) rpc: PeerRpc,
+    pub(super) dead_node_delay_ns: u64,
+    /// Serializes planning passes on the leader and remembers what it last logged.
+    pub(super) planning: Mutex<super::repair::PlannerLog>,
     route_key_shared_k: BTreeMap<String, u16>,
     leader_routing_cache: Mutex<Option<CachedLeaderRouting>>,
-    follower_routing_cache: Mutex<Option<(Vec<u8>, Arc<RoutingTableSnapshot>)>>,
+    routing_cache: RoutingCache,
 }
 
 impl SocketControlPlane {
@@ -282,6 +626,7 @@ impl SocketControlPlane {
         path: PathBuf,
         enrolled: bool,
         route_key_shared_k: BTreeMap<String, u16>,
+        dead_node_delay_ns: u64,
     ) -> Result<Arc<Self>, String> {
         let store = RaftDisk::open_store(path, enrolled)?;
         let lease_timing = LeaseTimingConfig::default();
@@ -330,9 +675,11 @@ impl SocketControlPlane {
                 executor,
             },
             rpc,
+            dead_node_delay_ns,
+            planning: Mutex::new(Default::default()),
             route_key_shared_k,
             leader_routing_cache: Mutex::new(None),
-            follower_routing_cache: Mutex::new(None),
+            routing_cache: RoutingCache::default(),
         }))
     }
 
@@ -417,16 +764,75 @@ impl SocketControlPlane {
                 }
                 peer_rpc::reply(Ok(raft.install_full_snapshot(vote, snapshot).await))
             }
+            peer_rpc::TRANSFER_LEADER => {
+                let req: TransferLeaderRequest<CpTypeConfig> = parse(body)?;
+                if req.from_leader().leader_id.node_id != from {
+                    return Err("transfer sender mismatch".into());
+                }
+                peer_rpc::reply(Ok(raft.handle_transfer_leader(req).await))
+            }
             _ => return Err("unknown Raft RPC".into()),
         };
         bytes.map_err(|e| e.to_string())
     }
 
-    fn leader(&self) -> Result<u64, ControlPlaneError> {
+    /// Hands Raft leadership to the voter whose log is furthest along before this process
+    /// stops, so the cluster does not wait out an election timeout. Returns once another voter
+    /// leads, or after `timeout`.
+    pub(crate) async fn hand_off_leadership(&self, timeout: Duration) -> Option<u64> {
+        let raft = &self.voter.raft;
+        let me = self.rpc.id;
+        let metrics = raft.metrics().borrow_watched().clone();
+        if metrics.state != ServerState::Leader {
+            return None;
+        }
+        let target = metrics
+            .replication
+            .as_ref()?
+            .iter()
+            .filter(|(&id, _)| id != me)
+            .max_by_key(|(&id, matched)| (matched.map(|log| log.index), std::cmp::Reverse(id)))
+            .map(|(&id, _)| id)?;
+        raft.trigger().transfer_leader(target).await.ok()?;
+        let moved = raft
+            .wait(Some(timeout))
+            .metrics(
+                |m| m.current_leader.is_some() && m.current_leader != Some(me),
+                "leadership moved",
+            )
+            .await
+            .ok()?;
+        moved.current_leader
+    }
+
+    /// Resolves once this voter knows of a leader other than `known`. A new leader counts every
+    /// storage node as down until it hears from it, so heartbeats go out at once.
+    pub(crate) async fn leader_change(&self, known: Option<u64>) -> Option<u64> {
+        let mut metrics = self.voter.raft.metrics();
+        loop {
+            let leader = metrics.borrow_watched().current_leader;
+            if leader.is_some() && leader != known {
+                return leader;
+            }
+            if metrics.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+        }
+    }
+
+    pub(super) fn leader(&self) -> Result<u64, ControlPlaneError> {
         self.voter
             .raft_metrics()
             .current_leader
             .ok_or(ControlPlaneError::NotLeader { leader_hint: None })
+    }
+
+    fn fetch_from_leader(&self) -> Result<FetchedRouting, ControlPlaneError> {
+        let leader = self.leader()?;
+        if leader == self.rpc.id {
+            return Err(ControlPlaneError::NotLeader { leader_hint: None });
+        }
+        fetch_routing(&self.rpc, leader, self.voter.clock.as_ref())
     }
 
     fn leader_cached_routing(&self) -> Result<CachedLeaderRouting, ControlPlaneError> {
@@ -448,19 +854,30 @@ impl SocketControlPlane {
             healthy: overlay.heartbeat_healthy_override,
             watermarks: overlay.watermarks.into_iter().collect(),
             leases: overlay.primary_lease_valid.into_iter().collect(),
+            valid_for_ns: 0,
         };
-        let reply_bytes = Arc::new(
-            peer_rpc::reply(Ok(Ok::<RoutingState, ControlPlaneError>(state)))
-                .map_err(|e| ControlPlaneError::Internal(e.to_string()))?,
-        );
         let entry = CachedLeaderRouting {
             key,
             valid_until_mono,
+            settled: settled(&snapshot),
             snapshot,
-            reply_bytes,
+            state: Arc::new(state),
         };
         *self.leader_routing_cache.lock() = Some(entry.clone());
         Ok(entry)
+    }
+
+    /// The routing state with the time its claims stay true, capped at one local lease.
+    fn routing_reply(&self) -> Result<RoutingState, ControlPlaneError> {
+        let cached = self.leader_cached_routing()?;
+        let now = self.voter.clock.now();
+        let mut state = (*cached.state).clone();
+        state.valid_for_ns = cached
+            .valid_until_mono
+            .0
+            .saturating_sub(now.0)
+            .min(self.voter.lease_timing.effective_local_lease_ns());
+        Ok(state)
     }
 
     fn leader_ensure_route(&self, key: &str) -> Result<ScopeId, ControlPlaneError> {
@@ -489,11 +906,9 @@ impl SocketControlPlane {
         body: &[u8],
     ) -> Result<Vec<u8>, String> {
         match method {
-            peer_rpc::ROUTING => match self.leader_cached_routing() {
-                Ok(cached) => Ok((*cached.reply_bytes).clone()),
-                Err(err) => peer_rpc::reply(Ok(Err::<RoutingState, ControlPlaneError>(err)))
-                    .map_err(|e| e.to_string()),
-            },
+            peer_rpc::ROUTING => {
+                peer_rpc::reply(Ok(self.routing_reply())).map_err(|e| e.to_string())
+            }
             peer_rpc::ENSURE_ROUTE => {
                 let key: String = parse(body)?;
                 peer_rpc::reply(Ok(self.leader_ensure_route(&key))).map_err(|e| e.to_string())
@@ -501,6 +916,16 @@ impl SocketControlPlane {
             peer_rpc::HEARTBEAT => {
                 let wm: Watermarks = parse(body)?;
                 peer_rpc::reply(Ok(self.leader_heartbeat(NodeId(from), &wm)))
+                    .map_err(|e| e.to_string())
+            }
+            peer_rpc::DEPART => {
+                let departure: super::repair::Departure = parse(body)?;
+                peer_rpc::reply(Ok(self.leader_departure(NodeId(from), &departure)))
+                    .map_err(|e| e.to_string())
+            }
+            peer_rpc::COVERAGE => {
+                let reports: Vec<super::repair::CoverageReport> = parse(body)?;
+                peer_rpc::reply(Ok(self.leader_coverage(NodeId(from), &reports)))
                     .map_err(|e| e.to_string())
             }
             _ => Err("unknown control-plane RPC".into()),
@@ -537,48 +962,56 @@ impl ControlPlaneService for SocketControlPlane {
         &self,
         _: MonoInstant,
     ) -> Result<Arc<RoutingTableSnapshot>, ControlPlaneError> {
-        let leader = self.leader()?;
-        if leader == self.rpc.id {
+        let clock = self.voter.clock.as_ref();
+        let timing = self.voter.lease_timing;
+        let applied = self.voter.store.inner.read().catalog.catalog_version;
+        if self.voter.is_raft_leader() {
+            let now = clock.now();
+            return match self.leader_cached_routing() {
+                Ok(own) if own.settled => {
+                    self.routing_cache.keep_own(now, &own);
+                    Ok(own.snapshot)
+                }
+                // A new leader learns health and leases from heartbeats. Until every node has
+                // reported, claims borrowed from the previous leader that still hold fill in.
+                Ok(own) => Ok(self
+                    .routing_cache
+                    .merge_own(now, &own)
+                    .unwrap_or(own.snapshot)),
+                Err(err) => self.routing_cache.valid(now).ok_or(err),
+            };
+        }
+        self.routing_cache
+            .get(clock, applied, timing, || self.fetch_from_leader())
+    }
+
+    fn invalidate_routing_cache(&self) {
+        self.routing_cache.request_refresh();
+    }
+
+    fn current_routing_snapshot(
+        &self,
+        _: MonoInstant,
+    ) -> Result<Arc<RoutingTableSnapshot>, ControlPlaneError> {
+        if self.voter.is_raft_leader() {
             return Ok(self.leader_cached_routing()?.snapshot);
         }
-        let raw_reply = self
-            .rpc
-            .call_reply_bytes(leader, peer_rpc::ROUTING, &())
-            .map_err(rpc_error)?;
-        {
-            let cache = self.follower_routing_cache.lock();
-            if let Some((cached_bytes, cached_snap)) = cache.as_ref() {
-                if cached_bytes == &raw_reply {
-                    return Ok(Arc::clone(cached_snap));
-                }
-            }
-        }
-        let RoutingState {
-            catalog,
-            healthy,
-            watermarks,
-            leases,
-        } = peer_rpc::decode_reply::<Result<RoutingState, ControlPlaneError>>(&raw_reply)
-            .map_err(rpc_error)??;
-        let snap = Arc::new(catalog.build_routing_snapshot(&VolatileLeaderOverlay {
-            default_genesis_lease_valid: false,
-            heartbeat_healthy_override: healthy,
-            watermarks: watermarks.into_iter().collect(),
-            primary_lease_valid: leases.into_iter().collect(),
-        })?);
-        *self.follower_routing_cache.lock() = Some((raw_reply, Arc::clone(&snap)));
-        Ok(snap)
+        let clock = self.voter.clock.as_ref();
+        self.routing_cache
+            .fetch_now(clock, self.voter.lease_timing, || self.fetch_from_leader())
     }
 
     fn ensure_route_key(&self, key: &RouteKey) -> Result<ScopeId, ControlPlaneError> {
         let leader = self.leader()?;
-        if leader == self.rpc.id {
+        let scope = if leader == self.rpc.id {
             self.leader_ensure_route(key.as_str())
         } else {
             self.rpc
                 .call(leader, peer_rpc::ENSURE_ROUTE, &key.as_str())
                 .map_err(rpc_error)?
-        }
+        }?;
+        self.routing_cache.expire();
+        Ok(scope)
     }
 
     fn process_heartbeat_in_memory(
@@ -586,7 +1019,7 @@ impl ControlPlaneService for SocketControlPlane {
         node_id: NodeId,
         _: MonoInstant,
         _: MonoInstant,
-        watermarks: &[(ScopeGroupId, TabletId, u64)],
+        watermarks: &[ReplicaWatermark],
     ) -> Result<HeartbeatLeaseGrant, ControlPlaneError> {
         if node_id.0 != self.rpc.id {
             return Err(ControlPlaneError::InvalidMutation(
@@ -637,21 +1070,24 @@ impl ControlPlaneService for SocketControlPlane {
 
 /// Stateless control-plane client used by `--role=gateway` nodes.
 ///
-/// Discovers the current Raft leader across the configured storage peers, caches its ID
-/// and serialized routing snapshot bytes, and automatically hops on `NotLeader` hints or
-/// unreachable peers without participating in consensus or holding any local disk state.
+/// Discovers the current Raft leader across the configured storage peers, caches its ID and
+/// borrows routing snapshots for as long as the leader vouches for them, and hops on
+/// `NotLeader` hints or unreachable peers without participating in consensus or holding any
+/// local disk state.
 pub(crate) struct GatewayControlPlane {
     rpc: PeerRpc,
+    clock: Arc<dyn Clock>,
     cached_leader: Mutex<Option<u64>>,
-    routing_cache: Mutex<Option<(Vec<u8>, Arc<RoutingTableSnapshot>)>>,
+    routing_cache: RoutingCache,
 }
 
 impl GatewayControlPlane {
-    pub(crate) fn new(rpc: PeerRpc) -> Arc<Self> {
+    pub(crate) fn new(rpc: PeerRpc, clock: Arc<dyn Clock>) -> Arc<Self> {
         Arc::new(Self {
             rpc,
+            clock,
             cached_leader: Mutex::new(None),
-            routing_cache: Mutex::new(None),
+            routing_cache: RoutingCache::default(),
         })
     }
 
@@ -730,43 +1166,36 @@ impl ControlPlaneService for GatewayControlPlane {
         &self,
         _: MonoInstant,
     ) -> Result<Arc<RoutingTableSnapshot>, ControlPlaneError> {
-        self.try_leader_op(|target| {
-            let raw_reply = self
-                .rpc
-                .call_reply_bytes(target, peer_rpc::ROUTING, &())
-                .map_err(rpc_error)?;
-            {
-                let cache = self.routing_cache.lock();
-                if let Some((cached_bytes, cached_snap)) = cache.as_ref() {
-                    if cached_bytes == &raw_reply {
-                        return Ok(Arc::clone(cached_snap));
-                    }
-                }
-            }
-            let RoutingState {
-                catalog,
-                healthy,
-                watermarks,
-                leases,
-            } = peer_rpc::decode_reply::<Result<RoutingState, ControlPlaneError>>(&raw_reply)
-                .map_err(rpc_error)??;
-            let snap = Arc::new(catalog.build_routing_snapshot(&VolatileLeaderOverlay {
-                default_genesis_lease_valid: false,
-                heartbeat_healthy_override: healthy,
-                watermarks: watermarks.into_iter().collect(),
-                primary_lease_valid: leases.into_iter().collect(),
-            })?);
-            *self.routing_cache.lock() = Some((raw_reply, Arc::clone(&snap)));
-            Ok(snap)
-        })
+        let clock = self.clock.as_ref();
+        self.routing_cache
+            .get(clock, 0, LeaseTimingConfig::default(), || {
+                self.try_leader_op(|target| fetch_routing(&self.rpc, target, clock))
+            })
+    }
+
+    fn invalidate_routing_cache(&self) {
+        self.routing_cache.request_refresh();
+    }
+
+    fn current_routing_snapshot(
+        &self,
+        _: MonoInstant,
+    ) -> Result<Arc<RoutingTableSnapshot>, ControlPlaneError> {
+        let clock = self.clock.as_ref();
+        self.routing_cache
+            .fetch_now(clock, LeaseTimingConfig::default(), || {
+                self.try_leader_op(|target| fetch_routing(&self.rpc, target, clock))
+            })
     }
 
     fn ensure_route_key(&self, key: &RouteKey) -> Result<ScopeId, ControlPlaneError> {
-        self.try_leader_op(|target| {
+        let scope = self.try_leader_op(|target| {
             self.rpc
                 .call(target, peer_rpc::ENSURE_ROUTE, &key.as_str())
                 .map_err(rpc_error)?
-        })
+        })?;
+        self.routing_cache.expire();
+        Ok(scope)
     }
 
     fn process_heartbeat_in_memory(
@@ -774,7 +1203,7 @@ impl ControlPlaneService for GatewayControlPlane {
         _: NodeId,
         _: MonoInstant,
         _: MonoInstant,
-        _: &[(ScopeGroupId, TabletId, u64)],
+        _: &[ReplicaWatermark],
     ) -> Result<HeartbeatLeaseGrant, ControlPlaneError> {
         Err(ControlPlaneError::InvalidMutation(
             "gateway node cannot emit storage heartbeats".into(),
@@ -844,6 +1273,250 @@ mod tests {
     #[tokio::test]
     async fn durable_store_passes_the_openraft_storage_suite() {
         Suite::test_all(DiskStores).await.unwrap();
+    }
+
+    /// A leader's routing reply for a 3-node catalog with one tablet whose primary is node 1.
+    fn routing_reply(healthy: bool, leased: bool, valid_for_ns: u64) -> RoutingState {
+        let mut catalog = CpReplicatedCatalog::default();
+        catalog
+            .insert_tablet_spec(&SerTabletSpec {
+                scope_group: 0,
+                tablet_id: 1,
+                slot_start: 0,
+                slot_end_inclusive: SlotRange::ALL.end_inclusive,
+                epoch: 1,
+                primary: 1,
+                secondary: Some(2),
+            })
+            .unwrap();
+        for node in 1..=3 {
+            catalog.storage_nodes.insert(node, true);
+        }
+        RoutingState {
+            catalog,
+            healthy: (1..=3).map(|n| (NodeId(n), healthy)).collect(),
+            watermarks: vec![((ScopeGroupId::SHARED, TabletId(1), NodeId(1)), 5)],
+            leases: vec![((TabletId(1), Epoch(1), NodeId(1)), leased)],
+            valid_for_ns,
+        }
+    }
+
+    fn primary(snapshot: &RoutingTableSnapshot) -> ReplicaRouteState {
+        snapshot
+            .group_topology(ScopeGroupId::SHARED)
+            .unwrap()
+            .tablets()[0]
+            .primary
+            .clone()
+    }
+
+    const SECOND: u64 = 1_000_000_000;
+
+    #[test]
+    fn routing_cache_stands_in_for_an_unreachable_leader_until_its_claims_end() {
+        let clock = SimClock::new(10 * SECOND);
+        let timing = LeaseTimingConfig::default();
+        let cache = RoutingCache::default();
+        let fetches = AtomicU64::new(0);
+        let reply = || {
+            fetches.fetch_add(1, Ordering::SeqCst);
+            Ok(FetchedRouting {
+                sent: clock.now(),
+                state: routing_reply(true, true, 4 * SECOND),
+            })
+        };
+        let down = || {
+            fetches.fetch_add(1, Ordering::SeqCst);
+            Err(ControlPlaneError::QuorumUnavailable("leader down".into()))
+        };
+        assert!(primary(&cache.get(&clock, 0, timing, reply).unwrap()).read_lease_valid);
+        // A settled snapshot is served without a fetch for half its validity.
+        clock.advance_ns(SECOND);
+        cache.get(&clock, 0, timing, down).unwrap();
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+        // Later a fetch is due; when it fails, the valid snapshot stands in, and the cache
+        // waits before asking again.
+        clock.advance_ns(SECOND + SECOND / 2);
+        assert!(primary(&cache.get(&clock, 0, timing, down).unwrap()).read_lease_valid);
+        cache.get(&clock, 0, timing, down).unwrap();
+        assert_eq!(fetches.load(Ordering::SeqCst), 2);
+        clock.advance_ns(ROUTING_RETRY_NS);
+        cache.get(&clock, 0, timing, down).unwrap();
+        assert_eq!(fetches.load(Ordering::SeqCst), 3);
+        // The leader vouched for 4 s on its clock, which is less here after drift.
+        clock.advance_ns(SECOND + SECOND / 2 - ROUTING_RETRY_NS - SECOND / 10);
+        cache.get(&clock, 0, timing, down).unwrap();
+        clock.advance_ns(SECOND / 10);
+        assert!(cache.get(&clock, 0, timing, down).is_err());
+    }
+
+    #[test]
+    fn routing_cache_fills_a_new_leaders_reply_with_claims_that_still_hold() {
+        let clock = SimClock::new(10 * SECOND);
+        let timing = LeaseTimingConfig::default();
+        let cache = RoutingCache::default();
+        let fetch = |state: RoutingState| {
+            let sent = clock.now();
+            move || Ok(FetchedRouting { sent, state })
+        };
+        cache
+            .get(
+                &clock,
+                0,
+                timing,
+                fetch(routing_reply(true, true, 5 * SECOND)),
+            )
+            .unwrap();
+        // A new leader has heard no heartbeat yet: every node down, no lease.
+        clock.advance_ns(3 * SECOND);
+        cache.request_refresh();
+        let merged = cache
+            .get(
+                &clock,
+                0,
+                timing,
+                fetch(routing_reply(false, false, 5 * SECOND)),
+            )
+            .unwrap();
+        let p = primary(&merged);
+        assert!(p.healthy && p.read_lease_valid && p.committed_seq == TabletSeq(5));
+        // The adopted claims end when the earlier leader's would have.
+        let earlier_end = 10 * SECOND + local_validity_ns(timing, 5 * SECOND);
+        clock.advance_ns(earlier_end - clock.now().0 - 1);
+        cache.request_refresh();
+        let still = cache
+            .get(&clock, 0, timing, || {
+                Err(ControlPlaneError::QuorumUnavailable("election".into()))
+            })
+            .unwrap();
+        assert!(primary(&still).read_lease_valid);
+        clock.advance_ns(1);
+        let own = cache
+            .get(
+                &clock,
+                0,
+                timing,
+                fetch(routing_reply(false, false, 5 * SECOND)),
+            )
+            .unwrap();
+        assert!(!primary(&own).healthy && !primary(&own).read_lease_valid);
+    }
+
+    #[test]
+    fn routing_cache_adopts_holding_claims_across_catalog_versions_only_where_they_apply() {
+        let clock = SimClock::new(10 * SECOND);
+        let timing = LeaseTimingConfig::default();
+        let cache = RoutingCache::default();
+        let fetch = |state: RoutingState| {
+            let sent = clock.now();
+            move || Ok(FetchedRouting { sent, state })
+        };
+        cache
+            .get(
+                &clock,
+                0,
+                timing,
+                fetch(routing_reply(true, true, 5 * SECOND)),
+            )
+            .unwrap();
+        // A stopping leader moved other tablets, then a new leader that has heard no heartbeat
+        // yet answers with a newer catalog: the earlier claims still hold.
+        let mut newer = routing_reply(false, false, 5 * SECOND);
+        newer.catalog.catalog_version += 1;
+        cache.expire();
+        let snapshot = cache.get(&clock, 0, timing, fetch(newer.clone())).unwrap();
+        assert!(primary(&snapshot).healthy && primary(&snapshot).read_lease_valid);
+
+        // A lease claim never carries over to another epoch, and a node the catalog marks down
+        // stays down.
+        let mut moved = newer.clone();
+        moved.catalog.catalog_version += 1;
+        let t = moved.catalog.tablets.get_mut(&(0, 1)).unwrap();
+        t.epoch += 1;
+        t.allocated_epoch += 1;
+        cache.expire();
+        let snapshot = cache.get(&clock, 0, timing, fetch(moved)).unwrap();
+        assert!(primary(&snapshot).healthy && !primary(&snapshot).read_lease_valid);
+        let mut down = newer.clone();
+        down.catalog.catalog_version += 3;
+        down.catalog.storage_nodes.insert(1, false);
+        cache.expire();
+        let snapshot = cache.get(&clock, 0, timing, fetch(down)).unwrap();
+        assert!(!primary(&snapshot).healthy && !primary(&snapshot).read_lease_valid);
+
+        // Once the earlier claims end, nothing is adopted.
+        clock.advance_ns(5 * SECOND);
+        newer.catalog.catalog_version += 4;
+        cache.expire();
+        let snapshot = cache.get(&clock, 0, timing, fetch(newer)).unwrap();
+        assert!(!primary(&snapshot).healthy && !primary(&snapshot).read_lease_valid);
+    }
+
+    #[test]
+    fn routing_cache_never_serves_a_snapshot_older_than_a_committed_mutation() {
+        let clock = SimClock::new(10 * SECOND);
+        let timing = LeaseTimingConfig::default();
+        let cache = RoutingCache::default();
+        let old = routing_reply(true, true, 5 * SECOND);
+        let version = old.catalog.catalog_version;
+        let sent = clock.now();
+        cache
+            .get(&clock, 0, timing, || {
+                Ok(FetchedRouting { sent, state: old })
+            })
+            .unwrap();
+        // This node registered a route key through the leader.
+        cache.expire();
+        // The leader is now unreachable: the older snapshot must not stand in.
+        let down = || Err(ControlPlaneError::QuorumUnavailable("leader down".into()));
+        assert!(cache.get(&clock, 0, timing, down).is_err());
+        assert!(cache.valid(clock.now()).is_none());
+        // A reply that still predates the change is installed but not served as current.
+        let stale = routing_reply(true, true, 5 * SECOND);
+        let sent = clock.now();
+        cache
+            .get(&clock, 0, timing, || {
+                Ok(FetchedRouting { sent, state: stale })
+            })
+            .unwrap();
+        assert!(cache.get(&clock, 0, timing, down).is_err());
+        let mut newer = routing_reply(true, true, 5 * SECOND);
+        newer.catalog.catalog_version = version + 1;
+        let sent = clock.now();
+        let snapshot = cache
+            .get(&clock, 0, timing, || {
+                Ok(FetchedRouting { sent, state: newer })
+            })
+            .unwrap();
+        assert_eq!(snapshot.catalog_version(), version + 1);
+        assert!(cache.get(&clock, 0, timing, down).is_ok());
+    }
+
+    #[test]
+    fn routing_cache_refreshes_for_a_newer_local_catalog_and_coalesces_requests() {
+        let clock = SimClock::new(10 * SECOND);
+        let timing = LeaseTimingConfig::default();
+        let cache = RoutingCache::default();
+        let fetches = AtomicU64::new(0);
+        let reply = || {
+            fetches.fetch_add(1, Ordering::SeqCst);
+            Ok(FetchedRouting {
+                sent: clock.now(),
+                state: routing_reply(true, true, 5 * SECOND),
+            })
+        };
+        let version = routing_reply(true, true, 0).catalog.catalog_version;
+        cache.get(&clock, version, timing, reply).unwrap();
+        // Requests within the minimum refresh interval share the snapshot just fetched.
+        cache.request_refresh();
+        cache.get(&clock, version, timing, reply).unwrap();
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+        clock.advance_ns(ROUTING_MIN_REFRESH_NS);
+        cache.get(&clock, version, timing, reply).unwrap();
+        assert_eq!(fetches.load(Ordering::SeqCst), 2);
+        // A catalog this node applied but the snapshot does not show forces a fetch.
+        cache.get(&clock, version + 1, timing, reply).unwrap();
+        assert_eq!(fetches.load(Ordering::SeqCst), 3);
     }
 
     fn log_id(term: u64, index: u64) -> CpLogId {

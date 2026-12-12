@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 pub(crate) mod cardinality;
 mod fanout;
 mod partial_rate;
-pub(crate) mod rebuild;
+pub(crate) mod repair;
 mod wire;
 mod write;
 pub(crate) use fanout::FanoutPool;
@@ -32,6 +32,7 @@ pub(crate) struct ProductRuntime {
     pub cardinality: Mutex<cardinality::PrimaryCardinality>,
     pub maintenance: Mutex<MaintenanceStatus>,
     pub maintenance_backlog: MaintenanceBacklog,
+    pub repair: repair::RepairStats,
     pub raft_status: Option<Arc<dyn Fn() -> serde_json::Value + Send + Sync>>,
     // Every blocking disk user retains the process lock through its runtime Arc (`None` for stateless gateway).
     pub _dir_lock: Option<Arc<hourwing_faultfs::LockGuard>>,
@@ -396,7 +397,10 @@ impl ClusterRuntime {
                         && fence.slot_range == spec.slot_range
                         && (fence.installed_epoch > spec.epoch
                             || fence.fenced_epoch > spec.epoch) => {}
-                Err(ContractError::UnknownTablet(_)) if !enrolled => {
+                // A copy the cluster no longer needed was reclaimed; the catalog decides whether
+                // this node holds the tablet again.
+                Err(ContractError::UnknownTablet(_)) if enrolled => {}
+                Err(ContractError::UnknownTablet(_)) => {
                     let coverage = CoverageManifest::new_full(
                         spec.scope_group,
                         spec.tablet_id,
@@ -446,6 +450,8 @@ impl ClusterRuntime {
             leases: RwLock::new(BTreeMap::new()),
             renewal: Mutex::new(()),
             commit_notify: CommitNotify::new(),
+            wal_gate: RwLock::new(()),
+            exclusive_waiting: AtomicU64::new(0),
         };
         let runtime = Self::assemble(
             config,
@@ -522,6 +528,9 @@ impl ClusterRuntime {
         let (Ok(product), Ok((_, node))) = (self.product(), self.product_node()) else {
             return;
         };
+        if node.exclusive_waiting.load(Ordering::Acquire) > 0 {
+            return;
+        }
         let started = Instant::now();
         if let Some(mut cardinality) = product.cardinality.try_lock() {
             cardinality.expire();
@@ -652,6 +661,7 @@ impl ClusterRuntime {
             "hourwing_storage_retention_period_seconds {retention_seconds:.3}"
         );
         product.writes.append_metrics(out);
+        product.repair.append_metrics(out);
         let backlog = &product.maintenance_backlog;
         for (name, value) in [
             (
@@ -799,6 +809,7 @@ impl ClusterRuntime {
             "closed_wal_segments": closed_wals,
             "inspect_pool_lock_us": inspection_us,
             "maintenance": maintenance,
+            "repair": product.repair.status(),
             "primary_write": product.writes.status(),
             "metrics": {
                 "write_requests": m.write_requests,
@@ -890,19 +901,36 @@ impl ClusterRuntime {
         batch: Vec<ReplicateWrite>,
     ) -> Result<Vec<DurableReplica>, ClusterHttpError> {
         let (id, node) = self.product_node()?;
-        let snap = self.refresh_snapshot()?;
+        // The placement of an epoch never changes, so a cached snapshot that shows the epoch
+        // can confirm it. A snapshot older than a frame's epoch is refreshed once.
+        let placed = |snap: &RoutingTableSnapshot, item: &ReplicateWrite| {
+            product_route(snap, item.group, item.tablet, item.epoch).is_ok_and(|route| {
+                route.primary.node_id == from
+                    && route.secondary.as_ref().is_some_and(|s| s.node_id == id)
+            })
+        };
+        let behind = |snap: &RoutingTableSnapshot, item: &ReplicateWrite| {
+            snap.group_topology(item.group).is_ok_and(|topology| {
+                topology
+                    .tablets()
+                    .iter()
+                    .any(|route| route.tablet_id == item.tablet && route.epoch < item.epoch)
+            })
+        };
+        let mut snap = self.refresh_snapshot()?;
+        if batch.iter().any(|item| behind(&snap, item)) {
+            self.control_plane.invalidate_routing_cache();
+            snap = self.refresh_snapshot()?;
+        }
         let mut receipts = Vec::with_capacity(batch.len());
+        let _wal = node.wal_gate.read();
         let prepared = {
             let mut pool = node.pool.write();
             check_product_storage_health(&pool)?;
             let mut frames = Vec::new();
             for item in batch {
-                let placement_valid =
-                    product_route(&snap, item.group, item.tablet, item.epoch).is_ok_and(|route| {
-                        route.primary.node_id == from
-                            && route.primary.read_lease_valid
-                            && route.secondary.as_ref().is_some_and(|s| s.node_id == id)
-                    }) && pool.tablet_fence_state(item.tablet).is_ok_and(|fence| {
+                let placement_valid = placed(&snap, &item)
+                    && pool.tablet_fence_state(item.tablet).is_ok_and(|fence| {
                         fence.role == TabletRole::Secondary
                             && fence.installed_epoch == item.epoch
                             && fence.fenced_epoch == item.epoch

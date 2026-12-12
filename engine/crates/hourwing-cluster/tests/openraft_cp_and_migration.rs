@@ -365,6 +365,18 @@ fn test_partitioned_openraft_leader_quorum_lease_stop_and_d3_silence_window() {
         .find(|&n| n.0 != t1.primary && n != new_p)
         .expect("third node");
 
+    // Renewing the current primary at the current epoch needs no silence, as in the TLA+ action
+    // `RenewTabletLeaseFromCurrentCp`. Epoch changes then also wait for this leader's grants.
+    let renewal = new_leader
+        .process_heartbeat_in_memory(NodeId(t1.primary), election_mono, election_mono, &[])
+        .expect("heartbeat during the silence window");
+    assert!(renewal.leader_quorum_valid && renewal.granted_local_lease_ns > 0);
+    assert!(renewal.granted_tablets.contains(&(
+        ScopeGroupId::SHARED,
+        TabletId(1),
+        Epoch(t1.epoch)
+    )));
+
     match new_leader.failover_tablet_unplanned(
         ScopeGroupId::SHARED,
         TabletId(1),

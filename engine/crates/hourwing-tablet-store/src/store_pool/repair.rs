@@ -1,0 +1,1108 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Replica repair without whole-tablet copies: bounded logical-slice export that decodes part
+//! files outside the pool lock, and re-enrollment of a returning replica that keeps the
+//! history it already holds.
+
+use super::*;
+use crate::codec::{decode_timed_sample, encode_timed_sample};
+use hourwing_encoding::varint::{put_uvarint, put_varint, Reader};
+use hourwing_tablet_contract::fence::EpochSeqSpan;
+use hourwing_tablet_contract::ids::NodeId;
+
+/// A logical slice export captured under the pool lock. [`SliceExport::run`] reads and decodes
+/// the captured part files without holding the lock, so writers are never blocked by a copy.
+pub struct SliceExport<F: Fs> {
+    selector: LogicalSliceSelector,
+    slice_wm: ReadWatermark,
+    source_epoch: Epoch,
+    l1_files: Vec<(ScopeId, F::File)>,
+    l0_files: Vec<F::File>,
+    staging: StagingRows,
+    directory: Arc<ReplicaSeriesDirectory>,
+    max_local_by_slot: BTreeMap<SlotId, u64>,
+    retry_ledger_entries: Vec<ExportedRetryLedgerEntry>,
+}
+
+fn origin_overlaps(min: OriginSeq, max: OriginSeq, seqs: SeqRange) -> bool {
+    max.tablet_seq >= seqs.start.0 && min.tablet_seq <= seqs.end_inclusive.0
+}
+
+impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
+    /// Checks the source role and coverage and opens the part files the slice can touch: parts
+    /// outside its time window or whose origin sequences miss its sequence range are skipped.
+    pub fn prepare_slice_export(&self, selector: &LogicalSliceSelector) -> Result<SliceExport<F>> {
+        self.check_not_poisoned()?;
+        let state = self
+            .tablets
+            .get(&selector.tablet_id)
+            .ok_or(ContractError::UnknownTablet(selector.tablet_id))?;
+        if state.coverage.scope_group != selector.scope_group
+            || state.fence.slot_range != selector.slot_range
+        {
+            return Err(ContractError::InvalidArgument(
+                "LogicalSliceSelector coordinates mismatch tablet",
+            ));
+        }
+        let effective_wm = match state.fence.role {
+            TabletRole::Primary | TabletRole::Secondary => {
+                ReadWatermark::new(state.fence.installed_epoch, state.fence.committed_seq)
+            }
+            TabletRole::RetainedSource => state.fence.donor_clamp.unwrap_or_else(|| {
+                ReadWatermark::new(state.fence.installed_epoch, state.fence.committed_seq)
+            }),
+            TabletRole::Learner | TabletRole::FencedIsolate => {
+                return Err(ContractError::RoleMismatch {
+                    tablet_id: selector.tablet_id,
+                    expected: "Primary|Secondary|RetainedSource",
+                    actual: state.fence.role.as_str(),
+                });
+            }
+        };
+        if selector.seq_range.end_inclusive > effective_wm.committed_seq {
+            return Err(ContractError::ReadWatermarkNotReached {
+                tablet_id: selector.tablet_id,
+                committed_seq: effective_wm.committed_seq,
+                required_seq: selector.seq_range.end_inclusive,
+            });
+        }
+        state
+            .coverage
+            .ensure_slice_exportable(selector.seq_range, selector.time_range)?;
+        let slice_wm = ReadWatermark::new(effective_wm.epoch, selector.seq_range.end_inclusive);
+
+        let open = |path: PathBuf| {
+            self.fs.open(&path, Open::READ).map_err(|e| {
+                ContractError::StorageIo(format!("export open {}: {e}", path.display()))
+            })
+        };
+        let mut l1_files = Vec::new();
+        for meta in state.l1_parts.values() {
+            if selector.scope_filter.is_some_and(|f| f != meta.scope_id)
+                || meta.time_window.intersect(selector.time_range).is_none()
+                || !origin_overlaps(meta.min_origin, meta.max_origin, selector.seq_range)
+            {
+                continue;
+            }
+            l1_files.push((
+                meta.scope_id,
+                open(self.root.join(l1_part_filename(meta.part_id)))?,
+            ));
+        }
+        let mut l0_files = Vec::new();
+        for meta in state.l0_parts.values() {
+            let relevant = meta.sections.iter().any(|sec| {
+                selector.scope_filter.is_none_or(|f| f == sec.scope_id)
+                    && sec
+                        .section_time_range
+                        .intersect(selector.time_range)
+                        .is_some()
+                    && origin_overlaps(sec.min_origin, sec.max_origin, selector.seq_range)
+            });
+            if relevant {
+                l0_files.push(open(self.root.join(l0_part_filename(meta.part_id)))?);
+            }
+        }
+        let max_local_by_slot = if state.fence.donor_clamp.is_some() {
+            let mut clamped = BTreeMap::new();
+            for def in state.directory.all_defs() {
+                if def.first_origin.is_visible_at(effective_wm) {
+                    let e = clamped.entry(def.series_id.slot()).or_insert(0u64);
+                    *e = (*e).max(def.series_id.local());
+                }
+            }
+            clamped
+        } else {
+            state.fence.max_local_by_slot.clone()
+        };
+        let retry_ledger_entries = state
+            .retry_ledger
+            .export_portable_entries(self.clock.now_millis())
+            .into_iter()
+            .filter(|e| {
+                e.receipt.epoch <= effective_wm.epoch
+                    && e.receipt.tablet_seq <= effective_wm.committed_seq
+            })
+            .collect();
+        Ok(SliceExport {
+            selector: selector.clone(),
+            slice_wm,
+            source_epoch: effective_wm.epoch,
+            l1_files,
+            l0_files,
+            staging: state.staging_samples.clone(),
+            directory: Arc::clone(&state.directory),
+            max_local_by_slot,
+            retry_ledger_entries,
+        })
+    }
+}
+
+impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
+    /// Picks the longest window that starts at `window.min_ts` and, by this replica's part
+    /// metadata and staging rows, holds at most `max_rows` rows of `seqs`. Rows are assumed
+    /// to spread evenly over each part's time window; the export cuts the window again if a
+    /// burst makes the estimate miss. The window holds at least one millisecond.
+    pub fn plan_slice_window(
+        &self,
+        tablet_id: TabletId,
+        seqs: SeqRange,
+        window: TimeRange,
+        max_rows: u64,
+    ) -> Result<TimeRange> {
+        let state = self
+            .tablets
+            .get(&tablet_id)
+            .ok_or(ContractError::UnknownTablet(tablet_id))?;
+        let mut spans: Vec<(TimeRange, u64)> = Vec::new();
+        for meta in state.l1_parts.values() {
+            if meta.time_window.intersect(window).is_some()
+                && origin_overlaps(meta.min_origin, meta.max_origin, seqs)
+            {
+                spans.push((meta.time_window, meta.sample_count));
+            }
+        }
+        for meta in state.l0_parts.values() {
+            for sec in &meta.sections {
+                if sec.section_time_range.intersect(window).is_some()
+                    && origin_overlaps(sec.min_origin, sec.max_origin, seqs)
+                {
+                    spans.push((sec.section_time_range, sec.sample_count));
+                }
+            }
+        }
+        let mut staged: Vec<i64> = state
+            .staging_samples
+            .iter()
+            .filter(|(_, row)| {
+                row.origin.tablet_seq >= seqs.start.0
+                    && row.origin.tablet_seq <= seqs.end_inclusive.0
+                    && row.timestamp_ms >= window.min_ts
+                    && row.timestamp_ms <= window.max_ts
+            })
+            .map(|(_, row)| row.timestamp_ms)
+            .collect();
+        staged.sort_unstable();
+        let rows_through = |end: i64| -> f64 {
+            let mut rows = staged.partition_point(|&ts| ts <= end) as f64;
+            for (span, count) in &spans {
+                let lo = span.min_ts.max(window.min_ts);
+                let hi = span.max_ts.min(end);
+                if hi < lo {
+                    continue;
+                }
+                let width = (i128::from(span.max_ts) - i128::from(span.min_ts) + 1) as f64;
+                let overlap = (i128::from(hi) - i128::from(lo) + 1) as f64;
+                rows += *count as f64 * (overlap / width).min(1.0);
+            }
+            rows
+        };
+        let budget = max_rows as f64;
+        if rows_through(window.max_ts) <= budget {
+            return Ok(window);
+        }
+        // The largest end whose estimate fits; the estimate grows with the end.
+        let (mut lo, mut hi) = (window.min_ts, window.max_ts);
+        while lo < hi {
+            let mid = (i128::from(lo) + (i128::from(hi) - i128::from(lo) + 1) / 2) as i64;
+            if rows_through(mid) <= budget {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        Ok(TimeRange {
+            min_ts: window.min_ts,
+            max_ts: lo,
+        })
+    }
+}
+
+impl<F: Fs> SliceExport<F> {
+    /// Decodes the captured parts and staging rows. Returns `Ok(None)` once more than
+    /// `max_samples` rows match, so the caller can ask for a narrower window.
+    pub fn run(
+        self,
+        max_samples: usize,
+    ) -> Result<Option<(LogicalSliceHeader, Vec<LogicalSliceChunk>)>> {
+        let selector = &self.selector;
+        let slice_wm = self.slice_wm;
+        let mut by_scope: BTreeMap<ScopeId, BTreeMap<(SeriesId, i64), TimedSample>> =
+            BTreeMap::new();
+        let mut matched = 0usize;
+        let mut record = |scope: ScopeId, s: TimedSample| -> bool {
+            if selector.scope_filter.is_some_and(|f| f != scope)
+                || !selector.slot_range.contains(s.series_id.slot())
+                || !s.origin.is_visible_at(slice_wm)
+                || s.origin.tablet_seq < selector.seq_range.start.0
+                || s.timestamp_ms < selector.time_range.min_ts
+                || s.timestamp_ms > selector.time_range.max_ts
+            {
+                return true;
+            }
+            matched += 1;
+            upsert_lww(by_scope.entry(scope).or_default(), s);
+            matched <= max_samples
+        };
+        for (scope, file) in self.l1_files {
+            for s in L1PartReader::open(file)?.read_all_samples()? {
+                if !record(scope, s) {
+                    return Ok(None);
+                }
+            }
+        }
+        for file in self.l0_files {
+            let reader = L0PartReader::open(file)?;
+            let scopes: Vec<ScopeId> = reader
+                .section_summaries()
+                .iter()
+                .filter(|sec| {
+                    sec.section_time_range
+                        .intersect(selector.time_range)
+                        .is_some()
+                        && origin_overlaps(sec.min_origin, sec.max_origin, selector.seq_range)
+                })
+                .map(|sec| sec.scope_id)
+                .collect();
+            for scope in scopes {
+                for s in reader.read_all_scope_samples(scope)? {
+                    if !record(scope, s) {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        for (scope, s) in self.staging.iter() {
+            if !record(*scope, s.clone()) {
+                return Ok(None);
+            }
+        }
+        let mut chunks = Vec::with_capacity(by_scope.len());
+        for (scope_id, rows) in by_scope {
+            let mut defs = BTreeMap::new();
+            let mut samples = Vec::with_capacity(rows.len());
+            for ((sid, _), sample) in rows {
+                if let std::collections::btree_map::Entry::Vacant(e) = defs.entry(sid) {
+                    if let Some(def) = self.directory.get(sid) {
+                        if def.first_origin.is_visible_at(slice_wm) {
+                            e.insert(def);
+                        }
+                    }
+                }
+                samples.push(sample);
+            }
+            chunks.push(LogicalSliceChunk {
+                scope_id,
+                series_defs: defs.into_values().collect(),
+                samples,
+            });
+        }
+        let header = LogicalSliceHeader {
+            selector: selector.clone(),
+            source_epoch: self.source_epoch,
+            max_local_by_slot: self.max_local_by_slot,
+            retry_ledger_entries: self.retry_ledger_entries,
+            chunk_count: chunks.len() as u32,
+            content_sha256: compute_logical_slice_digest(selector, &chunks),
+        };
+        Ok(Some((header, chunks)))
+    }
+}
+
+/// What a returning replica brings back and what it needs to rejoin as a secondary.
+#[derive(Clone, Debug)]
+pub struct Rejoin {
+    pub epoch: Epoch,
+    /// The primary's committed sequence when it installed `epoch`.
+    pub cut: TabletSeq,
+    /// The primary's lineage, used to verify the local entries above the local commit point.
+    pub authoritative: LineageHistory,
+    pub max_local_by_slot: BTreeMap<SlotId, u64>,
+    pub retry_ledger: Vec<ExportedRetryLedgerEntry>,
+    pub source: NodeId,
+}
+
+/// The longest local prefix that a replica may keep when it rejoins. Committed entries are
+/// authoritative; an entry above the commit point is kept only while its originating epoch
+/// matches the authoritative lineage, because one primary per epoch assigns each sequence once.
+pub fn rejoin_keep(local: &TabletFenceState, authoritative: &LineageHistory) -> TabletSeq {
+    let mut keep = local.committed_seq;
+    while keep < local.durable_seq {
+        let next = TabletSeq(keep.0 + 1);
+        match (local.lineage.epoch_of(next), authoritative.epoch_of(next)) {
+            (Some(mine), Some(theirs)) if mine == theirs => keep = next,
+            _ => break,
+        }
+    }
+    keep
+}
+
+impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
+    /// Re-enrolls a stale or retained replica as the backfilling secondary of `rejoin.epoch`
+    /// without copying the history it already holds. Rows above the verified prefix were never
+    /// acknowledged; they leave staging, their definitions and receipts are dropped, and the
+    /// lineage of the missing range is the primary's, so WAL replay cannot restore them.
+    /// Returns `false` when the local copy cannot be kept and a fresh enrollment is needed.
+    pub fn rejoin_secondary(&mut self, tablet_id: TabletId, rejoin: &Rejoin) -> Result<bool> {
+        self.check_exclusive_storage()?;
+        let old = self
+            .tablets
+            .get(&tablet_id)
+            .ok_or(ContractError::UnknownTablet(tablet_id))?;
+        let mut next_part_id = self.next_part_id;
+        let mut new_parts = Vec::new();
+        let staged = self.stage_rejoin(old, tablet_id, rejoin, &mut next_part_id, &mut new_parts);
+        if matches!(staged, Err(ContractError::StorageIo(_))) {
+            self.set_poisoned();
+        }
+        let Some(state) = staged? else {
+            return Ok(false);
+        };
+        let mut staged_tablets = self.tablets.clone();
+        let mut tracker = self.wal_tracker.clone();
+        tracker.upsert_tablet_cut(tablet_id, state.fence.checkpoint_cut_seq)?;
+        staged_tablets.insert(tablet_id, state);
+        self.publish_manifest_with_files(
+            staged_tablets,
+            Some(tracker),
+            next_part_id,
+            &new_parts,
+            &[],
+            &[tablet_id],
+        )?;
+        Ok(true)
+    }
+
+    /// The state of `old` re-enrolled per `rejoin`, or `None` when it cannot be kept. Kept rows
+    /// that were not checkpointed move into a new L0 part, written here with the next part id;
+    /// its path is added to `new_parts`.
+    fn stage_rejoin(
+        &self,
+        old: &DiskTabletState,
+        tablet_id: TabletId,
+        rejoin: &Rejoin,
+        next_part_id: &mut u64,
+        new_parts: &mut Vec<PathBuf>,
+    ) -> Result<Option<DiskTabletState>> {
+        if rejoin.epoch <= old.fence.installed_epoch || rejoin.epoch < old.fence.fenced_epoch {
+            return Err(ContractError::StaleEpoch {
+                tablet_id,
+                request_epoch: rejoin.epoch,
+                fenced_epoch: old.fence.fenced_epoch,
+            });
+        }
+        let keep = rejoin_keep(&old.fence, &rejoin.authoritative).min(rejoin.cut);
+        let auth = &rejoin.authoritative;
+        let auth_covers_gap =
+            keep == rejoin.cut || (auth.base_seq() <= keep && auth.durable_seq() >= rejoin.cut);
+        if matches!(old.fence.role, TabletRole::Learner)
+            || keep < old.fence.checkpoint_cut_seq
+            || old.fence.lineage.base_seq() > keep
+            || !auth_covers_gap
+        {
+            return Ok(None);
+        }
+        let mut spans: Vec<EpochSeqSpan> = Vec::new();
+        for sp in old.fence.lineage.spans() {
+            if sp.start_seq > keep {
+                break;
+            }
+            spans.push(EpochSeqSpan::new(
+                sp.epoch,
+                sp.start_seq,
+                sp.end_seq.min(keep),
+            )?);
+        }
+        for sp in auth.spans() {
+            if sp.end_seq <= keep || sp.start_seq > rejoin.cut {
+                continue;
+            }
+            let start = sp.start_seq.max(TabletSeq(keep.0 + 1));
+            let piece = EpochSeqSpan::new(sp.epoch, start, sp.end_seq.min(rejoin.cut))?;
+            match spans.last_mut() {
+                Some(last) if last.epoch == piece.epoch => last.end_seq = piece.end_seq,
+                _ => spans.push(piece),
+            }
+        }
+        let lineage = LineageHistory::from_spans(old.fence.lineage.base_seq(), spans)?;
+
+        let mut state = old.clone();
+        let now = self.clock.now_millis();
+        // The WAL holds no entry of `(keep, cut]`, so recovery must start above `cut`: the kept
+        // uncheckpointed rows move into a part, and the checkpoint cut becomes `cut`.
+        let mut by_scope: BTreeMap<ScopeId, Vec<TimedSample>> = BTreeMap::new();
+        for (scope, row) in state.staging_samples.iter() {
+            if row.origin.tablet_seq <= keep.0 {
+                by_scope.entry(*scope).or_default().push(row.clone());
+            }
+        }
+        let mut kept_bounds: Option<TimeRange> = None;
+        for (&seq, &tr) in &state.uncommitted_seq_bounds {
+            if seq <= keep {
+                kept_bounds = Some(kept_bounds.map_or(tr, |b| TimeRange {
+                    min_ts: b.min_ts.min(tr.min_ts),
+                    max_ts: b.max_ts.max(tr.max_ts),
+                }));
+            }
+        }
+        state.staging_samples = StagingRows::new();
+        state.sealed_staging_count = 0;
+        state.uncommitted_seq_bounds.clear();
+        state.staging_has_mismatched_seq = false;
+        if state
+            .directory
+            .all_defs()
+            .any(|def| def.first_origin.tablet_seq > keep.0)
+        {
+            let defs: Vec<SeriesDef> = state
+                .directory
+                .all_defs()
+                .filter(|def| def.first_origin.tablet_seq <= keep.0)
+                .collect();
+            state.directory = Arc::new(ReplicaSeriesDirectory::new(
+                tablet_id,
+                state.fence.slot_range,
+            ));
+            state.dirty_defs = Arc::new(BTreeMap::new());
+            for def in &defs {
+                state.apply_durable_definition(def, self.published_node_lsn)?;
+            }
+        }
+        let mut ledger = RetryLedger::new(self.config.ledger_config)?;
+        let kept_receipts: Vec<ExportedRetryLedgerEntry> = state
+            .retry_ledger
+            .export_portable_entries(now)
+            .into_iter()
+            .filter(|e| e.receipt.tablet_seq <= keep)
+            .collect();
+        ledger.install_portable_entries(&kept_receipts, now)?;
+        ledger.install_portable_entries(&rejoin.retry_ledger, now)?;
+        state.retry_ledger = Arc::new(ledger);
+
+        let mut coverage = state.coverage.rejoin(
+            rejoin.epoch,
+            state.fence.committed_seq,
+            keep,
+            rejoin.cut,
+            rejoin.source,
+        )?;
+        if let Some(tr) = kept_bounds {
+            coverage.record_committed_time_range(tr);
+        }
+        state.coverage = Arc::new(coverage);
+        let fence = &mut state.fence;
+        fence.role = TabletRole::Secondary;
+        fence.installed_epoch = rejoin.epoch;
+        fence.fenced_epoch = rejoin.epoch;
+        fence.durable_seq = rejoin.cut;
+        fence.committed_seq = rejoin.cut;
+        fence.checkpoint_cut_seq = rejoin.cut;
+        fence.donor_clamp = None;
+        fence.lineage = lineage;
+        for (&slot, &local) in &rejoin.max_local_by_slot {
+            if !fence.slot_range.contains(slot) {
+                return Err(ContractError::SlotOutOfRange {
+                    slot,
+                    expected: fence.slot_range,
+                });
+            }
+            let e = fence.max_local_by_slot.entry(slot).or_insert(0);
+            *e = (*e).max(local);
+        }
+        state.allocator = None;
+        // Written last, so no failed check leaves the file behind.
+        if !by_scope.is_empty() {
+            let part_id = *next_part_id;
+            let next = part_id
+                .checked_add(1)
+                .ok_or(ContractError::InvalidArgument("part_id overflow"))?;
+            let path = self.root.join(l0_part_filename(part_id));
+            let meta = write_l0_part_file(
+                self.fs.as_ref(),
+                &path,
+                part_id,
+                tablet_id,
+                by_scope,
+                self.config.zstd_level,
+            )
+            .inspect_err(|_| {
+                let _ = self.fs.unlink(&path);
+            })?;
+            Arc::make_mut(&mut state.l0_parts).insert(part_id, meta);
+            *next_part_id = next;
+            new_parts.push(path);
+        }
+        Ok(Some(state))
+    }
+}
+
+/// One WAL record of a role change.
+pub(super) type RoleRecord = (TabletId, Epoch, TabletSeq, ScopeId, WalRecordPayload);
+
+/// A role change logged in the WAL. A node installs all role changes of one catalog change with
+/// one durable append ([`PersistentTabletPool::apply_role_changes`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoleChange {
+    /// TLA+ `PromoteSecondaryWith`: the secondary becomes primary at the epoch and rolls its
+    /// durable tail forward.
+    Promote(TabletId, Epoch),
+    /// The primary keeps its role at a new epoch.
+    AdvanceIncumbent(TabletId, Epoch),
+    /// TLA+ `ReconcileStaleReplica`: a copy outside the active pair is fenced at the epoch and
+    /// kept read-only, clamped to its committed prefix.
+    Retain(TabletId, Epoch),
+}
+
+impl RoleChange {
+    pub fn tablet(self) -> TabletId {
+        match self {
+            Self::Promote(t, _) | Self::AdvanceIncumbent(t, _) | Self::Retain(t, _) => t,
+        }
+    }
+}
+
+/// A tablet change published in the manifest. A node installs all of them of one catalog change
+/// with one publication ([`PersistentTabletPool::apply_catalog_changes`]).
+#[derive(Clone, Debug)]
+pub enum CatalogChange {
+    /// Enrolls a secondary: keeps the local copy through `rejoin` when it can, and otherwise
+    /// registers `fresh`, replacing any local copy.
+    Enroll {
+        rejoin: Option<Box<Rejoin>>,
+        fresh: Box<TabletRegistration>,
+    },
+    /// Removes a copy that no configuration needs.
+    Remove(TabletId),
+}
+
+impl DiskTabletState {
+    pub(super) fn stage_promotion(
+        &mut self,
+        tablet_id: TabletId,
+        new_epoch: Epoch,
+    ) -> Result<RoleRecord> {
+        let prev_committed = self.fence.committed_seq;
+        let mut alloc = self.fence.promote_to_primary(new_epoch)?;
+        for def in self.directory.all_defs() {
+            alloc.restore_existing(def)?;
+        }
+        self.allocator = Some(Arc::new(alloc));
+        Arc::make_mut(&mut self.coverage).advance_epoch(new_epoch)?;
+        self.sync_committed_coverage(prev_committed, self.fence.committed_seq)?;
+        Ok((
+            tablet_id,
+            new_epoch,
+            TabletSeq::ZERO,
+            ScopeId::DEFAULT,
+            WalRecordPayload::PromoteToPrimary { new_epoch },
+        ))
+    }
+
+    pub(super) fn stage_incumbent_advance(
+        &mut self,
+        tablet_id: TabletId,
+        new_epoch: Epoch,
+    ) -> Result<RoleRecord> {
+        self.fence.advance_incumbent_epoch(new_epoch)?;
+        Arc::make_mut(&mut self.coverage).advance_epoch(new_epoch)?;
+        Ok((
+            tablet_id,
+            new_epoch,
+            TabletSeq::ZERO,
+            ScopeId::DEFAULT,
+            WalRecordPayload::AdvanceIncumbentEpoch { new_epoch },
+        ))
+    }
+
+    pub(super) fn stage_fence(
+        &mut self,
+        tablet_id: TabletId,
+        min_epoch: Epoch,
+    ) -> Result<(Epoch, RoleRecord)> {
+        let fenced = self.fence.fence_tablet(min_epoch)?;
+        if self.fence.role != TabletRole::Primary {
+            self.allocator = None;
+        }
+        Ok((
+            fenced,
+            (
+                tablet_id,
+                fenced,
+                TabletSeq::ZERO,
+                ScopeId::DEFAULT,
+                WalRecordPayload::Fence { min_epoch: fenced },
+            ),
+        ))
+    }
+
+    pub(super) fn stage_retained_source(
+        &mut self,
+        tablet_id: TabletId,
+        donor_clamp: Option<ReadWatermark>,
+    ) -> Result<RoleRecord> {
+        let min_epoch = self.fence.fenced_epoch;
+        let prev_committed = self.fence.committed_seq;
+        self.fence.mark_retained_source(min_epoch, donor_clamp)?;
+        self.allocator = None;
+        let target_seq = donor_clamp.map_or(self.fence.durable_seq, |c| c.committed_seq);
+        if target_seq > prev_committed {
+            let visible = self.fence.advance_committed_seq(target_seq);
+            self.sync_committed_coverage(prev_committed, visible)?;
+        }
+        Ok((
+            tablet_id,
+            min_epoch,
+            TabletSeq::ZERO,
+            ScopeId::DEFAULT,
+            WalRecordPayload::MarkRetainedSource {
+                min_epoch,
+                donor_clamp,
+            },
+        ))
+    }
+
+    /// Fences at `epoch` and, unless already a donor or a learner, keeps the copy read-only,
+    /// clamped to the committed prefix it held before the fence.
+    fn stage_retain(&mut self, tablet_id: TabletId, epoch: Epoch) -> Result<Vec<RoleRecord>> {
+        let committed = self.fence.committed_seq;
+        let clamp = (committed > TabletSeq::ZERO).then(|| {
+            ReadWatermark::new(
+                self.fence
+                    .lineage
+                    .epoch_of(committed)
+                    .unwrap_or(self.fence.installed_epoch),
+                committed,
+            )
+        });
+        let retain = !matches!(
+            self.fence.role,
+            TabletRole::RetainedSource | TabletRole::Learner
+        );
+        let mut records = Vec::new();
+        if self.fence.fenced_epoch < epoch {
+            records.push(self.stage_fence(tablet_id, epoch)?.1);
+        }
+        if retain {
+            records.push(self.stage_retained_source(tablet_id, clamp)?);
+        }
+        Ok(records)
+    }
+}
+
+impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
+    /// Applies role changes with one durable WAL append for all of them. Returns one result per
+    /// change, in order: a change that fails its checks leaves its tablet as it was and does not
+    /// hold back the others. A failed append fails the call and poisons the pool.
+    pub fn apply_role_changes(&mut self, changes: &[RoleChange]) -> Result<Vec<Result<()>>> {
+        self.check_exclusive_storage()?;
+        let mut staged: BTreeMap<TabletId, DiskTabletState> = BTreeMap::new();
+        let mut records = Vec::new();
+        let mut results = Vec::with_capacity(changes.len());
+        for &change in changes {
+            let tablet_id = change.tablet();
+            let Some(current) = staged
+                .get(&tablet_id)
+                .or_else(|| self.tablets.get(&tablet_id))
+            else {
+                results.push(Err(ContractError::UnknownTablet(tablet_id)));
+                continue;
+            };
+            let mut state = current.clone();
+            let staged_records = match change {
+                RoleChange::Promote(_, epoch) => {
+                    state.stage_promotion(tablet_id, epoch).map(|r| vec![r])
+                }
+                RoleChange::AdvanceIncumbent(_, epoch) => state
+                    .stage_incumbent_advance(tablet_id, epoch)
+                    .map(|r| vec![r]),
+                RoleChange::Retain(_, epoch) => state.stage_retain(tablet_id, epoch),
+            };
+            results.push(staged_records.map(|r| {
+                records.extend(r);
+                staged.insert(tablet_id, state);
+            }));
+        }
+        if !records.is_empty() {
+            self.append_wal_or_poison(&records)?;
+        }
+        for (tablet_id, state) in staged {
+            self.fences.sync_tablet(state.scope_group, &state.fence);
+            self.tablets.insert(tablet_id, state);
+        }
+        Ok(results)
+    }
+
+    /// Applies enrollments and removals with one manifest publication for all of them. Returns
+    /// one result per change, in order: for an enrollment whether the local copy was kept, for a
+    /// removal whether a copy existed. A change that fails its checks is left out; a failed
+    /// publication fails the call and poisons the pool.
+    pub fn apply_catalog_changes(
+        &mut self,
+        changes: Vec<CatalogChange>,
+    ) -> Result<Vec<Result<bool>>> {
+        self.check_exclusive_storage()?;
+        let mut staged_tablets = self.tablets.clone();
+        let mut tracker = self.wal_tracker.clone();
+        let mut next_part_id = self.next_part_id;
+        let mut new_parts = Vec::new();
+        let mut obsolete = Vec::new();
+        let mut changed = Vec::new();
+        let mut results = Vec::with_capacity(changes.len());
+        for change in changes {
+            let result = match change {
+                CatalogChange::Enroll { rejoin, fresh } => {
+                    let tablet_id = fresh.tablet_id;
+                    let kept = match (&rejoin, staged_tablets.get(&tablet_id)) {
+                        (Some(rejoin), Some(old)) => self.stage_rejoin(
+                            old,
+                            tablet_id,
+                            rejoin,
+                            &mut next_part_id,
+                            &mut new_parts,
+                        ),
+                        _ => Ok(None),
+                    };
+                    if matches!(kept, Err(ContractError::StorageIo(_))) {
+                        self.set_poisoned();
+                    }
+                    kept.and_then(|kept| {
+                        let (state, was_kept) = match kept {
+                            Some(state) => (state, true),
+                            None => (self.new_registered_state(*fresh)?, false),
+                        };
+                        if !was_kept {
+                            if let Some(old) = staged_tablets.get(&tablet_id) {
+                                obsolete.extend(
+                                    old.l0_parts
+                                        .keys()
+                                        .map(|&id| self.root.join(l0_part_filename(id))),
+                                );
+                                obsolete.extend(
+                                    old.l1_parts
+                                        .keys()
+                                        .map(|&id| self.root.join(l1_part_filename(id))),
+                                );
+                            }
+                            tracker.unregister_tablet(tablet_id);
+                        }
+                        tracker.upsert_tablet_cut(tablet_id, state.fence.checkpoint_cut_seq)?;
+                        staged_tablets.insert(tablet_id, state);
+                        changed.push(tablet_id);
+                        Ok(was_kept)
+                    })
+                }
+                CatalogChange::Remove(tablet_id) => {
+                    let removed = staged_tablets.remove(&tablet_id);
+                    if let Some(old) = &removed {
+                        obsolete.extend(
+                            old.l0_parts
+                                .keys()
+                                .map(|&id| self.root.join(l0_part_filename(id))),
+                        );
+                        obsolete.extend(
+                            old.l1_parts
+                                .keys()
+                                .map(|&id| self.root.join(l1_part_filename(id))),
+                        );
+                        tracker.unregister_tablet(tablet_id);
+                        changed.push(tablet_id);
+                    }
+                    Ok(removed.is_some())
+                }
+            };
+            results.push(result);
+        }
+        if !changed.is_empty() {
+            self.publish_manifest_with_files(
+                staged_tablets,
+                Some(tracker),
+                next_part_id,
+                &new_parts,
+                &obsolete,
+                &changed,
+            )?;
+        }
+        Ok(results)
+    }
+}
+
+/// What a primary hands a joining secondary: the enrollment cut, the lineage that verifies the
+/// secondary's own entries, and the allocator and retry state the model's `ENROLL` assigns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Enrollment {
+    pub cut: TabletSeq,
+    pub lineage: LineageHistory,
+    pub max_local_by_slot: BTreeMap<SlotId, u64>,
+    pub retry_ledger: Vec<ExportedRetryLedgerEntry>,
+}
+
+const ENROLLMENT_MAGIC: &[u8; 8] = b"HWENRL01";
+const SLICE_MAGIC: &[u8; 8] = b"HWSLCE01";
+
+fn corrupt(what: &'static str) -> ContractError {
+    ContractError::CorruptFormat(what)
+}
+
+fn read_u64(r: &mut Reader<'_>, what: &'static str) -> Result<u64> {
+    r.uvarint().map_err(|_| corrupt(what))
+}
+
+fn read_count(r: &mut Reader<'_>, what: &'static str) -> Result<usize> {
+    let count = usize::try_from(read_u64(r, what)?).map_err(|_| corrupt(what))?;
+    if count > r.remaining() {
+        return Err(corrupt(what));
+    }
+    Ok(count)
+}
+
+fn read_i64(r: &mut Reader<'_>, what: &'static str) -> Result<i64> {
+    r.varint().map_err(|_| corrupt(what))
+}
+
+fn encode_slots(out: &mut Vec<u8>, slots: &BTreeMap<SlotId, u64>) {
+    put_uvarint(out, slots.len() as u64);
+    for (slot, local) in slots {
+        put_uvarint(out, u64::from(slot.0));
+        put_uvarint(out, *local);
+    }
+}
+
+fn decode_slots(r: &mut Reader<'_>) -> Result<BTreeMap<SlotId, u64>> {
+    let mut slots = BTreeMap::new();
+    for _ in 0..read_count(r, "slot count")? {
+        let slot = u16::try_from(read_u64(r, "slot")?).map_err(|_| corrupt("slot"))?;
+        slots.insert(SlotId(slot), read_u64(r, "slot local id")?);
+    }
+    Ok(slots)
+}
+
+impl Enrollment {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = ENROLLMENT_MAGIC.to_vec();
+        put_uvarint(&mut out, self.cut.0);
+        put_uvarint(&mut out, self.lineage.base_seq().0);
+        put_uvarint(&mut out, self.lineage.spans().len() as u64);
+        for span in self.lineage.spans() {
+            put_uvarint(&mut out, span.epoch.0);
+            put_uvarint(&mut out, span.start_seq.0);
+            put_uvarint(&mut out, span.end_seq.0);
+        }
+        encode_slots(&mut out, &self.max_local_by_slot);
+        crate::wal::encode_portable_entries(&mut out, &self.retry_ledger);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let body = bytes
+            .strip_prefix(ENROLLMENT_MAGIC)
+            .ok_or(corrupt("enrollment magic"))?;
+        let mut r = Reader::new(body);
+        let cut = TabletSeq(read_u64(&mut r, "enrollment cut")?);
+        let base = TabletSeq(read_u64(&mut r, "lineage base")?);
+        let mut spans = Vec::new();
+        for _ in 0..read_count(&mut r, "lineage span count")? {
+            spans.push(EpochSeqSpan::new(
+                Epoch(read_u64(&mut r, "lineage epoch")?),
+                TabletSeq(read_u64(&mut r, "lineage start")?),
+                TabletSeq(read_u64(&mut r, "lineage end")?),
+            )?);
+        }
+        let lineage = LineageHistory::from_spans(base, spans)?;
+        let max_local_by_slot = decode_slots(&mut r)?;
+        let retry_ledger = crate::wal::decode_portable_entries(&mut r)?;
+        if r.remaining() != 0 {
+            return Err(corrupt("trailing enrollment bytes"));
+        }
+        Ok(Self {
+            cut,
+            lineage,
+            max_local_by_slot,
+            retry_ledger,
+        })
+    }
+}
+
+impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
+    /// Answers a joining secondary. Only the primary that installed `epoch` answers, after
+    /// which nothing commits at `epoch` until that secondary is durable, so the cut is stable.
+    pub fn export_enrollment(&self, tablet_id: TabletId, epoch: Epoch) -> Result<Enrollment> {
+        self.check_not_poisoned()?;
+        let state = self
+            .tablets
+            .get(&tablet_id)
+            .ok_or(ContractError::UnknownTablet(tablet_id))?;
+        let fence = &state.fence;
+        if fence.role != TabletRole::Primary
+            || fence.installed_epoch != epoch
+            || fence.fenced_epoch != epoch
+        {
+            return Err(ContractError::RoleMismatch {
+                tablet_id,
+                expected: "Primary at the requested epoch",
+                actual: fence.role.as_str(),
+            });
+        }
+        let now = self.clock.now_millis();
+        Ok(Enrollment {
+            cut: fence.committed_seq,
+            lineage: fence.lineage.clone(),
+            max_local_by_slot: fence.max_local_by_slot.clone(),
+            retry_ledger: state
+                .retry_ledger
+                .export_portable_entries(now)
+                .into_iter()
+                .filter(|e| e.receipt.tablet_seq <= fence.committed_seq)
+                .collect(),
+        })
+    }
+
+    /// The earliest and latest timestamps this replica has committed, if any.
+    pub fn tablet_time_bounds(&self, tablet_id: TabletId) -> Result<Option<TimeRange>> {
+        let state = self
+            .tablets
+            .get(&tablet_id)
+            .ok_or(ContractError::UnknownTablet(tablet_id))?;
+        let mut bounds = state.coverage.covered_time_bounds();
+        let mut widen = |tr: TimeRange| {
+            bounds = Some(bounds.map_or(tr, |b: TimeRange| TimeRange {
+                min_ts: b.min_ts.min(tr.min_ts),
+                max_ts: b.max_ts.max(tr.max_ts),
+            }));
+        };
+        for meta in state.l1_parts.values() {
+            widen(meta.time_window);
+        }
+        for meta in state.l0_parts.values() {
+            for sec in &meta.sections {
+                widen(sec.section_time_range);
+            }
+        }
+        for (_, row) in state.staging_samples.iter() {
+            widen(TimeRange {
+                min_ts: row.timestamp_ms,
+                max_ts: row.timestamp_ms,
+            });
+        }
+        Ok(bounds)
+    }
+}
+
+fn encode_selector(out: &mut Vec<u8>, s: &LogicalSliceSelector) {
+    put_uvarint(out, u64::from(s.scope_group.0));
+    put_uvarint(out, s.tablet_id.0);
+    put_uvarint(out, u64::from(s.slot_range.start));
+    put_uvarint(out, u64::from(s.slot_range.end_inclusive));
+    match s.scope_filter {
+        Some(scope) => {
+            out.push(1);
+            put_uvarint(out, u64::from(scope.0));
+        }
+        None => out.push(0),
+    }
+    put_uvarint(out, s.seq_range.start.0);
+    put_uvarint(out, s.seq_range.end_inclusive.0);
+    put_varint(out, s.time_range.min_ts);
+    put_varint(out, s.time_range.max_ts);
+}
+
+fn decode_selector(r: &mut Reader<'_>) -> Result<LogicalSliceSelector> {
+    let group = u32::try_from(read_u64(r, "slice group")?).map_err(|_| corrupt("slice group"))?;
+    let tablet = TabletId(read_u64(r, "slice tablet")?);
+    let start = u16::try_from(read_u64(r, "slot start")?).map_err(|_| corrupt("slot start"))?;
+    let end = u16::try_from(read_u64(r, "slot end")?).map_err(|_| corrupt("slot end"))?;
+    let scope_filter = match r.u8().map_err(|_| corrupt("scope filter"))? {
+        0 => None,
+        1 => Some(ScopeId(
+            u32::try_from(read_u64(r, "scope filter")?).map_err(|_| corrupt("scope filter"))?,
+        )),
+        _ => return Err(corrupt("scope filter tag")),
+    };
+    let seq_range = SeqRange::new(
+        TabletSeq(read_u64(r, "slice seq start")?),
+        TabletSeq(read_u64(r, "slice seq end")?),
+    )?;
+    let time_range = TimeRange::inclusive(
+        read_i64(r, "slice time start")?,
+        read_i64(r, "slice time end")?,
+    )?;
+    Ok(LogicalSliceSelector {
+        scope_group: ScopeGroupId(group),
+        tablet_id: tablet,
+        slot_range: SlotRange::new(start, end)?,
+        scope_filter,
+        seq_range,
+        time_range,
+    })
+}
+
+/// Encodes a logical slice for transfer. The receiver verifies the header digest on install.
+pub fn encode_logical_slice(header: &LogicalSliceHeader, chunks: &[LogicalSliceChunk]) -> Vec<u8> {
+    let rows: usize = chunks.iter().map(|c| c.samples.len()).sum();
+    let mut out = Vec::with_capacity(64 + rows * 24);
+    out.extend_from_slice(SLICE_MAGIC);
+    encode_selector(&mut out, &header.selector);
+    put_uvarint(&mut out, header.source_epoch.0);
+    encode_slots(&mut out, &header.max_local_by_slot);
+    crate::wal::encode_portable_entries(&mut out, &header.retry_ledger_entries);
+    out.extend_from_slice(&header.content_sha256);
+    put_uvarint(&mut out, chunks.len() as u64);
+    for chunk in chunks {
+        put_uvarint(&mut out, u64::from(chunk.scope_id.0));
+        put_uvarint(&mut out, chunk.series_defs.len() as u64);
+        for def in &chunk.series_defs {
+            def.encode(&mut out);
+        }
+        put_uvarint(&mut out, chunk.samples.len() as u64);
+        for sample in &chunk.samples {
+            encode_timed_sample(&mut out, sample);
+        }
+    }
+    out
+}
+
+pub fn decode_logical_slice(bytes: &[u8]) -> Result<(LogicalSliceHeader, Vec<LogicalSliceChunk>)> {
+    let body = bytes
+        .strip_prefix(SLICE_MAGIC)
+        .ok_or(corrupt("slice magic"))?;
+    let mut r = Reader::new(body);
+    let selector = decode_selector(&mut r)?;
+    let source_epoch = Epoch(read_u64(&mut r, "slice epoch")?);
+    let max_local_by_slot = decode_slots(&mut r)?;
+    let retry_ledger_entries = crate::wal::decode_portable_entries(&mut r)?;
+    let content_sha256: [u8; 32] = r
+        .bytes(32)
+        .map_err(|_| corrupt("slice digest"))?
+        .try_into()
+        .map_err(|_| corrupt("slice digest"))?;
+    let mut chunks = Vec::new();
+    for _ in 0..read_count(&mut r, "slice chunk count")? {
+        let scope_id = ScopeId(
+            u32::try_from(read_u64(&mut r, "chunk scope")?).map_err(|_| corrupt("chunk scope"))?,
+        );
+        let mut series_defs = Vec::new();
+        for _ in 0..read_count(&mut r, "chunk definition count")? {
+            series_defs.push(SeriesDef::decode(&mut r)?);
+        }
+        let count = read_count(&mut r, "chunk sample count")?;
+        let mut samples = Vec::with_capacity(count.min(1 << 16));
+        for _ in 0..count {
+            samples.push(decode_timed_sample(&mut r)?);
+        }
+        chunks.push(LogicalSliceChunk {
+            scope_id,
+            series_defs,
+            samples,
+        });
+    }
+    if r.remaining() != 0 {
+        return Err(corrupt("trailing slice bytes"));
+    }
+    let header = LogicalSliceHeader {
+        selector,
+        source_epoch,
+        max_local_by_slot,
+        retry_ledger_entries,
+        chunk_count: chunks.len() as u32,
+        content_sha256,
+    };
+    Ok((header, chunks))
+}

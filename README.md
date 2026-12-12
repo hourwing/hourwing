@@ -48,7 +48,7 @@ Hourwing combines an embedded OpenRaft control plane, PacificA RF=2 tablet repli
 
 - **Write ACK contract**: `HTTP 204` is returned only after dual-replica WAL `fdatasync`. If a tablet lacks a second durable replica, writes touching that tablet fail closed (`HTTP 503`) rather than silently downgrading to RF=1.
 - **What is verified today**: Bounded TLA+/TLC model checking ([`specs/tla/README.md`](specs/tla/README.md)), a 23,000-seed deterministic fault simulation matrix (`M1-G6`), single-host 3-process benchmarks against VictoriaMetrics `v1.158.0-cluster`, and 30-minute soak + `SIGKILL`/`SIGTERM` original-disk restart recovery.
-- **What is next**: Formal three-host (independent physical machines/disks), 10-million-series `M1-G7` failure and scale validation ([`ROADMAP.md`](ROADMAP.md)).
+- **What is next**: The rest of the availability work that one host can verify: crashes of the control-plane leader's node within the failover bound, primaries moving back after restarts, and rolling upgrades. Leader changes no longer pause writes, and interim WAL replicas keep writes on two disks while a node is away. Then scale-out: control-plane voters decoupled from storage membership and time-partitioned placement, so storage nodes can be added under load. The `v1.0` release gates are the formal three-host, 10-million-series `M1-G7` and the `M1-G8` scale-out test from three to six hosts under write load ([`ROADMAP.md`](ROADMAP.md)).
 
 ### Measured Highlights (Single-Host Linux Reference)
 
@@ -78,7 +78,7 @@ Hourwing `v8` and VictoriaMetrics `v1.158.0-cluster` ran on the same fixed Linux
 - **Manifest-Atomic Retention TTL**: Configure `--retention-period 30d` or `retention_period` in `cluster.json` (mutable across restarts) to atomically expire and unlink old L0/L1 parts without write amplification.
 - **Single Binary, Optional Compute/Storage Separation (`--role`)**: Start simple with `--role all` (default), or split stateless compute/query gateways (`--role gateway`, zero disk, zero Raft voter) from dedicated storage nodes (`--role storage`) using the exact same executable.
 - **Built-In Self-Monitoring & Operator CLI**: Enable `--self-monitoring` (or `"self_monitoring": true`) to store telemetry in Hourwing's isolated `hourwing-internal` scope with zero external dependencies, inspect live Raft/tablet topology via `GET /api/v1/status/cluster` or `hourwing status`, and scrape `/metrics` from an independent external Prometheus.
-- **Production Operations Built In**: `/-/healthy`, `/-/ready`, `/health`, Prometheus `/metrics`, graceful `SIGTERM` HTTP drain, and zero external runtime dependencies.
+- **Production Operations Built In**: `/-/healthy`, `/-/ready`, `/health`, Prometheus `/metrics`, graceful `SIGTERM` HTTP drain that hands Raft leadership to another voter, and zero external runtime dependencies.
 
 ---
 

@@ -13,7 +13,7 @@ use crate::selector::parse_selector;
 use crate::selector::{parse_discovery_selector, Op, RequestError, SeriesMatcher};
 use crate::types::{
     ControlPlaneError, ControlPlaneService, HeartbeatLeaseGrant, InitialTabletSpec, NodeRole,
-    SelfMonitoringConfig, SELF_MONITORING_ROUTE_KEY,
+    ReplicaWatermark, SelfMonitoringConfig, SELF_MONITORING_ROUTE_KEY,
 };
 use hourwing_faultfs::RealFs;
 use hourwing_promql::aggregate::{format_float, format_float_with_exponent};
@@ -56,7 +56,7 @@ use hourwing_tablet_contract::{
 };
 use hourwing_tablet_store::{
     PersistentTabletPool, PreparedCommitAdvance, PreparedReplicateBatch, PreparedWriteBatch,
-    TabletFenceSnapshot, TabletFenceSnapshotEntry, TabletPoolConfig,
+    TabletFenceSnapshot, TabletPoolConfig,
 };
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
@@ -87,6 +87,8 @@ const PROMQL_MAX_MATCHERS: usize = 64;
 const PROMQL_MAX_LABEL_BYTES: usize = 16 << 20;
 const PROMQL_MAX_RESPONSE_BYTES: usize = 16 << 20;
 const PROMQL_PUSHDOWN_BUDGET_BYTES: usize = 64 << 20;
+/// A write renews the primary leases it needs inline when one ends sooner than this.
+const LEASE_RENEW_MARGIN_NS: u64 = 1_000_000_000;
 const REGEX_DFA_BYTES: usize = 256 << 10;
 
 const MAX_LABELS: usize = 512;
@@ -683,7 +685,7 @@ impl ControlPlaneService for LocalControlPlane {
         node_id: NodeId,
         sent_mono: MonoInstant,
         _received_mono: MonoInstant,
-        committed_watermarks: &[(ScopeGroupId, TabletId, u64)],
+        committed_watermarks: &[ReplicaWatermark],
     ) -> Result<HeartbeatLeaseGrant, ControlPlaneError> {
         let mut st = self.state.write();
         let granted_ns = st.lease_config.effective_local_lease_ns();
@@ -699,8 +701,8 @@ impl ControlPlaneService for LocalControlPlane {
                 Some(MonoInstant(sent_mono.as_nanos().saturating_add(granted_ns)));
         }
 
-        for &(group_id, tid, seq_raw) in committed_watermarks {
-            let seq = TabletSeq(seq_raw);
+        for wm in committed_watermarks {
+            let (group_id, tid, seq) = (wm.group, wm.tablet, TabletSeq(wm.committed));
             if let Some(group_map) = st.groups.get_mut(&group_id) {
                 if let Some(t_entry) = group_map.get_mut(&tid) {
                     if t_entry.primary.node_id == node_id && seq > t_entry.primary.committed_seq {
@@ -944,6 +946,12 @@ struct StorageNode {
     leases: RwLock<BTreeMap<TabletId, MonotonicReadLease>>,
     renewal: Mutex<()>,
     commit_notify: CommitNotify,
+    /// Held shared by every WAL group from prepare to publish, and exclusively by role and
+    /// catalog changes, which need the WAL quiet. A waiting exclusive holder stops new groups
+    /// from starting, so it gets in once the groups in flight finish.
+    wal_gate: RwLock<()>,
+    /// Role and catalog changes waiting for the pool; online maintenance yields to them.
+    exclusive_waiting: AtomicU64,
 }
 
 // A node-level heartbeat alone does not authorize every tablet installed on that node.
@@ -992,24 +1000,6 @@ fn active_primary<'a>(
     )
 }
 
-fn active_primary_snapshot<'a>(
-    snapshot: &'a RoutingTableSnapshot,
-    group: ScopeGroupId,
-    node_id: NodeId,
-    fence: &TabletFenceSnapshotEntry,
-) -> Option<&'a TabletRouteEntry> {
-    active_primary_fields(
-        snapshot,
-        group,
-        node_id,
-        fence.tablet_id,
-        fence.slot_range,
-        fence.role,
-        fence.installed_epoch,
-        fence.fenced_epoch,
-    )
-}
-
 impl StorageNode {
     fn check_primary_ticket<'a>(
         &self,
@@ -1041,7 +1031,7 @@ impl StorageNode {
         control_plane: &dyn ControlPlaneService,
         node_id: NodeId,
         clock: &dyn Clock,
-        watermarks: &[(ScopeGroupId, TabletId, u64)],
+        watermarks: &[ReplicaWatermark],
         tablets: impl Iterator<Item = (ScopeGroupId, TabletId)>,
     ) -> Result<Arc<RoutingTableSnapshot>, ClusterHttpError> {
         // Order grant requests and their installation, even at identical clock readings.
@@ -1056,45 +1046,51 @@ impl StorageNode {
                 "primary lease renewal denied",
             ));
         }
-        let snapshot = control_plane
-            .routing_snapshot(clock.now())
-            .map_err(|_| ClusterHttpError::unavailable("primary lease routing unavailable"))?;
-        let mut leases = self.leases.write();
-        for (group, tid) in tablets {
-            let fence = self
-                .fences
-                .get(tid)
-                .ok_or_else(|| ClusterHttpError::unavailable("tablet fence unavailable"))?;
-            let authorized = grant
-                .granted_tablets
-                .contains(&(group, tid, fence.installed_epoch));
-            if !authorized || active_primary_snapshot(&snapshot, group, node_id, &fence).is_none() {
-                if let Some(lease) = leases.get_mut(&tid) {
-                    lease.clear_grant();
+        {
+            let mut leases = self.leases.write();
+            for (group, tid) in tablets {
+                let fence = self
+                    .fences
+                    .get(tid)
+                    .ok_or_else(|| ClusterHttpError::unavailable("tablet fence unavailable"))?;
+                // The grant names this node as primary of the epoch, so only the local fence
+                // needs to agree.
+                let authorized = fence.scope_group == group
+                    && fence.role == TabletRole::Primary
+                    && fence.fenced_epoch == fence.installed_epoch
+                    && grant
+                        .granted_tablets
+                        .contains(&(group, tid, fence.installed_epoch));
+                if !authorized {
+                    if let Some(lease) = leases.get_mut(&tid) {
+                        lease.clear_grant();
+                    }
+                    continue;
                 }
-                continue;
-            }
-            let lease = match leases.entry(tid) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
-                    MonotonicReadLease::new(
-                        tid,
+                let lease = match leases.entry(tid) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
+                        MonotonicReadLease::new(
+                            tid,
+                            fence.installed_epoch,
+                            LeaseTimingConfig::default(),
+                        )
+                        .map_err(|_| ClusterHttpError::unavailable("invalid primary lease"))?,
+                    ),
+                };
+                lease
+                    .install_heartbeat_grant(
                         fence.installed_epoch,
-                        LeaseTimingConfig::default(),
+                        sent,
+                        grant.granted_local_lease_ns,
+                        clock,
                     )
-                    .map_err(|_| ClusterHttpError::unavailable("invalid primary lease"))?,
-                ),
-            };
-            lease
-                .install_heartbeat_grant(
-                    fence.installed_epoch,
-                    sent,
-                    grant.granted_local_lease_ns,
-                    clock,
-                )
-                .map_err(|_| ClusterHttpError::unavailable("primary lease renewal failed"))?;
+                    .map_err(|_| ClusterHttpError::unavailable("primary lease renewal failed"))?;
+            }
         }
-        Ok(snapshot)
+        control_plane
+            .routing_snapshot(clock.now())
+            .map_err(|_| ClusterHttpError::unavailable("primary lease routing unavailable"))
     }
 }
 
@@ -1371,6 +1367,8 @@ impl ClusterRuntime {
                         leases: RwLock::new(BTreeMap::new()),
                         renewal: Mutex::new(()),
                         commit_notify: CommitNotify::new(),
+                        wal_gate: RwLock::new(()),
+                        exclusive_waiting: AtomicU64::new(0),
                     });
                     Ok((node_id, node, states))
                 }));
@@ -1393,14 +1391,19 @@ impl ClusterRuntime {
                 if let Some(lcp) = &local_cp {
                     lcp.sync_replica_state(group_id, tid, node_id, epoch, committed_seq, cov);
                 }
-                watermarks.push((group_id, tid, committed_seq.0));
+                watermarks.push(ReplicaWatermark {
+                    group: group_id,
+                    tablet: tid,
+                    committed: committed_seq.0,
+                    epoch,
+                });
             }
             let _ = node.renew_primary_leases(
                 control_plane.as_ref(),
                 node_id,
                 clock.as_ref(),
                 &watermarks,
-                watermarks.iter().map(|&(group, tid, _)| (group, tid)),
+                watermarks.iter().map(|wm| (wm.group, wm.tablet)),
             );
             nodes.insert(node_id, node);
         }
@@ -2279,6 +2282,15 @@ impl ClusterRuntime {
             .map_err(|e| ClusterHttpError::unavailable(e.to_string()))
     }
 
+    /// A refused write or read may come from a placement this node has not seen yet, so the
+    /// next request consults the control-plane leader.
+    fn after_storage_failure(&self, err: ClusterHttpError) -> ClusterHttpError {
+        if err.status_code == 503 {
+            self.control_plane.invalidate_routing_cache();
+        }
+        err
+    }
+
     fn renew_node_leases(
         &self,
         node_id: NodeId,
@@ -2287,14 +2299,52 @@ impl ClusterRuntime {
         // Carry the locally committed watermarks: a freshly elected control-plane leader starts
         // with none, and without them it would plan strong reads at seq 0.
         // Read directly from the leaf atomic fence snapshot without acquiring `node.pool`.
-        let watermarks = node.fences.watermarks();
+        let watermarks: Vec<_> = node
+            .fences
+            .installed_watermarks()
+            .into_iter()
+            .map(|(group, tablet, committed, epoch)| ReplicaWatermark {
+                group,
+                tablet,
+                committed,
+                epoch,
+            })
+            .collect();
         node.renew_primary_leases(
             self.control_plane.as_ref(),
             node_id,
             self.clock.as_ref(),
             &watermarks,
-            watermarks.iter().map(|&(group, tid, _)| (group, tid)),
+            watermarks.iter().map(|wm| (wm.group, wm.tablet)),
         )
+    }
+
+    /// The heartbeat renews primary leases every second, so a write never waits for the control
+    /// plane while its leases last, for example through a leader election. This renews inline
+    /// only when a lease the write needs is missing or ends within [`LEASE_RENEW_MARGIN_NS`].
+    fn ensure_node_leases(
+        &self,
+        node_id: NodeId,
+        node: &StorageNode,
+        tablets: impl IntoIterator<Item = TabletId>,
+    ) -> Result<Arc<RoutingTableSnapshot>, ClusterHttpError> {
+        let horizon = self.clock.now().saturating_add_ns(LEASE_RENEW_MARGIN_NS);
+        let covered = {
+            let leases = node.leases.read();
+            tablets.into_iter().all(|tid| {
+                leases
+                    .get(&tid)
+                    .and_then(MonotonicReadLease::expires_at)
+                    .is_some_and(|end| end > horizon)
+            })
+        };
+        if !covered {
+            if let Ok(snapshot) = self.renew_node_leases(node_id, node) {
+                return Ok(snapshot);
+            }
+        }
+        // A lease that still covers the write lets it proceed; the ticket checks decide.
+        self.refresh_snapshot()
     }
 
     fn authorize_write_with_policy(
@@ -2390,10 +2440,23 @@ impl ClusterRuntime {
             }
         }
 
-        let snap = self.refresh_snapshot()?;
+        let mut snap = self.refresh_snapshot()?;
         let auth_policy = &self.config.auth_policy;
         let req = QueryScopeRequest::SingleRoute(extracted.route_key.clone());
-        match auth_policy.authorize_read(&req, bearer.as_deref(), &snap) {
+        let mut authorized = auth_policy.authorize_read(&req, bearer.as_deref(), &snap);
+        if matches!(
+            authorized,
+            Err(hourwing_router::RouterError::UnknownRouteKey { .. })
+        ) {
+            // A cached snapshot may predate the route key. Only the current catalog can tell
+            // that it does not exist, which makes an empty answer complete.
+            snap = self
+                .control_plane
+                .current_routing_snapshot(self.clock.now())
+                .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+            authorized = auth_policy.authorize_read(&req, bearer.as_deref(), &snap);
+        }
+        match authorized {
             Ok(auth) => Ok((auth, snap)),
             Err(hourwing_router::RouterError::UnknownRouteKey { .. }) => {
                 // Authorized caller querying a valid user RouteKey before any writes: return empty scope set.
@@ -2497,7 +2560,10 @@ impl ClusterRuntime {
         if let Some(product) = &self.product {
             if by_primary.len() <= 1 {
                 for (primary, subs) in by_primary {
-                    final_tickets.extend(self.product_write(primary, subs)?);
+                    final_tickets.extend(
+                        self.product_write(primary, subs)
+                            .map_err(|err| self.after_storage_failure(err))?,
+                    );
                 }
             } else {
                 let local_id = NodeId(product.rpc.id);
@@ -2541,7 +2607,7 @@ impl ClusterRuntime {
                     }
                 }
                 if let Some(err) = first_err {
-                    return Err(err);
+                    return Err(self.after_storage_failure(err));
                 }
             }
         } else {
@@ -2579,7 +2645,7 @@ impl ClusterRuntime {
             .get(&nid)
             .ok_or_else(|| ClusterHttpError::unavailable("primary node missing"))?;
         let snapshot = if self.product.is_some() {
-            self.renew_node_leases(nid, node)?
+            self.ensure_node_leases(nid, node, subs.iter().map(|s| s.tablet_id))?
         } else {
             node.renew_primary_leases(
                 self.control_plane.as_ref(),
@@ -2655,6 +2721,7 @@ impl ClusterRuntime {
                     )
                 });
 
+        let _wal = primary_node.wal_gate.read();
         let prepared_write = {
             let mut pool = primary_node.pool.write();
             let mut cardinality_guard =
@@ -2972,10 +3039,8 @@ impl ClusterRuntime {
 
         // Stage 3: Both Primary and Secondary WALs are durable on disk! Advance committed_seq on both
         // and publish updated watermarks & coverage to the control plane.
-        let mut primary_watermarks: BTreeMap<NodeId, Vec<(ScopeGroupId, TabletId, u64)>> =
-            BTreeMap::new();
-        let mut secondary_watermarks: BTreeMap<NodeId, Vec<(ScopeGroupId, TabletId, u64)>> =
-            BTreeMap::new();
+        let mut primary_watermarks: BTreeMap<NodeId, Vec<ReplicaWatermark>> = BTreeMap::new();
+        let mut secondary_watermarks: BTreeMap<NodeId, Vec<ReplicaWatermark>> = BTreeMap::new();
 
         for item in &primary_durable {
             if let Some(pri_node) = self.nodes.get(&item.primary_node) {
@@ -3004,7 +3069,12 @@ impl ClusterRuntime {
                 primary_watermarks
                     .entry(item.primary_node)
                     .or_default()
-                    .push((item.scope_group, item.tablet_id, vis.0));
+                    .push(ReplicaWatermark {
+                        group: item.scope_group,
+                        tablet: item.tablet_id,
+                        committed: vis.0,
+                        epoch: item.epoch,
+                    });
             }
 
             if let Some(sec_nid) = item.secondary_node {
@@ -3030,11 +3100,15 @@ impl ClusterRuntime {
                             cov,
                         );
                     }
-                    secondary_watermarks.entry(sec_nid).or_default().push((
-                        item.scope_group,
-                        item.tablet_id,
-                        vis.0,
-                    ));
+                    secondary_watermarks
+                        .entry(sec_nid)
+                        .or_default()
+                        .push(ReplicaWatermark {
+                            group: item.scope_group,
+                            tablet: item.tablet_id,
+                            committed: vis.0,
+                            epoch: item.epoch,
+                        });
                 }
             }
         }
@@ -3098,7 +3172,9 @@ impl ClusterRuntime {
             });
         }
         if self.product.is_some() {
-            return self.pin_product_read_views(auth, snapshot, min_ts, max_ts, selection);
+            return self
+                .pin_product_read_views(auth, snapshot, min_ts, max_ts, selection)
+                .map_err(|err| self.after_storage_failure(err));
         }
         let viewer = auth.viewer_privilege();
         let fanout = hourwing_router::plan_query_fanout(
@@ -3275,7 +3351,9 @@ impl ClusterRuntime {
             return Ok(());
         }
         if self.product.is_some() {
-            return self.verify_product_tickets(tickets);
+            return self
+                .verify_product_tickets(tickets)
+                .map_err(|err| self.after_storage_failure(err));
         }
         // A control-plane revoke can occur while the engine evaluates a pinned read.
         // Fetch one directory for this group of tickets, then look up each tablet by slot.

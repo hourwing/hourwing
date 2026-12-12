@@ -1012,6 +1012,20 @@ pub(crate) async fn client_listener_addrs(
 /// Binds `listen`, prints `hourwing: listening on <local_addr>` on stderr, serves HTTP/1.1 keep-alive
 /// requests across the distributed `ClusterRuntime`, and exits cleanly on `SIGTERM` or `SIGINT`.
 pub async fn serve_cluster_http(runtime: Arc<ClusterRuntime>, listen: &str) -> Result<(), String> {
+    serve_cluster_http_with_handoff(runtime, listen, || async {}).await
+}
+
+/// Like [`serve_cluster_http`], and runs `handoff` while in-flight requests drain after a stop
+/// signal.
+pub(crate) async fn serve_cluster_http_with_handoff<F, Fut>(
+    runtime: Arc<ClusterRuntime>,
+    listen: &str,
+    handoff: F,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     let addrs = client_listener_addrs(&runtime, listen).await?;
     let listener = TcpListener::bind(&addrs[..])
         .await
@@ -1112,10 +1126,13 @@ pub async fn serve_cluster_http(runtime: Arc<ClusterRuntime>, listen: &str) -> R
     app.write_inflight.close();
     app.write_credits.close();
     let _ = shutdown_tx.send(true);
-    let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
-        while conns.join_next().await.is_some() {}
-    })
-    .await;
+    let drain = async {
+        let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
+            while conns.join_next().await.is_some() {}
+        })
+        .await;
+    };
+    tokio::join!(drain, handoff());
     conns.abort_all();
     let _ = first_param(&[], "");
     Ok(())

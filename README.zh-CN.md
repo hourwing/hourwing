@@ -48,7 +48,7 @@ Hourwing 在单个 Rust 可执行文件中集成 OpenRaft 控制面、PacificA R
 
 - **写入确认契约**：仅在主备双副本完成 WAL `fdatasync` 后返回 `HTTP 204`。当某个 Tablet 缺少第二个可持久化副本时，触及该 Tablet 的写入将 fail-closed 拒绝（`HTTP 503`），绝不静默降级为单副本。
 - **当前已验证范围**：有界 TLA+/TLC 形式化检验（[`specs/tla/README.md`](specs/tla/README.md)）、23,000 种子确定性故障仿真矩阵（`M1-G6`）、同机三进程对照 VictoriaMetrics `v1.158.0-cluster` 基准，以及 30 分钟长测与 `SIGKILL`/`SIGTERM` 原盘重启恢复。
-- **下一阶段验证**：三台独立物理主机与独立磁盘上的千万序列 `M1-G7` 故障与规模正式对照（[`ROADMAP.md`](ROADMAP.md)）。
+- **下一阶段**：继续做单机就能验证的可用性：控制面 leader 所在节点崩溃时把写入中断压进故障切换上限、重启后把主副本迁回、滚动升级。换 leader 已不再中断写入，节点离开期间临时 WAL 副本让写入继续落两块盘。随后做扩容：控制面投票成员与存储成员解耦、按时间切分布局，让集群在有写入时加机器。`v1.0` 的发布门槛是三台独立主机上的千万序列 `M1-G7` 正式对照，以及在写入负载下从三台扩到六台的 `M1-G8` 扩容测试（[`ROADMAP.md`](ROADMAP.md)）。
 
 ### 同机实测对照（固定 Linux 参考环境）
 
@@ -78,7 +78,7 @@ Hourwing `v8` 与 VictoriaMetrics `v1.158.0-cluster` 在同一台 Linux 主机�
 - **原子 Retention TTL**：通过 `--retention-period 30d` 或 `cluster.json` 中的 `retention_period`（支持重启热改），由后台维护协程通过原子 manifest 发布自动回收过期 L0/L1 分片，零写放大。
 - **单二进制，按需存算分离（`--role`）**：默认 `--role all` 极简部署；生产扩容时可使用同一二进制拆分为无状态计算/查询网关（`--role gateway`，零本地盘、零 Raft 投票）与专用存储节点（`--role storage`）。
 - **引擎自监控与命令行状态巡检**：开启 `--self-monitoring`（或 `"self_monitoring": true`）即可将节点与集群指标写入独立隔离的 `hourwing-internal` 租户；配合 `GET /api/v1/status/cluster`、`hourwing status` 与外部独立 Prometheus 抓取 `/metrics`，彻底解除循环依赖。
-- **开箱即用可观测性**：内置 `/-/healthy`、`/-/ready`、`/health`、Prometheus `/metrics` 与优雅 `SIGTERM` 排空，无外部运行时依赖。
+- **开箱即用可观测性**：内置 `/-/healthy`、`/-/ready`、`/health`、Prometheus `/metrics` 与优雅 `SIGTERM` 排空（退出前把 Raft leader 交给其他投票成员），无外部运行时依赖。
 
 ---
 

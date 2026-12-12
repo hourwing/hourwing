@@ -14,6 +14,7 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 - **[Engine Developer Guide (`engine/README.md`)](../engine/README.md)** — Crate map, build and test commands, local three-process cluster, and PromQL conformance replay.
 - **[Tablet Engine Contract](design-proposals/tablet-engine-contract.md)** and **[Cluster Architecture Decisions (D1–D12)](design-proposals/cluster-architecture-decisions.md)** — Storage contract, replication protocol, and architecture rationale (Chinese).
 - **[Temporal Entity Correlation & Open-Collector Design Proposal](design-proposals/entity-correlation-and-open-collectors.md)** — Post-M1 (`M3–M4`, design-only) architecture for open-source collector ingestion, temporal alias resolution, COS/Parquet cold tiering, and bounded AI-ready context queries.
+- **[Interim WAL Replicas & Streaming Backfill](design-proposals/interim-wal-replicas.md)** — M1 availability design, implemented: writes stay on two disks while a node is down, a returning node catches up without copying history, and backfill streams without freezing writes.
 - **[TLA+ Formal Specification & TLC Model Checking](../specs/tla/README.md)** — `PacificATablet.tla`, 10 core safety invariants (`Inv1`–`Inv10`), exhaustive BFS state counts, and 6 anti-vacuity mutation checks.
 - **[PromQL 3.16.0 Compatibility Report](../engine/bench/promql/compatibility.md)** — Upstream evaluation corpus methodology and reproduction instructions (`2,434/2,434`, 0 skipped).
 
@@ -24,6 +25,8 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 - **[Label Inverted Index Query Latency Report](evidence/2026-12-11-m1-label-index-query-latency.md)** — Fixed-rate dashboard PromQL mix at 1M and 3M series on a single-host 3-process cluster, before/after A/B with identical answer hashes, ingest A/B, memory and startup cost.
 - **[Peer Mutual TLS & Readiness Gate Report](evidence/2026-12-11-m1-peer-mtls-and-readiness.md)** — Certificate-bound peer RPC checks, shared-key vs TLS ingest and query A/B, and write availability around `/-/ready` after restarts.
 - **[Peer RPC Multiplexing & OpenRaft 0.10 Report](evidence/2026-12-11-m1-peer-mux-and-openraft-0.10.md)** — Peer connection counts, ingest A/B with CPU per sample, query and restart A/B, and the upgrade from 0.9 Raft state.
+- **[Leader Change Availability Report](evidence/2026-12-11-m1-leader-change-availability.md)** — Write availability while the control-plane leader or another node stops and restarts, before/after A/B, and 1M-series restart readiness.
+- **[Interim WAL Replicas Report](evidence/2026-12-12-m1-interim-wal-replicas.md)** — Planned stops, crashes and long outages against the removed whole-tablet rebuild, TLA+ results and what remains.
 - **[Product-Path Benchmark Harness](../bench/product-path/README.md)** — Repeatable scripts for 2M-series baselines, isolation probes, `soak_30m.py`, query latency and restart readiness.
 - **[Gate Definitions & Receipts (`docs/gates.json`)](gates.json)** — Machine-readable English verification ledger for all milestone gates.
 

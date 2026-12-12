@@ -100,6 +100,7 @@ Every storage node and stateless gateway loads the same `cluster.json`. Unknown 
   "retention_period": "30d",
   "self_monitoring": true,
   "self_monitoring_interval": "15s",
+  "dead_node_delay": "5m",
   "require_route_key": true,
   "auth_tokens_file": "tokens.json",
   "route_key_shared_k": {
@@ -137,6 +138,7 @@ Hourwing persists topology identity in `tablet-identity.json` on first boot to p
 | `retention_period` | No | Duration string | **Mutable** | Human-readable TTL (`ms`, `s`, `m`, `h`, `d`, `w`; e.g. `"7d"`, `"30d"`, `"15m"`). Omitting disables TTL expiration. Overridden by `--retention-period`. |
 | `self_monitoring` | No | Boolean | **Mutable** | Default `false`. When `true`, nodes periodically emit runtime & storage metrics into `hourwing-internal`. Overridden by `--self-monitoring`. |
 | `self_monitoring_interval` | No | Duration string | **Mutable** | Default `"15s"`, minimum `"500ms"`. Overridden by `--self-monitoring-interval`. |
+| `dead_node_delay` | No | Duration string | **Mutable** | Default `"5m"`. How long a storage node may stay away before the interim replicas that replaced it copy the history it held. A node that returns sooner copies only the writes it missed and takes its tablets back. Read by the control-plane leader. |
 | `require_route_key` | No | Boolean | **Mutable** | Default `false` (relaxed mode). When `true`, strict multi-tenant mode requires a valid RouteKey and Bearer token on every tenant API call (`auth_tokens_file` becomes mandatory). |
 | `auth_tokens_file` | When strict | Path string | **Mutable** | Path to Bearer token credentials JSON (resolved relative to `cluster.json`'s parent directory). Rejected if `require_route_key` is `false`. |
 | `cardinality_quotas` | No | Object (`scopes`, `tenants`) | **Mutable** | Per-RouteKey (`scopes`) and per-namespace (`tenants`) cardinality caps enforced on the storage primary. |
@@ -219,7 +221,9 @@ Exceeding any configured limit rejects the write batch with HTTP `429 Too Many R
 
 - **Synchronous RF=2 Write ACK**: Every Remote Write returns HTTP `204 No Content` only after both the tablet primary and secondary durably append and `fdatasync` their shared group-commit WAL.
 - **Under-Replicated Fail-Closed Behavior**: If a tablet lacks a second durable replica (for example, two nodes are down or a replacement replica is unreachable), writes touching that tablet fail closed (HTTP `503`) rather than silently downgrading to RF=1.
-- **Readiness (`/-/ready`)**: A storage node or gateway answers `200` only after it has seen every tablet served by a healthy primary that holds a valid lease. This covers the catalog bootstrap, the first lease heartbeats and, after a restart, the post-election lease silence window (the 3-second election timeout plus the 6-second lease, widened for 1% clock drift: about 9.2 seconds), during which writes would fail with HTTP `503`. Once it has answered `200`, a process stays ready while its storage is healthy and it can reach the control-plane catalog, so a later failover of single tablets does not withdraw every process from the load balancer. `/-/healthy` reports only local storage health.
+- **Replica Repair**: When a storage node stops sending heartbeats for 8 seconds, or announces a planned shutdown, the control-plane leader gives each tablet with a replica on it an interim replica on another live node. The interim replica holds no history but accepts new writes at once, so every acknowledgement still lands on two disks; the absent node keeps its data as a read-only donor. A node that returns within `dead_node_delay` copies only the writes it missed and takes its tablets back. After `dead_node_delay` the interim replica copies the history in bounded, resumable slices at up to 32 MiB/s per node and becomes a full replica. Reads of older data never use an interim replica; while the only full replica is unavailable they fail closed with a coverage error.
+- **Planned Shutdown**: `SIGTERM` moves the node's primaries to their secondaries (revoking its leases first, so the switch does not wait for them to expire), sets up interim replicas, hands Raft leadership to another voter and drains HTTP requests before the process exits. A crash waits for failure detection and lease expiry instead.
+- **Readiness (`/-/ready`)**: A storage node or gateway answers `200` only after it has seen every tablet served by a healthy primary that holds a valid lease. This covers the catalog bootstrap and the first lease heartbeats. A newly elected control-plane leader keeps renewing current leases during its post-election silence window, so readiness does not wait for it. Once it has answered `200`, a process stays ready while its storage is healthy and it can reach the control-plane catalog, so a later failover of single tablets does not withdraw every process from the load balancer. `/-/healthy` reports only local storage health.
 - **Physical Fault Domains**: Deploying three processes or Docker volumes on one physical machine verifies protocol logic and process-crash recovery (`SIGKILL`/`SIGTERM`), not physical disk or host failure. Production RF=2 durability requires placing nodes `1`, `2`, and `3` on three independent hosts with separate physical disks.
 
 ---

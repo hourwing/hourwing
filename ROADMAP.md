@@ -2,52 +2,83 @@
 
 Hourwing is developed in milestone phases governed by verifiable engineering gates rather than calendar estimates. Each gate has explicit pass/fail criteria and machine-readable verification records tracked in [`docs/gates.json`](docs/gates.json) and [`docs/evidence/`](docs/evidence/).
 
+## Product Promise
+
+Every phase keeps three properties:
+
+1. **Acknowledged means durable**: a write is acknowledged only after both of its replicas have run `fdatasync` on it.
+2. **Complete or explicit**: a query returns the complete answer for its window or an explicit error, never a silently partial result.
+3. **Provable**: both properties are backed by TLA+ models, deterministic simulation and reproducible public evidence.
+
+Releases follow the milestones. `v0.1` is the first tagged release of the current engine. `v0.2` closes the single-host M1 backlog below: availability, scale-out mechanics, scale and failure checks. `v1.0` requires the formal three-host `M1-G7`, the `M1-G8` scale-out gate and a published wire and on-disk compatibility policy: adding machines to a running cluster is part of `1.0`, not a later phase.
+
 ---
 
-## Current Milestone: M1 — 10M-Series Distributed Tablet Core
+## Current Milestone: M1 — Distributed Tablet Core: 10M Series and Scale-Out
 
-M1 delivers the unified single-binary distributed tablet architecture (embedded OpenRaft control plane + PacificA RF=2 dual-disk `fdatasync` replication + `RouteKey` multi-tenant isolation + Prometheus 3.16.0 PromQL compatibility).
+M1 delivers the unified single-binary distributed tablet architecture (embedded OpenRaft control plane + PacificA RF=2 dual-disk `fdatasync` replication + `RouteKey` multi-tenant isolation + Prometheus 3.16.0 PromQL compatibility) and grows it by adding storage nodes under load.
 
 | Gate | Scope | Status | Evidence |
 | --- | --- | --- | --- |
 | **M1-G0** | Architecture decisions `D1–D12` and `RouteKey` multi-tenant isolation spec | **Passed** | [`docs/gates.json`](docs/gates.json) |
 | **M1-G1** | Tablet storage engine contract (`hourwing-tablet-contract`, 0 Clippy warnings) | **Passed** | [`docs/evidence/2026-11-30-m1-g1-g2-acceptance.md`](docs/evidence/2026-11-30-m1-g1-g2-acceptance.md) |
 | **M1-G2** | TLA+ protocol specification and bounded TLC exhaustive BFS + 6 anti-vacuity mutations | **Passed** | [`specs/tla/README.md`](specs/tla/README.md) |
-| **M1-G3** | Node-level shared group-commit WAL microbenchmark (16 & 32 tablets, Linux; measured on the removed legacy engine, tool in Git history at `29416b9`) | **Passed** | [`docs/evidence/2026-12-01-m1-g3-shared-wal-bench.md`](docs/evidence/2026-12-01-m1-g3-shared-wal-bench.md) |
+| **M1-G3** | Node-level shared group-commit WAL microbenchmark (16 & 32 tablets, Linux; tool in Git history at `29416b9`) | **Passed on the removed legacy engine**; re-measure pending | [`docs/evidence/2026-12-01-m1-g3-shared-wal-bench.md`](docs/evidence/2026-12-01-m1-g3-shared-wal-bench.md) |
 | **M1-G4** | Single-tablet deterministic fault simulation (`hourwing-pacifica`, 1,000 seeds, 0 violations) | **Passed** | [`docs/evidence/2026-12-01-m1-g4-pacifica-sim-acceptance.md`](docs/evidence/2026-12-01-m1-g4-pacifica-sim-acceptance.md) |
 | **M1-G5** | Multi-tablet single-node store (`hourwing-tablet-store`: FaultFs/CrashFs + zero cross-scope reads) | **Passed** | [`docs/evidence/2026-12-01-m1-g5-tablet-store-acceptance.md`](docs/evidence/2026-12-01-m1-g5-tablet-store-acceptance.md) |
 | **M1-G6** | Three-node simulation & control plane: PromQL `2,434/2,434` (`G6-1`), 6-round adversarial review (`G6-2`), 23,000-seed / 820k-step matrix with 0 violations (`G6-3`) | **Passed** | [`docs/gates.json`](docs/gates.json) |
-| **M1-P1** | Single-node 10M-series scale & allocator probe on the removed legacy engine (`jemalloc` reduces peak RSS by 28.4–29.7%, enabled as Linux default); the product engine is not yet measured at 10M series | **Passed** | [`docs/evidence/2026-12-02-m1-p1-allocator.md`](docs/evidence/2026-12-02-m1-p1-allocator.md) |
+| **M1-P1** | Single-node 10M-series scale & allocator probe (`jemalloc` reduces peak RSS by 28.4–29.7%, enabled as Linux default) | **Measured on the removed legacy engine**; the product engine is not yet measured at 10M series | [`docs/evidence/2026-12-02-m1-p1-allocator.md`](docs/evidence/2026-12-02-m1-p1-allocator.md) |
 | **M1-G7 (Preflight)** | Fixed-host 3-process 2M-series benchmark vs VictoriaMetrics `v1.158.0-cluster`, 10× tenant isolation, and 30m soak + live Retention TTL | **Measured** | [`v8 Report`](docs/evidence/2026-12-08-m1-g7-v8-compaction-throughput-and-cvm-readiness.md) · [`v9 30m Soak`](docs/evidence/2026-12-08-m1-g7-v9-retention-ttl-and-30m-soak.md) |
-| **M1-G7 (Formal)** | **Three independent physical hosts / disks**, 10M active series scale comparison vs VictoriaMetrics Cluster, power-loss cold replay, and independent-host failover RTO/RPO | **Deferred** | Scheduled after the single-host backlog below closes |
-
----
-
-## Deployment Topology Evolution: 3-Node Starter → Elastic N-Node Cluster
-
-Hourwing follows a unified two-stage architecture rather than separate single-purpose topologies:
-
-- **Stage 1 (Current — M1 Production Hardening, N=3 Storage + Elastic Gateways)**: Minimal 3-node RF=2 strong-durability storage topology with horizontally scalable stateless query gateways (`--role=gateway`). Focuses on closing core storage, query-index, security, and observability fundamentals before expanding storage topology.
-- **Stage 2 (Post-M1 — Elastic N-Node Storage Cluster)**: Builds directly on the formally verified D5 5-step `Learner` whole-tablet migration protocol to support dynamic storage node scale-out (`node join`), graceful scale-in (`node drain`/`remove`), and automated RF=2 repair without downtime or acknowledged data loss.
+| **M1-G7 (Formal)** | **Three independent physical hosts / disks**, 10M active series scale comparison vs VictoriaMetrics Cluster, power-loss cold replay, and independent-host failover RTO/RPO | **`v1.0` release gate** | Scheduled after the single-host backlog below closes |
+| **M1-G8 (Scale-Out)** | Add three storage nodes to a loaded three-node cluster on independent hosts: no write is refused during the change, series written after the switch spread evenly over all six nodes, and ingest throughput at six nodes reaches at least 85% of linear (1.7× three nodes) | **`v1.0` release gate** | Scheduled after the P1 scale-out work below |
 
 ---
 
 ## Upcoming M1 Engineering Backlog
 
-### Core Storage, Query & Security Hardening (Pre-G7 / Production Readiness)
+### P0 — Availability: Writes Keep Flowing Through Restarts, Failures and Upgrades
 
-- [x] **Legacy Stack Removal**: Deleted the single-node `hourwing-engine` crate, its server modes (`--data-dir`, shards, RF2 successor) and their harnesses; selector parsing and the metric metadata catalog moved into `hourwing-cluster`. Removed the encode/decode self-check from non-`rate()` pushdown.
-- [x] **Product-Path Label Inverted Index**: Each tablet's series directory keeps an in-memory postings index per scope, label name and value (Roaring bitmaps, about 40 heap bytes per series). PromQL selections, `/api/v1/series` and `rate()` pushdown read only its candidate series, reuse decoded part page indexes from a 64 MiB cache and decode only candidate rows. On one host (loopback 3-process RF=2 cluster, 7-query dashboard mix), p99 at 40 QPS was 34 ms at 1M series and 108 ms at 3M series. The previous build needed 338 ms and 1,087 ms at 2 QPS, and returned HTTP 503 for 69% of requests at 40 QPS on 1M series. Answers were byte-identical, and ingest throughput and write p99 did not change. Startup rebuilds the index from the catalog, adding about 0.3 s at 1M series and 1 s at 3M ([report](docs/evidence/2026-12-11-m1-label-index-query-latency.md)).
-- [ ] **10M-Series Single-Host Query Measurement**: Repeat the query-latency benchmark at 10M series on a host with at least 64 GiB of memory. The 3M-series ingest peaked at 11.7 GiB RSS across three processes and already pushed the 48 GiB development machine into swap.
-- [x] **Peer RPC Mutual TLS**: All peer RPC (Raft, replication, primary writes, reads, status) runs over TLS 1.3 with client certificates from a per-cluster CA (`hourwing cert`, `--peer-tls-dir`). A server takes the caller's identity from its certificate, so frames carry no secret or claimed sender, and gateways can call only client and status methods. `serde_json` is at 1.0.157 (`RUSTSEC-2026-0649/0650`). Over six interleaved 1M-series ingest pairs, throughput stayed within run-to-run noise of the shared-key build (1.4% lower by mean, 0.9% higher by median), and query p99 and answers did not change ([report](docs/evidence/2026-12-11-m1-peer-mtls-and-readiness.md)).
-- [x] **Readiness Gate**: `/-/ready` answers 200 only once every tablet has a healthy primary holding a lease, then latches. After restarts at Raft term 2, the previous build reported ready about 9.2 seconds before writes succeeded and refused 2,203–2,316 writes in that window. The gated build reported ready within one 20 ms poll of the first successful write and refused none.
-- [x] **HTTP Client Auth Defaults**: The relaxed tenant policy (anonymous reads and writes on the default scope) is served only on loopback. Without `require_route_key`, a process refuses to start on any other `--listen` address unless run with `--allow-anonymous`, which the Compose quickstart sets because its published ports bind to the host's loopback.
-- [x] **OpenRaft 0.10 Migration**: The control plane runs on `openraft` 0.10.2, which removes the unmaintained `chrono` (`RUSTSEC-2026-0543`). Storage implements the 0.10 log and state-machine traits over the same durable image, reports a write complete only after it is on disk and passes openraft's storage test suite. A test opens Raft state written by a 0.9 voter (snapshot, purged log, log tail, 20 route keys) and restarts on it, and a 0.9-written 1M-series cluster restarted with the new build reached readiness as before (12.4–13.1 s against 12.1–12.9 s at term 2, no refused writes) with identical query answers. Mixed 0.9 and 0.10 clusters and downgrades are not supported, so upgrades restart every process ([report](docs/evidence/2026-12-11-m1-peer-mux-and-openraft-0.10.md)).
-- [x] **Peer RPC Multiplexing (`HWPEER04`)**: Each process keeps two long-lived TLS connections per peer (Raft and control plane, data plane) and runs every call as a stream with 64 KiB interleaving, per-lane memory budgets, grants for primary-write bodies, server-side cancellation and 1-second pings. During a 1M-series ingest the cluster held at most 8 peer connections and opened no new ones once all were open, instead of opening 2,664, and spent 5.4% less CPU per sample. Over five interleaved ingest pairs on a loaded laptop, throughput was 2.4% lower by median and 3.1% by mean, lower in four pairs and equal in one. Query latency, answers and restart readiness did not change ([report](docs/evidence/2026-12-11-m1-peer-mux-and-openraft-0.10.md)).
+A local failover probe (fresh loopback 3-process cluster, 32 tablets, six writers) found the largest gap between Hourwing and production use. Stopping the control-plane leader for 1 s refused every write for 10 s, because a newly elected leader denied all primary lease renewals during its 9.2 s silence window. Stopping a replica node for 20 s started whole-tablet rebuilds, refused writes to its tablets until 31.5 s after the stop and left the returning node with no tablets; a rebuild exported the whole tablet into memory and kept it quiescent until the copy completed, so the outage grew with data size. The first three items below closed both gaps. The probe ships as `bench/product-path/failover-probe.py`.
+
+- [x] **Leader Changes Without Write Pauses**: A newly elected control-plane leader renews current primaries' leases during its silence window, which keeps guarding epoch changes, as in the TLA+ model. Non-leader nodes and gateways serve routing snapshots for as long as the leader vouches for them, storage keeps checking epochs and leases, and a stopping leader hands leadership to another voter. With one-second leader outages, no half-second bucket failed every write (10 seconds before) and only writes to tablets with a replica on the stopped node failed, while it was down; a full 1M-series restart became ready in 2.8–3.9 seconds instead of 12.1–12.4 ([report](docs/evidence/2026-12-11-m1-leader-change-availability.md)).
+- [x] **Interim WAL Replicas** ([design](docs/design-proposals/interim-wal-replicas.md), [report](docs/evidence/2026-12-12-m1-interim-wal-replicas.md)): When the node holding one replica of a tablet stops answering, the control plane adds an interim replica on another live node. It accepts new writes at once, so every acknowledgement is still on two disks, but it holds no history: reads of older data use the full replica and fail closed with a coverage error when no full replica is available. The absent node keeps its data as a read-only donor. When it returns, it keeps the prefix it shares with the primary, copies only the writes it missed and takes its tablets back. Only after the dead-node delay (`dead_node_delay`, default 5 minutes) does the interim replica backfill history and become a full replica. A planned shutdown hands primaries to their secondaries, revoking leases with an acknowledgement, and sets up interim replicas before the process exits. Verified in TLA+ first (`PacificAInterimReplica`, three new mutations). A 20-second planned stop now refuses 14 writes in two blips of under half a second instead of 2,458 over 31.5 seconds.
+- [x] **Streaming Backfill**: The whole-tablet rebuild is gone. Backfill copies logical slices of about 500,000 rows chosen by time window, decodes source parts outside the pool lock, writes part files outside the target's pool lock, holds the exclusive lock only to publish each slice, resumes at the first pending window after a restart and is limited to 32 MiB/s per node. Writes never stop for it.
+- [ ] **Leader-Node Crash Within the Bound**: A crash of the node that leads the control plane refuses writes to its tablets for about 15 seconds, because electing a successor (about 5.5 seconds) and the successor's silence window (9.2 seconds) add up, and every write fails for about 2 seconds once borrowed routing snapshots expire. Shorten the path from the crash to the first epoch change (TLA+ model first) and keep routing alive across elections. Decoupling control-plane voters from storage nodes (P1) also keeps a storage crash from taking the leader with it.
+- [ ] **Rebalance After Returns and G6 Coverage**: Move primaries back to a returning node with planned handoffs, so rolling restarts do not concentrate primaries on one node, and add planned shutdown, short outage with return and long outage with backfill to the G6 matrix through the product planner.
+- [ ] **Rolling Upgrades**: Negotiate the protocol version in the peer handshake, keep wire and on-disk compatibility with the previous minor release, and test a rolling upgrade on a mixed-version cluster, replacing upgrades that restart every process at once.
+
+**Exit criteria** (one host, three processes, the failover probe):
+
+- [x] A planned restart of any node, including the Raft leader, refuses writes for under 1 s and copies no history: two blips of under 0.5 s each.
+- [ ] An unplanned node crash refuses writes to the affected tablets for at most failure detection plus lease expiry (about 10 s), regardless of data size: met for nodes that do not lead the control plane (7.5 s); about 15 s for the leader's node.
+- [x] A node that returns within the dead-node delay copies no history and gets its tablets back.
+- [ ] A rolling upgrade from the previous release meets the same bounds.
+
+### P1 — Scale-Out: Add Storage Nodes Under Load (`v1.0` Gate)
+
+The data path already scales out: series hash to tablets, label indexes live inside tablets, the control plane holds only tablet-level state, reads are grouped per node and writes are group-committed per node. The cluster around it cannot grow: every storage node is a Raft voter, the member list and the tablet count are fixed when the cluster is created, and moving a tablet copies it whole through memory while its writes stop. This phase builds on P0's interim replicas and streaming backfill.
+
+- [ ] **Control-Plane Voters Decoupled from Storage Membership**: Three or five Raft voters regardless of cluster size. Storage nodes and gateways join and leave without a restart (`hourwing node join`, `drain`, `remove`), peer membership reloads at runtime, and a node's certificate comes from the cluster CA.
+- [ ] **Time-Partitioned Placement** (TLA+ model first): A placement change takes effect at a future timestamp `T_switch`. From `T_switch`, part of each tablet's slot range writes to a new tablet on a new node, so only the series that must move to balance the cluster move. Their earlier samples stay where they are and queries read both layouts, until retention removes them or a background copy moves them. Active series that will move are registered on their new tablets before `T_switch`, so the switch causes no burst of new series. The router already splits reads and writes at `T_switch` for `Shared` → `Dedicated` tenant promotion; this generalizes it to every tablet.
+- [ ] **Drain and History Moves**: `node drain` moves a node's tablets with the D5 `Learner` migration over streaming backfill, throttled and resumable; the same path moves old-layout history when an operator wants disks freed before retention. Disk watermarks stop new placement on nearly full disks.
+- [ ] **`M1-G8` Scale-Out Gate**: Functional and fault tests with four to six processes on one host, including a node join, drain and removal under write load in the G6 simulation matrix; the throughput gate runs on six independent hosts (3 → 6 under write load).
+
+### Scale, Efficiency & Evidence
+
+- [ ] **Peak Ingest Memory**: Keep peak RSS during ingest within 1.5× of steady state; at 3M series one node peaked at 4,762 MiB against 1,469 MiB steady, about 3.2×. Then run the 10M-series ingest and query benchmark on the 48 GiB development host, which the 3M-series ingest (11.7 GiB peak across three processes) already pushed into swap ([report](docs/evidence/2026-12-11-m1-label-index-query-latency.md)).
+- [ ] **Product-Path Disk Bytes/Sample**: Report on-disk bytes/sample (parts, WAL, catalog) from product-path runs on real scrape data, next to VictoriaMetrics on the same data and replication factor, not only the synthetic codec probe.
+- [ ] **Re-measure Legacy-Engine Gates**: Repeat the `M1-G3` shared-WAL benchmark and the `M1-P1` scale probe on the product engine.
+- [ ] **Node-Wide Query Memory Budget**: Add one memory budget shared by all concurrent queries on a node (32 concurrent queries with a 64 MiB pushdown budget each can hold 2 GiB today) and make the per-query limits configurable.
+- [ ] **Single-Host Failure Gate**: Run the failure half of the formal `M1-G7` on one host before three hosts are available: simulated power loss (LazyFS or `dm-flakey`) with cold replay against an external ACK ledger, network partitions between processes, and `fdatasync` latency metrics as the basis for slow-disk handling.
+
+### Release, Ecosystem & Security (Parallel, Low Cost)
+
+- [ ] **First Tagged Release**: Publish `v0.1.0` binaries and `ghcr.io/hourwing/hourwing` images through the existing release workflow, and add a Helm chart.
+- [ ] **Single-Node Mode**: Run one storage process with a single replica on the same engine (local `fdatasync` before acknowledgement) for small installations and evaluation, without restoring the removed engine.
+- [ ] **OTLP Metrics & Exemplars**: Accept OTLP metrics over HTTP and map resource attributes to `target_info`, so OpenTelemetry Collector pipelines, including `spanmetrics` and `servicegraph` output, connect directly. Store exemplars outside `SeriesID` and serve `/api/v1/query_exemplars`, so Grafana can jump from a metric to its trace.
+- [ ] **Alerting & Compatibility Guide**: Document rule evaluation with vmalert or Grafana-managed alerts, and publish the API, wire and on-disk compatibility policy.
+- [ ] **Structured Logging & Fuzzing**: Wire `tracing` across storage, HTTP and embedded OpenRaft, replacing raw `eprintln!` (the 10 s leader-stop outage left no election or lease log), and add fuzz targets for untrusted inputs (Remote Write protobuf/Snappy, PromQL).
 - [ ] **Peer Certificate Revocation**: Add certificate revocation or short-lived certificates. Today a leaked key requires a new CA and a restart of every process.
-- [x] **Storage Codec & Compression**: L0/L1 parts (format version 2) use lossless columnar pages: delta-of-delta timestamps, exact decimal or byte-aligned XOR floats, and the full per-sample `OriginSeq` in integer columns. `ordinal` is the occurrence rank of a point within its sub-batch, so its column is omitted unless the batch rewrote a point. On a synthetic probe (960k samples, remote-write batching, bit-exact roundtrip), whole L1 part files went from 3.1–8.0 to 1.2–2.8 bytes/sample. A range-only origin would save another 0.01–0.5 B/sample on the remote-write models, and up to 1.0 when sequence steps are random. It stays out of scope because it cannot resolve cross-tier LWW or serve per-sample `seq_range` slice exports.
-- [ ] **Product-Path Disk Bytes/Sample**: Report on-disk bytes/sample (parts, WAL, catalog) from the product-path benchmarks on real scrape data, not only the synthetic probe.
-- [ ] **Structured Logging & Release Hygiene**: Wire `tracing` across storage, HTTP, and embedded OpenRaft (eliminating dropped consensus logs and raw `eprintln!`), add fuzz targets for untrusted inputs (Remote Write protobuf/Snappy, PromQL), and publish prebuilt release binaries / container images for fast quickstart.
 
 ### Validation, Multi-Tenancy & Operations
 
@@ -55,26 +86,50 @@ Hourwing follows a unified two-stage architecture rather than separate single-pu
   1. Add an explicit operator entry point (`hourwing scope promote <route_key>` CLI and admin HTTP endpoint) to allocate a dedicated tablet group for high-volume tenants on demand.
   2. Add an optional automated promotion controller on the control-plane leader (configurable active-series threshold, hysteresis window, cluster headroom checks, or recommend-and-confirm mode).
 - [ ] **Expanded PromQL Range & Operator Benchmark Suite**: Publish matched single-host and 3-host benchmarks covering `query_range`, `rate()` over multi-hour windows, vector matching, and native histogram aggregations alongside the existing 5k-series instant `sum()` isolation benchmark.
-- [ ] **Backup, Restore & Rolling Upgrade Runbooks**: Ship reproducible end-to-end operator runbooks and automated verification for offline/online backup restore and rolling cluster upgrades.
-- [ ] **Formal 3-Host `M1-G7` Validation (deferred until the items above close)**: Run the full product-path 10M-series ingest, long-running churn RSS, disk bytes/sample, and tenant isolation comparison against VictoriaMetrics Cluster, plus hard power-loss cold-read reconciliation against an external ACK ledger and independent-host failover timings.
+- [ ] **Backup & Restore Runbooks**: Ship reproducible end-to-end operator runbooks and automated verification for offline and online backup and restore.
+- [ ] **Formal 3-Host `M1-G7` Validation (`v1.0` release gate)**: Run the full product-path 10M-series ingest, long-running churn RSS, disk bytes/sample, and tenant isolation comparison against VictoriaMetrics Cluster, plus hard power-loss cold-read reconciliation against an external ACK ledger and independent-host failover timings.
+
+### Completed in M1
+
+- [x] **Legacy Stack Removal**: Deleted the single-node `hourwing-engine` crate, its server modes and their harnesses. The code remains in Git history at `29416b9`.
+- [x] **Product-Path Label Inverted Index**: On one host, a 7-query dashboard mix at 40 QPS has a p99 of 34 ms at 1M series and 108 ms at 3M series; the previous build returned HTTP 503 for 69% of requests at 1M ([report](docs/evidence/2026-12-11-m1-label-index-query-latency.md)).
+- [x] **Peer RPC Mutual TLS**: All peer RPC runs over TLS 1.3 with client certificates from a per-cluster CA (`hourwing cert`, `--peer-tls-dir`) ([report](docs/evidence/2026-12-11-m1-peer-mtls-and-readiness.md)).
+- [x] **Readiness Gate**: `/-/ready` answers 200 only once every tablet has a healthy primary holding a lease.
+- [x] **HTTP Client Auth Defaults**: Anonymous reads and writes are served only on loopback unless a process runs with `--allow-anonymous`.
+- [x] **OpenRaft 0.10 Migration**: Removes the unmaintained `chrono` (`RUSTSEC-2026-0543`) and opens Raft state written by 0.9 builds ([report](docs/evidence/2026-12-11-m1-peer-mux-and-openraft-0.10.md)).
+- [x] **Peer RPC Multiplexing (`HWPEER04`)**: Two long-lived TLS connections per peer pair; a 1M-series ingest held 8 peer connections instead of opening 2,664 ([report](docs/evidence/2026-12-11-m1-peer-mux-and-openraft-0.10.md)).
+- [x] **Storage Codec v2**: Lossless columnar L0/L1 pages; whole L1 part files measured 1.2–2.8 bytes/sample on the synthetic probe, down from 3.1–8.0.
+
+See [`CHANGELOG.md`](CHANGELOG.md) for the full details of completed work.
+
+---
+
+## Deployment Topology: 3-Node Starter → Elastic N-Node Cluster
+
+- **Stage 1 (today)**: three storage nodes with RF=2 plus any number of stateless query gateways (`--role=gateway`). Interim WAL replicas keep writes flowing while any one storage node is down or restarting.
+- **Stage 2 (`v1.0`)**: any number of storage nodes behind three or five control-plane voters. Nodes join, drain and leave under load, time-partitioned placement spreads new writes over added nodes without copying history first, and RF=2 repair runs on interim replicas and streaming backfill with no acknowledged data loss.
 
 ---
 
 ## Post-M1 Phases (Design-Only Until M1 Closes)
 
-### Long-Term Direction: From Durable TSDB to an AI-Era Observability Lakehouse
+### Long-Term Direction: From a Durable TSDB to a Provable Observability Backend
 
-Hourwing intentionally wins its **v0.1–v0.2** wedge as a focused, single-binary, strong-durability Prometheus TSDB before expanding horizontally. Over the long term, the same durable tablet foundation (`OpenRaft + PacificA RF=2 WAL + RouteKey + immutable columnar parts`) is designed to evolve into a unified, entity-correlated observability substrate suited for both human operators and AI/SRE agents:
+Hourwing wins its first users as a focused, single-binary, strong-durability Prometheus TSDB, then grows into a backend for every observability signal without giving up the product promise:
 
-1. **Keep the Hot Path Fast and Self-Contained**: Real-time ingestion and alerting stay on local NVMe RF=2 WAL/L0/L1 with zero external write-path dependencies (no mandatory Kafka or object store on the write ACK path).
-2. **Tier Cold Data to Object Storage (COS / S3)**: As immutable L1/L2 parts seal, asynchronously offload cold segments to S3-compatible / Tencent COS object storage with local NVMe read caching and open columnar formats (Parquet / Iceberg-compatible) to eliminate local-SSD long-term retention cost.
-3. **Push Broad Signals & Entity Correlation Down to Storage**: Instead of forcing AIOps agents and operators to stitch fragmented silos (Prometheus + Loki + Tempo + CMDB) at the query layer, unify metrics, logs, traces, and change events on the same durable WAL/COS engine and anchor them on a first-class **temporal entity graph** so bounded cross-signal context can be retrieved directly from storage.
+1. **Self-contained hot path**: ingestion and alerting stay on local disks with the RF=2 WAL. Kafka and object storage never sit on the acknowledgement path.
+2. **Object storage for cold data**: sealed parts move to S3-compatible or Tencent COS storage, so local disks hold only the WAL and hot data, and repair and migration move only hot data.
+3. **One record engine for events, logs, traces and entities**: a columnar engine for timestamped records with resource attributes runs on the same tablets, WAL and cold tier as metrics. Change events and entities come first; logs and traces follow once the cold tier exists, because their volume needs it.
+4. **Correlation in storage**: signals are anchored on a temporal entity graph, and context queries return bounded, auditable evidence with explicit completeness, so operators and AI agents get cross-signal context in one call.
+5. **Open collection**: data arrives through OpenTelemetry, Prometheus and existing open-source collectors. Hourwing ships no proprietary agent.
+
+The README describes shipped capabilities only, so each phase reaches it when it ships.
 
 | Phase | Entry Condition | Scope | Out of Scope / Guardrails |
 | --- | --- | --- | --- |
-| **M1.5 — Elastic N-Node Storage & Fail-Closed Auto-Repair** | M1 hardened & formal 3-host `G7` passed | Decouple control-plane Raft voters (3/5) from dynamic storage node membership (`join`/`drain`/`remove`); hot-reloaded `PeerRpc` membership routing for storage and gateways; real-network D5 `Learner` tablet migration with bandwidth throttling, chunked streaming/resume, and rollback; automated RF=2 repair, disk-watermark protection, and fast node replacement so `fail-closed` remains low-friction in production; multi-host migration chaos verification. | Cross-region active-active replication. |
-| **M2 — Object Storage Cold Tiering (COS / S3) & High-Cardinality Scale** | M1.5 passed | Asynchronous offload of sealed immutable parts to S3-compatible / Tencent COS object storage with local NVMe read cache and retention/tiering policies; cold-tier compaction into open columnar formats (Parquet / Iceberg-ready metadata); online dynamic tablet splitting, tiered cold-index compaction, and formal 50M–100M high-cardinality / high-churn series benchmarks against VictoriaMetrics Cluster. | Putting object storage on the synchronous hot write ACK path. |
-| **M3 — Unified Observability Lakehouse (Multi-Signal Storage)** | M2 passed & stable `RouteKey` + COS boundaries | Extend the shared durable WAL, `RouteKey` isolation, and COS/Parquet lakehouse substrate to ingest and store logs, traces, exemplars (`trace_id` excluded from `SeriesID`), and operational events alongside metrics; expose PromQL for real-time metrics together with SQL / Arrow interfaces for historical lakehouse analytics; enforce strict per-tenant isolation and bounded fanout budgets so cross-signal load causes `≤ 5%` metric p99 impact. | Unbounded cross-signal full scans; weakening hot-path metric isolation. |
-| **M4 — Native Temporal Entity Graph & AI-Ready Context Queries** | M3 passed | First-class time-bounded entity and relationship tables (`[valid_from, valid_until)` half-open validity intervals) anchoring metrics, logs, traces, and change events on canonical `entity_id`s without inflating Prometheus metric cardinality; bounded multi-hop topology + multi-signal context queries (with depth, fanout, cycle caps, and per-lookup tenant checks) plus structured agent / MCP-friendly retrieval interfaces for AI-assisted root-cause analysis. | Unverified black-box causal claims baked into the storage layer (the engine supplies deterministic, bounded, auditable evidence). |
+| **M2 — Object Storage Cold Tier** | M1 closed (`v1.0`) | Asynchronous offload of sealed parts to S3-compatible or Tencent COS storage with a local read cache and retention policies, so repair and migration move only hot data and old placement layouts move to object storage instead of between nodes. Parts below a settled sequence cut keep only last-write-wins winners and drop per-sample `OriginSeq`, because any later write carries a higher sequence and still wins. The cold format follows the Prometheus community Parquet schema where practical. | Object storage on the synchronous write path. |
+| **Scale Track** | Independent of M2; starts once M1 closes (`v1.0`) | Tiered cold series index that keeps inactive series off the heap, in-place splitting of a single hot tablet if time-partitioned placement proves insufficient, and 50M–100M-series high-churn benchmarks against VictoriaMetrics Cluster. | Cross-region active-active replication. |
+| **M3 — Record Engine, Events & Entity Context** | M2 cold-tier format fixed | A columnar record engine on the same tablets, WAL and cold tier as metrics. First native record types: change events (deployments, configuration changes, Kubernetes events, alerts) and audit logs, under the same two-disk acknowledgement as metrics. A temporal entity, alias and edge store aligned with the OpenTelemetry entity data model; a bounded context API and a read-only MCP surface. Logs and traces held in existing stores (Loki, Tempo, VictoriaLogs, ClickHouse) join context queries through declarative `DataLink`s with per-source completeness flags. | Black-box causal claims in storage; unbounded graph traversal; cross-signal load above `5%` metric p99 impact. |
+| **M4 — Native Logs & Traces** | M3 record engine and M2 cold tier in production use | OTLP logs and traces and Loki push ingest on the record engine. Object storage first: local disks keep the WAL and hot parts, and sealed data moves to the cold tier, releasing its local copies, under the same two-disk acknowledgement as metrics. Grafana-compatible query APIs for logs and traces plus SQL/Arrow; trace-to-metric and log-to-entity links; context queries over native signals report provable completeness, while `DataLink` federation remains for existing stores. | Unbounded full scans; cross-signal load above `5%` metric p99 impact; weaker tenant isolation for metrics. |
 
 See the [Tablet engine contract](docs/design-proposals/tablet-engine-contract.md), the [cluster architecture decisions](docs/design-proposals/cluster-architecture-decisions.md), the [entity correlation & open-collector design proposal](docs/design-proposals/entity-correlation-and-open-collectors.md), and [`engine/README.md`](engine/README.md) for the storage and long-term architecture, and [`CHANGELOG.md`](CHANGELOG.md) for shipped capabilities.

@@ -363,12 +363,7 @@ pub(crate) fn encode_fence_state(out: &mut Vec<u8>, f: &TabletFenceState) {
     out.extend_from_slice(&f.slot_range.end_inclusive.to_le_bytes());
     put_uvarint(out, f.fenced_epoch.0);
     put_uvarint(out, f.installed_epoch.0);
-    // Original manifests use only the low role bits. An installed rebuild adds a receipt.
-    out.push(encode_role(f.role) | if f.rebuild_install.is_some() { 0x80 } else { 0 });
-    if let Some(receipt) = f.rebuild_install {
-        put_uvarint(out, receipt.cut.0);
-        out.extend_from_slice(&receipt.sha256);
-    }
+    out.push(encode_role(f.role));
     put_uvarint(out, f.durable_seq.0);
     put_uvarint(out, f.committed_seq.0);
     put_uvarint(out, f.checkpoint_cut_seq.0);
@@ -434,20 +429,13 @@ pub(crate) fn decode_fence_state(r: &mut Reader<'_>) -> Result<TabletFenceState>
         .u8()
         .map_err(|_| ContractError::CorruptFormat("fence role"))?;
     let role = decode_role(tag & 0x7f)?;
-    let rebuild_install = if tag & 0x80 != 0 {
-        let cut = TabletSeq(
-            r.uvarint()
-                .map_err(|_| ContractError::CorruptFormat("rebuild cut"))?,
-        );
-        let sha256 = r
-            .bytes(32)
-            .map_err(|_| ContractError::CorruptFormat("rebuild digest"))?
-            .try_into()
-            .expect("exact digest length");
-        Some(hourwing_tablet_contract::fence::RebuildInstallReceipt { cut, sha256 })
-    } else {
-        None
-    };
+    // Manifests written by earlier builds may carry a whole-tablet rebuild receipt.
+    if tag & 0x80 != 0 {
+        r.uvarint()
+            .map_err(|_| ContractError::CorruptFormat("rebuild cut"))?;
+        r.bytes(32)
+            .map_err(|_| ContractError::CorruptFormat("rebuild digest"))?;
+    }
     let durable_seq = TabletSeq(
         r.uvarint()
             .map_err(|_| ContractError::CorruptFormat("durable_seq"))?,
@@ -572,7 +560,6 @@ pub(crate) fn decode_fence_state(r: &mut Reader<'_>) -> Result<TabletFenceState>
         donor_clamp,
         max_local_by_slot,
         lineage,
-        rebuild_install,
     })
 }
 

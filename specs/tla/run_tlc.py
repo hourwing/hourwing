@@ -5,10 +5,10 @@ Performs:
   0. Static protocol/ghost isolation audit (`verify_zero_audit_leakage`) ensuring
      that NO `auditVars` or `Audit*` helpers ever appear in Pure Protocol Helpers,
      action enabling guards, `IF` branch conditions, or non-audit state updates.
-  1. All 4 positive exhaustive BFS configurations (verifying Invariants 1-10,
+  1. All 5 positive exhaustive BFS configurations (verifying Invariants 1-10,
      deadlock freedom, full queue exhaustion, and non-zero action coverage
      including `ClientRetryWriteHit > 0`).
-  2. All 6 negative anti-vacuity mutation configurations (verifying that disabling
+  2. All 9 negative anti-vacuity mutation configurations (verifying that disabling
      each protocol guard triggers its exact expected invariant counterexample).
 
 All TLC metadata directories are isolated under /tmp/tlc-meta-* and cleaned up
@@ -91,6 +91,14 @@ ALL_SPEC_ACTIONS = [
     "MigrationSwitchEpoch",
     "MigrationDropSource",
     "MigrationAbortPreSwitch",
+    "PlannedReplaceSecondary",
+    "CatchUpRetainedTail",
+    "ReturnRetainedSecondary",
+    "PlannedRevokePrimaryLease",
+    "PlannedPrimaryHandoff",
+    "PlannedPrimaryDepart",
+    "InstallHandoffSecondary",
+    "PlannedHandoffAbort",
 ]
 
 
@@ -198,6 +206,32 @@ POSITIVE_MODELS: List[PositiveSuiteEntry] = [
         description="M2 multi-generation reads and durable copy before retained-source reuse",
         required_actions=["TabletFailoverReuseRetained", "CompactLocalBlocks", "BackfillHistoricalSlice"],
     ),
+    PositiveSuiteEntry(
+        name="PacificAInterimReplica",
+        cfg_file="PacificAInterimReplica.cfg",
+        description=(
+            "Interim WAL replicas: crash and planned replacement by a secondary without "
+            "history, donor catch-up with unacknowledged-tail drop, planned return at a new "
+            "epoch, and planned primary handoff with lease revocation acknowledgement"
+        ),
+        required_actions=[
+            "PrimaryCommitWrite",
+            "NodeCrash",
+            "NodeRecover",
+            "TabletReplaceFailedSecondary",
+            "TabletFailoverPromoteSecondary",
+            "ReconcileStaleReplica",
+            "BackfillHistoricalSlice",
+            "PlannedReplaceSecondary",
+            "CatchUpRetainedTail",
+            "ReturnRetainedSecondary",
+            "PlannedRevokePrimaryLease",
+            "PlannedPrimaryHandoff",
+            "PlannedPrimaryDepart",
+            "InstallHandoffSecondary",
+            "PlannedHandoffAbort",
+        ],
+    ),
 ]
 
 NEGATIVE_MODELS: List[NegativeSuiteEntry] = [
@@ -242,6 +276,27 @@ NEGATIVE_MODELS: List[NegativeSuiteEntry] = [
         disabled_guard="EnableRetryLedger = FALSE",
         expected_invariant="Inv6_CrossFailoverIdempotence",
         description="D6/M6/DEF-2: Broken retry_ledger sync allows duplicate commit across failover",
+    ),
+    NegativeSuiteEntry(
+        name="Mut7_NoRetainedDonorBarrier",
+        cfg_file="Mut7_NoRetainedDonorBarrier.cfg",
+        disabled_guard="EnableRetainedDonorBarrier = FALSE",
+        expected_invariant="Inv2_DualDiskDurabilityZeroLoss",
+        description="Interim replicas: reclaiming the returning donor before the pair is dual covered",
+    ),
+    NegativeSuiteEntry(
+        name="Mut8_NoReturnCatchUpCheck",
+        cfg_file="Mut8_NoReturnCatchUpCheck.cfg",
+        disabled_guard="EnableReturnCatchUpCheck = FALSE",
+        expected_invariant="Inv2_DualDiskDurabilityZeroLoss",
+        description="Interim replicas: returning a donor as a full secondary before it caught up",
+    ),
+    NegativeSuiteEntry(
+        name="Mut9_NoPlannedRevokeAck",
+        cfg_file="Mut9_NoPlannedRevokeAck.cfg",
+        disabled_guard="EnablePlannedRevokeAck = FALSE",
+        expected_invariant="Inv10_LeaseMutualExclusion",
+        description="Planned handoff: promoting the secondary without the revocation acknowledgement",
     ),
 ]
 

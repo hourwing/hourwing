@@ -761,7 +761,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             tablets,
             tracker,
             catalog: self.catalog_v2_enabled.then(|| {
-                catalog::CatalogCut::capture(self.catalog_root.clone(), &self.tablets, None)
+                catalog::CatalogCut::capture(self.catalog_root.clone(), &self.tablets, &[])
             }),
             upgrading_catalog: self.catalog_v2_enabled && self.catalog_root.is_none(),
         })

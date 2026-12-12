@@ -17,11 +17,12 @@
 //!   - Planned lease revocation acknowledgements (`confirm_lease_revoked`),
 //!   - Steady-state `committed_seq` watermark observations.
 
-pub(crate) mod rebuild;
+pub(crate) mod repair;
 pub(crate) mod socket;
 
 use crate::types::{
     ControlPlaneError, ControlPlaneService, HeartbeatLeaseGrant, InitialTabletSpec,
+    ReplicaWatermark,
 };
 use futures_util::StreamExt;
 use hourwing_router::{
@@ -227,6 +228,24 @@ pub struct CpRetainedDonor {
     pub max_donatable_seq: u64,
     pub covered_time_bounds: Option<(i64, i64)>,
     pub is_migration_source: bool,
+    /// First sequence the donor holds: `1` (or `0` in older catalogs) for a full replica, the
+    /// enrollment cut plus one for an interim replica that never copied history.
+    #[serde(default)]
+    pub from_seq: u64,
+}
+
+/// One tablet reconfiguration: a new epoch with its primary, secondary and retained donor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpFailover {
+    pub scope_group: u32,
+    pub tablet_id: u64,
+    pub new_epoch: u64,
+    pub new_primary: u64,
+    pub new_secondary: Option<u64>,
+    pub backfill_cut_seq: u64,
+    pub backfill_time_range: Option<(i64, i64)>,
+    pub donor_node: Option<u64>,
+    pub retain_old_donor: Option<CpRetainedDonor>,
 }
 
 /// Persisted scope placement inside [`CpReplicatedCatalog`].
@@ -274,8 +293,9 @@ pub struct CpTabletRecord {
     pub slot_end_inclusive: u16,
     pub epoch: u64,
     pub allocated_epoch: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rebuild: Option<rebuild::TabletRebuild>,
+    /// The leader authorized the non-caught-up secondary to copy history from the primary.
+    #[serde(default)]
+    pub backfill_started: bool,
     pub primary: u64,
     pub secondary: Option<u64>,
     pub primary_caught_up: bool,
@@ -318,6 +338,60 @@ impl CpTabletRecord {
         } else {
             None
         }
+    }
+
+    /// Every check a reconfiguration must pass, run by the state machine and by the planner
+    /// before it proposes one.
+    pub(crate) fn validate_failover(&self, change: &CpFailover) -> Result<(), String> {
+        let CpFailover {
+            new_epoch,
+            new_primary,
+            new_secondary,
+            backfill_cut_seq,
+            retain_old_donor,
+            ..
+        } = *change;
+        if new_epoch <= self.allocated_epoch {
+            return Err(format!(
+                "new_epoch {new_epoch} must exceed allocated_epoch {}",
+                self.allocated_epoch
+            ));
+        }
+        if new_primary == 0 || new_secondary == Some(new_primary) || new_secondary == Some(0) {
+            return Err("invalid new_primary / new_secondary".into());
+        }
+        self.validate_failover_members(new_primary, new_secondary, backfill_cut_seq)?;
+        if let Some(donor) = retain_old_donor {
+            if donor.node_id == 0
+                || donor.node_id == new_primary
+                || new_secondary == Some(donor.node_id)
+            {
+                return Err(
+                    "retain_old_donor must be a valid node distinct from new_primary and new_secondary"
+                        .into(),
+                );
+            }
+            let max_committed = self.committed_seq.max(backfill_cut_seq);
+            if donor.max_donatable_seq > max_committed {
+                return Err(format!(
+                    "retain_old_donor max_donatable_seq {} exceeds committed cut {max_committed}",
+                    donor.max_donatable_seq
+                ));
+            }
+            if new_secondary.is_some() && backfill_cut_seq < donor.max_donatable_seq {
+                return Err(format!(
+                    "backfill_cut_seq {backfill_cut_seq} must be >= retain_old_donor max_donatable_seq {}",
+                    donor.max_donatable_seq
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Both members hold the whole committed history.
+    pub(crate) fn is_dual_covered(&self) -> bool {
+        self.primary_is_verified_through_committed()
+            && self.secondary_is_verified_through_committed()
     }
 
     fn validate_failover_members(
@@ -488,13 +562,23 @@ pub enum CpRequest {
         donor_node: Option<u64>,
         retain_old_donor: Option<CpRetainedDonor>,
     },
-    ProductRebuild(rebuild::RebuildCommand),
+    /// One Raft entry for every tablet the leader reconfigures in one planning pass.
+    ReconfigureTablets(Vec<CpFailover>),
+    /// Authorizes the secondary of `epoch` to copy the history it lacks from its primary.
+    StartBackfill {
+        scope_group: u32,
+        tablet_id: u64,
+        epoch: u64,
+    },
     RecordCoverageMilestone(SerCoverageMilestone),
     RetireRetainedDonor {
         scope_group: u32,
         tablet_id: u64,
         donor_node: u64,
     },
+    /// Several requests applied in order as one Raft entry, each with its own response. A batch
+    /// counts as one committed mutation and may not contain another batch.
+    Batch(Vec<CpRequest>),
 }
 
 impl std::fmt::Display for CpRequest {
@@ -510,9 +594,11 @@ impl std::fmt::Display for CpRequest {
             Self::CutoverMigration { .. } => "CutoverMigration",
             Self::CompleteMigrationReclaim { .. } => "CompleteMigrationReclaim",
             Self::FailoverTablet { .. } => "FailoverTablet",
-            Self::ProductRebuild(_) => "ProductRebuild",
+            Self::ReconfigureTablets(_) => "ReconfigureTablets",
+            Self::StartBackfill { .. } => "StartBackfill",
             Self::RecordCoverageMilestone(_) => "RecordCoverageMilestone",
             Self::RetireRetainedDonor { .. } => "RetireRetainedDonor",
+            Self::Batch(_) => "Batch",
         };
         f.write_str(name)
     }
@@ -522,8 +608,21 @@ impl std::fmt::Display for CpRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CpResponse {
     CatalogVersion(u64),
-    ScopeAllocated { scope_id: u32, catalog_version: u64 },
-    EpochTransition { epoch: u64, catalog_version: u64 },
+    ScopeAllocated {
+        scope_id: u32,
+        catalog_version: u64,
+    },
+    EpochTransition {
+        epoch: u64,
+        catalog_version: u64,
+    },
+    /// Per-change new epoch, in request order; `None` marks a rejected change.
+    Reconfigured {
+        epochs: Vec<Option<u64>>,
+        catalog_version: u64,
+    },
+    /// One response per request of a [`CpRequest::Batch`], in order.
+    Batch(Vec<CpResponse>),
     Rejected(String),
 }
 
@@ -562,7 +661,7 @@ impl CpReplicatedCatalog {
                 slot_end_inclusive: sr.end_inclusive,
                 epoch: spec.epoch,
                 allocated_epoch: spec.epoch,
-                rebuild: None,
+                backfill_started: false,
                 primary: spec.primary,
                 secondary: spec.secondary,
                 primary_caught_up: true,
@@ -582,11 +681,168 @@ impl CpReplicatedCatalog {
         Ok(())
     }
 
+    fn apply_failover(&mut self, change: CpFailover) -> CpResponse {
+        let CpFailover {
+            scope_group,
+            tablet_id,
+            new_epoch,
+            new_primary,
+            new_secondary,
+            backfill_cut_seq,
+            backfill_time_range,
+            donor_node,
+            retain_old_donor,
+        } = change;
+        let Some(t) = self.tablets.get_mut(&(scope_group, tablet_id)) else {
+            return CpResponse::Rejected(format!("unknown tablet ({scope_group}, {tablet_id})"));
+        };
+        if let Err(reason) = t.validate_failover(&change) {
+            return CpResponse::Rejected(reason);
+        }
+        let (prior_verified_full, prior_verified_seq, prior_pending_ranges) =
+            if new_primary == t.primary {
+                (
+                    t.primary_is_verified_through_committed(),
+                    t.primary_verified_seq,
+                    t.primary_pending_time_ranges.clone(),
+                )
+            } else {
+                (
+                    t.secondary_is_verified_through_committed(),
+                    t.secondary_verified_seq,
+                    t.secondary_pending_time_ranges.clone(),
+                )
+            };
+        let new_committed = t.committed_seq.max(backfill_cut_seq);
+        if !prior_verified_full {
+            t.primary_caught_up = false;
+            t.primary_verified_seq = None;
+            t.primary_pending_time_ranges = prior_pending_ranges;
+        } else {
+            // Never fabricate a higher verified_seq on failover; carry over only
+            // what new_primary actually verified prior to this transition.
+            t.primary_caught_up = true;
+            t.primary_verified_seq = prior_verified_seq;
+            t.primary_pending_time_ranges.clear();
+        }
+
+        // A secondary that already holds the history (a returning donor, the former primary
+        // after a handoff, or the same secondary at a new epoch) copies only the writes it
+        // missed, so it starts at once; an interim replica waits for the dead-node delay.
+        let returning = new_secondary.is_some_and(|sec| {
+            t.retained_donors
+                .get(&sec)
+                .is_some_and(|d| d.holds_history() && !d.is_migration_source)
+                || (sec == t.primary && t.primary_is_verified_through_committed())
+                || (Some(sec) == t.secondary && t.secondary_is_verified_through_committed())
+        });
+        t.epoch = new_epoch;
+        t.allocated_epoch = new_epoch;
+        t.primary = new_primary;
+        t.backfill_started = returning;
+        t.secondary = new_secondary;
+        t.committed_seq = new_committed;
+        t.active_migration = None;
+        for donor in t.retained_donors.values_mut() {
+            donor.is_migration_source = false;
+        }
+        if let Some(mut donor) = retain_old_donor {
+            donor.is_migration_source = false;
+            t.retained_donors.insert(donor.node_id, donor);
+        }
+        t.retained_donors.remove(&new_primary);
+        if let Some(sec) = new_secondary {
+            t.retained_donors.remove(&sec);
+        }
+
+        if let Some(sec) = new_secondary {
+            self.storage_nodes.entry(sec).or_insert(true);
+            let has_retained_donors = !t.retained_donors.is_empty();
+            if backfill_cut_seq == 0 && new_committed == 0 && !has_retained_donors {
+                t.secondary_caught_up = true;
+                t.secondary_verified_seq = Some(0);
+                t.secondary_backfill_cut_seq = 0;
+                t.secondary_pending_time_ranges.clear();
+                t.backfill_donor_node = None;
+            } else {
+                t.secondary_caught_up = false;
+                t.secondary_verified_seq = None;
+                t.secondary_backfill_cut_seq = backfill_cut_seq;
+                t.secondary_pending_time_ranges = if backfill_cut_seq > 0 {
+                    backfill_time_range
+                        .or(t.covered_time_bounds)
+                        .into_iter()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                t.backfill_donor_node = Some(donor_node.unwrap_or(new_primary));
+            }
+        } else {
+            t.secondary_caught_up = false;
+            t.secondary_verified_seq = None;
+            t.secondary_backfill_cut_seq = 0;
+            t.secondary_pending_time_ranges.clear();
+        }
+        self.failovers_completed = self.failovers_completed.saturating_add(1);
+        self.catalog_version = self.catalog_version.saturating_add(1);
+        CpResponse::EpochTransition {
+            epoch: new_epoch,
+            catalog_version: self.catalog_version,
+        }
+    }
+
     fn apply_request(&mut self, req: CpRequest) -> CpResponse {
         self.committed_client_mutations = self.committed_client_mutations.saturating_add(1);
-
         match req {
-            CpRequest::ProductRebuild(command) => self.apply_product_rebuild(command),
+            CpRequest::Batch(requests) => CpResponse::Batch(
+                requests
+                    .into_iter()
+                    .map(|req| match req {
+                        CpRequest::Batch(_) => CpResponse::Rejected("nested batch".into()),
+                        req => self.apply_one(req),
+                    })
+                    .collect(),
+            ),
+            req => self.apply_one(req),
+        }
+    }
+
+    fn apply_one(&mut self, req: CpRequest) -> CpResponse {
+        match req {
+            CpRequest::Batch(_) => CpResponse::Rejected("nested batch".into()),
+            CpRequest::ReconfigureTablets(changes) => {
+                let epochs = changes
+                    .into_iter()
+                    .map(|change| match self.apply_failover(change) {
+                        CpResponse::EpochTransition { epoch, .. } => Some(epoch),
+                        _ => None,
+                    })
+                    .collect();
+                CpResponse::Reconfigured {
+                    epochs,
+                    catalog_version: self.catalog_version,
+                }
+            }
+            CpRequest::StartBackfill {
+                scope_group,
+                tablet_id,
+                epoch,
+            } => {
+                let Some(t) = self.tablets.get_mut(&(scope_group, tablet_id)) else {
+                    return CpResponse::Rejected(format!(
+                        "unknown tablet ({scope_group}, {tablet_id})"
+                    ));
+                };
+                if t.epoch != epoch || t.secondary_is_verified_through_committed() {
+                    return CpResponse::Rejected(format!(
+                        "tablet {tablet_id} epoch {epoch} has no secondary to backfill"
+                    ));
+                }
+                t.backfill_started = true;
+                self.catalog_version = self.catalog_version.saturating_add(1);
+                CpResponse::CatalogVersion(self.catalog_version)
+            }
             CpRequest::BootstrapCluster {
                 storage_nodes,
                 shared_shuffle_k,
@@ -889,6 +1145,7 @@ impl CpReplicatedCatalog {
                 t.allocated_epoch = new_epoch;
                 t.primary = new_p;
                 t.secondary = Some(new_s);
+                t.backfill_started = false;
                 // Require explicit post-cutover dual-coverage verification before Step 5 physical drop (`Inv7`).
                 // Never fabricate a higher verified_seq for either member on cutover.
                 if mig.migrating_primary {
@@ -916,6 +1173,7 @@ impl CpReplicatedCatalog {
                         max_donatable_seq: cutover_seq,
                         covered_time_bounds: prev_bounds,
                         is_migration_source: true,
+                        from_seq: 1,
                     },
                 );
                 t.active_migration = Some(CpMigrationRecord {
@@ -992,134 +1250,17 @@ impl CpReplicatedCatalog {
                 backfill_time_range,
                 donor_node,
                 retain_old_donor,
-            } => {
-                let Some(t) = self.tablets.get_mut(&(scope_group, tablet_id)) else {
-                    return CpResponse::Rejected(format!(
-                        "unknown tablet ({scope_group}, {tablet_id})"
-                    ));
-                };
-                if new_epoch <= t.allocated_epoch {
-                    return CpResponse::Rejected(format!(
-                        "new_epoch {new_epoch} must exceed allocated_epoch {}",
-                        t.allocated_epoch
-                    ));
-                }
-                if new_primary == 0
-                    || new_secondary == Some(new_primary)
-                    || new_secondary == Some(0)
-                {
-                    return CpResponse::Rejected("invalid new_primary / new_secondary".into());
-                }
-                if let Err(reason) =
-                    t.validate_failover_members(new_primary, new_secondary, backfill_cut_seq)
-                {
-                    return CpResponse::Rejected(reason);
-                }
-                if let Some(donor) = retain_old_donor {
-                    if donor.node_id == 0
-                        || donor.node_id == new_primary
-                        || new_secondary == Some(donor.node_id)
-                    {
-                        return CpResponse::Rejected(
-                            "retain_old_donor must be a valid node distinct from new_primary and new_secondary"
-                                .into(),
-                        );
-                    }
-                    let max_committed = t.committed_seq.max(backfill_cut_seq);
-                    if donor.max_donatable_seq > max_committed {
-                        return CpResponse::Rejected(format!(
-                            "retain_old_donor max_donatable_seq {} exceeds committed cut {max_committed}",
-                            donor.max_donatable_seq
-                        ));
-                    }
-                    if new_secondary.is_some() && backfill_cut_seq < donor.max_donatable_seq {
-                        return CpResponse::Rejected(format!(
-                            "backfill_cut_seq {backfill_cut_seq} must be >= retain_old_donor max_donatable_seq {}",
-                            donor.max_donatable_seq
-                        ));
-                    }
-                }
-                let (prior_verified_full, prior_verified_seq, prior_pending_ranges) =
-                    if new_primary == t.primary {
-                        (
-                            t.primary_is_verified_through_committed(),
-                            t.primary_verified_seq,
-                            t.primary_pending_time_ranges.clone(),
-                        )
-                    } else {
-                        (
-                            t.secondary_is_verified_through_committed(),
-                            t.secondary_verified_seq,
-                            t.secondary_pending_time_ranges.clone(),
-                        )
-                    };
-                let new_committed = t.committed_seq.max(backfill_cut_seq);
-                if !prior_verified_full {
-                    t.primary_caught_up = false;
-                    t.primary_verified_seq = None;
-                    t.primary_pending_time_ranges = prior_pending_ranges;
-                } else {
-                    // Never fabricate a higher verified_seq on failover; carry over only
-                    // what new_primary actually verified prior to this transition.
-                    t.primary_caught_up = true;
-                    t.primary_verified_seq = prior_verified_seq;
-                    t.primary_pending_time_ranges.clear();
-                }
-
-                t.epoch = new_epoch;
-                t.allocated_epoch = new_epoch;
-                t.primary = new_primary;
-                t.secondary = new_secondary;
-                t.committed_seq = new_committed;
-                t.active_migration = None;
-                for donor in t.retained_donors.values_mut() {
-                    donor.is_migration_source = false;
-                }
-                if let Some(mut donor) = retain_old_donor {
-                    donor.is_migration_source = false;
-                    t.retained_donors.insert(donor.node_id, donor);
-                }
-                t.retained_donors.remove(&new_primary);
-                if let Some(sec) = new_secondary {
-                    t.retained_donors.remove(&sec);
-                }
-
-                if let Some(sec) = new_secondary {
-                    self.storage_nodes.entry(sec).or_insert(true);
-                    let has_retained_donors = !t.retained_donors.is_empty();
-                    if backfill_cut_seq == 0 && new_committed == 0 && !has_retained_donors {
-                        t.secondary_caught_up = true;
-                        t.secondary_verified_seq = Some(0);
-                        t.secondary_backfill_cut_seq = 0;
-                        t.secondary_pending_time_ranges.clear();
-                        t.backfill_donor_node = None;
-                    } else {
-                        t.secondary_caught_up = false;
-                        t.secondary_verified_seq = None;
-                        t.secondary_backfill_cut_seq = backfill_cut_seq;
-                        t.secondary_pending_time_ranges = if backfill_cut_seq > 0 {
-                            backfill_time_range
-                                .or(t.covered_time_bounds)
-                                .into_iter()
-                                .collect()
-                        } else {
-                            Vec::new()
-                        };
-                        t.backfill_donor_node = Some(donor_node.unwrap_or(new_primary));
-                    }
-                } else {
-                    t.secondary_caught_up = false;
-                    t.secondary_verified_seq = None;
-                    t.secondary_backfill_cut_seq = 0;
-                    t.secondary_pending_time_ranges.clear();
-                }
-                self.failovers_completed = self.failovers_completed.saturating_add(1);
-                self.catalog_version = self.catalog_version.saturating_add(1);
-                CpResponse::EpochTransition {
-                    epoch: new_epoch,
-                    catalog_version: self.catalog_version,
-                }
-            }
+            } => self.apply_failover(CpFailover {
+                scope_group,
+                tablet_id,
+                new_epoch,
+                new_primary,
+                new_secondary,
+                backfill_cut_seq,
+                backfill_time_range,
+                donor_node,
+                retain_old_donor,
+            }),
             CpRequest::RecordCoverageMilestone(ms) => {
                 let Some(t) = self.tablets.get_mut(&(ms.scope_group, ms.tablet_id)) else {
                     return CpResponse::Rejected(format!(
@@ -1430,7 +1571,7 @@ impl CpReplicatedCatalog {
                 let d_healthy = self.is_node_healthy(d.node_id, overlay);
                 let mut d_cov = CoverageManifest::new_full(sg, tid, sr, epoch);
                 let d_seq = TabletSeq(d.max_donatable_seq);
-                if d_seq > TabletSeq::ZERO {
+                if d_seq > TabletSeq::ZERO && d.holds_history() {
                     let tr = d
                         .covered_time_bounds
                         .and_then(|(lo, hi)| TimeRange::inclusive(lo, hi).ok());
@@ -2078,6 +2219,7 @@ struct LeaderRoutingKey {
     volatile_gen: u64,
 }
 
+#[derive(Clone)]
 struct LeaderVolatileMemory {
     generation: u64,
     observed_leader_term: u64,
@@ -2087,6 +2229,15 @@ struct LeaderVolatileMemory {
     heartbeat_seen_mono: BTreeMap<NodeId, MonoInstant>,
     watermarks: BTreeMap<(ScopeGroupId, TabletId, NodeId), u64>,
     primary_leases: BTreeMap<TabletId, PrimaryLeaseEntry>,
+    /// `(tablet, primary)` pairs whose missing primary gets no renewal while its last lease runs
+    /// out, so a late heartbeat cannot extend a lease the planner has counted as expiring.
+    draining: BTreeSet<(TabletId, NodeId)>,
+    /// Nodes that announced a planned shutdown.
+    departing: BTreeSet<NodeId>,
+    /// When this leader first saw each tablet with a secondary that lacks history.
+    interim_since: BTreeMap<TabletId, (u64, MonoInstant)>,
+    /// The epoch each node last reported installed for each tablet.
+    installed: BTreeMap<(TabletId, NodeId), Epoch>,
 }
 
 impl LeaderVolatileMemory {
@@ -2100,6 +2251,10 @@ impl LeaderVolatileMemory {
             heartbeat_seen_mono: BTreeMap::new(),
             watermarks: BTreeMap::new(),
             primary_leases: BTreeMap::new(),
+            draining: BTreeSet::new(),
+            departing: BTreeSet::new(),
+            interim_since: BTreeMap::new(),
+            installed: BTreeMap::new(),
         }
     }
 
@@ -2112,6 +2267,10 @@ impl LeaderVolatileMemory {
         self.heartbeat_seen_mono.clear();
         self.watermarks.clear();
         self.primary_leases.clear();
+        self.draining.clear();
+        self.departing.clear();
+        self.interim_since.clear();
+        self.installed.clear();
     }
 
     fn renew_primary_lease(
@@ -2264,6 +2423,7 @@ impl OpenRaftVoterHandle {
             vol.quorum_ack_sent_mono.clear();
             vol.heartbeat_seen_mono.clear();
             vol.watermarks.clear();
+            vol.installed.clear();
             vol.primary_leases.clear();
 
             if let Ok(gate) = ControlPlaneEpochGate::new(now_mono, self.lease_timing) {
@@ -2462,6 +2622,16 @@ impl OpenRaftVoterHandle {
             )));
         }
         Ok(term)
+    }
+
+    /// Proposes `requests` as one entry: nothing for none, the request itself for one, and a
+    /// [`CpRequest::Batch`] otherwise.
+    pub fn propose_all(&self, mut requests: Vec<CpRequest>) -> Result<(), ControlPlaneError> {
+        match requests.len() {
+            0 => Ok(()),
+            1 => self.propose(requests.remove(0)).map(|_| ()),
+            _ => self.propose(CpRequest::Batch(requests)).map(|_| ()),
+        }
     }
 
     pub fn propose(&self, req: CpRequest) -> Result<CpResponse, ControlPlaneError> {
@@ -3072,7 +3242,7 @@ impl ControlPlaneService for OpenRaftVoterHandle {
         node_id: NodeId,
         _sent_mono: MonoInstant,
         received_mono: MonoInstant,
-        committed_watermarks: &[(ScopeGroupId, TabletId, u64)],
+        committed_watermarks: &[ReplicaWatermark],
     ) -> Result<HeartbeatLeaseGrant, ControlPlaneError> {
         let metrics = self.raft.metrics().borrow_watched().clone();
         if metrics.state != ServerState::Leader {
@@ -3081,9 +3251,11 @@ impl ControlPlaneService for OpenRaftVoterHandle {
             });
         }
 
-        let (quorum_valid, term, silence) = self.refresh_quorum_contact(received_mono);
-        let quorum_valid = quorum_valid
-            && (!matches!(self.quorum_source, QuorumSource::Socket(_)) || silence == 0);
+        // Renewing keeps the current holder at the current epoch, so it needs no silence, as in
+        // `RenewTabletLeaseFromCurrentCp`: an earlier leader changed an epoch only after every
+        // lease of the older epoch had ended, so its live grants can name only the same holder.
+        // The silence window keeps guarding every epoch change.
+        let (quorum_valid, term, _) = self.refresh_quorum_contact(received_mono);
         let mut vol = self.volatile.lock();
         let catalog = self.store.catalog_snapshot();
         vol.generation = vol.generation.wrapping_add(1);
@@ -3092,11 +3264,15 @@ impl ControlPlaneService for OpenRaftVoterHandle {
             .entry(node_id)
             .and_modify(|seen| *seen = (*seen).max(received_mono))
             .or_insert(received_mono);
-        for &(sg, tid, seq) in committed_watermarks {
-            let e = vol.watermarks.entry((sg, tid, node_id)).or_insert(0);
-            if seq > *e {
-                *e = seq;
+        for wm in committed_watermarks {
+            let e = vol
+                .watermarks
+                .entry((wm.group, wm.tablet, node_id))
+                .or_insert(0);
+            if wm.committed > *e {
+                *e = wm.committed;
             }
+            vol.installed.insert((wm.tablet, node_id), wm.epoch);
         }
 
         let mut granted_tablets = Vec::new();
@@ -3107,7 +3283,10 @@ impl ControlPlaneService for OpenRaftVoterHandle {
             .unwrap_or(true);
         if quorum_valid && node_healthy {
             for t in catalog.tablets.values() {
-                if t.primary == node_id.0 && t.epoch == t.allocated_epoch {
+                if t.primary == node_id.0
+                    && t.epoch == t.allocated_epoch
+                    && !vol.draining.contains(&(TabletId(t.tablet_id), node_id))
+                {
                     let sg = ScopeGroupId(t.scope_group);
                     let tid = TabletId(t.tablet_id);
                     let ep = Epoch(t.epoch);
@@ -3635,7 +3814,7 @@ impl ControlPlaneService for OpenRaftControlPlane {
         node_id: NodeId,
         sent_mono: MonoInstant,
         received_mono: MonoInstant,
-        committed_watermarks: &[(ScopeGroupId, TabletId, u64)],
+        committed_watermarks: &[ReplicaWatermark],
     ) -> Result<HeartbeatLeaseGrant, ControlPlaneError> {
         self.active_leader()?.process_heartbeat_in_memory(
             node_id,

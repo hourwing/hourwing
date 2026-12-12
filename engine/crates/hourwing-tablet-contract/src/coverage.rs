@@ -500,6 +500,74 @@ impl CoverageManifest {
         })
     }
 
+    /// The whole time axis, used as the pending time range of a sequence range whose rows may
+    /// have any timestamp. Installing time windows shrinks it durably, so an interrupted copy
+    /// resumes where it stopped, and the sequence range completes with the last window.
+    pub const ALL_TIME: TimeRange = TimeRange {
+        min_ts: i64::MIN,
+        max_ts: i64::MAX,
+    };
+
+    /// Re-enrolls a returning replica as a backfilling secondary at `epoch` and `cut`. Its own
+    /// rows through `keep` stay covered, including those above its old commit point
+    /// `local_committed`; `(keep, cut]` becomes pending over all time, to be copied from
+    /// `source_node`. Ranges it was still missing stay pending.
+    pub fn rejoin(
+        &self,
+        epoch: Epoch,
+        local_committed: TabletSeq,
+        keep: TabletSeq,
+        cut: TabletSeq,
+        source_node: NodeId,
+    ) -> Result<Self> {
+        if !epoch.is_nonzero() || epoch < self.epoch || keep > cut {
+            return Err(ContractError::InvalidArgument(
+                "rejoin requires a newer epoch and keep <= cut",
+            ));
+        }
+        let mut next = self.clone();
+        next.epoch = epoch;
+        next.committed_seq = cut;
+        if keep > local_committed {
+            let kept = SeqRange::new(TabletSeq(local_committed.0 + 1), keep)?;
+            subtract_seq_range(&mut next.pending_seq_ranges, kept);
+            insert_coalesced_seq_range(&mut next.covered_seqs, kept);
+        }
+        if cut > keep {
+            let missing = SeqRange::new(TabletSeq(keep.0 + 1), cut)?;
+            subtract_seq_range(&mut next.covered_seqs, missing);
+            insert_coalesced_seq_range(&mut next.pending_seq_ranges, missing);
+            next.pending_time_ranges = vec![Self::ALL_TIME];
+            next.unknown_time_bounds_pending = false;
+        }
+        next.backfill_source = if next.is_fully_caught_up() {
+            BackfillSourceState::NoneNeeded
+        } else {
+            if !source_node.is_valid() {
+                return Err(ContractError::InvalidArgument(
+                    "backfill source_node must be valid",
+                ));
+            }
+            BackfillSourceState::PeerHealthy { source_node }
+        };
+        Ok(next)
+    }
+
+    /// Records the time bounds of rows this replica holds without a commit record.
+    pub fn record_committed_time_range(&mut self, time_range: TimeRange) {
+        insert_coalesced_time_range(&mut self.covered_time_ranges, time_range);
+    }
+
+    /// The earliest and latest covered timestamps, if any.
+    pub fn covered_time_bounds(&self) -> Option<TimeRange> {
+        let lo = self.covered_time_ranges.iter().map(|r| r.min_ts).min()?;
+        let hi = self.covered_time_ranges.iter().map(|r| r.max_ts).max()?;
+        Some(TimeRange {
+            min_ts: lo,
+            max_ts: hi,
+        })
+    }
+
     /// Updates the status of backfill source peer `B` during secondary-fault handling (M2).
     pub fn set_backfill_source_state(&mut self, state: BackfillSourceState) {
         if !self.is_fully_caught_up() {

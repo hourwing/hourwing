@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //! One product process, one OpenRaft voter and one local tablet storage pool.
 
+use crate::control_plane::repair::DEFAULT_DEAD_NODE_DELAY_NS;
 use crate::control_plane::socket::{publish, GatewayControlPlane, SocketControlPlane};
-use crate::http_server::{client_listener_addrs, serve_cluster_http};
+use crate::http_server::{
+    client_listener_addrs, serve_cluster_http, serve_cluster_http_with_handoff,
+};
 use crate::peer_rpc::{self, PeerRpc};
 use crate::peer_tls::{PeerIdentity, PeerTls};
 use crate::runtime::product::{
@@ -33,6 +36,8 @@ pub use crate::peer_tls::create_peer_certificates;
 mod auth_config;
 
 const MIN_SELF_MONITORING_INTERVAL_MS: u64 = 500;
+/// A stopping Raft leader waits at most this long for another voter to take over.
+const LEADERSHIP_HANDOFF: Duration = Duration::from_secs(2);
 
 /// Options controlling node role, retention policy, built-in self-monitoring and anonymous access.
 #[derive(Clone, Debug, Default)]
@@ -65,6 +70,8 @@ struct Manifest {
     self_monitoring: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     self_monitoring_interval: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dead_node_delay: Option<String>,
 }
 
 // Disks written with a shared peer key also store `key_hash`; it is ignored, so they reopen
@@ -150,6 +157,7 @@ impl ProductNode {
             auth_policy,
             retention_period_ms,
             self_monitoring,
+            dead_node_delay_ns,
         } = load_and_validate_manifest(manifest, Some(node), &options)?;
         let peer_ids: Vec<u64> = manifest.peers.keys().copied().collect();
         let tls = Arc::new(PeerTls::load(tls_dir, PeerIdentity::Node(node), &peer_ids)?);
@@ -217,6 +225,7 @@ impl ProductNode {
             state_path,
             enrolled,
             identity.manifest.route_key_shared_k,
+            dead_node_delay_ns,
         )?;
         let mut cfg = ClusterRuntimeConfig::new(dir);
         cfg.auth_policy = auth_policy;
@@ -251,6 +260,7 @@ impl ProductNode {
                 cardinality: Mutex::new(cardinality),
                 maintenance: Mutex::default(),
                 maintenance_backlog: Default::default(),
+                repair: Default::default(),
                 raft_status: Some(Arc::new(move || control_for_status.status())),
                 _dir_lock: Some(lock.clone()),
             },
@@ -325,31 +335,24 @@ impl ProductNode {
         self.ensure_genesis_initialized().await?;
         let control = self.control.clone();
         let runtime = self.runtime.clone();
-        let export = Arc::new(crate::runtime::product::rebuild::RebuildExport::default());
-        let server_export = export.clone();
         let server = tokio::spawn(self.rpc.clone().serve(listener, move |peer, method, body| {
-            let export = server_export.clone();
             let control = control.clone();
             let runtime = runtime.clone();
             async move {
-                if (peer_rpc::VOTE..=peer_rpc::SNAPSHOT).contains(&method) {
+                if peer_rpc::is_raft_method(method) {
                     return control.receive_raft(peer, method, &body).await;
                 }
                 if method == peer_rpc::PRIMARY_WRITE {
                     return runtime.receive_primary_rpc(body).await;
                 }
                 tokio::task::spawn_blocking(move || match method {
-                    peer_rpc::ROUTING | peer_rpc::ENSURE_ROUTE | peer_rpc::HEARTBEAT => {
-                        control.receive_control(peer, method, &body)
-                    }
-                    peer_rpc::REBUILD_CHUNK => {
-                        runtime.receive_rebuild_chunk(&control, &export, peer, &body)
-                    }
-                    peer_rpc::REBUILD_INSTALLED => {
-                        let (id, cut) = crate::control_plane::socket::parse(&body)?;
-                        peer_rpc::reply(control.record_installed(peer, id, cut))
-                            .map_err(|e| e.to_string())
-                    }
+                    peer_rpc::ROUTING
+                    | peer_rpc::ENSURE_ROUTE
+                    | peer_rpc::HEARTBEAT
+                    | peer_rpc::DEPART
+                    | peer_rpc::COVERAGE => control.receive_control(peer, method, &body),
+                    peer_rpc::ENROLL => runtime.receive_enroll(&control, &body),
+                    peer_rpc::BACKFILL => runtime.receive_backfill(&body),
                     peer_rpc::STATUS => peer_rpc::reply(Ok(serde_json::json!({
                         "raft": control.status(), "storage": runtime.product_storage_status(),
                     })))
@@ -374,8 +377,15 @@ impl ProductNode {
         let heartbeat = tokio::spawn(async move {
             let mut timer = tokio::time::interval(Duration::from_secs(1));
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut leader = None;
             loop {
-                timer.tick().await;
+                tokio::select! {
+                    _ = timer.tick() => {}
+                    new = control.leader_change(leader) => {
+                        leader = new;
+                        timer.reset();
+                    }
+                }
                 let (control, runtime, specs) = (control.clone(), runtime.clone(), specs.clone());
                 let _ = tokio::task::spawn_blocking(move || {
                     control.bootstrap_catalog_if_needed(&specs);
@@ -385,29 +395,23 @@ impl ProductNode {
             }
         });
         let _abort_heartbeat = AbortOnDrop(heartbeat.abort_handle());
-        let reconcile_runtime = self.runtime.clone();
-        let reconcile_control = self.control.clone();
-        let (stop_rebuild, mut stopping) = tokio::sync::oneshot::channel();
-        let rebuild = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = &mut stopping => break,
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-                }
-                let (runtime, control, export) = (
-                    reconcile_runtime.clone(),
-                    reconcile_control.clone(),
-                    export.clone(),
-                );
-                tokio::task::spawn_blocking(move || {
-                    runtime.reconcile_product_tablets(&control, &export)
-                })
-                .await
-                .map_err(|e| e.to_string())?;
-            }
-            Ok::<(), String>(())
-        });
+        let (stop_reconcile, stopping) = tokio::sync::oneshot::channel();
+        let reconcile = tokio::spawn(crate::runtime::product::repair::reconcile_loop(
+            self.runtime.clone(),
+            self.control.clone(),
+            stopping,
+        ));
+        let (stop_planning, stopping) = tokio::sync::oneshot::channel();
+        let planning = tokio::spawn(crate::runtime::product::repair::planning_loop(
+            self.control.clone(),
+            stopping,
+        ));
+        let (stop_backfill, stopping) = tokio::sync::oneshot::channel();
+        let backfill = tokio::spawn(crate::runtime::product::repair::backfill_loop(
+            self.runtime.clone(),
+            self.control.clone(),
+            stopping,
+        ));
         // Dropping serve closes this sender. An active blocking step still retains the runtime.
         let (stop_maintenance, mut stopped) = tokio::sync::oneshot::channel();
         let runtime = self.runtime.clone();
@@ -439,7 +443,18 @@ impl ProductNode {
         });
         let (stop_self_mon, self_mon_task) =
             spawn_self_monitoring_if_enabled(self.runtime.clone(), listen.to_owned());
-        let result = serve_cluster_http(self.runtime.clone(), listen).await;
+        let control = self.control.clone();
+        let runtime = self.runtime.clone();
+        let result = serve_cluster_http_with_handoff(self.runtime.clone(), listen, || async move {
+            // Move this node's tablets first, while it still leads if it does, then leadership.
+            let departure = runtime.depart(&control).await;
+            eprintln!("hourwing: departure took {} ms", departure.as_millis());
+            control.await_primaries_installed(LEADERSHIP_HANDOFF).await;
+            if let Some(leader) = control.hand_off_leadership(LEADERSHIP_HANDOFF).await {
+                eprintln!("hourwing: handed Raft leadership to node {leader}");
+            }
+        })
+        .await;
         if let Some(tx) = stop_self_mon {
             let _ = tx.send(());
         }
@@ -447,8 +462,12 @@ impl ProductNode {
             let _ = task.await;
         }
         let _ = stop_maintenance.send(());
-        let _ = stop_rebuild.send(());
-        rebuild.await.map_err(|e| e.to_string())??;
+        let _ = stop_reconcile.send(());
+        let _ = stop_planning.send(());
+        let _ = stop_backfill.send(());
+        reconcile.await.map_err(|e| e.to_string())?;
+        planning.await.map_err(|e| e.to_string())?;
+        backfill.await.map_err(|e| e.to_string())?;
         heartbeat.abort();
         server.abort();
         let _ = heartbeat.await;
@@ -488,6 +507,7 @@ impl GatewayNode {
             auth_policy,
             retention_period_ms,
             self_monitoring,
+            ..
         } = load_and_validate_manifest(manifest_path, None, &options)?;
         let peer_ids: Vec<u64> = manifest.peers.keys().copied().collect();
         let tls = Arc::new(PeerTls::load(tls_dir, PeerIdentity::Gateway, &peer_ids)?);
@@ -496,7 +516,7 @@ impl GatewayNode {
         let rpc = PeerRpc::new(peer_rpc::GATEWAY_SENDER_ID, Arc::new(manifest.peers), tls);
         let specs = build_uniform_shared_specs(3, manifest.tablets)?;
         let clock = Arc::new(SystemMonoClock::new());
-        let control = GatewayControlPlane::new(rpc.clone());
+        let control = GatewayControlPlane::new(rpc.clone(), clock.clone());
         let mut cfg = ClusterRuntimeConfig::new(PathBuf::new());
         cfg.auth_policy = auth_policy;
         cfg.allow_anonymous = options.allow_anonymous;
@@ -522,6 +542,7 @@ impl GatewayNode {
                 cardinality: Mutex::new(cardinality),
                 maintenance: Mutex::default(),
                 maintenance_backlog: Default::default(),
+                repair: Default::default(),
                 raft_status: None,
                 _dir_lock: None,
             },
@@ -609,6 +630,7 @@ struct ParsedManifest {
     auth_policy: hourwing_router::AuthPolicy,
     retention_period_ms: Option<u64>,
     self_monitoring: SelfMonitoringConfig,
+    dead_node_delay_ns: u64,
 }
 
 fn load_and_validate_manifest(
@@ -654,6 +676,12 @@ fn load_and_validate_manifest(
             "self_monitoring_interval must be >= {MIN_SELF_MONITORING_INTERVAL_MS}ms"
         ));
     }
+    let dead_node_delay_ns = match manifest.dead_node_delay.take() {
+        Some(spec) => parse_retention_duration_ms(&spec)
+            .map_err(|e| format!("dead_node_delay: {e}"))?
+            .saturating_mul(1_000_000),
+        None => DEFAULT_DEAD_NODE_DELAY_NS,
+    };
     for (key, &k) in &manifest.route_key_shared_k {
         RouteKey::parse_user_key(key)
             .map_err(|e| format!("invalid route_key_shared_k key: {e}"))?;
@@ -685,6 +713,7 @@ fn load_and_validate_manifest(
             enabled: sm_enabled,
             interval_ms: sm_interval_ms,
         },
+        dead_node_delay_ns,
     })
 }
 
@@ -725,6 +754,7 @@ mod tests {
                 retention_period: None,
                 self_monitoring: None,
                 self_monitoring_interval: None,
+                dead_node_delay: None,
             })
             .unwrap(),
         )
@@ -806,6 +836,7 @@ mod tests {
                     retention_period: retention.map(str::to_string),
                     self_monitoring: None,
                     self_monitoring_interval: None,
+                    dead_node_delay: None,
                 })
                 .unwrap(),
             )
@@ -886,6 +917,7 @@ mod tests {
                 retention_period: None,
                 self_monitoring: None,
                 self_monitoring_interval: None,
+                dead_node_delay: None,
             })
             .unwrap(),
         )

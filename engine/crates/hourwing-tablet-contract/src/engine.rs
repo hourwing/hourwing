@@ -44,10 +44,12 @@ pub enum TabletEnrollment {
     /// Fresh or caught-up replica (`Primary`, `Secondary`, or `Learner`).
     Standard { role: TabletRole },
     /// `Backfilling` secondary joining immediately after `backfill_cut_seq` while synchronously
-    /// inheriting the primary's per-slot `max_local_by_slot` (D2 rule 4, M1-G2 TLC refinement).
+    /// inheriting the primary's per-slot `max_local_by_slot` and portable retry ledger in the
+    /// same registration (D2 rule 4, M1-G2 TLC refinement).
     BackfillingSecondary {
         backfill_cut_seq: TabletSeq,
         inherited_max_local_by_slot: BTreeMap<SlotId, u64>,
+        inherited_retry_ledger: Vec<ExportedRetryLedgerEntry>,
     },
 }
 
@@ -98,9 +100,23 @@ impl TabletRegistration {
             enrollment: TabletEnrollment::BackfillingSecondary {
                 backfill_cut_seq,
                 inherited_max_local_by_slot,
+                inherited_retry_ledger: Vec::new(),
             },
             coverage,
         }
+    }
+
+    /// Carries the primary's portable retry ledger into a backfilling registration, so a retry
+    /// that reaches this replica after a later failover still finds its receipt.
+    pub fn with_retry_ledger(mut self, entries: Vec<ExportedRetryLedgerEntry>) -> Self {
+        if let TabletEnrollment::BackfillingSecondary {
+            inherited_retry_ledger,
+            ..
+        } = &mut self.enrollment
+        {
+            *inherited_retry_ledger = entries;
+        }
+        self
     }
 }
 
@@ -1075,6 +1091,7 @@ impl<C: Clock> TabletStorageEngine for MemTabletEngine<C> {
             ));
         }
 
+        let mut inherited_ledger = Vec::new();
         let fence = match enrollment {
             TabletEnrollment::Standard { role } => {
                 if matches!(role, TabletRole::FencedIsolate | TabletRole::RetainedSource) {
@@ -1092,12 +1109,14 @@ impl<C: Clock> TabletStorageEngine for MemTabletEngine<C> {
             TabletEnrollment::BackfillingSecondary {
                 backfill_cut_seq,
                 inherited_max_local_by_slot,
+                ref inherited_retry_ledger,
             } => {
                 if coverage.committed_seq != backfill_cut_seq {
                     return Err(ContractError::InvalidArgument(
                         "BackfillingSecondary coverage.committed_seq must equal backfill_cut_seq",
                     ));
                 }
+                inherited_ledger = inherited_retry_ledger.clone();
                 TabletFenceState::new_backfilling_secondary(
                     tablet_id,
                     slot_range,
@@ -1123,7 +1142,11 @@ impl<C: Clock> TabletStorageEngine for MemTabletEngine<C> {
             coverage,
             allocator,
             directory: ReplicaSeriesDirectory::new(tablet_id, slot_range),
-            retry_ledger: RetryLedger::new(self.ledger_config)?,
+            retry_ledger: {
+                let mut ledger = RetryLedger::new(self.ledger_config)?;
+                ledger.install_portable_entries(&inherited_ledger, self.clock.now_millis())?;
+                ledger
+            },
             staging_samples: Vec::new(),
             sealed_staging_count: 0,
             l0_parts: BTreeMap::new(),

@@ -365,13 +365,6 @@ pub fn decide_rejoin_disposition(
     }
 }
 
-/// A replacement secondary's durable acknowledgment, bound to the exact snapshot bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RebuildInstallReceipt {
-    pub cut: TabletSeq,
-    pub sha256: [u8; 32],
-}
-
 /// Per-tablet durable fence, sequence, promotion roll-forward, `donor_clamp`, and `max_local_id` state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TabletFenceState {
@@ -387,7 +380,6 @@ pub struct TabletFenceState {
     pub donor_clamp: Option<ReadWatermark>,
     pub max_local_by_slot: BTreeMap<SlotId, u64>,
     pub lineage: LineageHistory,
-    pub rebuild_install: Option<RebuildInstallReceipt>,
 }
 
 impl TabletFenceState {
@@ -413,7 +405,6 @@ impl TabletFenceState {
             checkpoint_cut_seq: TabletSeq::ZERO,
             donor_clamp: None,
             max_local_by_slot: BTreeMap::new(),
-            rebuild_install: None,
             lineage: LineageHistory::new(),
         })
     }
@@ -456,7 +447,6 @@ impl TabletFenceState {
             checkpoint_cut_seq: backfill_cut_seq,
             donor_clamp: None,
             max_local_by_slot: primary_max_local_by_slot,
-            rebuild_install: None,
             lineage: LineageHistory::starting_after(backfill_cut_seq),
         })
     }
@@ -641,7 +631,6 @@ impl TabletFenceState {
         }
         self.fenced_epoch = new_epoch;
         self.installed_epoch = new_epoch;
-        self.rebuild_install = None;
         Ok(())
     }
 
@@ -691,7 +680,6 @@ impl TabletFenceState {
         }
         self.fenced_epoch = new_epoch;
         self.installed_epoch = new_epoch;
-        self.rebuild_install = None;
         self.role = TabletRole::Primary;
         self.donor_clamp = None;
         // Roll-forward: every locally durable contiguous entry becomes authoritative committed history!

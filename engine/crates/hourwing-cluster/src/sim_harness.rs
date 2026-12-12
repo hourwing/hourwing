@@ -15,7 +15,7 @@ use crate::control_plane::{
     CpMigrationPhase, CpReplicatedCatalog, CpRetainedDonor, CpTabletRecord, OpenRaftCluster,
     OpenRaftClusterConfig, OpenRaftControlPlane,
 };
-use crate::types::{ControlPlaneError, ControlPlaneService, InitialTabletSpec};
+use crate::types::{ControlPlaneError, ControlPlaneService, InitialTabletSpec, ReplicaWatermark};
 use hourwing_faultfs::{CrashFs, CrashImage, CrashLimits, File as FaultFile, Fs, Open};
 use hourwing_pacifica::ReorderBuffer;
 use hourwing_router::{
@@ -638,7 +638,12 @@ impl DiskClusterSimHarness {
             let mut primary_tids = Vec::new();
             for (&tid, rt) in &node.tablets {
                 if let Ok(fence) = pool.tablet_fence_state(tid) {
-                    watermarks.push((rt.scope_group, tid, fence.committed_seq.0));
+                    watermarks.push(ReplicaWatermark {
+                        group: rt.scope_group,
+                        tablet: tid,
+                        committed: fence.committed_seq.0,
+                        epoch: fence.installed_epoch,
+                    });
                     if fence.role == TabletRole::Primary && !rt.paused_for_cutover {
                         primary_tids.push((rt.scope_group, tid, fence.installed_epoch));
                     }
@@ -2462,6 +2467,7 @@ impl DiskClusterSimHarness {
                 max_donatable_seq: durable_cut.0,
                 covered_time_bounds: hist_bounds.map(|r| (r.min_ts, r.max_ts)),
                 is_migration_source: false,
+                from_seq: 1,
             });
 
             let (new_epoch, _) = leader.failover_tablet_unplanned(

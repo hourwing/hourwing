@@ -691,6 +691,7 @@ fn failover_donor_retirement_requires_secondary_verified_through_persisted_commi
                 max_donatable_seq: 1,
                 covered_time_bounds: None,
                 is_migration_source: false,
+                from_seq: 1,
             }),
             now,
         )
@@ -753,6 +754,7 @@ fn failover_validates_retained_donor_cut_and_forbids_unverified_zero_cut_retire(
             max_donatable_seq: 1,
             covered_time_bounds: None,
             is_migration_source: false,
+            from_seq: 1,
         }),
         now,
     );
@@ -775,6 +777,7 @@ fn failover_validates_retained_donor_cut_and_forbids_unverified_zero_cut_retire(
                 max_donatable_seq: 0,
                 covered_time_bounds: None,
                 is_migration_source: false,
+                from_seq: 1,
             }),
             now,
         )
@@ -823,6 +826,7 @@ fn second_zero_cut_failover_cannot_reset_secondary_verified_seq_with_retained_do
                 max_donatable_seq: 0,
                 covered_time_bounds: None,
                 is_migration_source: false,
+                from_seq: 1,
             }),
             now,
         )
@@ -877,6 +881,7 @@ fn failover_promoting_lagging_or_blank_secondary_cannot_fabricate_primary_verifi
                 max_donatable_seq: 1,
                 covered_time_bounds: None,
                 is_migration_source: false,
+                from_seq: 1,
             }),
             now,
         )
@@ -973,6 +978,7 @@ fn secondary_milestone_cannot_fabricate_primary_verified_seq_for_promoted_primar
                 max_donatable_seq: 1,
                 covered_time_bounds: None,
                 is_migration_source: false,
+                from_seq: 1,
             }),
             now,
         )
@@ -1052,6 +1058,7 @@ fn register_migration_rejects_unverified_secondary_and_cutover_cannot_fabricate_
                 max_donatable_seq: 0,
                 covered_time_bounds: None,
                 is_migration_source: false,
+                from_seq: 1,
             }),
             now,
         )

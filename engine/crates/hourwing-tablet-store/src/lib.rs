@@ -38,10 +38,11 @@ pub use manifest::{
     MANIFEST_TEMP_FILENAME,
 };
 pub use store_pool::{
-    parse_retention_duration_ms, DiskCommittedReadView, OnlineMaintenance, OnlineMaintenanceStep,
+    decode_logical_slice, encode_logical_slice, parse_retention_duration_ms, rejoin_keep,
+    CatalogChange, DiskCommittedReadView, Enrollment, OnlineMaintenance, OnlineMaintenanceStep,
     PersistentTabletPool, PreparedCommitAdvance, PreparedReplicateBatch, PreparedWalFlush,
-    PreparedWriteBatch, SharedPoolLock, TabletFenceSnapshot, TabletFenceSnapshotEntry,
-    TabletPoolConfig,
+    PreparedWriteBatch, Rejoin, RoleChange, SharedPoolLock, SliceExport, SlicePartWriter,
+    StagedSliceParts, TabletFenceSnapshot, TabletFenceSnapshotEntry, TabletPoolConfig,
 };
 pub use wal::{
     encode_wal_batch, scan_wal_segment, wal_segment_filename, ClosedWalSegmentMeta,

@@ -9,18 +9,22 @@ This directory contains the TLA+ formal protocol specification, bounded exhausti
 | File | Responsibility |
 | --- | --- |
 | `PacificACommon.tla` | Pure helper operators: finite-map utilities, lexicographic `(epoch, tablet_seq)` version ordering and LWW conflict resolution, `SeriesID` consistency checks (`Inv4`), bounded FIFO `retry_ledger` lookup/append/eviction, and bisimulation state compression for expired monotonic deadlines. |
-| `PacificATablet.tla` | Main protocol state machine and all 10 core safety invariants (`Inv1`–`Inv10`). Models control-plane Raft leader failover and check-quorum silence windows, two-phase linearizable reads, PacificA primary/backup dual-disk commits, epoch fencing, secondary roll-forward promotion, authority-clamped divergent prefix donation and full-replica learner rebuild, `SeriesDef` piggybacking during backfill, transient `NodeDown` vs permanent `DiskLost` secondary failures, per-`scope_id` compaction, and 5-step whole-tablet learner migration. |
+| `PacificATablet.tla` | Main protocol state machine and all 10 core safety invariants (`Inv1`–`Inv10`). Models control-plane Raft leader failover and check-quorum silence windows, two-phase linearizable reads, PacificA primary/backup dual-disk commits, epoch fencing, secondary roll-forward promotion, authority-clamped divergent prefix donation and full-replica learner rebuild, `SeriesDef` piggybacking during backfill, transient `NodeDown` vs permanent `DiskLost` secondary failures, per-`scope_id` compaction, 5-step whole-tablet learner migration, and interim WAL replicas (planned and unplanned replacement, donor catch-up and return, planned primary handoff). |
 | `PacificACpLeaseRead.cfg` | Positive exhaustive BFS config 1: control-plane Raft failover, `cpLeaderLease` check-quorum, `SilenceWindow >= ElectionTimeout + TabletLeaseDuration`, pre-return read-lease recheck, epoch fencing, roll-forward promotion, clamped divergent prefix donation, and learner rebuild. |
 | `PacificADataPlaneIdem.cfg` | Positive exhaustive BFS config 2: multi-`scope_id` (`s1`/`s2`) pipelining, out-of-order frame reorder buffer with `(epoch, tablet_seq)` LWW resolution, bounded `retry_ledger` cross-failover idempotence and post-eviction LWW replay, single-disk replacement backfill with `SeriesDef`, and per-scope block compaction. |
 | `PacificAMigrationRepair.cfg` | Positive exhaustive BFS config 3: 5-step whole-tablet learner migration (including planned `RevokeLease` handshake and `PendingGC` dual-coverage verification barrier) plus secondary failures during backfill distinguishing transient `NodeDown` from permanent `DiskLost`. |
 | `PacificAMultiGeneration.cfg` | Positive exhaustive BFS config 4: multi-generation physical `SeriesID` coexistence, retained-donor reuse on failover (`TabletFailoverReuseRetained`), historical slice backfill (`BackfillHistoricalSlice`), and per-scope compaction (`CompactLocalBlocks`). |
+| `PacificAInterimReplica.cfg` | Positive exhaustive BFS config 5: interim WAL replicas. A crashed or departing member is replaced by an interim secondary without history (`TabletReplaceFailedSecondary`, `PlannedReplaceSecondary`); the absent member is kept as a donor, drops its unacknowledged tail and copies the committed range it missed from the primary (`CatchUpRetainedTail`), then replaces the interim replica at a new epoch (`ReturnRetainedSecondary`); planned primary handoffs revoke the primary lease and wait for the acknowledgement before promoting the secondary, which either pairs with the former primary (`PlannedRevokePrimaryLease`, `PlannedPrimaryHandoff`, `InstallHandoffSecondary`, `PlannedHandoffAbort`) or, when the primary's node shuts down, with an interim replica (`PlannedPrimaryDepart`, the product's path). |
 | `Mut1_NoCheckQuorumSilence.cfg` | Negative mutation 1: sets `EnableCheckQuorumSilence = FALSE` (waiting only one `T_lease`) → must trigger `Inv10_LeaseMutualExclusion`. |
 | `Mut2_UncommittedVisibility.cfg` | Negative mutation 2: sets `EnableCommittedOnlyVisibility = FALSE` (exposing local durable uncommitted tail) → must trigger `Inv8_CommittedOnlyVisibility`. |
 | `Mut3_MissingRepairSeriesDef.cfg` | Negative mutation 3: sets `EnableRepairSeriesDefs = FALSE` (omitting `SeriesDef` for existing series during backfill) → must trigger `Inv4_GlobalSeriesIdUniqueness`. |
 | `Mut4_NoSourceGcBarrier.cfg` | Negative mutation 4: sets `EnableSourceGcBarrier = FALSE` (reclaiming migration source before dual-replica coverage is verified) → must trigger `Inv7_MigrationSafetyAndScopeIsolation`. |
 | `Mut5_NoReadPreReturnRecheck.cfg` | Negative mutation 5: sets `EnableReadPreReturnRecheck = FALSE` (stale read surviving a pause across lease expiry) → must trigger `Inv5_ReadCompletenessFailClosed`. |
 | `Mut6_BrokenRetryLedgerSync.cfg` | Negative mutation 6: sets `EnableRetryLedger = FALSE` (omitting `retry_ledger` sync across failover) → must trigger `Inv6_CrossFailoverIdempotence`. |
-| `run_tlc.py` | Offline one-command runner: runs static audit-variable zero-leakage analysis (`verify_zero_audit_leakage`) and `LedgerLookup := 0` anti-vacuity verification, then executes all 4 positive exhaustive BFS configs and 6 negative mutation configs sequentially (`-workers 1`), verifying 0 deadlocks, full action coverage (`ClientRetryWriteHit > 0`), and clean temp cleanup. Supports `--json-out`. |
+| `Mut7_NoRetainedDonorBarrier.cfg` | Negative mutation 7: sets `EnableRetainedDonorBarrier = FALSE` (reclaiming the returning donor while the interim secondary still lacks history) → must trigger `Inv2_DualDiskDurabilityZeroLoss`. |
+| `Mut8_NoReturnCatchUpCheck.cfg` | Negative mutation 8: sets `EnableReturnCatchUpCheck = FALSE` (returning a donor as a full secondary before it holds the entries committed while it was away) → must trigger `Inv2_DualDiskDurabilityZeroLoss`. |
+| `Mut9_NoPlannedRevokeAck.cfg` | Negative mutation 9: sets `EnablePlannedRevokeAck = FALSE` (promoting the secondary without the primary's revocation acknowledgement) → must trigger `Inv10_LeaseMutualExclusion`. |
+| `run_tlc.py` | Offline one-command runner: runs static audit-variable zero-leakage analysis (`verify_zero_audit_leakage`) and `LedgerLookup := 0` anti-vacuity verification, then executes all 5 positive exhaustive BFS configs and 9 negative mutation configs sequentially (`-workers 1`), verifying 0 deadlocks, full action coverage (`ClientRetryWriteHit > 0`), and clean temp cleanup. Supports `--json-out`. |
 | `check_retained_witness.py` | Targeted retained-donor re-enrollment and multi-generation same-label witness/mutation verification suite (85 cases + `--same-label` subset). |
 
 ---
@@ -63,7 +67,8 @@ This directory contains the TLA+ formal protocol specification, bounded exhausti
 Verified with `-XX:+UseParallelGC -Xmx2g -workers 1 -coverage 1` (all 10 invariants, static audit zero-leakage check, deadlock detection, and `states_left_on_queue = 0`):
 
 - **Baseline 3-config suite (`PacificACpLeaseRead`, `PacificADataPlaneIdem`, `PacificAMigrationRepair`)**: **6,413,760** generated states, **551,386** distinct states, max depth **23**, **667,061** `ClientRetryWriteHit` transitions, **0 errors / 0 deadlocks**.
-- **Full official 4-config suite (adding `PacificAMultiGeneration.cfg`)**: **716,900** total distinct states across all 4 exhaustive positive configs, **34/34** audited actions non-zero (`TabletFailoverReuseRetained = 354`, `BackfillHistoricalSlice = 47,754`, `CompactLocalBlocks = 320,382`), **6/6** negative mutations caught cleanly.
+- **Full official 5-config suite (adding `PacificAMultiGeneration.cfg` and `PacificAInterimReplica.cfg`)**: **17,973,805** generated and **1,569,484** distinct states across all 5 exhaustive positive configs (`PacificAInterimReplica`: **9,956,851** generated, **852,584** distinct, depth **25**, 367 s), **42/42** audited actions non-zero, **9/9** negative mutations caught cleanly, in **707 s** on an Apple silicon laptop (Temurin 17, `tla2tools.jar` SHA-256 `71c10e61…`, `-workers 1`). Adding the interim-replica actions left the state counts of the first four configs unchanged, because those configs allow no planned reconfiguration (`MaxPlannedSwitches = 0`).
+- **Interim-replica reachability**: separate probes reach the intended end states within the `PacificAInterimReplica` bounds: a committed write, a planned replacement, the donor's catch-up and its return as a full secondary with the interim replica reclaimed (8 steps); the donor returning with a write it missed (8 steps); and a complete planned handoff (revoke, promote, reinstall the old primary as secondary, 4 steps).
 
 | Mutation Config | Disabled Safety Guard | Caught Invariant | Trace Steps | Distinct States | Elapsed |
 | --- | --- | --- | ---: | ---: | ---: |
@@ -73,6 +78,9 @@ Verified with `-XX:+UseParallelGC -Xmx2g -workers 1 -coverage 1` (all 10 invaria
 | `Mut4_NoSourceGcBarrier.cfg` | `EnableSourceGcBarrier = FALSE` | `Inv7_MigrationSafetyAndScopeIsolation` | 7 | 5,543 | 1.09 s |
 | `Mut5_NoReadPreReturnRecheck.cfg` | `EnableReadPreReturnRecheck = FALSE` | `Inv5_ReadCompletenessFailClosed` | 11 | 30,106 | 4.47 s |
 | `Mut6_BrokenRetryLedgerSync.cfg` | `EnableRetryLedger = FALSE` | `Inv6_CrossFailoverIdempotence` | 7 | 2,688 | 0.83 s |
+| `Mut7_NoRetainedDonorBarrier.cfg` | `EnableRetainedDonorBarrier = FALSE` | `Inv2_DualDiskDurabilityZeroLoss` | 6 | 871 | 0.58 s |
+| `Mut8_NoReturnCatchUpCheck.cfg` | `EnableReturnCatchUpCheck = FALSE` | `Inv2_DualDiskDurabilityZeroLoss` | 9 | 10,357 | 2.49 s |
+| `Mut9_NoPlannedRevokeAck.cfg` | `EnablePlannedRevokeAck = FALSE` | `Inv10_LeaseMutualExclusion` | 2 | 8 | 0.31 s |
 
 ---
 
@@ -101,11 +109,12 @@ Environment overrides:
 
 TLC exhaustively checks all reachable states strictly within the finite constants below (`ElectionTimeout = 2`, `TabletLeaseDuration = 1`, `SilenceWindow = 3`, 3 nodes `n1`–`n3`):
 
-| Config | Scopes | ClientBatches | MaxSeq | MaxEpoch | MaxTicks | MaxCpFailovers | MaxNodeFails | MaxDiskLosses | MaxMigrations | LedgerCap |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `PacificACpLeaseRead` | 1 | 1 | 2 | 3 | 3 | 1 | 1 | 0 | 0 | 2 |
-| `PacificADataPlaneIdem` | 2 | 2 | 3 | 2 | 1 | 0 | 1 | 1 | 0 | 1 |
-| `PacificAMigrationRepair` | 2 | 1 | 2 | 3 | 1 | 0 | 1 | 2 | 1 | 2 |
+| Config | Scopes | ClientBatches | MaxSeq | MaxEpoch | MaxTicks | MaxCpFailovers | MaxNodeFails | MaxDiskLosses | MaxMigrations | MaxPlannedSwitches | LedgerCap |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `PacificACpLeaseRead` | 1 | 1 | 2 | 3 | 3 | 1 | 1 | 0 | 0 | 0 | 2 |
+| `PacificADataPlaneIdem` | 2 | 2 | 3 | 2 | 1 | 0 | 1 | 1 | 0 | 0 | 1 |
+| `PacificAMigrationRepair` | 2 | 1 | 2 | 3 | 1 | 0 | 1 | 2 | 1 | 0 | 2 |
+| `PacificAInterimReplica` | 1 | 1 | 2 | 4 | 2 | 0 | 1 | 0 | 0 | 2 | 2 |
 
 What bounded TLA+ checking **does not** prove by itself:
 - Unbounded safety for arbitrary node counts, unbounded sequence lengths, or arbitrary consecutive failures beyond the modeled constants.
