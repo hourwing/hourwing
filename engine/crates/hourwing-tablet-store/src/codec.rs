@@ -536,6 +536,15 @@ struct HistogramPageBytes {
     minimum: usize,
 }
 
+/// Reject values that could be written but never decoded, before reserving a WAL slot.
+#[inline]
+pub(crate) fn check_stored_value(value: &SampleValue) -> Result<()> {
+    if let SampleValue::Histogram(histogram) = value {
+        histogram_page_bytes(histogram)?;
+    }
+    Ok(())
+}
+
 // Match decode_sample_value's per-vector limits. In particular, custom bounds
 // are stored even if there are no spans or observations.
 fn histogram_page_bytes(h: &Histogram) -> Result<HistogramPageBytes> {

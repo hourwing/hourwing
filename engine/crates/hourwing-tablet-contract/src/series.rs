@@ -38,8 +38,15 @@ impl CanonicalLabel {
     }
 }
 
-/// Validates that `labels` is non-empty and strictly sorted by ascending `name` without duplicates.
+const MAX_SERIES_LABELS: usize = 512;
+
+/// Validates that the labels fit a durable series definition and have unique, sorted names.
 pub fn validate_canonical_labels(labels: &[CanonicalLabel]) -> Result<()> {
+    if labels.len() > MAX_SERIES_LABELS {
+        return Err(ContractError::InvalidArgument(
+            "series exceeds the label count limit",
+        ));
+    }
     if labels.is_empty() {
         return Err(ContractError::InvalidArgument(
             "series must contain at least one canonical label",
@@ -96,6 +103,11 @@ pub fn decode_packed_canonical_labels(packed: &[u8]) -> Result<Vec<CanonicalLabe
     let mut labels = Vec::new();
     let mut prev_name: Option<&str> = None;
     while let Some(name_bytes) = parts.next() {
+        if labels.len() == MAX_SERIES_LABELS {
+            return Err(ContractError::InvalidArgument(
+                "series exceeds the label count limit",
+            ));
+        }
         let Some(val_bytes) = parts.next() else {
             return Err(ContractError::InvalidArgument(
                 "packed canonical labels has odd token count",
@@ -256,7 +268,7 @@ impl SeriesDef {
                 .map_err(|_| ContractError::CorruptFormat("SeriesDef label_count varint"))?,
         )
         .map_err(|_| ContractError::CorruptFormat("SeriesDef label_count overflow"))?;
-        if count == 0 || count > 512 {
+        if !(1..=MAX_SERIES_LABELS).contains(&count) {
             return Err(ContractError::CorruptFormat(
                 "SeriesDef label_count out of bounds",
             ));
@@ -2851,6 +2863,35 @@ impl SeriesDefinitionsSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_and_structured_definitions_obey_the_wal_label_limit() {
+        let labels: Vec<_> = (0..=512)
+            .map(|label| CanonicalLabel::new(format!("key{label:03}"), "v").unwrap())
+            .collect();
+        let define = |labels: &[CanonicalLabel]| {
+            SeriesDef::new(
+                ScopeId(2),
+                SeriesId::encode(SlotId(0), 1).unwrap(),
+                labels.to_vec(),
+                OriginSeq::ZERO,
+            )
+        };
+        let valid = &labels[..512];
+        let definition = define(valid).unwrap();
+        let mut bytes = Vec::new();
+        definition.encode(&mut bytes);
+        assert_eq!(
+            SeriesDef::decode(&mut Reader::new(&bytes)).unwrap(),
+            definition
+        );
+        assert_eq!(
+            decode_packed_canonical_labels(&encode_canonical_label_bytes(valid)).unwrap(),
+            valid
+        );
+        assert!(define(&labels).is_err());
+        assert!(decode_packed_canonical_labels(&encode_canonical_label_bytes(&labels)).is_err());
+    }
 
     fn sample_labels(metric: &str, host: &str) -> Vec<CanonicalLabel> {
         vec![

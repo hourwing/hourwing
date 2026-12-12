@@ -10,6 +10,10 @@ use hourwing_tablet_contract::{
     SlotId, SlotRange, SubBatchId, TabletId, TabletRegistration, TabletReplicateFrame, TabletRole,
     TabletSeq, TabletStorageEngine, TabletWalSegmentHeader, TimedSample,
 };
+use hourwing_tablet_contract::{
+    Histogram, HistogramCounts, NodeWriteBatch, ResetHint, TabletWalHeader, TabletWriteSubBatch,
+    WalFrameKind,
+};
 use hourwing_tablet_store::{
     scan_wal_segment, wal_segment_filename, PersistentTabletPool, SegmentScanOutcome,
     TabletPoolConfig,
@@ -79,6 +83,202 @@ fn batch(seq: u64) -> NodeReplicateBatch {
                 origin,
             }],
         }],
+    }
+}
+
+#[test]
+fn an_unknown_checksummed_segment_version_is_never_unlinked() {
+    let fs = CrashFs::new();
+    register(&mut open(fs.clone()).unwrap(), TABLET);
+    let header = TabletWalSegmentHeader {
+        segment_seq: 2,
+        first_node_lsn: 1,
+        format_version: TabletWalSegmentHeader::CURRENT_VERSION + 1,
+    };
+    let file = fs.open(&wal(2), Open::NEW).unwrap();
+    header.write_durable(&file).unwrap();
+    fs.sync_dir(Path::new(ROOT)).unwrap();
+    drop(file);
+    let cold = fs.crash_image().recover();
+    assert!(matches!(
+        open(cold.clone()),
+        Err(ContractError::CorruptFormat(_))
+    ));
+    assert_eq!(
+        cold.metadata(&wal(2)).unwrap().len,
+        header.encode().len() as u64
+    );
+}
+
+#[test]
+fn a_checksummed_unsupported_record_cannot_erase_a_valid_successor() {
+    for unsupported_header in [false, true] {
+        unsupported_record(unsupported_header);
+    }
+}
+
+fn unsupported_record(unsupported_header: bool) {
+    let fs = CrashFs::new();
+    register(&mut open(fs.clone()).unwrap(), TABLET);
+    let file = fs.open(&wal(1), Open::RW).unwrap();
+    let offset = file.metadata().unwrap().len;
+    let mut frames = Vec::new();
+    for (lsn, tag) in [(1u64, 0xff), (2, 4)] {
+        let mut body = lsn.to_le_bytes().to_vec();
+        body.extend_from_slice(&[tag, 0]);
+        let header = TabletWalHeader::for_payload(
+            TABLET,
+            EPOCH,
+            TabletSeq::ZERO,
+            ScopeId::DEFAULT,
+            WalFrameKind::CommittedWatermark,
+            0,
+            0,
+            &body,
+        )
+        .unwrap();
+        if lsn == 2 {
+            hourwing_tablet_store::WalRecordPayload::decode_with_lsn(header, &body).unwrap();
+        }
+        header.encode_frame(&body, &mut frames).unwrap();
+    }
+    if unsupported_header {
+        let (first, _) = frames.split_at_mut(hourwing_tablet_contract::TABLET_WAL_HEADER_LEN);
+        first[28] = 0xff;
+        let (body, checksum) = first.split_at_mut(first.len() - 4);
+        checksum.copy_from_slice(&crc32c::crc32c(body).to_le_bytes());
+    }
+    write_all_at(&file, &frames, offset).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    let cold = fs.crash_image().recover();
+    assert!(matches!(
+        open(cold.clone()),
+        Err(ContractError::CorruptFormat(_))
+    ));
+    let file = cold.open(&wal(1), Open::READ).unwrap();
+    assert_eq!(file.metadata().unwrap().len, offset + frames.len() as u64);
+    let mut retained = vec![0; frames.len()];
+    hourwing_faultfs::read_exact_at(&file, &mut retained, offset).unwrap();
+    assert_eq!(retained, frames);
+}
+
+fn custom_histogram(count: u32) -> SampleValue {
+    let histogram = Histogram {
+        schema: -53,
+        zero_threshold: 0.0,
+        sum: 0.0,
+        reset_hint: ResetHint::Unknown,
+        positive_spans: Vec::new(),
+        negative_spans: Vec::new(),
+        custom_values: (0..count).map(f64::from).collect(),
+        counts: HistogramCounts::Integer {
+            count: 0,
+            zero_count: 0,
+            positive_deltas: Vec::new(),
+            negative_deltas: Vec::new(),
+        },
+    };
+    histogram.validate().unwrap();
+    SampleValue::Histogram(Arc::new(histogram))
+}
+
+#[test]
+fn histogram_decoder_limit_is_enforced_before_either_replica_reserves_a_wal_slot() {
+    for role in [TabletRole::Primary, TabletRole::Secondary] {
+        let fs = CrashFs::with_limits(hourwing_faultfs::CrashLimits {
+            max_file_bytes: 32 << 20,
+            max_total_bytes: 64 << 20,
+            ..Default::default()
+        });
+        let reopen = || {
+            PersistentTabletPool::open(
+                fs.clone(),
+                ROOT,
+                Arc::new(SimClock::new(1000)),
+                TabletPoolConfig {
+                    max_wal_segment_bytes: 32 << 20,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let mut pool = reopen();
+        let slots = SlotRange::new(0, 63).unwrap();
+        pool.register_tablet(TabletRegistration::standard(
+            ScopeGroupId::SHARED,
+            TABLET,
+            slots,
+            EPOCH,
+            role,
+            CoverageManifest::new_full(ScopeGroupId::SHARED, TABLET, slots, EPOCH),
+        ))
+        .unwrap();
+        for (seq, value, reject) in [
+            (1, custom_histogram(65_537), true),
+            (1, custom_histogram(65_536), false),
+            (2, SampleValue::Float(42.0), false),
+        ] {
+            let mut request = batch(seq);
+            let frame = &mut request.frames[0];
+            let sample = &mut frame.samples[0];
+            sample.value = value;
+            let result = if role == TabletRole::Secondary {
+                pool.apply_node_replicate_batch(request)
+                    .results
+                    .remove(0)
+                    .map(|_| ())
+            } else {
+                let sub = TabletWriteSubBatch {
+                    tablet_id: TABLET,
+                    epoch: EPOCH,
+                    scope_id: SCOPE,
+                    sub_batch_id: frame.sub_batch_id,
+                    payload_sha256: frame.payload_sha256,
+                    series_defs: std::mem::take(&mut frame.inline_series_defs),
+                    samples: vec![(sample.series_id, sample.timestamp_ms, sample.value.clone())],
+                };
+                pool.submit_node_write_batch(NodeWriteBatch {
+                    sub_batches: vec![sub],
+                })
+                .results
+                .remove(0)
+                .map(|_| ())
+            };
+            if reject {
+                assert!(
+                    matches!(result, Err(ContractError::InvalidArgument(_))),
+                    "{role:?}: {result:?}"
+                );
+                assert!(!pool.is_poisoned());
+                assert_eq!(
+                    pool.tablet_fence_state(TABLET).unwrap().durable_seq,
+                    TabletSeq::ZERO
+                );
+            } else {
+                result.unwrap();
+                if role == TabletRole::Primary {
+                    pool.advance_committed_seq(TABLET, EPOCH, TabletSeq(seq))
+                        .unwrap();
+                }
+            }
+        }
+        drop(pool);
+        let pool = reopen();
+        let fence = pool.tablet_fence_state(TABLET).unwrap();
+        assert_eq!(fence.committed_seq, TabletSeq(2));
+        assert_eq!(fence.durable_seq, TabletSeq(2));
+        let view = pool
+            .open_read_view(TABLET, SCOPE, ReadWatermark::new(EPOCH, TabletSeq(2)))
+            .unwrap();
+        for (seq, value) in [(1, custom_histogram(65_536)), (2, SampleValue::Float(42.0))] {
+            let id = SeriesId::encode(SlotId(0), seq).unwrap();
+            let rows = view
+                .query_series_samples(id, CoverageManifest::ALL_TIME)
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].value == value);
+        }
     }
 }
 

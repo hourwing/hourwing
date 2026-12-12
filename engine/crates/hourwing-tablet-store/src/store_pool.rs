@@ -3514,6 +3514,8 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             ));
         }
 
+        crate::wal::check_item_count(sub.series_defs.len())?;
+        crate::wal::check_item_count(sub.samples.len())?;
         let next_seq = state.fence.durable_seq.checked_next()?;
         let mut candidate_dir: Option<Arc<ReplicaSeriesDirectory>> = None;
         let mut candidate_alloc: Option<Option<Arc<PrimarySeriesAllocator>>> = None;
@@ -3550,6 +3552,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         let mut ordinals = SubBatchOrdinals::with_capacity(sub.samples.len());
         for (row, (sid, ts, val)) in sub.samples.into_iter().enumerate() {
             verify_dir.verify_known_series(sub.scope_id, sid)?;
+            crate::codec::check_stored_value(&val)?;
             let ordinal = ordinals.assign(sid, ts);
             let start_timestamp_ms = starts.get(row).copied().unwrap_or(0);
             timed_samples.push(TimedSample {
@@ -3678,6 +3681,8 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             });
         }
 
+        crate::wal::check_item_count(frame.inline_series_defs.len())?;
+        crate::wal::check_item_count(frame.samples.len())?;
         let mut slot_updates = Vec::new();
         let mut candidate_dir: Option<Arc<ReplicaSeriesDirectory>> = None;
         let mut dirty_ids = Vec::new();
@@ -3732,6 +3737,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             }
             for sample in &frame.samples {
                 verify_dir.verify_known_series(frame.scope_id, sample.series_id)?;
+                crate::codec::check_stored_value(&sample.value)?;
                 if sample.origin.epoch != ep_raw || sample.origin.tablet_seq != frame.tablet_seq.0 {
                     return Err(ContractError::CorruptFormat(
                         "sample OriginSeq mismatches replication frame (origin_epoch, tablet_seq)",
@@ -4357,6 +4363,7 @@ impl<F: Fs, C: Clock> TabletStorageEngine for PersistentTabletPool<F, C> {
         entries: &[ExportedRetryLedgerEntry],
     ) -> Result<()> {
         self.check_not_poisoned()?;
+        crate::wal::check_item_count(entries.len())?;
         let mut staged = self
             .tablets
             .get(&tablet_id)

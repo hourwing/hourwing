@@ -3,7 +3,7 @@
 //! segment rotation, `WalSegmentSpan` tracking, and torn-tail-safe crash recovery
 //! (Contract Item 1, D11, D12, H3).
 
-use crate::codec::{decode_timed_sample, encode_timed_sample};
+use crate::codec::{check_stored_value, decode_timed_sample, encode_timed_sample};
 use hourwing_encoding::varint::{put_uvarint, Reader};
 use hourwing_faultfs::latency::Histogram;
 use hourwing_faultfs::{read_exact_at, write_all_at, File, Fs, Open};
@@ -11,8 +11,8 @@ use hourwing_tablet_contract::engine::TimedSample;
 use hourwing_tablet_contract::error::{ContractError, Result};
 use hourwing_tablet_contract::fence::{NodeWalCheckpointTracker, WalSegmentSpan};
 use hourwing_tablet_contract::format::{
-    TabletWalHeader, TabletWalSegmentHeader, WalFrameKind, WAL_FLAG_HAS_INLINE_SERIES_DEFS,
-    WAL_SEGMENT_HEADER_LEN,
+    TabletWalHeader, TabletWalSegmentHeader, WalFrameKind, TABLET_WAL_HEADER_LEN,
+    WAL_FLAG_HAS_INLINE_SERIES_DEFS, WAL_SEGMENT_HEADER_LEN,
 };
 use hourwing_tablet_contract::ids::{
     Epoch, ReadWatermark, ScopeId, SubBatchId, TabletId, TabletSeq,
@@ -84,6 +84,17 @@ pub enum WalRecordPayload {
     },
 }
 
+const MAX_WAL_ITEMS: usize = 1 << 20;
+
+pub(crate) fn check_item_count(count: usize) -> Result<()> {
+    if count > MAX_WAL_ITEMS {
+        return Err(ContractError::InvalidArgument(
+            "WAL item count exceeds decoder limit",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn encode_portable_entries(out: &mut Vec<u8>, entries: &[ExportedRetryLedgerEntry]) {
     put_uvarint(out, entries.len() as u64);
     for e in entries {
@@ -102,7 +113,7 @@ pub(crate) fn decode_portable_entries(r: &mut Reader<'_>) -> Result<Vec<Exported
             .map_err(|_| ContractError::CorruptFormat("WAL Ledger count"))?,
     )
     .map_err(|_| ContractError::CorruptFormat("WAL Ledger count overflow"))?;
-    if count > (1 << 20) {
+    if count > MAX_WAL_ITEMS {
         return Err(ContractError::CorruptFormat(
             "WAL Ledger count out of bounds",
         ));
@@ -193,6 +204,8 @@ impl WalRecordPayload {
                 series_defs,
                 samples,
             } => {
+                check_item_count(series_defs.len())?;
+                check_item_count(samples.len())?;
                 body.push(1u8);
                 put_uvarint(body, recorded_at.0);
                 body.extend_from_slice(&sub_batch_id.to_le_bytes());
@@ -203,6 +216,7 @@ impl WalRecordPayload {
                 }
                 put_uvarint(body, samples.len() as u64);
                 for s in samples {
+                    check_stored_value(&s.value)?;
                     encode_timed_sample(body, s);
                 }
                 let has_defs = !series_defs.is_empty();
@@ -228,6 +242,8 @@ impl WalRecordPayload {
                 inline_series_defs,
                 samples,
             } => {
+                check_item_count(inline_series_defs.len())?;
+                check_item_count(samples.len())?;
                 body.push(2u8);
                 put_uvarint(body, recorded_at.0);
                 body.extend_from_slice(&sub_batch_id.to_le_bytes());
@@ -239,6 +255,7 @@ impl WalRecordPayload {
                 }
                 put_uvarint(body, samples.len() as u64);
                 for s in samples {
+                    check_stored_value(&s.value)?;
                     encode_timed_sample(body, s);
                 }
                 let has_defs = !inline_series_defs.is_empty();
@@ -301,6 +318,7 @@ impl WalRecordPayload {
                 target_now,
                 entries,
             } => {
+                check_item_count(entries.len())?;
                 body.push(9u8);
                 put_uvarint(body, target_now.0);
                 encode_portable_entries(body, entries);
@@ -355,7 +373,7 @@ impl WalRecordPayload {
                         .map_err(|_| ContractError::CorruptFormat("WAL PrimaryWrite n_defs"))?,
                 )
                 .map_err(|_| ContractError::CorruptFormat("WAL PrimaryWrite n_defs overflow"))?;
-                if n_defs > (1 << 20) {
+                if n_defs > MAX_WAL_ITEMS {
                     return Err(ContractError::CorruptFormat("WAL n_defs out of bounds"));
                 }
                 let mut series_defs = Vec::with_capacity(n_defs.min(256));
@@ -368,7 +386,7 @@ impl WalRecordPayload {
                         .map_err(|_| ContractError::CorruptFormat("WAL PrimaryWrite n_samples"))?,
                 )
                 .map_err(|_| ContractError::CorruptFormat("WAL PrimaryWrite n_samples overflow"))?;
-                if n_samples != header.ordinal_count as usize || n_samples > (1 << 20) {
+                if n_samples != header.ordinal_count as usize || n_samples > MAX_WAL_ITEMS {
                     return Err(ContractError::CorruptFormat(
                         "WAL PrimaryWrite ordinal_count mismatch",
                     ));
@@ -411,7 +429,7 @@ impl WalRecordPayload {
                     .map_err(|_| {
                         ContractError::CorruptFormat("WAL SecondaryReplicate n_defs overflow")
                     })?;
-                if n_defs > (1 << 20) {
+                if n_defs > MAX_WAL_ITEMS {
                     return Err(ContractError::CorruptFormat("WAL n_defs out of bounds"));
                 }
                 let mut inline_series_defs = Vec::with_capacity(n_defs.min(256));
@@ -425,7 +443,7 @@ impl WalRecordPayload {
                 .map_err(|_| {
                     ContractError::CorruptFormat("WAL SecondaryReplicate n_samples overflow")
                 })?;
-                if n_samples != header.ordinal_count as usize || n_samples > (1 << 20) {
+                if n_samples != header.ordinal_count as usize || n_samples > MAX_WAL_ITEMS {
                     return Err(ContractError::CorruptFormat(
                         "WAL SecondaryReplicate ordinal_count mismatch",
                     ));
@@ -554,6 +572,13 @@ pub enum SegmentScanOutcome {
     },
 }
 
+// Both on-disk header types end with a little-endian checksum over the preceding
+// bytes. Only consult this on a decode failure, off the normal replay path.
+fn intact_header(bytes: &[u8]) -> bool {
+    let (body, checksum) = bytes.split_at(bytes.len() - 4);
+    crc32c::crc32c(body).to_le_bytes() == checksum
+}
+
 /// Scans `path` and decodes CRC-verified WAL frames, enforcing contiguous `node_lsn` starting at
 /// `seg_header.first_node_lsn`.
 pub fn scan_wal_segment<F: Fs>(fs: &F, path: &Path) -> Result<SegmentScanOutcome> {
@@ -577,8 +602,13 @@ pub fn scan_wal_segment<F: Fs>(fs: &F, path: &Path) -> Result<SegmentScanOutcome
 
     let mut seg_hdr_bytes = [0u8; WAL_SEGMENT_HEADER_LEN];
     seg_hdr_bytes.copy_from_slice(&bytes[..WAL_SEGMENT_HEADER_LEN]);
-    let Ok(seg_header) = TabletWalSegmentHeader::decode(&seg_hdr_bytes) else {
-        return Ok(SegmentScanOutcome::TornSegmentHeader);
+    let seg_header = match TabletWalSegmentHeader::decode(&seg_hdr_bytes) {
+        Ok(header) => header,
+        // The header is synced before any record can be appended.
+        Err(_) if file_len == WAL_SEGMENT_HEADER_LEN && !intact_header(&seg_hdr_bytes) => {
+            return Ok(SegmentScanOutcome::TornSegmentHeader);
+        }
+        Err(error) => return Err(error),
     };
 
     let mut cursor = WAL_SEGMENT_HEADER_LEN;
@@ -589,26 +619,28 @@ pub fn scan_wal_segment<F: Fs>(fs: &F, path: &Path) -> Result<SegmentScanOutcome
     while cursor < bytes.len() {
         match TabletWalHeader::decode_frame(&bytes[cursor..]) {
             Ok((hdr, payload_slice, consumed)) => {
-                match WalRecordPayload::decode_with_lsn(hdr, payload_slice) {
-                    Ok(rec) => {
-                        if rec.node_lsn != expected_lsn {
-                            return Err(ContractError::CorruptFormat(
-                                "non-contiguous node_lsn inside WAL segment",
-                            ));
-                        }
-                        expected_lsn = expected_lsn
-                            .checked_add(1)
-                            .ok_or(ContractError::CorruptFormat("WAL node_lsn overflow"))?;
-                        records.push(rec);
-                        cursor += consumed;
-                    }
-                    Err(_) => {
-                        had_torn_tail = true;
-                        break;
-                    }
+                // Both CRCs passed. An unsupported payload can precede acknowledged
+                // records. Fail the open without truncating any of this segment.
+                let rec = WalRecordPayload::decode_with_lsn(hdr, payload_slice)?;
+                if rec.node_lsn != expected_lsn {
+                    return Err(ContractError::CorruptFormat(
+                        "non-contiguous node_lsn inside WAL segment",
+                    ));
                 }
+                expected_lsn = expected_lsn
+                    .checked_add(1)
+                    .ok_or(ContractError::CorruptFormat("WAL node_lsn overflow"))?;
+                records.push(rec);
+                cursor += consumed;
             }
             Err(_) => {
+                // A valid header checksum with unknown flags or kind is a
+                // format error. A recognized header can still have a torn body.
+                if let Some(header) = bytes[cursor..].first_chunk::<TABLET_WAL_HEADER_LEN>() {
+                    if intact_header(header) {
+                        TabletWalHeader::decode(header)?;
+                    }
+                }
                 had_torn_tail = true;
                 break;
             }
