@@ -234,6 +234,12 @@ uses the same four-second retry budget as an online join. This hint conveys no
 read or write authority. Attempts still use current leases, the same write
 identity and two durable copies. Quota failures are returned immediately.
 
+An interrupted write can have an uncertain outcome. During a [process crash
+trial](evidence/2026-12-12-recovery-and-capacity.md#writes-during-a-departure-and-return)
+some requests returned 503 even though the points were visible after recovery.
+Preserve the original payload, tenant and timestamps when retrying. The
+per-tablet write identity includes a digest of the original request bytes.
+
 An explicit join takes priority. Otherwise the leader waits for four seconds of stable
 placement in the same term. Every storage member must be healthy, installed at the
 catalog epochs and able to participate in redistribution. A pending learner, retained
