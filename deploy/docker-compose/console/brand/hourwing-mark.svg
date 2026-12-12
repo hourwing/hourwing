@@ -1,30 +1,12 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Hourwing emblem">
-  <defs>
-    <linearGradient id="hwm-top" x1="32" y1="10" x2="32" y2="27" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#a7f3d0"/>
-      <stop offset="58%" stop-color="#34d399"/>
-      <stop offset="100%" stop-color="#10b981"/>
-    </linearGradient>
-    <linearGradient id="hwm-mid" x1="32" y1="24" x2="32" y2="33" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#5eead4"/>
-      <stop offset="100%" stop-color="#14b8a6"/>
-    </linearGradient>
-    <linearGradient id="hwm-bot" x1="32" y1="54" x2="32" y2="37" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#6ee7b7"/>
-      <stop offset="55%" stop-color="#10b981"/>
-      <stop offset="100%" stop-color="#059669"/>
-    </linearGradient>
-    <linearGradient id="hwm-core" x1="32" y1="24" x2="32" y2="40" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#fef08a"/>
-      <stop offset="52%" stop-color="#fbbf24"/>
-      <stop offset="100%" stop-color="#d97706"/>
-    </linearGradient>
-  </defs>
-  <path d="M29.2 26.2 L8.5 10.5 L21.8 10.5 L30.8 21.8 Z" fill="url(#hwm-top)"/>
-  <path d="M34.8 26.2 L55.5 10.5 L42.2 10.5 L33.2 21.8 Z" fill="url(#hwm-top)"/>
-  <path d="M23.8 32 L6 24.4 L17.4 24.4 L25.2 29.4 Z" fill="url(#hwm-mid)"/>
-  <path d="M40.2 32 L58 24.4 L46.6 24.4 L38.8 29.4 Z" fill="url(#hwm-mid)"/>
-  <path d="M29.2 37.8 L13.5 53.5 L24.8 53.5 L30.8 42.2 Z" fill="url(#hwm-bot)"/>
-  <path d="M34.8 37.8 L50.5 53.5 L39.2 53.5 L33.2 42.2 Z" fill="url(#hwm-bot)"/>
-  <path d="M32 24.8 L38.2 32 L32 39.2 L25.8 32 Z" fill="url(#hwm-core)"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="Hourwing">
+  <style>
+    @media (prefers-color-scheme: dark) {
+      .wings { fill: #71F7BE; }
+      .base { fill: #1AD5A0; }
+      .sample { fill: #FFBF3B; }
+    }
+  </style>
+  <path class="wings" fill="#008A60" d="M2 7H15C21 7 25 10.5 25 16.5V25H17C9 25 5 18 2 7Z M62 7H49C43 7 39 10.5 39 16.5V25H47C55 25 59 18 62 7Z"/>
+  <path class="base" fill="#074B3B" d="M6 29H17L25 37V47C25 54 21 57 15 57H10V42C7 39 6 34 6 29Z M58 29H47L39 37V47C39 54 43 57 49 57H54V42C57 39 58 34 58 29Z"/>
+  <path class="sample" fill="#F4A513" d="M32 22L41 31L32 40L23 31Z"/>
 </svg>
