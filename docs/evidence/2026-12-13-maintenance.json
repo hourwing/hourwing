@@ -1,0 +1,2202 @@
+{
+  "commit": "b2b6c9ee1dc09f019fba3fa5785e672d7b12fe89",
+  "profile": "release",
+  "binary_sha256": "9658b78feb5b9b18f2c3894c3235aef8cfe56297502866b107db6b20e83c3460",
+  "host": "Apple M4 Pro, 48 GiB, macOS, one shared disk",
+  "processes": 3,
+  "threads_per_process": 2,
+  "replication_factor": 2,
+  "tablets": 64,
+  "tenant_width": 32,
+  "probes": {
+    "bench/product-path/churn.py": "f1a6ff6b989b1be454390d05b920f6bf7a00f6f3631f49cb1832b581d04486c5",
+    "bench/product-path/capacity.py": "ecfa37cf22437ad2cdc5d3aba37a037c9a09e0fbbab8f0ddb2115d0b891783a6",
+    "bench/product-path/online-scale.py": "500ee00f8bed0b60afa524a22354d658bca7753fcce86b20e5bed3c7dab700a6",
+    "bench/product-path/mixed-scale.py": "d7d6e45e61202916409864f3434f36da74befb7b7931903203ae627dff3d8544",
+    "bench/product-path/query-latency.py": "c5f25a4f6167637a9a745aad7807b1d6ef978fc7e9e60676b07438a1734350e7",
+    "bench/product-path/wire.py": "f859e65a0fb8a041126b69bc4e96621f14d09c8d8ad50deef5bd6702b8900262"
+  },
+  "runs": {
+    "mixed": {
+      "series": 90000,
+      "cold_per_period": 10000,
+      "rounds": 24,
+      "period": 5,
+      "batch": 10000,
+      "writers": 2,
+      "plateau_mib": 64,
+      "node_target_mib": 256,
+      "rss_mib": 4096,
+      "reserve_disk_mib": 12288,
+      "swap_growth_mib": 128,
+      "probe_ids": 1000,
+      "unique_ids": 331000,
+      "planned_points": 2501000,
+      "groups": 126,
+      "tenant_cap_per_primary": 2000000,
+      "acknowledged_points": 2501000,
+      "memory": {
+        "round_end_mib": [323.2,310.3,300.9,310.7,323.8,308.5,321.2,335.5,335.9,345.4,356.8,339.7,330.1,334.2,342.9,348.1,357.4,366,372.5,357.4,357.8,355.2,345.5,329.1],
+        "growth_mib": 5.9,
+        "node_growth_mib": [-6.7,5,7.6],
+        "tail_rounds": 12,
+        "tail_span_mib": 43.4,
+        "node_tail_span_mib": [19.7,19.8,8.4],
+        "low_water_8_rounds": [
+          {
+            "first_round": 1,
+            "total_mib": 300.9,
+            "node_mib": [107.2,99.5,94.2]
+          },
+          {
+            "first_round": 9,
+            "total_mib": 330.1,
+            "node_mib": [113,105.5,103.4]
+          },
+          {
+            "first_round": 17,
+            "total_mib": 329.1,
+            "node_mib": [111.3,107.4,110.4]
+          }
+        ],
+        "trend_note": "Diagnostic RSS at cold round ends, scaled by new logical IDs. Tail slopes use least squares. Minima use complete non-overlapping 8-round blocks. Neither establishes an absolute memory bound.",
+        "tail_slope_mib_per_round": 0.81,
+        "node_tail_slope_mib_per_round": [0.382,0.322,0.107],
+        "tail_slope_mib_per_10k_cold_ids": 0.81,
+        "node_tail_slope_mib_per_10k_cold_ids": [0.382,0.322,0.107],
+        "plateau": true
+      },
+      "completed": true,
+      "passed": true,
+      "failure_reasons": [],
+      "within_deadlines": true,
+      "rss_peaks_mib": {
+        "fresh": {
+          "running": {
+            "1": 133.5,
+            "2": 126.7,
+            "3": 122
+          },
+          "lifetime": {
+            "1": 136.34,
+            "2": 129.77,
+            "3": 124.55
+          }
+        },
+        "restart": {
+          "running": {
+            "1": 105.7,
+            "2": 102.4,
+            "3": 101.8
+          },
+          "lifetime": {
+            "1": 111.69,
+            "2": 106.19,
+            "3": 105.28
+          }
+        },
+        "late_restart": {
+          "running": {
+            "1": 79.2,
+            "2": 79,
+            "3": 96.7
+          },
+          "lifetime": {
+            "1": 82.34,
+            "2": 79.52,
+            "3": 96.92
+          }
+        }
+      },
+      "rss_peak_note": "Per node and process generation. Running uses guard samples and can miss spikes. Lifetime uses ru_maxrss at stop. Node peaks need not coincide. Diagnostic only.",
+      "binary_sha256": "9658b78feb5b9b18f2c3894c3235aef8cfe56297502866b107db6b20e83c3460",
+      "peak_sampled_rss_mib": [133.5,126.7,122],
+      "max_swap_growth_mib": 0,
+      "peak_total_mib": 379.7,
+      "rss_node_order": [
+        "1",
+        "2",
+        "3"
+      ],
+      "ack_samples_s": 19998.31,
+      "audits": {
+        "live": {
+          "completed": true,
+          "pairs": 64,
+          "active": [30816,29516,29668],
+          "directory": [222652,222420,216928],
+          "directory_paged_series": [207504,207594,207405],
+          "allocator_paged_series": [105830,101568,103375],
+          "mapped_bytes": [24009744,23589564,23747148],
+          "page_failures_total": [0,0,0],
+          "verified_points": 2401000,
+          "rss_mib": [111.1,100.9,101],
+          "elapsed_s": 4.1858
+        },
+        "restarted": {
+          "completed": true,
+          "pairs": 64,
+          "active": [30816,29516,29668],
+          "directory": [222652,222420,216928],
+          "directory_paged_series": [222652,222420,216928],
+          "allocator_paged_series": [114072,108348,108580],
+          "mapped_bytes": [25884556,25295967,24964391],
+          "page_failures_total": [0,0,0],
+          "verified_points": 2401000,
+          "rss_mib": [83.3,84.8,84.7],
+          "elapsed_s": 4.1557
+        },
+        "late_live": {
+          "completed": true,
+          "pairs": 64,
+          "active": [30816,29516,29668],
+          "directory": [222652,222420,216928],
+          "directory_paged_series": [222652,222420,216928],
+          "allocator_paged_series": [114072,108348,108580],
+          "mapped_bytes": [25884556,25295967,24964391],
+          "page_failures_total": [0,0,0],
+          "verified_points": 2501000,
+          "rss_mib": [101.1,99.4,100.9],
+          "elapsed_s": 4.2908
+        },
+        "late_restarted": {
+          "completed": true,
+          "pairs": 64,
+          "active": [30816,29516,29668],
+          "directory": [222652,222420,216928],
+          "directory_paged_series": [222652,222420,216928],
+          "allocator_paged_series": [114072,108348,108580],
+          "mapped_bytes": [25884448,25295658,24964210],
+          "page_failures_total": [0,0,0],
+          "verified_points": 2501000,
+          "rss_mib": [79.2,79,96.7],
+          "elapsed_s": 4.5361
+        }
+      },
+      "expiry": {
+        "completed": true,
+        "baseline": [30816,29516,29668],
+        "expires_unix_s": 1797118140,
+        "before": [31153,29855,29992],
+        "before_unix_s": 1797118116.673555,
+        "after": [30816,29516,29668],
+        "after_unix_s": 1797118141.030231,
+        "elapsed_s": 24.4933
+      },
+      "lifetime_peaks_mib": {
+        "fresh_stop": [136.3,129.8,124.5],
+        "restart_stop": [111.7,106.2,105.3],
+        "late_restart_stop": [82.3,79.5,96.9]
+      },
+      "late": [],
+      "round_end_nodes_mib": [
+        [118,102.4,102.8],
+        [108.2,103.3,98.8],
+        [107.2,99.5,94.2],
+        [109.5,103.2,98],
+        [113.8,108.8,101.2],
+        [109.3,102.2,97],
+        [114.9,107.3,99],
+        [116.5,114.2,104.8],
+        [118.2,114.3,103.4],
+        [119.7,115.5,110.2],
+        [125,116.5,115.3],
+        [117.7,112.4,109.6],
+        [113.1,105.5,111.5],
+        [113,109,112.2],
+        [118.4,112.2,112.3],
+        [119.1,115.8,113.2],
+        [119.9,119.3,118.2],
+        [131,118.9,116.1],
+        [128.4,125.3,118.8],
+        [125.6,117,114.8],
+        [122.4,118.4,117],
+        [121.6,119.3,114.3],
+        [121.4,110,114.1],
+        [111.3,107.4,110.4]
+      ],
+      "round_end_counters": {
+        "1": {
+          "hourwing_identity_mapped_bytes": 0,
+          "hourwing_identity_heap_buffer_bytes": 35481088,
+          "hourwing_identity_touched_bytes": 0,
+          "hourwing_identity_released_bytes_total": 0,
+          "hourwing_identity_directory_paged_series": 0,
+          "hourwing_identity_allocator_paged_series": 0,
+          "hourwing_tablet_maintenance_pending_durable_staging_rows": 134303,
+          "hourwing_label_cache_eager_charge_bytes": 20932492,
+          "hourwing_label_cache_hot_charge_bytes": 0,
+          "hourwing_identity_overlay_series": 0,
+          "hourwing_identity_dirty_definitions": 40000,
+          "hourwing_series_bounds_packed_bytes": 459879,
+          "hourwing_series_bounds_heap_bytes": 459879,
+          "hourwing_series_bounds_paged_bytes_total": 0,
+          "hourwing_series_bounds_failures_total": 0,
+          "hourwing_tablet_maintenance_l0_splits_total": 0,
+          "hourwing_tablet_maintenance_l1_merges_total": 0,
+          "hourwing_tablet_maintenance_checkpoint_rows_total": 65697,
+          "hourwing_tablet_maintenance_busy_steps_total": 0,
+          "hourwing_label_index_heap_bytes": 12390512,
+          "hourwing_part_pages_cache_bytes": 0,
+          "hourwing_series_bounds_indexes": 96,
+          "hourwing_series_bounds_unsupported_total": 0,
+          "hourwing_memory_target_bytes": 805306368,
+          "hourwing_identity_page_failures_total": 0,
+          "hourwing_tablet_maintenance_failed": 0
+        },
+        "12": {
+          "hourwing_identity_mapped_bytes": 31930168,
+          "hourwing_identity_heap_buffer_bytes": 29493991,
+          "hourwing_identity_touched_bytes": 20912295,
+          "hourwing_identity_released_bytes_total": 54536178,
+          "hourwing_identity_directory_paged_series": 277653,
+          "hourwing_identity_allocator_paged_series": 142460,
+          "hourwing_tablet_maintenance_pending_durable_staging_rows": 166857,
+          "hourwing_label_cache_eager_charge_bytes": 32791188,
+          "hourwing_label_cache_hot_charge_bytes": 0,
+          "hourwing_identity_overlay_series": 0,
+          "hourwing_identity_dirty_definitions": 20000,
+          "hourwing_series_bounds_packed_bytes": 16285674,
+          "hourwing_series_bounds_heap_bytes": 16285674,
+          "hourwing_series_bounds_paged_bytes_total": 0,
+          "hourwing_series_bounds_failures_total": 0,
+          "hourwing_tablet_maintenance_l0_splits_total": 907,
+          "hourwing_tablet_maintenance_l1_merges_total": 117,
+          "hourwing_tablet_maintenance_checkpoint_rows_total": 2233143,
+          "hourwing_tablet_maintenance_busy_steps_total": 0,
+          "hourwing_label_index_heap_bytes": 22672736,
+          "hourwing_part_pages_cache_bytes": 0,
+          "hourwing_series_bounds_indexes": 630,
+          "hourwing_series_bounds_unsupported_total": 0,
+          "hourwing_memory_target_bytes": 805306368,
+          "hourwing_identity_page_failures_total": 0,
+          "hourwing_tablet_maintenance_failed": 0
+        },
+        "24": {
+          "hourwing_identity_mapped_bytes": 70123897,
+          "hourwing_identity_heap_buffer_bytes": 20992124,
+          "hourwing_identity_touched_bytes": 29220483,
+          "hourwing_identity_released_bytes_total": 3242187716,
+          "hourwing_identity_directory_paged_series": 609080,
+          "hourwing_identity_allocator_paged_series": 307417,
+          "hourwing_tablet_maintenance_pending_durable_staging_rows": 137993,
+          "hourwing_label_cache_eager_charge_bytes": 37453750,
+          "hourwing_label_cache_hot_charge_bytes": 0,
+          "hourwing_identity_overlay_series": 0,
+          "hourwing_identity_dirty_definitions": 20000,
+          "hourwing_series_bounds_packed_bytes": 22067175,
+          "hourwing_series_bounds_heap_bytes": 22067175,
+          "hourwing_series_bounds_paged_bytes_total": 0,
+          "hourwing_series_bounds_failures_total": 0,
+          "hourwing_tablet_maintenance_l0_splits_total": 1897,
+          "hourwing_tablet_maintenance_l1_merges_total": 263,
+          "hourwing_tablet_maintenance_checkpoint_rows_total": 4662007,
+          "hourwing_tablet_maintenance_busy_steps_total": 1,
+          "hourwing_label_index_heap_bytes": 27189504,
+          "hourwing_part_pages_cache_bytes": 0,
+          "hourwing_series_bounds_indexes": 722,
+          "hourwing_series_bounds_unsupported_total": 0,
+          "hourwing_memory_target_bytes": 805306368,
+          "hourwing_identity_page_failures_total": 0,
+          "hourwing_tablet_maintenance_failed": 0
+        }
+      }
+    },
+    "cold": {
+      "series": 100000,
+      "cold_per_period": null,
+      "rounds": 8,
+      "period": 5,
+      "batch": 10000,
+      "writers": 2,
+      "plateau_mib": 64,
+      "node_target_mib": 256,
+      "rss_mib": 4096,
+      "reserve_disk_mib": 12288,
+      "swap_growth_mib": 128,
+      "probe_ids": 1000,
+      "unique_ids": 901000,
+      "planned_points": 1801000,
+      "groups": 91,
+      "tenant_cap_per_primary": 2000000,
+      "acknowledged_points": 1801000,
+      "memory": {
+        "round_end_mib": [369.7,391.7,394.1,416,448,445.1,465,453.8],
+        "growth_mib": 84.1,
+        "node_growth_mib": [27.5,31.5,25.1],
+        "tail_rounds": 4,
+        "tail_span_mib": 19.9,
+        "node_tail_span_mib": [9,6.1,15.9],
+        "low_water_8_rounds": [
+          {
+            "first_round": 1,
+            "total_mib": 369.7,
+            "node_mib": [128.5,120.4,120.8]
+          }
+        ],
+        "trend_note": "Diagnostic RSS at cold round ends, scaled by new logical IDs. Tail slopes use least squares. Minima use complete non-overlapping 8-round blocks. Neither establishes an absolute memory bound.",
+        "tail_slope_mib_per_round": 3.73,
+        "node_tail_slope_mib_per_round": [1.44,1.78,0.51],
+        "tail_slope_mib_per_10k_cold_ids": 0.373,
+        "node_tail_slope_mib_per_10k_cold_ids": [0.144,0.178,0.051],
+        "plateau": true
+      },
+      "completed": true,
+      "passed": true,
+      "failure_reasons": [],
+      "within_deadlines": true,
+      "rss_peaks_mib": {
+        "fresh": {
+          "running": {
+            "1": 193.1,
+            "2": 171.9,
+            "3": 167.6
+          },
+          "lifetime": {
+            "1": 194.56,
+            "2": 178.8,
+            "3": 173.97
+          }
+        },
+        "restart": {
+          "running": {
+            "1": 162.4,
+            "2": 135.4,
+            "3": 154.5
+          },
+          "lifetime": {
+            "1": 165.36,
+            "2": 141.67,
+            "3": 156.98
+          }
+        },
+        "late_restart": {
+          "running": {
+            "1": 156.6,
+            "2": 140.3,
+            "3": 156.5
+          },
+          "lifetime": {
+            "1": 162.48,
+            "2": 146.22,
+            "3": 157.14
+          }
+        }
+      },
+      "rss_peak_note": "Per node and process generation. Running uses guard samples and can miss spikes. Lifetime uses ru_maxrss at stop. Node peaks need not coincide. Diagnostic only.",
+      "binary_sha256": "9658b78feb5b9b18f2c3894c3235aef8cfe56297502866b107db6b20e83c3460",
+      "peak_sampled_rss_mib": [193.1,171.9,167.6],
+      "max_swap_growth_mib": 0,
+      "peak_total_mib": 526.1,
+      "rss_node_order": [
+        "1",
+        "2",
+        "3"
+      ],
+      "ack_samples_s": 19998.27,
+      "audits": {
+        "live": {
+          "completed": true,
+          "pairs": 64,
+          "active": [34504,32552,32944],
+          "directory": [605327,605133,591540],
+          "directory_paged_series": [543896,556825,533615],
+          "allocator_paged_series": [277592,276397,265729],
+          "mapped_bytes": [66195246,67845047,65183673],
+          "page_failures_total": [0,0,0],
+          "verified_points": 1601000,
+          "rss_mib": [170.8,161.3,154.8],
+          "elapsed_s": 7.2242
+        },
+        "restarted": {
+          "completed": true,
+          "pairs": 64,
+          "active": [34504,32552,32944],
+          "directory": [605327,605133,591540],
+          "directory_paged_series": [605327,605133,591540],
+          "allocator_paged_series": [309460,295673,295867],
+          "mapped_bytes": [70931732,69426497,68388097],
+          "page_failures_total": [0,0,0],
+          "verified_points": 1601000,
+          "rss_mib": [108.2,84.9,101.4],
+          "elapsed_s": 7.1618
+        },
+        "late_live": {
+          "completed": true,
+          "pairs": 64,
+          "active": [34504,32552,32944],
+          "directory": [605327,605133,591540],
+          "directory_paged_series": [605327,605133,591540],
+          "allocator_paged_series": [309460,295673,295867],
+          "mapped_bytes": [71268269,69513362,68629830],
+          "page_failures_total": [0,0,0],
+          "verified_points": 1801000,
+          "rss_mib": [148,116.1,145.2],
+          "elapsed_s": 7.3883
+        },
+        "late_restarted": {
+          "completed": true,
+          "pairs": 64,
+          "active": [34504,32552,32944],
+          "directory": [605327,605133,591540],
+          "directory_paged_series": [605327,605133,591540],
+          "allocator_paged_series": [309460,295673,295867],
+          "mapped_bytes": [72314294,70790527,69773695],
+          "page_failures_total": [0,0,0],
+          "verified_points": 1801000,
+          "rss_mib": [155,125.7,141.4],
+          "elapsed_s": 7.5056
+        }
+      },
+      "expiry": {
+        "completed": true,
+        "baseline": [34504,32552,32944],
+        "expires_unix_s": 1797118320,
+        "before": [34849,32850,33301],
+        "before_unix_s": 1797118266.408004,
+        "after": [34504,32552,32944],
+        "after_unix_s": 1797118320.528957,
+        "elapsed_s": 54.2571
+      },
+      "lifetime_peaks_mib": {
+        "fresh_stop": [194.6,178.8,174],
+        "restart_stop": [165.4,141.7,157],
+        "late_restart_stop": [162.5,146.2,157.1]
+      },
+      "late": [],
+      "round_end_nodes_mib": [
+        [128.5,120.4,120.8],
+        [136,125,130.7],
+        [136.1,125.3,132.7],
+        [144.7,135.9,135.4],
+        [152.7,145.8,149.5],
+        [157.2,147.7,140.2],
+        [161.7,147.2,156.1],
+        [156,151.9,145.9]
+      ],
+      "round_end_counters": {
+        "1": {
+          "hourwing_identity_mapped_bytes": 18467948,
+          "hourwing_identity_heap_buffer_bytes": 40517339,
+          "hourwing_identity_touched_bytes": 18467948,
+          "hourwing_identity_released_bytes_total": 0,
+          "hourwing_identity_directory_paged_series": 159695,
+          "hourwing_identity_allocator_paged_series": 82828,
+          "hourwing_tablet_maintenance_pending_durable_staging_rows": 163170,
+          "hourwing_label_cache_eager_charge_bytes": 29221430,
+          "hourwing_label_cache_hot_charge_bytes": 0,
+          "hourwing_identity_overlay_series": 20000,
+          "hourwing_identity_dirty_definitions": 33398,
+          "hourwing_series_bounds_packed_bytes": 2718594,
+          "hourwing_series_bounds_heap_bytes": 2718594,
+          "hourwing_series_bounds_paged_bytes_total": 0,
+          "hourwing_series_bounds_failures_total": 0,
+          "hourwing_tablet_maintenance_l0_splits_total": 48,
+          "hourwing_tablet_maintenance_l1_merges_total": 0,
+          "hourwing_tablet_maintenance_checkpoint_rows_total": 219052,
+          "hourwing_tablet_maintenance_busy_steps_total": 0,
+          "hourwing_label_index_heap_bytes": 21294784,
+          "hourwing_part_pages_cache_bytes": 0,
+          "hourwing_series_bounds_indexes": 184,
+          "hourwing_series_bounds_unsupported_total": 0,
+          "hourwing_memory_target_bytes": 805306368,
+          "hourwing_identity_page_failures_total": 0,
+          "hourwing_tablet_maintenance_failed": 0
+        },
+        "4": {
+          "hourwing_identity_mapped_bytes": 93336662,
+          "hourwing_identity_heap_buffer_bytes": 37317306,
+          "hourwing_identity_touched_bytes": 38482429,
+          "hourwing_identity_released_bytes_total": 1417683121,
+          "hourwing_identity_directory_paged_series": 821414,
+          "hourwing_identity_allocator_paged_series": 407935,
+          "hourwing_tablet_maintenance_pending_durable_staging_rows": 192935,
+          "hourwing_label_cache_eager_charge_bytes": 45803762,
+          "hourwing_label_cache_hot_charge_bytes": 0,
+          "hourwing_identity_overlay_series": 1199,
+          "hourwing_identity_dirty_definitions": 53270,
+          "hourwing_series_bounds_packed_bytes": 19540073,
+          "hourwing_series_bounds_heap_bytes": 19540073,
+          "hourwing_series_bounds_paged_bytes_total": 0,
+          "hourwing_series_bounds_failures_total": 0,
+          "hourwing_tablet_maintenance_l0_splits_total": 524,
+          "hourwing_tablet_maintenance_l1_merges_total": 36,
+          "hourwing_tablet_maintenance_checkpoint_rows_total": 1407065,
+          "hourwing_tablet_maintenance_busy_steps_total": 5,
+          "hourwing_label_index_heap_bytes": 36298368,
+          "hourwing_part_pages_cache_bytes": 0,
+          "hourwing_series_bounds_indexes": 600,
+          "hourwing_series_bounds_unsupported_total": 0,
+          "hourwing_memory_target_bytes": 805306368,
+          "hourwing_identity_page_failures_total": 0,
+          "hourwing_tablet_maintenance_failed": 0
+        },
+        "8": {
+          "hourwing_identity_mapped_bytes": 206757928,
+          "hourwing_identity_heap_buffer_bytes": 44539866,
+          "hourwing_identity_touched_bytes": 65264894,
+          "hourwing_identity_released_bytes_total": 7189266615,
+          "hourwing_identity_directory_paged_series": 1577912,
+          "hourwing_identity_allocator_paged_series": 789475,
+          "hourwing_tablet_maintenance_pending_durable_staging_rows": 188753,
+          "hourwing_label_cache_eager_charge_bytes": 62061862,
+          "hourwing_label_cache_hot_charge_bytes": 0,
+          "hourwing_identity_overlay_series": 0,
+          "hourwing_identity_dirty_definitions": 53491,
+          "hourwing_series_bounds_packed_bytes": 38271800,
+          "hourwing_series_bounds_heap_bytes": 19483339,
+          "hourwing_series_bounds_paged_bytes_total": 26596291,
+          "hourwing_series_bounds_failures_total": 0,
+          "hourwing_tablet_maintenance_l0_splits_total": 1124,
+          "hourwing_tablet_maintenance_l1_merges_total": 132,
+          "hourwing_tablet_maintenance_checkpoint_rows_total": 3011247,
+          "hourwing_tablet_maintenance_busy_steps_total": 7,
+          "hourwing_label_index_heap_bytes": 50884304,
+          "hourwing_part_pages_cache_bytes": 0,
+          "hourwing_series_bounds_indexes": 928,
+          "hourwing_series_bounds_unsupported_total": 0,
+          "hourwing_memory_target_bytes": 805306368,
+          "hourwing_identity_page_failures_total": 0,
+          "hourwing_tablet_maintenance_failed": 0
+        }
+      }
+    },
+    "cap": {
+      "series": 2000000,
+      "batch": 20000,
+      "hot_metric": 200000,
+      "writers": 4,
+      "node_target_mib": 1024,
+      "period_s": 5,
+      "waves": [
+        {
+          "wave": 0,
+          "warmup": true,
+          "seconds": 5.965,
+          "lag_ms": null,
+          "rss_mib": [763.2,764,722.9],
+          "batches": 100
+        },
+        {
+          "wave": 1,
+          "warmup": true,
+          "seconds": 2.988,
+          "lag_ms": null,
+          "rss_mib": [815.5,783.5,780.1],
+          "batches": 100
+        },
+        {
+          "wave": 2,
+          "warmup": false,
+          "seconds": 5.073,
+          "lag_ms": 72.67104199999963,
+          "rss_mib": [699.3,664.5,630.5],
+          "batches": 100,
+          "write_batches_ms": {
+            "scheduled_to_ack": [88.82,106.05,142.1,135.17,114.7,64.55,59.16,66.72,56.71,61.85,59.37,60.54,92.96,81.43,144.52,92.78,108.56,122.54,116.59,147.79,158.68,108.72,121.66,144.35,94.31,111.42,131.42,153.57,124.42,158.79,74.54,85.31,71.44,59.81,73.31,67.43,83.24,87.27,100.82,128.5,142.41,143.25,93.2,101.49,103.35,258.53,132.66,158.49,164.35,191.72,145.31,134.45,82.66,102.82,153.99,144.46,123.66,129.42,82.35,83.74,86.25,240.55,171.58,140.44,172.24,188.49,142.16,152.54,170.01,166.65,188.24,134.45,129.48,127.36,148.92,121.62,173.4,93.21,117.51,147.66,141.6,112.83,80.77,65.89,64.5,75.69,55.84,101.98,184.69,205.88,162.73,186.84,257.67,180.08,206.45,237.76,231.37,181.28,129.48,122.61],
+            "dispatch_delay": [0.99,10.1,6.64,3.52,5.89,6.82,8.41,7.89,5.16,4.88,5.33,3.74,1.74,6.12,58.88,9.92,2.74,10.13,9.02,1.93,5.21,0.72,2.64,3.61,2.99,0.1,10.11,8.13,10.14,60.88,12.02,10.11,7.34,8,6.39,1.83,5.68,4.52,10.14,1.09,6.58,10.11,5.43,4.7,10.13,63.72,15.12,10.16,6.52,58.6,9.32,10.06,4.34,0.4,8.84,4.46,9.44,4.51,1.81,5.09,1.3,77.75,28.93,7.09,10.12,40.62,4.8,9.27,10.09,5.83,4.44,1.19,4.73,5.37,5.96,4.42,58.5,9.56,10.31,10.09,5.21,4.49,1.14,6.35,3.85,8.29,2.29,6.85,10.1,10.12,0.98,10.1,83.28,34.42,7.96,3.99,57.8,8.94,6.54,37.86],
+            "encode": [2.35,2.32,2.57,2.27,2.52,1.29,2.88,1.18,2.14,1.3,2.46,1.29,3.22,1.96,4.17,4.95,2.99,3.58,2.4,3.71,3.17,3.3,4.18,2.31,1.7,1.39,1.43,2.86,15.71,4.99,6.92,3.49,2.65,3.18,3.27,3.6,2.9,3.24,3.04,2.56,1.84,1.18,1.68,1.9,15.9,5.77,7.72,2.41,3.07,3.05,3.58,3.06,2.46,3.01,2.22,3.34,3.21,1.41,2.99,1.57,1.24,5.46,8.88,4.87,8.27,3.39,1.97,2.94,2.6,2.99,2.3,2.14,1.21,1.36,2.37,16.28,4.15,5.63,3.56,3.24,3.94,3,1.85,2.47,2.99,2.46,2.89,2.11,2.74,2.04,2.76,1.29,4.65,5.28,3.4,3.52,3.97,5.02,2.3,2.27],
+            "http": [85.48,93.62,132.89,129.38,106.29,56.44,47.87,57.66,49.4,55.67,51.58,55.52,88,73.35,81.47,77.91,102.83,108.83,105.17,142.15,150.29,104.7,114.84,138.42,89.62,109.93,119.87,142.58,98.57,92.92,55.6,71.72,61.45,48.63,63.65,62,74.65,79.51,87.64,124.84,133.98,131.96,86.09,94.88,77.31,189.03,109.82,145.92,154.76,130.07,132.42,121.33,75.86,99.41,142.94,136.67,111,123.5,77.54,77.09,83.71,157.34,133.76,128.48,153.85,144.48,135.4,140.33,157.32,157.83,181.5,131.12,123.55,120.63,140.6,100.92,110.76,78.02,103.64,134.33,132.45,105.34,77.78,57.06,57.66,64.94,50.66,93.03,171.85,193.72,159,175.45,169.74,140.37,195.09,230.25,169.61,167.31,120.63,82.47]
+          }
+        },
+        {
+          "wave": 3,
+          "warmup": false,
+          "seconds": 5.085,
+          "lag_ms": 85.11308299999953,
+          "rss_mib": [657.5,619.4,571.8],
+          "batches": 100,
+          "write_batches_ms": {
+            "scheduled_to_ack": [278.51,200.26,183.23,136.58,197.54,93.98,97.57,100.39,104.55,114.18,120.45,129.93,172.13,122.19,108.4,102.3,91.6,79.09,125.6,75.48,83.31,86.45,91.78,106.85,132.44,129.64,79.56,84.19,77.99,72.47,65.42,77.05,118.26,159.48,158.43,221.43,228.03,177.9,189.65,156.81,194.1,144.06,148.02,97.98,104.86,128.43,139.44,129.27,126.75,136.23,124.8,74.84,78.65,61.75,84.96,72.55,87.47,94.5,135.66,186.34,196.26,200.44,214.69,164.92,212.65,167.65,165.67,156.63,143.65,93.54,80.74,70.71,83.51,86.66,97.83,137.71,162.67,148.37,162.31,169.75,234.01,183.88,225.67,180.04,211.58,161.62,179.57,133.15,147.92,139.52,142.79,92.84,138.91,206.03,210.74,160.78,218.39,171.73,184.94,135.08],
+            "dispatch_delay": [172.49,123.73,76.62,29.77,78.6,29.8,5.77,4.29,1.29,4.63,4.24,4.71,8.56,1.16,8.57,2.87,10.06,9.16,57.74,8.83,10.44,0.37,10.1,9.41,4.76,2.09,6.09,9.62,10.1,9.2,2.53,9.59,10.19,60.48,11.59,3.86,1.33,4.67,10.11,21.52,28.15,7.92,0.8,10.1,2.53,3.15,10.07,3.43,7.84,58.04,9.34,5.2,10.13,4.86,7.03,4.56,10.11,10.11,8.5,1.33,5.04,10.1,6.2,6.88,97.23,48.22,14.95,9.35,12.74,8.68,10.29,5.01,10.09,10.1,10.1,8.38,9.59,3.53,4.52,1.61,64.31,15.41,10.13,3.48,34.11,1.58,25.78,6.9,11.69,3.63,4.29,5.49,3.27,9.26,7.95,3.32,50.88,6.14,10.84,7.59],
+            "encode": [4,5.66,5.07,3.57,3.96,3.24,1.45,1.04,0.98,1.44,2.71,1.25,2.5,1.48,2.13,2.84,1.32,15.65,4.4,5.1,3.56,3.26,1.88,2.43,4.01,4.53,2.23,4.03,2.64,1.34,2.59,1.57,16.24,4.63,6.32,5.18,3.22,3.16,2.52,2.64,2.27,2.72,2.7,2.24,3.16,2.2,1.43,1.43,15.71,6.16,7.76,2.81,3.72,1.91,1.93,2.62,2.02,2.5,2.23,1.39,4.37,2.26,1.25,2.13,3.73,4.59,3.39,3.39,3.22,3.18,2.28,2.39,3.66,2.98,1.31,2.93,1.35,2.21,2.08,1.33,4.34,5.77,3.85,4.39,1.99,3.37,3.45,2.1,1.91,3.23,2.51,1.38,2.99,1.85,2.57,14.89,4.68,3.58,3.33,4.4],
+            "http": [102.02,70.87,101.54,103.24,114.97,60.95,90.36,95.06,102.28,108.11,113.5,123.98,161.08,119.54,97.7,96.59,80.21,54.27,63.46,61.55,69.3,82.82,79.8,95.01,123.68,123.02,71.23,70.54,65.24,61.93,60.3,65.89,91.84,94.37,140.52,212.38,223.49,170.07,177.03,132.65,163.68,133.41,144.52,85.65,99.17,123.09,127.94,124.41,103.2,72.03,107.71,66.83,64.81,54.98,76,65.36,75.34,81.88,124.93,183.62,186.85,188.08,207.24,155.91,111.68,114.83,147.33,143.89,127.7,81.68,68.17,63.31,69.76,73.58,86.41,126.39,151.72,142.63,155.71,166.81,165.36,162.7,211.68,172.17,175.48,156.67,150.35,124.14,134.33,132.65,135.99,85.96,132.66,194.92,200.21,142.57,162.82,162.01,170.76,123.09]
+          }
+        }
+      ],
+      "warmup_rate": 0,
+      "rss_limit_mib": 6144,
+      "swap_growth_mib": 512,
+      "reserve_disk_mib": 12288,
+      "completed": true,
+      "passed": false,
+      "failure_reasons": [
+        "write deadline missed"
+      ],
+      "within_deadlines": false,
+      "rss_peaks_mib": {
+        "fresh": {
+          "running": {
+            "1": 815.5,
+            "2": 798.5,
+            "3": 783.2
+          },
+          "lifetime": {
+            "1": 832.69,
+            "2": 805.12,
+            "3": 792.66
+          }
+        },
+        "restart": {
+          "running": {
+            "1": 266.3,
+            "2": 263.9,
+            "3": 255
+          },
+          "lifetime": {
+            "1": 272.86,
+            "2": 269.62,
+            "3": 266.06
+          }
+        }
+      },
+      "rss_peak_note": "Per node and process generation. Running uses guard samples and can miss spikes. Lifetime uses ru_maxrss at stop. Node peaks need not coincide. Diagnostic only.",
+      "binary_sha256": "9658b78feb5b9b18f2c3894c3235aef8cfe56297502866b107db6b20e83c3460",
+      "tenant_cap_per_primary": 2000000,
+      "swap_start_mib": 11206,
+      "last_rss_mib": [243.7,213,223.2],
+      "peak_sampled_rss_mib": [815.5,798.5,783.2],
+      "rss_node_order": [
+        "1",
+        "2",
+        "3"
+      ],
+      "max_swap_growth_mib": 0,
+      "queries": 20,
+      "query_errors": [],
+      "read": {
+        "p50_ms": 49,
+        "p99_ms": 196.57
+      },
+      "write": {
+        "p50_ms": 129.64,
+        "p99_ms": 257.67
+      },
+      "ack_samples_s": 396624,
+      "memory": {
+        "round_end_mib": [1994.3,1848.7],
+        "growth_mib": -145.6,
+        "node_growth_mib": [-41.8,-45.1,-58.7],
+        "tail_rounds": 1,
+        "tail_span_mib": 0,
+        "node_tail_span_mib": [0,0,0],
+        "low_water_8_rounds": [],
+        "trend_note": "Diagnostic RSS at timed wave ends, excluding warmup. No new cold IDs. Tail slopes use least squares. Minima use complete non-overlapping 8-round blocks. Neither establishes an absolute memory bound."
+      },
+      "storage_metrics": [
+        {
+          "hourwing_memory_capacity_bytes": 51539607552,
+          "hourwing_memory_capacity_detected": 1,
+          "hourwing_memory_percent": 60,
+          "hourwing_memory_target_bytes": 1073741824,
+          "hourwing_memory_http_write_credits_bytes": 134217728,
+          "hourwing_memory_primary_write_credits_bytes": 67108864,
+          "hourwing_memory_http_query_slots": 4,
+          "hourwing_memory_http_read_slots": 2,
+          "hourwing_memory_query_limit_bytes": 268435456,
+          "hourwing_memory_query_retained_bytes": 0,
+          "hourwing_memory_query_peak_bytes": 6176,
+          "hourwing_memory_query_rejections_total": 0,
+          "hourwing_identity_directory_paged_series": 624919,
+          "hourwing_identity_allocator_paged_series": 219296,
+          "hourwing_identity_heap_buffer_bytes": 119772904,
+          "hourwing_identity_overlay_series": 0,
+          "hourwing_identity_dirty_definitions": 0,
+          "hourwing_identity_mapped_bytes": 63018999,
+          "hourwing_identity_touched_bytes": 63018999,
+          "hourwing_identity_released_bytes_total": 151465492,
+          "hourwing_identity_page_failures_total": 0,
+          "hourwing_series_bounds_indexes": 80,
+          "hourwing_series_bounds_packed_bytes": 23067758,
+          "hourwing_series_bounds_heap_bytes": 23067758,
+          "hourwing_series_bounds_recovery_peak_heap_bytes": 0,
+          "hourwing_series_bounds_created_bytes_total": 31737714,
+          "hourwing_series_bounds_recovered_bytes_total": 0,
+          "hourwing_series_bounds_paged_bytes_total": 0,
+          "hourwing_series_bounds_paged_blocks_total": 0,
+          "hourwing_series_bounds_files_created_total": 0,
+          "hourwing_series_bounds_failures_total": 0,
+          "hourwing_series_bounds_unsupported_total": 0,
+          "hourwing_label_cache_budget_bytes": 134217728,
+          "hourwing_label_cache_eager_charge_bytes": 68101886,
+          "hourwing_label_cache_hot_charge_bytes": 0,
+          "hourwing_label_cache_hits_total": 0,
+          "hourwing_label_cache_misses_total": 0,
+          "hourwing_label_cache_evictions_total": 0,
+          "hourwing_label_cache_demotions_total": 0,
+          "hourwing_label_cache_scans_total": 0,
+          "hourwing_label_index_series": 1343030,
+          "hourwing_label_index_postings": 1253635,
+          "hourwing_label_index_entries": 5372120,
+          "hourwing_label_index_heap_bytes": 64770949,
+          "hourwing_part_pages_cache_entries": 33,
+          "hourwing_part_pages_cache_bytes": 89296,
+          "hourwing_part_pages_cache_budget_bytes": 33554432,
+          "hourwing_part_pages_cache_hits_total": 447,
+          "hourwing_part_pages_cache_misses_total": 52,
+          "hourwing_tablet_maintenance_steps_total": 19,
+          "hourwing_tablet_maintenance_busy_steps_total": 6,
+          "hourwing_tablet_maintenance_expansion_deferrals_total": 0,
+          "hourwing_tablet_maintenance_checkpoint_rows_total": 4149695,
+          "hourwing_tablet_maintenance_checkpoint_parts_total": 80,
+          "hourwing_tablet_maintenance_compactions_total": 37,
+          "hourwing_tablet_maintenance_l0_splits_total": 37,
+          "hourwing_tablet_maintenance_l1_merges_total": 0,
+          "hourwing_tablet_maintenance_expired_parts_total": 0,
+          "hourwing_tablet_maintenance_wal_segments_unlinked_total": 6,
+          "hourwing_tablet_maintenance_manifest_publications_total": 10,
+          "hourwing_tablet_maintenance_pending_durable_staging_rows": 1222425,
+          "hourwing_tablet_maintenance_closed_wal_segments": 2,
+          "hourwing_tablet_maintenance_failed": 0,
+          "hourwing_tablet_maintenance_step_duration_seconds_max": 1.690615,
+          "hourwing_tablet_maintenance_manifest_duration_seconds_max": 1.404408,
+          "hourwing_tablet_maintenance_pool_lock_duration_seconds_max": 0.025072,
+          "hourwing_operation_seconds_sum{stage=\"write\"}": 18.127274253,
+          "hourwing_operation_seconds_count{stage=\"write\"}": 136,
+          "hourwing_operation_seconds_sum{stage=\"query\"}": 0.100462917,
+          "hourwing_operation_seconds_count{stage=\"query\"}": 8,
+          "hourwing_operation_seconds_sum{stage=\"decode_route\"}": 1.261267916,
+          "hourwing_operation_seconds_count{stage=\"decode_route\"}": 136,
+          "hourwing_operation_seconds_sum{stage=\"primary_queue\"}": 17.406744297,
+          "hourwing_operation_seconds_count{stage=\"primary_queue\"}": 400,
+          "hourwing_operation_seconds_sum{stage=\"wal_gate\"}": 0.00005884,
+          "hourwing_operation_seconds_count{stage=\"wal_gate\"}": 930,
+          "hourwing_operation_seconds_sum{stage=\"primary_flush\"}": 4.135608505,
+          "hourwing_operation_seconds_count{stage=\"primary_flush\"}": 309,
+          "hourwing_operation_seconds_sum{stage=\"replica_rpc\"}": 6.392633128,
+          "hourwing_operation_seconds_count{stage=\"replica_rpc\"}": 309,
+          "hourwing_operation_seconds_sum{stage=\"replica_flush\"}": 4.644092544,
+          "hourwing_operation_seconds_count{stage=\"replica_flush\"}": 312,
+          "hourwing_operation_seconds_sum{stage=\"commit_flush\"}": 3.890573006,
+          "hourwing_operation_seconds_count{stage=\"commit_flush\"}": 309,
+          "hourwing_operation_seconds_sum{stage=\"session_write_wait\"}": 2.048001292,
+          "hourwing_operation_seconds_count{stage=\"session_write_wait\"}": 2125,
+          "hourwing_operation_seconds_sum{stage=\"session_sync_wait\"}": 1.421972283,
+          "hourwing_operation_seconds_count{stage=\"session_sync_wait\"}": 1365,
+          "hourwing_operation_seconds_sum{stage=\"wal_prefix_wait\"}": 2.136285578,
+          "hourwing_operation_seconds_count{stage=\"wal_prefix_wait\"}": 283,
+          "hourwing_operation_seconds_sum{stage=\"sync_data\"}": 7.629580993,
+          "hourwing_operation_seconds_count{stage=\"sync_data\"}": 929,
+          "hourwing_operation_seconds_sum{stage=\"sync_all\"}": 3.567802617,
+          "hourwing_operation_seconds_count{stage=\"sync_all\"}": 436,
+          "hourwing_operation_max_seconds{stage=\"write\"}": 0.290184834,
+          "hourwing_operation_max_seconds{stage=\"query\"}": 0.022529583,
+          "hourwing_operation_max_seconds{stage=\"decode_route\"}": 0.011579583,
+          "hourwing_operation_max_seconds{stage=\"primary_queue\"}": 0.207742125,
+          "hourwing_operation_max_seconds{stage=\"wal_gate\"}": 4.17e-7,
+          "hourwing_operation_max_seconds{stage=\"primary_flush\"}": 0.062993,
+          "hourwing_operation_max_seconds{stage=\"replica_rpc\"}": 0.086146459,
+          "hourwing_operation_max_seconds{stage=\"replica_flush\"}": 0.0632015,
+          "hourwing_operation_max_seconds{stage=\"commit_flush\"}": 0.061678584,
+          "hourwing_operation_max_seconds{stage=\"repair_wait\"}": 0,
+          "hourwing_operation_max_seconds{stage=\"promotion_build\"}": 0,
+          "hourwing_operation_max_seconds{stage=\"role_install\"}": 0,
+          "hourwing_operation_max_seconds{stage=\"enroll_install\"}": 0,
+          "hourwing_operation_max_seconds{stage=\"backfill_install\"}": 0,
+          "hourwing_operation_max_seconds{stage=\"backfill_page\"}": 0,
+          "hourwing_operation_max_seconds{stage=\"backfill_throttle\"}": 0,
+          "hourwing_operation_max_seconds{stage=\"retry_wait\"}": 0,
+          "hourwing_operation_max_seconds{stage=\"session_write_wait\"}": 0.016852667,
+          "hourwing_operation_max_seconds{stage=\"session_sync_wait\"}": 0.036887333,
+          "hourwing_operation_max_seconds{stage=\"wal_prefix_wait\"}": 0.044612875,
+          "hourwing_operation_max_seconds{stage=\"sync_data\"}": 0.02056025,
+          "hourwing_operation_max_seconds{stage=\"sync_all\"}": 0.023998542,
+          "hourwing_storage_slow_syncs_total": 0
+        },
+        {
+          "hourwing_memory_capacity_bytes": 51539607552,
+          "hourwing_memory_capacity_detected": 1,
+          "hourwing_memory_percent": 60,
+          "hourwing_memory_target_bytes": 1073741824,
+          "hourwing_memory_http_write_credits_bytes": 134217728,
+          "hourwing_memory_primary_write_credits_bytes": 67108864,
+          "hourwing_memory_http_query_slots": 4,
+          "hourwing_memory_http_read_slots": 2,
+          "hourwing_memory_query_limit_bytes": 268435456,
+          "hourwing_memory_query_retained_bytes": 0,
+          "hourwing_memory_query_peak_bytes": 195419,
+          "hourwing_memory_query_rejections_total": 0,
+          "hourwing_identity_directory_paged_series": 938551,
+          "hourwing_identity_allocator_paged_series": 375811,
+          "hourwing_identity_heap_buffer_bytes": 71747536,
+          "hourwing_identity_overlay_series": 0,
+          "hourwing_identity_dirty_definitions": 0,
+          "hourwing_identity_mapped_bytes": 99576562,
+          "hourwing_identity_touched_bytes": 79644766,
+          "hourwing_identity_released_bytes_total": 156231452,
+          "hourwing_identity_page_failures_total": 0,
+          "hourwing_series_bounds_indexes": 96,
+          "hourwing_series_bounds_packed_bytes": 27459339,
+          "hourwing_series_bounds_heap_bytes": 27459339,
+          "hourwing_series_bounds_recovery_peak_heap_bytes": 0,
+          "hourwing_series_bounds_created_bytes_total": 40129365,
+          "hourwing_series_bounds_recovered_bytes_total": 0,
+          "hourwing_series_bounds_paged_bytes_total": 0,
+          "hourwing_series_bounds_paged_blocks_total": 0,
+          "hourwing_series_bounds_files_created_total": 0,
+          "hourwing_series_bounds_failures_total": 0,
+          "hourwing_series_bounds_unsupported_total": 0,
+          "hourwing_label_cache_budget_bytes": 134217728,
+          "hourwing_label_cache_eager_charge_bytes": 68074501,
+          "hourwing_label_cache_hot_charge_bytes": 0,
+          "hourwing_label_cache_hits_total": 0,
+          "hourwing_label_cache_misses_total": 0,
+          "hourwing_label_cache_evictions_total": 0,
+          "hourwing_label_cache_demotions_total": 0,
+          "hourwing_label_cache_scans_total": 0,
+          "hourwing_label_index_series": 1344483,
+          "hourwing_label_index_postings": 1255029,
+          "hourwing_label_index_entries": 5377932,
+          "hourwing_label_index_heap_bytes": 64914445,
+          "hourwing_part_pages_cache_entries": 47,
+          "hourwing_part_pages_cache_bytes": 110120,
+          "hourwing_part_pages_cache_budget_bytes": 33554432,
+          "hourwing_part_pages_cache_hits_total": 562,
+          "hourwing_part_pages_cache_misses_total": 73,
+          "hourwing_tablet_maintenance_steps_total": 18,
+          "hourwing_tablet_maintenance_busy_steps_total": 3,
+          "hourwing_tablet_maintenance_expansion_deferrals_total": 0,
+          "hourwing_tablet_maintenance_checkpoint_rows_total": 4072795,
+          "hourwing_tablet_maintenance_checkpoint_parts_total": 96,
+          "hourwing_tablet_maintenance_compactions_total": 53,
+          "hourwing_tablet_maintenance_l0_splits_total": 53,
+          "hourwing_tablet_maintenance_l1_merges_total": 0,
+          "hourwing_tablet_maintenance_expired_parts_total": 0,
+          "hourwing_tablet_maintenance_wal_segments_unlinked_total": 6,
+          "hourwing_tablet_maintenance_manifest_publications_total": 12,
+          "hourwing_tablet_maintenance_pending_durable_staging_rows": 1305137,
+          "hourwing_tablet_maintenance_closed_wal_segments": 3,
+          "hourwing_tablet_maintenance_failed": 0,
+          "hourwing_tablet_maintenance_step_duration_seconds_max": 1.500171,
+          "hourwing_tablet_maintenance_manifest_duration_seconds_max": 0.804127,
+          "hourwing_tablet_maintenance_pool_lock_duration_seconds_max": 0.017915,
+          "hourwing_operation_seconds_sum{stage=\"write\"}": 17.968260908,
+          "hourwing_operation_seconds_count{stage=\"write\"}": 132,
+          "hourwing_operation_seconds_sum{stage=\"query\"}": 0.340136249,
+          "hourwing_operation_seconds_count{stage=\"query\"}": 6,
+          "hourwing_operation_seconds_sum{stage=\"decode_route\"}": 1.22501613,
+          "hourwing_operation_seconds_count{stage=\"decode_route\"}": 132,
+          "hourwing_operation_seconds_sum{stage=\"primary_queue\"}": 17.374764914,
+          "hourwing_operation_seconds_count{stage=\"primary_queue\"}": 400,
+          "hourwing_operation_seconds_sum{stage=\"wal_gate\"}": 0.000056463,
+          "hourwing_operation_seconds_count{stage=\"wal_gate\"}": 927,
+          "hourwing_operation_seconds_sum{stage=\"primary_flush\"}": 3.987736824,
+          "hourwing_operation_seconds_count{stage=\"primary_flush\"}": 309,
+          "hourwing_operation_seconds_sum{stage=\"replica_rpc\"}": 6.039930758,
+          "hourwing_operation_seconds_count{stage=\"replica_rpc\"}": 309,
+          "hourwing_operation_seconds_sum{stage=\"replica_flush\"}": 4.99055066,
+          "hourwing_operation_seconds_count{stage=\"replica_flush\"}": 309,
+          "hourwing_operation_seconds_sum{stage=\"commit_flush\"}": 4.357063331,
+          "hourwing_operation_seconds_count{stage=\"commit_flush\"}": 309,
+          "hourwing_operation_seconds_sum{stage=\"session_write_wait\"}": 2.400442156,
+          "hourwing_operation_seconds_count{stage=\"session_write_wait\"}": 2301,
+          "hourwing_operation_seconds_sum{stage=\"session_sync_wait\"}": 1.927499075,
+          "hourwing_operation_seconds_count{stage=\"session_sync_wait\"}": 1406,
+          "hourwing_operation_seconds_sum{stage=\"wal_prefix_wait\"}": 2.307226655,
+          "hourwing_operation_seconds_count{stage=\"wal_prefix_wait\"}": 287,
+          "hourwing_operation_seconds_sum{stage=\"sync_data\"}": 7.569820024,
+          "hourwing_operation_seconds_count{stage=\"sync_data\"}": 928,
+          "hourwing_operation_seconds_sum{stage=\"sync_all\"}": 3.746795758,
+          "hourwing_operation_seconds_count{stage=\"sync_all\"}": 477,
+          "hourwing_operation_max_seconds{stage=\"write\"}": 0.316416,
+          "hourwing_operation_max_seconds{stage=\"query\"}": 0.071788875,
+          "hourwing_operation_max_seconds{stage=\"decode_route\"}": 0.014751209,
+          "hourwing_operation_max_seconds{stage=\"primary_queue\"}": 0.225067458,
+          "hourwing_operation_max_seconds{stage=\"wal_gate\"}": 6.67e-7,
+          "hourwing_operation_max_seconds{stage=\"primary_flush\"}": 0.070809417,
+          "hourwing_operation_max_seconds{stage=\"replica_rpc\"}": 0.079041417,
+          "hourwing_operation_max_seconds{stage=\"replica_flush\"}": 0.084819208,
+          "hourwing_operation_max_seconds{stage=\"commit_flush\"}": 0.072878791,
+          "hourwing_operation_max_seconds{stage=\"repair_wait\"}": 0,
+          "hourwing_operation_max_seconds{stage=\"promotion_build\"}": 0,
+          "hourwing_operation_max_seconds{stage=\"role_install\"}": 0,
+          "hourwing_operation_max_seconds{stage=\"enroll_install\"}": 0,
+          "hourwing_operation_max_seconds{stage=\"backfill_install\"}": 0,
+          "hourwing_operation_max_seconds{stage=\"backfill_page\"}": 0,
+          "hourwing_operation_max_seconds{stage=\"backfill_throttle\"}": 0,
+          "hourwing_operation_max_seconds{stage=\"retry_wait\"}": 0,
+          "hourwing_operation_max_seconds{stage=\"session_write_wait\"}": 0.020046625,
+          "hourwing_operation_max_seconds{stage=\"session_sync_wait\"}": 0.050839625,
+          "hourwing_operation_max_seconds{stage=\"wal_prefix_wait\"}": 0.042360917,
+          "hourwing_operation_max_seconds{stage=\"sync_data\"}": 0.025408875,
+          "hourwing_operation_max_seconds{stage=\"sync_all\"}": 0.02361625,
+          "hourwing_storage_slow_syncs_total": 0
+        },
+        {
+          "hourwing_memory_capacity_bytes": 51539607552,
+          "hourwing_memory_capacity_detected": 1,
+          "hourwing_memory_percent": 60,
+          "hourwing_memory_target_bytes": 1073741824,
+          "hourwing_memory_http_write_credits_bytes": 134217728,
+          "hourwing_memory_primary_write_credits_bytes": 67108864,
+          "hourwing_memory_http_query_slots": 4,
+          "hourwing_memory_http_read_slots": 2,
+          "hourwing_memory_query_limit_bytes": 268435456,
+          "hourwing_memory_query_retained_bytes": 0,
+          "hourwing_memory_query_peak_bytes": 16336,
+          "hourwing_memory_query_rejections_total": 0,
+          "hourwing_identity_directory_paged_series": 907659,
+          "hourwing_identity_allocator_paged_series": 328530,
+          "hourwing_identity_heap_buffer_bytes": 77206653,
+          "hourwing_identity_overlay_series": 0,
+          "hourwing_identity_dirty_definitions": 0,
+          "hourwing_identity_mapped_bytes": 92634212,
+          "hourwing_identity_touched_bytes": 89836458,
+          "hourwing_identity_released_bytes_total": 229598442,
+          "hourwing_identity_page_failures_total": 0,
+          "hourwing_series_bounds_indexes": 96,
+          "hourwing_series_bounds_packed_bytes": 26454039,
+          "hourwing_series_bounds_heap_bytes": 26454039,
+          "hourwing_series_bounds_recovery_peak_heap_bytes": 0,
+          "hourwing_series_bounds_created_bytes_total": 38971333,
+          "hourwing_series_bounds_recovered_bytes_total": 0,
+          "hourwing_series_bounds_paged_bytes_total": 0,
+          "hourwing_series_bounds_paged_blocks_total": 0,
+          "hourwing_series_bounds_files_created_total": 0,
+          "hourwing_series_bounds_failures_total": 0,
+          "hourwing_series_bounds_unsupported_total": 0,
+          "hourwing_label_cache_budget_bytes": 134217728,
+          "hourwing_label_cache_eager_charge_bytes": 66623207,
+          "hourwing_label_cache_hot_charge_bytes": 0,
+          "hourwing_label_cache_hits_total": 0,
+          "hourwing_label_cache_misses_total": 0,
+          "hourwing_label_cache_evictions_total": 0,
+          "hourwing_label_cache_demotions_total": 0,
+          "hourwing_label_cache_scans_total": 0,
+          "hourwing_label_index_series": 1312487,
+          "hourwing_label_index_postings": 1225062,
+          "hourwing_label_index_entries": 5249948,
+          "hourwing_label_index_heap_bytes": 63391902,
+          "hourwing_part_pages_cache_entries": 40,
+          "hourwing_part_pages_cache_bytes": 91960,
+          "hourwing_part_pages_cache_budget_bytes": 33554432,
+          "hourwing_part_pages_cache_hits_total": 532,
+          "hourwing_part_pages_cache_misses_total": 67,
+          "hourwing_tablet_maintenance_steps_total": 19,
+          "hourwing_tablet_maintenance_busy_steps_total": 4,
+          "hourwing_tablet_maintenance_expansion_deferrals_total": 0,
+          "hourwing_tablet_maintenance_checkpoint_rows_total": 4203418,
+          "hourwing_tablet_maintenance_checkpoint_parts_total": 96,
+          "hourwing_tablet_maintenance_compactions_total": 54,
+          "hourwing_tablet_maintenance_l0_splits_total": 54,
+          "hourwing_tablet_maintenance_l1_merges_total": 0,
+          "hourwing_tablet_maintenance_expired_parts_total": 0,
+          "hourwing_tablet_maintenance_wal_segments_unlinked_total": 6,
+          "hourwing_tablet_maintenance_manifest_publications_total": 12,
+          "hourwing_tablet_maintenance_pending_durable_staging_rows": 1046530,
+          "hourwing_tablet_maintenance_closed_wal_segments": 1,
+          "hourwing_tablet_maintenance_failed": 0,
+          "hourwing_tablet_maintenance_step_duration_seconds_max": 1.446032,
+          "hourwing_tablet_maintenance_manifest_duration_seconds_max": 0.779956,
+          "hourwing_tablet_maintenance_pool_lock_duration_seconds_max": 0.0117,
+          "hourwing_operation_seconds_sum{stage=\"write\"}": 17.795700088,
+          "hourwing_operation_seconds_count{stage=\"write\"}": 132,
+          "hourwing_operation_seconds_sum{stage=\"query\"}": 0.347103292,
+          "hourwing_operation_seconds_count{stage=\"query\"}": 6,
+          "hourwing_operation_seconds_sum{stage=\"decode_route\"}": 1.212815706,
+          "hourwing_operation_seconds_count{stage=\"decode_route\"}": 132,
+          "hourwing_operation_seconds_sum{stage=\"primary_queue\"}": 15.026860862,
+          "hourwing_operation_seconds_count{stage=\"primary_queue\"}": 400,
+          "hourwing_operation_seconds_sum{stage=\"wal_gate\"}": 0.000063662,
+          "hourwing_operation_seconds_count{stage=\"wal_gate\"}": 933,
+          "hourwing_operation_seconds_sum{stage=\"primary_flush\"}": 4.08213457,
+          "hourwing_operation_seconds_count{stage=\"primary_flush\"}": 312,
+          "hourwing_operation_seconds_sum{stage=\"replica_rpc\"}": 5.850737165,
+          "hourwing_operation_seconds_count{stage=\"replica_rpc\"}": 312,
+          "hourwing_operation_seconds_sum{stage=\"replica_flush\"}": 4.826288991,
+          "hourwing_operation_seconds_count{stage=\"replica_flush\"}": 309,
+          "hourwing_operation_seconds_sum{stage=\"commit_flush\"}": 4.258482213,
+          "hourwing_operation_seconds_count{stage=\"commit_flush\"}": 312,
+          "hourwing_operation_seconds_sum{stage=\"session_write_wait\"}": 2.25989878,
+          "hourwing_operation_seconds_count{stage=\"session_write_wait\"}": 2212,
+          "hourwing_operation_seconds_sum{stage=\"session_sync_wait\"}": 1.703030596,
+          "hourwing_operation_seconds_count{stage=\"session_sync_wait\"}": 1393,
+          "hourwing_operation_seconds_sum{stage=\"wal_prefix_wait\"}": 2.346661503,
+          "hourwing_operation_seconds_count{stage=\"wal_prefix_wait\"}": 293,
+          "hourwing_operation_seconds_sum{stage=\"sync_data\"}": 7.500843284,
+          "hourwing_operation_seconds_count{stage=\"sync_data\"}": 923,
+          "hourwing_operation_seconds_sum{stage=\"sync_all\"}": 3.865512084,
+          "hourwing_operation_seconds_count{stage=\"sync_all\"}": 470,
+          "hourwing_operation_max_seconds{stage=\"write\"}": 0.37415775,
+          "hourwing_operation_max_seconds{stage=\"query\"}": 0.082329042,
+          "hourwing_operation_max_seconds{stage=\"decode_route\"}": 0.011208458,
+          "hourwing_operation_max_seconds{stage=\"primary_queue\"}": 0.195776291,
+          "hourwing_operation_max_seconds{stage=\"wal_gate\"}": 0.000001708,
+          "hourwing_operation_max_seconds{stage=\"primary_flush\"}": 0.071369458,
+          "hourwing_operation_max_seconds{stage=\"replica_rpc\"}": 0.064029291,
+          "hourwing_operation_max_seconds{stage=\"replica_flush\"}": 0.077785833,
+          "hourwing_operation_max_seconds{stage=\"commit_flush\"}": 0.065869458,
+          "hourwing_operation_max_seconds{stage=\"repair_wait\"}": 0,
+          "hourwing_operation_max_seconds{stage=\"promotion_build\"}": 0,
+          "hourwing_operation_max_seconds{stage=\"role_install\"}": 0,
+          "hourwing_operation_max_seconds{stage=\"enroll_install\"}": 0,
+          "hourwing_operation_max_seconds{stage=\"backfill_install\"}": 0,
+          "hourwing_operation_max_seconds{stage=\"backfill_page\"}": 0,
+          "hourwing_operation_max_seconds{stage=\"backfill_throttle\"}": 0,
+          "hourwing_operation_max_seconds{stage=\"retry_wait\"}": 0,
+          "hourwing_operation_max_seconds{stage=\"session_write_wait\"}": 0.017386125,
+          "hourwing_operation_max_seconds{stage=\"session_sync_wait\"}": 0.051906292,
+          "hourwing_operation_max_seconds{stage=\"wal_prefix_wait\"}": 0.060274375,
+          "hourwing_operation_max_seconds{stage=\"sync_data\"}": 0.020311792,
+          "hourwing_operation_max_seconds{stage=\"sync_all\"}": 0.018968208,
+          "hourwing_storage_slow_syncs_total": 0
+        }
+      ],
+      "live": {
+        "active": [687513,656970,655517],
+        "pairs": 64,
+        "verified_points": 8000000,
+        "rss_mib": [415.3,371.6,336.9]
+      },
+      "peak_before_restart_mib": [832.69,805.12,792.66],
+      "restarted": {
+        "active": [687513,656970,655517],
+        "pairs": 64,
+        "verified_points": 8000000,
+        "rss_mib": [243.7,213,223.2]
+      }
+    },
+    "long": {
+      "series": 100000,
+      "cold_per_period": null,
+      "rounds": 16,
+      "period": 5,
+      "batch": 10000,
+      "writers": 2,
+      "plateau_mib": 64,
+      "node_target_mib": 256,
+      "rss_mib": 4096,
+      "reserve_disk_mib": 12288,
+      "swap_growth_mib": 128,
+      "probe_ids": 1000,
+      "unique_ids": 1701000,
+      "planned_points": 3401000,
+      "groups": 171,
+      "tenant_cap_per_primary": 2000000,
+      "acknowledged_points": 3401000,
+      "memory": {
+        "round_end_mib": [375.9,391.4,383.9,421.4,442.1,451.1,460,458,491.5,484.3,483,482.2,498.4,501.6,516.1,494],
+        "growth_mib": 118.1,
+        "node_growth_mib": [34,42.5,41.6],
+        "tail_rounds": 8,
+        "tail_span_mib": 33.9,
+        "node_tail_span_mib": [15.6,11.4,12.9],
+        "low_water_8_rounds": [
+          {
+            "first_round": 1,
+            "total_mib": 375.9,
+            "node_mib": [126.5,124.2,119]
+          },
+          {
+            "first_round": 9,
+            "total_mib": 482.2,
+            "node_mib": [159.6,157.8,158.8]
+          }
+        ],
+        "trend_note": "Diagnostic RSS at cold round ends, scaled by new logical IDs. Tail slopes use least squares. Minima use complete non-overlapping 8-round blocks. Neither establishes an absolute memory bound.",
+        "tail_slope_mib_per_round": 2.958,
+        "node_tail_slope_mib_per_round": [1.139,0.857,0.962],
+        "tail_slope_mib_per_10k_cold_ids": 0.296,
+        "node_tail_slope_mib_per_10k_cold_ids": [0.114,0.086,0.096],
+        "plateau": true
+      },
+      "completed": true,
+      "passed": true,
+      "failure_reasons": [],
+      "within_deadlines": true,
+      "rss_peaks_mib": {
+        "fresh": {
+          "running": {
+            "1": 239.5,
+            "2": 226.5,
+            "3": 232.5
+          },
+          "lifetime": {
+            "1": 245.02,
+            "2": 235.72,
+            "3": 241.62
+          }
+        },
+        "restart": {
+          "running": {
+            "1": 214.6,
+            "2": 201.8,
+            "3": 210.8
+          },
+          "lifetime": {
+            "1": 234,
+            "2": 209.69,
+            "3": 213.34
+          }
+        },
+        "late_restart": {
+          "running": {
+            "1": 159.5,
+            "2": 166.5,
+            "3": 143.5
+          },
+          "lifetime": {
+            "1": 160.53,
+            "2": 169.64,
+            "3": 148.92
+          }
+        }
+      },
+      "rss_peak_note": "Per node and process generation. Running uses guard samples and can miss spikes. Lifetime uses ru_maxrss at stop. Node peaks need not coincide. Diagnostic only.",
+      "binary_sha256": "9658b78feb5b9b18f2c3894c3235aef8cfe56297502866b107db6b20e83c3460",
+      "peak_sampled_rss_mib": [239.5,226.5,232.5],
+      "max_swap_growth_mib": 0,
+      "peak_total_mib": 698.5,
+      "rss_node_order": [
+        "1",
+        "2",
+        "3"
+      ],
+      "ack_samples_s": 19999.75,
+      "audits": {
+        "live": {
+          "completed": true,
+          "pairs": 64,
+          "active": [34272,32899,32829],
+          "directory": [1142150,1143329,1116521],
+          "directory_paged_series": [1091910,1094716,1061738],
+          "allocator_paged_series": [554616,538804,533074],
+          "mapped_bytes": [158750252,155358375,147190004],
+          "page_failures_total": [0,0,0],
+          "verified_points": 3201000,
+          "rss_mib": [204.8,195.7,198.6],
+          "elapsed_s": 16.3031
+        },
+        "restarted": {
+          "completed": true,
+          "pairs": 64,
+          "active": [34272,32899,32829],
+          "directory": [1142150,1143329,1116521],
+          "directory_paged_series": [1142150,1143329,1116521],
+          "allocator_paged_series": [584479,558850,557671],
+          "mapped_bytes": [142588054,140029393,137680376],
+          "page_failures_total": [0,0,0],
+          "verified_points": 3201000,
+          "rss_mib": [171,145.2,147.6],
+          "elapsed_s": 16.2567
+        },
+        "late_live": {
+          "completed": true,
+          "pairs": 64,
+          "active": [34272,32899,32829],
+          "directory": [1142150,1143329,1116521],
+          "directory_paged_series": [1142150,1143329,1116521],
+          "allocator_paged_series": [584479,558850,557671],
+          "mapped_bytes": [144868498,140046515,137742296],
+          "page_failures_total": [0,0,0],
+          "verified_points": 3401000,
+          "rss_mib": [160.6,132.9,140.2],
+          "elapsed_s": 15.5809
+        },
+        "late_restarted": {
+          "completed": true,
+          "pairs": 64,
+          "active": [34272,32899,32829],
+          "directory": [1142150,1143329,1116521],
+          "directory_paged_series": [1142150,1143329,1116521],
+          "allocator_paged_series": [584479,558850,557671],
+          "mapped_bytes": [144021699,141438692,141340047],
+          "page_failures_total": [0,0,0],
+          "verified_points": 3401000,
+          "rss_mib": [126.7,125.6,133.3],
+          "elapsed_s": 16.8036
+        }
+      },
+      "expiry": {
+        "completed": true,
+        "baseline": [34272,32899,32829],
+        "expires_unix_s": 1797118560,
+        "before": [34609,33251,33140],
+        "before_unix_s": 1797118539.5241458,
+        "after": [34272,32899,32829],
+        "after_unix_s": 1797118561.0425012,
+        "elapsed_s": 21.7077
+      },
+      "lifetime_peaks_mib": {
+        "fresh_stop": [245,235.7,241.6],
+        "restart_stop": [234,209.7,213.3],
+        "late_restart_stop": [160.5,169.6,148.9]
+      },
+      "late": [],
+      "round_end_nodes_mib": [
+        [132.7,124.2,119],
+        [133,130.6,127.8],
+        [126.5,129.2,128.2],
+        [138.6,140,142.8],
+        [146.1,150.4,145.6],
+        [154.4,145.6,151.1],
+        [159,152.8,148.2],
+        [156,149.8,152.2],
+        [169.1,163.6,158.8],
+        [160.2,164.1,160],
+        [160.7,157.8,164.5],
+        [159.6,159.7,162.9],
+        [168,164.1,166.3],
+        [170.4,164.6,166.6],
+        [175.2,169.2,171.7],
+        [166.7,166.7,160.6]
+      ],
+      "round_end_counters": {
+        "1": {
+          "hourwing_identity_mapped_bytes": 19000549,
+          "hourwing_identity_heap_buffer_bytes": 42419123,
+          "hourwing_identity_touched_bytes": 18420241,
+          "hourwing_identity_released_bytes_total": 0,
+          "hourwing_identity_directory_paged_series": 161331,
+          "hourwing_identity_allocator_paged_series": 85914,
+          "hourwing_tablet_maintenance_pending_durable_staging_rows": 167480,
+          "hourwing_label_cache_eager_charge_bytes": 28786486,
+          "hourwing_label_cache_hot_charge_bytes": 0,
+          "hourwing_identity_overlay_series": 0,
+          "hourwing_identity_dirty_definitions": 46758,
+          "hourwing_series_bounds_packed_bytes": 2899192,
+          "hourwing_series_bounds_heap_bytes": 2899192,
+          "hourwing_series_bounds_paged_bytes_total": 0,
+          "hourwing_series_bounds_failures_total": 0,
+          "hourwing_tablet_maintenance_l0_splits_total": 40,
+          "hourwing_tablet_maintenance_l1_merges_total": 0,
+          "hourwing_tablet_maintenance_checkpoint_rows_total": 232520,
+          "hourwing_tablet_maintenance_busy_steps_total": 1,
+          "hourwing_label_index_heap_bytes": 23751664,
+          "hourwing_part_pages_cache_bytes": 0,
+          "hourwing_series_bounds_indexes": 168,
+          "hourwing_series_bounds_unsupported_total": 0,
+          "hourwing_memory_target_bytes": 805306368,
+          "hourwing_identity_page_failures_total": 0,
+          "hourwing_tablet_maintenance_failed": 0
+        },
+        "8": {
+          "hourwing_identity_mapped_bytes": 204815855,
+          "hourwing_identity_heap_buffer_bytes": 49022832,
+          "hourwing_identity_touched_bytes": 67696483,
+          "hourwing_identity_released_bytes_total": 7463421009,
+          "hourwing_identity_directory_paged_series": 1557165,
+          "hourwing_identity_allocator_paged_series": 771785,
+          "hourwing_tablet_maintenance_pending_durable_staging_rows": 180085,
+          "hourwing_label_cache_eager_charge_bytes": 64008216,
+          "hourwing_label_cache_hot_charge_bytes": 0,
+          "hourwing_identity_overlay_series": 0,
+          "hourwing_identity_dirty_definitions": 53349,
+          "hourwing_series_bounds_packed_bytes": 38414874,
+          "hourwing_series_bounds_heap_bytes": 19174204,
+          "hourwing_series_bounds_paged_bytes_total": 26962565,
+          "hourwing_series_bounds_failures_total": 0,
+          "hourwing_tablet_maintenance_l0_splits_total": 1134,
+          "hourwing_tablet_maintenance_l1_merges_total": 138,
+          "hourwing_tablet_maintenance_checkpoint_rows_total": 3019915,
+          "hourwing_tablet_maintenance_busy_steps_total": 2,
+          "hourwing_label_index_heap_bytes": 52033064,
+          "hourwing_part_pages_cache_bytes": 0,
+          "hourwing_series_bounds_indexes": 918,
+          "hourwing_series_bounds_unsupported_total": 0,
+          "hourwing_memory_target_bytes": 805306368,
+          "hourwing_identity_page_failures_total": 0,
+          "hourwing_tablet_maintenance_failed": 0
+        },
+        "16": {
+          "hourwing_identity_mapped_bytes": 469823177,
+          "hourwing_identity_heap_buffer_bytes": 50551320,
+          "hourwing_identity_touched_bytes": 194099811,
+          "hourwing_identity_released_bytes_total": 32231129763,
+          "hourwing_identity_directory_paged_series": 3156132,
+          "hourwing_identity_allocator_paged_series": 1585037,
+          "hourwing_tablet_maintenance_pending_durable_staging_rows": 171535,
+          "hourwing_label_cache_eager_charge_bytes": 75380650,
+          "hourwing_label_cache_hot_charge_bytes": 0,
+          "hourwing_identity_overlay_series": 13487,
+          "hourwing_identity_dirty_definitions": 46633,
+          "hourwing_series_bounds_packed_bytes": 63988891,
+          "hourwing_series_bounds_heap_bytes": 19773460,
+          "hourwing_series_bounds_paged_bytes_total": 123033304,
+          "hourwing_series_bounds_failures_total": 0,
+          "hourwing_tablet_maintenance_l0_splits_total": 2164,
+          "hourwing_tablet_maintenance_l1_merges_total": 468,
+          "hourwing_tablet_maintenance_checkpoint_rows_total": 6228465,
+          "hourwing_tablet_maintenance_busy_steps_total": 5,
+          "hourwing_label_index_heap_bytes": 71922537,
+          "hourwing_part_pages_cache_bytes": 0,
+          "hourwing_series_bounds_indexes": 895,
+          "hourwing_series_bounds_unsupported_total": 0,
+          "hourwing_memory_target_bytes": 805306368,
+          "hourwing_identity_page_failures_total": 0,
+          "hourwing_tablet_maintenance_failed": 0
+        }
+      }
+    },
+    "sustain": {
+      "series": 90000,
+      "cold_per_period": 10000,
+      "rounds": 48,
+      "period": 5,
+      "batch": 10000,
+      "writers": 2,
+      "plateau_mib": 64,
+      "node_target_mib": 256,
+      "rss_mib": 4096,
+      "reserve_disk_mib": 12288,
+      "swap_growth_mib": 128,
+      "probe_ids": 1000,
+      "unique_ids": 571000,
+      "planned_points": 4901000,
+      "groups": 246,
+      "tenant_cap_per_primary": 2000000,
+      "acknowledged_points": 4901000,
+      "memory": {
+        "round_end_mib": [317.9,301.1,299.3,304,316.5,324.2,334.5,344.5,346.5,340.2,347.2,340.4,337.9,328.5,341.8,354.9,369.4,371.7,374.1,358.6,371.7,370.2,359,355.4,350.8,353.1,376.4,383,371.6,366.1,374.1,381.7,375.9,364.6,364.6,358.6,377.4,373.1,375.7,372,379.6,386.9,393,409.9,406.3,407,417,410.3],
+        "growth_mib": 92.4,
+        "node_growth_mib": [27.9,36.5,28],
+        "tail_rounds": 24,
+        "tail_span_mib": 66.2,
+        "node_tail_span_mib": [25.9,26.1,26],
+        "low_water_8_rounds": [
+          {
+            "first_round": 1,
+            "total_mib": 299.3,
+            "node_mib": [99.5,97.4,99.1]
+          },
+          {
+            "first_round": 9,
+            "total_mib": 328.5,
+            "node_mib": [114.5,103.6,110]
+          },
+          {
+            "first_round": 17,
+            "total_mib": 355.4,
+            "node_mib": [120.9,117.7,113]
+          },
+          {
+            "first_round": 25,
+            "total_mib": 350.8,
+            "node_mib": [117.8,116.4,115.6]
+          },
+          {
+            "first_round": 33,
+            "total_mib": 358.6,
+            "node_mib": [120.5,126.4,110.1]
+          },
+          {
+            "first_round": 41,
+            "total_mib": 379.6,
+            "node_mib": [127,132.2,118.7]
+          }
+        ],
+        "trend_note": "Diagnostic RSS at cold round ends, scaled by new logical IDs. Tail slopes use least squares. Minima use complete non-overlapping 8-round blocks. Neither establishes an absolute memory bound.",
+        "tail_slope_mib_per_round": 2.09,
+        "node_tail_slope_mib_per_round": [0.886,0.58,0.624],
+        "tail_slope_mib_per_10k_cold_ids": 2.09,
+        "node_tail_slope_mib_per_10k_cold_ids": [0.886,0.58,0.624],
+        "plateau": false
+      },
+      "completed": true,
+      "passed": false,
+      "failure_reasons": [
+        "RSS tail band exceeded"
+      ],
+      "within_deadlines": true,
+      "rss_peaks_mib": {
+        "fresh": {
+          "running": {
+            "1": 149.4,
+            "2": 153.4,
+            "3": 146.9
+          },
+          "lifetime": {
+            "1": 158.36,
+            "2": 154.73,
+            "3": 149.55
+          }
+        },
+        "restart": {
+          "running": {
+            "1": 112.3,
+            "2": 106.3,
+            "3": 108.6
+          },
+          "lifetime": {
+            "1": 117.22,
+            "2": 111.03,
+            "3": 108.59
+          }
+        },
+        "late_restart": {
+          "running": {
+            "1": 105,
+            "2": 104.1,
+            "3": 102
+          },
+          "lifetime": {
+            "1": 109.53,
+            "2": 106.8,
+            "3": 104.69
+          }
+        }
+      },
+      "rss_peak_note": "Per node and process generation. Running uses guard samples and can miss spikes. Lifetime uses ru_maxrss at stop. Node peaks need not coincide. Diagnostic only.",
+      "binary_sha256": "9658b78feb5b9b18f2c3894c3235aef8cfe56297502866b107db6b20e83c3460",
+      "peak_sampled_rss_mib": [149.4,153.4,146.9],
+      "max_swap_growth_mib": 0,
+      "peak_total_mib": 443.5,
+      "rss_node_order": [
+        "1",
+        "2",
+        "3"
+      ],
+      "ack_samples_s": 19999.17,
+      "audits": {
+        "live": {
+          "completed": true,
+          "pairs": 64,
+          "active": [30808,29807,29385],
+          "directory": [383226,384351,374423],
+          "directory_paged_series": [352018,361626,338056],
+          "allocator_paged_series": [181842,177531,165460],
+          "mapped_bytes": [41891352,46803161,41422755],
+          "page_failures_total": [0,0,0],
+          "verified_points": 4801000,
+          "rss_mib": [130.9,137.3,129.8],
+          "elapsed_s": 8.1293
+        },
+        "restarted": {
+          "completed": true,
+          "pairs": 64,
+          "active": [30808,29807,29385],
+          "directory": [383226,384351,374423],
+          "directory_paged_series": [383226,384351,374423],
+          "allocator_paged_series": [196577,187774,186649],
+          "mapped_bytes": [45011651,44186090,43432761],
+          "page_failures_total": [0,0,0],
+          "verified_points": 4801000,
+          "rss_mib": [84.7,79,73.5],
+          "elapsed_s": 8.0825
+        },
+        "late_live": {
+          "completed": true,
+          "pairs": 64,
+          "active": [30808,29807,29385],
+          "directory": [383226,384351,374423],
+          "directory_paged_series": [383226,384351,374423],
+          "allocator_paged_series": [196577,187774,186649],
+          "mapped_bytes": [45011651,44186090,43432761],
+          "page_failures_total": [0,0,0],
+          "verified_points": 4901000,
+          "rss_mib": [107.9,94.7,96.5],
+          "elapsed_s": 8.2201
+        },
+        "late_restarted": {
+          "completed": true,
+          "pairs": 64,
+          "active": [30808,29807,29385],
+          "directory": [383226,384351,374423],
+          "directory_paged_series": [383226,384351,374423],
+          "allocator_paged_series": [196577,187774,186649],
+          "mapped_bytes": [45011983,44186608,43433252],
+          "page_failures_total": [0,0,0],
+          "verified_points": 4901000,
+          "rss_mib": [91.6,87.6,85.6],
+          "elapsed_s": 8.5196
+        }
+      },
+      "expiry": {
+        "completed": true,
+        "baseline": [30808,29807,29385],
+        "expires_unix_s": 1797118920,
+        "before": [31150,30133,29717],
+        "before_unix_s": 1797118895.830509,
+        "after": [30808,29807,29385],
+        "after_unix_s": 1797118920.536362,
+        "elapsed_s": 24.8483
+      },
+      "lifetime_peaks_mib": {
+        "fresh_stop": [158.4,154.7,149.5],
+        "restart_stop": [117.2,111,108.6],
+        "late_restart_stop": [109.5,106.8,104.7]
+      },
+      "late": [],
+      "round_end_nodes_mib": [
+        [105.6,106,106.3],
+        [99.5,101.2,100.4],
+        [101.9,98.1,99.3],
+        [107.5,97.4,99.1],
+        [108.9,106.5,101.1],
+        [110.6,109.7,103.9],
+        [113.4,113.3,107.8],
+        [115,117.9,111.6],
+        [118.8,116,111.7],
+        [116.1,111.3,112.8],
+        [117.6,119.6,110],
+        [115.5,114.2,110.7],
+        [115.1,110.6,112.2],
+        [114.5,103.6,110.4],
+        [118.1,109.3,114.4],
+        [118.8,119.9,116.2],
+        [126.5,121.1,121.8],
+        [132.5,121,118.2],
+        [133.7,124.3,116.1],
+        [124.4,119.9,114.3],
+        [126.2,124.4,121.1],
+        [127.5,122.2,120.5],
+        [124.3,117.7,117],
+        [120.9,121.5,113],
+        [117.8,116.4,116.6],
+        [118.7,116.5,117.9],
+        [122.6,134.1,119.7],
+        [123.7,134.6,124.7],
+        [118.8,130,122.8],
+        [119.5,131,115.6],
+        [124.1,132.5,117.5],
+        [129.8,130.6,121.3],
+        [127.9,128.8,119.2],
+        [123.2,127.2,114.2],
+        [120.5,126.7,117.4],
+        [121.9,126.6,110.1],
+        [129.9,131.5,116],
+        [125.9,131.2,116],
+        [124.7,131.2,119.8],
+        [122.4,126.4,123.2],
+        [128.7,132.2,118.7],
+        [129.5,136,121.4],
+        [127,140.3,125.7],
+        [141.7,137.4,130.8],
+        [143.7,134.4,128.2],
+        [140.8,132.9,133.3],
+        [142.8,138.1,136.1],
+        [133.5,142.5,134.3]
+      ],
+      "round_end_counters": {
+        "1": {
+          "hourwing_identity_mapped_bytes": 0,
+          "hourwing_identity_heap_buffer_bytes": 35667264,
+          "hourwing_identity_touched_bytes": 0,
+          "hourwing_identity_released_bytes_total": 0,
+          "hourwing_identity_directory_paged_series": 0,
+          "hourwing_identity_allocator_paged_series": 0,
+          "hourwing_tablet_maintenance_pending_durable_staging_rows": 137739,
+          "hourwing_label_cache_eager_charge_bytes": 23211718,
+          "hourwing_label_cache_hot_charge_bytes": 0,
+          "hourwing_identity_overlay_series": 0,
+          "hourwing_identity_dirty_definitions": 40000,
+          "hourwing_series_bounds_packed_bytes": 435827,
+          "hourwing_series_bounds_heap_bytes": 435827,
+          "hourwing_series_bounds_paged_bytes_total": 0,
+          "hourwing_series_bounds_failures_total": 0,
+          "hourwing_tablet_maintenance_l0_splits_total": 0,
+          "hourwing_tablet_maintenance_l1_merges_total": 0,
+          "hourwing_tablet_maintenance_checkpoint_rows_total": 62261,
+          "hourwing_tablet_maintenance_busy_steps_total": 1,
+          "hourwing_label_index_heap_bytes": 15136768,
+          "hourwing_part_pages_cache_bytes": 0,
+          "hourwing_series_bounds_indexes": 88,
+          "hourwing_series_bounds_unsupported_total": 0,
+          "hourwing_memory_target_bytes": 805306368,
+          "hourwing_identity_page_failures_total": 0,
+          "hourwing_tablet_maintenance_failed": 0
+        },
+        "24": {
+          "hourwing_identity_mapped_bytes": 68729980,
+          "hourwing_identity_heap_buffer_bytes": 22720395,
+          "hourwing_identity_touched_bytes": 25225496,
+          "hourwing_identity_released_bytes_total": 3330367408,
+          "hourwing_identity_directory_paged_series": 596904,
+          "hourwing_identity_allocator_paged_series": 298540,
+          "hourwing_tablet_maintenance_pending_durable_staging_rows": 145229,
+          "hourwing_label_cache_eager_charge_bytes": 38624998,
+          "hourwing_label_cache_hot_charge_bytes": 0,
+          "hourwing_identity_overlay_series": 0,
+          "hourwing_identity_dirty_definitions": 20000,
+          "hourwing_series_bounds_packed_bytes": 22000215,
+          "hourwing_series_bounds_heap_bytes": 22000215,
+          "hourwing_series_bounds_paged_bytes_total": 0,
+          "hourwing_series_bounds_failures_total": 0,
+          "hourwing_tablet_maintenance_l0_splits_total": 1903,
+          "hourwing_tablet_maintenance_l1_merges_total": 265,
+          "hourwing_tablet_maintenance_checkpoint_rows_total": 4654771,
+          "hourwing_tablet_maintenance_busy_steps_total": 4,
+          "hourwing_label_index_heap_bytes": 29899624,
+          "hourwing_part_pages_cache_bytes": 0,
+          "hourwing_series_bounds_indexes": 718,
+          "hourwing_series_bounds_unsupported_total": 0,
+          "hourwing_memory_target_bytes": 805306368,
+          "hourwing_identity_page_failures_total": 0,
+          "hourwing_tablet_maintenance_failed": 0
+        },
+        "48": {
+          "hourwing_identity_mapped_bytes": 135418461,
+          "hourwing_identity_heap_buffer_bytes": 39964542,
+          "hourwing_identity_touched_bytes": 39333472,
+          "hourwing_identity_released_bytes_total": 18037685746,
+          "hourwing_identity_directory_paged_series": 985148,
+          "hourwing_identity_allocator_paged_series": 488080,
+          "hourwing_tablet_maintenance_pending_durable_staging_rows": 149203,
+          "hourwing_label_cache_eager_charge_bytes": 61189416,
+          "hourwing_label_cache_hot_charge_bytes": 0,
+          "hourwing_identity_overlay_series": 0,
+          "hourwing_identity_dirty_definitions": 20000,
+          "hourwing_series_bounds_packed_bytes": 30242595,
+          "hourwing_series_bounds_heap_bytes": 21525270,
+          "hourwing_series_bounds_paged_bytes_total": 23801490,
+          "hourwing_series_bounds_failures_total": 0,
+          "hourwing_tablet_maintenance_l0_splits_total": 3822,
+          "hourwing_tablet_maintenance_l1_merges_total": 618,
+          "hourwing_tablet_maintenance_checkpoint_rows_total": 9450797,
+          "hourwing_tablet_maintenance_busy_steps_total": 7,
+          "hourwing_label_index_heap_bytes": 51427624,
+          "hourwing_part_pages_cache_bytes": 0,
+          "hourwing_series_bounds_indexes": 769,
+          "hourwing_series_bounds_unsupported_total": 0,
+          "hourwing_memory_target_bytes": 805306368,
+          "hourwing_identity_page_failures_total": 0,
+          "hourwing_tablet_maintenance_failed": 0
+        }
+      }
+    }
+  },
+  "small_parts": {
+    "before": {
+      "commit": "a72524c922abba77df2dfced797778e123cff308",
+      "binary_sha256": "cb58a9291f69fe674862c795129cac671531b85b98f5524cb41975f44ab28420",
+      "probe_sha256": "cae2b4c412632e5da065421636f4856358c6d39ef243fb8a49afd24e110c734f",
+      "samples": [
+        {
+          "checkpoint_parts": 100,
+          "checkpoint_rows": 1600,
+          "disk": {
+            "l0_live": 1,
+            "l1_live_by_scope": {
+              "2": {
+                "allocated_bytes": 16384,
+                "blocks_512": 32,
+                "files": 4,
+                "logical_bytes": 848
+              },
+              "3": {
+                "allocated_bytes": 290816,
+                "blocks_512": 568,
+                "files": 71,
+                "logical_bytes": 14229
+              },
+              "4": {
+                "allocated_bytes": 348160,
+                "blocks_512": 680,
+                "files": 85,
+                "logical_bytes": 16962
+              },
+              "5": {
+                "allocated_bytes": 348160,
+                "blocks_512": 680,
+                "files": 85,
+                "logical_bytes": 17017
+              }
+            },
+            "l1_on_disk": {
+              "allocated_bytes": 1003520,
+              "blocks_512": 1960,
+              "files": 245,
+              "logical_bytes": 49056
+            },
+            "store": {
+              "allocated_bytes": 1028096,
+              "blocks_512": 2008,
+              "files": 250,
+              "logical_bytes": 60271
+            }
+          },
+          "l0_splits": 85,
+          "l1_merges": 14,
+          "phase": "write",
+          "round": 100,
+          "scopes": 4,
+          "series_per_scope": 4,
+          "visits": 100
+        },
+        {
+          "checkpoint_parts": 200,
+          "checkpoint_rows": 3200,
+          "disk": {
+            "l0_live": 1,
+            "l1_live_by_scope": {
+              "2": {
+                "allocated_bytes": 28672,
+                "blocks_512": 56,
+                "files": 7,
+                "logical_bytes": 1520
+              },
+              "3": {
+                "allocated_bytes": 585728,
+                "blocks_512": 1144,
+                "files": 143,
+                "logical_bytes": 29319
+              },
+              "4": {
+                "allocated_bytes": 700416,
+                "blocks_512": 1368,
+                "files": 171,
+                "logical_bytes": 34804
+              },
+              "5": {
+                "allocated_bytes": 700416,
+                "blocks_512": 1368,
+                "files": 171,
+                "logical_bytes": 34851
+              }
+            },
+            "l1_on_disk": {
+              "allocated_bytes": 2015232,
+              "blocks_512": 3936,
+              "files": 492,
+              "logical_bytes": 100494
+            },
+            "store": {
+              "allocated_bytes": 2039808,
+              "blocks_512": 3984,
+              "files": 497,
+              "logical_bytes": 112502
+            }
+          },
+          "l0_splits": 171,
+          "l1_merges": 28,
+          "phase": "write",
+          "round": 200,
+          "scopes": 4,
+          "series_per_scope": 4,
+          "visits": 200
+        },
+        {
+          "checkpoint_parts": 300,
+          "checkpoint_rows": 4800,
+          "disk": {
+            "l0_live": 1,
+            "l1_live_by_scope": {
+              "2": {
+                "allocated_bytes": 40960,
+                "blocks_512": 80,
+                "files": 10,
+                "logical_bytes": 2151
+              },
+              "3": {
+                "allocated_bytes": 880640,
+                "blocks_512": 1720,
+                "files": 215,
+                "logical_bytes": 44630
+              },
+              "4": {
+                "allocated_bytes": 1052672,
+                "blocks_512": 2056,
+                "files": 257,
+                "logical_bytes": 52891
+              },
+              "5": {
+                "allocated_bytes": 1052672,
+                "blocks_512": 2056,
+                "files": 257,
+                "logical_bytes": 52942
+              }
+            },
+            "l1_on_disk": {
+              "allocated_bytes": 3026944,
+              "blocks_512": 5912,
+              "files": 739,
+              "logical_bytes": 152614
+            },
+            "store": {
+              "allocated_bytes": 3055616,
+              "blocks_512": 5968,
+              "files": 744,
+              "logical_bytes": 165410
+            }
+          },
+          "l0_splits": 257,
+          "l1_merges": 42,
+          "phase": "write",
+          "round": 300,
+          "scopes": 4,
+          "series_per_scope": 4,
+          "visits": 300
+        },
+        {
+          "checkpoint_parts": 300,
+          "checkpoint_rows": 4800,
+          "disk": {
+            "l0_live": 0,
+            "l1_live_by_scope": {
+              "2": {
+                "allocated_bytes": 12288,
+                "blocks_512": 24,
+                "files": 3,
+                "logical_bytes": 674
+              },
+              "3": {
+                "allocated_bytes": 12288,
+                "blocks_512": 24,
+                "files": 3,
+                "logical_bytes": 669
+              },
+              "4": {
+                "allocated_bytes": 12288,
+                "blocks_512": 24,
+                "files": 3,
+                "logical_bytes": 666
+              },
+              "5": {
+                "allocated_bytes": 12288,
+                "blocks_512": 24,
+                "files": 3,
+                "logical_bytes": 672
+              }
+            },
+            "l1_on_disk": {
+              "allocated_bytes": 49152,
+              "blocks_512": 96,
+              "files": 12,
+              "logical_bytes": 2681
+            },
+            "store": {
+              "allocated_bytes": 69632,
+              "blocks_512": 136,
+              "files": 16,
+              "logical_bytes": 13158
+            }
+          },
+          "l0_splits": 258,
+          "l1_merges": 149,
+          "phase": "drained",
+          "round": 300,
+          "scopes": 4,
+          "series_per_scope": 4,
+          "visits": 409
+        },
+        {
+          "checkpoint_parts": 300,
+          "checkpoint_rows": 4800,
+          "disk": {
+            "l0_live": 0,
+            "l1_live_by_scope": {
+              "2": {
+                "allocated_bytes": 12288,
+                "blocks_512": 24,
+                "files": 3,
+                "logical_bytes": 674
+              },
+              "3": {
+                "allocated_bytes": 12288,
+                "blocks_512": 24,
+                "files": 3,
+                "logical_bytes": 669
+              },
+              "4": {
+                "allocated_bytes": 12288,
+                "blocks_512": 24,
+                "files": 3,
+                "logical_bytes": 666
+              },
+              "5": {
+                "allocated_bytes": 12288,
+                "blocks_512": 24,
+                "files": 3,
+                "logical_bytes": 672
+              }
+            },
+            "l1_on_disk": {
+              "allocated_bytes": 49152,
+              "blocks_512": 96,
+              "files": 12,
+              "logical_bytes": 2681
+            },
+            "store": {
+              "allocated_bytes": 69632,
+              "blocks_512": 136,
+              "files": 16,
+              "logical_bytes": 13158
+            }
+          },
+          "l0_splits": 258,
+          "l1_merges": 149,
+          "phase": "reopened",
+          "round": 300,
+          "scopes": 4,
+          "series_per_scope": 4,
+          "visits": 409
+        },
+        {
+          "phase": "verified",
+          "points": 4800
+        }
+      ]
+    },
+    "after": {
+      "commit": "b2b6c9ee1dc09f019fba3fa5785e672d7b12fe89",
+      "binary_sha256": "0f864881619bd1a513bf3c70d0eef105fb25354f244fdb54187562024dee25d4",
+      "probe_sha256": "cae2b4c412632e5da065421636f4856358c6d39ef243fb8a49afd24e110c734f",
+      "samples": [
+        {
+          "checkpoint_parts": 100,
+          "checkpoint_rows": 1600,
+          "disk": {
+            "l0_live": 1,
+            "l1_live_by_scope": {
+              "2": {
+                "allocated_bytes": 36864,
+                "blocks_512": 72,
+                "files": 9,
+                "logical_bytes": 1907
+              },
+              "3": {
+                "allocated_bytes": 20480,
+                "blocks_512": 40,
+                "files": 5,
+                "logical_bytes": 1061
+              },
+              "4": {
+                "allocated_bytes": 28672,
+                "blocks_512": 56,
+                "files": 7,
+                "logical_bytes": 1456
+              },
+              "5": {
+                "allocated_bytes": 36864,
+                "blocks_512": 72,
+                "files": 9,
+                "logical_bytes": 1876
+              }
+            },
+            "l1_on_disk": {
+              "allocated_bytes": 122880,
+              "blocks_512": 240,
+              "files": 30,
+              "logical_bytes": 6300
+            },
+            "store": {
+              "allocated_bytes": 147456,
+              "blocks_512": 288,
+              "files": 35,
+              "logical_bytes": 17104
+            }
+          },
+          "l0_splits": 64,
+          "l1_merges": 35,
+          "phase": "write",
+          "round": 100,
+          "scopes": 4,
+          "series_per_scope": 4,
+          "visits": 100
+        },
+        {
+          "checkpoint_parts": 200,
+          "checkpoint_rows": 3200,
+          "disk": {
+            "l0_live": 1,
+            "l1_live_by_scope": {
+              "2": {
+                "allocated_bytes": 28672,
+                "blocks_512": 56,
+                "files": 7,
+                "logical_bytes": 1536
+              },
+              "3": {
+                "allocated_bytes": 32768,
+                "blocks_512": 64,
+                "files": 8,
+                "logical_bytes": 1762
+              },
+              "4": {
+                "allocated_bytes": 16384,
+                "blocks_512": 32,
+                "files": 4,
+                "logical_bytes": 879
+              },
+              "5": {
+                "allocated_bytes": 24576,
+                "blocks_512": 48,
+                "files": 6,
+                "logical_bytes": 1313
+              }
+            },
+            "l1_on_disk": {
+              "allocated_bytes": 102400,
+              "blocks_512": 200,
+              "files": 25,
+              "logical_bytes": 5490
+            },
+            "store": {
+              "allocated_bytes": 126976,
+              "blocks_512": 248,
+              "files": 30,
+              "logical_bytes": 16611
+            }
+          },
+          "l0_splits": 124,
+          "l1_merges": 75,
+          "phase": "write",
+          "round": 200,
+          "scopes": 4,
+          "series_per_scope": 4,
+          "visits": 200
+        },
+        {
+          "checkpoint_parts": 300,
+          "checkpoint_rows": 4800,
+          "disk": {
+            "l0_live": 1,
+            "l1_live_by_scope": {
+              "2": {
+                "allocated_bytes": 32768,
+                "blocks_512": 64,
+                "files": 8,
+                "logical_bytes": 1741
+              },
+              "3": {
+                "allocated_bytes": 36864,
+                "blocks_512": 72,
+                "files": 9,
+                "logical_bytes": 1981
+              },
+              "4": {
+                "allocated_bytes": 20480,
+                "blocks_512": 40,
+                "files": 5,
+                "logical_bytes": 1094
+              },
+              "5": {
+                "allocated_bytes": 28672,
+                "blocks_512": 56,
+                "files": 7,
+                "logical_bytes": 1540
+              }
+            },
+            "l1_on_disk": {
+              "allocated_bytes": 118784,
+              "blocks_512": 232,
+              "files": 29,
+              "logical_bytes": 6356
+            },
+            "store": {
+              "allocated_bytes": 143360,
+              "blocks_512": 280,
+              "files": 34,
+              "logical_bytes": 17762
+            }
+          },
+          "l0_splits": 185,
+          "l1_merges": 114,
+          "phase": "write",
+          "round": 300,
+          "scopes": 4,
+          "series_per_scope": 4,
+          "visits": 300
+        },
+        {
+          "checkpoint_parts": 300,
+          "checkpoint_rows": 4800,
+          "disk": {
+            "l0_live": 0,
+            "l1_live_by_scope": {
+              "2": {
+                "allocated_bytes": 12288,
+                "blocks_512": 24,
+                "files": 3,
+                "logical_bytes": 673
+              },
+              "3": {
+                "allocated_bytes": 4096,
+                "blocks_512": 8,
+                "files": 1,
+                "logical_bytes": 222
+              },
+              "4": {
+                "allocated_bytes": 12288,
+                "blocks_512": 24,
+                "files": 3,
+                "logical_bytes": 680
+              },
+              "5": {
+                "allocated_bytes": 12288,
+                "blocks_512": 24,
+                "files": 3,
+                "logical_bytes": 676
+              }
+            },
+            "l1_on_disk": {
+              "allocated_bytes": 40960,
+              "blocks_512": 80,
+              "files": 10,
+              "logical_bytes": 2251
+            },
+            "store": {
+              "allocated_bytes": 61440,
+              "blocks_512": 120,
+              "files": 14,
+              "logical_bytes": 12722
+            }
+          },
+          "l0_splits": 186,
+          "l1_merges": 119,
+          "phase": "drained",
+          "round": 300,
+          "scopes": 4,
+          "series_per_scope": 4,
+          "visits": 307
+        },
+        {
+          "checkpoint_parts": 300,
+          "checkpoint_rows": 4800,
+          "disk": {
+            "l0_live": 0,
+            "l1_live_by_scope": {
+              "2": {
+                "allocated_bytes": 12288,
+                "blocks_512": 24,
+                "files": 3,
+                "logical_bytes": 673
+              },
+              "3": {
+                "allocated_bytes": 4096,
+                "blocks_512": 8,
+                "files": 1,
+                "logical_bytes": 222
+              },
+              "4": {
+                "allocated_bytes": 12288,
+                "blocks_512": 24,
+                "files": 3,
+                "logical_bytes": 680
+              },
+              "5": {
+                "allocated_bytes": 12288,
+                "blocks_512": 24,
+                "files": 3,
+                "logical_bytes": 676
+              }
+            },
+            "l1_on_disk": {
+              "allocated_bytes": 40960,
+              "blocks_512": 80,
+              "files": 10,
+              "logical_bytes": 2251
+            },
+            "store": {
+              "allocated_bytes": 61440,
+              "blocks_512": 120,
+              "files": 14,
+              "logical_bytes": 12722
+            }
+          },
+          "l0_splits": 186,
+          "l1_merges": 119,
+          "phase": "reopened",
+          "round": 300,
+          "scopes": 4,
+          "series_per_scope": 4,
+          "visits": 307
+        },
+        {
+          "phase": "verified",
+          "points": 4800
+        }
+      ]
+    }
+  }
+}

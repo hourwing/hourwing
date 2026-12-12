@@ -27,6 +27,7 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 
 ## Benchmarks & Machine-Readable Evidence
 
+- [Longer history and low-rate maintenance](evidence/2026-12-13-maintenance.md) and [receipts](evidence/2026-12-13-maintenance.json). Includes on-disk file counts, a 48-round memory miss and a two-million-series deadline miss.
 - [Cold history under a 256 MiB node target](evidence/2026-12-13-history-budget.md) and [receipts](evidence/2026-12-13-history-budget.json). Includes two finite churn checks and a failed five-second deadline check at two million active series.
 
 - [Long planned leader stops, rolling restarts and crash retries](evidence/2026-12-13-planned-return.md) and [receipts](evidence/2026-12-13-planned-return.json). A 20-second stop under writes, three sequential ten-second stops and two passes of identical retries after a forced exit.
