@@ -48,7 +48,7 @@ Hourwing 在单个 Rust 可执行文件中集成 OpenRaft 控制面、PacificA R
 
 - **写入确认契约**：仅在主备双副本完成 WAL `fdatasync` 后返回 `HTTP 204`。当某个 Tablet 缺少第二个可持久化副本时，触及该 Tablet 的写入将 fail-closed 拒绝（`HTTP 503`），绝不静默降级为单副本。
 - **当前已验证范围**：有界 TLA+/TLC 形式化检验（[`specs/tla/README.md`](specs/tla/README.md)）、23,000 种子确定性故障仿真矩阵（`M1-G6`）、同机三进程对照 VictoriaMetrics `v1.158.0-cluster` 基准，以及 30 分钟长测与 `SIGKILL`/`SIGTERM` 原盘重启恢复。
-- **下一阶段**：继续做单机就能验证的可用性：重启后把主副本迁回、滚动升级。换 leader 已不再中断写入，节点离开期间临时 WAL 副本让写入继续落两块盘，控制面 leader 所在节点崩溃后，它的 Tablet 约 8 秒恢复写入。[在线扩容](docs/configuration.md#online-storage-expansion)已支持逐台加入新机器并迁移已有分片，仍需验证独立主机上的吞吐和节点下线。`v1.0` 的发布门槛是三台独立主机上的千万序列 `M1-G7` 正式对照，以及在写入负载下逐台从三台扩到六台的 `M1-G8` 扩容测试（[`ROADMAP.md`](ROADMAP.md)）。
+- **下一阶段**：先让节点握手协商协议版本并发布 `v0.1`，再压低写入时的内存峰值，让每个节点装得下千万序列中自己那一份，然后完成单机就能验证的可用性：重启后把主副本迁回、从 `v0.1` 滚动升级。换 leader 已不再中断写入，节点离开期间临时 WAL 副本让写入继续落两块盘，控制面 leader 所在节点崩溃后，它的 Tablet 约 8 秒恢复写入。[在线扩容](docs/configuration.md#online-storage-expansion)已支持逐台加入新机器并迁移已有分片，仍需验证独立主机上的吞吐和节点下线。`v1.0` 的发布门槛是三台独立主机上的千万序列 `M1-G7` 正式对照，以及在写入负载下逐台从三台扩到六台的 `M1-G8` 扩容测试（[`ROADMAP.md`](ROADMAP.md)）。
 
 ### 同机实测对照（固定 Linux 参考环境）
 
@@ -72,7 +72,7 @@ Hourwing `v8` 与 VictoriaMetrics `v1.158.0-cluster` 在同一台 Linux 主机�
 
 ## 核心特性
 
-- **RF=2 双盘强一致零丢数**：写入必须在主备双副本完成共享 WAL 组提交与 `fdatasync` 后才返回 HTTP 204；经 [TLA+/TLC 形式化验证](specs/tla/README.md) 与 23,000 种子确定性故障矩阵验证，分布式存储与集群核心 crate 全量执行 `#![forbid(unsafe_code)]`。
+- **RF=2 双盘同步持久化**：写入必须在主备双副本完成共享 WAL 组提交与 `fdatasync` 后才返回 HTTP 204；经 [TLA+/TLC 形式化验证](specs/tla/README.md) 与 23,000 种子确定性故障矩阵验证，分布式存储与集群核心 crate 全量执行 `#![forbid(unsafe_code)]`。
 - **Prometheus 3.16.0 官方求值语料 2,434/2,434 全通 + 原生直方图**。通过上游求值语料（23,312 次逐点比对、0 跳过），支持指数桶、自定义桶原生直方图（RW1 + RW2）。存储节点可以为 `sum(rate(requests_total[5m]))` 和 `sum by (instance) (rate(requests_total[5m]))` 先算小计，详见[适用条件和限制](docs/evidence/2026-12-12-mixed-scale.md)。
 - **`RouteKey` 多租户物理隔离与严格鉴权**：支持 `/r/<tenant>/api/v1/...`、`X-Hourwing-Route-Key` 和 `X-Scope-OrgID`，可选严格 Bearer 鉴权（`require_route_key: true`）与按租户/范围基数限额（`HTTP 429`）；各租户拥有独立 L0 分段与单租户 L1 块。
 - **原子 Retention TTL**：通过 `--retention-period 30d` 或 `cluster.json` 中的 `retention_period`（支持重启热改），由后台维护协程通过原子 manifest 发布自动回收过期 L0/L1 分片，零写放大。

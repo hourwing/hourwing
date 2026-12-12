@@ -1,6 +1,6 @@
 {
   "schema": "hourwing-gates/1",
-  "as_of": "2026-12-08",
+  "as_of": "2026-12-12",
   "source": "docs/design-proposals/cluster-architecture-decisions.md section 15; keep this file and that table in sync",
   "threshold_status": {
     "confirmed": "stated in CLAUDE.md, the decision document or the RouteKey spec",
@@ -74,7 +74,7 @@
       "evidence": ["docs/evidence/2026-12-01-m1-g3-shared-wal-bench.md"],
       "verified_commit": "9f349a3ff15221e4621fb0d77c1c7afec6caf651",
       "verifier_session": "b61dc425-4c61-49d7-a61d-a471554228ef",
-      "notes": "2026-12-02 owner confirmed the thresholds and chose 1_wal_baseline as the gate baseline; 1_store_head_baseline is a reference only. The gate passes on the fixed Linux build host (12/12). GitHub runners (2 vCPU, noisy) miss c=8 p99 against the pure WAL baseline and are kept as a smoke check. verified_commit and verifier_session are the macOS independent check of the implementation. Physical disk re-run belongs to M1-G7"
+      "notes": "2026-12-02 owner confirmed the thresholds and chose 1_wal_baseline as the gate baseline; 1_store_head_baseline is a reference only. The gate passes on the fixed Linux build host (12/12). GitHub runners (2 vCPU, noisy) miss c=8 p99 against the pure WAL baseline and are kept as a smoke check. verified_commit and verifier_session are the macOS independent check of the implementation. Physical disk re-run belongs to M1-G7. All results used the shared WAL of the legacy single-node engine (hourwing_engine, removed after 29416b9); the product engine has not been re-measured"
     },
     {
       "id": "M1-G4",
@@ -746,7 +746,30 @@
       ],
       "evidence": [],
       "verified_commit": null,
-      "verifier_session": null
+      "verifier_session": null,
+      "notes": "Needs owner-approved independent hosts: three, and six for the M1-G8 throughput criterion. Size host memory from the product-engine 10M measurement; at 3M series one node peaked at 3.2x its steady RSS"
+    },
+    {
+      "id": "M1-G8",
+      "title": "Online scale-out from three to six storage nodes under load",
+      "status": "not_started",
+      "criteria": [
+        {"id": "G8-1", "kind": "count", "threshold_status": "confirmed", "metric": "client writes refused while a loaded cluster on independent hosts grows one storage node at a time from three to six", "max": 0},
+        {"id": "G8-2", "kind": "ratio", "threshold_status": "confirmed", "metric": "primaries on each node / mean primaries per node, after every completed addition including 3 -> 4", "min": 0.9, "max": 1.1},
+        {"id": "G8-3", "kind": "ratio", "threshold_status": "confirmed", "metric": "active series on each node / mean, after every completed addition, checked separately for series that existed before the addition and series first written after it", "min": 0.9, "max": 1.1},
+        {"id": "G8-4", "kind": "ratio", "threshold_status": "confirmed", "metric": "sustainable ingest throughput on six independent hosts / three independent hosts at the same latency and error bounds", "min": 1.7},
+        {"id": "G8-5", "kind": "count", "threshold_status": "confirmed", "metric": "invariant violations in the G6 simulation matrix with node join, drain and removal under write load", "max": 0},
+        {"id": "G8-6", "kind": "measurement", "threshold_status": "confirmed", "metric": "time from join to completed handoff against retained bytes per node", "text": "record only; decides whether time-partitioned placement returns to M1"}
+      ],
+      "progress": [
+        {"criterion": "G8-1", "commit": "cab6825", "verdict": "self_tested", "note": "Local only: one Apple silicon host, six processes, 64 tablets, RF=2, loopback mTLS and no client retries; the HTTP coordinator may refresh routing and retry within its four-second budget. Three optimized runs of 3 -> 4 -> 5 -> 6 on a working tree based on cab6825 acknowledged all 780 timed writes and answered all 780 dashboard queries; all 16.8M acknowledged samples matched the raw export"},
+        {"criterion": "G8-2", "commit": "cab6825", "verdict": "self_tested", "note": "Two local online-scale runs with the same distribution: primaries per node 16/16/16/16 at four nodes, 13/13/13/13/12 at five and 11/11/10/11/11/10 at six, 0.94-1.03 of the mean"},
+        {"criterion": "G8-3", "commit": "cab6825", "verdict": "self_tested", "note": "Same runs, pre-existing series only (200,000 active counters, none added during expansion): largest deviation from the mean 0.04% at four nodes, 3.98% at five and 6.14% at six. Series first written after an addition are not yet checked"}
+      ],
+      "evidence": ["docs/evidence/2026-12-12-online-scale.md", "docs/evidence/2026-12-12-online-scale-latency.md"],
+      "verified_commit": null,
+      "verifier_session": null,
+      "notes": "Scope follows ROADMAP.md and decision section 15; owner confirmed the thresholds on 2026-12-12. Single-host functional and fault tests may run before M1-G7; G8-4 needs six owner-approved independent hosts. The mechanism is whole-tablet moves: at least ten tablets per storage node guarantee primaries within 10% (64 tablets for six nodes). Time-partitioned placement returns to M1 only if G8-6 or skewed tenants show that whole-tablet moves cannot pass"
     },
     {
       "id": "M1-P1",
