@@ -1,7 +1,7 @@
 # M1 Peer Protocol Negotiation and the Cluster Version
 
 - **Date**: 2026-12-12
-- **Code**: this change on top of `cab6825`, then rebased onto the online-expansion commits (`724ce15`, `295e4b4`, `254a72e`). The failover A/B compares `cab6825` (SHA-256 prefix `a7cff3c3`) with `cab6825` plus this change only (`6641c00e`). The workspace tests, the join test and the G6 matrix ran on the rebased commit.
+- **Code**: `0aa1d76`, written on top of `cab6825` and rebased onto the online-expansion commits (`724ce15`, `295e4b4`, `254a72e`). The failover A/B compares `cab6825` (SHA-256 prefix `a7cff3c3`) with `cab6825` plus this change only (`6641c00e`). The workspace tests, the join test and the G6 matrix ran on `0aa1d76`.
 - **Environment**: Apple silicon (arm64) macOS laptop with 48 GiB of memory and other workloads running (TLC and other sessions' builds; load average 26 to 70), loopback 3-process RF=2 product cluster, 32 tablets. Compare these numbers only with each other.
 - **Verdict**: Ships. Processes of neighbouring releases now talk to each other and share one cluster version, so later upgrades replace one process at a time instead of restarting the whole cluster. A node can roll back until the last storage node runs the new release; after that the old release refuses to start, to apply the raise or to join. Failover behaviour did not change. This change is itself the last upgrade that restarts every process at once.
 
