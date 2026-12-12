@@ -47,6 +47,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Docker Compose Local Evaluation Kit**: 3-node RF=2 cluster + Prometheus + Grafana under `deploy/docker-compose/`.
 
 ### Fixed
+- **The release workflow could not publish**: It built the macOS archive on the `macos-14` runner image, which GitHub Actions no longer starts. The cancelled build skipped both publishing jobs, so a tag would have produced no release and no image. The archive now builds on `macos-15`.
 - **`/-/ready` waited for nothing in product mode**: It answered 200 once local storage was healthy and the catalog was reachable, before any primary held a lease, so after a restart at Raft term 2 or later writes failed with HTTP 503 until primaries received leases. A fresh cluster had a 30 ms gap. Readiness now waits until every tablet has a healthy primary holding a lease, then stays ready while storage is healthy and the catalog is reachable, so failovers of single tablets do not withdraw every process.
 - `bench/product-path/soak_30m.py` imported a module that does not exist.
 - Replaced unmaintained `im 15.1.0` / `sized-chunks 0.6.5` collections in `hourwing-tablet-contract` and `hourwing-tablet-store` with pure-`std` copy-on-write structures (`StagingRows`, `RetryLedger`, `DirtyDefinitions`) to eliminate `Chunk::split_off: index out of bounds` panics under continuous maintenance and WAL pipelining.

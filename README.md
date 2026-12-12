@@ -49,8 +49,21 @@ Use your existing Prometheus remote write configuration and query the data with 
 [![The primary and secondary each sync their write-ahead log before Hourwing returns HTTP 204](deploy/docker-compose/console/brand/hourwing-og.png)](specs/tla/README.md)
 
 - A successful write requires both copies of the write-ahead log to reach disk. If a tablet has no second durable copy available, writes to it return `HTTP 503`. Test this behavior in the [interactive illustration](https://hourwing.com/) without taking a node offline.
-- [Bounded model checking](specs/tla/README.md) covers specific failure scenarios. The test below checks a running cluster. A single host cannot demonstrate resilience to losing a machine.
+- [Bounded model checking](specs/tla/README.md) covers specific failure scenarios. Every failure measurement so far, including the timings in the table below, comes from three processes on one host ([failover probe](bench/product-path/failover-probe.py)). One host cannot show what happens when a machine, a disk or the network between machines fails.
 - Hourwing is a **developer preview**. The [compatibility policy](docs/compatibility.md) describes protocol negotiation and the replicated cluster version. After `v0.1`, the [roadmap](ROADMAP.md) prioritizes memory limits, moving primaries back after restarts, and rolling upgrades with continuous writes. The 10 million series test (G7) and three-to-six-host expansion (G8) still require independent machines before `v1.0`.
+
+#### What clients see during failures
+
+| Response | Cause | What to do |
+| --- | --- | --- |
+| Write `503` | A tablet has no second durable copy, its primary is moving, the node is overloaded, or the outcome is unknown. After a storage node crashes, writes to tablets with a replica on it fail for about 8 s, until an interim replica takes over. A planned shutdown (`SIGTERM`) pauses writes to its tablets twice, for under 0.5 s each. | Retry the same request. Hourwing recognizes an exact retry, and resent samples only rewrite the same values at the same timestamps. |
+| Connection closed without a reply | The write may or may not have been stored. | Retry the same request. |
+| Write `429` | The tenant reached a series quota. Remote Write 2.0 replies report how many samples were written. | Retry later or raise the quota. |
+| Write `400` or `413` | The payload is malformed or too large. | Fix the request. Retrying does not help. |
+| Query `503` | No replica holds all of the requested history (`coverage gap`), too many queries are running, or the query timed out. Queries fail instead of returning partial results. | Retry. |
+| Query `422` | The query exceeds a sample, series or memory budget (`cost_limit`). | Narrow the query or its time range. |
+
+See the [fail-closed contract](docs/configuration.md#5-durability--fail-closed-contract) for how replicas are repaired.
 
 ### Online expansion under load
 
