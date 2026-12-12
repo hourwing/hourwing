@@ -1056,7 +1056,7 @@ pub(crate) async fn client_listener_addrs(
     Ok(addrs)
 }
 
-/// Binds `listen`, prints `hourwing: listening on <local_addr>` on stderr, serves HTTP/1.1 keep-alive
+/// Binds `listen`, logs `HTTP API listening addr=<local_addr>`, serves HTTP/1.1 keep-alive
 /// requests across the distributed `ClusterRuntime`, and exits cleanly on `SIGTERM` or `SIGINT`.
 pub async fn serve_cluster_http(runtime: Arc<ClusterRuntime>, listen: &str) -> Result<(), String> {
     serve_cluster_http_with_handoff(runtime, listen, || async {}).await
@@ -1094,7 +1094,7 @@ where
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|e| e.to_string())?;
 
-    eprintln!("hourwing: listening on {local_addr}");
+    tracing::info!(addr = %local_addr, "HTTP API listening");
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let mut conns = tokio::task::JoinSet::new();
 
@@ -1108,7 +1108,7 @@ where
                 let (stream, _) = match acc {
                     Ok(pair) => pair,
                     Err(e) => {
-                        eprintln!("hourwing: accept: {e}");
+                        tracing::warn!(error = %e, "HTTP accept failed");
                         continue;
                     }
                 };
@@ -1147,7 +1147,7 @@ where
                 let (stream, _) = match acc {
                     Ok(pair) => pair,
                     Err(e) => {
-                        eprintln!("hourwing: accept: {e}");
+                        tracing::warn!(error = %e, "HTTP accept failed");
                         continue;
                     }
                 };
@@ -1179,7 +1179,7 @@ where
         }
     }
 
-    eprintln!("hourwing: stopping");
+    tracing::info!("HTTP API stopping");
     app.write_inflight.close();
     app.write_credits.close();
     let _ = shutdown_tx.send(true);

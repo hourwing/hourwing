@@ -257,8 +257,8 @@ impl socket::SocketControlPlane {
                     .voter
                     .propose(CpRequest::CancelRebalance { version, node })
                 {
-                    Ok(_) => eprintln!("hourwing: cancelled rebalance to failed node {node}"),
-                    Err(error) => eprintln!("hourwing: cannot cancel rebalance to {node}: {error}"),
+                    Ok(_) => tracing::info!(node, "cancelled rebalance to a failed node"),
+                    Err(error) => tracing::warn!(node, %error, "cannot cancel rebalance"),
                 }
             }
             return None;
@@ -349,9 +349,11 @@ impl socket::SocketControlPlane {
             })
             .map_err(|error| error.to_string())?;
         if matches!(reply, CpResponse::CatalogVersion(_)) {
-            eprintln!(
-                "hourwing: redistributing {} primary and {} secondary tablets to node {}",
-                description.1, description.2, description.0
+            tracing::info!(
+                node = description.0,
+                primaries = description.1,
+                secondaries = description.2,
+                "redistributing tablets"
             );
         }
         Ok(())

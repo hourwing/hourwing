@@ -585,8 +585,8 @@ impl ErrorLog {
             .is_none_or(|(last, at)| *last != error || at.elapsed() >= ERROR_LOG_INTERVAL);
         if fresh {
             match tablet {
-                Some(tid) => eprintln!("hourwing: tablet {}: {error}", tid.0),
-                None => eprintln!("hourwing: {error}"),
+                Some(tid) => tracing::warn!(tablet = tid.0, %error, "tablet repair failed"),
+                None => tracing::warn!(%error, "repair failed"),
             }
             self.errors.insert(tablet, (error, Instant::now()));
         }
@@ -637,7 +637,7 @@ impl InstallLog {
                 format!("{kind} {}", ids.join(", "))
             })
             .collect();
-        eprintln!("hourwing: installed tablets: {}", parts.join("; "));
+        tracing::info!(tablets = %parts.join("; "), "installed tablets");
     }
 }
 
@@ -668,7 +668,7 @@ async fn run_loop(
         let outcome = tokio::task::spawn_blocking(move || pass())
             .await
             .unwrap_or_else(|e| {
-                eprintln!("hourwing: tablet repair worker: {e}");
+                tracing::error!(error = %e, "tablet repair worker failed");
                 Outcome::Retry
             });
         let wait = match outcome {

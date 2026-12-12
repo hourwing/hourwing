@@ -16,6 +16,7 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 
 - **[High cardinality under a memory budget](design-proposals/high-cardinality.md)** — How tablets, time ranges, cache residency and local aggregation divide work. Includes the next steps for paging series identities and checking memory growth under churn.
 - **[Engine Developer Guide (`engine/README.md`)](../engine/README.md)** — Crate map, build and test commands, local three-process cluster, and PromQL conformance replay.
+- **[Fuzz Targets](../engine/fuzz/README.md)** — Coverage-guided fuzzing of the inputs clients control (Remote Write 1.0 and 2.0, remote read, PromQL) with cargo-fuzz, how to reproduce a failing input, and the scheduled workflow.
 - **[Tablet Engine Contract](design-proposals/tablet-engine-contract.md)** and **[Cluster Architecture Decisions (D1–D12)](design-proposals/cluster-architecture-decisions.md)** — Storage contract, replication protocol, and architecture rationale (Chinese).
 - **[Temporal Entity Correlation & Open-Collector Design Proposal](design-proposals/entity-correlation-and-open-collectors.md)** — Post-M1 (`M3–M4`, design-only) architecture for open-source collector ingestion, temporal alias resolution, COS/Parquet cold tiering, and bounded AI-ready context queries.
 - **[Interim WAL Replicas & Streaming Backfill](design-proposals/interim-wal-replicas.md)** — M1 availability design, implemented: writes stay on two disks while a node is down, a returning node catches up without copying history, and backfill streams without freezing writes.
@@ -31,6 +32,8 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 - [Local memory pressure, online joins, replica reuse and offline restore](evidence/2026-12-13-local-pressure.md) and [receipts](evidence/2026-12-13-local-pressure.json). The one-million-ID short run met the scrape deadlines. Two million missed both deadlines. Both label-rotation workloads exceeded the RSS band.
 
 - [Rolling upgrade gate](evidence/2026-12-13-rolling-upgrade.md) and [receipts](evidence/2026-12-13-rolling-upgrade.json). Rolling restarts and an upgrade with one-second outages pass; ten-second outages of the leader fail. The gate runs before every release.
+
+- [Structured logs and fuzzing](evidence/2026-12-13-structured-logs-and-fuzzing.md). What the logs show around a planned leader stop with the default filter, the noise that remains, and the first runs of the Remote Write, remote read and PromQL fuzz targets.
 
 - [Recovery, catalog I/O and capacity under dashboard traffic](evidence/2026-12-12-recovery-and-capacity.md) · [Measurements](evidence/2026-12-12-recovery-and-capacity.json). Includes failed deadlines and the host's resource stop.
 

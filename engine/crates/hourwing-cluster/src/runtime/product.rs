@@ -650,10 +650,7 @@ impl ClusterRuntime {
         if let Some(product) = &self.product {
             let first_failure = !std::mem::replace(&mut product.maintenance.lock().failed, true);
             if first_failure {
-                eprintln!(
-                    "hourwing: node {} storage maintenance failed ({error})",
-                    product.rpc.id
-                );
+                tracing::error!(node = product.rpc.id, %error, "storage maintenance failed");
             }
         }
     }

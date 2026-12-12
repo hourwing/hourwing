@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Standalone 3-node RF=2 distributed tablet cluster runner compatible with `replay.py`
 //! (`--data-dir DIR [--listen ADDR] [--allow-anonymous] [--threads N] [--nodes 3] [--tablets 8]`).
+//! Logs follow `HOURWING_LOG_FORMAT` and `HOURWING_LOG`, as for `hourwing`.
 
 use hourwing_cluster::http_server::serve_cluster_http;
 use hourwing_cluster::runtime::{ClusterRuntime, ClusterRuntimeConfig};
@@ -57,6 +58,10 @@ fn main() -> ExitCode {
     }
 
     let cluster_dir = data_dir.unwrap_or_else(|| usage());
+    if let Err(error) = hourwing_cluster::logging::init(None, None) {
+        eprintln!("hourwing: {error}");
+        return ExitCode::from(2);
+    }
     let mut config = ClusterRuntimeConfig::new(cluster_dir);
     config.node_count = nodes;
     config.tablet_count = tablets;
@@ -65,7 +70,7 @@ fn main() -> ExitCode {
     let runtime = match ClusterRuntime::open(config) {
         Ok(rt) => rt,
         Err(err) => {
-            eprintln!("hourwing: cannot open tablet cluster: {err}");
+            tracing::error!(error = %err, "cannot open the tablet cluster");
             return ExitCode::FAILURE;
         }
     };
@@ -77,19 +82,19 @@ fn main() -> ExitCode {
     {
         Ok(rt) => rt,
         Err(err) => {
-            eprintln!("hourwing: tokio runtime failed: {err}");
+            tracing::error!(error = %err, "cannot start the tokio runtime");
             return ExitCode::FAILURE;
         }
     };
 
     let serve_res = tokio_rt.block_on(serve_cluster_http(runtime.clone(), &listen));
     if let Err(err) = &serve_res {
-        eprintln!("hourwing: {err}");
+        tracing::error!(error = %err, "tablet cluster stopped with an error");
     }
     drop(tokio_rt);
 
     if let Err(err) = runtime.close() {
-        eprintln!("hourwing: close failed: {err}");
+        tracing::error!(error = %err, "tablet cluster close failed");
         return ExitCode::FAILURE;
     }
 

@@ -297,7 +297,7 @@ impl PeerExpansion {
                 let error = outcome.unwrap_or_else(|error| Err(error.to_string())).err();
                 if error != previous {
                     if let Some(reason) = &error {
-                        eprintln!("hourwing: online expansion: {reason}");
+                        tracing::warn!(%reason, "online expansion waiting");
                     }
                     previous = error;
                 }

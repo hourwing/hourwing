@@ -192,9 +192,10 @@ fn warn_if_shared(key: &Path) {
         if let Ok(meta) = std::fs::metadata(key) {
             let mode = meta.permissions().mode() & 0o777;
             if mode & 0o077 != 0 {
-                eprintln!(
-                    "hourwing: warning: peer TLS key {} has mode {mode:04o} (group/other accessible); recommend chmod 0600",
-                    key.display()
+                tracing::warn!(
+                    key = %key.display(),
+                    mode = format_args!("{mode:04o}"),
+                    "peer TLS key is readable by group or others; run chmod 0600"
                 );
             }
         }

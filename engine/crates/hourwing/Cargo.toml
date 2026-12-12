@@ -21,6 +21,7 @@ jemalloc = ["hourwing-cluster/jemalloc"]
 hourwing-cluster = { path = "../hourwing-cluster", default-features = false }
 tokio = { workspace = true }
 serde_json = { workspace = true }
+tracing = { workspace = true }
 
 [dev-dependencies]
 form_urlencoded = "1"

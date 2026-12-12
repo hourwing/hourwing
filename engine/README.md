@@ -85,7 +85,7 @@ time window to the query coordinator.
 eight tablets under one directory (`--tablet-nodes`, `--tablet-count`). The
 `hourwing-tablet-cluster --data-dir DIR` binary is the same runtime with replay-friendly flags.
 With `--listen 127.0.0.1:0`, both print the bound address on their
-`hourwing: listening on ...` stderr line.
+`HTTP API listening addr=...` stderr line.
 
 ## PromQL conformance
 

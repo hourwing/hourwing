@@ -1136,7 +1136,7 @@ impl Refusals {
             GATEWAY_SENDER_ID => "a gateway".to_owned(),
             id => format!("node-{id}"),
         };
-        eprintln!("hourwing: refused a peer connection from {peer}: {refusal}");
+        tracing::warn!(%peer, reason = %refusal, "refused a peer connection");
     }
 }
 

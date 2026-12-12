@@ -444,12 +444,14 @@ impl ProductNode {
             self.rpc.clone(),
             Some((self.control.clone(), self.runtime.clone())),
         );
-        eprintln!(
-            "hourwing: tablet node {} role {} pid {} RPC {addr} listening on {local} directory {}",
-            self.rpc.id,
-            self.runtime.node_role().as_str(),
-            std::process::id(),
-            self.runtime.cluster_dir().display()
+        tracing::info!(
+            node = self.rpc.id,
+            role = self.runtime.node_role().as_str(),
+            pid = std::process::id(),
+            rpc = %addr,
+            rpc_listen = %local,
+            dir = %self.runtime.cluster_dir().display(),
+            "storage node serving"
         );
         let control = self.control.clone();
         let runtime = self.runtime.clone();
@@ -529,10 +531,10 @@ impl ProductNode {
         let serve = serve_cluster_http_with_handoff(self.runtime.clone(), listen, || async move {
             // Move this node's tablets first, while it still leads if it does, then leadership.
             let departure = runtime.depart(&control).await;
-            eprintln!("hourwing: departure took {} ms", departure.as_millis());
+            tracing::info!(ms = departure.as_millis() as u64, "departure finished");
             control.await_primaries_installed(LEADERSHIP_HANDOFF).await;
             if let Some(leader) = control.hand_off_leadership(LEADERSHIP_HANDOFF).await {
-                eprintln!("hourwing: handed Raft leadership to node {leader}");
+                tracing::info!(successor = leader, "handed Raft leadership");
             }
         });
         // A control plane at a cluster version beyond this build applies nothing more, so the
@@ -657,11 +659,11 @@ impl GatewayNode {
     pub async fn serve(&self, listen: &str) -> Result<(), String> {
         client_listener_addrs(&self.runtime, listen).await?;
         let _watch = self.expansion.watch(self.rpc.clone(), None);
-        eprintln!(
-            "hourwing: stateless gateway role=gateway cluster={} peers={} pid={}",
-            self.cluster_name,
-            self.peer_count,
-            std::process::id()
+        tracing::info!(
+            cluster = %self.cluster_name,
+            peers = self.peer_count,
+            pid = std::process::id(),
+            "gateway serving"
         );
         let (stop_self_mon, self_mon_task) =
             spawn_self_monitoring_if_enabled(self.runtime.clone(), listen.to_owned());

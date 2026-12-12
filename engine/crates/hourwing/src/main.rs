@@ -15,9 +15,14 @@
 //! use for peer RPC. `--version` prints the release with the peer protocol versions it speaks
 //! and the cluster versions it runs. Common options: `--retention-period DUR`, `--self-monitoring`,
 //! `--self-monitoring-interval DUR`, `--listen ADDR`, `--allow-anonymous`, `--threads N`,
-//! `--memory-percent N`, `--memory-budget-mib N`, `--label-cache-mib N`.
+//! `--memory-percent N`, `--memory-budget-mib N`, `--label-cache-mib N`,
+//! `--log-format text|json`, `--log-level FILTER`.
 //! Without strict authentication in the manifest, `--listen` must be a loopback address unless
 //! `--allow-anonymous` is given.
+//!
+//! Servers log to stderr through `tracing`, including the embedded OpenRaft: text lines by
+//! default, or JSON lines with `--log-format json` (`HOURWING_LOG_FORMAT`). `--log-level`
+//! (`HOURWING_LOG`) takes a default level and `target=level` pairs, such as `info,openraft=warn`.
 //!
 //! A storage node listens for peer RPC on its manifest address, or on `--peer-listen ADDR`, such
 //! as `0.0.0.0:9301` in a Kubernetes pod that peers reach by its DNS name.
@@ -44,6 +49,9 @@ fn usage() -> ! {
     eprintln!("       hourwing --version");
     eprintln!("{}", host::USAGE);
     eprintln!("Server memory targets: [--memory-percent 1..90] [--memory-budget-mib N] [--label-cache-mib N]");
+    eprintln!(
+        "Server logs: [--log-format text|json] [--log-level FILTER, e.g. info,openraft=warn]"
+    );
     std::process::exit(2);
 }
 
@@ -68,6 +76,8 @@ fn main() -> ExitCode {
     let mut self_monitoring_interval: Option<String> = None;
     let mut listen = "127.0.0.1:9201".to_string();
     let mut allow_anonymous = false;
+    let mut log_format: Option<String> = None;
+    let mut log_level: Option<String> = None;
     let mut threads: usize = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4);
@@ -133,6 +143,8 @@ fn main() -> ExitCode {
             "--tablet-count" => tablet_count = Some(val().parse().unwrap_or_else(|_| usage())),
             "--listen" => listen = val(),
             "--allow-anonymous" if v.is_none() => allow_anonymous = true,
+            "--log-format" => log_format = Some(val()),
+            "--log-level" => log_level = Some(val()),
             "--threads" => threads = val().parse().unwrap_or_else(|_| usage()),
             "--role" => role_arg = Some(val()),
             "--data-dir" => {
@@ -156,6 +168,11 @@ fn main() -> ExitCode {
                 usage()
             }
         }
+    }
+    if let Err(error) = hourwing_cluster::logging::init(log_format.as_deref(), log_level.as_deref())
+    {
+        eprintln!("hourwing: {error}");
+        return ExitCode::from(2);
     }
     let memory =
         match hourwing_cluster::memory::MemoryBudget::detect(memory_percent, memory_limit_mib)
@@ -233,7 +250,7 @@ fn main() -> ExitCode {
         let gateway = match GatewayNode::open(&manifest, &tls_dir, options) {
             Ok(gw) => gw,
             Err(e) => {
-                eprintln!("hourwing: {e}");
+                tracing::error!(error = %e, "cannot open the gateway");
                 return ExitCode::FAILURE;
             }
         };
@@ -243,7 +260,7 @@ fn main() -> ExitCode {
         return match result.and(gateway.close()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("hourwing: {e}");
+                tracing::error!(error = %e, "gateway stopped with an error");
                 ExitCode::FAILURE
             }
         };
@@ -282,7 +299,7 @@ fn main() -> ExitCode {
         ) {
             Ok(product) => product,
             Err(e) => {
-                eprintln!("hourwing: {e}");
+                tracing::error!(error = %e, "cannot open the storage node");
                 return ExitCode::FAILURE;
             }
         };
@@ -292,7 +309,7 @@ fn main() -> ExitCode {
         return match result.and(product.close()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
-                eprintln!("hourwing: {e}");
+                tracing::error!(error = %e, "storage node stopped with an error");
                 ExitCode::FAILURE
             }
         };
@@ -318,7 +335,7 @@ fn main() -> ExitCode {
     let cluster_rt = match ClusterRuntime::open(cfg) {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("hourwing: cannot open tablet cluster: {e}");
+            tracing::error!(error = %e, "cannot open the tablet cluster");
             return ExitCode::FAILURE;
         }
     };
@@ -340,11 +357,11 @@ fn main() -> ExitCode {
         serve_res
     });
     if let Err(e) = &res {
-        eprintln!("hourwing: {e}");
+        tracing::error!(error = %e, "tablet cluster stopped with an error");
     }
     drop(rt);
     if let Err(e) = cluster_rt.close() {
-        eprintln!("hourwing: close failed: {e}");
+        tracing::error!(error = %e, "tablet cluster close failed");
         return ExitCode::FAILURE;
     }
     if res.is_err() {

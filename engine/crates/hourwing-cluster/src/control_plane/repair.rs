@@ -130,10 +130,7 @@ impl PlannerLog {
             }
         }
         for (reason, tablets) in lines {
-            eprintln!(
-                "hourwing: cannot reconfigure tablets {}: {reason}",
-                list(&tablets)
-            );
+            tracing::warn!(tablets = %list(&tablets), %reason, "cannot reconfigure tablets");
         }
     }
 }
@@ -937,11 +934,11 @@ impl socket::SocketControlPlane {
         };
         if let Some(node) = finished {
             v.propose(CpRequest::FinishExpansion { node })?;
-            eprintln!("hourwing: placement for storage node {node} complete");
+            tracing::info!(node, "placement for storage node complete");
         }
         if !changes.is_empty() {
             self.rpc.note_reconfiguration();
-            eprintln!("hourwing: reconfiguring {summary}");
+            tracing::info!(changes = %summary, "reconfiguring tablets");
             let resp = v.propose_epoch(
                 term,
                 &attempt,
@@ -994,8 +991,9 @@ impl socket::SocketControlPlane {
             .collect();
         v.propose_all(rest)?;
         if let Some(version) = v.raise_cluster_version_if_ready()? {
-            eprintln!(
-                "hourwing: raised the cluster version to {version}: every storage node runs a build that supports it, and builds that cannot run it no longer start"
+            tracing::info!(
+                version,
+                "raised the cluster version: every storage node runs a build that supports it, and builds that cannot run it no longer start"
             );
         }
         Ok(())

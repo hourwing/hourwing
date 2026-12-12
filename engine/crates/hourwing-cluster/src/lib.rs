@@ -33,6 +33,7 @@ pub use types::{
 pub mod control_plane;
 pub mod http_server;
 mod latency;
+pub mod logging;
 pub mod memory;
 pub mod runtime;
 pub mod sim_harness;
