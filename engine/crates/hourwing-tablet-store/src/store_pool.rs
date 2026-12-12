@@ -2202,6 +2202,25 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         }
 
         if records.is_empty() {
+            // A duplicate may see an earlier reservation's commitment before
+            // that WAL write reaches disk. A real append would order us after
+            // the reservation. Without an append, wait for the same barrier.
+            let wait_for = advances
+                .iter()
+                .filter_map(|&(tablet, _, requested)| {
+                    let (lsn, pending) = self.pending_tablets.get(&tablet)?;
+                    let published = self.tablets.get(&tablet)?.fence.committed_seq;
+                    (requested.min(pending.fence.committed_seq) > published).then_some(*lsn)
+                })
+                .max();
+            if let Some(lsn) = wait_for {
+                self.inflight_wal_flushes += 1;
+                return Ok(PreparedCommitAdvance::Pending(PreparedWalFlush::wait_only(
+                    Arc::clone(&self.fs),
+                    Arc::clone(&self.wal),
+                    lsn,
+                )));
+            }
             return Ok(PreparedCommitAdvance::Noop);
         }
         let start_lsn = self.next_reserved_node_lsn;
@@ -5259,6 +5278,91 @@ mod tests {
         assert_eq!(reopened.l1_parts(TabletId(1)).unwrap(), l1);
         assert_eq!(reopened.l1_parts(TabletId(2)).unwrap(), second_l1);
         assert!(reopened.l0_parts(TabletId(2)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn duplicate_advance_waits_for_the_reserved_commit_even_with_reversed_publication() {
+        let fs = CrashFs::new();
+        let clock = Arc::new(SimClock::new(0));
+        let config = TabletPoolConfig::default();
+        let mut pool =
+            PersistentTabletPool::open(fs.clone(), "/commit-wait", clock.clone(), config).unwrap();
+        seed_commit_batch(&mut pool);
+        let before = pool.wal.total_syncs();
+        let mut prepare = |advances: &[(TabletId, Epoch, TabletSeq)]| {
+            let PreparedCommitAdvance::Pending(flush) =
+                pool.prepare_advance_committed_batch(advances).unwrap()
+            else {
+                panic!("unpublished advancement must carry a durability barrier");
+            };
+            flush
+        };
+        let first = prepare(&COMMIT_BATCH[..1]);
+        let second = prepare(&COMMIT_BATCH[1..]);
+        let duplicate = prepare(&COMMIT_BATCH);
+        assert!(duplicate.records.is_empty());
+        assert_eq!(duplicate.end_lsn, second.end_lsn);
+        assert!(matches!(
+            pool.prepare_advance_committed_batch(&[(TabletId(1), Epoch(1), TabletSeq::ZERO)])
+                .unwrap(),
+            PreparedCommitAdvance::Noop
+        ));
+        let original = first.flush_durable().unwrap();
+        let later = second.flush_durable().unwrap();
+        let receipt = duplicate.flush_durable().unwrap();
+        assert_eq!(pool.wal.total_syncs(), before + 2);
+        pool.publish_wal_up_to(&receipt);
+        pool.publish_wal_up_to(&later);
+        pool.publish_wal_up_to(&original);
+        assert_eq!(pool.inflight_wal_flushes, 0);
+        let recovered =
+            PersistentTabletPool::open(fs.crash_image().recover(), "/commit-wait", clock, config)
+                .unwrap();
+        for (tablet, _, seq) in COMMIT_BATCH {
+            assert_eq!(pool.tablet_fence_state(tablet).unwrap().committed_seq, seq);
+            assert_eq!(
+                recovered.tablet_fence_state(tablet).unwrap().committed_seq,
+                seq
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_advance_cannot_acknowledge_an_abandoned_reservation() {
+        let fs = CrashFs::new();
+        let mut pool = PersistentTabletPool::open(
+            fs.clone(),
+            "/commit-drop",
+            Arc::new(SimClock::new(0)),
+            TabletPoolConfig::default(),
+        )
+        .unwrap();
+        seed_commit_batch(&mut pool);
+        let PreparedCommitAdvance::Pending(first) =
+            pool.prepare_advance_committed_batch(&COMMIT_BATCH).unwrap()
+        else {
+            panic!("first commit must append");
+        };
+        let PreparedCommitAdvance::Pending(waiter) =
+            pool.prepare_advance_committed_batch(&COMMIT_BATCH).unwrap()
+        else {
+            panic!("duplicate cannot succeed early");
+        };
+        drop(first);
+        assert!(waiter.flush_durable().is_err());
+        let recovered = PersistentTabletPool::open(
+            fs.crash_image().recover(),
+            "/commit-drop",
+            Arc::new(SimClock::new(0)),
+            TabletPoolConfig::default(),
+        )
+        .unwrap();
+        for (tablet, _, _) in COMMIT_BATCH {
+            assert_eq!(
+                recovered.tablet_fence_state(tablet).unwrap().committed_seq,
+                TabletSeq::ZERO
+            );
+        }
     }
 
     #[test]
