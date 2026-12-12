@@ -27,6 +27,12 @@ The client did not retry requests. It timed each request from its scheduled star
 - The first three processes kept their PIDs. The final active series per node were 34,080 / 34,046 / 31,288 / 34,047 / 35,156 / 31,383. Nodes 4–6 took 100,586 existing series (50.29%). Maximum deviation from the mean was 6.14%.
 - Each stage ended with matching epochs, committed positions and durable positions on distinct primary and secondary processes for every tablet. The final export via node 6 compared every series ID, timestamp and value against the write ledger. These checks apply to this run. They do not cover power loss, damaged media, or all scheduling conditions.
 
+## What happens under contention
+
+A separate workspace test ran several process clusters concurrently on this host. The online expansion test received an HTTP 503 on one write wave. A leader-crash test also received a 503 during failover. Both cases passed in a complete rerun with `RUST_TEST_THREADS=1` (625 tests in 63 suites). The [protocol report](2026-12-12-m1-version-negotiation.md) records the parallel run. These failures are outside the 260 timed writes above.
+
+The default CI job now runs Rust tests serially. This keeps unrelated test clusters from competing for the same disk. Clients within the expansion test still read and write concurrently. The engine's replica requirements, timeouts and test assertions are unchanged. Availability under concurrent heavy workloads remains an open test case.
+
 ## Reproduce
 
 Use a clean checkout, a Rust toolchain matching the repository, and Python 3.11 or later.
