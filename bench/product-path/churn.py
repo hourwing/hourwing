@@ -110,19 +110,10 @@ def verify_history(ports, report):
 
 
 def memory_summary(waves, band):
-    # Compare like with like, after both halves of a round have drained.
-    ends = [wave["rss_mib"] for wave in waves if wave["kind"] == "cold"]
-    totals = [round(sum(nodes), 1) for nodes in ends]
-    tail = totals[-max(1, len(totals) // 2):]
-    result = dict(round_end_mib=totals, growth_mib=round(totals[-1] - totals[0], 1),
-                  node_growth_mib=[round(b - a, 1) for a, b in zip(ends[0], ends[-1])],
-                  tail_rounds=len(tail), tail_span_mib=round(max(tail) - min(tail), 1),
-                  plateau=None)
-    if len(tail) >= 4:
-        x = [i - (len(tail) - 1) / 2 for i in range(len(tail))]
-        result["tail_slope_mib_per_round"] = round(
-            sum(t * y for t, y in zip(x, tail)) / sum(t * t for t in x), 3)
-        result["plateau"] = result["tail_span_mib"] <= band
+    cold = [wave for wave in waves if wave["kind"] == "cold"]
+    result = capacity.rss_trend([w["rss_mib"] for w in cold], cold[0].get("count", 0))
+    # The existing gate is the aggregate cold-end tail span alone.
+    result["plateau"] = result["tail_span_mib"] <= band if result["tail_rounds"] >= 4 else None
     return result
 
 
@@ -230,15 +221,27 @@ def write_wave(args, report, guard, writers, wave, due=None, span=None, deadline
     entry["rss_mib"] = guard.sample()
     if wave.kind == "cold":
         metrics = [latency.metrics(port) for port in guard.cluster.http.values()]
+        capacity.check_metrics(report, guard.cluster, metrics, f"cold_{len(report['waves']) // 2}")
         entry["memory_counters"] = {
             name: sum(int(node[name]) for node in metrics)
             for name in ("hourwing_identity_mapped_bytes", "hourwing_identity_heap_buffer_bytes",
+                         "hourwing_identity_touched_bytes", "hourwing_identity_released_bytes_total",
                          "hourwing_identity_directory_paged_series",
                          "hourwing_identity_allocator_paged_series",
                          "hourwing_tablet_maintenance_pending_durable_staging_rows",
                          "hourwing_label_cache_eager_charge_bytes", "hourwing_label_cache_hot_charge_bytes",
-                         "hourwing_identity_overlay_series", "hourwing_identity_dirty_definitions")
-            if all(name in node for node in metrics)
+                         "hourwing_identity_overlay_series", "hourwing_identity_dirty_definitions",
+                         "hourwing_series_bounds_packed_bytes", "hourwing_series_bounds_heap_bytes",
+                         "hourwing_series_bounds_paged_bytes_total", "hourwing_series_bounds_failures_total",
+                         "hourwing_tablet_maintenance_l0_splits_total",
+                         "hourwing_tablet_maintenance_l1_merges_total",
+                         "hourwing_tablet_maintenance_checkpoint_rows_total",
+                         "hourwing_tablet_maintenance_busy_steps_total",
+                         "hourwing_label_index_heap_bytes", "hourwing_part_pages_cache_bytes",
+                         "hourwing_series_bounds_indexes", "hourwing_series_bounds_unsupported_total",
+                         "hourwing_memory_target_bytes", "hourwing_identity_page_failures_total",
+                         "hourwing_tablet_maintenance_failed")
+            if all(math.isfinite(node.get(name, math.nan)) for node in metrics)
         }
     print(entry, flush=True)
 
@@ -321,14 +324,15 @@ def audit(report, guard, name):
         entry["pairs"] = online.verify_replicas(cluster, wait_ready(guard))
         ports = list(cluster.http.values())
         metrics = [latency.metrics(port) for port in ports]
+        capacity.check_metrics(report, cluster, metrics, name)
         entry["active"] = [int(m["hourwing_active_series"]) for m in metrics]
         entry["directory"] = [int(m["hourwing_series_directory_entries"]) for m in metrics]
-        if all("hourwing_identity_directory_paged_series" in m for m in metrics):
-            for counter in ("directory_paged_series", "allocator_paged_series",
-                            "mapped_bytes", "page_failures_total"):
+        for counter in ("directory_paged_series", "allocator_paged_series",
+                        "mapped_bytes", "page_failures_total"):
+            if all(math.isfinite(m.get("hourwing_identity_" + counter, math.nan)) for m in metrics):
                 entry[counter] = [int(m["hourwing_identity_" + counter]) for m in metrics]
-            if sum(entry["page_failures_total"]):
-                raise RuntimeError("identity paging fell back to the in-memory index")
+        if any(m.get("hourwing_identity_page_failures_total", 0) for m in metrics):
+            raise RuntimeError("identity paging fell back to the in-memory index")
         if (sum(entry["active"]) != report["series"]
                 or sum(entry["directory"]) != 2 * report["unique_ids"]
                 or any(m["hourwing_tablet_maintenance_failed"] for m in metrics)):
@@ -342,6 +346,7 @@ def running(report, guard, label):
     cluster = guard.cluster
     with stage(report, label + "_preflight"):
         guard.sample()
+    guard.phase = label
     try:
         with stage(report, label + "_launch"):
             cluster.launch(label == "fresh", label)
@@ -355,6 +360,7 @@ def running(report, guard, label):
         try:
             with stage(report, label + "_stop") as entry:
                 peaks = cluster.stop()
+                capacity.record_lifetime(report, label, peaks)
                 entry["peak_mib"] = [round(value / capacity.MIB, 1) for value in peaks.values()]
         except Exception as error:
             # Cluster.stop can exit early on a failed or already reaped child.
@@ -427,8 +433,7 @@ def new_report(args):
     settings = {k: v for k, v in vars(args).items() if k not in ("binary", "out")}
     return dict(**settings, probe_ids=probe, unique_ids=total, planned_points=points,
                 groups=math.ceil(points / 20_000), tenant_cap_per_primary=max(2_000_000, total),
-                acknowledged_points=0, completed=False, within_deadlines=None,
-                stages={}, waves=[], memory=None)
+                acknowledged_points=0, stages={}, waves=[], memory=None, **capacity.result_fields())
 
 
 def local_cluster(root, args, report):
@@ -456,16 +461,21 @@ def main(argv=None):
             with tempfile.TemporaryDirectory(prefix="hw-churn-") as path:
                 cluster = local_cluster(Path(path), args, report)
                 run(args, cluster, report)
+            plateau = report["memory"]["plateau"]
+            if plateau is not True:
+                report["failure_reasons"].append(
+                    "too few rounds to assess RSS" if plateau is None else "RSS tail band exceeded")
             report["completed"] = True
         except BaseException as error:
             report["error"] = f"{type(error).__name__}: {error}"
             raise
         finally:
+            capacity.finish_report(report)
             json.dump(report, output, indent=2)
             output.write("\n")
     print("within_deadlines", report["within_deadlines"], "memory", report["memory"])
-    if not report["within_deadlines"] or report["memory"]["plateau"] is not True:
-        raise SystemExit("deadline missed, RSS band exceeded or too few rounds to assess a plateau")
+    if not report["passed"]:
+        raise SystemExit(", ".join(report["failure_reasons"]))
 
 
 if __name__ == "__main__":

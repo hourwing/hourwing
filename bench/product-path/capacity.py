@@ -27,6 +27,98 @@ latency = online.latency
 mixed.STEP = 5
 COHORT = 200_000
 MIB = 1 << 20
+REQUIRED_METRICS = (
+    "hourwing_memory_target_bytes", "hourwing_tablet_maintenance_failed",
+    "hourwing_tablet_maintenance_pending_durable_staging_rows",
+    "hourwing_identity_heap_buffer_bytes", "hourwing_identity_mapped_bytes",
+    "hourwing_identity_touched_bytes", "hourwing_identity_page_failures_total",
+    "hourwing_identity_directory_paged_series", "hourwing_identity_allocator_paged_series",
+    "hourwing_series_bounds_heap_bytes", "hourwing_series_bounds_failures_total",
+)
+
+
+def result_fields():
+    return dict(completed=False, passed=False, failure_reasons=[], within_deadlines=None,
+                rss_peaks_mib={}, rss_peak_note=(
+                    "Per node and process generation. Running uses guard samples and can miss spikes. "
+                    "Lifetime uses ru_maxrss at stop. Node peaks need not coincide. Diagnostic only."))
+
+
+def check_metrics(report, cluster, snapshots, stage):
+    # Use existing scrapes. Defer receipt failure so every scheduled wave still runs.
+    if len(cluster.http) != len(snapshots):
+        raise ValueError("expected one metrics snapshot per node")
+    for node, values in zip(cluster.http, snapshots):
+        missing = [key for key in REQUIRED_METRICS if not math.isfinite(values.get(key, math.nan))]
+        if missing:
+            report.setdefault("missing_metrics", {}).setdefault(stage, {})[str(node)] = missing
+        unhealthy = {name: values[name] for name in (
+            "hourwing_identity_page_failures_total", "hourwing_series_bounds_failures_total",
+            "hourwing_tablet_maintenance_failed") if name not in missing and values[name] != 0}
+        target = "hourwing_memory_target_bytes"
+        if "node_target_mib" in report and target not in missing and values[target] != report["node_target_mib"] * MIB:
+            unhealthy[target] = values[target]
+        if unhealthy:
+            report.setdefault("invalid_metrics", {}).setdefault(stage, {})[str(node)] = unhealthy
+
+
+def finish_report(report):
+    reasons = report["failure_reasons"]
+    if not report["completed"]:
+        reasons.append(report.get("error", "incomplete run"))
+    if report.get("stop_error"):
+        reasons.append("shutdown failed: " + report["stop_error"])
+    if report["within_deadlines"] is False or any(w.get("lag_ms") for w in report["waves"]):
+        reasons.append("write deadline missed")
+    elif report["completed"] and report["within_deadlines"] is not True:
+        reasons.append("missing deadline result")
+    if report.get("missing_metrics"):
+        reasons.append("missing or non-finite required metrics (see missing_metrics)")
+    if report.get("invalid_metrics"):
+        reasons.append("unexpected memory target or storage failure (see invalid_metrics)")
+    report["passed"] = report["completed"] and not reasons
+
+
+def record_lifetime(report, phase, peaks):
+    phase_peaks = report["rss_peaks_mib"].setdefault(phase, {})
+    phase_peaks["lifetime"] = {str(node): round(value / MIB, 2) for node, value in peaks.items()}
+
+
+def rss_trend(ends, cold=None):
+    """One sample per cold round or timed capacity wave. No warmup or restart samples."""
+    totals = [round(sum(nodes), 1) for nodes in ends]
+    tail = totals[-max(1, len(totals) // 2):]
+    if any(len(sample) != len(ends[0]) for sample in ends):
+        raise ValueError("node count changed during the run")
+    nodes = list(zip(*ends))
+    tails = [v[-len(tail):] for v in nodes]
+    result = dict(round_end_mib=totals, growth_mib=round(totals[-1] - totals[0], 1),
+                  node_growth_mib=[round(v[-1] - v[0], 1) for v in nodes],
+                  tail_rounds=len(tail), tail_span_mib=round(max(tail) - min(tail), 1),
+                  node_tail_span_mib=[round(max(v) - min(v), 1) for v in tails],
+                  low_water_8_rounds=[], trend_note=(
+                      "Diagnostic RSS at cold round ends, scaled by new logical IDs." if cold is not None else
+                      "Diagnostic RSS at timed wave ends, excluding warmup. No new cold IDs."))
+    result["trend_note"] += (" Tail slopes use least squares. Minima use complete non-overlapping "
+                             "8-round blocks. Neither establishes an absolute memory bound.")
+    for i in range(0, len(ends) - 7, 8):
+        result["low_water_8_rounds"].append(dict(
+            first_round=i + 1, total_mib=min(totals[i:i + 8]),
+            node_mib=[min(v[i:i + 8]) for v in nodes]))
+    if len(tail) >= 2:
+        x = [i - (len(tail) - 1) / 2 for i in range(len(tail))]
+        denom = sum(t * t for t in x)
+
+        def slope(values):
+            return sum(t * y for t, y in zip(x, values)) / denom
+
+        total, per_node = slope(tail), [slope(v) for v in tails]
+        result["tail_slope_mib_per_round"] = round(total, 3)
+        result["node_tail_slope_mib_per_round"] = [round(v, 3) for v in per_node]
+        if cold:
+            result["tail_slope_mib_per_10k_cold_ids"] = round(total * 10_000 / cold, 3)
+            result["node_tail_slope_mib_per_10k_cold_ids"] = [round(v * 10_000 / cold, 3) for v in per_node]
+    return result
 
 
 def swap_mib():
@@ -42,14 +134,19 @@ def metric(index):
 
 
 def write(port, prefixes, index, point, due):
+    started = time.monotonic()
     payload = point.join(prefixes) + point
     if index:
         # Equal-length names preserve both nested protobuf length prefixes.
         payload = payload.replace(metric(0).encode(), metric(index).encode())
-    code, body = latency.post(port, mixed.API + "/write", mixed.wire.snappy_literal(payload), timeout=30)
+    body = mixed.wire.snappy_literal(payload)
+    sent = time.monotonic()
+    code, body = latency.post(port, mixed.API + "/write", body, timeout=30)
     if code != 204:
         raise RuntimeError(f"write returned HTTP {code}: {body[:160]!r}")
-    return round(1000 * (time.monotonic() - due), 2)
+    finished = time.monotonic()
+    return (round(1000 * (finished - due), 2), round(1000 * (started - due), 2),
+            round(1000 * (sent - started), 2), round(1000 * (finished - sent), 2))
 
 
 class Guard:
@@ -60,6 +157,7 @@ class Guard:
         self.swap = swap_mib()
         self.last = 0
         self.peak = [0] * 3
+        self.phase = "fresh"
         report["swap_start_mib"] = self.swap
 
     def check(self, force=False):
@@ -81,6 +179,14 @@ class Guard:
         self.peak = [max(high, current) for high, current in zip(self.peak, rss)]
         self.report["last_rss_mib"] = rss
         self.report["peak_sampled_rss_mib"] = self.peak
+        if rss:
+            if "rss_node_order" not in self.report:
+                self.report["rss_node_order"] = list(map(str, self.cluster.procs))
+            peaks = self.report.setdefault("rss_peaks_mib", {}).setdefault(self.phase, {})
+            running = peaks.setdefault("running", {})
+            for node, value in zip(self.cluster.procs, rss):
+                key = str(node)
+                running[key] = max(running.get(key, 0), value)
         self.report["max_swap_growth_mib"] = max(self.report.get("max_swap_growth_mib", 0), growth)
         if free < self.args.reserve_disk_mib or growth > self.args.swap_growth_mib or sum(rss) > self.args.rss_mib:
             raise RuntimeError(f"resource guard: {free} MiB disk free, swap delta {growth} MiB, RSS {rss}")
@@ -124,13 +230,18 @@ def run(args, cluster, report):
             finish = time.monotonic()
             guard.check(True)
             summary = dict(wave=wave, warmup=wave < 2, seconds=round(finish - begin, 3),
-                           lag_ms=None if wave < 2 else round(1000 * max(0, finish - begin - 5), 2),
+                           lag_ms=None if wave < 2 else 1000 * max(0, finish - begin - 5),
                            rss_mib=report["last_rss_mib"], batches=len(times))
             print(summary, flush=True)
             report["waves"].append(summary)
             del report["in_progress"]
             if wave >= 2:
-                writes.extend(times)
+                writes.extend(duration for duration, *_ in times)
+                # Retain order so a slow tail request can be traced to its
+                # actual scheduling, serialization or HTTP round trip.
+                summary["write_batches_ms"] = dict(zip(
+                    ("scheduled_to_ack", "dispatch_delay", "encode", "http"),
+                    zip(*times)))
         elapsed = max(finish - epoch, args.waves * 5)
         mixed.pause(epoch + args.waves * 5)
     answers = [query.result() for query in queries]
@@ -140,14 +251,22 @@ def run(args, cluster, report):
     report["write"] = mixed.percentiles(writes)
     report["ack_samples_s"] = round(args.series * args.waves / elapsed)
     report["within_deadlines"] = not any(w["lag_ms"] for w in report["waves"])
+    report["memory"] = rss_trend([w["rss_mib"] for w in report["waves"] if not w["warmup"]])
+    prefixes = ("hourwing_operation_max_seconds", "hourwing_operation_seconds_count",
+                "hourwing_operation_seconds_sum", "hourwing_storage_slow_syncs_total",
+                "hourwing_identity_", "hourwing_series_bounds_", "hourwing_memory_",
+                "hourwing_label_", "hourwing_part_pages_cache_", "hourwing_tablet_maintenance_")
     report["storage_metrics"] = [
         {name: value for name, value in latency.metrics(port).items()
-         if name.startswith(("hourwing_operation_max_seconds", "hourwing_storage_slow_syncs_total",
-                             "hourwing_identity_", "hourwing_memory_query_"))}
+         if name.startswith(prefixes) and math.isfinite(value)}
         for port in ports]
+    check_metrics(report, cluster, report["storage_metrics"], "timed")
     for label in ("live", "restarted"):
         if label == "restarted":
-            report["peak_before_restart_mib"] = [round(value / MIB, 2) for value in cluster.stop().values()]
+            peaks = cluster.stop()
+            record_lifetime(report, "fresh", peaks)
+            report["peak_before_restart_mib"] = [round(value / MIB, 2) for value in peaks.values()]
+            guard.phase = "restart"
             cluster.launch(False, "restart")
             cluster.wait_ready(timeout_s=150)
         deadline = time.monotonic() + 140
@@ -176,7 +295,7 @@ def run(args, cluster, report):
         raise RuntimeError(f"incorrect query results: {report['query_errors'][:2]}")
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--out", type=Path, required=True)
@@ -190,16 +309,31 @@ def main():
     parser.add_argument("--rss-mib", type=int, default=6144)
     parser.add_argument("--swap-growth-mib", type=int, default=512)
     parser.add_argument("--reserve-disk-mib", type=int, default=12288)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if (args.series <= 0 or args.series % COHORT or args.batch <= 0 or COHORT % args.batch
             or args.waves < 1 or args.writers < 1 or args.warmup_rate < 0):
         parser.error("series must be a multiple of 200000, batch must divide 200000, waves and writers positive")
     report = dict(series=args.series, batch=args.batch, hot_metric=COHORT, writers=args.writers,
-                  node_target_mib=args.node_target_mib, period_s=5, waves=[], completed=False,
+                  node_target_mib=args.node_target_mib, period_s=5, waves=[],
                   warmup_rate=args.warmup_rate,
                   rss_limit_mib=args.rss_mib, swap_growth_mib=args.swap_growth_mib,
-                  reserve_disk_mib=args.reserve_disk_mib,
-                  binary_sha256=hashlib.sha256(args.binary.read_bytes()).hexdigest())
+                  reserve_disk_mib=args.reserve_disk_mib, **result_fields())
+    try:
+        report["binary_sha256"] = hashlib.sha256(args.binary.read_bytes()).hexdigest()
+        run_cluster(args, report)
+        report["completed"] = True
+    except BaseException as error:
+        report["error"] = str(error) or type(error).__name__
+        raise
+    finally:
+        finish_report(report)
+        args.out.write_text(json.dumps(report, indent=2) + "\n")
+    print("timed", report["ack_samples_s"], report["read"], report["write"], report["within_deadlines"])
+    if not report["passed"]:
+        raise SystemExit(", ".join(report["failure_reasons"]))
+
+
+def run_cluster(args, report):
     with tempfile.TemporaryDirectory(prefix="hw-capacity-") as path:
         root = Path(path)
         latency.Cluster.create(root, tablets=64, route_key_shared_k={"large": 32})
@@ -214,19 +348,19 @@ def main():
         manifest.write_text(json.dumps(config))
         cluster = latency.Cluster(root, args.binary.resolve(), 2,
                                   server_args=["--memory-budget-mib", str(args.node_target_mib)])
+        failed = True
         try:
             cluster.start(True, "fresh")
             run(args, cluster, report)
-            report["completed"] = True
-        except Exception as error:
-            report["error"] = str(error)
-            raise
+            failed = False
         finally:
+            phase = "restart" if "peak_before_restart_mib" in report else "fresh"
             try:
-                cluster.stop()
-            finally:
-                args.out.write_text(json.dumps(report, indent=2) + "\n")
-    print("timed", report["ack_samples_s"], report["read"], report["write"], report["within_deadlines"])
+                record_lifetime(report, phase, cluster.stop())
+            except Exception as error:
+                if not failed:
+                    raise
+                report["stop_error"] = str(error)
 
 
 if __name__ == "__main__":

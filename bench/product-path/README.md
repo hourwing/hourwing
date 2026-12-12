@@ -184,10 +184,14 @@ python3 -B bench/product-path/capacity.py "$binary" --series 200000 --out capaci
   of other metrics. Each additional metric also has 200,000 series. Two warmup waves
   precede the timed workload. Use `--warmup-rate` in samples/s to pace only this
   initial load on smaller hosts. Every ID is updated in each wave. The client holds one
-  metric's label templates and at most `--writers` outstanding writes. Check both
-  `completed` and `within_deadlines` in the output file. Late waves are reported even
-  when all data is correct. The probe stops on an HTTP write error, failed ledger
-  check or a resource guard. An aborted run is incomplete.
+  metric's label templates and at most `--writers` outstanding writes. Use
+  `passed` and `failure_reasons` for acceptance. A late wave fails the run
+  even when both audits finish and `completed` is true. The process exits
+  nonzero after recording this result. A write error, failed ledger check
+  or resource guard can stop a run earlier. Per-batch timings include the
+  queue before a worker starts, client encoding and HTTP through the ACK.
+  Per-node lifetime peaks need not occur simultaneously. See
+  [churn](churn.md) for the fixed-active-set memory checks.
 
 For the next steps, set `--series` to 1000000, 3000000, 5000000 and 10000000,
 using a separate output file each time. Stop increasing the load if memory pressure

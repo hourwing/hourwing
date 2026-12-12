@@ -105,6 +105,19 @@ data, including expired IDs. The export API merges physical copies.
   `--plateau-mib` (default 64). This is a finite observation. Inspect the
   slope and repeat with more rounds if memory keeps rising inside the band.
   Historical IDs continue to accumulate even with a constant active set.
+- Each cold wave records `memory_counters` from the three nodes after the
+  timed ACK and RSS sample. Compare heap buffers, mapped and touched file
+  lengths, released bytes, postings charges, packed time ranges and pending
+  staging rows and compactions across rounds. These counters overlap. The RSS band still
+  uses the operating system samples alone. A released byte can be read
+  again and counted again on the next pass.
+
+The output field `passed` combines the checks. Inspect `failure_reasons`
+on failure. Missing storage metrics, a different node target or a paging
+error also fail the run. The per-node slopes, aggregate slope per 10,000
+new cold IDs and minimum RSS over consecutive eight-round blocks help
+identify slow growth within the band. They are diagnostics. The target
+sizes engine budgets and does not cap OS residency.
 
 The command exits successfully only when `completed`, `within_deadlines`
 and `memory.plateau` are all true. A missed deadline or a growing tail

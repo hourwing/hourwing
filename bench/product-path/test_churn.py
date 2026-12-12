@@ -1,4 +1,4 @@
-"""Small, offline tests for churn.py. No sockets, binaries or storage processes."""
+"""Offline tests for churn and capacity. No sockets, binaries or storage processes."""
 
 import contextlib
 import io
@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import churn
+from churn import capacity
 
 
 def options(*extra):
@@ -28,7 +29,119 @@ class Clock:
         self.now += max(0, seconds)
 
 
+@contextlib.contextmanager
+def capacity_receipt():
+    cluster = Mock(http={1: 11, 2: 12, 3: 13}, procs={i: Mock(pid=i) for i in (1, 2, 3)})
+    cluster.stop.side_effect = [{str(i): (base + i) * capacity.MIB for i in (1, 2, 3)}
+                                for base in (10, 20)]
+    with (patch.object(capacity.Path, "read_bytes", return_value=b"x"),
+          patch.object(capacity.Path, "read_text", return_value="{}"),
+          patch.object(capacity.Path, "write_text") as output,
+          patch.object(capacity.tempfile, "TemporaryDirectory", return_value=contextlib.nullcontext("mock")),
+          patch.object(capacity.latency, "Cluster", return_value=cluster),
+          contextlib.redirect_stdout(io.StringIO())):
+        yield cluster, lambda: json.loads(output.call_args.args[0])
+
+
 class ChurnTests(unittest.TestCase):
+    def test_capacity_deadline_exit_preserves_schedule_and_both_audits(self):
+        clock = Clock()
+        epoch = clock.now
+        metrics = dict.fromkeys(capacity.REQUIRED_METRICS, 0)
+        metrics["hourwing_memory_target_bytes"] = 1024 * capacity.MIB
+        state = {"nodes": [{"active_series": capacity.COHORT}]}
+        delays = iter([0, 0, 5.00001, 0])
+
+        def write(*args):
+            clock.pause(next(delays))
+            return (1, 0, 0, 1)
+
+        def submit(fn, *args):
+            value = fn(*args)
+            return SimpleNamespace(result=lambda: value)
+
+        pool = SimpleNamespace(submit=submit)
+        with (capacity_receipt() as (cluster, receipt),
+              patch.object(capacity, "time", clock),
+              patch.object(capacity, "ThreadPoolExecutor", side_effect=lambda _: contextlib.nullcontext(pool)),
+              patch.object(capacity, "swap_mib", return_value=0),
+              patch.object(capacity, "sys", platform="test"),
+              patch.object(capacity.shutil, "disk_usage", return_value=Mock(free=2**40)),
+              patch.object(capacity.latency, "rss_bytes", side_effect=lambda pid: pid * capacity.MIB),
+              patch.object(capacity.latency, "metrics", return_value=metrics) as scrape,
+              patch.object(capacity.mixed, "batches", return_value=[[]]),
+              patch.object(capacity.mixed, "pause", side_effect=lambda due: clock.pause(due - clock.now)),
+              patch.object(capacity.mixed, "read", return_value=("single", 1, None)) as read,
+              patch.object(capacity, "write", side_effect=write) as send,
+              patch.object(capacity.online, "status", return_value=state),
+              patch.object(capacity.online, "ready", return_value=True),
+              patch.object(capacity.online, "verify_replicas", return_value=64),
+              patch.object(capacity.online, "verify_history", return_value=4 * capacity.COHORT) as verify,
+              self.assertRaisesRegex(SystemExit, "write deadline missed")):
+            capacity.main(["hourwing", "--out", "receipt.json", "--batch", str(capacity.COHORT)])
+        report = receipt()
+        self.assertTrue(report["completed"])
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["failure_reasons"], ["write deadline missed"])
+        self.assertEqual([c.args[-1] - epoch for c in send.call_args_list], [0, 0, 0, 5])
+        self.assertEqual([c.args[-1] - epoch for c in read.call_args_list], [i / 2 for i in range(20)])
+        self.assertEqual((verify.call_count, scrape.call_count, cluster.stop.call_count), (2, 3, 2))
+        self.assertEqual(report["memory"]["round_end_mib"], [6, 6])
+        self.assertNotIn("tail_slope_mib_per_10k_cold_ids", report["memory"])
+        for phase, peak in (("fresh", 12), ("restart", 22)):
+            self.assertEqual(report["rss_peaks_mib"][phase]["lifetime"]["2"], peak)
+            self.assertEqual(report["rss_peaks_mib"][phase]["running"]["2"], 2)
+
+    def test_capacity_failed_stop_cannot_pass(self):
+        with (capacity_receipt() as (cluster, receipt), patch.object(capacity, "run"),
+              self.assertRaisesRegex(RuntimeError, "stop failed")):
+            cluster.stop.side_effect = RuntimeError("stop failed")
+            capacity.main(["hourwing", "--out", "receipt.json"])
+        self.assertFalse(receipt()["completed"])
+        self.assertFalse(receipt()["passed"])
+        self.assertEqual(receipt()["failure_reasons"], ["stop failed"])
+
+    def test_missing_metric_on_one_node_fails_closed(self):
+        report = dict(waves=[], **capacity.result_fields())
+        report.update(completed=True, within_deadlines=True)
+        good = dict.fromkeys(capacity.REQUIRED_METRICS, 0)
+        bad = good.copy()
+        key = "hourwing_identity_page_failures_total"
+        del bad[key]
+        capacity.check_metrics(report, Mock(http={1: 11, 2: 12, 3: 13}), [good, bad, good], "timed")
+        capacity.finish_report(report)
+        self.assertEqual(report["missing_metrics"], {"timed": {"2": [key]}})
+        self.assertFalse(report["passed"])
+        self.assertTrue(report["failure_reasons"])
+
+    def test_wrong_target_or_failed_paging_cannot_pass(self):
+        report = dict(waves=[], node_target_mib=256, **capacity.result_fields())
+        report.update(completed=True, within_deadlines=True)
+        first = dict.fromkeys(capacity.REQUIRED_METRICS, 0)
+        second = dict(first, hourwing_memory_target_bytes=256 * capacity.MIB,
+                      hourwing_series_bounds_failures_total=1)
+        capacity.check_metrics(report, Mock(http={1: 11, 2: 12}), [first, second], "live")
+        capacity.finish_report(report)
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["invalid_metrics"]["live"], {
+            "1": {"hourwing_memory_target_bytes": 0},
+            "2": {"hourwing_series_bounds_failures_total": 1}})
+
+    def test_capacity_cost_includes_queue_encoding_and_http(self):
+        with (patch.object(churn.capacity, "time") as timer,
+              patch.object(churn.latency, "post", return_value=(204, b"")) as send):
+            timer.monotonic.side_effect = [0.050, 0.065, 0.107]
+            times = churn.capacity.write(1000, [b"prefix"], 0, b"sample", 0.020)
+        self.assertEqual(times, (87, 30, 15, 42))
+        self.assertEqual(send.call_count, 1)
+        self.assertEqual(send.call_args.kwargs, {"timeout": 30})
+
+    def test_capacity_records_failure_without_a_client_retry(self):
+        with patch.object(churn.latency, "post", return_value=(503, b"unavailable")) as send:
+            with self.assertRaisesRegex(RuntimeError, "HTTP 503"):
+                churn.capacity.write(1000, [b"prefix"], 0, b"sample", 0)
+        self.assertEqual(send.call_count, 1)
+
     def test_new_ids_share_one_deadline_with_the_hot_ids(self):
         args = options("--series", "90", "--cold-per-period", "10", "--period", "5",
                        "--rounds", "8", "--batch", "10")
@@ -39,7 +152,7 @@ class ChurnTests(unittest.TestCase):
         guard = SimpleNamespace(cluster=Mock(http={1: 1}), pause=clock.pause, sample=lambda: [1])
         start = clock.monotonic()
         with (patch.object(churn, "time", clock), contextlib.redirect_stdout(io.StringIO()),
-              patch.object(churn.latency, "metrics", return_value={})):
+              patch.object(churn.latency, "metrics", return_value=dict.fromkeys(capacity.REQUIRED_METRICS, 0))):
             churn.timed_churn(args, report, guard, writers)
         self.assertEqual(clock.monotonic() - start, 40)
         self.assertEqual(report["unique_ids"], 180)
@@ -90,7 +203,8 @@ class ChurnTests(unittest.TestCase):
         def metrics(port):
             active = sum(max(t for t, _ in points) / 1000 + 7200 > clock.time()
                          for points in storage.values())
-            return {"hourwing_active_series": active if port == 1 else 0,
+            return {**dict.fromkeys(capacity.REQUIRED_METRICS, 0),
+                    "hourwing_active_series": active if port == 1 else 0,
                     "hourwing_series_directory_entries": len(storage) if port < 3 else 0,
                     "hourwing_tablet_maintenance_failed": 0}
 
@@ -144,6 +258,23 @@ class ChurnTests(unittest.TestCase):
             self.assertIsNone(churn.memory_summary(waves[:length], 64)["plateau"])
         self.assertTrue(churn.memory_summary(waves[:4] * 2, 4)["plateau"])
 
+    def test_drift_and_independent_low_water_marks_are_diagnostic(self):
+        waves = [dict(kind="cold", count=5000, rss_mib=[10 + 3 * i, 20 - i, 1]) for i in range(17)]
+        summary = churn.memory_summary(waves, 14)
+        self.assertEqual(summary["tail_rounds"], 8)
+        self.assertEqual(summary["node_tail_slope_mib_per_round"], [3, -1, 0])
+        self.assertEqual(summary["tail_slope_mib_per_10k_cold_ids"], 4)
+        self.assertEqual(summary["node_tail_slope_mib_per_10k_cold_ids"], [6, -2, 0])
+        self.assertEqual(summary["low_water_8_rounds"], [
+            dict(first_round=1, total_mib=31, node_mib=[10, 13, 1]),
+            dict(first_round=9, total_mib=47, node_mib=[34, 5, 1])])
+        self.assertTrue(summary["plateau"])
+        report = churn.new_report(options())
+        report.update(completed=True, within_deadlines=True, memory=summary)
+        capacity.finish_report(report)
+        self.assertTrue(report["passed"])
+        self.assertEqual(report["failure_reasons"], [])
+
     def test_deadlines_do_not_slide_or_round_away_a_miss(self):
         args = options("--series", "1", "--period", "1", "--rounds", "1")
         report = churn.new_report(args)
@@ -158,8 +289,10 @@ class ChurnTests(unittest.TestCase):
 
         writers.submit.return_value.result.side_effect = result
         mapped = "hourwing_identity_mapped_bytes"
+        metrics = dict.fromkeys(capacity.REQUIRED_METRICS, 0)
+        metrics[mapped] = 256
         with (patch.object(churn, "time", clock), contextlib.redirect_stdout(io.StringIO()),
-              patch.object(churn.latency, "metrics", return_value={mapped: 256})):
+              patch.object(churn.latency, "metrics", return_value=metrics)):
             churn.timed_churn(args, report, guard, writers)
         self.assertEqual(report["waves"][1]["memory_counters"][mapped], 256)
         self.assertFalse(report["within_deadlines"])
@@ -187,6 +320,25 @@ class ChurnTests(unittest.TestCase):
         for proc in cluster.procs.values():
             proc.terminate.assert_called_once()
 
+    def test_churn_completed_is_distinct_from_passed(self):
+        for plateau, expected in [(True, []), (False, ["RSS tail band exceeded"]),
+                                  (None, ["too few rounds to assess RSS"])]:
+            output = io.StringIO()
+
+            def run(args, cluster, report):
+                report.update(within_deadlines=True, memory={"plateau": plateau})
+
+            with (self.subTest(plateau=plateau), contextlib.redirect_stdout(io.StringIO()),
+                  patch.object(churn.Path, "open", side_effect=[contextlib.nullcontext(output), io.BytesIO(b"x")]),
+                  patch.object(churn.tempfile, "TemporaryDirectory", return_value=contextlib.nullcontext("mock")),
+                  patch.object(churn, "local_cluster"), patch.object(churn, "run", run),
+                  self.assertRaises(SystemExit) if expected else contextlib.nullcontext()):
+                churn.main(["hourwing", "--out", "receipt.json"])
+            report = json.loads(output.getvalue())
+            self.assertTrue(report["completed"])
+            self.assertEqual(report["passed"], not expected)
+            self.assertEqual(report["failure_reasons"], expected)
+
     def test_preflight_failure_writes_incomplete_receipt_without_launching(self):
         output = io.StringIO()
         guard = Mock()
@@ -201,6 +353,8 @@ class ChurnTests(unittest.TestCase):
         receipt = json.loads(output.getvalue())
         self.assertIn("low disk", receipt["error"])
         self.assertFalse(receipt["completed"])
+        self.assertFalse(receipt["passed"])
+        self.assertEqual(receipt["failure_reasons"], [receipt["error"]])
         self.assertFalse(receipt["stages"]["fresh_preflight"]["completed"])
         self.assertIsNone(receipt["within_deadlines"])
         self.assertIsNone(receipt["memory"])
