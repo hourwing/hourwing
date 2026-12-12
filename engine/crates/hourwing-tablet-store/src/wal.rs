@@ -621,6 +621,35 @@ pub fn scan_wal_segment<F: Fs>(fs: &F, path: &Path) -> Result<SegmentScanOutcome
     })
 }
 
+/// A valid CRC can describe a write whose sync failed in the previous process.
+/// Adopt the validated suffix in LSN order, truncating only a torn final frame.
+pub(crate) fn stabilize_recovered_wal<F: Fs>(
+    fs: &F,
+    dir: &Path,
+    segments: &[(PathBuf, Option<u64>)],
+) -> Result<()> {
+    if segments.is_empty() {
+        // The initial segment will be created with its own file and directory barriers.
+        return Ok(());
+    }
+    for (path, truncate_to) in segments {
+        let file = fs.open(path, Open::RW).map_err(|e| {
+            ContractError::StorageIo(format!("open recovered WAL {}: {e}", path.display()))
+        })?;
+        if let Some(len) = truncate_to {
+            file.set_len(*len)
+                .map_err(|e| ContractError::StorageIo(format!("set_len WAL torn tail: {e}")))?;
+        }
+        file.sync_all().map_err(|e| {
+            ContractError::StorageIo(format!("sync_all recovered WAL {}: {e}", path.display()))
+        })?;
+    }
+    // A restart may see a newly created segment before its name was persisted.
+    // In particular, initial creation can fail before there is any MANIFEST.
+    fs.sync_dir(dir)
+        .map_err(|e| ContractError::StorageIo(format!("sync_dir recovered WAL: {e}")))
+}
+
 impl ClosedWalSegmentMeta {
     pub(crate) fn can_reclaim_at(
         &self,

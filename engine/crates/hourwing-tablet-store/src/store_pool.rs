@@ -17,9 +17,9 @@ use crate::manifest::{
 };
 use crate::part_pages::{PartPagesCache, PartPagesCacheStats, DEFAULT_PART_PAGES_CACHE_BYTES};
 use crate::wal::{
-    encode_wal_batch, parse_wal_segment_filename, scan_wal_segment, wal_segment_filename,
-    ClosedWalSegmentMeta, DecodedWalRecord, SegmentScanOutcome, SharedWalWriter, WalFlushMeta,
-    WalIo, WalRecordPayload,
+    encode_wal_batch, parse_wal_segment_filename, scan_wal_segment, stabilize_recovered_wal,
+    wal_segment_filename, ClosedWalSegmentMeta, DecodedWalRecord, SegmentScanOutcome,
+    SharedWalWriter, WalFlushMeta, WalIo, WalRecordPayload,
 };
 use hourwing_faultfs::protocol::ensure_dir_durable;
 use hourwing_faultfs::{normalize, File, Fs, Open};
@@ -1251,7 +1251,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         let mut max_seen_lsn = snapshot.manifest_node_lsn;
         let mut prev_chain_end_lsn: Option<u64> = None;
         let mut checked_pre_manifest_bounds = false;
-        let mut pending_tail_heal: Option<(PathBuf, u64)> = None;
+        let mut pending_wal_sync = Vec::new();
 
         let valid_wal_count = scanned_valid_wals.len();
         for (idx, (seg_seq, seg_path, seg_header, records, valid_byte_len, had_torn_tail)) in
@@ -1312,15 +1312,17 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 prev_chain_end_lsn = Some(seg_end_lsn);
             }
 
-            if is_last {
-                if seg_end_lsn < snapshot.manifest_node_lsn {
-                    return Err(ContractError::CorruptFormat(
-                        "WAL corrupted or truncated at or below manifest_node_lsn",
-                    ));
-                }
-                if had_torn_tail {
-                    pending_tail_heal = Some((seg_path, valid_byte_len));
-                }
+            if is_last && seg_end_lsn < snapshot.manifest_node_lsn {
+                return Err(ContractError::CorruptFormat(
+                    "WAL corrupted or truncated at or below manifest_node_lsn",
+                ));
+            }
+
+            // Rotation alone does not prove durability after a process restart. Include
+            // every segment crossing the manifest cut, even a now-closed one. Always
+            // stabilize the tip: a new header or a prior truncation can be cache-only.
+            if is_last || seg_end_lsn > snapshot.manifest_node_lsn {
+                pending_wal_sync.push((seg_path, had_torn_tail.then_some(valid_byte_len)));
             }
 
             let mut seg_max_by_tablet: BTreeMap<TabletId, TabletSeq> = BTreeMap::new();
@@ -1430,16 +1432,9 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             }
         }
 
-        // Only heal an unconfirmed post-manifest tail frame AFTER all Fail-Closed validations pass.
-        if let Some((heal_path, valid_byte_len)) = pending_tail_heal {
-            let f = fs
-                .open(&heal_path, Open::RW)
-                .map_err(|e| ContractError::StorageIo(format!("open WAL to heal tail: {e}")))?;
-            f.set_len(valid_byte_len)
-                .map_err(|e| ContractError::StorageIo(format!("set_len WAL torn tail: {e}")))?;
-            f.sync_all()
-                .map_err(|e| ContractError::StorageIo(format!("sync_all healed WAL: {e}")))?;
-        }
+        // Finish validation before truncation. Replayed receipts can ACK retries without
+        // another write, so recovery must fail before publishing them if a barrier fails.
+        stabilize_recovered_wal(fs.as_ref(), &root, &pending_wal_sync)?;
 
         // Seed PrimarySeriesAllocator for all recovered Primary tablets.
         for (&tid, state) in &mut tablets {
