@@ -49,7 +49,12 @@ enum RateReply {
     UseRawEvaluator,
     CostLimit(String),
     Timeout,
-    Partial { lease: TicketLease, batch: Vec<u8> },
+    Partial {
+        lease: TicketLease,
+        batch: Vec<u8>,
+        #[serde(skip)]
+        _held: Option<QueryReservation>,
+    },
 }
 
 fn classify(expr: &parser::Expr, grid: QueryGrid) -> Option<(Box<PushdownSpec>, String)> {
@@ -194,6 +199,7 @@ impl ClusterRuntime {
             tablet_work: PROMQL_MAX_EVAL_WORK / fanout.tablet_reads.len().max(1),
         });
         let budget = QueryMemoryBudget::new(PROMQL_PUSHDOWN_BUDGET_BYTES);
+        let batches_held = Mutex::new(self.query_memory.reservation());
         let restart = std::sync::OnceLock::<ClusterHttpError>::new();
         // Product placement has at most one worker per physical member. Each
         // worker has just one outstanding tablet read and no raw peer payload.
@@ -202,6 +208,7 @@ impl ClusterRuntime {
             for node in fanout.node_plans {
                 let budget = &budget;
                 let restart = &restart;
+                let batches_held = &batches_held;
                 workers.push(threads.spawn(move || {
                     let mut results = Vec::new();
                     for planned in node.tablet_reads {
@@ -247,19 +254,29 @@ impl ClusterRuntime {
                         let reply = if planned.target_node.0 == product.rpc.id {
                             self.rate_partial(request)
                         } else {
-                            match product.rpc.call(
-                                planned.target_node.0,
-                                peer_rpc::READ_PARTIAL_RATE,
-                                &request,
-                            ) {
+                            match product
+                                .rpc
+                                .call_query(
+                                    planned.target_node.0,
+                                    peer_rpc::READ_PARTIAL_RATE,
+                                    &request,
+                                    &self.query_memory,
+                                )
+                                .and_then(|raw| {
+                                    let mut reply: RateReply = peer_rpc::decode_reply(&raw)?;
+                                    if let RateReply::Partial { batch, _held, .. } = &mut reply {
+                                        let mut held = self.query_memory.reservation();
+                                        held.add(batch.capacity())?;
+                                        *_held = Some(held);
+                                    }
+                                    Ok(reply)
+                                }) {
                                 Ok(reply) => Ok(reply),
                                 // A newer coordinator can still use the prior raw path during upgrade.
                                 Err(error) if error.to_string() == "unknown data-plane RPC" => {
                                     Ok(RateReply::UseRawEvaluator)
                                 }
-                                Err(error) => Err(ClusterHttpError::unavailable(format!(
-                                    "rate partial RPC: {error}"
-                                ))),
+                                Err(error) => Err(query_rpc_error("rate partial RPC", error)),
                             }
                         }
                         .inspect_err(|error| {
@@ -273,7 +290,11 @@ impl ClusterRuntime {
                                 return Err(ClusterHttpError::cost_limit(message))
                             }
                             RateReply::Timeout => return Err(ClusterHttpError::timeout()),
-                            RateReply::Partial { lease, batch } => {
+                            RateReply::Partial {
+                                lease,
+                                batch,
+                                _held,
+                            } => {
                                 if batch.len() > MAX_PARTIAL_BYTES
                                     || lease.ticket.group != planned.scope_group
                                     || lease.ticket.rate_scope != Some((scope, range))
@@ -290,6 +311,7 @@ impl ClusterRuntime {
                                     TabletPartialBatch::decode_bytes_bounded(&batch, budget)
                                         .map_err(map_pushdown_error)?;
                                 check_group_payload(&batch, group_label, steps)?;
+                                batches_held.lock().add(batch.heap_bytes())?;
                                 results.push((
                                     planned.scope_group,
                                     planned.tablet_id,
@@ -360,7 +382,7 @@ impl ClusterRuntime {
         Ok(ProductRateOutcome::Complete(merged, tickets))
     }
 
-    pub(super) fn reply_rate_partial(&self, request: RateRequest) -> std::io::Result<Vec<u8>> {
+    pub(super) fn reply_rate_partial(&self, request: RateRequest) -> std::io::Result<bytes::Bytes> {
         let response = self
             .rate_partial(request)
             .map_err(|error| self.after_storage_failure(error))
@@ -372,7 +394,8 @@ impl ClusterRuntime {
                 },
                 Ok,
             );
-        peer_rpc::reply(response)
+        let raw = peer_rpc::reply(response.as_ref().map_err(Clone::clone))?;
+        Ok(self.query_memory.reservation().bind(raw)?)
     }
 
     pub(super) fn verify_rate_scope(
@@ -561,24 +584,32 @@ impl ClusterRuntime {
             directory: &directory,
             symbols: &symbols,
             expired,
+            scratch: self.query_memory.reservation(),
+            busy: false,
             points: Vec::new(),
             samples: Vec::new(),
             labels: Vec::with_capacity(1),
             refusal: None,
         };
         let result = execute_tablet_partial(&spec, &symbols, &mut cursor, &budget);
+        if cursor.busy {
+            return Err(QueryBusy.into());
+        }
         if let Some(refusal) = cursor.refusal {
             return match refusal {
                 RateReadError::Ineligible => Ok(RateReply::UseRawEvaluator),
                 error => Err(map_rate_read_error(error)),
             };
         }
+        drop(cursor);
         let partial = result.map_err(map_pushdown_error)?;
         if partial.heap_bytes() > MAX_PARTIAL_BYTES {
             return Err(ClusterHttpError::cost_limit(
                 "rate partial wire budget exceeded",
             ));
         }
+        let mut partial_held = self.query_memory.reservation();
+        partial_held.add(partial.heap_bytes())?;
         let batch = partial.encode_bytes();
         if batch.len() > MAX_PARTIAL_BYTES {
             return Err(ClusterHttpError::cost_limit(
@@ -589,7 +620,13 @@ impl ClusterRuntime {
         lease.ticket.rate_scope = Some((request.scope, range));
         self.receive_verify(&lease.ticket)?;
         check_deadline(deadline)?;
-        Ok(RateReply::Partial { lease, batch })
+        let mut held = self.query_memory.reservation();
+        held.add(batch.capacity())?;
+        Ok(RateReply::Partial {
+            lease,
+            batch,
+            _held: Some(held),
+        })
     }
 }
 
@@ -653,6 +690,8 @@ struct RateCursor<'a, T> {
     directory: &'a ReplicaSeriesDirectory,
     symbols: &'a GroupSymbols<'a>,
     expired: T,
+    scratch: QueryReservation,
+    busy: bool,
     points: Vec<(i64, f64)>,
     samples: Vec<PromSample>,
     labels: Vec<(SymbolId, SymbolId)>,
@@ -727,6 +766,14 @@ impl<'a, T: Fn() -> bool> InternedSeriesCursor for RateCursor<'a, T> {
                 start_timestamp: 0,
                 value: SampleValue::Float(value),
             }));
+        if self
+            .scratch
+            .resize(vec_bytes(&self.points) + vec_bytes(&self.samples))
+            .is_err()
+        {
+            self.busy = true;
+            return Err(PushdownError::Eval(EvalError::new(QUERY_BUSY)));
+        }
         Ok(Some(InternedSeries {
             labels: &self.labels,
             samples: &self.samples,

@@ -5,7 +5,8 @@
 //! `serialize_bytes` from expanding binary sample encodings into JSON integer arrays.
 
 use super::{PeerSeries, PeerView, ProductReadTicket, ReadReply, ReplicateWrite, TicketLease};
-use crate::runtime::InspectionStats;
+use crate::memory::{QueryMemory, QueryReservation};
+use crate::runtime::{histogram_bytes, label_bytes, reserve_one, InspectionStats};
 use crate::runtime::{RoutedSampleItem, RoutedSamples, RoutedSeriesBatch, RoutedTabletWrite};
 use hourwing_encoding::varint::{put_len_bytes, put_uvarint, put_varint, Reader};
 #[cfg(test)]
@@ -20,6 +21,7 @@ use hourwing_tablet_store::codec::{
 };
 use serde::Deserialize;
 use std::io;
+use std::sync::Arc;
 
 const PRIMARY_WRITE_MAGIC_V1: &[u8; 5] = b"HWPW\x01";
 const PRIMARY_WRITE_MAGIC_V2: &[u8; 5] = b"HWPW\x02";
@@ -529,17 +531,11 @@ pub(super) fn decode_replicate_writes(bytes: &[u8]) -> Result<Vec<ReplicateWrite
 
 /// Encodes a `ReadReply` into compact binary format (`HWRD\x01`), avoiding `serde_json`'s
 /// byte-array expansion of binary `TimedSample` rows and repeated JSON field keys.
-pub(super) fn encode_read_reply(reply: &ReadReply) -> io::Result<Vec<u8>> {
-    let est_series: usize = reply.views.iter().map(|v| v.series.len()).sum();
-    let est_rows: usize = reply
-        .views
-        .iter()
-        .flat_map(|v| v.series.iter())
-        .map(|s| s.rows.len())
-        .sum();
-    let mut out = Vec::with_capacity(
-        READ_REPLY_MAGIC.len() + 128 + est_series.saturating_mul(96) + est_rows.saturating_mul(40),
-    );
+pub(super) fn encode_read_reply(
+    reply: &ReadReply,
+    held: &mut QueryReservation,
+) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
     let inspection = reply.views.first().is_some_and(|view| view.stats.is_some());
     out.extend_from_slice(if inspection {
         INSPECTION_REPLY_MAGIC
@@ -588,15 +584,24 @@ pub(super) fn encode_read_reply(reply: &ReadReply) -> io::Result<Vec<u8>> {
         for series in &view.series {
             series.definition.encode(&mut out);
             put_uvarint(&mut out, series.rows.len() as u64);
+            held.resize(out.capacity())?;
             for row in &series.rows {
+                let previous = out.capacity();
                 encode_timed_sample(&mut out, row);
+                if out.capacity() != previous {
+                    held.resize(out.capacity())?;
+                }
             }
         }
     }
+    held.resize(out.capacity())?;
     Ok(out)
 }
 
-pub(super) fn decode_read_reply(bytes: &[u8]) -> Result<ReadReply, String> {
+pub(super) fn decode_read_reply(
+    bytes: &[u8],
+    memory: &Arc<QueryMemory>,
+) -> Result<ReadReply, String> {
     let inspection = bytes.starts_with(INSPECTION_REPLY_MAGIC);
     let body = bytes
         .strip_prefix(if inspection {
@@ -661,19 +666,30 @@ pub(super) fn decode_read_reply(bytes: &[u8]) -> Result<ReadReply, String> {
         if stats.is_some_and(|s| s.chunk_count > series_count as u64) {
             return Err("invalid inspection chunk count".into());
         }
-        let mut series = Vec::with_capacity(series_count.min(4096));
+        let mut held = memory.reservation();
+        let initial = series_count.min(4096);
+        held.add(initial * size_of::<PeerSeries>())?;
+        let mut series = Vec::with_capacity(initial);
         for _ in 0..series_count {
+            reserve_one(&mut series, &mut held)?;
             let definition = SeriesDef::decode(&mut reader).map_err(|e| e.to_string())?;
+            held.add(label_bytes(&definition.canonical_labels))?;
             let row_count = read_count(&mut reader, "series row count")?;
-            let mut rows = Vec::with_capacity(row_count.min(4096));
+            let initial = row_count.min(4096);
+            held.add(initial * size_of::<hourwing_tablet_contract::TimedSample>())?;
+            let mut rows = Vec::with_capacity(initial);
             for _ in 0..row_count {
-                rows.push(decode_timed_sample(&mut reader).map_err(|e| e.to_string())?);
+                reserve_one(&mut rows, &mut held)?;
+                let row = decode_timed_sample(&mut reader).map_err(|e| e.to_string())?;
+                held.add(histogram_bytes(&row.value))?;
+                rows.push(row);
             }
             series.push(PeerSeries { definition, rows });
         }
         views.push(PeerView {
             scope,
             stats,
+            _retained: Some(held),
             watermark: ReadWatermark::new(w_epoch, w_seq),
             series,
         });
@@ -888,6 +904,7 @@ mod tests {
             views: vec![PeerView {
                 scope: ScopeId(2),
                 stats: None,
+                _retained: None,
                 watermark: ReadWatermark::new(Epoch(1), TabletSeq(350)),
                 series: vec![PeerSeries {
                     definition: def.clone(),
@@ -896,11 +913,23 @@ mod tests {
             }],
             has_label_aliases: true,
         };
-        let bin = encode_read_reply(&reply).unwrap();
+        let memory = QueryMemory::new(4096);
+        let mut wire = memory.reservation();
+        let bin = encode_read_reply(&reply, &mut wire).unwrap();
+        assert_eq!(memory.used(), bin.capacity());
+        let tiny = QueryMemory::new(size_of::<PeerSeries>());
+        assert_eq!(
+            decode_read_reply(&bin, &tiny).err().as_deref(),
+            Some(crate::memory::QUERY_BUSY)
+        );
+        assert_eq!(tiny.used(), 0);
+        assert!(decode_read_reply(&bin[..bin.len() - 1], &memory).is_err());
+        assert_eq!(memory.used(), bin.capacity());
         let json = serde_json::to_vec(&Ok::<_, String>(&reply)).unwrap();
         assert!(is_binary_read_reply(&bin));
         assert!(bin.len() * 2 < json.len());
-        let decoded = decode_read_reply(&bin).unwrap();
+        let decoded = decode_read_reply(&bin, &memory).unwrap();
+        assert!(memory.used() > bin.capacity());
         assert_eq!(decoded.lease.ticket.generation, "gen-42");
         assert_eq!(decoded.lease.ticket.ticket.tablet_id, TabletId(22));
         assert_eq!(decoded.lease.remaining_ns, 4_000_000_000);
@@ -908,5 +937,10 @@ mod tests {
         assert_eq!(decoded.views.len(), 1);
         assert_eq!(decoded.views[0].series[0].definition, def);
         assert_eq!(decoded.views[0].series[0].rows, vec![sample]);
+        let pinned = Arc::new(decoded.views.into_iter().next().unwrap());
+        drop(wire);
+        assert!(memory.used() > 0);
+        drop(pinned);
+        assert_eq!(memory.used(), 0);
     }
 }

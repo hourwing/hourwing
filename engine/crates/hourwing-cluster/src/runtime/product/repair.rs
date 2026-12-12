@@ -16,8 +16,9 @@ use hourwing_encoding::varint::{put_uvarint, Reader};
 use hourwing_tablet_contract::coverage::BackfillCursor;
 use hourwing_tablet_contract::{LogicalSliceSelector, SeqRange};
 use hourwing_tablet_store::{
-    decode_logical_slice, encode_logical_slice, CatalogChange, Enrollment, Rejoin, RoleChange,
+    encode_logical_slice, CatalogChange, Enrollment, Rejoin, RoleChange, SliceExport,
 };
+use std::collections::VecDeque;
 use std::time::Instant;
 
 /// How often the loop looks for a catalog change; a change is installed at once.
@@ -144,6 +145,142 @@ struct BackfillRequest {
     cursor: Option<BackfillCursor>,
 }
 
+/// Only the contiguous, covered part of a local copy is a prefix. Keep that
+/// high-water mark across a reclaim and a later fresh placement in this process.
+/// None for cut denotes a reclaim, None for kept_through a fresh enrollment.
+#[derive(Clone, Copy, Default, Serialize)]
+struct Prefix {
+    tablet: u64,
+    epoch: u64,
+    previous_prefix: u64,
+    known_prefix: u64,
+    cut: Option<u64>,
+    kept_through: Option<u64>,
+    kept_prefix: u64,
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+struct Samples {
+    rows: u64,
+    bytes: u64,
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+struct Page {
+    tablet: u64,
+    epoch: u64,
+    reply_bytes: u64,
+    min_seq: Option<u64>,
+    max_seq: Option<u64>,
+    covered: Samples,
+    prior_prefix: Samples,
+    rejoin_tail: Samples,
+    fresh: Samples,
+    other: Samples,
+}
+
+// Snapshot taken with the request. The selector spans multiple holes, so
+// neither the selector nor the enrollment cut alone describes the returned rows.
+struct CopyContext {
+    prefix: Option<Prefix>,
+    covered: Vec<SeqRange>,
+    pending: Vec<SeqRange>,
+}
+
+fn contains_seq(ranges: &[SeqRange], seq: u64) -> bool {
+    ranges
+        .get(ranges.partition_point(|r| r.end_inclusive.0 < seq))
+        .is_some_and(|r| r.start.0 <= seq)
+}
+
+impl Page {
+    fn observe(&mut self, context: &CopyContext, seq: u64, bytes: usize) {
+        self.min_seq = Some(self.min_seq.map_or(seq, |n| n.min(seq)));
+        self.max_seq = Some(self.max_seq.map_or(seq, |n| n.max(seq)));
+        let bucket = if contains_seq(&context.covered, seq) {
+            // Includes covered islands between two pending ranges.
+            &mut self.covered
+        } else if !contains_seq(&context.pending, seq) {
+            &mut self.other
+        } else {
+            match context.prefix {
+                Some(p) if seq <= p.known_prefix => &mut self.prior_prefix,
+                Some(p) if p.epoch == self.epoch && p.cut.is_some_and(|cut| seq <= cut) => {
+                    match p.kept_through {
+                        Some(keep) if seq > keep => &mut self.rejoin_tail,
+                        None => &mut self.fresh,
+                        // An inherited hole, possibly already partially paged.
+                        Some(_) => &mut self.other,
+                    }
+                }
+                _ => &mut self.other,
+            }
+        };
+        bucket.rows += 1;
+        bucket.bytes += bytes as u64;
+    }
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum RepairEvent {
+    Change(Prefix),
+    Page(Page),
+}
+
+/// No tablet labels in Prometheus. STATUS exposes a bounded audit trail, with
+/// eviction visible so a probe cannot mistake a truncated run for a complete one.
+#[derive(Default)]
+struct PrefixStats {
+    latest: BTreeMap<u64, Prefix>,
+    recent: VecDeque<RepairEvent>,
+    evicted: u64,
+    kept_prefix_seqs: u64,
+    rejoin_tail_seqs: u64,
+    covered: Samples,
+    prior_prefix: Samples,
+    rejoin_tail: Samples,
+    fresh: Samples,
+    other: Samples,
+}
+
+impl PrefixStats {
+    fn record(&mut self, event: RepairEvent) {
+        if self.recent.len() == 128 {
+            self.recent.pop_front();
+            self.evicted += 1;
+        }
+        self.recent.push_back(event);
+    }
+
+    fn change(&mut self, mut p: Prefix) {
+        p.known_prefix = p.previous_prefix.max(p.kept_prefix);
+        if let Some(previous) = self.latest.get(&p.tablet) {
+            p.known_prefix = p.known_prefix.max(previous.known_prefix);
+        }
+        self.latest.insert(p.tablet, p);
+        self.kept_prefix_seqs += p.kept_prefix;
+        if let (Some(keep), Some(cut)) = (p.kept_through, p.cut) {
+            self.rejoin_tail_seqs += cut - keep;
+        }
+        self.record(RepairEvent::Change(p));
+    }
+
+    fn installed(&mut self, page: Page) {
+        for (total, samples) in [
+            (&mut self.covered, page.covered),
+            (&mut self.prior_prefix, page.prior_prefix),
+            (&mut self.rejoin_tail, page.rejoin_tail),
+            (&mut self.fresh, page.fresh),
+            (&mut self.other, page.other),
+        ] {
+            total.rows += samples.rows;
+            total.bytes += samples.bytes;
+        }
+        self.record(RepairEvent::Page(page));
+    }
+}
+
 /// Counters for the work this node did to repair its replicas, in `/metrics` and the status.
 #[derive(Default)]
 pub(crate) struct RepairStats {
@@ -155,6 +292,8 @@ pub(crate) struct RepairStats {
     backfill_slices: AtomicU64,
     backfill_rows: AtomicU64,
     backfill_bytes: AtomicU64,
+    backfill_received_bytes: AtomicU64,
+    prefix: Mutex<PrefixStats>,
     last_backfill_success_ms: AtomicU64,
     last_backfill_failure: Mutex<Option<BackfillFailure>>,
     last_departure_ms: AtomicU64,
@@ -179,8 +318,9 @@ impl RepairStats {
         counter.fetch_add(by, Ordering::Relaxed);
     }
 
-    fn counters(&self) -> [(&'static str, u64); 8] {
+    fn counters(&self) -> [(&'static str, u64); 22] {
         let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        let p = self.prefix.lock();
         [
             ("primaries_installed", load(&self.primaries_installed)),
             ("enrollments_fresh", load(&self.enrollments_fresh)),
@@ -190,6 +330,23 @@ impl RepairStats {
             ("backfill_slices", load(&self.backfill_slices)),
             ("backfill_rows", load(&self.backfill_rows)),
             ("backfill_bytes", load(&self.backfill_bytes)),
+            (
+                "backfill_received_bytes",
+                load(&self.backfill_received_bytes),
+            ),
+            ("kept_prefix_seqs", p.kept_prefix_seqs),
+            ("rejoin_tail_seqs", p.rejoin_tail_seqs),
+            ("backfill_covered_rows", p.covered.rows),
+            ("backfill_covered_sample_bytes", p.covered.bytes),
+            ("backfill_prior_prefix_rows", p.prior_prefix.rows),
+            ("backfill_prior_prefix_sample_bytes", p.prior_prefix.bytes),
+            ("backfill_rejoin_tail_rows", p.rejoin_tail.rows),
+            ("backfill_rejoin_tail_sample_bytes", p.rejoin_tail.bytes),
+            ("backfill_fresh_rows", p.fresh.rows),
+            ("backfill_fresh_sample_bytes", p.fresh.bytes),
+            ("backfill_other_rows", p.other.rows),
+            ("backfill_other_sample_bytes", p.other.bytes),
+            ("prefix_events_evicted", p.evicted),
         ]
     }
 
@@ -211,6 +368,8 @@ impl RepairStats {
             "last_backfill_failure".into(),
             serde_json::json!(&*self.last_backfill_failure.lock()),
         );
+        let events = self.prefix.lock().recent.clone();
+        status.insert("prefix_events".into(), serde_json::json!(events));
         status.into()
     }
 
@@ -908,25 +1067,35 @@ impl ClusterRuntime {
         let mut members = Vec::with_capacity(prepared.len());
         for (a, enrollment, slots) in prepared {
             let role = node.fences.get(a.tablet).map(|f| f.role);
+            let cut = enrollment.cut;
             changes.push(Self::enrollment_change(a, role, enrollment, slots));
-            members.push((a, role));
+            members.push((a, role, cut));
         }
         changes.extend(reclaim.iter().map(|a| Ok(CatalogChange::Remove(a.tablet))));
         let mut demoted = Vec::new();
         match changes
             .into_iter()
             .collect::<Result<Vec<_>, _>>()
-            .and_then(|changes| pool.apply_catalog_changes(changes))
+            .and_then(|changes| pool.apply_catalog_changes_with_report(changes))
         {
             Ok(results) => {
                 let mut results = results.into_iter();
-                for ((a, role), result) in members.into_iter().zip(&mut results) {
+                for ((a, role, cut), result) in members.into_iter().zip(&mut results) {
                     match result {
-                        Ok(kept) => {
+                        Ok(report) => {
+                            product.repair.prefix.lock().change(Prefix {
+                                tablet: a.tablet.0,
+                                epoch: a.epoch.0,
+                                previous_prefix: report.previous_prefix.0,
+                                cut: Some(cut.0),
+                                kept_through: report.kept_through.map(|seq| seq.0),
+                                kept_prefix: report.kept_prefix.0,
+                                ..Default::default()
+                            });
                             if role == Some(TabletRole::Primary) {
                                 demoted.push(a.tablet);
                             }
-                            let (counter, kind) = if kept {
+                            let (counter, kind) = if report.kept_through.is_some() {
                                 (
                                     &product.repair.enrollments_kept,
                                     "secondaries keeping history",
@@ -943,17 +1112,23 @@ impl ClusterRuntime {
                 }
                 for (a, result) in reclaim.into_iter().zip(results) {
                     match result {
-                        Ok(true) => {
+                        Ok(report) if report.removed => {
+                            product.repair.prefix.lock().change(Prefix {
+                                tablet: a.tablet.0,
+                                epoch: a.epoch.0,
+                                previous_prefix: report.previous_prefix.0,
+                                ..Default::default()
+                            });
                             RepairStats::bump(&product.repair.replicas_reclaimed, 1);
                             pass.log.add("reclaimed copies", a.tablet);
                         }
-                        Ok(false) => {}
+                        Ok(_) => {}
                         Err(e) => pass.fail(a, e),
                     }
                 }
             }
             Err(e) => {
-                for a in members.into_iter().map(|(a, _)| a).chain(reclaim) {
+                for a in members.into_iter().map(|(a, _, _)| a).chain(reclaim) {
                     pass.fail(a, &e);
                 }
             }
@@ -1121,7 +1296,7 @@ impl ClusterRuntime {
         budget: &mut CopyBudget,
     ) -> Result<bool, String> {
         let product = self.product().map_err(|e| e.message)?;
-        let Some((seqs, window, cursor)) = ({
+        let Some((seqs, window, cursor, context)) = ({
             let pool = node.pool.read();
             let cov = pool.tablet_coverage(a.tablet).map_err(|e| e.to_string())?;
             let pending = cov.pending_seq_ranges();
@@ -1135,6 +1310,17 @@ impl ClusterRuntime {
                         .copied()
                         .unwrap_or(CoverageManifest::ALL_TIME),
                     cov.backfill_cursor(),
+                    CopyContext {
+                        prefix: product
+                            .repair
+                            .prefix
+                            .lock()
+                            .latest
+                            .get(&a.tablet.0)
+                            .copied(),
+                        covered: cov.covered_seqs().to_vec(),
+                        pending: pending.to_vec(),
+                    },
                 )),
                 _ => None,
             }
@@ -1157,7 +1343,7 @@ impl ClusterRuntime {
         for &source in &a.sources {
             let copied = {
                 let _copy = crate::latency::COPY.timer();
-                self.copy_slice(&product.rpc, node, source, a, &request)
+                self.copy_slice(product, node, source, a, &request, &context)
             };
             match copied {
                 Ok(bytes) => {
@@ -1184,22 +1370,36 @@ impl ClusterRuntime {
 
     fn copy_slice(
         &self,
-        rpc: &PeerRpc,
+        product: &ProductRuntime,
         node: &StorageNode,
         source: NodeId,
         a: &TabletAssignment,
         request: &BackfillRequest,
+        context: &CopyContext,
     ) -> Result<usize, (&'static str, String)> {
-        let reply = rpc
+        let reply = product
+            .rpc
             .call_reply_bytes(source.0, peer_rpc::BACKFILL, request)
             .map_err(|error| ("rpc", error.to_string()))?;
+        let stats = &product.repair;
+        RepairStats::bump(&stats.backfill_received_bytes, reply.len() as u64);
+        let mut measured = Page {
+            tablet: a.tablet.0,
+            epoch: a.epoch.0,
+            reply_bytes: reply.len() as u64,
+            ..Default::default()
+        };
         let page = reply.strip_prefix(MORE_PAGES);
-        let (header, chunks) = decode_logical_slice(page.unwrap_or(&reply)).map_err(|_| {
-            let error = peer_rpc::decode_reply::<()>(&reply)
-                .err()
-                .map_or("invalid backfill reply".into(), |error| error.to_string());
-            ("export", error)
-        })?;
+        let (header, chunks) =
+            SliceExport::<RealFs>::decode_page(page.unwrap_or(&reply), |origin, bytes| {
+                measured.observe(context, origin.tablet_seq, bytes);
+            })
+            .map_err(|_| {
+                let error = peer_rpc::decode_reply::<()>(&reply)
+                    .err()
+                    .map_or("invalid backfill reply".into(), |error| error.to_string());
+                ("export", error)
+            })?;
         let got = header.selector.time_range;
         if header.selector.seq_range.start != request.seq_start
             || header.selector.seq_range.end_inclusive != request.seq_end
@@ -1241,19 +1441,17 @@ impl ClusterRuntime {
         let _publish = crate::latency::PAGE_INSTALL.timer();
         pool.install_backfill_page(&header, &chunks, staged, request.cursor, page.is_some())
             .map_err(|error| ("publish", error.to_string()))?;
+        stats.prefix.lock().installed(measured);
         drop(pool);
-        if let Ok(product) = self.product() {
-            let stats = &product.repair;
-            RepairStats::bump(&stats.backfill_slices, 1);
-            RepairStats::bump(
-                &stats.backfill_rows,
-                chunks.iter().map(|c| c.samples.len() as u64).sum(),
-            );
-            RepairStats::bump(&stats.backfill_bytes, reply.len() as u64);
-            stats
-                .last_backfill_success_ms
-                .store(unix_millis(), Ordering::Relaxed);
-        }
+        RepairStats::bump(&stats.backfill_slices, 1);
+        RepairStats::bump(
+            &stats.backfill_rows,
+            chunks.iter().map(|c| c.samples.len() as u64).sum(),
+        );
+        RepairStats::bump(&stats.backfill_bytes, reply.len() as u64);
+        stats
+            .last_backfill_success_ms
+            .store(unix_millis(), Ordering::Relaxed);
         Ok(reply.len())
     }
 
@@ -1431,6 +1629,100 @@ impl ClusterRuntime {
             return true;
         };
         Self::announce(control, me, &Departure::default()).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod prefix_tests {
+    use super::*;
+
+    fn range(start: u64, end: u64) -> SeqRange {
+        SeqRange::new(TabletSeq(start), TabletSeq(end)).unwrap()
+    }
+
+    #[test]
+    fn mixed_page_counts_covered_islands_old_holes_and_multiple_samples_per_seq() {
+        let stats = RepairStats::default();
+        let mut prefix = stats.prefix.lock();
+        prefix.change(Prefix {
+            tablet: 7,
+            epoch: 3,
+            previous_prefix: 2,
+            kept_prefix: 2,
+            cut: Some(9),
+            kept_through: Some(6),
+            ..Default::default()
+        });
+        let context = CopyContext {
+            prefix: prefix.latest.get(&7).copied(),
+            covered: vec![range(1, 2), range(5, 6)],
+            pending: vec![range(3, 4), range(7, 9)],
+        };
+        let mut page = Page {
+            tablet: 7,
+            epoch: 3,
+            ..Default::default()
+        };
+        for (seq, size) in [(7, 11), (6, 20), (4, 30), (7, 12), (9, 13)] {
+            page.observe(&context, seq, size);
+        }
+        assert_eq!((page.min_seq, page.max_seq), (Some(4), Some(9)));
+        // A decoded but rejected page never contributes installed bytes.
+        assert_eq!(prefix.rejoin_tail.rows, 0);
+        prefix.installed(page);
+        drop(prefix);
+        let s = stats.status();
+        assert_eq!(s["kept_prefix_seqs"], 2);
+        assert_eq!(s["rejoin_tail_seqs"], 3);
+        assert_eq!(s["backfill_rejoin_tail_rows"], 3);
+        assert_eq!(s["backfill_rejoin_tail_sample_bytes"], 36);
+        assert_eq!(s["backfill_covered_sample_bytes"], 20);
+        assert_eq!(s["backfill_other_sample_bytes"], 30);
+        assert_eq!(s["prefix_events"][0]["kind"], "change");
+        assert_eq!(s["prefix_events"][1]["rejoin_tail"]["rows"], 3);
+    }
+
+    #[test]
+    fn reclaim_then_fresh_does_not_hide_recopy_even_after_event_eviction() {
+        let mut stats = PrefixStats::default();
+        stats.change(Prefix {
+            tablet: 1,
+            epoch: 2,
+            previous_prefix: 5,
+            ..Default::default()
+        });
+        for epoch in 1..=128 {
+            stats.change(Prefix {
+                tablet: 2,
+                epoch,
+                ..Default::default()
+            });
+        }
+        stats.change(Prefix {
+            tablet: 1,
+            epoch: 3,
+            cut: Some(9),
+            ..Default::default()
+        });
+        assert_eq!(stats.evicted, 2);
+        let context = CopyContext {
+            prefix: stats.latest.get(&1).copied(),
+            covered: Vec::new(),
+            pending: vec![range(1, 9)],
+        };
+        let mut page = Page {
+            tablet: 1,
+            epoch: 3,
+            ..Default::default()
+        };
+        page.observe(&context, 5, 17);
+        page.observe(&context, 6, 21);
+        assert_eq!(page.prior_prefix.bytes, 17);
+        assert_eq!(page.fresh.bytes, 21);
+        assert_eq!(page.rejoin_tail.rows, 0);
+        let mut promoted = Page { epoch: 4, ..page };
+        promoted.observe(&context, 9, 13);
+        assert_eq!(promoted.other.bytes, 13);
     }
 }
 

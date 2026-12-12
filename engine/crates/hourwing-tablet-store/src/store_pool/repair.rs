@@ -218,6 +218,15 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
 }
 
 impl<F: Fs> SliceExport<F> {
+    /// Decode a page, observing the origin and exact encoded size of each sample.
+    /// The observer is provisional until the page is validated and installed.
+    pub fn decode_page(
+        bytes: &[u8],
+        observe: impl FnMut(OriginSeq, usize),
+    ) -> Result<(LogicalSliceHeader, Vec<LogicalSliceChunk>)> {
+        decode_observed(bytes, observe)
+    }
+
     /// Decodes the captured parts and staging rows. Returns `Ok(None)` once more than
     /// `max_samples` rows match, so the caller can ask for a narrower window.
     pub fn run(
@@ -401,7 +410,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         if matches!(staged, Err(ContractError::StorageIo(_))) {
             self.set_poisoned();
         }
-        let Some(state) = staged? else {
+        let Some((state, _)) = staged? else {
             return Ok(false);
         };
         let mut staged_tablets = self.tablets.clone();
@@ -428,7 +437,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         rejoin: &Rejoin,
         next_part_id: &mut u64,
         new_parts: &mut Vec<PathBuf>,
-    ) -> Result<Option<DiskTabletState>> {
+    ) -> Result<Option<(DiskTabletState, TabletSeq)>> {
         if rejoin.epoch <= old.fence.installed_epoch || rejoin.epoch < old.fence.fenced_epoch {
             return Err(ContractError::StaleEpoch {
                 tablet_id,
@@ -505,21 +514,21 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             }
         }
         state.uncommitted_seq_bounds.clear();
-        if state.directory.has_definition_after(keep) {
-            let defs: Vec<SeriesDef> = state
-                .directory
-                .all_defs()
-                .filter(|def| def.first_origin.tablet_seq <= keep.0)
-                .collect();
-            state.directory = Arc::new(ReplicaSeriesDirectory::with_label_cache(
+        if old.directory.has_definition_after(keep) {
+            // Stream into a fresh index so readers of the old generation keep their tail.
+            let mut directory = ReplicaSeriesDirectory::with_label_cache(
                 tablet_id,
                 state.fence.slot_range,
                 self.label_cache.clone(),
-            ));
-            state.dirty_defs = Arc::new(BTreeMap::new());
-            for def in &defs {
-                state.apply_durable_definition(def, self.published_node_lsn)?;
+            );
+            for def in old.directory.all_defs() {
+                if def.first_origin.tablet_seq <= keep.0 {
+                    directory.apply_series_def(def)?;
+                }
             }
+            // Both rejoin paths publish a replacement catalog for a new directory.
+            state.directory = Arc::new(directory);
+            state.dirty_defs = Arc::new(BTreeMap::new());
         }
         let mut ledger = RetryLedger::new(self.config.ledger_config)?;
         let kept_receipts: Vec<ExportedRetryLedgerEntry> = state
@@ -584,7 +593,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             *next_part_id = next;
             new_parts.push(path);
         }
-        Ok(Some(state))
+        Ok(Some((state, keep)))
     }
 }
 
@@ -625,6 +634,28 @@ pub enum CatalogChange {
     },
     /// Removes a copy that no configuration needs.
     Remove(TabletId),
+}
+
+/// In-memory observations of a published change. A verified lineage end may exceed
+/// the contiguous covered prefix when the old copy still had historical gaps.
+#[derive(Debug, Default)]
+pub struct CatalogChangeReport {
+    pub previous_prefix: TabletSeq,
+    pub kept_through: Option<TabletSeq>,
+    pub kept_prefix: TabletSeq,
+    pub removed: bool,
+}
+
+fn covered_prefix(coverage: &CoverageManifest, limit: TabletSeq) -> TabletSeq {
+    coverage
+        .covered_seqs()
+        .first()
+        .filter(|range| range.start == TabletSeq::FIRST)
+        .map_or(TabletSeq::ZERO, |range| range.end_inclusive.min(limit))
+}
+
+fn committed_prefix(state: &DiskTabletState) -> TabletSeq {
+    covered_prefix(&state.coverage, state.fence.committed_seq)
 }
 
 /// Copy-on-write identity inputs for building an allocator outside the WAL gate.
@@ -851,6 +882,23 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         &mut self,
         changes: Vec<CatalogChange>,
     ) -> Result<Vec<Result<bool>>> {
+        self.apply_catalog_changes_with_report(changes)
+            .map(|results| {
+                results
+                    .into_iter()
+                    .map(|result| {
+                        result.map(|report| report.kept_through.is_some() || report.removed)
+                    })
+                    .collect()
+            })
+    }
+
+    /// Same publication and per-change errors as [Self::apply_catalog_changes]. Report
+    /// the actual clipped keep point from staging, never the new fence (set to the cut).
+    pub fn apply_catalog_changes_with_report(
+        &mut self,
+        changes: Vec<CatalogChange>,
+    ) -> Result<Vec<Result<CatalogChangeReport>>> {
         self.check_exclusive_storage()?;
         let mut staged_tablets = self.tablets.clone();
         let mut tracker = self.wal_tracker.clone();
@@ -878,11 +926,21 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                         self.set_poisoned();
                     }
                     kept.and_then(|kept| {
-                        let (state, was_kept) = match kept {
-                            Some(state) => (state, true),
-                            None => (self.new_registered_state(*fresh)?, false),
+                        let (state, kept_through) = match kept {
+                            Some((state, keep)) => (state, Some(keep)),
+                            None => (self.new_registered_state(*fresh)?, None),
                         };
-                        if !was_kept {
+                        let report = CatalogChangeReport {
+                            previous_prefix: staged_tablets
+                                .get(&tablet_id)
+                                .map_or(TabletSeq::ZERO, committed_prefix),
+                            kept_through,
+                            kept_prefix: kept_through.map_or(TabletSeq::ZERO, |keep| {
+                                covered_prefix(&state.coverage, keep)
+                            }),
+                            removed: false,
+                        };
+                        if kept_through.is_none() {
                             if let Some(old) = staged_tablets.get(&tablet_id) {
                                 obsolete.extend(
                                     old.l0_parts
@@ -907,7 +965,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                         }
                         staged_tablets.insert(tablet_id, state);
                         publish = true;
-                        Ok(was_kept)
+                        Ok(report)
                     })
                 }
                 CatalogChange::Remove(tablet_id) => {
@@ -927,7 +985,11 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                         changed.push(tablet_id);
                         publish = true;
                     }
-                    Ok(removed.is_some())
+                    Ok(CatalogChangeReport {
+                        previous_prefix: removed.as_ref().map_or(TabletSeq::ZERO, committed_prefix),
+                        removed: removed.is_some(),
+                        ..Default::default()
+                    })
                 }
             };
             results.push(result);
@@ -1181,6 +1243,13 @@ pub fn encode_logical_slice(header: &LogicalSliceHeader, chunks: &[LogicalSliceC
 }
 
 pub fn decode_logical_slice(bytes: &[u8]) -> Result<(LogicalSliceHeader, Vec<LogicalSliceChunk>)> {
+    decode_observed(bytes, |_, _| {})
+}
+
+fn decode_observed(
+    bytes: &[u8],
+    mut observe: impl FnMut(OriginSeq, usize),
+) -> Result<(LogicalSliceHeader, Vec<LogicalSliceChunk>)> {
     let body = bytes
         .strip_prefix(SLICE_MAGIC)
         .ok_or(corrupt("slice magic"))?;
@@ -1206,7 +1275,10 @@ pub fn decode_logical_slice(bytes: &[u8]) -> Result<(LogicalSliceHeader, Vec<Log
         let count = read_count(&mut r, "chunk sample count")?;
         let mut samples = Vec::with_capacity(count.min(1 << 16));
         for _ in 0..count {
-            samples.push(decode_timed_sample(&mut r)?);
+            let before = r.remaining();
+            let sample = decode_timed_sample(&mut r)?;
+            observe(sample.origin, before - r.remaining());
+            samples.push(sample);
         }
         chunks.push(LogicalSliceChunk {
             scope_id,
@@ -1226,4 +1298,76 @@ pub fn decode_logical_slice(bytes: &[u8]) -> Result<(LogicalSliceHeader, Vec<Log
         content_sha256,
     };
     Ok((header, chunks))
+}
+
+#[cfg(test)]
+mod prefix_tests {
+    use super::*;
+
+    #[test]
+    fn prefix_stops_at_first_hole_and_at_keep() {
+        let mut cov = CoverageManifest::new_enrolling_with_backfill(
+            ScopeGroupId(0),
+            TabletId(1),
+            SlotRange::ALL,
+            Epoch(2),
+            TabletSeq(5),
+            Some(CoverageManifest::ALL_TIME),
+            NodeId(2),
+        )
+        .unwrap();
+        cov.record_committed_write(SeqRange::new(TabletSeq(6), TabletSeq(8)).unwrap(), None)
+            .unwrap();
+        assert_eq!(covered_prefix(&cov, TabletSeq(8)), TabletSeq::ZERO);
+        cov.install_backfill_slice(
+            Some(SeqRange::new(TabletSeq(1), TabletSeq(3)).unwrap()),
+            TimeRange::inclusive(0, 1).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(covered_prefix(&cov, TabletSeq(8)), TabletSeq(3));
+        assert_eq!(covered_prefix(&cov, TabletSeq(2)), TabletSeq(2));
+    }
+
+    #[test]
+    fn page_observer_counts_only_encoded_samples_including_varints() {
+        let header = LogicalSliceHeader {
+            selector: LogicalSliceSelector {
+                scope_group: ScopeGroupId(0),
+                tablet_id: TabletId(1),
+                slot_range: SlotRange::ALL,
+                scope_filter: None,
+                seq_range: SeqRange::new(TabletSeq(127), TabletSeq(128)).unwrap(),
+                time_range: CoverageManifest::ALL_TIME,
+            },
+            source_epoch: Epoch(2),
+            max_local_by_slot: BTreeMap::new(),
+            retry_ledger_entries: Vec::new(),
+            chunk_count: 1,
+            content_sha256: [0; 32],
+        };
+        let mut chunk = LogicalSliceChunk {
+            scope_id: ScopeId(1),
+            series_defs: Vec::new(),
+            samples: Vec::new(),
+        };
+        let framing = encode_logical_slice(&header, std::slice::from_ref(&chunk)).len();
+        for seq in [127, 128] {
+            chunk.samples.push(TimedSample {
+                series_id: SeriesId(1),
+                timestamp_ms: seq as i64,
+                start_timestamp_ms: 0,
+                value: hourwing_tablet_contract::SampleValue::Float(1.0),
+                origin: OriginSeq::new(Epoch(1), TabletSeq(seq), 0),
+            });
+        }
+        let bytes = encode_logical_slice(&header, &[chunk]);
+        let mut seen = Vec::new();
+        let (decoded, _) =
+            decode_observed(&bytes, |origin, size| seen.push((origin.tablet_seq, size))).unwrap();
+        assert_eq!(decoded, header);
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].0, 127);
+        assert_eq!(seen[1], (128, seen[0].1 + 1));
+        assert_eq!(framing + seen[0].1 + seen[1].1, bytes.len());
+    }
 }

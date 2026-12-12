@@ -401,29 +401,38 @@ impl ProductNode {
                 let expansion = expansion.clone();
                 async move {
                     if peer_rpc::is_raft_method(method) {
-                        return control.receive_raft(peer, method, &body).await;
+                        return control
+                            .receive_raft(peer, method, &body)
+                            .await
+                            .map(bytes::Bytes::from);
                     }
                     if method == peer_rpc::PRIMARY_WRITE {
-                        return runtime.receive_primary_rpc(body).await;
+                        return runtime
+                            .receive_primary_rpc(body)
+                            .await
+                            .map(bytes::Bytes::from);
                     }
-                    tokio::task::spawn_blocking(move || match method {
-                        peer_rpc::ROUTING
-                        | peer_rpc::ENSURE_ROUTE
-                        | peer_rpc::HEARTBEAT
-                        | peer_rpc::DEPART
-                        | peer_rpc::COVERAGE
-                        | peer_rpc::PRESENCE => control.receive_control(peer, method, &body),
-                        peer_rpc::ENROLL => runtime.receive_enroll(&control, &body),
-                        peer_rpc::BACKFILL => runtime.receive_backfill(&body),
-                        peer_rpc::EXPANSION_PROBE => {
-                            expansion.probe(&control, &runtime, peer, &body)
-                        }
-                        peer_rpc::STATUS => peer_rpc::reply(Ok(serde_json::json!({
-                            "raft": control.status(), "storage": runtime.product_storage_status(),
-                            "topology": expansion.status_topology(control.peer_rpc()),
-                        })))
-                        .map_err(|e| e.to_string()),
-                        _ => runtime.receive_product_rpc(peer, method, &body),
+                    tokio::task::spawn_blocking(move || {
+                        let reply = match method {
+                            peer_rpc::ROUTING
+                            | peer_rpc::ENSURE_ROUTE
+                            | peer_rpc::HEARTBEAT
+                            | peer_rpc::DEPART
+                            | peer_rpc::COVERAGE
+                            | peer_rpc::PRESENCE => control.receive_control(peer, method, &body),
+                            peer_rpc::ENROLL => runtime.receive_enroll(&control, &body),
+                            peer_rpc::BACKFILL => runtime.receive_backfill(&body),
+                            peer_rpc::EXPANSION_PROBE => {
+                                expansion.probe(&control, &runtime, peer, &body)
+                            }
+                            peer_rpc::STATUS => peer_rpc::reply(Ok(serde_json::json!({
+                                "raft": control.status(), "storage": runtime.product_storage_status(),
+                                "topology": expansion.status_topology(control.peer_rpc()),
+                            })))
+                            .map_err(|e| e.to_string()),
+                            _ => return runtime.product_rpc_response(peer, method, &body),
+                        };
+                        reply.map(bytes::Bytes::from)
                     })
                     .await
                     .map_err(|e| e.to_string())?

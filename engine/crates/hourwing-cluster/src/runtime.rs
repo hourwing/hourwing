@@ -3,7 +3,11 @@
 
 mod metadata;
 pub(crate) mod product;
+mod query_memory;
 mod read_selection;
+
+use self::query_memory::*;
+use crate::memory::{QueryBusy, QueryMemory, QueryOutput, QueryReservation, QUERY_BUSY};
 
 use self::read_selection::{MatcherEngine, ReadSelection};
 
@@ -1126,6 +1130,7 @@ pub struct ClusterRuntime {
     metadata_by_scope: RwLock<BTreeMap<ScopeId, Arc<MetadataCatalog>>>,
     persist_lock: Mutex<()>,
     metrics: ClusterAtomicMetrics,
+    pub(crate) query_memory: Arc<QueryMemory>,
     // Set once readiness has seen every tablet served by a live, leased primary.
     serving_observed: AtomicBool,
 }
@@ -1476,6 +1481,7 @@ impl ClusterRuntime {
         }
 
         Arc::new(Self {
+            query_memory: QueryMemory::new(config.memory.query_bytes()),
             config,
             node_role,
             started_at: Instant::now(),
@@ -2352,7 +2358,7 @@ impl ClusterRuntime {
     /// A refused write or read may come from a placement this node has not seen yet, so the
     /// next request consults the control-plane leader.
     fn after_storage_failure(&self, err: ClusterHttpError) -> ClusterHttpError {
-        if err.status_code == 503 {
+        if err.status_code == 503 && err.error_type != "query_memory" {
             self.control_plane.invalidate_routing_cache();
         }
         err
@@ -3428,6 +3434,7 @@ impl ClusterRuntime {
                 };
                 for &scope_id in &planned.target_scopes {
                     views.push(product::pin_local_view(
+                        &self.query_memory,
                         &pool,
                         planned,
                         scope_id,
@@ -3507,6 +3514,7 @@ impl ClusterRuntime {
         let mut views = Vec::with_capacity(planned.target_scopes.len());
         for &scope_id in &planned.target_scopes {
             views.push(product::pin_local_view(
+                &self.query_memory,
                 &pool,
                 planned,
                 scope_id,
@@ -3580,6 +3588,29 @@ impl ClusterRuntime {
         started: Instant,
         deadline: Instant,
     ) -> Result<(Vec<u8>, Option<String>), ClusterHttpError> {
+        self.promql_response(
+            raw_uri,
+            headers,
+            params,
+            is_range,
+            use_start_timestamps,
+            started,
+            deadline,
+        )
+        .map(|(body, scope)| (body.bytes, scope))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn promql_response(
+        &self,
+        raw_uri: &str,
+        headers: &[(&[u8], &[u8])],
+        params: &[(String, String)],
+        is_range: bool,
+        use_start_timestamps: bool,
+        started: Instant,
+        deadline: Instant,
+    ) -> Result<(QueryOutput, Option<String>), ClusterHttpError> {
         check_deadline(deadline)?;
         let (auth, snapshot) = self.authorize_read_request(raw_uri, headers)?;
 
@@ -3623,6 +3654,7 @@ impl ClusterRuntime {
                     evaluation: partial_started.elapsed(),
                 });
                 let bytes = encode_promql_success(
+                    &SeriesMemory::new(self.query_memory.reservation()),
                     value,
                     start,
                     limit,
@@ -3699,6 +3731,7 @@ impl ClusterRuntime {
                         evaluation: eval_started.elapsed(),
                     });
                     let bytes = encode_promql_success(
+                        &SeriesMemory::new(self.query_memory.reservation()),
                         pushdown_val,
                         start,
                         limit,
@@ -3714,6 +3747,7 @@ impl ClusterRuntime {
 
         // M4 Raw-Series Streaming Fallback Path (`Evaluator` with full Prometheus 3.16.0 annotations).
         let source = load_cluster_series_source(
+            self.query_memory.reservation(),
             storage_plan,
             &pinned.views,
             pinned.spans_promotion_switch,
@@ -3744,6 +3778,7 @@ impl ClusterRuntime {
             evaluation: fallback_eval_started.elapsed(),
         });
         let bytes = encode_promql_success(
+            &source.retained,
             value,
             start,
             limit,
@@ -3771,10 +3806,12 @@ impl ClusterRuntime {
 
         let budget = QueryMemoryBudget::new(PROMQL_PUSHDOWN_BUDGET_BYTES);
         let mut read_budget = StreamReadBudget::new();
+        let mut partials_held = self.query_memory.reservation();
         let mut partials: Vec<TabletPartialBatch> = Vec::with_capacity(views.len());
 
         for pv in views {
             check_deadline(deadline)?;
+            let mut definitions = self.query_memory.reservation();
             let mut dict = SymbolDictionary::new();
             let mut matched_defs: Vec<(SeriesDef, Vec<(SymbolId, SymbolId)>)> = Vec::new();
             for def in pv.view.visible_series() {
@@ -3799,10 +3836,13 @@ impl ClusterRuntime {
                     }
                     sym_pairs.push((k_sym, v_sym));
                 }
+                reserve_one(&mut matched_defs, &mut definitions)?;
+                definitions.add(label_bytes(&def.canonical_labels) + vec_bytes(&sym_pairs))?;
                 matched_defs.push((def, sym_pairs));
             }
 
             let mut cursor = TabletViewPushdownCursor::new(
+                self.query_memory.reservation(),
                 pv.view.as_ref(),
                 matched_defs,
                 read_tr,
@@ -3828,6 +3868,7 @@ impl ClusterRuntime {
             if let Some(qerr) = cursor.aborted_error.take() {
                 return Err(qerr);
             }
+            partials_held.add(partial.heap_bytes())?;
             partials.push(partial);
         }
 
@@ -3852,6 +3893,17 @@ impl ClusterRuntime {
         params: &[(String, String)],
         endpoint: DiscoveryEndpoint,
     ) -> Result<(Vec<u8>, Option<String>), ClusterHttpError> {
+        self.discovery_response(raw_uri, headers, params, endpoint)
+            .map(|(body, scope)| (body.bytes, scope))
+    }
+
+    pub(crate) fn discovery_response(
+        &self,
+        raw_uri: &str,
+        headers: &[(&[u8], &[u8])],
+        params: &[(String, String)],
+        endpoint: DiscoveryEndpoint,
+    ) -> Result<(QueryOutput, Option<String>), ClusterHttpError> {
         let (auth, snapshot) = self.authorize_read_request(raw_uri, headers)?;
         let required = matches!(endpoint, DiscoveryEndpoint::Series);
         let target_label = match &endpoint {
@@ -3879,6 +3931,7 @@ impl ClusterRuntime {
 
         let mut candidate_count = 0u64;
         let mut scanned_rows = 0usize;
+        let mut matched_held = self.query_memory.reservation();
         let mut matched_series: BTreeSet<Vec<CanonicalLabel>> = BTreeSet::new();
 
         for pv in &pinned.views {
@@ -3903,11 +3956,16 @@ impl ClusterRuntime {
                     ));
                 }
                 if !samples.is_empty() {
-                    matched_series.insert(def.canonical_labels);
+                    let bytes =
+                        size_of::<Vec<CanonicalLabel>>() + label_bytes(&def.canonical_labels);
+                    if matched_series.insert(def.canonical_labels) {
+                        matched_held.add(bytes)?;
+                    }
                 }
             }
         }
 
+        let mut output = self.query_memory.reservation();
         let mut out = String::from("{\"status\":\"success\",\"data\":");
         let mut truncated = false;
 
@@ -3931,13 +3989,17 @@ impl ClusterRuntime {
                         out.push(':');
                         write_json_str(&mut out, lbl.value.as_bytes());
                         check_json_response_len(&out)?;
+                        output.resize(out.capacity())?;
                     }
                     out.push('}');
+                    matched_held.release(size_of::<Vec<CanonicalLabel>>() + label_bytes(&labels));
                     check_json_response_len(&out)?;
+                    output.resize(out.capacity())?;
                 }
                 out.push(']');
             }
             DiscoveryEndpoint::LabelNames | DiscoveryEndpoint::LabelValues(_) => {
+                let mut distinct_held = self.query_memory.reservation();
                 let mut distinct: BTreeSet<String> = BTreeSet::new();
                 let keep = limit.saturating_add(1);
                 for labels in &matched_series {
@@ -3947,9 +4009,14 @@ impl ClusterRuntime {
                             Some(wanted) if wanted == lbl.name => lbl.value.as_str(),
                             Some(_) => continue,
                         };
-                        distinct.insert(item.to_owned());
-                        if distinct.len() > keep {
-                            distinct.pop_last();
+                        if distinct.insert(item.to_owned()) {
+                            if distinct.len() > keep {
+                                if let Some(removed) = distinct.pop_last() {
+                                    distinct_held.replace(removed.len(), item.len())?;
+                                }
+                            } else {
+                                distinct_held.add(size_of::<String>() + item.len())?;
+                            }
                         }
                         if distinct.len() > DISCOVERY_MAX_LABEL_RESULTS {
                             return Err(ClusterHttpError::cost_limit(
@@ -3958,6 +4025,8 @@ impl ClusterRuntime {
                         }
                     }
                 }
+                drop(matched_series);
+                drop(matched_held);
                 truncated = distinct.len() > limit;
                 out.push('[');
                 for (i, val) in distinct.into_iter().take(limit).enumerate() {
@@ -3965,7 +4034,9 @@ impl ClusterRuntime {
                         out.push(',');
                     }
                     write_json_str(&mut out, val.as_bytes());
+                    distinct_held.release(size_of::<String>() + val.len());
                     check_json_response_len(&out)?;
+                    output.resize(out.capacity())?;
                 }
                 out.push(']');
             }
@@ -3976,8 +4047,12 @@ impl ClusterRuntime {
         }
         out.push('}');
         check_json_response_len(&out)?;
+        output.resize(out.capacity())?;
         self.verify_tickets_before_return(&pinned.tickets)?;
-        Ok((out.into_bytes(), auth.passthrough_scope_org_id))
+        Ok((
+            QueryOutput::new(out.into_bytes(), output)?,
+            auth.passthrough_scope_org_id,
+        ))
     }
 
     /// Executes `GET /api/v1/metadata` strictly isolated to the caller's authorized `ScopeId`s.
@@ -3987,6 +4062,16 @@ impl ClusterRuntime {
         headers: &[(&[u8], &[u8])],
         query_params: &[(String, String)],
     ) -> Result<(Vec<u8>, Option<String>), ClusterHttpError> {
+        self.metadata_response(raw_uri, headers, query_params)
+            .map(|(body, scope)| (body.bytes, scope))
+    }
+
+    pub(crate) fn metadata_response(
+        &self,
+        raw_uri: &str,
+        headers: &[(&[u8], &[u8])],
+        query_params: &[(String, String)],
+    ) -> Result<(QueryOutput, Option<String>), ClusterHttpError> {
         let (auth, _snapshot) = self.authorize_read_request(raw_uri, headers)?;
         let find = |name: &str| {
             query_params
@@ -4038,7 +4123,10 @@ impl ClusterRuntime {
             merged_families.into_iter().take(limit).collect();
         let body = serde_json::to_vec(&json!({"status": "success", "data": limited_data}))
             .map_err(|e| ClusterHttpError::internal(e.to_string()))?;
-        Ok((body, auth.passthrough_scope_org_id))
+        Ok((
+            QueryOutput::new(body, self.query_memory.reservation())?,
+            auth.passthrough_scope_org_id,
+        ))
     }
 
     /// Executes `POST /api/v1/read` (Prometheus Remote Read `SAMPLES`) across target tablets.
@@ -4048,6 +4136,16 @@ impl ClusterRuntime {
         headers: &[(&[u8], &[u8])],
         compressed_body: &[u8],
     ) -> Result<(Vec<u8>, Option<String>), ClusterHttpError> {
+        self.remote_read_response(raw_uri, headers, compressed_body)
+            .map(|(body, scope)| (body.bytes, scope))
+    }
+
+    pub(crate) fn remote_read_response(
+        &self,
+        raw_uri: &str,
+        headers: &[(&[u8], &[u8])],
+        compressed_body: &[u8],
+    ) -> Result<(QueryOutput, Option<String>), ClusterHttpError> {
         let (auth, snapshot) = self.authorize_read_request(raw_uri, headers)?;
         let decoded_len =
             snappy_decoded_len(compressed_body).map_err(|e| ClusterHttpError::bad_data(e.0))?;
@@ -4059,11 +4157,16 @@ impl ClusterRuntime {
                 true,
             ));
         }
+        let mut request = self.query_memory.reservation();
+        request.add(decoded_len)?;
         let mut raw = Vec::new();
         snappy_decompress(compressed_body, REMOTE_READ_MAX_DECODED, &mut raw)
             .map_err(|e| ClusterHttpError::bad_data(e.0))?;
         let queries = decode_remote_read_request(&raw).map_err(map_remote_read_error)?;
 
+        let mut protobuf = self.query_memory.reservation();
+        let mut scratch = self.query_memory.reservation();
+        let mut max_scratch = 0;
         let mut response = SamplesResponse::new(REMOTE_READ_MAX_RESPONSE);
         let mut series_seen = 0u64;
         let mut rows_seen = 0usize;
@@ -4071,8 +4174,10 @@ impl ClusterRuntime {
         let mut tickets = BTreeMap::new();
         let mut product_tickets = Vec::new();
         for query in &queries {
+            let mut result_len = 0;
             let matchers = compile_remote_read_matchers(&query.matchers)?;
             if query.start_ms > query.end_ms {
+                protobuf.add(2)?;
                 response.finish_result().map_err(map_remote_read_error)?;
                 continue;
             }
@@ -4093,10 +4198,8 @@ impl ClusterRuntime {
                 .map_err(|e| ClusterHttpError::bad_data(e.to_string()))?;
 
             // Merge by `(ScopeId, Vec<CanonicalLabel>)` across tablets so a `T_switch` promoted series is stitched cleanly.
-            let mut by_series: BTreeMap<
-                (ScopeId, Vec<CanonicalLabel>),
-                BTreeMap<i64, TimedSample>,
-            > = BTreeMap::new();
+            let mut merge_memory = SeriesMemory::new(self.query_memory.reservation());
+            let mut by_series = Stitched::new();
 
             for pv in &pinned.views {
                 for def in pv.view.visible_series() {
@@ -4110,21 +4213,14 @@ impl ClusterRuntime {
                     if samples.is_empty() {
                         continue;
                     }
-                    let entry = by_series
-                        .entry((pv.scope_id, def.canonical_labels))
-                        .or_default();
-                    for s in samples {
-                        match entry.get_mut(&s.timestamp_ms) {
-                            Some(cur) => {
-                                if s.origin >= cur.origin {
-                                    *cur = s;
-                                }
-                            }
-                            None => {
-                                entry.insert(s.timestamp_ms, s);
-                            }
-                        }
-                    }
+                    stitch(
+                        &mut by_series,
+                        &mut merge_memory,
+                        pv.scope_id,
+                        def.canonical_labels,
+                        samples,
+                        pv.pinned_rows,
+                    )?;
                 }
             }
 
@@ -4161,6 +4257,12 @@ impl ClusterRuntime {
                         true,
                     ));
                 }
+                let consumed = stitched_bytes(&labels, sample_map.len());
+                let mut staging = self.query_memory.reservation();
+                staging.add(
+                    labels.len() * size_of::<(&[u8], &[u8])>()
+                        + sample_map.len() * size_of::<(i64, SampleValue)>(),
+                )?;
                 let borrowed_labels: Vec<(&[u8], &[u8])> = labels
                     .iter()
                     .map(|l| (l.name.as_bytes(), l.value.as_bytes()))
@@ -4171,21 +4273,36 @@ impl ClusterRuntime {
                     times.push(ts);
                     values.push(smp.value);
                 }
+                result_len += remote_series_bytes(&borrowed_labels, &times, &values);
+                if result_len > max_scratch {
+                    max_scratch = result_len;
+                    scratch.resize(max_scratch)?;
+                }
                 response
                     .push_mixed_series(&borrowed_labels, &times, &values)
                     .map_err(map_remote_read_error)?;
+                merge_memory.finish_remote_series(consumed, values);
             }
+            protobuf.add(message_bytes(result_len))?;
             response.finish_result().map_err(map_remote_read_error)?;
         }
 
-        let bytes = snappy_compress(&response.into_bytes());
+        let encoded = response.into_bytes();
+        drop(scratch);
+        protobuf.resize(encoded.capacity())?;
+        let mut output = self.query_memory.reservation();
+        let bytes = snappy_compress(&encoded);
+        output.add(bytes.capacity())?;
         product_tickets.extend(
             tickets
                 .into_values()
                 .map(|(node, ticket)| PinnedReadTicket::Local(node, ticket)),
         );
         self.verify_tickets_before_return(&product_tickets)?;
-        Ok((bytes, auth.passthrough_scope_org_id))
+        Ok((
+            QueryOutput::new(bytes, output)?,
+            auth.passthrough_scope_org_id,
+        ))
     }
 
     /// Executes `GET /api/v1/status/tsdb` strictly isolated to the caller's authorized `ScopeId`s.
@@ -4195,6 +4312,16 @@ impl ClusterRuntime {
         headers: &[(&[u8], &[u8])],
         params: &[(String, String)],
     ) -> Result<(Vec<u8>, Option<String>), ClusterHttpError> {
+        self.tsdb_status_response(raw_uri, headers, params)
+            .map(|(body, scope)| (body.bytes, scope))
+    }
+
+    pub(crate) fn tsdb_status_response(
+        &self,
+        raw_uri: &str,
+        headers: &[(&[u8], &[u8])],
+        params: &[(String, String)],
+    ) -> Result<(QueryOutput, Option<String>), ClusterHttpError> {
         let (auth, snapshot) = self.authorize_read_request(raw_uri, headers)?;
         let limit = match first_param(params, "limit") {
             None => 10usize,
@@ -4224,6 +4351,7 @@ impl ClusterRuntime {
             &ReadSelection::TimeBounds,
         )?;
 
+        let mut retained = self.query_memory.reservation();
         let mut distinct_series: BTreeSet<(ScopeId, Vec<CanonicalLabel>)> = BTreeSet::new();
         let mut min_time = i64::MAX;
         let mut max_time = i64::MIN;
@@ -4237,7 +4365,11 @@ impl ClusterRuntime {
             max_time = max_time.max(stats.max_time);
             chunk_count += stats.chunk_count;
             for def in pv.view.visible_series() {
-                distinct_series.insert((pv.scope_id, def.canonical_labels));
+                let key = (pv.scope_id, def.canonical_labels);
+                let bytes = size_of_val(&key) + label_bytes(&key.1);
+                if distinct_series.insert(key) {
+                    retained.add(bytes)?;
+                }
             }
         }
 
@@ -4250,9 +4382,15 @@ impl ClusterRuntime {
         let mut pair_counts: BTreeMap<(String, String), u64> = BTreeMap::new();
         for (_, labels) in &distinct_series {
             for lbl in labels {
-                *pair_counts
+                let count = pair_counts
                     .entry((lbl.name.clone(), lbl.value.clone()))
-                    .or_insert(0) += 1;
+                    .or_insert(0);
+                if *count == 0 {
+                    retained.add(
+                        size_of::<(String, String, u64)>() + lbl.name.len() + lbl.value.len(),
+                    )?;
+                }
+                *count += 1;
             }
         }
 
@@ -4267,6 +4405,9 @@ impl ClusterRuntime {
             }
             pairs_rank.push(name.as_bytes(), Some(value.as_bytes()), *series_cnt);
             let (cnt, footprint) = per_label.entry(name.clone()).or_default();
+            if *cnt == 0 {
+                retained.add(size_of::<(String, u64, u64)>() + name.len())?;
+            }
             *cnt += 1;
             *footprint += (prom_string_bytes(name.as_bytes())
                 + prom_string_bytes(value.as_bytes()))
@@ -4287,6 +4428,7 @@ impl ClusterRuntime {
             "minTime": min_time,
             "maxTime": max_time,
         });
+        let mut output = self.query_memory.reservation();
         let mut out = String::from("{\"status\":\"success\",\"data\":");
         let _ = write!(out, "{{\"headStats\":{stats}");
         metrics_rank.write(&mut out, "seriesCountByMetricName")?;
@@ -4295,8 +4437,12 @@ impl ClusterRuntime {
         pairs_rank.write(&mut out, "seriesCountByLabelValuePair")?;
         out.push_str("}}");
         check_json_response_len(&out)?;
+        output.resize(out.capacity())?;
         self.verify_tickets_before_return(&pinned.tickets)?;
-        Ok((out.into_bytes(), auth.passthrough_scope_org_id))
+        Ok((
+            QueryOutput::new(out.into_bytes(), output)?,
+            auth.passthrough_scope_org_id,
+        ))
     }
 
     /// Executes `GET /api/v1/series/count` isolated to the caller's authorized `ScopeId`s.
@@ -4305,6 +4451,15 @@ impl ClusterRuntime {
         raw_uri: &str,
         headers: &[(&[u8], &[u8])],
     ) -> Result<(Vec<u8>, Option<String>), ClusterHttpError> {
+        self.series_count_response(raw_uri, headers)
+            .map(|(body, scope)| (body.bytes, scope))
+    }
+
+    pub(crate) fn series_count_response(
+        &self,
+        raw_uri: &str,
+        headers: &[(&[u8], &[u8])],
+    ) -> Result<(QueryOutput, Option<String>), ClusterHttpError> {
         let (auth, snapshot) = self.authorize_read_request(raw_uri, headers)?;
         let pinned = self.pin_scope_read_views(
             &auth,
@@ -4313,15 +4468,23 @@ impl ClusterRuntime {
             i64::MAX,
             &ReadSelection::Definitions,
         )?;
+        let mut retained = self.query_memory.reservation();
         let mut distinct: BTreeSet<(ScopeId, Vec<CanonicalLabel>)> = BTreeSet::new();
         for pv in &pinned.views {
             for def in pv.view.visible_series() {
-                distinct.insert((pv.scope_id, def.canonical_labels));
+                let key = (pv.scope_id, def.canonical_labels);
+                let bytes = size_of_val(&key) + label_bytes(&key.1);
+                if distinct.insert(key) {
+                    retained.add(bytes)?;
+                }
             }
         }
         let body = format!("{{\"status\":\"success\",\"data\":[{}]}}", distinct.len()).into_bytes();
         self.verify_tickets_before_return(&pinned.tickets)?;
-        Ok((body, auth.passthrough_scope_org_id))
+        Ok((
+            QueryOutput::new(body, self.query_memory.reservation())?,
+            auth.passthrough_scope_org_id,
+        ))
     }
 
     /// Executes `GET|POST /api/v1/export` (JSONL float export) isolated to the caller's authorized `ScopeId`s.
@@ -4331,6 +4494,16 @@ impl ClusterRuntime {
         headers: &[(&[u8], &[u8])],
         params: &[(String, String)],
     ) -> Result<(Vec<u8>, Option<String>), ClusterHttpError> {
+        self.export_response(raw_uri, headers, params)
+            .map(|(body, scope)| (body.bytes, scope))
+    }
+
+    pub(crate) fn export_response(
+        &self,
+        raw_uri: &str,
+        headers: &[(&[u8], &[u8])],
+        params: &[(String, String)],
+    ) -> Result<(QueryOutput, Option<String>), ClusterHttpError> {
         let (auth, snapshot) = self.authorize_read_request(raw_uri, headers)?;
         let mut start = i64::MIN;
         let mut end = i64::MAX;
@@ -4361,7 +4534,10 @@ impl ClusterRuntime {
         let sels = parse_discovery_selectors(params, true)
             .map_err(ClusterHttpError::from_request_error)?;
         if start > end {
-            return Ok((Vec::new(), auth.passthrough_scope_org_id));
+            return Ok((
+                QueryOutput::new(Vec::new(), self.query_memory.reservation())?,
+                auth.passthrough_scope_org_id,
+            ));
         }
 
         let selection = ReadSelection::engine(MatcherEngine::Export, &sels, start, end);
@@ -4369,8 +4545,8 @@ impl ClusterRuntime {
         let tr = TimeRange::inclusive(start, end)
             .map_err(|e| ClusterHttpError::bad_data(e.to_string()))?;
 
-        let mut merged: BTreeMap<(ScopeId, Vec<CanonicalLabel>), BTreeMap<i64, TimedSample>> =
-            BTreeMap::new();
+        let mut merge_memory = SeriesMemory::new(self.query_memory.reservation());
+        let mut merged = Stitched::new();
         for pv in &pinned.views {
             for def in pv.view.visible_series() {
                 if !selectors_match_canonical(&sels, &def.canonical_labels) {
@@ -4383,23 +4559,21 @@ impl ClusterRuntime {
                 if samples.is_empty() {
                     continue;
                 }
-                let entry = merged
-                    .entry((pv.scope_id, def.canonical_labels))
-                    .or_default();
-                for s in samples {
-                    match entry.get_mut(&s.timestamp_ms) {
-                        Some(cur) if s.origin >= cur.origin => *cur = s,
-                        None => {
-                            entry.insert(s.timestamp_ms, s);
-                        }
-                        _ => {}
-                    }
-                }
+                stitch(
+                    &mut merged,
+                    &mut merge_memory,
+                    pv.scope_id,
+                    def.canonical_labels,
+                    samples,
+                    pv.pinned_rows,
+                )?;
             }
         }
 
+        let mut output = self.query_memory.reservation();
         let mut out = String::new();
         for ((_, labels), sample_map) in merged {
+            let consumed = stitched_bytes(&labels, sample_map.len());
             out.push_str("{\"metric\":{");
             for (i, l) in labels.iter().enumerate() {
                 if i > 0 {
@@ -4410,6 +4584,8 @@ impl ClusterRuntime {
                 write_json_str(&mut out, l.value.as_bytes());
             }
             out.push_str("},\"values\":[");
+            let mut timestamps = self.query_memory.reservation();
+            timestamps.add(sample_map.len() * size_of::<i64>())?;
             let mut ts_list = Vec::with_capacity(sample_map.len());
             for (i, (&ts, smp)) in sample_map.iter().enumerate() {
                 if i > 0 {
@@ -4421,6 +4597,7 @@ impl ClusterRuntime {
                         "float JSON export cannot represent native histograms; use /api/v1/read",
                     )),
                 }
+                output.resize(out.capacity())?;
                 ts_list.push(ts);
             }
             out.push_str("],\"timestamps\":[");
@@ -4429,8 +4606,11 @@ impl ClusterRuntime {
                     out.push(',');
                 }
                 let _ = write!(out, "{t}");
+                output.resize(out.capacity())?;
             }
             out.push_str("]}\n");
+            output.resize(out.capacity())?;
+            merge_memory.held.release(consumed);
             if out.len() > REMOTE_READ_MAX_RESPONSE {
                 return Err(ClusterHttpError::cost_limit(format!(
                     "export response exceeds {} MiB budget",
@@ -4439,7 +4619,10 @@ impl ClusterRuntime {
             }
         }
         self.verify_tickets_before_return(&pinned.tickets)?;
-        Ok((out.into_bytes(), auth.passthrough_scope_org_id))
+        Ok((
+            QueryOutput::new(out.into_bytes(), output)?,
+            auth.passthrough_scope_org_id,
+        ))
     }
 }
 
@@ -5409,6 +5592,7 @@ fn routed_write_label_keys_preserve_series_and_sample_order() {
 struct PinnedTabletView {
     #[allow(dead_code)]
     planned: PlannedTabletRead,
+    pinned_rows: bool,
     scope_id: ScopeId,
     stats: Option<InspectionStats>,
     view: Arc<dyn CommittedReadView + Send + Sync>,
@@ -5534,12 +5718,14 @@ struct TabletViewPushdownCursor<'a> {
     read_budget: &'a mut StreamReadBudget,
     deadline: Instant,
     samples_buf: Vec<PromSample>,
+    buffer_held: QueryReservation,
     needs_annotation_fallback: bool,
     aborted_error: Option<ClusterHttpError>,
 }
 
 impl<'a> TabletViewPushdownCursor<'a> {
     fn new(
+        buffer_held: QueryReservation,
         view: &'a dyn CommittedReadView,
         matched_defs: Vec<(SeriesDef, Vec<(SymbolId, SymbolId)>)>,
         read_tr: TimeRange,
@@ -5574,6 +5760,7 @@ impl<'a> TabletViewPushdownCursor<'a> {
             read_budget,
             deadline,
             samples_buf: Vec::new(),
+            buffer_held,
             needs_annotation_fallback: false,
             aborted_error: None,
         }
@@ -5632,6 +5819,14 @@ impl InternedSeriesCursor for TabletViewPushdownCursor<'_> {
 
             self.samples_buf.clear();
             self.samples_buf.reserve(raw_samples.len());
+            let raw_bytes = vec_bytes(&raw_samples);
+            if let Err(err) = self
+                .buffer_held
+                .resize(vec_bytes(&self.samples_buf) + raw_bytes)
+            {
+                self.aborted_error = Some(err.into());
+                return Err(PushdownError::Eval(EvalError::new(QUERY_BUSY)));
+            }
             for s in raw_samples {
                 if matches!(s.value, SampleValue::Histogram(_))
                     || (self.check_nonzero_start_ts && s.start_timestamp_ms != 0)
@@ -5646,6 +5841,7 @@ impl InternedSeriesCursor for TabletViewPushdownCursor<'_> {
                 });
             }
 
+            self.buffer_held.release(raw_bytes);
             return Ok(Some(InternedSeries {
                 labels: sym_labels,
                 samples: &self.samples_buf,
@@ -5685,6 +5881,7 @@ struct LazyClusterInfoReads {
 struct ClusterSeriesSource<'a> {
     selections: Vec<ClusterSelection<'a>>,
     info: RefCell<LazyClusterInfoReads>,
+    retained: SeriesMemory,
     deadline: Instant,
 }
 
@@ -5698,6 +5895,7 @@ impl ClusterSeriesSource<'_> {
 }
 
 fn load_cluster_series_source<'a>(
+    retained: QueryReservation,
     plan: StoragePlan<'a>,
     views: &[PinnedTabletView],
     spans_promotion_switch: bool,
@@ -5737,6 +5935,7 @@ fn load_cluster_series_source<'a>(
     }
 
     let mut budget = StreamReadBudget::new();
+    let mut retained = SeriesMemory::new(retained);
     for sel in &mut selections {
         sel.series = read_matching_series_from_views(
             views,
@@ -5744,12 +5943,14 @@ fn load_cluster_series_source<'a>(
             sel.matchers,
             &sel.range,
             &mut budget,
+            &mut retained,
             deadline,
         )?;
     }
 
     Ok(ClusterSeriesSource {
         selections,
+        retained,
         info: RefCell::new(LazyClusterInfoReads {
             views: if plan.info.is_empty() {
                 Vec::new()
@@ -5771,6 +5972,7 @@ fn read_matching_series_from_views(
     prom_matchers: &[PromMatcher],
     range: &RangeInclusive<i64>,
     budget: &mut StreamReadBudget,
+    retained: &mut SeriesMemory,
     deadline: Instant,
 ) -> Result<Vec<PromSeries>, ClusterHttpError> {
     check_deadline(deadline)?;
@@ -5798,7 +6000,9 @@ fn read_matching_series_from_views(
                 }
                 budget.charge_series_and_labels(&def.canonical_labels)?;
                 budget.charge_samples(&raw_samples)?;
-
+                reserve_one(&mut selected, &mut retained.held)?;
+                retained.held.add(label_bytes(&def.canonical_labels))?;
+                retained.retain_rows(&raw_samples, pv.pinned_rows)?;
                 let mut labels = PromLabels::new();
                 for lbl in def.canonical_labels {
                     labels.insert(lbl.name, lbl.value);
@@ -5811,6 +6015,7 @@ fn read_matching_series_from_views(
                         value: s.value,
                     })
                     .collect();
+                retained.held.add(vec_bytes(&samples))?;
                 selected.push(PromSeries { labels, samples });
             }
         }
@@ -5818,8 +6023,7 @@ fn read_matching_series_from_views(
     }
 
     // Cross-`T_switch` promotion stitching: merge fragments of the same `(ScopeId, CanonicalLabel)` series.
-    let mut stitched: BTreeMap<(ScopeId, Vec<CanonicalLabel>), BTreeMap<i64, TimedSample>> =
-        BTreeMap::new();
+    let mut stitched = Stitched::new();
     for pv in views {
         check_deadline(deadline)?;
         for def in pv.view.visible_series() {
@@ -5838,23 +6042,24 @@ fn read_matching_series_from_views(
             if is_new {
                 budget.charge_series_and_labels(&def.canonical_labels)?;
             }
-            let entry = stitched
-                .entry((pv.scope_id, def.canonical_labels))
-                .or_default();
-            for s in raw_samples {
-                match entry.get_mut(&s.timestamp_ms) {
-                    Some(cur) if s.origin >= cur.origin => *cur = s,
-                    None => {
-                        entry.insert(s.timestamp_ms, s);
-                    }
-                    _ => {}
-                }
-            }
+            stitch(
+                &mut stitched,
+                retained,
+                pv.scope_id,
+                def.canonical_labels,
+                raw_samples,
+                pv.pinned_rows,
+            )?;
         }
     }
 
+    retained
+        .held
+        .add(stitched.len() * size_of::<PromSeries>())?;
     let mut out = Vec::with_capacity(stitched.len());
     for ((_, canonical), sample_map) in stitched {
+        // The strings and sample values move into the evaluator's series.
+        let consumed = stitched_bytes(&canonical, sample_map.len()) - label_bytes(&canonical);
         let mut labels = PromLabels::new();
         for lbl in canonical {
             labels.insert(lbl.name, lbl.value);
@@ -5867,6 +6072,8 @@ fn read_matching_series_from_views(
                 value: s.value,
             })
             .collect();
+        retained.held.release(consumed);
+        retained.held.add(vec_bytes(&samples))?;
         out.push(PromSeries { labels, samples });
     }
     Ok(out)
@@ -5925,12 +6132,14 @@ impl SeriesSource for ClusterSeriesSource<'_> {
         }
         let views_clone = info.views.clone();
         let spans_switch = info.spans_promotion_switch;
+        let mut candidates_held = SeriesMemory::new(self.retained.held.temporary());
         let candidates = match read_matching_series_from_views(
             &views_clone,
             spans_switch,
             matchers,
             &(start..=end),
             &mut info.budget,
+            &mut candidates_held,
             self.deadline,
         ) {
             Ok(c) => c,
@@ -6385,6 +6594,8 @@ struct WireStats<'a> {
 
 struct BoundedResponseWriter {
     bytes: Vec<u8>,
+    held: QueryReservation,
+    busy: bool,
     exceeded: bool,
 }
 
@@ -6393,6 +6604,15 @@ impl io::Write for BoundedResponseWriter {
         if buf.len() > PROMQL_MAX_RESPONSE_BYTES - self.bytes.len() {
             self.exceeded = true;
             return Err(io::Error::other("query response exceeds 16 MiB"));
+        }
+        let required = self.bytes.len() + buf.len();
+        if required > self.bytes.capacity() {
+            let capacity = required.max(self.bytes.capacity() * 2).max(8);
+            if self.held.resize(capacity).is_err() {
+                self.busy = true;
+                return Err(QueryBusy.into());
+            }
+            self.bytes.reserve_exact(capacity - self.bytes.len());
         }
         self.bytes.extend_from_slice(buf);
         Ok(buf.len())
@@ -6404,19 +6624,26 @@ impl io::Write for BoundedResponseWriter {
 }
 
 fn encode_promql_success(
+    memory: &SeriesMemory,
     value: Value,
     time: i64,
     limit: usize,
     stats: Option<WireStats<'_>>,
     annotations: (Vec<String>, Vec<String>),
     deadline: Instant,
-) -> Result<Vec<u8>, ClusterHttpError> {
+) -> Result<QueryOutput, ClusterHttpError> {
+    let _result = memory.reserve_result(&value)?;
     let mut out = BoundedResponseWriter {
         bytes: Vec::new(),
+        held: memory.held.temporary(),
+        busy: false,
         exceeded: false,
     };
     let res = write_promql_json(&mut out, value, time, limit, stats, annotations, deadline);
     check_deadline(deadline)?;
+    if out.busy {
+        return Err(QueryBusy.into());
+    }
     if out.exceeded {
         return Err(ClusterHttpError::cost_limit(
             "query response exceeds 16 MiB",
@@ -6429,7 +6656,7 @@ fn encode_promql_success(
             ClusterHttpError::internal(e.to_string())
         }
     })?;
-    Ok(out.bytes)
+    Ok(QueryOutput::new(out.bytes, out.held)?)
 }
 
 fn write_promql_json(

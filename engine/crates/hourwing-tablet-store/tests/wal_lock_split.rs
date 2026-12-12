@@ -831,3 +831,229 @@ fn poisoned_handle_mirrors_poison_state_lock_free() {
     }
     assert!(shared.read().is_poisoned());
 }
+
+mod identity_pages {
+    use super::*;
+    use hourwing_faultfs::RealFs;
+
+    type Pool = PersistentTabletPool<RealFs, SimClock>;
+    const TABLET: TabletId = TabletId(1);
+    const BASE: u64 = 2_048;
+    // Request the tail even before commit so the store must enforce the watermark.
+    const REQUEST: ReadWatermark = ReadWatermark::new(Epoch(1), TabletSeq(2));
+
+    fn open(root: &Path) -> Pool {
+        let cfg = TabletPoolConfig {
+            label_cache_bytes: Some(0), // Use the minimum paging threshold.
+            max_wal_segment_bytes: 4 << 20,
+            ..TabletPoolConfig::default()
+        };
+        PersistentTabletPool::open(RealFs::default(), root, Arc::new(SimClock::new(1_000)), cfg)
+            .expect("open real store")
+    }
+
+    fn definition(local: u64) -> SeriesDef {
+        series_def(0, local, &format!("h{local}"))
+    }
+
+    // A single WAL write reaches the threshold without thousands of syncs.
+    fn seed(root: &Path) -> Mutex<Pool> {
+        let mut pool = open(root);
+        pool.enable_catalog_v2();
+        register_primary(&mut pool, TABLET, SlotRange::new(0, 63).expect("range"));
+        let first = definition(1);
+        let sid = first.series_id;
+        let mut batch = make_sub_batch(TABLET, 1, Some(first), sid, 1_000, 1.0);
+        let sub = &mut batch.sub_batches[0];
+        for local in 2..=BASE {
+            let def = definition(local);
+            sub.samples
+                .push((def.series_id, 1_000, SampleValue::Float(local as f64)));
+            sub.series_defs.push(def);
+        }
+        let out = pool.submit_node_write_batch(batch);
+        assert_eq!(
+            out.results[0].as_ref().expect("seed").receipt.tablet_seq,
+            TabletSeq(1)
+        );
+        assert_eq!(pool.identity_page_stats(), (0, 0, 0));
+        Mutex::new(pool)
+    }
+
+    fn assert_view(view: &impl CommittedReadView, committed: u64) {
+        assert_eq!(view.watermark().committed_seq, TabletSeq(committed));
+        let visible = view.visible_series();
+        let count = match committed {
+            0 => 0,
+            1 => BASE,
+            2 => BASE + 1,
+            _ => unreachable!(),
+        };
+        assert_eq!(visible.len() as u64, count);
+        for local in [1, BASE, BASE + 1] {
+            let mut expected = definition(local);
+            let seq = if local <= BASE { 1 } else { 2 };
+            expected.first_origin = OriginSeq::new(Epoch(1), TabletSeq(seq), 0);
+            let rows = view
+                .query_series_samples(expected.series_id, TimeRange::inclusive(0, 3_000).unwrap())
+                .expect("query");
+            if seq <= committed {
+                assert!(visible.contains(&expected));
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].timestamp_ms, seq as i64 * 1_000);
+                assert_eq!(rows[0].value, SampleValue::Float(local as f64));
+            } else {
+                assert!(!visible.iter().any(|d| d.series_id == expected.series_id));
+                assert!(rows.is_empty());
+            }
+        }
+    }
+
+    fn assert_state(pool: &mut Pool, durable: u64, committed: u64) {
+        let fence = pool.tablet_fence_state(TABLET).expect("fence");
+        assert_eq!(fence.durable_seq, TabletSeq(durable));
+        assert_eq!(fence.committed_seq, TabletSeq(committed));
+        let (allocator, directory) = pool.primary_allocator_and_directory_mut(TABLET).unwrap();
+        for (local, seq) in [(BASE, 1), (BASE + 1, 2)] {
+            let mut def = definition(local);
+            def.first_origin = OriginSeq::new(Epoch(1), TabletSeq(seq), 0);
+            let sid = def.series_id;
+            let expected = (seq <= durable).then_some(def);
+            assert_eq!(directory.get(sid), expected);
+            assert_eq!(allocator.get(sid), expected);
+        }
+        let view = pool
+            .open_read_view(TABLET, ScopeId(2), REQUEST)
+            .expect("read view");
+        assert_view(&view, committed);
+    }
+
+    #[test]
+    fn pending_commit_pins_both_heap_indexes_until_publish() {
+        let temp = tempfile::tempdir().unwrap();
+        let shared = seed(temp.path());
+        let mut maint = OnlineMaintenance::default();
+        let PreparedCommitAdvance::Pending(flush) = shared
+            .lock()
+            .prepare_advance_committed_batch(&[(TABLET, Epoch(1), TabletSeq(1))])
+            .expect("prepare commit")
+        else {
+            panic!("expected pending commit");
+        };
+        let meta = flush.flush_durable().expect("sync commit");
+        let step = maint.step(&shared).expect("maintenance before publish");
+        assert!(!step.busy);
+        assert_eq!(step.checkpoint_rows, 0);
+        assert_eq!(shared.lock().identity_page_stats(), (0, 0, 0));
+        assert_state(&mut shared.lock(), 1, 0);
+
+        shared.lock().publish_wal_up_to(&meta);
+        let step = maint.step(&shared).expect("maintenance after publish");
+        assert_eq!(step.checkpoint_rows, BASE as usize);
+        assert_eq!(shared.lock().identity_page_stats(), (BASE, BASE, 0));
+        assert_state(&mut shared.lock(), 1, 1);
+    }
+
+    #[test]
+    fn paging_during_pending_write_preserves_pins_and_recovers_wal_tail() {
+        let temp = tempfile::tempdir().unwrap();
+        let shared = seed(temp.path());
+        shared
+            .lock()
+            .advance_committed_batch(&[(TABLET, Epoch(1), TabletSeq(1))])
+            .expect("commit seed");
+        let tail = definition(BASE + 1);
+        let sid = tail.series_id;
+        let PreparedWriteBatch::Pending {
+            flush,
+            tentative_results,
+            wal_sync_ops,
+        } = shared.lock().prepare_node_write_batch_for_replicate(
+            make_sub_batch(TABLET, 2, Some(tail), sid, 2_000, (BASE + 1) as f64),
+            &[],
+        )
+        else {
+            panic!("expected pending write");
+        };
+
+        // The new definition forked both indexes. Pin just the live heap directory.
+        let heap = shared.lock().series_directories().pop().unwrap();
+        let mut maint = OnlineMaintenance::default();
+        let step = maint.step(&shared).expect("checkpoint published prefix");
+        assert!(step.manifest_published);
+        assert_eq!(step.checkpoint_rows, BASE as usize);
+        assert_eq!(shared.lock().identity_page_stats(), (0, BASE, 0));
+        assert!(heap.get(sid).is_none());
+        assert_state(&mut shared.lock(), 1, 1);
+        drop(heap);
+
+        let synced = flush.flush_durable_for_replicate();
+        assert!(
+            synced.is_ok(),
+            "WAL sync failed: {:?}",
+            synced.as_ref().err()
+        );
+        maint.step(&shared).expect("page released directory");
+        assert_eq!(shared.lock().identity_page_stats(), (BASE, BASE, 0));
+        assert_state(&mut shared.lock(), 1, 1);
+        let paged = shared.lock().series_directories().pop().unwrap();
+        let old_view = shared
+            .lock()
+            .open_read_view(TABLET, ScopeId(2), REQUEST)
+            .expect("pin committed view");
+
+        let (out, _) =
+            shared
+                .lock()
+                .finish_prepared_write_batch(tentative_results, wal_sync_ops, synced);
+        assert_eq!(
+            out.results[0].as_ref().expect("publish").receipt.tablet_seq,
+            TabletSeq(2)
+        );
+        assert_state(&mut shared.lock(), 2, 1);
+        shared
+            .lock()
+            .advance_committed_batch(&[(TABLET, Epoch(1), TabletSeq(2))])
+            .expect("commit tail");
+        assert_state(&mut shared.lock(), 2, 2);
+        assert_view(&old_view, 1);
+        assert!(paged.get(sid).is_none());
+        assert_eq!(paged.len(), BASE as usize);
+        drop(old_view);
+        drop(shared);
+
+        // Reopen without another checkpoint. The catalog supplies the base and WAL supplies seq 2.
+        let mut reopened = open(temp.path());
+        assert_eq!(
+            reopened
+                .tablet_fence_state(TABLET)
+                .unwrap()
+                .checkpoint_cut_seq,
+            TabletSeq(1)
+        );
+        let (directory, allocator, failures) = reopened.identity_page_stats();
+        assert!((BASE..=BASE + 1).contains(&directory));
+        assert_eq!((allocator, failures), (BASE + 1, 0));
+        assert_state(&mut reopened, 2, 2);
+        for local in [BASE, BASE + 1] {
+            let def = definition(local);
+            let (resolved, fresh) = reopened
+                .allocate_series(
+                    TABLET,
+                    ScopeId(2),
+                    SlotId(0),
+                    def.canonical_labels,
+                    OriginSeq::ZERO,
+                )
+                .unwrap();
+            assert!(!fresh);
+            assert_eq!(resolved.series_id, def.series_id);
+        }
+        let last = definition(BASE);
+        assert_eq!(
+            paged.get(last.series_id).unwrap().canonical_labels,
+            last.canonical_labels
+        );
+        assert!(paged.get(sid).is_none());
+    }
+}

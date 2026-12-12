@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Process-local admission and cache targets. They are not replicated cluster identity.
-//! These limits bound retained cache entries and concurrency, not total RSS.
+//! Query reservations cover tracked results and buffers. They do not measure RSS.
+
+use hourwing_promql::pushdown::QueryMemoryBudget;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use std::fmt::Write;
 use std::path::Path;
@@ -78,8 +82,11 @@ impl MemoryBudget {
     pub(crate) fn primary_bytes(self) -> usize {
         (self.target / 16).min(192 * MIB)
     }
+    pub(crate) fn query_bytes(self) -> usize {
+        self.target / 4
+    }
     pub(crate) fn query_slots(self) -> usize {
-        (self.target / 4 / (64 * MIB)).clamp(1, 32)
+        (self.query_bytes() / (64 * MIB)).clamp(1, 32)
     }
     pub(crate) fn read_slots(self) -> usize {
         (self.target / 8 / (64 * MIB)).clamp(1, 16)
@@ -101,6 +108,142 @@ impl MemoryBudget {
                 "# TYPE hourwing_memory_{field} gauge\nhourwing_memory_{field} {value}"
             );
         }
+    }
+}
+
+/// The node runtime and every local and remote read worker share this counter.
+/// Per-query cost limits still apply independently, including on large nodes.
+#[derive(Debug)]
+pub(crate) struct QueryMemory {
+    bytes: QueryMemoryBudget,
+    rejected: AtomicU64,
+}
+
+pub(crate) const QUERY_BUSY: &str = "node query memory budget exhausted";
+
+#[derive(Debug)]
+pub(crate) struct QueryReservation {
+    pool: Arc<QueryMemory>,
+    held: usize,
+}
+
+impl QueryMemory {
+    pub(crate) fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            bytes: QueryMemoryBudget::new(limit),
+            rejected: AtomicU64::new(0),
+        })
+    }
+
+    pub(crate) fn reservation(self: &Arc<Self>) -> QueryReservation {
+        QueryReservation {
+            pool: self.clone(),
+            held: 0,
+        }
+    }
+
+    pub(crate) fn append_metrics(&self, out: &mut String) {
+        for (field, value) in [
+            ("limit_bytes", self.bytes.limit_bytes()),
+            ("retained_bytes", self.bytes.used_bytes()),
+            ("peak_bytes", self.bytes.peak_bytes()),
+        ] {
+            let _ = writeln!(
+                out,
+                "# TYPE hourwing_memory_query_{field} gauge\nhourwing_memory_query_{field} {value}"
+            );
+        }
+        let _ = writeln!(out, "# TYPE hourwing_memory_query_rejections_total counter\nhourwing_memory_query_rejections_total {}", self.rejected.load(Ordering::Relaxed));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn used(&self) -> usize {
+        self.bytes.used_bytes()
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct QueryBusy;
+
+impl From<QueryBusy> for String {
+    fn from(_: QueryBusy) -> Self {
+        QUERY_BUSY.to_owned()
+    }
+}
+
+impl From<QueryBusy> for std::io::Error {
+    fn from(_: QueryBusy) -> Self {
+        Self::other(QUERY_BUSY)
+    }
+}
+
+impl From<QueryBusy> for crate::runtime::ClusterHttpError {
+    fn from(_: QueryBusy) -> Self {
+        // Keep admission failures out of placement retries and evaluator fallbacks.
+        Self::new(503, "query_memory", QUERY_BUSY, false)
+    }
+}
+
+impl QueryReservation {
+    pub(crate) fn temporary(&self) -> Self {
+        self.pool.reservation()
+    }
+
+    pub(crate) fn add(&mut self, bytes: usize) -> Result<(), QueryBusy> {
+        self.pool.bytes.charge(bytes).map_err(|_| {
+            self.pool.rejected.fetch_add(1, Ordering::Relaxed);
+            QueryBusy
+        })?;
+        self.held += bytes;
+        Ok(())
+    }
+
+    pub(crate) fn resize(&mut self, bytes: usize) -> Result<(), QueryBusy> {
+        self.replace(self.held, bytes)
+    }
+
+    pub(crate) fn replace(&mut self, old: usize, new: usize) -> Result<(), QueryBusy> {
+        if new > old {
+            self.add(new - old)?;
+        } else {
+            self.release(old - new);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn release(&mut self, bytes: usize) {
+        self.held -= bytes;
+        self.pool.bytes.release(bytes);
+    }
+
+    pub(crate) fn bind(self, bytes: Vec<u8>) -> Result<bytes::Bytes, QueryBusy> {
+        Ok(bytes::Bytes::from_owner(QueryOutput::new(bytes, self)?))
+    }
+}
+
+/// HTTP and peer bodies keep the reservation through the last shared slice.
+/// Direct Vec callers take ownership outside the runtime at the API boundary.
+pub(crate) struct QueryOutput {
+    pub(crate) bytes: Vec<u8>,
+    _held: QueryReservation,
+}
+
+impl QueryOutput {
+    pub(crate) fn new(bytes: Vec<u8>, mut held: QueryReservation) -> Result<Self, QueryBusy> {
+        held.resize(bytes.capacity())?;
+        Ok(Self { bytes, _held: held })
+    }
+}
+
+impl AsRef<[u8]> for QueryOutput {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Drop for QueryReservation {
+    fn drop(&mut self) {
+        self.pool.bytes.release(self.held);
     }
 }
 
@@ -165,6 +308,38 @@ fn read_limits(membership: &str, read: impl Fn(&Path) -> Option<String>) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_reads_share_the_node_and_failed_growth_does_not_leak() {
+        let limit = MemoryBudget::resolve(Some(16 << 30), None, 50, Some(16))
+            .unwrap()
+            .query_bytes();
+        let pool = QueryMemory::new(limit);
+        let mut coordinator = pool.reservation();
+        coordinator.add(13).unwrap();
+        let peer = pool.clone();
+        std::thread::spawn(move || {
+            let mut held = peer.reservation();
+            held.add(limit - 13).unwrap();
+            assert!(held.add(1).is_err());
+            assert_eq!(peer.used(), limit);
+            assert!(held.add(usize::MAX).is_err());
+        })
+        .join()
+        .unwrap();
+        assert_eq!(pool.used(), 13);
+        let response = coordinator.bind(vec![1; 8]).unwrap();
+        let tail = response.slice(1..);
+        drop(response);
+        assert_eq!(pool.used(), 8);
+        drop(tail);
+        assert_eq!(pool.used(), 0);
+        let mut metrics = String::new();
+        pool.append_metrics(&mut metrics);
+        assert!(metrics.contains("hourwing_memory_query_rejections_total 2\n"));
+        assert!(metrics.contains(&format!("hourwing_memory_query_peak_bytes {limit}\n")));
+        assert!(metrics.contains("hourwing_memory_query_retained_bytes 0\n"));
+    }
 
     #[test]
     fn use_strictest_visible_ancestor_and_reserve_before_sharing() {

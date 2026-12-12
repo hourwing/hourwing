@@ -56,17 +56,17 @@ impl<B> ClusterRequestBody for B where
 }
 
 struct PermittedBytes {
-    bytes: Vec<u8>,
+    bytes: crate::memory::QueryOutput,
     _permit: OwnedSemaphorePermit,
 }
 
 impl AsRef<[u8]> for PermittedBytes {
     fn as_ref(&self) -> &[u8] {
-        &self.bytes
+        self.bytes.as_ref()
     }
 }
 
-fn attach_permit(bytes: Vec<u8>, permit: OwnedSemaphorePermit) -> Bytes {
+fn attach_permit(bytes: crate::memory::QueryOutput, permit: OwnedSemaphorePermit) -> Bytes {
     Bytes::from_owner(PermittedBytes {
         bytes,
         _permit: permit,
@@ -396,6 +396,7 @@ impl ClusterHttpApp {
             u8::from(self.runtime.is_storage_poisoned())
         );
         self.runtime.config().memory.append_metrics(&mut out);
+        self.runtime.query_memory.append_metrics(&mut out);
         self.runtime.append_product_maintenance_metrics(&mut out);
         crate::latency::append(&mut out);
         let mut resp = plain_reply(StatusCode::OK, out);
@@ -670,7 +671,7 @@ impl ClusterHttpApp {
                 .map(|(k, v)| (k.as_slice(), v.as_slice()))
                 .collect();
             rt.retry_during_handoff(Some(deadline), || {
-                rt.execute_promql(
+                rt.promql_response(
                     &raw_uri,
                     &borrowed_hdrs,
                     &params,
@@ -734,7 +735,7 @@ impl ClusterHttpApp {
                 .map(|(k, v)| (k.as_slice(), v.as_slice()))
                 .collect();
             rt.retry_during_handoff(None, || {
-                rt.execute_discovery(&raw_uri, &borrowed_hdrs, &params, endpoint.clone())
+                rt.discovery_response(&raw_uri, &borrowed_hdrs, &params, endpoint.clone())
             })
             .map(|(bytes, _)| attach_permit(bytes, permit))
         })
@@ -775,7 +776,7 @@ impl ClusterHttpApp {
                 .iter()
                 .map(|(k, v)| (k.as_slice(), v.as_slice()))
                 .collect();
-            rt.execute_metadata(&raw_uri, &borrowed_hdrs, &query_params)
+            rt.metadata_response(&raw_uri, &borrowed_hdrs, &query_params)
                 .map(|(bytes, _)| attach_permit(bytes, permit))
         })
         .await;
@@ -859,7 +860,7 @@ impl ClusterHttpApp {
                 .map(|(k, v)| (k.as_slice(), v.as_slice()))
                 .collect();
             rt.retry_during_handoff(None, || {
-                rt.execute_remote_read(&raw_uri, &borrowed_hdrs, &body)
+                rt.remote_read_response(&raw_uri, &borrowed_hdrs, &body)
             })
             .map(|(bytes, _)| attach_permit(bytes, permit))
         })
@@ -912,7 +913,7 @@ impl ClusterHttpApp {
                 .map(|(k, v)| (k.as_slice(), v.as_slice()))
                 .collect();
             rt.retry_during_handoff(None, || {
-                rt.execute_tsdb_status(&raw_uri, &borrowed_hdrs, &params)
+                rt.tsdb_status_response(&raw_uri, &borrowed_hdrs, &params)
             })
             .map(|(bytes, _)| attach_permit(bytes, permit))
         })
@@ -948,7 +949,7 @@ impl ClusterHttpApp {
                 .iter()
                 .map(|(k, v)| (k.as_slice(), v.as_slice()))
                 .collect();
-            rt.retry_during_handoff(None, || rt.execute_series_count(&raw_uri, &borrowed_hdrs))
+            rt.retry_during_handoff(None, || rt.series_count_response(&raw_uri, &borrowed_hdrs))
                 .map(|(bytes, _)| attach_permit(bytes, permit))
         });
 
@@ -1016,7 +1017,7 @@ impl ClusterHttpApp {
                 .map(|(k, v)| (k.as_slice(), v.as_slice()))
                 .collect();
             rt.retry_during_handoff(None, || {
-                rt.execute_export(&raw_uri, &borrowed_hdrs, &params)
+                rt.export_response(&raw_uri, &borrowed_hdrs, &params)
             })
             .map(|(bytes, _)| attach_permit(bytes, permit))
         });
@@ -1430,6 +1431,41 @@ mod memory_tests {
     use crate::memory::MemoryBudget;
     use crate::runtime::ClusterRuntimeConfig;
     use http_body_util::BodyExt;
+
+    #[tokio::test]
+    async fn tiny_node_rejects_whole_response_then_recovers() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = ClusterRuntimeConfig::new(root.path());
+        config.memory = MemoryBudget::detect(60, Some(16)).unwrap();
+        let limit = config.memory.query_bytes();
+        let runtime = ClusterRuntime::open(config).unwrap();
+        let app = ClusterHttpApp::new(runtime.clone());
+        let request = || {
+            Request::get("/api/v1/query?query=1")
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        };
+        let mut other = runtime.query_memory.reservation();
+        other.add(limit - 64).unwrap();
+        let refused = app.clone().handle(request()).await;
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = refused.into_body().collect().await.unwrap().to_bytes();
+        let error: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(error["errorType"], "query_memory");
+        assert!(error.get("data").is_none());
+        assert_eq!(runtime.query_memory.used(), limit - 64);
+        drop(other);
+        let ok = app.clone().handle(request()).await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        let body = ok.into_body().collect().await.unwrap().to_bytes();
+        assert!(runtime.query_memory.used() >= body.len());
+        let tail = body.slice(1..);
+        drop(body);
+        assert!(runtime.query_memory.used() > 0);
+        drop(tail);
+        assert_eq!(runtime.query_memory.used(), 0);
+        runtime.close().unwrap();
+    }
 
     #[tokio::test]
     async fn queued_queries_use_the_client_deadline_and_release_admission() {

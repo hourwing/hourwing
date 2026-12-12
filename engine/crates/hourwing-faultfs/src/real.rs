@@ -55,6 +55,10 @@ fn primitive(file: &fs::File, data_only: bool) -> io::Result<()> {
 }
 
 impl Fs for RealFs {
+    fn page_writer(&self, root: &Path) -> io::Result<Option<crate::PageWriter>> {
+        let _session = self.failed.mutation()?;
+        crate::PageWriter::new(root, self.failed.clone()).map(Some)
+    }
     type File = RealFile;
     fn open(&self, path: &Path, flags: Open) -> io::Result<RealFile> {
         flags.validate()?;

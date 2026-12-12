@@ -8,6 +8,8 @@ description = "Durable filesystem boundary and bounded crash simulator for stora
 
 [dependencies]
 libc = { workspace = true }
+memmap2 = "0.9"
+tempfile = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

@@ -30,9 +30,11 @@
 //! and drops any other reply. A client pings every second and the server answers; when a peer
 //! stops answering for eight seconds, every stream of the connection fails at once.
 
+use crate::memory::{QueryMemory, QueryReservation, QUERY_BUSY};
 use crate::peer_addr::PeerAddr;
 use crate::peer_tls::{self, PeerIdentity, PeerTls};
 use crate::version::{peer_protocol, VersionRange};
+use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -487,6 +489,22 @@ impl PeerRpc {
         self.call_frame_bytes(target, frame)
     }
 
+    /// Reserve the announced reply size before the mux allocates its buffer.
+    pub(crate) fn call_query<Q: Serialize + ?Sized>(
+        &self,
+        target: u64,
+        method: u8,
+        request: &Q,
+        memory: &Arc<QueryMemory>,
+    ) -> io::Result<Bytes> {
+        let frame = self.encode_json(method, request)?;
+        let (body, reservation) =
+            self.exchange(target, frame, client_timeout(method), Some(memory))?;
+        Ok(reservation
+            .ok_or_else(|| invalid("missing query reservation"))?
+            .bind(body)?)
+    }
+
     /// Calls with a caller-chosen deadline instead of the method's default.
     pub(crate) fn call_with_timeout<Q: Serialize + ?Sized, R: DeserializeOwned>(
         &self,
@@ -507,7 +525,8 @@ impl PeerRpc {
         timeout: Duration,
     ) -> io::Result<Vec<u8>> {
         let frame = self.encode_json(method, request)?;
-        self.exchange(target, frame, timeout)
+        self.exchange(target, frame, timeout, None)
+            .map(|(body, _)| body)
     }
 
     #[cfg(test)]
@@ -532,7 +551,8 @@ impl PeerRpc {
     /// Sends `frame` from a blocking thread and returns the raw reply body.
     pub(crate) fn call_frame_bytes(&self, target: u64, frame: Frame) -> io::Result<Vec<u8>> {
         let timeout = client_timeout(frame.method);
-        self.exchange(target, frame, timeout)
+        self.exchange(target, frame, timeout, None)
+            .map(|(body, _)| body)
     }
 
     #[cfg(test)]
@@ -556,7 +576,7 @@ impl PeerRpc {
     ) -> io::Result<R> {
         let deadline = tokio::time::Instant::now() + timeout;
         let Frame { method, body } = frame;
-        let body = Arc::new(body);
+        let body = Bytes::from(body);
         let mut retry = is_retryable(method);
         loop {
             let (tx, rx) = oneshot::channel();
@@ -580,14 +600,21 @@ impl PeerRpc {
         }
     }
 
-    fn exchange(&self, target: u64, frame: Frame, timeout: Duration) -> io::Result<Vec<u8>> {
+    fn exchange(
+        &self,
+        target: u64,
+        frame: Frame,
+        timeout: Duration,
+        memory: Option<&Arc<QueryMemory>>,
+    ) -> io::Result<Received> {
         let deadline = Instant::now() + timeout;
         let Frame { method, body } = frame;
-        let body = Arc::new(body);
+        let body = Bytes::from(body);
         let mut retry = is_retryable(method);
         loop {
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            let mut started = self.start(target, method, &body, Waiter::Sync(tx))?;
+            let mut started =
+                self.start(target, method, &body, Waiter::Sync(tx, memory.cloned()))?;
             let result = match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                 Ok(result) => result,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Err(timed_out()),
@@ -610,12 +637,12 @@ impl PeerRpc {
         &self,
         target: u64,
         method: u8,
-        body: &Arc<Vec<u8>>,
+        body: &Bytes,
         mut waiter: Waiter,
     ) -> io::Result<Started> {
         for _ in 0..2 {
             let link = self.link(target, lane(method))?;
-            match link.open(method, Arc::clone(body), waiter) {
+            match link.open(method, body.clone(), waiter) {
                 Ok(stream) => {
                     return Ok(Started {
                         link,
@@ -679,7 +706,7 @@ impl PeerRpc {
         handle: F,
     ) where
         F: Fn(u64, u8, PeerBody) -> Fut + Clone + Send + Sync + 'static,
-        Fut: Future<Output = Result<Vec<u8>, String>> + Send + 'static,
+        Fut: Future<Output = Reply> + Send + 'static,
     {
         // Keep Raft, replication, and write progress independent of read admission.
         let limits = Limits {
@@ -689,13 +716,16 @@ impl PeerRpc {
         self.serve_with(listener, handle, limits).await
     }
 
-    async fn serve_with<F, Fut>(self, listener: TcpListener, handle: F, limits: Limits)
+    async fn serve_with<F, Fut, T>(self, listener: TcpListener, handle: F, limits: Limits)
     where
         F: Fn(u64, u8, PeerBody) -> Fut + Clone + Send + Sync + 'static,
-        Fut: Future<Output = Result<Vec<u8>, String>> + Send + 'static,
+        Fut: Future<Output = Result<T, String>> + Send + 'static,
+        T: Into<Bytes> + 'static,
     {
-        let handler: Handler =
-            Arc::new(move |sender, method, body| Box::pin(handle(sender, method, body)));
+        let handler: Handler = Arc::new(move |sender, method, body| {
+            let call = handle(sender, method, body);
+            Box::pin(async move { call.await.map(Into::into) })
+        });
         let server = Arc::new(Server::new(handler, self.directory.clone(), limits));
         let open_sockets = Arc::new(Semaphore::new(MAX_OPEN_SOCKETS));
         let handshakes = Arc::new(Semaphore::new(HANDSHAKES));
@@ -756,19 +786,24 @@ impl Drop for Started {
     }
 }
 
+type Received = (Vec<u8>, Option<QueryReservation>);
+
 enum Waiter {
-    Sync(std::sync::mpsc::SyncSender<io::Result<Vec<u8>>>),
+    Sync(
+        std::sync::mpsc::SyncSender<io::Result<Received>>,
+        Option<Arc<QueryMemory>>,
+    ),
     Async(oneshot::Sender<io::Result<Vec<u8>>>),
 }
 
 impl Waiter {
-    fn finish(self, result: io::Result<Vec<u8>>) {
+    fn finish(self, result: io::Result<Received>) {
         match self {
-            Self::Sync(tx) => {
+            Self::Sync(tx, _) => {
                 let _ = tx.try_send(result);
             }
             Self::Async(tx) => {
-                let _ = tx.send(result);
+                let _ = tx.send(result.map(|(body, _)| body));
             }
         }
     }
@@ -828,7 +863,7 @@ impl Link {
     }
 
     /// Registers a stream and queues its request; hands the waiter back once the link closed.
-    fn open(&self, method: u8, body: Arc<Vec<u8>>, waiter: Waiter) -> Result<u32, Waiter> {
+    fn open(&self, method: u8, body: Bytes, waiter: Waiter) -> Result<u32, Waiter> {
         let stream = {
             let mut state = self.shared.state.lock();
             if !state.alive {
@@ -875,8 +910,14 @@ impl LinkShared {
         self.born.elapsed().saturating_sub(last)
     }
 
-    fn method(&self, stream: u32) -> Option<u8> {
-        self.state.lock().pending.get(&stream).map(|p| p.method)
+    fn reply_target(&self, stream: u32) -> Option<(u8, Option<QueryReservation>)> {
+        self.state.lock().pending.get(&stream).map(|p| {
+            let reservation = match &p.waiter {
+                Waiter::Sync(_, Some(memory)) => Some(memory.reservation()),
+                _ => None,
+            };
+            (p.method, reservation)
+        })
     }
 
     fn take(&self, stream: u32) -> Option<Pending> {
@@ -1115,16 +1156,30 @@ async fn read_replies<R: AsyncRead + Unpin>(
                 }
                 let total = rd.read_u32().await? as usize;
                 let chunk = len - REPLY_PREFIX_LEN;
-                let method = shared.method(stream);
-                if total == 0 || total > method.map_or(MAX_BODY, reply_limit) || chunk > total {
+                let target = shared.reply_target(stream);
+                if total == 0
+                    || total > target.as_ref().map_or(MAX_BODY, |(m, _)| reply_limit(*m))
+                    || chunk > total
+                {
                     return Err(invalid("invalid peer reply length"));
                 }
                 // A reply for a stream its caller gave up on is read and dropped.
-                let mut inbound = match method {
-                    Some(_) => Inbound::Body {
-                        total,
-                        body: Vec::new(),
-                    },
+                let mut inbound = match target {
+                    Some((_, mut reservation)) => {
+                        if reservation.as_mut().is_some_and(|r| r.add(total).is_err()) {
+                            // Refuse only this stream. Drain its frames without buffering them.
+                            if let Some(pending) = shared.take(stream) {
+                                pending.waiter.finish(Err(io::Error::other(QUERY_BUSY)));
+                            }
+                            Inbound::Discard { remaining: total }
+                        } else {
+                            Inbound::Body {
+                                total,
+                                body: Vec::new(),
+                                reservation,
+                            }
+                        }
+                    }
                     None => Inbound::Discard { remaining: total },
                 };
                 if inbound.receive(&mut rd, chunk).await? {
@@ -1158,8 +1213,14 @@ fn complete_reply(
     stream: u32,
     inbound: Inbound,
 ) {
-    if let (Inbound::Body { body, .. }, Some(pending)) = (inbound, shared.take(stream)) {
-        pending.waiter.finish(Ok(body));
+    if let (
+        Inbound::Body {
+            body, reservation, ..
+        },
+        Some(pending),
+    ) = (inbound, shared.take(stream))
+    {
+        pending.waiter.finish(Ok((body, reservation)));
     }
     // A server may answer before it read the whole request, e.g. when it is busy.
     let _ = out.send(Out::Abandon {
@@ -1170,15 +1231,21 @@ fn complete_reply(
 
 /// The body of a stream being received, or the bytes of one that is dropped.
 enum Inbound {
-    Body { total: usize, body: Vec<u8> },
-    Discard { remaining: usize },
+    Body {
+        total: usize,
+        body: Vec<u8>,
+        reservation: Option<QueryReservation>,
+    },
+    Discard {
+        remaining: usize,
+    },
 }
 
 impl Inbound {
     /// Reads `n` more body bytes and reports whether the body is complete.
     async fn receive<R: AsyncRead + Unpin>(&mut self, rd: &mut R, n: usize) -> io::Result<bool> {
         match self {
-            Self::Body { total, body } => {
+            Self::Body { total, body, .. } => {
                 if n > *total - body.len() {
                     return Err(invalid("peer frame exceeds its body length"));
                 }
@@ -1232,7 +1299,7 @@ enum Out {
     Message {
         stream: u32,
         method: Option<u8>,
-        body: Arc<Vec<u8>>,
+        body: Bytes,
         grant: bool,
     },
     /// An empty control frame.
@@ -1247,7 +1314,7 @@ enum Out {
 struct Outgoing {
     stream: u32,
     method: Option<u8>,
-    body: Arc<Vec<u8>>,
+    body: Bytes,
     offset: usize,
     head_sent: bool,
     grant: bool,
@@ -1380,7 +1447,7 @@ async fn write_frames<W: AsyncWrite + Unpin>(
     }
 }
 
-type Reply = Result<Vec<u8>, String>;
+type Reply = Result<Bytes, String>;
 type Handler =
     Arc<dyn Fn(u64, u8, PeerBody) -> Pin<Box<dyn Future<Output = Reply> + Send>> + Send + Sync>;
 
@@ -1431,7 +1498,7 @@ impl Conn {
         let _ = self.out.send(Out::Message {
             stream,
             method: None,
-            body: Arc::new(body),
+            body,
             grant: false,
         });
     }
@@ -1445,8 +1512,10 @@ impl Conn {
     }
 }
 
-fn error_reply(message: String) -> Vec<u8> {
-    reply::<()>(Err(message)).unwrap_or_else(|_| br#"{"Err":"peer error"}"#.to_vec())
+fn error_reply(message: String) -> Bytes {
+    reply::<()>(Err(message))
+        .unwrap_or_else(|_| br#"{"Err":"peer error"}"#.to_vec())
+        .into()
 }
 
 /// A request body being received by the reader of a connection.
@@ -1668,6 +1737,7 @@ impl Server {
             inbound: Inbound::Body {
                 total,
                 body: Vec::new(),
+                reservation: None,
             },
             deliver: Some(deliver),
             granted,
@@ -2023,7 +2093,7 @@ mod tests {
         Out::Message {
             stream,
             method: Some(method),
-            body: Arc::new(vec![7; len]),
+            body: Bytes::from(vec![7; len]),
             grant: needs_grant(method),
         }
     }
@@ -2111,7 +2181,7 @@ mod tests {
     async fn serve_test<F, Fut>(limits: Limits, handle: F) -> (PeerRpc, tokio::task::JoinHandle<()>)
     where
         F: Fn(u64, u8, PeerBody) -> Fut + Clone + Send + Sync + 'static,
-        Fut: Future<Output = Reply> + Send + 'static,
+        Fut: Future<Output = Result<Vec<u8>, String>> + Send + 'static,
     {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (client, server) = pair(listener.local_addr().unwrap());
@@ -2121,8 +2191,36 @@ mod tests {
         )
     }
 
-    fn echo(method: u8, len: usize) -> Reply {
+    fn echo(method: u8, len: usize) -> Result<Vec<u8>, String> {
         reply(Ok((method, len))).map_err(|e| e.to_string())
+    }
+
+    #[tokio::test]
+    async fn read_reply_exhaustion_drains_only_that_stream() {
+        let (client, server) = serve_test(LIMITS, |_, method, body| async move {
+            if method == READ && body.len() > 8 {
+                return Ok(vec![1; CHUNK * 2]);
+            }
+            echo(method, body.len())
+        })
+        .await;
+        tokio::task::spawn_blocking(move || {
+            let pool = QueryMemory::new(128);
+            let err = client
+                .call_query(2, READ, &"large result", &pool)
+                .unwrap_err();
+            assert_eq!(err.to_string(), QUERY_BUSY);
+            assert_eq!(pool.used(), 0);
+            let small = client.call_query(2, READ, &(), &pool).unwrap();
+            assert_eq!(decode_reply::<(u8, usize)>(&small).unwrap().0, READ);
+            assert_eq!(pool.used(), small.len());
+            drop(small);
+            assert_eq!(pool.used(), 0);
+            assert_eq!(client.mux.opened.load(Ordering::Relaxed), 1);
+        })
+        .await
+        .unwrap();
+        server.abort();
     }
 
     #[tokio::test]

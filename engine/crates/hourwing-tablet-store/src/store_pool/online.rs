@@ -98,6 +98,8 @@ pub struct OnlineMaintenanceStep {
 #[derive(Default)]
 pub struct OnlineMaintenance {
     after: Option<TabletId>,
+    identity_cursor: Option<TabletId>,
+    identity_failure: Option<Instant>,
     last_wal_scan: Option<u64>,
     clean_catalogs: BTreeMap<TabletId, CatalogVersion>,
     l0_splits: BTreeMap<TabletId, u8>,
@@ -196,7 +198,7 @@ impl OnlineMaintenance {
         now_unix_ms: i64,
     ) -> Result<OnlineMaintenanceStep> {
         let mut stats = OnlineMaintenanceStep::default();
-        let (mut guard, fs, root, mut config, classifier, mut next_part_id, work) = {
+        let (mut guard, fs, root, mut config, classifier, mut next_part_id, work, pages) = {
             let Some(mut pool) = shared_pool.try_lock_exclusive() else {
                 stats.busy = true;
                 return Ok(stats);
@@ -241,6 +243,14 @@ impl OnlineMaintenance {
             let config = pool.config;
             let classifier = pool.tier_classifier.clone();
             let next_part_id = pool.next_part_id;
+            let pages = if self
+                .identity_failure
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+            {
+                Vec::new()
+            } else {
+                pool.plan_identity_pages(&mut self.identity_cursor)
+            };
             pool.online_maintenance = true;
             drop(pool);
             stats.max_pool_lock_time = locked_at.elapsed();
@@ -249,8 +259,29 @@ impl OnlineMaintenance {
                 completed: false,
                 _marker: std::marker::PhantomData,
             };
-            (guard, fs, root, config, classifier, next_part_id, work)
+            (
+                guard,
+                fs,
+                root,
+                config,
+                classifier,
+                next_part_id,
+                work,
+                pages,
+            )
         };
+        let (ready, errors) = identity::prepare(fs.as_ref(), &root, pages);
+        if errors > 0 {
+            self.identity_failure = Some(Instant::now());
+        }
+        if !ready.is_empty() || errors > 0 {
+            let mut pool = shared_pool.lock_exclusive();
+            let locked_at = Instant::now();
+            pool.install_identity_pages(&ready, errors);
+            drop(pool);
+            stats.max_pool_lock_time = stats.max_pool_lock_time.max(locked_at.elapsed());
+        }
+        drop(ready);
         config.planner_config.max_l0_batch =
             config.planner_config.max_l0_batch.min(L0_INPUTS_PER_TABLET);
         let retention_cutoff_ms = config

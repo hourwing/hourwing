@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Filesystem boundary for storage code. Sync errors poison a session's mutations.
+//! Filesystem boundary for storage code. Durable sync errors poison a session's mutations.
 //! See the README for the explicit, bounded CrashFs persistence model.
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod crash;
 mod fault;
 pub mod latency;
+mod pages;
+pub use pages::{PageFile, PageWriter};
 pub mod protocol;
 mod real;
 
@@ -102,9 +104,17 @@ pub trait File: Send + Sync {
 }
 
 /// One instance (and its clones/handles) is one fail-stop storage session.
-/// After ANY sync error, reject mutations and syncs; reads remain available for diagnostics.
+/// After any durable file or directory sync error, reject mutations and syncs.
+/// Reads remain available for diagnostics.
 /// Recovery requires a fresh session and must reestablish barriers before cleanup.
 pub trait Fs: Send + Sync {
+    /// Only real storage offers rebuildable, unlinked scratch pages. Unsupported
+    /// backends return `Ok(None)`. Keep the original data until sealing succeeds.
+    /// Scratch errors leave the durable session usable. A failed durable session
+    /// rejects new and outstanding writers, while sealed pages remain readable.
+    fn page_writer(&self, _root: &Path) -> io::Result<Option<PageWriter>> {
+        Ok(None)
+    }
     type File: File;
     fn open(&self, path: &Path, flags: Open) -> io::Result<Self::File>;
     /// Regular-file rename, replacing an existing regular file atomically in the live view.

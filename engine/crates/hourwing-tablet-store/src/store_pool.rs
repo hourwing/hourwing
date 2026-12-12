@@ -60,6 +60,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 mod catalog;
+mod identity;
 mod online;
 mod rate_read;
 mod repair;
@@ -928,6 +929,7 @@ pub struct PersistentTabletPool<F: Fs, C: Clock> {
     /// Decoded page indexes of live parts, shared by reads.
     part_pages: Arc<PartPagesCache>,
     label_cache: Option<Arc<LabelCache>>,
+    identity_page_failures: u64,
 }
 
 impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
@@ -981,6 +983,8 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         let mut manifest_bounds: BTreeMap<TabletId, (TabletSeq, TabletSeq)> = BTreeMap::new();
         let mut expected_wal_seq: BTreeMap<TabletId, u64> = BTreeMap::new();
 
+        let identity_threshold = identity::threshold(&config, snapshot.tablets.len());
+        let mut identity_page_failures = 0;
         for entry in snapshot.tablets {
             let tid = entry.fence.tablet_id;
             manifest_bounds.insert(
@@ -1103,6 +1107,14 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     staging_has_mismatched_seq: false,
                 },
             );
+            if let Some(state) = tablets.get_mut(&tid) {
+                state.page_recovered(
+                    fs.as_ref(),
+                    &root,
+                    identity_threshold,
+                    &mut identity_page_failures,
+                );
+            }
         }
 
         // Discover and replay shared WAL segments in ascending segment_seq order.
@@ -1445,6 +1457,12 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             } else {
                 state.allocator = None;
             }
+            state.page_recovered(
+                fs.as_ref(),
+                &root,
+                identity_threshold,
+                &mut identity_page_failures,
+            );
         }
 
         // Stage 3 (`S2-STORE-1`): NEVER reclaim any segment with `max_node_lsn > snapshot.manifest_node_lsn`
@@ -1507,6 +1525,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             catalog_root,
             part_pages: Arc::new(PartPagesCache::new(config.page_cache_bytes)),
             label_cache,
+            identity_page_failures,
         })
     }
 
@@ -4587,6 +4606,11 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             &obsolete_files,
             changed_tablet.as_slice(),
         )?;
+        // Publication drops the previous state and catalog cut. Fold this tablet's
+        // deltas now so an idle replica can page them without a subsequent write.
+        if let Some(state) = self.tablets.get_mut(&tid) {
+            state.flush_fast_indexes();
+        }
         self.total_wal_syncs += 1;
         Ok(milestone)
     }

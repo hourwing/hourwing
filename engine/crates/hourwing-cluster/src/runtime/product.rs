@@ -209,15 +209,20 @@ struct PeerView {
     series: Vec<PeerSeries>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stats: Option<InspectionStats>,
+    // Moves through fanout, ordering and every Arc pin with the view.
+    #[serde(skip)]
+    _retained: Option<QueryReservation>,
 }
 
 impl PeerView {
     fn inspect(
+        memory: &Arc<QueryMemory>,
         scope: ScopeId,
         watermark: ReadWatermark,
         pin: InspectionRead<RealFs>,
         mut budget: Option<&mut StreamReadBudget>,
     ) -> Result<Self, ClusterHttpError> {
+        let mut held = memory.reservation();
         let mut stats = InspectionStats::empty();
         let mut series = Vec::new();
         for (definition, range) in pin
@@ -232,6 +237,8 @@ impl PeerView {
                 stats.min_time = stats.min_time.min(range.min_ts);
                 stats.max_time = stats.max_time.max(range.max_ts);
             }
+            reserve_one(&mut series, &mut held)?;
+            held.add(label_bytes(&definition.canonical_labels))?;
             series.push(PeerSeries {
                 definition,
                 rows: Vec::new(),
@@ -242,11 +249,13 @@ impl PeerView {
             watermark,
             series,
             stats: Some(stats),
+            _retained: Some(held),
         })
     }
 }
 
 pub(super) fn pin_local_view(
+    memory: &Arc<QueryMemory>,
     pool: &PersistentTabletPool<RealFs, SystemMonoClock>,
     planned: &PlannedTabletRead,
     scope_id: ScopeId,
@@ -262,9 +271,10 @@ pub(super) fn pin_local_view(
         let pin = pool
             .open_inspection_read(planned.tablet_id, scope_id, watermark, window)
             .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
-        let view = PeerView::inspect(scope_id, watermark, pin, None)?;
+        let view = PeerView::inspect(memory, scope_id, watermark, pin, None)?;
         PinnedTabletView {
             planned: planned.clone(),
+            pinned_rows: false,
             scope_id,
             stats: view.stats,
             view: Arc::new(view),
@@ -275,6 +285,7 @@ pub(super) fn pin_local_view(
             .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
         PinnedTabletView {
             planned: planned.clone(),
+            pinned_rows: false,
             scope_id,
             stats: None,
             view: Arc::new(view),
@@ -662,7 +673,13 @@ impl ClusterRuntime {
             product.maintenance_backlog.active_series()
         );
         if let Ok((_, node)) = self.product_node() {
-            let (directories, pages, cache) = {
+            let (
+                directories,
+                pages,
+                cache,
+                (directory_paged, allocator_paged, page_failures),
+                (heap_buffers, overlay, dirty),
+            ) = {
                 let pool = node.pool.read();
                 // A busy maintenance worker can miss every try_read. Sample staging under
                 // the read guard already held for the index, even during sustained ingest.
@@ -673,8 +690,37 @@ impl ClusterRuntime {
                     pool.series_directories(),
                     pool.part_pages_stats(),
                     pool.label_cache_stats(),
+                    pool.identity_page_stats(),
+                    pool.identity_buffer_stats(),
                 )
             };
+            for (name, kind, value) in [
+                (
+                    "hourwing_identity_directory_paged_series",
+                    "gauge",
+                    directory_paged,
+                ),
+                (
+                    "hourwing_identity_allocator_paged_series",
+                    "gauge",
+                    allocator_paged,
+                ),
+                ("hourwing_identity_heap_buffer_bytes", "gauge", heap_buffers),
+                ("hourwing_identity_overlay_series", "gauge", overlay),
+                ("hourwing_identity_dirty_definitions", "gauge", dirty),
+                (
+                    "hourwing_identity_mapped_bytes",
+                    "gauge",
+                    hourwing_faultfs::PageFile::mapped_bytes(),
+                ),
+                (
+                    "hourwing_identity_page_failures_total",
+                    "counter",
+                    page_failures,
+                ),
+            ] {
+                let _ = writeln!(out, "# TYPE {name} {kind}\n{name} {value}");
+            }
             if let Some(cache) = cache {
                 for (name, kind, value) in [
                     ("budget_bytes", "gauge", cache.budget as u64),
@@ -1154,19 +1200,31 @@ impl ClusterRuntime {
         }
 
         let call_peer_read = |rpc: &PeerRpc,
+                              memory: &Arc<QueryMemory>,
                               target: NodeId,
                               request: &ReadRequest|
          -> Result<ReadReply, ClusterHttpError> {
             let raw = rpc
-                .call_reply_bytes(target.0, peer_rpc::READ, request)
-                .map_err(|e| ClusterHttpError::unavailable(format!("committed read RPC: {e}")))?;
+                .call_query(target.0, peer_rpc::READ, request, memory)
+                .map_err(|e| query_rpc_error("committed read RPC", e))?;
             if wire::is_binary_read_reply(&raw) {
-                wire::decode_read_reply(&raw).map_err(|e| {
-                    ClusterHttpError::unavailable(format!("committed read RPC decode: {e}"))
-                })
+                wire::decode_read_reply(&raw, memory)
+                    .map_err(|e| query_rpc_error("committed read RPC decode", e))
             } else {
-                peer_rpc::decode_reply(&raw)
-                    .map_err(|e| ClusterHttpError::unavailable(format!("committed read RPC: {e}")))
+                let mut reply: ReadReply = peer_rpc::decode_reply(&raw)
+                    .map_err(|e| query_rpc_error("committed read RPC", e))?;
+                for view in &mut reply.views {
+                    let mut held = memory.reservation();
+                    held.add(vec_bytes(&view.series))?;
+                    for series in &view.series {
+                        held.add(
+                            label_bytes(&series.definition.canonical_labels)
+                                + row_bytes(&series.rows),
+                        )?;
+                    }
+                    view._retained = Some(held);
+                }
+                Ok(reply)
             }
         };
 
@@ -1184,7 +1242,7 @@ impl ClusterRuntime {
                 let reply: ReadReply = if target.0 == product.rpc.id {
                     self.receive_read(request)?
                 } else {
-                    call_peer_read(&product.rpc, target, &request)?
+                    call_peer_read(&product.rpc, &self.query_memory, target, &request)?
                 };
                 out.push((idx, planned, sent, reply));
             }
@@ -1210,11 +1268,12 @@ impl ClusterRuntime {
             let remote_tasks: Vec<_> = remote_iter
                 .map(|(target, items)| {
                     let rpc = product.rpc.clone();
+                    let memory = self.query_memory.clone();
                     move || -> Result<Vec<(usize, PlannedTabletRead, Instant, ReadReply)>, ClusterHttpError> {
                         let mut out = Vec::with_capacity(items.len());
                         for (idx, planned, request) in items {
                             let sent = Instant::now();
-                            let reply = call_peer_read(&rpc, target, &request)?;
+                            let reply = call_peer_read(&rpc, &memory, target, &request)?;
                             out.push((idx, planned, sent, reply));
                         }
                         Ok(out)
@@ -1260,6 +1319,7 @@ impl ClusterRuntime {
                 }
                 views.push(PinnedTabletView {
                     planned: planned.clone(),
+                    pinned_rows: true,
                     scope_id: view.scope,
                     stats: view.stats,
                     view: Arc::new(view),
@@ -1386,10 +1446,12 @@ impl ClusterRuntime {
         let mut views = Vec::new();
         let mut has_label_aliases = false;
         for disk in disk_views {
+            let mut held = self.query_memory.reservation();
             let mut series = Vec::new();
             let scope = match disk {
                 PrimaryDiskRead::Inspection(scope, pin) => {
                     views.push(PeerView::inspect(
+                        &self.query_memory,
                         scope,
                         ticket.watermark,
                         pin,
@@ -1405,6 +1467,8 @@ impl ClusterRuntime {
                             .query_series_samples(definition.series_id, request.range)
                             .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
                         budget.charge_samples(&rows)?;
+                        reserve_one(&mut series, &mut held)?;
+                        held.add(label_bytes(&definition.canonical_labels) + row_bytes(&rows))?;
                         series.push(PeerSeries { definition, rows });
                     }
                     disk.scope_id()
@@ -1423,6 +1487,8 @@ impl ClusterRuntime {
                         |definition, rows| {
                             budget.charge_series_and_labels(&definition.canonical_labels)?;
                             budget.charge_samples(&rows)?;
+                            reserve_one(&mut series, &mut held)?;
+                            held.add(label_bytes(&definition.canonical_labels) + row_bytes(&rows))?;
                             series.push(PeerSeries {
                                 definition: definition.clone(),
                                 rows,
@@ -1439,6 +1505,7 @@ impl ClusterRuntime {
                 watermark: ticket.watermark,
                 series,
                 stats: None,
+                _retained: Some(held),
             });
         }
         let lease = self.ticket_lease(request.group, ticket, self.product()?);
@@ -1566,12 +1633,23 @@ impl ClusterRuntime {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn receive_product_rpc(
         &self,
         from: u64,
         method: u8,
         body: &[u8],
     ) -> Result<Vec<u8>, String> {
+        self.product_rpc_response(from, method, body)
+            .map(|bytes| bytes.to_vec())
+    }
+
+    pub(crate) fn product_rpc_response(
+        &self,
+        from: u64,
+        method: u8,
+        body: &[u8],
+    ) -> Result<bytes::Bytes, String> {
         use crate::control_plane::socket::parse;
         let bytes = match method {
             peer_rpc::REPLICATE => {
@@ -1588,11 +1666,15 @@ impl ClusterRuntime {
             peer_rpc::READ => {
                 let req: ReadRequest = parse(body)?;
                 let want_binary = req.binary_reply;
-                match self.receive_read(req) {
-                    Ok(reply) if want_binary => wire::encode_read_reply(&reply),
-                    Ok(reply) => peer_rpc::reply(Ok(reply)),
-                    Err(e) => peer_rpc::reply::<ReadReply>(Err(e.message)),
+                let reply = self.receive_read(req).map_err(|e| e.message)?;
+                let mut held = self.query_memory.reservation();
+                let raw = if want_binary {
+                    wire::encode_read_reply(&reply, &mut held)
+                } else {
+                    peer_rpc::reply(Ok(&reply))
                 }
+                .map_err(|e| e.to_string())?;
+                return held.bind(raw).map_err(|_| QUERY_BUSY.to_owned());
             }
             peer_rpc::METADATA_READ => {
                 let (scope, metric): (ScopeId, Option<String>) = parse(body)?;
@@ -1602,7 +1684,11 @@ impl ClusterRuntime {
                 let (scope, updates) = parse(body)?;
                 peer_rpc::reply(self.apply_local_metadata(scope, &updates))
             }
-            peer_rpc::READ_PARTIAL_RATE => self.reply_rate_partial(parse(body)?),
+            peer_rpc::READ_PARTIAL_RATE => {
+                return self
+                    .reply_rate_partial(parse(body)?)
+                    .map_err(|e| e.to_string())
+            }
             peer_rpc::VERIFY => {
                 peer_rpc::reply(self.receive_verify(&parse(body)?).map_err(|e| e.message))
             }
@@ -1612,7 +1698,7 @@ impl ClusterRuntime {
             }
             _ => return Err("unknown data-plane RPC".into()),
         };
-        bytes.map_err(|e| e.to_string())
+        bytes.map(bytes::Bytes::from).map_err(|e| e.to_string())
     }
 
     pub(crate) async fn receive_primary_rpc(

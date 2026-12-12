@@ -12,6 +12,10 @@ use std::collections::BTreeMap;
 use std::hash::BuildHasher;
 use std::sync::{Arc, LazyLock};
 
+mod pages;
+use pages::{BucketPages, Column, Slab};
+pub use pages::{IdentityPagePlan, PreparedIdentityPages};
+
 /// One canonical `(name, value)` UTF-8 label pair (`name` non-empty, `value` non-empty).
 #[derive(
     Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
@@ -390,7 +394,7 @@ struct CompactLabelArena {
     value_str: String,
     value_offsets: Vec<u32>,
     value_map: hashbrown::HashTable<u32>,
-    slabs: Vec<Vec<u8>>,
+    slabs: Vec<Slab>,
     scratch: Vec<u8>,
 }
 
@@ -490,7 +494,7 @@ impl CompactLabelArena {
             return None;
         }
         let last_idx = self.slabs.len().saturating_sub(1);
-        if let Some(last) = self.slabs.last_mut() {
+        if let Some(Slab::Heap(last)) = self.slabs.last_mut() {
             let offset = last.len();
             if offset.saturating_add(len) <= Self::SLAB_BYTES
                 && offset <= ARENA_MAX_OFFSET as usize
@@ -511,7 +515,7 @@ impl CompactLabelArena {
         }
         let mut slab = Vec::with_capacity(len.max(Self::SLAB_BYTES));
         slab.extend_from_slice(&self.scratch);
-        self.slabs.push(slab);
+        self.slabs.push(Slab::Heap(slab));
         self.scratch.clear();
         if self.scratch.capacity() > 4096 {
             self.scratch = Vec::new();
@@ -698,56 +702,6 @@ impl CompactLabelArena {
         out
     }
 
-    fn fingerprint_record(&self, scope_id: ScopeId, slab_idx: u32, offset: u32, len: u32) -> u64 {
-        let rec = self.record(slab_idx, offset, len);
-        let mut pos = 0usize;
-        let Some(count) = fast_uvarint(rec, &mut pos) else {
-            return 0;
-        };
-        let mut stack = [0u8; 1024];
-        let mut spos = 0usize;
-        let mut heap: Option<Vec<u8>> = None;
-        for _ in 0..count {
-            let Some(nb) = Self::next_bytes(&self.name_str, &self.name_offsets, rec, &mut pos)
-            else {
-                return 0;
-            };
-            let Some(vb) = Self::next_bytes(&self.value_str, &self.value_offsets, rec, &mut pos)
-            else {
-                return 0;
-            };
-            let need = nb.len() + vb.len() + 2;
-            if let Some(buf) = heap.as_mut() {
-                buf.extend_from_slice(nb);
-                buf.push(0xff);
-                buf.extend_from_slice(vb);
-                buf.push(0xff);
-            } else if spos + need <= stack.len() {
-                stack[spos..spos + nb.len()].copy_from_slice(nb);
-                spos += nb.len();
-                stack[spos] = 0xff;
-                spos += 1;
-                stack[spos..spos + vb.len()].copy_from_slice(vb);
-                spos += vb.len();
-                stack[spos] = 0xff;
-                spos += 1;
-            } else {
-                let mut buf = Vec::with_capacity(spos + need + 128);
-                buf.extend_from_slice(&stack[..spos]);
-                buf.extend_from_slice(nb);
-                buf.push(0xff);
-                buf.extend_from_slice(vb);
-                buf.push(0xff);
-                heap = Some(buf);
-            }
-        }
-        match heap.as_deref() {
-            Some(buf) => fingerprint_packed_labels(scope_id, buf),
-            None => fingerprint_packed_labels(scope_id, &stack[..spos]),
-        }
-    }
-
-    #[cfg(test)]
     fn heap_bytes_estimate(&self) -> usize {
         self.name_str.capacity()
             + self.name_offsets.capacity() * std::mem::size_of::<u32>()
@@ -921,8 +875,8 @@ const MAX_DENSE_GAP: usize = 4096;
 #[derive(Clone, Debug)]
 struct DenseSlotTable {
     slot_start: u16,
-    by_slot: Vec<Vec<CompactSeriesSlot>>,
-    overflow: BTreeMap<SeriesId, CompactSeriesSlot>,
+    by_slot: Vec<Column>,
+    overflow: pages::SparseRows,
     len: usize,
 }
 
@@ -930,8 +884,8 @@ impl DenseSlotTable {
     fn new(slot_range: SlotRange) -> Self {
         Self {
             slot_start: slot_range.start,
-            by_slot: vec![Vec::new(); usize::from(slot_range.len())],
-            overflow: BTreeMap::new(),
+            by_slot: vec![Column::default(); usize::from(slot_range.len())],
+            overflow: pages::SparseRows::default(),
             len: 0,
         }
     }
@@ -944,7 +898,7 @@ impl DenseSlotTable {
             .checked_sub(1)
             .and_then(|v| usize::try_from(v).ok());
         if let (Some(slot_vec), Some(local_idx)) = (self.by_slot.get(slot_idx), local_idx) {
-            if let Some(&entry) = slot_vec.get(local_idx) {
+            if let Some(entry) = slot_vec.get(local_idx) {
                 if entry.is_present() {
                     return Some(entry);
                 }
@@ -953,7 +907,7 @@ impl DenseSlotTable {
         if self.overflow.is_empty() {
             None
         } else {
-            self.overflow.get(&series_id).copied()
+            self.overflow.get(&series_id)
         }
     }
 
@@ -965,10 +919,11 @@ impl DenseSlotTable {
             .checked_sub(1)
             .and_then(|v| usize::try_from(v).ok());
         if let (Some(slot_vec), Some(local_idx)) = (self.by_slot.get_mut(slot_idx), local_idx) {
-            if let Some(entry) = slot_vec.get_mut(local_idx) {
-                if entry.is_present() {
-                    return Some(entry);
-                }
+            if slot_vec
+                .get(local_idx)
+                .is_some_and(CompactSeriesSlot::is_present)
+            {
+                return Some(slot_vec.existing_mut(local_idx));
             }
         }
         if self.overflow.is_empty() {
@@ -990,13 +945,12 @@ impl DenseSlotTable {
             .and_then(|v| usize::try_from(v).ok());
         if let (Some(slot_vec), Some(local_idx)) = (self.by_slot.get_mut(slot_idx), local_idx) {
             if local_idx < slot_vec.len() {
-                slot_vec[local_idx] = entry;
+                *slot_vec.existing_mut(local_idx) = entry;
                 self.len += 1;
                 return;
             }
             if local_idx <= slot_vec.len().saturating_add(MAX_DENSE_GAP) {
-                slot_vec.resize(local_idx + 1, CompactSeriesSlot::EMPTY);
-                slot_vec[local_idx] = entry;
+                slot_vec.extend_to(local_idx, entry);
                 self.len += 1;
                 return;
             }
@@ -1070,7 +1024,7 @@ impl CompactSeriesStore {
 
 struct DenseSlotsIter<'a> {
     slot_start: u16,
-    by_slot: &'a [Vec<CompactSeriesSlot>],
+    by_slot: &'a [Column],
     slot_idx: usize,
     local_idx: usize,
 }
@@ -1091,7 +1045,7 @@ impl Iterator for DenseSlotsIter<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         while let Some(slot_vec) = self.by_slot.get(self.slot_idx) {
-            while let Some(&entry) = slot_vec.get(self.local_idx) {
+            while let Some(entry) = slot_vec.get(self.local_idx) {
                 let local = (self.local_idx as u64) + 1;
                 self.local_idx += 1;
                 if entry.is_present() {
@@ -1111,8 +1065,7 @@ impl Iterator for DenseSlotsIter<'_> {
 struct SortedCompactDefsIter<'a> {
     arena: &'a CompactLabelArena,
     dense: std::iter::Peekable<DenseSlotsIter<'a>>,
-    overflow:
-        std::iter::Peekable<std::collections::btree_map::Iter<'a, SeriesId, CompactSeriesSlot>>,
+    overflow: std::iter::Peekable<pages::SparseIter<'a>>,
     delta: std::iter::Peekable<std::collections::btree_map::Iter<'a, SeriesId, Arc<SeriesDef>>>,
 }
 
@@ -1136,7 +1089,7 @@ impl Iterator for SortedCompactDefsIter<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let d_id = self.dense.peek().map(|&(id, _)| id);
-        let o_id = self.overflow.peek().map(|(&id, _)| id);
+        let o_id = self.overflow.peek().map(|(id, _)| *id);
         let dl_id = self.delta.peek().map(|(&id, _)| id);
         let min_id = [d_id, o_id, dl_id].into_iter().flatten().min()?;
         if dl_id == Some(min_id) {
@@ -1162,7 +1115,7 @@ impl Iterator for SortedCompactDefsIter<'_> {
                 first_origin: slot.first_origin(),
             });
         }
-        let (&id, &slot) = self.overflow.next()?;
+        let (id, slot) = self.overflow.next()?;
         Some(SeriesDef {
             scope_id: slot.scope_id,
             series_id: id,
@@ -1178,7 +1131,7 @@ impl Iterator for SortedCompactDefsIter<'_> {
 /// for O(1) single-`memcmp` warm lookups in [`PrimarySeriesAllocator`].
 #[derive(Clone, Debug, Default)]
 struct PackedArena {
-    slabs: Vec<Vec<u8>>,
+    slabs: Vec<Slab>,
 }
 
 impl PackedArena {
@@ -1190,7 +1143,7 @@ impl PackedArena {
             return None;
         }
         let last_idx = self.slabs.len().saturating_sub(1);
-        if let Some(last) = self.slabs.last_mut() {
+        if let Some(Slab::Heap(last)) = self.slabs.last_mut() {
             let offset = last.len();
             if offset.saturating_add(len) <= Self::SLAB_BYTES
                 && offset <= ARENA_MAX_OFFSET as usize
@@ -1206,7 +1159,7 @@ impl PackedArena {
         }
         let mut slab = Vec::with_capacity(len.max(Self::SLAB_BYTES));
         slab.extend_from_slice(packed);
-        self.slabs.push(slab);
+        self.slabs.push(Slab::Heap(slab));
         Some((slab_idx as u32, 0, len as u32))
     }
 
@@ -1245,7 +1198,6 @@ impl PackedArena {
         decode_packed_canonical_labels(self.slice(slab_idx, offset, len)).unwrap_or_default()
     }
 
-    #[cfg(test)]
     fn heap_bytes_estimate(&self) -> usize {
         self.slabs.iter().map(|s| s.capacity()).sum()
     }
@@ -1255,8 +1207,7 @@ impl PackedArena {
 struct SortedPackedDefsIter<'a> {
     arena: &'a PackedArena,
     dense: std::iter::Peekable<DenseSlotsIter<'a>>,
-    overflow:
-        std::iter::Peekable<std::collections::btree_map::Iter<'a, SeriesId, CompactSeriesSlot>>,
+    overflow: std::iter::Peekable<pages::SparseIter<'a>>,
     delta: std::iter::Peekable<std::collections::btree_map::Iter<'a, SeriesId, Arc<SeriesDef>>>,
 }
 
@@ -1280,7 +1231,7 @@ impl Iterator for SortedPackedDefsIter<'_> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let d_id = self.dense.peek().map(|&(id, _)| id);
-        let o_id = self.overflow.peek().map(|(&id, _)| id);
+        let o_id = self.overflow.peek().map(|(id, _)| *id);
         let dl_id = self.delta.peek().map(|(&id, _)| id);
         let min_id = [d_id, o_id, dl_id].into_iter().flatten().min()?;
         if dl_id == Some(min_id) {
@@ -1306,7 +1257,7 @@ impl Iterator for SortedPackedDefsIter<'_> {
                 first_origin: slot.first_origin(),
             });
         }
-        let (&id, &slot) = self.overflow.next()?;
+        let (id, slot) = self.overflow.next()?;
         Some(SeriesDef {
             scope_id: slot.scope_id,
             series_id: id,
@@ -1323,6 +1274,7 @@ impl Iterator for SortedPackedDefsIter<'_> {
 #[derive(Clone, Debug)]
 struct FlatAllocatorStore {
     identity_table: hashbrown::HashTable<FlatIdentityEntry>,
+    cold: Option<BucketPages>,
     by_id: DenseSlotTable,
     arena: PackedArena,
 }
@@ -1331,6 +1283,7 @@ impl FlatAllocatorStore {
     fn new(slot_range: SlotRange) -> Self {
         Self {
             identity_table: hashbrown::HashTable::new(),
+            cold: None,
             by_id: DenseSlotTable::new(slot_range),
             arena: PackedArena::default(),
         }
@@ -1345,6 +1298,8 @@ impl FlatAllocatorStore {
                     && e.scope_id == scope_id
                     && arena.slice(e.slab_idx(), e.offset(), e.len()) == packed
             })
+            .copied()
+            .or_else(|| self.cold_identity(fingerprint, scope_id, packed))
             .map(|e| IdentityHit {
                 series_id: e.series_id,
                 first_origin: e.first_origin(),
@@ -1379,6 +1334,14 @@ impl FlatAllocatorStore {
         durable: bool,
         update_by_id: bool,
     ) -> bool {
+        // A rare correction or a higher alias shadows a sealed row. Preserve
+        // its original coordinates and first-origin rules in the writable table.
+        if self.cold.is_some() && !self.hot_contains(fingerprint, scope_id, packed) {
+            if let Some(previous) = self.cold_identity(fingerprint, scope_id, packed) {
+                self.identity_table
+                    .insert_unique(fingerprint, previous, |e| e.fingerprint);
+            }
+        }
         let arena = &self.arena;
         if let Some(existing) = self.identity_table.find_mut(fingerprint, |e| {
             e.fingerprint == fingerprint
@@ -1490,12 +1453,13 @@ struct DeltaIdentityEntry {
 type DeltaIdentityMap = BTreeMap<u64, Vec<DeltaIdentityEntry>>;
 type DeltaDefinitionsMap = BTreeMap<SeriesId, Arc<SeriesDef>>;
 
-/// Compact 8-byte/entry hash index tracking registered `(scope, canonical_labels)` identities
+/// Compact fingerprint and ID index tracking registered `(scope, canonical_labels)` identities
 /// to detect M2 label aliases (`ReplicaSeriesDirectory::has_label_aliases`) without the memory
 /// overhead of a full `OrdMap<u64, IdentityBucket>`.
 #[derive(Clone, Debug, Default)]
 struct FlatAliasIndex {
-    table: hashbrown::HashTable<SeriesId>,
+    table: hashbrown::HashTable<(u64, SeriesId)>,
+    cold: Option<BucketPages>,
 }
 
 impl FlatAliasIndex {
@@ -1507,45 +1471,31 @@ impl FlatAliasIndex {
         scope_id: ScopeId,
         labels: &[CanonicalLabel],
     ) -> bool {
-        self.table
-            .find(fingerprint, |&existing_id| {
-                if let Some(d) = delta.get(&existing_id) {
-                    return d.scope_id == scope_id && d.canonical_labels.as_slice() == labels;
-                }
-                store.get_slot(existing_id).is_some_and(|slot| {
-                    slot.scope_id == scope_id
-                        && store
-                            .arena
-                            .eq_labels(slot.slab_idx(), slot.offset(), slot.len(), labels)
-                })
+        let matches = |&existing_id: &SeriesId| {
+            if let Some(d) = delta.get(&existing_id) {
+                return d.scope_id == scope_id && d.canonical_labels.as_slice() == labels;
+            }
+            store.get_slot(existing_id).is_some_and(|slot| {
+                slot.scope_id == scope_id
+                    && store
+                        .arena
+                        .eq_labels(slot.slab_idx(), slot.offset(), slot.len(), labels)
             })
+        };
+        self.table
+            .find(fingerprint, |(fp, id)| *fp == fingerprint && matches(id))
             .is_some()
+            || self
+                .cold
+                .as_ref()
+                .is_some_and(|index| index.alias_matches(fingerprint, matches))
     }
 
-    fn insert(
-        &mut self,
-        store: &CompactSeriesStore,
-        delta: &DeltaDefinitionsMap,
-        fingerprint: u64,
-        series_id: SeriesId,
-    ) {
+    fn insert(&mut self, fingerprint: u64, series_id: SeriesId) {
+        // The definition can be in an overlay while a read view pins its
+        // store. Store its fingerprint independently of the base generation.
         self.table
-            .insert_unique(fingerprint, series_id, |&existing_id| {
-                if let Some(d) = delta.get(&existing_id) {
-                    return fingerprint_canonical_labels(d.scope_id, &d.canonical_labels);
-                }
-                store
-                    .get_slot(existing_id)
-                    .map(|slot| {
-                        store.arena.fingerprint_record(
-                            slot.scope_id,
-                            slot.slab_idx(),
-                            slot.offset(),
-                            slot.len(),
-                        )
-                    })
-                    .unwrap_or(0)
-            });
+            .insert_unique(fingerprint, (fingerprint, series_id), |row| row.0);
     }
 }
 
@@ -2348,7 +2298,7 @@ impl ReplicaSeriesDirectory {
                 if !self.has_aliases {
                     for (fp, bucket) in delta {
                         for &sid in bucket.ids() {
-                            table.insert(&self.store, &self.delta, fp, sid);
+                            table.insert(fp, sid);
                         }
                     }
                 }
@@ -2408,13 +2358,13 @@ impl ReplicaSeriesDirectory {
                 let delta = std::mem::take(&mut self.delta_identities);
                 for (fp, bucket) in delta {
                     for &sid in bucket.ids() {
-                        table.insert(&self.store, &self.delta, fp, sid);
+                        table.insert(fp, sid);
                     }
                 }
             }
         }
         if let Some(table) = Arc::get_mut(&mut self.fast_identities) {
-            table.insert(&self.store, &self.delta, fingerprint, def.series_id);
+            table.insert(fingerprint, def.series_id);
         } else {
             match self.delta_identities.get_mut(&fingerprint) {
                 None => {
@@ -2569,7 +2519,7 @@ impl ReplicaSeriesDirectory {
         let mut out = Vec::new();
         loop {
             let d_id = dense.peek().map(|&(id, _)| id);
-            let o_id = overflow.peek().map(|(&id, _)| id);
+            let o_id = overflow.peek().map(|(id, _)| *id);
             let dl_id = delta.peek().map(|(&id, _)| id);
             let Some(min_id) = [d_id, o_id, dl_id].into_iter().flatten().min() else {
                 break;
@@ -2595,7 +2545,7 @@ impl ReplicaSeriesDirectory {
                     out.push(self.store.decode_def(id, slot));
                 }
             } else {
-                let Some((&id, &slot)) = overflow.next() else {
+                let Some((id, slot)) = overflow.next() else {
                     break;
                 };
                 if slot.scope_id == scope_id && slot.first_origin().is_visible_at(watermark) {
@@ -2617,13 +2567,7 @@ impl ReplicaSeriesDirectory {
             .values()
             .any(|def| def.first_origin.tablet_seq > cut.0)
             || DenseSlotsIter::new(&self.store.slots)
-                .chain(
-                    self.store
-                        .slots
-                        .overflow
-                        .iter()
-                        .map(|(&id, &slot)| (id, slot)),
-                )
+                .chain(self.store.slots.overflow.iter())
                 .any(|(id, slot)| {
                     slot.first_origin().tablet_seq > cut.0 && !self.delta.contains_key(&id)
                 })
@@ -2672,7 +2616,7 @@ impl ReplicaSeriesDirectory {
         let mut ids = Vec::new();
         let slots = &self.store.slots;
         let dense = DenseSlotsIter::new(slots);
-        let sparse = slots.overflow.iter().map(|(&id, &slot)| (id, slot));
+        let sparse = slots.overflow.iter();
         for (id, slot) in dense.chain(sparse) {
             if slot.scope_id == scope
                 && self
@@ -2781,6 +2725,203 @@ mod tests {
             name,
             values: crate::ValueSelector::Exact(value),
         }
+    }
+
+    fn write_pages(plan: IdentityPagePlan) -> PreparedIdentityPages {
+        use hourwing_faultfs::{Fs, RealFs};
+        let writer = RealFs::default()
+            .page_writer(&std::env::temp_dir())
+            .unwrap()
+            .unwrap();
+        plan.prepare(writer).unwrap()
+    }
+
+    #[test]
+    fn identity_pages_round_trip_deltas_sparse_rows_and_pinned_generations() {
+        let slots = SlotRange::new(1, 8).unwrap();
+        let mut directory = Arc::new(ReplicaSeriesDirectory::new(TabletId(1), slots));
+        let mut allocator = Arc::new(
+            PrimarySeriesAllocator::from_max_local_ids(TabletId(1), slots, &BTreeMap::new())
+                .unwrap(),
+        );
+        let mut expected = Vec::new();
+        for id in 1..=5000 {
+            let row = cold_definition(id, u32::MAX, &format!("host-{id:06}-{}", "x".repeat(64)));
+            Arc::make_mut(&mut directory)
+                .apply_series_def(row.clone())
+                .unwrap();
+            Arc::make_mut(&mut allocator)
+                .restore_existing_ref(&row)
+                .unwrap();
+            expected.push(row);
+        }
+        let before = directory.definitions_snapshot();
+        let index = write_pages(directory.page_plan(1000).unwrap());
+        let lookup = write_pages(allocator.page_plan(1000).unwrap());
+        let pin = directory.clone();
+        assert!(!index.install(&mut directory, Some(&mut allocator)));
+        drop(pin);
+        let extra = cold_definition(5002, 8, "received-while-building");
+        Arc::make_mut(&mut directory)
+            .apply_series_def(extra.clone())
+            .unwrap();
+        Arc::make_mut(&mut allocator)
+            .restore_existing_ref(&extra)
+            .unwrap();
+        assert!(index.install(&mut directory, Some(&mut allocator)));
+        assert!(lookup.install(&mut directory, Some(&mut allocator)));
+        drop((lookup, index));
+        assert_eq!(directory.paged_identities(), 5000);
+        assert_eq!(allocator.paged_identities(), 5000);
+        assert_eq!(before.all_defs().collect::<Vec<_>>(), expected);
+        expected.push(extra);
+        let pinned = directory.definitions_snapshot();
+        for id in 5003..=7200 {
+            let row = cold_definition(id, 2, &format!("suffix-{id}"));
+            Arc::make_mut(&mut directory)
+                .apply_series_def(row.clone())
+                .unwrap();
+            Arc::make_mut(&mut allocator)
+                .restore_existing_ref(&row)
+                .unwrap();
+            expected.push(row);
+        }
+        assert_eq!(pinned.all_defs().count(), 5001);
+        drop(pinned);
+        let sparse = cold_definition(500_000, 2, "sparse");
+        let mut correction = expected[0].clone();
+        correction.first_origin = OriginSeq::ZERO;
+        expected[0] = correction.clone();
+        for row in [&sparse, &correction] {
+            Arc::make_mut(&mut directory)
+                .apply_series_def(row.clone())
+                .unwrap();
+            Arc::make_mut(&mut allocator)
+                .restore_existing_ref(row)
+                .unwrap();
+        }
+        expected.push(sparse);
+        Arc::make_mut(&mut directory).flush_fast_index_if_unique();
+        Arc::make_mut(&mut allocator).flush_fast_index_if_unique();
+        for plan in [
+            directory.page_plan(1).unwrap(),
+            allocator.page_plan(1).unwrap(),
+        ] {
+            assert!(write_pages(plan).install(&mut directory, Some(&mut allocator)));
+        }
+        assert_eq!(directory.all_defs().collect::<Vec<_>>(), expected);
+        for row in &expected {
+            assert_eq!(directory.get(row.series_id).as_ref(), Some(row));
+            assert_eq!(
+                allocator
+                    .find_existing(row.scope_id, row.series_id.slot(), &row.canonical_labels)
+                    .unwrap()
+                    .as_ref(),
+                Some(row)
+            );
+        }
+        assert!(Arc::make_mut(&mut directory)
+            .apply_series_def(cold_definition(1, 1, "conflict"))
+            .is_err());
+        let alias = SeriesDef {
+            series_id: SeriesId::encode(SlotId(3), 5001).unwrap(),
+            ..expected[4].clone()
+        };
+        Arc::make_mut(&mut directory)
+            .apply_series_def(alias.clone())
+            .unwrap();
+        assert!(directory.has_label_aliases());
+        Arc::make_mut(&mut allocator)
+            .restore_existing_ref(&alias)
+            .unwrap();
+        assert_eq!(
+            allocator
+                .find_existing(alias.scope_id, SlotId(3), &alias.canonical_labels)
+                .unwrap(),
+            Some(alias)
+        );
+    }
+
+    #[test]
+    fn alias_index_can_page_while_the_definition_is_still_in_an_overlay() {
+        let mut directory = Arc::new(ReplicaSeriesDirectory::new(TabletId(3), SlotRange::ALL));
+        let first = cold_definition(1, 3, "first");
+        let pending = cold_definition(2, 3, "pending");
+        Arc::make_mut(&mut directory)
+            .apply_series_def(first.clone())
+            .unwrap();
+        let pinned = directory.definitions_snapshot();
+        Arc::make_mut(&mut directory)
+            .apply_series_def(pending.clone())
+            .unwrap();
+        assert!(directory.delta.contains_key(&pending.series_id));
+        assert!(write_pages(directory.page_plan(1).unwrap()).install(&mut directory, None));
+        assert_eq!(pinned.get(first.series_id), Some(first));
+        assert!(pinned.get(pending.series_id).is_none());
+        Arc::make_mut(&mut directory).flush_fast_index_if_unique();
+        assert_eq!(directory.get(pending.series_id).as_ref(), Some(&pending));
+        Arc::make_mut(&mut directory)
+            .apply_series_def(cold_definition(3, 3, "pending"))
+            .unwrap();
+        assert!(directory.has_label_aliases());
+    }
+
+    #[test]
+    fn stale_page_plan_cannot_replace_another_branch_or_resurrect_a_demoted_primary() {
+        let slots = SlotRange::new(1, 8).unwrap();
+        let mut original = ReplicaSeriesDirectory::new(TabletId(1), slots);
+        let mut allocator =
+            PrimarySeriesAllocator::from_max_local_ids(TabletId(1), slots, &BTreeMap::new())
+                .unwrap();
+        let row = cold_definition(1, 3, "old");
+        original.apply_series_def(row.clone()).unwrap();
+        allocator.restore_existing(row).unwrap();
+        let dir_plan = write_pages(original.page_plan(1).unwrap());
+        let alloc_plan = write_pages(allocator.page_plan(1).unwrap());
+        let mut replacement = Arc::new(ReplicaSeriesDirectory::new(TabletId(1), slots));
+        let row = cold_definition(1, 3, "new");
+        Arc::make_mut(&mut replacement)
+            .apply_series_def(row.clone())
+            .unwrap();
+        assert!(!dir_plan.install(&mut replacement, None));
+        assert!(!alloc_plan.install(&mut replacement, None));
+        assert_eq!(replacement.get(row.series_id), Some(row));
+    }
+
+    #[test]
+    fn frozen_lookup_verifies_all_packed_bytes_and_scope_for_colliding_fingerprints() {
+        let slots = SlotRange::new(1, 8).unwrap();
+        let mut directory = Arc::new(ReplicaSeriesDirectory::new(TabletId(1), slots));
+        let mut allocator = Arc::new(
+            PrimarySeriesAllocator::from_max_local_ids(TabletId(1), slots, &BTreeMap::new())
+                .unwrap(),
+        );
+        let collision = u64::MAX;
+        let rows = [
+            cold_definition(1, 2, "a"),
+            cold_definition(2, 2, "b"),
+            cold_definition(3, 3, "a"),
+        ];
+        for row in &rows {
+            let packed = encode_canonical_label_bytes(&row.canonical_labels);
+            Arc::make_mut(&mut allocator).upsert_identity_and_def(collision, &packed, row, true);
+        }
+        let pages = write_pages(allocator.page_plan(1).unwrap());
+        assert!(pages.install(&mut directory, Some(&mut allocator)));
+        drop(pages);
+        for row in &rows {
+            let packed = encode_canonical_label_bytes(&row.canonical_labels);
+            assert_eq!(
+                allocator
+                    .lookup_packed_entry(collision, row.scope_id, &packed)
+                    .unwrap()
+                    .series_id,
+                row.series_id
+            );
+        }
+        assert!(allocator
+            .lookup_packed_entry(collision, ScopeId(2), b"unrelated")
+            .is_none());
     }
 
     #[test]

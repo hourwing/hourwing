@@ -4,7 +4,7 @@
 //! the prefix it shares with the primary, and a primary replicates its uncommitted tail to the
 //! secondary of a newer epoch.
 
-use hourwing_faultfs::{CrashFs, Fs};
+use hourwing_faultfs::{CrashFs, CrashLimits, Fs, RealFs};
 use hourwing_tablet_contract::{
     CanonicalLabel, CommittedReadView, CoverageManifest, Epoch, EpochSeqSpan, LineageHistory,
     LogicalSliceSelector, NodeId, NodeWriteBatch, OriginSeq, ReadWatermark, SampleValue,
@@ -142,17 +142,13 @@ fn copy_one_slice(source: &Pool, target: &mut Pool, epoch: Epoch, max_rows: u64)
     true
 }
 
-#[test]
-fn byte_limited_backfill_resumes_inside_one_timestamp_without_claiming_coverage() {
-    let clock = Arc::new(SimClock::new(5_000_000));
-    let mut source = primary(&CrashFs::new(), "/origin", &clock);
-    write(&mut source, Epoch(1), 1, 64, 123, true);
-    write(&mut source, Epoch(1), 2, 32, 123, true);
+fn enroll_backfill<F: Fs>(
+    source: &Pool,
+    target: &mut PersistentTabletPool<F, SimClock>,
+    epoch: Epoch,
+) -> LogicalSliceSelector {
     let enrollment = source.export_enrollment(TID, Epoch(1)).unwrap();
     let cut = enrollment.cut;
-    let epoch = Epoch(2);
-    let mut disk = CrashFs::new();
-    let mut target = open(&disk, "/paged", &clock);
     target.enable_catalog_v2();
     target
         .register_tablet(TabletRegistration::backfilling_secondary(
@@ -174,14 +170,84 @@ fn byte_limited_backfill_resumes_inside_one_timestamp_without_claiming_coverage(
             .unwrap(),
         ))
         .unwrap();
-    let selector = LogicalSliceSelector {
+    LogicalSliceSelector {
         scope_group: GROUP,
         tablet_id: TID,
         slot_range: slots(),
         scope_filter: None,
         seq_range: SeqRange::new(TabletSeq::FIRST, cut).unwrap(),
         time_range: CoverageManifest::ALL_TIME,
+    }
+}
+
+#[test]
+fn backfilled_replica_pages_without_a_foreground_write_or_restart() {
+    let clock = Arc::new(SimClock::new(5_000_000));
+    let disk = CrashFs::with_limits(CrashLimits {
+        max_file_bytes: 512 * 1024,
+        ..CrashLimits::default()
+    });
+    let mut source = primary(&disk, "/origin", &clock);
+    write(&mut source, Epoch(1), 1, 2048, 123, true);
+
+    // Use a real page writer and the smallest maintenance threshold.
+    let temp = tempfile::tempdir().unwrap();
+    let config = TabletPoolConfig {
+        label_cache_bytes: Some(256 * 1024),
+        ..TabletPoolConfig::default()
     };
+    let mut target =
+        PersistentTabletPool::open(RealFs::default(), temp.path(), clock, config).unwrap();
+    let epoch = Epoch(2);
+    let selector = enroll_backfill(&source, &mut target, epoch);
+    let install = |target: &mut PersistentTabletPool<RealFs, SimClock>| {
+        let cursor = target.tablet_coverage(TID).unwrap().backfill_cursor();
+        let (header, chunks, more) = source
+            .prepare_slice_export(&selector)
+            .unwrap()
+            .run_page(768, usize::MAX, cursor.map(|c| c.after))
+            .unwrap();
+        let staged = target
+            .slice_part_writer(TID, epoch, &chunks)
+            .unwrap()
+            .write(&header, &chunks)
+            .unwrap();
+        target
+            .install_backfill_page(&header, &chunks, staged, cursor, more)
+            .unwrap()
+            .fully_caught_up
+    };
+    assert!(!install(&mut target));
+    let pinned = target.series_directories().pop().unwrap();
+    assert!(pinned.page_plan(768).is_some());
+    assert!(!install(&mut target));
+    assert_eq!(pinned.len(), 768);
+    assert_eq!(target.series_directories()[0].len(), 1536);
+    drop(pinned);
+
+    // The final publish can now fold both the deferred page and its own definitions.
+    assert!(install(&mut target));
+    assert!(target.series_directories()[0].page_plan(2048).is_some());
+    let shared = Mutex::new(target);
+    OnlineMaintenance::default().step(&shared).unwrap();
+    let target = shared.into_inner();
+    assert_eq!(target.identity_page_stats(), (2048, 0, 0));
+    assert!(target.series_directories()[0]
+        .all_defs()
+        .eq(source.series_directories()[0].all_defs()));
+}
+
+#[test]
+fn byte_limited_backfill_resumes_inside_one_timestamp_without_claiming_coverage() {
+    let clock = Arc::new(SimClock::new(5_000_000));
+    let mut source = primary(&CrashFs::new(), "/origin", &clock);
+    write(&mut source, Epoch(1), 1, 64, 123, true);
+    write(&mut source, Epoch(1), 2, 32, 123, true);
+    let epoch = Epoch(2);
+    let mut disk = CrashFs::new();
+    let mut target = open(&disk, "/paged", &clock);
+    let selector = enroll_backfill(&source, &mut target, epoch);
+    let cut = selector.seq_range.end_inclusive;
     assert!(source
         .prepare_slice_export(&selector)
         .unwrap()
@@ -447,14 +513,25 @@ fn clean_handoff_keeps_the_wal_until_checkpoint_and_replays_each_receipt() {
 #[test]
 fn rejoin_keeps_the_shared_prefix_and_drops_an_unacknowledged_tail() {
     let clock = Arc::new(SimClock::new(5_000_000));
+    let config = TabletPoolConfig {
+        label_cache_bytes: Some(256 * 1024),
+        ..TabletPoolConfig::default()
+    };
     for tail_shared in [false, true] {
         let fs = CrashFs::new();
-        let mut old = primary(&fs, "/old", &clock);
+        let mut old = Pool::open(fs.clone(), "/old", clock.clone(), config).unwrap();
+        old.enable_catalog_v2();
+        register(&mut old, TID.0, TabletRole::Primary);
         for round in 1..=3u64 {
             write(&mut old, Epoch(1), round, 2, round as i64 * 1000, true);
         }
-        // Durable on this replica only: never acknowledged.
-        write(&mut old, Epoch(1), 4, 2, 4000, false);
+        // The third series exists only in the unacknowledged tail.
+        write(&mut old, Epoch(1), 4, 3, 4000, false);
+        let pinned = old.series_directories().pop().unwrap();
+        let tail = pinned
+            .all_defs()
+            .find(|def| def.first_origin.tablet_seq == 4)
+            .unwrap();
         let fence = old.tablet_fence_state(TID).unwrap().clone();
         assert_eq!(
             (fence.committed_seq, fence.durable_seq),
@@ -504,13 +581,26 @@ fn rejoin_keeps_the_shared_prefix_and_drops_an_unacknowledged_tail() {
             [SeqRange::new(TabletSeq(keep + 1), TabletSeq(6)).unwrap()],
             "only the range above the shared prefix is copied"
         );
-        // Rows above the kept prefix are gone, before and after a restart.
-        let expected = keep as usize * 2;
+        assert_eq!(pinned.get(tail.series_id).as_ref(), Some(&tail));
+        drop(pinned);
+        // Inspect the directory too: dropping rows alone could hide a stale definition.
+        let expected = keep as usize * 2 + usize::from(tail_shared);
         let wm = ReadWatermark::new(Epoch(3), TabletSeq(6));
-        assert_eq!(rows(&old, wm).len(), expected);
+        let check = |pool: &Pool| {
+            let directory = pool.series_directories().pop().unwrap();
+            assert_eq!(directory.len(), 2 + usize::from(tail_shared));
+            assert_eq!(
+                directory.get(tail.series_id).as_ref(),
+                tail_shared.then_some(&tail)
+            );
+            assert!(pool.label_cache_stats().unwrap().eager_bytes > 0);
+            assert_eq!(rows(pool, wm).len(), expected);
+        };
+        check(&old);
         drop(old);
-        let reopened = open(&fs.crash_image().recover(), "/old", &clock);
-        assert_eq!(rows(&reopened, wm).len(), expected);
+        let reopened =
+            Pool::open(fs.crash_image().recover(), "/old", clock.clone(), config).unwrap();
+        check(&reopened);
         assert_eq!(
             reopened.tablet_fence_state(TID).unwrap().installed_epoch,
             Epoch(3)
