@@ -71,6 +71,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Docker Compose Local Evaluation Kit**: 3-node RF=2 cluster + Prometheus + Grafana under `deploy/docker-compose/`.
 
 ### Fixed
+- Recovery now stops on an unsupported checksummed WAL header or payload and preserves the segment. Keep the files intact and recover with a compatible build or verified backup. Writes exceeding the decoder limits for histogram vectors, definition labels or record counts are rejected before reserving log positions.
+- After a primary epoch change, a secondary can acknowledge a retried older write when the original receipt and its local sequence history agree. New write and replication records must carry samples. Recovery stops if a legacy empty replica record has an ambiguous origin. A primary can still look up an existing receipt without resending samples.
+- Maintenance rotates across pressured scopes and combines small files while inserts continue. The [local file and memory measurements](docs/evidence/2026-12-13-maintenance.md) include the longer runs that still missed their targets.
 - **Replica history across handoffs.** A paged copy keeps the individual versions of an overwritten point. Reopening a partially copied timestamp resumes at its last version. Automatic handoff isolates an uncommitted first write. A finite window cannot certify a new learner's full history.
 - **Reopening large parts.** Limit checkpoint sections per file and include custom histogram boundaries in page sizing so readers can open the results.
 - **WAL recovery after a failed sync**. A normal process restart can see writes that remain in the kernel cache. Recovery now synchronizes the relevant WAL files and their directory before it can acknowledge a retried write.

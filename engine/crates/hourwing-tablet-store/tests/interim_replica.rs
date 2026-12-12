@@ -9,8 +9,8 @@ use hourwing_tablet_contract::{
     CanonicalLabel, CommittedReadView, ContractError, CoverageManifest, Epoch, EpochSeqSpan,
     LineageHistory, LogicalSliceSelector, NodeId, NodeReplicateBatch, NodeWriteBatch, OriginSeq,
     ReadWatermark, SampleValue, ScopeGroupId, ScopeId, SeqRange, SimClock, SlotId, SlotRange,
-    SubBatchId, TabletId, TabletRegistration, TabletRole, TabletSeq, TabletStorageEngine,
-    TabletWriteSubBatch, TimeRange,
+    SubBatchId, TabletId, TabletRegistration, TabletReplicateFrame, TabletRole, TabletSeq,
+    TabletStorageEngine, TabletWriteSubBatch, TimeRange, DEFAULT_RETRY_LEDGER_TTL_MS,
 };
 use hourwing_tablet_store::{
     CatalogChange, OnlineMaintenance, PersistentTabletPool, Rejoin, RoleChange, TabletPoolConfig,
@@ -1021,6 +1021,260 @@ fn primary_replicates_its_uncommitted_tail_to_the_secondary_of_a_newer_epoch() {
     assert_eq!(
         pool.export_enrollment(TID, Epoch(2)).unwrap().cut,
         TabletSeq(1)
+    );
+}
+
+fn retagged_tail(clock: &Arc<SimClock>) -> (Pool, Vec<TabletReplicateFrame>) {
+    let mut source = primary(&CrashFs::new(), "/primary", clock);
+    write(&mut source, Epoch(1), 1, 2, 1000, false);
+    source.advance_incumbent_epoch(TID, Epoch(2)).unwrap();
+    write(&mut source, Epoch(2), 2, 2, 2000, false);
+    let frames = source.pending_primary_replication(TID, Epoch(2)).unwrap();
+    assert_eq!(frames.len(), 2);
+    (source, frames)
+}
+
+fn replacement(fs: &CrashFs, clock: &Arc<SimClock>) -> Pool {
+    let mut target = open(fs, "/secondary", clock);
+    register(&mut target, TID.0, TabletRole::Secondary);
+    target.advance_incumbent_epoch(TID, Epoch(2)).unwrap();
+    target
+}
+
+#[test]
+fn cross_epoch_retries_survive_group_commit_and_restart() {
+    let clock = Arc::new(SimClock::default());
+    let (mut source, frames) = retagged_tail(&clock);
+    let fs = CrashFs::new();
+    let mut target = replacement(&fs, &clock);
+    let mut pending = frames.clone();
+    for frame in &mut pending {
+        frame.piggybacked_committed_seq = TabletSeq::ZERO;
+    }
+    // Retry the first frame after the second has already changed the lineage
+    // in this group. Only the retry carries a commit for the first sequence.
+    pending.push(frames[0].clone());
+    let out = target.apply_node_replicate_batch(NodeReplicateBatch { frames: pending });
+    assert!(out.results.iter().all(Result::is_ok), "{out:?}");
+    assert_eq!(out.wal_sync_ops, 1);
+    let ack = out.results[2].as_ref().unwrap();
+    assert_eq!(ack.epoch, Epoch(2));
+    assert_eq!(ack.durable_seq, TabletSeq(2));
+    assert_eq!(ack.visible_committed_seq, TabletSeq(1));
+    assert_eq!(target.maintenance_backlog().0, 4);
+    drop(target); // lose the ACK before the primary can advance
+
+    let recovered = fs.crash_image().recover();
+    let mut target = open(&recovered, "/secondary", &clock);
+    assert_eq!(
+        target.tablet_fence_state(TID).unwrap().committed_seq,
+        TabletSeq(1)
+    );
+    let retry = target.apply_node_replicate_batch(NodeReplicateBatch {
+        frames: frames.clone(),
+    });
+    assert!(retry.results.iter().all(Result::is_ok), "{retry:?}");
+    assert_eq!(
+        retry.results[1].as_ref().unwrap().visible_committed_seq,
+        TabletSeq(2)
+    );
+    drop(target);
+
+    let replayed = recovered.crash_image().recover();
+    let mut target = open(&replayed, "/secondary", &clock);
+    assert_eq!(
+        target.tablet_fence_state(TID).unwrap().committed_seq,
+        TabletSeq(2)
+    );
+    assert_eq!(target.maintenance_backlog().0, 4);
+    target.enable_catalog_v2();
+    let disk = Mutex::new(target);
+    let step = OnlineMaintenance::default()
+        .step_at_wall_ms(&disk, 2000)
+        .unwrap();
+    assert_eq!(step.checkpoint_rows, 4);
+    drop(disk);
+
+    let mut target = open(&replayed.crash_image().recover(), "/secondary", &clock);
+    source
+        .advance_committed_seq(TID, Epoch(2), TabletSeq(2))
+        .unwrap();
+    let fence = target.tablet_fence_state(TID).unwrap();
+    assert_eq!(
+        fence.lineage,
+        source.tablet_fence_state(TID).unwrap().lineage
+    );
+    assert_eq!(fence.committed_seq, TabletSeq(2));
+    for seq in [TabletSeq(1), TabletSeq(2)] {
+        let wm = ReadWatermark::new(Epoch(2), seq);
+        let actual = rows(&target, wm);
+        assert_eq!(actual, rows(&source, wm));
+        assert_eq!(actual.len(), 2 * seq.0 as usize);
+    }
+    let syncs = target.total_wal_syncs();
+    let repeated = target.apply_node_replicate_batch(NodeReplicateBatch {
+        frames: frames.clone(),
+    });
+    assert!(repeated.results.iter().all(Result::is_ok), "{repeated:?}");
+    assert_eq!(target.total_wal_syncs(), syncs);
+    assert_eq!(target.maintenance_backlog().0, 0);
+
+    clock.advance_ms(DEFAULT_RETRY_LEDGER_TTL_MS);
+    let expired = target.apply_node_replicate_batch(NodeReplicateBatch { frames });
+    assert!(expired.results.iter().all(Result::is_err));
+    assert_eq!(target.total_wal_syncs(), syncs);
+}
+
+#[test]
+fn forged_retries_cannot_commit_a_retagged_frame_in_the_same_batch() {
+    let clock = Arc::new(SimClock::default());
+    let (_, tail) = retagged_tail(&clock);
+    let fs = CrashFs::new();
+    let mut target = replacement(&fs, &clock);
+    let old = &tail[0];
+    let mut frames = vec![old.clone(); 12];
+    frames[0].piggybacked_committed_seq = TabletSeq::ZERO;
+    frames[1].payload_sha256[0] ^= 1;
+    frames[2].sub_batch_id = SubBatchId(42);
+    frames[3].epoch = Epoch(1);
+    frames[4].epoch = Epoch(3);
+    frames[5].tablet_seq = TabletSeq(2);
+    frames[6].samples[1].origin.epoch = 2;
+    frames[7].samples[1].origin.tablet_seq = 2;
+    frames[8].samples.clear();
+    frames[9].scope_id = ScopeId(3);
+    frames[10].inline_series_defs[0].canonical_labels.clear();
+    for sample in &mut frames[11].samples {
+        sample.origin.epoch = 2;
+    }
+    let out = target.apply_node_replicate_batch(NodeReplicateBatch { frames });
+    assert!(out.results[0].is_ok());
+    assert!(matches!(
+        out.results[1],
+        Err(ContractError::PayloadDigestMismatch(_))
+    ));
+    assert!(matches!(
+        out.results[3],
+        Err(ContractError::StaleEpoch { .. })
+    ));
+    assert!(out.results[1..].iter().all(Result::is_err), "{out:?}");
+    drop(target);
+    let mut target = open(&fs.crash_image().recover(), "/secondary", &clock);
+    let fence = target.tablet_fence_state(TID).unwrap();
+    assert_eq!(fence.durable_seq, TabletSeq(1));
+    assert_eq!(fence.committed_seq, TabletSeq::ZERO);
+    assert_eq!(fence.lineage.epoch_of(TabletSeq(1)), Some(Epoch(1)));
+    let ok = target.apply_node_replicate_batch(NodeReplicateBatch {
+        frames: vec![old.clone()],
+    });
+    assert_eq!(
+        ok.results[0].as_ref().unwrap().visible_committed_seq,
+        TabletSeq(1)
+    );
+}
+
+#[test]
+fn a_matching_portable_receipt_cannot_replace_local_lineage() {
+    let clock = Arc::new(SimClock::default());
+    let (mut source, frames) = retagged_tail(&clock);
+    let mut target = replacement(&CrashFs::new(), &clock);
+    let mut first = frames[0].clone();
+    first.piggybacked_committed_seq = TabletSeq::ZERO;
+    let out = target.apply_node_replicate_batch(NodeReplicateBatch {
+        frames: vec![first],
+    });
+    assert!(out.results[0].is_ok());
+    source
+        .advance_committed_seq(TID, Epoch(2), TabletSeq(1))
+        .unwrap();
+    let mut entries = source.export_portable_retry_ledger(TID).unwrap();
+    assert_eq!(entries.len(), 1);
+    let mut forged = frames[0].clone();
+    forged.sub_batch_id = SubBatchId(99);
+    entries[0].key.sub_batch_id = forged.sub_batch_id;
+    entries[0].receipt.epoch = Epoch(2);
+    for sample in &mut forged.samples {
+        sample.origin.epoch = 2;
+    }
+    target.install_portable_retry_ledger(TID, &entries).unwrap();
+    let out = target.apply_node_replicate_batch(NodeReplicateBatch {
+        frames: vec![forged],
+    });
+    assert!(out.results[0].is_err());
+    assert_eq!(
+        target.tablet_fence_state(TID).unwrap().committed_seq,
+        TabletSeq::ZERO
+    );
+}
+
+#[test]
+fn empty_writes_cannot_reserve_a_sequence_or_supply_a_replication_origin() {
+    let clock = Arc::new(SimClock::default());
+    let mut source = primary(&CrashFs::new(), "/primary", &clock);
+    let labels = vec![CanonicalLabel::new("__name__", "empty_frame").unwrap()];
+    let (def, _) = source
+        .allocate_series(TID, SCOPE, SlotId(1), labels, OriginSeq::ZERO)
+        .unwrap();
+    let empty = TabletWriteSubBatch {
+        tablet_id: TID,
+        epoch: Epoch(1),
+        scope_id: SCOPE,
+        sub_batch_id: SubBatchId(1),
+        payload_sha256: [1; 32],
+        series_defs: vec![def.clone()],
+        samples: Vec::new(),
+    };
+    let mut valid = empty.clone();
+    valid
+        .samples
+        .push((def.series_id, 1000, SampleValue::Float(1.0)));
+    let out = source.submit_node_write_batch(NodeWriteBatch {
+        sub_batches: vec![empty.clone(), valid, empty],
+    });
+    assert!(matches!(
+        out.results[0],
+        Err(ContractError::InvalidArgument(_))
+    ));
+    let accepted = out.results[1].as_ref().unwrap();
+    assert!(!accepted.deduplicated_from_ledger);
+    assert_eq!(accepted.receipt.tablet_seq, TabletSeq(1));
+    // A primary receipt lookup with the original ID and digest needs no rows.
+    let lookup = out.results[2].as_ref().unwrap();
+    assert!(lookup.deduplicated_from_ledger);
+    assert_eq!(lookup.receipt, accepted.receipt);
+
+    source.advance_incumbent_epoch(TID, Epoch(2)).unwrap();
+    let frames = source.pending_primary_replication(TID, Epoch(2)).unwrap();
+    let mut missing = frames[0].clone();
+    missing.samples.clear();
+    // An inline definition can predate the write. Its first_origin cannot
+    // prove the missing frame's epoch, even when the sequence happens to match.
+    assert_eq!(missing.inline_series_defs.len(), 1);
+    let fs = CrashFs::new();
+    let mut target = replacement(&fs, &clock);
+    let rejected = target.apply_node_replicate_batch(NodeReplicateBatch {
+        frames: vec![missing],
+    });
+    assert!(matches!(
+        rejected.results[0],
+        Err(ContractError::InvalidArgument(_))
+    ));
+    assert_eq!(rejected.wal_sync_ops, 0);
+    drop(target);
+    let mut target = open(&fs.crash_image().recover(), "/secondary", &clock);
+    let fence = target.tablet_fence_state(TID).unwrap();
+    assert_eq!(fence.durable_seq, TabletSeq::ZERO);
+    assert!(fence.lineage.spans().is_empty());
+    assert!(fence.max_local_by_slot.is_empty());
+    let out = target.apply_node_replicate_batch(NodeReplicateBatch { frames });
+    assert!(out.results[0].is_ok());
+    assert_eq!(
+        target
+            .tablet_fence_state(TID)
+            .unwrap()
+            .lineage
+            .epoch_of(TabletSeq(1)),
+        Some(Epoch(1))
     );
 }
 

@@ -1671,9 +1671,25 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                             .directory
                             .verify_known_series(rec.header.scope_id, sample.series_id)?;
                     }
-                    let origin_epoch = samples
-                        .first()
-                        .map_or(rec.header.epoch, |s| Epoch(s.origin.epoch));
+                    let origin_epoch = match samples.first() {
+                        Some(s) => Epoch(s.origin.epoch),
+                        None => {
+                            // An empty legacy frame has only an upper bound
+                            // (sender epoch). Require a matching lower bound.
+                            let earliest = state
+                                .fence
+                                .lineage
+                                .spans()
+                                .last()
+                                .map_or(Epoch(1), |span| span.epoch);
+                            if earliest != rec.header.epoch {
+                                return Err(ContractError::CorruptFormat(
+                                    "ambiguous origin epoch for empty replication WAL record",
+                                ));
+                            }
+                            earliest
+                        }
+                    };
                     state.fence.record_durable_write_with_origin_epoch(
                         rec.header.epoch,
                         origin_epoch,
@@ -2568,6 +2584,13 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 {
                     return Err(ContractError::CorruptFormat(
                         "noncontiguous pending primary WAL",
+                    ));
+                }
+                // A legacy write can have definitions alone. Retagging it would
+                // discard the only copy of its origin epoch (the WAL header).
+                if samples.is_empty() {
+                    return Err(ContractError::CorruptFormat(
+                        "cannot replicate a pending write without sample origins",
                     ));
                 }
                 let ids: BTreeSet<_> = series_defs
@@ -3516,6 +3539,13 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
 
         crate::wal::check_item_count(sub.series_defs.len())?;
         crate::wal::check_item_count(sub.samples.len())?;
+        // A receipt lookup may omit the payload. A new sequence must remain
+        // replicable even if the primary changes epoch before the first ACK.
+        if sub.samples.is_empty() {
+            return Err(ContractError::InvalidArgument(
+                "a new primary write requires at least one sample",
+            ));
+        }
         let next_seq = state.fence.durable_seq.checked_next()?;
         let mut candidate_dir: Option<Arc<ReplicaSeriesDirectory>> = None;
         let mut candidate_alloc: Option<Option<Arc<PrimarySeriesAllocator>>> = None;
@@ -3630,46 +3660,84 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             });
         }
 
+        // The frame epoch fences the sender. A replacement secondary can
+        // receive an older write, whose origin survives only in the samples.
+        let first = frame.samples.first().ok_or(ContractError::InvalidArgument(
+            "replication requires at least one sample origin",
+        ))?;
+        let origin_epoch = Epoch(first.origin.epoch);
+        if !origin_epoch.is_nonzero() || origin_epoch > frame.epoch {
+            return Err(ContractError::CorruptFormat(
+                "sample OriginSeq.epoch must satisfy 1 <= origin.epoch <= frame.epoch",
+            ));
+        }
+        let verify_samples = |directory: &ReplicaSeriesDirectory| -> Result<()> {
+            for sample in &frame.samples {
+                directory.verify_known_series(frame.scope_id, sample.series_id)?;
+                crate::codec::check_stored_value(&sample.value)?;
+                if sample.origin.epoch != origin_epoch.0
+                    || sample.origin.tablet_seq != frame.tablet_seq.0
+                {
+                    return Err(ContractError::CorruptFormat(
+                        "sample OriginSeq mismatches replication frame (origin_epoch, tablet_seq)",
+                    ));
+                }
+            }
+            Ok(())
+        };
         let ledger_key = RetryLedgerKey::new(frame.scope_id, frame.sub_batch_id);
         if let LedgerLookup::DuplicateHit(receipt) = Arc::make_mut(&mut state.retry_ledger).check(
             ledger_key,
             &frame.payload_sha256,
             now_ms,
         )? {
-            if receipt.epoch != frame.epoch || receipt.tablet_seq != frame.tablet_seq {
+            if receipt.tablet_seq != frame.tablet_seq {
                 return Err(ContractError::NonContiguousTabletSeq {
                     tablet_id: frame.tablet_id,
                     expected_next: receipt.tablet_seq,
                     actual: frame.tablet_seq,
                 });
             }
-            if receipt.tablet_seq <= state.fence.durable_seq {
-                let prev_committed = state.fence.committed_seq;
-                let vis = state
-                    .fence
-                    .advance_committed_seq(frame.piggybacked_committed_seq);
-                state.sync_committed_coverage(prev_committed, vis)?;
-                let wal_opt = if vis > prev_committed {
-                    Some((
-                        frame.epoch,
-                        TabletSeq::ZERO,
-                        ScopeId::DEFAULT,
-                        WalRecordPayload::AdvanceCommitted { committed_seq: vis },
-                    ))
-                } else {
-                    None
-                };
-                return Ok((
-                    TabletReplicateAck {
-                        tablet_id: frame.tablet_id,
-                        epoch: frame.epoch,
-                        durable_seq: state.fence.durable_seq,
-                        visible_committed_seq: vis,
-                    },
-                    wal_opt,
-                    false,
+            // A portable ledger entry alone cannot prove local replication.
+            // Check this sequence, even if later writes have a newer epoch.
+            if receipt.tablet_seq > state.fence.durable_seq
+                || receipt.epoch != origin_epoch
+                || state.fence.lineage.epoch_of(frame.tablet_seq) != Some(origin_epoch)
+            {
+                return Err(ContractError::CorruptFormat(
+                    "replication retry disagrees with receipt or local lineage",
                 ));
             }
+            verify_samples(&state.directory)?;
+            if frame.inline_series_defs.iter().any(|def| {
+                def.scope_id != frame.scope_id
+                    || !state.directory.has_exact_definition_at_or_earlier(def)
+            }) {
+                return Err(ContractError::CorruptFormat(
+                    "replication retry disagrees with local definitions",
+                ));
+            }
+            let prev_committed = state.fence.committed_seq;
+            let vis = state
+                .fence
+                .advance_committed_seq(frame.piggybacked_committed_seq);
+            state.sync_committed_coverage(prev_committed, vis)?;
+            let wal_opt = (vis > prev_committed).then_some((
+                frame.epoch,
+                TabletSeq::ZERO,
+                ScopeId::DEFAULT,
+                WalRecordPayload::AdvanceCommitted { committed_seq: vis },
+            ));
+            return Ok((
+                TabletReplicateAck {
+                    tablet_id: frame.tablet_id,
+                    epoch: frame.epoch,
+                    durable_seq: state.fence.durable_seq,
+                    visible_committed_seq: vis,
+                },
+                wal_opt,
+                false,
+            ));
         }
 
         let expected = state.fence.durable_seq.checked_next()?;
@@ -3719,36 +3787,8 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             }
         }
 
-        let verify_dir: &ReplicaSeriesDirectory =
-            candidate_dir.as_deref().unwrap_or(&state.directory);
-        let origin_epoch = if let Some(first) = frame.samples.first() {
-            let ep_raw = first.origin.epoch;
-            if ep_raw == 0 || ep_raw > frame.epoch.0 {
-                return Err(ContractError::CorruptFormat(
-                    "sample OriginSeq.epoch must satisfy 1 <= origin.epoch <= frame.epoch",
-                ));
-            }
-            if let Some(last_span) = state.fence.lineage.spans().last() {
-                if ep_raw < last_span.epoch.0 {
-                    return Err(ContractError::CorruptFormat(
-                        "sample OriginSeq.epoch regresses below replica lineage epoch",
-                    ));
-                }
-            }
-            for sample in &frame.samples {
-                verify_dir.verify_known_series(frame.scope_id, sample.series_id)?;
-                crate::codec::check_stored_value(&sample.value)?;
-                if sample.origin.epoch != ep_raw || sample.origin.tablet_seq != frame.tablet_seq.0 {
-                    return Err(ContractError::CorruptFormat(
-                        "sample OriginSeq mismatches replication frame (origin_epoch, tablet_seq)",
-                    ));
-                }
-            }
-            Epoch(ep_raw)
-        } else {
-            frame.epoch
-        };
-
+        verify_samples(candidate_dir.as_deref().unwrap_or(&state.directory))?;
+        // The fence also checks that a new sequence cannot regress in epoch.
         state.fence.record_durable_write_with_origin_epoch(
             frame.epoch,
             origin_epoch,
@@ -5226,6 +5266,82 @@ mod tests {
         (TabletId(1), Epoch(1), TabletSeq(1)),
         (TabletId(2), Epoch(1), TabletSeq(1)),
     ];
+
+    #[test]
+    fn legacy_empty_writes_require_an_unambiguous_origin() {
+        let clock = Arc::new(SimClock::default());
+        let config = TabletPoolConfig::default();
+        let tid = TabletId(1);
+        let group = ScopeGroupId::SHARED;
+        let slots = SlotRange::new(0, 63).unwrap();
+        for (role, epoch) in [
+            (TabletRole::Primary, Epoch(1)),
+            (TabletRole::Secondary, Epoch(1)),
+            (TabletRole::Secondary, Epoch(2)),
+        ] {
+            let fs = CrashFs::new();
+            let mut pool =
+                PersistentTabletPool::open(fs.clone(), "/legacy", clock.clone(), config).unwrap();
+            pool.register_tablet(TabletRegistration::standard(
+                group,
+                tid,
+                slots,
+                epoch,
+                role,
+                CoverageManifest::new_full(group, tid, slots, epoch),
+            ))
+            .unwrap();
+            // Bypass admission to model records written by older versions.
+            let payload = if role == TabletRole::Primary {
+                WalRecordPayload::PrimaryWrite {
+                    recorded_at: MonoMillis(0),
+                    sub_batch_id: SubBatchId(1),
+                    payload_sha256: [1; 32],
+                    series_defs: vec![],
+                    samples: vec![],
+                }
+            } else {
+                WalRecordPayload::SecondaryReplicate {
+                    recorded_at: MonoMillis(0),
+                    sub_batch_id: SubBatchId(1),
+                    payload_sha256: [1; 32],
+                    inline_series_defs: vec![],
+                    samples: vec![],
+                    piggybacked_committed_seq: TabletSeq::ZERO,
+                }
+            };
+            pool.append_wal_or_poison(&[(tid, epoch, TabletSeq(1), ScopeId(2), payload)])
+                .unwrap();
+            drop(pool);
+            let reopened = PersistentTabletPool::open(
+                fs.crash_image().recover(),
+                "/legacy",
+                clock.clone(),
+                config,
+            );
+            if epoch == Epoch(2) {
+                assert!(matches!(
+                    reopened,
+                    Err(ContractError::CorruptFormat(
+                        "ambiguous origin epoch for empty replication WAL record"
+                    ))
+                ));
+                continue;
+            }
+            let mut pool = reopened.unwrap();
+            assert_eq!(
+                pool.tablet_fence_state(tid)
+                    .unwrap()
+                    .lineage
+                    .epoch_of(TabletSeq(1)),
+                Some(epoch)
+            );
+            if role == TabletRole::Primary {
+                pool.advance_incumbent_epoch(tid, Epoch(2)).unwrap();
+                assert!(pool.pending_primary_replication(tid, Epoch(2)).is_err());
+            }
+        }
+    }
 
     fn seed_commit_batch(pool: &mut PersistentTabletPool<CrashFs, SimClock>) -> [SeriesId; 2] {
         let sub_batches = [(TabletId(1), 0, 63), (TabletId(2), 64, 127)].map(
