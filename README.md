@@ -42,13 +42,15 @@ Run `docker compose stop` when you're done. See the [Docker Compose guide](deplo
 
 ## Why Hourwing?
 
-Hourwing combines an embedded OpenRaft control plane, PacificA RF=2 tablet replication, native PromQL, `RouteKey` multi-tenant isolation, and manifest-atomic retention TTL in one Rust executable. Every acknowledged Prometheus Remote Write (`HTTP 204`) waits until **both primary and secondary replicas durably `fdatasync` their shared group-commit WAL**.
+Use your existing Prometheus remote write configuration and query the data with PromQL. Start with three storage nodes, then [add one node at a time](docs/configuration.md#online-storage-expansion). Hourwing moves active series and their history together. In the console, select a tablet to check which two nodes hold it and how far each has committed.
 
 ### Durability & Verification Boundary
 
-- **Write ACK contract**: `HTTP 204` is returned only after dual-replica WAL `fdatasync`. If a tablet lacks a second durable replica, writes touching that tablet fail closed (`HTTP 503`) rather than silently downgrading to RF=1.
-- [Bounded model checking](specs/tla/README.md) covers specific fault scenarios. The expansion test below checks the running engine. Processes on a single host share a failure domain.
-- **What is next**: Tag `v0.1`: peers now negotiate their protocol version and share a replicated cluster version, so later upgrades no longer restart every process at once ([compatibility policy](docs/compatibility.md)). Then cut peak ingest memory so each node can hold its share of 10 million series, then finish the availability work that one host can verify: primaries moving back after restarts, and a rolling-upgrade test under writes from `v0.1`. Leader changes no longer pause writes, interim WAL replicas keep writes on two disks while a node is away, and when the control-plane leader's own node crashes, its tablets accept writes again after about 8 seconds. Experimental [online storage expansion](docs/configuration.md#online-storage-expansion) moves existing tablets under load. Independent-host scaling, drain and removal remain open. The `v1.0` release gates are the formal three-host, 10-million-series `M1-G7` and the `M1-G8` scale-out test, which grows a loaded cluster from three to six hosts one node at a time ([`ROADMAP.md`](ROADMAP.md)).
+[![The primary and secondary each sync their write-ahead log before Hourwing returns HTTP 204](deploy/docker-compose/console/brand/hourwing-og.png)](specs/tla/README.md)
+
+- A successful write requires both copies of the write-ahead log to reach disk. If a tablet has no second durable copy available, writes to it return `HTTP 503`. Test this behavior in the [interactive illustration](https://hourwing.com/) without taking a node offline.
+- [Bounded model checking](specs/tla/README.md) covers specific failure scenarios. The test below checks a running cluster. A single host cannot demonstrate resilience to losing a machine.
+- Hourwing is a **developer preview**. The [compatibility policy](docs/compatibility.md) describes protocol negotiation and the replicated cluster version. After `v0.1`, the [roadmap](ROADMAP.md) prioritizes memory limits, moving primaries back after restarts, and rolling upgrades with continuous writes. The 10 million series test (G7) and three-to-six-host expansion (G8) still require independent machines before `v1.0`.
 
 ### Online expansion under load
 

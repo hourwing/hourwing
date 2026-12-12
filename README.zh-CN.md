@@ -42,13 +42,15 @@ Hourwing 可以存储 Prometheus 采集的监控指标。想先看看界面，�
 
 ## 为什么选择 Hourwing？
 
-Hourwing 在单个 Rust 可执行文件中集成 OpenRaft 控制面、PacificA RF=2 主备复制、原生 PromQL、`RouteKey` 多租户路由与原子保留期管理。每一笔 Prometheus Remote Write（`HTTP 204`）均等待**主备两个副本完成共享 WAL 组提交与 `fdatasync` 落盘后**才返回确认。
+保留现有的 Prometheus 采集方式，把数据写入 Hourwing，用 PromQL 查询。从三个存储节点起步，容量不够时可以[逐台加入新节点](docs/configuration.md#online-storage-expansion)。活跃序列和历史数据一起迁移。在控制台点开任意分片，就能看到它存在哪两台机器上，以及两边分别确认到了哪条记录。
 
 ### 持久化契约与验证边界
 
-- **写入确认契约**：仅在主备双副本完成 WAL `fdatasync` 后返回 `HTTP 204`。当某个 Tablet 缺少第二个可持久化副本时，触及该 Tablet 的写入将 fail-closed 拒绝（`HTTP 503`），绝不静默降级为单副本。
-- [有界模型检查](specs/tla/README.md)覆盖若干故障场景。实际运行结果见下方在线扩容测试。所有进程共用一台主机，无法隔离整机故障。
-- **下一阶段**：发布 `v0.1`：节点握手现在会协商协议版本，并共用一个记录在 Raft 里的集群版本，此后升级不再需要同时重启所有进程（[兼容策略](docs/compatibility.md)）。随后压低写入时的内存峰值，让每个节点装得下千万序列中自己那一份，然后完成单机就能验证的可用性：重启后把主副本迁回、持续写入下从 `v0.1` 滚动升级。换 leader 已不再中断写入，节点离开期间临时 WAL 副本让写入继续落两块盘，控制面 leader 所在节点崩溃后，它的 Tablet 约 8 秒恢复写入。[在线扩容](docs/configuration.md#online-storage-expansion)已支持逐台加入新机器并迁移已有分片，仍需验证独立主机上的吞吐和节点下线。`v1.0` 的发布门槛是三台独立主机上的千万序列 `M1-G7` 正式对照，以及在写入负载下逐台从三台扩到六台的 `M1-G8` 扩容测试（[`ROADMAP.md`](ROADMAP.md)）。
+[![主备两份写入日志都同步到磁盘后，Hourwing 才返回 HTTP 204](deploy/docker-compose/console/brand/hourwing-og.png)](specs/tla/README.md)
+
+- 如果某个分片找不到第二个能落盘的副本，写入这个分片会收到 `HTTP 503`。在[首页示意图](https://hourwing.com/?lang=zh)上切换副本状态，就能看到确认条件的变化，不会影响真实集群。
+- [有界模型检查](specs/tla/README.md)覆盖特定故障场景。下面的实验验证运行中的集群。单机多进程无法验证整台机器掉电后的表现。
+- Hourwing 目前是**开发预览版**。[兼容策略](docs/compatibility.md)说明了节点如何协商协议版本、通过 Raft 维护集群版本。按[路线图](ROADMAP.md)，`v0.1` 之后会优先控制内存用量、支持重启后主副本回迁，并验证持续写入下的滚动升级。发布 `v1.0` 前，还要在独立主机上完成千万序列测试（G7）和三台扩至六台的在线扩容测试（G8）。
 
 ### 在线扩容实测
 
