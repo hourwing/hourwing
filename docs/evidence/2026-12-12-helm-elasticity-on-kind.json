@@ -1,0 +1,1208 @@
+{
+ "schema": 1,
+ "report": "2026-12-12-helm-elasticity-on-kind.md",
+ "code": "Helm chart, host-name peer addresses and --peer-listen on top of d9ae7ef",
+ "environment": "kind v0.33.0, Kubernetes v1.37, 1 control-plane and 6 workers in one 6-vCPU, 12 GiB Linux VM on an arm64 macOS laptop; local-path volumes; values-kind.yaml",
+ "steps": "baseline:30 delete:2 crash:3 freeze:1:30 scale:4 scale:5 scale:6 gateways:4 rollout baseline:30",
+ "note": "run 1 used the probe before it recorded client_stalls and t0_unix",
+ "runs": [
+  {
+   "release": "hw",
+   "writers": 8,
+   "interval_s": 0.02,
+   "settle_s": 15.0,
+   "initial_placement": {
+    "1": [
+     11,
+     10
+    ],
+    "2": [
+     11,
+     11
+    ],
+    "3": [
+     10,
+     11
+    ]
+   },
+   "steps": [
+    {
+     "step": "baseline:30",
+     "started_s": 5.11,
+     "action_s": 30.06,
+     "converged_s": 30.28,
+     "attempted": 10567,
+     "acknowledged": 10567,
+     "rejected": 0,
+     "codes": {
+      "204": 10567
+     },
+     "longest_no_ack_s": 0.12,
+     "all_failing_s": 0.0,
+     "partly_failing_s": 0.0,
+     "max_latency_s": 0.15,
+     "errors": {},
+     "placement": {
+      "1": [
+       11,
+       10
+      ],
+      "2": [
+       11,
+       11
+      ],
+      "3": [
+       10,
+       11
+      ]
+     },
+     "max_primary_deviation": 0.67
+    },
+    {
+     "step": "delete:2",
+     "started_s": 50.41,
+     "action_s": 12.56,
+     "converged_s": 12.6,
+     "attempted": 6050,
+     "acknowledged": 6037,
+     "rejected": 13,
+     "codes": {
+      "204": 6037,
+      "503": 13
+     },
+     "longest_no_ack_s": 0.07,
+     "all_failing_s": 0.0,
+     "partly_failing_s": 1.0,
+     "max_latency_s": 0.09,
+     "errors": {
+      "primary RPC: RF=2 write placement unavailable": [
+       5.26,
+       7.43,
+       12
+      ],
+      "primary RPC: secondary did not confirm a contiguous dual-disk prefix": [
+       5.29,
+       5.31,
+       1
+      ]
+     },
+     "placement": {
+      "1": [
+       11,
+       20
+      ],
+      "2": [
+       0,
+       3
+      ],
+      "3": [
+       21,
+       9
+      ]
+     },
+     "repair": {
+      "primaries_installed": 0.0,
+      "enrollments_fresh": 0.0,
+      "enrollments_kept": 3.0,
+      "replicas_retained": 22.0,
+      "replicas_reclaimed": 19.0,
+      "backfill_slices": 3.0,
+      "backfill_rows": 332.0,
+      "backfill_bytes": 569521.0
+     },
+     "max_primary_deviation": 10.67
+    },
+    {
+     "step": "crash:3",
+     "started_s": 78.26,
+     "action_s": 5.63,
+     "converged_s": 5.67,
+     "attempted": 4715,
+     "acknowledged": 4579,
+     "rejected": 136,
+     "codes": {
+      "204": 4579,
+      "503": 136
+     },
+     "longest_no_ack_s": 0.07,
+     "all_failing_s": 0.0,
+     "partly_failing_s": 2.0,
+     "max_latency_s": 0.09,
+     "errors": {
+      "primary RPC: peer connection lost: Connection refused (os error 111)": [
+       0.23,
+       1.27,
+       136
+      ]
+     },
+     "placement": {
+      "1": [
+       11,
+       20
+      ],
+      "2": [
+       0,
+       3
+      ],
+      "3": [
+       21,
+       9
+      ]
+     },
+     "repair": {
+      "primaries_installed": 0.0,
+      "enrollments_fresh": 0.0,
+      "enrollments_kept": 0.0,
+      "replicas_retained": 0.0,
+      "replicas_reclaimed": 0.0,
+      "backfill_slices": 0.0,
+      "backfill_rows": 0.0,
+      "backfill_bytes": 0.0
+     },
+     "max_primary_deviation": 10.67
+    },
+    {
+     "step": "freeze:1:30",
+     "started_s": 100.05,
+     "action_s": 31.93,
+     "converged_s": 34.55,
+     "attempted": 8431,
+     "acknowledged": 8417,
+     "rejected": 14,
+     "codes": {
+      "204": 8417,
+      "503": 14
+     },
+     "longest_no_ack_s": 8.31,
+     "all_failing_s": 0.0,
+     "partly_failing_s": 1.0,
+     "max_latency_s": 8.72,
+     "errors": {
+      "primary RPC: RF=2 write placement unavailable": [
+       -44.39,
+       32.2,
+       17
+      ],
+      "primary RPC: secondary did not confirm a contiguous dual-disk prefix": [
+       -44.35,
+       32.22,
+       2
+      ],
+      "primary RPC: peer connection lost: peer stopped answering": [
+       0.78,
+       9.06,
+       7
+      ],
+      "primary RPC: local primary fence changed": [
+       0.8,
+       9.52,
+       1
+      ]
+     },
+     "placement": {
+      "1": [
+       0,
+       3
+      ],
+      "2": [
+       2,
+       29
+      ],
+      "3": [
+       30,
+       0
+      ]
+     },
+     "repair": {
+      "primaries_installed": 13.0,
+      "enrollments_fresh": 11.0,
+      "enrollments_kept": 3.0,
+      "replicas_retained": 32.0,
+      "replicas_reclaimed": 29.0,
+      "backfill_slices": 3.0,
+      "backfill_rows": 3601.0,
+      "backfill_bytes": 1301274.0
+     },
+     "max_primary_deviation": 19.33
+    },
+    {
+     "step": "scale:4",
+     "started_s": 150.87,
+     "action_s": 81.8,
+     "converged_s": 83.01,
+     "attempted": 13101,
+     "acknowledged": 13101,
+     "rejected": 0,
+     "codes": {
+      "204": 13101
+     },
+     "longest_no_ack_s": 3.91,
+     "all_failing_s": 0.0,
+     "partly_failing_s": 0.0,
+     "max_latency_s": 3.94,
+     "errors": {},
+     "placement": {
+      "1": [
+       0,
+       3
+      ],
+      "2": [
+       2,
+       13
+      ],
+      "3": [
+       22,
+       8
+      ],
+      "4": [
+       8,
+       8
+      ]
+     },
+     "max_primary_deviation": 14.0
+    },
+    {
+     "step": "scale:5",
+     "started_s": 248.9,
+     "action_s": 90.77,
+     "converged_s": 92.97,
+     "attempted": 17103,
+     "acknowledged": 17103,
+     "rejected": 0,
+     "codes": {
+      "204": 17103
+     },
+     "longest_no_ack_s": 3.8,
+     "all_failing_s": 0.0,
+     "partly_failing_s": 0.0,
+     "max_latency_s": 3.86,
+     "errors": {},
+     "placement": {
+      "1": [
+       0,
+       3
+      ],
+      "2": [
+       2,
+       7
+      ],
+      "3": [
+       16,
+       8
+      ],
+      "4": [
+       8,
+       8
+      ],
+      "5": [
+       6,
+       6
+      ]
+     },
+     "max_primary_deviation": 9.6
+    },
+    {
+     "step": "scale:6",
+     "started_s": 356.89,
+     "action_s": 91.06,
+     "converged_s": 91.6,
+     "attempted": 16896,
+     "acknowledged": 16896,
+     "rejected": 0,
+     "codes": {
+      "204": 16896
+     },
+     "longest_no_ack_s": 4.37,
+     "all_failing_s": 0.0,
+     "partly_failing_s": 0.0,
+     "max_latency_s": 4.52,
+     "errors": {},
+     "placement": {
+      "1": [
+       0,
+       3
+      ],
+      "2": [
+       2,
+       2
+      ],
+      "3": [
+       11,
+       8
+      ],
+      "4": [
+       8,
+       8
+      ],
+      "5": [
+       6,
+       6
+      ],
+      "6": [
+       5,
+       5
+      ]
+     },
+     "max_primary_deviation": 5.67
+    },
+    {
+     "step": "gateways:4",
+     "started_s": 463.51,
+     "action_s": 2.79,
+     "converged_s": 2.85,
+     "attempted": 2718,
+     "acknowledged": 2718,
+     "rejected": 0,
+     "codes": {
+      "204": 2718
+     },
+     "longest_no_ack_s": 4.07,
+     "all_failing_s": 0.0,
+     "partly_failing_s": 0.0,
+     "max_latency_s": 4.23,
+     "errors": {},
+     "placement": {
+      "1": [
+       0,
+       3
+      ],
+      "2": [
+       2,
+       2
+      ],
+      "3": [
+       11,
+       8
+      ],
+      "4": [
+       8,
+       8
+      ],
+      "5": [
+       6,
+       6
+      ],
+      "6": [
+       5,
+       5
+      ]
+     },
+     "max_primary_deviation": 5.67
+    },
+    {
+     "step": "rollout",
+     "started_s": 481.38,
+     "action_s": 122.42,
+     "converged_s": 125.87,
+     "attempted": 19887,
+     "acknowledged": 19832,
+     "rejected": 55,
+     "codes": {
+      "204": 19832,
+      "503": 55
+     },
+     "longest_no_ack_s": 4.56,
+     "all_failing_s": 0.5,
+     "partly_failing_s": 5.5,
+     "max_latency_s": 4.58,
+     "errors": {
+      "primary RPC: RF=2 write placement unavailable": [
+       -425.71,
+       123.27,
+       38
+      ],
+      "primary RPC: secondary did not confirm a contiguous dual-disk prefix": [
+       -425.67,
+       115.87,
+       21
+      ],
+      "primary RPC: peer connection lost: Connection refused (os error 111)": [
+       -402.88,
+       91.86,
+       139
+      ],
+      "primary RPC: read lease unavailable on tablet 20 epoch 7": [
+       27.06,
+       27.28,
+       2
+      ],
+      "primary RPC: peer connection lost: peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#une": [
+       48.79,
+       48.81,
+       1
+      ],
+      "primary RPC: read lease revoked on tablet 10 at epoch 5": [
+       91.68,
+       91.73,
+       2
+      ],
+      "primary RPC: read lease revoked on tablet 7 at epoch 7": [
+       113.53,
+       115.79,
+       2
+      ],
+      "primary RPC: read lease revoked on tablet 6 at epoch 5": [
+       113.55,
+       115.78,
+       3
+      ],
+      "primary RPC: read lease revoked on tablet 10 at epoch 7": [
+       113.54,
+       115.78,
+       2
+      ]
+     },
+     "placement": {
+      "1": [
+       0,
+       3
+      ],
+      "2": [
+       2,
+       28
+      ],
+      "3": [
+       29,
+       0
+      ],
+      "4": [
+       0,
+       1
+      ],
+      "5": [
+       1,
+       0
+      ],
+      "6": [
+       0,
+       0
+      ]
+     },
+     "max_primary_deviation": 23.67
+    },
+    {
+     "step": "baseline:30",
+     "started_s": 622.27,
+     "action_s": 31.67,
+     "converged_s": 32.97,
+     "attempted": 7267,
+     "acknowledged": 7267,
+     "rejected": 0,
+     "codes": {
+      "204": 7267
+     },
+     "longest_no_ack_s": 3.62,
+     "all_failing_s": 0.0,
+     "partly_failing_s": 0.0,
+     "max_latency_s": 3.67,
+     "errors": {},
+     "placement": {
+      "1": [
+       0,
+       3
+      ],
+      "2": [
+       2,
+       28
+      ],
+      "3": [
+       29,
+       0
+      ],
+      "4": [
+       0,
+       1
+      ],
+      "5": [
+       1,
+       0
+      ],
+      "6": [
+       0,
+       0
+      ]
+     },
+     "max_primary_deviation": 23.67
+    }
+   ],
+   "total": {
+    "attempted": 108556,
+    "acknowledged": 108338,
+    "rejected": 218,
+    "codes": {
+     "204": 108338,
+     "503": 218
+    },
+    "longest_no_ack_s": 8.31,
+    "all_failing_s": 0.5,
+    "partly_failing_s": 9.5,
+    "max_latency_s": 8.72
+   },
+   "read_back": {
+    "0": [
+     13505,
+     13505,
+     13527
+    ],
+    "1": [
+     13540,
+     13538,
+     13566
+    ],
+    "2": [
+     13550,
+     13546,
+     13574
+    ],
+    "3": [
+     13555,
+     13555,
+     13583
+    ],
+    "4": [
+     13541,
+     13538,
+     13564
+    ],
+    "5": [
+     13545,
+     13542,
+     13569
+    ],
+    "6": [
+     13586,
+     13584,
+     13618
+    ],
+    "7": [
+     13534,
+     13530,
+     13555
+    ]
+   },
+   "acknowledged_missing": {},
+   "unacknowledged_present": 18,
+   "present_beyond_attempted": 0
+  },
+  {
+   "release": "hw",
+   "writers": 8,
+   "interval_s": 0.02,
+   "settle_s": 15.0,
+   "t0_unix": 1797084953.013,
+   "initial_placement": {
+    "1": [
+     11,
+     10
+    ],
+    "2": [
+     11,
+     11
+    ],
+    "3": [
+     10,
+     11
+    ]
+   },
+   "steps": [
+    {
+     "step": "baseline:30",
+     "started_s": 5.1,
+     "action_s": 30.05,
+     "converged_s": 30.11,
+     "attempted": 7883,
+     "acknowledged": 7883,
+     "rejected": 0,
+     "codes": {
+      "204": 7883
+     },
+     "longest_no_ack_s": 0.24,
+     "all_failing_s": 0.0,
+     "partly_failing_s": 0.0,
+     "max_latency_s": 0.28,
+     "client_stalls": [],
+     "errors": {},
+     "placement": {
+      "1": [
+       11,
+       10
+      ],
+      "2": [
+       11,
+       11
+      ],
+      "3": [
+       10,
+       11
+      ]
+     },
+     "max_primary_deviation": 0.67
+    },
+    {
+     "step": "delete:2",
+     "started_s": 50.22,
+     "action_s": 12.37,
+     "converged_s": 12.42,
+     "attempted": 5231,
+     "acknowledged": 5202,
+     "rejected": 29,
+     "codes": {
+      "204": 5202,
+      "503": 29
+     },
+     "longest_no_ack_s": 0.16,
+     "all_failing_s": 0.0,
+     "partly_failing_s": 1.5,
+     "max_latency_s": 0.21,
+     "client_stalls": [],
+     "errors": {
+      "read lease verification RPC: read primary placement changed": [
+       5.2,
+       5.3,
+       1
+      ],
+      "primary RPC: RF=2 write placement unavailable": [
+       5.25,
+       7.45,
+       19
+      ],
+      "read lease verification RPC: primary lease unavailable": [
+       5.21,
+       5.3,
+       2
+      ],
+      "primary RPC: read lease revoked on tablet 20 at epoch 1": [
+       5.26,
+       5.3,
+       1
+      ],
+      "primary RPC: peer connection lost: Connection refused (os error 111)": [
+       5.35,
+       5.38,
+       4
+      ],
+      "primary RPC: secondary did not confirm a contiguous dual-disk prefix": [
+       7.46,
+       7.47,
+       2
+      ]
+     },
+     "placement": {
+      "1": [
+       11,
+       20
+      ],
+      "2": [
+       0,
+       3
+      ],
+      "3": [
+       21,
+       9
+      ]
+     },
+     "repair": {
+      "primaries_installed": 0.0,
+      "enrollments_fresh": 0.0,
+      "enrollments_kept": 3.0,
+      "replicas_retained": 11.0,
+      "replicas_reclaimed": 19.0,
+      "backfill_slices": 3.0,
+      "backfill_rows": 170.0,
+      "backfill_bytes": 425751.0
+     },
+     "max_primary_deviation": 10.67
+    },
+    {
+     "step": "crash:3",
+     "started_s": 77.72,
+     "action_s": 4.94,
+     "converged_s": 5.01,
+     "attempted": 2758,
+     "acknowledged": 2682,
+     "rejected": 76,
+     "codes": {
+      "204": 2682,
+      "503": 76
+     },
+     "longest_no_ack_s": 0.17,
+     "all_failing_s": 0.0,
+     "partly_failing_s": 1.5,
+     "max_latency_s": 0.28,
+     "client_stalls": [],
+     "errors": {
+      "primary RPC: peer connection lost: Connection refused (os error 111)": [
+       -22.16,
+       0.85,
+       76
+      ],
+      "primary RPC: peer connection lost: Connection reset by peer (os error 104)": [
+       0.17,
+       0.17,
+       4
+      ]
+     },
+     "placement": {
+      "1": [
+       11,
+       20
+      ],
+      "2": [
+       0,
+       3
+      ],
+      "3": [
+       21,
+       9
+      ]
+     },
+     "repair": {
+      "primaries_installed": 0.0,
+      "enrollments_fresh": 0.0,
+      "enrollments_kept": 0.0,
+      "replicas_retained": 0.0,
+      "replicas_reclaimed": 0.0,
+      "backfill_slices": 0.0,
+      "backfill_rows": 0.0,
+      "backfill_bytes": 0.0
+     },
+     "max_primary_deviation": 10.67
+    },
+    {
+     "step": "freeze:1:30",
+     "started_s": 97.88,
+     "action_s": 30.29,
+     "converged_s": 32.01,
+     "attempted": 6132,
+     "acknowledged": 6109,
+     "rejected": 23,
+     "codes": {
+      "204": 6109,
+      "503": 23
+     },
+     "longest_no_ack_s": 8.58,
+     "all_failing_s": 0.0,
+     "partly_failing_s": 1.0,
+     "max_latency_s": 8.95,
+     "client_stalls": [],
+     "errors": {
+      "primary RPC: RF=2 write placement unavailable": [
+       -42.41,
+       30.53,
+       32
+      ],
+      "primary RPC: secondary did not confirm a contiguous dual-disk prefix": [
+       -40.2,
+       30.47,
+       3
+      ],
+      "primary RPC: local primary fence changed": [
+       0.23,
+       8.74,
+       1
+      ],
+      "primary RPC: primary write expired in the queue": [
+       0.24,
+       8.77,
+       2
+      ],
+      "primary RPC: peer connection lost: peer stopped answering": [
+       0.22,
+       9.17,
+       5
+      ],
+      "primary RPC: read lease unavailable on tablet 6 epoch 3": [
+       30.51,
+       30.52,
+       1
+      ]
+     },
+     "placement": {
+      "1": [
+       0,
+       3
+      ],
+      "2": [
+       2,
+       29
+      ],
+      "3": [
+       30,
+       0
+      ]
+     },
+     "repair": {
+      "primaries_installed": 13.0,
+      "enrollments_fresh": 11.0,
+      "enrollments_kept": 3.0,
+      "replicas_retained": 32.0,
+      "replicas_reclaimed": 29.0,
+      "backfill_slices": 3.0,
+      "backfill_rows": 2458.0,
+      "backfill_bytes": 957946.0
+     },
+     "max_primary_deviation": 19.33
+    },
+    {
+     "step": "scale:4",
+     "started_s": 144.98,
+     "action_s": 94.97,
+     "converged_s": 96.7,
+     "attempted": 18174,
+     "acknowledged": 18174,
+     "rejected": 0,
+     "codes": {
+      "204": 18174
+     },
+     "longest_no_ack_s": 4.38,
+     "all_failing_s": 0.0,
+     "partly_failing_s": 0.0,
+     "max_latency_s": 4.54,
+     "client_stalls": [],
+     "errors": {},
+     "placement": {
+      "1": [
+       0,
+       3
+      ],
+      "2": [
+       2,
+       13
+      ],
+      "3": [
+       22,
+       8
+      ],
+      "4": [
+       8,
+       8
+      ]
+     },
+     "max_primary_deviation": 14.0
+    },
+    {
+     "step": "scale:5",
+     "started_s": 256.69,
+     "action_s": 87.62,
+     "converged_s": 89.35,
+     "attempted": 17376,
+     "acknowledged": 17376,
+     "rejected": 0,
+     "codes": {
+      "204": 17376
+     },
+     "longest_no_ack_s": 4.15,
+     "all_failing_s": 0.0,
+     "partly_failing_s": 0.0,
+     "max_latency_s": 4.57,
+     "client_stalls": [],
+     "errors": {},
+     "placement": {
+      "1": [
+       0,
+       3
+      ],
+      "2": [
+       2,
+       7
+      ],
+      "3": [
+       16,
+       8
+      ],
+      "4": [
+       8,
+       8
+      ],
+      "5": [
+       6,
+       6
+      ]
+     },
+     "max_primary_deviation": 9.6
+    },
+    {
+     "step": "scale:6",
+     "started_s": 361.06,
+     "action_s": 82.75,
+     "converged_s": 82.83,
+     "attempted": 13129,
+     "acknowledged": 13129,
+     "rejected": 0,
+     "codes": {
+      "204": 13129
+     },
+     "longest_no_ack_s": 2.08,
+     "all_failing_s": 0.0,
+     "partly_failing_s": 0.0,
+     "max_latency_s": 2.55,
+     "client_stalls": [],
+     "errors": {},
+     "placement": {
+      "1": [
+       0,
+       3
+      ],
+      "2": [
+       2,
+       2
+      ],
+      "3": [
+       11,
+       8
+      ],
+      "4": [
+       8,
+       8
+      ],
+      "5": [
+       6,
+       6
+      ],
+      "6": [
+       5,
+       5
+      ]
+     },
+     "max_primary_deviation": 5.67
+    },
+    {
+     "step": "gateways:4",
+     "started_s": 458.91,
+     "action_s": 2.86,
+     "converged_s": 2.92,
+     "attempted": 2877,
+     "acknowledged": 2877,
+     "rejected": 0,
+     "codes": {
+      "204": 2877
+     },
+     "longest_no_ack_s": 1.5,
+     "all_failing_s": 0.0,
+     "partly_failing_s": 0.0,
+     "max_latency_s": 1.68,
+     "client_stalls": [],
+     "errors": {},
+     "placement": {
+      "1": [
+       0,
+       3
+      ],
+      "2": [
+       2,
+       2
+      ],
+      "3": [
+       11,
+       8
+      ],
+      "4": [
+       8,
+       8
+      ],
+      "5": [
+       6,
+       6
+      ],
+      "6": [
+       5,
+       5
+      ]
+     },
+     "max_primary_deviation": 5.67
+    },
+    {
+     "step": "rollout",
+     "started_s": 476.85,
+     "action_s": 122.22,
+     "converged_s": 125.39,
+     "attempted": 17909,
+     "acknowledged": 17273,
+     "rejected": 636,
+     "codes": {
+      "204": 17273,
+      "503": 636
+     },
+     "longest_no_ack_s": 2.39,
+     "all_failing_s": 0.0,
+     "partly_failing_s": 13.0,
+     "max_latency_s": 2.5,
+     "client_stalls": [],
+     "errors": {
+      "primary RPC: RF=2 write placement unavailable": [
+       -421.38,
+       122.78,
+       50
+      ],
+      "primary RPC: peer connection lost: Connection refused (os error 111)": [
+       -421.28,
+       115.38,
+       79
+      ],
+      "primary RPC: secondary did not confirm a contiguous dual-disk prefix": [
+       -419.17,
+       111.8,
+       602
+      ],
+      "primary RPC: read lease revoked on tablet 20 at epoch 8": [
+       46.4,
+       48.9,
+       2
+      ],
+      "primary RPC: read lease revoked on tablet 6 at epoch 3": [
+       68.98,
+       69.86,
+       4
+      ],
+      "primary RPC: read lease revoked on tablet 7 at epoch 5": [
+       93.37,
+       93.42,
+       2
+      ],
+      "primary RPC: read lease revoked on tablet 10 at epoch 5": [
+       93.29,
+       93.48,
+       7
+      ],
+      "primary RPC: peer connection lost: peer closed connection without sending TLS close_notify: https://docs.rs/rustls/latest/rustls/manual/_03_howto/index.html#une": [
+       93.51,
+       93.55,
+       1
+      ]
+     },
+     "placement": {
+      "1": [
+       0,
+       3
+      ],
+      "2": [
+       2,
+       28
+      ],
+      "3": [
+       29,
+       0
+      ],
+      "4": [
+       0,
+       1
+      ],
+      "5": [
+       1,
+       0
+      ],
+      "6": [
+       0,
+       0
+      ]
+     },
+     "max_primary_deviation": 23.67
+    },
+    {
+     "step": "baseline:30",
+     "started_s": 617.26,
+     "action_s": 30.05,
+     "converged_s": 30.35,
+     "attempted": 5699,
+     "acknowledged": 5699,
+     "rejected": 0,
+     "codes": {
+      "204": 5699
+     },
+     "longest_no_ack_s": 4.53,
+     "all_failing_s": 0.0,
+     "partly_failing_s": 0.0,
+     "max_latency_s": 4.6,
+     "client_stalls": [],
+     "errors": {},
+     "placement": {
+      "1": [
+       0,
+       3
+      ],
+      "2": [
+       2,
+       28
+      ],
+      "3": [
+       29,
+       0
+      ],
+      "4": [
+       0,
+       1
+      ],
+      "5": [
+       1,
+       0
+      ],
+      "6": [
+       0,
+       0
+      ]
+     },
+     "max_primary_deviation": 23.67
+    }
+   ],
+   "total": {
+    "attempted": 98471,
+    "acknowledged": 97707,
+    "rejected": 764,
+    "codes": {
+     "204": 97707,
+     "503": 764
+    },
+    "longest_no_ack_s": 8.58,
+    "all_failing_s": 0.0,
+    "partly_failing_s": 17.0,
+    "max_latency_s": 8.95,
+    "client_stalls": []
+   },
+   "read_back": {
+    "0": [
+     12171,
+     12167,
+     12265
+    ],
+    "1": [
+     12214,
+     12214,
+     12306
+    ],
+    "2": [
+     12203,
+     12201,
+     12297
+    ],
+    "3": [
+     12229,
+     12225,
+     12321
+    ],
+    "4": [
+     12228,
+     12224,
+     12327
+    ],
+    "5": [
+     12211,
+     12207,
+     12303
+    ],
+    "6": [
+     12253,
+     12249,
+     12339
+    ],
+    "7": [
+     12224,
+     12220,
+     12313
+    ]
+   },
+   "acknowledged_missing": {},
+   "unacknowledged_present": 26,
+   "present_beyond_attempted": 0
+  }
+ ]
+}

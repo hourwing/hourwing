@@ -1,0 +1,18 @@
+Hourwing {{ .Chart.AppVersion }}: {{ .Values.storage.replicas }} storage nodes{{ if .Values.gateway.enabled }} and {{ .Values.gateway.replicas }} gateways{{ end }}, {{ .Values.cluster.tablets }} tablets, two copies of every write.
+
+Endpoint inside the cluster:
+  http://{{ include "hourwing.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}
+
+Prometheus remote write (one route per tenant, see docs/configuration.md):
+  remote_write:
+    - url: http://{{ include "hourwing.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}/r/<route>/api/v1/write
+
+Grafana Prometheus data source:
+  http://{{ include "hourwing.fullname" . }}.{{ .Release.Namespace }}.svc:{{ .Values.service.port }}/r/<route>
+
+Wait until every node is ready, then check placement and replicas:
+  kubectl -n {{ .Release.Namespace }} rollout status statefulset/{{ include "hourwing.fullname" . }}-storage
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "hourwing.fullname" . }} {{ .Values.service.port }}
+  hourwing status --url http://127.0.0.1:{{ .Values.service.port }}
+
+Add storage nodes with --set storage.replicas=N (up to 6). Storage nodes cannot be removed.

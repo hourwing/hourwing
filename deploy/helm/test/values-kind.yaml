@@ -1,0 +1,44 @@
+# Values for the kind cluster in kind.yaml: a locally built image, anonymous access, one storage
+# node per worker and gateways on the control-plane node, so stopping a worker stops one storage
+# node and no gateway.
+image:
+  repository: hourwing
+  tag: dev
+  pullPolicy: Never
+peerTLS:
+  existingSecret: hourwing-peer-tls
+auth:
+  allowAnonymous: true
+cluster:
+  name: kind-elasticity
+  tablets: 32
+storage:
+  replicas: 3
+  podAntiAffinity: hard
+  minReadySeconds: 10
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      memory: 1536Mi
+  persistence:
+    size: 2Gi
+gateway:
+  enabled: true
+  replicas: 2
+  nodeSelector:
+    node-role.kubernetes.io/control-plane: ""
+  tolerations:
+    - key: node-role.kubernetes.io/control-plane
+      operator: Exists
+      effect: NoSchedule
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 768Mi
+service:
+  type: NodePort
+  nodePort: 30920

@@ -69,7 +69,7 @@ hourwing join --cluster ./hourwing-data --node 4
 
 - 如果某个分片找不到第二个能落盘的副本，写入这个分片会收到 `HTTP 503`。在[首页示意图](https://hourwing.com/?lang=zh)上切换副本状态，就能看到确认条件的变化，不会影响真实集群。
 - [有界模型检查](specs/tla/README.md)覆盖特定故障场景。到目前为止，所有故障实测（包括下表里的时间）都来自同一台主机上的三个进程（[故障切换探针](bench/product-path/failover-probe.py)），说明不了整台机器、一块磁盘或机器之间的网络出故障时会怎样。
-- Hourwing 目前是**开发预览版**。[兼容策略](docs/compatibility.md)说明了节点如何协商协议版本、通过 Raft 维护集群版本。按[路线图](ROADMAP.md)，`v0.1` 之后会优先控制内存用量、支持重启后主副本回迁，并验证持续写入下的滚动升级。发布 `v1.0` 前，还要在独立主机上完成千万序列测试（G7）和三台扩至六台的在线扩容测试（G8）。
+- Hourwing 目前是**开发预览版**。[兼容策略](docs/compatibility.md)说明了节点如何协商协议版本、通过 Raft 维护集群版本。按[路线图](ROADMAP.md)，`v0.1` 之后会优先控制内存用量、支持重启后主副本回迁，并验证持续写入下的滚动升级。目前在 [Kubernetes 上逐台重启](docs/evidence/2026-12-12-helm-elasticity-on-kind.md)一轮后，大部分主副本会集中到一个节点上。发布 `v1.0` 前，还要在独立主机上完成千万序列测试（G7）和三台扩至六台的在线扩容测试（G8）。
 
 #### 故障时客户端会看到什么
 
@@ -119,6 +119,7 @@ hourwing join --cluster ./hourwing-data --node 4
 ## 安装与从源码构建
 
 - **预编译包与容器镜像**：正式 Tag（`v*.*.*`）通过 [GitHub Releases](https://github.com/hourwing/hourwing/releases) 自动发布 Linux (`x86_64` / `aarch64`) 与 macOS (`arm64`) 压缩包和 `SHA256SUMS`，并推送 `linux/amd64` 和 `linux/arm64` 镜像 `ghcr.io/hourwing/hourwing:<版本号>`。Linux 压缩包需要 glibc 2.31 或更新，RHEL 9、Amazon Linux 2023、Debian 11 和 Ubuntu 20.04 都可以运行。滚动升级前先用 `hourwing --version` 检查新的二进制（见[兼容策略](docs/compatibility.md)）。
+- **Kubernetes**：[Helm chart](deploy/helm/hourwing/README.md) 用 StatefulSet 运行三到六个存储节点，可选用 Deployment 运行网关。节点之间用 Pod 的 DNS 名互相寻址，Pod 换了 IP 也不受影响。调大 `storage.replicas` 即可在线加存储节点。每次发版也会发布 chart：`oci://ghcr.io/hourwing/charts/hourwing`。想在一台机器上试，参照 [kind 测试说明](deploy/helm/test/README.md)。
 - **源码构建**：需要 Rust `1.88.0`（Linux 发布构建默认启用 `jemalloc`，如需使用系统分配器可加 `--no-default-features`）：
 
 ```bash

@@ -69,7 +69,7 @@ Use your existing Prometheus remote write configuration and query the data with 
 
 - A successful write requires both copies of the write-ahead log to reach disk. If a tablet has no second durable copy available, writes to it return `HTTP 503`. Test this behavior in the [interactive illustration](https://hourwing.com/) without taking a node offline.
 - [Bounded model checking](specs/tla/README.md) covers specific failure scenarios. Every failure measurement so far, including the timings in the table below, comes from three processes on one host ([failover probe](bench/product-path/failover-probe.py)). One host cannot show what happens when a machine, a disk or the network between machines fails.
-- Hourwing is a **developer preview**. The [compatibility policy](docs/compatibility.md) describes protocol negotiation and the replicated cluster version. After `v0.1`, the [roadmap](ROADMAP.md) prioritizes memory limits, moving primaries back after restarts, and rolling upgrades with continuous writes. The 10 million series test (G7) and three-to-six-host expansion (G8) still require independent machines before `v1.0`.
+- Hourwing is a **developer preview**. The [compatibility policy](docs/compatibility.md) describes protocol negotiation and the replicated cluster version. After `v0.1`, the [roadmap](ROADMAP.md) prioritizes memory limits, moving primaries back after restarts, and rolling upgrades with continuous writes. A [rolling restart on Kubernetes](docs/evidence/2026-12-12-helm-elasticity-on-kind.md) currently leaves most primaries on one node. The 10 million series test (G7) and three-to-six-host expansion (G8) still require independent machines before `v1.0`.
 
 #### What clients see during failures
 
@@ -121,6 +121,10 @@ Offered load was fixed at 40,000 samples/s. Each stage had fewer than 100 reques
 ### Prebuilt Binaries & Container Images
 
 Tagged releases (`v*.*.*`) publish archives for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin` with `SHA256SUMS` on [GitHub Releases](https://github.com/hourwing/hourwing/releases), and a `linux/amd64` and `linux/arm64` image at `ghcr.io/hourwing/hourwing:<version>` (see [`.github/workflows/release.yml`](.github/workflows/release.yml)). The Linux archives need glibc 2.31 or later: RHEL 9, Amazon Linux 2023, Debian 11 and Ubuntu 20.04 qualify. Run `hourwing --version` to check a binary before a [rolling upgrade](docs/compatibility.md).
+
+### Kubernetes
+
+The [Helm chart](deploy/helm/hourwing/README.md) runs three to six storage nodes in a StatefulSet and optional gateways in a Deployment. Peers find each other by the DNS names of their pods, so pods can be rescheduled. Raising `storage.replicas` adds storage nodes online. Each release also publishes the chart, at `oci://ghcr.io/hourwing/charts/hourwing`. To try it on one machine, follow the [kind test](deploy/helm/test/README.md).
 
 ### Building from Source
 
@@ -228,6 +232,7 @@ Choose [local memory targets](docs/configuration.md#process-memory-targets) per 
 | `--self-monitoring` | From `cluster.json` | Enables built-in self-monitoring into `hourwing-internal`. |
 | `--self-monitoring-interval DUR` | `15s` | Overrides self-monitoring interval (`>= 500ms`). |
 | `--listen IP:PORT` | `127.0.0.1:9201` | Client HTTP listener address. |
+| `--peer-listen IP:PORT` | Manifest address | Peer RPC listener of a storage node, such as `0.0.0.0:9301` when `peers` names hosts by DNS. |
 | `--allow-anonymous` | `false` | Allows a non-loopback `--listen` without strict authentication. Use only when every client that can reach the listener is trusted, for example behind an authenticating proxy. |
 | `--threads N` | CPU cores | Tokio worker thread count. |
 | `hourwing status` | `--url http://127.0.0.1:9201` | Operator CLI (`--json`, `--bearer-token-file PATH`). |

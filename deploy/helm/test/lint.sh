@@ -1,0 +1,48 @@
+#!/bin/sh
+# Lints the chart, checks the peer names it renders and that it refuses invalid values. Needs helm.
+set -eu
+
+here="$(cd "$(dirname "$0")" && pwd)"
+chart="$here/../hourwing"
+
+render() {
+    helm template t "$chart" --namespace ns --set peerTLS.existingSecret=tls "$@"
+}
+
+helm lint --strict "$chart" --set peerTLS.existingSecret=tls --set auth.allowAnonymous=true
+helm lint --strict "$chart" -f "$here/values-kind.yaml"
+
+config="$(render --set auth.existingSecret=tokens --set storage.replicas=5 --set gateway.enabled=true \
+    --show-only templates/configmap.yaml)"
+for want in \
+    '"1": "t-hourwing-storage-0.t-hourwing-peers.ns.svc.cluster.local:9301"' \
+    '"3": "t-hourwing-storage-2.t-hourwing-peers.ns.svc.cluster.local:9301"' \
+    '"join_peers": {' \
+    '"5": "t-hourwing-storage-4.t-hourwing-peers.ns.svc.cluster.local:9301"' \
+    '"require_route_key": true'; do
+    case "$config" in
+    *"$want"*) ;;
+    *) echo "the rendered cluster.json lacks $want" >&2; exit 1 ;;
+    esac
+done
+
+refuses() {
+    if render "$@" >/dev/null 2>&1; then
+        echo "the chart accepted invalid values: $*" >&2
+        exit 1
+    fi
+}
+if helm template t "$chart" --set auth.allowAnonymous=true >/dev/null 2>&1; then
+    echo "the chart accepted values without peerTLS.existingSecret" >&2
+    exit 1
+fi
+refuses
+refuses --set auth.allowAnonymous=true --set auth.existingSecret=tokens
+refuses --set auth.allowAnonymous=true --set storage.replicas=7
+refuses --set auth.allowAnonymous=true --set storage.replicas=2
+refuses --set auth.allowAnonymous=true --set cluster.genesisNodes=2
+refuses --set auth.allowAnonymous=true --set cluster.genesisNodes=4 --set storage.replicas=3
+refuses --set auth.allowAnonymous=true --set cluster.tablets=24
+refuses --set auth.allowAnonymous=true --set storage.replicas=6 --set cluster.tablets=4
+refuses --set auth.allowAnonymous=true --set cluster.extraConfig.tablets=8
+echo "chart checks passed"

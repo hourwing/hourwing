@@ -1,0 +1,127 @@
+# Hourwing chart values. README.md describes the setup, scaling and upgrades.
+
+image:
+  repository: ghcr.io/hourwing/hourwing
+  # Defaults to the chart's appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+# Kubernetes cluster DNS domain, part of every peer address.
+clusterDomain: cluster.local
+
+cluster:
+  # Cluster name recorded on every disk. Defaults to the release's full name.
+  name: ""
+  # Power of two in 2..4096, at least the number of storage nodes. Fixed at install.
+  tablets: 32
+  # Storage nodes created at install (3..6); nodes 1-3 vote in the metadata log. Fixed at install.
+  genesisNodes: 3
+  # Retention period such as "30d"; empty keeps the built-in default.
+  retentionPeriod: ""
+  # Write the cluster's own metrics into the hourwing-internal route.
+  selfMonitoring: false
+  # Other cluster.json fields, for example cardinality_quotas or dead_node_delay
+  # (see docs/configuration.md). route_key_shared_k is fixed at install.
+  extraConfig: {}
+
+peerTLS:
+  # Required. Secret holding ca.pem and, for every storage node N up to storage.replicas,
+  # node-N.cert.pem and node-N.key.pem, plus gateway.cert.pem and gateway.key.pem when the
+  # gateway is enabled. deploy/helm/create-peer-tls-secret.sh creates it from `hourwing cert`.
+  existingSecret: ""
+
+auth:
+  # Serve anonymous reads and writes. Only for a network where every client is trusted.
+  allowAnonymous: false
+  # Secret holding an auth_tokens_file (bearer tokens with route grants), which turns on
+  # require_route_key. One of allowAnonymous or existingSecret is required.
+  existingSecret: ""
+  key: tokens.json
+
+storage:
+  # Storage nodes, genesisNodes..6. Raising it joins nodes online; nodes cannot leave yet.
+  replicas: 3
+  httpPort: 9201
+  peerPort: 9301
+  threads: 2
+  # Memory target as a percentage of the container limit (--memory-percent); empty keeps 60.
+  memoryPercent: ""
+  resources: {}
+  persistence:
+    # Empty uses the cluster's default StorageClass.
+    storageClass: ""
+    accessModes:
+      - ReadWriteOnce
+    size: 20Gi
+  # hard: at most one storage pod per Kubernetes node; soft: spread when possible.
+  podAntiAffinity: soft
+  # A stopping node first moves its primaries to their secondaries.
+  terminationGracePeriodSeconds: 60
+  # Lets Services stop routing to a stopping pod before it closes its listener.
+  preStopSleepSeconds: 5
+  # Time a restarted node stays ready before the next node of a rolling update restarts.
+  minReadySeconds: 30
+  startupProbe:
+    # A node replays its write-ahead log before it serves; allow 15 minutes.
+    periodSeconds: 5
+    failureThreshold: 180
+  extraEnv: []
+  podLabels: {}
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  # Replaces the anti-affinity derived from podAntiAffinity.
+  affinity: {}
+  topologySpreadConstraints: []
+  priorityClassName: ""
+
+gateway:
+  # Stateless query and write gateways that hold no data.
+  enabled: false
+  replicas: 2
+  httpPort: 9200
+  threads: 2
+  memoryPercent: ""
+  resources: {}
+  extraEnv: []
+  podLabels: {}
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  priorityClassName: ""
+
+service:
+  type: ClusterIP
+  port: 9201
+  # Fixed node port when type is NodePort; empty lets Kubernetes choose.
+  nodePort: ""
+  annotations: {}
+
+podDisruptionBudget:
+  # Allow one storage node and one gateway down at a time.
+  enabled: true
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL

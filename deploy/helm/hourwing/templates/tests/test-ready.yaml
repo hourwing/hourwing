@@ -1,0 +1,28 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "hourwing.fullname" . }}-test-ready
+  labels:
+    {{- include "hourwing.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    {{- toYaml .Values.podSecurityContext | nindent 4 }}
+  containers:
+    - name: ready
+      image: {{ include "hourwing.image" . }}
+      imagePullPolicy: {{ .Values.image.pullPolicy }}
+      command:
+        - /bin/sh
+        - -ec
+        - |
+          {{- range $ordinal := until (.Values.storage.replicas | int) }}
+          curl -fsS --retry 30 --retry-delay 2 --retry-all-errors http://{{ include "hourwing.fullname" $ }}-storage-{{ $ordinal }}.{{ include "hourwing.peersService" $ }}:{{ $.Values.storage.httpPort }}/-/ready
+          {{- end }}
+          curl -fsS --retry 30 --retry-delay 2 --retry-all-errors http://{{ include "hourwing.fullname" . }}:{{ .Values.service.port }}/-/ready
+      securityContext:
+        {{- toYaml .Values.securityContext | nindent 8 }}

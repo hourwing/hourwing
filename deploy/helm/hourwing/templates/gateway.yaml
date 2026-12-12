@@ -1,0 +1,156 @@
+{{- if .Values.gateway.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "hourwing.fullname" . }}-gateway
+  labels:
+    {{- include "hourwing.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+spec:
+  replicas: {{ .Values.gateway.replicas }}
+  selector:
+    matchLabels:
+      {{- include "hourwing.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: gateway
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        {{- include "hourwing.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: gateway
+        {{- with .Values.gateway.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        # Unlike storage pods, gateways restart when nodes are added: a new pod reads the new
+        # join_peers at once instead of after the kubelet's ConfigMap sync.
+        checksum/config: {{ include "hourwing.manifest" . | sha256sum }}
+        {{- with .Values.gateway.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "hourwing.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.gateway.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      terminationGracePeriodSeconds: 30
+      {{- with .Values.gateway.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.gateway.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.gateway.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      initContainers:
+        {{- include "hourwing.tlsInit" (dict "root" . "identity" "gateway") | nindent 8 }}
+      containers:
+        - name: hourwing
+          image: {{ include "hourwing.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: HOURWING_ROLE
+              value: gateway
+            - name: HOURWING_CONFIG
+              value: /etc/hourwing/config/cluster.json
+            - name: HOURWING_PEER_TLS_DIR
+              value: /etc/hourwing/tls
+            - name: HOURWING_LISTEN
+              value: "0.0.0.0:{{ .Values.gateway.httpPort }}"
+            - name: HOURWING_THREADS
+              value: {{ .Values.gateway.threads | quote }}
+            {{- if .Values.gateway.memoryPercent }}
+            - name: HOURWING_MEMORY_PERCENT
+              value: {{ .Values.gateway.memoryPercent | quote }}
+            {{- end }}
+            {{- if .Values.auth.allowAnonymous }}
+            - name: HOURWING_ALLOW_ANONYMOUS
+              value: "true"
+            {{- end }}
+            {{- with .Values.gateway.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.gateway.httpPort }}
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: http
+            periodSeconds: 2
+            timeoutSeconds: 3
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", {{ .Values.storage.preStopSleepSeconds | quote }}]
+          {{- with .Values.gateway.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/hourwing/config
+              readOnly: true
+            - name: peer-tls
+              mountPath: /etc/hourwing/tls
+              readOnly: true
+            {{- if .Values.auth.existingSecret }}
+            - name: auth
+              mountPath: /etc/hourwing/auth
+              readOnly: true
+            {{- end }}
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "hourwing.fullname" . }}
+        - name: peer-tls-secret
+          secret:
+            secretName: {{ .Values.peerTLS.existingSecret }}
+            defaultMode: 0400
+            items:
+              - key: ca.pem
+                path: ca.pem
+              - key: gateway.cert.pem
+                path: gateway.cert.pem
+              - key: gateway.key.pem
+                path: gateway.key.pem
+        - name: peer-tls
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        {{- if .Values.auth.existingSecret }}
+        - name: auth
+          secret:
+            secretName: {{ .Values.auth.existingSecret }}
+            defaultMode: 0400
+        {{- end }}
+        - name: tmp
+          emptyDir: {}
+{{- end }}

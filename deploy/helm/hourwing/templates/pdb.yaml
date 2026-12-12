@@ -1,0 +1,31 @@
+{{- if .Values.podDisruptionBudget.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "hourwing.fullname" . }}-storage
+  labels:
+    {{- include "hourwing.labels" . | nindent 4 }}
+    app.kubernetes.io/component: storage
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "hourwing.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: storage
+{{- if and .Values.gateway.enabled (gt (int .Values.gateway.replicas) 1) }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "hourwing.fullname" . }}-gateway
+  labels:
+    {{- include "hourwing.labels" . | nindent 4 }}
+    app.kubernetes.io/component: gateway
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "hourwing.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: gateway
+{{- end }}
+{{- end }}

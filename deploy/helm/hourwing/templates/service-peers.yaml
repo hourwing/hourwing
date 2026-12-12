@@ -1,0 +1,21 @@
+# Stable DNS names for storage pods. Peers must find each other before they are ready.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "hourwing.peersService" . }}
+  labels:
+    {{- include "hourwing.labels" . | nindent 4 }}
+    app.kubernetes.io/component: storage
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "hourwing.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: storage
+  ports:
+    - name: peer
+      port: {{ .Values.storage.peerPort }}
+      targetPort: peer
+    - name: http
+      port: {{ .Values.storage.httpPort }}
+      targetPort: http

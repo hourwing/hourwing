@@ -1,0 +1,24 @@
+# Client entry point for remote write, PromQL and the status API: the gateways when enabled,
+# otherwise the storage nodes.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "hourwing.fullname" . }}
+  labels:
+    {{- include "hourwing.labels" . | nindent 4 }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "hourwing.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: {{ ternary "gateway" "storage" .Values.gateway.enabled }}
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http
+      {{- if and .Values.service.nodePort (eq .Values.service.type "NodePort") }}
+      nodePort: {{ .Values.service.nodePort }}
+      {{- end }}

@@ -1,8 +1,8 @@
 name: Release Binaries & Container Image
 
-# A version tag builds, checks and publishes the archives, the GitHub Release and the
-# multi-architecture image. A manual run builds the same archives and images without
-# publishing anything.
+# A version tag builds, checks and publishes the archives, the multi-architecture image, the
+# Helm chart and the GitHub Release. A manual run builds the same archives, images and chart
+# package without publishing anything.
 
 on:
   push:
@@ -101,7 +101,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     # Announce the release last, once every archive built and the image is tagged.
-    needs: [build-binaries, publish-image]
+    needs: [build-binaries, chart, publish-image]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     steps:
@@ -117,7 +117,18 @@ jobs:
 
       - name: Generate combined SHA256SUMS
         working-directory: dist
-        run: sha256sum *.tar.gz > SHA256SUMS
+        run: sha256sum *.tar.gz *.tgz > SHA256SUMS
+
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+
+      # Installs with `helm install hourwing oci://ghcr.io/<owner>/charts/hourwing --version X`.
+      - name: Push the Helm chart to GHCR
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "${TOKEN}" | helm registry login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
+          helm push dist/hourwing-*.tgz "oci://ghcr.io/${GITHUB_REPOSITORY_OWNER}/charts"
 
       # Release pages do not resolve repository-relative links, so they point at the tag.
       - name: Take the release notes from CHANGELOG.md
@@ -140,7 +151,40 @@ jobs:
           generate_release_notes: true
           files: |
             dist/*.tar.gz
+            dist/*.tgz
             dist/SHA256SUMS
+
+  chart:
+    name: Package the Helm chart
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Helm
+        uses: azure/setup-helm@v4
+
+      - name: Check the chart's release
+        run: |
+          chart="$(sed -n 's/^version: *//p' deploy/helm/hourwing/Chart.yaml)"
+          app="$(sed -n 's/^appVersion: *"\{0,1\}\([^"]*\)"\{0,1\} *$/\1/p' deploy/helm/hourwing/Chart.yaml)"
+          echo "chart ${chart}, app ${app}"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && { [ "${chart}" != "${GITHUB_REF_NAME#v}" ] || [ "${app}" != "${GITHUB_REF_NAME#v}" ]; }; then
+            echo "::error::Chart.yaml has version ${chart} and appVersion ${app}, but the tag is ${GITHUB_REF_NAME}"
+            exit 1
+          fi
+
+      - name: Lint and package the chart
+        run: |
+          sh deploy/helm/test/lint.sh
+          helm package deploy/helm/hourwing --destination dist
+
+      - name: Upload the chart package
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-chart
+          path: dist/*.tgz
+          if-no-files-found: error
 
   build-image:
     name: Build image ${{ matrix.platform }}
@@ -205,7 +249,7 @@ jobs:
 
   publish-image:
     name: Publish GHCR Container Image
-    needs: [build-binaries, build-image]
+    needs: [build-binaries, chart, build-image]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     steps:

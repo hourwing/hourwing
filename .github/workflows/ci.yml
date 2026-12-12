@@ -39,3 +39,5 @@ jobs:
         env:
           HOURWING_TEST_NGINX: "1"
         run: PATH="$GITHUB_WORKSPACE/engine/target/debug:$PATH" python3 -B test_quickstart.py -v
+      - name: Lint the Helm chart and check the values it refuses
+        run: sh deploy/helm/test/lint.sh

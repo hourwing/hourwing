@@ -1,0 +1,80 @@
+# Hourwing Helm Chart
+
+This chart runs a Hourwing cluster on Kubernetes: three to six storage nodes in a StatefulSet and, optionally, stateless gateways in a Deployment. Every write is acknowledged once two storage nodes have it on disk, as described in the [main README](../../../README.md).
+
+| Object | Purpose |
+| --- | --- |
+| StatefulSet `<release>-storage` | Storage node N runs in pod N-1, with its own PersistentVolumeClaim |
+| Service `<release>-peers` (headless) | Stable DNS names that storage nodes and gateways use for peer RPC |
+| Service `<release>` | Remote write, PromQL and the status API, on the gateways if enabled, otherwise on the storage nodes |
+| Deployment `<release>-gateway` | Optional stateless gateways (`gateway.enabled`) |
+| ConfigMap `<release>` | The cluster manifest `cluster.json`, generated from the values |
+| PodDisruptionBudgets | At most one storage node and one gateway down for voluntary disruptions |
+
+## Install
+
+1. Create the peer TLS Secret. Storage nodes and gateways prove their identity to each other with certificates from a cluster CA. The script runs `hourwing cert` and stores the identities of nodes 1 to 6 and the gateway, but not the CA key:
+
+   ```bash
+   deploy/helm/create-peer-tls-secret.sh hourwing-peer-tls monitoring
+   ```
+
+   Keep the `ca.key` it prints offline. It is needed only to issue replacement identities.
+
+2. Choose how clients authenticate. Either store a [`tokens.json`](../../../docs/configuration.md#strict-mode-require_route_key-true--tokensjson) with bearer tokens and route grants in a Secret (`kubectl create secret generic hourwing-tokens --from-file=tokens.json`) and set `auth.existingSecret=hourwing-tokens`, or set `auth.allowAnonymous=true` on a network where every client is trusted.
+
+3. Install from a checkout, or replace `deploy/helm/hourwing` with `oci://ghcr.io/hourwing/charts/hourwing --version <release>` to use a published chart:
+
+   ```bash
+   helm install hourwing deploy/helm/hourwing --namespace monitoring \
+     --set peerTLS.existingSecret=hourwing-peer-tls \
+     --set auth.existingSecret=hourwing-tokens \
+     --set storage.persistence.size=100Gi
+   kubectl -n monitoring rollout status statefulset/hourwing-storage
+   helm test hourwing --namespace monitoring
+   ```
+
+Prometheus writes to `http://hourwing.monitoring.svc:9201/r/<route>/api/v1/write` and Grafana queries `http://hourwing.monitoring.svc:9201/r/<route>`. Port-forward the Service and run `hourwing status --url http://127.0.0.1:9201` to see each node's primaries, secondaries and build.
+
+## Values
+
+| Value | Default | Notes |
+| --- | --- | --- |
+| `cluster.tablets` | `32` | Power of two, at least `storage.replicas`. Fixed at install. |
+| `cluster.genesisNodes` | `3` | Storage nodes created at install; nodes 1 to 3 vote in the metadata log. Fixed at install. |
+| `cluster.retentionPeriod`, `cluster.selfMonitoring` | unset, `false` | Can change at any time; storage pods restart one at a time. |
+| `cluster.extraConfig` | `{}` | Other [`cluster.json`](../../../docs/configuration.md#field-reference--mutability-rules) fields, such as `cardinality_quotas` or `route_key_shared_k` (fixed at install). |
+| `storage.replicas` | `3` | `genesisNodes` to 6. Raising it adds nodes online; it cannot be lowered. |
+| `storage.persistence.*` | `20Gi`, default StorageClass | One ReadWriteOnce volume per node. Use local or block storage with low `fdatasync` latency. |
+| `storage.resources`, `gateway.resources` | unset | Hourwing sizes its caches from the container memory limit (`storage.memoryPercent`, default 60). |
+| `storage.podAntiAffinity` | `soft` | `hard` requires one storage pod per Kubernetes node, so a node failure stops only one copy of any tablet. Use `hard` in production. |
+| `storage.terminationGracePeriodSeconds` | `60` | A stopping node first moves its primaries to their secondaries. |
+| `storage.minReadySeconds` | `30` | Pause after a node is ready before a rolling update restarts the next one. |
+| `gateway.enabled`, `gateway.replicas` | `false`, `2` | Stateless gateways scale freely. |
+| `service.type` | `ClusterIP` | |
+
+## How Storage Nodes Find Each Other
+
+Pod IPs change whenever a pod is rescheduled, so the generated manifest names each peer by the DNS name of its pod in the headless Service, for example `hourwing-storage-0.hourwing-peers.monitoring.svc.cluster.local:9301`. Peers resolve the name for every new connection and accept only private or loopback addresses, the rule that applies to an IP written in the manifest. Each storage node listens on `0.0.0.0:9301` (`--peer-listen`) because its name can still resolve to the old pod's IP for a few seconds after a restart. The headless Service publishes pods before they are ready, since the first nodes must reach each other to elect a leader. Certificates name `node-N.hourwing`, not addresses, so they survive any address change.
+
+## Adding Storage Nodes
+
+```bash
+helm upgrade hourwing deploy/helm/hourwing --namespace monitoring --reuse-values --set storage.replicas=4
+```
+
+The chart appends the new pod's DNS name to `join_peers` in the ConfigMap and creates the pod with an empty volume. Running storage nodes reread `join_peers` every half second once the kubelet updates their ConfigMap volume, which takes up to about a minute; they do not restart. Gateways restart one at a time so that they reach the new node as soon as it takes primaries. The leader admits the node once every storage node agrees on the new list, copies replicas to it and then moves primaries with planned handoffs, as in [online storage expansion](../../../docs/configuration.md#online-storage-expansion). Add one node at a time and wait until `/api/v1/status/cluster` shows `raft.expansion: null` and the new node holds primaries.
+
+Storage nodes cannot be removed yet: the chart refuses to lower `storage.replicas`, and deleting a node's PersistentVolumeClaim loses that node's copies. Cluster name, tablets and the first nodes' addresses are recorded on every disk; the chart compares them with the running ConfigMap and refuses an upgrade that changes them.
+
+## Upgrades and Restarts
+
+`helm upgrade --set image.tag=<version>` replaces storage pods one at a time, from the highest ordinal down. Each pod moves its primaries away when it stops, comes back on the same volume, catches up and becomes ready, and the next one waits `minReadySeconds`. Upgrade gateways at any point. Upgrade one minor release at a time; the [compatibility policy](../../../docs/compatibility.md) states what can be rolled back and when the new release's formats take effect.
+
+A node that comes back catches up the replicas it still holds. Primaries, and the replicas that moved to other nodes while it was away, do not move back yet, so a series of restarts can leave most primaries on one node and a node with no replicas at all. See the [kind report](../../../docs/evidence/2026-12-12-helm-elasticity-on-kind.md).
+
+A pod that does not stop within `terminationGracePeriodSeconds` is killed, which the cluster treats as a crash: writes to that node's tablets fail for up to about 8 seconds until their secondaries take over.
+
+## Testing on One Machine
+
+[`test/`](../test/README.md) runs the chart on [kind](https://kind.sigs.k8s.io), where every Kubernetes node is a container on the same host, and measures availability while pods are deleted, killed and frozen, nodes are added and the StatefulSet is restarted. It exercises Kubernetes scheduling, DNS, Services and volumes, but not independent disks, networks or clocks. See its [report](../../../docs/evidence/2026-12-12-helm-elasticity-on-kind.md).

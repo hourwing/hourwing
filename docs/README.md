@@ -7,6 +7,7 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 - **[Project Overview & Quickstart](../README.md)** ([简体中文](../README.zh-CN.md)) — Durability contract, measured single-host highlights, 30-second Docker Compose evaluation, and HTTP API summary.
 - **[Configuration Reference](configuration.md)** — Complete CLI flags, `cluster.json` manifest schema (immutable disk identity vs restart-mutable policies), strict Bearer RBAC (`tokens.json`), cardinality quotas, `RouteKey` routing, and Docker environment variables.
 - **[3-Node Docker Compose Quickstart](../deploy/docker-compose/README.md)** — Local RF=2 cluster + stateless gateway + Prometheus + Grafana walkthrough and failover test.
+- **[Helm Chart](../deploy/helm/hourwing/README.md)** — Storage StatefulSet, optional gateways, peer DNS names, online storage additions and upgrades on Kubernetes. The [kind test](../deploy/helm/test/README.md) runs the chart on one machine.
 - **[Product Roadmap](../ROADMAP.md)** & **[Changelog](../CHANGELOG.md)** — Milestone gates (`M1-G0` through `M1-G8`), upcoming backlog, and shipped features.
 
 ## Architecture & Formal Verification
@@ -42,6 +43,7 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 - **[Interim WAL Replicas Report](evidence/2026-12-12-m1-interim-wal-replicas.md)** — Planned stops, crashes and long outages against the removed whole-tablet rebuild, TLA+ results and what remains.
 - **[Leader-Node Crash Failover Report](evidence/2026-12-12-m1-leader-crash-failover.md)** — Election reports and storage-node presence, TLA+ results, and write availability when the control-plane leader's node crashes, before/after A/B with planned-stop and follower regressions.
 - **[Version Negotiation Report](evidence/2026-12-12-m1-version-negotiation.md)** — Peer protocol negotiation and the cluster version: TLA+ results, a three-process rolling upgrade with rollback, and failover A/B against the previous build.
+- **[Helm Chart Elasticity on kind](evidence/2026-12-12-helm-elasticity-on-kind.md)** · [Receipts](evidence/2026-12-12-helm-elasticity-on-kind.json) — Pod deletion with a new IP, process kills, a frozen Kubernetes node, growth from three to six storage nodes, more gateways and a rolling restart under continuous writes, with read-back of every acknowledged sample and placement after each step.
 - **[Product-Path Benchmark Harness](../bench/product-path/README.md)** — Repeatable scripts for 2M-series baselines, isolation probes, `soak_30m.py`, query latency and restart readiness.
 - **[Gate Definitions & Receipts (`docs/gates.json`)](gates.json)** — Machine-readable English verification ledger for all milestone gates.
 

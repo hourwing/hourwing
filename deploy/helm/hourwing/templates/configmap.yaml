@@ -1,0 +1,11 @@
+{{- include "hourwing.validate" . }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "hourwing.fullname" . }}
+  labels:
+    {{- include "hourwing.labels" . | nindent 4 }}
+data:
+  # Nodes reread join_peers every half second, so raising storage.replicas needs no restart.
+  cluster.json: |
+    {{- include "hourwing.manifest" . | nindent 4 }}

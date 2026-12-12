@@ -1,0 +1,195 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "hourwing.fullname" . }}-storage
+  labels:
+    {{- include "hourwing.labels" . | nindent 4 }}
+    app.kubernetes.io/component: storage
+spec:
+  serviceName: {{ include "hourwing.peersService" . }}
+  replicas: {{ .Values.storage.replicas }}
+  # The first nodes elect a metadata leader only together; updates still go one pod at a time.
+  podManagementPolicy: Parallel
+  minReadySeconds: {{ .Values.storage.minReadySeconds }}
+  updateStrategy:
+    type: RollingUpdate
+  selector:
+    matchLabels:
+      {{- include "hourwing.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: storage
+  template:
+    metadata:
+      labels:
+        {{- include "hourwing.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: storage
+        {{- with .Values.storage.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        checksum/config: {{ include "hourwing.baseManifest" . | sha256sum }}
+        {{- with .Values.storage.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "hourwing.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.storage.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      terminationGracePeriodSeconds: {{ .Values.storage.terminationGracePeriodSeconds }}
+      affinity:
+        {{- if .Values.storage.affinity }}
+        {{- toYaml .Values.storage.affinity | nindent 8 }}
+        {{- else }}
+        podAntiAffinity:
+          {{- $term := dict "topologyKey" "kubernetes.io/hostname" "labelSelector" (dict "matchLabels" (merge (include "hourwing.selectorLabels" . | fromYaml) (dict "app.kubernetes.io/component" "storage"))) }}
+          {{- if eq .Values.storage.podAntiAffinity "hard" }}
+          requiredDuringSchedulingIgnoredDuringExecution:
+            {{- toYaml (list $term) | nindent 12 }}
+          {{- else }}
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                {{- toYaml $term | nindent 16 }}
+          {{- end }}
+        {{- end }}
+      {{- with .Values.storage.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.storage.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.storage.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      initContainers:
+        {{- include "hourwing.tlsInit" (dict "root" . "identity" "node") | nindent 8 }}
+      containers:
+        - name: hourwing
+          image: {{ include "hourwing.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # Node N runs in pod N-1 of the StatefulSet.
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              export HOURWING_NODE_ID="$(( ${HOSTNAME##*-} + 1 ))"
+              exec /usr/local/bin/hourwing-entrypoint.sh
+          env:
+            - name: HOURWING_ROLE
+              value: all
+            - name: HOURWING_CONFIG
+              value: /etc/hourwing/config/cluster.json
+            - name: HOURWING_DATA_DIR
+              value: /var/lib/hourwing/data
+            - name: HOURWING_PEER_TLS_DIR
+              value: /etc/hourwing/tls
+            - name: HOURWING_LISTEN
+              value: "0.0.0.0:{{ .Values.storage.httpPort }}"
+            - name: HOURWING_PEER_LISTEN
+              value: "0.0.0.0:{{ .Values.storage.peerPort }}"
+            - name: HOURWING_THREADS
+              value: {{ .Values.storage.threads | quote }}
+            {{- if .Values.storage.memoryPercent }}
+            - name: HOURWING_MEMORY_PERCENT
+              value: {{ .Values.storage.memoryPercent | quote }}
+            {{- end }}
+            {{- if .Values.auth.allowAnonymous }}
+            - name: HOURWING_ALLOW_ANONYMOUS
+              value: "true"
+            {{- end }}
+            {{- with .Values.storage.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.storage.httpPort }}
+            - name: peer
+              containerPort: {{ .Values.storage.peerPort }}
+          startupProbe:
+            httpGet:
+              path: /-/healthy
+              port: http
+            periodSeconds: {{ .Values.storage.startupProbe.periodSeconds }}
+            failureThreshold: {{ .Values.storage.startupProbe.failureThreshold }}
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: http
+            periodSeconds: 2
+            timeoutSeconds: 3
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", {{ .Values.storage.preStopSleepSeconds | quote }}]
+          {{- with .Values.storage.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/hourwing
+            - name: config
+              mountPath: /etc/hourwing/config
+              readOnly: true
+            - name: peer-tls
+              mountPath: /etc/hourwing/tls
+              readOnly: true
+            {{- if .Values.auth.existingSecret }}
+            - name: auth
+              mountPath: /etc/hourwing/auth
+              readOnly: true
+            {{- end }}
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "hourwing.fullname" . }}
+        - name: peer-tls-secret
+          secret:
+            secretName: {{ .Values.peerTLS.existingSecret }}
+            defaultMode: 0400
+        - name: peer-tls
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        {{- if .Values.auth.existingSecret }}
+        - name: auth
+          secret:
+            secretName: {{ .Values.auth.existingSecret }}
+            defaultMode: 0400
+        {{- end }}
+        - name: tmp
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          {{- toYaml .Values.storage.persistence.accessModes | nindent 10 }}
+        {{- with .Values.storage.persistence.storageClass }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.storage.persistence.size }}

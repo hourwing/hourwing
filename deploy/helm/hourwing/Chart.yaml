@@ -1,0 +1,17 @@
+apiVersion: v2
+name: hourwing
+description: Prometheus-compatible distributed time series database that acknowledges a write once two storage nodes have it on disk.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.27.0-0"
+home: https://github.com/hourwing/hourwing
+icon: https://raw.githubusercontent.com/hourwing/hourwing/main/deploy/docker-compose/console/brand/hourwing-mark.svg
+sources:
+  - https://github.com/hourwing/hourwing
+keywords:
+  - prometheus
+  - time-series
+  - tsdb
+  - remote-write
+  - promql
