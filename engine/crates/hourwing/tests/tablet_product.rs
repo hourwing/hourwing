@@ -599,7 +599,12 @@ fn tablet_product_leader_stop_keeps_surviving_tablets_writable() {
     let log = fs::read_to_string(nodes[old].dir.join("first.log")).unwrap();
     let successor = log
         .lines()
-        .find_map(|line| line.strip_prefix("hourwing: handed Raft leadership to node "))
+        .find_map(|line| {
+            line.contains("handed Raft leadership")
+                .then(|| line.rsplit_once("successor="))
+                .flatten()
+        })
+        .map(|(_, id)| id)
         .unwrap_or_else(|| panic!("no leadership handoff in the stopped leader's log:\n{log}"))
         .parse::<u64>()
         .unwrap();

@@ -1,0 +1,44 @@
+# Fuzz targets for inputs that come from clients: Remote Write 1.0 and 2.0 bodies, remote read
+# requests and PromQL. Run with cargo-fuzz on a nightly toolchain (see README.md). Not a member
+# of the engine workspace, so stable builds and `cargo test --workspace` never compile it.
+[package]
+name = "hourwing-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+hourwing-promql = { path = "../crates/hourwing-promql" }
+hourwing-remote = { path = "../crates/hourwing-remote" }
+
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "remote_write"
+path = "fuzz_targets/remote_write.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "remote_read"
+path = "fuzz_targets/remote_read.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "promql"
+path = "fuzz_targets/promql.rs"
+test = false
+doc = false
+bench = false

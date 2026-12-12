@@ -97,9 +97,7 @@ impl PeerAddr {
                 return Err(error);
             }
             if !reported {
-                eprintln!(
-                    "hourwing: waiting for {self} to resolve to an address of this host: {error}"
-                );
+                tracing::warn!(peer = %self, %error, "waiting for the peer address to resolve to this host");
                 reported = true;
             }
             tokio::time::sleep(BIND_RETRY).await;

@@ -1,0 +1,5500 @@
+{
+ "probe": "bench/product-path/failure-gate.py",
+ "report": "docs/evidence/2026-12-13-single-host-failure-gate.md",
+ "binary": {
+  "commit": "a02073d",
+  "build": "release dry run v0.1.0-dryrun7, x86_64-unknown-linux-gnu archive",
+  "sha256": "e71a7a11d1b142307cbbbef52a602816a2121ab76e2e991f7be7c600a5bbd057",
+  "version": "hourwing 0.1.0 (peer protocol 1, cluster versions 1)"
+ },
+ "host": "fixed Linux host: 4 vCPU, 16 GiB, Ubuntu 24.04, kernel 6.8; each process on its own ext4 over device-mapper over a loop device backed by a sparse file on one cloud disk; an unrelated demo cluster ran on a second disk of the same host",
+ "phases": "before: 10 s before the fault; during: fault start to fault end (restart for power faults, heal for partitions, linear table for slow disks); after: fault end until every tablet has a leased primary and a caught-up secondary. Times in seconds after the fault started.",
+ "runs": [
+  {
+   "name": "power-host-1",
+   "command": "failure-gate.py BINARY WORK --fault power-host --cycles 8 --seed 1",
+   "fault": "power-host",
+   "seed": 1,
+   "planned_cycles": 8,
+   "interval_s": [
+    20.0,
+    40.0
+   ],
+   "down_s": 0.0,
+   "delay_ms": 50,
+   "batch": 10,
+   "writers": 6,
+   "writes": {
+    "204": 26383,
+    "503": 2637,
+    "-1": 1758
+   },
+   "final": {
+    "balanced": true,
+    "placement": [
+     [
+      11,
+      11,
+      10
+     ],
+     [
+      10,
+      11,
+      11
+     ]
+    ],
+    "pairs": 32,
+    "ledger": {
+     "judged": 30778,
+     "acknowledged": 26383,
+     "missing": 0,
+     "vanished": 0,
+     "unacknowledged_visible": 11,
+     "unacknowledged_partial": 67
+    }
+   },
+   "failures": [],
+   "shutdown_errors": [],
+   "cycles": [
+    {
+     "index": 1,
+     "fault": "power-host",
+     "leader_before": 1,
+     "term_before": 1,
+     "victims": [
+      1,
+      2,
+      3
+     ],
+     "switch_ms": 210.5,
+     "exited_s": 0.23,
+     "remounted_s": 0.72,
+     "launched_s": 0.73,
+     "ready_s": {
+      "1": 2.34,
+      "2": 2.39,
+      "3": 2.39
+     },
+     "ended_s": 0.73,
+     "covered_s": 2.4,
+     "first_ack_after_s": 2.34,
+     "repair": {
+      "1": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      },
+      "2": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      },
+      "3": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      }
+     },
+     "ledger": {
+      "judged": 2651,
+      "acknowledged": 2087,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 2,
+      "unacknowledged_partial": 9
+     },
+     "before": {
+      "attempts": 910,
+      "refused": 3,
+      "longest_burst_s": 0.24,
+      "longest_without_ack_s": 0.06,
+      "slowest_write_s": 0.24,
+      "ack_p50_s": 0.044,
+      "ack_p99_s": 0.097,
+      "errors": {
+       "primary RPC: storage I/O error: sync_data WAL batch: Input/output error (os error 5)": 2,
+       "local primary storage failed during WAL append": 1
+      }
+     },
+     "during": {
+      "attempts": 147,
+      "refused": 147,
+      "longest_burst_s": 0.72,
+      "longest_without_ack_s": 0.73,
+      "slowest_write_s": 0.2,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "local storage is fail-stop poisoned": 2,
+       "local primary storage failed during WAL append": 1,
+       "connection error: ConnectionResetError": 6,
+       "connection error: ConnectionRefusedError": 138
+      }
+     },
+     "after": {
+      "attempts": 419,
+      "refused": 414,
+      "longest_burst_s": 1.65,
+      "longest_without_ack_s": 1.67,
+      "slowest_write_s": 0.09,
+      "ack_p50_s": 0.073,
+      "ack_p99_s": 0.089,
+      "errors": {
+       "connection error: ConnectionRefusedError": 18,
+       "control plane node is not leader (hint: None)": 385,
+       "control plane quorum unavailable: routing requires a current majority": 4,
+       "primary RPC: RF=2 write placement unavailable": 4,
+       "RF=2 write placement unavailable": 3
+      }
+     }
+    },
+    {
+     "index": 2,
+     "fault": "power-host",
+     "leader_before": 1,
+     "term_before": 3,
+     "victims": [
+      1,
+      2,
+      3
+     ],
+     "switch_ms": 178.5,
+     "exited_s": 0.19,
+     "remounted_s": 0.78,
+     "launched_s": 0.78,
+     "ready_s": {
+      "1": 2.06,
+      "2": 2.11,
+      "3": 2.11
+     },
+     "ended_s": 0.78,
+     "covered_s": 2.12,
+     "first_ack_after_s": 2.13,
+     "repair": {
+      "1": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      },
+      "2": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      },
+      "3": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      }
+     },
+     "ledger": {
+      "judged": 7151,
+      "acknowledged": 6058,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 4,
+      "unacknowledged_partial": 16
+     },
+     "before": {
+      "attempts": 1073,
+      "refused": 4,
+      "longest_burst_s": 0.16,
+      "longest_without_ack_s": 0.06,
+      "slowest_write_s": 0.15,
+      "ack_p50_s": 0.033,
+      "ack_p99_s": 0.078,
+      "errors": {
+       "storage I/O error: sync_data WAL batch: Input/output error (os error 5)": 2,
+       "local storage is fail-stop poisoned": 2
+      }
+     },
+     "during": {
+      "attempts": 177,
+      "refused": 177,
+      "longest_burst_s": 0.76,
+      "longest_without_ack_s": 0.78,
+      "slowest_write_s": 0.13,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "secondary durability RPC: local storage is fail-stop poisoned": 1,
+       "local storage is fail-stop poisoned": 2,
+       "connection error: RemoteDisconnected": 6,
+       "connection error: ConnectionRefusedError": 168
+      }
+     },
+     "after": {
+      "attempts": 349,
+      "refused": 349,
+      "longest_burst_s": 1.33,
+      "longest_without_ack_s": 1.34,
+      "slowest_write_s": 0.08,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "connection error: ConnectionRefusedError": 34,
+       "control plane quorum unavailable: peer connection lost": 1,
+       "control plane node is not leader (hint: None)": 298,
+       "control plane quorum unavailable: routing requires a current majority": 9,
+       "RF=2 write placement unavailable": 5,
+       "primary RPC: RF=2 write placement unavailable": 2
+      }
+     }
+    },
+    {
+     "index": 3,
+     "fault": "power-host",
+     "leader_before": 1,
+     "term_before": 5,
+     "victims": [
+      1,
+      2,
+      3
+     ],
+     "switch_ms": 159.4,
+     "exited_s": 0.18,
+     "remounted_s": 0.87,
+     "launched_s": 0.87,
+     "ready_s": {
+      "1": 2.33,
+      "2": 2.38,
+      "3": 2.38
+     },
+     "ended_s": 0.87,
+     "covered_s": 2.39,
+     "first_ack_after_s": 2.39,
+     "repair": {
+      "1": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      },
+      "2": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      },
+      "3": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      }
+     },
+     "ledger": {
+      "judged": 11442,
+      "acknowledged": 9761,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 4,
+      "unacknowledged_partial": 23
+     },
+     "before": {
+      "attempts": 1060,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.07,
+      "slowest_write_s": 0.11,
+      "ack_p50_s": 0.034,
+      "ack_p99_s": 0.085,
+      "errors": {}
+     },
+     "during": {
+      "attempts": 206,
+      "refused": 206,
+      "longest_burst_s": 0.87,
+      "longest_without_ack_s": 0.87,
+      "slowest_write_s": 0.15,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "local primary storage failed during WAL append": 3,
+       "secondary durability RPC: local storage is fail-stop poisoned": 1,
+       "local storage is fail-stop poisoned": 2,
+       "connection error: ConnectionResetError": 5,
+       "connection error: ConnectionRefusedError": 195
+      }
+     },
+     "after": {
+      "attempts": 385,
+      "refused": 384,
+      "longest_burst_s": 1.58,
+      "longest_without_ack_s": 1.51,
+      "slowest_write_s": 0.16,
+      "ack_p50_s": 0.07,
+      "ack_p99_s": 0.07,
+      "errors": {
+       "connection error: ConnectionRefusedError": 42,
+       "control plane quorum unavailable: peer connection lost: Connection refused (os error 111)": 6,
+       "control plane node is not leader (hint: None)": 324,
+       "control plane quorum unavailable: routing requires a current majority": 6,
+       "RF=2 write placement unavailable": 6
+      }
+     }
+    },
+    {
+     "index": 4,
+     "fault": "power-host",
+     "leader_before": 1,
+     "term_before": 7,
+     "victims": [
+      1,
+      2,
+      3
+     ],
+     "switch_ms": 146.3,
+     "exited_s": 0.19,
+     "remounted_s": 0.72,
+     "launched_s": 0.73,
+     "ready_s": {
+      "1": 2.22,
+      "2": 2.22,
+      "3": 2.33
+     },
+     "ended_s": 0.73,
+     "covered_s": 2.34,
+     "first_ack_after_s": 2.32,
+     "repair": {
+      "1": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      },
+      "2": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      },
+      "3": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      }
+     },
+     "ledger": {
+      "judged": 14692,
+      "acknowledged": 12452,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 6,
+      "unacknowledged_partial": 35
+     },
+     "before": {
+      "attempts": 1077,
+      "refused": 4,
+      "longest_burst_s": 0.18,
+      "longest_without_ack_s": 0.08,
+      "slowest_write_s": 0.18,
+      "ack_p50_s": 0.032,
+      "ack_p99_s": 0.085,
+      "errors": {
+       "primary RPC: storage I/O error: sync_data WAL batch: Input/output error (os error 5)": 1,
+       "secondary durability RPC: local storage is fail-stop poisoned": 2,
+       "primary RPC: secondary durability RPC: local storage is fail-stop poisoned": 1
+      }
+     },
+     "during": {
+      "attempts": 160,
+      "refused": 160,
+      "longest_burst_s": 0.72,
+      "longest_without_ack_s": 0.73,
+      "slowest_write_s": 0.17,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "connection error: RemoteDisconnected": 6,
+       "connection error: ConnectionRefusedError": 154
+      }
+     },
+     "after": {
+      "attempts": 398,
+      "refused": 392,
+      "longest_burst_s": 1.58,
+      "longest_without_ack_s": 1.61,
+      "slowest_write_s": 0.13,
+      "ack_p50_s": 0.085,
+      "ack_p99_s": 0.103,
+      "errors": {
+       "connection error: ConnectionRefusedError": 48,
+       "control plane quorum unavailable: peer connection lost: Connection refused (os error 111)": 4,
+       "control plane node is not leader (hint: None)": 331,
+       "control plane quorum unavailable: routing requires a current majority": 2,
+       "RF=2 write placement unavailable": 3,
+       "primary RPC: RF=2 write placement unavailable": 4
+      }
+     }
+    },
+    {
+     "index": 5,
+     "fault": "power-host",
+     "leader_before": 1,
+     "term_before": 9,
+     "victims": [
+      1,
+      2,
+      3
+     ],
+     "switch_ms": 241.9,
+     "exited_s": 0.26,
+     "remounted_s": 0.85,
+     "launched_s": 0.85,
+     "ready_s": {
+      "1": 2.2,
+      "2": 2.2,
+      "3": 2.21
+     },
+     "ended_s": 0.85,
+     "covered_s": 2.25,
+     "first_ack_after_s": 2.17,
+     "repair": {
+      "1": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      },
+      "2": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      },
+      "3": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      }
+     },
+     "ledger": {
+      "judged": 18332,
+      "acknowledged": 15555,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 7,
+      "unacknowledged_partial": 39
+     },
+     "before": {
+      "attempts": 1011,
+      "refused": 2,
+      "longest_burst_s": 0.13,
+      "longest_without_ack_s": 0.05,
+      "slowest_write_s": 0.13,
+      "ack_p50_s": 0.036,
+      "ack_p99_s": 0.078,
+      "errors": {
+       "primary RPC: storage I/O error: write WAL batch: Input/output error (os error 5)": 1,
+       "primary RPC: local storage is fail-stop poisoned": 1
+      }
+     },
+     "during": {
+      "attempts": 184,
+      "refused": 184,
+      "longest_burst_s": 0.84,
+      "longest_without_ack_s": 0.85,
+      "slowest_write_s": 0.19,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "local storage is fail-stop poisoned": 10,
+       "local primary storage failed during WAL append": 1,
+       "connection error: RemoteDisconnected": 4,
+       "connection error: ConnectionResetError": 2,
+       "connection error: ConnectionRefusedError": 167
+      }
+     },
+     "after": {
+      "attempts": 356,
+      "refused": 352,
+      "longest_burst_s": 1.47,
+      "longest_without_ack_s": 1.39,
+      "slowest_write_s": 0.18,
+      "ack_p50_s": 0.155,
+      "ack_p99_s": 0.163,
+      "errors": {
+       "connection error: ConnectionRefusedError": 83,
+       "control plane node is not leader (hint: None)": 237,
+       "control plane quorum unavailable: routing requires a current majority": 8,
+       "storage partition shard-42d580cb is temporarily unavailable": 4,
+       "storage partition shard-07ceaa03 is temporarily unavailable": 6,
+       "storage partition shard-d0292386 is temporarily unavailable": 4,
+       "storage partition shard-2bbffdf3 is temporarily unavailable": 4,
+       "storage partition shard-03b6ee77 is temporarily unavailable": 4,
+       "primary RPC: RF=2 write placement unavailable": 2
+      }
+     }
+    },
+    {
+     "index": 6,
+     "fault": "power-host",
+     "leader_before": 1,
+     "term_before": 11,
+     "victims": [
+      1,
+      2,
+      3
+     ],
+     "switch_ms": 170.0,
+     "exited_s": 0.21,
+     "remounted_s": 0.73,
+     "launched_s": 0.73,
+     "ready_s": {
+      "1": 2.33,
+      "2": 2.38,
+      "3": 2.38
+     },
+     "ended_s": 0.73,
+     "covered_s": 2.39,
+     "first_ack_after_s": 2.4,
+     "repair": {
+      "1": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      },
+      "2": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      },
+      "3": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      }
+     },
+     "ledger": {
+      "judged": 22002,
+      "acknowledged": 18658,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 10,
+      "unacknowledged_partial": 48
+     },
+     "before": {
+      "attempts": 1041,
+      "refused": 4,
+      "longest_burst_s": 0.2,
+      "longest_without_ack_s": 0.05,
+      "slowest_write_s": 0.17,
+      "ack_p50_s": 0.035,
+      "ack_p99_s": 0.083,
+      "errors": {
+       "storage I/O error: sync_data WAL batch: Input/output error (os error 5)": 1,
+       "primary RPC: storage I/O error: sync_data WAL batch: Input/output error (os error 5)": 1,
+       "local storage is fail-stop poisoned": 2
+      }
+     },
+     "during": {
+      "attempts": 155,
+      "refused": 155,
+      "longest_burst_s": 0.73,
+      "longest_without_ack_s": 0.73,
+      "slowest_write_s": 0.18,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "local storage is fail-stop poisoned": 1,
+       "connection error: RemoteDisconnected": 5,
+       "connection error: ConnectionResetError": 1,
+       "connection error: ConnectionRefusedError": 148
+      }
+     },
+     "after": {
+      "attempts": 408,
+      "refused": 408,
+      "longest_burst_s": 1.65,
+      "longest_without_ack_s": 1.65,
+      "slowest_write_s": 0.11,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "connection error: ConnectionRefusedError": 53,
+       "control plane quorum unavailable: peer connection lost: Connection refused (os error 111)": 3,
+       "control plane node is not leader (hint: None)": 341,
+       "control plane quorum unavailable: routing requires a current majority": 4,
+       "primary RPC: RF=2 write placement unavailable": 1,
+       "RF=2 write placement unavailable": 6
+      }
+     }
+    },
+    {
+     "index": 7,
+     "fault": "power-host",
+     "leader_before": 1,
+     "term_before": 13,
+     "victims": [
+      1,
+      2,
+      3
+     ],
+     "switch_ms": 151.6,
+     "exited_s": 0.19,
+     "remounted_s": 0.73,
+     "launched_s": 0.73,
+     "ready_s": {
+      "1": 2.02,
+      "2": 2.07,
+      "3": 2.07
+     },
+     "ended_s": 0.73,
+     "covered_s": 2.08,
+     "first_ack_after_s": 2.03,
+     "repair": {
+      "1": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      },
+      "2": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      },
+      "3": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      }
+     },
+     "ledger": {
+      "judged": 25936,
+      "acknowledged": 22091,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 10,
+      "unacknowledged_partial": 58
+     },
+     "before": {
+      "attempts": 1046,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.05,
+      "slowest_write_s": 0.1,
+      "ack_p50_s": 0.035,
+      "ack_p99_s": 0.079,
+      "errors": {}
+     },
+     "during": {
+      "attempts": 163,
+      "refused": 163,
+      "longest_burst_s": 0.73,
+      "longest_without_ack_s": 0.73,
+      "slowest_write_s": 0.17,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "secondary durability RPC: local storage is fail-stop poisoned": 2,
+       "connection error: RemoteDisconnected": 4,
+       "local storage is fail-stop poisoned": 2,
+       "connection error: ConnectionResetError": 2,
+       "connection error: ConnectionRefusedError": 153
+      }
+     },
+     "after": {
+      "attempts": 343,
+      "refused": 337,
+      "longest_burst_s": 1.29,
+      "longest_without_ack_s": 1.35,
+      "slowest_write_s": 0.11,
+      "ack_p50_s": 0.091,
+      "ack_p99_s": 0.106,
+      "errors": {
+       "connection error: ConnectionRefusedError": 76,
+       "control plane quorum unavailable: peer connection lost: Connection refused (os error 111)": 7,
+       "control plane node is not leader (hint: None)": 246,
+       "control plane quorum unavailable: routing requires a current majority": 2,
+       "RF=2 write placement unavailable": 6
+      }
+     }
+    },
+    {
+     "index": 8,
+     "fault": "power-host",
+     "leader_before": 1,
+     "term_before": 15,
+     "victims": [
+      1,
+      2,
+      3
+     ],
+     "switch_ms": 152.2,
+     "exited_s": 0.18,
+     "remounted_s": 0.78,
+     "launched_s": 0.78,
+     "ready_s": {
+      "1": 2.21,
+      "2": 2.27,
+      "3": 2.27
+     },
+     "ended_s": 0.78,
+     "covered_s": 2.28,
+     "first_ack_after_s": 2.28,
+     "repair": {
+      "1": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      },
+      "2": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      },
+      "3": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      }
+     },
+     "ledger": {
+      "judged": 30201,
+      "acknowledged": 25807,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 11,
+      "unacknowledged_partial": 66
+     },
+     "before": {
+      "attempts": 1015,
+      "refused": 3,
+      "longest_burst_s": 0.11,
+      "longest_without_ack_s": 0.06,
+      "slowest_write_s": 0.11,
+      "ack_p50_s": 0.036,
+      "ack_p99_s": 0.083,
+      "errors": {
+       "storage I/O error: sync_data WAL batch: Input/output error (os error 5)": 2,
+       "primary RPC: local storage is fail-stop poisoned": 1
+      }
+     },
+     "during": {
+      "attempts": 179,
+      "refused": 179,
+      "longest_burst_s": 0.77,
+      "longest_without_ack_s": 0.78,
+      "slowest_write_s": 0.17,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "connection error: RemoteDisconnected": 6,
+       "secondary durability RPC: local storage is fail-stop poisoned": 1,
+       "connection error: ConnectionRefusedError": 172
+      }
+     },
+     "after": {
+      "attempts": 370,
+      "refused": 368,
+      "longest_burst_s": 1.53,
+      "longest_without_ack_s": 1.5,
+      "slowest_write_s": 0.21,
+      "ack_p50_s": 0.144,
+      "ack_p99_s": 0.144,
+      "errors": {
+       "connection error: ConnectionRefusedError": 62,
+       "control plane quorum unavailable: peer connection lost: Connection refused (os error 111)": 7,
+       "control plane node is not leader (hint: None)": 281,
+       "control plane quorum unavailable: routing requires a current majority": 12,
+       "RF=2 write placement unavailable": 4,
+       "primary RPC: RF=2 write placement unavailable": 2
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "power-host-2",
+   "command": "failure-gate.py BINARY WORK --fault power-host --cycles 8 --seed 2",
+   "fault": "power-host",
+   "seed": 2,
+   "planned_cycles": 8,
+   "interval_s": [
+    20.0,
+    40.0
+   ],
+   "down_s": 0.0,
+   "delay_ms": 50,
+   "batch": 10,
+   "writers": 6,
+   "writes": {
+    "204": 27149,
+    "503": 3042,
+    "-1": 1803
+   },
+   "final": {
+    "balanced": true,
+    "placement": [
+     [
+      11,
+      11,
+      10
+     ],
+     [
+      10,
+      11,
+      11
+     ]
+    ],
+    "pairs": 32,
+    "ledger": {
+     "judged": 31994,
+     "acknowledged": 27149,
+     "missing": 0,
+     "vanished": 0,
+     "unacknowledged_visible": 12,
+     "unacknowledged_partial": 53
+    }
+   },
+   "failures": [],
+   "shutdown_errors": [],
+   "cycles": [
+    {
+     "index": 1,
+     "fault": "power-host",
+     "leader_before": 1,
+     "term_before": 1,
+     "victims": [
+      1,
+      2,
+      3
+     ],
+     "switch_ms": 196.4,
+     "exited_s": 0.22,
+     "remounted_s": 0.74,
+     "launched_s": 0.74,
+     "ready_s": {
+      "1": 2.23,
+      "2": 2.28,
+      "3": 2.28
+     },
+     "ended_s": 0.74,
+     "covered_s": 2.29,
+     "first_ack_after_s": 2.29,
+     "repair": {
+      "1": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      },
+      "2": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      },
+      "3": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      }
+     },
+     "ledger": {
+      "judged": 4217,
+      "acknowledged": 3664,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 1,
+      "unacknowledged_partial": 9
+     },
+     "before": {
+      "attempts": 993,
+      "refused": 3,
+      "longest_burst_s": 0.23,
+      "longest_without_ack_s": 0.08,
+      "slowest_write_s": 0.22,
+      "ack_p50_s": 0.037,
+      "ack_p99_s": 0.088,
+      "errors": {
+       "storage I/O error: sync_data WAL batch: Input/output error (os error 5)": 1,
+       "primary RPC: storage I/O error: sync_data WAL batch: Input/output error (os error 5)": 1,
+       "connection error: RemoteDisconnected": 1
+      }
+     },
+     "during": {
+      "attempts": 150,
+      "refused": 150,
+      "longest_burst_s": 0.73,
+      "longest_without_ack_s": 0.74,
+      "slowest_write_s": 0.21,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "connection error: RemoteDisconnected": 5,
+       "connection error: ConnectionRefusedError": 145
+      }
+     },
+     "after": {
+      "attempts": 401,
+      "refused": 401,
+      "longest_burst_s": 1.55,
+      "longest_without_ack_s": 1.54,
+      "slowest_write_s": 0.09,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "connection error: ConnectionRefusedError": 19,
+       "control plane quorum unavailable: peer connection lost: Connection refused (os error 111)": 6,
+       "control plane node is not leader (hint: None)": 360,
+       "control plane quorum unavailable: routing requires a current majority": 9,
+       "RF=2 write placement unavailable": 6,
+       "primary RPC: RF=2 write placement unavailable": 1
+      }
+     }
+    },
+    {
+     "index": 2,
+     "fault": "power-host",
+     "leader_before": 1,
+     "term_before": 3,
+     "victims": [
+      1,
+      2,
+      3
+     ],
+     "switch_ms": 177.2,
+     "exited_s": 0.21,
+     "remounted_s": 0.82,
+     "launched_s": 0.82,
+     "ready_s": {
+      "1": 2.16,
+      "2": 2.21,
+      "3": 2.22
+     },
+     "ended_s": 0.82,
+     "covered_s": 2.22,
+     "first_ack_after_s": 2.2,
+     "repair": {
+      "1": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      },
+      "2": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      },
+      "3": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      }
+     },
+     "ledger": {
+      "judged": 9068,
+      "acknowledged": 7973,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 3,
+      "unacknowledged_partial": 18
+     },
+     "before": {
+      "attempts": 1150,
+      "refused": 4,
+      "longest_burst_s": 0.1,
+      "longest_without_ack_s": 0.05,
+      "slowest_write_s": 0.08,
+      "ack_p50_s": 0.029,
+      "ack_p99_s": 0.069,
+      "errors": {
+       "primary RPC: storage I/O error: sync_data WAL batch: Input/output error (os error 5)": 1,
+       "storage I/O error: sync_data WAL batch: Input/output error (os error 5)": 1,
+       "secondary durability RPC: local storage is fail-stop poisoned": 1,
+       "primary RPC: local storage is fail-stop poisoned": 1
+      }
+     },
+     "during": {
+      "attempts": 185,
+      "refused": 185,
+      "longest_burst_s": 0.81,
+      "longest_without_ack_s": 0.82,
+      "slowest_write_s": 0.16,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "local primary storage failed during WAL append": 2,
+       "local storage is fail-stop poisoned": 4,
+       "connection error: ConnectionResetError": 5,
+       "connection error: ConnectionRefusedError": 174
+      }
+     },
+     "after": {
+      "attempts": 358,
+      "refused": 352,
+      "longest_burst_s": 1.37,
+      "longest_without_ack_s": 1.4,
+      "slowest_write_s": 0.09,
+      "ack_p50_s": 0.048,
+      "ack_p99_s": 0.072,
+      "errors": {
+       "connection error: ConnectionRefusedError": 33,
+       "control plane quorum unavailable: peer connection lost: Connection refused (os error 111)": 3,
+       "control plane node is not leader (hint: None)": 300,
+       "control plane quorum unavailable: routing requires a current majority": 10,
+       "RF=2 write placement unavailable": 5,
+       "primary RPC: RF=2 write placement unavailable": 1
+      }
+     }
+    },
+    {
+     "index": 3,
+     "fault": "power-host",
+     "leader_before": 1,
+     "term_before": 5,
+     "victims": [
+      1,
+      2,
+      3
+     ],
+     "switch_ms": 150.6,
+     "exited_s": 0.19,
+     "remounted_s": 0.76,
+     "launched_s": 0.76,
+     "ready_s": {
+      "1": 2.09,
+      "2": 2.15,
+      "3": 2.15
+     },
+     "ended_s": 0.76,
+     "covered_s": 2.15,
+     "first_ack_after_s": 2.15,
+     "repair": {
+      "1": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      },
+      "2": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      },
+      "3": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      }
+     },
+     "ledger": {
+      "judged": 11906,
+      "acknowledged": 10281,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 6,
+      "unacknowledged_partial": 23
+     },
+     "before": {
+      "attempts": 1091,
+      "refused": 4,
+      "longest_burst_s": 0.18,
+      "longest_without_ack_s": 0.06,
+      "slowest_write_s": 0.18,
+      "ack_p50_s": 0.032,
+      "ack_p99_s": 0.08,
+      "errors": {
+       "storage I/O error: sync_data WAL batch: Input/output error (os error 5)": 3,
+       "primary RPC: storage I/O error: sync_data WAL batch: Input/output error (os error 5)": 1
+      }
+     },
+     "during": {
+      "attempts": 172,
+      "refused": 172,
+      "longest_burst_s": 0.74,
+      "longest_without_ack_s": 0.76,
+      "slowest_write_s": 0.12,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "local storage is fail-stop poisoned": 2,
+       "connection error: ConnectionResetError": 6,
+       "connection error: ConnectionRefusedError": 164
+      }
+     },
+     "after": {
+      "attempts": 356,
+      "refused": 356,
+      "longest_burst_s": 1.41,
+      "longest_without_ack_s": 1.39,
+      "slowest_write_s": 0.13,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "connection error: ConnectionRefusedError": 42,
+       "control plane quorum unavailable: peer connection lost: Connection refused (os error 111)": 6,
+       "control plane node is not leader (hint: None)": 285,
+       "control plane quorum unavailable: routing requires a current majority": 17,
+       "RF=2 write placement unavailable": 4,
+       "primary RPC: RF=2 write placement unavailable": 2
+      }
+     }
+    },
+    {
+     "index": 4,
+     "fault": "power-host",
+     "leader_before": 1,
+     "term_before": 7,
+     "victims": [
+      1,
+      2,
+      3
+     ],
+     "switch_ms": 126.3,
+     "exited_s": 0.15,
+     "remounted_s": 0.6,
+     "launched_s": 0.6,
+     "ready_s": {
+      "1": 2.74,
+      "2": 2.74,
+      "3": 2.8
+     },
+     "ended_s": 0.6,
+     "covered_s": 2.8,
+     "first_ack_after_s": 2.74,
+     "repair": {
+      "1": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      },
+      "2": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      },
+      "3": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      }
+     },
+     "ledger": {
+      "judged": 14922,
+      "acknowledged": 12582,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 7,
+      "unacknowledged_partial": 27
+     },
+     "before": {
+      "attempts": 1059,
+      "refused": 1,
+      "longest_burst_s": 0.13,
+      "longest_without_ack_s": 0.05,
+      "slowest_write_s": 0.13,
+      "ack_p50_s": 0.034,
+      "ack_p99_s": 0.081,
+      "errors": {
+       "secondary durability RPC: local storage is fail-stop poisoned": 1
+      }
+     },
+     "during": {
+      "attempts": 137,
+      "refused": 137,
+      "longest_burst_s": 0.58,
+      "longest_without_ack_s": 0.6,
+      "slowest_write_s": 0.12,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "local primary storage failed during WAL append": 2,
+       "local storage is fail-stop poisoned": 3,
+       "connection error: ConnectionRefusedError": 132
+      }
+     },
+     "after": {
+      "attempts": 580,
+      "refused": 577,
+      "longest_burst_s": 2.26,
+      "longest_without_ack_s": 2.2,
+      "slowest_write_s": 0.12,
+      "ack_p50_s": 0.075,
+      "ack_p99_s": 0.1,
+      "errors": {
+       "connection error: ConnectionRefusedError": 41,
+       "control plane quorum unavailable: peer connection lost: Connection refused (os error 111)": 4,
+       "control plane node is not leader (hint: None)": 259,
+       "control plane quorum unavailable: routing requires a current majority": 6,
+       "storage partition shard-07ceaa03 is temporarily unavailable": 89,
+       "storage partition shard-d0292386 is temporarily unavailable": 44,
+       "storage partition shard-03b6ee77 is temporarily unavailable": 44,
+       "storage partition shard-42d580cb is temporarily unavailable": 43,
+       "storage partition shard-2bbffdf3 is temporarily unavailable": 44,
+       "primary RPC: RF=2 write placement unavailable": 3
+      }
+     }
+    },
+    {
+     "index": 5,
+     "fault": "power-host",
+     "leader_before": 1,
+     "term_before": 9,
+     "victims": [
+      1,
+      2,
+      3
+     ],
+     "switch_ms": 217.5,
+     "exited_s": 0.25,
+     "remounted_s": 0.98,
+     "launched_s": 0.98,
+     "ready_s": {
+      "1": 3.13,
+      "2": 3.13,
+      "3": 3.13
+     },
+     "ended_s": 0.98,
+     "covered_s": 3.14,
+     "first_ack_after_s": 3.12,
+     "repair": {
+      "1": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      },
+      "2": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      },
+      "3": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      }
+     },
+     "ledger": {
+      "judged": 19694,
+      "acknowledged": 16559,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 8,
+      "unacknowledged_partial": 30
+     },
+     "before": {
+      "attempts": 1042,
+      "refused": 2,
+      "longest_burst_s": 0.22,
+      "longest_without_ack_s": 0.09,
+      "slowest_write_s": 0.21,
+      "ack_p50_s": 0.035,
+      "ack_p99_s": 0.097,
+      "errors": {
+       "primary RPC: storage I/O error: sync_data WAL batch: Input/output error (os error 5)": 1,
+       "local primary storage failed during WAL append": 1
+      }
+     },
+     "during": {
+      "attempts": 216,
+      "refused": 216,
+      "longest_burst_s": 0.96,
+      "longest_without_ack_s": 0.98,
+      "slowest_write_s": 0.2,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "secondary durability RPC: local storage is fail-stop poisoned": 1,
+       "local primary storage failed during WAL append": 1,
+       "local storage is fail-stop poisoned": 4,
+       "connection error: ConnectionResetError": 6,
+       "connection error: ConnectionRefusedError": 204
+      }
+     },
+     "after": {
+      "attempts": 576,
+      "refused": 575,
+      "longest_burst_s": 2.14,
+      "longest_without_ack_s": 2.15,
+      "slowest_write_s": 0.07,
+      "ack_p50_s": 0.073,
+      "ack_p99_s": 0.073,
+      "errors": {
+       "connection error: ConnectionRefusedError": 51,
+       "control plane quorum unavailable: peer connection lost: Connection refused (os error 111)": 2,
+       "control plane quorum unavailable: peer connection lost": 1,
+       "control plane node is not leader (hint: None)": 256,
+       "control plane quorum unavailable: routing requires a current majority": 8,
+       "storage partition shard-07ceaa03 is temporarily unavailable": 85,
+       "storage partition shard-d0292386 is temporarily unavailable": 43,
+       "storage partition shard-03b6ee77 is temporarily unavailable": 44,
+       "storage partition shard-2bbffdf3 is temporarily unavailable": 42,
+       "storage partition shard-42d580cb is temporarily unavailable": 43
+      }
+     }
+    },
+    {
+     "index": 6,
+     "fault": "power-host",
+     "leader_before": 1,
+     "term_before": 11,
+     "victims": [
+      1,
+      2,
+      3
+     ],
+     "switch_ms": 106.1,
+     "exited_s": 0.13,
+     "remounted_s": 0.81,
+     "launched_s": 0.82,
+     "ready_s": {
+      "1": 1.95,
+      "2": 1.95,
+      "3": 2.06
+     },
+     "ended_s": 0.82,
+     "covered_s": 2.06,
+     "first_ack_after_s": 2.05,
+     "repair": {
+      "1": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      },
+      "2": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      },
+      "3": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      }
+     },
+     "ledger": {
+      "judged": 23989,
+      "acknowledged": 20345,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 11,
+      "unacknowledged_partial": 37
+     },
+     "before": {
+      "attempts": 1115,
+      "refused": 4,
+      "longest_burst_s": 0.11,
+      "longest_without_ack_s": 0.05,
+      "slowest_write_s": 0.1,
+      "ack_p50_s": 0.031,
+      "ack_p99_s": 0.073,
+      "errors": {
+       "secondary durability RPC: local storage is fail-stop poisoned": 2,
+       "primary RPC: secondary durability RPC: local storage is fail-stop poisoned": 1,
+       "local storage is fail-stop poisoned": 1
+      }
+     },
+     "during": {
+      "attempts": 209,
+      "refused": 209,
+      "longest_burst_s": 0.81,
+      "longest_without_ack_s": 0.82,
+      "slowest_write_s": 0.09,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "local primary storage failed during WAL append": 1,
+       "secondary durability RPC: local storage is fail-stop poisoned": 2,
+       "local storage is fail-stop poisoned": 2,
+       "connection error: ConnectionResetError": 6,
+       "connection error: ConnectionRefusedError": 198
+      }
+     },
+     "after": {
+      "attempts": 302,
+      "refused": 296,
+      "longest_burst_s": 1.2,
+      "longest_without_ack_s": 1.24,
+      "slowest_write_s": 0.11,
+      "ack_p50_s": 0.043,
+      "ack_p99_s": 0.091,
+      "errors": {
+       "connection error: ConnectionRefusedError": 85,
+       "control plane node is not leader (hint: None)": 204,
+       "primary RPC: RF=2 write placement unavailable": 3,
+       "control plane quorum unavailable: routing requires a current majority": 1,
+       "RF=2 write placement unavailable": 3
+      }
+     }
+    },
+    {
+     "index": 7,
+     "fault": "power-host",
+     "leader_before": 1,
+     "term_before": 13,
+     "victims": [
+      1,
+      2,
+      3
+     ],
+     "switch_ms": 251.5,
+     "exited_s": 0.28,
+     "remounted_s": 0.85,
+     "launched_s": 0.86,
+     "ready_s": {
+      "1": 2.5,
+      "2": 2.55,
+      "3": 2.55
+     },
+     "ended_s": 0.86,
+     "covered_s": 2.56,
+     "first_ack_after_s": 2.53,
+     "repair": {
+      "1": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      },
+      "2": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      },
+      "3": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      }
+     },
+     "ledger": {
+      "judged": 28144,
+      "acknowledged": 23894,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 11,
+      "unacknowledged_partial": 45
+     },
+     "before": {
+      "attempts": 1052,
+      "refused": 1,
+      "longest_burst_s": 0.11,
+      "longest_without_ack_s": 0.07,
+      "slowest_write_s": 0.11,
+      "ack_p50_s": 0.035,
+      "ack_p99_s": 0.076,
+      "errors": {
+       "secondary durability RPC: local storage is fail-stop poisoned": 1
+      }
+     },
+     "during": {
+      "attempts": 175,
+      "refused": 175,
+      "longest_burst_s": 0.85,
+      "longest_without_ack_s": 0.86,
+      "slowest_write_s": 0.21,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "secondary durability RPC: local storage is fail-stop poisoned": 1,
+       "local storage is fail-stop poisoned": 5,
+       "local primary storage failed during WAL append": 1,
+       "connection error: RemoteDisconnected": 2,
+       "connection error: ConnectionResetError": 4,
+       "connection error: ConnectionRefusedError": 162
+      }
+     },
+     "after": {
+      "attempts": 436,
+      "refused": 430,
+      "longest_burst_s": 1.66,
+      "longest_without_ack_s": 1.71,
+      "slowest_write_s": 0.11,
+      "ack_p50_s": 0.085,
+      "ack_p99_s": 0.108,
+      "errors": {
+       "connection error: ConnectionRefusedError": 59,
+       "control plane quorum unavailable: peer connection lost: Connection refused (os error 111)": 4,
+       "control plane node is not leader (hint: None)": 344,
+       "control plane quorum unavailable: routing requires a current majority": 17,
+       "RF=2 write placement unavailable": 3,
+       "primary RPC: RF=2 write placement unavailable": 3
+      }
+     }
+    },
+    {
+     "index": 8,
+     "fault": "power-host",
+     "leader_before": 1,
+     "term_before": 15,
+     "victims": [
+      1,
+      2,
+      3
+     ],
+     "switch_ms": 152.7,
+     "exited_s": 0.18,
+     "remounted_s": 0.72,
+     "launched_s": 0.72,
+     "ready_s": {
+      "1": 2.31,
+      "2": 2.43,
+      "3": 2.43
+     },
+     "ended_s": 0.72,
+     "covered_s": 2.44,
+     "first_ack_after_s": 2.39,
+     "repair": {
+      "1": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      },
+      "2": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      },
+      "3": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      }
+     },
+     "ledger": {
+      "judged": 31454,
+      "acknowledged": 26609,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 12,
+      "unacknowledged_partial": 53
+     },
+     "before": {
+      "attempts": 1003,
+      "refused": 4,
+      "longest_burst_s": 0.15,
+      "longest_without_ack_s": 0.05,
+      "slowest_write_s": 0.15,
+      "ack_p50_s": 0.037,
+      "ack_p99_s": 0.09,
+      "errors": {
+       "local primary storage failed during WAL append": 2,
+       "secondary durability RPC: local storage is fail-stop poisoned": 1,
+       "local storage is fail-stop poisoned": 1
+      }
+     },
+     "during": {
+      "attempts": 160,
+      "refused": 160,
+      "longest_burst_s": 0.69,
+      "longest_without_ack_s": 0.72,
+      "slowest_write_s": 0.12,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "local storage is fail-stop poisoned": 3,
+       "connection error: ConnectionResetError": 6,
+       "connection error: ConnectionRefusedError": 151
+      }
+     },
+     "after": {
+      "attempts": 437,
+      "refused": 431,
+      "longest_burst_s": 1.66,
+      "longest_without_ack_s": 1.71,
+      "slowest_write_s": 0.1,
+      "ack_p50_s": 0.088,
+      "ack_p99_s": 0.098,
+      "errors": {
+       "connection error: ConnectionRefusedError": 102,
+       "control plane node is not leader (hint: None)": 316,
+       "control plane quorum unavailable: routing requires a current majority": 7,
+       "RF=2 write placement unavailable": 6
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "power-node-1",
+   "command": "failure-gate.py BINARY WORK --fault power-node --cycles 8 --seed 1",
+   "fault": "power-node",
+   "seed": 1,
+   "planned_cycles": 8,
+   "interval_s": [
+    20.0,
+    40.0
+   ],
+   "down_s": 0.0,
+   "delay_ms": 50,
+   "batch": 10,
+   "writers": 6,
+   "writes": {
+    "204": 26274,
+    "503": 340,
+    "-1": 14
+   },
+   "final": {
+    "balanced": true,
+    "placement": [
+     [
+      11,
+      11,
+      10
+     ],
+     [
+      10,
+      11,
+      11
+     ]
+    ],
+    "pairs": 32,
+    "ledger": {
+     "judged": 26628,
+     "acknowledged": 26274,
+     "missing": 0,
+     "vanished": 0,
+     "unacknowledged_visible": 11,
+     "unacknowledged_partial": 339
+    }
+   },
+   "failures": [],
+   "shutdown_errors": [],
+   "cycles": [
+    {
+     "index": 1,
+     "fault": "power-node",
+     "leader_before": 1,
+     "term_before": 1,
+     "victims": [
+      1
+     ],
+     "switch_ms": 64.7,
+     "exited_s": 0.07,
+     "remounted_s": 0.27,
+     "launched_s": 0.27,
+     "ready_s": {
+      "1": 0.93
+     },
+     "ended_s": 0.27,
+     "covered_s": 0.93,
+     "first_ack_after_s": 0.91,
+     "repair": {
+      "1": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      }
+     },
+     "ledger": {
+      "judged": 2178,
+      "acknowledged": 2110,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 0,
+      "unacknowledged_partial": 68
+     },
+     "before": {
+      "attempts": 929,
+      "refused": 1,
+      "longest_burst_s": 0.04,
+      "longest_without_ack_s": 0.08,
+      "slowest_write_s": 0.14,
+      "ack_p50_s": 0.042,
+      "ack_p99_s": 0.103,
+      "errors": {
+       "primary RPC: local primary storage failed during WAL append": 1
+      }
+     },
+     "during": {
+      "attempts": 19,
+      "refused": 19,
+      "longest_burst_s": 0.32,
+      "longest_without_ack_s": 0.27,
+      "slowest_write_s": 0.1,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "secondary durability RPC: local storage is fail-stop poisoned": 1,
+       "primary RPC: local storage is fail-stop poisoned": 4,
+       "secondary durability RPC: peer connection lost: peer closed connection without sending TLS close_notify: https://docs.rs": 1,
+       "primary RPC: peer connection lost: Connection refused (os error 111)": 7,
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 5,
+       "primary RPC: peer connection lost": 1
+      }
+     },
+     "after": {
+      "attempts": 51,
+      "refused": 48,
+      "longest_burst_s": 0.64,
+      "longest_without_ack_s": 0.67,
+      "slowest_write_s": 0.21,
+      "ack_p50_s": 0.055,
+      "ack_p99_s": 0.055,
+      "errors": {
+       "secondary durability RPC: peer connection lost": 2,
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 3,
+       "primary RPC: peer connection lost: Connection refused (os error 111)": 1,
+       "primary RPC: control plane node is not leader (hint: None)": 1,
+       "primary RPC: control plane quorum unavailable: routing requires a current majority": 2,
+       "primary RPC: RF=2 write placement unavailable": 39
+      }
+     }
+    },
+    {
+     "index": 2,
+     "fault": "power-node",
+     "leader_before": 1,
+     "term_before": 2,
+     "victims": [
+      2
+     ],
+     "switch_ms": 48.7,
+     "exited_s": 0.07,
+     "remounted_s": 0.23,
+     "launched_s": 0.23,
+     "ready_s": {
+      "2": 0.33
+     },
+     "ended_s": 0.23,
+     "covered_s": 0.35,
+     "first_ack_after_s": 0.33,
+     "repair": {
+      "2": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      }
+     },
+     "ledger": {
+      "judged": 6018,
+      "acknowledged": 5912,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 2,
+      "unacknowledged_partial": 104
+     },
+     "before": {
+      "attempts": 1001,
+      "refused": 2,
+      "longest_burst_s": 0.05,
+      "longest_without_ack_s": 0.07,
+      "slowest_write_s": 0.17,
+      "ack_p50_s": 0.036,
+      "ack_p99_s": 0.099,
+      "errors": {
+       "local storage is fail-stop poisoned": 2
+      }
+     },
+     "during": {
+      "attempts": 26,
+      "refused": 26,
+      "longest_burst_s": 0.24,
+      "longest_without_ack_s": 0.23,
+      "slowest_write_s": 0.06,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "connection error: RemoteDisconnected": 2,
+       "secondary durability RPC: local storage is fail-stop poisoned": 2,
+       "primary RPC: secondary durability RPC: peer connection lost: Connection refused (os error 111)": 9,
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 11,
+       "secondary durability RPC: peer connection lost": 1,
+       "primary RPC: secondary durability RPC: peer connection lost": 1
+      }
+     },
+     "after": {
+      "attempts": 13,
+      "refused": 10,
+      "longest_burst_s": 0.11,
+      "longest_without_ack_s": 0.12,
+      "slowest_write_s": 0.1,
+      "ack_p50_s": 0.097,
+      "ack_p99_s": 0.097,
+      "errors": {
+       "primary RPC: secondary durability RPC: peer connection lost": 4,
+       "primary RPC: secondary durability RPC: peer connection lost: Connection refused (os error 111)": 1,
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 4,
+       "secondary durability RPC: peer connection lost": 1
+      }
+     }
+    },
+    {
+     "index": 3,
+     "fault": "power-node",
+     "leader_before": 1,
+     "term_before": 2,
+     "victims": [
+      1
+     ],
+     "switch_ms": 53.5,
+     "exited_s": 0.06,
+     "remounted_s": 0.31,
+     "launched_s": 0.31,
+     "ready_s": {
+      "1": 1.12
+     },
+     "ended_s": 0.31,
+     "covered_s": 1.13,
+     "first_ack_after_s": 0.52,
+     "repair": {
+      "1": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      }
+     },
+     "ledger": {
+      "judged": 9790,
+      "acknowledged": 9662,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 4,
+      "unacknowledged_partial": 123
+     },
+     "before": {
+      "attempts": 1057,
+      "refused": 2,
+      "longest_burst_s": 0.06,
+      "longest_without_ack_s": 0.05,
+      "slowest_write_s": 0.11,
+      "ack_p50_s": 0.034,
+      "ack_p99_s": 0.084,
+      "errors": {
+       "read lease verification RPC: local storage is fail-stop poisoned": 1,
+       "primary RPC: storage I/O error: sync_data WAL batch: Input/output error (os error 5)": 1
+      }
+     },
+     "during": {
+      "attempts": 14,
+      "refused": 14,
+      "longest_burst_s": 0.48,
+      "longest_without_ack_s": 0.31,
+      "slowest_write_s": 0.34,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "secondary durability RPC: local storage is fail-stop poisoned": 1,
+       "local storage is fail-stop poisoned": 1,
+       "primary RPC: local storage is fail-stop poisoned": 1,
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 6,
+       "connection error: RemoteDisconnected": 1,
+       "connection error: ConnectionResetError": 1,
+       "primary RPC: peer connection lost: Connection refused (os error 111)": 3
+      }
+     },
+     "after": {
+      "attempts": 70,
+      "refused": 6,
+      "longest_burst_s": 0.2,
+      "longest_without_ack_s": 0.26,
+      "slowest_write_s": 0.15,
+      "ack_p50_s": 0.033,
+      "ack_p99_s": 0.068,
+      "errors": {
+       "primary RPC: peer connection lost: Connection refused (os error 111)": 1,
+       "primary RPC: RF=2 write placement unavailable": 5
+      }
+     }
+    },
+    {
+     "index": 4,
+     "fault": "power-node",
+     "leader_before": 1,
+     "term_before": 3,
+     "victims": [
+      3
+     ],
+     "switch_ms": 87.9,
+     "exited_s": 0.1,
+     "remounted_s": 0.39,
+     "launched_s": 0.39,
+     "ready_s": {
+      "3": 0.55
+     },
+     "ended_s": 0.39,
+     "covered_s": 0.59,
+     "first_ack_after_s": 0.56,
+     "repair": {
+      "3": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      }
+     },
+     "ledger": {
+      "judged": 12424,
+      "acknowledged": 12263,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 5,
+      "unacknowledged_partial": 155
+     },
+     "before": {
+      "attempts": 1037,
+      "refused": 3,
+      "longest_burst_s": 0.12,
+      "longest_without_ack_s": 0.07,
+      "slowest_write_s": 0.12,
+      "ack_p50_s": 0.035,
+      "ack_p99_s": 0.081,
+      "errors": {
+       "secondary durability RPC: local storage is fail-stop poisoned": 2,
+       "primary RPC: secondary durability RPC: local storage is fail-stop poisoned": 1
+      }
+     },
+     "during": {
+      "attempts": 18,
+      "refused": 18,
+      "longest_burst_s": 0.4,
+      "longest_without_ack_s": 0.39,
+      "slowest_write_s": 0.16,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "connection error: RemoteDisconnected": 1,
+       "primary RPC: secondary durability RPC: local storage is fail-stop poisoned": 1,
+       "primary RPC: secondary durability RPC: peer connection lost: Connection reset by peer (os error 104)": 1,
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 6,
+       "primary RPC: secondary durability RPC: peer connection lost": 4,
+       "secondary durability RPC: peer connection lost": 1,
+       "primary RPC: secondary durability RPC: peer connection lost: Connection refused (os error 111)": 4
+      }
+     },
+     "after": {
+      "attempts": 18,
+      "refused": 12,
+      "longest_burst_s": 0.16,
+      "longest_without_ack_s": 0.2,
+      "slowest_write_s": 0.11,
+      "ack_p50_s": 0.101,
+      "ack_p99_s": 0.114,
+      "errors": {
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 4,
+       "secondary durability RPC: peer connection lost": 2,
+       "primary RPC: secondary durability RPC: peer connection lost": 2,
+       "primary RPC: secondary durability RPC: peer connection lost: Connection refused (os error 111)": 4
+      }
+     }
+    },
+    {
+     "index": 5,
+     "fault": "power-node",
+     "leader_before": 1,
+     "term_before": 3,
+     "victims": [
+      1
+     ],
+     "switch_ms": 62.5,
+     "exited_s": 0.08,
+     "remounted_s": 0.37,
+     "launched_s": 0.37,
+     "ready_s": {
+      "1": 1.39
+     },
+     "ended_s": 0.37,
+     "covered_s": 1.4,
+     "first_ack_after_s": 0.74,
+     "repair": {
+      "1": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      }
+     },
+     "ledger": {
+      "judged": 15715,
+      "acknowledged": 15506,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 6,
+      "unacknowledged_partial": 201
+     },
+     "before": {
+      "attempts": 1084,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.06,
+      "slowest_write_s": 0.09,
+      "ack_p50_s": 0.033,
+      "ack_p99_s": 0.071,
+      "errors": {}
+     },
+     "during": {
+      "attempts": 23,
+      "refused": 23,
+      "longest_burst_s": 0.39,
+      "longest_without_ack_s": 0.37,
+      "slowest_write_s": 0.12,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "secondary durability RPC: local storage is fail-stop poisoned": 1,
+       "connection error: RemoteDisconnected": 2,
+       "primary RPC: local storage is fail-stop poisoned": 2,
+       "secondary durability RPC: peer connection lost: Connection reset by peer (os error 104)": 1,
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 7,
+       "primary RPC: peer connection lost: Connection refused (os error 111)": 8,
+       "secondary durability RPC: peer connection lost": 2
+      }
+     },
+     "after": {
+      "attempts": 108,
+      "refused": 25,
+      "longest_burst_s": 0.38,
+      "longest_without_ack_s": 0.39,
+      "slowest_write_s": 0.16,
+      "ack_p50_s": 0.027,
+      "ack_p99_s": 0.047,
+      "errors": {
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 3,
+       "primary RPC: peer connection lost: Connection refused (os error 111)": 7,
+       "primary RPC: RF=2 write placement unavailable": 15
+      }
+     }
+    },
+    {
+     "index": 6,
+     "fault": "power-node",
+     "leader_before": 1,
+     "term_before": 4,
+     "victims": [
+      2
+     ],
+     "switch_ms": 49.8,
+     "exited_s": 0.08,
+     "remounted_s": 0.25,
+     "launched_s": 0.25,
+     "ready_s": {
+      "2": 0.46
+     },
+     "ended_s": 0.25,
+     "covered_s": 0.48,
+     "first_ack_after_s": 0.49,
+     "repair": {
+      "2": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      }
+     },
+     "ledger": {
+      "judged": 18749,
+      "acknowledged": 18531,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 8,
+      "unacknowledged_partial": 207
+     },
+     "before": {
+      "attempts": 1030,
+      "refused": 2,
+      "longest_burst_s": 0.13,
+      "longest_without_ack_s": 0.07,
+      "slowest_write_s": 0.13,
+      "ack_p50_s": 0.035,
+      "ack_p99_s": 0.086,
+      "errors": {
+       "read lease verification RPC: local storage is fail-stop poisoned": 1,
+       "primary RPC: secondary durability RPC: local storage is fail-stop poisoned": 1
+      }
+     },
+     "during": {
+      "attempts": 10,
+      "refused": 10,
+      "longest_burst_s": 0.59,
+      "longest_without_ack_s": 0.25,
+      "slowest_write_s": 0.41,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "connection error: RemoteDisconnected": 2,
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 1,
+       "primary RPC: secondary durability RPC: peer connection lost: Connection refused (os error 111)": 5,
+       "primary RPC: peer connection lost: Connection refused (os error 111)": 2
+      }
+     },
+     "after": {
+      "attempts": 0,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.23,
+      "slowest_write_s": 0.0,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {}
+     }
+    },
+    {
+     "index": 7,
+     "fault": "power-node",
+     "leader_before": 1,
+     "term_before": 4,
+     "victims": [
+      1
+     ],
+     "switch_ms": 53.2,
+     "exited_s": 0.07,
+     "remounted_s": 0.26,
+     "launched_s": 0.26,
+     "ready_s": {
+      "1": 1.2
+     },
+     "ended_s": 0.26,
+     "covered_s": 1.2,
+     "first_ack_after_s": 1.07,
+     "repair": {
+      "1": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      }
+     },
+     "ledger": {
+      "judged": 22385,
+      "acknowledged": 22044,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 10,
+      "unacknowledged_partial": 328
+     },
+     "before": {
+      "attempts": 1058,
+      "refused": 4,
+      "longest_burst_s": 0.09,
+      "longest_without_ack_s": 0.06,
+      "slowest_write_s": 0.1,
+      "ack_p50_s": 0.033,
+      "ack_p99_s": 0.079,
+      "errors": {
+       "primary RPC: storage I/O error: sync_data WAL batch: Input/output error (os error 5)": 2,
+       "secondary durability RPC: local storage is fail-stop poisoned": 2
+      }
+     },
+     "during": {
+      "attempts": 23,
+      "refused": 23,
+      "longest_burst_s": 0.27,
+      "longest_without_ack_s": 0.26,
+      "slowest_write_s": 0.08,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "primary RPC: local storage is fail-stop poisoned": 1,
+       "connection error: RemoteDisconnected": 3,
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 9,
+       "primary RPC: peer connection lost: Connection refused (os error 111)": 9,
+       "primary RPC: peer connection lost": 1
+      }
+     },
+     "after": {
+      "attempts": 103,
+      "refused": 93,
+      "longest_burst_s": 0.85,
+      "longest_without_ack_s": 0.87,
+      "slowest_write_s": 0.08,
+      "ack_p50_s": 0.06,
+      "ack_p99_s": 0.081,
+      "errors": {
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 10,
+       "primary RPC: peer connection lost: Connection refused (os error 111)": 7,
+       "primary RPC: RF=2 write placement unavailable": 76
+      }
+     }
+    },
+    {
+     "index": 8,
+     "fault": "power-node",
+     "leader_before": 1,
+     "term_before": 5,
+     "victims": [
+      3
+     ],
+     "switch_ms": 109.2,
+     "exited_s": 0.14,
+     "remounted_s": 0.45,
+     "launched_s": 0.46,
+     "ready_s": {
+      "3": 0.66
+     },
+     "ended_s": 0.46,
+     "covered_s": 0.76,
+     "first_ack_after_s": 0.79,
+     "repair": {
+      "3": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      }
+     },
+     "ledger": {
+      "judged": 26043,
+      "acknowledged": 25695,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 11,
+      "unacknowledged_partial": 333
+     },
+     "before": {
+      "attempts": 1001,
+      "refused": 4,
+      "longest_burst_s": 0.15,
+      "longest_without_ack_s": 0.06,
+      "slowest_write_s": 0.14,
+      "ack_p50_s": 0.037,
+      "ack_p99_s": 0.084,
+      "errors": {
+       "primary RPC: local primary storage failed during WAL append": 1,
+       "local storage is fail-stop poisoned": 1,
+       "storage I/O error: sync_data WAL batch: Input/output error (os error 5)": 1,
+       "primary RPC: secondary durability RPC: local storage is fail-stop poisoned": 1
+      }
+     },
+     "during": {
+      "attempts": 9,
+      "refused": 9,
+      "longest_burst_s": 0.9,
+      "longest_without_ack_s": 0.46,
+      "slowest_write_s": 0.75,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 2,
+       "connection error: RemoteDisconnected": 2,
+       "primary RPC: secondary durability RPC: peer connection lost: Connection refused (os error 111)": 3,
+       "primary RPC: peer connection lost: Connection refused (os error 111)": 2
+      }
+     },
+     "after": {
+      "attempts": 0,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.3,
+      "slowest_write_s": 0.0,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {}
+     }
+    }
+   ]
+  },
+  {
+   "name": "power-node-2",
+   "command": "failure-gate.py BINARY WORK --fault power-node --cycles 8 --seed 2",
+   "fault": "power-node",
+   "seed": 2,
+   "planned_cycles": 8,
+   "interval_s": [
+    20.0,
+    40.0
+   ],
+   "down_s": 0.0,
+   "delay_ms": 50,
+   "batch": 10,
+   "writers": 6,
+   "writes": {
+    "204": 26982,
+    "503": 363,
+    "-1": 17
+   },
+   "final": {
+    "balanced": true,
+    "placement": [
+     [
+      11,
+      11,
+      10
+     ],
+     [
+      10,
+      11,
+      11
+     ]
+    ],
+    "pairs": 32,
+    "ledger": {
+     "judged": 27362,
+     "acknowledged": 26982,
+     "missing": 0,
+     "vanished": 0,
+     "unacknowledged_visible": 20,
+     "unacknowledged_partial": 355
+    }
+   },
+   "failures": [],
+   "shutdown_errors": [],
+   "cycles": [
+    {
+     "index": 1,
+     "fault": "power-node",
+     "leader_before": 1,
+     "term_before": 1,
+     "victims": [
+      1
+     ],
+     "switch_ms": 74.8,
+     "exited_s": 0.09,
+     "remounted_s": 0.35,
+     "launched_s": 0.36,
+     "ready_s": {
+      "1": 1.44
+     },
+     "ended_s": 0.36,
+     "covered_s": 1.44,
+     "first_ack_after_s": 1.44,
+     "repair": {
+      "1": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      }
+     },
+     "ledger": {
+      "judged": 3857,
+      "acknowledged": 3743,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 2,
+      "unacknowledged_partial": 111
+     },
+     "before": {
+      "attempts": 1073,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.05,
+      "slowest_write_s": 0.11,
+      "ack_p50_s": 0.033,
+      "ack_p99_s": 0.085,
+      "errors": {}
+     },
+     "during": {
+      "attempts": 18,
+      "refused": 18,
+      "longest_burst_s": 0.48,
+      "longest_without_ack_s": 0.36,
+      "slowest_write_s": 0.24,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "secondary durability RPC: local storage is fail-stop poisoned": 1,
+       "storage I/O error: sync_data WAL batch: Input/output error (os error 5)": 1,
+       "local storage is fail-stop poisoned": 1,
+       "primary RPC: local storage is fail-stop poisoned": 2,
+       "connection error: RemoteDisconnected": 2,
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 6,
+       "primary RPC: peer connection lost: Connection refused (os error 111)": 4,
+       "secondary durability RPC: peer connection lost": 1
+      }
+     },
+     "after": {
+      "attempts": 99,
+      "refused": 97,
+      "longest_burst_s": 1.12,
+      "longest_without_ack_s": 1.09,
+      "slowest_write_s": 0.14,
+      "ack_p50_s": 0.078,
+      "ack_p99_s": 0.078,
+      "errors": {
+       "primary RPC: peer connection lost: Connection refused (os error 111)": 1,
+       "secondary durability RPC: control plane quorum unavailable: routing requires a current majority": 1,
+       "primary RPC: peer connection lost": 1,
+       "primary RPC: RF=2 write placement unavailable": 94
+      }
+     }
+    },
+    {
+     "index": 2,
+     "fault": "power-node",
+     "leader_before": 1,
+     "term_before": 2,
+     "victims": [
+      2
+     ],
+     "switch_ms": 47.9,
+     "exited_s": 0.07,
+     "remounted_s": 0.29,
+     "launched_s": 0.3,
+     "ready_s": {
+      "2": 0.4
+     },
+     "ended_s": 0.3,
+     "covered_s": 0.41,
+     "first_ack_after_s": 0.4,
+     "repair": {
+      "2": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      }
+     },
+     "ledger": {
+      "judged": 8112,
+      "acknowledged": 7959,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 3,
+      "unacknowledged_partial": 149
+     },
+     "before": {
+      "attempts": 1072,
+      "refused": 2,
+      "longest_burst_s": 0.05,
+      "longest_without_ack_s": 0.05,
+      "slowest_write_s": 0.09,
+      "ack_p50_s": 0.033,
+      "ack_p99_s": 0.076,
+      "errors": {
+       "storage I/O error: sync_data WAL batch: Input/output error (os error 5)": 1,
+       "primary RPC: secondary durability RPC: local storage is fail-stop poisoned": 1
+      }
+     },
+     "during": {
+      "attempts": 29,
+      "refused": 29,
+      "longest_burst_s": 0.32,
+      "longest_without_ack_s": 0.3,
+      "slowest_write_s": 0.07,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "secondary durability RPC: local storage is fail-stop poisoned": 2,
+       "primary RPC: secondary durability RPC: local storage is fail-stop poisoned": 2,
+       "primary RPC: secondary durability RPC: peer connection lost: Connection reset by peer (os error 104)": 1,
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 8,
+       "secondary durability RPC: peer connection lost": 4,
+       "primary RPC: secondary durability RPC: peer connection lost": 9,
+       "primary RPC: secondary durability RPC: peer connection lost: Connection refused (os error 111)": 3
+      }
+     },
+     "after": {
+      "attempts": 11,
+      "refused": 9,
+      "longest_burst_s": 0.12,
+      "longest_without_ack_s": 0.12,
+      "slowest_write_s": 0.16,
+      "ack_p50_s": 0.155,
+      "ack_p99_s": 0.155,
+      "errors": {
+       "secondary durability RPC: peer connection lost": 2,
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 2,
+       "primary RPC: secondary durability RPC: peer connection lost": 2,
+       "primary RPC: secondary durability RPC: peer connection lost: Connection refused (os error 111)": 3
+      }
+     }
+    },
+    {
+     "index": 3,
+     "fault": "power-node",
+     "leader_before": 1,
+     "term_before": 2,
+     "victims": [
+      1
+     ],
+     "switch_ms": 125.2,
+     "exited_s": 0.14,
+     "remounted_s": 0.33,
+     "launched_s": 0.33,
+     "ready_s": {
+      "1": 0.95
+     },
+     "ended_s": 0.33,
+     "covered_s": 0.96,
+     "first_ack_after_s": 0.55,
+     "repair": {
+      "1": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      }
+     },
+     "ledger": {
+      "judged": 10389,
+      "acknowledged": 10207,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 8,
+      "unacknowledged_partial": 173
+     },
+     "before": {
+      "attempts": 1042,
+      "refused": 4,
+      "longest_burst_s": 0.16,
+      "longest_without_ack_s": 0.08,
+      "slowest_write_s": 0.15,
+      "ack_p50_s": 0.035,
+      "ack_p99_s": 0.082,
+      "errors": {
+       "primary RPC: secondary durability RPC: local storage is fail-stop poisoned": 1,
+       "secondary durability RPC: local storage is fail-stop poisoned": 1,
+       "connection error: RemoteDisconnected": 1,
+       "primary RPC: local storage is fail-stop poisoned": 1
+      }
+     },
+     "during": {
+      "attempts": 11,
+      "refused": 11,
+      "longest_burst_s": 0.32,
+      "longest_without_ack_s": 0.33,
+      "slowest_write_s": 0.25,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "connection error: RemoteDisconnected": 2,
+       "primary RPC: local storage is fail-stop poisoned": 1,
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 5,
+       "secondary durability RPC: peer connection lost": 1,
+       "primary RPC: peer connection lost: Connection refused (os error 111)": 2
+      }
+     },
+     "after": {
+      "attempts": 51,
+      "refused": 12,
+      "longest_burst_s": 0.24,
+      "longest_without_ack_s": 0.27,
+      "slowest_write_s": 0.16,
+      "ack_p50_s": 0.043,
+      "ack_p99_s": 0.087,
+      "errors": {
+       "primary RPC: peer connection lost: Connection refused (os error 111)": 6,
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 4,
+       "primary RPC: peer connection lost": 1,
+       "primary RPC: RF=2 write placement unavailable": 1
+      }
+     }
+    },
+    {
+     "index": 4,
+     "fault": "power-node",
+     "leader_before": 1,
+     "term_before": 3,
+     "victims": [
+      3
+     ],
+     "switch_ms": 123.3,
+     "exited_s": 0.16,
+     "remounted_s": 0.39,
+     "launched_s": 0.39,
+     "ready_s": {
+      "3": 0.5
+     },
+     "ended_s": 0.39,
+     "covered_s": 0.51,
+     "first_ack_after_s": 0.55,
+     "repair": {
+      "3": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      }
+     },
+     "ledger": {
+      "judged": 12814,
+      "acknowledged": 12610,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 11,
+      "unacknowledged_partial": 190
+     },
+     "before": {
+      "attempts": 1083,
+      "refused": 3,
+      "longest_burst_s": 0.09,
+      "longest_without_ack_s": 0.07,
+      "slowest_write_s": 0.11,
+      "ack_p50_s": 0.032,
+      "ack_p99_s": 0.084,
+      "errors": {
+       "read lease verification RPC: local storage is fail-stop poisoned": 1,
+       "storage I/O error: sync_data WAL batch: Input/output error (os error 5)": 1,
+       "primary RPC: storage I/O error: sync_data WAL batch: Input/output error (os error 5)": 1
+      }
+     },
+     "during": {
+      "attempts": 18,
+      "refused": 18,
+      "longest_burst_s": 0.42,
+      "longest_without_ack_s": 0.39,
+      "slowest_write_s": 0.21,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "local primary storage failed during WAL append": 1,
+       "secondary durability RPC: local storage is fail-stop poisoned": 2,
+       "primary RPC: secondary durability RPC: local storage is fail-stop poisoned": 1,
+       "primary RPC: secondary durability RPC: peer connection lost": 6,
+       "secondary durability RPC: peer connection lost": 3,
+       "connection error: RemoteDisconnected": 2,
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 2,
+       "primary RPC: secondary durability RPC: peer connection lost: Connection refused (os error 111)": 1
+      }
+     },
+     "after": {
+      "attempts": 7,
+      "refused": 7,
+      "longest_burst_s": 0.19,
+      "longest_without_ack_s": 0.12,
+      "slowest_write_s": 0.13,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "primary RPC: secondary durability RPC: peer connection lost": 1,
+       "primary RPC: peer connection lost: Connection refused (os error 111)": 6
+      }
+     }
+    },
+    {
+     "index": 5,
+     "fault": "power-node",
+     "leader_before": 1,
+     "term_before": 3,
+     "victims": [
+      1
+     ],
+     "switch_ms": 47.9,
+     "exited_s": 0.08,
+     "remounted_s": 0.44,
+     "launched_s": 0.45,
+     "ready_s": {
+      "1": 0.92
+     },
+     "ended_s": 0.45,
+     "covered_s": 0.93,
+     "first_ack_after_s": 0.85,
+     "repair": {
+      "1": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      }
+     },
+     "ledger": {
+      "judged": 16764,
+      "acknowledged": 16481,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 15,
+      "unacknowledged_partial": 263
+     },
+     "before": {
+      "attempts": 1040,
+      "refused": 3,
+      "longest_burst_s": 0.07,
+      "longest_without_ack_s": 0.06,
+      "slowest_write_s": 0.11,
+      "ack_p50_s": 0.035,
+      "ack_p99_s": 0.086,
+      "errors": {
+       "local storage is fail-stop poisoned": 1,
+       "read lease verification RPC: local storage is fail-stop poisoned": 1,
+       "secondary durability RPC: local storage is fail-stop poisoned": 1
+      }
+     },
+     "during": {
+      "attempts": 37,
+      "refused": 37,
+      "longest_burst_s": 0.48,
+      "longest_without_ack_s": 0.45,
+      "slowest_write_s": 0.12,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "connection error: RemoteDisconnected": 3,
+       "primary RPC: local storage is fail-stop poisoned": 1,
+       "primary RPC: peer connection lost: Connection reset by peer (os error 104)": 2,
+       "secondary durability RPC: peer connection lost": 3,
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 15,
+       "primary RPC: peer connection lost: Connection refused (os error 111)": 12,
+       "primary RPC: peer connection lost": 1
+      }
+     },
+     "after": {
+      "attempts": 41,
+      "refused": 33,
+      "longest_burst_s": 0.4,
+      "longest_without_ack_s": 0.45,
+      "slowest_write_s": 0.09,
+      "ack_p50_s": 0.057,
+      "ack_p99_s": 0.071,
+      "errors": {
+       "primary RPC: peer connection lost: Connection refused (os error 111)": 4,
+       "secondary durability RPC: peer connection lost": 1,
+       "primary RPC: peer connection lost": 2,
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 3,
+       "primary RPC: RF=2 write placement unavailable": 23
+      }
+     }
+    },
+    {
+     "index": 6,
+     "fault": "power-node",
+     "leader_before": 1,
+     "term_before": 4,
+     "victims": [
+      2
+     ],
+     "switch_ms": 66.5,
+     "exited_s": 0.1,
+     "remounted_s": 0.38,
+     "launched_s": 0.38,
+     "ready_s": {
+      "2": 0.54
+     },
+     "ended_s": 0.38,
+     "covered_s": 0.56,
+     "first_ack_after_s": 0.61,
+     "repair": {
+      "2": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      }
+     },
+     "ledger": {
+      "judged": 20517,
+      "acknowledged": 20224,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 15,
+      "unacknowledged_partial": 273
+     },
+     "before": {
+      "attempts": 1036,
+      "refused": 1,
+      "longest_burst_s": 0.05,
+      "longest_without_ack_s": 0.07,
+      "slowest_write_s": 0.11,
+      "ack_p50_s": 0.035,
+      "ack_p99_s": 0.079,
+      "errors": {
+       "primary RPC: secondary durability RPC: local storage is fail-stop poisoned": 1
+      }
+     },
+     "during": {
+      "attempts": 9,
+      "refused": 9,
+      "longest_burst_s": 0.43,
+      "longest_without_ack_s": 0.38,
+      "slowest_write_s": 0.4,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "connection error: RemoteDisconnected": 1,
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 3,
+       "primary RPC: secondary durability RPC: peer connection lost: Connection refused (os error 111)": 3,
+       "secondary durability RPC: peer connection lost": 2
+      }
+     },
+     "after": {
+      "attempts": 6,
+      "refused": 6,
+      "longest_burst_s": 0.2,
+      "longest_without_ack_s": 0.18,
+      "slowest_write_s": 0.19,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "primary RPC: peer connection lost: Connection refused (os error 111)": 6
+      }
+     }
+    },
+    {
+     "index": 7,
+     "fault": "power-node",
+     "leader_before": 1,
+     "term_before": 4,
+     "victims": [
+      1
+     ],
+     "switch_ms": 77.8,
+     "exited_s": 0.09,
+     "remounted_s": 0.34,
+     "launched_s": 0.35,
+     "ready_s": {
+      "1": 1.12
+     },
+     "ended_s": 0.35,
+     "covered_s": 1.13,
+     "first_ack_after_s": 0.85,
+     "repair": {
+      "1": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      }
+     },
+     "ledger": {
+      "judged": 23960,
+      "acknowledged": 23613,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 16,
+      "unacknowledged_partial": 326
+     },
+     "before": {
+      "attempts": 926,
+      "refused": 1,
+      "longest_burst_s": 0.04,
+      "longest_without_ack_s": 0.08,
+      "slowest_write_s": 0.17,
+      "ack_p50_s": 0.04,
+      "ack_p99_s": 0.104,
+      "errors": {
+       "local primary storage failed during WAL append": 1
+      }
+     },
+     "during": {
+      "attempts": 22,
+      "refused": 22,
+      "longest_burst_s": 0.48,
+      "longest_without_ack_s": 0.35,
+      "slowest_write_s": 0.16,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "secondary durability RPC: local storage is fail-stop poisoned": 1,
+       "connection error: RemoteDisconnected": 2,
+       "primary RPC: local storage is fail-stop poisoned": 3,
+       "primary RPC: peer connection lost: Connection reset by peer (os error 104)": 1,
+       "primary RPC: peer connection lost: Connection refused (os error 111)": 7,
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 6,
+       "secondary durability RPC: peer connection lost": 2
+      }
+     },
+     "after": {
+      "attempts": 51,
+      "refused": 25,
+      "longest_burst_s": 0.48,
+      "longest_without_ack_s": 0.55,
+      "slowest_write_s": 0.15,
+      "ack_p50_s": 0.05,
+      "ack_p99_s": 0.069,
+      "errors": {
+       "primary RPC: peer connection lost: Connection refused (os error 111)": 7,
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 4,
+       "secondary durability RPC: peer connection lost": 2,
+       "primary RPC: RF=2 write placement unavailable": 12
+      }
+     }
+    },
+    {
+     "index": 8,
+     "fault": "power-node",
+     "leader_before": 1,
+     "term_before": 5,
+     "victims": [
+      3
+     ],
+     "switch_ms": 55.6,
+     "exited_s": 0.07,
+     "remounted_s": 0.42,
+     "launched_s": 0.43,
+     "ready_s": {
+      "3": 0.63
+     },
+     "ended_s": 0.43,
+     "covered_s": 0.65,
+     "first_ack_after_s": 0.68,
+     "repair": {
+      "3": {
+       "enrollments_kept": 0.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 0.0,
+       "backfill_rejoin_tail_rows": 0.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 0.0
+      }
+     },
+     "ledger": {
+      "judged": 26802,
+      "acknowledged": 26428,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 20,
+      "unacknowledged_partial": 349
+     },
+     "before": {
+      "attempts": 1014,
+      "refused": 5,
+      "longest_burst_s": 0.11,
+      "longest_without_ack_s": 0.06,
+      "slowest_write_s": 0.11,
+      "ack_p50_s": 0.036,
+      "ack_p99_s": 0.083,
+      "errors": {
+       "connection error: RemoteDisconnected": 3,
+       "primary RPC: peer connection lost: peer closed connection without sending TLS close_notify: https://docs.rs/rustls/lates": 2
+      }
+     },
+     "during": {
+      "attempts": 19,
+      "refused": 19,
+      "longest_burst_s": 0.52,
+      "longest_without_ack_s": 0.43,
+      "slowest_write_s": 0.15,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "connection error: RemoteDisconnected": 1,
+       "primary RPC: secondary durability RPC: peer connection lost: Connection refused (os error 111)": 7,
+       "primary RPC: secondary durability RPC: peer connection lost": 3,
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 7,
+       "secondary durability RPC: peer connection lost": 1
+      }
+     },
+     "after": {
+      "attempts": 9,
+      "refused": 9,
+      "longest_burst_s": 0.31,
+      "longest_without_ack_s": 0.22,
+      "slowest_write_s": 0.21,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {
+       "secondary durability RPC: peer connection lost": 2,
+       "primary RPC: secondary durability RPC: peer connection lost: Connection refused (os error 111)": 2,
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 2,
+       "primary RPC: peer connection lost: Connection refused (os error 111)": 3
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "power-node-long-1",
+   "command": "failure-gate.py BINARY WORK --fault power-node --cycles 4 --down 15 --seed 3",
+   "fault": "power-node",
+   "seed": 3,
+   "planned_cycles": 4,
+   "interval_s": [
+    20.0,
+    40.0
+   ],
+   "down_s": 15.0,
+   "delay_ms": 50,
+   "batch": 10,
+   "writers": 6,
+   "writes": {
+    "204": 17106,
+    "503": 2118,
+    "-1": 3
+   },
+   "final": {
+    "balanced": true,
+    "placement": [
+     [
+      11,
+      10,
+      11
+     ],
+     [
+      11,
+      11,
+      10
+     ]
+    ],
+    "pairs": 32,
+    "ledger": {
+     "judged": 19227,
+     "acknowledged": 17106,
+     "missing": 0,
+     "vanished": 0,
+     "unacknowledged_visible": 10,
+     "unacknowledged_partial": 1624
+    }
+   },
+   "failures": [],
+   "shutdown_errors": [],
+   "cycles": [
+    {
+     "index": 1,
+     "fault": "power-node",
+     "leader_before": 1,
+     "term_before": 1,
+     "victims": [
+      1
+     ],
+     "switch_ms": 41.1,
+     "exited_s": 0.05,
+     "remounted_s": 15.32,
+     "launched_s": 15.32,
+     "ready_s": {
+      "1": 15.47
+     },
+     "ended_s": 15.32,
+     "covered_s": 18.12,
+     "first_ack_after_s": 4.9,
+     "repair": {
+      "1": {
+       "enrollments_kept": 18.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 21.0,
+       "replicas_reclaimed": 3.0,
+       "backfill_rows": 6669.0,
+       "backfill_rejoin_tail_rows": 6669.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 1292645.0
+      }
+     },
+     "ledger": {
+      "judged": 3972,
+      "acknowledged": 3212,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 2,
+      "unacknowledged_partial": 272
+     },
+     "before": {
+      "attempts": 891,
+      "refused": 2,
+      "longest_burst_s": 0.04,
+      "longest_without_ack_s": 0.09,
+      "slowest_write_s": 0.13,
+      "ack_p50_s": 0.044,
+      "ack_p99_s": 0.099,
+      "errors": {
+       "primary RPC: secondary durability RPC: local storage is fail-stop poisoned": 1,
+       "primary RPC: local storage is fail-stop poisoned": 1
+      }
+     },
+     "during": {
+      "attempts": 1579,
+      "refused": 758,
+      "longest_burst_s": 4.9,
+      "longest_without_ack_s": 8.25,
+      "slowest_write_s": 3.37,
+      "ack_p50_s": 0.029,
+      "ack_p99_s": 0.088,
+      "errors": {
+       "local storage is fail-stop poisoned": 1,
+       "secondary durability RPC: local storage is fail-stop poisoned": 2,
+       "secondary durability RPC: control plane quorum unavailable: peer connection lost: Connection refused (os error 111)": 213,
+       "control plane quorum unavailable: peer connection lost: Connection refused (os error 111)": 217,
+       "control plane quorum unavailable: peer connection lost": 21,
+       "secondary durability RPC: control plane quorum unavailable: peer connection lost": 26,
+       "secondary durability RPC: control plane node is not leader (hint: None)": 5,
+       "control plane node is not leader (hint: None)": 3,
+       "secondary durability RPC: control plane quorum unavailable: routing requires a current majority": 1,
+       "primary RPC: peer connection lost: Connection refused (os error 111)": 129,
+       "primary RPC: peer connection lost": 4,
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 124,
+       "control plane quorum unavailable: routing requires a current majority": 2,
+       "secondary durability RPC: peer connection lost": 10
+      }
+     },
+     "after": {
+      "attempts": 208,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.26,
+      "slowest_write_s": 0.44,
+      "ack_p50_s": 0.034,
+      "ack_p99_s": 0.424,
+      "errors": {}
+     }
+    },
+    {
+     "index": 2,
+     "fault": "power-node",
+     "leader_before": 2,
+     "term_before": 2,
+     "victims": [
+      1
+     ],
+     "switch_ms": 83.5,
+     "exited_s": 0.09,
+     "remounted_s": 15.37,
+     "launched_s": 15.37,
+     "ready_s": {
+      "1": 15.48
+     },
+     "ended_s": 15.37,
+     "covered_s": 19.24,
+     "first_ack_after_s": 5.06,
+     "repair": {
+      "1": {
+       "enrollments_kept": 18.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 3.0,
+       "replicas_reclaimed": 3.0,
+       "backfill_rows": 6562.0,
+       "backfill_rejoin_tail_rows": 6562.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 2794785.0
+      }
+     },
+     "ledger": {
+      "judged": 9027,
+      "acknowledged": 7568,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 5,
+      "unacknowledged_partial": 967
+     },
+     "before": {
+      "attempts": 1070,
+      "refused": 4,
+      "longest_burst_s": 0.08,
+      "longest_without_ack_s": 0.05,
+      "slowest_write_s": 0.11,
+      "ack_p50_s": 0.033,
+      "ack_p99_s": 0.075,
+      "errors": {
+       "primary RPC: storage I/O error: sync_data WAL batch: Input/output error (os error 5)": 2,
+       "storage I/O error: sync_data WAL batch: Input/output error (os error 5)": 1,
+       "local storage is fail-stop poisoned": 1
+      }
+     },
+     "during": {
+      "attempts": 1519,
+      "refused": 695,
+      "longest_burst_s": 5.06,
+      "longest_without_ack_s": 8.43,
+      "slowest_write_s": 3.59,
+      "ack_p50_s": 0.028,
+      "ack_p99_s": 0.124,
+      "errors": {
+       "local storage is fail-stop poisoned": 1,
+       "secondary durability RPC: local storage is fail-stop poisoned": 2,
+       "primary RPC: local storage is fail-stop poisoned": 2,
+       "connection error: RemoteDisconnected": 1,
+       "connection error: ConnectionResetError": 1,
+       "primary RPC: peer connection lost: Connection reset by peer (os error 104)": 1,
+       "primary RPC: peer connection lost": 5,
+       "primary RPC: peer connection lost: Connection refused (os error 111)": 338,
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 312,
+       "secondary durability RPC: peer connection lost": 32
+      }
+     },
+     "after": {
+      "attempts": 203,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.36,
+      "slowest_write_s": 0.58,
+      "ack_p50_s": 0.042,
+      "ack_p99_s": 0.411,
+      "errors": {}
+     }
+    },
+    {
+     "index": 3,
+     "fault": "power-node",
+     "leader_before": 2,
+     "term_before": 2,
+     "victims": [
+      2
+     ],
+     "switch_ms": 63.3,
+     "exited_s": 0.08,
+     "remounted_s": 15.22,
+     "launched_s": 15.22,
+     "ready_s": {
+      "2": 15.42
+     },
+     "ended_s": 15.22,
+     "covered_s": 20.08,
+     "first_ack_after_s": 4.57,
+     "repair": {
+      "2": {
+       "enrollments_kept": 20.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 22.0,
+       "replicas_reclaimed": 2.0,
+       "backfill_rows": 6986.0,
+       "backfill_rejoin_tail_rows": 6986.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 4339473.0
+      }
+     },
+     "ledger": {
+      "judged": 13630,
+      "acknowledged": 11624,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 8,
+      "unacknowledged_partial": 1511
+     },
+     "before": {
+      "attempts": 1024,
+      "refused": 3,
+      "longest_burst_s": 0.09,
+      "longest_without_ack_s": 0.07,
+      "slowest_write_s": 0.12,
+      "ack_p50_s": 0.036,
+      "ack_p99_s": 0.091,
+      "errors": {
+       "read lease verification RPC: local storage is fail-stop poisoned": 1,
+       "primary RPC: storage I/O error: sync_data WAL batch: Input/output error (os error 5)": 1,
+       "local storage is fail-stop poisoned": 1
+      }
+     },
+     "during": {
+      "attempts": 1465,
+      "refused": 544,
+      "longest_burst_s": 4.58,
+      "longest_without_ack_s": 7.89,
+      "slowest_write_s": 3.34,
+      "ack_p50_s": 0.025,
+      "ack_p99_s": 0.072,
+      "errors": {
+       "secondary durability RPC: local storage is fail-stop poisoned": 2,
+       "primary RPC: secondary durability RPC: local storage is fail-stop poisoned": 1,
+       "secondary durability RPC: peer connection lost: Connection reset by peer (os error 104)": 1,
+       "primary RPC: secondary durability RPC: peer connection lost": 47,
+       "secondary durability RPC: peer connection lost": 38,
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 232,
+       "primary RPC: secondary durability RPC: peer connection lost: Connection refused (os error 111)": 223
+      }
+     },
+     "after": {
+      "attempts": 198,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.58,
+      "slowest_write_s": 0.64,
+      "ack_p50_s": 0.055,
+      "ack_p99_s": 0.611,
+      "errors": {}
+     }
+    },
+    {
+     "index": 4,
+     "fault": "power-node",
+     "leader_before": 3,
+     "term_before": 3,
+     "victims": [
+      2
+     ],
+     "switch_ms": 51.5,
+     "exited_s": 0.08,
+     "remounted_s": 15.37,
+     "launched_s": 15.38,
+     "ready_s": {
+      "2": 15.59
+     },
+     "ended_s": 15.38,
+     "covered_s": 21.33,
+     "first_ack_after_s": 4.77,
+     "repair": {
+      "2": {
+       "enrollments_kept": 21.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 21.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 6534.0,
+       "backfill_rejoin_tail_rows": 6534.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 6021771.0
+      }
+     },
+     "ledger": {
+      "judged": 18156,
+      "acknowledged": 16035,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 10,
+      "unacknowledged_partial": 1624
+     },
+     "before": {
+      "attempts": 1038,
+      "refused": 4,
+      "longest_burst_s": 0.08,
+      "longest_without_ack_s": 0.05,
+      "slowest_write_s": 0.1,
+      "ack_p50_s": 0.035,
+      "ack_p99_s": 0.079,
+      "errors": {
+       "primary RPC: storage I/O error: write WAL batch: Input/output error (os error 5)": 2,
+       "secondary durability RPC: local storage is fail-stop poisoned": 1,
+       "primary RPC: secondary durability RPC: local storage is fail-stop poisoned": 1
+      }
+     },
+     "during": {
+      "attempts": 942,
+      "refused": 111,
+      "longest_burst_s": 4.8,
+      "longest_without_ack_s": 8.33,
+      "slowest_write_s": 3.71,
+      "ack_p50_s": 0.027,
+      "ack_p99_s": 0.094,
+      "errors": {
+       "connection error: RemoteDisconnected": 1,
+       "secondary durability RPC: local storage is fail-stop poisoned": 1,
+       "primary RPC: secondary durability RPC: peer connection lost: Connection refused (os error 111)": 54,
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 53,
+       "primary RPC: secondary durability RPC: peer connection lost": 1,
+       "secondary durability RPC: peer connection lost": 1
+      }
+     },
+     "after": {
+      "attempts": 197,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.42,
+      "slowest_write_s": 0.69,
+      "ack_p50_s": 0.055,
+      "ack_p99_s": 0.658,
+      "errors": {}
+     }
+    }
+   ]
+  },
+  {
+   "name": "power-node-long-2",
+   "command": "failure-gate.py BINARY WORK --fault power-node --cycles 4 --down 15 --seed 4",
+   "fault": "power-node",
+   "seed": 4,
+   "planned_cycles": 4,
+   "interval_s": [
+    20.0,
+    40.0
+   ],
+   "down_s": 15.0,
+   "delay_ms": 50,
+   "batch": 10,
+   "writers": 6,
+   "writes": {
+    "204": 15648,
+    "503": 1816,
+    "-1": 7
+   },
+   "final": {
+    "balanced": true,
+    "placement": [
+     [
+      11,
+      10,
+      11
+     ],
+     [
+      11,
+      11,
+      10
+     ]
+    ],
+    "pairs": 32,
+    "ledger": {
+     "judged": 17471,
+     "acknowledged": 15648,
+     "missing": 0,
+     "vanished": 0,
+     "unacknowledged_visible": 10,
+     "unacknowledged_partial": 1810
+    }
+   },
+   "failures": [],
+   "shutdown_errors": [],
+   "cycles": [
+    {
+     "index": 1,
+     "fault": "power-node",
+     "leader_before": 1,
+     "term_before": 1,
+     "victims": [
+      1
+     ],
+     "switch_ms": 57.5,
+     "exited_s": 0.07,
+     "remounted_s": 15.28,
+     "launched_s": 15.29,
+     "ready_s": {
+      "1": 15.44
+     },
+     "ended_s": 15.29,
+     "covered_s": 18.82,
+     "first_ack_after_s": 4.93,
+     "repair": {
+      "1": {
+       "enrollments_kept": 18.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 21.0,
+       "replicas_reclaimed": 3.0,
+       "backfill_rows": 6626.0,
+       "backfill_rejoin_tail_rows": 6626.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 1314032.0
+      }
+     },
+     "ledger": {
+      "judged": 3939,
+      "acknowledged": 3339,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 2,
+      "unacknowledged_partial": 597
+     },
+     "before": {
+      "attempts": 891,
+      "refused": 1,
+      "longest_burst_s": 0.05,
+      "longest_without_ack_s": 0.09,
+      "slowest_write_s": 0.11,
+      "ack_p50_s": 0.044,
+      "ack_p99_s": 0.095,
+      "errors": {
+       "read lease verification RPC: local storage is fail-stop poisoned": 1
+      }
+     },
+     "during": {
+      "attempts": 1404,
+      "refused": 599,
+      "longest_burst_s": 4.93,
+      "longest_without_ack_s": 8.18,
+      "slowest_write_s": 3.29,
+      "ack_p50_s": 0.03,
+      "ack_p99_s": 0.113,
+      "errors": {
+       "local primary storage failed during WAL append": 1,
+       "local storage is fail-stop poisoned": 2,
+       "primary RPC: local storage is fail-stop poisoned": 2,
+       "connection error: RemoteDisconnected": 1,
+       "primary RPC: peer connection lost: Connection reset by peer (os error 104)": 2,
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 246,
+       "primary RPC: peer connection lost: Connection refused (os error 111)": 287,
+       "secondary durability RPC: peer connection lost": 51,
+       "primary RPC: peer connection lost": 7
+      }
+     },
+     "after": {
+      "attempts": 274,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.41,
+      "slowest_write_s": 0.46,
+      "ack_p50_s": 0.034,
+      "ack_p99_s": 0.426,
+      "errors": {}
+     }
+    },
+    {
+     "index": 2,
+     "fault": "power-node",
+     "leader_before": 2,
+     "term_before": 2,
+     "victims": [
+      1
+     ],
+     "switch_ms": 62.5,
+     "exited_s": 0.08,
+     "remounted_s": 15.35,
+     "launched_s": 15.36,
+     "ready_s": {
+      "1": 15.46
+     },
+     "ended_s": 15.36,
+     "covered_s": 19.14,
+     "first_ack_after_s": 4.45,
+     "repair": {
+      "1": {
+       "enrollments_kept": 18.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 3.0,
+       "replicas_reclaimed": 3.0,
+       "backfill_rows": 6921.0,
+       "backfill_rejoin_tail_rows": 6921.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 2585406.0
+      }
+     },
+     "ledger": {
+      "judged": 7820,
+      "acknowledged": 6911,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 5,
+      "unacknowledged_partial": 903
+     },
+     "before": {
+      "attempts": 1129,
+      "refused": 4,
+      "longest_burst_s": 0.09,
+      "longest_without_ack_s": 0.05,
+      "slowest_write_s": 0.08,
+      "ack_p50_s": 0.031,
+      "ack_p99_s": 0.067,
+      "errors": {
+       "storage I/O error: sync_data WAL batch: Input/output error (os error 5)": 1,
+       "primary RPC: storage I/O error: sync_data WAL batch: Input/output error (os error 5)": 2,
+       "secondary durability RPC: local storage is fail-stop poisoned": 1
+      }
+     },
+     "during": {
+      "attempts": 1173,
+      "refused": 305,
+      "longest_burst_s": 4.44,
+      "longest_without_ack_s": 7.87,
+      "slowest_write_s": 3.54,
+      "ack_p50_s": 0.03,
+      "ack_p99_s": 0.084,
+      "errors": {
+       "connection error: RemoteDisconnected": 1,
+       "primary RPC: local storage is fail-stop poisoned": 1,
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 136,
+       "primary RPC: peer connection lost: Connection refused (os error 111)": 145,
+       "secondary durability RPC: peer connection lost": 16,
+       "primary RPC: peer connection lost": 6
+      }
+     },
+     "after": {
+      "attempts": 173,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.33,
+      "slowest_write_s": 0.5,
+      "ack_p50_s": 0.047,
+      "ack_p99_s": 0.426,
+      "errors": {}
+     }
+    },
+    {
+     "index": 3,
+     "fault": "power-node",
+     "leader_before": 2,
+     "term_before": 2,
+     "victims": [
+      2
+     ],
+     "switch_ms": 59.9,
+     "exited_s": 0.09,
+     "remounted_s": 15.22,
+     "launched_s": 15.22,
+     "ready_s": {
+      "2": 15.43
+     },
+     "ended_s": 15.22,
+     "covered_s": 21.27,
+     "first_ack_after_s": 5.03,
+     "repair": {
+      "2": {
+       "enrollments_kept": 20.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 22.0,
+       "replicas_reclaimed": 2.0,
+       "backfill_rows": 6291.0,
+       "backfill_rejoin_tail_rows": 6291.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 4105547.0
+      }
+     },
+     "ledger": {
+      "judged": 12583,
+      "acknowledged": 11095,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 8,
+      "unacknowledged_partial": 1478
+     },
+     "before": {
+      "attempts": 1095,
+      "refused": 3,
+      "longest_burst_s": 0.07,
+      "longest_without_ack_s": 0.06,
+      "slowest_write_s": 0.1,
+      "ack_p50_s": 0.032,
+      "ack_p99_s": 0.084,
+      "errors": {
+       "primary RPC: storage I/O error: sync_data WAL batch: Input/output error (os error 5)": 2,
+       "storage I/O error: sync_data WAL batch: Input/output error (os error 5)": 1
+      }
+     },
+     "during": {
+      "attempts": 1393,
+      "refused": 576,
+      "longest_burst_s": 5.02,
+      "longest_without_ack_s": 8.45,
+      "slowest_write_s": 3.48,
+      "ack_p50_s": 0.026,
+      "ack_p99_s": 0.075,
+      "errors": {
+       "primary RPC: secondary durability RPC: local storage is fail-stop poisoned": 1,
+       "connection error: RemoteDisconnected": 3,
+       "primary RPC: secondary durability RPC: peer connection lost: Connection reset by peer (os error 104)": 1,
+       "primary RPC: secondary durability RPC: peer connection lost": 34,
+       "primary RPC: secondary durability RPC: peer connection lost: Connection refused (os error 111)": 253,
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 258,
+       "secondary durability RPC: peer connection lost": 26
+      }
+     },
+     "after": {
+      "attempts": 273,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.59,
+      "slowest_write_s": 0.69,
+      "ack_p50_s": 0.046,
+      "ack_p99_s": 0.681,
+      "errors": {}
+     }
+    },
+    {
+     "index": 4,
+     "fault": "power-node",
+     "leader_before": 3,
+     "term_before": 3,
+     "victims": [
+      2
+     ],
+     "switch_ms": 88.8,
+     "exited_s": 0.12,
+     "remounted_s": 15.31,
+     "launched_s": 15.31,
+     "ready_s": {
+      "2": 15.47
+     },
+     "ended_s": 15.31,
+     "covered_s": 20.71,
+     "first_ack_after_s": 4.6,
+     "repair": {
+      "2": {
+       "enrollments_kept": 21.0,
+       "enrollments_fresh": 0.0,
+       "replicas_retained": 0.0,
+       "replicas_reclaimed": 0.0,
+       "backfill_rows": 6527.0,
+       "backfill_rejoin_tail_rows": 6527.0,
+       "backfill_prior_prefix_rows": 0.0,
+       "backfill_covered_rows": 0.0,
+       "backfill_bytes": 5495343.0
+      }
+     },
+     "ledger": {
+      "judged": 16408,
+      "acknowledged": 14585,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 10,
+      "unacknowledged_partial": 1810
+     },
+     "before": {
+      "attempts": 1066,
+      "refused": 2,
+      "longest_burst_s": 0.07,
+      "longest_without_ack_s": 0.05,
+      "slowest_write_s": 0.09,
+      "ack_p50_s": 0.033,
+      "ack_p99_s": 0.078,
+      "errors": {
+       "primary RPC: storage I/O error: sync_data WAL batch: Input/output error (os error 5)": 2
+      }
+     },
+     "during": {
+      "attempts": 1176,
+      "refused": 333,
+      "longest_burst_s": 4.64,
+      "longest_without_ack_s": 8.01,
+      "slowest_write_s": 3.44,
+      "ack_p50_s": 0.029,
+      "ack_p99_s": 0.104,
+      "errors": {
+       "primary RPC: secondary durability RPC: local storage is fail-stop poisoned": 3,
+       "secondary durability RPC: local storage is fail-stop poisoned": 1,
+       "connection error: RemoteDisconnected": 2,
+       "secondary durability RPC: peer connection lost: Connection refused (os error 111)": 151,
+       "primary RPC: secondary durability RPC: peer connection lost: Connection refused (os error 111)": 144,
+       "primary RPC: secondary durability RPC: peer connection lost": 18,
+       "secondary durability RPC: peer connection lost": 14
+      }
+     },
+     "after": {
+      "attempts": 215,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.65,
+      "slowest_write_s": 0.7,
+      "ack_p50_s": 0.046,
+      "ack_p99_s": 0.692,
+      "errors": {}
+     }
+    }
+   ]
+  },
+  {
+   "name": "partition-1",
+   "command": "failure-gate.py BINARY WORK --fault partition --cycles 6 --seed 1",
+   "fault": "partition",
+   "seed": 1,
+   "planned_cycles": 6,
+   "interval_s": [
+    20.0,
+    40.0
+   ],
+   "down_s": 15.0,
+   "delay_ms": 50,
+   "batch": 10,
+   "writers": 6,
+   "writes": {
+    "204": 27685,
+    "503": 2392,
+    "-1": 2
+   },
+   "final": {
+    "balanced": true,
+    "placement": [
+     [
+      11,
+      10,
+      11
+     ],
+     [
+      11,
+      11,
+      10
+     ]
+    ],
+    "pairs": 32,
+    "ledger": {
+     "judged": 30079,
+     "acknowledged": 27685,
+     "missing": 0,
+     "vanished": 0,
+     "unacknowledged_visible": 4,
+     "unacknowledged_partial": 29
+    }
+   },
+   "failures": [],
+   "shutdown_errors": [],
+   "cycles": [
+    {
+     "index": 1,
+     "fault": "partition",
+     "leader_before": 1,
+     "term_before": 1,
+     "pattern": "isolate-leader",
+     "leader_during": 2,
+     "term_during": 2,
+     "ended_s": 16.59,
+     "covered_s": 18.66,
+     "first_ack_after_s": 8.38,
+     "ledger": {
+      "judged": 3243,
+      "acknowledged": 2885,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 0,
+      "unacknowledged_partial": 6
+     },
+     "before": {
+      "attempts": 924,
+      "refused": 2,
+      "longest_burst_s": 8.37,
+      "longest_without_ack_s": 0.05,
+      "slowest_write_s": 8.37,
+      "ack_p50_s": 0.042,
+      "ack_p99_s": 0.094,
+      "errors": {
+       "primary RPC: peer connection lost: peer stopped answering": 1,
+       "primary RPC: control plane quorum unavailable: routing requires a current majority": 1
+      }
+     },
+     "during": {
+      "attempts": 988,
+      "refused": 330,
+      "longest_burst_s": 16.52,
+      "longest_without_ack_s": 8.43,
+      "slowest_write_s": 12.0,
+      "ack_p50_s": 0.025,
+      "ack_p99_s": 0.062,
+      "errors": {
+       "primary RPC: peer connection lost: peer stopped answering": 1,
+       "primary write result unavailable; retry the original request": 3,
+       "control plane quorum unavailable: routing requires a current majority": 326
+      }
+     },
+     "after": {
+      "attempts": 140,
+      "refused": 26,
+      "longest_burst_s": 0.44,
+      "longest_without_ack_s": 0.37,
+      "slowest_write_s": 0.6,
+      "ack_p50_s": 0.037,
+      "ack_p99_s": 0.474,
+      "errors": {
+       "control plane quorum unavailable: routing requires a current majority": 25,
+       "control plane quorum unavailable: peer connection lost: peer connection timed out": 1
+      }
+     }
+    },
+    {
+     "index": 2,
+     "fault": "partition",
+     "leader_before": 2,
+     "term_before": 2,
+     "pattern": "cut-leader-link",
+     "leader_during": 2,
+     "term_during": 2,
+     "ended_s": 16.34,
+     "covered_s": 27.99,
+     "first_ack_after_s": 8.36,
+     "ledger": {
+      "judged": 8981,
+      "acknowledged": 8311,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 0,
+      "unacknowledged_partial": 12
+     },
+     "before": {
+      "attempts": 1038,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.08,
+      "slowest_write_s": 0.11,
+      "ack_p50_s": 0.035,
+      "ack_p99_s": 0.08,
+      "errors": {}
+     },
+     "during": {
+      "attempts": 711,
+      "refused": 240,
+      "longest_burst_s": 16.31,
+      "longest_without_ack_s": 8.38,
+      "slowest_write_s": 15.01,
+      "ack_p50_s": 0.024,
+      "ack_p99_s": 0.067,
+      "errors": {
+       "primary RPC: control plane node is not leader (hint: None)": 1,
+       "control plane node is not leader (hint: None)": 235,
+       "connection error: TimeoutError": 2,
+       "primary write result unavailable; retry the original request": 2
+      }
+     },
+     "after": {
+      "attempts": 1129,
+      "refused": 72,
+      "longest_burst_s": 1.46,
+      "longest_without_ack_s": 0.29,
+      "slowest_write_s": 0.47,
+      "ack_p50_s": 0.032,
+      "ack_p99_s": 0.305,
+      "errors": {
+       "control plane node is not leader (hint: None)": 72
+      }
+     }
+    },
+    {
+     "index": 3,
+     "fault": "partition",
+     "leader_before": 2,
+     "term_before": 10,
+     "pattern": "isolate-follower",
+     "leader_during": 2,
+     "term_during": 10,
+     "ended_s": 16.59,
+     "covered_s": 29.36,
+     "first_ack_after_s": 8.12,
+     "ledger": {
+      "judged": 14941,
+      "acknowledged": 13824,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 0,
+      "unacknowledged_partial": 17
+     },
+     "before": {
+      "attempts": 1043,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.05,
+      "slowest_write_s": 0.09,
+      "ack_p50_s": 0.035,
+      "ack_p99_s": 0.071,
+      "errors": {}
+     },
+     "during": {
+      "attempts": 1064,
+      "refused": 357,
+      "longest_burst_s": 16.59,
+      "longest_without_ack_s": 8.16,
+      "slowest_write_s": 12.0,
+      "ack_p50_s": 0.027,
+      "ack_p99_s": 0.066,
+      "errors": {
+       "control plane node is not leader (hint: None)": 352,
+       "primary RPC: peer connection lost: peer stopped answering": 3,
+       "primary write result unavailable; retry the original request": 2
+      }
+     },
+     "after": {
+      "attempts": 1148,
+      "refused": 90,
+      "longest_burst_s": 1.73,
+      "longest_without_ack_s": 0.42,
+      "slowest_write_s": 0.64,
+      "ack_p50_s": 0.03,
+      "ack_p99_s": 0.531,
+      "errors": {
+       "control plane node is not leader (hint: None)": 88,
+       "control plane quorum unavailable: routing requires a current majority": 2
+      }
+     }
+    },
+    {
+     "index": 4,
+     "fault": "partition",
+     "leader_before": 2,
+     "term_before": 23,
+     "pattern": "isolate-leader",
+     "leader_during": 1,
+     "term_during": 24,
+     "ended_s": 16.39,
+     "covered_s": 22.98,
+     "first_ack_after_s": 8.47,
+     "ledger": {
+      "judged": 18946,
+      "acknowledged": 17419,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 2,
+      "unacknowledged_partial": 21
+     },
+     "before": {
+      "attempts": 1049,
+      "refused": 2,
+      "longest_burst_s": 9.04,
+      "longest_without_ack_s": 0.06,
+      "slowest_write_s": 9.03,
+      "ack_p50_s": 0.034,
+      "ack_p99_s": 0.085,
+      "errors": {
+       "primary RPC: peer connection lost: peer stopped answering": 1,
+       "read lease verification RPC: peer connection lost: peer stopped answering": 1
+      }
+     },
+     "during": {
+      "attempts": 1177,
+      "refused": 395,
+      "longest_burst_s": 16.38,
+      "longest_without_ack_s": 8.54,
+      "slowest_write_s": 8.45,
+      "ack_p50_s": 0.026,
+      "ack_p99_s": 0.067,
+      "errors": {
+       "primary RPC: local primary fence changed": 1,
+       "primary RPC: peer connection lost: peer stopped answering": 1,
+       "primary write expired in the queue": 2,
+       "control plane quorum unavailable: routing requires a current majority": 391
+      }
+     },
+     "after": {
+      "attempts": 195,
+      "refused": 13,
+      "longest_burst_s": 0.2,
+      "longest_without_ack_s": 0.7,
+      "slowest_write_s": 0.86,
+      "ack_p50_s": 0.043,
+      "ack_p99_s": 0.853,
+      "errors": {
+       "control plane quorum unavailable: routing requires a current majority": 13
+      }
+     }
+    },
+    {
+     "index": 5,
+     "fault": "partition",
+     "leader_before": 1,
+     "term_before": 24,
+     "pattern": "cut-leader-link",
+     "leader_during": 1,
+     "term_during": 24,
+     "ended_s": 15.16,
+     "covered_s": 29.19,
+     "first_ack_after_s": 8.13,
+     "ledger": {
+      "judged": 24196,
+      "acknowledged": 22255,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 3,
+      "unacknowledged_partial": 26
+     },
+     "before": {
+      "attempts": 995,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.06,
+      "slowest_write_s": 0.12,
+      "ack_p50_s": 0.037,
+      "ack_p99_s": 0.081,
+      "errors": {}
+     },
+     "during": {
+      "attempts": 917,
+      "refused": 309,
+      "longest_burst_s": 15.13,
+      "longest_without_ack_s": 8.72,
+      "slowest_write_s": 8.16,
+      "ack_p50_s": 0.03,
+      "ack_p99_s": 0.097,
+      "errors": {
+       "read lease verification RPC: peer connection lost: peer stopped answering": 1,
+       "control plane node is not leader (hint: None)": 305,
+       "primary RPC: peer connection lost: peer stopped answering": 2,
+       "primary RPC: control plane node is not leader (hint: None)": 1
+      }
+     },
+     "after": {
+      "attempts": 1277,
+      "refused": 105,
+      "longest_burst_s": 2.2,
+      "longest_without_ack_s": 0.39,
+      "slowest_write_s": 0.83,
+      "ack_p50_s": 0.031,
+      "ack_p99_s": 0.407,
+      "errors": {
+       "control plane node is not leader (hint: None)": 102,
+       "control plane quorum unavailable: routing requires a current majority": 3
+      }
+     }
+    },
+    {
+     "index": 6,
+     "fault": "partition",
+     "leader_before": 1,
+     "term_before": 32,
+     "pattern": "isolate-follower",
+     "leader_during": 1,
+     "term_during": 32,
+     "ended_s": 16.38,
+     "covered_s": 30.99,
+     "first_ack_after_s": 0.0,
+     "ledger": {
+      "judged": 29100,
+      "acknowledged": 26706,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 4,
+      "unacknowledged_partial": 29
+     },
+     "before": {
+      "attempts": 977,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.08,
+      "slowest_write_s": 0.1,
+      "ack_p50_s": 0.038,
+      "ack_p99_s": 0.094,
+      "errors": {}
+     },
+     "during": {
+      "attempts": 997,
+      "refused": 334,
+      "longest_burst_s": 16.38,
+      "longest_without_ack_s": 8.07,
+      "slowest_write_s": 12.0,
+      "ack_p50_s": 0.029,
+      "ack_p99_s": 0.083,
+      "errors": {
+       "read lease verification RPC: peer connection lost: peer stopped answering": 1,
+       "primary RPC: peer connection lost: peer stopped answering": 3,
+       "primary write result unavailable; retry the original request": 2,
+       "control plane node is not leader (hint: None)": 328
+      }
+     },
+     "after": {
+      "attempts": 1031,
+      "refused": 119,
+      "longest_burst_s": 2.47,
+      "longest_without_ack_s": 0.79,
+      "slowest_write_s": 0.99,
+      "ack_p50_s": 0.031,
+      "ack_p99_s": 0.782,
+      "errors": {
+       "control plane node is not leader (hint: None)": 116,
+       "control plane quorum unavailable: routing requires a current majority": 3
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "partition-2",
+   "command": "failure-gate.py BINARY WORK --fault partition --cycles 6 --seed 2",
+   "fault": "partition",
+   "seed": 2,
+   "planned_cycles": 6,
+   "interval_s": [
+    20.0,
+    40.0
+   ],
+   "down_s": 15.0,
+   "delay_ms": 50,
+   "batch": 10,
+   "writers": 6,
+   "writes": {
+    "204": 29821,
+    "503": 2519
+   },
+   "final": {
+    "balanced": true,
+    "placement": [
+     [
+      11,
+      10,
+      11
+     ],
+     [
+      11,
+      11,
+      10
+     ]
+    ],
+    "pairs": 32,
+    "ledger": {
+     "judged": 32340,
+     "acknowledged": 29821,
+     "missing": 0,
+     "vanished": 0,
+     "unacknowledged_visible": 16,
+     "unacknowledged_partial": 18
+    }
+   },
+   "failures": [],
+   "shutdown_errors": [],
+   "cycles": [
+    {
+     "index": 1,
+     "fault": "partition",
+     "leader_before": 1,
+     "term_before": 2,
+     "pattern": "isolate-leader",
+     "leader_during": 2,
+     "term_during": 3,
+     "ended_s": 16.57,
+     "covered_s": 20.26,
+     "first_ack_after_s": 8.97,
+     "ledger": {
+      "judged": 4976,
+      "acknowledged": 4628,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 0,
+      "unacknowledged_partial": 5
+     },
+     "before": {
+      "attempts": 1044,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.12,
+      "slowest_write_s": 0.23,
+      "ack_p50_s": 0.033,
+      "ack_p99_s": 0.092,
+      "errors": {}
+     },
+     "during": {
+      "attempts": 1025,
+      "refused": 346,
+      "longest_burst_s": 16.55,
+      "longest_without_ack_s": 9.02,
+      "slowest_write_s": 12.0,
+      "ack_p50_s": 0.025,
+      "ack_p99_s": 0.07,
+      "errors": {
+       "primary RPC: peer connection lost: peer stopped answering": 3,
+       "primary write result unavailable; retry the original request": 2,
+       "local primary fence changed": 1,
+       "control plane quorum unavailable: routing requires a current majority": 340
+      }
+     },
+     "after": {
+      "attempts": 198,
+      "refused": 2,
+      "longest_burst_s": 0.03,
+      "longest_without_ack_s": 0.88,
+      "slowest_write_s": 0.94,
+      "ack_p50_s": 0.04,
+      "ack_p99_s": 0.936,
+      "errors": {
+       "control plane quorum unavailable: routing requires a current majority": 2
+      }
+     }
+    },
+    {
+     "index": 2,
+     "fault": "partition",
+     "leader_before": 2,
+     "term_before": 3,
+     "pattern": "cut-leader-link",
+     "leader_during": 2,
+     "term_during": 3,
+     "ended_s": 16.54,
+     "covered_s": 29.31,
+     "first_ack_after_s": 8.12,
+     "ledger": {
+      "judged": 11400,
+      "acknowledged": 10587,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 2,
+      "unacknowledged_partial": 9
+     },
+     "before": {
+      "attempts": 1062,
+      "refused": 2,
+      "longest_burst_s": 8.1,
+      "longest_without_ack_s": 0.06,
+      "slowest_write_s": 8.1,
+      "ack_p50_s": 0.033,
+      "ack_p99_s": 0.091,
+      "errors": {
+       "read lease verification RPC: peer connection lost: peer stopped answering": 2
+      }
+     },
+     "during": {
+      "attempts": 1068,
+      "refused": 357,
+      "longest_burst_s": 16.53,
+      "longest_without_ack_s": 8.23,
+      "slowest_write_s": 12.0,
+      "ack_p50_s": 0.027,
+      "ack_p99_s": 0.069,
+      "errors": {
+       "primary RPC: control plane node is not leader (hint: None)": 1,
+       "control plane node is not leader (hint: None)": 354,
+       "primary RPC: primary write result unavailable; retry the original request": 1,
+       "primary write result unavailable; retry the original request": 1
+      }
+     },
+     "after": {
+      "attempts": 1205,
+      "refused": 106,
+      "longest_burst_s": 2.35,
+      "longest_without_ack_s": 0.3,
+      "slowest_write_s": 0.54,
+      "ack_p50_s": 0.031,
+      "ack_p99_s": 0.366,
+      "errors": {
+       "control plane node is not leader (hint: None)": 105,
+       "control plane quorum unavailable: routing requires a current majority": 1
+      }
+     }
+    },
+    {
+     "index": 3,
+     "fault": "partition",
+     "leader_before": 2,
+     "term_before": 11,
+     "pattern": "isolate-follower",
+     "leader_during": 2,
+     "term_during": 11,
+     "ended_s": 16.57,
+     "covered_s": 29.2,
+     "first_ack_after_s": 8.17,
+     "ledger": {
+      "judged": 15941,
+      "acknowledged": 14659,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 7,
+      "unacknowledged_partial": 10
+     },
+     "before": {
+      "attempts": 1067,
+      "refused": 5,
+      "longest_burst_s": 9.09,
+      "longest_without_ack_s": 0.06,
+      "slowest_write_s": 9.09,
+      "ack_p50_s": 0.034,
+      "ack_p99_s": 0.076,
+      "errors": {
+       "read lease verification RPC: peer connection lost: peer stopped answering": 4,
+       "primary RPC: peer connection lost: peer stopped answering": 1
+      }
+     },
+     "during": {
+      "attempts": 1161,
+      "refused": 385,
+      "longest_burst_s": 16.48,
+      "longest_without_ack_s": 8.4,
+      "slowest_write_s": 9.02,
+      "ack_p50_s": 0.027,
+      "ack_p99_s": 0.079,
+      "errors": {
+       "control plane node is not leader (hint: None)": 385
+      }
+     },
+     "after": {
+      "attempts": 1125,
+      "refused": 79,
+      "longest_burst_s": 1.54,
+      "longest_without_ack_s": 0.54,
+      "slowest_write_s": 0.77,
+      "ack_p50_s": 0.028,
+      "ack_p99_s": 0.518,
+      "errors": {
+       "control plane node is not leader (hint: None)": 77,
+       "control plane quorum unavailable: routing requires a current majority": 2
+      }
+     }
+    },
+    {
+     "index": 4,
+     "fault": "partition",
+     "leader_before": 2,
+     "term_before": 23,
+     "pattern": "isolate-leader",
+     "leader_during": 3,
+     "term_during": 24,
+     "ended_s": 16.58,
+     "covered_s": 23.9,
+     "first_ack_after_s": 8.13,
+     "ledger": {
+      "judged": 19705,
+      "acknowledged": 18015,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 12,
+      "unacknowledged_partial": 11
+     },
+     "before": {
+      "attempts": 1048,
+      "refused": 3,
+      "longest_burst_s": 8.76,
+      "longest_without_ack_s": 0.05,
+      "slowest_write_s": 8.76,
+      "ack_p50_s": 0.035,
+      "ack_p99_s": 0.083,
+      "errors": {
+       "read lease verification RPC: peer connection lost: peer stopped answering": 3
+      }
+     },
+     "during": {
+      "attempts": 1201,
+      "refused": 403,
+      "longest_burst_s": 16.57,
+      "longest_without_ack_s": 8.19,
+      "slowest_write_s": 8.78,
+      "ack_p50_s": 0.026,
+      "ack_p99_s": 0.067,
+      "errors": {
+       "read lease verification RPC: peer connection lost: peer stopped answering": 1,
+       "primary RPC: local primary fence changed": 1,
+       "primary RPC: peer connection lost: peer stopped answering": 1,
+       "control plane quorum unavailable: routing requires a current majority": 400
+      }
+     },
+     "after": {
+      "attempts": 281,
+      "refused": 2,
+      "longest_burst_s": 0.03,
+      "longest_without_ack_s": 0.38,
+      "slowest_write_s": 0.76,
+      "ack_p50_s": 0.045,
+      "ack_p99_s": 0.624,
+      "errors": {
+       "control plane quorum unavailable: routing requires a current majority": 2
+      }
+     }
+    },
+    {
+     "index": 5,
+     "fault": "partition",
+     "leader_before": 3,
+     "term_before": 24,
+     "pattern": "cut-leader-link",
+     "leader_during": 3,
+     "term_during": 24,
+     "ended_s": 15.05,
+     "covered_s": 30.58,
+     "first_ack_after_s": 8.35,
+     "ledger": {
+      "judged": 25509,
+      "acknowledged": 23458,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 14,
+      "unacknowledged_partial": 15
+     },
+     "before": {
+      "attempts": 1002,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.07,
+      "slowest_write_s": 0.11,
+      "ack_p50_s": 0.037,
+      "ack_p99_s": 0.082,
+      "errors": {}
+     },
+     "during": {
+      "attempts": 852,
+      "refused": 288,
+      "longest_burst_s": 15.03,
+      "longest_without_ack_s": 8.36,
+      "slowest_write_s": 12.0,
+      "ack_p50_s": 0.025,
+      "ack_p99_s": 0.075,
+      "errors": {
+       "read lease verification RPC: peer connection lost: peer stopped answering": 2,
+       "primary RPC: control plane node is not leader (hint: None)": 1,
+       "primary RPC: primary write result unavailable; retry the original request": 1,
+       "primary write result unavailable; retry the original request": 1,
+       "primary RPC: peer connection lost: peer stopped answering": 1,
+       "control plane node is not leader (hint: None)": 282
+      }
+     },
+     "after": {
+      "attempts": 1108,
+      "refused": 73,
+      "longest_burst_s": 1.51,
+      "longest_without_ack_s": 0.95,
+      "slowest_write_s": 1.1,
+      "ack_p50_s": 0.03,
+      "ack_p99_s": 0.848,
+      "errors": {
+       "control plane node is not leader (hint: None)": 72,
+       "control plane quorum unavailable: routing requires a current majority": 1
+      }
+     }
+    },
+    {
+     "index": 6,
+     "fault": "partition",
+     "leader_before": 3,
+     "term_before": 31,
+     "pattern": "isolate-follower",
+     "leader_during": 3,
+     "term_during": 31,
+     "ended_s": 16.61,
+     "covered_s": 33.48,
+     "first_ack_after_s": 0.0,
+     "ledger": {
+      "judged": 31348,
+      "acknowledged": 28829,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 16,
+      "unacknowledged_partial": 18
+     },
+     "before": {
+      "attempts": 1029,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.08,
+      "slowest_write_s": 0.09,
+      "ack_p50_s": 0.035,
+      "ack_p99_s": 0.078,
+      "errors": {}
+     },
+     "during": {
+      "attempts": 1102,
+      "refused": 371,
+      "longest_burst_s": 16.55,
+      "longest_without_ack_s": 9.03,
+      "slowest_write_s": 9.07,
+      "ack_p50_s": 0.028,
+      "ack_p99_s": 0.077,
+      "errors": {
+       "read lease verification RPC: peer connection lost: peer stopped answering": 1,
+       "primary RPC: local primary fence changed": 1,
+       "local primary fence changed": 1,
+       "control plane node is not leader (hint: None)": 366,
+       "primary write expired in the queue": 2
+      }
+     },
+     "after": {
+      "attempts": 1116,
+      "refused": 97,
+      "longest_burst_s": 1.96,
+      "longest_without_ack_s": 0.73,
+      "slowest_write_s": 1.15,
+      "ack_p50_s": 0.032,
+      "ack_p99_s": 0.93,
+      "errors": {
+       "control plane node is not leader (hint: None)": 95,
+       "control plane quorum unavailable: routing requires a current majority": 2
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "slow-disk-1",
+   "command": "failure-gate.py BINARY WORK --fault slow-disk --cycles 4 --seed 1",
+   "fault": "slow-disk",
+   "seed": 1,
+   "planned_cycles": 4,
+   "interval_s": [
+    20.0,
+    40.0
+   ],
+   "down_s": 20.0,
+   "delay_ms": 50,
+   "batch": 10,
+   "writers": 6,
+   "writes": {
+    "204": 12236
+   },
+   "final": {
+    "balanced": true,
+    "placement": [
+     [
+      11,
+      11,
+      10
+     ],
+     [
+      10,
+      11,
+      11
+     ]
+    ],
+    "pairs": 32,
+    "ledger": {
+     "judged": 12236,
+     "acknowledged": 12236,
+     "missing": 0,
+     "vanished": 0,
+     "unacknowledged_visible": 0,
+     "unacknowledged_partial": 0
+    }
+   },
+   "failures": [],
+   "shutdown_errors": [],
+   "cycles": [
+    {
+     "index": 1,
+     "fault": "slow-disk",
+     "leader_before": 1,
+     "term_before": 1,
+     "victims": [
+      1
+     ],
+     "ended_s": 20.08,
+     "covered_s": 20.09,
+     "first_ack_after_s": 0.02,
+     "sync": {
+      "before": {
+       "1": {
+        "slow_syncs": 4.0,
+        "sync_data_max_s": 0.033321088,
+        "sync_all_max_s": 0.402725596
+       }
+      },
+      "after": {
+       "1": {
+        "slow_syncs": 99.0,
+        "sync_data_max_s": 0.214926681,
+        "sync_all_max_s": 0.402725596
+       }
+      }
+     },
+     "ledger": {
+      "judged": 1813,
+      "acknowledged": 1813,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 0,
+      "unacknowledged_partial": 0
+     },
+     "before": {
+      "attempts": 775,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 1.57,
+      "slowest_write_s": 1.66,
+      "ack_p50_s": 0.042,
+      "ack_p99_s": 0.135,
+      "errors": {}
+     },
+     "during": {
+      "attempts": 52,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 3.03,
+      "slowest_write_s": 3.73,
+      "ack_p50_s": 2.236,
+      "ack_p99_s": 3.727,
+      "errors": {}
+     },
+     "after": {
+      "attempts": 0,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.01,
+      "slowest_write_s": 0.0,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {}
+     }
+    },
+    {
+     "index": 2,
+     "fault": "slow-disk",
+     "leader_before": 1,
+     "term_before": 1,
+     "victims": [
+      2
+     ],
+     "ended_s": 20.09,
+     "covered_s": 20.1,
+     "first_ack_after_s": 0.0,
+     "sync": {
+      "before": {
+       "2": {
+        "slow_syncs": 4.0,
+        "sync_data_max_s": 0.398021956,
+        "sync_all_max_s": 0.40475731
+       }
+      },
+      "after": {
+       "2": {
+        "slow_syncs": 100.0,
+        "sync_data_max_s": 0.398021956,
+        "sync_all_max_s": 0.40475731
+       }
+      }
+     },
+     "ledger": {
+      "judged": 5626,
+      "acknowledged": 5626,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 0,
+      "unacknowledged_partial": 0
+     },
+     "before": {
+      "attempts": 1045,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.07,
+      "slowest_write_s": 0.12,
+      "ack_p50_s": 0.034,
+      "ack_p99_s": 0.083,
+      "errors": {}
+     },
+     "during": {
+      "attempts": 58,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 1.46,
+      "slowest_write_s": 3.67,
+      "ack_p50_s": 2.169,
+      "ack_p99_s": 3.672,
+      "errors": {}
+     },
+     "after": {
+      "attempts": 3,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.01,
+      "slowest_write_s": 0.08,
+      "ack_p50_s": 0.044,
+      "ack_p99_s": 0.077,
+      "errors": {}
+     }
+    },
+    {
+     "index": 3,
+     "fault": "slow-disk",
+     "leader_before": 1,
+     "term_before": 1,
+     "victims": [
+      1
+     ],
+     "ended_s": 20.09,
+     "covered_s": 20.1,
+     "first_ack_after_s": 0.0,
+     "sync": {
+      "before": {
+       "1": {
+        "slow_syncs": 99.0,
+        "sync_data_max_s": 0.214926681,
+        "sync_all_max_s": 0.402725596
+       }
+      },
+      "after": {
+       "1": {
+        "slow_syncs": 194.0,
+        "sync_data_max_s": 0.214926681,
+        "sync_all_max_s": 0.402725596
+       }
+      }
+     },
+     "ledger": {
+      "judged": 9161,
+      "acknowledged": 9161,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 0,
+      "unacknowledged_partial": 0
+     },
+     "before": {
+      "attempts": 1000,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.05,
+      "slowest_write_s": 0.3,
+      "ack_p50_s": 0.037,
+      "ack_p99_s": 0.086,
+      "errors": {}
+     },
+     "during": {
+      "attempts": 59,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 1.67,
+      "slowest_write_s": 3.73,
+      "ack_p50_s": 2.109,
+      "ack_p99_s": 3.728,
+      "errors": {}
+     },
+     "after": {
+      "attempts": 0,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.01,
+      "slowest_write_s": 0.0,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {}
+     }
+    },
+    {
+     "index": 4,
+     "fault": "slow-disk",
+     "leader_before": 1,
+     "term_before": 1,
+     "victims": [
+      3
+     ],
+     "ended_s": 20.09,
+     "covered_s": 20.1,
+     "first_ack_after_s": 0.0,
+     "sync": {
+      "before": {
+       "3": {
+        "slow_syncs": 4.0,
+        "sync_data_max_s": 0.049646264,
+        "sync_all_max_s": 0.591935002
+       }
+      },
+      "after": {
+       "3": {
+        "slow_syncs": 96.0,
+        "sync_data_max_s": 0.216295244,
+        "sync_all_max_s": 0.591935002
+       }
+      }
+     },
+     "ledger": {
+      "judged": 11670,
+      "acknowledged": 11670,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 0,
+      "unacknowledged_partial": 0
+     },
+     "before": {
+      "attempts": 966,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.05,
+      "slowest_write_s": 0.86,
+      "ack_p50_s": 0.04,
+      "ack_p99_s": 0.088,
+      "errors": {}
+     },
+     "during": {
+      "attempts": 56,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 1.92,
+      "slowest_write_s": 3.79,
+      "ack_p50_s": 2.222,
+      "ack_p99_s": 3.791,
+      "errors": {}
+     },
+     "after": {
+      "attempts": 0,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.01,
+      "slowest_write_s": 0.0,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {}
+     }
+    }
+   ]
+  },
+  {
+   "name": "slow-disk-2",
+   "command": "failure-gate.py BINARY WORK --fault slow-disk --cycles 4 --seed 2",
+   "fault": "slow-disk",
+   "seed": 2,
+   "planned_cycles": 4,
+   "interval_s": [
+    20.0,
+    40.0
+   ],
+   "down_s": 20.0,
+   "delay_ms": 50,
+   "batch": 10,
+   "writers": 6,
+   "writes": {
+    "204": 13318
+   },
+   "final": {
+    "balanced": true,
+    "placement": [
+     [
+      11,
+      11,
+      10
+     ],
+     [
+      10,
+      11,
+      11
+     ]
+    ],
+    "pairs": 32,
+    "ledger": {
+     "judged": 13318,
+     "acknowledged": 13318,
+     "missing": 0,
+     "vanished": 0,
+     "unacknowledged_visible": 0,
+     "unacknowledged_partial": 0
+    }
+   },
+   "failures": [],
+   "shutdown_errors": [],
+   "cycles": [
+    {
+     "index": 1,
+     "fault": "slow-disk",
+     "leader_before": 1,
+     "term_before": 1,
+     "victims": [
+      1
+     ],
+     "ended_s": 20.09,
+     "covered_s": 20.09,
+     "first_ack_after_s": 0.02,
+     "sync": {
+      "before": {
+       "1": {
+        "slow_syncs": 0.0,
+        "sync_data_max_s": 0.01909291,
+        "sync_all_max_s": 0.015768636
+       }
+      },
+      "after": {
+       "1": {
+        "slow_syncs": 92.0,
+        "sync_data_max_s": 0.215205578,
+        "sync_all_max_s": 0.215960773
+       }
+      }
+     },
+     "ledger": {
+      "judged": 3753,
+      "acknowledged": 3753,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 0,
+      "unacknowledged_partial": 0
+     },
+     "before": {
+      "attempts": 1049,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.1,
+      "slowest_write_s": 0.46,
+      "ack_p50_s": 0.034,
+      "ack_p99_s": 0.091,
+      "errors": {}
+     },
+     "during": {
+      "attempts": 56,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 2.19,
+      "slowest_write_s": 4.38,
+      "ack_p50_s": 2.271,
+      "ack_p99_s": 4.383,
+      "errors": {}
+     },
+     "after": {
+      "attempts": 0,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.0,
+      "slowest_write_s": 0.0,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {}
+     }
+    },
+    {
+     "index": 2,
+     "fault": "slow-disk",
+     "leader_before": 1,
+     "term_before": 1,
+     "victims": [
+      2
+     ],
+     "ended_s": 20.1,
+     "covered_s": 20.11,
+     "first_ack_after_s": 0.01,
+     "sync": {
+      "before": {
+       "2": {
+        "slow_syncs": 0.0,
+        "sync_data_max_s": 0.029431566,
+        "sync_all_max_s": 0.037835188
+       }
+      },
+      "after": {
+       "2": {
+        "slow_syncs": 95.0,
+        "sync_data_max_s": 0.217242282,
+        "sync_all_max_s": 0.259801068
+       }
+      }
+     },
+     "ledger": {
+      "judged": 7966,
+      "acknowledged": 7966,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 0,
+      "unacknowledged_partial": 0
+     },
+     "before": {
+      "attempts": 1062,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.05,
+      "slowest_write_s": 0.46,
+      "ack_p50_s": 0.033,
+      "ack_p99_s": 0.085,
+      "errors": {}
+     },
+     "during": {
+      "attempts": 60,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 3.14,
+      "slowest_write_s": 4.26,
+      "ack_p50_s": 1.663,
+      "ack_p99_s": 4.264,
+      "errors": {}
+     },
+     "after": {
+      "attempts": 0,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.01,
+      "slowest_write_s": 0.0,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {}
+     }
+    },
+    {
+     "index": 3,
+     "fault": "slow-disk",
+     "leader_before": 1,
+     "term_before": 1,
+     "victims": [
+      1
+     ],
+     "ended_s": 20.1,
+     "covered_s": 20.1,
+     "first_ack_after_s": 0.0,
+     "sync": {
+      "before": {
+       "1": {
+        "slow_syncs": 92.0,
+        "sync_data_max_s": 0.215205578,
+        "sync_all_max_s": 0.215960773
+       }
+      },
+      "after": {
+       "1": {
+        "slow_syncs": 184.0,
+        "sync_data_max_s": 0.215205578,
+        "sync_all_max_s": 0.260404086
+       }
+      }
+     },
+     "ledger": {
+      "judged": 10297,
+      "acknowledged": 10297,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 0,
+      "unacknowledged_partial": 0
+     },
+     "before": {
+      "attempts": 1035,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.08,
+      "slowest_write_s": 0.86,
+      "ack_p50_s": 0.035,
+      "ack_p99_s": 0.086,
+      "errors": {}
+     },
+     "during": {
+      "attempts": 59,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 1.98,
+      "slowest_write_s": 3.79,
+      "ack_p50_s": 1.841,
+      "ack_p99_s": 3.791,
+      "errors": {}
+     },
+     "after": {
+      "attempts": 1,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.01,
+      "slowest_write_s": 0.05,
+      "ack_p50_s": 0.049,
+      "ack_p99_s": 0.049,
+      "errors": {}
+     }
+    },
+    {
+     "index": 4,
+     "fault": "slow-disk",
+     "leader_before": 1,
+     "term_before": 1,
+     "victims": [
+      3
+     ],
+     "ended_s": 20.11,
+     "covered_s": 20.11,
+     "first_ack_after_s": 0.01,
+     "sync": {
+      "before": {
+       "3": {
+        "slow_syncs": 0.0,
+        "sync_data_max_s": 0.037023637,
+        "sync_all_max_s": 0.017604972
+       }
+      },
+      "after": {
+       "3": {
+        "slow_syncs": 97.0,
+        "sync_data_max_s": 0.26257854,
+        "sync_all_max_s": 0.218663004
+       }
+      }
+     },
+     "ledger": {
+      "judged": 12766,
+      "acknowledged": 12766,
+      "missing": 0,
+      "vanished": 0,
+      "unacknowledged_visible": 0,
+      "unacknowledged_partial": 0
+     },
+     "before": {
+      "attempts": 1092,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.07,
+      "slowest_write_s": 0.29,
+      "ack_p50_s": 0.032,
+      "ack_p99_s": 0.084,
+      "errors": {}
+     },
+     "during": {
+      "attempts": 63,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 1.79,
+      "slowest_write_s": 4.3,
+      "ack_p50_s": 1.659,
+      "ack_p99_s": 4.302,
+      "errors": {}
+     },
+     "after": {
+      "attempts": 0,
+      "refused": 0,
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.01,
+      "slowest_write_s": 0.0,
+      "ack_p50_s": null,
+      "ack_p99_s": null,
+      "errors": {}
+     }
+    }
+   ]
+  }
+ ]
+}

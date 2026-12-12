@@ -259,7 +259,7 @@ impl socket::SocketControlPlane {
                 plan,
             })
             .map_err(|error| error.to_string())?;
-        eprintln!("hourwing: began online expansion to {target} storage nodes");
+        tracing::info!(storage_nodes = target, "began online expansion");
         Ok(())
     }
 }

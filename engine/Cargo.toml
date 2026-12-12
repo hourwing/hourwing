@@ -34,6 +34,9 @@ proptest = "1"
 tempfile = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tracing = "0.1"
+# Process logs as text or JSON lines on stderr; no ANSI colours, no regex-based filters.
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "json", "std"] }
 openraft = { version = "0.10.2", default-features = false, features = ["serde"] }
 openraft-rt-tokio = "0.10.2"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

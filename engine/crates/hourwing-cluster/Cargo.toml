@@ -45,6 +45,8 @@ sha2 = "0.10.9"
 snap = { workspace = true }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 xxhash-rust = { workspace = true }
 zstd = { workspace = true }
 

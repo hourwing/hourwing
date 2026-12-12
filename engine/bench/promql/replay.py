@@ -53,7 +53,7 @@ def serve(binary):
             deadline = time.monotonic() + 15
             while time.monotonic() < deadline:
                 log = log_path.read_text()
-                ready = re.search(r"hourwing: listening on 127\.0\.0\.1:(\d+)", log)
+                ready = re.search(r"HTTP API listening addr=127\.0\.0\.1:(\d+)", log)
                 if ready:
                     break
                 if proc.poll() is not None:

@@ -1,0 +1,62 @@
+name: Fuzz
+
+# Coverage-guided fuzzing of client inputs (engine/fuzz/README.md): Remote Write, remote read
+# and PromQL. Runs each target twice a week and on demand, carries the corpus from run to run
+# (a cache unused for seven days is evicted, so one run a week could lose it) and keeps any
+# failing input.
+
+on:
+  schedule:
+    - cron: "23 3 * * 1,4"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Seconds per target"
+        required: false
+        default: "300"
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: Fuzz ${{ matrix.target }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [remote_write, remote_read, promql]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install nightly Rust and cargo-fuzz
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo +nightly install cargo-fuzz --locked
+
+      - name: Restore the corpus
+        uses: actions/cache@v4
+        with:
+          path: engine/fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+
+      - name: Fuzz ${{ matrix.target }}
+        working-directory: engine/fuzz
+        env:
+          SECONDS_PER_TARGET: ${{ inputs.seconds || '300' }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          dict=""
+          if [ -f "${TARGET}.dict" ]; then dict="-dict=${TARGET}.dict"; fi
+          cargo +nightly fuzz run "${TARGET}" -- -max_total_time="${SECONDS_PER_TARGET}" \
+            -rss_limit_mb=2048 -max_len=1048576 -timeout=10 ${dict}
+
+      - name: Upload the failing input
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: engine/fuzz/artifacts
+          if-no-files-found: ignore

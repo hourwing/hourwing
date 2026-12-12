@@ -154,8 +154,26 @@ Prints the release, the peer protocol versions it speaks and the cluster version
 | `--memory-percent` | `1..=90` | `60` | All | Fraction of detected memory used to size local caches and admission controls. |
 | `--memory-budget-mib` | Positive integer | Unset | All | Lower the process target on shared hosts. |
 | `--label-cache-mib` | Nonnegative integer | Unset | Storage | Lower the label index target. Zero exercises the time-index scan path. |
+| `--log-format` | `text` \| `json` | `HOURWING_LOG_FORMAT`, else `text` | Servers | Format of the log lines on stderr. See [Logs](#logs). |
+| `--log-level` | Filter, such as `info,openraft=warn` | `HOURWING_LOG`, else `info` with OpenRaft replication retries at `error` | Servers | Default level and per-target levels. See [Logs](#logs). |
 | `--tablet-nodes` | Positive integer | `3` | Development | In-process node count for the single-process development cluster (only without `--tablet-config`). |
 | `--tablet-count` | Power of two | `8` | Development | Tablet count for the single-process development cluster (only without `--tablet-config`). |
+
+### Logs
+
+Servers, gateways and the development cluster write `tracing` events from Hourwing and the embedded OpenRaft to stderr, one line per event. Text lines carry a UTC timestamp, the level, the target (the Rust module) and `key=value` fields:
+
+```text
+2026-12-13T03:32:46.503938Z  INFO hourwing_cluster::control_plane: leading the control plane term=2 epoch_change_wait_s=6.9 storage_last_heard=1 0.5 s ago, 2 0.0 s ago, 3 0.5 s ago
+```
+
+With `--log-format json` (or `HOURWING_LOG_FORMAT=json`) each line is one JSON object with `timestamp`, `level`, `target`, `message` and the event's fields at the top level, ready for Loki, Elasticsearch or `jq`:
+
+```json
+{"timestamp":"2026-12-13T03:32:46.503938Z","level":"INFO","message":"handed Raft leadership","successor":2,"target":"hourwing_cluster::product"}
+```
+
+`--log-level` (or `HOURWING_LOG`) takes a default level, `target=level` pairs or both, separated by commas. Levels are `error`, `warn`, `info`, `debug`, `trace` and `off`, and a target matches itself and every module below it. Spaces are ignored. A misspelt level or an empty entry stops the process at start-up with exit code 2 instead of silently changing what is logged. The default, `info,openraft::replication=error,openraft::engine::handler::replication_handler=error`, keeps lifecycle, placement, election and membership events and drops OpenRaft's per-retry replication warnings while a voter is down; its heartbeat log still reports the first failure and the recovery. Use `info,openraft=debug` to trace an election, or `warn` for a quiet process. Lines describe the state of the process, not a stable interface: read `/api/v1/status/cluster` and `/metrics` from tooling instead.
 
 ### Process memory targets
 
@@ -488,6 +506,8 @@ The official container entrypoint ([`deploy/docker-compose/entrypoint.sh`](../de
 | `HOURWING_RETENTION_PERIOD` | *(unset — uses `cluster.json`)* | `--retention-period` |
 | `HOURWING_SELF_MONITORING` | *(unset — uses `cluster.json`)* | `--self-monitoring` (`true` or `1`) |
 | `HOURWING_SELF_MONITORING_INTERVAL` | *(unset — uses `cluster.json`)* | `--self-monitoring-interval` |
+| `HOURWING_LOG_FORMAT` | *(unset — `text`)* | Read by `hourwing` itself, as `--log-format` |
+| `HOURWING_LOG` | *(unset — the default filter)* | Read by `hourwing` itself, as `--log-level` |
 
 ---
 

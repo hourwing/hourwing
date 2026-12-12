@@ -9,6 +9,10 @@
   "baseline": {
    "commit": "0aa1d76",
    "sha256": "3c578eb451c5e5b9edb040b05076a43caeca90db0e1d7d984b5123d297c33781"
+  },
+  "fixed": {
+   "commit": "73f1d1b",
+   "sha256": "97439eee22bf581f8d3dd405549d5fbeede2a5eee0f2ef195da7969e45047c0e"
   }
  },
  "environment": "Apple silicon macOS laptop, 48 GiB, loopback 3-process RF=2 cluster, 32 tablets, one disk",
@@ -13967,6 +13971,9923 @@
      36
     ]
    ]
+  },
+  "fixed-restart-1s-a": {
+   "result": {
+    "from": {
+     "sha256": "97439eee22bf581f8d3dd405549d5fbeede2a5eee0f2ef195da7969e45047c0e",
+     "version": "hourwing 0.1.0 (peer protocol 1, cluster versions 1)"
+    },
+    "to": {
+     "sha256": "97439eee22bf581f8d3dd405549d5fbeede2a5eee0f2ef195da7969e45047c0e",
+     "version": "hourwing 0.1.0 (peer protocol 1, cluster versions 1)"
+    },
+    "down_s": 1.0,
+    "drain_s": 1.0,
+    "balance": "step",
+    "max_burst_s": 1.0,
+    "steps": [
+     {
+      "index": 1,
+      "node": 2,
+      "leader_before": 1,
+      "term_before": 1,
+      "exit_status": 0,
+      "at_s": 11.03,
+      "exit_s": 1.03,
+      "launch_s": 2.03,
+      "ready_s": 2.11,
+      "settled_s": 21.81,
+      "placement_changes": [
+       [
+        2.11,
+        [
+         [
+          11,
+          0,
+          21
+         ],
+         [
+          21,
+          0,
+          11
+         ]
+        ]
+       ],
+       [
+        3.65,
+        [
+         [
+          11,
+          0,
+          21
+         ],
+         [
+          10,
+          22,
+          0
+         ]
+        ]
+       ],
+       [
+        14.05,
+        [
+         [
+          11,
+          10,
+          11
+         ],
+         [
+          10,
+          12,
+          10
+         ]
+        ]
+       ],
+       [
+        19.21,
+        [
+         [
+          11,
+          10,
+          11
+         ],
+         [
+          10,
+          11,
+          11
+         ]
+        ]
+       ]
+      ],
+      "raft_after": {
+       "leader": 1,
+       "term": 1,
+       "cluster_version": 1
+      },
+      "builds": {
+       "1": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "2": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "3": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       }
+      },
+      "repair": {
+       "primaries_installed": 10,
+       "enrollments_fresh": 0,
+       "enrollments_kept": 22,
+       "replicas_retained": 12,
+       "replicas_reclaimed": 1,
+       "backfill_slices": 22,
+       "backfill_rows": 123,
+       "backfill_bytes": 43753,
+       "backfill_received_bytes": 43753,
+       "kept_prefix_seqs": 385,
+       "rejoin_tail_seqs": 123,
+       "backfill_covered_rows": 0,
+       "backfill_covered_sample_bytes": 0,
+       "backfill_prior_prefix_rows": 0,
+       "backfill_prior_prefix_sample_bytes": 0,
+       "backfill_rejoin_tail_rows": 123,
+       "backfill_rejoin_tail_sample_bytes": 3436,
+       "backfill_fresh_rows": 0,
+       "backfill_fresh_sample_bytes": 0,
+       "backfill_other_rows": 0,
+       "backfill_other_sample_bytes": 0,
+       "prefix_events_evicted": 0
+      },
+      "audit": {
+       "populated_before": 22,
+       "reused_tablets": [
+        1,
+        2,
+        4,
+        5,
+        7,
+        8,
+        10,
+        11,
+        13,
+        14,
+        16,
+        17,
+        19,
+        20,
+        22,
+        23,
+        25,
+        26,
+        28,
+        29,
+        31,
+        32
+       ],
+       "non_sample_bytes": 40317,
+       "issues": []
+      },
+      "departure": {
+       "attempts": 153,
+       "refused": 0,
+       "bursts": [],
+       "longest_burst_s": 0.0,
+       "longest_without_ack_s": 0.61,
+       "slowest_write_s": 1.12,
+       "errors": {}
+      },
+      "return": {
+       "attempts": 1172,
+       "refused": 0,
+       "bursts": [],
+       "longest_burst_s": 0.0,
+       "longest_without_ack_s": 0.65,
+       "slowest_write_s": 0.79,
+       "errors": {}
+      }
+     },
+     {
+      "index": 2,
+      "node": 3,
+      "leader_before": 1,
+      "term_before": 1,
+      "exit_status": 0,
+      "at_s": 38.87,
+      "exit_s": 0.46,
+      "launch_s": 1.47,
+      "ready_s": 1.6,
+      "settled_s": 20.44,
+      "placement_changes": [
+       [
+        1.6,
+        [
+         [
+          21,
+          11,
+          0
+         ],
+         [
+          11,
+          21,
+          0
+         ]
+        ]
+       ],
+       [
+        3.54,
+        [
+         [
+          21,
+          11,
+          0
+         ],
+         [
+          0,
+          10,
+          22
+         ]
+        ]
+       ],
+       [
+        12.71,
+        [
+         [
+          11,
+          11,
+          10
+         ],
+         [
+          10,
+          10,
+          12
+         ]
+        ]
+       ],
+       [
+        17.86,
+        [
+         [
+          11,
+          11,
+          10
+         ],
+         [
+          11,
+          10,
+          11
+         ]
+        ]
+       ]
+      ],
+      "raft_after": {
+       "leader": 1,
+       "term": 1,
+       "cluster_version": 1
+      },
+      "builds": {
+       "1": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "2": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "3": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       }
+      },
+      "repair": {
+       "primaries_installed": 10,
+       "enrollments_fresh": 0,
+       "enrollments_kept": 22,
+       "replicas_retained": 12,
+       "replicas_reclaimed": 1,
+       "backfill_slices": 22,
+       "backfill_rows": 89,
+       "backfill_bytes": 96156,
+       "backfill_received_bytes": 96156,
+       "kept_prefix_seqs": 1466,
+       "rejoin_tail_seqs": 89,
+       "backfill_covered_rows": 0,
+       "backfill_covered_sample_bytes": 0,
+       "backfill_prior_prefix_rows": 0,
+       "backfill_prior_prefix_sample_bytes": 0,
+       "backfill_rejoin_tail_rows": 89,
+       "backfill_rejoin_tail_sample_bytes": 2500,
+       "backfill_fresh_rows": 0,
+       "backfill_fresh_sample_bytes": 0,
+       "backfill_other_rows": 0,
+       "backfill_other_sample_bytes": 0,
+       "prefix_events_evicted": 0
+      },
+      "audit": {
+       "populated_before": 22,
+       "reused_tablets": [
+        2,
+        3,
+        5,
+        6,
+        8,
+        9,
+        10,
+        11,
+        12,
+        14,
+        15,
+        17,
+        18,
+        20,
+        21,
+        23,
+        24,
+        26,
+        27,
+        29,
+        30,
+        32
+       ],
+       "non_sample_bytes": 93656,
+       "issues": []
+      },
+      "departure": {
+       "attempts": 111,
+       "refused": 0,
+       "bursts": [],
+       "longest_burst_s": 0.0,
+       "longest_without_ack_s": 0.32,
+       "slowest_write_s": 0.83,
+       "errors": {}
+      },
+      "return": {
+       "attempts": 1076,
+       "refused": 0,
+       "bursts": [],
+       "longest_burst_s": 0.0,
+       "longest_without_ack_s": 0.53,
+       "slowest_write_s": 0.6,
+       "errors": {}
+      }
+     },
+     {
+      "index": 3,
+      "node": 1,
+      "leader_before": 1,
+      "term_before": 1,
+      "exit_status": 0,
+      "at_s": 65.35,
+      "exit_s": 0.79,
+      "launch_s": 1.79,
+      "ready_s": 1.93,
+      "settled_s": 26.76,
+      "placement_changes": [
+       [
+        1.94,
+        [
+         [
+          0,
+          21,
+          11
+         ],
+         [
+          0,
+          11,
+          21
+         ]
+        ]
+       ],
+       [
+        8.42,
+        [
+         [
+          0,
+          21,
+          11
+         ],
+         [
+          22,
+          0,
+          10
+         ]
+        ]
+       ],
+       [
+        18.95,
+        [
+         [
+          10,
+          11,
+          11
+         ],
+         [
+          12,
+          10,
+          10
+         ]
+        ]
+       ],
+       [
+        24.42,
+        [
+         [
+          10,
+          11,
+          11
+         ],
+         [
+          11,
+          11,
+          10
+         ]
+        ]
+       ]
+      ],
+      "raft_after": {
+       "leader": 2,
+       "term": 2,
+       "cluster_version": 1
+      },
+      "builds": {
+       "1": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "2": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "3": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       }
+      },
+      "repair": {
+       "primaries_installed": 10,
+       "enrollments_fresh": 0,
+       "enrollments_kept": 22,
+       "replicas_retained": 1,
+       "replicas_reclaimed": 1,
+       "backfill_slices": 22,
+       "backfill_rows": 360,
+       "backfill_bytes": 183051,
+       "backfill_received_bytes": 183051,
+       "kept_prefix_seqs": 2615,
+       "rejoin_tail_seqs": 360,
+       "backfill_covered_rows": 0,
+       "backfill_covered_sample_bytes": 0,
+       "backfill_prior_prefix_rows": 0,
+       "backfill_prior_prefix_sample_bytes": 0,
+       "backfill_rejoin_tail_rows": 360,
+       "backfill_rejoin_tail_sample_bytes": 10281,
+       "backfill_fresh_rows": 0,
+       "backfill_fresh_sample_bytes": 0,
+       "backfill_other_rows": 0,
+       "backfill_other_sample_bytes": 0,
+       "prefix_events_evicted": 0
+      },
+      "audit": {
+       "populated_before": 22,
+       "reused_tablets": [
+        1,
+        3,
+        4,
+        6,
+        7,
+        8,
+        9,
+        10,
+        12,
+        13,
+        15,
+        16,
+        18,
+        19,
+        21,
+        22,
+        24,
+        25,
+        27,
+        28,
+        30,
+        31
+       ],
+       "non_sample_bytes": 172770,
+       "issues": []
+      },
+      "departure": {
+       "attempts": 148,
+       "refused": 0,
+       "bursts": [],
+       "longest_burst_s": 0.0,
+       "longest_without_ack_s": 0.14,
+       "slowest_write_s": 0.66,
+       "errors": {}
+      },
+      "return": {
+       "attempts": 1277,
+       "refused": 0,
+       "bursts": [],
+       "longest_burst_s": 0.0,
+       "longest_without_ack_s": 1.76,
+       "slowest_write_s": 1.98,
+       "errors": {}
+      }
+     }
+    ],
+    "nodes": [
+     1,
+     2,
+     3
+    ],
+    "final": {
+     "settled_after_last_step": true,
+     "placement": [
+      [
+       10,
+       11,
+       11
+      ],
+      [
+       11,
+       11,
+       10
+      ]
+     ],
+     "even": true,
+     "cluster_version": 1,
+     "builds": {
+      "1": {
+       "cluster_versions": {
+        "max": 1,
+        "min": 1
+       },
+       "peer_protocol": {
+        "max": 1,
+        "min": 1
+       },
+       "release": "0.1.0"
+      },
+      "2": {
+       "cluster_versions": {
+        "max": 1,
+        "min": 1
+       },
+       "peer_protocol": {
+        "max": 1,
+        "min": 1
+       },
+       "release": "0.1.0"
+      },
+      "3": {
+       "cluster_versions": {
+        "max": 1,
+        "min": 1
+       },
+       "peer_protocol": {
+        "max": 1,
+        "min": 1
+       },
+       "release": "0.1.0"
+      }
+     },
+     "ledger": {
+      "verified": 5494,
+      "unacknowledged_visible": 0
+     },
+     "pairs": 32
+    },
+    "overall": {
+     "attempts": 5494,
+     "refused": 0,
+     "bursts": [],
+     "longest_burst_s": 0.0,
+     "longest_without_ack_s": 1.76,
+     "slowest_write_s": 1.98,
+     "errors": {}
+    },
+    "writes": {
+     "204": 5494
+    },
+    "failures": []
+   },
+   "timeline": [
+    [
+     0.0,
+     38,
+     38
+    ],
+    [
+     0.5,
+     24,
+     24
+    ],
+    [
+     1.0,
+     33,
+     33
+    ],
+    [
+     1.5,
+     35,
+     35
+    ],
+    [
+     2.0,
+     34,
+     34
+    ],
+    [
+     2.5,
+     40,
+     40
+    ],
+    [
+     3.0,
+     24,
+     24
+    ],
+    [
+     3.5,
+     26,
+     26
+    ],
+    [
+     4.0,
+     38,
+     38
+    ],
+    [
+     4.5,
+     35,
+     35
+    ],
+    [
+     5.0,
+     21,
+     21
+    ],
+    [
+     5.5,
+     34,
+     34
+    ],
+    [
+     6.0,
+     32,
+     32
+    ],
+    [
+     6.5,
+     17,
+     17
+    ],
+    [
+     7.0,
+     15,
+     15
+    ],
+    [
+     7.5,
+     24,
+     24
+    ],
+    [
+     8.0,
+     6,
+     6
+    ],
+    [
+     9.5,
+     13,
+     13
+    ],
+    [
+     10.0,
+     25,
+     25
+    ],
+    [
+     10.5,
+     36,
+     36
+    ],
+    [
+     11.0,
+     26,
+     26
+    ],
+    [
+     11.5,
+     1,
+     1
+    ],
+    [
+     12.0,
+     14,
+     14
+    ],
+    [
+     12.5,
+     45,
+     45
+    ],
+    [
+     13.0,
+     31,
+     31
+    ],
+    [
+     13.5,
+     42,
+     42
+    ],
+    [
+     14.0,
+     37,
+     37
+    ],
+    [
+     14.5,
+     7,
+     7
+    ],
+    [
+     15.0,
+     23,
+     23
+    ],
+    [
+     15.5,
+     37,
+     37
+    ],
+    [
+     16.0,
+     25,
+     25
+    ],
+    [
+     16.5,
+     27,
+     27
+    ],
+    [
+     17.0,
+     19,
+     19
+    ],
+    [
+     17.5,
+     16,
+     16
+    ],
+    [
+     18.0,
+     19,
+     19
+    ],
+    [
+     18.5,
+     14,
+     14
+    ],
+    [
+     19.0,
+     15,
+     15
+    ],
+    [
+     19.5,
+     23,
+     23
+    ],
+    [
+     20.0,
+     18,
+     18
+    ],
+    [
+     20.5,
+     25,
+     25
+    ],
+    [
+     21.0,
+     36,
+     36
+    ],
+    [
+     21.5,
+     26,
+     26
+    ],
+    [
+     22.0,
+     26,
+     26
+    ],
+    [
+     22.5,
+     38,
+     38
+    ],
+    [
+     23.0,
+     31,
+     31
+    ],
+    [
+     23.5,
+     23,
+     23
+    ],
+    [
+     24.0,
+     38,
+     38
+    ],
+    [
+     24.5,
+     29,
+     29
+    ],
+    [
+     25.0,
+     30,
+     30
+    ],
+    [
+     25.5,
+     31,
+     31
+    ],
+    [
+     26.0,
+     39,
+     39
+    ],
+    [
+     26.5,
+     40,
+     40
+    ],
+    [
+     27.0,
+     43,
+     43
+    ],
+    [
+     27.5,
+     43,
+     43
+    ],
+    [
+     28.0,
+     38,
+     38
+    ],
+    [
+     28.5,
+     36,
+     36
+    ],
+    [
+     29.0,
+     23,
+     23
+    ],
+    [
+     29.5,
+     31,
+     31
+    ],
+    [
+     30.0,
+     36,
+     36
+    ],
+    [
+     30.5,
+     32,
+     32
+    ],
+    [
+     31.0,
+     40,
+     40
+    ],
+    [
+     31.5,
+     37,
+     37
+    ],
+    [
+     32.0,
+     31,
+     31
+    ],
+    [
+     32.5,
+     37,
+     37
+    ],
+    [
+     33.0,
+     40,
+     40
+    ],
+    [
+     33.5,
+     34,
+     34
+    ],
+    [
+     34.0,
+     36,
+     36
+    ],
+    [
+     34.5,
+     37,
+     37
+    ],
+    [
+     35.0,
+     35,
+     35
+    ],
+    [
+     35.5,
+     29,
+     29
+    ],
+    [
+     36.0,
+     32,
+     32
+    ],
+    [
+     36.5,
+     35,
+     35
+    ],
+    [
+     37.0,
+     23,
+     23
+    ],
+    [
+     37.5,
+     23,
+     23
+    ],
+    [
+     38.0,
+     37,
+     37
+    ],
+    [
+     38.5,
+     28,
+     28
+    ],
+    [
+     39.0,
+     9,
+     9
+    ],
+    [
+     39.5,
+     13,
+     13
+    ],
+    [
+     40.0,
+     34,
+     34
+    ],
+    [
+     40.5,
+     20,
+     20
+    ],
+    [
+     41.0,
+     37,
+     37
+    ],
+    [
+     41.5,
+     30,
+     30
+    ],
+    [
+     42.0,
+     5,
+     5
+    ],
+    [
+     42.5,
+     34,
+     34
+    ],
+    [
+     43.0,
+     31,
+     31
+    ],
+    [
+     43.5,
+     17,
+     17
+    ],
+    [
+     44.0,
+     19,
+     19
+    ],
+    [
+     44.5,
+     17,
+     17
+    ],
+    [
+     45.0,
+     12,
+     12
+    ],
+    [
+     45.5,
+     8,
+     8
+    ],
+    [
+     46.0,
+     19,
+     19
+    ],
+    [
+     46.5,
+     21,
+     21
+    ],
+    [
+     47.0,
+     17,
+     17
+    ],
+    [
+     47.5,
+     25,
+     25
+    ],
+    [
+     48.0,
+     36,
+     36
+    ],
+    [
+     48.5,
+     22,
+     22
+    ],
+    [
+     49.0,
+     28,
+     28
+    ],
+    [
+     49.5,
+     44,
+     44
+    ],
+    [
+     50.0,
+     27,
+     27
+    ],
+    [
+     50.5,
+     26,
+     26
+    ],
+    [
+     51.0,
+     37,
+     37
+    ],
+    [
+     51.5,
+     22,
+     22
+    ],
+    [
+     52.0,
+     42,
+     42
+    ],
+    [
+     52.5,
+     40,
+     40
+    ],
+    [
+     53.0,
+     44,
+     44
+    ],
+    [
+     53.5,
+     39,
+     39
+    ],
+    [
+     54.0,
+     41,
+     41
+    ],
+    [
+     54.5,
+     37,
+     37
+    ],
+    [
+     55.0,
+     39,
+     39
+    ],
+    [
+     55.5,
+     30,
+     30
+    ],
+    [
+     56.0,
+     19,
+     19
+    ],
+    [
+     56.5,
+     24,
+     24
+    ],
+    [
+     57.0,
+     26,
+     26
+    ],
+    [
+     57.5,
+     39,
+     39
+    ],
+    [
+     58.0,
+     32,
+     32
+    ],
+    [
+     58.5,
+     32,
+     32
+    ],
+    [
+     59.0,
+     41,
+     41
+    ],
+    [
+     59.5,
+     38,
+     38
+    ],
+    [
+     60.0,
+     45,
+     45
+    ],
+    [
+     60.5,
+     44,
+     44
+    ],
+    [
+     61.0,
+     42,
+     42
+    ],
+    [
+     61.5,
+     35,
+     35
+    ],
+    [
+     62.0,
+     38,
+     38
+    ],
+    [
+     62.5,
+     22,
+     22
+    ],
+    [
+     63.0,
+     29,
+     29
+    ],
+    [
+     63.5,
+     45,
+     45
+    ],
+    [
+     64.0,
+     29,
+     29
+    ],
+    [
+     64.5,
+     17,
+     17
+    ],
+    [
+     65.0,
+     34,
+     34
+    ],
+    [
+     65.5,
+     15,
+     15
+    ],
+    [
+     66.0,
+     30,
+     30
+    ],
+    [
+     66.5,
+     40,
+     40
+    ],
+    [
+     67.0,
+     28,
+     28
+    ],
+    [
+     67.5,
+     29,
+     29
+    ],
+    [
+     68.0,
+     47,
+     47
+    ],
+    [
+     68.5,
+     28,
+     28
+    ],
+    [
+     69.0,
+     33,
+     33
+    ],
+    [
+     69.5,
+     41,
+     41
+    ],
+    [
+     70.0,
+     25,
+     25
+    ],
+    [
+     70.5,
+     34,
+     34
+    ],
+    [
+     71.0,
+     45,
+     45
+    ],
+    [
+     71.5,
+     35,
+     35
+    ],
+    [
+     72.0,
+     29,
+     29
+    ],
+    [
+     72.5,
+     38,
+     38
+    ],
+    [
+     73.0,
+     27,
+     27
+    ],
+    [
+     73.5,
+     4,
+     4
+    ],
+    [
+     74.0,
+     22,
+     22
+    ],
+    [
+     74.5,
+     30,
+     30
+    ],
+    [
+     75.0,
+     19,
+     19
+    ],
+    [
+     75.5,
+     19,
+     19
+    ],
+    [
+     76.0,
+     15,
+     15
+    ],
+    [
+     76.5,
+     14,
+     14
+    ],
+    [
+     77.0,
+     16,
+     16
+    ],
+    [
+     77.5,
+     15,
+     15
+    ],
+    [
+     78.0,
+     14,
+     14
+    ],
+    [
+     78.5,
+     8,
+     8
+    ],
+    [
+     79.0,
+     9,
+     9
+    ],
+    [
+     79.5,
+     6,
+     6
+    ],
+    [
+     80.0,
+     13,
+     13
+    ],
+    [
+     80.5,
+     7,
+     7
+    ],
+    [
+     82.5,
+     17,
+     17
+    ],
+    [
+     83.0,
+     35,
+     35
+    ],
+    [
+     83.5,
+     34,
+     34
+    ],
+    [
+     84.0,
+     6,
+     6
+    ],
+    [
+     84.5,
+     33,
+     33
+    ],
+    [
+     85.0,
+     35,
+     35
+    ],
+    [
+     85.5,
+     37,
+     37
+    ],
+    [
+     86.0,
+     38,
+     38
+    ],
+    [
+     86.5,
+     38,
+     38
+    ],
+    [
+     87.0,
+     36,
+     36
+    ],
+    [
+     87.5,
+     42,
+     42
+    ],
+    [
+     88.0,
+     33,
+     33
+    ],
+    [
+     88.5,
+     25,
+     25
+    ],
+    [
+     89.0,
+     28,
+     28
+    ],
+    [
+     89.5,
+     35,
+     35
+    ],
+    [
+     90.0,
+     36,
+     36
+    ],
+    [
+     90.5,
+     44,
+     44
+    ],
+    [
+     91.0,
+     37,
+     37
+    ],
+    [
+     91.5,
+     37,
+     37
+    ],
+    [
+     92.0,
+     36,
+     36
+    ],
+    [
+     92.5,
+     44,
+     44
+    ],
+    [
+     93.0,
+     46,
+     46
+    ],
+    [
+     93.5,
+     44,
+     44
+    ],
+    [
+     94.0,
+     37,
+     37
+    ],
+    [
+     94.5,
+     31,
+     31
+    ],
+    [
+     95.0,
+     18,
+     18
+    ],
+    [
+     95.5,
+     22,
+     22
+    ],
+    [
+     96.0,
+     41,
+     41
+    ],
+    [
+     96.5,
+     39,
+     39
+    ],
+    [
+     97.0,
+     5,
+     5
+    ]
+   ]
+  },
+  "fixed-restart-1s-b": {
+   "result": {
+    "from": {
+     "sha256": "97439eee22bf581f8d3dd405549d5fbeede2a5eee0f2ef195da7969e45047c0e",
+     "version": "hourwing 0.1.0 (peer protocol 1, cluster versions 1)"
+    },
+    "to": {
+     "sha256": "97439eee22bf581f8d3dd405549d5fbeede2a5eee0f2ef195da7969e45047c0e",
+     "version": "hourwing 0.1.0 (peer protocol 1, cluster versions 1)"
+    },
+    "down_s": 1.0,
+    "drain_s": 1.0,
+    "balance": "step",
+    "max_burst_s": 1.0,
+    "steps": [
+     {
+      "index": 1,
+      "node": 2,
+      "leader_before": 1,
+      "term_before": 1,
+      "exit_status": 0,
+      "at_s": 11.03,
+      "exit_s": 0.45,
+      "launch_s": 1.46,
+      "ready_s": 1.6,
+      "settled_s": 21.44,
+      "placement_changes": [
+       [
+        1.61,
+        [
+         [
+          11,
+          0,
+          21
+         ],
+         [
+          21,
+          0,
+          11
+         ]
+        ]
+       ],
+       [
+        2.91,
+        [
+         [
+          11,
+          0,
+          21
+         ],
+         [
+          10,
+          22,
+          0
+         ]
+        ]
+       ],
+       [
+        13.44,
+        [
+         [
+          11,
+          10,
+          11
+         ],
+         [
+          10,
+          12,
+          10
+         ]
+        ]
+       ],
+       [
+        18.87,
+        [
+         [
+          11,
+          10,
+          11
+         ],
+         [
+          10,
+          11,
+          11
+         ]
+        ]
+       ]
+      ],
+      "raft_after": {
+       "leader": 1,
+       "term": 1,
+       "cluster_version": 1
+      },
+      "builds": {
+       "1": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "2": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "3": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       }
+      },
+      "repair": {
+       "primaries_installed": 10,
+       "enrollments_fresh": 0,
+       "enrollments_kept": 22,
+       "replicas_retained": 12,
+       "replicas_reclaimed": 1,
+       "backfill_slices": 22,
+       "backfill_rows": 99,
+       "backfill_bytes": 41893,
+       "backfill_received_bytes": 41893,
+       "kept_prefix_seqs": 445,
+       "rejoin_tail_seqs": 99,
+       "backfill_covered_rows": 0,
+       "backfill_covered_sample_bytes": 0,
+       "backfill_prior_prefix_rows": 0,
+       "backfill_prior_prefix_sample_bytes": 0,
+       "backfill_rejoin_tail_rows": 99,
+       "backfill_rejoin_tail_sample_bytes": 2764,
+       "backfill_fresh_rows": 0,
+       "backfill_fresh_sample_bytes": 0,
+       "backfill_other_rows": 0,
+       "backfill_other_sample_bytes": 0,
+       "prefix_events_evicted": 0
+      },
+      "audit": {
+       "populated_before": 22,
+       "reused_tablets": [
+        1,
+        2,
+        4,
+        5,
+        7,
+        8,
+        10,
+        11,
+        13,
+        14,
+        16,
+        17,
+        19,
+        20,
+        22,
+        23,
+        25,
+        26,
+        28,
+        29,
+        31,
+        32
+       ],
+       "non_sample_bytes": 39129,
+       "issues": []
+      },
+      "departure": {
+       "attempts": 125,
+       "refused": 0,
+       "bursts": [],
+       "longest_burst_s": 0.0,
+       "longest_without_ack_s": 0.28,
+       "slowest_write_s": 0.62,
+       "errors": {}
+      },
+      "return": {
+       "attempts": 1013,
+       "refused": 0,
+       "bursts": [],
+       "longest_burst_s": 0.0,
+       "longest_without_ack_s": 0.51,
+       "slowest_write_s": 0.95,
+       "errors": {}
+      }
+     },
+     {
+      "index": 2,
+      "node": 3,
+      "leader_before": 1,
+      "term_before": 1,
+      "exit_status": 0,
+      "at_s": 38.51,
+      "exit_s": 0.44,
+      "launch_s": 1.45,
+      "ready_s": 1.58,
+      "settled_s": 23.55,
+      "placement_changes": [
+       [
+        1.58,
+        [
+         [
+          21,
+          11,
+          0
+         ],
+         [
+          11,
+          21,
+          0
+         ]
+        ]
+       ],
+       [
+        3.47,
+        [
+         [
+          21,
+          11,
+          0
+         ],
+         [
+          0,
+          10,
+          22
+         ]
+        ]
+       ],
+       [
+        15.69,
+        [
+         [
+          11,
+          11,
+          10
+         ],
+         [
+          10,
+          10,
+          12
+         ]
+        ]
+       ],
+       [
+        20.92,
+        [
+         [
+          11,
+          11,
+          10
+         ],
+         [
+          11,
+          10,
+          11
+         ]
+        ]
+       ]
+      ],
+      "raft_after": {
+       "leader": 1,
+       "term": 1,
+       "cluster_version": 1
+      },
+      "builds": {
+       "1": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "2": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "3": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       }
+      },
+      "repair": {
+       "primaries_installed": 10,
+       "enrollments_fresh": 0,
+       "enrollments_kept": 22,
+       "replicas_retained": 12,
+       "replicas_reclaimed": 1,
+       "backfill_slices": 22,
+       "backfill_rows": 82,
+       "backfill_bytes": 91068,
+       "backfill_received_bytes": 91068,
+       "kept_prefix_seqs": 1387,
+       "rejoin_tail_seqs": 82,
+       "backfill_covered_rows": 0,
+       "backfill_covered_sample_bytes": 0,
+       "backfill_prior_prefix_rows": 0,
+       "backfill_prior_prefix_sample_bytes": 0,
+       "backfill_rejoin_tail_rows": 82,
+       "backfill_rejoin_tail_sample_bytes": 2298,
+       "backfill_fresh_rows": 0,
+       "backfill_fresh_sample_bytes": 0,
+       "backfill_other_rows": 0,
+       "backfill_other_sample_bytes": 0,
+       "prefix_events_evicted": 0
+      },
+      "audit": {
+       "populated_before": 22,
+       "reused_tablets": [
+        2,
+        3,
+        5,
+        6,
+        8,
+        9,
+        10,
+        11,
+        12,
+        14,
+        15,
+        17,
+        18,
+        20,
+        21,
+        23,
+        24,
+        26,
+        27,
+        29,
+        30,
+        32
+       ],
+       "non_sample_bytes": 88770,
+       "issues": []
+      },
+      "departure": {
+       "attempts": 90,
+       "refused": 0,
+       "bursts": [],
+       "longest_burst_s": 0.0,
+       "longest_without_ack_s": 0.17,
+       "slowest_write_s": 1.05,
+       "errors": {}
+      },
+      "return": {
+       "attempts": 984,
+       "refused": 0,
+       "bursts": [],
+       "longest_burst_s": 0.0,
+       "longest_without_ack_s": 0.59,
+       "slowest_write_s": 1.04,
+       "errors": {}
+      }
+     },
+     {
+      "index": 3,
+      "node": 1,
+      "leader_before": 1,
+      "term_before": 1,
+      "exit_status": 0,
+      "at_s": 68.09,
+      "exit_s": 2.35,
+      "launch_s": 3.36,
+      "ready_s": 3.5,
+      "settled_s": 31.74,
+      "placement_changes": [
+       [
+        3.5,
+        [
+         [
+          0,
+          21,
+          11
+         ],
+         [
+          0,
+          11,
+          21
+         ]
+        ]
+       ],
+       [
+        10.2,
+        [
+         [
+          0,
+          21,
+          11
+         ],
+         [
+          22,
+          0,
+          10
+         ]
+        ]
+       ],
+       [
+        23.74,
+        [
+         [
+          10,
+          11,
+          11
+         ],
+         [
+          12,
+          10,
+          10
+         ]
+        ]
+       ],
+       [
+        28.91,
+        [
+         [
+          10,
+          11,
+          11
+         ],
+         [
+          11,
+          11,
+          10
+         ]
+        ]
+       ]
+      ],
+      "raft_after": {
+       "leader": 2,
+       "term": 2,
+       "cluster_version": 1
+      },
+      "builds": {
+       "1": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "2": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "3": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       }
+      },
+      "repair": {
+       "primaries_installed": 10,
+       "enrollments_fresh": 0,
+       "enrollments_kept": 22,
+       "replicas_retained": 1,
+       "replicas_reclaimed": 1,
+       "backfill_slices": 22,
+       "backfill_rows": 353,
+       "backfill_bytes": 167415,
+       "backfill_received_bytes": 167415,
+       "kept_prefix_seqs": 2330,
+       "rejoin_tail_seqs": 353,
+       "backfill_covered_rows": 0,
+       "backfill_covered_sample_bytes": 0,
+       "backfill_prior_prefix_rows": 0,
+       "backfill_prior_prefix_sample_bytes": 0,
+       "backfill_rejoin_tail_rows": 353,
+       "backfill_rejoin_tail_sample_bytes": 10050,
+       "backfill_fresh_rows": 0,
+       "backfill_fresh_sample_bytes": 0,
+       "backfill_other_rows": 0,
+       "backfill_other_sample_bytes": 0,
+       "prefix_events_evicted": 0
+      },
+      "audit": {
+       "populated_before": 22,
+       "reused_tablets": [
+        1,
+        3,
+        4,
+        6,
+        7,
+        8,
+        9,
+        10,
+        12,
+        13,
+        15,
+        16,
+        18,
+        19,
+        21,
+        22,
+        24,
+        25,
+        27,
+        28,
+        30,
+        31
+       ],
+       "non_sample_bytes": 157365,
+       "issues": []
+      },
+      "departure": {
+       "attempts": 107,
+       "refused": 0,
+       "bursts": [],
+       "longest_burst_s": 0.0,
+       "longest_without_ack_s": 0.6,
+       "slowest_write_s": 1.95,
+       "errors": {}
+      },
+      "return": {
+       "attempts": 1419,
+       "refused": 0,
+       "bursts": [],
+       "longest_burst_s": 0.0,
+       "longest_without_ack_s": 0.95,
+       "slowest_write_s": 2.03,
+       "errors": {}
+      }
+     }
+    ],
+    "nodes": [
+     1,
+     2,
+     3
+    ],
+    "final": {
+     "settled_after_last_step": true,
+     "placement": [
+      [
+       10,
+       11,
+       11
+      ],
+      [
+       11,
+       11,
+       10
+      ]
+     ],
+     "even": true,
+     "cluster_version": 1,
+     "builds": {
+      "1": {
+       "cluster_versions": {
+        "max": 1,
+        "min": 1
+       },
+       "peer_protocol": {
+        "max": 1,
+        "min": 1
+       },
+       "release": "0.1.0"
+      },
+      "2": {
+       "cluster_versions": {
+        "max": 1,
+        "min": 1
+       },
+       "peer_protocol": {
+        "max": 1,
+        "min": 1
+       },
+       "release": "0.1.0"
+      },
+      "3": {
+       "cluster_versions": {
+        "max": 1,
+        "min": 1
+       },
+       "peer_protocol": {
+        "max": 1,
+        "min": 1
+       },
+       "release": "0.1.0"
+      }
+     },
+     "ledger": {
+      "verified": 5011,
+      "unacknowledged_visible": 0
+     },
+     "pairs": 32
+    },
+    "overall": {
+     "attempts": 5011,
+     "refused": 0,
+     "bursts": [],
+     "longest_burst_s": 0.0,
+     "longest_without_ack_s": 0.95,
+     "slowest_write_s": 2.03,
+     "errors": {}
+    },
+    "writes": {
+     "204": 5011
+    },
+    "failures": []
+   },
+   "timeline": [
+    [
+     0.0,
+     28,
+     28
+    ],
+    [
+     0.5,
+     26,
+     26
+    ],
+    [
+     1.0,
+     38,
+     38
+    ],
+    [
+     1.5,
+     28,
+     28
+    ],
+    [
+     2.0,
+     31,
+     31
+    ],
+    [
+     2.5,
+     36,
+     36
+    ],
+    [
+     3.0,
+     20,
+     20
+    ],
+    [
+     3.5,
+     37,
+     37
+    ],
+    [
+     4.0,
+     38,
+     38
+    ],
+    [
+     4.5,
+     20,
+     20
+    ],
+    [
+     5.0,
+     37,
+     37
+    ],
+    [
+     5.5,
+     36,
+     36
+    ],
+    [
+     6.0,
+     25,
+     25
+    ],
+    [
+     6.5,
+     24,
+     24
+    ],
+    [
+     7.0,
+     40,
+     40
+    ],
+    [
+     7.5,
+     26,
+     26
+    ],
+    [
+     8.0,
+     15,
+     15
+    ],
+    [
+     8.5,
+     24,
+     24
+    ],
+    [
+     9.0,
+     33,
+     33
+    ],
+    [
+     9.5,
+     21,
+     21
+    ],
+    [
+     10.0,
+     27,
+     27
+    ],
+    [
+     10.5,
+     39,
+     39
+    ],
+    [
+     11.0,
+     23,
+     23
+    ],
+    [
+     11.5,
+     12,
+     12
+    ],
+    [
+     12.0,
+     25,
+     25
+    ],
+    [
+     12.5,
+     29,
+     29
+    ],
+    [
+     13.0,
+     35,
+     35
+    ],
+    [
+     13.5,
+     38,
+     38
+    ],
+    [
+     14.0,
+     5,
+     5
+    ],
+    [
+     14.5,
+     17,
+     17
+    ],
+    [
+     15.0,
+     25,
+     25
+    ],
+    [
+     15.5,
+     25,
+     25
+    ],
+    [
+     16.0,
+     19,
+     19
+    ],
+    [
+     16.5,
+     16,
+     16
+    ],
+    [
+     17.0,
+     12,
+     12
+    ],
+    [
+     17.5,
+     14,
+     14
+    ],
+    [
+     18.0,
+     16,
+     16
+    ],
+    [
+     18.5,
+     9,
+     9
+    ],
+    [
+     19.0,
+     18,
+     18
+    ],
+    [
+     19.5,
+     26,
+     26
+    ],
+    [
+     20.0,
+     24,
+     24
+    ],
+    [
+     20.5,
+     29,
+     29
+    ],
+    [
+     21.0,
+     27,
+     27
+    ],
+    [
+     21.5,
+     24,
+     24
+    ],
+    [
+     22.0,
+     26,
+     26
+    ],
+    [
+     22.5,
+     28,
+     28
+    ],
+    [
+     23.0,
+     28,
+     28
+    ],
+    [
+     23.5,
+     18,
+     18
+    ],
+    [
+     24.0,
+     14,
+     14
+    ],
+    [
+     24.5,
+     21,
+     21
+    ],
+    [
+     25.0,
+     32,
+     32
+    ],
+    [
+     25.5,
+     33,
+     33
+    ],
+    [
+     26.0,
+     36,
+     36
+    ],
+    [
+     26.5,
+     40,
+     40
+    ],
+    [
+     27.0,
+     34,
+     34
+    ],
+    [
+     27.5,
+     32,
+     32
+    ],
+    [
+     28.0,
+     32,
+     32
+    ],
+    [
+     28.5,
+     21,
+     21
+    ],
+    [
+     29.0,
+     28,
+     28
+    ],
+    [
+     29.5,
+     26,
+     26
+    ],
+    [
+     30.0,
+     31,
+     31
+    ],
+    [
+     30.5,
+     36,
+     36
+    ],
+    [
+     31.0,
+     34,
+     34
+    ],
+    [
+     31.5,
+     28,
+     28
+    ],
+    [
+     32.0,
+     30,
+     30
+    ],
+    [
+     32.5,
+     32,
+     32
+    ],
+    [
+     33.0,
+     30,
+     30
+    ],
+    [
+     33.5,
+     42,
+     42
+    ],
+    [
+     34.0,
+     36,
+     36
+    ],
+    [
+     34.5,
+     36,
+     36
+    ],
+    [
+     35.0,
+     31,
+     31
+    ],
+    [
+     35.5,
+     24,
+     24
+    ],
+    [
+     36.0,
+     23,
+     23
+    ],
+    [
+     36.5,
+     29,
+     29
+    ],
+    [
+     37.0,
+     27,
+     27
+    ],
+    [
+     37.5,
+     23,
+     23
+    ],
+    [
+     38.0,
+     26,
+     26
+    ],
+    [
+     38.5,
+     16,
+     16
+    ],
+    [
+     39.0,
+     8,
+     8
+    ],
+    [
+     39.5,
+     19,
+     19
+    ],
+    [
+     40.0,
+     40,
+     40
+    ],
+    [
+     40.5,
+     24,
+     24
+    ],
+    [
+     41.0,
+     28,
+     28
+    ],
+    [
+     41.5,
+     9,
+     9
+    ],
+    [
+     42.0,
+     25,
+     25
+    ],
+    [
+     42.5,
+     33,
+     33
+    ],
+    [
+     43.0,
+     24,
+     24
+    ],
+    [
+     43.5,
+     17,
+     17
+    ],
+    [
+     44.0,
+     18,
+     18
+    ],
+    [
+     44.5,
+     15,
+     15
+    ],
+    [
+     45.0,
+     10,
+     10
+    ],
+    [
+     45.5,
+     14,
+     14
+    ],
+    [
+     46.0,
+     7,
+     7
+    ],
+    [
+     46.5,
+     8,
+     8
+    ],
+    [
+     47.0,
+     9,
+     9
+    ],
+    [
+     47.5,
+     6,
+     6
+    ],
+    [
+     48.0,
+     6,
+     6
+    ],
+    [
+     48.5,
+     7,
+     7
+    ],
+    [
+     49.0,
+     12,
+     12
+    ],
+    [
+     49.5,
+     7,
+     7
+    ],
+    [
+     50.0,
+     11,
+     11
+    ],
+    [
+     50.5,
+     11,
+     11
+    ],
+    [
+     51.5,
+     14,
+     14
+    ],
+    [
+     52.0,
+     29,
+     29
+    ],
+    [
+     52.5,
+     29,
+     29
+    ],
+    [
+     53.0,
+     19,
+     19
+    ],
+    [
+     53.5,
+     17,
+     17
+    ],
+    [
+     54.0,
+     23,
+     23
+    ],
+    [
+     54.5,
+     24,
+     24
+    ],
+    [
+     55.0,
+     31,
+     31
+    ],
+    [
+     55.5,
+     39,
+     39
+    ],
+    [
+     56.0,
+     38,
+     38
+    ],
+    [
+     56.5,
+     35,
+     35
+    ],
+    [
+     57.0,
+     42,
+     42
+    ],
+    [
+     57.5,
+     33,
+     33
+    ],
+    [
+     58.0,
+     28,
+     28
+    ],
+    [
+     58.5,
+     30,
+     30
+    ],
+    [
+     59.0,
+     28,
+     28
+    ],
+    [
+     59.5,
+     22,
+     22
+    ],
+    [
+     60.0,
+     44,
+     44
+    ],
+    [
+     60.5,
+     41,
+     41
+    ],
+    [
+     61.0,
+     29,
+     29
+    ],
+    [
+     61.5,
+     40,
+     40
+    ],
+    [
+     62.0,
+     41,
+     41
+    ],
+    [
+     62.5,
+     33,
+     33
+    ],
+    [
+     63.0,
+     24,
+     24
+    ],
+    [
+     63.5,
+     23,
+     23
+    ],
+    [
+     64.0,
+     19,
+     19
+    ],
+    [
+     64.5,
+     21,
+     21
+    ],
+    [
+     65.0,
+     21,
+     21
+    ],
+    [
+     65.5,
+     17,
+     17
+    ],
+    [
+     66.0,
+     10,
+     10
+    ],
+    [
+     66.5,
+     13,
+     13
+    ],
+    [
+     67.0,
+     9,
+     9
+    ],
+    [
+     67.5,
+     20,
+     20
+    ],
+    [
+     68.0,
+     7,
+     7
+    ],
+    [
+     68.5,
+     3,
+     3
+    ],
+    [
+     69.0,
+     4,
+     4
+    ],
+    [
+     70.0,
+     14,
+     14
+    ],
+    [
+     70.5,
+     31,
+     31
+    ],
+    [
+     71.0,
+     22,
+     22
+    ],
+    [
+     71.5,
+     30,
+     30
+    ],
+    [
+     72.0,
+     36,
+     36
+    ],
+    [
+     72.5,
+     29,
+     29
+    ],
+    [
+     73.0,
+     47,
+     47
+    ],
+    [
+     73.5,
+     34,
+     34
+    ],
+    [
+     74.0,
+     23,
+     23
+    ],
+    [
+     74.5,
+     46,
+     46
+    ],
+    [
+     75.0,
+     37,
+     37
+    ],
+    [
+     75.5,
+     28,
+     28
+    ],
+    [
+     76.0,
+     37,
+     37
+    ],
+    [
+     76.5,
+     39,
+     39
+    ],
+    [
+     77.0,
+     30,
+     30
+    ],
+    [
+     77.5,
+     27,
+     27
+    ],
+    [
+     78.0,
+     12,
+     12
+    ],
+    [
+     78.5,
+     24,
+     24
+    ],
+    [
+     79.0,
+     29,
+     29
+    ],
+    [
+     79.5,
+     21,
+     21
+    ],
+    [
+     80.0,
+     15,
+     15
+    ],
+    [
+     80.5,
+     13,
+     13
+    ],
+    [
+     81.0,
+     14,
+     14
+    ],
+    [
+     81.5,
+     7,
+     7
+    ],
+    [
+     82.0,
+     11,
+     11
+    ],
+    [
+     82.5,
+     9,
+     9
+    ],
+    [
+     83.0,
+     2,
+     2
+    ],
+    [
+     83.5,
+     4,
+     4
+    ],
+    [
+     84.0,
+     5,
+     5
+    ],
+    [
+     84.5,
+     9,
+     9
+    ],
+    [
+     85.0,
+     8,
+     8
+    ],
+    [
+     85.5,
+     1,
+     1
+    ],
+    [
+     86.0,
+     4,
+     4
+    ],
+    [
+     87.0,
+     7,
+     7
+    ],
+    [
+     87.5,
+     16,
+     16
+    ],
+    [
+     88.0,
+     39,
+     39
+    ],
+    [
+     88.5,
+     29,
+     29
+    ],
+    [
+     89.0,
+     12,
+     12
+    ],
+    [
+     89.5,
+     31,
+     31
+    ],
+    [
+     90.0,
+     42,
+     42
+    ],
+    [
+     90.5,
+     25,
+     25
+    ],
+    [
+     91.0,
+     20,
+     20
+    ],
+    [
+     91.5,
+     18,
+     18
+    ],
+    [
+     92.0,
+     30,
+     30
+    ],
+    [
+     92.5,
+     36,
+     36
+    ],
+    [
+     93.0,
+     44,
+     44
+    ],
+    [
+     93.5,
+     36,
+     36
+    ],
+    [
+     94.0,
+     36,
+     36
+    ],
+    [
+     94.5,
+     43,
+     43
+    ],
+    [
+     95.0,
+     39,
+     39
+    ],
+    [
+     95.5,
+     36,
+     36
+    ],
+    [
+     96.0,
+     38,
+     38
+    ],
+    [
+     96.5,
+     21,
+     21
+    ],
+    [
+     97.0,
+     30,
+     30
+    ],
+    [
+     97.5,
+     41,
+     41
+    ],
+    [
+     98.0,
+     41,
+     41
+    ],
+    [
+     98.5,
+     33,
+     33
+    ],
+    [
+     99.0,
+     29,
+     29
+    ],
+    [
+     99.5,
+     21,
+     21
+    ],
+    [
+     100.0,
+     19,
+     19
+    ],
+    [
+     100.5,
+     23,
+     23
+    ],
+    [
+     101.0,
+     18,
+     18
+    ],
+    [
+     101.5,
+     18,
+     18
+    ],
+    [
+     102.0,
+     18,
+     18
+    ],
+    [
+     102.5,
+     28,
+     28
+    ],
+    [
+     103.0,
+     15,
+     15
+    ],
+    [
+     103.5,
+     6,
+     6
+    ],
+    [
+     104.0,
+     1,
+     1
+    ],
+    [
+     104.5,
+     6,
+     6
+    ]
+   ]
+  },
+  "fixed-restart-10s-a": {
+   "result": {
+    "from": {
+     "sha256": "97439eee22bf581f8d3dd405549d5fbeede2a5eee0f2ef195da7969e45047c0e",
+     "version": "hourwing 0.1.0 (peer protocol 1, cluster versions 1)"
+    },
+    "to": {
+     "sha256": "97439eee22bf581f8d3dd405549d5fbeede2a5eee0f2ef195da7969e45047c0e",
+     "version": "hourwing 0.1.0 (peer protocol 1, cluster versions 1)"
+    },
+    "down_s": 10.0,
+    "drain_s": 1.0,
+    "balance": "step",
+    "max_burst_s": 1.0,
+    "steps": [
+     {
+      "index": 1,
+      "node": 2,
+      "leader_before": 1,
+      "term_before": 1,
+      "exit_status": 0,
+      "at_s": 11.03,
+      "exit_s": 0.45,
+      "launch_s": 10.46,
+      "ready_s": 10.54,
+      "settled_s": 29.97,
+      "placement_changes": [
+       [
+        10.54,
+        [
+         [
+          11,
+          0,
+          21
+         ],
+         [
+          21,
+          0,
+          11
+         ]
+        ]
+       ],
+       [
+        11.32,
+        [
+         [
+          11,
+          0,
+          21
+         ],
+         [
+          10,
+          22,
+          0
+         ]
+        ]
+       ],
+       [
+        20.89,
+        [
+         [
+          11,
+          10,
+          11
+         ],
+         [
+          10,
+          12,
+          10
+         ]
+        ]
+       ],
+       [
+        27.24,
+        [
+         [
+          11,
+          10,
+          11
+         ],
+         [
+          10,
+          11,
+          11
+         ]
+        ]
+       ]
+      ],
+      "raft_after": {
+       "leader": 1,
+       "term": 1,
+       "cluster_version": 1
+      },
+      "builds": {
+       "1": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "2": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "3": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       }
+      },
+      "repair": {
+       "primaries_installed": 10,
+       "enrollments_fresh": 0,
+       "enrollments_kept": 22,
+       "replicas_retained": 1,
+       "replicas_reclaimed": 1,
+       "backfill_slices": 22,
+       "backfill_rows": 484,
+       "backfill_bytes": 79349,
+       "backfill_received_bytes": 79349,
+       "kept_prefix_seqs": 508,
+       "rejoin_tail_seqs": 484,
+       "backfill_covered_rows": 0,
+       "backfill_covered_sample_bytes": 0,
+       "backfill_prior_prefix_rows": 0,
+       "backfill_prior_prefix_sample_bytes": 0,
+       "backfill_rejoin_tail_rows": 484,
+       "backfill_rejoin_tail_sample_bytes": 13519,
+       "backfill_fresh_rows": 0,
+       "backfill_fresh_sample_bytes": 0,
+       "backfill_other_rows": 0,
+       "backfill_other_sample_bytes": 0,
+       "prefix_events_evicted": 0
+      },
+      "audit": {
+       "populated_before": 22,
+       "reused_tablets": [
+        1,
+        2,
+        4,
+        5,
+        7,
+        8,
+        10,
+        11,
+        13,
+        14,
+        16,
+        17,
+        19,
+        20,
+        22,
+        23,
+        25,
+        26,
+        28,
+        29,
+        31,
+        32
+       ],
+       "non_sample_bytes": 65830,
+       "issues": []
+      },
+      "departure": {
+       "attempts": 767,
+       "refused": 0,
+       "bursts": [],
+       "longest_burst_s": 0.0,
+       "longest_without_ack_s": 0.27,
+       "slowest_write_s": 0.65,
+       "errors": {}
+      },
+      "return": {
+       "attempts": 905,
+       "refused": 0,
+       "bursts": [],
+       "longest_burst_s": 0.0,
+       "longest_without_ack_s": 0.19,
+       "slowest_write_s": 0.71,
+       "errors": {}
+      }
+     },
+     {
+      "index": 2,
+      "node": 3,
+      "leader_before": 1,
+      "term_before": 1,
+      "exit_status": 0,
+      "at_s": 47.04,
+      "exit_s": 0.58,
+      "launch_s": 10.59,
+      "ready_s": 10.71,
+      "settled_s": 30.2,
+      "placement_changes": [
+       [
+        10.72,
+        [
+         [
+          21,
+          11,
+          0
+         ],
+         [
+          11,
+          21,
+          0
+         ]
+        ]
+       ],
+       [
+        12.02,
+        [
+         [
+          21,
+          11,
+          0
+         ],
+         [
+          0,
+          10,
+          22
+         ]
+        ]
+       ],
+       [
+        22.88,
+        [
+         [
+          11,
+          11,
+          10
+         ],
+         [
+          10,
+          10,
+          12
+         ]
+        ]
+       ],
+       [
+        27.85,
+        [
+         [
+          11,
+          11,
+          10
+         ],
+         [
+          11,
+          10,
+          11
+         ]
+        ]
+       ]
+      ],
+      "raft_after": {
+       "leader": 1,
+       "term": 1,
+       "cluster_version": 1
+      },
+      "builds": {
+       "1": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "2": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "3": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       }
+      },
+      "repair": {
+       "primaries_installed": 10,
+       "enrollments_fresh": 0,
+       "enrollments_kept": 22,
+       "replicas_retained": 12,
+       "replicas_reclaimed": 1,
+       "backfill_slices": 22,
+       "backfill_rows": 569,
+       "backfill_bytes": 155709,
+       "backfill_received_bytes": 155709,
+       "kept_prefix_seqs": 1782,
+       "rejoin_tail_seqs": 569,
+       "backfill_covered_rows": 0,
+       "backfill_covered_sample_bytes": 0,
+       "backfill_prior_prefix_rows": 0,
+       "backfill_prior_prefix_sample_bytes": 0,
+       "backfill_rejoin_tail_rows": 569,
+       "backfill_rejoin_tail_sample_bytes": 16025,
+       "backfill_fresh_rows": 0,
+       "backfill_fresh_sample_bytes": 0,
+       "backfill_other_rows": 0,
+       "backfill_other_sample_bytes": 0,
+       "prefix_events_evicted": 0
+      },
+      "audit": {
+       "populated_before": 22,
+       "reused_tablets": [
+        2,
+        3,
+        5,
+        6,
+        8,
+        9,
+        10,
+        11,
+        12,
+        14,
+        15,
+        17,
+        18,
+        20,
+        21,
+        23,
+        24,
+        26,
+        27,
+        29,
+        30,
+        32
+       ],
+       "non_sample_bytes": 139684,
+       "issues": []
+      },
+      "departure": {
+       "attempts": 817,
+       "refused": 0,
+       "bursts": [],
+       "longest_burst_s": 0.0,
+       "longest_without_ack_s": 0.18,
+       "slowest_write_s": 0.66,
+       "errors": {}
+      },
+      "return": {
+       "attempts": 1256,
+       "refused": 0,
+       "bursts": [],
+       "longest_burst_s": 0.0,
+       "longest_without_ack_s": 0.34,
+       "slowest_write_s": 0.69,
+       "errors": {}
+      }
+     },
+     {
+      "index": 3,
+      "node": 1,
+      "leader_before": 1,
+      "term_before": 1,
+      "exit_status": 0,
+      "at_s": 83.28,
+      "exit_s": 0.97,
+      "launch_s": 10.98,
+      "ready_s": 11.1,
+      "settled_s": 28.99,
+      "placement_changes": [
+       [
+        11.11,
+        [
+         [
+          0,
+          21,
+          11
+         ],
+         [
+          0,
+          11,
+          21
+         ]
+        ]
+       ],
+       [
+        11.37,
+        [
+         [
+          0,
+          21,
+          11
+         ],
+         [
+          22,
+          0,
+          10
+         ]
+        ]
+       ],
+       [
+        21.95,
+        [
+         [
+          10,
+          11,
+          11
+         ],
+         [
+          12,
+          10,
+          10
+         ]
+        ]
+       ],
+       [
+        26.66,
+        [
+         [
+          10,
+          11,
+          11
+         ],
+         [
+          11,
+          11,
+          10
+         ]
+        ]
+       ]
+      ],
+      "raft_after": {
+       "leader": 2,
+       "term": 2,
+       "cluster_version": 1
+      },
+      "builds": {
+       "1": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "2": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "3": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       }
+      },
+      "repair": {
+       "primaries_installed": 10,
+       "enrollments_fresh": 0,
+       "enrollments_kept": 22,
+       "replicas_retained": 1,
+       "replicas_reclaimed": 1,
+       "backfill_slices": 22,
+       "backfill_rows": 622,
+       "backfill_bytes": 260224,
+       "backfill_received_bytes": 260224,
+       "kept_prefix_seqs": 3610,
+       "rejoin_tail_seqs": 622,
+       "backfill_covered_rows": 0,
+       "backfill_covered_sample_bytes": 0,
+       "backfill_prior_prefix_rows": 0,
+       "backfill_prior_prefix_sample_bytes": 0,
+       "backfill_rejoin_tail_rows": 622,
+       "backfill_rejoin_tail_sample_bytes": 17884,
+       "backfill_fresh_rows": 0,
+       "backfill_fresh_sample_bytes": 0,
+       "backfill_other_rows": 0,
+       "backfill_other_sample_bytes": 0,
+       "prefix_events_evicted": 0
+      },
+      "audit": {
+       "populated_before": 22,
+       "reused_tablets": [
+        1,
+        3,
+        4,
+        6,
+        7,
+        8,
+        9,
+        10,
+        12,
+        13,
+        15,
+        16,
+        18,
+        19,
+        21,
+        22,
+        24,
+        25,
+        27,
+        28,
+        30,
+        31
+       ],
+       "non_sample_bytes": 242340,
+       "issues": []
+      },
+      "departure": {
+       "attempts": 955,
+       "refused": 0,
+       "bursts": [],
+       "longest_burst_s": 0.0,
+       "longest_without_ack_s": 0.15,
+       "slowest_write_s": 0.85,
+       "errors": {}
+      },
+      "return": {
+       "attempts": 1097,
+       "refused": 0,
+       "bursts": [],
+       "longest_burst_s": 0.0,
+       "longest_without_ack_s": 0.41,
+       "slowest_write_s": 0.52,
+       "errors": {}
+      }
+     }
+    ],
+    "nodes": [
+     1,
+     2,
+     3
+    ],
+    "final": {
+     "settled_after_last_step": true,
+     "placement": [
+      [
+       10,
+       11,
+       11
+      ],
+      [
+       11,
+       11,
+       10
+      ]
+     ],
+     "even": true,
+     "cluster_version": 1,
+     "builds": {
+      "1": {
+       "cluster_versions": {
+        "max": 1,
+        "min": 1
+       },
+       "peer_protocol": {
+        "max": 1,
+        "min": 1
+       },
+       "release": "0.1.0"
+      },
+      "2": {
+       "cluster_versions": {
+        "max": 1,
+        "min": 1
+       },
+       "peer_protocol": {
+        "max": 1,
+        "min": 1
+       },
+       "release": "0.1.0"
+      },
+      "3": {
+       "cluster_versions": {
+        "max": 1,
+        "min": 1
+       },
+       "peer_protocol": {
+        "max": 1,
+        "min": 1
+       },
+       "release": "0.1.0"
+      }
+     },
+     "ledger": {
+      "verified": 7570,
+      "unacknowledged_visible": 0
+     },
+     "pairs": 32
+    },
+    "overall": {
+     "attempts": 7570,
+     "refused": 0,
+     "bursts": [],
+     "longest_burst_s": 0.0,
+     "longest_without_ack_s": 0.41,
+     "slowest_write_s": 0.85,
+     "errors": {}
+    },
+    "writes": {
+     "204": 7570
+    },
+    "failures": []
+   },
+   "timeline": [
+    [
+     0.0,
+     29,
+     29
+    ],
+    [
+     0.5,
+     43,
+     43
+    ],
+    [
+     1.0,
+     38,
+     38
+    ],
+    [
+     1.5,
+     33,
+     33
+    ],
+    [
+     2.0,
+     39,
+     39
+    ],
+    [
+     2.5,
+     31,
+     31
+    ],
+    [
+     3.0,
+     37,
+     37
+    ],
+    [
+     3.5,
+     38,
+     38
+    ],
+    [
+     4.0,
+     25,
+     25
+    ],
+    [
+     4.5,
+     33,
+     33
+    ],
+    [
+     5.0,
+     39,
+     39
+    ],
+    [
+     5.5,
+     31,
+     31
+    ],
+    [
+     6.0,
+     29,
+     29
+    ],
+    [
+     6.5,
+     42,
+     42
+    ],
+    [
+     7.0,
+     35,
+     35
+    ],
+    [
+     7.5,
+     21,
+     21
+    ],
+    [
+     8.0,
+     47,
+     47
+    ],
+    [
+     8.5,
+     37,
+     37
+    ],
+    [
+     9.0,
+     21,
+     21
+    ],
+    [
+     9.5,
+     31,
+     31
+    ],
+    [
+     10.0,
+     39,
+     39
+    ],
+    [
+     10.5,
+     27,
+     27
+    ],
+    [
+     11.0,
+     11,
+     11
+    ],
+    [
+     11.5,
+     17,
+     17
+    ],
+    [
+     12.0,
+     50,
+     50
+    ],
+    [
+     12.5,
+     34,
+     34
+    ],
+    [
+     13.0,
+     36,
+     36
+    ],
+    [
+     13.5,
+     38,
+     38
+    ],
+    [
+     14.0,
+     45,
+     45
+    ],
+    [
+     14.5,
+     31,
+     31
+    ],
+    [
+     15.0,
+     28,
+     28
+    ],
+    [
+     15.5,
+     40,
+     40
+    ],
+    [
+     16.0,
+     43,
+     43
+    ],
+    [
+     16.5,
+     27,
+     27
+    ],
+    [
+     17.0,
+     28,
+     28
+    ],
+    [
+     17.5,
+     43,
+     43
+    ],
+    [
+     18.0,
+     34,
+     34
+    ],
+    [
+     18.5,
+     29,
+     29
+    ],
+    [
+     19.0,
+     36,
+     36
+    ],
+    [
+     19.5,
+     34,
+     34
+    ],
+    [
+     20.0,
+     32,
+     32
+    ],
+    [
+     20.5,
+     32,
+     32
+    ],
+    [
+     21.0,
+     36,
+     36
+    ],
+    [
+     21.5,
+     26,
+     26
+    ],
+    [
+     22.0,
+     12,
+     12
+    ],
+    [
+     22.5,
+     25,
+     25
+    ],
+    [
+     23.0,
+     23,
+     23
+    ],
+    [
+     23.5,
+     20,
+     20
+    ],
+    [
+     24.0,
+     19,
+     19
+    ],
+    [
+     24.5,
+     16,
+     16
+    ],
+    [
+     25.0,
+     17,
+     17
+    ],
+    [
+     25.5,
+     18,
+     18
+    ],
+    [
+     26.0,
+     16,
+     16
+    ],
+    [
+     26.5,
+     20,
+     20
+    ],
+    [
+     27.0,
+     21,
+     21
+    ],
+    [
+     27.5,
+     19,
+     19
+    ],
+    [
+     28.0,
+     36,
+     36
+    ],
+    [
+     28.5,
+     38,
+     38
+    ],
+    [
+     29.0,
+     26,
+     26
+    ],
+    [
+     29.5,
+     33,
+     33
+    ],
+    [
+     30.0,
+     34,
+     34
+    ],
+    [
+     30.5,
+     35,
+     35
+    ],
+    [
+     31.0,
+     30,
+     30
+    ],
+    [
+     31.5,
+     12,
+     12
+    ],
+    [
+     32.0,
+     17,
+     17
+    ],
+    [
+     32.5,
+     29,
+     29
+    ],
+    [
+     33.0,
+     23,
+     23
+    ],
+    [
+     33.5,
+     27,
+     27
+    ],
+    [
+     34.0,
+     23,
+     23
+    ],
+    [
+     34.5,
+     22,
+     22
+    ],
+    [
+     35.0,
+     32,
+     32
+    ],
+    [
+     35.5,
+     23,
+     23
+    ],
+    [
+     36.0,
+     28,
+     28
+    ],
+    [
+     36.5,
+     19,
+     19
+    ],
+    [
+     37.0,
+     13,
+     13
+    ],
+    [
+     37.5,
+     13,
+     13
+    ],
+    [
+     38.0,
+     20,
+     20
+    ],
+    [
+     38.5,
+     22,
+     22
+    ],
+    [
+     39.0,
+     27,
+     27
+    ],
+    [
+     39.5,
+     24,
+     24
+    ],
+    [
+     40.0,
+     25,
+     25
+    ],
+    [
+     40.5,
+     21,
+     21
+    ],
+    [
+     41.0,
+     26,
+     26
+    ],
+    [
+     41.5,
+     28,
+     28
+    ],
+    [
+     42.0,
+     28,
+     28
+    ],
+    [
+     42.5,
+     30,
+     30
+    ],
+    [
+     43.0,
+     23,
+     23
+    ],
+    [
+     43.5,
+     26,
+     26
+    ],
+    [
+     44.0,
+     16,
+     16
+    ],
+    [
+     44.5,
+     18,
+     18
+    ],
+    [
+     45.0,
+     40,
+     40
+    ],
+    [
+     45.5,
+     36,
+     36
+    ],
+    [
+     46.0,
+     27,
+     27
+    ],
+    [
+     46.5,
+     30,
+     30
+    ],
+    [
+     47.0,
+     22,
+     22
+    ],
+    [
+     47.5,
+     19,
+     19
+    ],
+    [
+     48.0,
+     36,
+     36
+    ],
+    [
+     48.5,
+     33,
+     33
+    ],
+    [
+     49.0,
+     38,
+     38
+    ],
+    [
+     49.5,
+     38,
+     38
+    ],
+    [
+     50.0,
+     33,
+     33
+    ],
+    [
+     50.5,
+     29,
+     29
+    ],
+    [
+     51.0,
+     38,
+     38
+    ],
+    [
+     51.5,
+     34,
+     34
+    ],
+    [
+     52.0,
+     46,
+     46
+    ],
+    [
+     52.5,
+     39,
+     39
+    ],
+    [
+     53.0,
+     37,
+     37
+    ],
+    [
+     53.5,
+     42,
+     42
+    ],
+    [
+     54.0,
+     38,
+     38
+    ],
+    [
+     54.5,
+     35,
+     35
+    ],
+    [
+     55.0,
+     42,
+     42
+    ],
+    [
+     55.5,
+     33,
+     33
+    ],
+    [
+     56.0,
+     39,
+     39
+    ],
+    [
+     56.5,
+     43,
+     43
+    ],
+    [
+     57.0,
+     41,
+     41
+    ],
+    [
+     57.5,
+     37,
+     37
+    ],
+    [
+     58.0,
+     47,
+     47
+    ],
+    [
+     58.5,
+     38,
+     38
+    ],
+    [
+     59.0,
+     9,
+     9
+    ],
+    [
+     59.5,
+     40,
+     40
+    ],
+    [
+     60.0,
+     28,
+     28
+    ],
+    [
+     60.5,
+     22,
+     22
+    ],
+    [
+     61.0,
+     22,
+     22
+    ],
+    [
+     61.5,
+     20,
+     20
+    ],
+    [
+     62.0,
+     20,
+     20
+    ],
+    [
+     62.5,
+     18,
+     18
+    ],
+    [
+     63.0,
+     14,
+     14
+    ],
+    [
+     63.5,
+     9,
+     9
+    ],
+    [
+     64.0,
+     21,
+     21
+    ],
+    [
+     64.5,
+     24,
+     24
+    ],
+    [
+     65.0,
+     20,
+     20
+    ],
+    [
+     65.5,
+     51,
+     51
+    ],
+    [
+     66.0,
+     38,
+     38
+    ],
+    [
+     66.5,
+     21,
+     21
+    ],
+    [
+     67.0,
+     49,
+     49
+    ],
+    [
+     67.5,
+     38,
+     38
+    ],
+    [
+     68.0,
+     27,
+     27
+    ],
+    [
+     68.5,
+     46,
+     46
+    ],
+    [
+     69.0,
+     28,
+     28
+    ],
+    [
+     69.5,
+     14,
+     14
+    ],
+    [
+     70.0,
+     35,
+     35
+    ],
+    [
+     70.5,
+     45,
+     45
+    ],
+    [
+     71.0,
+     44,
+     44
+    ],
+    [
+     71.5,
+     45,
+     45
+    ],
+    [
+     72.0,
+     44,
+     44
+    ],
+    [
+     72.5,
+     44,
+     44
+    ],
+    [
+     73.0,
+     47,
+     47
+    ],
+    [
+     73.5,
+     42,
+     42
+    ],
+    [
+     74.0,
+     21,
+     21
+    ],
+    [
+     74.5,
+     28,
+     28
+    ],
+    [
+     75.0,
+     38,
+     38
+    ],
+    [
+     75.5,
+     46,
+     46
+    ],
+    [
+     76.0,
+     34,
+     34
+    ],
+    [
+     76.5,
+     36,
+     36
+    ],
+    [
+     77.0,
+     40,
+     40
+    ],
+    [
+     77.5,
+     47,
+     47
+    ],
+    [
+     78.0,
+     44,
+     44
+    ],
+    [
+     78.5,
+     43,
+     43
+    ],
+    [
+     79.0,
+     48,
+     48
+    ],
+    [
+     79.5,
+     44,
+     44
+    ],
+    [
+     80.0,
+     49,
+     49
+    ],
+    [
+     80.5,
+     24,
+     24
+    ],
+    [
+     81.0,
+     36,
+     36
+    ],
+    [
+     81.5,
+     42,
+     42
+    ],
+    [
+     82.0,
+     36,
+     36
+    ],
+    [
+     82.5,
+     38,
+     38
+    ],
+    [
+     83.0,
+     37,
+     37
+    ],
+    [
+     83.5,
+     6,
+     6
+    ],
+    [
+     84.0,
+     23,
+     23
+    ],
+    [
+     84.5,
+     37,
+     37
+    ],
+    [
+     85.0,
+     31,
+     31
+    ],
+    [
+     85.5,
+     52,
+     52
+    ],
+    [
+     86.0,
+     41,
+     41
+    ],
+    [
+     86.5,
+     38,
+     38
+    ],
+    [
+     87.0,
+     48,
+     48
+    ],
+    [
+     87.5,
+     39,
+     39
+    ],
+    [
+     88.0,
+     43,
+     43
+    ],
+    [
+     88.5,
+     46,
+     46
+    ],
+    [
+     89.0,
+     31,
+     31
+    ],
+    [
+     89.5,
+     47,
+     47
+    ],
+    [
+     90.0,
+     56,
+     56
+    ],
+    [
+     90.5,
+     31,
+     31
+    ],
+    [
+     91.0,
+     52,
+     52
+    ],
+    [
+     91.5,
+     50,
+     50
+    ],
+    [
+     92.0,
+     35,
+     35
+    ],
+    [
+     92.5,
+     55,
+     55
+    ],
+    [
+     93.0,
+     44,
+     44
+    ],
+    [
+     93.5,
+     38,
+     38
+    ],
+    [
+     94.0,
+     47,
+     47
+    ],
+    [
+     94.5,
+     14,
+     14
+    ],
+    [
+     95.0,
+     32,
+     32
+    ],
+    [
+     95.5,
+     29,
+     29
+    ],
+    [
+     96.0,
+     19,
+     19
+    ],
+    [
+     96.5,
+     20,
+     20
+    ],
+    [
+     97.0,
+     16,
+     16
+    ],
+    [
+     97.5,
+     13,
+     13
+    ],
+    [
+     98.0,
+     10,
+     10
+    ],
+    [
+     98.5,
+     19,
+     19
+    ],
+    [
+     99.0,
+     16,
+     16
+    ],
+    [
+     99.5,
+     17,
+     17
+    ],
+    [
+     100.0,
+     22,
+     22
+    ],
+    [
+     100.5,
+     23,
+     23
+    ],
+    [
+     101.0,
+     29,
+     29
+    ],
+    [
+     101.5,
+     32,
+     32
+    ],
+    [
+     102.0,
+     35,
+     35
+    ],
+    [
+     102.5,
+     34,
+     34
+    ],
+    [
+     103.0,
+     32,
+     32
+    ],
+    [
+     103.5,
+     38,
+     38
+    ],
+    [
+     104.0,
+     32,
+     32
+    ],
+    [
+     104.5,
+     22,
+     22
+    ],
+    [
+     105.0,
+     24,
+     24
+    ],
+    [
+     105.5,
+     44,
+     44
+    ],
+    [
+     106.0,
+     45,
+     45
+    ],
+    [
+     106.5,
+     46,
+     46
+    ],
+    [
+     107.0,
+     47,
+     47
+    ],
+    [
+     107.5,
+     50,
+     50
+    ],
+    [
+     108.0,
+     49,
+     49
+    ],
+    [
+     108.5,
+     42,
+     42
+    ],
+    [
+     109.0,
+     30,
+     30
+    ],
+    [
+     109.5,
+     25,
+     25
+    ],
+    [
+     110.0,
+     28,
+     28
+    ],
+    [
+     110.5,
+     41,
+     41
+    ],
+    [
+     111.0,
+     42,
+     42
+    ],
+    [
+     111.5,
+     38,
+     38
+    ],
+    [
+     112.0,
+     40,
+     40
+    ],
+    [
+     112.5,
+     44,
+     44
+    ],
+    [
+     113.0,
+     48,
+     48
+    ],
+    [
+     113.5,
+     42,
+     42
+    ],
+    [
+     114.0,
+     41,
+     41
+    ],
+    [
+     114.5,
+     45,
+     45
+    ],
+    [
+     115.0,
+     31,
+     31
+    ],
+    [
+     115.5,
+     34,
+     34
+    ],
+    [
+     116.0,
+     26,
+     26
+    ],
+    [
+     116.5,
+     35,
+     35
+    ],
+    [
+     117.0,
+     25,
+     25
+    ]
+   ]
+  },
+  "fixed-restart-10s-b": {
+   "result": {
+    "from": {
+     "sha256": "97439eee22bf581f8d3dd405549d5fbeede2a5eee0f2ef195da7969e45047c0e",
+     "version": "hourwing 0.1.0 (peer protocol 1, cluster versions 1)"
+    },
+    "to": {
+     "sha256": "97439eee22bf581f8d3dd405549d5fbeede2a5eee0f2ef195da7969e45047c0e",
+     "version": "hourwing 0.1.0 (peer protocol 1, cluster versions 1)"
+    },
+    "down_s": 10.0,
+    "drain_s": 1.0,
+    "balance": "step",
+    "max_burst_s": 1.0,
+    "steps": [
+     {
+      "index": 1,
+      "node": 2,
+      "leader_before": 1,
+      "term_before": 1,
+      "exit_status": 0,
+      "at_s": 11.03,
+      "exit_s": 0.57,
+      "launch_s": 10.58,
+      "ready_s": 10.66,
+      "settled_s": 31.08,
+      "placement_changes": [
+       [
+        10.67,
+        [
+         [
+          11,
+          0,
+          21
+         ],
+         [
+          21,
+          0,
+          11
+         ]
+        ]
+       ],
+       [
+        12.21,
+        [
+         [
+          11,
+          0,
+          21
+         ],
+         [
+          10,
+          22,
+          0
+         ]
+        ]
+       ],
+       [
+        22.98,
+        [
+         [
+          11,
+          10,
+          11
+         ],
+         [
+          10,
+          12,
+          10
+         ]
+        ]
+       ],
+       [
+        28.13,
+        [
+         [
+          11,
+          10,
+          11
+         ],
+         [
+          10,
+          11,
+          11
+         ]
+        ]
+       ]
+      ],
+      "raft_after": {
+       "leader": 1,
+       "term": 1,
+       "cluster_version": 1
+      },
+      "builds": {
+       "1": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "2": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "3": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       }
+      },
+      "repair": {
+       "primaries_installed": 10,
+       "enrollments_fresh": 0,
+       "enrollments_kept": 22,
+       "replicas_retained": 12,
+       "replicas_reclaimed": 1,
+       "backfill_slices": 22,
+       "backfill_rows": 494,
+       "backfill_bytes": 81782,
+       "backfill_received_bytes": 81782,
+       "kept_prefix_seqs": 532,
+       "rejoin_tail_seqs": 494,
+       "backfill_covered_rows": 0,
+       "backfill_covered_sample_bytes": 0,
+       "backfill_prior_prefix_rows": 0,
+       "backfill_prior_prefix_sample_bytes": 0,
+       "backfill_rejoin_tail_rows": 494,
+       "backfill_rejoin_tail_sample_bytes": 13798,
+       "backfill_fresh_rows": 0,
+       "backfill_fresh_sample_bytes": 0,
+       "backfill_other_rows": 0,
+       "backfill_other_sample_bytes": 0,
+       "prefix_events_evicted": 0
+      },
+      "audit": {
+       "populated_before": 22,
+       "reused_tablets": [
+        1,
+        2,
+        4,
+        5,
+        7,
+        8,
+        10,
+        11,
+        13,
+        14,
+        16,
+        17,
+        19,
+        20,
+        22,
+        23,
+        25,
+        26,
+        28,
+        29,
+        31,
+        32
+       ],
+       "non_sample_bytes": 67984,
+       "issues": []
+      },
+      "departure": {
+       "attempts": 715,
+       "refused": 0,
+       "bursts": [],
+       "longest_burst_s": 0.0,
+       "longest_without_ack_s": 0.13,
+       "slowest_write_s": 0.5,
+       "errors": {}
+      },
+      "return": {
+       "attempts": 1059,
+       "refused": 0,
+       "bursts": [],
+       "longest_burst_s": 0.0,
+       "longest_without_ack_s": 0.75,
+       "slowest_write_s": 1.07,
+       "errors": {}
+      }
+     },
+     {
+      "index": 2,
+      "node": 3,
+      "leader_before": 1,
+      "term_before": 1,
+      "exit_status": 0,
+      "at_s": 48.14,
+      "exit_s": 0.45,
+      "launch_s": 10.46,
+      "ready_s": 10.58,
+      "settled_s": 27.6,
+      "placement_changes": [
+       [
+        10.58,
+        [
+         [
+          21,
+          11,
+          0
+         ],
+         [
+          11,
+          21,
+          0
+         ]
+        ]
+       ],
+       [
+        10.85,
+        [
+         [
+          21,
+          11,
+          0
+         ],
+         [
+          0,
+          10,
+          22
+         ]
+        ]
+       ],
+       [
+        20.32,
+        [
+         [
+          11,
+          11,
+          10
+         ],
+         [
+          10,
+          10,
+          12
+         ]
+        ]
+       ],
+       [
+        25.23,
+        [
+         [
+          11,
+          11,
+          10
+         ],
+         [
+          11,
+          10,
+          11
+         ]
+        ]
+       ]
+      ],
+      "raft_after": {
+       "leader": 1,
+       "term": 1,
+       "cluster_version": 1
+      },
+      "builds": {
+       "1": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "2": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "3": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       }
+      },
+      "repair": {
+       "primaries_installed": 10,
+       "enrollments_fresh": 0,
+       "enrollments_kept": 22,
+       "replicas_retained": 12,
+       "replicas_reclaimed": 1,
+       "backfill_slices": 22,
+       "backfill_rows": 457,
+       "backfill_bytes": 152354,
+       "backfill_received_bytes": 152354,
+       "kept_prefix_seqs": 1914,
+       "rejoin_tail_seqs": 457,
+       "backfill_covered_rows": 0,
+       "backfill_covered_sample_bytes": 0,
+       "backfill_prior_prefix_rows": 0,
+       "backfill_prior_prefix_sample_bytes": 0,
+       "backfill_rejoin_tail_rows": 457,
+       "backfill_rejoin_tail_sample_bytes": 12882,
+       "backfill_fresh_rows": 0,
+       "backfill_fresh_sample_bytes": 0,
+       "backfill_other_rows": 0,
+       "backfill_other_sample_bytes": 0,
+       "prefix_events_evicted": 0
+      },
+      "audit": {
+       "populated_before": 22,
+       "reused_tablets": [
+        2,
+        3,
+        5,
+        6,
+        8,
+        9,
+        10,
+        11,
+        12,
+        14,
+        15,
+        17,
+        18,
+        20,
+        21,
+        23,
+        24,
+        26,
+        27,
+        29,
+        30,
+        32
+       ],
+       "non_sample_bytes": 139472,
+       "issues": []
+      },
+      "departure": {
+       "attempts": 733,
+       "refused": 0,
+       "bursts": [],
+       "longest_burst_s": 0.0,
+       "longest_without_ack_s": 0.18,
+       "slowest_write_s": 1.04,
+       "errors": {}
+      },
+      "return": {
+       "attempts": 1151,
+       "refused": 0,
+       "bursts": [],
+       "longest_burst_s": 0.0,
+       "longest_without_ack_s": 0.35,
+       "slowest_write_s": 0.68,
+       "errors": {}
+      }
+     },
+     {
+      "index": 3,
+      "node": 1,
+      "leader_before": 1,
+      "term_before": 1,
+      "exit_status": 0,
+      "at_s": 81.78,
+      "exit_s": 1.01,
+      "launch_s": 11.01,
+      "ready_s": 11.15,
+      "settled_s": 30.05,
+      "placement_changes": [
+       [
+        11.15,
+        [
+         [
+          0,
+          21,
+          11
+         ],
+         [
+          0,
+          11,
+          21
+         ]
+        ]
+       ],
+       [
+        11.41,
+        [
+         [
+          0,
+          21,
+          11
+         ],
+         [
+          22,
+          0,
+          10
+         ]
+        ]
+       ],
+       [
+        21.94,
+        [
+         [
+          10,
+          11,
+          11
+         ],
+         [
+          12,
+          10,
+          10
+         ]
+        ]
+       ],
+       [
+        27.44,
+        [
+         [
+          10,
+          11,
+          11
+         ],
+         [
+          11,
+          11,
+          10
+         ]
+        ]
+       ]
+      ],
+      "raft_after": {
+       "leader": 2,
+       "term": 2,
+       "cluster_version": 1
+      },
+      "builds": {
+       "1": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "2": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "3": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       }
+      },
+      "repair": {
+       "primaries_installed": 10,
+       "enrollments_fresh": 0,
+       "enrollments_kept": 22,
+       "replicas_retained": 1,
+       "replicas_reclaimed": 1,
+       "backfill_slices": 22,
+       "backfill_rows": 638,
+       "backfill_bytes": 263252,
+       "backfill_received_bytes": 263252,
+       "kept_prefix_seqs": 3626,
+       "rejoin_tail_seqs": 638,
+       "backfill_covered_rows": 0,
+       "backfill_covered_sample_bytes": 0,
+       "backfill_prior_prefix_rows": 0,
+       "backfill_prior_prefix_sample_bytes": 0,
+       "backfill_rejoin_tail_rows": 638,
+       "backfill_rejoin_tail_sample_bytes": 18348,
+       "backfill_fresh_rows": 0,
+       "backfill_fresh_sample_bytes": 0,
+       "backfill_other_rows": 0,
+       "backfill_other_sample_bytes": 0,
+       "prefix_events_evicted": 0
+      },
+      "audit": {
+       "populated_before": 22,
+       "reused_tablets": [
+        1,
+        3,
+        4,
+        6,
+        7,
+        8,
+        9,
+        10,
+        12,
+        13,
+        15,
+        16,
+        18,
+        19,
+        21,
+        22,
+        24,
+        25,
+        27,
+        28,
+        30,
+        31
+       ],
+       "non_sample_bytes": 244904,
+       "issues": []
+      },
+      "departure": {
+       "attempts": 1000,
+       "refused": 0,
+       "bursts": [],
+       "longest_burst_s": 0.0,
+       "longest_without_ack_s": 0.33,
+       "slowest_write_s": 0.79,
+       "errors": {}
+      },
+      "return": {
+       "attempts": 1125,
+       "refused": 0,
+       "bursts": [],
+       "longest_burst_s": 0.0,
+       "longest_without_ack_s": 0.41,
+       "slowest_write_s": 0.85,
+       "errors": {}
+      }
+     }
+    ],
+    "nodes": [
+     1,
+     2,
+     3
+    ],
+    "final": {
+     "settled_after_last_step": true,
+     "placement": [
+      [
+       10,
+       11,
+       11
+      ],
+      [
+       11,
+       11,
+       10
+      ]
+     ],
+     "even": true,
+     "cluster_version": 1,
+     "builds": {
+      "1": {
+       "cluster_versions": {
+        "max": 1,
+        "min": 1
+       },
+       "peer_protocol": {
+        "max": 1,
+        "min": 1
+       },
+       "release": "0.1.0"
+      },
+      "2": {
+       "cluster_versions": {
+        "max": 1,
+        "min": 1
+       },
+       "peer_protocol": {
+        "max": 1,
+        "min": 1
+       },
+       "release": "0.1.0"
+      },
+      "3": {
+       "cluster_versions": {
+        "max": 1,
+        "min": 1
+       },
+       "peer_protocol": {
+        "max": 1,
+        "min": 1
+       },
+       "release": "0.1.0"
+      }
+     },
+     "ledger": {
+      "verified": 7625,
+      "unacknowledged_visible": 0
+     },
+     "pairs": 32
+    },
+    "overall": {
+     "attempts": 7625,
+     "refused": 0,
+     "bursts": [],
+     "longest_burst_s": 0.0,
+     "longest_without_ack_s": 0.75,
+     "slowest_write_s": 1.07,
+     "errors": {}
+    },
+    "writes": {
+     "204": 7625
+    },
+    "failures": []
+   },
+   "timeline": [
+    [
+     0.0,
+     31,
+     31
+    ],
+    [
+     0.5,
+     42,
+     42
+    ],
+    [
+     1.0,
+     37,
+     37
+    ],
+    [
+     1.5,
+     24,
+     24
+    ],
+    [
+     2.0,
+     37,
+     37
+    ],
+    [
+     2.5,
+     31,
+     31
+    ],
+    [
+     3.0,
+     39,
+     39
+    ],
+    [
+     3.5,
+     42,
+     42
+    ],
+    [
+     4.0,
+     30,
+     30
+    ],
+    [
+     4.5,
+     42,
+     42
+    ],
+    [
+     5.0,
+     45,
+     45
+    ],
+    [
+     5.5,
+     29,
+     29
+    ],
+    [
+     6.0,
+     36,
+     36
+    ],
+    [
+     6.5,
+     44,
+     44
+    ],
+    [
+     7.0,
+     27,
+     27
+    ],
+    [
+     7.5,
+     26,
+     26
+    ],
+    [
+     8.0,
+     47,
+     47
+    ],
+    [
+     8.5,
+     30,
+     30
+    ],
+    [
+     9.0,
+     28,
+     28
+    ],
+    [
+     9.5,
+     41,
+     41
+    ],
+    [
+     10.0,
+     38,
+     38
+    ],
+    [
+     10.5,
+     27,
+     27
+    ],
+    [
+     11.0,
+     20,
+     20
+    ],
+    [
+     11.5,
+     14,
+     14
+    ],
+    [
+     12.0,
+     20,
+     20
+    ],
+    [
+     12.5,
+     30,
+     30
+    ],
+    [
+     13.0,
+     22,
+     22
+    ],
+    [
+     13.5,
+     19,
+     19
+    ],
+    [
+     14.0,
+     21,
+     21
+    ],
+    [
+     14.5,
+     37,
+     37
+    ],
+    [
+     15.0,
+     29,
+     29
+    ],
+    [
+     15.5,
+     43,
+     43
+    ],
+    [
+     16.0,
+     48,
+     48
+    ],
+    [
+     16.5,
+     37,
+     37
+    ],
+    [
+     17.0,
+     45,
+     45
+    ],
+    [
+     17.5,
+     50,
+     50
+    ],
+    [
+     18.0,
+     27,
+     27
+    ],
+    [
+     18.5,
+     40,
+     40
+    ],
+    [
+     19.0,
+     32,
+     32
+    ],
+    [
+     19.5,
+     21,
+     21
+    ],
+    [
+     20.0,
+     32,
+     32
+    ],
+    [
+     20.5,
+     36,
+     36
+    ],
+    [
+     21.0,
+     25,
+     25
+    ],
+    [
+     21.5,
+     28,
+     28
+    ],
+    [
+     22.0,
+     37,
+     37
+    ],
+    [
+     22.5,
+     29,
+     29
+    ],
+    [
+     23.0,
+     6,
+     6
+    ],
+    [
+     24.0,
+     30,
+     30
+    ],
+    [
+     24.5,
+     23,
+     23
+    ],
+    [
+     25.0,
+     21,
+     21
+    ],
+    [
+     25.5,
+     25,
+     25
+    ],
+    [
+     26.0,
+     19,
+     19
+    ],
+    [
+     26.5,
+     14,
+     14
+    ],
+    [
+     27.0,
+     17,
+     17
+    ],
+    [
+     27.5,
+     16,
+     16
+    ],
+    [
+     28.0,
+     8,
+     8
+    ],
+    [
+     28.5,
+     16,
+     16
+    ],
+    [
+     29.0,
+     26,
+     26
+    ],
+    [
+     29.5,
+     21,
+     21
+    ],
+    [
+     30.0,
+     25,
+     25
+    ],
+    [
+     30.5,
+     31,
+     31
+    ],
+    [
+     31.0,
+     32,
+     32
+    ],
+    [
+     31.5,
+     22,
+     22
+    ],
+    [
+     32.0,
+     35,
+     35
+    ],
+    [
+     32.5,
+     35,
+     35
+    ],
+    [
+     33.0,
+     24,
+     24
+    ],
+    [
+     33.5,
+     15,
+     15
+    ],
+    [
+     34.0,
+     28,
+     28
+    ],
+    [
+     34.5,
+     36,
+     36
+    ],
+    [
+     35.0,
+     36,
+     36
+    ],
+    [
+     35.5,
+     36,
+     36
+    ],
+    [
+     36.0,
+     41,
+     41
+    ],
+    [
+     36.5,
+     35,
+     35
+    ],
+    [
+     37.0,
+     36,
+     36
+    ],
+    [
+     37.5,
+     31,
+     31
+    ],
+    [
+     38.0,
+     24,
+     24
+    ],
+    [
+     38.5,
+     17,
+     17
+    ],
+    [
+     39.0,
+     28,
+     28
+    ],
+    [
+     39.5,
+     28,
+     28
+    ],
+    [
+     40.0,
+     35,
+     35
+    ],
+    [
+     40.5,
+     33,
+     33
+    ],
+    [
+     41.0,
+     31,
+     31
+    ],
+    [
+     41.5,
+     25,
+     25
+    ],
+    [
+     42.0,
+     40,
+     40
+    ],
+    [
+     42.5,
+     40,
+     40
+    ],
+    [
+     43.0,
+     40,
+     40
+    ],
+    [
+     43.5,
+     38,
+     38
+    ],
+    [
+     44.0,
+     37,
+     37
+    ],
+    [
+     44.5,
+     34,
+     34
+    ],
+    [
+     45.0,
+     34,
+     34
+    ],
+    [
+     45.5,
+     31,
+     31
+    ],
+    [
+     46.0,
+     25,
+     25
+    ],
+    [
+     46.5,
+     23,
+     23
+    ],
+    [
+     47.0,
+     28,
+     28
+    ],
+    [
+     47.5,
+     30,
+     30
+    ],
+    [
+     48.0,
+     21,
+     21
+    ],
+    [
+     48.5,
+     10,
+     10
+    ],
+    [
+     49.0,
+     21,
+     21
+    ],
+    [
+     49.5,
+     30,
+     30
+    ],
+    [
+     50.0,
+     26,
+     26
+    ],
+    [
+     50.5,
+     33,
+     33
+    ],
+    [
+     51.0,
+     30,
+     30
+    ],
+    [
+     51.5,
+     30,
+     30
+    ],
+    [
+     52.0,
+     37,
+     37
+    ],
+    [
+     52.5,
+     38,
+     38
+    ],
+    [
+     53.0,
+     32,
+     32
+    ],
+    [
+     53.5,
+     36,
+     36
+    ],
+    [
+     54.0,
+     41,
+     41
+    ],
+    [
+     54.5,
+     40,
+     40
+    ],
+    [
+     55.0,
+     36,
+     36
+    ],
+    [
+     55.5,
+     34,
+     34
+    ],
+    [
+     56.0,
+     30,
+     30
+    ],
+    [
+     56.5,
+     41,
+     41
+    ],
+    [
+     57.0,
+     41,
+     41
+    ],
+    [
+     57.5,
+     31,
+     31
+    ],
+    [
+     58.0,
+     37,
+     37
+    ],
+    [
+     58.5,
+     39,
+     39
+    ],
+    [
+     59.0,
+     5,
+     5
+    ],
+    [
+     59.5,
+     41,
+     41
+    ],
+    [
+     60.0,
+     34,
+     34
+    ],
+    [
+     60.5,
+     16,
+     16
+    ],
+    [
+     61.0,
+     17,
+     17
+    ],
+    [
+     61.5,
+     19,
+     19
+    ],
+    [
+     62.0,
+     15,
+     15
+    ],
+    [
+     62.5,
+     19,
+     19
+    ],
+    [
+     63.0,
+     21,
+     21
+    ],
+    [
+     63.5,
+     21,
+     21
+    ],
+    [
+     64.0,
+     47,
+     47
+    ],
+    [
+     64.5,
+     29,
+     29
+    ],
+    [
+     65.0,
+     36,
+     36
+    ],
+    [
+     65.5,
+     49,
+     49
+    ],
+    [
+     66.0,
+     28,
+     28
+    ],
+    [
+     66.5,
+     37,
+     37
+    ],
+    [
+     67.0,
+     42,
+     42
+    ],
+    [
+     67.5,
+     33,
+     33
+    ],
+    [
+     68.0,
+     13,
+     13
+    ],
+    [
+     68.5,
+     32,
+     32
+    ],
+    [
+     69.0,
+     44,
+     44
+    ],
+    [
+     69.5,
+     48,
+     48
+    ],
+    [
+     70.0,
+     49,
+     49
+    ],
+    [
+     70.5,
+     43,
+     43
+    ],
+    [
+     71.0,
+     41,
+     41
+    ],
+    [
+     71.5,
+     51,
+     51
+    ],
+    [
+     72.0,
+     38,
+     38
+    ],
+    [
+     72.5,
+     33,
+     33
+    ],
+    [
+     73.0,
+     35,
+     35
+    ],
+    [
+     73.5,
+     42,
+     42
+    ],
+    [
+     74.0,
+     49,
+     49
+    ],
+    [
+     74.5,
+     43,
+     43
+    ],
+    [
+     75.0,
+     35,
+     35
+    ],
+    [
+     75.5,
+     38,
+     38
+    ],
+    [
+     76.0,
+     46,
+     46
+    ],
+    [
+     76.5,
+     48,
+     48
+    ],
+    [
+     77.0,
+     46,
+     46
+    ],
+    [
+     77.5,
+     45,
+     45
+    ],
+    [
+     78.0,
+     43,
+     43
+    ],
+    [
+     78.5,
+     33,
+     33
+    ],
+    [
+     79.0,
+     29,
+     29
+    ],
+    [
+     79.5,
+     51,
+     51
+    ],
+    [
+     80.0,
+     40,
+     40
+    ],
+    [
+     80.5,
+     28,
+     28
+    ],
+    [
+     81.0,
+     53,
+     53
+    ],
+    [
+     81.5,
+     40,
+     40
+    ],
+    [
+     82.0,
+     4,
+     4
+    ],
+    [
+     82.5,
+     34,
+     34
+    ],
+    [
+     83.0,
+     36,
+     36
+    ],
+    [
+     83.5,
+     49,
+     49
+    ],
+    [
+     84.0,
+     52,
+     52
+    ],
+    [
+     84.5,
+     36,
+     36
+    ],
+    [
+     85.0,
+     44,
+     44
+    ],
+    [
+     85.5,
+     40,
+     40
+    ],
+    [
+     86.0,
+     34,
+     34
+    ],
+    [
+     86.5,
+     49,
+     49
+    ],
+    [
+     87.0,
+     52,
+     52
+    ],
+    [
+     87.5,
+     34,
+     34
+    ],
+    [
+     88.0,
+     54,
+     54
+    ],
+    [
+     88.5,
+     47,
+     47
+    ],
+    [
+     89.0,
+     34,
+     34
+    ],
+    [
+     89.5,
+     49,
+     49
+    ],
+    [
+     90.0,
+     45,
+     45
+    ],
+    [
+     90.5,
+     38,
+     38
+    ],
+    [
+     91.0,
+     52,
+     52
+    ],
+    [
+     91.5,
+     42,
+     42
+    ],
+    [
+     92.0,
+     45,
+     45
+    ],
+    [
+     92.5,
+     40,
+     40
+    ],
+    [
+     93.0,
+     19,
+     19
+    ],
+    [
+     93.5,
+     12,
+     12
+    ],
+    [
+     94.0,
+     37,
+     37
+    ],
+    [
+     94.5,
+     31,
+     31
+    ],
+    [
+     95.0,
+     19,
+     19
+    ],
+    [
+     95.5,
+     18,
+     18
+    ],
+    [
+     96.0,
+     17,
+     17
+    ],
+    [
+     96.5,
+     28,
+     28
+    ],
+    [
+     97.0,
+     23,
+     23
+    ],
+    [
+     97.5,
+     29,
+     29
+    ],
+    [
+     98.0,
+     28,
+     28
+    ],
+    [
+     98.5,
+     21,
+     21
+    ],
+    [
+     99.0,
+     35,
+     35
+    ],
+    [
+     99.5,
+     44,
+     44
+    ],
+    [
+     100.0,
+     28,
+     28
+    ],
+    [
+     100.5,
+     30,
+     30
+    ],
+    [
+     101.0,
+     33,
+     33
+    ],
+    [
+     101.5,
+     21,
+     21
+    ],
+    [
+     102.0,
+     16,
+     16
+    ],
+    [
+     102.5,
+     35,
+     35
+    ],
+    [
+     103.0,
+     24,
+     24
+    ],
+    [
+     103.5,
+     3,
+     3
+    ],
+    [
+     104.0,
+     26,
+     26
+    ],
+    [
+     104.5,
+     37,
+     37
+    ],
+    [
+     105.0,
+     43,
+     43
+    ],
+    [
+     105.5,
+     48,
+     48
+    ],
+    [
+     106.0,
+     43,
+     43
+    ],
+    [
+     106.5,
+     39,
+     39
+    ],
+    [
+     107.0,
+     37,
+     37
+    ],
+    [
+     107.5,
+     32,
+     32
+    ],
+    [
+     108.0,
+     30,
+     30
+    ],
+    [
+     108.5,
+     19,
+     19
+    ],
+    [
+     109.0,
+     23,
+     23
+    ],
+    [
+     109.5,
+     37,
+     37
+    ],
+    [
+     110.0,
+     45,
+     45
+    ],
+    [
+     110.5,
+     35,
+     35
+    ],
+    [
+     111.0,
+     39,
+     39
+    ],
+    [
+     111.5,
+     39,
+     39
+    ],
+    [
+     112.0,
+     37,
+     37
+    ],
+    [
+     112.5,
+     41,
+     41
+    ],
+    [
+     113.0,
+     42,
+     42
+    ],
+    [
+     113.5,
+     40,
+     40
+    ],
+    [
+     114.0,
+     36,
+     36
+    ],
+    [
+     114.5,
+     40,
+     40
+    ],
+    [
+     115.0,
+     32,
+     32
+    ],
+    [
+     115.5,
+     32,
+     32
+    ],
+    [
+     116.0,
+     32,
+     32
+    ],
+    [
+     116.5,
+     25,
+     25
+    ]
+   ]
+  },
+  "fixed-upgrade-1s": {
+   "result": {
+    "from": {
+     "sha256": "3c578eb451c5e5b9edb040b05076a43caeca90db0e1d7d984b5123d297c33781",
+     "version": null
+    },
+    "to": {
+     "sha256": "97439eee22bf581f8d3dd405549d5fbeede2a5eee0f2ef195da7969e45047c0e",
+     "version": "hourwing 0.1.0 (peer protocol 1, cluster versions 1)"
+    },
+    "down_s": 1.0,
+    "drain_s": 1.0,
+    "balance": "final",
+    "max_burst_s": 1.0,
+    "steps": [
+     {
+      "index": 1,
+      "node": 2,
+      "leader_before": 1,
+      "term_before": 1,
+      "exit_status": 0,
+      "at_s": 11.03,
+      "exit_s": 0.85,
+      "launch_s": 1.86,
+      "ready_s": 2.78,
+      "settled_s": 7.05,
+      "placement_changes": [
+       [
+        2.78,
+        [
+         [
+          11,
+          0,
+          21
+         ],
+         [
+          21,
+          0,
+          11
+         ]
+        ]
+       ],
+       [
+        3.78,
+        [
+         [
+          11,
+          0,
+          21
+         ],
+         [
+          21,
+          11,
+          0
+         ]
+        ]
+       ],
+       [
+        4.06,
+        [
+         [
+          11,
+          0,
+          21
+         ],
+         [
+          10,
+          22,
+          0
+         ]
+        ]
+       ]
+      ],
+      "raft_after": {
+       "leader": 1,
+       "term": 1,
+       "cluster_version": 1
+      },
+      "builds": {
+       "1": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "2": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "3": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       }
+      },
+      "repair": {
+       "primaries_installed": 0,
+       "enrollments_fresh": 0,
+       "enrollments_kept": 22,
+       "replicas_retained": 11,
+       "replicas_reclaimed": 0,
+       "backfill_slices": 8,
+       "backfill_rows": 10,
+       "backfill_bytes": 9182,
+       "backfill_received_bytes": 9182,
+       "kept_prefix_seqs": 375,
+       "rejoin_tail_seqs": 10,
+       "backfill_covered_rows": 0,
+       "backfill_covered_sample_bytes": 0,
+       "backfill_prior_prefix_rows": 0,
+       "backfill_prior_prefix_sample_bytes": 0,
+       "backfill_rejoin_tail_rows": 10,
+       "backfill_rejoin_tail_sample_bytes": 280,
+       "backfill_fresh_rows": 0,
+       "backfill_fresh_sample_bytes": 0,
+       "backfill_other_rows": 0,
+       "backfill_other_sample_bytes": 0,
+       "prefix_events_evicted": 0
+      },
+      "audit": {
+       "populated_before": 22,
+       "reused_tablets": [
+        1,
+        2,
+        4,
+        5,
+        7,
+        8,
+        10,
+        11,
+        13,
+        14,
+        16,
+        17,
+        19,
+        20,
+        22,
+        23,
+        25,
+        26,
+        28,
+        29,
+        31,
+        32
+       ],
+       "non_sample_bytes": 8902,
+       "issues": []
+      },
+      "departure": {
+       "attempts": 88,
+       "refused": 30,
+       "bursts": [
+        [
+         0.27,
+         2.74,
+         30
+        ]
+       ],
+       "longest_burst_s": 2.48,
+       "longest_without_ack_s": 0.89,
+       "slowest_write_s": 2.22,
+       "errors": {
+        "primary RPC: primary lease unavailable": 4,
+        "primary RPC: read lease revoked on tablet 29 at epoch 1": 2,
+        "primary RPC: read lease revoked on tablet 17 at epoch 1": 1,
+        "RF=2 write placement unavailable": 7,
+        "primary RPC: RF=2 write placement unavailable": 7,
+        "primary RPC: read lease revoked on tablet 23 at epoch 1": 1,
+        "primary RPC: read lease revoked on tablet 20 at epoch 1": 1,
+        "primary RPC: read lease revoked on tablet 2 at epoch 1": 1,
+        "primary RPC: read lease revoked on tablet 5 at epoch 1": 3,
+        "primary RPC: read lease revoked on tablet 14 at epoch 1": 1,
+        "primary RPC: read lease revoked on tablet 32 at epoch 1": 1,
+        "primary RPC: secondary did not confirm a contiguous dual-disk prefix": 1
+       }
+      },
+      "return": {
+       "attempts": 153,
+       "refused": 25,
+       "bursts": [
+        [
+         2.74,
+         4.6,
+         25
+        ]
+       ],
+       "longest_burst_s": 1.86,
+       "longest_without_ack_s": 1.06,
+       "slowest_write_s": 0.77,
+       "errors": {
+        "RF=2 write placement unavailable": 5,
+        "primary RPC: RF=2 write placement unavailable": 16,
+        "primary RPC: secondary did not confirm a contiguous dual-disk prefix": 1,
+        "secondary did not confirm a contiguous dual-disk prefix": 1,
+        "read lease verification RPC: read primary placement changed": 1,
+        "read primary placement changed": 1
+       }
+      }
+     },
+     {
+      "index": 2,
+      "node": 3,
+      "leader_before": 1,
+      "term_before": 1,
+      "exit_status": 0,
+      "at_s": 24.11,
+      "exit_s": 0.69,
+      "launch_s": 1.7,
+      "ready_s": 1.83,
+      "settled_s": 5.91,
+      "placement_changes": [
+       [
+        1.83,
+        [
+         [
+          21,
+          11,
+          0
+         ],
+         [
+          11,
+          21,
+          0
+         ]
+        ]
+       ],
+       [
+        2.09,
+        [
+         [
+          21,
+          11,
+          0
+         ],
+         [
+          0,
+          11,
+          21
+         ]
+        ]
+       ]
+      ],
+      "raft_after": {
+       "leader": 1,
+       "term": 1,
+       "cluster_version": 1
+      },
+      "builds": {
+       "1": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "2": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "3": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       }
+      },
+      "repair": {
+       "primaries_installed": 0,
+       "enrollments_fresh": 0,
+       "enrollments_kept": 21,
+       "replicas_retained": 21,
+       "replicas_reclaimed": 0,
+       "backfill_slices": 20,
+       "backfill_rows": 65,
+       "backfill_bytes": 49681,
+       "backfill_received_bytes": 49681,
+       "kept_prefix_seqs": 700,
+       "rejoin_tail_seqs": 65,
+       "backfill_covered_rows": 0,
+       "backfill_covered_sample_bytes": 0,
+       "backfill_prior_prefix_rows": 0,
+       "backfill_prior_prefix_sample_bytes": 0,
+       "backfill_rejoin_tail_rows": 65,
+       "backfill_rejoin_tail_sample_bytes": 1816,
+       "backfill_fresh_rows": 0,
+       "backfill_fresh_sample_bytes": 0,
+       "backfill_other_rows": 0,
+       "backfill_other_sample_bytes": 0,
+       "prefix_events_evicted": 0
+      },
+      "audit": {
+       "populated_before": 21,
+       "reused_tablets": [
+        2,
+        3,
+        5,
+        6,
+        8,
+        9,
+        11,
+        12,
+        14,
+        15,
+        17,
+        18,
+        20,
+        21,
+        23,
+        24,
+        26,
+        27,
+        29,
+        30,
+        32
+       ],
+       "non_sample_bytes": 47865,
+       "issues": []
+      },
+      "departure": {
+       "attempts": 215,
+       "refused": 54,
+       "bursts": [
+        [
+         -0.06,
+         0.7,
+         54
+        ]
+       ],
+       "longest_burst_s": 0.76,
+       "longest_without_ack_s": 0.16,
+       "slowest_write_s": 0.18,
+       "errors": {
+        "primary RPC: primary lease unavailable": 3,
+        "primary RPC: read lease revoked on tablet 14 at epoch 3": 1,
+        "primary RPC: read lease revoked on tablet 6 at epoch 1": 1,
+        "primary RPC: read lease revoked on tablet 18 at epoch 1": 1,
+        "primary RPC: read lease revoked on tablet 5 at epoch 3": 2,
+        "primary RPC: read lease revoked on tablet 3 at epoch 1": 1,
+        "primary RPC: read lease revoked on tablet 23 at epoch 3": 1,
+        "primary RPC: read lease revoked on tablet 20 at epoch 3": 1,
+        "primary RPC: read lease revoked on tablet 26 at epoch 3": 1,
+        "primary RPC: read lease revoked on tablet 27 at epoch 1": 1,
+        "primary RPC: read lease revoked on tablet 30 at epoch 1": 1,
+        "primary RPC: read lease revoked on tablet 29 at epoch 3": 2,
+        "primary RPC: read lease revoked on tablet 9 at epoch 1": 1,
+        "primary RPC: read lease revoked on tablet 32 at epoch 3": 2,
+        "RF=2 write placement unavailable": 12,
+        "primary RPC: RF=2 write placement unavailable": 9,
+        "secondary did not confirm a contiguous dual-disk prefix": 7,
+        "primary RPC: secondary did not confirm a contiguous dual-disk prefix": 7
+       }
+      },
+      "return": {
+       "attempts": 240,
+       "refused": 43,
+       "bursts": [
+        [
+         2.07,
+         2.54,
+         43
+        ]
+       ],
+       "longest_burst_s": 0.47,
+       "longest_without_ack_s": 0.17,
+       "slowest_write_s": 0.38,
+       "errors": {
+        "primary RPC: RF=2 write placement unavailable": 14,
+        "RF=2 write placement unavailable": 6,
+        "primary RPC: read lease unavailable on tablet 20 epoch 5": 1,
+        "primary RPC: secondary did not confirm a contiguous dual-disk prefix": 13,
+        "secondary did not confirm a contiguous dual-disk prefix": 7,
+        "primary RPC: read lease unavailable on tablet 3 epoch 3": 1,
+        "read lease unavailable on tablet 12 epoch 3": 1
+       }
+      }
+     },
+     {
+      "index": 3,
+      "node": 1,
+      "leader_before": 1,
+      "term_before": 1,
+      "exit_status": 0,
+      "at_s": 36.04,
+      "exit_s": 0.57,
+      "launch_s": 1.58,
+      "ready_s": 1.71,
+      "settled_s": 12.97,
+      "placement_changes": [
+       [
+        1.72,
+        [
+         [
+          0,
+          22,
+          10
+         ],
+         [
+          0,
+          10,
+          22
+         ]
+        ]
+       ],
+       [
+        7.65,
+        [
+         [
+          0,
+          22,
+          10
+         ],
+         [
+          21,
+          0,
+          11
+         ]
+        ]
+       ]
+      ],
+      "raft_after": {
+       "leader": 2,
+       "term": 2,
+       "cluster_version": 1
+      },
+      "builds": {
+       "1": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "2": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "3": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       }
+      },
+      "repair": {
+       "primaries_installed": 0,
+       "enrollments_fresh": 0,
+       "enrollments_kept": 21,
+       "replicas_retained": 0,
+       "replicas_reclaimed": 0,
+       "backfill_slices": 21,
+       "backfill_rows": 296,
+       "backfill_bytes": 105532,
+       "backfill_received_bytes": 105532,
+       "kept_prefix_seqs": 1275,
+       "rejoin_tail_seqs": 296,
+       "backfill_covered_rows": 0,
+       "backfill_covered_sample_bytes": 0,
+       "backfill_prior_prefix_rows": 0,
+       "backfill_prior_prefix_sample_bytes": 0,
+       "backfill_rejoin_tail_rows": 296,
+       "backfill_rejoin_tail_sample_bytes": 8334,
+       "backfill_fresh_rows": 0,
+       "backfill_fresh_sample_bytes": 0,
+       "backfill_other_rows": 0,
+       "backfill_other_sample_bytes": 0,
+       "prefix_events_evicted": 0
+      },
+      "audit": {
+       "populated_before": 21,
+       "reused_tablets": [
+        1,
+        3,
+        4,
+        6,
+        7,
+        9,
+        10,
+        12,
+        13,
+        15,
+        16,
+        18,
+        19,
+        21,
+        22,
+        24,
+        25,
+        27,
+        28,
+        30,
+        31
+       ],
+       "non_sample_bytes": 97198,
+       "issues": []
+      },
+      "departure": {
+       "attempts": 150,
+       "refused": 24,
+       "bursts": [
+        [
+         -0.03,
+         0.24,
+         24
+        ]
+       ],
+       "longest_burst_s": 0.27,
+       "longest_without_ack_s": 0.23,
+       "slowest_write_s": 0.28,
+       "errors": {
+        "primary RPC: primary lease unavailable": 5,
+        "primary RPC: read lease revoked on tablet 30 at epoch 3": 1,
+        "primary RPC: read lease revoked on tablet 6 at epoch 3": 1,
+        "primary RPC: read lease revoked on tablet 19 at epoch 3": 1,
+        "primary RPC: read lease revoked on tablet 22 at epoch 3": 2,
+        "primary RPC: read lease revoked on tablet 12 at epoch 3": 1,
+        "primary RPC: read lease revoked on tablet 1 at epoch 3": 1,
+        "primary RPC: read lease revoked on tablet 31 at epoch 3": 1,
+        "primary RPC: read lease revoked on tablet 13 at epoch 3": 1,
+        "primary RPC: read lease revoked on tablet 25 at epoch 3": 1,
+        "primary RPC: read lease revoked on tablet 4 at epoch 3": 1,
+        "primary RPC: RF=2 write placement unavailable": 1,
+        "secondary did not confirm a contiguous dual-disk prefix": 2,
+        "RF=2 write placement unavailable": 4,
+        "primary RPC: primary lease missing": 1
+       }
+      },
+      "return": {
+       "attempts": 602,
+       "refused": 0,
+       "bursts": [],
+       "longest_burst_s": 0.0,
+       "longest_without_ack_s": 0.63,
+       "slowest_write_s": 0.78,
+       "errors": {}
+      }
+     }
+    ],
+    "nodes": [
+     1,
+     2,
+     3
+    ],
+    "final": {
+     "settled_after_last_step": true,
+     "placement": [
+      [
+       11,
+       11,
+       10
+      ],
+      [
+       10,
+       11,
+       11
+      ]
+     ],
+     "even": true,
+     "cluster_version": 1,
+     "builds": {
+      "1": {
+       "cluster_versions": {
+        "max": 1,
+        "min": 1
+       },
+       "peer_protocol": {
+        "max": 1,
+        "min": 1
+       },
+       "release": "0.1.0"
+      },
+      "2": {
+       "cluster_versions": {
+        "max": 1,
+        "min": 1
+       },
+       "peer_protocol": {
+        "max": 1,
+        "min": 1
+       },
+       "release": "0.1.0"
+      },
+      "3": {
+       "cluster_versions": {
+        "max": 1,
+        "min": 1
+       },
+       "peer_protocol": {
+        "max": 1,
+        "min": 1
+       },
+       "release": "0.1.0"
+      }
+     },
+     "ledger": {
+      "verified": 3241,
+      "unacknowledged_visible": 37
+     },
+     "pairs": 32
+    },
+    "overall": {
+     "attempts": 3417,
+     "refused": 176,
+     "bursts": [
+      [
+       11.29,
+       15.63,
+       55
+      ],
+      [
+       24.05,
+       24.81,
+       54
+      ],
+      [
+       26.18,
+       26.65,
+       43
+      ],
+      [
+       36.01,
+       36.28,
+       24
+      ]
+     ],
+     "longest_burst_s": 4.33,
+     "longest_without_ack_s": 1.74,
+     "slowest_write_s": 2.22,
+     "errors": {
+      "primary RPC: primary lease unavailable": 12,
+      "primary RPC: read lease revoked on tablet 29 at epoch 1": 2,
+      "primary RPC: read lease revoked on tablet 17 at epoch 1": 1,
+      "RF=2 write placement unavailable": 34,
+      "primary RPC: RF=2 write placement unavailable": 47,
+      "primary RPC: read lease revoked on tablet 23 at epoch 1": 1,
+      "primary RPC: read lease revoked on tablet 20 at epoch 1": 1,
+      "primary RPC: read lease revoked on tablet 2 at epoch 1": 1,
+      "primary RPC: read lease revoked on tablet 5 at epoch 1": 3,
+      "primary RPC: read lease revoked on tablet 14 at epoch 1": 1,
+      "primary RPC: read lease revoked on tablet 32 at epoch 1": 1,
+      "primary RPC: secondary did not confirm a contiguous dual-disk prefix": 22,
+      "secondary did not confirm a contiguous dual-disk prefix": 17,
+      "read lease verification RPC: read primary placement changed": 1,
+      "read primary placement changed": 1,
+      "primary RPC: read lease revoked on tablet 14 at epoch 3": 1,
+      "primary RPC: read lease revoked on tablet 6 at epoch 1": 1,
+      "primary RPC: read lease revoked on tablet 18 at epoch 1": 1,
+      "primary RPC: read lease revoked on tablet 5 at epoch 3": 2,
+      "primary RPC: read lease revoked on tablet 3 at epoch 1": 1,
+      "primary RPC: read lease revoked on tablet 23 at epoch 3": 1,
+      "primary RPC: read lease revoked on tablet 20 at epoch 3": 1,
+      "primary RPC: read lease revoked on tablet 26 at epoch 3": 1,
+      "primary RPC: read lease revoked on tablet 27 at epoch 1": 1,
+      "primary RPC: read lease revoked on tablet 30 at epoch 1": 1,
+      "primary RPC: read lease revoked on tablet 29 at epoch 3": 2,
+      "primary RPC: read lease revoked on tablet 9 at epoch 1": 1,
+      "primary RPC: read lease revoked on tablet 32 at epoch 3": 2,
+      "primary RPC: read lease unavailable on tablet 20 epoch 5": 1,
+      "primary RPC: read lease unavailable on tablet 3 epoch 3": 1,
+      "read lease unavailable on tablet 12 epoch 3": 1,
+      "primary RPC: read lease revoked on tablet 30 at epoch 3": 1,
+      "primary RPC: read lease revoked on tablet 6 at epoch 3": 1,
+      "primary RPC: read lease revoked on tablet 19 at epoch 3": 1,
+      "primary RPC: read lease revoked on tablet 22 at epoch 3": 2,
+      "primary RPC: read lease revoked on tablet 12 at epoch 3": 1,
+      "primary RPC: read lease revoked on tablet 1 at epoch 3": 1,
+      "primary RPC: read lease revoked on tablet 31 at epoch 3": 1,
+      "primary RPC: read lease revoked on tablet 13 at epoch 3": 1,
+      "primary RPC: read lease revoked on tablet 25 at epoch 3": 1,
+      "primary RPC: read lease revoked on tablet 4 at epoch 3": 1,
+      "primary RPC: primary lease missing": 1
+     }
+    },
+    "writes": {
+     "204": 3241,
+     "503": 176
+    },
+    "failures": [
+     "step 1 (node 2): departure refusals lasted 2.48 s",
+     "step 1 (node 2): return refusals lasted 1.86 s",
+     "refusals lasted 4.33 s in the whole run"
+    ]
+   },
+   "timeline": [
+    [
+     0.0,
+     24,
+     24
+    ],
+    [
+     0.5,
+     30,
+     30
+    ],
+    [
+     1.0,
+     24,
+     24
+    ],
+    [
+     1.5,
+     27,
+     27
+    ],
+    [
+     2.0,
+     33,
+     33
+    ],
+    [
+     2.5,
+     26,
+     26
+    ],
+    [
+     3.0,
+     28,
+     28
+    ],
+    [
+     3.5,
+     32,
+     32
+    ],
+    [
+     4.0,
+     27,
+     27
+    ],
+    [
+     4.5,
+     27,
+     27
+    ],
+    [
+     5.0,
+     24,
+     24
+    ],
+    [
+     5.5,
+     30,
+     30
+    ],
+    [
+     6.0,
+     23,
+     23
+    ],
+    [
+     6.5,
+     11,
+     11
+    ],
+    [
+     7.0,
+     13,
+     13
+    ],
+    [
+     7.5,
+     36,
+     36
+    ],
+    [
+     8.0,
+     28,
+     28
+    ],
+    [
+     8.5,
+     17,
+     17
+    ],
+    [
+     9.0,
+     20,
+     20
+    ],
+    [
+     9.5,
+     26,
+     26
+    ],
+    [
+     10.0,
+     23,
+     23
+    ],
+    [
+     10.5,
+     14,
+     14
+    ],
+    [
+     11.0,
+     12,
+     26
+    ],
+    [
+     11.5,
+     9,
+     24
+    ],
+    [
+     12.0,
+     0,
+     1
+    ],
+    [
+     13.5,
+     7,
+     12
+    ],
+    [
+     14.0,
+     15,
+     18
+    ],
+    [
+     14.5,
+     10,
+     13
+    ],
+    [
+     15.0,
+     14,
+     19
+    ],
+    [
+     15.5,
+     17,
+     26
+    ],
+    [
+     16.0,
+     16,
+     16
+    ],
+    [
+     16.5,
+     9,
+     9
+    ],
+    [
+     17.0,
+     22,
+     22
+    ],
+    [
+     17.5,
+     18,
+     18
+    ],
+    [
+     18.0,
+     28,
+     28
+    ],
+    [
+     18.5,
+     26,
+     26
+    ],
+    [
+     19.0,
+     30,
+     30
+    ],
+    [
+     19.5,
+     39,
+     39
+    ],
+    [
+     20.0,
+     33,
+     33
+    ],
+    [
+     20.5,
+     27,
+     27
+    ],
+    [
+     21.0,
+     30,
+     30
+    ],
+    [
+     21.5,
+     37,
+     37
+    ],
+    [
+     22.0,
+     32,
+     32
+    ],
+    [
+     22.5,
+     31,
+     31
+    ],
+    [
+     23.0,
+     36,
+     36
+    ],
+    [
+     23.5,
+     33,
+     33
+    ],
+    [
+     24.0,
+     13,
+     50
+    ],
+    [
+     24.5,
+     20,
+     37
+    ],
+    [
+     25.0,
+     34,
+     34
+    ],
+    [
+     25.5,
+     44,
+     44
+    ],
+    [
+     26.0,
+     22,
+     50
+    ],
+    [
+     26.5,
+     13,
+     28
+    ],
+    [
+     27.0,
+     28,
+     28
+    ],
+    [
+     27.5,
+     20,
+     20
+    ],
+    [
+     28.0,
+     20,
+     20
+    ],
+    [
+     28.5,
+     25,
+     25
+    ],
+    [
+     29.0,
+     28,
+     28
+    ],
+    [
+     29.5,
+     29,
+     29
+    ],
+    [
+     30.0,
+     28,
+     28
+    ],
+    [
+     30.5,
+     24,
+     24
+    ],
+    [
+     31.0,
+     36,
+     36
+    ],
+    [
+     31.5,
+     51,
+     51
+    ],
+    [
+     32.0,
+     30,
+     30
+    ],
+    [
+     32.5,
+     35,
+     35
+    ],
+    [
+     33.0,
+     52,
+     52
+    ],
+    [
+     33.5,
+     34,
+     34
+    ],
+    [
+     34.0,
+     36,
+     36
+    ],
+    [
+     34.5,
+     50,
+     50
+    ],
+    [
+     35.0,
+     38,
+     38
+    ],
+    [
+     35.5,
+     32,
+     32
+    ],
+    [
+     36.0,
+     16,
+     40
+    ],
+    [
+     36.5,
+     26,
+     26
+    ],
+    [
+     37.0,
+     17,
+     17
+    ],
+    [
+     37.5,
+     26,
+     26
+    ],
+    [
+     38.0,
+     37,
+     37
+    ],
+    [
+     38.5,
+     18,
+     18
+    ],
+    [
+     39.0,
+     25,
+     25
+    ],
+    [
+     39.5,
+     31,
+     31
+    ],
+    [
+     40.0,
+     34,
+     34
+    ],
+    [
+     40.5,
+     22,
+     22
+    ],
+    [
+     41.0,
+     41,
+     41
+    ],
+    [
+     41.5,
+     35,
+     35
+    ],
+    [
+     42.0,
+     30,
+     30
+    ],
+    [
+     42.5,
+     38,
+     38
+    ],
+    [
+     43.0,
+     41,
+     41
+    ],
+    [
+     43.5,
+     11,
+     11
+    ],
+    [
+     44.0,
+     17,
+     17
+    ],
+    [
+     44.5,
+     39,
+     39
+    ],
+    [
+     45.0,
+     24,
+     24
+    ],
+    [
+     45.5,
+     24,
+     24
+    ],
+    [
+     46.0,
+     23,
+     23
+    ],
+    [
+     46.5,
+     18,
+     18
+    ],
+    [
+     47.0,
+     23,
+     23
+    ],
+    [
+     47.5,
+     20,
+     20
+    ],
+    [
+     48.0,
+     14,
+     14
+    ],
+    [
+     48.5,
+     13,
+     13
+    ],
+    [
+     49.0,
+     28,
+     28
+    ],
+    [
+     49.5,
+     33,
+     33
+    ],
+    [
+     50.0,
+     36,
+     36
+    ],
+    [
+     50.5,
+     35,
+     35
+    ],
+    [
+     51.0,
+     32,
+     32
+    ],
+    [
+     51.5,
+     33,
+     33
+    ],
+    [
+     52.0,
+     35,
+     35
+    ],
+    [
+     52.5,
+     35,
+     35
+    ],
+    [
+     53.0,
+     20,
+     20
+    ],
+    [
+     53.5,
+     36,
+     36
+    ],
+    [
+     54.0,
+     46,
+     46
+    ],
+    [
+     54.5,
+     45,
+     45
+    ],
+    [
+     55.0,
+     43,
+     43
+    ],
+    [
+     55.5,
+     47,
+     47
+    ],
+    [
+     56.0,
+     45,
+     45
+    ],
+    [
+     56.5,
+     49,
+     49
+    ],
+    [
+     57.0,
+     36,
+     36
+    ],
+    [
+     57.5,
+     28,
+     28
+    ],
+    [
+     58.0,
+     47,
+     47
+    ],
+    [
+     58.5,
+     40,
+     40
+    ],
+    [
+     59.0,
+     13,
+     13
+    ]
+   ]
+  },
+  "fixed-upgrade-10s": {
+   "result": {
+    "from": {
+     "sha256": "3c578eb451c5e5b9edb040b05076a43caeca90db0e1d7d984b5123d297c33781",
+     "version": null
+    },
+    "to": {
+     "sha256": "97439eee22bf581f8d3dd405549d5fbeede2a5eee0f2ef195da7969e45047c0e",
+     "version": "hourwing 0.1.0 (peer protocol 1, cluster versions 1)"
+    },
+    "down_s": 10.0,
+    "drain_s": 1.0,
+    "balance": "final",
+    "max_burst_s": 1.0,
+    "steps": [
+     {
+      "index": 1,
+      "node": 2,
+      "leader_before": 1,
+      "term_before": 1,
+      "exit_status": 0,
+      "at_s": 11.03,
+      "exit_s": 0.35,
+      "launch_s": 10.36,
+      "ready_s": 10.54,
+      "settled_s": 16.62,
+      "placement_changes": [
+       [
+        10.55,
+        [
+         [
+          11,
+          0,
+          21
+         ],
+         [
+          21,
+          0,
+          11
+         ]
+        ]
+       ],
+       [
+        10.8,
+        [
+         [
+          11,
+          0,
+          21
+         ],
+         [
+          10,
+          22,
+          0
+         ]
+        ]
+       ]
+      ],
+      "raft_after": {
+       "leader": 1,
+       "term": 1,
+       "cluster_version": 1
+      },
+      "builds": {
+       "1": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "2": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "3": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       }
+      },
+      "repair": {
+       "primaries_installed": 0,
+       "enrollments_fresh": 0,
+       "enrollments_kept": 22,
+       "replicas_retained": 11,
+       "replicas_reclaimed": 0,
+       "backfill_slices": 22,
+       "backfill_rows": 622,
+       "backfill_bytes": 95775,
+       "backfill_received_bytes": 95775,
+       "kept_prefix_seqs": 554,
+       "rejoin_tail_seqs": 622,
+       "backfill_covered_rows": 0,
+       "backfill_covered_sample_bytes": 0,
+       "backfill_prior_prefix_rows": 0,
+       "backfill_prior_prefix_sample_bytes": 0,
+       "backfill_rejoin_tail_rows": 622,
+       "backfill_rejoin_tail_sample_bytes": 17371,
+       "backfill_fresh_rows": 0,
+       "backfill_fresh_sample_bytes": 0,
+       "backfill_other_rows": 0,
+       "backfill_other_sample_bytes": 0,
+       "prefix_events_evicted": 0
+      },
+      "audit": {
+       "populated_before": 22,
+       "reused_tablets": [
+        1,
+        2,
+        4,
+        5,
+        7,
+        8,
+        10,
+        11,
+        13,
+        14,
+        16,
+        17,
+        19,
+        20,
+        22,
+        23,
+        25,
+        26,
+        28,
+        29,
+        31,
+        32
+       ],
+       "non_sample_bytes": 78404,
+       "issues": []
+      },
+      "departure": {
+       "attempts": 990,
+       "refused": 21,
+       "bursts": [
+        [
+         0.06,
+         0.49,
+         21
+        ]
+       ],
+       "longest_burst_s": 0.43,
+       "longest_without_ack_s": 0.12,
+       "slowest_write_s": 0.15,
+       "errors": {
+        "primary RPC: primary lease unavailable": 4,
+        "local primary fence changed": 1,
+        "primary RPC: RF=2 write placement unavailable": 3,
+        "primary RPC: secondary did not confirm a contiguous dual-disk prefix": 4,
+        "secondary did not confirm a contiguous dual-disk prefix": 1,
+        "primary RPC: read lease revoked on tablet 26 at epoch 1": 4,
+        "primary RPC: read lease revoked on tablet 5 at epoch 1": 1,
+        "primary RPC: read lease revoked on tablet 29 at epoch 1": 1,
+        "primary RPC: read lease revoked on tablet 32 at epoch 1": 1,
+        "primary RPC: read lease revoked on tablet 11 at epoch 1": 1
+       }
+      },
+      "return": {
+       "attempts": 352,
+       "refused": 34,
+       "bursts": [
+        [
+         10.71,
+         11.33,
+         34
+        ]
+       ],
+       "longest_burst_s": 0.62,
+       "longest_without_ack_s": 0.29,
+       "slowest_write_s": 0.46,
+       "errors": {
+        "primary RPC: secondary did not confirm a contiguous dual-disk prefix": 7,
+        "primary RPC: RF=2 write placement unavailable": 17,
+        "RF=2 write placement unavailable": 5,
+        "secondary did not confirm a contiguous dual-disk prefix": 5
+       }
+      }
+     },
+     {
+      "index": 2,
+      "node": 3,
+      "leader_before": 1,
+      "term_before": 1,
+      "exit_status": 0,
+      "at_s": 33.68,
+      "exit_s": 0.17,
+      "launch_s": 10.17,
+      "ready_s": 10.39,
+      "settled_s": 16.94,
+      "placement_changes": [
+       [
+        10.41,
+        [
+         [
+          21,
+          11,
+          0
+         ],
+         [
+          11,
+          21,
+          0
+         ]
+        ]
+       ],
+       [
+        10.93,
+        [
+         [
+          21,
+          11,
+          0
+         ],
+         [
+          0,
+          11,
+          21
+         ]
+        ]
+       ]
+      ],
+      "raft_after": {
+       "leader": 1,
+       "term": 1,
+       "cluster_version": 1
+      },
+      "builds": {
+       "1": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "2": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "3": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       }
+      },
+      "repair": {
+       "primaries_installed": 0,
+       "enrollments_fresh": 0,
+       "enrollments_kept": 21,
+       "replicas_retained": 21,
+       "replicas_reclaimed": 0,
+       "backfill_slices": 21,
+       "backfill_rows": 490,
+       "backfill_bytes": 133919,
+       "backfill_received_bytes": 133919,
+       "kept_prefix_seqs": 1531,
+       "rejoin_tail_seqs": 490,
+       "backfill_covered_rows": 0,
+       "backfill_covered_sample_bytes": 0,
+       "backfill_prior_prefix_rows": 0,
+       "backfill_prior_prefix_sample_bytes": 0,
+       "backfill_rejoin_tail_rows": 490,
+       "backfill_rejoin_tail_sample_bytes": 13763,
+       "backfill_fresh_rows": 0,
+       "backfill_fresh_sample_bytes": 0,
+       "backfill_other_rows": 0,
+       "backfill_other_sample_bytes": 0,
+       "prefix_events_evicted": 0
+      },
+      "audit": {
+       "populated_before": 21,
+       "reused_tablets": [
+        2,
+        3,
+        5,
+        6,
+        8,
+        9,
+        11,
+        12,
+        14,
+        15,
+        17,
+        18,
+        20,
+        21,
+        23,
+        24,
+        26,
+        27,
+        29,
+        30,
+        32
+       ],
+       "non_sample_bytes": 120156,
+       "issues": []
+      },
+      "departure": {
+       "attempts": 837,
+       "refused": 21,
+       "bursts": [
+        [
+         -0.06,
+         0.51,
+         21
+        ]
+       ],
+       "longest_burst_s": 0.58,
+       "longest_without_ack_s": 0.1,
+       "slowest_write_s": 0.2,
+       "errors": {
+        "primary RPC: primary lease unavailable": 1,
+        "primary RPC: read lease revoked on tablet 18 at epoch 1": 1,
+        "primary RPC: RF=2 write placement unavailable": 8,
+        "RF=2 write placement unavailable": 3,
+        "secondary did not confirm a contiguous dual-disk prefix": 4,
+        "primary RPC: secondary did not confirm a contiguous dual-disk prefix": 3,
+        "primary RPC: primary lease missing": 1
+       }
+      },
+      "return": {
+       "attempts": 280,
+       "refused": 54,
+       "bursts": [
+        [
+         10.65,
+         11.72,
+         54
+        ]
+       ],
+       "longest_burst_s": 1.07,
+       "longest_without_ack_s": 0.33,
+       "slowest_write_s": 0.5,
+       "errors": {
+        "read primary placement changed": 1,
+        "RF=2 write placement unavailable": 6,
+        "primary RPC: RF=2 write placement unavailable": 29,
+        "primary RPC: secondary did not confirm a contiguous dual-disk prefix": 15,
+        "secondary did not confirm a contiguous dual-disk prefix": 3
+       }
+      }
+     },
+     {
+      "index": 3,
+      "node": 1,
+      "leader_before": 1,
+      "term_before": 1,
+      "exit_status": 0,
+      "at_s": 56.65,
+      "exit_s": 0.55,
+      "launch_s": 10.56,
+      "ready_s": 10.7,
+      "settled_s": 16.85,
+      "placement_changes": [
+       [
+        10.71,
+        [
+         [
+          0,
+          22,
+          10
+         ],
+         [
+          0,
+          10,
+          22
+         ]
+        ]
+       ],
+       [
+        11.22,
+        [
+         [
+          0,
+          22,
+          10
+         ],
+         [
+          21,
+          0,
+          11
+         ]
+        ]
+       ]
+      ],
+      "raft_after": {
+       "leader": 2,
+       "term": 2,
+       "cluster_version": 1
+      },
+      "builds": {
+       "1": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "2": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       },
+       "3": {
+        "cluster_versions": {
+         "max": 1,
+         "min": 1
+        },
+        "peer_protocol": {
+         "max": 1,
+         "min": 1
+        },
+        "release": "0.1.0"
+       }
+      },
+      "repair": {
+       "primaries_installed": 0,
+       "enrollments_fresh": 0,
+       "enrollments_kept": 21,
+       "replicas_retained": 0,
+       "replicas_reclaimed": 0,
+       "backfill_slices": 21,
+       "backfill_rows": 511,
+       "backfill_bytes": 191179,
+       "backfill_received_bytes": 191179,
+       "kept_prefix_seqs": 2512,
+       "rejoin_tail_seqs": 511,
+       "backfill_covered_rows": 0,
+       "backfill_covered_sample_bytes": 0,
+       "backfill_prior_prefix_rows": 0,
+       "backfill_prior_prefix_sample_bytes": 0,
+       "backfill_rejoin_tail_rows": 511,
+       "backfill_rejoin_tail_sample_bytes": 14597,
+       "backfill_fresh_rows": 0,
+       "backfill_fresh_sample_bytes": 0,
+       "backfill_other_rows": 0,
+       "backfill_other_sample_bytes": 0,
+       "prefix_events_evicted": 0
+      },
+      "audit": {
+       "populated_before": 21,
+       "reused_tablets": [
+        1,
+        3,
+        4,
+        6,
+        7,
+        9,
+        10,
+        12,
+        13,
+        15,
+        16,
+        18,
+        19,
+        21,
+        22,
+        24,
+        25,
+        27,
+        28,
+        30,
+        31
+       ],
+       "non_sample_bytes": 176582,
+       "issues": []
+      },
+      "departure": {
+       "attempts": 807,
+       "refused": 25,
+       "bursts": [
+        [
+         -0.14,
+         0.3,
+         25
+        ]
+       ],
+       "longest_burst_s": 0.44,
+       "longest_without_ack_s": 0.17,
+       "slowest_write_s": 0.23,
+       "errors": {
+        "primary RPC: primary lease unavailable": 4,
+        "primary RPC: read lease revoked on tablet 21 at epoch 3": 1,
+        "primary RPC: read lease revoked on tablet 25 at epoch 3": 2,
+        "primary RPC: read lease revoked on tablet 13 at epoch 3": 1,
+        "primary RPC: read lease revoked on tablet 6 at epoch 3": 1,
+        "primary RPC: read lease revoked on tablet 15 at epoch 3": 1,
+        "primary RPC: read lease revoked on tablet 16 at epoch 3": 1,
+        "primary RPC: read lease revoked on tablet 18 at epoch 3": 1,
+        "primary RPC: read lease revoked on tablet 27 at epoch 3": 1,
+        "primary RPC: read lease revoked on tablet 28 at epoch 3": 1,
+        "primary RPC: read lease revoked on tablet 9 at epoch 3": 1,
+        "primary RPC: read lease revoked on tablet 19 at epoch 3": 1,
+        "primary RPC: RF=2 write placement unavailable": 5,
+        "RF=2 write placement unavailable": 1,
+        "primary RPC: primary lease missing": 1,
+        "secondary did not confirm a contiguous dual-disk prefix": 1,
+        "primary RPC: secondary did not confirm a contiguous dual-disk prefix": 1
+       }
+      },
+      "return": {
+       "attempts": 234,
+       "refused": 0,
+       "bursts": [],
+       "longest_burst_s": 0.0,
+       "longest_without_ack_s": 0.42,
+       "slowest_write_s": 0.85,
+       "errors": {}
+      }
+     }
+    ],
+    "nodes": [
+     1,
+     2,
+     3
+    ],
+    "final": {
+     "settled_after_last_step": true,
+     "placement": [
+      [
+       11,
+       11,
+       10
+      ],
+      [
+       10,
+       11,
+       11
+      ]
+     ],
+     "even": true,
+     "cluster_version": 1,
+     "builds": {
+      "1": {
+       "cluster_versions": {
+        "max": 1,
+        "min": 1
+       },
+       "peer_protocol": {
+        "max": 1,
+        "min": 1
+       },
+       "release": "0.1.0"
+      },
+      "2": {
+       "cluster_versions": {
+        "max": 1,
+        "min": 1
+       },
+       "peer_protocol": {
+        "max": 1,
+        "min": 1
+       },
+       "release": "0.1.0"
+      },
+      "3": {
+       "cluster_versions": {
+        "max": 1,
+        "min": 1
+       },
+       "peer_protocol": {
+        "max": 1,
+        "min": 1
+       },
+       "release": "0.1.0"
+      }
+     },
+     "ledger": {
+      "verified": 5293,
+      "unacknowledged_visible": 36
+     },
+     "pairs": 32
+    },
+    "overall": {
+     "attempts": 5448,
+     "refused": 155,
+     "bursts": [
+      [
+       11.09,
+       11.51,
+       21
+      ],
+      [
+       21.74,
+       22.36,
+       34
+      ],
+      [
+       33.61,
+       34.19,
+       21
+      ],
+      [
+       44.32,
+       45.39,
+       54
+      ],
+      [
+       56.5,
+       56.94,
+       25
+      ]
+     ],
+     "longest_burst_s": 1.07,
+     "longest_without_ack_s": 0.42,
+     "slowest_write_s": 0.85,
+     "errors": {
+      "primary RPC: primary lease unavailable": 9,
+      "local primary fence changed": 1,
+      "primary RPC: RF=2 write placement unavailable": 62,
+      "primary RPC: secondary did not confirm a contiguous dual-disk prefix": 30,
+      "secondary did not confirm a contiguous dual-disk prefix": 14,
+      "primary RPC: read lease revoked on tablet 26 at epoch 1": 4,
+      "primary RPC: read lease revoked on tablet 5 at epoch 1": 1,
+      "primary RPC: read lease revoked on tablet 29 at epoch 1": 1,
+      "primary RPC: read lease revoked on tablet 32 at epoch 1": 1,
+      "primary RPC: read lease revoked on tablet 11 at epoch 1": 1,
+      "RF=2 write placement unavailable": 15,
+      "primary RPC: read lease revoked on tablet 18 at epoch 1": 1,
+      "primary RPC: primary lease missing": 2,
+      "read primary placement changed": 1,
+      "primary RPC: read lease revoked on tablet 21 at epoch 3": 1,
+      "primary RPC: read lease revoked on tablet 25 at epoch 3": 2,
+      "primary RPC: read lease revoked on tablet 13 at epoch 3": 1,
+      "primary RPC: read lease revoked on tablet 6 at epoch 3": 1,
+      "primary RPC: read lease revoked on tablet 15 at epoch 3": 1,
+      "primary RPC: read lease revoked on tablet 16 at epoch 3": 1,
+      "primary RPC: read lease revoked on tablet 18 at epoch 3": 1,
+      "primary RPC: read lease revoked on tablet 27 at epoch 3": 1,
+      "primary RPC: read lease revoked on tablet 28 at epoch 3": 1,
+      "primary RPC: read lease revoked on tablet 9 at epoch 3": 1,
+      "primary RPC: read lease revoked on tablet 19 at epoch 3": 1
+     }
+    },
+    "writes": {
+     "204": 5293,
+     "503": 155
+    },
+    "failures": [
+     "step 2 (node 3): return refusals lasted 1.07 s",
+     "refusals lasted 1.07 s in the whole run"
+    ]
+   },
+   "timeline": [
+    [
+     0.0,
+     33,
+     33
+    ],
+    [
+     0.5,
+     41,
+     41
+    ],
+    [
+     1.0,
+     46,
+     46
+    ],
+    [
+     1.5,
+     37,
+     37
+    ],
+    [
+     2.0,
+     35,
+     35
+    ],
+    [
+     2.5,
+     37,
+     37
+    ],
+    [
+     3.0,
+     43,
+     43
+    ],
+    [
+     3.5,
+     38,
+     38
+    ],
+    [
+     4.0,
+     35,
+     35
+    ],
+    [
+     4.5,
+     41,
+     41
+    ],
+    [
+     5.0,
+     31,
+     31
+    ],
+    [
+     5.5,
+     36,
+     36
+    ],
+    [
+     6.0,
+     31,
+     31
+    ],
+    [
+     6.5,
+     42,
+     42
+    ],
+    [
+     7.0,
+     38,
+     38
+    ],
+    [
+     7.5,
+     34,
+     34
+    ],
+    [
+     8.0,
+     41,
+     41
+    ],
+    [
+     8.5,
+     37,
+     37
+    ],
+    [
+     9.0,
+     32,
+     32
+    ],
+    [
+     9.5,
+     35,
+     35
+    ],
+    [
+     10.0,
+     39,
+     39
+    ],
+    [
+     10.5,
+     36,
+     36
+    ],
+    [
+     11.0,
+     16,
+     36
+    ],
+    [
+     11.5,
+     41,
+     42
+    ],
+    [
+     12.0,
+     46,
+     46
+    ],
+    [
+     12.5,
+     45,
+     45
+    ],
+    [
+     13.0,
+     44,
+     44
+    ],
+    [
+     13.5,
+     49,
+     49
+    ],
+    [
+     14.0,
+     44,
+     44
+    ],
+    [
+     14.5,
+     42,
+     42
+    ],
+    [
+     15.0,
+     52,
+     52
+    ],
+    [
+     15.5,
+     42,
+     42
+    ],
+    [
+     16.0,
+     45,
+     45
+    ],
+    [
+     16.5,
+     52,
+     52
+    ],
+    [
+     17.0,
+     45,
+     45
+    ],
+    [
+     17.5,
+     39,
+     39
+    ],
+    [
+     18.0,
+     47,
+     47
+    ],
+    [
+     18.5,
+     43,
+     43
+    ],
+    [
+     19.0,
+     37,
+     37
+    ],
+    [
+     19.5,
+     46,
+     46
+    ],
+    [
+     20.0,
+     42,
+     42
+    ],
+    [
+     20.5,
+     41,
+     41
+    ],
+    [
+     21.0,
+     44,
+     44
+    ],
+    [
+     21.5,
+     26,
+     38
+    ],
+    [
+     22.0,
+     17,
+     39
+    ],
+    [
+     22.5,
+     37,
+     37
+    ],
+    [
+     23.0,
+     41,
+     41
+    ],
+    [
+     23.5,
+     32,
+     32
+    ],
+    [
+     24.0,
+     33,
+     33
+    ],
+    [
+     24.5,
+     28,
+     28
+    ],
+    [
+     25.0,
+     23,
+     23
+    ],
+    [
+     25.5,
+     17,
+     17
+    ],
+    [
+     26.0,
+     11,
+     11
+    ],
+    [
+     26.5,
+     21,
+     21
+    ],
+    [
+     27.0,
+     11,
+     11
+    ],
+    [
+     27.5,
+     37,
+     37
+    ],
+    [
+     28.0,
+     13,
+     13
+    ],
+    [
+     28.5,
+     24,
+     24
+    ],
+    [
+     29.0,
+     31,
+     31
+    ],
+    [
+     29.5,
+     24,
+     24
+    ],
+    [
+     30.0,
+     21,
+     21
+    ],
+    [
+     30.5,
+     21,
+     21
+    ],
+    [
+     31.0,
+     25,
+     25
+    ],
+    [
+     31.5,
+     22,
+     22
+    ],
+    [
+     32.0,
+     27,
+     27
+    ],
+    [
+     32.5,
+     42,
+     42
+    ],
+    [
+     33.0,
+     45,
+     45
+    ],
+    [
+     33.5,
+     22,
+     33
+    ],
+    [
+     34.0,
+     23,
+     33
+    ],
+    [
+     34.5,
+     44,
+     44
+    ],
+    [
+     35.0,
+     27,
+     27
+    ],
+    [
+     35.5,
+     42,
+     42
+    ],
+    [
+     36.0,
+     44,
+     44
+    ],
+    [
+     36.5,
+     34,
+     34
+    ],
+    [
+     37.0,
+     42,
+     42
+    ],
+    [
+     37.5,
+     43,
+     43
+    ],
+    [
+     38.0,
+     35,
+     35
+    ],
+    [
+     38.5,
+     45,
+     45
+    ],
+    [
+     39.0,
+     38,
+     38
+    ],
+    [
+     39.5,
+     25,
+     25
+    ],
+    [
+     40.0,
+     46,
+     46
+    ],
+    [
+     40.5,
+     41,
+     41
+    ],
+    [
+     41.0,
+     26,
+     26
+    ],
+    [
+     41.5,
+     40,
+     40
+    ],
+    [
+     42.0,
+     41,
+     41
+    ],
+    [
+     42.5,
+     29,
+     29
+    ],
+    [
+     43.0,
+     32,
+     32
+    ],
+    [
+     43.5,
+     36,
+     36
+    ],
+    [
+     44.0,
+     22,
+     26
+    ],
+    [
+     44.5,
+     12,
+     33
+    ],
+    [
+     45.0,
+     20,
+     49
+    ],
+    [
+     45.5,
+     11,
+     11
+    ],
+    [
+     46.0,
+     17,
+     17
+    ],
+    [
+     46.5,
+     26,
+     26
+    ],
+    [
+     47.0,
+     12,
+     12
+    ],
+    [
+     47.5,
+     18,
+     18
+    ],
+    [
+     48.0,
+     14,
+     14
+    ],
+    [
+     48.5,
+     16,
+     16
+    ],
+    [
+     49.0,
+     11,
+     11
+    ],
+    [
+     49.5,
+     21,
+     21
+    ],
+    [
+     50.0,
+     15,
+     15
+    ],
+    [
+     50.5,
+     14,
+     14
+    ],
+    [
+     51.0,
+     27,
+     27
+    ],
+    [
+     51.5,
+     37,
+     37
+    ],
+    [
+     52.0,
+     20,
+     20
+    ],
+    [
+     52.5,
+     14,
+     14
+    ],
+    [
+     53.0,
+     33,
+     33
+    ],
+    [
+     53.5,
+     37,
+     37
+    ],
+    [
+     54.0,
+     24,
+     24
+    ],
+    [
+     54.5,
+     25,
+     25
+    ],
+    [
+     55.0,
+     30,
+     30
+    ],
+    [
+     55.5,
+     34,
+     34
+    ],
+    [
+     56.0,
+     21,
+     21
+    ],
+    [
+     56.5,
+     17,
+     42
+    ],
+    [
+     57.0,
+     29,
+     29
+    ],
+    [
+     57.5,
+     24,
+     24
+    ],
+    [
+     58.0,
+     37,
+     37
+    ],
+    [
+     58.5,
+     52,
+     52
+    ],
+    [
+     59.0,
+     28,
+     28
+    ],
+    [
+     59.5,
+     29,
+     29
+    ],
+    [
+     60.0,
+     50,
+     50
+    ],
+    [
+     60.5,
+     37,
+     37
+    ],
+    [
+     61.0,
+     21,
+     21
+    ],
+    [
+     61.5,
+     42,
+     42
+    ],
+    [
+     62.0,
+     41,
+     41
+    ],
+    [
+     62.5,
+     18,
+     18
+    ],
+    [
+     63.0,
+     39,
+     39
+    ],
+    [
+     63.5,
+     43,
+     43
+    ],
+    [
+     64.0,
+     28,
+     28
+    ],
+    [
+     64.5,
+     34,
+     34
+    ],
+    [
+     65.0,
+     44,
+     44
+    ],
+    [
+     65.5,
+     35,
+     35
+    ],
+    [
+     66.0,
+     26,
+     26
+    ],
+    [
+     66.5,
+     50,
+     50
+    ],
+    [
+     67.0,
+     34,
+     34
+    ],
+    [
+     67.5,
+     10,
+     10
+    ],
+    [
+     68.0,
+     2,
+     2
+    ],
+    [
+     68.5,
+     31,
+     31
+    ],
+    [
+     69.0,
+     24,
+     24
+    ],
+    [
+     69.5,
+     24,
+     24
+    ],
+    [
+     70.0,
+     24,
+     24
+    ],
+    [
+     70.5,
+     16,
+     16
+    ],
+    [
+     71.0,
+     16,
+     16
+    ],
+    [
+     71.5,
+     18,
+     18
+    ],
+    [
+     72.0,
+     15,
+     15
+    ],
+    [
+     72.5,
+     14,
+     14
+    ],
+    [
+     73.0,
+     22,
+     22
+    ],
+    [
+     73.5,
+     29,
+     29
+    ],
+    [
+     74.0,
+     19,
+     19
+    ],
+    [
+     74.5,
+     31,
+     31
+    ],
+    [
+     75.0,
+     44,
+     44
+    ],
+    [
+     75.5,
+     27,
+     27
+    ],
+    [
+     76.0,
+     22,
+     22
+    ],
+    [
+     76.5,
+     40,
+     40
+    ],
+    [
+     77.0,
+     34,
+     34
+    ],
+    [
+     77.5,
+     22,
+     22
+    ],
+    [
+     78.0,
+     17,
+     17
+    ],
+    [
+     78.5,
+     34,
+     34
+    ],
+    [
+     79.0,
+     30,
+     30
+    ],
+    [
+     79.5,
+     35,
+     35
+    ],
+    [
+     80.0,
+     36,
+     36
+    ],
+    [
+     80.5,
+     40,
+     40
+    ],
+    [
+     81.0,
+     36,
+     36
+    ],
+    [
+     81.5,
+     40,
+     40
+    ],
+    [
+     82.0,
+     36,
+     36
+    ],
+    [
+     82.5,
+     30,
+     30
+    ],
+    [
+     83.0,
+     30,
+     30
+    ],
+    [
+     83.5,
+     35,
+     35
+    ],
+    [
+     84.0,
+     17,
+     17
+    ]
+   ]
+  }
+ },
+ "failover_probe": {
+  "command": "failover-probe.py <fixed> <work> leader 20 stop --planned-gate",
+  "runs": {
+   "fixed-leader-20s-stop-a": {
+    "scenario": "leader",
+    "mode": "stop",
+    "down_s": 20.0,
+    "victim": 1,
+    "leader_before": 1,
+    "term_before": 1,
+    "leader_after": 2,
+    "term_after": 2,
+    "victim_exit_status": 0,
+    "t_signal": 10.01,
+    "t_exit": 10.92,
+    "t_launch": 30.92,
+    "t_victim_ready": 30.99,
+    "writes": {
+     "204": 5065
+    },
+    "first_fail_after_signal": [],
+    "last_fail_after_signal": [],
+    "all_failing_buckets_s": 0.0,
+    "partly_failing_buckets_s": 0.0,
+    "all_failing_window": [],
+    "max_write_latency_s": 1.46,
+    "refusal_span_s": 0,
+    "errors": {},
+    "victim_repair": {
+     "primaries_installed": 11,
+     "enrollments_fresh": 18,
+     "enrollments_kept": 3,
+     "replicas_retained": 0,
+     "replicas_reclaimed": 18,
+     "backfill_slices": 3,
+     "backfill_rows": 1007,
+     "backfill_bytes": 118638,
+     "backfill_received_bytes": 118638,
+     "kept_prefix_seqs": 505,
+     "rejoin_tail_seqs": 1007,
+     "backfill_covered_rows": 0,
+     "backfill_covered_sample_bytes": 0,
+     "backfill_prior_prefix_rows": 0,
+     "backfill_prior_prefix_sample_bytes": 0,
+     "backfill_rejoin_tail_rows": 1007,
+     "backfill_rejoin_tail_sample_bytes": 29203,
+     "backfill_fresh_rows": 0,
+     "backfill_fresh_sample_bytes": 0,
+     "backfill_other_rows": 0,
+     "backfill_other_sample_bytes": 0,
+     "prefix_events_evicted": 0
+    },
+    "ledger": {
+     "verified": 5065,
+     "unacknowledged_visible": 0,
+     "pairs": 32,
+     "primaries": [
+      11,
+      11,
+      10
+     ],
+     "secondaries": [
+      10,
+      11,
+      11
+     ]
+    }
+   },
+   "fixed-leader-20s-stop-b": {
+    "scenario": "leader",
+    "mode": "stop",
+    "down_s": 20.0,
+    "victim": 1,
+    "leader_before": 1,
+    "term_before": 1,
+    "leader_after": 2,
+    "term_after": 2,
+    "victim_exit_status": 0,
+    "t_signal": 10.01,
+    "t_exit": 10.92,
+    "t_launch": 30.93,
+    "t_victim_ready": 30.99,
+    "writes": {
+     "204": 4763
+    },
+    "first_fail_after_signal": [],
+    "last_fail_after_signal": [],
+    "all_failing_buckets_s": 0.0,
+    "partly_failing_buckets_s": 0.0,
+    "all_failing_window": [],
+    "max_write_latency_s": 1.85,
+    "refusal_span_s": 0,
+    "errors": {},
+    "victim_repair": {
+     "primaries_installed": 11,
+     "enrollments_fresh": 18,
+     "enrollments_kept": 3,
+     "replicas_retained": 0,
+     "replicas_reclaimed": 18,
+     "backfill_slices": 3,
+     "backfill_rows": 947,
+     "backfill_bytes": 115912,
+     "backfill_received_bytes": 115912,
+     "kept_prefix_seqs": 543,
+     "rejoin_tail_seqs": 947,
+     "backfill_covered_rows": 0,
+     "backfill_covered_sample_bytes": 0,
+     "backfill_prior_prefix_rows": 0,
+     "backfill_prior_prefix_sample_bytes": 0,
+     "backfill_rejoin_tail_rows": 947,
+     "backfill_rejoin_tail_sample_bytes": 27463,
+     "backfill_fresh_rows": 0,
+     "backfill_fresh_sample_bytes": 0,
+     "backfill_other_rows": 0,
+     "backfill_other_sample_bytes": 0,
+     "prefix_events_evicted": 0
+    },
+    "ledger": {
+     "verified": 4763,
+     "unacknowledged_visible": 0,
+     "pairs": 32,
+     "primaries": [
+      11,
+      11,
+      10
+     ],
+     "secondaries": [
+      10,
+      11,
+      11
+     ]
+    }
+   }
   }
  }
 }

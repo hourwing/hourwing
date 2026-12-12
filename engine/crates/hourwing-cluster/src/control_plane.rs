@@ -2869,10 +2869,17 @@ impl OpenRaftVoterHandle {
                         format!("{} {ago:.1} s ago", node.0)
                     })
                     .collect::<Vec<_>>();
-                eprintln!(
-                    "hourwing: leading the control plane in term {term}; epoch changes wait {:.1} s for leases of earlier terms; storage nodes last heard: {}",
-                    vol.silence_remaining_ns(now_mono) as f64 / 1e9,
-                    if heard.is_empty() { "none".to_owned() } else { heard.join(", ") }
+                let heard = if heard.is_empty() {
+                    "none".to_owned()
+                } else {
+                    heard.join(", ")
+                };
+                tracing::info!(
+                    term,
+                    epoch_change_wait_s =
+                        (vol.silence_remaining_ns(now_mono) as f64 / 1e8).round() / 10.0,
+                    storage_last_heard = %heard,
+                    "leading the control plane"
                 );
             }
         }
