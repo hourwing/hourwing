@@ -2845,7 +2845,11 @@ impl ClusterRuntime {
         write_tickets: &WriteTickets,
     ) -> Result<Vec<PrimaryDurableSub>, ClusterHttpError> {
         let empty = BTreeSet::new();
-        self.append_primary_by_sub(primary_nid, planned_subs, write_tickets, &empty, None)?
+        let inputs = planned_subs
+            .into_iter()
+            .map(PrimaryWriteInput::measure)
+            .collect();
+        self.append_primary_by_sub(primary_nid, inputs, write_tickets, &empty, None)?
             .into_iter()
             .collect()
     }
@@ -2853,7 +2857,7 @@ impl ClusterRuntime {
     fn append_primary_by_sub(
         &self,
         primary_nid: NodeId,
-        planned_subs: Vec<RoutedTabletWrite>,
+        planned_subs: Vec<PrimaryWriteInput>,
         write_tickets: &WriteTickets,
         caught_up_tablets: &BTreeSet<TabletId>,
         product_snapshot: Option<&RoutingTableSnapshot>,
@@ -2867,6 +2871,7 @@ impl ClusterRuntime {
         let mut node_write_subs = Vec::with_capacity(planned_subs.len());
         let mut starts_per_sub: Vec<Vec<i64>> = Vec::with_capacity(planned_subs.len());
         let mut sub_metas = Vec::with_capacity(planned_subs.len());
+        let mut prepared = Vec::with_capacity(planned_subs.len());
 
         let mut cardinality_group =
             self.product
@@ -2895,7 +2900,10 @@ impl ClusterRuntime {
                         (state, *snapshot, group, *now)
                     });
             let mut prepare = |pool: &mut PersistentTabletPool<RealFs, SystemMonoClock>,
-                               mut sub: RoutedTabletWrite| {
+                               input: PrimaryWriteInput| {
+                let check_frame_size = self.product.is_some() && input.needs_frame_check();
+                let expected_samples = input.sample_count;
+                let mut sub = input.sub;
                 let ticket = &write_tickets[&(primary_nid, sub.tablet_id)];
                 let fence = primary_node.check_primary_ticket(pool, ticket, self.clock.as_ref())?;
                 let committed = fence.committed_seq;
@@ -2913,13 +2921,10 @@ impl ClusterRuntime {
                 };
                 let mut new_defs = Vec::new();
                 let mut known_defs = Vec::new();
-                let expected_samples = sub.sample_count();
                 let mut flat_samples = Vec::with_capacity(expected_samples);
                 let mut flat_starts: Vec<i64> = Vec::new();
                 let mut changes = Vec::new();
 
-                let check_frame_size =
-                    self.product.is_some() && Self::primary_frame_may_exceed_limit(&sub);
                 let label_arena = std::mem::take(&mut sub.label_arena);
                 {
                     let (alloc, directory) = pool
@@ -2990,7 +2995,9 @@ impl ClusterRuntime {
                     )?;
                 }
                 if let Some((state, snapshot, group, now)) = &mut cardinality_guard {
-                    if !durable_retry {
+                    // With no changes reserve() has zero projected cost and returns
+                    // before touching the enforcer. Active-window extensions still count.
+                    if !changes.is_empty() && !durable_retry {
                         group
                             .reserve(state, snapshot, sub.scope_id, &changes, *now)
                             .map_err(|mut error| {
@@ -3021,18 +3028,15 @@ impl ClusterRuntime {
                 };
                 Ok((write, flat_starts, (sub, committed, known_defs, changes)))
             };
-            let prepared: Vec<_> = planned_subs
-                .into_iter()
-                .map(|sub| {
-                    if product_snapshot.is_some() {
-                        pool.with_series_reservations(sub.tablet_id, |pool| prepare(pool, sub))
-                    } else {
-                        prepare(&mut pool, sub)
-                    }
-                })
-                .collect();
+            for input in planned_subs {
+                prepared.push(if product_snapshot.is_some() {
+                    pool.with_series_reservations(input.sub.tablet_id, |pool| prepare(pool, input))
+                } else {
+                    prepare(&mut pool, input)
+                });
+            }
             drop(cardinality_guard);
-            for entry in prepared {
+            for entry in prepared.drain(..) {
                 let ready = entry.and_then(|(write, starts, meta)| {
                     primary_node.check_primary_ticket(
                         &pool,
@@ -3058,6 +3062,7 @@ impl ClusterRuntime {
                 &starts_per_sub,
             )
         };
+        drop(prepared);
 
         let (outcome, replicate_payloads, poisoned) = match prepared_write {
             PreparedWriteBatch::Immediate(outcome, payloads) => {
@@ -3099,7 +3104,10 @@ impl ClusterRuntime {
             let mut state = product.cardinality.lock();
             let accepted = sub_metas.iter_mut().filter_map(|meta| meta.as_mut().ok());
             for ((sub, _, _, changes), ack) in accepted.zip(&outcome.results) {
-                if ack.as_ref().is_ok_and(|ack| !ack.deduplicated_from_ledger)
+                // An empty settlement neither marks identities nor charges new series.
+                // Keep the zip aligned and always release group reservations below.
+                if !changes.is_empty()
+                    && ack.as_ref().is_ok_and(|ack| !ack.deduplicated_from_ledger)
                     && primary_node.fences.get(sub.tablet_id).is_some_and(|f| {
                         f.role == TabletRole::Primary
                             && f.installed_epoch == sub.epoch
@@ -4679,6 +4687,14 @@ fn leak_or_static_metric_kind(kind: &str) -> &'static str {
 
 type WriteTickets = BTreeMap<(NodeId, TabletId), ReadExecutionTicket>;
 
+/// Local sizing travels with the unmodified sub-batch through grouping and retries.
+/// Neither the counts nor the frame-check decision come from the peer.
+struct PrimaryWriteInput {
+    sub: RoutedTabletWrite,
+    sample_count: usize,
+    estimated_bytes: usize,
+}
+
 struct PrimaryDurableSub {
     scope_group: ScopeGroupId,
     tablet_id: TabletId,
@@ -4836,49 +4852,39 @@ struct DecodedWritePlan {
     tablet_batches: Vec<RoutedTabletWrite>,
 }
 
-/// Validates and packs series labels into `out` (`name 0xFF value 0xFF ...`) without per-label
-/// heap allocations:
-/// - Drops empty-valued labels first (before UTF-8 validation on retained labels);
-/// - Rejects empty label sets, `> 512` labels, duplicate retained label names, invalid UTF-8 on retained labels,
-///   `name.len() > 1024`, and `value.len() > 16384`;
-/// - Permits nameless series (`{foo="bar"}`) used in the Prometheus 3.16.0 PromQL compliance corpus.
-fn canonicalize_into_packed<'a>(
-    raw_labels: &[hourwing_remote::Label<'a>],
-    scratch_pairs: &mut Vec<(&'a [u8], &'a [u8])>,
+/// Empty values have already been dropped. Sort the decoder's reusable labels in place
+/// and pack them as `name 0xFF value 0xFF ...`. Nameless series are permitted.
+fn canonicalize_into_packed(
+    labels: &mut [hourwing_remote::Label<'_>],
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
-    scratch_pairs.clear();
-    for l in raw_labels {
-        if !l.value.is_empty() {
-            scratch_pairs.push((l.name, l.value));
-        }
-    }
-    if scratch_pairs.is_empty() {
+    if labels.is_empty() {
         return Err("series without labels".to_owned());
     }
-    if scratch_pairs.len() > MAX_LABELS {
+    if labels.len() > MAX_LABELS {
         return Err(format!(
             "series has {} labels, limit {MAX_LABELS}",
-            scratch_pairs.len()
+            labels.len()
         ));
     }
-    if !scratch_pairs.windows(2).all(|w| w[0].0 < w[1].0) {
-        scratch_pairs.sort_unstable_by(|a, b| a.0.cmp(b.0));
-        if let Some(w) = scratch_pairs.windows(2).find(|w| w[0].0 == w[1].0) {
+    if !labels.windows(2).all(|w| w[0].name < w[1].name) {
+        labels.sort_unstable_by(|a, b| a.name.cmp(b.name));
+        if let Some(w) = labels.windows(2).find(|w| w[0].name == w[1].name) {
             return Err(format!(
                 "duplicate label name {:?}",
-                String::from_utf8_lossy(w[0].0)
+                String::from_utf8_lossy(w[0].name)
             ));
         }
     }
 
     out.clear();
-    let total_bytes: usize = scratch_pairs
+    let total_bytes: usize = labels
         .iter()
-        .map(|(n, v)| n.len() + v.len() + 2)
+        .map(|l| l.name.len() + l.value.len() + 2)
         .sum();
     out.reserve(total_bytes);
-    for &(n_bytes, v_bytes) in scratch_pairs.iter() {
+    for l in labels {
+        let (n_bytes, v_bytes) = (l.name, l.value);
         if n_bytes.is_empty() || n_bytes.len() > MAX_NAME_LEN {
             return Err(format!(
                 "invalid label name {:?}",
@@ -4901,19 +4907,38 @@ fn canonicalize_into_packed<'a>(
     Ok(())
 }
 
-fn validate_write_payload_before_route_alloc<'a>(
+fn validate_write_payload_before_route_alloc(
     protocol: WriteProtocol,
-    raw: &'a [u8],
+    raw: &[u8],
 ) -> Result<(), ClusterHttpError> {
     if raw.is_empty() {
         return Ok(());
     }
-    let mut total_rows = 0usize;
-    let mut semantic_err: Option<String> = None;
+    let mut packed_buf = Vec::with_capacity(256);
+    let mut semantic_err = None;
+    let mut on_meta = |_rec: MetricMetadata<'_>| {};
+    visit_write_series(protocol, raw, Some(&mut on_meta), |s| {
+        if semantic_err.is_none() {
+            semantic_err = canonicalize_into_packed(&mut s.labels, &mut packed_buf).err();
+        }
+    })?;
+    if let Some(err_msg) = semantic_err {
+        return Err(ClusterHttpError::bad_data(err_msg));
+    }
+    Ok(())
+}
+
+/// Visit the decoder's scratch buffer while its labels and samples are still hot.
+/// Keep effects request-local until the entire wire message passes validation.
+fn visit_write_series<'a>(
+    protocol: WriteProtocol,
+    raw: &'a [u8],
+    metadata: Option<&mut dyn FnMut(MetricMetadata<'a>)>,
+    mut visit: impl FnMut(&mut SeriesBuf<'a>),
+) -> Result<WriteCounts, ClusterHttpError> {
+    let mut counts = WriteCounts::default();
     let mut scratch = SeriesBuf::default();
-    let mut scratch_pairs: Vec<(&'a [u8], &'a [u8])> = Vec::with_capacity(32);
-    let mut packed_buf: Vec<u8> = Vec::with_capacity(256);
-    let mut check = |s: &mut SeriesBuf<'a>, _prefix: Option<&'a [u8]>| -> Result<(), ProtoError> {
+    let mut check = |s: &mut SeriesBuf<'a>| -> Result<(), ProtoError> {
         if s.exemplars != 0 {
             return Err(ProtoError("exemplars are not supported"));
         }
@@ -4923,8 +4948,9 @@ fn validate_write_payload_before_route_alloc<'a>(
             return Err(ProtoError("custom native buckets require remote write 2.0"));
         }
         let series_rows = s.samples.len() + s.histograms.len();
-        total_rows += series_rows;
-        if total_rows > MAX_SAMPLES_PER_REQUEST {
+        counts.floats += s.samples.len();
+        counts.histograms += s.histograms.len();
+        if counts.floats + counts.histograms > MAX_SAMPLES_PER_REQUEST {
             return Err(ProtoError("too many samples in one request"));
         }
         if protocol == WriteProtocol::V2
@@ -4935,35 +4961,20 @@ fn validate_write_payload_before_route_alloc<'a>(
                 "start timestamp count does not match sample count",
             ));
         }
-        if semantic_err.is_none() {
-            if let Err(err) =
-                canonicalize_into_packed(&s.labels, &mut scratch_pairs, &mut packed_buf)
-            {
-                semantic_err = Some(err);
-            }
-        }
+        s.labels.retain(|l| !l.value.is_empty());
+        visit(s);
         Ok(())
     };
-    let mut on_meta = |_rec: MetricMetadata<'_>| {};
-    let wire_res = match protocol {
-        WriteProtocol::V1 => hourwing_remote::visit_series_and_metadata(
-            raw,
-            &mut scratch,
-            |s, prefix| check(s, Some(prefix)),
-            Some(&mut on_meta),
-        ),
-        WriteProtocol::V2 => hourwing_remote::v2::visit_series_and_metadata(
-            raw,
-            &mut scratch,
-            |s| check(s, None),
-            Some(&mut on_meta),
-        ),
-    };
-    wire_res.map_err(|e| ClusterHttpError::bad_data(e.to_string()))?;
-    if let Some(err_msg) = semantic_err {
-        return Err(ClusterHttpError::bad_data(err_msg));
+    match protocol {
+        WriteProtocol::V1 => {
+            hourwing_remote::visit_series_and_metadata(raw, &mut scratch, |s, _| check(s), metadata)
+        }
+        WriteProtocol::V2 => {
+            hourwing_remote::v2::visit_series_and_metadata(raw, &mut scratch, check, metadata)
+        }
     }
-    Ok(())
+    .map_err(|e| ClusterHttpError::bad_data(e.to_string()))?;
+    Ok(counts)
 }
 
 fn decode_and_route_write<'a>(
@@ -4975,111 +4986,6 @@ fn decode_and_route_write<'a>(
     snapshot: &RoutingTableSnapshot,
     metadata: Option<&mut dyn FnMut(MetricMetadata<'a>)>,
 ) -> Result<DecodedWritePlan, ClusterHttpError> {
-    // Store all decoded label slices and sample items in two flat arenas to avoid
-    // thousands of per-series Vec allocations per HTTP request.
-    let est_series = (raw.len() / 160).clamp(64, MAX_SAMPLES_PER_REQUEST);
-    let mut all_labels: Vec<hourwing_remote::Label<'a>> =
-        Vec::with_capacity(est_series.saturating_mul(16).min(131_072));
-    let mut all_samples: Vec<RoutedSampleItem> = Vec::with_capacity(est_series);
-    let mut raw_series_spans: Vec<(std::ops::Range<usize>, usize)> = Vec::with_capacity(est_series);
-    let mut floats = 0usize;
-    let mut histograms = 0usize;
-    let mut total_rows = 0usize;
-    let mut semantic_err: Option<String> = None;
-
-    let mut scratch = SeriesBuf::default();
-    let mut stage = |s: &mut SeriesBuf<'a>, _prefix: Option<&[u8]>| -> Result<(), ProtoError> {
-        if s.exemplars != 0 {
-            return Err(ProtoError("exemplars are not supported"));
-        }
-        if protocol == WriteProtocol::V1
-            && s.histograms.iter().any(|(_, h)| h.uses_custom_buckets())
-        {
-            return Err(ProtoError("custom native buckets require remote write 2.0"));
-        }
-        let series_rows = s.samples.len() + s.histograms.len();
-        total_rows += series_rows;
-        if total_rows > MAX_SAMPLES_PER_REQUEST {
-            return Err(ProtoError("too many samples in one request"));
-        }
-        if protocol == WriteProtocol::V2
-            && !s.start_timestamps.is_empty()
-            && s.start_timestamps.len() != series_rows
-        {
-            return Err(ProtoError(
-                "start timestamp count does not match sample count",
-            ));
-        }
-
-        floats += s.samples.len();
-        histograms += s.histograms.len();
-
-        let label_start = all_labels.len();
-        for l in &s.labels {
-            if !l.value.is_empty() {
-                all_labels.push(hourwing_remote::Label {
-                    name: l.name,
-                    value: l.value,
-                });
-            }
-        }
-        let label_end = all_labels.len();
-        if semantic_err.is_none() && label_start == label_end {
-            semantic_err = Some("series without labels".to_owned());
-        }
-
-        let sample_start = all_samples.len();
-        for (i, smp) in s.samples.iter().enumerate() {
-            let start_ts = if protocol == WriteProtocol::V2 {
-                s.start_timestamps.get(i).copied().unwrap_or(0)
-            } else {
-                0
-            };
-            all_samples.push(RoutedSampleItem {
-                timestamp_ms: smp.timestamp,
-                start_timestamp_ms: start_ts,
-                value: SampleValue::Float(smp.value),
-            });
-        }
-        let float_cnt = s.samples.len();
-        for (j, (ts, hist)) in s.histograms.drain(..).enumerate() {
-            let start_ts = if protocol == WriteProtocol::V2 {
-                s.start_timestamps.get(float_cnt + j).copied().unwrap_or(0)
-            } else {
-                0
-            };
-            all_samples.push(RoutedSampleItem {
-                timestamp_ms: ts,
-                start_timestamp_ms: start_ts,
-                value: SampleValue::Histogram(Arc::new(hist)),
-            });
-        }
-        let sample_count = all_samples.len() - sample_start;
-
-        raw_series_spans.push((label_start..label_end, sample_count));
-        Ok(())
-    };
-
-    let wire_res = match protocol {
-        WriteProtocol::V1 => hourwing_remote::visit_series_and_metadata(
-            raw,
-            &mut scratch,
-            |s, prefix| stage(s, Some(prefix)),
-            metadata,
-        ),
-        WriteProtocol::V2 => hourwing_remote::v2::visit_series_and_metadata(
-            raw,
-            &mut scratch,
-            |s| stage(s, None),
-            metadata,
-        ),
-    };
-    wire_res.map_err(|e| ClusterHttpError::bad_data(e.to_string()))?;
-    if let Some(err_msg) = semantic_err {
-        return Err(ClusterHttpError::bad_data(err_msg));
-    }
-
-    // Finish structural protobuf decoding first, then validate UTF-8 & canonicalize all series labels.
     struct TabletAcc {
         epoch: Epoch,
         primary_node: NodeId,
@@ -5090,18 +4996,23 @@ fn decode_and_route_write<'a>(
         series: Vec<RoutedSeriesBatch>,
     }
 
-    let placement = snapshot
-        .scope_placement(scope_id)
-        .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+    // Defer placement and per-series errors until the wire checks and the request-wide
+    // missing-label check have succeeded, as in the two-pass decoder.
+    let placement = snapshot.scope_placement(scope_id);
+    let mut route_error = placement
+        .as_ref()
+        .err()
+        .map(|e| ClusterHttpError::unavailable(e.to_string()));
     let shared_slots = match placement {
-        ScopePlacement::Shared { k } => k * SLOTS_PER_MACRO_SEGMENT,
-        ScopePlacement::Promoted(p) => p.old_shared_k * SLOTS_PER_MACRO_SEGMENT,
-        ScopePlacement::Dedicated { .. } => SLOTS_PER_GROUP,
+        Ok(ScopePlacement::Shared { k }) => k * SLOTS_PER_MACRO_SEGMENT,
+        Ok(ScopePlacement::Promoted(p)) => p.old_shared_k * SLOTS_PER_MACRO_SEGMENT,
+        _ => SLOTS_PER_GROUP,
     };
-    let series_hint = raw_series_spans.len().min(total_rows);
-    // Limit speculative allocation across all touched tablets, including both promotion groups.
+    // The series count is unknown while streaming. Cap the size hint before taking
+    // slot shares so the first few tablets don't consume the whole reserve on large writes.
     const MAX_RESERVE_PER_REQUEST: usize = 4096;
     const MAX_RESERVE_PER_TABLET: usize = 512;
+    let series_hint = (raw.len() / 160).clamp(1, MAX_RESERVE_PER_REQUEST);
     let mut reserve_budget = MAX_RESERVE_PER_REQUEST;
     let mut by_tablet: BTreeMap<(ScopeGroupId, TabletId), TabletAcc> = BTreeMap::new();
     let dedup_hasher = hashbrown::DefaultHashBuilder::default();
@@ -5199,33 +5110,38 @@ fn decode_and_route_write<'a>(
         Ok(())
     };
 
-    let mut scratch_pairs: Vec<(&[u8], &[u8])> = Vec::with_capacity(32);
-    let mut scratch_packed: Vec<u8> = Vec::with_capacity(512);
-    let mut sample_iter = all_samples.into_iter();
-    for (label_span, count) in raw_series_spans {
-        canonicalize_into_packed(
-            &all_labels[label_span],
-            &mut scratch_pairs,
-            &mut scratch_packed,
-        )
-        .map_err(ClusterHttpError::bad_data)?;
-        if count == 0 {
-            continue;
-        }
-        if count == 1 {
-            let Some(one) = sample_iter.next() else {
-                continue;
-            };
-            stage_part(one.timestamp_ms, &scratch_packed, RoutedSamples::One(one))?;
-            continue;
-        }
-        let mut vec = Vec::with_capacity(count);
-        vec.extend(sample_iter.by_ref().take(count));
-        let Some(first) = vec.first() else {
-            continue;
+    let mut scratch_packed = Vec::with_capacity(512);
+    let mut route_series = |s: &mut SeriesBuf<'a>| -> Result<(), ClusterHttpError> {
+        canonicalize_into_packed(&mut s.labels, &mut scratch_packed)
+            .map_err(ClusterHttpError::bad_data)?;
+        let count = s.samples.len() + s.histograms.len();
+        let starts = &s.start_timestamps;
+        let mut items = s
+            .samples
+            .iter()
+            .map(|smp| (smp.timestamp, SampleValue::Float(smp.value)))
+            .chain(
+                s.histograms
+                    .drain(..)
+                    .map(|(ts, h)| (ts, SampleValue::Histogram(Arc::new(h)))),
+            )
+            .enumerate()
+            .map(|(i, (timestamp_ms, value))| RoutedSampleItem {
+                timestamp_ms,
+                start_timestamp_ms: starts.get(i).copied().unwrap_or(0),
+                value,
+            });
+        let Some(first) = items.next() else {
+            return Ok(());
         };
         let first_ts = first.timestamp_ms;
-        if let ScopePlacement::Promoted(p) = placement {
+        if count == 1 {
+            return stage_part(first_ts, &scratch_packed, RoutedSamples::One(first));
+        }
+        let mut vec = Vec::with_capacity(count);
+        vec.push(first);
+        vec.extend(items);
+        if let Ok(ScopePlacement::Promoted(p)) = placement {
             let first_is_before = first_ts < p.switch_ts_ms;
             if vec[1..]
                 .iter()
@@ -5245,15 +5161,28 @@ fn decode_and_route_write<'a>(
                     &scratch_packed,
                     RoutedSamples::from_vec(before),
                 )?;
-                stage_part(
+                return stage_part(
                     p.switch_ts_ms,
                     &scratch_packed,
                     RoutedSamples::from_vec(after),
-                )?;
-                continue;
+                );
             }
         }
-        stage_part(first_ts, &scratch_packed, RoutedSamples::Many(vec))?;
+        stage_part(first_ts, &scratch_packed, RoutedSamples::Many(vec))
+    };
+
+    let mut missing_labels = false;
+    let counts = visit_write_series(protocol, raw, metadata, |s| {
+        missing_labels |= s.labels.is_empty();
+        if !missing_labels && route_error.is_none() {
+            route_error = route_series(s).err();
+        }
+    })?;
+    if missing_labels {
+        return Err(ClusterHttpError::bad_data("series without labels"));
+    }
+    if let Some(error) = route_error {
+        return Err(error);
     }
 
     // The sub-batch IDs only need to identify a retried request. Hashing the request
@@ -5267,6 +5196,8 @@ fn decode_and_route_write<'a>(
     };
     let request_sha256 = protocol_digest(domain, request_body);
 
+    // Packing is done. Reuse its allocation for all tablet digests in this request.
+    let mut digest_buf = scratch_packed;
     let mut tablet_batches = Vec::with_capacity(by_tablet.len());
     for ((scope_group, tablet_id), mut acc) in by_tablet {
         if acc.series.is_empty() {
@@ -5285,6 +5216,7 @@ fn decode_and_route_write<'a>(
             tablet_id,
             &acc.label_arena,
             &acc.series,
+            &mut digest_buf,
         );
         tablet_batches.push(RoutedTabletWrite {
             scope_group,
@@ -5301,8 +5233,8 @@ fn decode_and_route_write<'a>(
     }
 
     Ok(DecodedWritePlan {
-        floats,
-        histograms,
+        floats: counts.floats,
+        histograms: counts.histograms,
         tablet_batches,
     })
 }
@@ -5350,10 +5282,12 @@ fn compute_routed_sub_batch_digest(
     tablet_id: TabletId,
     label_arena: &[u8],
     series: &[RoutedSeriesBatch],
+    buf: &mut Vec<u8>,
 ) -> [u8; 32] {
     const FLUSH_AT: usize = 16 << 10;
     let mut hasher = SubBatchContentDigest::new();
-    let mut buf = Vec::with_capacity(FLUSH_AT + 1024);
+    buf.clear();
+    buf.reserve(FLUSH_AT + 1024);
     let mut flush = |buf: &mut Vec<u8>, force: bool| {
         if force || buf.len() >= FLUSH_AT {
             hasher.update(buf);
@@ -5387,9 +5321,9 @@ fn compute_routed_sub_batch_digest(
                 }
             }
         }
-        flush(&mut buf, false);
+        flush(buf, false);
     }
-    flush(&mut buf, true);
+    flush(buf, true);
     hasher.finalize()
 }
 
@@ -5442,6 +5376,7 @@ fn streamed_sub_batch_digest_matches_the_materialized_encoding() {
             digest.update(&buf);
             digest.finalize()
         };
+    let mut scratch = b"previous packed labels".to_vec();
     for count in [0usize, 1, 7, 400] {
         let mut arena = Vec::new();
         let mut series = Vec::with_capacity(count);
@@ -5474,7 +5409,8 @@ fn streamed_sub_batch_digest_matches_the_materialized_encoding() {
                 ScopeGroupId(1),
                 TabletId(3),
                 &arena,
-                &series
+                &series,
+                &mut scratch,
             ),
             reference(ScopeId(9), ScopeGroupId(1), TabletId(3), &arena, &series),
             "{count} series"
@@ -5483,10 +5419,7 @@ fn streamed_sub_batch_digest_matches_the_materialized_encoding() {
 }
 
 #[cfg(test)]
-#[test]
-fn routed_write_label_keys_preserve_series_and_sample_order() {
-    let scope = ScopeId::DEFAULT;
-    let dedicated = ScopeGroupId(1);
+fn write_test_snapshot() -> RoutingTableSnapshot {
     let topology = |group, tablet| {
         ScopeGroupTopology::new(
             group,
@@ -5503,7 +5436,14 @@ fn routed_write_label_keys_preserve_series_and_sample_order() {
                     Epoch(1),
                     TabletSeq::ZERO,
                 ),
-                secondary: None,
+                secondary: Some(ReplicaRouteState::healthy_secondary(
+                    NodeId(2),
+                    group,
+                    tablet,
+                    SlotRange::ALL,
+                    Epoch(1),
+                    TabletSeq::ZERO,
+                )),
                 retained_donors: Vec::new(),
             }],
         )
@@ -5511,11 +5451,114 @@ fn routed_write_label_keys_preserve_series_and_sample_order() {
     };
     let mut builder = RoutingTableBuilder::new(1);
     builder.add_scope_group(topology(ScopeGroupId::SHARED, TabletId(1)));
-    let snapshot = builder
+    builder
+        .register_scope(
+            RouteKey::parse("tenant").unwrap(),
+            ScopeId::FIRST_ALLOCATABLE,
+            ScopePlacement::shared_k4(),
+        )
+        .unwrap();
+    builder
         .build()
         .unwrap()
-        .promote_scope_to_dedicated(scope, topology(dedicated, TabletId(2)), 100)
+        .promote_scope_to_dedicated(
+            ScopeId::DEFAULT,
+            topology(ScopeGroupId(1), TabletId(2)),
+            100,
+        )
+        .unwrap()
+}
+
+#[cfg(test)]
+#[test]
+fn routed_write_defers_errors_until_the_whole_request_is_checked() {
+    let snapshot = write_test_snapshot();
+    let reject = |raw: &[u8], scope| {
+        decode_and_route_write(WriteProtocol::V1, raw, raw, scope, false, &snapshot, None)
+            .err()
+            .expect("invalid request must not produce a plan")
+    };
+    let mut raw = Vec::new();
+    encode_series(
+        &mut raw,
+        &[("id", "1")],
+        &[RemoteSample {
+            timestamp: 10,
+            value: 1.0,
+        }],
+    );
+    // Even a series with no samples must pass canonical label validation.
+    encode_series(&mut raw, &[("a", "1"), ("a", "2")], &[]);
+    assert!(reject(&raw, ScopeId::DEFAULT)
+        .message
+        .contains("duplicate label name"));
+    assert_eq!(reject(&raw, ScopeId(99)).status_code, 503);
+    encode_series(&mut raw, &[("empty", "")], &[]);
+    assert_eq!(
+        reject(&raw, ScopeId::DEFAULT).message,
+        "series without labels"
+    );
+    assert_eq!(reject(&raw, ScopeId(99)).message, "series without labels");
+    raw.push(0);
+    for error in [
+        reject(&raw, ScopeId::DEFAULT),
+        validate_write_payload_before_route_alloc(WriteProtocol::V1, &raw).unwrap_err(),
+    ] {
+        assert_eq!(error.status_code, 400);
+        assert_eq!(error.error_type, "bad_data");
+        assert!(error.is_client_rejection);
+        assert_eq!(error.message, "remote write decode error: field number 0");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn routed_write_preserves_tenant_and_rw2_starts_across_series() {
+    // Symbols ["", "__name__", "m"]. The same series appears in two records,
+    // first with two floats, then with one empty native histogram.
+    let mut raw = b"\x22\x00\x22\x08__name__\x22\x01m".to_vec();
+    raw.extend([
+        0x2a, 14, 0x0a, 2, 1, 2, 0x12, 4, 0x10, 41, 0x18, 31, 0x12, 2, 0x10, 42,
+    ]);
+    raw.extend([0x2a, 11, 0x0a, 2, 1, 2, 0x1a, 5, 0x78, 43, 0x88, 1, 32]);
+
+    let snapshot = write_test_snapshot();
+    let scope = ScopeId::FIRST_ALLOCATABLE;
+    let plan = decode_and_route_write(WriteProtocol::V2, &raw, &raw, scope, false, &snapshot, None)
         .unwrap();
+    assert_eq!((plan.floats, plan.histograms), (2, 1));
+    let [batch] = plan.tablet_batches.as_slice() else {
+        panic!("expected one tablet")
+    };
+    assert_eq!(batch.scope_id, scope);
+    assert_eq!(batch.primary_node, NodeId(1));
+    assert_eq!(batch.secondary_node, Some(NodeId(2)));
+    let [series] = batch.series.as_slice() else {
+        panic!("expected one merged series")
+    };
+    let labels = b"__name__\xffm\xff";
+    assert_eq!(batch.packed_labels(series), labels);
+    assert_eq!(
+        series.slot,
+        snapshot.route_write_target(scope, labels, 41).unwrap().slot
+    );
+    let samples = series.samples.as_slice();
+    assert_eq!(
+        samples
+            .iter()
+            .map(|s| (s.timestamp_ms, s.start_timestamp_ms))
+            .collect::<Vec<_>>(),
+        [(41, 31), (42, 0), (43, 32)]
+    );
+    assert!(matches!(&samples[2].value, SampleValue::Histogram(_)));
+}
+
+#[cfg(test)]
+#[test]
+fn routed_write_label_keys_preserve_series_and_sample_order() {
+    let scope = ScopeId::DEFAULT;
+    let dedicated = ScopeGroupId(1);
+    let snapshot = write_test_snapshot();
 
     // These labels share a dedicated slot and concatenate to identical bytes without separators.
     let labels_a = [("a", "é\0"), ("bc", "xÿ5420")];

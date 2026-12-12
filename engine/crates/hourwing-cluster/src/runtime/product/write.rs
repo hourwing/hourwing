@@ -112,7 +112,7 @@ impl Drop for WriteCredit {
 }
 
 struct QueuedWrite {
-    subs: Vec<RoutedTabletWrite>,
+    subs: Vec<PrimaryWriteInput>,
     tablets: Vec<TabletId>,
     reply: WriteResponder,
     queued_at: Instant,
@@ -120,8 +120,8 @@ struct QueuedWrite {
     credit: WriteCredit,
 }
 
-fn collect_sorted_tablets(subs: &[RoutedTabletWrite]) -> Vec<TabletId> {
-    let mut tablets: Vec<TabletId> = subs.iter().map(|s| s.tablet_id).collect();
+fn collect_sorted_tablets(subs: &[PrimaryWriteInput]) -> Vec<TabletId> {
+    let mut tablets: Vec<TabletId> = subs.iter().map(|s| s.sub.tablet_id).collect();
     tablets.sort_unstable();
     tablets.dedup();
     tablets
@@ -163,19 +163,39 @@ pub(super) fn reply_unavailable() -> ClusterHttpError {
     ClusterHttpError::unavailable("primary write result unavailable; retry the original request")
 }
 
-// Approximate retained request memory, including histogram vectors and packed labels.
-fn request_cost(subs: &[RoutedTabletWrite]) -> usize {
-    let mut bytes = subs.len().saturating_mul(512);
-    for sub in subs {
-        bytes = bytes.saturating_add(sub.label_arena.len());
+impl PrimaryWriteInput {
+    // Count samples during the existing queue pricing pass, before the pool and
+    // cardinality locks. The queue charge can be capped, the per-tablet cost cannot.
+    pub(in crate::runtime) fn measure(sub: RoutedTabletWrite) -> Self {
+        let mut estimated_bytes = 512usize
+            .saturating_add(sub.label_arena.len())
+            .saturating_add(sub.series.len().saturating_mul(64));
+        let mut sample_count = 0;
         for series in &sub.series {
-            bytes = bytes.saturating_add(64);
+            sample_count += series.samples.len();
             for sample in series.samples.iter() {
-                bytes = bytes.saturating_add(64usize.saturating_mul(sample_weight(&sample.value)));
+                estimated_bytes = estimated_bytes
+                    .saturating_add(64usize.saturating_mul(sample_weight(&sample.value)));
             }
         }
+        Self {
+            sub,
+            sample_count,
+            estimated_bytes,
+        }
     }
-    bytes.max(1)
+
+    pub(in crate::runtime) fn needs_frame_check(&self) -> bool {
+        self.estimated_bytes > GROUP_BYTES
+    }
+}
+
+fn request_cost(subs: &[PrimaryWriteInput]) -> usize {
+    subs.iter()
+        .fold(0usize, |total, input| {
+            total.saturating_add(input.estimated_bytes)
+        })
+        .max(1)
 }
 
 impl PrimaryWrites {
@@ -224,6 +244,7 @@ impl PrimaryWrites {
             .queue
             .get()
             .ok_or_else(|| ClusterHttpError::unavailable("primary write worker unavailable"))?;
+        let subs: Vec<_> = subs.into_iter().map(PrimaryWriteInput::measure).collect();
         let bytes = request_cost(&subs);
         // Preserve the existing single-request limits even when its estimated
         // retained memory exceeds the normal queue budget. It runs alone.
@@ -572,10 +593,6 @@ fn remember_frame(batches: &mut ReplicaBatches, secondary: NodeId, frame: Replic
 }
 
 impl ClusterRuntime {
-    pub(in crate::runtime) fn primary_frame_may_exceed_limit(sub: &RoutedTabletWrite) -> bool {
-        request_cost(std::slice::from_ref(sub)) > GROUP_BYTES
-    }
-
     pub(in crate::runtime) fn check_large_primary_frame(
         &self,
         sub: &RoutedTabletWrite,
@@ -641,7 +658,7 @@ impl ClusterRuntime {
 
     fn run_primary_group(
         &self,
-        requests: Vec<Vec<RoutedTabletWrite>>,
+        requests: Vec<Vec<PrimaryWriteInput>>,
     ) -> Result<(Vec<WriteReply>, Instant, bool), ClusterHttpError> {
         let (id, node) = self.product_node()?;
         let product = self.product()?;
@@ -653,10 +670,14 @@ impl ClusterRuntime {
         if requests.len() > 1 {
             writes.multi_job_groups.fetch_add(1, Ordering::Relaxed);
         }
-        let mut snapshot =
-            self.ensure_node_leases(id, node, requests.iter().flatten().map(|sub| sub.tablet_id))?;
+        let mut snapshot = self.ensure_node_leases(
+            id,
+            node,
+            requests.iter().flatten().map(|input| input.sub.tablet_id),
+        )?;
         let missing_route = |view: &RoutingTableSnapshot| {
-            requests.iter().flatten().any(|sub| {
+            requests.iter().flatten().any(|input| {
+                let sub = &input.sub;
                 !sub.scope_id.is_reserved() && view.resolve_route_key(sub.scope_id).is_none()
             })
         };
@@ -681,7 +702,8 @@ impl ClusterRuntime {
             let leases = node.leases.read();
             for subs in requests {
                 let mut planned = Vec::with_capacity(subs.len());
-                let result: Result<(), ClusterHttpError> = subs.iter().try_for_each(|sub| {
+                let result: Result<(), ClusterHttpError> = subs.iter().try_for_each(|input| {
+                    let sub = &input.sub;
                     let secondary = sub
                         .secondary_node
                         .filter(|_| sub.primary_node == id)
@@ -777,11 +799,19 @@ impl ClusterRuntime {
         let mut flattened = Vec::new();
         for input in inputs {
             sizes.push(input.and_then(|subs| {
-                if let Some(error) = subs.iter().find_map(|sub| failed.get(&sub.tablet_id)) {
+                if let Some(error) = subs
+                    .iter()
+                    .find_map(|input| failed.get(&input.sub.tablet_id))
+                {
                     return Err(error.clone());
                 }
                 let size = subs.len();
-                flattened.extend(subs);
+                // A single-request group can pass the measured buffer straight through.
+                if flattened.is_empty() {
+                    flattened = subs;
+                } else {
+                    flattened.extend(subs);
+                }
                 Ok(size)
             }));
         }
@@ -1175,6 +1205,10 @@ mod tests {
     }
 
     fn sub(id: u8, digest: u8) -> RoutedTabletWrite {
+        named_sub(id, digest, "grouped")
+    }
+
+    fn named_sub(id: u8, digest: u8, name: &str) -> RoutedTabletWrite {
         let mut batch = RoutedTabletWrite {
             scope_group: ScopeGroupId::SHARED,
             tablet_id: TabletId(1),
@@ -1189,7 +1223,7 @@ mod tests {
         };
         batch.push_canonical_series(
             SlotId(0),
-            &[CanonicalLabel::new("__name__", "grouped").unwrap()],
+            &[CanonicalLabel::new("__name__", name).unwrap()],
             vec![RoutedSampleItem {
                 timestamp_ms: i64::from(id),
                 start_timestamp_ms: i64::from(id) - 1,
@@ -1197,6 +1231,14 @@ mod tests {
             }],
         );
         batch
+    }
+
+    fn single_tablet_requests(
+        subs: impl IntoIterator<Item = RoutedTabletWrite>,
+    ) -> Vec<Vec<PrimaryWriteInput>> {
+        subs.into_iter()
+            .map(|sub| vec![PrimaryWriteInput::measure(sub)])
+            .collect()
     }
 
     fn watermarks(runtime: &ClusterRuntime) -> (TabletSeq, TabletSeq) {
@@ -1323,6 +1365,104 @@ mod tests {
     }
 
     #[test]
+    fn primary_sizing_matches_previous_queue_and_frame_costs() {
+        use hourwing_remote::histogram::{Histogram, HistogramCounts, ResetHint, Span};
+
+        // The former queue calculation was also applied to each singleton sub-batch.
+        fn previous_cost(subs: &[RoutedTabletWrite]) -> usize {
+            let mut bytes = subs.len().saturating_mul(512);
+            for sub in subs {
+                bytes = bytes.saturating_add(sub.label_arena.len());
+                for series in &sub.series {
+                    bytes = bytes.saturating_add(64);
+                    for sample in series.samples.iter() {
+                        bytes = bytes
+                            .saturating_add(64usize.saturating_mul(sample_weight(&sample.value)));
+                    }
+                }
+            }
+            bytes.max(1)
+        }
+
+        let mut mixed = sub(2, 2);
+        let histogram = Histogram {
+            schema: 0,
+            zero_threshold: 0.0,
+            sum: 3.0,
+            reset_hint: ResetHint::Unknown,
+            positive_spans: vec![Span {
+                offset: 0,
+                length: 2,
+            }],
+            negative_spans: vec![],
+            custom_values: vec![],
+            counts: HistogramCounts::Integer {
+                count: 2,
+                zero_count: 0,
+                positive_deltas: vec![1, 0],
+                negative_deltas: vec![],
+            },
+        };
+        mixed.series[0]
+            .samples
+            .extend_from(RoutedSamples::One(RoutedSampleItem {
+                timestamp_ms: 3,
+                start_timestamp_ms: 1,
+                value: SampleValue::Histogram(Arc::new(histogram)),
+            }));
+        mixed.push_canonical_series(
+            SlotId(0),
+            &[CanonicalLabel::new("__name__", "empty").unwrap()],
+            vec![],
+        );
+        let subs = vec![sub(1, 1), mixed, sub(1, 1)];
+        let total = previous_cost(&subs);
+        let inputs: Vec<_> = subs.into_iter().map(PrimaryWriteInput::measure).collect();
+        assert_eq!(request_cost(&[]), previous_cost(&[]));
+        assert_eq!(request_cost(&inputs), total);
+        for input in &inputs {
+            assert_eq!(input.sample_count, input.sub.sample_count());
+            assert_eq!(
+                input.estimated_bytes,
+                previous_cost(std::slice::from_ref(&input.sub))
+            );
+        }
+    }
+
+    #[test]
+    fn primary_frame_threshold_is_per_sub_and_independent_of_queue_credit() {
+        let mut batch = sub(1, 1);
+        // One series, one float. Padding the arena exercises exact byte boundaries.
+        batch.label_arena.resize(GROUP_BYTES - 512 - 64 - 64 + 1, 0);
+        batch.label_arena.pop();
+        let exact = PrimaryWriteInput::measure(batch);
+        assert_eq!(exact.estimated_bytes, GROUP_BYTES);
+        assert!(!exact.needs_frame_check());
+        let inputs = [exact, PrimaryWriteInput::measure(sub(2, 2))];
+        assert!(request_cost(&inputs) > GROUP_BYTES);
+        assert!(inputs.iter().all(|input| !input.needs_frame_check()));
+
+        let [exact, _] = inputs;
+        let mut over = exact.sub;
+        over.label_arena.push(0);
+        let queue = Arc::new(WriteQueue::new(128));
+        let writes = PrimaryWrites::default();
+        assert!(writes.queue.set(Arc::clone(&queue)).is_ok());
+        let (reply, _answer) = tokio::sync::oneshot::channel();
+        writes
+            .enqueue(
+                vec![over, sub(3, 3)],
+                WriteResponder::Peer(reply),
+                Instant::now() + QUEUE_WAIT,
+            )
+            .unwrap();
+        let queued = queue.state.lock().pending.pop_front().unwrap();
+        assert_eq!(queued.credit.amount, 128);
+        assert!(queued.subs[0].needs_frame_check());
+        assert!(!queued.subs[1].needs_frame_check());
+    }
+
+    #[test]
     fn oversized_primary_batch_occupies_the_small_queue_alone() {
         let queue = Arc::new(WriteQueue::new(128));
         let writes = PrimaryWrites::default();
@@ -1360,7 +1500,8 @@ mod tests {
                 .unwrap();
             answers.push(answer);
         }
-        let pending = QUEUE_DEPTH * request_cost(&[sub(1, 1)]);
+        let cost = request_cost(&[PrimaryWriteInput::measure(sub(1, 1))]);
+        let pending = QUEUE_DEPTH * cost;
         let (reply, _answer) = tokio::sync::oneshot::channel();
         let err = writes
             .enqueue(vec![sub(1, 1)], WriteResponder::Peer(reply), deadline)
@@ -1371,7 +1512,7 @@ mod tests {
         drop(queue.state.lock().pending.pop_front().unwrap());
         let credit = WriteCredit {
             bytes: writes.bytes.clone(),
-            amount: QUEUE_BYTES - (pending - request_cost(&[sub(1, 1)])),
+            amount: QUEUE_BYTES - (pending - cost),
         };
         writes.bytes.fetch_add(credit.amount, Ordering::Relaxed);
         let (reply, _answer) = tokio::sync::oneshot::channel();
@@ -1601,26 +1742,15 @@ mod tests {
         let outcomes = tokio::task::spawn_blocking({
             let primary = primary.clone();
             move || {
-                let mut cold = sub(9, 9);
-                cold.label_arena.clear();
-                cold.series.clear();
-                cold.push_canonical_series(
-                    SlotId(0),
-                    &[CanonicalLabel::new("__name__", "other").unwrap()],
-                    vec![RoutedSampleItem {
-                        timestamp_ms: 9,
-                        start_timestamp_ms: 8,
-                        value: SampleValue::Float(9.0),
-                    }],
-                );
+                let cold = named_sub(9, 9, "other");
                 primary
-                    .run_primary_group(vec![
-                        vec![sub(1, 1)],
-                        vec![sub(2, 2)],
-                        vec![sub(1, 1)],
-                        vec![sub(1, 9)],
-                        vec![cold],
-                    ])
+                    .run_primary_group(single_tablet_requests([
+                        sub(1, 1),
+                        sub(2, 2),
+                        sub(1, 1),
+                        sub(1, 9),
+                        cold,
+                    ]))
                     .unwrap()
                     .0
             }
@@ -1689,13 +1819,13 @@ mod tests {
                     ..sub(8, 8)
                 };
                 primary
-                    .run_primary_group(vec![
-                        vec![sub(3, 3)],
-                        vec![sub(1, 9)],
-                        vec![sub(4, 4)],
-                        vec![sub(4, 4)],
-                        vec![stale],
-                    ])
+                    .run_primary_group(single_tablet_requests([
+                        sub(3, 3),
+                        sub(1, 9),
+                        sub(4, 4),
+                        sub(4, 4),
+                        stale,
+                    ]))
                     .unwrap()
                     .0
             }
@@ -1716,7 +1846,7 @@ mod tests {
             let primary = primary.clone();
             move || {
                 primary
-                    .run_primary_group(vec![vec![sub(5, 5)], vec![sub(6, 6)], vec![sub(7, 7)]])
+                    .run_primary_group(single_tablet_requests([sub(5, 5), sub(6, 6), sub(7, 7)]))
                     .unwrap()
                     .0
             }
@@ -2045,6 +2175,50 @@ mod tests {
         .unwrap();
         assert_eq!(verify_batch_calls.load(Ordering::Relaxed), 1);
 
+        // The one new-series token was consumed by the cold write. The duplicate
+        // and old sample have empty changes, the rejected sub has no WAL result,
+        // and the last receipt must still activate the existing identity.
+        let product = primary.product().unwrap();
+        assert_eq!(product.cardinality.lock().active_series_total(), 0);
+        let outcomes = tokio::task::spawn_blocking({
+            let primary = primary.clone();
+            move || {
+                let mut returning = sub(6, 6);
+                returning.series[0].samples = RoutedSamples::One(RoutedSampleItem {
+                    timestamp_ms: SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis() as i64,
+                    start_timestamp_ms: 0,
+                    value: SampleValue::Float(6.0),
+                });
+                primary
+                    .run_primary_group(single_tablet_requests([
+                        sub(3, 3),
+                        sub(4, 4),
+                        named_sub(5, 5, "other"),
+                        returning,
+                    ]))
+                    .unwrap()
+                    .0
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            outcomes.iter().map(Result::is_ok).collect::<Vec<_>>(),
+            [true, true, false, true]
+        );
+        let rejected = outcomes[2].as_ref().err().unwrap();
+        assert_eq!(rejected.status_code, 429);
+        assert_eq!(
+            (rejected.rejected.floats, rejected.rejected.histograms),
+            (1, 0)
+        );
+        assert_eq!(product.cardinality.lock().active_series_total(), 1);
+        assert_eq!(watermarks(&primary), (TabletSeq(5), TabletSeq(5)));
+        assert_eq!(watermarks(&secondary), (TabletSeq(5), TabletSeq(5)));
+
         server_b.abort();
     }
 
@@ -2089,6 +2263,7 @@ mod tests {
             move || {
                 let items = vec![sub(1, 1)];
                 let tickets = primary.pin_write_tickets(NodeId(1), &items).unwrap();
+                let items = items.into_iter().map(PrimaryWriteInput::measure).collect();
                 let res = primary
                     .append_primary_by_sub(NodeId(1), items, &tickets, &BTreeSet::new(), None)
                     .unwrap();
