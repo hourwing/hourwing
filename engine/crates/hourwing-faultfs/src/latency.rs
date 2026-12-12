@@ -11,6 +11,10 @@ pub const BOUNDS_US: [u64; 17] = [
 pub const SLOW_SYNC: Duration = Duration::from_millis(100);
 pub static DATA_SYNC: Histogram = Histogram::new();
 pub static FULL_SYNC: Histogram = Histogram::new();
+/// RealFs shared session gate acquisition for file and namespace mutations.
+pub static SESSION_WRITE_WAIT: Histogram = Histogram::new();
+/// RealFs exclusive session gate acquisition before a file or directory barrier.
+pub static SESSION_SYNC_WAIT: Histogram = Histogram::new();
 
 pub struct Histogram {
     buckets: [AtomicU64; BOUNDS_US.len() + 1],

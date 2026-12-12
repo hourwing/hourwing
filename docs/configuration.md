@@ -328,6 +328,17 @@ Scrape `/metrics` on the ingress and storage processes. The fixed `stage` label 
 replication, commit, repair and file syncs. Durations overlap. For example, the peer
 round trip includes its disk flush. Do not sum stage percentiles.
 
+| Stage | What the timer measures |
+| --- | --- |
+| `session_write_wait` | Waiting for shared permission to modify files on the real filesystem. A concurrent sync can delay the write. |
+| `session_sync_wait` | Waiting for exclusive access before a file or directory sync. The timer stops before the system call. |
+| `wal_prefix_wait` | Time spent asleep waiting for earlier WAL positions and reacquiring the lock, summed across wakeups in one call. Only calls that waited contribute an observation. |
+| `sync_data`, `sync_all` | The actual filesystem sync operations. |
+
+Compare both the rate of observations and their duration. A high conditional P99
+for a handful of WAL waiters can coexist with a low request P99. The session
+metrics include foreground and maintenance work on the process.
+
 ```promql
 histogram_quantile(0.99, sum by (instance, stage, le) (rate(hourwing_operation_seconds_bucket[5m])))
 ```

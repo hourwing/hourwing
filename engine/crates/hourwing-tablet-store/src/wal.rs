@@ -5,6 +5,7 @@
 
 use crate::codec::{decode_timed_sample, encode_timed_sample};
 use hourwing_encoding::varint::{put_uvarint, Reader};
+use hourwing_faultfs::latency::Histogram;
 use hourwing_faultfs::{read_exact_at, write_all_at, File, Fs, Open};
 use hourwing_tablet_contract::engine::TimedSample;
 use hourwing_tablet_contract::error::{ContractError, Result};
@@ -23,6 +24,7 @@ use hourwing_tablet_contract::series::SeriesDef;
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Canonical shared WAL segment filename (`wal-<segment_seq:016x>.log`).
 #[inline]
@@ -1002,6 +1004,33 @@ struct WalIoCoord {
     last_meta: WalFlushMeta,
 }
 
+/// One sample per call that waited for a contiguous WAL prefix, including
+/// duplicate waiters and callers woken by a failure. Includes mutex reacquisition.
+pub static WAL_PREFIX_WAIT: Histogram = Histogram::new();
+
+#[derive(Default)]
+struct PrefixWait {
+    elapsed: Option<Duration>,
+}
+
+impl PrefixWait {
+    fn wait(&mut self, ready: &Condvar, coord: &mut MutexGuard<'_, WalIoCoord>) {
+        // A waiter can become the flusher after a wakeup. Accumulate only
+        // time inside wait(), excluding any I/O it subsequently performs.
+        let start = Instant::now();
+        ready.wait(coord);
+        *self.elapsed.get_or_insert(Duration::ZERO) += start.elapsed();
+    }
+}
+
+impl Drop for PrefixWait {
+    fn drop(&mut self) {
+        if let Some(elapsed) = self.elapsed {
+            WAL_PREFIX_WAIT.observe(elapsed);
+        }
+    }
+}
+
 /// Shared WAL I/O coordinator that runs `write_all_at` + `sync_data` completely outside the
 /// tablet pool mutex while enforcing strict contiguous `node_lsn` order, coalescing concurrent
 /// ready batches into a single `fsync`, and fail-stop poisoning all waiters on any disk error.
@@ -1075,6 +1104,7 @@ impl<F: Fs> WalIo<F> {
     /// Waits until `target_lsn` is durably flushed on disk (used when a concurrent duplicate
     /// request hits an entry still in flight in `pending_tablets`).
     pub fn wait_flushed(&self, target_lsn: u64) -> Result<WalFlushMeta> {
+        let mut prefix_wait = PrefixWait::default();
         let mut coord = self.coord.lock();
         loop {
             if let Some(err) = &coord.poisoned {
@@ -1083,7 +1113,7 @@ impl<F: Fs> WalIo<F> {
             if coord.flushed_lsn >= target_lsn {
                 return Ok(coord.last_meta.clone());
             }
-            self.ready_cv.wait(&mut coord);
+            prefix_wait.wait(&self.ready_cv, &mut coord);
         }
     }
 
@@ -1098,6 +1128,7 @@ impl<F: Fs> WalIo<F> {
         bytes: Vec<u8>,
         seq_updates: Vec<(TabletId, TabletSeq)>,
     ) -> Result<WalFlushMeta> {
+        let mut prefix_wait = PrefixWait::default();
         let mut coord = self.coord.lock();
         if let Some(err) = &coord.poisoned {
             return Err(err.clone());
@@ -1185,7 +1216,7 @@ impl<F: Fs> WalIo<F> {
                 }
                 continue;
             }
-            self.ready_cv.wait(&mut coord);
+            prefix_wait.wait(&self.ready_cv, &mut coord);
         }
     }
 
@@ -1307,6 +1338,70 @@ impl<F: Fs> WalIo<F> {
                 self.ready_cv.notify_all();
                 Err(err)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+    use hourwing_faultfs::{latency::BOUNDS_US, CrashFs};
+
+    #[test]
+    fn missing_prefix_records_wait_on_both_group_flush_and_poison() {
+        for poison in [false, true] {
+            let fs = CrashFs::new();
+            let writer = SharedWalWriter::open_recovered(
+                &fs,
+                PathBuf::from("/"),
+                4096,
+                1,
+                1,
+                BTreeMap::new(),
+                0,
+                Vec::new(),
+            )
+            .unwrap();
+            let wal = WalIo::new(writer);
+            let submit = |lsn| {
+                let records = [(
+                    TabletId(lsn),
+                    Epoch(1),
+                    TabletSeq::ZERO,
+                    ScopeId::DEFAULT,
+                    WalRecordPayload::Fence {
+                        min_epoch: Epoch(2),
+                    },
+                )];
+                let (bytes, end, updates) = encode_wal_batch(lsn, &records).unwrap();
+                wal.flush_encoded_batch(&fs, lsn, end, bytes, updates)
+            };
+            let before = WAL_PREFIX_WAIT.cumulative()[BOUNDS_US.len()];
+            std::thread::scope(|scope| {
+                // The submitter notifies under this mutex, then releases it
+                // in wait(). No sleeps or order assumptions between threads.
+                let mut coord = wal.coord.lock();
+                let second = scope.spawn(|| submit(2));
+                wal.ready_cv.wait_for(&mut coord, Duration::from_secs(5));
+                let blocked = coord.ready.contains_key(&2) && coord.flushed_lsn == 0;
+                drop(coord);
+
+                if poison {
+                    wal.poison(ContractError::StorageIo("prefix failed".into()));
+                    assert!(second.join().unwrap().is_err());
+                    assert_eq!(wal.last_durable_node_lsn(), 0);
+                    assert_eq!(wal.total_syncs(), 0);
+                } else {
+                    let first = submit(1).unwrap();
+                    assert_eq!(first.flushed_lsn, 2);
+                    assert_eq!(second.join().unwrap().unwrap().flushed_lsn, 2);
+                    assert_eq!(wal.total_syncs(), 1);
+                    assert_eq!(wal.wait_flushed(2).unwrap().flushed_lsn, 2);
+                }
+                assert!(blocked);
+            });
+            // Other tests may use the process histogram concurrently.
+            assert!(WAL_PREFIX_WAIT.cumulative()[BOUNDS_US.len()] > before);
         }
     }
 }

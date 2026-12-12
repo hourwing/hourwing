@@ -20,6 +20,22 @@ pub struct RealFile {
     failed: Arc<Session>,
 }
 
+// Instrument only RealFs entry points. Keep the shared Session implementation
+// unchanged for fault injection and the per-record PageWriter append path.
+fn timed_mutation(session: &Session) -> io::Result<std::sync::RwLockReadGuard<'_, bool>> {
+    let _wait = crate::latency::SESSION_WRITE_WAIT.timer();
+    session.mutation()
+}
+
+fn timed_sync(session: &Session, call: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    let wait = crate::latency::SESSION_SYNC_WAIT.timer();
+    session.sync(|| {
+        // End the wait before opening a directory or timing the OS sync.
+        drop(wait);
+        call()
+    })
+}
+
 fn metadata(m: fs::Metadata) -> Metadata {
     Metadata {
         len: m.len(),
@@ -56,7 +72,7 @@ fn primitive(file: &fs::File, data_only: bool) -> io::Result<()> {
 
 impl Fs for RealFs {
     fn page_writer(&self, root: &Path) -> io::Result<Option<crate::PageWriter>> {
-        let _session = self.failed.mutation()?;
+        let _session = timed_mutation(&self.failed)?;
         crate::PageWriter::new(root, self.failed.clone()).map(Some)
     }
     type File = RealFile;
@@ -64,7 +80,7 @@ impl Fs for RealFs {
         flags.validate()?;
         let _session = flags
             .writable()
-            .then(|| self.failed.mutation())
+            .then(|| timed_mutation(&self.failed))
             .transpose()?;
         let inner = fs::OpenOptions::new()
             .read(flags.read)
@@ -85,7 +101,7 @@ impl Fs for RealFs {
         })
     }
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        let _session = self.failed.mutation()?;
+        let _session = timed_mutation(&self.failed)?;
         if !fs::symlink_metadata(from)?.is_file() {
             return Err(errno(libc::EINVAL));
         }
@@ -97,11 +113,11 @@ impl Fs for RealFs {
         fs::rename(from, to)
     }
     fn unlink(&self, path: &Path) -> io::Result<()> {
-        let _session = self.failed.mutation()?;
+        let _session = timed_mutation(&self.failed)?;
         fs::remove_file(path)
     }
     fn mkdir(&self, path: &Path) -> io::Result<()> {
-        let _session = self.failed.mutation()?;
+        let _session = timed_mutation(&self.failed)?;
         fs::create_dir(path)
     }
     fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
@@ -111,7 +127,7 @@ impl Fs for RealFs {
     }
     fn sync_dir(&self, path: &Path) -> io::Result<()> {
         // Opening the directory is part of the barrier and participates in fail-stop.
-        self.failed.sync(|| {
+        timed_sync(&self.failed, || {
             fs::OpenOptions::new()
                 .read(true)
                 .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
@@ -140,7 +156,7 @@ impl Fs for RealFs {
 
 impl RealFile {
     fn writable(&self) -> io::Result<std::sync::RwLockReadGuard<'_, bool>> {
-        let session = self.failed.mutation()?;
+        let session = timed_mutation(&self.failed)?;
         if !self.flags.writable() {
             return Err(errno(libc::EBADF));
         }
@@ -222,12 +238,40 @@ impl File for RealFile {
         Ok(())
     }
     fn sync_data(&self) -> io::Result<()> {
-        self.failed.sync(|| primitive(&self.inner, true))
+        timed_sync(&self.failed, || primitive(&self.inner, true))
     }
     fn sync_all(&self) -> io::Result<()> {
-        self.failed.sync(|| primitive(&self.inner, false))
+        timed_sync(&self.failed, || primitive(&self.inner, false))
     }
     fn metadata(&self) -> io::Result<Metadata> {
         self.inner.metadata().map(metadata)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::latency::{BOUNDS_US, SESSION_SYNC_WAIT, SESSION_WRITE_WAIT};
+
+    #[test]
+    fn session_waits_end_before_io_and_preserve_failed_barrier() {
+        let root = tempfile::tempdir().unwrap();
+        let fs = RealFs::default();
+        let file = fs.open(&root.path().join("data"), Open::NEW).unwrap();
+        let writes = SESSION_WRITE_WAIT.cumulative()[BOUNDS_US.len()];
+        assert_eq!(file.write_at(b"x", 0).unwrap(), 1);
+        assert!(SESSION_WRITE_WAIT.cumulative()[BOUNDS_US.len()] > writes);
+
+        let syncs = SESSION_SYNC_WAIT.cumulative()[BOUNDS_US.len()];
+        let result = timed_sync(&fs.failed, || {
+            assert!(SESSION_SYNC_WAIT.cumulative()[BOUNDS_US.len()] > syncs);
+            Err(errno(libc::EIO))
+        });
+        let eio = Some(libc::EIO);
+        assert_eq!(result.unwrap_err().raw_os_error(), eio);
+        assert_eq!(file.write_at(b"y", 0).unwrap_err().raw_os_error(), eio);
+        assert_eq!(file.sync_data().unwrap_err().raw_os_error(), eio);
+        assert_eq!(fs.sync_dir(root.path()).unwrap_err().raw_os_error(), eio);
+        assert!(timed_sync(&fs.failed, || panic!("failed session ran a barrier")).is_err());
     }
 }

@@ -1,14 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Process-wide timings. Only a fixed list of labels is allowed here. RPC time
 //! includes work on the other node, so individual stages must not be summed.
-use hourwing_faultfs::latency::{Histogram, BOUNDS_US, DATA_SYNC, FULL_SYNC};
+use hourwing_faultfs::latency::{
+    Histogram, BOUNDS_US, DATA_SYNC, FULL_SYNC, SESSION_SYNC_WAIT, SESSION_WRITE_WAIT,
+};
+use hourwing_tablet_store::wal::WAL_PREFIX_WAIT;
 use std::fmt::Write;
 
 macro_rules! stages {
     ($($stage:ident => $label:literal),+ $(,)?) => {
         $(pub(crate) static $stage: Histogram=Histogram::new();)+
         fn stages()->impl Iterator<Item=(&'static str,&'static Histogram)>{
-            [$(($label,&$stage),)+("sync_data",&DATA_SYNC),("sync_all",&FULL_SYNC)].into_iter()
+            [
+                $(($label, &$stage),)+
+                ("session_write_wait", &SESSION_WRITE_WAIT),
+                ("session_sync_wait", &SESSION_SYNC_WAIT),
+                ("wal_prefix_wait", &WAL_PREFIX_WAIT),
+                ("sync_data", &DATA_SYNC),
+                ("sync_all", &FULL_SYNC),
+            ].into_iter()
         }
     }
 }
@@ -92,6 +102,33 @@ pub(crate) fn summary() -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_waits_use_separate_operation_histograms() {
+        let waits = [
+            ("session_write_wait", &SESSION_WRITE_WAIT),
+            ("session_sync_wait", &SESSION_SYNC_WAIT),
+            ("wal_prefix_wait", &WAL_PREFIX_WAIT),
+        ];
+        for (stage, bins) in waits {
+            assert!(stages().any(|(name, h)| name == stage && std::ptr::eq(h, bins)));
+            bins.observe(std::time::Duration::from_micros(10));
+        }
+        let mut metrics = String::new();
+        append(&mut metrics);
+        for (stage, _) in waits {
+            let label = format!("stage=\"{stage}\"");
+            for suffix in [
+                "seconds_bucket",
+                "seconds_sum",
+                "seconds_count",
+                "max_seconds",
+            ] {
+                assert!(metrics.contains(&format!("hourwing_operation_{suffix}{{{label}")));
+            }
+        }
+    }
+
     #[test]
     fn exposes_cumulative_stages_with_bounded_labels() {
         PRIMARY_QUEUE.observe(std::time::Duration::from_millis(1));
