@@ -126,6 +126,12 @@ pub enum DiscoveryEndpoint {
     LabelValues(String),
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct WriteCounts {
+    pub floats: usize,
+    pub histograms: usize,
+}
+
 /// Structured HTTP error surfaced by [`ClusterRuntime`].
 #[derive(Clone, Debug)]
 pub struct ClusterHttpError {
@@ -133,6 +139,8 @@ pub struct ClusterHttpError {
     pub error_type: &'static str,
     pub message: String,
     pub is_client_rejection: bool,
+    rejected: WriteCounts,
+    pub(crate) written: WriteCounts,
 }
 
 impl ClusterHttpError {
@@ -147,6 +155,8 @@ impl ClusterHttpError {
             error_type,
             message: message.into(),
             is_client_rejection,
+            rejected: WriteCounts::default(),
+            written: WriteCounts::default(),
         }
     }
 
@@ -187,11 +197,13 @@ impl ClusterHttpError {
     // A partial write with an uncertain receipt must remain retryable even
     // when another tablet from the same request was rejected by a quota.
     fn remember_write_error(first: &mut Option<Self>, error: Self) {
-        if first
-            .as_ref()
-            .is_none_or(|previous| previous.status_code == 429 && error.status_code >= 500)
-        {
-            *first = Some(error);
+        match first {
+            Some(previous) if previous.status_code == 429 && error.status_code == 429 => {
+                previous.rejected.floats += error.rejected.floats;
+                previous.rejected.histograms += error.rejected.histograms;
+            }
+            Some(previous) if previous.status_code >= 500 || error.status_code < 500 => {}
+            _ => *first = Some(error),
         }
     }
 
@@ -476,6 +488,7 @@ impl ControlPlaneService for LocalControlPlane {
                     read_lease_valid: pri_lease_live,
                     committed_seq: entry.primary.committed_seq,
                     coverage: entry.primary.coverage.clone(),
+                    backfill_started: false,
                 };
 
                 let secondary_route = entry.secondary.as_ref().map(|sec| {
@@ -486,6 +499,7 @@ impl ControlPlaneService for LocalControlPlane {
                         read_lease_valid: false,
                         committed_seq: sec.committed_seq,
                         coverage: sec.coverage.clone(),
+                        backfill_started: false,
                     }
                 });
 
@@ -777,6 +791,7 @@ impl ControlPlaneService for LocalControlPlane {
 /// Runtime configuration for [`ClusterRuntime`].
 #[derive(Clone, Debug)]
 pub struct ClusterRuntimeConfig {
+    pub memory: crate::memory::MemoryBudget,
     pub cluster_dir: PathBuf,
     /// Number of independent storage nodes (`default = 3`; `RF = 2` when `node_count >= 2`, `RF = 1` when `1`).
     pub node_count: usize,
@@ -794,6 +809,7 @@ pub struct ClusterRuntimeConfig {
 impl ClusterRuntimeConfig {
     pub fn new(cluster_dir: impl Into<PathBuf>) -> Self {
         Self {
+            memory: crate::memory::MemoryBudget::default(),
             cluster_dir: cluster_dir.into(),
             node_count: 3,
             tablet_count: 8,
@@ -881,6 +897,7 @@ pub struct ClusterMetricsSnapshot {
     pub query_requests: u64,
     pub query_errors: u64,
     pub pushdown_queries_executed: u64,
+    pub storage_rate_queries: u64,
     pub fallback_queries_executed: u64,
 }
 
@@ -893,6 +910,7 @@ struct ClusterAtomicMetrics {
     query_requests: AtomicU64,
     query_errors: AtomicU64,
     pushdown_queries_executed: AtomicU64,
+    storage_rate_queries: AtomicU64,
     fallback_queries_executed: AtomicU64,
 }
 
@@ -1224,7 +1242,10 @@ impl ClusterRuntime {
             for (node_id, assigned) in per_node_specs {
                 let node_dir = config.cluster_dir.join(format!("node-{}", node_id.0));
                 let node_clock = Arc::clone(&clock);
-                let pool_cfg = config.pool_config;
+                let mut pool_cfg = config.pool_config;
+                let pools = config.node_count.max(1);
+                pool_cfg.page_cache_bytes = config.memory.page_bytes() / pools;
+                pool_cfg.label_cache_bytes = Some(config.memory.label_bytes() / pools);
                 handles.push(scope.spawn(move || {
                     std::fs::create_dir_all(&node_dir)
                         .map_err(|e| format!("create {}: {e}", node_dir.display()))?;
@@ -1537,7 +1558,25 @@ impl ClusterRuntime {
             let kib = fields.next()?.parse::<u64>().ok()?;
             kib.checked_mul(1024)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        {
+            static TOTAL: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+            *TOTAL.get_or_init(|| {
+                let output = std::process::Command::new("/usr/sbin/sysctl")
+                    .args(["-n", "hw.memsize"])
+                    .output()
+                    .ok()?;
+                if !output.status.success() {
+                    return None;
+                }
+                std::str::from_utf8(&output.stdout)
+                    .ok()?
+                    .trim()
+                    .parse()
+                    .ok()
+            })
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             None
         }
@@ -1582,8 +1621,12 @@ impl ClusterRuntime {
     }
 
     #[inline]
-    pub const fn node_count(&self) -> usize {
-        self.config.node_count
+    pub fn node_count(&self) -> usize {
+        self.product
+            .as_ref()
+            .map_or(self.config.node_count, |product| {
+                product.rpc.addresses().len()
+            })
     }
 
     #[inline]
@@ -1638,6 +1681,7 @@ impl ClusterRuntime {
                 .metrics
                 .pushdown_queries_executed
                 .load(Ordering::Relaxed),
+            storage_rate_queries: self.metrics.storage_rate_queries.load(Ordering::Relaxed),
             fallback_queries_executed: self
                 .metrics
                 .fallback_queries_executed
@@ -1905,10 +1949,13 @@ impl ClusterRuntime {
                             "epoch": entry.epoch.0,
                             "primary_node": entry.primary.node_id.0,
                             "primary_healthy": entry.primary.healthy,
+                            "primary_caught_up": entry.primary.coverage.is_fully_caught_up(),
                             "primary_lease_valid": entry.primary.read_lease_valid,
                             "primary_committed_seq": entry.primary.committed_seq.0,
                             "secondary_node": entry.secondary.as_ref().map(|r| r.node_id.0),
                             "secondary_healthy": entry.secondary.as_ref().map(|r| r.healthy),
+                            "secondary_caught_up": entry.secondary.as_ref().map(|replica| replica.coverage.is_fully_caught_up()),
+                            "secondary_backfill_started": entry.secondary.as_ref().map(|replica| replica.backfill_started),
                             "secondary_committed_seq": entry.secondary.as_ref().map(|r| r.committed_seq.0),
                         }));
                     }
@@ -1936,11 +1983,16 @@ impl ClusterRuntime {
             let peer_statuses = self.collect_product_peer_statuses(product);
             let mut raft_leader: Option<u64> = None;
             let mut raft_term: Option<u64> = None;
-            let mut raft_members: Vec<u64> = product.rpc.peers.keys().copied().collect();
+            let mut raft_members = crate::product::VOTERS.to_vec();
+            let mut raft_learners = Vec::<u64>::new();
+            let mut expansion = json!(null);
+            let mut storage_nodes = json!([]);
             for st in peer_statuses.values().flatten() {
                 if let Some(raft) = st.get("raft") {
                     if let Some(leader) = raft.get("leader").and_then(serde_json::Value::as_u64) {
                         raft_leader = Some(leader);
+                        expansion = raft["expansion"].clone();
+                        storage_nodes = raft["storage_nodes"].clone();
                         raft_term = raft.get("term").and_then(serde_json::Value::as_u64);
                         if let Some(arr) = raft.get("members").and_then(serde_json::Value::as_array)
                         {
@@ -1948,6 +2000,12 @@ impl ClusterRuntime {
                                 arr.iter().filter_map(serde_json::Value::as_u64).collect();
                             if !parsed.is_empty() {
                                 raft_members = parsed;
+                                raft_learners = raft["learners"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(serde_json::Value::as_u64)
+                                    .collect();
                             }
                         }
                         break;
@@ -1955,11 +2013,12 @@ impl ClusterRuntime {
                 }
             }
 
-            let mut nodes = Vec::with_capacity(product.rpc.peers.len());
+            let addresses = product.rpc.addresses();
+            let mut nodes = Vec::with_capacity(addresses.len());
             let mut total_active_series = 0u64;
             let mut scope_totals: BTreeMap<u32, u64> = BTreeMap::new();
             let mut storage_host: Option<serde_json::Value> = None;
-            for (&peer_id, &addr) in product.rpc.peers.iter() {
+            for (&peer_id, &addr) in addresses.iter() {
                 let live = peer_statuses.get(&peer_id).and_then(Option::as_ref);
                 let storage = live.and_then(|v| v.get("storage"));
                 let reachable = live.is_some();
@@ -2020,6 +2079,7 @@ impl ClusterRuntime {
                     "closed_wal_segments": storage.and_then(|s| s.get("closed_wal_segments")).and_then(serde_json::Value::as_u64),
                     "retention_period_ms": storage.and_then(|s| s.get("retention_period_ms")).and_then(serde_json::Value::as_u64),
                     "maintenance": storage.and_then(|s| s.get("maintenance")).cloned().unwrap_or(json!(null)),
+                    "repair": storage.and_then(|value| value.get("repair")),
                     "metrics": storage.and_then(|s| s.get("metrics")).cloned().unwrap_or(json!(null)),
                 }));
             }
@@ -2062,6 +2122,9 @@ impl ClusterRuntime {
                     "term": raft_term,
                     "catalog_version": catalog_version,
                     "members": raft_members,
+                    "learners": raft_learners,
+                    "storage_nodes": storage_nodes,
+                    "expansion": expansion,
                 }),
                 nodes,
                 summary,
@@ -2509,6 +2572,42 @@ impl ClusterRuntime {
         self.ingest_authorized_write(auth, snapshot, protocol, request_body, decompressed_pb)
     }
 
+    /// Keep the caller's request and deadline across a planned epoch transition.
+    /// Every attempt still needs its own verified tickets and both durable copies.
+    pub(crate) fn retry_during_handoff<T>(
+        &self,
+        deadline: Option<Instant>,
+        mut attempt: impl FnMut() -> Result<T, ClusterHttpError>,
+    ) -> Result<T, ClusterHttpError> {
+        let limit = Instant::now() + Duration::from_secs(4);
+        let until = deadline.map_or(limit, |end| end.min(limit));
+        let mut pause = Duration::from_millis(20);
+        let mut refreshed = false;
+        loop {
+            match attempt() {
+                Err(error)
+                    if error.status_code == 503
+                        && error.error_type == "unavailable"
+                        && Instant::now() + pause < until
+                        && self.product.as_ref().is_some_and(|product| {
+                            product.rpc.moving_tablets() || (!refreshed && product.rpc.has_joins())
+                        }) =>
+                {
+                    self.control_plane.invalidate_routing_cache();
+                    if !refreshed {
+                        let _ = self
+                            .control_plane
+                            .current_routing_snapshot(self.clock.now());
+                        refreshed = true;
+                    }
+                    std::thread::sleep(pause);
+                    pause = (pause * 2).min(Duration::from_millis(200));
+                }
+                result => return result,
+            }
+        }
+    }
+
     fn ingest_authorized_write(
         &self,
         auth: AuthorizedWriteContext,
@@ -2519,36 +2618,54 @@ impl ClusterRuntime {
     ) -> Result<(usize, usize, Option<String>), ClusterHttpError> {
         let viewer = auth.viewer_privilege();
         let now_ms = self.clock.now_millis();
+        let mut first = Some(snapshot);
+        let mut charged = false;
+        self.retry_during_handoff(None, || {
+            let snapshot = match first.take() {
+                Some(snapshot) => snapshot,
+                None => self.refresh_snapshot()?,
+            };
+            let mut metadata_updates = MetadataUpdates::default();
+            let decoded = decode_and_route_write(
+                protocol,
+                decompressed_pb,
+                request_body,
+                auth.scope_id,
+                auth.is_platform_admin,
+                &snapshot,
+                Some(&mut |rec| metadata_updates.push(rec)),
+            )?;
 
-        let mut metadata_updates = MetadataUpdates::default();
-        let decoded = decode_and_route_write(
-            protocol,
-            decompressed_pb,
-            request_body,
-            auth.scope_id,
-            auth.is_platform_admin,
-            &snapshot,
-            Some(&mut |rec| metadata_updates.push(rec)),
-        )?;
+            if !charged {
+                // Ingress still meters request bytes and samples. Only the fenced storage
+                // primary knows which identities are new or returning to its active window.
+                let mut quotas = self.quotas.lock();
+                quotas
+                    .admit_write(
+                        auth.scope_id,
+                        auth.tenant_namespace.as_deref(),
+                        WriteQuotaCost {
+                            new_series: 0,
+                            samples: (decoded.floats + decoded.histograms) as u64,
+                            bytes: decompressed_pb.len() as u64,
+                        },
+                        now_ms,
+                    )
+                    .map_err(|e| {
+                        ClusterHttpError::from_client_error(e.to_client_response(viewer))
+                    })?;
+                charged = true;
+            }
+            self.dispatch_authorized_write(&auth, decoded, &metadata_updates)
+        })
+    }
 
-        {
-            // Ingress still meters request bytes and samples. Only the fenced storage
-            // primary knows which identities are new or returning to its active window.
-            let mut quotas = self.quotas.lock();
-            quotas
-                .admit_write(
-                    auth.scope_id,
-                    auth.tenant_namespace.as_deref(),
-                    WriteQuotaCost {
-                        new_series: 0,
-                        samples: (decoded.floats + decoded.histograms) as u64,
-                        bytes: decompressed_pb.len() as u64,
-                    },
-                    now_ms,
-                )
-                .map_err(|e| ClusterHttpError::from_client_error(e.to_client_response(viewer)))?;
-        }
-
+    fn dispatch_authorized_write(
+        &self,
+        auth: &AuthorizedWriteContext,
+        decoded: DecodedWritePlan,
+        metadata_updates: &MetadataUpdates,
+    ) -> Result<(usize, usize, Option<String>), ClusterHttpError> {
         // Group routed tablet sub-batches by primary NodeId (D12 node-coalesced WAL group commit).
         let mut by_primary: BTreeMap<NodeId, Vec<RoutedTabletWrite>> = BTreeMap::new();
         for sub in decoded.tablet_batches {
@@ -2558,12 +2675,13 @@ impl ClusterRuntime {
         let mut final_tickets = Vec::new();
         let mut local_completion = None;
         if let Some(product) = &self.product {
+            let mut first_err = None;
             if by_primary.len() <= 1 {
                 for (primary, subs) in by_primary {
-                    final_tickets.extend(
-                        self.product_write(primary, subs)
-                            .map_err(|err| self.after_storage_failure(err))?,
-                    );
+                    match self.product_write(primary, subs) {
+                        Ok(tickets) => final_tickets.extend(tickets),
+                        Err(error) => first_err = Some(error),
+                    }
                 }
             } else {
                 let local_id = NodeId(product.rpc.id);
@@ -2583,39 +2701,50 @@ impl ClusterRuntime {
                     .fanout
                     .execute(
                         || {
-                            if let Some(subs) = local {
-                                Some(self.product_write(local_id, subs))
-                            } else {
-                                inline_remote
-                                    .map(|(primary, subs)| self.product_write(primary, subs))
-                            }
+                            local
+                                .map(|subs| (local_id, subs))
+                                .or(inline_remote)
+                                .map(|(primary, subs)| self.product_write(primary, subs))
                         },
                         tasks,
                     )
                     .map_err(|_| ClusterHttpError::internal("primary write worker panicked"))?;
-                let mut first_err = None;
-                if let Some(res) = inline_res {
+                for res in inline_res.into_iter().chain(remote_res) {
                     match res {
                         Ok(tickets) => final_tickets.extend(tickets),
                         Err(err) => ClusterHttpError::remember_write_error(&mut first_err, err),
                     }
                 }
-                for res in remote_res {
-                    match res {
-                        Ok(tickets) => final_tickets.extend(tickets),
-                        Err(err) => ClusterHttpError::remember_write_error(&mut first_err, err),
+            }
+            if let Some(mut error) = first_err {
+                if error.status_code == 429 {
+                    self.verify_tickets_before_return(&final_tickets)?;
+                    let rejected = error.rejected;
+                    if rejected.floats > decoded.floats
+                        || rejected.histograms > decoded.histograms
+                        || (rejected.floats == 0 && rejected.histograms == 0)
+                    {
+                        return Err(ClusterHttpError::unavailable(
+                            "invalid quota rejection counts",
+                        ));
                     }
+                    error.written = WriteCounts {
+                        floats: decoded.floats - rejected.floats,
+                        histograms: decoded.histograms - rejected.histograms,
+                    };
+                    self.metrics.samples_ingested.fetch_add(
+                        (error.written.floats + error.written.histograms) as u64,
+                        Ordering::Relaxed,
+                    );
                 }
-                if let Some(err) = first_err {
-                    return Err(self.after_storage_failure(err));
-                }
+                return Err(self.after_storage_failure(error));
             }
         } else {
             local_completion = Some(self.execute_local_write(by_primary)?);
         }
 
         if !metadata_updates.is_empty() {
-            self.replicate_metadata(auth.scope_id, &metadata_updates)?;
+            self.replicate_metadata(auth.scope_id, metadata_updates)?;
         }
 
         if let Some((primary_durable, write_tickets)) = local_completion {
@@ -2630,7 +2759,7 @@ impl ClusterRuntime {
         Ok((
             decoded.floats,
             decoded.histograms,
-            auth.passthrough_scope_org_id,
+            auth.passthrough_scope_org_id.clone(),
         ))
     }
 
@@ -2829,7 +2958,23 @@ impl ClusterRuntime {
                 }
                 if let Some((state, snapshot, group, now)) = &mut cardinality_guard {
                     if !durable_retry {
-                        group.reserve(state, snapshot, sub.scope_id, &changes, *now)?;
+                        group
+                            .reserve(state, snapshot, sub.scope_id, &changes, *now)
+                            .map_err(|mut error| {
+                                if error.status_code == 429 {
+                                    let histograms = flat_samples
+                                        .iter()
+                                        .filter(|(_, _, value)| {
+                                            matches!(value, SampleValue::Histogram(_))
+                                        })
+                                        .count();
+                                    error.rejected = WriteCounts {
+                                        floats: flat_samples.len() - histograms,
+                                        histograms,
+                                    };
+                                }
+                                error
+                            })?;
                     }
                 }
                 let write = TabletWriteSubBatch {
@@ -3457,6 +3602,9 @@ impl ClusterRuntime {
                     deadline,
                 )?;
                 self.verify_tickets_before_return(&tickets)?;
+                self.metrics
+                    .storage_rate_queries
+                    .fetch_add(1, Ordering::Relaxed);
                 self.metrics
                     .pushdown_queries_executed
                     .fetch_add(1, Ordering::Relaxed);

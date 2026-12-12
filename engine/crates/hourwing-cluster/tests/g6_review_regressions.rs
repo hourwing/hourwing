@@ -94,6 +94,26 @@ fn retry_cannot_ack_a_primary_only_wal_record() {
 }
 
 #[test]
+fn migration_without_foreground_writes_installs_the_snapshot_watermark() {
+    let mut harness = one_tablet();
+    let route = RouteKey::parse("review:migration").unwrap();
+    harness
+        .write_series_for_route_key(&route, Some(7), &series(), 1000)
+        .unwrap();
+    let session = harness
+        .migration_step1_register_learner(GROUP, TABLET, NODES[0], NODES[2])
+        .unwrap();
+    let snapshot = harness.migration_step2_export_slice(&session).unwrap();
+    let milestone = harness
+        .migration_step3_install_slice_and_catchup_tail(&session, snapshot.as_ref())
+        .unwrap();
+    assert_eq!(session.snapshot_cut_seq, TabletSeq(1));
+    assert_eq!(milestone.committed_seq, session.snapshot_cut_seq);
+    assert!(milestone.fully_caught_up);
+    harness.shutdown().unwrap();
+}
+
+#[test]
 fn planned_cutover_observes_silence_after_a_control_plane_election() {
     let mut h = one_tablet();
     let session = h

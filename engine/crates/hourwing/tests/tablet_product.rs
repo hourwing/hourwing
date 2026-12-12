@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Three ordinary product processes on real loopback sockets.
+//! Product processes on real loopback sockets.
 
 use hourwing_remote::{encode_series, snappy_compress, Sample};
 use hourwing_tablet_contract::{
@@ -32,6 +32,10 @@ struct Node {
 
 impl Node {
     fn start(&mut self, config: &Path, bootstrap: bool) {
+        self.start_with_options(config, bootstrap, &[]);
+    }
+
+    fn start_with_options(&mut self, config: &Path, bootstrap: bool, options: &[&str]) {
         let log = File::create(self.dir.join(if bootstrap {
             "first.log"
         } else {
@@ -55,6 +59,7 @@ impl Node {
         if bootstrap {
             cmd.arg("--tablet-bootstrap");
         }
+        cmd.args(options);
         self.child = Some(spawn(&mut cmd));
     }
 
@@ -245,6 +250,18 @@ fn values(node: &Node, scope: &str, expression: &str, seconds: i64) -> Vec<Strin
     )
 }
 
+fn wait_for_ready_ingresses(nodes: &[Node]) {
+    eventually("ready on all ingresses", || {
+        nodes
+            .iter()
+            .all(|node| {
+                node.http("GET", "/-/ready", &[])
+                    .is_ok_and(|reply| reply.0 == 200)
+            })
+            .then_some(())
+    });
+}
+
 fn wait_for_query_readiness(node: &Node, scope: &str, expression: &str, expected: &[&str]) {
     let seconds = TIME_MS / 1000;
     let label = format!(
@@ -275,6 +292,8 @@ fn wait_for_query_readiness(node: &Node, scope: &str, expression: &str, expected
             if error["errorType"] == "unavailable"
                 && (shard_waiting
                     || local_message == "read lease missing"
+                    || local_message == "read primary placement unavailable"
+                    || local_message == "read primary placement changed"
                     || local_message.starts_with("read lease unavailable on tablet ")
                     || message.starts_with("control plane node is not leader")
                     || message
@@ -335,30 +354,42 @@ fn spawn(cmd: &mut Command) -> Child {
 }
 
 fn issue_certificates(server: &Path, out: &Path) {
-    let created = spawn(
-        Command::new(server)
-            .args(["cert", "--out"])
-            .arg(out)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped()),
-    )
-    .wait_with_output()
-    .unwrap();
+    issue_for_nodes(server, out, 3);
+}
+
+fn issue_for_nodes(server: &Path, out: &Path, count: u64) {
+    let mut command = Command::new(server);
+    command.args(["cert", "--out"]).arg(out);
+    if count != 3 {
+        command.arg("--nodes").arg(count.to_string());
+    }
+    let created = spawn(command.stdout(Stdio::piped()).stderr(Stdio::piped()))
+        .wait_with_output()
+        .unwrap();
     assert!(created.status.success(), "{created:?}");
 }
 
-fn start_nodes(root: &Path, mut manifest: Value) -> (Vec<Node>, PathBuf, PathBuf) {
+fn start_nodes(root: &Path, manifest: Value) -> (Vec<Node>, PathBuf, PathBuf) {
+    start_storage_cluster(root, manifest, 3, 32)
+}
+
+fn start_storage_cluster(
+    root: &Path,
+    mut manifest: Value,
+    count: u64,
+    tablets: u16,
+) -> (Vec<Node>, PathBuf, PathBuf) {
     // Cargo may replace its binary while another test builds in the same
     // target directory. Start and restart this cluster from one executable.
     let server = root.join("hourwing-test-server");
     fs::copy(env!("CARGO_BIN_EXE_hourwing"), &server).unwrap();
     let tls = root.join("tls");
-    issue_certificates(&server, &tls);
+    issue_for_nodes(&server, &tls, count);
     let config = root.join("manifest.json");
-    let sockets: Vec<_> = (0..6)
+    let sockets: Vec<_> = (0..2 * count)
         .map(|_| TcpListener::bind("127.0.0.1:0").expect("real loopback listen"))
         .collect();
-    let mut nodes: Vec<_> = (1..=3)
+    let mut nodes: Vec<_> = (1..=count)
         .map(|id| {
             let dir = root.join(format!("process-{id}"));
             fs::create_dir(&dir).unwrap();
@@ -376,7 +407,7 @@ fn start_nodes(root: &Path, mut manifest: Value) -> (Vec<Node>, PathBuf, PathBuf
         .iter()
         .map(|n| (n.id, n.peer))
         .collect::<BTreeMap<_, _>>());
-    manifest["tablets"] = json!(32);
+    manifest["tablets"] = json!(tablets);
     fs::write(&config, serde_json::to_vec(&manifest).unwrap()).unwrap();
     drop(sockets);
     for node in &mut nodes {
@@ -731,12 +762,51 @@ fn tablet_product_long_outage_backfills_history_onto_the_interim_replica() {
     // interim replica, which copies the history once the dead-node delay has passed.
     nodes[node(secondary)].kill();
     wait_for_placement(&nodes[node(leader)], tid, (primary, leader));
+    let secondary_coverage = || {
+        let (code, bytes) = nodes[node(leader)]
+            .http("GET", "/api/v1/status/cluster", &[])
+            .ok()?;
+        if code != 200 {
+            return None;
+        }
+        let status: Value = serde_json::from_slice(&bytes).ok()?;
+        let tablet = status["data"]["tablets"]
+            .as_array()?
+            .iter()
+            .find(|entry| entry["tablet_id"] == tid && entry["secondary_node"] == leader)?;
+        if tablet["secondary_healthy"] != true {
+            return None;
+        }
+        tablet["secondary_caught_up"].as_bool()
+    };
+    eventually("online interim has no historical coverage", || {
+        (secondary_coverage() == Some(false)).then_some(())
+    });
     wait_for_dual_coverage(
         &nodes[node(leader)],
         "the interim replica holds the history",
     );
+    eventually("verified historical coverage in status", || {
+        (secondary_coverage() == Some(true)).then_some(())
+    });
     let repair = nodes[node(leader)].status().unwrap()["storage"]["repair"].clone();
     assert!(repair["backfill_rows"].as_u64() >= Some(5), "{repair}");
+    assert!(
+        repair["last_backfill_success_ms"].as_u64() > Some(0),
+        "{repair}"
+    );
+    let (status, body) = nodes[node(leader)]
+        .http("GET", "/api/v1/status/cluster", &[])
+        .unwrap();
+    assert_eq!(status, 200);
+    let view: Value = serde_json::from_slice(&body).unwrap();
+    let replacement = view["data"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["node_id"] == leader)
+        .unwrap();
+    assert!(replacement["repair"]["backfill_rows"].as_u64() >= Some(5));
 
     // When it returns, nothing needs its copies any more.
     nodes[node(secondary)].start(&config, false);
@@ -864,6 +934,7 @@ fn tablet_product_cardinality_quotas_follow_the_primary() {
         "/r/limited-tenant:one",
         "/r/limited-tenant:two",
     ];
+    wait_for_ready_ingresses(&nodes);
     let metric = "quota_probe";
     for route in routes {
         eventually("RouteKey registration", || {
@@ -1806,3 +1877,12 @@ fn tablet_product_three_processes() {
 
 #[path = "tablet_product/strict_metadata.rs"]
 mod strict_metadata;
+
+#[path = "tablet_product/receipts.rs"]
+mod receipts;
+
+#[path = "tablet_product/scale.rs"]
+mod scale;
+
+#[path = "tablet_product/online.rs"]
+mod online;

@@ -5,14 +5,15 @@
 //! hourwing --role gateway --tablet-config FILE --peer-tls-dir DIR
 //! hourwing --tablet-cluster-dir DIR [--tablet-nodes N] [--tablet-count M]
 //! hourwing status [--url URL] [--json] [--bearer-token-file PATH]
-//! hourwing cert --out DIR
+//! hourwing cert --out DIR [--nodes N]
 //! ```
 //!
-//! The first form runs one node of a three-node cluster, the second a stateless query and write
+//! The first form runs one storage node of a cluster, the second a stateless query and write
 //! gateway, and the third a single-process development cluster whose nodes share one data
 //! directory. `cert` creates the cluster CA and the mutual TLS identities that nodes and gateways
 //! use for peer RPC. Common options: `--retention-period DUR`, `--self-monitoring`,
-//! `--self-monitoring-interval DUR`, `--listen ADDR`, `--allow-anonymous`, `--threads N`.
+//! `--self-monitoring-interval DUR`, `--listen ADDR`, `--allow-anonymous`, `--threads N`,
+//! `--memory-percent N`, `--memory-budget-mib N`, `--label-cache-mib N`.
 //! Without strict authentication in the manifest, `--listen` must be a loopback address unless
 //! `--allow-anonymous` is given.
 
@@ -33,7 +34,8 @@ fn usage() -> ! {
     eprintln!(
         "       hourwing status [--url http://127.0.0.1:9201] [--json] [--bearer-token-file PATH]"
     );
-    eprintln!("       hourwing cert --out DIR");
+    eprintln!("       hourwing cert --out DIR [--nodes N]");
+    eprintln!("Server memory targets: [--memory-percent 1..90] [--memory-budget-mib N] [--label-cache-mib N]");
     std::process::exit(2);
 }
 
@@ -49,6 +51,9 @@ fn main() -> ExitCode {
     let mut peer_tls_dir: Option<PathBuf> = None;
     let mut tablet_bootstrap = false;
     let mut retention_period: Option<String> = None;
+    let mut memory_percent = 60;
+    let mut memory_limit_mib = None;
+    let mut label_cache_mib = None;
     let mut role_arg: Option<String> = None;
     let mut self_monitoring = false;
     let mut self_monitoring_interval: Option<String> = None;
@@ -85,6 +90,13 @@ fn main() -> ExitCode {
             "--peer-tls-dir" => peer_tls_dir = Some(PathBuf::from(val())),
             "--tablet-bootstrap" if v.is_none() => tablet_bootstrap = true,
             "--retention-period" => retention_period = Some(val()),
+            "--memory-percent" => memory_percent = val().parse().unwrap_or_else(|_| usage()),
+            "--memory-budget-mib" => {
+                memory_limit_mib = Some(val().parse().unwrap_or_else(|_| usage()))
+            }
+            "--label-cache-mib" => {
+                label_cache_mib = Some(val().parse().unwrap_or_else(|_| usage()))
+            }
             "--self-monitoring" if v.is_none() => self_monitoring = true,
             "--self-monitoring-interval" => self_monitoring_interval = Some(val()),
             "--tablet-nodes" => tablet_nodes = Some(val().parse().unwrap_or_else(|_| usage())),
@@ -106,6 +118,16 @@ fn main() -> ExitCode {
             }
         }
     }
+    let memory =
+        match hourwing_cluster::memory::MemoryBudget::detect(memory_percent, memory_limit_mib)
+            .and_then(|budget| budget.with_label_cap(label_cache_mib))
+        {
+            Ok(budget) => budget,
+            Err(error) => {
+                eprintln!("hourwing: {error}");
+                return ExitCode::from(2);
+            }
+        };
     let node_role = match role_arg.as_deref() {
         Some(raw) => match NodeRole::parse(raw) {
             Ok(role) => Some(role),
@@ -159,6 +181,7 @@ fn main() -> ExitCode {
             usage();
         };
         let options = ProductOpenOptions {
+            memory,
             role: NodeRole::Gateway,
             retention_override_ms: None,
             self_monitoring_override: self_monitoring.then_some(true),
@@ -199,6 +222,7 @@ fn main() -> ExitCode {
     if let (Some(manifest), Some(node), Some(tls_dir)) = (tablet_config, tablet_node, peer_tls_dir)
     {
         let options = ProductOpenOptions {
+            memory,
             role: node_role.unwrap_or(NodeRole::All),
             retention_override_ms: retention_ms,
             self_monitoring_override: self_monitoring.then_some(true),
@@ -231,6 +255,7 @@ fn main() -> ExitCode {
         };
     }
     let mut cfg = ClusterRuntimeConfig::new(cluster_dir);
+    cfg.memory = memory;
     cfg.allow_anonymous = allow_anonymous;
     if let Some(n) = tablet_nodes {
         cfg.node_count = n;
@@ -295,11 +320,18 @@ fn runtime(threads: usize) -> tokio::runtime::Runtime {
 }
 
 fn cert(mut args: impl Iterator<Item = String>) -> ExitCode {
-    let out = match (args.next().as_deref(), args.next(), args.next()) {
-        (Some("--out"), Some(dir), None) => PathBuf::from(dir),
-        _ => usage(),
-    };
-    match hourwing_cluster::product::create_peer_certificates(&out) {
+    let mut out = None;
+    let mut nodes = None;
+    while let Some(flag) = args.next() {
+        let value = args.next().unwrap_or_else(|| usage());
+        match flag.as_str() {
+            "--out" if out.is_none() => out = Some(PathBuf::from(value)),
+            "--nodes" if nodes.is_none() => nodes = Some(value.parse().unwrap_or_else(|_| usage())),
+            _ => usage(),
+        }
+    }
+    let out = out.unwrap_or_else(|| usage());
+    match hourwing_cluster::product::create_peer_certificates_for_nodes(&out, nodes.unwrap_or(3)) {
         Ok(created) => {
             for dir in &created {
                 println!("created {}", dir.display());

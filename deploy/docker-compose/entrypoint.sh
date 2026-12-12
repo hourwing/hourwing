@@ -20,7 +20,7 @@ if [ "$ROLE" = "gateway" ]; then
         --threads "$THREADS"
 else
     DATA_DIR="${HOURWING_DATA_DIR:-/var/lib/hourwing}"
-    NODE_ID="${HOURWING_NODE_ID:?HOURWING_NODE_ID must be set (1, 2, or 3)}"
+    NODE_ID="${HOURWING_NODE_ID:?HOURWING_NODE_ID must match a storage node in cluster.json}"
     TLS_DIR="${HOURWING_PEER_TLS_DIR:-/etc/hourwing/tls/node-$NODE_ID}"
     RETENTION="${HOURWING_RETENTION_PERIOD:-}"
 
@@ -43,6 +43,16 @@ else
     if [ ! -f "$DATA_DIR/tablet-enrolled" ]; then
         set -- "$@" --tablet-bootstrap
     fi
+fi
+
+if [ -n "${HOURWING_MEMORY_PERCENT:-}" ]; then
+    set -- "$@" --memory-percent "$HOURWING_MEMORY_PERCENT"
+fi
+if [ -n "${HOURWING_MEMORY_BUDGET_MIB:-}" ]; then
+    set -- "$@" --memory-budget-mib "$HOURWING_MEMORY_BUDGET_MIB"
+fi
+if [ -n "${HOURWING_LABEL_CACHE_MIB:-}" ]; then
+    set -- "$@" --label-cache-mib "$HOURWING_LABEL_CACHE_MIB"
 fi
 
 if [ "$SELF_MON" = "true" ] || [ "$SELF_MON" = "1" ]; then

@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{mpsc, OnceLock, Weak};
 
 const QUEUE_DEPTH: usize = 64;
+#[cfg(test)]
 const QUEUE_BYTES: usize = 192 << 20;
 const GROUP_BYTES: usize = 8 << 20;
 const GROUP_REQUESTS: usize = 32;
@@ -28,14 +29,16 @@ struct WriteQueueState {
 }
 
 struct WriteQueue {
+    byte_limit: usize,
     state: Mutex<WriteQueueState>,
     idle_ready: Condvar,
     collect_ready: Condvar,
 }
 
 impl WriteQueue {
-    fn new() -> Self {
+    fn new(byte_limit: usize) -> Self {
         Self {
+            byte_limit,
             state: Mutex::new(WriteQueueState {
                 pending: VecDeque::new(),
                 active_tablets: BTreeSet::new(),
@@ -177,7 +180,7 @@ fn request_cost(subs: &[RoutedTabletWrite]) -> usize {
 
 impl PrimaryWrites {
     pub(super) fn start(&self, runtime: &Arc<ClusterRuntime>) -> Result<(), String> {
-        let queue = Arc::new(WriteQueue::new());
+        let queue = Arc::new(WriteQueue::new(runtime.config.memory.primary_bytes()));
         if self.queue.set(Arc::clone(&queue)).is_err() {
             return Err("primary write worker already started".into());
         }
@@ -215,10 +218,10 @@ impl PrimaryWrites {
         let bytes = request_cost(&subs);
         // Preserve the existing single-request limits even when its estimated
         // retained memory exceeds the normal queue budget. It runs alone.
-        let amount = bytes.min(QUEUE_BYTES);
+        let amount = bytes.min(queue.byte_limit);
         self.bytes
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |pending| {
-                (amount <= QUEUE_BYTES - pending).then_some(pending + amount)
+                (amount <= queue.byte_limit.saturating_sub(pending)).then_some(pending + amount)
             })
             .map_err(|_| ClusterHttpError::unavailable("primary write queue memory limit"))?;
         let credit = WriteCredit {
@@ -639,8 +642,24 @@ impl ClusterRuntime {
         if requests.len() > 1 {
             writes.multi_job_groups.fetch_add(1, Ordering::Relaxed);
         }
-        let snapshot =
+        let mut snapshot =
             self.ensure_node_leases(id, node, requests.iter().flatten().map(|sub| sub.tablet_id))?;
+        let missing_route = |view: &RoutingTableSnapshot| {
+            requests.iter().flatten().any(|sub| {
+                !sub.scope_id.is_reserved() && view.resolve_route_key(sub.scope_id).is_none()
+            })
+        };
+        if missing_route(&snapshot) {
+            snapshot = self
+                .control_plane
+                .current_routing_snapshot(self.clock.now())
+                .map_err(|error| ClusterHttpError::unavailable(error.to_string()))?;
+            if missing_route(&snapshot) {
+                return Err(ClusterHttpError::unavailable(
+                    "primary quota route unavailable",
+                ));
+            }
+        }
         let mut tickets = WriteTickets::new();
         let mut inputs = Vec::with_capacity(requests.len());
         let mut targets = BTreeMap::new();
@@ -1217,8 +1236,32 @@ mod tests {
     }
 
     #[test]
+    fn oversized_primary_batch_occupies_the_small_queue_alone() {
+        let queue = Arc::new(WriteQueue::new(128));
+        let writes = PrimaryWrites::default();
+        assert!(writes.queue.set(Arc::clone(&queue)).is_ok());
+        let submit = || {
+            let (reply, _answer) = tokio::sync::oneshot::channel();
+            writes.enqueue(
+                vec![sub(1, 1)],
+                WriteResponder::Peer(reply),
+                Instant::now() + QUEUE_WAIT,
+            )
+        };
+        submit().unwrap();
+        assert_eq!(writes.bytes.load(Ordering::Relaxed), 128);
+        assert_eq!(
+            submit().unwrap_err().message,
+            "primary write queue memory limit"
+        );
+        drop(queue.state.lock().pending.pop_front().unwrap());
+        assert_eq!(writes.bytes.load(Ordering::Relaxed), 0);
+        submit().unwrap();
+    }
+
+    #[test]
     fn primary_queue_rejects_at_both_limits_and_releases_credit() {
-        let queue = Arc::new(WriteQueue::new());
+        let queue = Arc::new(WriteQueue::new(QUEUE_BYTES));
         let writes = PrimaryWrites::default();
         assert!(writes.queue.set(Arc::clone(&queue)).is_ok());
         let deadline = Instant::now() + QUEUE_WAIT;
@@ -1256,7 +1299,7 @@ mod tests {
 
     #[test]
     fn hybrid_coalescing_batches_simultaneous_arrivals_and_runs_midflight_disjoint_tablets() {
-        let queue = Arc::new(WriteQueue::new());
+        let queue = Arc::new(WriteQueue::new(QUEUE_BYTES));
         let writes = PrimaryWrites::default();
         assert!(writes.queue.set(Arc::clone(&queue)).is_ok());
         let deadline = Instant::now() + QUEUE_WAIT;

@@ -34,9 +34,7 @@ const MAX_EXPORT_FORM_BYTES: usize = 1 << 20;
 const MAX_INFLIGHT_WRITES: usize = 256;
 const MAX_INFLIGHT_QUERIES: usize = 32;
 const MAX_INFLIGHT_INSPECTIONS: usize = 16;
-const MAX_INFLIGHT_READS: usize = 16;
 const MAX_CONNECTIONS: usize = 4096;
-const CREDIT_BYTES: usize = 1 << 30;
 const WRITE_ADMISSION_DEADLINE: Duration = Duration::from_secs(8);
 const BODY_DEADLINE: Duration = Duration::from_secs(60);
 const MAX_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -80,6 +78,7 @@ pub struct ClusterHttpApp {
     runtime: Arc<ClusterRuntime>,
     write_inflight: Arc<Semaphore>,
     write_credits: Arc<Semaphore>,
+    query_admission: Arc<Semaphore>,
     query_slots: Arc<Semaphore>,
     inspection_slots: Arc<Semaphore>,
     read_slots: Arc<Semaphore>,
@@ -139,13 +138,15 @@ impl ClusterHttpApp {
         runtime: Arc<ClusterRuntime>,
         listen_addr: Option<SocketAddr>,
     ) -> Arc<Self> {
+        let memory = runtime.config().memory;
         Arc::new(Self {
             runtime,
             write_inflight: Arc::new(Semaphore::new(MAX_INFLIGHT_WRITES)),
-            write_credits: Arc::new(Semaphore::new(CREDIT_BYTES)),
-            query_slots: Arc::new(Semaphore::new(MAX_INFLIGHT_QUERIES)),
+            write_credits: Arc::new(Semaphore::new(memory.write_bytes())),
+            query_admission: Arc::new(Semaphore::new(MAX_INFLIGHT_QUERIES)),
+            query_slots: Arc::new(Semaphore::new(memory.query_slots())),
             inspection_slots: Arc::new(Semaphore::new(MAX_INFLIGHT_INSPECTIONS)),
-            read_slots: Arc::new(Semaphore::new(MAX_INFLIGHT_READS)),
+            read_slots: Arc::new(Semaphore::new(memory.read_slots())),
             listen_addr,
         })
     }
@@ -382,12 +383,19 @@ impl ClusterHttpApp {
         ] {
             let _ = writeln!(out, "hourwing_{name} {val}\ncdb_{name} {val}");
         }
+        let _ = writeln!(out, "# TYPE hourwing_storage_rate_queries_total counter");
+        let _ = writeln!(
+            out,
+            "hourwing_storage_rate_queries_total {}",
+            m.storage_rate_queries
+        );
         let _ = writeln!(out, "# TYPE hourwing_storage_poisoned gauge");
         let _ = writeln!(
             out,
             "hourwing_storage_poisoned {}",
             u8::from(self.runtime.is_storage_poisoned())
         );
+        self.runtime.config().memory.append_metrics(&mut out);
         self.runtime.append_product_maintenance_metrics(&mut out);
         let mut resp = plain_reply(StatusCode::OK, out);
         resp.headers_mut().insert(
@@ -436,7 +444,12 @@ impl ClusterHttpApp {
         };
 
         let mut resp = self.handle_write_body(req, raw_uri, protocol).await;
-        if protocol == WriteProtocol::V2 && resp.status().is_client_error() {
+        if protocol == WriteProtocol::V2
+            && resp.status().is_client_error()
+            && !resp
+                .headers()
+                .contains_key("x-prometheus-remote-write-samples-written")
+        {
             add_v2_written_headers(&mut resp, 0, 0);
         }
         resp
@@ -462,7 +475,7 @@ impl ClusterHttpApp {
         let cost = (want
             + MAX_WRITE_DECODED_BYTES.min(want.saturating_mul(16).max(1 << 20))
             + want.saturating_mul(4))
-        .min(CREDIT_BYTES);
+        .min(self.runtime.config().memory.write_bytes());
         let admission = tokio::time::timeout(WRITE_ADMISSION_DEADLINE, async {
             let slot = self.write_inflight.clone().acquire_owned().await?;
             let credits = self
@@ -559,7 +572,15 @@ impl ClusterHttpApp {
                 } else {
                     self.runtime.record_write_error();
                 }
-                plain_reply(status_from_u16(err.status_code), err.message)
+                let mut response = plain_reply(status_from_u16(err.status_code), err.message);
+                if protocol == WriteProtocol::V2 && err.status_code == 429 {
+                    add_v2_written_headers(
+                        &mut response,
+                        err.written.floats,
+                        err.written.histograms,
+                    );
+                }
+                response
             }
             Err(join_err) => {
                 self.runtime.record_write_error();
@@ -578,7 +599,7 @@ impl ClusterHttpApp {
         is_range: bool,
     ) -> Response<Full<Bytes>> {
         self.runtime.record_query_request();
-        let Ok(permit) = Arc::clone(&self.query_slots).try_acquire_owned() else {
+        let Ok(admission) = Arc::clone(&self.query_admission).try_acquire_owned() else {
             self.runtime.record_query_error();
             return api_error_json(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -626,22 +647,36 @@ impl ClusterHttpApp {
 
         let started = Instant::now();
         let deadline = started + timeout;
+        // Smaller machines queue a bounded number of queries under the caller's deadline.
+        // A cancelled worker keeps its execution permit until it really stops.
+        let Ok(Ok(permit)) = tokio::time::timeout_at(
+            deadline.into(),
+            Arc::clone(&self.query_slots).acquire_owned(),
+        )
+        .await
+        else {
+            self.runtime.record_query_error();
+            return json_error_response(&ClusterHttpError::timeout());
+        };
         let rt = Arc::clone(&self.runtime);
 
         let worker = tokio::task::spawn_blocking(move || {
+            let _admission = admission;
             let borrowed_hdrs: Vec<(&[u8], &[u8])> = raw_headers
                 .iter()
                 .map(|(k, v)| (k.as_slice(), v.as_slice()))
                 .collect();
-            rt.execute_promql(
-                &raw_uri,
-                &borrowed_hdrs,
-                &params,
-                is_range,
-                use_start_timestamps,
-                started,
-                deadline,
-            )
+            rt.retry_during_handoff(Some(deadline), || {
+                rt.execute_promql(
+                    &raw_uri,
+                    &borrowed_hdrs,
+                    &params,
+                    is_range,
+                    use_start_timestamps,
+                    started,
+                    deadline,
+                )
+            })
             .map(|(bytes, _)| attach_permit(bytes, permit))
         });
 
@@ -695,8 +730,10 @@ impl ClusterHttpApp {
                 .iter()
                 .map(|(k, v)| (k.as_slice(), v.as_slice()))
                 .collect();
-            rt.execute_discovery(&raw_uri, &borrowed_hdrs, &params, endpoint)
-                .map(|(bytes, _)| attach_permit(bytes, permit))
+            rt.retry_during_handoff(None, || {
+                rt.execute_discovery(&raw_uri, &borrowed_hdrs, &params, endpoint.clone())
+            })
+            .map(|(bytes, _)| attach_permit(bytes, permit))
         })
         .await;
 
@@ -818,8 +855,10 @@ impl ClusterHttpApp {
                 .iter()
                 .map(|(k, v)| (k.as_slice(), v.as_slice()))
                 .collect();
-            rt.execute_remote_read(&raw_uri, &borrowed_hdrs, &body)
-                .map(|(bytes, _)| attach_permit(bytes, permit))
+            rt.retry_during_handoff(None, || {
+                rt.execute_remote_read(&raw_uri, &borrowed_hdrs, &body)
+            })
+            .map(|(bytes, _)| attach_permit(bytes, permit))
         })
         .await;
 
@@ -869,8 +908,10 @@ impl ClusterHttpApp {
                 .iter()
                 .map(|(k, v)| (k.as_slice(), v.as_slice()))
                 .collect();
-            rt.execute_tsdb_status(&raw_uri, &borrowed_hdrs, &params)
-                .map(|(bytes, _)| attach_permit(bytes, permit))
+            rt.retry_during_handoff(None, || {
+                rt.execute_tsdb_status(&raw_uri, &borrowed_hdrs, &params)
+            })
+            .map(|(bytes, _)| attach_permit(bytes, permit))
         })
         .await;
 
@@ -904,7 +945,7 @@ impl ClusterHttpApp {
                 .iter()
                 .map(|(k, v)| (k.as_slice(), v.as_slice()))
                 .collect();
-            rt.execute_series_count(&raw_uri, &borrowed_hdrs)
+            rt.retry_during_handoff(None, || rt.execute_series_count(&raw_uri, &borrowed_hdrs))
                 .map(|(bytes, _)| attach_permit(bytes, permit))
         });
 
@@ -971,8 +1012,10 @@ impl ClusterHttpApp {
                 .iter()
                 .map(|(k, v)| (k.as_slice(), v.as_slice()))
                 .collect();
-            rt.execute_export(&raw_uri, &borrowed_hdrs, &params)
-                .map(|(bytes, _)| attach_permit(bytes, permit))
+            rt.retry_during_handoff(None, || {
+                rt.execute_export(&raw_uri, &borrowed_hdrs, &params)
+            })
+            .map(|(bytes, _)| attach_permit(bytes, permit))
         });
 
         match tokio::time::timeout(MAX_QUERY_TIMEOUT, worker).await {
@@ -1366,4 +1409,51 @@ fn method_not_allowed(allow: &'static str) -> Response<Full<Bytes>> {
     r.headers_mut()
         .insert(header::ALLOW, HeaderValue::from_static(allow));
     r
+}
+
+#[cfg(test)]
+mod memory_tests {
+    use super::*;
+    use crate::memory::MemoryBudget;
+    use crate::runtime::ClusterRuntimeConfig;
+    use http_body_util::BodyExt;
+
+    #[tokio::test]
+    async fn queued_queries_use_the_client_deadline_and_release_admission() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = ClusterRuntimeConfig::new(root.path());
+        config.memory = MemoryBudget::detect(60, Some(128)).unwrap();
+        let runtime = ClusterRuntime::open(config).unwrap();
+        let app = ClusterHttpApp::new(runtime.clone());
+        assert_eq!(app.query_slots.available_permits(), 1);
+        let held = app.query_slots.clone().try_acquire_owned().unwrap();
+        let request = |timeout: &str| {
+            Request::get(format!("/api/v1/query?query=1&timeout={timeout}"))
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        };
+        let expired = app.clone().handle(request("1ms")).await;
+        assert_eq!(expired.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = expired.into_body().collect().await.unwrap().to_bytes();
+        let error: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(error["errorType"], "timeout");
+        assert_eq!(
+            app.query_admission.available_permits(),
+            MAX_INFLIGHT_QUERIES
+        );
+        let next = app.clone().handle(request("10s"));
+        tokio::pin!(next);
+        assert!(futures_util::poll!(&mut next).is_pending());
+        assert_eq!(
+            app.query_admission.available_permits(),
+            MAX_INFLIGHT_QUERIES - 1
+        );
+        drop(held);
+        let reply = next.await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert_eq!(app.query_slots.available_permits(), 0);
+        drop(reply);
+        assert_eq!(app.query_slots.available_permits(), 1);
+        runtime.close().unwrap();
+    }
 }

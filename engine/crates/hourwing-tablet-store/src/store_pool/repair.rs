@@ -224,30 +224,55 @@ impl<F: Fs> SliceExport<F> {
         self,
         max_samples: usize,
     ) -> Result<Option<(LogicalSliceHeader, Vec<LogicalSliceChunk>)>> {
+        let (header, chunks, more) = self.run_page(max_samples, usize::MAX, None)?;
+        Ok((!more).then_some((header, chunks)))
+    }
+
+    pub fn run_page(
+        self,
+        max_samples: usize,
+        max_bytes: usize,
+        after: Option<(ScopeId, SeriesId, i64)>,
+    ) -> Result<(LogicalSliceHeader, Vec<LogicalSliceChunk>, bool)> {
         let selector = &self.selector;
         let slice_wm = self.slice_wm;
-        let mut by_scope: BTreeMap<ScopeId, BTreeMap<(SeriesId, i64), TimedSample>> =
-            BTreeMap::new();
-        let mut matched = 0usize;
-        let mut record = |scope: ScopeId, s: TimedSample| -> bool {
-            if selector.scope_filter.is_some_and(|f| f != scope)
-                || !selector.slot_range.contains(s.series_id.slot())
-                || !s.origin.is_visible_at(slice_wm)
-                || s.origin.tablet_seq < selector.seq_range.start.0
-                || s.timestamp_ms < selector.time_range.min_ts
-                || s.timestamp_ms > selector.time_range.max_ts
+        let mut rows = BTreeMap::<_, (TimedSample, usize)>::new();
+        let mut scratch = Vec::new();
+        let mut sample_bytes = 0usize;
+        let mut first_omitted = None;
+        let mut record = |scope: ScopeId, sample: TimedSample| {
+            let key = (scope, sample.series_id, sample.timestamp_ms);
+            if after.is_some_and(|previous| key <= previous)
+                || first_omitted.is_some_and(|limit| key >= limit)
+                || selector.scope_filter.is_some_and(|filter| filter != scope)
+                || !selector.slot_range.contains(sample.series_id.slot())
+                || !sample.origin.is_visible_at(slice_wm)
+                || sample.origin.tablet_seq < selector.seq_range.start.0
+                || sample.timestamp_ms < selector.time_range.min_ts
+                || sample.timestamp_ms > selector.time_range.max_ts
+                || rows
+                    .get(&key)
+                    .is_some_and(|(old, _)| old.origin > sample.origin)
             {
-                return true;
+                return;
             }
-            matched += 1;
-            upsert_lww(by_scope.entry(scope).or_default(), s);
-            matched <= max_samples
+            scratch.clear();
+            encode_timed_sample(&mut scratch, &sample);
+            sample_bytes += scratch.len();
+            if let Some((_, previous)) = rows.insert(key, (sample, scratch.len())) {
+                sample_bytes -= previous;
+            }
+            while rows.len() > max_samples || sample_bytes > max_bytes {
+                let Some((omitted, (_, size))) = rows.pop_last() else {
+                    break;
+                };
+                sample_bytes -= size;
+                first_omitted = Some(omitted);
+            }
         };
         for (scope, file) in self.l1_files {
             for s in L1PartReader::open(file)?.read_all_samples()? {
-                if !record(scope, s) {
-                    return Ok(None);
-                }
+                record(scope, s);
             }
         }
         for file in self.l0_files {
@@ -265,46 +290,68 @@ impl<F: Fs> SliceExport<F> {
                 .collect();
             for scope in scopes {
                 for s in reader.read_all_scope_samples(scope)? {
-                    if !record(scope, s) {
-                        return Ok(None);
-                    }
+                    record(scope, s);
                 }
             }
         }
         for (scope, s) in self.staging.iter() {
-            if !record(*scope, s.clone()) {
-                return Ok(None);
-            }
+            record(*scope, s.clone());
         }
-        let mut chunks = Vec::with_capacity(by_scope.len());
-        for (scope_id, rows) in by_scope {
-            let mut defs = BTreeMap::new();
-            let mut samples = Vec::with_capacity(rows.len());
-            for ((sid, _), sample) in rows {
-                if let std::collections::btree_map::Entry::Vacant(e) = defs.entry(sid) {
-                    if let Some(def) = self.directory.get(sid) {
-                        if def.first_origin.is_visible_at(slice_wm) {
-                            e.insert(def);
-                        }
-                    }
-                }
-                samples.push(sample);
-            }
-            chunks.push(LogicalSliceChunk {
-                scope_id,
-                series_defs: defs.into_values().collect(),
-                samples,
-            });
-        }
-        let header = LogicalSliceHeader {
+        let mut header = LogicalSliceHeader {
             selector: selector.clone(),
             source_epoch: self.source_epoch,
             max_local_by_slot: self.max_local_by_slot,
             retry_ledger_entries: self.retry_ledger_entries,
-            chunk_count: chunks.len() as u32,
-            content_sha256: compute_logical_slice_digest(selector, &chunks),
+            chunk_count: 0,
+            content_sha256: [0; 32],
         };
-        Ok(Some((header, chunks)))
+        const MAX_VARINT: usize = 10;
+        let mut used = encode_logical_slice(&header, &[]).len() + MAX_VARINT - 1;
+        let mut chunks = Vec::<LogicalSliceChunk>::new();
+        let mut more = first_omitted.is_some();
+        for ((scope_id, series_id, _), (sample, size)) in rows {
+            let new_scope = chunks.last().is_none_or(|chunk| chunk.scope_id != scope_id);
+            let new_series = new_scope
+                || chunks
+                    .last()
+                    .and_then(|chunk| chunk.samples.last())
+                    .is_none_or(|previous| previous.series_id != series_id);
+            let definition = new_series
+                .then(|| self.directory.get(series_id))
+                .flatten()
+                .filter(|def| def.first_origin.is_visible_at(slice_wm));
+            scratch.clear();
+            if let Some(def) = &definition {
+                def.encode(&mut scratch);
+            }
+            used += size + scratch.len() + if new_scope { 3 * MAX_VARINT } else { 0 };
+            if used > max_bytes {
+                more = true;
+                break;
+            }
+            if new_scope {
+                chunks.push(LogicalSliceChunk {
+                    scope_id,
+                    series_defs: Vec::new(),
+                    samples: Vec::new(),
+                });
+            }
+            let chunk = chunks
+                .last_mut()
+                .ok_or(ContractError::InvalidArgument("missing slice chunk"))?;
+            if let Some(def) = definition {
+                chunk.series_defs.push(def);
+            }
+            chunk.samples.push(sample);
+        }
+        if max_bytes != usize::MAX && chunks.is_empty() && (more || used > max_bytes) {
+            return Err(ContractError::InvalidArgument(
+                "backfill metadata or one sample exceeds page budget",
+            ));
+        }
+        header.chunk_count = chunks.len() as u32;
+        header.content_sha256 = compute_logical_slice_digest(selector, &chunks);
+        Ok((header, chunks, more))
     }
 }
 
@@ -373,8 +420,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
     }
 
     /// The state of `old` re-enrolled per `rejoin`, or `None` when it cannot be kept. Kept rows
-    /// that were not checkpointed move into a new L0 part, written here with the next part id;
-    /// its path is added to `new_parts`.
+    /// that cannot stay in the WAL move into a new L0 part, added to `new_parts`.
     fn stage_rejoin(
         &self,
         old: &DiskTabletState,
@@ -427,13 +473,27 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
 
         let mut state = old.clone();
         let now = self.clock.now_millis();
-        // The WAL holds no entry of `(keep, cut]`, so recovery must start above `cut`: the kept
-        // uncheckpointed rows move into a part, and the checkpoint cut becomes `cut`.
+        // A clean handoff changes no local sequence or origin. Keep the old checkpoint
+        // cut so recovery replays the same WAL records and GC cannot reclaim them.
+        // Gaps and divergent tails still require materializing the retained prefix.
+        let keep_wal = old.fence.role == TabletRole::Primary
+            && keep == rejoin.cut
+            && old.fence.durable_seq == keep
+            && old.fence.committed_seq == keep
+            && old.coverage.is_fully_caught_up()
+            && !old.staging_has_mismatched_seq
+            && old.uncommitted_seq_bounds.is_empty();
         let mut by_scope: BTreeMap<ScopeId, Vec<TimedSample>> = BTreeMap::new();
-        for (scope, row) in state.staging_samples.iter() {
-            if row.origin.tablet_seq <= keep.0 {
-                by_scope.entry(*scope).or_default().push(row.clone());
+        if !keep_wal {
+            for (scope, row) in state.staging_samples.iter() {
+                if row.origin.tablet_seq <= keep.0 {
+                    by_scope.entry(*scope).or_default().push(row.clone());
+                }
             }
+            state.staging_samples = StagingRows::new();
+            state.sealed_staging_count = 0;
+            state.staging_has_mismatched_seq = false;
+            state.fence.checkpoint_cut_seq = rejoin.cut;
         }
         let mut kept_bounds: Option<TimeRange> = None;
         for (&seq, &tr) in &state.uncommitted_seq_bounds {
@@ -444,10 +504,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 }));
             }
         }
-        state.staging_samples = StagingRows::new();
-        state.sealed_staging_count = 0;
         state.uncommitted_seq_bounds.clear();
-        state.staging_has_mismatched_seq = false;
         if state
             .directory
             .all_defs()
@@ -458,9 +515,10 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 .all_defs()
                 .filter(|def| def.first_origin.tablet_seq <= keep.0)
                 .collect();
-            state.directory = Arc::new(ReplicaSeriesDirectory::new(
+            state.directory = Arc::new(ReplicaSeriesDirectory::with_label_cache(
                 tablet_id,
                 state.fence.slot_range,
+                self.label_cache.clone(),
             ));
             state.dirty_defs = Arc::new(BTreeMap::new());
             for def in &defs {
@@ -495,7 +553,6 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         fence.fenced_epoch = rejoin.epoch;
         fence.durable_seq = rejoin.cut;
         fence.committed_seq = rejoin.cut;
-        fence.checkpoint_cut_seq = rejoin.cut;
         fence.donor_clamp = None;
         fence.lineage = lineage;
         for (&slot, &local) in &rejoin.max_local_by_slot {
@@ -746,6 +803,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         let mut new_parts = Vec::new();
         let mut obsolete = Vec::new();
         let mut changed = Vec::new();
+        let mut publish = false;
         let mut results = Vec::with_capacity(changes.len());
         for change in changes {
             let result = match change {
@@ -785,8 +843,15 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                             tracker.unregister_tablet(tablet_id);
                         }
                         tracker.upsert_tablet_cut(tablet_id, state.fence.checkpoint_cut_seq)?;
+                        // Retaining the directory only needs its outstanding dirty definitions.
+                        if !staged_tablets
+                            .get(&tablet_id)
+                            .is_some_and(|old| Arc::ptr_eq(&old.directory, &state.directory))
+                        {
+                            changed.push(tablet_id);
+                        }
                         staged_tablets.insert(tablet_id, state);
-                        changed.push(tablet_id);
+                        publish = true;
                         Ok(was_kept)
                     })
                 }
@@ -805,13 +870,14 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                         );
                         tracker.unregister_tablet(tablet_id);
                         changed.push(tablet_id);
+                        publish = true;
                     }
                     Ok(removed.is_some())
                 }
             };
             results.push(result);
         }
-        if !changed.is_empty() {
+        if publish {
             self.publish_manifest_with_files(
                 staged_tablets,
                 Some(tracker),

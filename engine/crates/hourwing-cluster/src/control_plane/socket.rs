@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::peer_rpc::{self, PeerRpc};
+use crate::product::VOTERS;
 use hourwing_faultfs::{write_all_at, File as _, Fs, Open, RealFs};
 use openraft::error::Fatal;
 use openraft::raft::{
@@ -405,6 +406,9 @@ fn fetch_routing(
             ROUTING_FETCH_TIMEOUT,
         )
         .map_err(rpc_error)??;
+    if state.catalog.expansion.is_some() {
+        rpc.note_expansion();
+    }
     Ok(FetchedRouting { sent, state })
 }
 
@@ -650,6 +654,8 @@ pub(crate) struct SocketControlPlane {
     pub(super) dead_node_delay_ns: u64,
     /// Serializes planning passes on the leader and remembers what it last logged.
     pub(super) planning: Mutex<super::repair::PlannerLog>,
+    pub(crate) handoff_ready: tokio::sync::Notify,
+    pub(super) coverage_batch: super::repair::CoverageBatch,
     route_key_shared_k: BTreeMap<String, u16>,
     leader_routing_cache: Mutex<Option<CachedLeaderRouting>>,
     routing_cache: RoutingCache,
@@ -701,7 +707,7 @@ impl SocketControlPlane {
         Ok(Arc::new(Self {
             voter: OpenRaftVoterHandle {
                 voter_id: NodeId(id),
-                all_voters: rpc.peers.keys().copied().collect(),
+                all_voters: VOTERS.to_vec(),
                 raft,
                 store,
                 quorum_source: QuorumSource::Socket(contacts),
@@ -716,6 +722,8 @@ impl SocketControlPlane {
             rpc,
             dead_node_delay_ns,
             planning: Mutex::new(Default::default()),
+            handoff_ready: tokio::sync::Notify::new(),
+            coverage_batch: Default::default(),
             route_key_shared_k,
             leader_routing_cache: Mutex::new(None),
             routing_cache: RoutingCache::default(),
@@ -744,9 +752,12 @@ impl SocketControlPlane {
                     )
                 })
                 .collect::<BTreeMap<_, _>>();
+            // Extra storage nodes follow the catalog but cannot vote or extend a quorum lease.
+            let membership = openraft::Membership::new(vec![VOTERS.into_iter().collect()], members)
+                .map_err(|e| format!("initial Raft membership: {e}"))?;
             self.voter
                 .raft
-                .initialize(members)
+                .initialize(membership)
                 .await
                 .map_err(|e| format!("initialize Raft: {e}"))?;
         }
@@ -775,6 +786,9 @@ impl SocketControlPlane {
         method: u8,
         body: &[u8],
     ) -> Result<Vec<u8>, String> {
+        if !VOTERS.contains(&from) {
+            return Err("Raft sender must be a control-plane voter".into());
+        }
         let raft = &self.voter.raft;
         let bytes = match method {
             peer_rpc::VOTE => {
@@ -839,7 +853,7 @@ impl SocketControlPlane {
             .replication
             .as_ref()?
             .iter()
-            .filter(|(&id, _)| id != me)
+            .filter(|(&id, _)| id != me && VOTERS.contains(&id))
             .max_by_key(|(&id, matched)| (matched.map(|log| log.index), std::cmp::Reverse(id)))
             .map(|(&id, _)| id)?;
         raft.trigger().transfer_leader(target).await.ok()?;
@@ -858,10 +872,8 @@ impl SocketControlPlane {
     /// heartbeat; the others keep it for when one of them leads.
     pub(crate) async fn announce_presence(&self) {
         self.voter.record_presence(NodeId(self.rpc.id));
-        let calls = self
-            .rpc
-            .peers
-            .keys()
+        let calls = VOTERS
+            .iter()
             .filter(|&&id| id != self.rpc.id)
             .map(|&id| async move {
                 let Ok(frame) = self.rpc.encode_json(peer_rpc::PRESENCE, &()) else {
@@ -1012,6 +1024,9 @@ impl SocketControlPlane {
             "committed": state.committed, "vote": state.vote, "snapshot": state.current_snapshot.as_ref().map(|(m, _)| m),
             "snapshot_installs": state.snapshots_installed, "catalog_version": state.catalog.catalog_version,
             "members": state.last_membership.membership().voter_ids().collect::<Vec<_>>(),
+            "storage_nodes": state.catalog.storage_nodes.keys().collect::<Vec<_>>(),
+            "expansion": state.catalog.expansion,
+            "learners": state.last_membership.membership().non_write_voter_ids().collect::<Vec<_>>(),
             "routes": state.catalog.route_key_to_scope,
         })
     }
@@ -1036,7 +1051,13 @@ impl ControlPlaneService for SocketControlPlane {
     ) -> Result<Arc<RoutingTableSnapshot>, ControlPlaneError> {
         let clock = self.voter.clock.as_ref();
         let timing = self.voter.lease_timing;
-        let applied = self.voter.store.inner.read().catalog.catalog_version;
+        let applied = {
+            let state = self.voter.store.inner.read();
+            if state.catalog.expansion.is_some() {
+                self.rpc.note_expansion();
+            }
+            state.catalog.catalog_version
+        };
         if self.voter.is_raft_leader() {
             let now = clock.now();
             return match self.leader_cached_routing() {
@@ -1165,14 +1186,14 @@ impl GatewayControlPlane {
 
     fn peer_order(&self) -> Vec<u64> {
         let preferred = *self.cached_leader.lock();
-        let mut order = Vec::with_capacity(self.rpc.peers.len());
+        let mut order = Vec::with_capacity(VOTERS.len());
         if let Some(id) = preferred {
-            if self.rpc.peers.contains_key(&id) {
+            if VOTERS.contains(&id) && self.rpc.peers.contains_key(&id) {
                 order.push(id);
             }
         }
         for &id in self.rpc.peers.keys() {
-            if Some(id) != preferred {
+            if VOTERS.contains(&id) && Some(id) != preferred {
                 order.push(id);
             }
         }
@@ -1200,7 +1221,10 @@ impl GatewayControlPlane {
                 Err(ControlPlaneError::NotLeader { leader_hint }) => {
                     last_err = ControlPlaneError::NotLeader { leader_hint };
                     if let Some(NodeId(hint)) = leader_hint {
-                        if self.rpc.peers.contains_key(&hint) && !visited.contains(&hint) {
+                        if VOTERS.contains(&hint)
+                            && self.rpc.peers.contains_key(&hint)
+                            && !visited.contains(&hint)
+                        {
                             *self.cached_leader.lock() = Some(hint);
                             next_target = Some(hint);
                             continue;
@@ -1345,6 +1369,35 @@ mod tests {
     #[tokio::test]
     async fn durable_store_passes_the_openraft_storage_suite() {
         Suite::test_all(DiskStores).await.unwrap();
+    }
+
+    #[test]
+    fn readers_keep_the_last_durable_catalog_until_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("raft-state.json");
+        let store = RaftDisk::open_store(path.clone(), false).unwrap();
+        let initial = store.inner.read().catalog.catalog_version;
+        store
+            .update(|next| {
+                next.catalog.catalog_version += 1;
+                assert_eq!(
+                    store.inner.try_read().unwrap().catalog.catalog_version,
+                    initial
+                );
+                assert!(store.inner.try_upgradable_read().is_none());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(store.inner.read().catalog.catalog_version, initial + 1);
+        assert!(store
+            .update(|next| {
+                next.catalog.catalog_version += 1;
+                Err::<(), _>(io::Error::other("reject update"))
+            })
+            .is_err());
+        assert_eq!(store.inner.read().catalog.catalog_version, initial + 1);
+        let reopened = RaftDisk::open_store(path, true).unwrap();
+        assert_eq!(reopened.inner.read().catalog.catalog_version, initial + 1);
     }
 
     /// A leader's routing reply for a 3-node catalog with one tablet whose primary is node 1.

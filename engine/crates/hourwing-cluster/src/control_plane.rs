@@ -18,6 +18,8 @@
 //!   - Steady-state `committed_seq` watermark observations.
 
 pub(crate) mod election;
+mod expansion;
+pub use expansion::StorageExpansion;
 pub(crate) mod repair;
 pub(crate) mod socket;
 
@@ -460,6 +462,8 @@ pub struct CpReplicatedCatalog {
     pub next_scope_id: u32,
     pub default_shared_k: u16,
     pub storage_nodes: BTreeMap<u64, bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expansion: Option<StorageExpansion>,
     pub route_key_to_scope: BTreeMap<String, u32>,
     pub scope_to_route_key: BTreeMap<u32, String>,
     pub scope_placements: BTreeMap<u32, SerScopePlacement>,
@@ -491,6 +495,7 @@ impl Default for CpReplicatedCatalog {
             next_scope_id: ScopeId::FIRST_ALLOCATABLE.0,
             default_shared_k: DEFAULT_SHARED_SHUFFLE_K,
             storage_nodes: BTreeMap::new(),
+            expansion: None,
             route_key_to_scope: BTreeMap::new(),
             scope_to_route_key: BTreeMap::new(),
             scope_placements,
@@ -580,6 +585,13 @@ pub enum CpRequest {
     /// Several requests applied in order as one Raft entry, each with its own response. A batch
     /// counts as one committed mutation and may not contain another batch.
     Batch(Vec<CpRequest>),
+    BeginExpansion {
+        version: u64,
+        plan: StorageExpansion,
+    },
+    FinishExpansion {
+        node: u64,
+    },
 }
 
 impl std::fmt::Display for CpRequest {
@@ -600,6 +612,8 @@ impl std::fmt::Display for CpRequest {
             Self::RecordCoverageMilestone(_) => "RecordCoverageMilestone",
             Self::RetireRetainedDonor { .. } => "RetireRetainedDonor",
             Self::Batch(_) => "Batch",
+            Self::BeginExpansion { .. } => "BeginExpansion",
+            Self::FinishExpansion { .. } => "FinishExpansion",
         };
         f.write_str(name)
     }
@@ -740,7 +754,11 @@ impl CpReplicatedCatalog {
         t.epoch = new_epoch;
         t.allocated_epoch = new_epoch;
         t.primary = new_primary;
-        t.backfill_started = returning;
+        t.backfill_started = returning
+            || self
+                .expansion
+                .as_ref()
+                .is_some_and(|plan| Some(plan.node) == new_secondary && plan.includes(tablet_id));
         t.secondary = new_secondary;
         t.committed_seq = new_committed;
         t.active_migration = None;
@@ -811,6 +829,8 @@ impl CpReplicatedCatalog {
 
     fn apply_one(&mut self, req: CpRequest) -> CpResponse {
         match req {
+            CpRequest::BeginExpansion { version, plan } => self.start_expansion(version, plan),
+            CpRequest::FinishExpansion { node } => self.finish_expansion(node),
             CpRequest::Batch(_) => CpResponse::Rejected("nested batch".into()),
             CpRequest::ReconfigureTablets(changes) => {
                 let epochs = changes
@@ -1529,6 +1549,7 @@ impl CpReplicatedCatalog {
                 read_lease_valid: p_lease_ok,
                 committed_seq: p_comm,
                 coverage: p_cov,
+                backfill_started: !t.primary_caught_up,
             };
 
             let secondary_state = if let Some(sec_raw) = t.secondary {
@@ -1561,6 +1582,7 @@ impl CpReplicatedCatalog {
                     read_lease_valid: false,
                     committed_seq: s_comm,
                     coverage: s_cov,
+                    backfill_started: t.backfill_started && !t.secondary_caught_up,
                 })
             } else {
                 None
@@ -1586,6 +1608,7 @@ impl CpReplicatedCatalog {
                     read_lease_valid: false,
                     committed_seq: d_seq,
                     coverage: d_cov,
+                    backfill_started: false,
                 });
             }
 
@@ -1641,7 +1664,7 @@ impl CpReplicatedCatalog {
         let hist_tr = pending_time_ranges
             .first()
             .and_then(|&(lo, hi)| TimeRange::inclusive(lo, hi).ok())
-            .or_else(|| TimeRange::inclusive(i64::MIN / 4, i64::MAX / 4).ok());
+            .or(Some(CoverageManifest::ALL_TIME));
         let cut = TabletSeq(backfill_cut_raw.max(1));
         let mut cov =
             CoverageManifest::new_enrolling_with_backfill(sg, tid, sr, epoch, cut, hist_tr, donor)
@@ -1731,15 +1754,20 @@ impl CpRaftStore {
 
     /// Applies `f` to a copy of the state and publishes it only after the disk image is durable.
     fn update<T>(&self, f: impl FnOnce(&mut CpStoreInner) -> io::Result<T>) -> io::Result<T> {
-        let mut guard = self.inner.write();
-        let out = if let Some(disk) = &self.disk {
+        let (guard, out) = if let Some(disk) = &self.disk {
+            // Serialize writers from snapshot through publication. Routing and lease
+            // readers can still inspect the last durable image during the disk sync.
+            let guard = self.inner.upgradable_read();
             let mut next = guard.clone();
             let out = f(&mut next)?;
             disk.persist(&next)?;
+            let mut guard = parking_lot::RwLockUpgradableReadGuard::upgrade(guard);
             *guard = next;
-            out
+            (guard, out)
         } else {
-            f(&mut guard)?
+            let mut guard = self.inner.write();
+            let out = f(&mut guard)?;
+            (guard, out)
         };
         self.committed_mutations_atomic
             .store(guard.catalog.committed_client_mutations, Ordering::SeqCst);

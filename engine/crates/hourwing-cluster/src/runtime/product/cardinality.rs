@@ -68,6 +68,7 @@ pub(crate) struct PrimaryCardinality {
     active: FastHashMap<Identity, (ScopeId, i64)>,
     expiry: BTreeMap<i64, FastHashSet<Identity>>,
     active_by_scope: FastHashMap<ScopeId, u64>,
+    active_by_tablet: FastHashMap<TabletId, u64>,
     /// In-flight reservations across concurrent disjoint-tablet primary write groups so
     /// per-scope and per-tenant quotas remain strictly enforced while WAL flushes run in parallel.
     in_flight_by_scope: FastHashMap<ScopeId, Projected>,
@@ -88,6 +89,7 @@ impl PrimaryCardinality {
             active: FastHashMap::new(),
             expiry: BTreeMap::new(),
             active_by_scope: FastHashMap::new(),
+            active_by_tablet: FastHashMap::new(),
             in_flight_by_scope: FastHashMap::new(),
             wall_ms: 0,
         }
@@ -108,9 +110,12 @@ impl PrimaryCardinality {
 
     // A returning old primary may have recovered these identities from its disk.
     // Fencing or installing it as a secondary transfers accounting to the new primary.
-    pub(super) fn forget_tablet(&mut self, tablet: TabletId) {
+    pub(super) fn forget_tablets(&mut self, tablets: &FastHashSet<TabletId>) {
+        for tablet in tablets {
+            self.active_by_tablet.remove(tablet);
+        }
         self.active.retain(|id, (scope, expiry)| {
-            if id.0 != tablet {
+            if !tablets.contains(&id.0) {
                 return true;
             }
             if let Some(bucket) = self.expiry.get_mut(expiry) {
@@ -129,6 +134,13 @@ impl PrimaryCardinality {
 
     pub(crate) fn active_series_total(&self) -> u64 {
         self.active.len() as u64
+    }
+
+    pub(super) fn tablet_loads(&self) -> BTreeMap<u64, u64> {
+        self.active_by_tablet
+            .iter()
+            .map(|(id, &count)| (id.0, count))
+            .collect()
     }
 
     pub(crate) fn active_series_by_scope(&self) -> BTreeMap<u32, u64> {
@@ -156,6 +168,13 @@ impl PrimaryCardinality {
             };
             for identity in identities {
                 if let Some((scope, _)) = self.active.remove(&identity) {
+                    if let FastEntry::Occupied(mut count) = self.active_by_tablet.entry(identity.0)
+                    {
+                        *count.get_mut() -= 1;
+                        if *count.get() == 0 {
+                            count.remove();
+                        }
+                    }
                     if let FastEntry::Occupied(mut count) = self.active_by_scope.entry(scope) {
                         *count.get_mut() -= 1;
                         if *count.get() == 0 {
@@ -185,6 +204,7 @@ impl PrimaryCardinality {
             FastEntry::Vacant(entry) => {
                 entry.insert((scope, expiry));
                 *self.active_by_scope.entry(scope).or_default() += 1;
+                *self.active_by_tablet.entry(id.0).or_default() += 1;
             }
         }
         self.expiry.entry(expiry).or_default().insert(id);
@@ -405,8 +425,11 @@ mod tests {
         card.mark_active((tid, SeriesId(1)), scope, expiry);
         card.mark_active((tid, SeriesId(2)), ScopeId(8), expiry);
         card.mark_active((TabletId(2), SeriesId(1)), scope, expiry);
-        card.forget_tablet(tid);
-        card.forget_tablet(tid);
+        assert_eq!(card.tablet_loads(), BTreeMap::from([(1, 2), (2, 1)]));
+        let demoted = FastHashSet::from([tid]);
+        card.forget_tablets(&demoted);
+        card.forget_tablets(&demoted);
+        assert_eq!(card.tablet_loads(), BTreeMap::from([(2, 1)]));
         assert_eq!(card.active_series_total(), 1);
         assert_eq!(
             card.active_series_by_scope(),
@@ -418,5 +441,6 @@ mod tests {
         card.expire();
         assert_eq!(card.active_series_total(), 1);
         assert_eq!(card.active_series_by_scope(), BTreeMap::from([(8, 1)]));
+        assert_eq!(card.tablet_loads(), BTreeMap::from([(1, 1)]));
     }
 }

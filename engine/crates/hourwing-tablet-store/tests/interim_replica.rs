@@ -143,6 +143,101 @@ fn copy_one_slice(source: &Pool, target: &mut Pool, epoch: Epoch, max_rows: u64)
 }
 
 #[test]
+fn byte_limited_backfill_resumes_inside_one_timestamp_without_claiming_coverage() {
+    let clock = Arc::new(SimClock::new(5_000_000));
+    let mut source = primary(&CrashFs::new(), "/origin", &clock);
+    write(&mut source, Epoch(1), 1, 64, 123, true);
+    write(&mut source, Epoch(1), 2, 32, 123, true);
+    let enrollment = source.export_enrollment(TID, Epoch(1)).unwrap();
+    let cut = enrollment.cut;
+    let epoch = Epoch(2);
+    let mut disk = CrashFs::new();
+    let mut target = open(&disk, "/paged", &clock);
+    target.enable_catalog_v2();
+    target
+        .register_tablet(TabletRegistration::backfilling_secondary(
+            GROUP,
+            TID,
+            slots(),
+            epoch,
+            cut,
+            enrollment.max_local_by_slot,
+            CoverageManifest::new_enrolling_with_backfill(
+                GROUP,
+                TID,
+                slots(),
+                epoch,
+                cut,
+                Some(CoverageManifest::ALL_TIME),
+                NodeId(1),
+            )
+            .unwrap(),
+        ))
+        .unwrap();
+    let selector = LogicalSliceSelector {
+        scope_group: GROUP,
+        tablet_id: TID,
+        slot_range: slots(),
+        scope_filter: None,
+        seq_range: SeqRange::new(TabletSeq::FIRST, cut).unwrap(),
+        time_range: CoverageManifest::ALL_TIME,
+    };
+    assert!(source
+        .prepare_slice_export(&selector)
+        .unwrap()
+        .run_page(100, 8, None)
+        .is_err());
+    let mut total = 0;
+    loop {
+        let cursor = target.tablet_coverage(TID).unwrap().backfill_cursor();
+        let (header, chunks, more) = source
+            .prepare_slice_export(&selector)
+            .unwrap()
+            .run_page(100, 800, cursor.map(|value| value.after))
+            .unwrap();
+        let encoded = hourwing_tablet_store::encode_logical_slice(&header, &chunks);
+        assert!(encoded.len() <= 800);
+        let (header, chunks) = hourwing_tablet_store::decode_logical_slice(&encoded).unwrap();
+        total += chunks
+            .iter()
+            .map(|chunk| chunk.samples.len())
+            .sum::<usize>();
+        assert!(total <= 64);
+        let staged = target
+            .slice_part_writer(TID, epoch, &chunks)
+            .unwrap()
+            .write(&header, &chunks)
+            .unwrap();
+        let milestone = target
+            .install_backfill_page(&header, &chunks, staged, cursor, more)
+            .unwrap();
+        assert_eq!(milestone.fully_caught_up, !more);
+        if !more {
+            assert!(cursor.is_some());
+            break;
+        }
+        let next = target
+            .tablet_coverage(TID)
+            .unwrap()
+            .backfill_cursor()
+            .unwrap();
+        drop(target);
+        disk = disk.crash_image().recover();
+        target = open(&disk, "/paged", &clock);
+        let coverage = target.tablet_coverage(TID).unwrap();
+        assert_eq!(coverage.backfill_cursor(), Some(next));
+        assert!(coverage
+            .require_local_query_complete(cut, TimeRange::inclusive(123, 123).unwrap())
+            .is_err());
+    }
+    assert_eq!(total, 64);
+    assert_eq!(
+        rows(&target, ReadWatermark::new(epoch, cut)),
+        rows(&source, ReadWatermark::new(Epoch(1), cut))
+    );
+}
+
+#[test]
 fn interim_secondary_copies_history_in_planned_slices_and_resumes_after_reopen() {
     let clock = Arc::new(SimClock::new(5_000_000));
     let source_fs = CrashFs::new();
@@ -230,6 +325,97 @@ fn part_files(fs: &CrashFs, root: &str) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+#[test]
+fn clean_handoff_keeps_the_wal_until_checkpoint_and_replays_each_receipt() {
+    let clock = Arc::new(SimClock::new(5_000_000));
+    for uncommitted_tail in [false, true] {
+        let fs = CrashFs::new();
+        let mut pool = primary(&fs, "/handoff", &clock);
+        write(&mut pool, Epoch(1), 1, 3, 1000, true);
+        write(&mut pool, Epoch(1), 2, 4, 2000, true);
+        let expected = rows(&pool, ReadWatermark::new(Epoch(1), TabletSeq(2)));
+        let enrollment = pool.export_enrollment(TID, Epoch(1)).unwrap();
+        if uncommitted_tail {
+            write(&mut pool, Epoch(1), 3, 5, 3000, false);
+        }
+        let manifest = pool.manifest_seq();
+        let result = pool
+            .apply_catalog_changes(vec![CatalogChange::Enroll {
+                rejoin: Some(Box::new(Rejoin {
+                    epoch: Epoch(2),
+                    cut: enrollment.cut,
+                    authoritative: enrollment.lineage,
+                    max_local_by_slot: enrollment.max_local_by_slot,
+                    retry_ledger: enrollment.retry_ledger,
+                    source: NodeId(2),
+                })),
+                fresh: Box::new(TabletRegistration::standard(
+                    GROUP,
+                    TID,
+                    slots(),
+                    Epoch(2),
+                    TabletRole::Secondary,
+                    CoverageManifest::new_full(GROUP, TID, slots(), Epoch(2)),
+                )),
+            }])
+            .unwrap();
+        assert!(matches!(result.as_slice(), [Ok(true)]));
+        assert_eq!(pool.manifest_seq(), manifest + 1);
+        let check = |pool: &Pool| {
+            let fence = pool.tablet_fence_state(TID).unwrap();
+            assert_eq!(fence.role, TabletRole::Secondary);
+            assert_eq!(
+                (fence.durable_seq, fence.committed_seq),
+                (TabletSeq(2), TabletSeq(2))
+            );
+            assert_eq!(
+                fence.checkpoint_cut_seq,
+                if uncommitted_tail {
+                    TabletSeq(2)
+                } else {
+                    TabletSeq::ZERO
+                }
+            );
+            assert!(pool.tablet_coverage(TID).unwrap().is_fully_caught_up());
+            assert_eq!(
+                rows(pool, ReadWatermark::new(Epoch(2), TabletSeq(2))),
+                expected
+            );
+        };
+        check(&pool);
+        drop(pool);
+        let recovered = fs.crash_image().recover();
+        let mut reopened = open(&recovered, "/handoff", &clock);
+        check(&reopened);
+        reopened
+            .apply_role_changes(&[RoleChange::Promote(TID, Epoch(3))])
+            .unwrap()
+            .pop()
+            .unwrap()
+            .unwrap();
+        for round in 1..=3 {
+            assert_eq!(
+                reopened.is_durable_retry(
+                    TID,
+                    SCOPE,
+                    SubBatchId(round),
+                    &[round as u8; 32],
+                    Epoch(3)
+                ),
+                round <= 2
+            );
+        }
+        write(&mut reopened, Epoch(3), 4, 4, 4000, true);
+        drop(reopened);
+        let replayed = open(&recovered.crash_image().recover(), "/handoff", &clock);
+        let visible = rows(&replayed, ReadWatermark::new(Epoch(3), TabletSeq(3)));
+        assert_eq!(visible.len(), expected.len() + 4);
+        assert!(expected
+            .iter()
+            .all(|(key, value)| visible.get(key) == Some(value)));
+    }
 }
 
 #[test]

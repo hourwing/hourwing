@@ -30,6 +30,7 @@ pub struct ReplicaRouteState {
     pub committed_seq: TabletSeq,
     /// Logical coverage manifest used for D7 fail-closed read verification and secondary offload.
     pub coverage: CoverageManifest,
+    pub backfill_started: bool,
 }
 
 impl ReplicaRouteState {
@@ -50,6 +51,7 @@ impl ReplicaRouteState {
             read_lease_valid: true,
             committed_seq,
             coverage,
+            backfill_started: false,
         }
     }
 
@@ -70,6 +72,7 @@ impl ReplicaRouteState {
             read_lease_valid: false,
             committed_seq,
             coverage,
+            backfill_started: false,
         }
     }
 }

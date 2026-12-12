@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! One product process, one OpenRaft voter and one local tablet storage pool.
+//! A storage process runs a Raft voter or learner and one local tablet pool.
 
 use crate::control_plane::repair::DEFAULT_DEAD_NODE_DELAY_NS;
 use crate::control_plane::socket::{publish, GatewayControlPlane, SocketControlPlane};
@@ -20,7 +20,7 @@ use crate::types::{
 };
 use hourwing_faultfs::{Fs, RealFs};
 use hourwing_router::{RouteKey, ScopePlacement};
-use hourwing_tablet_contract::Clock;
+use hourwing_tablet_contract::{Clock, NodeId};
 use hourwing_tablet_store::{parse_retention_duration_ms, OnlineMaintenance};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -31,9 +31,27 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub use crate::peer_tls::create_peer_certificates;
+pub use crate::peer_tls::{create_peer_certificates, create_peer_certificates_for_nodes};
 
 mod auth_config;
+mod expansion;
+use expansion::PeerExpansion;
+
+pub(crate) const VOTERS: [u64; 3] = [1, 2, 3];
+pub(crate) const MAX_STORAGE_NODES: usize = 6;
+
+/// Keep the three-node disk layout. Larger clusters rotate backups across two
+/// successors to share failover load while bounding replication fanout per primary.
+fn product_specs(nodes: usize, tablets: u16) -> Result<Vec<InitialTabletSpec>, String> {
+    let mut specs = build_uniform_shared_specs(nodes, tablets)?;
+    if nodes > VOTERS.len() {
+        for (index, spec) in specs.iter_mut().enumerate() {
+            let offset = 1 + (index / nodes) % 2;
+            spec.secondary = Some(NodeId(((index + offset) % nodes + 1) as u64));
+        }
+    }
+    Ok(specs)
+}
 
 const MIN_SELF_MONITORING_INTERVAL_MS: u64 = 500;
 /// A stopping Raft leader waits at most this long for another voter to take over.
@@ -42,6 +60,7 @@ const LEADERSHIP_HANDOFF: Duration = Duration::from_secs(2);
 /// Options controlling node role, retention policy, built-in self-monitoring and anonymous access.
 #[derive(Clone, Debug, Default)]
 pub struct ProductOpenOptions {
+    pub memory: crate::memory::MemoryBudget,
     pub role: NodeRole,
     pub retention_override_ms: Option<u64>,
     pub self_monitoring_override: Option<bool>,
@@ -55,6 +74,8 @@ pub struct ProductOpenOptions {
 struct Manifest {
     cluster: String,
     peers: BTreeMap<u64, SocketAddr>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    join_peers: BTreeMap<u64, SocketAddr>,
     tablets: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cardinality_quotas: Option<CardinalityConfig>,
@@ -85,6 +106,7 @@ struct DiskIdentity {
 
 pub struct ProductNode {
     rpc: PeerRpc,
+    expansion: PeerExpansion,
     control: Arc<SocketControlPlane>,
     runtime: Arc<ClusterRuntime>,
     specs: Vec<InitialTabletSpec>,
@@ -151,15 +173,22 @@ impl ProductNode {
                 "ProductNode::open_with_options requires --role=all or --role=storage; use GatewayNode::open for --role=gateway".into(),
             );
         }
+        let manifest_path = manifest;
         let ParsedManifest {
             manifest,
+            join_peers,
             cardinality,
             auth_policy,
             retention_period_ms,
             self_monitoring,
             dead_node_delay_ns,
         } = load_and_validate_manifest(manifest, Some(node), &options)?;
-        let peer_ids: Vec<u64> = manifest.peers.keys().copied().collect();
+        let peer_ids: Vec<u64> = manifest
+            .peers
+            .keys()
+            .chain(join_peers.keys())
+            .copied()
+            .collect();
         let tls = Arc::new(PeerTls::load(tls_dir, PeerIdentity::Node(node), &peer_ids)?);
 
         if bootstrap {
@@ -216,8 +245,10 @@ impl ProductNode {
             return Err("initial tablet enrollment requires --tablet-bootstrap".into());
         }
         let cluster_name = identity.manifest.cluster.clone();
+        let expansion = PeerExpansion::new(manifest_path, &identity.manifest, Some(&dir));
         let rpc = PeerRpc::new(node, Arc::new(identity.manifest.peers), tls);
-        let specs = build_uniform_shared_specs(3, identity.manifest.tablets)?;
+        expansion.install(&rpc, &join_peers)?;
+        let specs = product_specs(rpc.peers.len(), identity.manifest.tablets)?;
         let clock = Arc::new(SystemMonoClock::new());
         let control = SocketControlPlane::open(
             rpc.clone(),
@@ -228,9 +259,12 @@ impl ProductNode {
             dead_node_delay_ns,
         )?;
         let mut cfg = ClusterRuntimeConfig::new(dir);
+        cfg.memory = options.memory;
+        cfg.pool_config.label_cache_bytes = Some(cfg.memory.label_bytes());
+        cfg.pool_config.page_cache_bytes = cfg.memory.page_bytes();
         cfg.auth_policy = auth_policy;
         cfg.allow_anonymous = options.allow_anonymous;
-        cfg.node_count = 3;
+        cfg.node_count = peer_ids.len();
         cfg.tablet_count = identity.manifest.tablets;
         // Keep production rotation and reclaim from being dominated by tiny simulator segments.
         cfg.pool_config.max_wal_segment_bytes = 32 * 1024 * 1024;
@@ -284,6 +318,7 @@ impl ProductNode {
         };
         Ok(Self {
             rpc,
+            expansion,
             control,
             runtime,
             specs,
@@ -328,43 +363,57 @@ impl ProductNode {
     ) -> Result<(), String> {
         // Refuse a client listener the auth policy may not serve before genesis or peer RPC.
         client_listener_addrs(&self.runtime, listen).await?;
-        let addr = self.rpc.peers[&self.rpc.id];
+        let addr = self.rpc.addresses()[&self.rpc.id];
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .map_err(|e| format!("bind tablet RPC {addr}: {e}"))?;
         self.ensure_genesis_initialized().await?;
+        let expansion = self.expansion.clone();
         let control = self.control.clone();
         let runtime = self.runtime.clone();
-        let server = tokio::spawn(self.rpc.clone().serve(listener, move |peer, method, body| {
-            let control = control.clone();
-            let runtime = runtime.clone();
-            async move {
-                if peer_rpc::is_raft_method(method) {
-                    return control.receive_raft(peer, method, &body).await;
+        let read_slots = runtime.config().memory.read_slots();
+        let server = tokio::spawn(self.rpc.clone().serve_budgeted(
+            listener,
+            read_slots,
+            move |peer, method, body| {
+                let control = control.clone();
+                let runtime = runtime.clone();
+                let expansion = expansion.clone();
+                async move {
+                    if peer_rpc::is_raft_method(method) {
+                        return control.receive_raft(peer, method, &body).await;
+                    }
+                    if method == peer_rpc::PRIMARY_WRITE {
+                        return runtime.receive_primary_rpc(body).await;
+                    }
+                    tokio::task::spawn_blocking(move || match method {
+                        peer_rpc::ROUTING
+                        | peer_rpc::ENSURE_ROUTE
+                        | peer_rpc::HEARTBEAT
+                        | peer_rpc::DEPART
+                        | peer_rpc::COVERAGE
+                        | peer_rpc::PRESENCE => control.receive_control(peer, method, &body),
+                        peer_rpc::ENROLL => runtime.receive_enroll(&control, &body),
+                        peer_rpc::BACKFILL => runtime.receive_backfill(&body),
+                        peer_rpc::EXPANSION_PROBE => {
+                            expansion.probe(&control, &runtime, peer, &body)
+                        }
+                        peer_rpc::STATUS => peer_rpc::reply(Ok(serde_json::json!({
+                            "raft": control.status(), "storage": runtime.product_storage_status(),
+                        })))
+                        .map_err(|e| e.to_string()),
+                        _ => runtime.receive_product_rpc(peer, method, &body),
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?
                 }
-                if method == peer_rpc::PRIMARY_WRITE {
-                    return runtime.receive_primary_rpc(body).await;
-                }
-                tokio::task::spawn_blocking(move || match method {
-                    peer_rpc::ROUTING
-                    | peer_rpc::ENSURE_ROUTE
-                    | peer_rpc::HEARTBEAT
-                    | peer_rpc::DEPART
-                    | peer_rpc::COVERAGE
-                    | peer_rpc::PRESENCE => control.receive_control(peer, method, &body),
-                    peer_rpc::ENROLL => runtime.receive_enroll(&control, &body),
-                    peer_rpc::BACKFILL => runtime.receive_backfill(&body),
-                    peer_rpc::STATUS => peer_rpc::reply(Ok(serde_json::json!({
-                        "raft": control.status(), "storage": runtime.product_storage_status(),
-                    })))
-                    .map_err(|e| e.to_string()),
-                    _ => runtime.receive_product_rpc(peer, method, &body),
-                })
-                .await
-                .map_err(|e| e.to_string())?
-            }
-        }));
+            },
+        ));
         let _abort_server = AbortOnDrop(server.abort_handle());
+        let _watch = self.expansion.watch(
+            self.rpc.clone(),
+            Some((self.control.clone(), self.runtime.clone())),
+        );
         eprintln!(
             "hourwing: tablet node {} role {} pid {} RPC {addr} directory {}",
             self.rpc.id,
@@ -491,6 +540,8 @@ impl ProductNode {
 /// over mutually authenticated TLS `PeerRpc` directly to the storage cluster.
 pub struct GatewayNode {
     cluster_name: String,
+    expansion: PeerExpansion,
+    rpc: PeerRpc,
     peer_count: usize,
     runtime: Arc<ClusterRuntime>,
 }
@@ -505,6 +556,7 @@ impl GatewayNode {
         options.role = NodeRole::Gateway;
         let ParsedManifest {
             manifest,
+            join_peers,
             cardinality,
             auth_policy,
             retention_period_ms,
@@ -515,14 +567,17 @@ impl GatewayNode {
         let tls = Arc::new(PeerTls::load(tls_dir, PeerIdentity::Gateway, &peer_ids)?);
         let cluster_name = manifest.cluster.clone();
         let peer_count = manifest.peers.len();
+        let expansion = PeerExpansion::new(manifest_path, &manifest, None);
         let rpc = PeerRpc::new(peer_rpc::GATEWAY_SENDER_ID, Arc::new(manifest.peers), tls);
-        let specs = build_uniform_shared_specs(3, manifest.tablets)?;
+        expansion.install(&rpc, &join_peers)?;
+        let specs = product_specs(peer_count, manifest.tablets)?;
         let clock = Arc::new(SystemMonoClock::new());
         let control = GatewayControlPlane::new(rpc.clone(), clock.clone());
         let mut cfg = ClusterRuntimeConfig::new(PathBuf::new());
+        cfg.memory = options.memory;
         cfg.auth_policy = auth_policy;
         cfg.allow_anonymous = options.allow_anonymous;
-        cfg.node_count = 3;
+        cfg.node_count = peer_count;
         cfg.tablet_count = manifest.tablets;
         cfg.pool_config.retention_period_ms = retention_period_ms;
         cfg.self_monitoring = self_monitoring;
@@ -537,7 +592,7 @@ impl GatewayNode {
             clock,
             ProductRuntime {
                 cluster_name: cluster_name.clone(),
-                rpc,
+                rpc: rpc.clone(),
                 generation: format!("gw-{}-{generation}", std::process::id()),
                 writes: Default::default(),
                 fanout: Default::default(),
@@ -552,6 +607,8 @@ impl GatewayNode {
         )?;
         Ok(Self {
             cluster_name,
+            expansion,
+            rpc,
             peer_count,
             runtime,
         })
@@ -564,6 +621,7 @@ impl GatewayNode {
 
     pub async fn serve(&self, listen: &str) -> Result<(), String> {
         client_listener_addrs(&self.runtime, listen).await?;
+        let _watch = self.expansion.watch(self.rpc.clone(), None);
         eprintln!(
             "hourwing: stateless gateway role=gateway cluster={} peers={} pid={}",
             self.cluster_name,
@@ -628,6 +686,7 @@ pub fn spawn_self_monitoring_if_enabled(
 
 struct ParsedManifest {
     manifest: Manifest,
+    join_peers: BTreeMap<u64, SocketAddr>,
     cardinality: CardinalityConfig,
     auth_policy: hourwing_router::AuthPolicy,
     retention_period_ms: Option<u64>,
@@ -691,23 +750,29 @@ fn load_and_validate_manifest(
             .validate()
             .map_err(|e| format!("invalid route_key_shared_k value for {key}: {e}"))?;
     }
+    let join_peers = std::mem::take(&mut manifest.join_peers);
+    expansion::validate_additions(&manifest, &join_peers)?;
     let peers = &manifest.peers;
-    let node_ok = required_node.is_none_or(|n| peers.contains_key(&n));
+    let node_ok =
+        required_node.is_none_or(|n| peers.contains_key(&n) || join_peers.contains_key(&n));
     if manifest.cluster.trim().is_empty()
-        || peers.keys().copied().ne(1..=3)
+        || !(VOTERS.len()..=MAX_STORAGE_NODES).contains(&peers.len())
+        || peers.keys().copied().ne(1..=peers.len() as u64)
         || !node_ok
-        || peers.values().copied().collect::<BTreeSet<_>>().len() != 3
+        || peers.values().copied().collect::<BTreeSet<_>>().len() != peers.len()
         || peers
             .values()
             .any(|addr| addr.port() == 0 || !private(addr.ip()))
         || manifest.tablets < 2
+        || (peers.len() > VOTERS.len() && usize::from(manifest.tablets) < peers.len())
         || !manifest.tablets.is_power_of_two()
         || manifest.tablets > 4096
     {
-        return Err("tablet manifest requires a name, distinct private/loopback sockets for nodes 1–3, and a power-of-two tablet count in 2..=4096".into());
+        return Err(format!("tablet manifest requires a name, 3..={MAX_STORAGE_NODES} consecutive nodes starting at 1 with distinct private/loopback sockets, and a power-of-two tablet count in 2..=4096 (at least one primary per node above 3 nodes)"));
     }
     Ok(ParsedManifest {
         manifest,
+        join_peers,
         cardinality,
         auth_policy,
         retention_period_ms,
@@ -730,6 +795,87 @@ fn private(ip: IpAddr) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn storage_membership_requires_consecutive_nodes_and_enough_tablets() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("cluster.json");
+        let valid = |nodes: &[u64], tablets: u16, required_node| {
+            let peers = nodes
+                .iter()
+                .map(|id| (*id, format!("127.0.0.1:{}", 9000 + id)))
+                .collect::<BTreeMap<_, _>>();
+            let manifest = serde_json::json!({"cluster":"test", "peers":peers, "tablets":tablets});
+            std::fs::write(&path, manifest.to_string()).unwrap();
+            load_and_validate_manifest(&path, required_node, &ProductOpenOptions::default()).is_ok()
+        };
+        assert!(valid(&[1, 2, 3], 2, None));
+        assert!(valid(&[1, 2, 3, 4, 5, 6], 64, Some(6)));
+        assert!(!valid(&[1, 2, 3, 4], 2, None));
+        assert!(!valid(&[1, 2, 3, 4], 32, Some(5)));
+        assert!(!valid(&[1, 2, 4, 5], 32, None));
+        assert!(!valid(&[1, 2], 32, None));
+        assert!(!valid(&[1, 2, 3, 4, 5, 6, 7], 32, None));
+    }
+
+    #[test]
+    fn online_join_keeps_genesis_and_pins_accepted_addresses_across_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join("cluster.json");
+        let dir = temp.path().join("disk");
+        let tls = temp.path().join("tls");
+        create_peer_certificates_for_nodes(&tls, 4).unwrap();
+        let write = |joins: serde_json::Value| {
+            let manifest = serde_json::json!({
+                "cluster":"test", "tablets":16, "peers": {
+                    "1":"127.0.0.1:9001", "2":"127.0.0.1:9002", "3":"127.0.0.1:9003"
+                }, "join_peers":joins
+            });
+            std::fs::write(&config, manifest.to_string()).unwrap();
+        };
+        for invalid in [
+            serde_json::json!({"3":"127.0.0.1:9004"}),
+            serde_json::json!({"5":"127.0.0.1:9005"}),
+            serde_json::json!({"4":"127.0.0.1:9002"}),
+            serde_json::json!({"4":"127.0.0.1:0"}),
+            serde_json::json!({"4":"192.0.2.1:9004"}),
+        ] {
+            write(invalid);
+            assert!(load_and_validate_manifest(&config, Some(1), &Default::default()).is_err());
+        }
+        write(serde_json::json!({"4":"127.0.0.1:9004"}));
+        let open =
+            |bootstrap| ProductNode::open(dir.clone(), &config, &tls.join("node-4"), 4, bootstrap);
+        for bootstrap in [true, false] {
+            let node = open(bootstrap).unwrap();
+            assert_eq!(node.rpc.peers.len(), 3);
+            assert_eq!(node.rpc.addresses().len(), 4);
+            assert!(node.runtime().product_storage_status()["tablets"]
+                .as_array()
+                .unwrap()
+                .is_empty());
+            node.close().unwrap();
+        }
+        write(serde_json::json!({"4":"127.0.0.1:9014"}));
+        assert!(open(false).err().unwrap().contains("readdress"));
+    }
+
+    #[test]
+    fn each_primary_has_two_replication_destinations_on_a_wide_route() {
+        for count in 4..=MAX_STORAGE_NODES {
+            let mut destinations = BTreeMap::<u64, BTreeSet<u64>>::new();
+            for spec in product_specs(count, 64).unwrap() {
+                let secondary = spec.secondary.unwrap();
+                assert_ne!(spec.primary, secondary);
+                destinations
+                    .entry(spec.primary.0)
+                    .or_default()
+                    .insert(secondary.0);
+            }
+            assert_eq!(destinations.len(), count);
+            assert!(destinations.values().all(|peers| peers.len() == 2));
+        }
+    }
+
     #[tokio::test]
     async fn cancelled_serve_keeps_the_process_lock_during_active_maintenance() {
         let temp = tempfile::tempdir().unwrap();
@@ -747,6 +893,7 @@ mod tests {
             &manifest,
             serde_json::to_vec(&Manifest {
                 cluster: "maintenance-lock".into(),
+                join_peers: BTreeMap::new(),
                 peers,
                 tablets: 2,
                 cardinality_quotas: None,
@@ -829,6 +976,7 @@ mod tests {
                 &manifest_path,
                 serde_json::to_vec(&Manifest {
                     cluster: "retention-restart".into(),
+                    join_peers: BTreeMap::new(),
                     peers: peers.clone(),
                     tablets: 2,
                     cardinality_quotas: None,
@@ -878,6 +1026,7 @@ mod tests {
             false,
             ProductOpenOptions {
                 role: NodeRole::Storage,
+                memory: Default::default(),
                 retention_override_ms: Some(900_000),
                 self_monitoring_override: Some(true),
                 self_monitoring_interval_ms: Some(5_000),
@@ -910,6 +1059,7 @@ mod tests {
             &manifest_path,
             serde_json::to_vec(&Manifest {
                 cluster: "genesis-retry".into(),
+                join_peers: BTreeMap::new(),
                 require_route_key: None,
                 auth_tokens_file: None,
                 peers,

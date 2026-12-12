@@ -43,7 +43,10 @@ pub(crate) struct ProductRuntime {
 #[serde(untagged)]
 enum PrimaryReply {
     Accepted(Vec<TicketLease>),
-    Quota { quota: String },
+    Quota {
+        quota: String,
+        rejected: WriteCounts,
+    },
 }
 
 #[derive(Default)]
@@ -79,6 +82,9 @@ impl MaintenanceBacklog {
 pub(crate) struct MaintenanceStatus {
     pub(crate) steps: u64,
     pub(crate) busy_steps: u64,
+    expansion_deferrals: u64,
+    #[serde(skip)]
+    deferred_since: Option<Instant>,
     pub(crate) checkpoint_parts: u64,
     pub(crate) checkpoint_rows: u64,
     pub(crate) compactions: u64,
@@ -93,6 +99,23 @@ pub(crate) struct MaintenanceStatus {
     pub(crate) max_manifest_us: u128,
     pub(crate) max_step_us: u128,
     pub(crate) failed: bool,
+}
+
+impl MaintenanceStatus {
+    /// Checkpoint publication excludes role changes. Allow a short, bounded delay
+    /// for small WAL-backed queues while the new replica is being installed.
+    fn defer_checkpoint(&mut self, moving: bool, backlog: (u64, u64), now: Instant) -> bool {
+        let (rows, closed_segments) = backlog;
+        if moving && rows < 250_000 && closed_segments < 24 {
+            let since = *self.deferred_since.get_or_insert(now);
+            if now.duration_since(since) < Duration::from_secs(12) {
+                self.expansion_deferrals += 1;
+                return true;
+            }
+        }
+        self.deferred_since = None;
+        false
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -425,8 +448,18 @@ impl ClusterRuntime {
                 }
             }
         }
+        if !enrolled {
+            pool.initialize_empty_manifest()
+                .map_err(|error| format!("initialize empty tablet store: {error}"))?;
+        }
         let initial_snapshot = LocalControlPlane::new(
-            &[NodeId(1), NodeId(2), NodeId(3)],
+            &product
+                .rpc
+                .peers
+                .keys()
+                .copied()
+                .map(NodeId)
+                .collect::<Vec<_>>(),
             specs,
             &[],
             LeaseTimingConfig::default(),
@@ -482,7 +515,13 @@ impl ClusterRuntime {
     ) -> Result<Arc<Self>, String> {
         config.validate()?;
         let initial_snapshot = LocalControlPlane::new(
-            &[NodeId(1), NodeId(2), NodeId(3)],
+            &product
+                .rpc
+                .peers
+                .keys()
+                .copied()
+                .map(NodeId)
+                .collect::<Vec<_>>(),
             specs,
             &[],
             LeaseTimingConfig::default(),
@@ -538,8 +577,24 @@ impl ClusterRuntime {
                 .maintenance_backlog
                 .update_active_series(cardinality.active_series_total());
         }
+        let moving = product.rpc.moving_tablets();
+        if moving {
+            let Some(pool) = node.pool.try_read() else {
+                return;
+            };
+            product
+                .maintenance_backlog
+                .update(pool.maintenance_backlog());
+        }
+        if product.maintenance.lock().defer_checkpoint(
+            moving,
+            product.maintenance_backlog.snapshot(),
+            started,
+        ) {
+            return;
+        }
         let result = worker.step(&node.pool);
-        // Sample after maintenance without queuing behind foreground storage. Scrapes read atomics.
+        // Keep a non-blocking snapshot for self-monitoring between external scrapes.
         if let Some(pool) = node.pool.try_read() {
             product
                 .maintenance_backlog
@@ -607,14 +662,40 @@ impl ClusterRuntime {
             product.maintenance_backlog.active_series()
         );
         if let Ok((_, node)) = self.product_node() {
-            let (directories, pages) = {
+            let (directories, pages, cache) = {
                 let pool = node.pool.read();
-                (pool.series_directories(), pool.part_pages_stats())
+                // A busy maintenance worker can miss every try_read. Sample staging under
+                // the read guard already held for the index, even during sustained ingest.
+                product
+                    .maintenance_backlog
+                    .update(pool.maintenance_backlog());
+                (
+                    pool.series_directories(),
+                    pool.part_pages_stats(),
+                    pool.label_cache_stats(),
+                )
             };
+            if let Some(cache) = cache {
+                for (name, kind, value) in [
+                    ("budget_bytes", "gauge", cache.budget as u64),
+                    ("eager_charge_bytes", "gauge", cache.eager_bytes as u64),
+                    ("hot_charge_bytes", "gauge", cache.hot_bytes as u64),
+                    ("hits_total", "counter", cache.hits),
+                    ("misses_total", "counter", cache.misses),
+                    ("evictions_total", "counter", cache.evictions),
+                    ("demotions_total", "counter", cache.demotions),
+                    ("scans_total", "counter", cache.scans),
+                ] {
+                    let _ = writeln!(out, "# TYPE hourwing_label_cache_{name} {kind}\nhourwing_label_cache_{name} {value}");
+                }
+            }
+            let mut definitions = 0u64;
             let mut index = hourwing_tablet_contract::LabelIndexStats::default();
             for directory in &directories {
+                definitions += directory.len() as u64;
                 index += directory.label_index_stats();
             }
+            let _ = writeln!(out, "# TYPE hourwing_series_directory_entries gauge\nhourwing_series_directory_entries {definitions}");
             for (name, value) in [
                 ("series", index.series),
                 ("postings", index.postings),
@@ -637,6 +718,9 @@ impl ClusterRuntime {
         }
         let status = *product.maintenance.lock();
         for (name, value) in [
+            ("steps_total", status.steps),
+            ("busy_steps_total", status.busy_steps),
+            ("expansion_deferrals_total", status.expansion_deferrals),
             ("checkpoint_rows_total", status.checkpoint_rows),
             ("checkpoint_parts_total", status.checkpoint_parts),
             ("compactions_total", status.compactions),
@@ -700,7 +784,7 @@ impl ClusterRuntime {
         &self,
         product: &ProductRuntime,
     ) -> BTreeMap<u64, Option<serde_json::Value>> {
-        let peer_ids: Vec<u64> = product.rpc.peers.keys().copied().collect();
+        let peer_ids: Vec<u64> = product.rpc.addresses().into_keys().collect();
         let timeout = Duration::from_millis(1500);
         let mut results = BTreeMap::new();
         let mut remote_ids = Vec::new();
@@ -745,6 +829,18 @@ impl ClusterRuntime {
             }
         }
         results
+    }
+
+    pub(crate) fn expansion_loads(&self) -> Result<BTreeMap<u64, u64>, String> {
+        let (_, node) = self.product_node().map_err(|error| error.message)?;
+        check_product_storage_health(&node.pool.read()).map_err(|error| error.message)?;
+        let mut card = self
+            .product()
+            .map_err(|error| error.message)?
+            .cardinality
+            .lock();
+        card.expire();
+        Ok(card.tablet_loads())
     }
 
     pub(crate) fn product_storage_status(&self) -> serde_json::Value {
@@ -842,8 +938,10 @@ impl ClusterRuntime {
             .map_err(|e| ClusterHttpError::unavailable(format!("primary RPC: {e}")))?
         {
             PrimaryReply::Accepted(leases) => leases,
-            PrimaryReply::Quota { quota } => {
-                return Err(ClusterHttpError::new(429, "unavailable", quota, true))
+            PrimaryReply::Quota { quota, rejected } => {
+                let mut error = ClusterHttpError::new(429, "unavailable", quota, true);
+                error.rejected = rejected;
+                return Err(error);
             }
         };
         Ok(leases
@@ -1542,6 +1640,7 @@ impl ClusterRuntime {
                 Ok(leases) => Ok(PrimaryReply::Accepted(leases)),
                 Err(error) if error.status_code == 429 => Ok(PrimaryReply::Quota {
                     quota: error.message,
+                    rejected: error.rejected,
                 }),
                 Err(error) => Err(error.message),
             }
@@ -1577,4 +1676,24 @@ fn check_product_storage_health(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod maintenance_tests {
+    use super::*;
+
+    #[test]
+    fn online_deferral_ends_on_pressure_timeout_or_completed_expansion() {
+        let now = Instant::now();
+        let mut status = MaintenanceStatus::default();
+        assert!(status.defer_checkpoint(true, (249_999, 23), now));
+        assert!(!status.defer_checkpoint(true, (0, 0), now + Duration::from_secs(12)));
+        assert!(status.defer_checkpoint(true, (1, 1), now));
+        assert!(!status.defer_checkpoint(true, (250_000, 1), now));
+        assert!(!status.defer_checkpoint(true, (1, 24), now));
+        assert!(status.defer_checkpoint(true, (1, 1), now));
+        assert!(!status.defer_checkpoint(false, (1, 1), now));
+        assert!(status.deferred_since.is_none());
+        assert_eq!(status.expansion_deferrals, 3);
+    }
 }

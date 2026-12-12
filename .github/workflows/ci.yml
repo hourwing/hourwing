@@ -29,3 +29,5 @@ jobs:
           workspaces: engine
       - name: Run repository checks (fmt, clippy, workspace tests)
         run: ./tools/check.sh
+      - name: Verify large same-timestamp backfill and promotion
+        run: python3 -B bench/product-path/backfill-probe.py engine/target/debug/hourwing

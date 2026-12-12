@@ -26,7 +26,7 @@
 //! stops answering for eight seconds, every stream of the connection fails at once.
 
 use crate::peer_tls::{self, PeerIdentity, PeerTls};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
@@ -66,6 +66,7 @@ pub(crate) const COVERAGE: u8 = 20;
 /// A storage node tells a voter that it is alive, so a voter that becomes leader continues the
 /// failure detector instead of restarting it.
 pub(crate) const PRESENCE: u8 = 21;
+pub(crate) const EXPANSION_PROBE: u8 = 22;
 
 pub(crate) const METADATA_WRITE: u8 = 28;
 pub(crate) const METADATA_READ: u8 = 29;
@@ -187,7 +188,7 @@ impl Frame {
 fn is_known_method(method: u8) -> bool {
     matches!(
         method,
-        VOTE..=VERIFY_BATCH | TRANSFER_LEADER..=PRESENCE | METADATA_WRITE | METADATA_READ
+        VOTE..=VERIFY_BATCH | TRANSFER_LEADER..=EXPANSION_PROBE | METADATA_WRITE | METADATA_READ
     )
 }
 
@@ -209,6 +210,7 @@ fn is_control_method(method: u8) -> bool {
             | DEPART
             | COVERAGE
             | PRESENCE
+            | EXPANSION_PROBE
     )
 }
 
@@ -278,7 +280,10 @@ fn lane(method: u8) -> Lane {
 #[derive(Clone)]
 pub(crate) struct PeerRpc {
     pub id: u64,
+    /// Immutable genesis set, also the quorum for the separate metadata log.
     pub peers: Arc<BTreeMap<u64, SocketAddr>>,
+    directory: PeerDirectory,
+    moving: Arc<Mutex<Option<Instant>>>,
     tls: Arc<PeerTls>,
     mux: Arc<Mux>,
 }
@@ -314,10 +319,40 @@ impl Drop for Mux {
     }
 }
 
+type PeerDirectory = Arc<RwLock<BTreeMap<u64, SocketAddr>>>;
+
 impl PeerRpc {
+    pub(crate) fn addresses(&self) -> BTreeMap<u64, SocketAddr> {
+        self.directory.read().clone()
+    }
+
+    pub(crate) fn extend_directory(&self, additions: &BTreeMap<u64, SocketAddr>) {
+        let mut directory = self.directory.write();
+        if self.peers.len() + additions.len() > directory.len() {
+            directory.extend(additions);
+            self.note_expansion();
+        }
+    }
+
+    pub(crate) fn has_joins(&self) -> bool {
+        self.directory.read().len() > self.peers.len()
+    }
+
+    pub(crate) fn note_expansion(&self) {
+        *self.moving.lock() = Some(Instant::now());
+    }
+
+    pub(crate) fn moving_tablets(&self) -> bool {
+        self.moving
+            .lock()
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(3))
+    }
+
     pub(crate) fn new(id: u64, peers: Arc<BTreeMap<u64, SocketAddr>>, tls: Arc<PeerTls>) -> Self {
         Self {
             id,
+            directory: Arc::new(RwLock::new((*peers).clone())),
+            moving: Arc::default(),
             peers,
             tls,
             mux: Arc::new(Mux::new(KEEPALIVE)),
@@ -345,7 +380,8 @@ impl PeerRpc {
     }
 
     fn addr(&self, target: u64) -> io::Result<SocketAddr> {
-        self.peers
+        self.directory
+            .read()
             .get(&target)
             .copied()
             .ok_or_else(|| invalid("unknown peer"))
@@ -581,12 +617,30 @@ impl PeerRpc {
         Ok(link)
     }
 
+    #[cfg(test)]
     pub async fn serve<F, Fut>(self, listener: TcpListener, handle: F)
     where
         F: Fn(u64, u8, PeerBody) -> Fut + Clone + Send + Sync + 'static,
         Fut: Future<Output = Result<Vec<u8>, String>> + Send + 'static,
     {
         self.serve_with(listener, handle, LIMITS).await
+    }
+
+    pub(crate) async fn serve_budgeted<F, Fut>(
+        self,
+        listener: TcpListener,
+        read_slots: usize,
+        handle: F,
+    ) where
+        F: Fn(u64, u8, PeerBody) -> Fut + Clone + Send + Sync + 'static,
+        Fut: Future<Output = Result<Vec<u8>, String>> + Send + 'static,
+    {
+        // Keep Raft, replication, and write progress independent of read admission.
+        let limits = Limits {
+            reads: read_slots.clamp(1, LIMITS.reads),
+            ..LIMITS
+        };
+        self.serve_with(listener, handle, limits).await
     }
 
     async fn serve_with<F, Fut>(self, listener: TcpListener, handle: F, limits: Limits)
@@ -596,11 +650,7 @@ impl PeerRpc {
     {
         let handler: Handler =
             Arc::new(move |sender, method, body| Box::pin(handle(sender, method, body)));
-        let server = Arc::new(Server::new(
-            handler,
-            self.peers.keys().copied().collect(),
-            limits,
-        ));
+        let server = Arc::new(Server::new(handler, self.directory.clone(), limits));
         let open_sockets = Arc::new(Semaphore::new(MAX_OPEN_SOCKETS));
         let handshakes = Arc::new(Semaphore::new(HANDSHAKES));
         let mut tasks = tokio::task::JoinSet::new();
@@ -1169,7 +1219,7 @@ type Handler =
 /// State one server shares between its connections.
 struct Server {
     handle: Handler,
-    nodes: Arc<[u64]>,
+    nodes: PeerDirectory,
     streams_per_connection: usize,
     idle: Duration,
     control: Arc<Semaphore>,
@@ -1248,7 +1298,7 @@ impl Receiving {
 async fn accept_peer(
     acceptor: tokio_rustls::TlsAcceptor,
     socket: TcpStream,
-    nodes: &[u64],
+    nodes: &PeerDirectory,
 ) -> Option<(ServerTls, u64)> {
     let accept = async {
         // Batch small TLS record reads from the kernel.
@@ -1256,7 +1306,8 @@ async fn accept_peer(
         let mut tls = acceptor.accept(socket).await.ok()?;
         let sender = {
             let leaf = tls.get_ref().1.peer_certificates().and_then(<[_]>::first)?;
-            match peer_tls::identify(leaf, nodes)? {
+            let ids = nodes.read().keys().copied().collect::<Vec<_>>();
+            match peer_tls::identify(leaf, &ids)? {
                 PeerIdentity::Node(id) => id,
                 PeerIdentity::Gateway => GATEWAY_SENDER_ID,
             }
@@ -1272,7 +1323,7 @@ async fn accept_peer(
 }
 
 impl Server {
-    fn new(handle: Handler, nodes: Arc<[u64]>, limits: Limits) -> Self {
+    fn new(handle: Handler, nodes: PeerDirectory, limits: Limits) -> Self {
         let semaphore = |permits| Arc::new(Semaphore::new(permits));
         Self {
             handle,
@@ -1709,7 +1760,7 @@ fn body_limit(method: u8) -> usize {
     }
 }
 
-fn reply_limit(method: u8) -> usize {
+pub(crate) fn reply_limit(method: u8) -> usize {
     match method {
         READ_PARTIAL_RATE => MAX_RATE_RPC_BODY,
         _ => MAX_BODY,

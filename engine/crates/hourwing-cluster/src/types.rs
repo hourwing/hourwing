@@ -32,12 +32,13 @@ pub const DEFAULT_SELF_MONITORING_INTERVAL_MS: u64 = 15_000;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NodeRole {
-    /// Combined compute + storage + Raft voter node (default, 100% backwards-compatible).
+    /// Combined compute and storage node. Its ID determines the Raft role.
     #[default]
     All,
     /// Stateless HTTP ingress + PromQL coordinator + RouteKey router (zero disk, zero Raft voter).
     Gateway,
-    /// Dedicated storage + OpenRaft voter node (serves PeerRpc + admin/metrics/health; rejects external client data requests with HTTP 403).
+    /// Dedicated storage node serving peer RPC, admin, metrics and health endpoints.
+    /// External client data requests receive HTTP 403.
     Storage,
 }
 

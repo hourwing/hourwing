@@ -5,6 +5,7 @@ use crate::error::{ContractError, Result};
 use crate::ids::{
     Epoch, OriginSeq, ReadWatermark, ScopeId, SeriesId, SlotId, SlotRange, TabletId, TabletSeq,
 };
+use crate::label_cache::LabelCache;
 use crate::label_index::{LabelIndex, LabelIndexStats, LabelTerm};
 use hourwing_encoding::varint::{put_len_bytes, put_uvarint, Reader};
 use std::collections::BTreeMap;
@@ -2175,6 +2176,9 @@ pub struct ReplicaSeriesDirectory {
     max_local_by_slot: Arc<BTreeMap<SlotId, u64>>,
     /// Shared by every clone, so it may hold series a clone never published.
     label_index: Arc<LabelIndex>,
+    /// A clone initially sees the same identities. Its first new ID forks the cache key,
+    /// including when a staged batch is discarded and the ID is subsequently reused.
+    posting_version: std::sync::OnceLock<u64>,
 }
 
 impl PartialEq for ReplicaSeriesDirectory {
@@ -2198,6 +2202,14 @@ impl Eq for ReplicaSeriesDirectory {}
 
 impl ReplicaSeriesDirectory {
     pub fn new(tablet_id: TabletId, slot_range: SlotRange) -> Self {
+        Self::with_label_cache(tablet_id, slot_range, None)
+    }
+
+    pub fn with_label_cache(
+        tablet_id: TabletId,
+        slot_range: SlotRange,
+        cache: Option<Arc<LabelCache>>,
+    ) -> Self {
         Self {
             tablet_id,
             slot_range,
@@ -2207,7 +2219,8 @@ impl ReplicaSeriesDirectory {
             delta_identities: BTreeMap::new(),
             has_aliases: false,
             max_local_by_slot: Arc::new(BTreeMap::new()),
-            label_index: Arc::new(LabelIndex::new()),
+            label_index: Arc::new(LabelIndex::with_cache(cache)),
+            posting_version: std::sync::OnceLock::new(),
         }
     }
 
@@ -2489,6 +2502,7 @@ impl ReplicaSeriesDirectory {
             let fingerprint = fingerprint_canonical_labels(def.scope_id, &def.canonical_labels);
             self.record_identity_with_fingerprint(fingerprint, &def);
         }
+        self.posting_version.take();
         self.label_index
             .insert(def.scope_id, def.series_id, &def.canonical_labels);
         self.insert_definition(def);
@@ -2617,7 +2631,61 @@ impl ReplicaSeriesDirectory {
         scope_id: ScopeId,
         clauses: &[Vec<LabelTerm<'_>>],
     ) -> Option<Vec<SeriesId>> {
-        self.label_index.candidates(scope_id, clauses)
+        if let Some(ids) = self.label_index.candidates(scope_id, clauses) {
+            return Some(ids);
+        }
+        self.label_index.cache.as_ref()?.candidates(
+            &self.posting_version,
+            scope_id,
+            clauses,
+            |name, value, max| self.exact_posting(scope_id, name, value, max),
+        )
+    }
+
+    fn exact_posting(
+        &self,
+        scope: ScopeId,
+        name: &[u8],
+        value: &[u8],
+        max: usize,
+    ) -> Option<Vec<SeriesId>> {
+        let name = std::str::from_utf8(name).ok()?;
+        let mut ids = Vec::new();
+        let slots = &self.store.slots;
+        let dense = DenseSlotsIter::new(slots);
+        let sparse = slots.overflow.iter().map(|(&id, &slot)| (id, slot));
+        for (id, slot) in dense.chain(sparse) {
+            if slot.scope_id == scope
+                && self
+                    .store
+                    .arena
+                    .label_value(slot.slab_idx(), slot.offset(), slot.len(), name)
+                    .is_some_and(|found| found.as_bytes() == value)
+            {
+                if ids.len() == max {
+                    return None;
+                }
+                ids.push(id);
+            }
+        }
+        for (&id, def) in &self.delta {
+            if def.scope_id == scope
+                && def
+                    .canonical_labels
+                    .iter()
+                    .any(|label| label.name == name && label.value.as_bytes() == value)
+            {
+                if ids.len() == max {
+                    return None;
+                }
+                ids.push(id);
+            }
+        }
+        if !self.delta.is_empty() || !slots.overflow.is_empty() {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        Some(ids)
     }
 
     pub fn label_index_stats(&self) -> LabelIndexStats {
@@ -2678,6 +2746,158 @@ mod tests {
             CanonicalLabel::new("__name__", metric).expect("label"),
             CanonicalLabel::new("host", host).expect("label"),
         ]
+    }
+
+    fn cold_definition(local: u64, scope: u32, host: &str) -> SeriesDef {
+        SeriesDef {
+            series_id: SeriesId::encode(SlotId(3), local).unwrap(),
+            scope_id: ScopeId(scope),
+            canonical_labels: sample_labels("cpu_total", host),
+            first_origin: OriginSeq::new(Epoch(1), TabletSeq(local), 0),
+        }
+    }
+
+    fn exact_label<'a>(name: &'a [u8], value: &'a [u8]) -> LabelTerm<'a> {
+        LabelTerm::Require {
+            name,
+            values: crate::ValueSelector::Exact(value),
+        }
+    }
+
+    #[test]
+    fn cold_postings_isolate_aborted_branches_sparse_ids_and_old_snapshots() {
+        let cache = Arc::new(LabelCache::new(4096));
+        let mut dir = ReplicaSeriesDirectory::with_label_cache(
+            TabletId(1),
+            SlotRange::new(0, 127).unwrap(),
+            Some(cache.clone()),
+        );
+        for local in 1..=40 {
+            dir.apply_series_def(cold_definition(
+                local,
+                2,
+                &format!("historical-pod-{local:064}"),
+            ))
+            .unwrap();
+        }
+        let sparse = cold_definition(12000, 2, "match");
+        dir.apply_series_def(sparse.clone()).unwrap();
+        dir.apply_series_def(cold_definition(41, 3, "match"))
+            .unwrap();
+        assert_eq!(cache.stats().demotions, 1);
+        let query = || {
+            vec![vec![
+                exact_label(b"__name__", b"cpu_total"),
+                exact_label(b"host", b"match"),
+            ]]
+        };
+        let read = |directory: &ReplicaSeriesDirectory| {
+            directory.label_candidates(ScopeId(2), &query()).unwrap()
+        };
+        assert_eq!(read(&dir), vec![sparse.series_id]);
+        assert_eq!(read(&dir), vec![sparse.series_id]);
+        assert_eq!(cache.stats().hits, 1);
+        let pinned = dir.clone();
+        let mut discarded = dir.clone();
+        discarded
+            .apply_series_def(cold_definition(42, 2, "other"))
+            .unwrap();
+        assert_eq!(read(&discarded), vec![sparse.series_id]);
+        drop(discarded);
+        let newest = cold_definition(42, 2, "match");
+        dir.apply_series_def(newest.clone()).unwrap();
+        assert_eq!(read(&dir), vec![newest.series_id, sparse.series_id]);
+        assert_eq!(read(&pinned), vec![sparse.series_id]);
+        assert_eq!(
+            dir.label_candidates(ScopeId(3), &query()).unwrap(),
+            vec![cold_definition(41, 3, "match").series_id]
+        );
+        drop(pinned);
+        dir.flush_fast_index_if_unique();
+        assert_eq!(read(&dir), vec![newest.series_id, sparse.series_id]);
+        assert!(cache.stats().evictions > 0);
+        assert!(cache.stats().hot_bytes <= cache.stats().budget / 4);
+    }
+
+    #[test]
+    fn cold_postings_never_truncate_or_narrow_a_disjunction() {
+        let cache = Arc::new(LabelCache::new(2048));
+        let mut dir = ReplicaSeriesDirectory::with_label_cache(
+            TabletId(1),
+            SlotRange::new(0, 127).unwrap(),
+            Some(cache.clone()),
+        );
+        for local in 1..=64 {
+            dir.apply_series_def(cold_definition(local, 1, "popular"))
+                .unwrap();
+        }
+        let scope = ScopeId(1);
+        assert!(dir
+            .label_candidates(scope, &[vec![exact_label(b"host", b"popular")]])
+            .is_none());
+        assert!(dir
+            .label_candidates(
+                scope,
+                &[
+                    vec![exact_label(b"host", b"other")],
+                    vec![exact_label(b"host", b"popular")]
+                ]
+            )
+            .is_none());
+        assert!(dir
+            .label_candidates(
+                scope,
+                &[vec![LabelTerm::Exclude {
+                    name: b"host",
+                    value: b"other"
+                }]]
+            )
+            .is_none());
+        assert_eq!(cache.stats().scans, 3);
+        assert_eq!(cache.stats().hot_bytes, 0);
+        assert_eq!(
+            dir.label_candidates(scope, &[vec![exact_label(b"host", b"other")]]),
+            Some(vec![])
+        );
+        dir.apply_series_def(cold_definition(65, 1, "other"))
+            .unwrap();
+        assert_eq!(
+            dir.label_candidates(scope, &[vec![exact_label(b"host", b"other")]]),
+            Some(vec![cold_definition(65, 1, "other").series_id])
+        );
+    }
+
+    #[test]
+    fn label_memory_is_shared_by_tablets_and_released_with_last_pinned_copy() {
+        let cache = Arc::new(LabelCache::new(8192));
+        let build = |tablet| {
+            ReplicaSeriesDirectory::with_label_cache(
+                TabletId(tablet),
+                SlotRange::new(0, 127).unwrap(),
+                Some(cache.clone()),
+            )
+        };
+        let mut first = build(1);
+        for local in 1..=20 {
+            first
+                .apply_series_def(cold_definition(local, 1, "a"))
+                .unwrap();
+        }
+        let before = cache.stats().eager_bytes;
+        assert!(before > 0);
+        let pinned = first.clone();
+        drop(first);
+        let mut second = build(2);
+        for local in 1..=20 {
+            second
+                .apply_series_def(cold_definition(local, 1, "b"))
+                .unwrap();
+        }
+        assert!(cache.stats().eager_bytes <= 6144);
+        drop(second);
+        assert_eq!(cache.stats().eager_bytes, before);
+        drop(pinned);
+        assert_eq!(cache.stats().eager_bytes, 0);
     }
 
     #[test]

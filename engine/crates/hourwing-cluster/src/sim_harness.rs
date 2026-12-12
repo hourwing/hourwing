@@ -1990,7 +1990,7 @@ impl DiskClusterSimHarness {
             slot_range: session.slot_range,
             scope_filter: None,
             seq_range: SeqRange::new(TabletSeq::FIRST, session.snapshot_cut_seq)?,
-            time_range: TimeRange::inclusive(i64::MIN / 4, i64::MAX / 4)?,
+            time_range: CoverageManifest::ALL_TIME,
         };
         let exported = self
             .storage_node(session.source_node)?
@@ -3052,7 +3052,7 @@ impl DiskClusterSimHarness {
     pub fn verify_all_invariants(&mut self) -> Result<(), SimHarnessError> {
         let cat = self.cp.active_leader()?.store().catalog_snapshot();
         self.verify_catalog_invariants(&cat)?;
-        let wide_tr = TimeRange::inclusive(i64::MIN / 4, i64::MAX / 4)?;
+        let wide_tr = CoverageManifest::ALL_TIME;
 
         // Inv2: every online member of a tablet's active pair still holds that tablet's replica,
         // and no active member is simultaneously catalogued as a reclaimable `RetainedSource`.

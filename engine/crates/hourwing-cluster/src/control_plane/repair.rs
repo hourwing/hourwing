@@ -43,6 +43,64 @@ pub(crate) struct CoverageReport {
     pub committed: u64,
 }
 
+type CoverageResult = Result<(), ControlPlaneError>;
+
+#[derive(Default)]
+struct PendingCoverage {
+    milestones: Vec<CpRequest>,
+    reporters: BTreeSet<NodeId>,
+    replies: Vec<std::sync::mpsc::Sender<CoverageResult>>,
+}
+
+/// One short collection window for reports from the same placement change.
+/// Never hold a catalog or storage lock while waiting for peers or Raft.
+#[derive(Default)]
+pub(super) struct CoverageBatch {
+    pending: Mutex<PendingCoverage>,
+    arrived: parking_lot::Condvar,
+}
+
+impl CoverageBatch {
+    fn submit(
+        &self,
+        from: NodeId,
+        expected: usize,
+        milestones: Vec<CpRequest>,
+        publish: impl FnOnce(Vec<CpRequest>) -> CoverageResult,
+    ) -> CoverageResult {
+        let mut pending = self.pending.lock();
+        if !pending.reporters.insert(from) {
+            drop(pending);
+            return publish(milestones);
+        }
+        pending.milestones.extend(milestones);
+        if pending.reporters.len() > 1 {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            pending.replies.push(sender);
+            self.arrived.notify_one();
+            drop(pending);
+            return receiver.recv().unwrap_or_else(|_| {
+                Err(ControlPlaneError::QuorumUnavailable(
+                    "coverage proposer stopped".into(),
+                ))
+            });
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(120);
+        while pending.reporters.len() < expected {
+            if self.arrived.wait_until(&mut pending, deadline).timed_out() {
+                break;
+            }
+        }
+        let batch = std::mem::take(&mut *pending);
+        drop(pending);
+        let result = publish(batch.milestones);
+        for reply in batch.replies {
+            let _ = reply.send(result.clone());
+        }
+        result
+    }
+}
+
 /// A tablet the planner cannot move yet, and why; logged when the reason changes and at most
 /// every [`STUCK_LOG_INTERVAL`] otherwise.
 #[derive(Default)]
@@ -136,6 +194,8 @@ pub(crate) enum Assignment {
 pub(crate) struct TabletAssignment {
     pub group: ScopeGroupId,
     pub tablet: TabletId,
+    pub slot_start: u16,
+    pub slot_end_inclusive: u16,
     pub epoch: Epoch,
     pub assignment: Assignment,
     pub primary: NodeId,
@@ -149,6 +209,9 @@ pub(crate) struct TabletAssignment {
     /// Both members are verified through the committed sequence, so no former member's copy is
     /// needed any more.
     pub pair_covered: bool,
+    /// The planned successor now holds a verified, complete secondary.
+    pub handoff: bool,
+    pub expansion_copy: bool,
 }
 
 impl CpRetainedDonor {
@@ -248,6 +311,7 @@ impl CpReplicatedCatalog {
 
     /// Every tablet as seen by `node`, for the storage reconcile loop.
     pub(crate) fn assignments_for(&self, node: u64) -> Vec<TabletAssignment> {
+        let expansion = self.expansion.as_ref().filter(|_| self.stable_pairs());
         self.tablets
             .values()
             .map(|t| {
@@ -263,6 +327,8 @@ impl CpReplicatedCatalog {
                 TabletAssignment {
                     group: ScopeGroupId(t.scope_group),
                     tablet: TabletId(t.tablet_id),
+                    slot_start: t.slot_start,
+                    slot_end_inclusive: t.slot_end_inclusive,
                     epoch: Epoch(t.epoch),
                     assignment,
                     primary: NodeId(t.primary),
@@ -270,9 +336,52 @@ impl CpReplicatedCatalog {
                     backfill: assignment == Assignment::Primary || t.backfill_started,
                     sources: t.sources_for(node),
                     pair_covered: t.is_dual_covered(),
+                    handoff: assignment == Assignment::Primary
+                        && expansion.is_some_and(|plan| plan.needs_handoff(t)),
+                    expansion_copy: assignment == Assignment::Secondary
+                        && self.expansion.as_ref().is_some_and(|plan| {
+                            plan.node == node
+                                && plan.includes(t.tablet_id)
+                                && !t.retained_donors.is_empty()
+                                && !t.secondary_caught_up
+                                && t.primary_caught_up
+                                && self.storage_nodes.values().all(|up| *up)
+                        }),
                 }
             })
             .collect()
+    }
+
+    /// Give concurrently revoking primaries a brief chance to share one Raft entry.
+    /// A straggler cannot hold other transfers past the next periodic planning pass.
+    fn handoffs_ready(&self, vol: &LeaderVolatileMemory, now: MonoInstant) -> bool {
+        let Some(plan) = &self.expansion else {
+            return false;
+        };
+        let mut pending = false;
+        let mut revoked = false;
+        for tablet in self
+            .tablets
+            .values()
+            .filter(|tablet| plan.needs_handoff(tablet))
+        {
+            let at = vol
+                .primary_leases
+                .get(&TabletId(tablet.tablet_id))
+                .filter(|lease| {
+                    lease.holder == NodeId(tablet.primary) && lease.epoch == Epoch(tablet.epoch)
+                })
+                .and_then(|lease| lease.revoked_at_mono);
+            if let Some(at) = at {
+                if now.0.saturating_sub(at.0) >= 100_000_000 {
+                    return true;
+                }
+                revoked = true;
+            } else {
+                pending = true;
+            }
+        }
+        revoked && !pending
     }
 
     /// Plans at most one reconfiguration per tablet. `up` excludes departing nodes. Returns the
@@ -289,6 +398,12 @@ impl CpReplicatedCatalog {
         let absent = |n: u64| missing.contains(&n) || departing.contains(&n);
         let mut planned = Vec::new();
         let mut stuck = Vec::new();
+        let expansion = self
+            .expansion
+            .as_ref()
+            .filter(|_| self.stable_pairs() && self.storage_nodes.keys().all(|id| up.contains(id)));
+        let batch_wait = expansion.is_some() && !self.handoffs_ready(vol, now);
+        let mut copies_left = 32;
         for t in self.tablets.values() {
             if t.epoch != t.allocated_epoch || t.active_migration.is_some() {
                 continue;
@@ -335,6 +450,9 @@ impl CpReplicatedCatalog {
                 .filter(|le| le.holder == NodeId(t.primary) && le.epoch == Epoch(t.epoch));
             // A revoked lease never renews at its epoch, so its tablet always moves to a new one.
             let revoked = lease.is_some_and(|le| le.revoked_at_mono.is_some());
+            if revoked && batch_wait && expansion.is_some_and(|plan| plan.needs_handoff(t)) {
+                continue;
+            }
             if absent(t.primary) || revoked {
                 let secondary = t.secondary.filter(|n| up.contains(n));
                 let lease_over = revoked
@@ -398,7 +516,14 @@ impl CpReplicatedCatalog {
                             .map_or(t.primary, |d| d.node_id)
                     };
                     changes.push(change(sec, new_secondary, leaving, source));
-                } else if revoked && up.contains(&t.primary) {
+                } else if revoked
+                    && up.contains(&t.primary)
+                    && !(self
+                        .expansion
+                        .as_ref()
+                        .is_some_and(|plan| plan.needs_handoff(t))
+                        && secondary.is_some_and(|id| !installed(id)))
+                {
                     // The node that revoked came back before its tablets moved: same primary,
                     // new epoch, and a replacement for the secondary if that one is away.
                     let keep = t.secondary.filter(|&n| !absent(n));
@@ -448,6 +573,14 @@ impl CpReplicatedCatalog {
                 if let Some(d) = returning.filter(|_| installed(t.primary)) {
                     changes.push(change(t.primary, Some(d.node_id), t.secondary, t.primary));
                 }
+            } else if let Some(plan) = expansion.filter(|plan| {
+                copies_left > 0
+                    && plan.needs_copy(t)
+                    && installed(t.primary)
+                    && t.secondary.is_some_and(installed)
+            }) {
+                changes.push(change(t.primary, Some(plan.node), t.secondary, t.primary));
+                copies_left -= 1;
             }
             for change in changes {
                 match t.validate_failover(&change) {
@@ -476,7 +609,7 @@ impl socket::SocketControlPlane {
             return Ok(());
         }
         let timing = v.lease_timing;
-        let (changes, backfills, retirements, membership, summary) = {
+        let (changes, backfills, retirements, membership, summary, finished) = {
             let mut vol = v.volatile.lock();
             let state = v.store.inner.read();
             let catalog = &state.catalog;
@@ -551,8 +684,36 @@ impl socket::SocketControlPlane {
                         .then_some((id, !healthy))
                 })
                 .collect();
-            (changes, backfills, retirements, membership, summary)
+            let finished = catalog
+                .expansion
+                .as_ref()
+                .filter(|_| {
+                    changes.is_empty()
+                        && catalog.expansion_complete()
+                        && catalog.storage_nodes.keys().all(|id| up.contains(id))
+                        && catalog.tablets.values().all(|tablet| {
+                            let installed = |node| {
+                                vol.installed
+                                    .get(&(TabletId(tablet.tablet_id), NodeId(node)))
+                                    == Some(&Epoch(tablet.epoch))
+                            };
+                            installed(tablet.primary) && tablet.secondary.is_some_and(installed)
+                        })
+                })
+                .map(|plan| plan.node);
+            (
+                changes,
+                backfills,
+                retirements,
+                membership,
+                summary,
+                finished,
+            )
         };
+        if let Some(node) = finished {
+            v.propose(CpRequest::FinishExpansion { node })?;
+            eprintln!("hourwing: online expansion to {node} storage nodes complete");
+        }
         if !changes.is_empty() {
             eprintln!("hourwing: reconfiguring {summary}");
             let resp = v.propose(CpRequest::ReconfigureTablets(changes.clone()))?;
@@ -633,7 +794,7 @@ impl socket::SocketControlPlane {
             let mut vol = self.voter.volatile.lock();
             if departure.leaving {
                 vol.departing.insert(from);
-            } else {
+            } else if departure.revoked.is_empty() {
                 vol.departing.remove(&from);
             }
             for &(_, tablet, epoch) in &departure.revoked {
@@ -669,6 +830,14 @@ impl socket::SocketControlPlane {
         let movable = {
             let vol = self.voter.volatile.lock();
             let state = self.voter.store.inner.read();
+            if !departure.leaving
+                && !departure.revoked.is_empty()
+                && state.catalog.handoffs_ready(&vol, now)
+            {
+                // Wake the ordinary planner once the whole batch has relinquished its
+                // leases. It rechecks quorum, epoch, installation and coverage as usual.
+                self.handoff_ready.notify_one();
+            }
             let up = vol.up_nodes(&state.catalog, now, self.voter.lease_timing.t_detect_ns);
             state.catalog.can_move_off(from.0, &up)
         };
@@ -734,9 +903,9 @@ impl socket::SocketControlPlane {
         from: NodeId,
         reports: &[CoverageReport],
     ) -> Result<(), ControlPlaneError> {
-        let milestones: Vec<CpRequest> = {
+        let (milestones, expected) = {
             let state = self.voter.store.inner.read();
-            reports
+            let milestones: Vec<_> = reports
                 .iter()
                 .filter_map(|report| {
                     let t = state.catalog.tablets.get(&(report.group, report.tablet))?;
@@ -763,9 +932,30 @@ impl socket::SocketControlPlane {
                         })
                     })
                 })
-                .collect()
+                .collect();
+            if milestones.is_empty() {
+                return Ok(());
+            }
+            let mut expected = BTreeSet::new();
+            if state.catalog.expansion.is_some() {
+                for tablet in state.catalog.tablets.values() {
+                    if !tablet.primary_is_verified_through_committed() {
+                        expected.insert(tablet.primary);
+                    }
+                    if !tablet.secondary_is_verified_through_committed() {
+                        expected.extend(tablet.secondary);
+                    }
+                }
+            }
+            (milestones, expected.len())
         };
-        self.voter.propose_all(milestones)
+        if expected < 2 {
+            return self.voter.propose_all(milestones);
+        }
+        self.coverage_batch
+            .submit(from, expected, milestones, |batch| {
+                self.voter.propose_all(batch)
+            })
     }
 
     /// Sends `method` to the current leader, or handles it here when this node leads.
@@ -866,6 +1056,167 @@ mod tests {
             CpResponse::Reconfigured { epochs, .. } => epochs,
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn online_coverage_callers_share_the_proposal_result_including_quorum_errors() {
+        let batch = CoverageBatch::default();
+        let arrivals = std::sync::Barrier::new(3);
+        let submissions = Mutex::new(Vec::new());
+        for result in [
+            Err(ControlPlaneError::QuorumUnavailable("no majority".into())),
+            Ok(()),
+        ] {
+            let submit = |node| {
+                arrivals.wait();
+                batch.submit(
+                    NodeId(node),
+                    3,
+                    vec![CpRequest::FinishExpansion { node }],
+                    |requests| {
+                        submissions.lock().push(requests);
+                        result.clone()
+                    },
+                )
+            };
+            std::thread::scope(|scope| {
+                let first = scope.spawn(|| submit(1));
+                let second = scope.spawn(|| submit(2));
+                assert_eq!(submit(3), result);
+                assert_eq!(first.join().unwrap(), result);
+                assert_eq!(second.join().unwrap(), result);
+            });
+            let mut calls = submissions.lock();
+            assert_eq!(calls.len(), 1);
+            let nodes = calls
+                .pop()
+                .unwrap()
+                .into_iter()
+                .map(|request| {
+                    let CpRequest::FinishExpansion { node } = request else {
+                        panic!()
+                    };
+                    node
+                })
+                .collect::<BTreeSet<_>>();
+            assert_eq!(nodes, BTreeSet::from([1, 2, 3]));
+        }
+    }
+
+    #[test]
+    fn online_handoffs_coalesce_current_lease_revocations_but_never_wait_for_a_failed_peer() {
+        let mut catalog = catalog();
+        catalog.expansion = Some(StorageExpansion {
+            node: 2,
+            primaries: BTreeSet::from([1, 2]),
+            secondaries: BTreeSet::new(),
+        });
+        let live = &[1, 2, 3];
+        let mut vol = LeaderVolatileMemory::new();
+        let revoked = PrimaryLeaseEntry {
+            holder: NodeId(1),
+            epoch: Epoch(1),
+            last_grant_mono: MonoInstant(1),
+            revoked_at_mono: Some(MonoInstant(2)),
+        };
+        vol.primary_leases.insert(TabletId(1), revoked);
+        assert!(plan(&catalog, live, &[], &vol, 3).is_empty());
+        let after_wait = plan(&catalog, live, &[], &vol, 100_000_002);
+        assert_eq!(after_wait.len(), 1);
+        assert_eq!(after_wait[0].tablet_id, 1);
+        let failed = plan(&catalog, &[1, 2], &[], &vol, 3);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].tablet_id, 1);
+        let mut stale = revoked;
+        stale.epoch = Epoch::ZERO;
+        vol.primary_leases.insert(TabletId(2), stale);
+        assert!(!catalog.handoffs_ready(&vol, MonoInstant(4)));
+        vol.primary_leases.insert(TabletId(2), revoked);
+        assert!(catalog.handoffs_ready(&vol, MonoInstant(5)));
+        assert_eq!(plan(&catalog, live, &[], &vol, 5).len(), 2);
+        assert_eq!(
+            plan_installed(&catalog, live, &[], &vol, 5, &[(2, 2)]).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn online_expansion_requires_coverage_installed_epoch_and_explicit_revoke() {
+        let mut catalog = catalog();
+        let loads = BTreeMap::from([(1, 0), (2, 25), (3, 0), (4, 0)]);
+        let placement = StorageExpansion::placement(&catalog, 4, &loads);
+        assert_eq!(placement.primaries, BTreeSet::from([2]));
+        assert!(matches!(
+            catalog.start_expansion(0, placement.clone()),
+            CpResponse::Rejected(_)
+        ));
+        assert!(matches!(
+            catalog.start_expansion(catalog.catalog_version, placement.clone()),
+            CpResponse::CatalogVersion(_)
+        ));
+        assert!(matches!(
+            catalog.start_expansion(catalog.catalog_version, placement),
+            CpResponse::Rejected(_)
+        ));
+        let live = &[1, 2, 3, 4];
+        let mut vol = LeaderVolatileMemory::new();
+        let changes = plan(&catalog, live, &[], &vol, 1);
+        assert_eq!(changes.len(), 2);
+        assert!(changes
+            .iter()
+            .all(|change| change.new_primary == 1 && change.new_secondary == Some(4)));
+        assert_eq!(apply(&mut catalog, changes), vec![Some(2); 2]);
+        let persisted = serde_json::to_vec(&catalog).unwrap();
+        let mut restored: CpReplicatedCatalog = serde_json::from_slice(&persisted).unwrap();
+        assert_eq!(catalog, restored);
+        assert!(!restored.expansion_complete());
+        assert!(restored.assignments_for(1).iter().all(|a| !a.handoff));
+        assert!(plan(&restored, live, &[], &vol, 2).is_empty());
+        for tablet in restored
+            .tablets
+            .values_mut()
+            .filter(|tablet| tablet.secondary == Some(4))
+        {
+            assert!(tablet.backfill_started);
+            assert!(tablet.retained_donors[&2].holds_history());
+            tablet.secondary_caught_up = true;
+            tablet.secondary_verified_seq = Some(tablet.committed_seq);
+            tablet.retained_donors.clear();
+        }
+        assert!(matches!(
+            restored.finish_expansion(4),
+            CpResponse::Rejected(_)
+        ));
+        assert_eq!(
+            restored
+                .assignments_for(1)
+                .iter()
+                .filter(|a| a.handoff)
+                .count(),
+            1
+        );
+        assert!(plan(&restored, live, &[], &vol, 3).is_empty());
+        vol.primary_leases.insert(
+            TabletId(2),
+            PrimaryLeaseEntry {
+                holder: NodeId(1),
+                epoch: Epoch(2),
+                last_grant_mono: MonoInstant(1),
+                revoked_at_mono: Some(MonoInstant(3)),
+            },
+        );
+        assert!(plan_installed(&restored, live, &[], &vol, 4, &[(2, 4)]).is_empty());
+        let changes = plan(&restored, live, &[], &vol, 4);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(
+            (changes[0].new_primary, changes[0].new_secondary),
+            (4, Some(1))
+        );
+        assert_eq!(apply(&mut restored, changes), vec![Some(3)]);
+        assert!(matches!(
+            restored.finish_expansion(4),
+            CpResponse::CatalogVersion(_)
+        ));
     }
 
     #[test]

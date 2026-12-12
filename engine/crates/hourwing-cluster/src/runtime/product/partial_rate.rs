@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! First product partial RPC. Restrict the operation to one exact counter,
-//! plain instant rate over five minutes, and sum by namespace in one scope.
+//! Storage-side five-minute rate for one exact counter in one scope,
+//! summed globally or grouped by one ordinary label.
 
 use super::*;
 use hourwing_promql::pushdown::{PartialAggOp, PartialStepState, SymbolResolver};
@@ -10,7 +10,6 @@ use hourwing_tablet_store::store_pool::{RateReadError, RateReadScan};
 use std::mem::size_of;
 
 const RATE_WINDOW_MS: i64 = 300_000;
-const GROUP_LABEL: &str = "namespace";
 const MAX_PLAN_BYTES: usize = 16 << 10;
 const MAX_PARTIAL_BYTES: usize = 1 << 20;
 const PEER_RATE_NS: u64 = 3_500_000_000;
@@ -25,6 +24,8 @@ pub(in crate::runtime) enum ProductRateOutcome {
 pub(super) struct RateRequest {
     expression: String,
     ts: i64,
+    #[serde(default)]
+    grid: Option<RangeGrid>,
     lookback: i64,
     subquery_step: i64,
     use_start_timestamps: bool,
@@ -36,6 +37,13 @@ pub(super) struct RateRequest {
     remaining_ns: u64,
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize)]
+struct RangeGrid {
+    end: i64,
+    step: i64,
+    tablet_work: usize,
+}
+
 #[derive(Deserialize, Serialize)]
 enum RateReply {
     UseRawEvaluator,
@@ -45,15 +53,17 @@ enum RateReply {
 }
 
 fn classify(expr: &parser::Expr, grid: QueryGrid) -> Option<(Box<PushdownSpec>, String)> {
-    if grid.step != 0 {
-        return None;
-    }
     let Ok(AstPushdownPlan::PartialAgg(spec)) = analyze_pushdown(expr, grid, false) else {
         return None;
     };
     if spec.agg_op != PartialAggOp::Sum
         || spec.grouping.without
-        || !matches!(spec.grouping.labels.as_slice(), [label] if label == GROUP_LABEL)
+        || spec.grouping.labels.len() > 1
+        || spec
+            .grouping
+            .labels
+            .first()
+            .is_some_and(|label| label.starts_with("__"))
         || !matches!(
             spec.operand,
             SeriesLocalOperand::RangeFunction {
@@ -91,19 +101,32 @@ fn plain_scope(snapshot: &RoutingTableSnapshot, scope: ScopeId) -> bool {
 
 type PartialResult = (ScopeGroupId, TabletId, TabletPartialBatch, PinnedReadTicket);
 
-fn check_group_payload(batch: &TabletPartialBatch) -> Result<(), ClusterHttpError> {
+fn check_group_payload(
+    batch: &TabletPartialBatch,
+    label: Option<&str>,
+    steps: usize,
+) -> Result<(), ClusterHttpError> {
     let valid = batch.groups.iter().all(|group| {
         let grouping = match group.key_labels.as_slice() {
             [] => true,
             [(name, _)] => batch
                 .exported_symbols
                 .get(*name as usize)
-                .is_some_and(|s| s == GROUP_LABEL),
+                .is_some_and(|s| Some(s.as_str()) == label),
             _ => false,
         };
-        grouping && matches!(group.steps.as_slice(), [(0, PartialStepState::FloatAgg(_))])
+        grouping
+            && !group.steps.is_empty()
+            && group.steps.iter().all(|(step, state)| {
+                (*step as usize) < steps && matches!(state, PartialStepState::FloatAgg(_))
+            })
+            && group.steps.windows(2).all(|pair| pair[0].0 < pair[1].0)
     });
-    if valid {
+    if valid
+        && batch.agg_op == PartialAggOp::Sum
+        && batch.effective_steps as usize == steps
+        && !batch.step_invariant
+    {
         Ok(())
     } else {
         Err(ClusterHttpError::unavailable(
@@ -162,6 +185,14 @@ impl ClusterRuntime {
         }
 
         let product = self.product()?;
+        let group_label = spec.grouping.labels.first().map(String::as_str);
+        let steps = spec.effective_steps.len();
+        // Bound the series × steps across all participating tablets, even on a skewed route.
+        let range_grid = (!grid.is_instant()).then(|| RangeGrid {
+            end: grid.end,
+            step: grid.step,
+            tablet_work: PROMQL_MAX_EVAL_WORK / fanout.tablet_reads.len().max(1),
+        });
         let budget = QueryMemoryBudget::new(PROMQL_PUSHDOWN_BUDGET_BYTES);
         // Product placement has at most one worker per physical member. Each
         // worker has just one outstanding tablet read and no raw peer payload.
@@ -195,6 +226,7 @@ impl ClusterRuntime {
                         let request = RateRequest {
                             expression: expression.to_owned(),
                             ts: grid.start,
+                            grid: range_grid,
                             lookback: grid.lookback,
                             subquery_step: grid.subquery_step,
                             use_start_timestamps: grid.use_start_timestamps,
@@ -247,7 +279,7 @@ impl ClusterRuntime {
                                 let batch =
                                     TabletPartialBatch::decode_bytes_bounded(&batch, budget)
                                         .map_err(map_pushdown_error)?;
-                                check_group_payload(&batch)?;
+                                check_group_payload(&batch, group_label, steps)?;
                                 results.push((
                                     planned.scope_group,
                                     planned.tablet_id,
@@ -301,7 +333,18 @@ impl ClusterRuntime {
             }
             Err(error) => return Err(map_pushdown_error(error)),
         };
-        if !matches!(&merged, Value::Vector(values) if values.len() <= PROMQL_MAX_POINTS) {
+        let points = match &merged {
+            Value::Vector(values) if grid.is_instant() => values.len(),
+            Value::Matrix(rows) if !grid.is_instant() => {
+                rows.iter().map(|row| row.samples.len()).sum()
+            }
+            _ => {
+                return Err(ClusterHttpError::internal(
+                    "unexpected rate partial result type",
+                ))
+            }
+        };
+        if points > PROMQL_MAX_POINTS {
             return Err(ClusterHttpError::cost_limit("point budget exceeded"));
         }
         Ok(ProductRateOutcome::Complete(merged, tickets))
@@ -346,10 +389,15 @@ impl ClusterRuntime {
         if request.expression.len() > MAX_PLAN_BYTES {
             return Ok(RateReply::UseRawEvaluator);
         }
+        let (end, step) = match request.grid {
+            None => (request.ts, 0),
+            Some(grid) if grid.step > 0 && grid.end >= request.ts => (grid.end, grid.step),
+            Some(_) => return Err(ClusterHttpError::bad_data("invalid rate partial grid")),
+        };
         let grid = QueryGrid::new(
             request.ts,
-            request.ts,
-            0,
+            end,
+            step,
             request.lookback,
             request.subquery_step,
         )
@@ -479,9 +527,12 @@ impl ClusterRuntime {
         };
         selector.matchers.clear();
         let budget = QueryMemoryBudget::new(PROMQL_PUSHDOWN_BUDGET_BYTES);
-        let symbols = GroupSymbols::new(&budget);
+        let symbols = GroupSymbols::new(&budget, spec.grouping.labels.first().map(String::as_str));
         let mut cursor = RateCursor {
             scan,
+            series_left: request.grid.map_or(usize::MAX, |grid| {
+                grid.tablet_work.min(PROMQL_MAX_EVAL_WORK) / spec.effective_steps.len().max(1)
+            }),
             directory: &directory,
             symbols: &symbols,
             expired,
@@ -533,17 +584,18 @@ fn map_rate_read_error(error: RateReadError) -> ClusterHttpError {
 }
 
 struct GroupSymbols<'a> {
+    label: Option<&'a str>,
     values: RefCell<(Vec<&'a str>, BTreeMap<&'a str, SymbolId>)>,
     budget: &'a QueryMemoryBudget,
 }
 
 impl<'a> GroupSymbols<'a> {
-    fn new(budget: &'a QueryMemoryBudget) -> Self {
+    fn new(budget: &'a QueryMemoryBudget, label: Option<&'a str>) -> Self {
         Self {
-            values: RefCell::new((
-                vec![GROUP_LABEL],
-                BTreeMap::from([(GROUP_LABEL, SymbolId(0))]),
-            )),
+            label,
+            values: RefCell::new(label.map_or_else(Default::default, |name| {
+                (vec![name], BTreeMap::from([(name, SymbolId(0))]))
+            })),
             budget,
         }
     }
@@ -572,6 +624,7 @@ impl SymbolResolver for GroupSymbols<'_> {
 
 struct RateCursor<'a, T> {
     scan: RateReadScan<RealFs>,
+    series_left: usize,
     directory: &'a ReplicaSeriesDirectory,
     symbols: &'a GroupSymbols<'a>,
     expired: T,
@@ -591,6 +644,11 @@ impl<'a, T: Fn() -> bool> InternedSeriesCursor for RateCursor<'a, T> {
                 return Err(PushdownError::Eval(EvalError::new("rate scan interrupted")));
             }
         };
+        if self.series_left == 0 {
+            self.refusal = Some(RateReadError::Ineligible);
+            return Err(PushdownError::Eval(EvalError::new("rate range work limit")));
+        }
+        self.series_left -= 1;
         // Preserve a winning stale marker through origin arbitration so the
         // ordinary rate executor discards it at the matrix window boundary.
         if self.points.iter().any(|&(_, value)| {
@@ -606,7 +664,7 @@ impl<'a, T: Fn() -> bool> InternedSeriesCursor for RateCursor<'a, T> {
         let mut push_err: Option<PushdownError> = None;
         let mut ineligible = false;
         let found = directory.visit_labels(id, |name, value| match name {
-            GROUP_LABEL => match self.symbols.intern(value) {
+            name if Some(name) == self.symbols.label => match self.symbols.intern(value) {
                 Ok(sym) => {
                     self.labels.push((SymbolId(0), sym));
                     true
@@ -657,7 +715,7 @@ mod tests {
     use hourwing_promql::pushdown::{ExportedGroupPartial, FloatPartial};
 
     #[test]
-    fn accepts_just_the_plain_instant_grouped_rate() {
+    fn accepts_only_plain_rate_summed_globally_or_by_one_business_label() {
         let instant = QueryGrid::new(600_000, 600_000, 0, 300_000, 60_000);
         let expression = parser::parse("sum by (namespace) (rate(requests_total[5m]))").unwrap();
         let (spec, metric) = classify(&expression, instant).unwrap();
@@ -665,7 +723,17 @@ mod tests {
         assert_eq!(spec.read_window, 300_000..=600_000);
         assert!(classify(&expression, instant.with_start_timestamps(true)).is_some());
         let range = QueryGrid::new(600_000, 660_000, 60_000, 300_000, 60_000);
-        assert!(classify(&expression, range).is_none());
+        let (range_spec, _) = classify(&expression, range).unwrap();
+        assert_eq!(range_spec.read_window, 300_000..=660_000);
+        assert_eq!(range_spec.effective_steps.len(), 2);
+
+        for supported in [
+            "sum(rate(requests_total[5m]))",
+            "sum by(instance)(rate(requests_total[5m]))",
+            "sum by(job)(rate(requests_total[5m]))",
+        ] {
+            assert!(classify(&parser::parse(supported).unwrap(), instant).is_some());
+        }
 
         for raw in [
             "sum by (namespace) (rate(requests[5m]))",
@@ -673,7 +741,11 @@ mod tests {
             "sum by (namespace) (rate(requests_total[5m] @ 500))",
             "sum by (namespace) (rate({__name__=~\"requests_total|errors_total\"}[5m]))",
             "sum without (namespace) (rate(requests_total[5m]))",
-            "sum by (instance) (rate(requests_total[5m]))",
+            "sum by (__name__) (rate(requests_total[5m]))",
+            "sum by (__type__) (rate(requests_total[5m]))",
+            "sum by (__unit__) (rate(requests_total[5m]))",
+            "sum by (instance, job) (rate(requests_total[5m]))",
+            "sum by (instance) (rate(requests_total{job=\"api\"}[5m]))",
             "count by (namespace) (rate(requests_total[5m]))",
         ] {
             assert!(
@@ -687,7 +759,10 @@ mod tests {
     fn rejects_valid_wire_shapes_with_other_group_labels_or_state_types() {
         let budget = QueryMemoryBudget::new(PROMQL_PUSHDOWN_BUDGET_BYTES);
         let mut batch = TabletPartialBatch::empty(PartialAggOp::Sum, 1, false);
-        check_group_payload(&batch).unwrap();
+        check_group_payload(&batch, None, 1).unwrap();
+        let mut wrong_grid = batch.clone();
+        wrong_grid.effective_steps = 2;
+        assert!(check_group_payload(&wrong_grid, None, 1).is_err());
         batch.exported_symbols = vec!["other".into(), "api".into()];
         let mut sum = FloatPartial::new();
         sum.push(1.0);
@@ -697,13 +772,25 @@ mod tests {
         });
         let decoded =
             TabletPartialBatch::decode_bytes_bounded(&batch.encode_bytes(), &budget).unwrap();
-        assert!(check_group_payload(&decoded).is_err());
+        assert!(check_group_payload(&decoded, Some("instance"), 1).is_err());
+        assert!(check_group_payload(&decoded, None, 1).is_err());
+        check_group_payload(&decoded, Some("other"), 1).unwrap();
+        let mut sparse = decoded.clone();
+        sparse.effective_steps = 3;
+        sparse.groups[0]
+            .steps
+            .push((2, PartialStepState::FloatAgg(FloatPartial::new())));
+        check_group_payload(&sparse, Some("other"), 3).unwrap();
+        for invalid in [0, 3] {
+            sparse.groups[0].steps[1].0 = invalid;
+            assert!(check_group_payload(&sparse, Some("other"), 3).is_err());
+        }
 
         batch.agg_op = PartialAggOp::Count;
-        batch.exported_symbols[0] = GROUP_LABEL.to_owned();
+        batch.exported_symbols[0] = "instance".into();
         batch.groups[0].steps[0].1 = PartialStepState::Count(1);
         let decoded =
             TabletPartialBatch::decode_bytes_bounded(&batch.encode_bytes(), &budget).unwrap();
-        assert!(check_group_payload(&decoded).is_err());
+        assert!(check_group_payload(&decoded, Some("instance"), 1).is_err());
     }
 }

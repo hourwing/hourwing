@@ -116,6 +116,9 @@ class Quickstart(unittest.TestCase):
                     **base_env,
                     **config[name]["environment"],
                     "HOURWING_CONFIG": str(config_path),
+                    "HOURWING_MEMORY_PERCENT": "50",
+                    "HOURWING_MEMORY_BUDGET_MIB": "128",
+                    "HOURWING_LABEL_CACHE_MIB": "2",
                     "HOURWING_PEER_TLS_DIR": str(tls / identity),
                     "HOURWING_DATA_DIR": str(root / name),
                     "HOURWING_LISTEN": f"127.0.0.1:{port}",
@@ -130,6 +133,8 @@ class Quickstart(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(message, result.stderr)
 
+            rejected(dict(envs[0], HOURWING_MEMORY_PERCENT="100"), "--memory-percent")
+            rejected(dict(envs[0], HOURWING_MEMORY_BUDGET_MIB="0"), "--memory-budget-mib")
             # Node 1 enrolls its disk, then fails to bind the reserved peer port.
             rejected(envs[0], "bind tablet RPC")
             disk = root / names[0]
@@ -183,7 +188,11 @@ class Quickstart(unittest.TestCase):
                         state = json.loads(state_file.read_text()) if state_file.exists() else {}
                         details.append((name, state.get("vote"), state.get("committed"), log.read_text()[-800:]))
                     self.fail(f"readiness failed: {error}; nodes: {details}")
+                for port in ports[3:]:
+                    self.assertEqual(metric("hourwing_memory_percent", port), 50)
+                    self.assertEqual(metric("hourwing_memory_target_bytes", port), 128 << 20)
                 for port in ports[3:6]:
+                    self.assertEqual(metric("hourwing_label_cache_budget_bytes", port), 2 << 20)
                     self.assertEqual(metric("hourwing_storage_retention_period_seconds", port), days * 86400)
                 status, body = http(ports[6], "/api/v1/status/cluster")
                 self.assertEqual(status, 200)

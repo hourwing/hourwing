@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: Apache-2.0
+//! A shared pool budget for the incremental label indexes and the hot postings of
+//! directories that outgrow them. A cold miss is never evidence that a series is absent.
+
+use crate::ids::{ScopeId, SeriesId};
+use crate::label_index::{LabelTerm, ValueSelector};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+#[derive(Debug)]
+pub struct LabelCache {
+    budget: usize,
+    eager_bytes: AtomicUsize,
+    next_version: AtomicU64,
+    demotions: AtomicU64,
+    scans: AtomicU64,
+    hot: Mutex<HotPostings>,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LabelCacheStats {
+    pub budget: usize,
+    pub eager_bytes: usize,
+    pub hot_bytes: usize,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub demotions: u64,
+    pub scans: u64,
+}
+
+#[derive(Debug, Default)]
+struct HotPostings {
+    entries: BTreeMap<Arc<Key>, (u64, Arc<[SeriesId]>)>,
+    order: BTreeMap<u64, Arc<Key>>,
+    tick: u64,
+    bytes: usize,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Key {
+    version: u64,
+    scope: ScopeId,
+    name: Box<[u8]>,
+    value: Box<[u8]>,
+}
+
+impl Key {
+    fn charge(&self, ids: &[SeriesId]) -> usize {
+        // Both trees, their nodes, shared pointers and the owned key and posting.
+        256 + self.name.len() + self.value.len() + std::mem::size_of_val(ids)
+    }
+}
+
+impl HotPostings {
+    fn get(&mut self, key: &Key) -> Option<Arc<[SeriesId]>> {
+        let Some((tick, ids)) = self.entries.get_mut(key) else {
+            self.misses += 1;
+            return None;
+        };
+        self.hits += 1;
+        let owned = self.order.remove(tick)?;
+        self.tick += 1;
+        *tick = self.tick;
+        self.order.insert(*tick, owned);
+        Some(ids.clone())
+    }
+
+    fn put(&mut self, key: Key, ids: Arc<[SeriesId]>, budget: usize) {
+        let charge = key.charge(&ids);
+        if charge > budget || self.entries.contains_key(&key) {
+            return;
+        }
+        while self.bytes > budget - charge {
+            let Some((_, oldest)) = self.order.pop_first() else {
+                return;
+            };
+            if let Some((_, expired)) = self.entries.remove(&oldest) {
+                self.bytes -= oldest.charge(&expired);
+                self.evictions += 1;
+            }
+        }
+        let key = Arc::new(key);
+        self.tick += 1;
+        self.bytes += charge;
+        self.order.insert(self.tick, key.clone());
+        self.entries.insert(key, (self.tick, ids));
+    }
+}
+
+impl LabelCache {
+    pub fn new(budget: usize) -> Self {
+        Self {
+            budget,
+            eager_bytes: AtomicUsize::new(0),
+            next_version: AtomicU64::new(1),
+            demotions: AtomicU64::new(0),
+            scans: AtomicU64::new(0),
+            hot: Mutex::default(),
+        }
+    }
+
+    pub fn stats(&self) -> LabelCacheStats {
+        let hot = self.hot.lock().unwrap_or_else(|err| err.into_inner());
+        LabelCacheStats {
+            budget: self.budget,
+            eager_bytes: self.eager_bytes.load(Ordering::Relaxed),
+            hot_bytes: hot.bytes,
+            hits: hot.hits,
+            misses: hot.misses,
+            evictions: hot.evictions,
+            demotions: self.demotions.load(Ordering::Relaxed),
+            scans: self.scans.load(Ordering::Relaxed),
+        }
+    }
+
+    pub(crate) fn resize(&self, old: usize, new: usize) -> bool {
+        let limit = self.budget - self.budget / 4;
+        self.eager_bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_sub(old)?
+                    .checked_add(new)
+                    .filter(|&next| next <= limit)
+            })
+            .is_ok()
+    }
+
+    pub(crate) fn demote(&self) {
+        self.demotions.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn candidates(
+        &self,
+        version: &OnceLock<u64>,
+        scope: ScopeId,
+        clauses: &[Vec<LabelTerm<'_>>],
+        collect: impl FnOnce(&[u8], &[u8], usize) -> Option<Vec<SeriesId>>,
+    ) -> Option<Vec<SeriesId>> {
+        let result = self.hot_candidates(version, scope, clauses, collect);
+        if result.is_none() {
+            self.scans.fetch_add(1, Ordering::Relaxed);
+        }
+        result
+    }
+
+    fn hot_candidates(
+        &self,
+        version: &OnceLock<u64>,
+        scope: ScopeId,
+        clauses: &[Vec<LabelTerm<'_>>],
+        collect: impl FnOnce(&[u8], &[u8], usize) -> Option<Vec<SeriesId>>,
+    ) -> Option<Vec<SeriesId>> {
+        // One positive conjunct is a safe superset. Never restrict an OR by just one branch.
+        let [terms] = clauses else { return None };
+        let (name, value) = terms
+            .iter()
+            .filter_map(|term| match term {
+                LabelTerm::Require {
+                    name,
+                    values: ValueSelector::Exact(value),
+                } => Some((*name, *value)),
+                _ => None,
+            })
+            .min_by_key(|(name, _)| *name == b"__name__")?;
+        let budget = self.budget / 4;
+        if name.len() + value.len() + 256 > budget {
+            return None;
+        }
+        let key = Key {
+            version: *version.get_or_init(|| self.next_version.fetch_add(1, Ordering::Relaxed)),
+            scope,
+            name: name.into(),
+            value: value.into(),
+        };
+        let cached = self.hot.lock().ok()?.get(&key);
+        if let Some(ids) = cached {
+            return Some(ids.to_vec());
+        }
+        // Do not hold a shared lock during a scan. Stop collecting oversized postings
+        // and let the caller merge its time indexes and uncheckpointed rows instead.
+        let max_ids = (budget - key.charge(&[])) / size_of::<SeriesId>();
+        let ids = collect(name, value, max_ids)?;
+        let posting = Arc::from(ids.as_slice());
+        self.hot.lock().ok()?.put(key, posting, budget);
+        Some(ids)
+    }
+}

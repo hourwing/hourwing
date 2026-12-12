@@ -197,6 +197,38 @@ function fmtHostSpec(hostObj) {
   return `${vcpus > 0 ? vcpus : "—"} vCPU / ${memGib} RAM (${model})`;
 }
 
+function secondaryState(tablet) {
+  if (tablet.secondary_node == null) return "Missing";
+  if (tablet.secondary_healthy === false) return "Down";
+  if (tablet.secondary_healthy !== true) return "Unknown";
+  if (tablet.secondary_caught_up === false) {
+    return tablet.secondary_backfill_started ? "Backfilling" : "Interim";
+  }
+  if (tablet.secondary_caught_up !== true ||
+      !Number.isSafeInteger(tablet.primary_committed_seq) ||
+      !Number.isSafeInteger(tablet.secondary_committed_seq)) return "Unknown";
+  return tablet.secondary_committed_seq === tablet.primary_committed_seq ? "Synced" : "Catching up";
+}
+
+function repairSummary(node) {
+  const repair = node.repair;
+  if (!repair || (!repair.backfill_slices && !repair.last_backfill_failure)) return "";
+  const en = activeLang === "en";
+  const when = (ms) => new Date(ms).toLocaleString(en ? "en-US" : "zh-CN");
+  const parts = [`node-${node.node_id}`, en ? "Backfill since start" : "启动后回填",
+    `${fmtInt(repair.backfill_rows)} ${en ? "rows" : "行"}`, fmtBytes(repair.backfill_bytes)];
+  if (repair.last_backfill_success_ms) {
+    parts.push(`${en ? "Last success" : "最近成功"} ${when(repair.last_backfill_success_ms)}`);
+  }
+  const failure = repair.last_backfill_failure;
+  if (failure) {
+    const sources = Object.entries(failure.sources).map(([id, stage]) => `node-${id} (${stage})`);
+    parts.push(`${en ? "Last failure" : "最近失败"} ${when(failure.timestamp_ms)} · Tablet #${failure.tablet}`,
+      sources.join(", ") || (en ? "No source" : "无可用来源"));
+  }
+  return parts.join(" · ");
+}
+
 function renderCluster(data) {
   const dict = I18N[activeLang];
   const selfInfo = data.self || {};
@@ -208,7 +240,9 @@ function renderCluster(data) {
 
   const healthyNodes = nodes.filter((n) => n.healthy).length;
   const leasesOk = tablets.filter((t) => t.primary_lease_valid).length;
-  const allHealthy = Boolean(selfInfo.healthy) && healthyNodes === nodes.length && nodes.length > 0;
+  const allHealthy = Boolean(selfInfo.healthy) && healthyNodes === nodes.length && nodes.length > 0 &&
+    tablets.length > 0 && tablets.every((tablet) => tablet.primary_caught_up === true &&
+      tablet.primary_healthy && tablet.primary_lease_valid && secondaryState(tablet) === "Synced");
   const totalActiveSeries = Number(summary.total_active_series || 0);
   const clusterName = data.cluster || "hourwing";
   const isGateway = selfInfo.role === "gateway";
@@ -258,8 +292,8 @@ function renderCluster(data) {
       val: totalActiveSeries > 0 ? fmtInt(totalActiveSeries) : "—",
       sub: totalActiveSeries > 0
         ? (activeLang === "en"
-            ? `${fmtInt(totalActiveSeries * 2)} replica series on disk · ${bytesPerSeries}`
-            : `双副本共 ${fmtInt(totalActiveSeries * 2)} 条物理序列 · ${bytesPerSeries}`)
+            ? `RF=2 target: ${fmtInt(totalActiveSeries * 2)} copies · ${bytesPerSeries}`
+            : `双副本目标 ${fmtInt(totalActiveSeries * 2)} 份 · ${bytesPerSeries}`)
         : (activeLang === "en" ? "Warming up series..." : "等待序列加载..."),
     },
     {
@@ -367,6 +401,10 @@ function renderCluster(data) {
     el("span", "chip", `Leases: ${leasesOk}/${tablets.length}`),
     el("span", "chip", `Max seq: ${fmtInt(maxSeq)}`),
   );
+  for (const node of nodes) {
+    const progress = repairSummary(node);
+    if (progress) tSummary.append(el("span", "chip", progress));
+  }
 
   const tGrid = $("tablets-grid");
   tGrid.replaceChildren();
@@ -382,7 +420,7 @@ function renderCluster(data) {
     priLeft.append(el("span", "replica-tag tag-pri", "PRI"), document.createTextNode(` node-${t.primary_node}`));
     priRow.append(
       priLeft,
-      el("span", "", `${t.primary_lease_valid ? "Lease OK" : "No Lease"} · seq=${fmtInt(t.primary_committed_seq || 0)}`),
+      el("span", "", `${t.primary_lease_valid ? "Lease OK" : "No Lease"}${t.primary_caught_up === false ? " · Backfilling" : ""} · seq=${fmtInt(t.primary_committed_seq || 0)}`),
     );
 
     const secRow = el("div", "replica-row");
@@ -391,10 +429,10 @@ function renderCluster(data) {
       secLeft.append(el("span", "replica-tag tag-sec", "SEC"), document.createTextNode(` node-${t.secondary_node}`));
       secRow.append(
         secLeft,
-        el("span", "", `${t.secondary_healthy ? "Synced" : "Down"} · seq=${fmtInt(t.secondary_committed_seq || 0)}`),
+        el("span", "", `${secondaryState(t)} · seq=${fmtInt(t.secondary_committed_seq || 0)}`),
       );
     } else {
-      secRow.append(el("span", "", "RF=1"), el("span", "", "—"));
+      secRow.append(el("span", "replica-tag tag-sec", "SEC"), el("span", "", "Missing"));
     }
     card.append(head, priRow, secRow);
     tGrid.append(card);

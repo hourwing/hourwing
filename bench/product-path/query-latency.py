@@ -119,46 +119,52 @@ def du_bytes(path):
 
 
 class Cluster:
-    def __init__(self, work, binary, threads):
+    def __init__(self, work, binary, threads, *, server_args=()):
         self.work, self.binary, self.threads = work, binary, threads
+        self.server_args = tuple(server_args)
         layout = json.loads((work / 'layout.json').read_text())
         self.http = {int(k): v for k, v in layout['http'].items()}
         self.procs = {}
         self.cpu_seconds = {}
 
     @staticmethod
-    def create(work, max_active_series=None):
-        ports = free_ports(6)
-        layout = {'http': dict(zip(NODES, ports[:3])), 'peer': dict(zip(NODES, ports[3:]))}
+    def create(work, max_active_series=None, *, node_count=3, tablets=32, route_key_shared_k=None):
+        nodes = range(1, node_count + 1)
+        ports = free_ports(2 * node_count)
+        layout = {'http': dict(zip(nodes, ports[:node_count])),
+                  'peer': dict(zip(nodes, ports[node_count:]))}
         (work / 'layout.json').write_text(json.dumps(layout))
-        config = {'cluster': 'query-latency', 'tablets': 32,
+        config = {'cluster': 'query-latency', 'tablets': tablets,
                   'peers': {str(n): f'127.0.0.1:{p}' for n, p in layout['peer'].items()}}
+        if route_key_shared_k:
+            config['route_key_shared_k'] = route_key_shared_k
         if max_active_series:
             config['cardinality_quotas'] = {'scopes': {'default': {
                 'max_active_series': max_active_series,
                 'max_new_series_per_hour': 10 * max_active_series,
                 'new_series_burst': max_active_series}}}
         (work / 'cluster.json').write_text(json.dumps(config))
-        for node in NODES:
+        for node in nodes:
             (work / f'data-{node}').mkdir()
 
-    def launch(self, bootstrap, label):
-        """Starts the three nodes without waiting for readiness."""
+    def launch(self, bootstrap, label, *, nodes=None):
+        """Start all configured nodes or just the specified new members."""
         tls = self.work / 'tls'
         if not tls.exists():
-            subprocess.run([str(self.binary), 'cert', '--out', str(tls)], check=True,
+            extra = ['--nodes', str(len(self.http))] if len(self.http) != 3 else []
+            subprocess.run([str(self.binary), 'cert', '--out', str(tls), *extra], check=True,
                            stdout=subprocess.DEVNULL)
-        for node in NODES:
+        for node in self.http if nodes is None else nodes:
             cmd = [str(self.binary), '--tablet-cluster-dir', str(self.work / f'data-{node}'),
                    '--tablet-config', str(self.work / 'cluster.json'),
                    '--peer-tls-dir', str(tls / f'node-{node}'),
                    '--tablet-node', str(node), '--listen', f'127.0.0.1:{self.http[node]}',
-                   '--threads', str(self.threads)]
+                   '--threads', str(self.threads), *self.server_args]
             if bootstrap:
                 cmd.append('--tablet-bootstrap')
-            log = open(self.work / f'node-{node}.{label}.log', 'ab')
-            self.procs[node] = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log,
-                                                stderr=log)
+            with open(self.work / f'node-{node}.{label}.log', 'ab') as log:
+                self.procs[node] = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log,
+                                                    stderr=log)
         (self.work / 'pids.json').write_text(json.dumps({n: p.pid for n, p in self.procs.items()}))
 
     def wait_ready(self, timeout_s=600, poll_s=0.5):
@@ -169,7 +175,7 @@ class Cluster:
                 if proc.poll() is not None:
                     raise RuntimeError(f'node {node} exited with {proc.returncode}')
             try:
-                if all(get(self.http[n], '/-/ready', timeout=2)[0] == 200 for n in NODES):
+                if all(get(port, '/-/ready', timeout=2)[0] == 200 for port in self.http.values()):
                     return
             except OSError:
                 pass
@@ -187,7 +193,7 @@ class Cluster:
         last, quiet_since = None, time.monotonic()
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
-            snap = [metrics(self.http[n]) for n in NODES]
+            snap = [metrics(port) for port in self.http.values()]
             now = (tuple(m.get(key, 0) for m in snap), sum(m.get(staging, 0) for m in snap))
             if now != last:
                 last, quiet_since = now, time.monotonic()

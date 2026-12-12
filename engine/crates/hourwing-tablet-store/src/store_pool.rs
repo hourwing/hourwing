@@ -42,6 +42,7 @@ use hourwing_tablet_contract::ids::{
     Epoch, OriginSeq, ReadWatermark, ScopeGroupId, ScopeId, SeriesId, SlotId, SlotRange,
     SubBatchOrdinals, TabletId, TabletSeq,
 };
+use hourwing_tablet_contract::label_cache::{LabelCache, LabelCacheStats};
 use hourwing_tablet_contract::lease::Clock;
 use hourwing_tablet_contract::parts::{
     CompactionPolicy, L0PartMeta, ScopeTier, SingleScopePartMeta,
@@ -77,6 +78,9 @@ pub type ReplicateSubBatchPayload = (Vec<SeriesDef>, Vec<TimedSample>);
 /// Configuration for [`PersistentTabletPool`].
 #[derive(Clone, Copy, Debug)]
 pub struct TabletPoolConfig {
+    /// Shared per-pool budgets. Direct store users can retain the eager label index with None.
+    pub label_cache_bytes: Option<usize>,
+    pub page_cache_bytes: usize,
     pub ledger_config: RetryLedgerConfig,
     /// Rotate shared WAL segment once active file exceeds this byte threshold (`48 KiB` default fits `CrashFs`).
     pub max_wal_segment_bytes: u64,
@@ -93,6 +97,8 @@ pub struct TabletPoolConfig {
 impl Default for TabletPoolConfig {
     fn default() -> Self {
         Self {
+            label_cache_bytes: None,
+            page_cache_bytes: DEFAULT_PART_PAGES_CACHE_BYTES,
             ledger_config: RetryLedgerConfig::default(),
             max_wal_segment_bytes: 48 * 1024,
             zstd_level: 1,
@@ -921,6 +927,7 @@ pub struct PersistentTabletPool<F: Fs, C: Clock> {
     catalog_root: Option<Arc<CatalogRoot>>,
     /// Decoded page indexes of live parts, shared by reads.
     part_pages: Arc<PartPagesCache>,
+    label_cache: Option<Arc<LabelCache>>,
 }
 
 impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
@@ -928,6 +935,10 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
     #[inline]
     pub const fn config(&self) -> TabletPoolConfig {
         self.config
+    }
+
+    pub fn label_cache_stats(&self) -> Option<LabelCacheStats> {
+        self.label_cache.as_ref().map(|cache| cache.stats())
     }
 
     /// Opens an existing store directory (recovering `HWTBMAN1` + replaying WAL + cleaning orphans)
@@ -963,6 +974,9 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         };
 
         let mut tablets: BTreeMap<TabletId, DiskTabletState> = BTreeMap::new();
+        let label_cache = config
+            .label_cache_bytes
+            .map(|bytes| Arc::new(LabelCache::new(bytes)));
         let mut wal_tracker = NodeWalCheckpointTracker::new();
         let mut manifest_bounds: BTreeMap<TabletId, (TabletSeq, TabletSeq)> = BTreeMap::new();
         let mut expected_wal_seq: BTreeMap<TabletId, u64> = BTreeMap::new();
@@ -975,7 +989,8 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             );
             expected_wal_seq.insert(tid, entry.fence.checkpoint_cut_seq.0.saturating_add(1));
             let slot_range = entry.fence.slot_range;
-            let mut directory = ReplicaSeriesDirectory::new(tid, slot_range);
+            let mut directory =
+                ReplicaSeriesDirectory::with_label_cache(tid, slot_range, label_cache.clone());
             if let Some(catalog) = &catalog_root {
                 catalog.visit_tablet_defs(fs.as_ref(), &root, tid, |def| {
                     directory.apply_series_def(def)
@@ -1490,7 +1505,8 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             online_maintenance: false,
             catalog_v2_enabled: catalog_root.is_some(),
             catalog_root,
-            part_pages: Arc::new(PartPagesCache::new(DEFAULT_PART_PAGES_CACHE_BYTES)),
+            part_pages: Arc::new(PartPagesCache::new(config.page_cache_bytes)),
+            label_cache,
         })
     }
 
@@ -2167,6 +2183,23 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         for tablet in self.tablets.values_mut() {
             tablet.track_dirty_defs = true;
         }
+    }
+
+    /// A joining storage process can restart before it receives its first tablet.
+    /// Give the fresh pool a durable root before publishing the enrollment marker.
+    pub fn initialize_empty_manifest(&mut self) -> Result<()> {
+        self.check_exclusive_storage()?;
+        if self.manifest_seq == 0 && self.tablets.is_empty() {
+            self.publish_manifest_with_files(
+                BTreeMap::new(),
+                None,
+                self.next_part_id,
+                &[],
+                &[],
+                &[],
+            )?;
+        }
+        Ok(())
     }
 
     #[inline]
@@ -3962,7 +3995,11 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             fence,
             coverage: Arc::new(coverage),
             allocator,
-            directory: Arc::new(ReplicaSeriesDirectory::new(tablet_id, slot_range)),
+            directory: Arc::new(ReplicaSeriesDirectory::with_label_cache(
+                tablet_id,
+                slot_range,
+                self.label_cache.clone(),
+            )),
             dirty_defs: Arc::new(BTreeMap::new()),
             track_dirty_defs: self.catalog_v2_enabled,
             retry_ledger: Arc::new({
@@ -4365,6 +4402,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
     ) -> Result<CoverageMilestone> {
         self.check_exclusive_storage()?;
         let prewritten = staged.is_some();
+        let more_pages = staged.as_ref().is_some_and(|parts| parts.more_pages);
         if !prewritten {
             verify_slice(header, chunks)?;
         }
@@ -4509,15 +4547,26 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         }
         state.uncommitted_seq_bounds.retain(|&seq, _| seq > end);
 
-        // A slice limited to a time window completes only that window. The sequence range is
-        // complete once every pending window has been installed. A window reaching past
-        // +-i64::MAX/4 ms (millions of years) stands for all time.
-        let whole_range = header.selector.time_range.min_ts <= i64::MIN / 4
-            && header.selector.time_range.max_ts >= i64::MAX / 4;
-        let milestone = Arc::make_mut(&mut state.coverage).install_backfill_slice(
-            whole_range.then_some(header.selector.seq_range),
-            header.selector.time_range,
-        )?;
+        let coverage = Arc::make_mut(&mut state.coverage);
+        let window = header.selector.time_range;
+        let milestone = if more_pages {
+            let chunk = chunks
+                .last()
+                .ok_or(ContractError::InvalidArgument("empty backfill page"))?;
+            let last = chunk
+                .samples
+                .last()
+                .ok_or(ContractError::InvalidArgument("empty backfill chunk"))?;
+            coverage.record_backfill_page(hourwing_tablet_contract::coverage::BackfillCursor {
+                window,
+                after: (chunk.scope_id, last.series_id, last.timestamp_ms),
+            })?
+        } else {
+            coverage.install_backfill_slice(
+                (window == CoverageManifest::ALL_TIME).then_some(header.selector.seq_range),
+                window,
+            )?
+        };
 
         self.publish_manifest_with_files(
             staged_tablets,
@@ -4554,6 +4603,7 @@ fn verify_slice(header: &LogicalSliceHeader, chunks: &[LogicalSliceChunk]) -> Re
 
 /// Part files of a slice written outside the pool lock, waiting to be installed.
 pub struct StagedSliceParts {
+    more_pages: bool,
     tablet_id: TabletId,
     parts: Vec<(PathBuf, SingleScopePartMeta)>,
     next_part_id: u64,
@@ -4610,6 +4660,7 @@ impl<F: Fs> SlicePartWriter<F> {
             }
         }
         let mut staged = StagedSliceParts {
+            more_pages: false,
             tablet_id: self.tablet_id,
             parts: Vec::new(),
             next_part_id: self.first_part_id + self.reserved,
@@ -4697,6 +4748,27 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         staged: StagedSliceParts,
     ) -> Result<CoverageMilestone> {
         self.install_slice_with_registration(header, chunks, None, Some(staged))
+    }
+
+    pub fn install_backfill_page(
+        &mut self,
+        header: &LogicalSliceHeader,
+        chunks: &[LogicalSliceChunk],
+        mut staged: StagedSliceParts,
+        previous: Option<hourwing_tablet_contract::coverage::BackfillCursor>,
+        more: bool,
+    ) -> Result<CoverageMilestone> {
+        let coverage = self.tablet_coverage(header.selector.tablet_id)?;
+        if coverage.backfill_cursor() != previous
+            || previous.is_some_and(|cursor| cursor.window != header.selector.time_range)
+        {
+            staged.discard(self.fs.as_ref());
+            return Err(ContractError::InvalidArgument(
+                "backfill page no longer current",
+            ));
+        }
+        staged.more_pages = more;
+        self.install_staged_slice(header, chunks, staged)
     }
 }
 

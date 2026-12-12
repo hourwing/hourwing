@@ -12,6 +12,7 @@ pub mod error;
 pub mod fence;
 pub mod format;
 pub mod ids;
+pub mod label_cache;
 pub mod label_index;
 pub mod lease;
 pub mod parts;

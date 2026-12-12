@@ -1,0 +1,347 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::*;
+
+const ROUTE: &str = "/r/large";
+
+pub(super) fn gateway(root: &Path, manifest: &Path, tls: &Path) -> Node {
+    let external = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let child = spawn(
+        Command::new(root.join("hourwing-test-server"))
+            .args(["--role", "gateway", "--tablet-config"])
+            .arg(manifest)
+            .arg("--peer-tls-dir")
+            .arg(tls.join("gateway"))
+            .arg("--listen")
+            .arg(external.to_string())
+            .args(["--threads", "2"])
+            .stderr(Stdio::from(File::create(root.join("gateway.log")).unwrap())),
+    );
+    Node {
+        id: 0,
+        external,
+        peer: external,
+        dir: root.to_owned(),
+        tls: tls.to_owned(),
+        child: Some(child),
+    }
+}
+
+fn exercise_cluster(count: u64) {
+    let root = tempfile::tempdir().unwrap();
+    let (mut nodes, tls, manifest) = start_storage_cluster(
+        root.path(),
+        json!({"cluster": "scale", "route_key_shared_k": {"large": 32}}),
+        count,
+        64,
+    );
+    wait_for_ready_ingresses(&nodes);
+    let gateway = gateway(root.path(), &manifest, &tls);
+    wait_for_ready_ingresses(std::slice::from_ref(&gateway));
+    let learners = json!((4..=count).collect::<Vec<_>>());
+    let ids: Vec<_> = (0..2048).map(|index| index.to_string()).collect();
+    let write_wave = |ingress: &Node, wave: i64| {
+        let batch: Vec<_> = ids
+            .iter()
+            .map(|id| ("pressure", id.as_str(), TIME_MS + wave * 1000, wave as f64))
+            .collect();
+        let (code, body) = push(ingress, ROUTE, &batch).unwrap();
+        assert_eq!(code, 204, "{}", String::from_utf8_lossy(&body));
+    };
+    write_wave(&gateway, 1);
+    write_wave(nodes.last().unwrap(), 2);
+    let mut copies = BTreeMap::<u64, BTreeSet<String>>::new();
+    for node in &nodes {
+        let status = node.status().unwrap();
+        assert_eq!(status["raft"]["members"], json!([1, 2, 3]));
+        assert_eq!(status["raft"]["learners"], learners);
+        let mut primary = 0;
+        for tablet in status["storage"]["tablets"].as_array().unwrap() {
+            let role = tablet["role"].as_str().unwrap().to_ascii_lowercase();
+            primary += usize::from(role == "primary");
+            assert_eq!(tablet["committed"], 2, "{tablet}");
+            assert_eq!(tablet["durable"], 2, "{tablet}");
+            assert!(copies
+                .entry(tablet["tablet"].as_u64().unwrap())
+                .or_default()
+                .insert(role));
+        }
+        assert!((primary as f64 / (64.0 / count as f64) - 1.0).abs() <= 0.10);
+        assert_eq!(
+            values(node, ROUTE, "sum(pressure)", TIME_MS / 1000 + 2),
+            ["4096"]
+        );
+    }
+    assert_eq!(copies.len(), 64);
+    let roles = BTreeSet::from(["primary".to_owned(), "secondary".to_owned()]);
+    assert!(copies.values().all(|pair| pair == &roles));
+    let (code, body) = gateway.http("GET", "/api/v1/status/cluster", &[]).unwrap();
+    assert_eq!(code, 200);
+    let status: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(status["data"]["raft"]["learners"], learners);
+    assert_eq!(
+        status["data"]["nodes"].as_array().unwrap().len(),
+        nodes.len()
+    );
+    assert_eq!(
+        values(&gateway, ROUTE, "sum(pressure)", TIME_MS / 1000 + 1),
+        ["2048"]
+    );
+    if count == 6 {
+        nodes[5].kill();
+        nodes[5].start(&manifest, false);
+        wait_for_ready_ingresses(&nodes);
+        assert_eq!(
+            values(&nodes[5], ROUTE, "sum(pressure)", TIME_MS / 1000 + 2),
+            ["4096"]
+        );
+        write_wave(&nodes[5], 3);
+        assert_eq!(
+            values(&gateway, ROUTE, "sum(pressure)", TIME_MS / 1000 + 3),
+            ["6144"]
+        );
+
+        // Four processes survive, but only one can vote. Even a new route with no
+        // data tablets needs a real quorum, independently of data replica availability.
+        let leader = nodes[5].status().unwrap()["raft"]["leader"]
+            .as_u64()
+            .unwrap();
+        for node in &mut nodes[..3] {
+            if node.id != leader {
+                node.kill();
+            }
+        }
+        thread::sleep(Duration::from_secs(2));
+        let (code, body) = push(&nodes[5], "/r/newscope", &[]).unwrap();
+        assert_eq!(code, 503, "{}", String::from_utf8_lossy(&body));
+    }
+}
+
+#[test]
+fn control_plane_can_commit_without_storage_learners() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut nodes, _, _) = start_storage_cluster(root.path(), json!({"cluster":"quorum"}), 6, 64);
+    wait_for_ready_ingresses(&nodes);
+    for learner in &mut nodes[3..] {
+        learner.kill();
+    }
+    thread::sleep(Duration::from_secs(2));
+    register(&nodes[0], "/r/voters");
+    eventually("route committed by voters alone", || {
+        nodes[..3]
+            .iter()
+            .all(|node| {
+                node.status()
+                    .is_ok_and(|status| status["raft"]["routes"]["voters"].is_number())
+            })
+            .then_some(())
+    });
+}
+
+#[test]
+fn storage_learners_serve_rf2_without_enlarging_the_quorum() {
+    for count in 4..=6 {
+        exercise_cluster(count);
+    }
+}
+
+fn storage_rate_count(node: &Node) -> usize {
+    metric_count(node, "hourwing_storage_rate_queries_total")
+}
+
+fn metric_count(node: &Node, metric: &str) -> usize {
+    let (code, body) = node.http("GET", "/metrics", &[]).unwrap();
+    assert_eq!(code, 200);
+    let prefix = format!("{metric} ");
+    std::str::from_utf8(&body)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn cold_time_index_reads_survive_restart_and_late_writes_without_label_cache() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut nodes, _, config) = start_nodes(root.path(), json!({"cluster":"budget"}));
+    wait_for_ready_ingresses(&nodes);
+    register(&nodes[0], ROUTE);
+    let first = [
+        ("heat_total", "a", TIME_MS, 12.0),
+        ("heat_total", "b", TIME_MS, 2.0),
+    ];
+    assert_eq!(push(&nodes[0], ROUTE, &first).unwrap().0, 204);
+    for node in &mut nodes {
+        node.kill();
+    }
+    for node in &mut nodes {
+        node.start_with_options(
+            &config,
+            false,
+            &["--memory-budget-mib", "256", "--label-cache-mib", "0"],
+        );
+    }
+    wait_for_ready_ingresses(&nodes);
+    wait_for_dual_coverage(&nodes[0], "recovered cold directory");
+    let seconds = TIME_MS / 1000;
+    assert_eq!(values(&nodes[1], ROUTE, "sum(heat_total)", seconds), ["14"]);
+    let later = [
+        ("heat_total", "a", TIME_MS + 15_000, 27.0),
+        ("heat_total", "b", TIME_MS + 15_000, 17.0),
+        ("heat_total", "c", TIME_MS - 10_800_000, 8.0),
+    ];
+    assert_eq!(push(&nodes[2], ROUTE, &later).unwrap().0, 204);
+    for node in &nodes {
+        assert_eq!(metric_count(node, "hourwing_label_cache_budget_bytes"), 0);
+        assert_eq!(metric_count(node, "hourwing_memory_http_query_slots"), 1);
+        assert_eq!(
+            metric_count(node, "hourwing_part_pages_cache_budget_bytes"),
+            8 << 20
+        );
+        assert_eq!(
+            values(node, ROUTE, r#"heat_total{id="c"}"#, seconds - 10_800),
+            ["8"]
+        );
+        assert_eq!(
+            values(node, ROUTE, r#"sum(heat_total{id=~"a|b"})"#, seconds + 15),
+            ["44"]
+        );
+        let rate = values(node, ROUTE, "sum(rate(heat_total[5m]))", seconds + 15);
+        assert!(!rate.is_empty());
+        assert_eq!(
+            rate,
+            values(
+                node,
+                ROUTE,
+                r#"sum(rate(heat_total{id!=""}[5m]))"#,
+                seconds + 15
+            )
+        );
+    }
+    assert_eq!(
+        nodes
+            .iter()
+            .map(|node| metric_count(node, "hourwing_series_directory_entries"))
+            .sum::<usize>(),
+        6
+    );
+    assert!(nodes
+        .iter()
+        .any(|node| metric_count(node, "hourwing_label_cache_scans_total") > 0));
+    wait_for_dual_coverage(&nodes[0], "dual coverage after cold writes");
+}
+
+#[test]
+fn storage_rate_matches_full_selection_with_resets_and_missing_groups() {
+    let root = tempfile::tempdir().unwrap();
+    let (nodes, _, _) = start_nodes(
+        root.path(),
+        json!({
+            "cluster": "dashboard", "route_key_shared_k": {"large": 32}
+        }),
+    );
+    wait_for_ready_ingresses(&nodes);
+    let mut raw = Vec::new();
+    for index in 0..256 {
+        let id = index.to_string();
+        let mut labels = vec![("__name__", "pressure_total"), ("id", id.as_str())];
+        if index % 3 != 0 {
+            labels.push((
+                "instance",
+                if index % 2 == 0 { "instance" } else { "server" },
+            ));
+        }
+        let samples = [
+            Sample {
+                timestamp: TIME_MS - 300_000,
+                value: 99.0,
+            },
+            Sample {
+                timestamp: TIME_MS - 60_000,
+                value: 40.0,
+            },
+            Sample {
+                timestamp: TIME_MS - 30_000,
+                value: 1.0,
+            },
+            Sample {
+                timestamp: TIME_MS,
+                value: 20.0,
+            },
+        ];
+        encode_series(&mut raw, &labels, &samples);
+    }
+    let (code, body) = nodes[0]
+        .http("POST", "/r/large/api/v1/write", &snappy_compress(&raw))
+        .unwrap();
+    assert_eq!(code, 204, "{}", String::from_utf8_lossy(&body));
+    for node in &nodes {
+        for (group, expected_groups) in [("by (instance)", 3), ("", 1), ("by (absent)", 1)] {
+            let result = |selector: &str| {
+                let expression = format!("sum {group} (rate({selector}[5m]))");
+                let (status, body) = query(node, ROUTE, &expression, TIME_MS / 1000).unwrap();
+                assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+                let parsed: Value = serde_json::from_slice(&body).unwrap();
+                let rows = parsed["data"]["result"].as_array().unwrap();
+                assert_eq!(rows.len(), expected_groups);
+                rows.iter()
+                    .map(|row| {
+                        assert_eq!(row["value"][0].as_f64(), Some((TIME_MS / 1000) as f64));
+                        (
+                            row["metric"].to_string(),
+                            row["value"][1].as_str().unwrap().parse::<f64>().unwrap(),
+                        )
+                    })
+                    .collect::<BTreeMap<_, _>>()
+            };
+            let before = storage_rate_count(node);
+            let partial = result("pressure_total");
+            assert_eq!(storage_rate_count(node), before + 1);
+            let reference = result(r#"pressure_total{id=~".+"}"#);
+            assert_eq!(storage_rate_count(node), before + 1);
+            assert_eq!(partial.len(), expected_groups);
+            for (metric, value) in reference {
+                assert!((partial[&metric] - value).abs() < 1e-9);
+            }
+            let matrix = |selector: &str| {
+                let params = form_urlencoded::Serializer::new(String::new())
+                    .append_pair("query", &format!("sum {group} (rate({selector}[5m]))"))
+                    .append_pair("start", &(TIME_MS / 1000 - 90).to_string())
+                    .append_pair("end", &(TIME_MS / 1000 + 305).to_string())
+                    .append_pair("step", "30")
+                    .finish();
+                let (status, body) = node
+                    .http("GET", &format!("{ROUTE}/api/v1/query_range?{params}"), &[])
+                    .unwrap();
+                assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+                let parsed: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(parsed["data"]["resultType"], "matrix");
+                let rows = parsed["data"]["result"].as_array().unwrap();
+                assert_eq!(rows.len(), expected_groups);
+                let mut points = BTreeMap::new();
+                for row in rows {
+                    for pair in row["values"].as_array().unwrap() {
+                        let key = (row["metric"].to_string(), pair[0].to_string());
+                        let value = pair[1].as_str().unwrap().parse::<f64>().unwrap();
+                        assert!(points.insert(key, value).is_none());
+                    }
+                }
+                points
+            };
+            let actual = matrix("pressure_total");
+            assert_eq!(storage_rate_count(node), before + 2);
+            let expected = matrix(r#"pressure_total{id=~".+"}"#);
+            assert_eq!(storage_rate_count(node), before + 2);
+            assert_eq!(actual.len(), 11 * expected_groups);
+            assert_eq!(actual.len(), expected.len());
+            for (key, value) in expected {
+                assert!((actual[&key] - value).abs() < 1e-9);
+            }
+        }
+    }
+}

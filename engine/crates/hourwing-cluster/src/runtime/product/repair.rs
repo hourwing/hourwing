@@ -13,6 +13,7 @@ use crate::control_plane::repair::{
 };
 use crate::control_plane::socket::{parse, SocketControlPlane};
 use hourwing_encoding::varint::{put_uvarint, Reader};
+use hourwing_tablet_contract::coverage::BackfillCursor;
 use hourwing_tablet_contract::{LogicalSliceSelector, SeqRange};
 use hourwing_tablet_store::{
     decode_logical_slice, encode_logical_slice, CatalogChange, Enrollment, Rejoin, RoleChange,
@@ -27,8 +28,8 @@ const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 const RETRY_FIRST: Duration = Duration::from_millis(100);
 /// Rows the source aims to put into one slice; it picks the time window that holds about this many.
 const SLICE_ROWS: u64 = 500_000;
-/// A slice whose window was underestimated is cut in half once it holds more than this.
 const SLICE_ROWS_HARD: usize = 4 * SLICE_ROWS as usize;
+const MORE_PAGES: &[u8; 8] = b"HWNEXT01";
 /// Bytes one node copies per second across all tablets.
 pub(crate) const BACKFILL_BYTES_PER_SEC: u64 = 32 << 20;
 /// How long a stopping node waits for the leader to move its tablets. It covers the silence
@@ -139,6 +140,8 @@ struct BackfillRequest {
     min_ts: i64,
     max_ts: i64,
     max_rows: u64,
+    #[serde(default)]
+    cursor: Option<BackfillCursor>,
 }
 
 /// Counters for the work this node did to repair its replicas, in `/metrics` and the status.
@@ -152,7 +155,23 @@ pub(crate) struct RepairStats {
     backfill_slices: AtomicU64,
     backfill_rows: AtomicU64,
     backfill_bytes: AtomicU64,
+    last_backfill_success_ms: AtomicU64,
+    last_backfill_failure: Mutex<Option<BackfillFailure>>,
     last_departure_ms: AtomicU64,
+}
+
+#[derive(Serialize)]
+struct BackfillFailure {
+    timestamp_ms: u64,
+    tablet: u64,
+    sources: BTreeMap<u64, &'static str>,
+}
+
+fn unix_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 impl RepairStats {
@@ -183,6 +202,14 @@ impl RepairStats {
         status.insert(
             "last_departure_ms".into(),
             self.last_departure_ms.load(Ordering::Relaxed).into(),
+        );
+        status.insert(
+            "last_backfill_success_ms".into(),
+            self.last_backfill_success_ms.load(Ordering::Relaxed).into(),
+        );
+        status.insert(
+            "last_backfill_failure".into(),
+            serde_json::json!(&*self.last_backfill_failure.lock()),
         );
         status.into()
     }
@@ -410,6 +437,7 @@ pub(crate) async fn planning_loop(
         tokio::select! {
             biased;
             _ = &mut stopping => return,
+            _ = control.handoff_ready.notified() => {}
             _ = tokio::time::sleep(PLAN_INTERVAL) => {}
         }
         let control = control.clone();
@@ -538,55 +566,53 @@ impl ClusterRuntime {
         let (_, node) = self.product_node().map_err(|e| e.message)?;
         let seqs = SeqRange::new(req.seq_start, req.seq_end).map_err(|e| e.to_string())?;
         let pending = TimeRange::inclusive(req.min_ts, req.max_ts).map_err(|e| e.to_string())?;
-        let mut window = None;
-        loop {
-            let export = {
-                let pool = node.pool.read();
-                check_product_storage_health(&pool).map_err(|e| e.message)?;
-                let fence = pool
-                    .tablet_fence_state(req.tablet)
-                    .map_err(|e| e.to_string())?;
-                if fence.installed_epoch > req.epoch && fence.role != TabletRole::RetainedSource {
-                    return Err("source moved to a newer epoch".into());
-                }
-                let time_range = match window {
-                    Some(window) => window,
-                    None => pool
-                        .plan_slice_window(req.tablet, seqs, pending, req.max_rows)
-                        .map_err(|e| e.to_string())?,
-                };
-                window = Some(time_range);
-                pool.prepare_slice_export(&LogicalSliceSelector {
-                    scope_group: req.group,
-                    tablet_id: req.tablet,
-                    slot_range: fence.slot_range,
-                    scope_filter: None,
-                    seq_range: seqs,
-                    time_range,
-                })
-                .map_err(|e| e.to_string())?
-            };
-            let narrow = window.filter(|w| w.max_ts > w.min_ts);
-            let cap = if narrow.is_some() {
-                SLICE_ROWS_HARD
-            } else {
-                usize::MAX
-            };
-            match export.run(cap).map_err(|e| e.to_string())? {
-                Some((header, chunks)) => return Ok(encode_logical_slice(&header, &chunks)),
-                None => {
-                    // The metadata estimate missed a burst of rows: halve the window.
-                    let w = narrow.ok_or("slice cannot be narrowed")?;
-                    let half = (i128::from(w.max_ts) - i128::from(w.min_ts)) / 2;
-                    window = Some(TimeRange {
-                        min_ts: w.min_ts,
-                        max_ts: (i128::from(w.min_ts) + half) as i64,
-                    });
-                }
-            }
-        }
-    }
 
+        let export = {
+            let pool = node.pool.read();
+            check_product_storage_health(&pool).map_err(|e| e.message)?;
+            let fence = pool
+                .tablet_fence_state(req.tablet)
+                .map_err(|e| e.to_string())?;
+            if fence.installed_epoch > req.epoch && fence.role != TabletRole::RetainedSource {
+                return Err("source moved to a newer epoch".into());
+            }
+            let time_range = match req.cursor {
+                Some(cursor)
+                    if cursor.window.min_ts == pending.min_ts
+                        && pending.contains_range(cursor.window) =>
+                {
+                    cursor.window
+                }
+                Some(_) => return Err("cursor outside backfill window".into()),
+                None => pool
+                    .plan_slice_window(req.tablet, seqs, pending, req.max_rows)
+                    .map_err(|e| e.to_string())?,
+            };
+
+            pool.prepare_slice_export(&LogicalSliceSelector {
+                scope_group: req.group,
+                tablet_id: req.tablet,
+                slot_range: fence.slot_range,
+                scope_filter: None,
+                seq_range: seqs,
+                time_range,
+            })
+            .map_err(|e| e.to_string())?
+        };
+        let budget = peer_rpc::reply_limit(peer_rpc::BACKFILL) - MORE_PAGES.len();
+        let (header, chunks, more) = export
+            .run_page(
+                SLICE_ROWS_HARD,
+                budget,
+                req.cursor.map(|cursor| cursor.after),
+            )
+            .map_err(|error| error.to_string())?;
+        let mut encoded = encode_logical_slice(&header, &chunks);
+        if more {
+            encoded.splice(..0, MORE_PAGES.iter().copied());
+        }
+        Ok(encoded)
+    }
     /// Installs this node's part of the catalog in one pass. Role changes that need no peer run
     /// in one exclusive section, new primaries first because they restore writes; secondaries
     /// fetch their enrollments with one request per primary and install in a second section.
@@ -610,6 +636,28 @@ impl ClusterRuntime {
         }
         self.enroll_secondaries(node, &assignments, catalog_version, &mut pass);
         self.report_coverage(control, me, node, &assignments, &mut pass);
+        let handoffs: BTreeSet<_> = assignments
+            .iter()
+            .filter(|a| a.handoff)
+            .map(|a| (a.tablet, a.epoch))
+            .collect();
+        if !handoffs.is_empty() {
+            let revoked =
+                self.revoke_matching_leases(|tablet, epoch| handoffs.contains(&(tablet, epoch)));
+            if !revoked.is_empty()
+                && Self::announce(
+                    control,
+                    me,
+                    &Departure {
+                        leaving: false,
+                        revoked,
+                    },
+                )
+                .is_err()
+            {
+                pass.retry = true;
+            }
+        }
         for a in &assignments {
             match pass.failed.remove(&a.tablet) {
                 Some(error) => errors.log(Some(a.tablet), format!("epoch {}: {error}", a.epoch.0)),
@@ -624,10 +672,8 @@ impl ClusterRuntime {
         }
     }
 
-    /// New primaries (TLA+ `PromoteSecondaryWith` from a secondary, or the incumbent's epoch
-    /// advance), copies the active pair no longer includes, kept read-only and fenced until the
-    /// pair no longer needs them (TLA+ `ReconcileStaleReplica`), and copies no configuration
-    /// needs, all in one exclusive section.
+    /// Install new primaries and fence former members (`PromoteSecondaryWith` and
+    /// `ReconcileStaleReplica`). Safe removals share the secondary enrollment manifest.
     fn install_local_roles(
         &self,
         node: &StorageNode,
@@ -636,27 +682,22 @@ impl ClusterRuntime {
     ) {
         let mut primaries = Vec::new();
         let mut retain = Vec::new();
-        let mut reclaim = Vec::new();
         for a in assignments {
             match (a.assignment, node.fences.get(a.tablet)) {
                 (Assignment::Primary, None) => pass.fail(a, "no local replica to serve as primary"),
                 (Assignment::Primary, Some(f)) if f.installed_epoch < a.epoch => {
                     primaries.push((a, f.role))
                 }
-                (Assignment::Donor | Assignment::None, Some(f)) => {
+                (Assignment::Donor | Assignment::None, Some(f))
                     if f.fenced_epoch < a.epoch
-                        || matches!(f.role, TabletRole::Primary | TabletRole::Secondary)
-                    {
-                        retain.push(a);
-                    }
-                    if a.assignment == Assignment::None && a.pair_covered {
-                        reclaim.push(a);
-                    }
+                        || matches!(f.role, TabletRole::Primary | TabletRole::Secondary) =>
+                {
+                    retain.push(a);
                 }
                 _ => {}
             }
         }
-        if primaries.is_empty() && retain.is_empty() && reclaim.is_empty() {
+        if primaries.is_empty() && retain.is_empty() {
             return;
         }
         let Ok(product) = self.product() else {
@@ -666,11 +707,7 @@ impl ClusterRuntime {
         let mut pool = match self.exclusive_pool(node) {
             Ok(pool) => pool,
             Err(e) => {
-                let all = primaries
-                    .iter()
-                    .map(|(a, _)| *a)
-                    .chain(retain)
-                    .chain(reclaim);
+                let all = primaries.iter().map(|(a, _)| *a).chain(retain);
                 for a in all {
                     pass.fail(a, &e);
                 }
@@ -737,39 +774,8 @@ impl ClusterRuntime {
                 .maintenance_backlog
                 .update_active_series(card.active_series_total());
         }
-        let reclaim: Vec<_> = reclaim
-            .into_iter()
-            .filter(|a| !pass.failed.contains_key(&a.tablet))
-            .collect();
-        if !reclaim.is_empty() {
-            let removals = reclaim
-                .iter()
-                .map(|a| CatalogChange::Remove(a.tablet))
-                .collect();
-            match pool.apply_catalog_changes(removals) {
-                Ok(results) => {
-                    for (a, result) in reclaim.into_iter().zip(results) {
-                        match result {
-                            Ok(true) => {
-                                RepairStats::bump(&stats.replicas_reclaimed, 1);
-                                pass.log.add("reclaimed copies", a.tablet);
-                            }
-                            Ok(false) => {}
-                            Err(e) => pass.fail(a, e),
-                        }
-                    }
-                }
-                Err(e) => {
-                    for a in reclaim {
-                        pass.fail(a, &e);
-                    }
-                }
-            }
-        }
         drop(pool);
-        for tablet in demoted {
-            self.forget_product_primary(tablet);
-        }
+        self.forget_product_primaries(demoted);
     }
 
     /// Enrolls this node as the secondary of every tablet that names it: one `ENROLL` request
@@ -793,7 +799,20 @@ impl ClusterRuntime {
         }) {
             by_primary.entry(a.primary).or_default().push(a);
         }
-        if by_primary.is_empty() {
+        // Retired donors are already fenced. Wait until the planned transfer so that
+        // removal and the old primary's enrollment share one manifest publication.
+        let handing_off = assignments.iter().any(|a| a.handoff);
+        let reclaim: Vec<_> = assignments
+            .iter()
+            .filter(|a| {
+                !handing_off
+                    && a.assignment == Assignment::None
+                    && a.pair_covered
+                    && !pass.failed.contains_key(&a.tablet)
+                    && node.fences.get(a.tablet).is_some()
+            })
+            .collect();
+        if by_primary.is_empty() && reclaim.is_empty() {
             return;
         }
         let Ok(product) = self.product() else {
@@ -822,12 +841,13 @@ impl ClusterRuntime {
                 Err(e) => pass.fail(a, e),
             }
         }
-        if ready.is_empty() {
+        if ready.is_empty() && reclaim.is_empty() {
             return;
         }
         let mut prepared = Vec::with_capacity(ready.len());
         for (a, enrollment) in ready {
-            match self.slot_range_of(a.group, a.tablet) {
+            // The committed assignment already contains the range for this epoch.
+            match SlotRange::new(a.slot_start, a.slot_end_inclusive) {
                 Ok(slots) => prepared.push((a, enrollment, slots)),
                 Err(e) => pass.fail(a, e),
             }
@@ -835,7 +855,7 @@ impl ClusterRuntime {
         let mut pool = match self.exclusive_pool(node) {
             Ok(pool) => pool,
             Err(e) => {
-                for (a, _, _) in prepared {
+                for a in prepared.iter().map(|(a, _, _)| *a).chain(reclaim) {
                     pass.fail(a, &e);
                 }
                 return;
@@ -848,6 +868,7 @@ impl ClusterRuntime {
             changes.push(Self::enrollment_change(a, role, enrollment, slots));
             members.push((a, role));
         }
+        changes.extend(reclaim.iter().map(|a| Ok(CatalogChange::Remove(a.tablet))));
         let mut demoted = Vec::new();
         match changes
             .into_iter()
@@ -855,7 +876,8 @@ impl ClusterRuntime {
             .and_then(|changes| pool.apply_catalog_changes(changes))
         {
             Ok(results) => {
-                for ((a, role), result) in members.into_iter().zip(results) {
+                let mut results = results.into_iter();
+                for ((a, role), result) in members.into_iter().zip(&mut results) {
                     match result {
                         Ok(kept) => {
                             if role == Some(TabletRole::Primary) {
@@ -875,17 +897,25 @@ impl ClusterRuntime {
                         Err(e) => pass.fail(a, e),
                     }
                 }
+                for (a, result) in reclaim.into_iter().zip(results) {
+                    match result {
+                        Ok(true) => {
+                            RepairStats::bump(&product.repair.replicas_reclaimed, 1);
+                            pass.log.add("reclaimed copies", a.tablet);
+                        }
+                        Ok(false) => {}
+                        Err(e) => pass.fail(a, e),
+                    }
+                }
             }
             Err(e) => {
-                for (a, _) in members {
+                for a in members.into_iter().map(|(a, _)| a).chain(reclaim) {
                     pass.fail(a, &e);
                 }
             }
         }
         drop(pool);
-        for tablet in demoted {
-            self.forget_product_primary(tablet);
-        }
+        self.forget_product_primaries(demoted);
     }
 
     /// The catalog change that enrolls this node as the secondary of `a`, keeping a local copy
@@ -932,26 +962,6 @@ impl ClusterRuntime {
         })
     }
 
-    fn slot_range_of(
-        &self,
-        group: ScopeGroupId,
-        tablet: TabletId,
-    ) -> Result<SlotRange, ContractError> {
-        self.control_plane
-            .routing_snapshot(self.clock.now())
-            .ok()
-            .and_then(|snap| {
-                snap.group_topology(group).ok().and_then(|topology| {
-                    topology
-                        .tablets()
-                        .iter()
-                        .find(|t| t.tablet_id == tablet)
-                        .map(|t| t.slot_range)
-                })
-            })
-            .ok_or(ContractError::UnknownTablet(tablet))
-    }
-
     /// Reports, in one request, every member copy that is complete but not yet verified in the
     /// catalog.
     fn report_coverage(
@@ -962,7 +972,7 @@ impl ClusterRuntime {
         assignments: &[TabletAssignment],
         pass: &mut Pass,
     ) {
-        let reports: Vec<CoverageReport> = {
+        let mut reports: Vec<CoverageReport> = {
             let pool = node.pool.read();
             assignments
                 .iter()
@@ -986,6 +996,21 @@ impl ClusterRuntime {
                 })
                 .collect()
         };
+        // A healthy joining secondary copies one tablet per page. Report its completed
+        // cohort together so reclaiming the old copies costs one manifest per donor.
+        let cohort: BTreeSet<_> = assignments
+            .iter()
+            .filter(|a| a.expansion_copy)
+            .map(|a| a.tablet.0)
+            .collect();
+        if reports
+            .iter()
+            .filter(|report| cohort.contains(&report.tablet))
+            .count()
+            < cohort.len()
+        {
+            reports.retain(|report| !cohort.contains(&report.tablet));
+        }
         if reports.is_empty() {
             return;
         }
@@ -1051,7 +1076,7 @@ impl ClusterRuntime {
         budget: &mut CopyBudget,
     ) -> Result<bool, String> {
         let product = self.product().map_err(|e| e.message)?;
-        let Some((seqs, window)) = ({
+        let Some((seqs, window, cursor)) = ({
             let pool = node.pool.read();
             let cov = pool.tablet_coverage(a.tablet).map_err(|e| e.to_string())?;
             let pending = cov.pending_seq_ranges();
@@ -1064,34 +1089,13 @@ impl ClusterRuntime {
                         .first()
                         .copied()
                         .unwrap_or(CoverageManifest::ALL_TIME),
+                    cov.backfill_cursor(),
                 )),
                 _ => None,
             }
         }) else {
             return Ok(false);
         };
-        let mut last_error = String::from("no backfill source");
-        for &source in &a.sources {
-            match self.copy_slice(&product.rpc, node, source, a, seqs, window) {
-                Ok(bytes) => {
-                    budget.spend(bytes);
-                    return Ok(true);
-                }
-                Err(e) => last_error = format!("backfill from node {}: {e}", source.0),
-            }
-        }
-        Err(last_error)
-    }
-
-    fn copy_slice(
-        &self,
-        rpc: &PeerRpc,
-        node: &StorageNode,
-        source: NodeId,
-        a: &TabletAssignment,
-        seqs: SeqRange,
-        window: TimeRange,
-    ) -> Result<usize, String> {
         let request = BackfillRequest {
             group: a.group,
             tablet: a.tablet,
@@ -1101,39 +1105,92 @@ impl ClusterRuntime {
             min_ts: window.min_ts,
             max_ts: window.max_ts,
             max_rows: SLICE_ROWS,
+            cursor,
         };
+        let mut failures = Vec::new();
+        let mut sources = BTreeMap::new();
+        for &source in &a.sources {
+            match self.copy_slice(&product.rpc, node, source, a, &request) {
+                Ok(bytes) => {
+                    budget.spend(bytes);
+                    return Ok(true);
+                }
+                Err((stage, error)) => {
+                    sources.insert(source.0, stage);
+                    failures.push(format!("backfill from node {}: {error}", source.0));
+                }
+            }
+        }
+        *product.repair.last_backfill_failure.lock() = Some(BackfillFailure {
+            timestamp_ms: unix_millis(),
+            tablet: a.tablet.0,
+            sources,
+        });
+        Err(if failures.is_empty() {
+            "no backfill source".into()
+        } else {
+            failures.join("; ")
+        })
+    }
+
+    fn copy_slice(
+        &self,
+        rpc: &PeerRpc,
+        node: &StorageNode,
+        source: NodeId,
+        a: &TabletAssignment,
+        request: &BackfillRequest,
+    ) -> Result<usize, (&'static str, String)> {
         let reply = rpc
-            .call_reply_bytes(source.0, peer_rpc::BACKFILL, &request)
-            .map_err(|e| e.to_string())?;
-        let (header, chunks) = decode_logical_slice(&reply).map_err(|_| {
-            peer_rpc::decode_reply::<()>(&reply)
+            .call_reply_bytes(source.0, peer_rpc::BACKFILL, request)
+            .map_err(|error| ("rpc", error.to_string()))?;
+        let page = reply.strip_prefix(MORE_PAGES);
+        let (header, chunks) = decode_logical_slice(page.unwrap_or(&reply)).map_err(|_| {
+            let error = peer_rpc::decode_reply::<()>(&reply)
                 .err()
-                .map_or("invalid backfill reply".into(), |e| e.to_string())
+                .map_or("invalid backfill reply".into(), |error| error.to_string());
+            ("export", error)
         })?;
         let got = header.selector.time_range;
-        if header.selector.seq_range != seqs
+        if header.selector.seq_range.start != request.seq_start
+            || header.selector.seq_range.end_inclusive != request.seq_end
+            || header.selector.scope_group != a.group
+            || header.selector.scope_filter.is_some()
             || header.selector.tablet_id != a.tablet
-            || got.min_ts != window.min_ts
-            || got.max_ts > window.max_ts
+            || got.min_ts != request.min_ts
+            || got.max_ts > request.max_ts
+            || request.cursor.is_some_and(|cursor| cursor.window != got)
         {
-            return Err("backfill reply does not match the request".into());
+            return Err((
+                "selector",
+                "backfill reply does not match the request".into(),
+            ));
         }
         // Part files are written without the pool lock; only the manifest is published under it.
         let writer = self
-            .pool_between_maintenance(node)?
+            .pool_between_maintenance(node)
+            .map_err(|error| ("prepare", error))?
             .slice_part_writer(a.tablet, a.epoch, &chunks)
-            .map_err(|e| e.to_string())?;
-        let staged = writer.write(&header, &chunks).map_err(|e| e.to_string())?;
-        let mut pool = self.exclusive_pool(node)?;
+            .map_err(|error| ("prepare", error.to_string()))?;
+        let staged = writer
+            .write(&header, &chunks)
+            .map_err(|error| ("write", error.to_string()))?;
+        let mut pool = match self.exclusive_pool(node) {
+            Ok(pool) => pool,
+            Err(error) => {
+                staged.discard(&RealFs::default());
+                return Err(("publish", error));
+            }
+        };
         let current = pool
             .tablet_fence_state(a.tablet)
             .map(|f| f.installed_epoch == a.epoch);
         if !matches!(current, Ok(true)) {
             staged.discard(&RealFs::default());
-            return Err("epoch changed during backfill".into());
+            return Err(("epoch", "epoch changed during backfill".into()));
         }
-        pool.install_staged_slice(&header, &chunks, staged)
-            .map_err(|e| e.to_string())?;
+        pool.install_backfill_page(&header, &chunks, staged, request.cursor, page.is_some())
+            .map_err(|error| ("publish", error.to_string()))?;
         drop(pool);
         if let Ok(product) = self.product() {
             let stats = &product.repair;
@@ -1143,6 +1200,9 @@ impl ClusterRuntime {
                 chunks.iter().map(|c| c.samples.len() as u64).sum(),
             );
             RepairStats::bump(&stats.backfill_bytes, reply.len() as u64);
+            stats
+                .last_backfill_success_ms
+                .store(unix_millis(), Ordering::Relaxed);
         }
         Ok(reply.len())
     }
@@ -1191,10 +1251,13 @@ impl ClusterRuntime {
         }
     }
 
-    fn forget_product_primary(&self, tid: TabletId) {
+    fn forget_product_primaries(&self, tablets: Vec<TabletId>) {
+        if tablets.is_empty() {
+            return;
+        }
         if let Some(product) = &self.product {
             let mut card = product.cardinality.lock();
-            card.forget_tablet(tid);
+            card.forget_tablets(&tablets.into_iter().collect());
             product
                 .maintenance_backlog
                 .update_active_series(card.active_series_total());
@@ -1275,6 +1338,13 @@ impl ClusterRuntime {
 
     /// Revokes every local primary lease for good: this process never serves those epochs again.
     fn revoke_primary_leases(&self) -> Vec<(u32, u64, u64)> {
+        self.revoke_matching_leases(|_, _| true)
+    }
+
+    fn revoke_matching_leases(
+        &self,
+        selected: impl Fn(TabletId, Epoch) -> bool,
+    ) -> Vec<(u32, u64, u64)> {
         let Ok((_, node)) = self.product_node() else {
             return Vec::new();
         };
@@ -1284,20 +1354,22 @@ impl ClusterRuntime {
             .iter()
             .filter_map(|&(group, tid, _)| {
                 let fence = node.fences.get(tid)?;
-                (fence.role == TabletRole::Primary).then(|| {
-                    leases
-                        .entry(tid)
-                        .or_insert_with(|| {
-                            MonotonicReadLease::new(
-                                tid,
-                                fence.installed_epoch,
-                                LeaseTimingConfig::default(),
-                            )
-                            .expect("valid tablet lease")
-                        })
-                        .revoke(fence.installed_epoch);
-                    (group.0, tid.0, fence.installed_epoch.0)
-                })
+                (fence.role == TabletRole::Primary && selected(tid, fence.installed_epoch)).then(
+                    || {
+                        leases
+                            .entry(tid)
+                            .or_insert_with(|| {
+                                MonotonicReadLease::new(
+                                    tid,
+                                    fence.installed_epoch,
+                                    LeaseTimingConfig::default(),
+                                )
+                                .expect("valid tablet lease")
+                            })
+                            .revoke(fence.installed_epoch);
+                        (group.0, tid.0, fence.installed_epoch.0)
+                    },
+                )
             })
             .collect()
     }

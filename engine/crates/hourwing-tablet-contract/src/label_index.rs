@@ -6,22 +6,23 @@
 //! target, share compressed bitmap containers. A value carried by a single series costs its
 //! bytes and about 14 more; a value's second series moves its postings into a Roaring bitmap.
 //!
-//! The index only grows, and every clone of a directory shares it. It can therefore hold series
+//! Every clone of a directory shares the eager index. It can therefore hold series
 //! that one clone never published, or the labels a discarded staged write gave to a series ID.
 //! A lookup returns candidates: every series of the directory whose labels satisfy the terms, and
 //! possibly others. Callers check each candidate's labels in the directory they read.
 //!
-//! Writers never wait for readers. When a lookup holds the read lock, an insert is queued and
-//! folded in by a later insert. Lookups treat queued series of their scope as candidates.
+//! While space remains, inserts racing a reader queue under the same budget and fold
+//! into the index on a later insert. Readers include queued series of their scope.
 
 use crate::ids::{ScopeId, SeriesId};
+use crate::label_cache::LabelCache;
 use crate::series::CanonicalLabel;
 use hashbrown::{HashMap, HashTable};
 use roaring::RoaringBitmap;
 use std::fmt;
 use std::hash::BuildHasher;
 use std::mem::size_of;
-use std::sync::{Mutex, RwLock, TryLockError};
+use std::sync::{Arc, Mutex, RwLock, TryLockError};
 
 /// Queued inserts beyond this count wait for the readers instead of growing the queue.
 const MAX_QUEUED: usize = 1 << 16;
@@ -85,9 +86,38 @@ impl std::ops::AddAssign for LabelIndexStats {
 pub struct LabelIndex {
     state: RwLock<IndexState>,
     queued: Mutex<Vec<QueuedSeries>>,
+    pub(crate) cache: Option<Arc<LabelCache>>,
+}
+
+struct IndexCharge {
+    cache: Arc<LabelCache>,
+    bytes: usize,
+}
+
+impl IndexCharge {
+    fn queued(cache: &Arc<LabelCache>, labels: &[CanonicalLabel]) -> Option<Self> {
+        let bytes = labels
+            .iter()
+            .fold(2 * size_of::<QueuedSeries>(), |sum, label| {
+                sum.saturating_add(
+                    size_of::<CanonicalLabel>() + label.name.len() + label.value.len(),
+                )
+            });
+        cache.resize(0, bytes).then(|| Self {
+            cache: cache.clone(),
+            bytes,
+        })
+    }
+}
+
+impl Drop for IndexCharge {
+    fn drop(&mut self) {
+        self.cache.resize(self.bytes, 0);
+    }
 }
 
 struct QueuedSeries {
+    charge: Option<IndexCharge>,
     scope: ScopeId,
     series: SeriesId,
     labels: Vec<CanonicalLabel>,
@@ -95,6 +125,7 @@ struct QueuedSeries {
 
 #[derive(Default)]
 struct IndexState {
+    charge: Option<IndexCharge>,
     /// Insertion ordinal to series ID.
     series: Vec<SeriesId>,
     scopes: HashMap<ScopeId, ScopeIndex>,
@@ -202,6 +233,43 @@ fn table_bytes(capacity: usize, entry: usize) -> u64 {
 }
 
 impl IndexState {
+    /// Reconcile the estimated heap every 512 new series. Between samples, charge
+    /// label payloads and admission overhead, including for catalogs being replayed.
+    fn admit(&mut self, labels: &[CanonicalLabel]) -> bool {
+        if self.overflowed {
+            return false;
+        }
+        let Some(charge) = &self.charge else {
+            return true;
+        };
+        let cost = labels.iter().fold(64usize, |total, label| {
+            total.saturating_add(64 + label.name.len() + label.value.len())
+        });
+        let sampled = self.series.len() % 512 == 0;
+        let bytes = if sampled {
+            self.stats().heap_bytes as usize
+        } else {
+            charge.bytes
+        };
+        let mut next = bytes.saturating_add(cost);
+        if !charge.cache.resize(charge.bytes, next) {
+            // At the boundary, use the real capacities once before giving up the table.
+            next = (self.stats().heap_bytes as usize).saturating_add(cost);
+            if !charge.cache.resize(charge.bytes, next) {
+                charge.cache.demote();
+                *self = Self {
+                    overflowed: true,
+                    ..Self::default()
+                };
+                return false;
+            }
+        }
+        if let Some(charge) = &mut self.charge {
+            charge.bytes = next;
+        }
+        true
+    }
+
     fn insert<'l>(
         &mut self,
         scope: ScopeId,
@@ -470,6 +538,18 @@ impl IndexState {
 }
 
 impl LabelIndex {
+    pub(crate) fn with_cache(cache: Option<Arc<LabelCache>>) -> Self {
+        let charge = cache.clone().map(|cache| IndexCharge { cache, bytes: 0 });
+        Self {
+            state: RwLock::new(IndexState {
+                charge,
+                ..IndexState::default()
+            }),
+            queued: Mutex::default(),
+            cache,
+        }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -482,14 +562,20 @@ impl LabelIndex {
                 let Ok(mut queued) = self.queued.lock() else {
                     return;
                 };
-                if queued.len() < MAX_QUEUED {
+                let charge = self
+                    .cache
+                    .as_ref()
+                    .and_then(|cache| IndexCharge::queued(cache, labels));
+                if queued.len() < MAX_QUEUED && (self.cache.is_none() || charge.is_some()) {
                     queued.push(QueuedSeries {
+                        charge,
                         scope,
                         series,
                         labels: labels.to_vec(),
                     });
                     return;
                 }
+                drop(charge);
                 drop(queued);
                 match self.state.write() {
                     Ok(state) => state,
@@ -500,9 +586,16 @@ impl LabelIndex {
             Err(TryLockError::Poisoned(_)) => return,
         };
         if let Ok(mut queued) = self.queued.lock() {
-            for entry in queued.drain(..) {
+            for entry in std::mem::take(&mut *queued) {
+                drop(entry.charge);
+                if !state.admit(&entry.labels) {
+                    break;
+                }
                 state.insert(entry.scope, entry.series, pairs(&entry.labels));
             }
+        }
+        if !state.admit(labels) {
+            return;
         }
         state.insert(scope, series, pairs(labels));
     }
@@ -688,7 +781,15 @@ mod tests {
 
     #[test]
     fn inserts_during_a_lookup_are_queued_and_still_found() {
-        let index = LabelIndex::new();
+        for cache in [None, Some(Arc::new(LabelCache::new(8192)))] {
+            exercise_queued_insert(LabelIndex::with_cache(cache.clone()));
+            if let Some(cache) = cache {
+                assert_eq!(cache.stats().eager_bytes, 0);
+            }
+        }
+    }
+
+    fn exercise_queued_insert(index: LabelIndex) {
         let first = id(1, 1);
         index.insert(ScopeId(1), first, &labels(&[("__name__", "up")]));
         let held = index.state.read().expect("read lock");

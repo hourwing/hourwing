@@ -6,6 +6,7 @@
 //! client only). Peers prove who they are with these certificates, so request frames carry no
 //! secret and no claimed sender.
 
+use crate::product::{MAX_STORAGE_NODES, VOTERS};
 use rcgen::{
     date_time_ymd, BasicConstraints, CertificateParams, DistinguishedName, DnType,
     ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType,
@@ -31,12 +32,12 @@ const CA_COMMON_NAME: &str = "Hourwing cluster CA";
 const CA_LIFETIME: Duration = Duration::from_secs(10 * 365 * 86_400);
 const LEAF_LIFETIME: Duration = Duration::from_secs(5 * 365 * 86_400);
 const CLOCK_SKEW: Duration = Duration::from_secs(3_600);
-const STORAGE_NODES: [u64; 3] = [1, 2, 3];
 
-fn identities() -> impl Iterator<Item = PeerIdentity> {
-    STORAGE_NODES
+fn identities(nodes: &[u64]) -> impl Iterator<Item = PeerIdentity> + '_ {
+    nodes
+        .iter()
+        .copied()
         .map(PeerIdentity::Node)
-        .into_iter()
         .chain([PeerIdentity::Gateway])
 }
 
@@ -208,6 +209,20 @@ fn warn_if_shared(key: &Path) {
 /// Existing files are never overwritten. A missing identity directory is issued from the existing
 /// CA, which is how a node certificate is rotated. Returns the directories it created.
 pub fn create_peer_certificates(out: &Path) -> Result<Vec<PathBuf>, String> {
+    create_peer_certificates_for_nodes(out, VOTERS.len())
+}
+
+/// Issue identities for a fresh, fixed-size storage cluster using the same CA on repeat calls.
+pub fn create_peer_certificates_for_nodes(
+    out: &Path,
+    count: usize,
+) -> Result<Vec<PathBuf>, String> {
+    if !(VOTERS.len()..=MAX_STORAGE_NODES).contains(&count) {
+        return Err(format!(
+            "storage node count must be in 3..={MAX_STORAGE_NODES}"
+        ));
+    }
+    let nodes: Vec<_> = (1..=count as u64).collect();
     create_private_dir(out, true)?;
     let ca_path = out.join(CA_FILE);
     let ca_key_path = out.join(CA_KEY_FILE);
@@ -239,7 +254,7 @@ pub fn create_peer_certificates(out: &Path) -> Result<Vec<PathBuf>, String> {
         .map_err(|err| format!("parse {}: {err}", ca_path.display()))?;
     let issuer = Issuer::new(ca_params(), ca_key);
     let mut created = Vec::new();
-    for identity in identities() {
+    for identity in identities(&nodes) {
         let dir = out.join(identity.dir_name());
         if dir.exists() {
             continue;
@@ -251,7 +266,7 @@ pub fn create_peer_certificates(out: &Path) -> Result<Vec<PathBuf>, String> {
             vec![cert.der().clone()],
             key_der,
             identity,
-            &STORAGE_NODES,
+            &nodes,
         )
         .map_err(|err| format!("issued {} does not verify: {err}", identity.dns_name()))?;
         // Publish each identity directory whole so an interrupted run can simply be repeated.
@@ -380,7 +395,7 @@ fn test_pki() -> &'static TestPki {
         let ca_key = new_key().unwrap();
         let ca = ca_params().self_signed(&ca_key).unwrap();
         let issuer = Issuer::new(ca_params(), ca_key);
-        let leaves = identities()
+        let leaves = identities(&VOTERS)
             .map(|identity| {
                 let (cert, key) = issue(identity, &issuer).unwrap();
                 (identity, cert.der().clone(), key.serialize_der())
@@ -403,21 +418,34 @@ pub(crate) fn test_tls(identity: PeerIdentity) -> Arc<PeerTls> {
     let pki = test_pki();
     let (_, cert, key) = pki.leaves.iter().find(|(id, ..)| *id == identity).unwrap();
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.clone()));
-    Arc::new(
-        PeerTls::new(
-            pki.ca.clone(),
-            vec![cert.clone()],
-            key,
-            identity,
-            &STORAGE_NODES,
-        )
-        .unwrap(),
-    )
+    Arc::new(PeerTls::new(pki.ca.clone(), vec![cert.clone()], key, identity, &VOTERS).unwrap())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::VOTERS as STORAGE_NODES;
     use super::*;
+
+    #[test]
+    fn certificates_cover_only_the_requested_storage_set() {
+        let temp = tempfile::tempdir().unwrap();
+        let out = temp.path().join("tls");
+        assert!(create_peer_certificates_for_nodes(&out, 2).is_err());
+        assert!(create_peer_certificates_for_nodes(&out, 7).is_err());
+        assert!(!out.exists());
+        create_peer_certificates_for_nodes(&out, 4).unwrap();
+        let fourth = out.join("node-4");
+        assert!(!out.join("node-5").exists());
+        PeerTls::load(&fourth, PeerIdentity::Node(4), &[1, 2, 3, 4]).unwrap();
+        assert!(PeerTls::load(&fourth, PeerIdentity::Node(4), &VOTERS).is_err());
+        assert_eq!(
+            create_peer_certificates_for_nodes(&out, 6).unwrap().len(),
+            2
+        );
+        assert!(create_peer_certificates_for_nodes(&out, 6)
+            .unwrap()
+            .is_empty());
+    }
 
     #[test]
     fn issued_identities_load_only_as_themselves_and_reissue_from_the_same_ca() {

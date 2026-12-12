@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: Apache-2.0
+//! One durable placement intent at a time. An ordinary replica repair installs each
+//! copy, verifies it and retires the donor. Only the old lease holder can initiate
+//! a planned promotion. Losing the leader does not lose the chosen tablets.
+use super::*;
+use crate::peer_rpc::PeerRpc;
+use crate::product::{MAX_STORAGE_NODES, VOTERS};
+use std::net::SocketAddr;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageExpansion {
+    pub node: u64,
+    pub primaries: BTreeSet<u64>,
+    pub secondaries: BTreeSet<u64>,
+}
+
+impl StorageExpansion {
+    pub(super) fn includes(&self, tablet: u64) -> bool {
+        self.primaries.contains(&tablet) || self.secondaries.contains(&tablet)
+    }
+
+    pub(super) fn needs_copy(&self, tablet: &CpTabletRecord) -> bool {
+        self.includes(tablet.tablet_id)
+            && tablet.secondary != Some(self.node)
+            && tablet.primary != self.node
+    }
+
+    pub(super) fn needs_handoff(&self, tablet: &CpTabletRecord) -> bool {
+        self.primaries.contains(&tablet.tablet_id) && tablet.secondary == Some(self.node)
+    }
+
+    pub(super) fn placement(
+        catalog: &CpReplicatedCatalog,
+        node: u64,
+        loads: &BTreeMap<u64, u64>,
+    ) -> Self {
+        let mut plan = Self {
+            node,
+            primaries: BTreeSet::new(),
+            secondaries: BTreeSet::new(),
+        };
+        let share = catalog.tablets.len() / node as usize;
+        let weight = |id: u64| loads.get(&id).copied().unwrap_or(0);
+        let mut owned = BTreeMap::<u64, Vec<&CpTabletRecord>>::new();
+        let mut backups = BTreeMap::<u64, usize>::new();
+        let mut active = BTreeMap::<u64, u64>::new();
+        for tablet in catalog.tablets.values() {
+            owned.entry(tablet.primary).or_default().push(tablet);
+            *active.entry(tablet.primary).or_default() += weight(tablet.tablet_id);
+            if let Some(secondary) = tablet.secondary {
+                *backups.entry(secondary).or_default() += 1;
+            }
+        }
+        let mean = active.values().sum::<u64>() / node;
+        let mut donations = BTreeMap::<u64, usize>::new();
+        for _ in 0..share {
+            let Some((&source, _)) = owned.iter().max_by_key(|(id, tablets)| {
+                (
+                    tablets.len() - donations.get(id).copied().unwrap_or(0),
+                    active[id],
+                )
+            }) else {
+                break;
+            };
+            *donations.entry(source).or_default() += 1;
+        }
+        for (source, count) in donations {
+            let mut surplus = active[&source].saturating_sub(mean);
+            let candidates = owned.get_mut(&source).expect("source owns tablets");
+            for remaining in (1..=count).rev() {
+                let ideal = surplus / remaining as u64;
+                let (index, _) = candidates
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, tablet)| {
+                        (weight(tablet.tablet_id).abs_diff(ideal), tablet.tablet_id)
+                    })
+                    .expect("donation bounded by primary count");
+                let tablet = candidates.swap_remove(index);
+                plan.primaries.insert(tablet.tablet_id);
+                surplus = surplus.saturating_sub(weight(tablet.tablet_id));
+                // The old primary becomes the backup after handoff.
+                *backups.entry(source).or_default() += 1;
+                if let Some(secondary) = tablet.secondary {
+                    *backups.entry(secondary).or_default() -= 1;
+                }
+            }
+        }
+        for _ in 0..share {
+            let Some((tablet, source)) = catalog
+                .tablets
+                .values()
+                .filter(|tablet| !plan.includes(tablet.tablet_id))
+                .filter_map(|tablet| Some((tablet.tablet_id, tablet.secondary?)))
+                .max_by_key(|(_, source)| backups[source])
+            else {
+                break;
+            };
+            plan.secondaries.insert(tablet);
+            *backups.get_mut(&source).expect("counted backup") -= 1;
+        }
+        plan
+    }
+}
+
+impl CpReplicatedCatalog {
+    pub(super) fn stable_pairs(&self) -> bool {
+        self.storage_nodes.values().all(|healthy| *healthy)
+            && self.tablets.values().all(|tablet| {
+                tablet.is_dual_covered()
+                    && tablet.retained_donors.is_empty()
+                    && tablet.active_migration.is_none()
+                    && tablet.allocated_epoch == tablet.epoch
+            })
+    }
+
+    pub(super) fn start_expansion(&mut self, version: u64, plan: StorageExpansion) -> CpResponse {
+        let count = self.storage_nodes.len() + 1;
+        let share = self.tablets.len() / count;
+        if version != self.catalog_version
+            || self.expansion.is_some()
+            || !self.stable_pairs()
+            || !(VOTERS.len() + 1..=MAX_STORAGE_NODES).contains(&count)
+            || plan.node != count as u64
+            || self.storage_nodes.keys().copied().ne(1..plan.node)
+            || share == 0
+            || plan.primaries.len() != share
+            || plan.secondaries.len() != share
+            || !plan.primaries.is_disjoint(&plan.secondaries)
+            || self
+                .tablets
+                .values()
+                .filter(|tablet| plan.includes(tablet.tablet_id))
+                .count()
+                != 2 * share
+        {
+            return CpResponse::Rejected("stale or invalid expansion placement".into());
+        }
+        self.storage_nodes.insert(plan.node, true);
+        self.expansion = Some(plan);
+        self.catalog_version += 1;
+        CpResponse::CatalogVersion(self.catalog_version)
+    }
+
+    pub(super) fn expansion_complete(&self) -> bool {
+        self.expansion.as_ref().is_some_and(|plan| {
+            self.stable_pairs()
+                && self
+                    .tablets
+                    .values()
+                    .all(|tablet| !plan.needs_copy(tablet) && !plan.needs_handoff(tablet))
+        })
+    }
+
+    pub(super) fn finish_expansion(&mut self, node: u64) -> CpResponse {
+        if !self.expansion_complete()
+            || self.expansion.as_ref().is_none_or(|plan| plan.node != node)
+        {
+            return CpResponse::Rejected("expansion is not covered yet".into());
+        }
+        self.expansion = None;
+        self.catalog_version += 1;
+        CpResponse::CatalogVersion(self.catalog_version)
+    }
+}
+
+impl socket::SocketControlPlane {
+    pub(crate) fn peer_rpc(&self) -> &PeerRpc {
+        &self.rpc
+    }
+
+    pub(crate) fn has_learner(&self, target: u64) -> bool {
+        self.voter
+            .store
+            .inner
+            .read()
+            .last_membership
+            .membership()
+            .non_write_voter_ids()
+            .any(|id| id == target)
+    }
+
+    pub(crate) fn next_join(&self) -> Option<u64> {
+        if !self.voter.is_raft_leader() {
+            return None;
+        }
+        let state = self.voter.store.inner.read();
+        let catalog = &state.catalog;
+        let count = catalog.storage_nodes.len();
+        (count >= self.rpc.peers.len()
+            && count < MAX_STORAGE_NODES
+            && catalog.expansion.is_none()
+            && catalog.stable_pairs())
+        .then_some((count + 1) as u64)
+    }
+
+    pub(crate) fn add_storage_learner(&self, target: u64, addr: SocketAddr) -> Result<(), String> {
+        if self.has_learner(target) || self.next_join() != Some(target) {
+            return Ok(());
+        }
+        let raft = self.voter.raft.clone();
+        let node = BasicNode {
+            addr: addr.to_string(),
+        };
+        self.voter
+            .executor
+            .run_sync(async move {
+                tokio::time::timeout(
+                    Duration::from_secs(4),
+                    raft.add_learner(target, node, false),
+                )
+                .await
+            })
+            .map_err(|error| error.to_string())?
+            .map_err(|_| "learner membership timed out".to_string())?
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    pub(crate) fn begin_expansion(
+        &self,
+        target: u64,
+        loads: &BTreeMap<u64, u64>,
+    ) -> Result<(), String> {
+        if !self.has_learner(target) || self.next_join() != Some(target) {
+            return Ok(());
+        }
+        let catalog = self.voter.store.catalog_snapshot();
+        let plan = StorageExpansion::placement(&catalog, target, loads);
+        self.voter
+            .propose(CpRequest::BeginExpansion {
+                version: catalog.catalog_version,
+                plan,
+            })
+            .map_err(|error| error.to_string())?;
+        eprintln!("hourwing: began online expansion to {target} storage nodes");
+        Ok(())
+    }
+}

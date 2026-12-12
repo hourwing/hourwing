@@ -12,7 +12,7 @@ use hourwing_encoding::varint::{put_uvarint, put_varint, Reader};
 use hourwing_faultfs::protocol::{atomic_replace, stabilize_manifest};
 use hourwing_faultfs::{read_exact_at, File, Fs, Open};
 use hourwing_tablet_contract::coverage::{
-    BackfillSourceState, CoverageCheck, CoverageManifest, SeqRange, TimeRange,
+    BackfillCursor, BackfillSourceState, CoverageCheck, CoverageManifest, SeqRange, TimeRange,
 };
 use hourwing_tablet_contract::error::{ContractError, Result};
 use hourwing_tablet_contract::fence::{
@@ -20,8 +20,8 @@ use hourwing_tablet_contract::fence::{
 };
 use hourwing_tablet_contract::format::{L0_PART_MAGIC, MANIFEST_MAGIC, PART_MAGIC};
 use hourwing_tablet_contract::ids::{
-    Epoch, NodeId, ReadWatermark, ScopeGroupId, ScopeId, SlotId, SlotRange, SubBatchId, TabletId,
-    TabletSeq,
+    Epoch, NodeId, ReadWatermark, ScopeGroupId, ScopeId, SeriesId, SlotId, SlotRange, SubBatchId,
+    TabletId, TabletSeq,
 };
 use hourwing_tablet_contract::parts::{L0PartMeta, L0ScopeSection, SingleScopePartMeta};
 use hourwing_tablet_contract::retry_ledger::{
@@ -655,7 +655,17 @@ pub fn encode_coverage_manifest(out: &mut Vec<u8>, cm: &CoverageManifest) {
                 CoverageCheck::Gap(_)
             )
         };
-    out.push(u8::from(unknown_time_bounds_pending));
+    out.push(
+        u8::from(unknown_time_bounds_pending) | (u8::from(cm.backfill_cursor().is_some()) << 1),
+    );
+    if let Some(cursor) = cm.backfill_cursor() {
+        let (scope, series, timestamp) = cursor.after;
+        put_varint(out, cursor.window.min_ts);
+        put_varint(out, cursor.window.max_ts);
+        put_uvarint(out, u64::from(scope.0));
+        put_uvarint(out, series.0);
+        put_varint(out, timestamp);
+    }
 
     match cm.backfill_source() {
         BackfillSourceState::NoneNeeded => out.push(0u8),
@@ -709,17 +719,34 @@ pub fn decode_coverage_manifest(r: &mut Reader<'_>) -> Result<CoverageManifest> 
     let covered_time_ranges = decode_time_ranges(r)?;
     let pending_seq_ranges = decode_seq_ranges(r)?;
     let pending_time_ranges = decode_time_ranges(r)?;
-    let unknown_time_bounds_pending = match r
+    let flags = r
         .u8()
-        .map_err(|_| ContractError::CorruptFormat("unknown_time_bounds_pending"))?
-    {
-        0 => false,
-        1 => true,
-        _ => {
+        .map_err(|_| ContractError::CorruptFormat("coverage flags"))?;
+    if flags > 3 {
+        return Err(ContractError::CorruptFormat("invalid coverage flags"));
+    }
+    let unknown_time_bounds_pending = flags & 1 != 0;
+    let cursor = if flags & 2 != 0 {
+        let invalid = |_| ContractError::CorruptFormat("backfill cursor");
+        let window =
+            TimeRange::inclusive(r.varint().map_err(invalid)?, r.varint().map_err(invalid)?)?;
+        let scope = ScopeId(
+            u32::try_from(r.uvarint().map_err(invalid)?)
+                .map_err(|_| ContractError::CorruptFormat("backfill scope"))?,
+        );
+        let series = SeriesId::try_from_raw(r.uvarint().map_err(invalid)?)?;
+        let timestamp = r.varint().map_err(invalid)?;
+        if pending_seq_ranges.is_empty() {
             return Err(ContractError::CorruptFormat(
-                "invalid unknown_time_bounds_pending flag",
-            ))
+                "backfill cursor without pending history",
+            ));
         }
+        Some(BackfillCursor {
+            window,
+            after: (scope, series, timestamp),
+        })
+    } else {
+        None
     };
 
     let backfill_source = match r
@@ -851,6 +878,9 @@ pub fn decode_coverage_manifest(r: &mut Reader<'_>) -> Result<CoverageManifest> 
 
     cm.committed_seq = committed_seq;
     cm.set_backfill_source_state(backfill_source);
+    if let Some(cursor) = cursor {
+        cm.record_backfill_page(cursor)?;
+    }
 
     if cm.covered_seqs() != covered_seqs.as_slice()
         || cm.covered_time_ranges() != covered_time_ranges.as_slice()

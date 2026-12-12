@@ -2,7 +2,13 @@
 //! Logical coverage manifest (`CoverageManifest`), interval coalescing, and M2 secondary-fault gap classification.
 
 use crate::error::{ContractError, Result};
-use crate::ids::{Epoch, NodeId, ScopeGroupId, SlotRange, TabletId, TabletSeq};
+use crate::ids::{Epoch, NodeId, ScopeGroupId, ScopeId, SeriesId, SlotRange, TabletId, TabletSeq};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BackfillCursor {
+    pub window: TimeRange,
+    pub after: (ScopeId, SeriesId, i64),
+}
 
 /// Inclusive sequence interval `[start, end_inclusive]` (`1 <= start <= end_inclusive`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -330,6 +336,7 @@ pub struct CoverageManifest {
     pending_time_ranges: Vec<TimeRange>,
     /// Set when historical time bounds could not be narrowed (`ROADMAP.md` missing-range rule).
     unknown_time_bounds_pending: bool,
+    cursor: Option<BackfillCursor>,
     backfill_source: BackfillSourceState,
 }
 
@@ -352,6 +359,7 @@ impl CoverageManifest {
             pending_seq_ranges: Vec::new(),
             pending_time_ranges: Vec::new(),
             unknown_time_bounds_pending: false,
+            cursor: None,
             backfill_source: BackfillSourceState::NoneNeeded,
         }
     }
@@ -391,6 +399,7 @@ impl CoverageManifest {
             pending_seq_ranges: vec![pending_seq],
             pending_time_ranges,
             unknown_time_bounds_pending,
+            cursor: None,
             backfill_source: BackfillSourceState::PeerHealthy { source_node },
         })
     }
@@ -458,6 +467,32 @@ impl CoverageManifest {
         rem.is_empty()
     }
 
+    pub fn backfill_cursor(&self) -> Option<BackfillCursor> {
+        self.cursor
+    }
+
+    pub fn record_backfill_page(&mut self, next: BackfillCursor) -> Result<CoverageMilestone> {
+        let pending = self
+            .pending_time_ranges
+            .first()
+            .copied()
+            .unwrap_or(Self::ALL_TIME);
+        let (_, series, timestamp) = next.after;
+        if self.pending_seq_ranges.is_empty()
+            || next.window.min_ts != pending.min_ts
+            || !pending.contains_range(next.window)
+            || !(next.window.min_ts..=next.window.max_ts).contains(&timestamp)
+            || !self.slot_range.contains(series.slot())
+            || self
+                .cursor
+                .is_some_and(|old| old.window != next.window || old.after >= next.after)
+        {
+            return Err(ContractError::InvalidArgument("invalid backfill cursor"));
+        }
+        self.cursor = Some(next);
+        Ok(self.milestone())
+    }
+
     /// Atomically installs a verified historical backfill slice covering `time_range` (and optional `seq_range`).
     ///
     /// Once all `pending_time_ranges` of a time-partitioned historical backfill are installed,
@@ -467,6 +502,7 @@ impl CoverageManifest {
         seq_range: Option<SeqRange>,
         time_range: TimeRange,
     ) -> Result<CoverageMilestone> {
+        self.cursor = None;
         subtract_time_range(&mut self.pending_time_ranges, time_range);
         insert_coalesced_time_range(&mut self.covered_time_ranges, time_range);
 
@@ -490,14 +526,18 @@ impl CoverageManifest {
             self.backfill_source = BackfillSourceState::NoneNeeded;
         }
 
-        Ok(CoverageMilestone {
+        Ok(self.milestone())
+    }
+
+    fn milestone(&self) -> CoverageMilestone {
+        CoverageMilestone {
             scope_group: self.scope_group,
             tablet_id: self.tablet_id,
             epoch: self.epoch,
             committed_seq: self.committed_seq,
             remaining_pending_time_ranges: self.pending_time_ranges.clone(),
             fully_caught_up: self.is_fully_caught_up(),
-        })
+        }
     }
 
     /// The whole time axis, used as the pending time range of a sequence range whose rows may
@@ -526,6 +566,7 @@ impl CoverageManifest {
             ));
         }
         let mut next = self.clone();
+        next.cursor = None;
         next.epoch = epoch;
         next.committed_seq = cut;
         if keep > local_committed {
