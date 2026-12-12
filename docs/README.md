@@ -27,6 +27,8 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 
 ## Benchmarks & Machine-Readable Evidence
 
+- [Cold history under a 256 MiB node target](evidence/2026-12-13-history-budget.md) and [receipts](evidence/2026-12-13-history-budget.json). Includes two finite churn checks and a failed five-second deadline check at two million active series.
+
 - [Long planned leader stops, rolling restarts and crash retries](evidence/2026-12-13-planned-return.md) and [receipts](evidence/2026-12-13-planned-return.json). A 20-second stop under writes, three sequential ten-second stops and two passes of identical retries after a forced exit.
 
 - [Local memory pressure, online joins, replica reuse and offline restore](evidence/2026-12-13-local-pressure.md) and [receipts](evidence/2026-12-13-local-pressure.json). The one-million-ID short run met the scrape deadlines. Two million missed both deadlines. Both label-rotation workloads exceeded the RSS band.

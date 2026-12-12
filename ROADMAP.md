@@ -50,7 +50,7 @@ No release has been tagged, and the unreleased changes include six that require 
 
 ### P0 — Memory: Headroom for 10M Series
 
-The [current one-host checks](docs/evidence/2026-12-13-local-pressure.md) verified 4M and 8M raw points before and after restart. The two timed waves at 1M active IDs met their five-second deadlines. At 2M the two waves were late by 101 and 249 ms. The 90/10 rotating workload met all 24 deadlines but missed its RSS band. Reduce the tail at 2M and bound memory during churn before advancing the active set.
+The [one-host rerun](docs/evidence/2026-12-13-history-budget.md) kept the last half of both short churn tests inside a 64 MiB RSS band. At 2M active IDs both timed waves were still late by 49 and 80 ms. All eight million points matched before and after restart. The [previous checks](docs/evidence/2026-12-13-local-pressure.md) include the one-million run and replica reuse. Repeat churn through multiple expiry intervals and meet the two-million write deadline before advancing the active set.
 
 The [earlier capacity ladder](docs/evidence/2026-12-12-recovery-and-capacity.md) increases the total active set while each dashboard scans 200,000 series. Active tracking now releases a tablet's indexes on handoff and shrinks sparse tables on expiry. Catalog readers use bounded windows. The directory and primary lookup now page older rows into disposable immutable files. Mapped pages, active indexes, writable tails and recovery buffers still consume memory. The [process target](docs/configuration.md#process-memory-targets) controls admission and caches. M1 still requires 10M active series under sustained traffic within a measured memory budget.
 

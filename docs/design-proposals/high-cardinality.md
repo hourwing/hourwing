@@ -31,9 +31,17 @@ Each replica packs ID rows, sparse IDs, the label arena and sorted fingerprint b
 
 The builder sorts the hot entries and merges an already ordered previous generation. It checks disk space before sorting and before each additional write window. The hot sort buffer is limited to 32 MiB. A larger hot table is scanned in fingerprint ranges. Equal-key runs can stream without a larger buffer. Background work pauses for 30 seconds after a build error. Very large tablets trade extra scans for a bounded sort. Cold-start replay can still create a whole in-memory tablet. The files are anonymous and disposable. WAL, manifests and recovery rules continue to determine identity and durability.
 
-### Next storage change
+### Page residency and time indexes
 
-Page both directions of the tablet's identity mapping. Start by measuring resident bytes for each direction, pending definitions and pinned pages separately. Then exercise the following design with a small cache before scaling the workload.
+The cold directory and the primary lookup both have paged representations. A bounded filter can reject absent fingerprints before faulting in sorted buckets. Positive matches still check the complete identity. Sparse rows avoid allocating an array through the highest series ID. Hot suffixes, dirty definitions and old generations pinned by active readers can all be present at the same time.
+
+Each immutable part stores per-series time bounds in packed blocks. Old blocks can move to scratch files. A reader pins the backing it observed and can finish even if maintenance changes the next reader's backing. The last reader can release the clean mapping. Scratch files can be rebuilt from durable data. A scratch write failure leaves the old data readable and increments a failure counter.
+
+Track the size of mapped files, touched pages, resident heap buffers, pending staging rows and actual process RSS separately. The sum of file lengths can grow while RAM use stays within budget. A growing heap of per-part bitmaps and block descriptors can still raise the long-term floor. Large scans, concurrent compaction and recovery need their own peak measurements.
+
+### Remaining work
+
+Measure both identity directions, part metadata and reader pins under sustained churn. Bound duplicated membership data in cold parts, reduce tiny files under continuous low-rate writes, and repeat the run across several expiry intervals. Keep the following invariants.
 
 1. Look up the scoped canonical labels on disk after a hot miss. Compare full labels even when hashes match. Concurrent cold writes for the same identity must resolve to one ID.
 2. Resolve an ID back to its labels at the reader's snapshot. Keep pages needed by readers and replicas available across checkpoint publication, compaction and handoff. Budget the memory held by pins and outstanding loads.
