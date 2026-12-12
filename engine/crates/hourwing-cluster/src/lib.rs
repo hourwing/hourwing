@@ -39,6 +39,7 @@ pub mod types;
 pub mod version;
 
 mod metric_catalog;
+mod peer_addr;
 mod peer_rpc;
 mod peer_tls;
 pub mod product;

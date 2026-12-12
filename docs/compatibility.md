@@ -53,7 +53,7 @@ A release refuses data it cannot read with an error that names the format and th
 | Operator: `/api/v1/status/cluster`, `/api/v1/series/count`, `/api/v1/notifications` | Fields may be added in any release; a field is renamed or removed only in a minor release |
 | Internal: `/internal/*` | No promise; for tests and operations tooling |
 
-Configuration follows the same rules: `cluster.json` keys and command-line flags are removed or renamed only in a minor release, and the `cluster.json` fields that form a node's disk identity (`cluster`, `peers`, `tablets`) never change meaning.
+Configuration follows the same rules: `cluster.json` keys and command-line flags are removed or renamed only in a minor release, and the `cluster.json` fields that form a node's disk identity (`cluster`, `peers`, `tablets`) never change meaning. A peer address is an `IP:PORT` or a `HOST:PORT` from `v0.1` on, and the disk identity records it as written, so a manifest that names peers by host name cannot be renamed to IP addresses later, or the reverse.
 
 ## Downgrades
 

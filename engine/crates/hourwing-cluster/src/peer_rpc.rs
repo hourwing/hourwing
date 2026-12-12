@@ -30,6 +30,7 @@
 //! and drops any other reply. A client pings every second and the server answers; when a peer
 //! stops answering for eight seconds, every stream of the connection fails at once.
 
+use crate::peer_addr::PeerAddr;
 use crate::peer_tls::{self, PeerIdentity, PeerTls};
 use crate::version::{peer_protocol, VersionRange};
 use parking_lot::{Mutex, RwLock};
@@ -37,7 +38,6 @@ use serde::{de::DeserializeOwned, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::io::{self, Write};
-use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -290,7 +290,7 @@ fn lane(method: u8) -> Lane {
 pub(crate) struct PeerRpc {
     pub id: u64,
     /// Immutable genesis set, also the quorum for the separate metadata log.
-    pub peers: Arc<BTreeMap<u64, SocketAddr>>,
+    pub peers: Arc<BTreeMap<u64, PeerAddr>>,
     directory: PeerDirectory,
     moving: Arc<Mutex<Option<Instant>>>,
     tls: Arc<PeerTls>,
@@ -328,17 +328,17 @@ impl Drop for Mux {
     }
 }
 
-type PeerDirectory = Arc<RwLock<BTreeMap<u64, SocketAddr>>>;
+type PeerDirectory = Arc<RwLock<BTreeMap<u64, PeerAddr>>>;
 
 impl PeerRpc {
-    pub(crate) fn addresses(&self) -> BTreeMap<u64, SocketAddr> {
+    pub(crate) fn addresses(&self) -> BTreeMap<u64, PeerAddr> {
         self.directory.read().clone()
     }
 
-    pub(crate) fn extend_directory(&self, additions: &BTreeMap<u64, SocketAddr>) {
+    pub(crate) fn extend_directory(&self, additions: &BTreeMap<u64, PeerAddr>) {
         let mut directory = self.directory.write();
         if self.peers.len() + additions.len() > directory.len() {
-            directory.extend(additions);
+            directory.extend(additions.clone());
             self.note_expansion();
         }
     }
@@ -362,7 +362,7 @@ impl PeerRpc {
             .is_some_and(|at| at.elapsed() < Duration::from_secs(3))
     }
 
-    pub(crate) fn new(id: u64, peers: Arc<BTreeMap<u64, SocketAddr>>, tls: Arc<PeerTls>) -> Self {
+    pub(crate) fn new(id: u64, peers: Arc<BTreeMap<u64, PeerAddr>>, tls: Arc<PeerTls>) -> Self {
         Self {
             id,
             directory: Arc::new(RwLock::new((*peers).clone())),
@@ -375,13 +375,20 @@ impl PeerRpc {
 
     /// A client or server with the shared test certificate of its identity.
     #[cfg(test)]
-    pub(crate) fn for_test(id: u64, peers: Arc<BTreeMap<u64, SocketAddr>>) -> Self {
+    pub(crate) fn for_test<A: Clone + Into<PeerAddr>>(
+        id: u64,
+        peers: Arc<BTreeMap<u64, A>>,
+    ) -> Self {
         let identity = if id == GATEWAY_SENDER_ID {
             PeerIdentity::Gateway
         } else {
             PeerIdentity::Node(id)
         };
-        Self::new(id, peers, peer_tls::test_tls(identity))
+        let peers = peers
+            .iter()
+            .map(|(&id, addr)| (id, addr.clone().into()))
+            .collect();
+        Self::new(id, Arc::new(peers), peer_tls::test_tls(identity))
     }
 
     #[cfg(test)]
@@ -393,11 +400,11 @@ impl PeerRpc {
         body_limit(method)
     }
 
-    fn addr(&self, target: u64) -> io::Result<SocketAddr> {
+    fn addr(&self, target: u64) -> io::Result<PeerAddr> {
         self.directory
             .read()
             .get(&target)
-            .copied()
+            .cloned()
             .ok_or_else(|| invalid("unknown peer"))
     }
 
@@ -779,7 +786,7 @@ struct LinkState {
 impl Link {
     fn spawn(
         runtime: &tokio::runtime::Handle,
-        addr: SocketAddr,
+        addr: PeerAddr,
         target: u64,
         config: Arc<rustls::ClientConfig>,
         keepalive: Keepalive,
@@ -879,7 +886,7 @@ type ClientTls = tokio_rustls::client::TlsStream<BufReader<TcpStream>>;
 type ServerTls = tokio_rustls::server::TlsStream<BufReader<TcpStream>>;
 
 async fn run_link(
-    addr: SocketAddr,
+    addr: PeerAddr,
     target: u64,
     config: Arc<rustls::ClientConfig>,
     keepalive: Keepalive,
@@ -895,7 +902,7 @@ async fn run_link(
 }
 
 async fn drive_link(
-    addr: SocketAddr,
+    addr: PeerAddr,
     target: u64,
     config: Arc<rustls::ClientConfig>,
     keepalive: Keepalive,
@@ -903,7 +910,7 @@ async fn drive_link(
     out: mpsc::UnboundedSender<Out>,
     rx: mpsc::UnboundedReceiver<Out>,
 ) -> io::Result<()> {
-    let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, connect_peer(addr, target, config))
+    let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, connect_peer(&addr, target, config))
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "peer connection timed out"))??;
     shared.touch();
@@ -940,11 +947,11 @@ impl<T> Drop for AbortOnDrop<T> {
 }
 
 async fn connect_peer(
-    addr: SocketAddr,
+    addr: &PeerAddr,
     target: u64,
     config: Arc<rustls::ClientConfig>,
 ) -> io::Result<ClientTls> {
-    let socket = TcpStream::connect(addr).await?;
+    let socket = addr.connect().await?;
     let _ = socket.set_nodelay(true);
     // Batch small TLS record reads from the kernel.
     let socket = BufReader::with_capacity(64 << 10, socket);
@@ -1950,6 +1957,7 @@ pub(crate) fn decode_reply<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::SocketAddr;
     use tokio::time::timeout;
 
     const TEST_LIMITS: Limits = Limits {
@@ -2468,8 +2476,7 @@ mod tests {
                 |_, method, body| async move { echo(method, body.len()) },
             )
             .await;
-        let addr = client.addr(2).unwrap();
-        let socket = TcpStream::connect(addr).await.unwrap();
+        let socket = client.addr(2).unwrap().connect().await.unwrap();
         let mut tls = tokio_rustls::TlsConnector::from(Arc::clone(&client.tls.client))
             .connect(PeerIdentity::Node(2).server_name().unwrap(), socket)
             .await
@@ -2604,7 +2611,8 @@ mod tests {
         peer_tls::create_peer_certificates(other.path()).unwrap();
         let foreign_dir = other.path().join("node-1");
         let foreign = PeerTls::load(&foreign_dir, PeerIdentity::Node(1), &[1, 2, 3]).unwrap();
-        let foreign = PeerRpc::new(1, Arc::clone(&peers), Arc::new(foreign));
+        let addresses = peers.iter().map(|(&id, &addr)| (id, addr.into())).collect();
+        let foreign = PeerRpc::new(1, Arc::new(addresses), Arc::new(foreign));
         assert!(foreign
             .call_async::<_, u64>(2, STATUS, &(), TIMEOUT)
             .await

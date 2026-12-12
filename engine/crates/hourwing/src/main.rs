@@ -18,6 +18,9 @@
 //! `--memory-percent N`, `--memory-budget-mib N`, `--label-cache-mib N`.
 //! Without strict authentication in the manifest, `--listen` must be a loopback address unless
 //! `--allow-anonymous` is given.
+//!
+//! A storage node listens for peer RPC on its manifest address, or on `--peer-listen ADDR`, such
+//! as `0.0.0.0:9301` in a Kubernetes pod that peers reach by its DNS name.
 
 mod host;
 mod status_cli;
@@ -29,7 +32,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 fn usage() -> ! {
-    eprintln!("usage: hourwing --tablet-cluster-dir DIR --tablet-config FILE --tablet-node ID --peer-tls-dir DIR [--role all|storage] [--tablet-bootstrap] [--retention-period DUR] [--self-monitoring] [--self-monitoring-interval DUR] [--listen ADDR] [--allow-anonymous] [--threads N]");
+    eprintln!("usage: hourwing --tablet-cluster-dir DIR --tablet-config FILE --tablet-node ID --peer-tls-dir DIR [--role all|storage] [--tablet-bootstrap] [--peer-listen ADDR] [--retention-period DUR] [--self-monitoring] [--self-monitoring-interval DUR] [--listen ADDR] [--allow-anonymous] [--threads N]");
     eprintln!("       hourwing --role gateway --tablet-config FILE --peer-tls-dir DIR [--self-monitoring] [--self-monitoring-interval DUR] [--listen ADDR] [--allow-anonymous] [--threads N]");
     eprintln!(
         "       hourwing --tablet-cluster-dir DIR [--tablet-nodes N] [--tablet-count M] [--retention-period DUR] [--self-monitoring] [--self-monitoring-interval DUR] [--listen ADDR] [--allow-anonymous] [--threads N]"
@@ -54,6 +57,7 @@ fn main() -> ExitCode {
     let mut tablet_config: Option<PathBuf> = None;
     let mut tablet_node: Option<u64> = None;
     let mut peer_tls_dir: Option<PathBuf> = None;
+    let mut peer_listen: Option<std::net::SocketAddr> = None;
     let mut tablet_bootstrap = false;
     let mut retention_period: Option<String> = None;
     let mut memory_percent = 60;
@@ -113,6 +117,7 @@ fn main() -> ExitCode {
             "--tablet-config" => tablet_config = Some(PathBuf::from(val())),
             "--tablet-node" => tablet_node = Some(val().parse().unwrap_or_else(|_| usage())),
             "--peer-tls-dir" => peer_tls_dir = Some(PathBuf::from(val())),
+            "--peer-listen" => peer_listen = Some(val().parse().unwrap_or_else(|_| usage())),
             "--tablet-bootstrap" if v.is_none() => tablet_bootstrap = true,
             "--retention-period" => retention_period = Some(val()),
             "--memory-percent" => memory_percent = val().parse().unwrap_or_else(|_| usage()),
@@ -176,6 +181,7 @@ fn main() -> ExitCode {
     let product_requested = tablet_config.is_some()
         || tablet_node.is_some()
         || peer_tls_dir.is_some()
+        || peer_listen.is_some()
         || tablet_bootstrap
         || node_role.is_some();
     if is_gateway_mode {
@@ -183,6 +189,7 @@ fn main() -> ExitCode {
             || peer_tls_dir.is_none()
             || tablet_cluster_dir.is_some()
             || tablet_node.is_some()
+            || peer_listen.is_some()
             || tablet_bootstrap
             || tablet_nodes.is_some()
             || tablet_count.is_some()
@@ -221,6 +228,7 @@ fn main() -> ExitCode {
             self_monitoring_override: self_monitoring.then_some(true),
             self_monitoring_interval_ms: sm_interval_ms,
             allow_anonymous,
+            peer_listen: None,
         };
         let gateway = match GatewayNode::open(&manifest, &tls_dir, options) {
             Ok(gw) => gw,
@@ -262,6 +270,7 @@ fn main() -> ExitCode {
             self_monitoring_override: self_monitoring.then_some(true),
             self_monitoring_interval_ms: sm_interval_ms,
             allow_anonymous,
+            peer_listen,
         };
         let product = match ProductNode::open_with_options(
             cluster_dir,

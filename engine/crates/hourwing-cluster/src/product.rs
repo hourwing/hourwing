@@ -6,6 +6,7 @@ use crate::control_plane::socket::{publish, GatewayControlPlane, SocketControlPl
 use crate::http_server::{
     client_listener_addrs, serve_cluster_http, serve_cluster_http_with_handoff,
 };
+use crate::peer_addr::{private, PeerAddr, BIND_PATIENCE};
 use crate::peer_rpc::{self, PeerRpc};
 use crate::peer_tls::{PeerIdentity, PeerTls};
 use crate::runtime::product::{
@@ -26,7 +27,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -68,15 +69,19 @@ pub struct ProductOpenOptions {
     pub self_monitoring_interval_ms: Option<u64>,
     /// Serves the relaxed tenant policy on a client listener outside loopback.
     pub allow_anonymous: bool,
+    /// Local peer RPC socket of a storage node, when it differs from the node's manifest
+    /// address: the unspecified address in a Kubernetes pod, whose DNS name can resolve to the
+    /// pod's previous IP for a while after it is replaced. Peers still dial the manifest address.
+    pub peer_listen: Option<SocketAddr>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
     cluster: String,
-    peers: BTreeMap<u64, SocketAddr>,
+    peers: BTreeMap<u64, PeerAddr>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    join_peers: BTreeMap<u64, SocketAddr>,
+    join_peers: BTreeMap<u64, PeerAddr>,
     tablets: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cardinality_quotas: Option<CardinalityConfig>,
@@ -107,6 +112,7 @@ struct DiskIdentity {
 
 pub struct ProductNode {
     rpc: PeerRpc,
+    peer_listen: Option<SocketAddr>,
     expansion: PeerExpansion,
     control: Arc<SocketControlPlane>,
     runtime: Arc<ClusterRuntime>,
@@ -173,6 +179,11 @@ impl ProductNode {
             return Err(
                 "ProductNode::open_with_options requires --role=all or --role=storage; use GatewayNode::open for --role=gateway".into(),
             );
+        }
+        if let Some(local) = options.peer_listen {
+            if local.port() == 0 || !(local.ip().is_unspecified() || private(local.ip())) {
+                return Err(format!("--peer-listen {local} must be an unspecified, private or loopback address with a port"));
+            }
         }
         let manifest_path = manifest;
         let ParsedManifest {
@@ -319,6 +330,7 @@ impl ProductNode {
         };
         Ok(Self {
             rpc,
+            peer_listen: options.peer_listen,
             expansion,
             control,
             runtime,
@@ -364,10 +376,17 @@ impl ProductNode {
     ) -> Result<(), String> {
         // Refuse a client listener the auth policy may not serve before genesis or peer RPC.
         client_listener_addrs(&self.runtime, listen).await?;
-        let addr = self.rpc.addresses()[&self.rpc.id];
-        let listener = tokio::net::TcpListener::bind(addr)
-            .await
-            .map_err(|e| format!("bind tablet RPC {addr}: {e}"))?;
+        let addr = self.rpc.addresses()[&self.rpc.id].clone();
+        let listener = match self.peer_listen {
+            Some(local) => tokio::net::TcpListener::bind(local)
+                .await
+                .map_err(|e| format!("bind tablet RPC {local}: {e}"))?,
+            None => addr
+                .bind(BIND_PATIENCE)
+                .await
+                .map_err(|e| format!("bind tablet RPC {addr}: {e}"))?,
+        };
+        let local = listener.local_addr().map_err(|e| e.to_string())?;
         self.ensure_genesis_initialized().await?;
         let expansion = self.expansion.clone();
         let control = self.control.clone();
@@ -417,7 +436,7 @@ impl ProductNode {
             Some((self.control.clone(), self.runtime.clone())),
         );
         eprintln!(
-            "hourwing: tablet node {} role {} pid {} RPC {addr} directory {}",
+            "hourwing: tablet node {} role {} pid {} RPC {addr} listening on {local} directory {}",
             self.rpc.id,
             self.runtime.node_role().as_str(),
             std::process::id(),
@@ -693,7 +712,7 @@ pub fn spawn_self_monitoring_if_enabled(
 
 struct ParsedManifest {
     manifest: Manifest,
-    join_peers: BTreeMap<u64, SocketAddr>,
+    join_peers: BTreeMap<u64, PeerAddr>,
     cardinality: CardinalityConfig,
     auth_policy: hourwing_router::AuthPolicy,
     retention_period_ms: Option<u64>,
@@ -766,16 +785,14 @@ fn load_and_validate_manifest(
         || !(VOTERS.len()..=MAX_STORAGE_NODES).contains(&peers.len())
         || peers.keys().copied().ne(1..=peers.len() as u64)
         || !node_ok
-        || peers.values().copied().collect::<BTreeSet<_>>().len() != peers.len()
-        || peers
-            .values()
-            .any(|addr| addr.port() == 0 || !private(addr.ip()))
+        || peers.values().collect::<BTreeSet<_>>().len() != peers.len()
+        || !peers.values().all(PeerAddr::is_allowed)
         || manifest.tablets < 2
         || (peers.len() > VOTERS.len() && usize::from(manifest.tablets) < peers.len())
         || !manifest.tablets.is_power_of_two()
         || manifest.tablets > 4096
     {
-        return Err(format!("tablet manifest requires a name, 3..={MAX_STORAGE_NODES} consecutive nodes starting at 1 with distinct private/loopback sockets, and a power-of-two tablet count in 2..=4096 (at least one primary per node above 3 nodes)"));
+        return Err(format!("tablet manifest requires a name, 3..={MAX_STORAGE_NODES} consecutive nodes starting at 1 with distinct private/loopback sockets or host names, and a power-of-two tablet count in 2..=4096 (at least one primary per node above 3 nodes)"));
     }
     Ok(ParsedManifest {
         manifest,
@@ -789,13 +806,6 @@ fn load_and_validate_manifest(
         },
         dead_node_delay_ns,
     })
-}
-
-fn private(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
-        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
-    }
 }
 
 #[cfg(test)]
@@ -894,7 +904,7 @@ mod tests {
             .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
             .collect();
         let peers = (1..=3)
-            .zip(listeners.iter().map(|l| l.local_addr().unwrap()))
+            .zip(listeners.iter().map(|l| l.local_addr().unwrap().into()))
             .collect();
         std::fs::write(
             &manifest,
@@ -1038,6 +1048,7 @@ mod tests {
                 self_monitoring_override: Some(true),
                 self_monitoring_interval_ms: Some(5_000),
                 allow_anonymous: false,
+                peer_listen: None,
             },
         )
         .unwrap();
@@ -1060,7 +1071,7 @@ mod tests {
             .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
             .collect();
         let peers = (1..=3)
-            .zip(listeners.iter().map(|l| l.local_addr().unwrap()))
+            .zip(listeners.iter().map(|l| l.local_addr().unwrap().into()))
             .collect();
         std::fs::write(
             &manifest_path,

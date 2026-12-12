@@ -148,6 +148,7 @@ Prints the release, the peer protocol versions it speaks and the cluster version
 | `--self-monitoring` | Boolean flag | From `cluster.json` (`false`) | Cluster | Enables built-in self-monitoring emission into the isolated `hourwing-internal` RouteKey. |
 | `--self-monitoring-interval` | Duration (`>= 500ms`) | `15s` | Cluster | Overrides `self_monitoring_interval` in `cluster.json`. Minimum `500ms`. |
 | `--listen` | `IP:PORT` | `127.0.0.1:9201` | All | HTTP listener address for Remote Write, PromQL, status, and `/metrics`. |
+| `--peer-listen` | `IP:PORT` | The node's address in `peers` or `join_peers` | `all`, `storage` | Peer RPC listener. Without it, a node listens on its manifest address and waits up to 60 s for a host name to resolve to an address of this host. Set an unspecified, private or loopback address such as `0.0.0.0:9301` when a host name can briefly resolve to a previous IP, as for a rescheduled Kubernetes pod. Peers still dial the manifest address. |
 | `--allow-anonymous` | Boolean flag | `false` | All | Allows a non-loopback `--listen` while strict authentication is off. Without it, such a process exits at startup with `refusing anonymous HTTP access`. Use only when every client that can reach the listener is trusted, for example behind an authenticating proxy. |
 | `--threads` | Positive integer | Available CPU cores (fallback `4`) | All | Tokio multi-thread worker count. |
 | `--memory-percent` | `1..=90` | `60` | All | Fraction of detected memory used to size local caches and admission controls. |
@@ -271,8 +272,8 @@ Hourwing persists topology identity in `tablet-identity.json` on first boot to p
 | --- | :---: | --- | :---: | --- |
 | `cluster` | Yes | String | **Immutable** | Non-empty cluster name recorded in disk identity and status APIs. |
 | `tablets` | Yes | Integer (`u16`) | **Immutable** | Power of two in `2..=4096` (e.g. `16`, `32`, `64`). `32` is recommended for 3-node clusters. |
-| `peers` | Yes | Map from ID to socket address | **Immutable** | Three to six consecutive IDs starting at 1 with distinct private or loopback IPv4/IPv6 sockets (`port != 0`). Above three nodes, provide at least as many tablets as nodes. |
-| `join_peers` | No | Map from ID to socket address | **Append only, live** | Consecutive IDs after `peers`, distinct private or loopback sockets. Six total storage nodes maximum. See [online storage expansion](#online-storage-expansion). |
+| `peers` | Yes | Map from ID to `IP:PORT` or `HOST:PORT` | **Immutable** | Three to six consecutive IDs starting at 1 with distinct addresses (`port != 0`): private or loopback IPv4/IPv6 sockets, or DNS host names. A name is resolved for every new connection and only its private or loopback addresses are used, so a node keeps its identity when its IP changes. Above three nodes, provide at least as many tablets as nodes. |
+| `join_peers` | No | Map from ID to `IP:PORT` or `HOST:PORT` | **Append only, live** | Consecutive IDs after `peers`, distinct addresses under the same rules. Six total storage nodes maximum. See [online storage expansion](#online-storage-expansion). |
 | `route_key_shared_k` | No | Map `RouteKey -> u16` | **Immutable** | Number of shared macro-segments (`1..=32`) assigned to a newly created user RouteKey. Default is `4`. Set to `32` to stripe that route across the entire slot space. |
 | `retention_period` | No | Duration string | **Mutable** | Human-readable TTL (`ms`, `s`, `m`, `h`, `d`, `w`; e.g. `"7d"`, `"30d"`, `"15m"`). Omitting disables TTL expiration. Overridden by `--retention-period`. |
 | `self_monitoring` | No | Boolean | **Mutable** | Default `false`. When `true`, nodes periodically emit runtime & storage metrics into `hourwing-internal`. Overridden by `--self-monitoring`. |
@@ -382,6 +383,7 @@ The official container entrypoint ([`deploy/docker-compose/entrypoint.sh`](../de
 | `HOURWING_CONFIG` | `/etc/hourwing/cluster.json` | `--tablet-config` |
 | `HOURWING_PEER_TLS_DIR` | `/etc/hourwing/tls/node-$HOURWING_NODE_ID`, or `/etc/hourwing/tls/gateway` for gateways | `--peer-tls-dir` |
 | `HOURWING_LISTEN` | `0.0.0.0:9201` | `--listen` |
+| `HOURWING_PEER_LISTEN` | *(unset)* | `--peer-listen` |
 | `HOURWING_ALLOW_ANONYMOUS` | *(unset)* | `--allow-anonymous` (`true` or `1`). Required with the default `HOURWING_LISTEN` unless `cluster.json` enables strict mode. |
 | `HOURWING_THREADS` | `2` | `--threads` |
 | `HOURWING_MEMORY_PERCENT` | `60` | `--memory-percent` |

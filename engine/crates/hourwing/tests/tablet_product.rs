@@ -382,9 +382,20 @@ fn start_nodes(root: &Path, manifest: Value) -> (Vec<Node>, PathBuf, PathBuf) {
 
 fn start_storage_cluster(
     root: &Path,
+    manifest: Value,
+    count: u64,
+    tablets: u16,
+) -> (Vec<Node>, PathBuf, PathBuf) {
+    start_storage_cluster_named(root, manifest, count, tablets, |peer| json!(peer))
+}
+
+/// Starts a cluster whose manifest names each node's peer socket with `name`.
+fn start_storage_cluster_named(
+    root: &Path,
     mut manifest: Value,
     count: u64,
     tablets: u16,
+    name: impl Fn(SocketAddr) -> Value,
 ) -> (Vec<Node>, PathBuf, PathBuf) {
     // Cargo may replace its binary while another test builds in the same
     // target directory. Start and restart this cluster from one executable.
@@ -412,7 +423,7 @@ fn start_storage_cluster(
         .collect();
     manifest["peers"] = json!(nodes
         .iter()
-        .map(|n| (n.id, n.peer))
+        .map(|n| (n.id, name(n.peer)))
         .collect::<BTreeMap<_, _>>());
     manifest["tablets"] = json!(tablets);
     fs::write(&config, serde_json::to_vec(&manifest).unwrap()).unwrap();
@@ -1896,3 +1907,6 @@ mod online;
 
 #[path = "tablet_product/upgrade.rs"]
 mod upgrade;
+
+#[path = "tablet_product/names.rs"]
+mod names;

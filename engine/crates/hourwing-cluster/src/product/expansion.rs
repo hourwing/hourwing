@@ -2,14 +2,14 @@
 //! Append-only mTLS peer discovery. Genesis placement never depends on the join list.
 use super::*;
 
-type Addresses = BTreeMap<u64, SocketAddr>;
+type Addresses = BTreeMap<u64, PeerAddr>;
 
 pub(super) fn validate_additions(base: &Manifest, additions: &Addresses) -> Result<(), String> {
     if additions.is_empty() {
         return Ok(());
     }
     let count = base.peers.len() + additions.len();
-    let mut sockets: BTreeSet<_> = base.peers.values().copied().collect();
+    let mut sockets: BTreeSet<_> = base.peers.values().collect();
     if count > MAX_STORAGE_NODES
         || count > usize::from(base.tablets)
         || additions
@@ -18,7 +18,7 @@ pub(super) fn validate_additions(base: &Manifest, additions: &Addresses) -> Resu
             .ne((base.peers.len() + 1) as u64..=count as u64)
         || additions
             .values()
-            .any(|addr| addr.port() == 0 || !private(addr.ip()) || !sockets.insert(*addr))
+            .any(|addr| !addr.is_allowed() || !sockets.insert(addr))
     {
         return Err("join_peers must append consecutive, distinct private peers within the tablet and storage node limits".into());
     }
@@ -218,7 +218,7 @@ impl PeerExpansion {
         let Some(target) = control.next_join() else {
             return Ok(());
         };
-        let Some(addr) = rpc.addresses().get(&target).copied() else {
+        let Some(addr) = rpc.addresses().get(&target).cloned() else {
             return Ok(());
         };
         let proposal = self.proposal(rpc, target);

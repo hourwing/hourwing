@@ -3,9 +3,9 @@
 //! copy, verifies it and retires the donor. Only the old lease holder can initiate
 //! a planned promotion. Losing the leader does not lose the chosen tablets.
 use super::*;
+use crate::peer_addr::PeerAddr;
 use crate::peer_rpc::PeerRpc;
 use crate::product::{MAX_STORAGE_NODES, VOTERS};
-use std::net::SocketAddr;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -195,7 +195,7 @@ impl socket::SocketControlPlane {
         .then_some((count + 1) as u64)
     }
 
-    pub(crate) fn add_storage_learner(&self, target: u64, addr: SocketAddr) -> Result<(), String> {
+    pub(crate) fn add_storage_learner(&self, target: u64, addr: PeerAddr) -> Result<(), String> {
         if self.has_learner(target) || self.next_join() != Some(target) {
             return Ok(());
         }

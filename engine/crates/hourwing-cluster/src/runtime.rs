@@ -2020,7 +2020,7 @@ impl ClusterRuntime {
             let mut total_active_series = 0u64;
             let mut scope_totals: BTreeMap<u32, u64> = BTreeMap::new();
             let mut storage_host: Option<serde_json::Value> = None;
-            for (&peer_id, &addr) in addresses.iter() {
+            for (&peer_id, addr) in addresses.iter() {
                 let live = peer_statuses.get(&peer_id).and_then(Option::as_ref);
                 let storage = live.and_then(|v| v.get("storage"));
                 let reachable = live.is_some();

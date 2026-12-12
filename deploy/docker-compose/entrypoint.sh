@@ -38,6 +38,9 @@ else
     if [ -n "$RETENTION" ]; then
         set -- "$@" --retention-period "$RETENTION"
     fi
+    if [ -n "${HOURWING_PEER_LISTEN:-}" ]; then
+        set -- "$@" --peer-listen "$HOURWING_PEER_LISTEN"
+    fi
 
     # Automatically pass --tablet-bootstrap only on an uninitialized data directory.
     if [ ! -f "$DATA_DIR/tablet-enrolled" ]; then
