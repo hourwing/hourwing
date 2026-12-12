@@ -179,6 +179,15 @@ fn request_cost(subs: &[RoutedTabletWrite]) -> usize {
 }
 
 impl PrimaryWrites {
+    /// A durable prefix might have been left by an interrupted write. Only
+    /// a worker currently holding this tablet can publish the next commit.
+    pub(super) fn active_on(&self, tablet: TabletId) -> bool {
+        self.queue.get().is_some_and(|queue| {
+            let state = queue.state.lock();
+            !state.closed && state.active_tablets.contains(&tablet)
+        })
+    }
+
     pub(super) fn start(&self, runtime: &Arc<ClusterRuntime>) -> Result<(), String> {
         let queue = Arc::new(WriteQueue::new(runtime.config.memory.primary_bytes()));
         if self.queue.set(Arc::clone(&queue)).is_err() {
@@ -1190,6 +1199,62 @@ mod tests {
     }
 
     #[test]
+    fn handoff_hint_is_sticky_only_for_the_current_request_and_never_overrides_deadlines() {
+        let temp = tempfile::tempdir().unwrap();
+        let addr: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let peers = Arc::new(BTreeMap::from([(1, addr), (2, addr), (3, addr)]));
+        let rpc = PeerRpc::for_test(1, peers);
+        let specs = build_uniform_shared_specs(3, 2).unwrap();
+        let control = LocalControlPlane::new(
+            &[NodeId(1), NodeId(2), NodeId(3)],
+            &specs,
+            &[],
+            LeaseTimingConfig::default(),
+        )
+        .unwrap();
+        let primary = open_node(
+            temp.path(),
+            rpc.clone(),
+            Arc::new(control),
+            Arc::new(SystemMonoClock::new()),
+            &specs,
+            false,
+        );
+        rpc.note_expansion();
+        let mut attempts = 0;
+        let changed = || ClusterHttpError::unavailable("primary changed");
+        primary
+            .retry_during_handoff(None, || {
+                attempts += 1;
+                rpc.clear_expansion_hint();
+                if attempts < 3 {
+                    Err(changed())
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap();
+        assert_eq!(attempts, 3);
+
+        let assert_single_attempt = |deadline, error: ClusterHttpError| {
+            let mut count = 0;
+            let rejected = primary
+                .retry_during_handoff(deadline, || {
+                    count += 1;
+                    assert_eq!(count, 1);
+                    Err::<(), _>(error.clone())
+                })
+                .unwrap_err();
+            assert_eq!(rejected.error_type, error.error_type);
+        };
+        assert_single_attempt(None, changed());
+        rpc.note_expansion();
+        assert_single_attempt(Some(Instant::now()), changed());
+        assert_single_attempt(None, ClusterHttpError::timeout());
+        assert_single_attempt(None, ClusterHttpError::new(429, "quota", "limit", true));
+    }
+
+    #[test]
     fn readiness_waits_for_every_primary_lease_then_latches() {
         let temp = tempfile::tempdir().unwrap();
         let addr: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
@@ -2039,6 +2104,30 @@ mod tests {
             binary_reply: false,
         };
 
+        // A pending commit may outlive a single 250 ms wait during a handoff.
+        // Only a live worker holding this tablet can justify another wait.
+        let queue = primary
+            .product()
+            .unwrap()
+            .writes
+            .queue
+            .get()
+            .unwrap()
+            .clone();
+        assert!(queue.state.lock().active_tablets.insert(TabletId(1)));
+        let active = ActiveTabletsGuard {
+            queue,
+            tablets: BTreeSet::from([TabletId(1)]),
+        };
+        let rate_reader = tokio::task::spawn_blocking({
+            let primary = primary.clone();
+            move || partial_rate::read_test_counter(&primary, Epoch(1), 2_000_000_000)
+        });
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        assert!(
+            !rate_reader.is_finished(),
+            "a slow commit must neither return stale data nor abort an active range read"
+        );
         // Start receive_read on a blocking thread; publish Primary's commit 25ms later.
         let reader = tokio::task::spawn_blocking({
             let primary = primary.clone();
@@ -2064,6 +2153,8 @@ mod tests {
             node.commit_notify.notify();
         }
         let reply = reader.await.unwrap().unwrap();
+        rate_reader.await.unwrap().unwrap();
+        drop(active);
         assert_eq!(reply.views.len(), 1);
         assert_eq!(reply.views[0].series.len(), 1);
         assert_eq!(reply.views[0].series[0].rows[0].timestamp_ms, 1);
@@ -2129,6 +2220,11 @@ mod tests {
         let err = tokio::task::spawn_blocking({
             let primary = primary.clone();
             move || {
+                for epoch in [Epoch(1), Epoch(2)] {
+                    let refused = partial_rate::read_test_counter(&primary, epoch, 2_000_000_000)
+                        .unwrap_err();
+                    assert_eq!(refused.status_code, 503);
+                }
                 for selection in [ReadSelection::Definitions, ReadSelection::TimeBounds] {
                     let err = primary.receive_read(inspect(selection)).err().unwrap();
                     assert_eq!(err.message, "read committed coverage unavailable");

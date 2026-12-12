@@ -179,7 +179,14 @@ fn start_join_and_restart_preserve_series_and_follow_voters() {
         let data: Vec<_> = names
             .iter()
             .enumerate()
-            .map(|(id, name)| ("online", name.as_str(), time, (index * SERIES + id) as f64))
+            .map(|(id, name)| {
+                (
+                    "online_total",
+                    name.as_str(),
+                    time,
+                    (index * SERIES + id) as f64,
+                )
+            })
             .collect();
         let (status, body) = push(gateway, ROUTE, &data).unwrap();
         assert_eq!(
@@ -191,9 +198,53 @@ fn start_join_and_restart_preserve_series_and_follow_voters() {
         times.push(time);
         let expected = index * SERIES * SERIES + SERIES * (SERIES - 1) / 2;
         assert_eq!(
-            values(gateway, ROUTE, "sum(online)", time / 1000),
+            values(gateway, ROUTE, "sum(online_total)", time / 1000),
             [expected.to_string()]
         );
+        if index > 0 {
+            let end = time / 1000;
+            let params = form_urlencoded::Serializer::new(String::new())
+                .append_pair("query", "sum(rate(online_total[5m]))")
+                .append_pair("start", &(end - 1).to_string())
+                .append_pair("end", &end.to_string())
+                .append_pair("step", "1")
+                .finish();
+            let (status, reply) = gateway
+                .http("GET", &format!("{ROUTE}/api/v1/query_range?{params}"), &[])
+                .unwrap();
+            assert_eq!(
+                status,
+                200,
+                "range wave {index}: {}",
+                String::from_utf8_lossy(&reply)
+            );
+            let result: Value = serde_json::from_slice(&reply).unwrap();
+            let rows = result["data"]["result"].as_array().unwrap();
+            assert_eq!(rows.len(), 1);
+            let samples = rows[0]["values"].as_array().unwrap();
+            assert_eq!(samples.len(), index.min(2));
+            for (offset, sample) in samples.iter().rev().enumerate() {
+                let wave = index - offset;
+                assert_eq!(sample[0].as_f64().unwrap(), (end - offset as i64) as f64);
+                let rate = sample[1].as_str().unwrap().parse::<f64>().unwrap();
+                // For a gap of at least two seconds, rate extrapolates half
+                // a sample interval on the left, stopping at counter zero.
+                let expected_rate = match wave {
+                    1..=298 => {
+                        (0..SERIES)
+                            .map(|id| wave * SERIES + id.min(SERIES / 2))
+                            .sum::<usize>() as f64
+                            / 300.0
+                    }
+                    299 => (wave * SERIES * SERIES + SERIES * (SERIES - 1) / 2) as f64 / 300.0,
+                    _ => (SERIES * SERIES) as f64,
+                };
+                assert!(
+                    (rate - expected_rate).abs() <= expected_rate * 1e-9,
+                    "wave {wave}: {rate} vs {expected_rate}"
+                );
+            }
+        }
     };
     wave(&mut times);
     let invite = [
@@ -269,7 +320,7 @@ fn start_join_and_restart_preserve_series_and_follow_voters() {
             );
         }
         check_disks(members);
-        assert_history(gateway, &times);
+        assert_metric_history(gateway, &times, "online_total");
     }
     let original: Value =
         serde_json::from_slice(&fs::read(root.join("invite/cluster.json")).unwrap()).unwrap();
@@ -295,9 +346,9 @@ fn start_join_and_restart_preserve_series_and_follow_voters() {
     let mut second = Task::run(root, "restart", &["start", "--dir", "host"]);
     let mut fourth = Task::run(root, "restart-other", &incoming);
     second.ready();
-    assert_history(gateway, &times);
+    assert_metric_history(gateway, &times, "online_total");
     wave(&mut times);
-    assert_history(gateway, &times);
+    assert_metric_history(gateway, &times, "online_total");
     check_disks(&nodes);
     eprintln!(
         "verified {} points across 3→4→5→6 and restart",

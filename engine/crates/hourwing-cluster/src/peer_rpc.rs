@@ -351,6 +351,11 @@ impl PeerRpc {
         *self.moving.lock() = Some(Instant::now());
     }
 
+    #[cfg(test)]
+    pub(crate) fn clear_expansion_hint(&self) {
+        *self.moving.lock() = None;
+    }
+
     pub(crate) fn moving_tablets(&self) -> bool {
         self.moving
             .lock()

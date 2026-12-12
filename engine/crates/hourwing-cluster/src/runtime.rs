@@ -2586,23 +2586,34 @@ impl ClusterRuntime {
         let limit = Instant::now() + Duration::from_secs(4);
         let until = deadline.map_or(limit, |end| end.min(limit));
         let mut pause = Duration::from_millis(20);
+        let Some(product) = &self.product else {
+            return attempt();
+        };
         let mut refreshed = false;
+        // The hint lives for three seconds. Expiring during this operation
+        // must not cut short its existing retry budget or affect later calls.
+        let mut moving = product.rpc.moving_tablets();
         loop {
             match attempt() {
                 Err(error)
                     if error.status_code == 503
                         && error.error_type == "unavailable"
-                        && Instant::now() + pause < until
-                        && self.product.as_ref().is_some_and(|product| {
-                            product.rpc.moving_tablets() || (!refreshed && product.rpc.has_joins())
-                        }) =>
+                        && Instant::now() + pause < until =>
                 {
+                    moving |= product.rpc.moving_tablets();
+                    if !moving && (refreshed || !product.rpc.has_joins()) {
+                        return Err(error);
+                    }
                     self.control_plane.invalidate_routing_cache();
                     if !refreshed {
                         let _ = self
                             .control_plane
                             .current_routing_snapshot(self.clock.now());
                         refreshed = true;
+                        moving |= product.rpc.moving_tablets();
+                    }
+                    if Instant::now() + pause >= until {
+                        return Err(error);
                     }
                     std::thread::sleep(pause);
                     pause = (pause * 2).min(Duration::from_millis(200));

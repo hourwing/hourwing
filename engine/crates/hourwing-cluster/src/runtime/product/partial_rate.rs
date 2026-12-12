@@ -194,16 +194,23 @@ impl ClusterRuntime {
             tablet_work: PROMQL_MAX_EVAL_WORK / fanout.tablet_reads.len().max(1),
         });
         let budget = QueryMemoryBudget::new(PROMQL_PUSHDOWN_BUDGET_BYTES);
+        let restart = std::sync::OnceLock::<ClusterHttpError>::new();
         // Product placement has at most one worker per physical member. Each
         // worker has just one outstanding tablet read and no raw peer payload.
         let node_results = std::thread::scope(|threads| {
             let mut workers = Vec::new();
             for node in fanout.node_plans {
                 let budget = &budget;
+                let restart = &restart;
                 workers.push(threads.spawn(move || {
                     let mut results = Vec::new();
                     for planned in node.tablet_reads {
                         check_deadline(deadline)?;
+                        // Once any worker requires a new snapshot, no partial
+                        // result from this fanout can contribute to the answer.
+                        if let Some(error) = restart.get() {
+                            return Err(error.clone());
+                        }
                         let route = product_route(
                             snapshot,
                             planned.scope_group,
@@ -238,25 +245,28 @@ impl ClusterRuntime {
                             remaining_ns,
                         };
                         let reply = if planned.target_node.0 == product.rpc.id {
-                            self.rate_partial(request)?
+                            self.rate_partial(request)
                         } else {
                             match product.rpc.call(
                                 planned.target_node.0,
                                 peer_rpc::READ_PARTIAL_RATE,
                                 &request,
                             ) {
-                                Ok(reply) => reply,
+                                Ok(reply) => Ok(reply),
                                 // A newer coordinator can still use the prior raw path during upgrade.
                                 Err(error) if error.to_string() == "unknown data-plane RPC" => {
-                                    RateReply::UseRawEvaluator
+                                    Ok(RateReply::UseRawEvaluator)
                                 }
-                                Err(error) => {
-                                    return Err(ClusterHttpError::unavailable(format!(
-                                        "rate partial RPC: {error}"
-                                    )))
-                                }
+                                Err(error) => Err(ClusterHttpError::unavailable(format!(
+                                    "rate partial RPC: {error}"
+                                ))),
                             }
-                        };
+                        }
+                        .inspect_err(|error| {
+                            if error.error_type == "unavailable" {
+                                let _ = restart.set(error.clone());
+                            }
+                        })?;
                         match reply {
                             RateReply::UseRawEvaluator => return Ok(None),
                             RateReply::CostLimit(message) => {
@@ -351,14 +361,17 @@ impl ClusterRuntime {
     }
 
     pub(super) fn reply_rate_partial(&self, request: RateRequest) -> std::io::Result<Vec<u8>> {
-        let response = self.rate_partial(request).map_or_else(
-            |error| match error.error_type {
-                "cost_limit" => Ok(RateReply::CostLimit(error.message)),
-                "timeout" => Ok(RateReply::Timeout),
-                _ => Err(error.message),
-            },
-            Ok,
-        );
+        let response = self
+            .rate_partial(request)
+            .map_err(|error| self.after_storage_failure(error))
+            .map_or_else(
+                |error| match error.error_type {
+                    "cost_limit" => Ok(RateReply::CostLimit(error.message)),
+                    "timeout" => Ok(RateReply::Timeout),
+                    _ => Err(error.message),
+                },
+                Ok,
+            );
         peer_rpc::reply(response)
     }
 
@@ -442,7 +455,7 @@ impl ClusterRuntime {
             WaitInFlightCommit,
         }
 
-        let commit_wait_deadline = deadline.min(Instant::now() + IN_FLIGHT_COMMIT_WAIT);
+        let mut commit_wait_deadline = deadline.min(Instant::now() + IN_FLIGHT_COMMIT_WAIT);
         let (ticket, disk) = loop {
             let commit_gen = node.commit_notify.current();
             let outcome = {
@@ -472,7 +485,7 @@ impl ClusterRuntime {
                     if fence.installed_epoch == request.minimum.epoch
                         && fence.committed_seq < minimum
                         && fence.durable_seq >= minimum
-                        && Instant::now() < commit_wait_deadline
+                        && Instant::now() < deadline
                     {
                         RatePinOutcome::WaitInFlightCommit
                     } else {
@@ -505,6 +518,18 @@ impl ClusterRuntime {
                 RatePinOutcome::Ready(pinned) => break pinned,
                 RatePinOutcome::Ineligible => return Ok(RateReply::UseRawEvaluator),
                 RatePinOutcome::WaitInFlightCommit => {
+                    // Keep the same required watermark while this tablet's
+                    // writer is active. Restarting the entire fanout can chase
+                    // successive commits. Consult the queue outside the pool.
+                    let now = Instant::now();
+                    if now >= commit_wait_deadline {
+                        if now >= deadline || !self.product()?.writes.active_on(request.tablet) {
+                            return Err(ClusterHttpError::unavailable(
+                                "rate partial committed coverage unavailable",
+                            ));
+                        }
+                        commit_wait_deadline = deadline.min(now + IN_FLIGHT_COMMIT_WAIT);
+                    }
                     let _ = node
                         .commit_notify
                         .wait_until(commit_gen, commit_wait_deadline);
@@ -707,6 +732,34 @@ impl<'a, T: Fn() -> bool> InternedSeriesCursor for RateCursor<'a, T> {
             samples: &self.samples,
         }))
     }
+}
+
+#[cfg(test)]
+pub(super) fn read_test_counter(
+    runtime: &ClusterRuntime,
+    epoch: Epoch,
+    remaining_ns: u64,
+) -> Result<(), ClusterHttpError> {
+    let reply = runtime.rate_partial(RateRequest {
+        expression: "sum(rate(requests_total[5m]))".into(),
+        ts: 600_000,
+        grid: Some(RangeGrid {
+            end: 660_000,
+            step: 60_000,
+            tablet_work: 1024,
+        }),
+        lookback: 300_000,
+        subquery_step: 60_000,
+        use_start_timestamps: false,
+        group: ScopeGroupId::SHARED,
+        tablet: TabletId(1),
+        scope: ScopeId::DEFAULT,
+        minimum: ReadWatermark::new(epoch, TabletSeq::ZERO),
+        range: TimeRange::inclusive(300_000, 660_000).unwrap(),
+        remaining_ns,
+    })?;
+    assert!(matches!(reply, RateReply::Partial { .. }));
+    Ok(())
 }
 
 #[cfg(test)]

@@ -61,7 +61,11 @@ fn acknowledged_pairs(nodes: &[Node]) -> BTreeMap<u64, (u64, u64)> {
 }
 
 fn assert_history(ingress: &Node, times: &[i64]) {
-    let path = format!("{ROUTE}/api/v1/export?match%5B%5D=online");
+    assert_metric_history(ingress, times, "online");
+}
+
+fn assert_metric_history(ingress: &Node, times: &[i64], name: &str) {
+    let path = format!("{ROUTE}/api/v1/export?match%5B%5D={name}");
     let (status, bytes) = ingress.http("GET", &path, &[]).unwrap();
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
     let mut seen = BTreeSet::new();
