@@ -56,6 +56,9 @@ const I18N = {
     "show_series": "查看序列",
     "coverage_title": "副本健康度",
     "synced": "已同步",
+    "partial_status": "状态不完整",
+    "not_reported": "同步状态未上报",
+    "matching": "主备提交位置一致",
     "inspect": "查看分片",
     "alerts": "需关注",
     "tablet_id": "分片 ID",
@@ -128,6 +131,9 @@ const I18N = {
     "show_series": "Show series",
     "coverage_title": "Replica health",
     "synced": "in sync",
+    "partial_status": "Partial data",
+    "not_reported": "sync status unknown",
+    "matching": "matching commit positions",
     "inspect": "Inspect",
     "alerts": "need attention",
     "tablet_id": "Tablet ID",
@@ -284,14 +290,19 @@ let lastUpdated;
 let queryId = 0;
 const pageSize = 24;
 
-function isPairSynced(tablet) {
-  return tablet.primary_healthy === true && tablet.primary_lease_valid === true &&
-    tablet.primary_caught_up === true && tablet.primary_node != null &&
-    tablet.primary_node !== tablet.secondary_node && secondaryState(tablet) === "Synced";
+function pairState(tablet) {
+  const reported = [tablet.primary_healthy, tablet.primary_lease_valid, tablet.primary_caught_up,
+    tablet.secondary_healthy, tablet.secondary_caught_up];
+  const positionsKnown = Number.isSafeInteger(tablet.primary_committed_seq) &&
+    Number.isSafeInteger(tablet.secondary_committed_seq);
+  if (tablet.primary_node == null || tablet.secondary_node == null ||
+      tablet.primary_node === tablet.secondary_node || reported.includes(false) ||
+      (positionsKnown && tablet.primary_committed_seq !== tablet.secondary_committed_seq)) return "issue";
+  return positionsKnown && reported.every(value => value === true) ? "ok" : "unknown";
 }
 
 function selectTablets(tablets, filter, alertsOnly, requestedPage) {
-  const visible = tablets.filter(tablet => (!alertsOnly || !isPairSynced(tablet)) &&
+  const visible = tablets.filter(tablet => (!alertsOnly || pairState(tablet) === "issue") &&
     (!filter || String(tablet.tablet_id) === filter));
   const last = Math.max(Math.ceil(visible.length / pageSize) - 1, 0);
   const current = Math.max(0, Math.min(requestedPage, last));
@@ -300,34 +311,45 @@ function selectTablets(tablets, filter, alertsOnly, requestedPage) {
 
 function renderOverview(nodes, tablets) {
   const dict = I18N[activeLang];
-  const errors = tablets.filter(tablet => !isPairSynced(tablet));
-  const ready = tablets.length - errors.length;
-  $("coverage-tally").replaceChildren(el("strong", "", fmtInt(ready)), " / " + fmtInt(tablets.length) + " " + dict.synced);
-  $("alerts").hidden = !errors.length;
-  $("alerts").textContent = fmtInt(errors.length);
+  const states = tablets.map(pairState);
+  const errors = states.filter(state => state === "issue").length;
+  const ready = states.filter(state => state === "ok").length;
+  const unknown = tablets.length - ready - errors;
+  const tally = $("coverage-tally");
+  if (unknown === tablets.length && unknown > 0) {
+    const matching = tablets.filter(tablet => Number.isSafeInteger(tablet.primary_committed_seq) &&
+      tablet.primary_committed_seq === tablet.secondary_committed_seq).length;
+    tally.replaceChildren(el("strong", "", fmtInt(matching)), " / " + fmtInt(tablets.length) + " " + dict.matching);
+  } else {
+    tally.replaceChildren(el("strong", "", fmtInt(ready)), " / " + fmtInt(tablets.length) + " " + dict.synced);
+  }
+  $("alerts").hidden = !errors;
+  $("alerts").textContent = fmtInt(errors);
   const map = $("coverage-map");
   map.replaceChildren();
   const groupSize = Math.max(1, Math.ceil(tablets.length / 64));
   for (let offset = 0; offset < tablets.length; offset += groupSize) {
     const group = tablets.slice(offset, offset + groupSize);
-    const firstIssue = group.find(tablet => !isPairSynced(tablet));
+    const groupStates = states.slice(offset, offset + groupSize);
+    const state = groupStates.includes("issue") ? "issue" : groupStates.includes("unknown") ? "unknown" : "ok";
     const label = groupSize === 1 ? "#" + group[0].tablet_id :
       "#" + group[0].tablet_id + " – #" + group[group.length - 1].tablet_id;
-    const block = el("button", firstIssue ? "issue" : "ok");
+    const block = el("button", state);
     block.type = "button";
-    block.title = label + " · " + (firstIssue ? dict.alerts : dict.synced);
+    block.title = label + " · " + (state === "issue" ? dict.alerts : state === "unknown" ? dict.not_reported : dict.synced);
     block.setAttribute("aria-label", block.title);
     block.addEventListener("click", () => {
-      $("tablet-filter").value = (firstIssue || group[0]).tablet_id;
+      $("tablet-filter").value = group[groupStates.indexOf(state)].tablet_id;
       $("needs-attention").checked = false;
       location.hash = "replicas";
     });
     map.append(block);
   }
-  $("coverage-legend").replaceChildren(
-    el("span", "ok-key", fmtInt(ready) + " " + dict.synced),
-    el("span", "warn-key", fmtInt(errors.length) + " " + dict.alerts)
-  );
+  const legend = $("coverage-legend");
+  legend.replaceChildren();
+  if (ready || !unknown) legend.append(el("span", "ok-key", fmtInt(ready) + " " + dict.synced));
+  if (unknown) legend.append(el("span", "unknown-key", fmtInt(unknown) + " " + dict.not_reported));
+  if (errors || !unknown) legend.append(el("span", "warn-key", fmtInt(errors) + " " + dict.alerts));
   const field = showMemory ? "rss_bytes" : "active_series";
   const max = Math.max(1, ...nodes.map(node => Number(node[field]) || 0));
   const chart = $("load-chart");
@@ -346,6 +368,7 @@ function renderOverview(nodes, tablets) {
     row.append(el("span", "", name), bar, el("strong", "", value));
     chart.append(row);
   }
+  return {errors, unknown};
 }
 
 function setQueryScope(value) {
@@ -376,13 +399,15 @@ function renderTablets(tablets) {
   const grid = $("tablets-grid");
   grid.replaceChildren();
   for (const tablet of selected.items) {
-    const card = el("article", "tablet-card" + (isPairSynced(tablet) ? "" : " warn"));
+    const card = el("article", "tablet-card" + (pairState(tablet) === "issue" ? " warn" : ""));
     const head = el("div", "tablet-head");
     head.append(el("strong", "", "Tablet #" + tablet.tablet_id),
       el("span", "", tablet.slot_start + "–" + tablet.slot_end + " · e" + tablet.epoch));
     card.append(head);
-    const primary = tablet.primary_healthy !== true ? dict.unavailable :
-      !tablet.primary_lease_valid ? dict.no_lease : !tablet.primary_caught_up ? dict.incomplete : dict.lease_ok;
+    const primary = tablet.primary_node == null || tablet.primary_healthy === false ? dict.unavailable :
+      tablet.primary_lease_valid === false ? dict.no_lease :
+      tablet.primary_healthy === true && tablet.primary_lease_valid === true && tablet.primary_caught_up === true
+        ? dict.lease_ok : dict.incomplete;
     const state = secondaryState(tablet);
     for (const [role, id, detail, seq] of [
       ["PRI", tablet.primary_node, primary, tablet.primary_committed_seq],
@@ -408,13 +433,15 @@ function renderCluster(data) {
 
   const healthyNodes = nodes.filter((n) => n.healthy).length;
   const leasesOk = tablets.filter((t) => t.primary_lease_valid).length;
-  const allHealthy = Boolean(selfInfo.healthy) && healthyNodes === nodes.length && nodes.length > 0 &&
-    tablets.length > 0 && tablets.every(isPairSynced);
   const totalActiveSeries = Number(summary.total_active_series || 0);
   const activeKnown = nodes.length > 0 && nodes.every(node => node.reachable) && summary.total_active_series != null;
   const clusterName = data.cluster || "hourwing";
   $("console-title").textContent = clusterName;
-  renderOverview(nodes, tablets);
+  const {errors, unknown} = renderOverview(nodes, tablets);
+  const degraded = errors > 0 || selfInfo.healthy === false ||
+    nodes.some(node => node.healthy === false || node.reachable === false || node.poisoned);
+  const partial = unknown > 0 || !tablets.length || !nodes.length ||
+    selfInfo.healthy !== true || healthyNodes !== nodes.length;
   const moving = $("moving");
   moving.hidden = !raft.expansion;
   if (raft.expansion) {
@@ -443,8 +470,9 @@ function renderCluster(data) {
 
   const pill = $("health-pill");
   if (pill) {
-    pill.textContent = activeLang === "en" ? (allHealthy ? "Healthy" : "Degraded") : (allHealthy ? "健康" : "异常");
-    pill.className = "status-pill " + (allHealthy ? "pill-ok" : "pill-warn");
+    pill.textContent = degraded ? (activeLang === "en" ? "Degraded" : "异常") :
+      partial ? dict.partial_status : (activeLang === "en" ? "Healthy" : "健康");
+    pill.className = "status-pill " + (degraded ? "pill-warn" : partial ? "pill-muted" : "pill-ok");
   }
 
   const rssKnown = nodes.filter(node => node.reachable && Number(node.rss_bytes) > 0);

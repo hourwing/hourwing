@@ -151,7 +151,8 @@ meter::-moz-meter-bar { background: #14946b; }
 #coverage-map button { flex: 1; height: 28px; border-radius: 2px; background: #14946b; }
 #coverage-map button:hover { transform: scaleY(1.18); }
 #coverage-map .issue { background: repeating-linear-gradient(140deg,#b85a18,#b85a18 3px,#e7a452 3px,#e7a452 5px); }
-.legend { gap: 20px; }
+#coverage-map .unknown, .legend .unknown-key::before { background: #81929c; }
+.legend { gap: 6px 20px; flex-wrap: wrap; }
 .legend .ok-key::before { background: #14946b; }
 .legend .warn-key::before { background: #b85a18; }
 .meta-chips { gap: 6px 15px; overflow-wrap: anywhere; }
