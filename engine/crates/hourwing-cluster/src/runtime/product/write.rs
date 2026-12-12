@@ -120,6 +120,12 @@ struct QueuedWrite {
     credit: WriteCredit,
 }
 
+impl QueuedWrite {
+    fn collect_until(&self) -> Instant {
+        (self.queued_at + COLLECT_FOR).min(self.start_by)
+    }
+}
+
 fn collect_sorted_tablets(subs: &[PrimaryWriteInput]) -> Vec<TabletId> {
     let mut tablets: Vec<TabletId> = subs.iter().map(|s| s.sub.tablet_id).collect();
     tablets.sort_unstable();
@@ -292,7 +298,7 @@ impl PrimaryWrites {
     /// executing workers and from any earlier blocked request in FIFO order.
     ///
     /// Uses hybrid coalescing:
-    /// - Requests arriving within `COLLECT_FOR` while a worker is collecting coalesce into one
+    /// - Requests already queued or arriving within `COLLECT_FOR` of enqueue coalesce into one
     ///   group (even across disjoint tablets) so simultaneous multi-tenant arrivals share a
     ///   single WAL `fsync`, commit `fsync`, and parallel per-peer `REPLICATE` fanout.
     /// - Requests arriving while an earlier group is already mid-flight immediately wake an idle
@@ -378,8 +384,9 @@ impl PrimaryWrites {
             tablets: claimed.clone(),
         };
 
-        // Coalesce additional conflict-free queued requests during the brief COLLECT_FOR window.
-        let until = Instant::now() + COLLECT_FOR;
+        // Time spent behind a conflicting writer already counts toward collection.
+        // Always drain runnable siblings once, even when there is no time to sleep.
+        let until = requests[0].collect_until();
         let mut coalesced_expired = Vec::new();
         {
             let mut state = queue.state.lock();
@@ -431,7 +438,11 @@ impl PrimaryWrites {
                 if saw_oversized_runnable {
                     queue.idle_ready.notify_one();
                 }
-                if requests.len() >= max_requests || amount >= max_bytes || state.closed {
+                if requests.len() >= max_requests
+                    || amount >= max_bytes
+                    || state.closed
+                    || Instant::now() >= until
+                {
                     break;
                 }
                 if queue
@@ -1564,6 +1575,18 @@ mod tests {
         push(&[1, 4], 3);
         push(&[4], 4);
         push(&[3], 5);
+        {
+            let mut state = queue.state.lock();
+            let blocked = &mut state.pending[0];
+            let enqueued = blocked.queued_at;
+            blocked.queued_at -= COLLECT_FOR;
+            assert_eq!(blocked.collect_until(), enqueued);
+            let disjoint = &mut state.pending[2];
+            let original = disjoint.start_by;
+            disjoint.start_by = disjoint.queued_at + COLLECT_FOR / 2;
+            assert_eq!(disjoint.collect_until(), disjoint.start_by);
+            disjoint.start_by = original;
+        }
         let (group2, guard2) = PrimaryWrites::take_group(&queue, &writes.cold_mode).unwrap();
         assert_eq!(group2.len(), 1);
         assert_eq!(group2[0].tablets, vec![TabletId(3)]);

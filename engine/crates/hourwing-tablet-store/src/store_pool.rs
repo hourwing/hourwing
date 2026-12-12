@@ -190,7 +190,8 @@ const STAGING_CHUNK_CAP: usize = 4096;
 /// Replaces `im::Vector` (which triggered `sized-chunks 0.6.5` `Chunk::split_off` panics under
 /// interleaved `append` + `clone` + `split_off` maintenance/WAL workloads) while keeping `clone`,
 /// `append`, and boundary `split_off` O(chunks) with cache-friendly contiguous iteration.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
+#[cfg_attr(not(test), derive(Clone))]
 struct StagingRows {
     chunks: Vec<Arc<Vec<(ScopeId, TimedSample)>>>,
     len: usize,
@@ -402,7 +403,7 @@ struct DiskTabletState {
     dirty_defs: Arc<BTreeMap<SeriesId, u64>>,
     track_dirty_defs: bool,
     retry_ledger: Arc<RetryLedger>,
-    /// Uncheckpointed samples in WAL order, shared in chunks with staged writes and readers.
+    /// All uncheckpointed rows on live tablets. See `stage_for_wal` for private WAL stages.
     staging_samples: StagingRows,
     sealed_staging_count: usize,
     /// Cached per-`tablet_seq` `[min_ts, max_ts]` for uncommitted writes (`tablet_seq > committed_seq`).
@@ -416,6 +417,35 @@ struct DiskTabletState {
 }
 
 impl DiskTabletState {
+    /// The normal WAL path uses frame-indexed bounds for coverage. Primaries
+    /// assign the frame sequence and replicas verify it before appending, so
+    /// only legacy replay can require scanning the complete staging prefix.
+    /// Return the number of old rows actually present in this private stage.
+    fn stage_for_wal(&self) -> (Self, usize) {
+        if self.staging_has_mismatched_seq {
+            return (self.clone(), self.staging_samples.len());
+        }
+        // Construct directly: cloning then clearing would still walk every
+        // chunk and increment/decrement its reference count under the lock.
+        let staged = Self {
+            scope_group: self.scope_group,
+            fence: self.fence.clone(),
+            coverage: Arc::clone(&self.coverage),
+            allocator: self.allocator.clone(),
+            directory: Arc::clone(&self.directory),
+            dirty_defs: Arc::clone(&self.dirty_defs),
+            track_dirty_defs: self.track_dirty_defs,
+            retry_ledger: Arc::clone(&self.retry_ledger),
+            staging_samples: StagingRows::new(),
+            sealed_staging_count: 0,
+            uncommitted_seq_bounds: self.uncommitted_seq_bounds.clone(),
+            l0_parts: Arc::clone(&self.l0_parts),
+            l1_parts: Arc::clone(&self.l1_parts),
+            staging_has_mismatched_seq: false,
+        };
+        (staged, 0)
+    }
+
     fn flush_fast_indexes(&mut self) {
         if let Some(alloc) = self.allocator.as_mut().and_then(Arc::get_mut) {
             alloc.flush_fast_index_if_unique();
@@ -925,6 +955,8 @@ pub struct PersistentTabletPool<F: Fs, C: Clock> {
     reclaimed_closed_segments: BTreeSet<u64>,
     inflight_wal_flushes: usize,
     pending_wal_queue: VecDeque<PendingWalBatch>,
+    // Seeds subsequent WAL stages only. Except for legacy mismatches, pending
+    // rows belong solely to pending_wal_queue until ordered publication.
     pending_tablets: BTreeMap<TabletId, (u64, DiskTabletState)>,
     wal_tracker: NodeWalCheckpointTracker,
     tier_classifier: ScopeTierClassifier,
@@ -1949,6 +1981,26 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             .or_else(|| self.tablets.get(&tid))
     }
 
+    fn finish_immediate_batch(
+        &mut self,
+        staged_tablets: BTreeMap<TabletId, (DiskTabletState, usize)>,
+    ) {
+        for (tid, (mut staged, _)) in staged_tablets {
+            if self.pending_tablets.contains_key(&tid) {
+                continue;
+            }
+            // Duplicates and rejected requests can expire ledger entries but
+            // cannot publish rows, definitions or a fence without a WAL record.
+            // Never install a suffix-only state as a live tablet.
+            if let Some(live) = self.tablets.get_mut(&tid) {
+                std::mem::swap(&mut live.retry_ledger, &mut staged.retry_ledger);
+                drop(staged);
+                self.fences.sync_tablet(live.scope_group, &live.fence);
+                live.flush_fast_indexes();
+            }
+        }
+    }
+
     fn record_pending_batch(
         &mut self,
         end_lsn: u64,
@@ -1958,7 +2010,12 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
     ) {
         let mut deltas = BTreeMap::new();
         for (tid, (mut staged, base_staging_len)) in staged_tablets {
-            let appended_staging = if staged.staging_samples.len() > base_staging_len {
+            let appended_staging = if !staged.staging_has_mismatched_seq {
+                debug_assert_eq!(base_staging_len, 0);
+                std::mem::take(&mut staged.staging_samples)
+            } else if staged.staging_samples.len() > base_staging_len {
+                // Later legacy advances still need the full row-origin scan,
+                // even when the original prefix was empty at this reservation.
                 let mut copy = staged.staging_samples.clone();
                 copy.split_off(base_staging_len)
             } else {
@@ -2178,8 +2235,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     let base = self
                         .pending_or_live_tablet(tablet_id)
                         .ok_or(ContractError::UnknownTablet(tablet_id))?;
-                    let base_len = base.staging_samples.len();
-                    v.insert((base.clone(), base_len))
+                    v.insert(base.stage_for_wal())
                 }
             };
             let staged = &mut entry.0;
@@ -2896,7 +2952,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                             .get(&tid)
                             .map(|(_, s)| s)
                             .unwrap_or(live);
-                        (base.clone(), base.staging_samples.len())
+                        base.stage_for_wal()
                     });
                     let dirty_out = staged_dirty.entry(tid).or_default();
                     match Self::stage_primary_sub_batch(
@@ -2938,19 +2994,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     wal_sync_ops: 0,
                 };
             }
-            let mut touched = Vec::new();
-            for (tid, (staged, _)) in staged_tablets {
-                if !self.pending_tablets.contains_key(&tid) {
-                    self.fences.sync_tablet(staged.scope_group, &staged.fence);
-                    self.tablets.insert(tid, staged);
-                    touched.push(tid);
-                }
-            }
-            for tid in touched {
-                if let Some(state) = self.tablets.get_mut(&tid) {
-                    state.flush_fast_indexes();
-                }
-            }
+            self.finish_immediate_batch(staged_tablets);
             return PreparedWriteBatch::Immediate(
                 NodeWriteOutcome {
                     results: tentative_results.into_iter().map(|(r, _, _)| r).collect(),
@@ -3918,7 +3962,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                             .get(&tid)
                             .map(|(_, s)| s)
                             .unwrap_or(live);
-                        (base.clone(), base.staging_samples.len())
+                        base.stage_for_wal()
                     });
                     let dirty_out = staged_dirty.entry(tid).or_default();
                     match Self::stage_secondary_frame(
@@ -3958,19 +4002,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     wal_sync_ops: 0,
                 };
             }
-            let mut touched = Vec::new();
-            for (tid, (staged, _)) in staged_tablets {
-                if !self.pending_tablets.contains_key(&tid) {
-                    self.fences.sync_tablet(staged.scope_group, &staged.fence);
-                    self.tablets.insert(tid, staged);
-                    touched.push(tid);
-                }
-            }
-            for tid in touched {
-                if let Some(state) = self.tablets.get_mut(&tid) {
-                    state.flush_fast_indexes();
-                }
-            }
+            self.finish_immediate_batch(staged_tablets);
             return PreparedReplicateBatch::Immediate(NodeReplicateOutcome {
                 results: tentative_results.into_iter().map(|(r, _)| r).collect(),
                 wal_sync_ops: 0,
@@ -5167,6 +5199,22 @@ mod tests {
     use hourwing_tablet_contract::lease::SimClock;
     use hourwing_tablet_contract::{SampleValue, SlotRange, SubBatchId};
 
+    // Count even transient clones dropped before prepare returns. Keep the
+    // counter local to this thread so concurrent tests cannot perturb it.
+    thread_local! {
+        static STAGING_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    impl Clone for StagingRows {
+        fn clone(&self) -> Self {
+            STAGING_CLONES.set(STAGING_CLONES.get() + 1);
+            Self {
+                chunks: self.chunks.clone(),
+                len: self.len,
+            }
+        }
+    }
+
     const COMMIT_BATCH: [(TabletId, Epoch, TabletSeq); 2] = [
         (TabletId(1), Epoch(1), TabletSeq(1)),
         (TabletId(2), Epoch(1), TabletSeq(1)),
@@ -5218,6 +5266,190 @@ mod tests {
             assert_eq!(result.unwrap().receipt.tablet_seq, TabletSeq(1));
         }
         ids
+    }
+
+    fn prepare_existing_row(
+        pool: &mut PersistentTabletPool<CrashFs, SimClock>,
+        series: SeriesId,
+        seq: u64,
+    ) -> PreparedWalFlush<CrashFs> {
+        let batch = NodeWriteBatch {
+            sub_batches: vec![TabletWriteSubBatch {
+                tablet_id: TabletId(1),
+                epoch: Epoch(1),
+                scope_id: ScopeId(2),
+                sub_batch_id: SubBatchId(u128::from(seq)),
+                payload_sha256: [seq as u8; 32],
+                series_defs: Vec::new(),
+                samples: vec![(series, seq as i64 * 1_000, SampleValue::Float(seq as f64))],
+            }],
+        };
+        let PreparedWriteBatch::Pending {
+            flush,
+            tentative_results,
+            ..
+        } = pool.prepare_node_write_batch_for_replicate(batch, &[])
+        else {
+            panic!("expected a pending write or wait-only retry");
+        };
+        let ack = tentative_results[0].0.as_ref().unwrap();
+        assert_eq!(ack.receipt.tablet_seq, TabletSeq(seq));
+        assert_eq!(ack.deduplicated_from_ledger, flush.records.is_empty());
+        flush
+    }
+
+    #[test]
+    fn wal_staging_moves_only_new_rows_across_an_online_checkpoint() {
+        let fs = CrashFs::new();
+        let dir = "/pending-checkpoint";
+        let clock = Arc::new(SimClock::new(0));
+        let config = TabletPoolConfig::default();
+        let mut pool = PersistentTabletPool::open(fs.clone(), dir, clock.clone(), config).unwrap();
+        pool.enable_catalog_v2();
+        let [series, _] = seed_commit_batch(&mut pool);
+        pool.advance_committed_batch(&COMMIT_BATCH).unwrap();
+        let (tid, epoch, _) = COMMIT_BATCH[0];
+        let scope = ScopeId(2);
+        let watermark = ReadWatermark::new(epoch, TabletSeq(3));
+        let before = pool.open_read_view(tid, scope, watermark).unwrap();
+        let pinned = pool.tablets[&tid].staging_samples.clone();
+        assert_eq!(pool.sim_step_seal_head(Some(tid)).unwrap(), 1);
+
+        let clones = STAGING_CLONES.get();
+        let first = prepare_existing_row(&mut pool, series, 2);
+        let retry = prepare_existing_row(&mut pool, series, 2);
+        assert!(retry.records.is_empty());
+        assert_eq!(retry.end_lsn, first.end_lsn);
+        let second = prepare_existing_row(&mut pool, series, 3);
+        let PreparedCommitAdvance::Pending(commit) = pool
+            .prepare_advance_committed_batch(&[(tid, epoch, TabletSeq(3))])
+            .unwrap()
+        else {
+            panic!("expected a commit record");
+        };
+        assert_eq!(STAGING_CLONES.get(), clones);
+        // The live tablet and pinned reader alone own the old chunk. Each
+        // pending batch owns just its suffix, and a commit owns no rows.
+        assert_eq!(Arc::strong_count(&pinned.chunks[0]), 2);
+        assert!(pool.pending_tablets[&tid].1.staging_samples.is_empty());
+        assert_eq!(pool.pending_wal_queue.len(), 3);
+        let deltas = &pool.pending_wal_queue;
+        let mut chunks = Vec::new();
+        for (i, seq) in [2, 3].into_iter().enumerate() {
+            let rows = &deltas[i].deltas[&tid].appended_staging;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows.back().unwrap().1.origin.tablet_seq, seq);
+            assert_eq!(Arc::strong_count(&rows.chunks[0]), 1);
+            chunks.push(Arc::as_ptr(&rows.chunks[0]));
+        }
+        assert!(deltas[2].deltas[&tid].appended_staging.is_empty());
+
+        // Publish seq 2 only. Checkpoint removes seq 1 while seq 2 is
+        // durable but uncommitted and seq 3 plus its commit are in flight.
+        pool.publish_wal_up_to(&first.flush_durable().unwrap());
+        pool.publish_wal_up_to(&retry.flush_durable().unwrap());
+        assert_eq!(pool.tablets[&tid].staging_samples.len(), 2);
+        let shared = parking_lot::Mutex::new(pool);
+        let step = OnlineMaintenance::default().step(&shared).unwrap();
+        assert!(step.manifest_published);
+        let mut pool = shared.into_inner();
+        let live = &pool.tablets[&tid];
+        assert_eq!(live.fence.checkpoint_cut_seq, TabletSeq(1));
+        assert_eq!(live.sealed_staging_count, 0);
+        assert_eq!(live.staging_samples.len(), 1);
+        assert_eq!(Arc::strong_count(&pinned.chunks[0]), 1);
+        assert_eq!(Arc::as_ptr(&live.staging_samples.chunks[0]), chunks[0]);
+
+        // A newer completion can publish both deltas. The older notification
+        // must neither append the same rows twice nor resurrect the cut.
+        let older = second.flush_durable().unwrap();
+        pool.publish_wal_up_to(&commit.flush_durable().unwrap());
+        pool.publish_wal_up_to(&older);
+        let live = &pool.tablets[&tid];
+        assert_eq!(live.fence.checkpoint_cut_seq, TabletSeq(1));
+        assert_eq!(live.fence.committed_seq, TabletSeq(3));
+        assert!(live.dirty_defs.is_empty());
+        assert_eq!(live.staging_samples.len(), 2);
+        assert_eq!(
+            live.staging_samples
+                .chunks
+                .iter()
+                .map(Arc::as_ptr)
+                .collect::<Vec<_>>(),
+            chunks
+        );
+        assert!(pool.pending_tablets.is_empty());
+        assert!(pool.pending_wal_queue.is_empty());
+        let times = |view: DiskCommittedReadView<CrashFs>| {
+            view.query_series_samples(series, TimeRange::inclusive(0, 3_000).unwrap())
+                .unwrap()
+                .into_iter()
+                .map(|row| row.timestamp_ms)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(times(before), [1_000]);
+        assert_eq!(
+            times(pool.open_read_view(tid, scope, watermark).unwrap()),
+            [1_000, 2_000, 3_000]
+        );
+        drop(pool);
+        let reopened =
+            PersistentTabletPool::open(fs.crash_image().recover(), dir, clock, config).unwrap();
+        assert_eq!(
+            times(reopened.open_read_view(tid, scope, watermark).unwrap()),
+            [1_000, 2_000, 3_000]
+        );
+    }
+
+    #[test]
+    fn wal_staging_preserves_legacy_row_origin_coverage_across_pending_batches() {
+        let mut pool = PersistentTabletPool::open(
+            CrashFs::new(),
+            "/legacy-stage",
+            Arc::new(SimClock::new(0)),
+            TabletPoolConfig::default(),
+        )
+        .unwrap();
+        let [series, _] = seed_commit_batch(&mut pool);
+        pool.advance_committed_batch(&COMMIT_BATCH).unwrap();
+        let (tid, epoch, seq) = COMMIT_BATCH[0];
+        // Model the replay-only case: a frame at seq 1 carries a row from
+        // seq 2. Its timestamp is absent from the frame-indexed seq 2 bounds.
+        let legacy = TimedSample {
+            series_id: series,
+            timestamp_ms: -5_000,
+            start_timestamp_ms: 0,
+            value: SampleValue::Float(1.0),
+            origin: OriginSeq::new(epoch, TabletSeq(2), 0),
+        };
+        pool.tablets
+            .get_mut(&tid)
+            .unwrap()
+            .append_staging_samples(ScopeId(2), seq, &[legacy])
+            .unwrap();
+        let clones = STAGING_CLONES.get();
+        let write = prepare_existing_row(&mut pool, series, 2);
+        assert!(STAGING_CLONES.get() > clones);
+        assert_eq!(pool.pending_tablets[&tid].1.staging_samples.len(), 3);
+        assert_eq!(
+            pool.pending_wal_queue[0].deltas[&tid]
+                .appended_staging
+                .len(),
+            1
+        );
+        let PreparedCommitAdvance::Pending(commit) = pool
+            .prepare_advance_committed_batch(&[(tid, epoch, TabletSeq(2))])
+            .unwrap()
+        else {
+            panic!("expected a commit record");
+        };
+        pool.publish_wal_up_to(&write.flush_durable().unwrap());
+        pool.publish_wal_up_to(&commit.flush_durable().unwrap());
+        assert_eq!(pool.tablets[&tid].staging_samples.len(), 3);
+        assert_eq!(
+            pool.tablet_coverage(tid).unwrap().covered_time_ranges(),
+            &[TimeRange::inclusive(-5_000, 2_000).unwrap()]
+        );
     }
 
     #[test]
@@ -5479,6 +5711,13 @@ mod tests {
         assert_eq!(pool.next_reserved_node_lsn, next + 2);
         let pending = &pool.pending_tablets[&tid].1;
         assert!(pending.dirty_defs.is_empty());
+        assert!(pending.staging_samples.is_empty());
+        assert_eq!(
+            pool.pending_wal_queue[0].deltas[&tid]
+                .appended_staging
+                .len(),
+            2
+        );
         assert!(pending.directory.contains_series(id(3)));
         assert!(!pending.directory.contains_series(id(9)));
         assert_eq!(Arc::strong_count(&pool.tablets[&tid].dirty_defs), 1);
@@ -5501,11 +5740,18 @@ mod tests {
         let expected = BTreeMap::from([(first, first_lsn), (id(2), next), (id(3), next + 1)]);
         assert_eq!(Arc::as_ptr(&pool.tablets[&tid].dirty_defs), journal);
         assert_eq!(*pool.tablets[&tid].dirty_defs, expected);
+        assert_eq!(pool.sim_step_seal_head(Some(tid)).unwrap(), 3);
+        let chunks = pool.tablets[&tid].staging_samples.chunks.as_ptr();
         let retry = pool.submit_node_write_batch(NodeWriteBatch {
-            sub_batches: vec![second],
+            sub_batches: vec![second, sub(9, id(10))],
         });
         assert_eq!(retry.wal_sync_ops, 0);
         assert!(retry.results[0].as_ref().unwrap().deduplicated_from_ledger);
+        assert!(retry.results[1].is_err());
+        let live = &pool.tablets[&tid];
+        assert_eq!(live.staging_samples.chunks.as_ptr(), chunks);
+        assert_eq!(live.staging_samples.len(), 3);
+        assert_eq!(live.sealed_staging_count, 3);
         assert_eq!(*pool.tablets[&tid].dirty_defs, expected);
         drop(pool);
         let recovered =
@@ -5576,12 +5822,30 @@ mod tests {
         let initial = prepare(&mut pool, vec![frame(1, 1, 3)]);
         pool.publish_wal_up_to(&initial.flush_durable().unwrap());
         assert!(pool.tablets[&tid].dirty_defs.is_empty());
+        let chunks = pool.tablets[&tid].staging_samples.chunks.as_ptr();
+        let immediate = pool.apply_node_replicate_batch(NodeReplicateBatch {
+            frames: vec![frame(1, 1, 3), frame(3, 2, 3)],
+        });
+        assert_eq!(immediate.wal_sync_ops, 0);
+        assert!(immediate.results[0].is_ok() && immediate.results[1].is_err());
+        assert_eq!(pool.tablets[&tid].staging_samples.chunks.as_ptr(), chunks);
+        assert_eq!(pool.tablets[&tid].staging_samples.len(), 1);
 
         // The first V2 manifest covers seq 1 only. Both pending records were
         // prepared under V1 and must still be journaled when published under V2.
         let next = pool.next_reserved_node_lsn;
+        let clones = STAGING_CLONES.get();
         let correction = prepare(&mut pool, vec![frame(2, 1, 2)]);
         let addition = prepare(&mut pool, vec![frame(3, 2, 3)]);
+        assert_eq!(STAGING_CLONES.get(), clones);
+        assert!(pool.pending_tablets[&tid].1.staging_samples.is_empty());
+        assert_eq!(
+            Arc::strong_count(&pool.tablets[&tid].staging_samples.chunks[0]),
+            1
+        );
+        for pending in &pool.pending_wal_queue {
+            assert_eq!(pending.deltas[&tid].appended_staging.len(), 1);
+        }
         pool.enable_catalog_v2();
         let shared = parking_lot::Mutex::new(pool);
         assert!(
@@ -5607,6 +5871,14 @@ mod tests {
             .directory
             .contains_series(id(2)));
         pool.publish_wal_up_to(&addition.flush_durable().unwrap());
+        assert_eq!(
+            pool.tablets[&tid]
+                .staging_samples
+                .iter()
+                .map(|(_, row)| row.timestamp_ms)
+                .collect::<Vec<_>>(),
+            [2, 3]
+        );
         let expected = BTreeMap::from([(id(1), next), (id(2), next + 1)]);
         assert_eq!(*pool.tablets[&tid].dirty_defs, expected);
 
@@ -5702,10 +5974,15 @@ mod tests {
             payload_sha256: [0; 32],
             ..sub.clone()
         };
+        let old = pool.tablets[&TabletId(1)].staging_samples.clone();
         let outcome = pool.submit_node_write_batch(NodeWriteBatch {
             sub_batches: vec![sub.clone(), sub, prior],
         });
         assert!(pool.is_poisoned());
+        let live = &pool.tablets[&TabletId(1)].staging_samples;
+        assert_eq!(live.len(), 1);
+        assert!(Arc::ptr_eq(&live.chunks[0], &old.chunks[0]));
+        assert!(pool.pending_wal_queue.is_empty() && pool.pending_tablets.is_empty());
         assert_eq!(outcome.wal_sync_ops, 0);
         assert!(outcome.results[..2]
             .iter()
