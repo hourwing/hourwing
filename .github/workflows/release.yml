@@ -1,5 +1,9 @@
 name: Release Binaries & Container Image
 
+# A version tag builds, checks and publishes the archives, the GitHub Release and the
+# multi-architecture image. A manual run builds the same archives and images without
+# publishing anything.
+
 on:
   push:
     tags:
@@ -7,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag name (e.g. v0.1.0)"
+        description: "Archive name for a build-only run (e.g. v0.1.0-dryrun)"
         required: true
         type: string
 
@@ -17,11 +21,15 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  IMAGE: ghcr.io/${{ github.repository }}
 
 jobs:
   build-binaries:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    # Linux archives build on Debian 11 (glibc 2.31), so they run on RHEL 9, Amazon Linux 2023,
+    # Debian 11 and Ubuntu 20.04 or later.
+    container: ${{ matrix.container }}
     strategy:
       fail-fast: false
       matrix:
@@ -29,12 +37,15 @@ jobs:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             features: "--features jemalloc"
+            container: rust:1.88.0-bullseye
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             features: "--features jemalloc"
+            container: rust:1.88.0-bullseye
           - os: macos-15
             target: aarch64-apple-darwin
             features: ""
+            container: ""
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -48,19 +59,36 @@ jobs:
         working-directory: engine
         run: cargo build --locked --release --target ${{ matrix.target }} ${{ matrix.features }} --bin hourwing
 
+      - name: Check the binary's release
+        shell: bash
+        run: |
+          reported="$("engine/target/${{ matrix.target }}/release/hourwing" --version)"
+          echo "${reported}"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            case "${reported}" in
+              "hourwing ${GITHUB_REF_NAME#v} "*) ;;
+              *) echo "::error::the binary reports '${reported}', but the tag is ${GITHUB_REF_NAME}"; exit 1 ;;
+            esac
+          fi
+
       - name: Package release archive
         shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           TAG="${GITHUB_REF_NAME}"
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
+            TAG="${INPUT_TAG}"
           fi
           STAGE="hourwing-${TAG}-${{ matrix.target }}"
           mkdir -p "dist/${STAGE}"
           cp "engine/target/${{ matrix.target }}/release/hourwing" "dist/${STAGE}/hourwing"
-          cp LICENSE README.md "dist/${STAGE}/"
+          # Keep the symbol table, so panics still name functions, but drop the DWARF line tables.
+          if [ "${RUNNER_OS}" = "Linux" ]; then strip --strip-debug "dist/${STAGE}/hourwing"; fi
+          cp LICENSE README.md CHANGELOG.md "dist/${STAGE}/"
           tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
-          (cd dist && shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256")
+          if command -v sha256sum >/dev/null; then SUM="sha256sum"; else SUM="shasum -a 256"; fi
+          (cd dist && ${SUM} "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256")
 
       - name: Upload release asset
         uses: actions/upload-artifact@v4
@@ -72,38 +100,68 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: build-binaries
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Download build artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: dist
-          merge-multiple: true
-
-      - name: Generate combined SHA256SUMS
-        working-directory: dist
-        run: sha256sum *.tar.gz > SHA256SUMS
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          files: |
-            dist/*.tar.gz
-            dist/SHA256SUMS
-
-  publish-container:
-    name: Publish GHCR Container Image
-    needs: build-binaries
+    # Announce the release last, once every archive built and the image is tagged.
+    needs: [build-binaries, publish-image]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS
+        working-directory: dist
+        run: sha256sum *.tar.gz > SHA256SUMS
+
+      # Release pages do not resolve repository-relative links, so they point at the tag.
+      - name: Take the release notes from CHANGELOG.md
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          blob="https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}"
+          awk -v heading="## [${version}]" '
+            /^## \[/ { if (found) exit; if (index($0, heading) == 1) { found = 1; next } }
+            found { print }
+          ' CHANGELOG.md | sed -E "s#\]\(([A-Za-z0-9_.-]+(/[^)]*)?)\)#](${blob}/\1)#g" > RELEASE_NOTES.md
+          if ! grep -q '[^[:space:]]' RELEASE_NOTES.md; then
+            echo "::warning::CHANGELOG.md has no section for ${version}"
+            echo "See [CHANGELOG.md](${blob}/CHANGELOG.md)." > RELEASE_NOTES.md
+          fi
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: RELEASE_NOTES.md
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+
+  build-image:
+    name: Build image ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            platform: linux/amd64
+          - os: ubuntu-24.04-arm
+            platform: linux/arm64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
       - name: Log in to GHCR
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -114,17 +172,79 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ github.repository }}
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable={{is_default_branch}}
+          images: ${{ env.IMAGE }}
 
-      - name: Build and push container image
+      # Each architecture builds natively and is pushed by digest only; the publish job
+      # tags the multi-architecture index once both builds have succeeded.
+      - name: Build the image and push it by digest
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           file: deploy/docker-compose/Dockerfile
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=${{ startsWith(github.ref, 'refs/tags/v') }}
+
+      - name: Export digest
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/digests"
+          touch "${RUNNER_TEMP}/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.os }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-image:
+    name: Publish GHCR Container Image
+    needs: [build-binaries, build-image]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digest-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # No `latest`: upgrades go through each minor release in turn (docs/compatibility.md).
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: latest=false
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      - name: Tag the multi-architecture image
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "${DOCKER_METADATA_OUTPUT_JSON}") \
+            $(printf "${IMAGE}@sha256:%s " *)
+
+      - name: Inspect the published image
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: docker buildx imagetools inspect "${IMAGE}:${VERSION}"

@@ -58,11 +58,10 @@ Hourwing 可以存储 Prometheus 采集的监控指标。想先看看界面，�
 | --- | --- | --- |
 | 写入 `503` | 分片没有第二个能落盘的副本、主副本正在切换、节点过载，或者写入结果未知。存储节点崩溃后，副本在它上面的分片大约 8 秒写不进去，直到临时副本接手。计划重启（先 `SIGTERM` 再启动）会让它的分片拒绝写入两次，每次不到 0.5 秒：一次在停机时，一次在它把分片接回来时。 | 原样重发同一个请求。Hourwing 认得出原样重试；重发的样本只会在相同时间戳上写入相同的值。 |
 | 连接断开，没有响应 | 这次写入可能已经保存，也可能没有。 | 原样重发同一个请求。 |
-| 写入 `429` | 租户超出了写入配额，比如活跃序列数上限。Remote Write 2.0 的响应会说明写入了多少样本。 | 调高配额。Prometheus 默认会丢弃被拒绝的样本，除非设置了 `retry_on_http_429`。 |
+| 写入 `429` | 租户超出了写入配额：活跃序列数、新序列速率、每秒样本数或字节数。Remote Write 2.0 的响应会说明写入了多少样本。 | 调高配额。Prometheus 默认会丢弃被拒绝的样本，除非设置了 `retry_on_http_429`。 |
 | 写入 `400` 或 `413` | 请求格式不对，或者太大。 | 修正请求，重试没有用。 |
 | 查询 `503` | 没有哪个副本拥有所需的全部历史数据（`coverage gap`）、同时运行的查询太多，或者查询超时。查询宁可失败，也不返回不完整的结果。 | 重试。 |
 | 查询 `422` | 查询超出了样本数、序列数或内存预算（`cost_limit`）。 | 缩小查询条件或时间范围。 |
-| 查询 `429` | 租户超出了查询配额：并发查询数、扫描的序列数或内存。 | 稍后重试，或者调高配额。 |
 
 副本如何修复，见[失败即拒绝的持久化契约](docs/configuration.md#5-durability--fail-closed-contract)。
 
@@ -100,7 +99,7 @@ Hourwing 可以存储 Prometheus 采集的监控指标。想先看看界面，�
 
 ## 安装与从源码构建
 
-- **预编译包与容器镜像**：正式 Tag（`v*.*.*`）通过 [GitHub Releases](https://github.com/hourwing/hourwing/releases) 自动发布 Linux (`x86_64` / `aarch64`) 与 macOS (`arm64`) 压缩包和 `SHA256SUMS`，并推送容器镜像至 `ghcr.io/hourwing/hourwing`。
+- **预编译包与容器镜像**：正式 Tag（`v*.*.*`）通过 [GitHub Releases](https://github.com/hourwing/hourwing/releases) 自动发布 Linux (`x86_64` / `aarch64`) 与 macOS (`arm64`) 压缩包和 `SHA256SUMS`，并推送 `linux/amd64` 和 `linux/arm64` 镜像 `ghcr.io/hourwing/hourwing:<版本号>`。Linux 压缩包需要 glibc 2.31 或更新，RHEL 9、Amazon Linux 2023、Debian 11 和 Ubuntu 20.04 都可以运行。滚动升级前先用 `hourwing --version` 检查新的二进制（见[兼容策略](docs/compatibility.md)）。
 - **源码构建**：需要 Rust `1.88.0`（Linux 发布构建默认启用 `jemalloc`，如需使用系统分配器可加 `--no-default-features`）：
 
 ```bash

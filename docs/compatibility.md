@@ -15,6 +15,8 @@ Hourwing follows [Semantic Versioning](https://semver.org/). Before `1.0`, a min
 | Skipping a minor release | Not supported: upgrade through each release in turn |
 | Builds before `v0.1.0` | Not supported: they use the fixed `HWPEER05` handshake and older disk formats |
 
+Container images at `ghcr.io/hourwing/hourwing` are tagged with the release (`0.1.0`) and its minor line (`0.1`), never `latest`, so pulling an image cannot skip a minor release.
+
 ## Peer Protocol (Node to Node, Gateway to Node)
 
 Each peer connection negotiates its protocol version: the client offers the range of versions it speaks and the server picks the newest one both speak. Every release speaks the protocol of the previous minor release, so storage nodes and gateways of two neighbouring releases talk to each other during an upgrade. A pair that shares no version refuses the connection with an error that names both ranges.
