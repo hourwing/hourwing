@@ -72,11 +72,7 @@ impl Settings {
         if !settings.listen.ip().is_loopback() || settings.listen.port() == 0 {
             return Err("managed --listen must be a loopback address with a nonzero port".into());
         }
-        let private_interface = match settings.first_peer.ip() {
-            std::net::IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
-            std::net::IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
-        };
-        if !private_interface
+        if !private(settings.first_peer.ip())
             || settings.first_peer.port() == 0
             || settings.first_peer.port() > u16::MAX - (MAX_STORAGE_NODES as u16 - 1)
         {
@@ -286,7 +282,7 @@ impl Host {
         let config = self.read_manifest()?;
         let mut local = VOTERS.to_vec();
         for (id, address) in &config.join_peers {
-            if *address == self.settings.peer_entry(*id, None) {
+            if *address == self.settings.local_peer(*id) {
                 local.push(*id);
             }
         }
