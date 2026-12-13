@@ -3,22 +3,12 @@
 //! a metrics scrape or a maintenance admission check must not walk label
 //! strings under the pool lock.
 
-use super::{CanonicalLabel, DeltaIdentityEntry, PendingDefinition, SeriesDef};
+use super::{DeltaIdentityEntry, PendingDefinition};
 use std::collections::BTreeMap;
 use std::ops::Deref;
-use std::sync::Arc;
 
 pub(super) trait Payload {
     fn payload_bytes(&self) -> usize;
-}
-
-impl Payload for Arc<SeriesDef> {
-    fn payload_bytes(&self) -> usize {
-        self.canonical_labels
-            .iter()
-            .map(|label| size_of::<CanonicalLabel>() + label.name.len() + label.value.len())
-            .sum()
-    }
 }
 
 impl Payload for PendingDefinition {
@@ -33,6 +23,14 @@ impl Payload for Vec<DeltaIdentityEntry> {
         self.iter()
             .map(|entry| size_of::<DeltaIdentityEntry>() + entry.packed.len())
             .sum()
+    }
+}
+
+impl OverlayMap<u64, Vec<DeltaIdentityEntry>> {
+    /// A full-key miss can still share a fingerprint with other labels.
+    pub(super) fn append_new(&mut self, key: u64, value: DeltaIdentityEntry) {
+        self.bytes += size_of::<DeltaIdentityEntry>() + value.packed.len();
+        self.values.entry(key).or_default().push(value);
     }
 }
 

@@ -1519,7 +1519,7 @@ fn publish_encoded_manifest_with_synced_files<F: Fs>(
     fs: &F,
     dir: &Path,
     encoded: &[u8],
-    new_outputs: PartOutputs<'_, F>,
+    mut new_outputs: PartOutputs<'_, F>,
     has_synced_files: bool,
 ) -> Result<()> {
     let manifest_path = dir.join(MANIFEST_FILENAME);
@@ -1528,11 +1528,14 @@ fn publish_encoded_manifest_with_synced_files<F: Fs>(
     // Verify parts even when V2 catalog packs already require a directory sync.
     let has_parts = new_outputs.verify(fs, dir)?;
     if has_synced_files || has_parts {
+        new_outputs.yield_before_sync();
         fs.sync_dir(dir).map_err(|e| {
             ContractError::StorageIo(format!("sync_dir before manifest {}: {e}", dir.display()))
         })?;
     }
 
+    // Keep the temp-file sync, rename and directory sync uninterrupted.
+    new_outputs.yield_before_sync();
     atomic_replace(fs, &temp_path, &manifest_path, encoded)
         .map_err(|e| ContractError::StorageIo(format!("atomic_replace MANIFEST: {e}")))
 }

@@ -14,8 +14,12 @@ use std::sync::{Arc, LazyLock};
 
 mod overlay_map;
 mod pages;
+mod pending;
 use pages::{BucketPages, Column, LabelSlabs};
-pub use pages::{IdentityPagePlan, PreparedDirectoryFold, PreparedIdentityPages};
+pub use pages::{
+    IdentityPagePlan, PreparedAllocatorFold, PreparedDirectoryFold, PreparedIdentityPages,
+};
+use pending::AllocatorOverlay;
 
 /// One canonical `(name, value)` UTF-8 label pair (`name` non-empty, `value` non-empty).
 #[derive(
@@ -30,19 +34,33 @@ impl CanonicalLabel {
     pub fn new(name: impl Into<String>, value: impl Into<String>) -> Result<Self> {
         let name = name.into();
         let value = value.into();
-        if name.is_empty() || value.is_empty() {
-            return Err(ContractError::InvalidArgument(
-                "canonical label name and value must be non-empty",
-            ));
-        }
+        validate_label(None, &name, &value)?;
         Ok(Self { name, value })
     }
 }
 
 const MAX_SERIES_LABELS: usize = 512;
 
+fn validate_label(previous: Option<&str>, name: &str, value: &str) -> Result<()> {
+    if name.is_empty() || value.is_empty() {
+        return Err(ContractError::InvalidArgument(
+            "canonical label name and value must be non-empty",
+        ));
+    }
+    if previous.is_some_and(|prior| prior >= name) {
+        return Err(ContractError::InvalidArgument(
+            "canonical labels must be strictly sorted by unique name",
+        ));
+    }
+    Ok(())
+}
+
 /// Validates that the labels fit a durable series definition and have unique, sorted names.
 pub fn validate_canonical_labels(labels: &[CanonicalLabel]) -> Result<()> {
+    validated_label_size(labels).map(|_| ())
+}
+
+fn validated_label_size(labels: &[CanonicalLabel]) -> Result<usize> {
     if labels.len() > MAX_SERIES_LABELS {
         return Err(ContractError::InvalidArgument(
             "series exceeds the label count limit",
@@ -53,21 +71,14 @@ pub fn validate_canonical_labels(labels: &[CanonicalLabel]) -> Result<()> {
             "series must contain at least one canonical label",
         ));
     }
-    for pair in labels.windows(2) {
-        if pair[0].name >= pair[1].name {
-            return Err(ContractError::InvalidArgument(
-                "canonical labels must be strictly sorted by unique name",
-            ));
-        }
+    let mut previous = None;
+    let mut packed_bytes = 0;
+    for label in labels {
+        validate_label(previous, &label.name, &label.value)?;
+        packed_bytes += label.name.len() + label.value.len() + 2;
+        previous = Some(label.name.as_str());
     }
-    for l in labels {
-        if l.name.is_empty() || l.value.is_empty() {
-            return Err(ContractError::InvalidArgument(
-                "canonical label name and value must be non-empty",
-            ));
-        }
-    }
-    Ok(())
+    Ok(packed_bytes)
 }
 
 /// Appends deterministic `name 0xFF value 0xFF ...` packed bytes for `labels` to `out`.
@@ -114,22 +125,11 @@ pub fn decode_packed_canonical_labels(packed: &[u8]) -> Result<Vec<CanonicalLabe
                 "packed canonical labels has odd token count",
             ));
         };
-        if name_bytes.is_empty() || val_bytes.is_empty() {
-            return Err(ContractError::InvalidArgument(
-                "canonical label name and value must be non-empty",
-            ));
-        }
         let name = std::str::from_utf8(name_bytes)
             .map_err(|_| ContractError::InvalidArgument("canonical label name must be UTF-8"))?;
         let value = std::str::from_utf8(val_bytes)
             .map_err(|_| ContractError::InvalidArgument("canonical label value must be UTF-8"))?;
-        if let Some(prev) = prev_name {
-            if prev >= name {
-                return Err(ContractError::InvalidArgument(
-                    "canonical labels must be strictly sorted by unique name",
-                ));
-            }
-        }
+        validate_label(prev_name, name, value)?;
         prev_name = Some(name);
         labels.push(CanonicalLabel {
             name: name.to_owned(),
@@ -242,6 +242,27 @@ impl SeriesDef {
 
     /// Bounds-checked varint decoding of a [`SeriesDef`].
     pub fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        let mut canonical_labels = Vec::new();
+        let (scope_id, series_id, first_origin) =
+            Self::read_fields(r, Some(&mut canonical_labels))?;
+        Ok(Self {
+            scope_id,
+            series_id,
+            canonical_labels,
+            first_origin,
+        })
+    }
+
+    /// Advance over one complete definition and validate every field, including
+    /// UTF-8 and canonical label order. No label strings need to be retained.
+    pub fn read_validated_id(r: &mut Reader<'_>) -> Result<SeriesId> {
+        Self::read_fields(r, None).map(|(_, id, _)| id)
+    }
+
+    fn read_fields(
+        r: &mut Reader<'_>,
+        mut labels: Option<&mut Vec<CanonicalLabel>>,
+    ) -> Result<(ScopeId, SeriesId, OriginSeq)> {
         let scope_raw = u32::try_from(
             r.uvarint()
                 .map_err(|_| ContractError::CorruptFormat("SeriesDef scope_id varint"))?,
@@ -271,7 +292,10 @@ impl SeriesDef {
                 "SeriesDef label_count out of bounds",
             ));
         }
-        let mut labels = Vec::with_capacity(count);
+        if let Some(output) = &mut labels {
+            output.reserve_exact(count);
+        }
+        let mut previous = None;
         for _ in 0..count {
             let name_bytes = r
                 .len_bytes()
@@ -283,14 +307,20 @@ impl SeriesDef {
                 .map_err(|_| ContractError::CorruptFormat("SeriesDef label name UTF-8"))?;
             let value = std::str::from_utf8(val_bytes)
                 .map_err(|_| ContractError::CorruptFormat("SeriesDef label value UTF-8"))?;
-            labels.push(CanonicalLabel::new(name, value)?);
+            validate_label(previous, name, value)?;
+            previous = Some(name);
+            if let Some(output) = &mut labels {
+                output.push(CanonicalLabel {
+                    name: name.to_owned(),
+                    value: value.to_owned(),
+                });
+            }
         }
-        Self::new(
+        Ok((
             ScopeId(scope_raw),
-            SeriesId(sid_raw),
-            labels,
+            SeriesId::try_from_raw(sid_raw)?,
             OriginSeq::new(Epoch(epoch), TabletSeq(tablet_seq), ordinal),
-        )
+        ))
     }
 }
 
@@ -359,7 +389,9 @@ fn fast_uvarint(buf: &[u8], pos: &mut usize) -> Option<usize> {
 // These coordinates live only in memory and disposable page images.
 const ARENA_SLAB_BITS: u32 = 28;
 const ARENA_OFFSET_BITS: u32 = 18;
-const ARENA_LEN_BITS: u32 = 25;
+// Use the spare wide-layout bits for callers of the allocator API. Product
+// requests are smaller. A key that cannot drain would pin all later changes.
+const ARENA_LEN_BITS: u32 = 31;
 const SHORT_LEN_BITS: u32 = 16;
 const _: () = assert!(ARENA_SLAB_BITS + ARENA_OFFSET_BITS + SHORT_LEN_BITS == 62);
 const _: () = assert!(ARENA_SLAB_BITS + ARENA_LEN_BITS <= 62);
@@ -579,23 +611,36 @@ impl CompactLabelArena {
     }
 
     fn push_labels(&mut self, labels: &[CanonicalLabel]) -> Option<(u32, u32, u32)> {
+        self.push_pairs(
+            labels.len(),
+            labels
+                .iter()
+                .map(|label| (label.name.as_str(), label.value.as_str())),
+        )
+    }
+
+    fn push_pairs<'a>(
+        &mut self,
+        count: usize,
+        labels: impl Iterator<Item = (&'a str, &'a str)>,
+    ) -> Option<(u32, u32, u32)> {
         self.scratch.clear();
-        put_uvarint(&mut self.scratch, labels.len() as u64);
-        for lbl in labels {
-            let name_id = self.intern_name(&lbl.name);
-            let value_id = self.intern_value(&lbl.value);
+        put_uvarint(&mut self.scratch, count as u64);
+        for (name, value) in labels {
+            let name_id = self.intern_name(name);
+            let value_id = self.intern_value(value);
             match name_id {
                 Some(id) => put_uvarint(&mut self.scratch, u64::from(id) << 1),
                 None => {
-                    put_uvarint(&mut self.scratch, ((lbl.name.len() as u64) << 1) | 1);
-                    self.scratch.extend_from_slice(lbl.name.as_bytes());
+                    put_uvarint(&mut self.scratch, ((name.len() as u64) << 1) | 1);
+                    self.scratch.extend_from_slice(name.as_bytes());
                 }
             }
             match value_id {
                 Some(id) => put_uvarint(&mut self.scratch, u64::from(id) << 1),
                 None => {
-                    put_uvarint(&mut self.scratch, ((lbl.value.len() as u64) << 1) | 1);
-                    self.scratch.extend_from_slice(lbl.value.as_bytes());
+                    put_uvarint(&mut self.scratch, ((value.len() as u64) << 1) | 1);
+                    self.scratch.extend_from_slice(value.as_bytes());
                 }
             }
         }
@@ -773,7 +818,9 @@ impl CompactLabelArena {
 
 /// Compact 32-byte per-series descriptor stored densely per slot.
 ///
-/// The high bit marks occupancy. See `pack_arena_meta` for both encodings.
+/// Zero means a hole. A present slot has a nonempty encoded key. The
+/// high bit marks durability independently for each ID, even when a
+/// newer alias already owns the reverse label lookup.
 #[derive(Clone, Copy, Debug, Default)]
 struct CompactSeriesSlot {
     origin_epoch: u64,
@@ -814,7 +861,19 @@ impl CompactSeriesSlot {
 
     #[inline]
     const fn is_present(self) -> bool {
+        self.arena_meta != 0
+    }
+
+    #[inline]
+    const fn durable(self) -> bool {
         (self.arena_meta & ARENA_FLAG_BIT) != 0
+    }
+
+    #[inline]
+    fn with_durability(mut self, durable: bool) -> Self {
+        debug_assert!(self.len() > 0);
+        self.arena_meta = (self.arena_meta & !ARENA_FLAG_BIT) | (u64::from(durable) << 63);
+        self
     }
 
     #[inline]
@@ -1075,21 +1134,37 @@ impl CompactSeriesStore {
     }
 
     fn upsert_def(&mut self, def: &SeriesDef) -> bool {
-        if let Some(existing) = self.slots.get_mut(def.series_id) {
-            if def.first_origin < existing.first_origin() {
-                existing.set_first_origin(def.first_origin);
+        self.upsert(def.series_id, def.scope_id, def.first_origin, |arena| {
+            arena.push_labels(&def.canonical_labels)
+        })
+    }
+
+    fn upsert_pending(&mut self, id: SeriesId, def: &PendingDefinition) -> bool {
+        self.upsert(id, def.scope_id, def.first_origin, |arena| {
+            arena.push_pairs(usize::from(def.label_count), def.pairs())
+        })
+    }
+
+    fn upsert(
+        &mut self,
+        id: SeriesId,
+        scope: ScopeId,
+        origin: OriginSeq,
+        push: impl FnOnce(&mut CompactLabelArena) -> Option<(u32, u32, u32)>,
+    ) -> bool {
+        if let Some(existing) = self.slots.get_mut(id) {
+            if origin < existing.first_origin() {
+                existing.set_first_origin(origin);
             }
             return true;
         }
-        let Some((slab_idx, offset, len)) = self.arena.push_labels(&def.canonical_labels) else {
+        let Some((slab_idx, offset, len)) = push(&mut self.arena) else {
             return false;
         };
-        let Some(slot) =
-            CompactSeriesSlot::new(def.scope_id, def.first_origin, slab_idx, offset, len)
-        else {
+        let Some(slot) = CompactSeriesSlot::new(scope, origin, slab_idx, offset, len) else {
             return false;
         };
-        self.slots.insert(def.series_id, slot);
+        self.slots.insert(id, slot);
         true
     }
 }
@@ -1138,14 +1213,14 @@ struct SortedCompactDefsIter<'a> {
     arena: &'a CompactLabelArena,
     dense: std::iter::Peekable<DenseSlotsIter<'a>>,
     overflow: std::iter::Peekable<pages::SparseIter<'a>>,
-    delta: std::iter::Peekable<std::collections::btree_map::Iter<'a, SeriesId, Arc<SeriesDef>>>,
+    delta: std::iter::Peekable<std::collections::btree_map::Iter<'a, SeriesId, PendingDefinition>>,
 }
 
 impl<'a> SortedCompactDefsIter<'a> {
     fn new(
         table: &'a DenseSlotTable,
         arena: &'a CompactLabelArena,
-        delta: &'a BTreeMap<SeriesId, Arc<SeriesDef>>,
+        delta: &'a BTreeMap<SeriesId, PendingDefinition>,
     ) -> Self {
         Self {
             arena,
@@ -1172,7 +1247,7 @@ impl Iterator for SortedCompactDefsIter<'_> {
             if o_id == Some(min_id) {
                 self.overflow.next();
             }
-            return Some(def.as_ref().clone());
+            return Some(def.decode(min_id));
         }
         if d_id == Some(min_id) {
             let (id, slot) = self.dense.next()?;
@@ -1209,6 +1284,15 @@ struct PackedArena {
 }
 
 impl PackedArena {
+    fn check_key_size(len: usize) -> Result<()> {
+        if len > ARENA_MAX_LEN as usize {
+            return Err(ContractError::InvalidArgument(
+                "packed allocator label key exceeds the arena length limit",
+            ));
+        }
+        Ok(())
+    }
+
     const SLAB_BYTES: usize = 64 << 10;
     // Private to allocator coordinates. The stored length is always the logical
     // packed length, so mismatched lengths can be rejected before a page fault.
@@ -1372,7 +1456,7 @@ impl<'a> SortedPackedDefsIter<'a> {
 }
 
 impl Iterator for SortedPackedDefsIter<'_> {
-    type Item = SeriesDef;
+    type Item = (SeriesDef, bool);
 
     fn next(&mut self) -> Option<Self::Item> {
         let d_id = self.dense.peek().map(|&(id, _)| id);
@@ -1387,11 +1471,15 @@ impl Iterator for SortedPackedDefsIter<'_> {
             if o_id == Some(min_id) {
                 self.overflow.next();
             }
-            return Some(def.decode(min_id));
+            return Some((def.decode(min_id), def.durable));
         }
-        if d_id == Some(min_id) {
-            let (id, slot) = self.dense.next()?;
-            return Some(SeriesDef {
+        let (id, slot) = if d_id == Some(min_id) {
+            self.dense.next()?
+        } else {
+            self.overflow.next()?
+        };
+        Some((
+            SeriesDef {
                 scope_id: slot.scope_id,
                 series_id: id,
                 canonical_labels: self.arena.decode_labels(
@@ -1400,17 +1488,9 @@ impl Iterator for SortedPackedDefsIter<'_> {
                     slot.len(),
                 ),
                 first_origin: slot.first_origin(),
-            });
-        }
-        let (id, slot) = self.overflow.next()?;
-        Some(SeriesDef {
-            scope_id: slot.scope_id,
-            series_id: id,
-            canonical_labels: self
-                .arena
-                .decode_labels(slot.slab_idx(), slot.offset(), slot.len()),
-            first_origin: slot.first_origin(),
-        })
+            },
+            slot.durable(),
+        ))
     }
 }
 
@@ -1523,10 +1603,38 @@ impl FlatAllocatorStore {
                 else {
                     return false;
                 };
-                self.by_id.insert(series_id, slot);
+                self.by_id.insert(series_id, slot.with_durability(durable));
             }
             return true;
         }
+        self.insert_missing(
+            fingerprint,
+            scope_id,
+            packed,
+            IdentityHit {
+                series_id,
+                first_origin,
+                durable,
+            },
+            update_by_id,
+        )
+    }
+
+    /// Called only after an exact lookup against this generation found
+    /// no matching scope and packed labels. Collisions remain separate.
+    fn insert_missing(
+        &mut self,
+        fingerprint: u64,
+        scope_id: ScopeId,
+        packed: &[u8],
+        value: IdentityHit,
+        update_by_id: bool,
+    ) -> bool {
+        let IdentityHit {
+            series_id,
+            first_origin,
+            durable,
+        } = value;
         let coords = if let Some(existing_slot) = self.by_id.get(series_id) {
             if existing_slot.scope_id == scope_id
                 && self.arena.matches(
@@ -1571,7 +1679,7 @@ impl FlatAllocatorStore {
             else {
                 return false;
             };
-            self.by_id.insert(series_id, slot);
+            self.by_id.insert(series_id, slot.with_durability(durable));
         }
         true
     }
@@ -1579,6 +1687,7 @@ impl FlatAllocatorStore {
     fn upsert_by_id_def(&mut self, id: SeriesId, def: &PendingDefinition) -> bool {
         if let Some(existing) = self.by_id.get_mut(id) {
             existing.set_first_origin(def.first_origin);
+            *existing = existing.with_durability(def.durable);
             return true;
         }
         let Some((slab_idx, offset, len)) = self.arena.push(&def.packed) else {
@@ -1589,7 +1698,7 @@ impl FlatAllocatorStore {
         else {
             return false;
         };
-        self.by_id.insert(id, slot);
+        self.by_id.insert(id, slot.with_durability(def.durable));
         true
     }
 }
@@ -1599,11 +1708,49 @@ impl FlatAllocatorStore {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PendingDefinition {
     scope_id: ScopeId,
+    label_count: u16,
+    durable: bool,
     first_origin: OriginSeq,
     packed: Arc<[u8]>,
 }
 
 impl PendingDefinition {
+    fn from_validated(def: &SeriesDef, packed: Arc<[u8]>, durable: bool) -> Self {
+        Self {
+            durable,
+            scope_id: def.scope_id,
+            first_origin: def.first_origin,
+            label_count: u16::try_from(def.canonical_labels.len()).expect("validated label count"),
+            packed,
+        }
+    }
+
+    fn pack(def: &SeriesDef) -> Self {
+        with_packed_canonical_labels(&def.canonical_labels, |bytes| {
+            Self::from_validated(def, Arc::from(bytes), true)
+        })
+    }
+
+    // Only validated canonical pairs enter the overlay. UTF-8 cannot
+    // contain the 0xff separator, even inside a multi-byte codepoint.
+    fn pairs(&self) -> impl Iterator<Item = (&str, &str)> {
+        let mut fields = self.packed.split(|&byte| byte == 0xff);
+        (0..self.label_count).map(move |_| {
+            let mut next = || {
+                std::str::from_utf8(fields.next().expect("packed field")).expect("validated UTF-8")
+            };
+            (next(), next())
+        })
+    }
+
+    fn matches(&self, labels: &[CanonicalLabel]) -> bool {
+        usize::from(self.label_count) == labels.len()
+            && self
+                .pairs()
+                .zip(labels)
+                .all(|((name, value), expected)| name == expected.name && value == expected.value)
+    }
+
     fn decode(&self, series_id: SeriesId) -> SeriesDef {
         SeriesDef {
             scope_id: self.scope_id,
@@ -1621,11 +1768,14 @@ struct DeltaIdentityEntry {
     series_id: SeriesId,
     first_origin: OriginSeq,
     durable: bool,
+    /// Only a new reservation that has not attempted a flat insert can
+    /// carry a full-key miss through an immutable overlay prefix.
+    absent_from_base: bool,
     packed: Arc<[u8]>,
 }
 
 type DeltaIdentityMap = overlay_map::OverlayMap<u64, Vec<DeltaIdentityEntry>>;
-type DeltaDefinitionsMap = overlay_map::OverlayMap<SeriesId, Arc<SeriesDef>>;
+type DeltaDefinitionsMap = overlay_map::OverlayMap<SeriesId, PendingDefinition>;
 
 /// Compact fingerprint and ID index tracking registered `(scope, canonical_labels)` identities
 /// to detect M2 label aliases (`ReplicaSeriesDirectory::has_label_aliases`) without the memory
@@ -1647,7 +1797,7 @@ impl FlatAliasIndex {
     ) -> bool {
         let matches = |&existing_id: &SeriesId| {
             if let Some(d) = delta.get(&existing_id) {
-                return d.scope_id == scope_id && d.canonical_labels.as_slice() == labels;
+                return d.scope_id == scope_id && d.matches(labels);
             }
             store.get_slot(existing_id).is_some_and(|slot| {
                 slot.scope_id == scope_id
@@ -1682,10 +1832,8 @@ pub struct PrimarySeriesAllocator {
     max_local_by_offset: Vec<u64>,
     /// Unified flat identity + `by_id` index mutated in place when unshared (`Arc::strong_count == 1`).
     flat: Arc<FlatAllocatorStore>,
-    /// Identity overlay for staged clones while `flat` is shared; flushed as soon as unshared.
-    delta: DeltaIdentityMap,
-    /// `SeriesId` overlay for staged clones while `flat` is shared; flushed as soon as unshared.
-    delta_by_id: overlay_map::OverlayMap<SeriesId, PendingDefinition>,
+    pending: Arc<AllocatorOverlay>,
+    frozen: Vec<Arc<AllocatorOverlay>>,
 }
 
 impl PartialEq for PrimarySeriesAllocator {
@@ -1696,11 +1844,13 @@ impl PartialEq for PrimarySeriesAllocator {
         {
             return false;
         }
-        if Arc::ptr_eq(&self.flat, &other.flat) && self.delta_by_id == other.delta_by_id {
+        let left = self.pending_by_id();
+        let right = other.pending_by_id();
+        if Arc::ptr_eq(&self.flat, &other.flat) && left == right {
             return true;
         }
-        SortedPackedDefsIter::new(&self.flat.by_id, &self.flat.arena, &self.delta_by_id).eq(
-            SortedPackedDefsIter::new(&other.flat.by_id, &other.flat.arena, &other.delta_by_id),
+        SortedPackedDefsIter::new(&self.flat.by_id, &self.flat.arena, &left).eq(
+            SortedPackedDefsIter::new(&other.flat.by_id, &other.flat.arena, &right),
         )
     }
 }
@@ -1733,56 +1883,9 @@ impl PrimarySeriesAllocator {
             slot_range,
             max_local_by_offset,
             flat: Arc::new(FlatAllocatorStore::new(slot_range)),
-            delta: DeltaIdentityMap::default(),
-            delta_by_id: Default::default(),
+            pending: Arc::default(),
+            frozen: Vec::new(),
         })
-    }
-
-    /// Drains any staged delta entries into the flat store if no snapshot shares it.
-    pub fn flush_fast_index_if_unique(&mut self) {
-        if self.delta.is_empty() && self.delta_by_id.is_empty() {
-            return;
-        }
-        if let Some(flat) = Arc::get_mut(&mut self.flat) {
-            if !self.delta.is_empty() {
-                let delta = std::mem::take(&mut self.delta);
-                for (fp, entries) in delta {
-                    let mut retained = Vec::new();
-                    for entry in entries {
-                        let in_delta_by_id = self.delta_by_id.contains_key(&entry.series_id);
-                        if !flat.upsert_identity(
-                            fp,
-                            entry.scope_id,
-                            &entry.packed,
-                            entry.series_id,
-                            entry.first_origin,
-                            entry.durable,
-                            in_delta_by_id,
-                        ) {
-                            retained.push(entry);
-                        } else if in_delta_by_id {
-                            // Keep `delta_by_id` entry if its `first_origin` differs from `entry.first_origin`.
-                            if let Some(def) = self.delta_by_id.get(&entry.series_id) {
-                                if def.first_origin == entry.first_origin {
-                                    self.delta_by_id.remove(&entry.series_id);
-                                }
-                            }
-                        }
-                    }
-                    if !retained.is_empty() {
-                        self.delta.insert(fp, retained);
-                    }
-                }
-            }
-            if !self.delta_by_id.is_empty() {
-                let delta_by_id = std::mem::take(&mut self.delta_by_id);
-                for (sid, def) in delta_by_id {
-                    if !flat.upsert_by_id_def(sid, &def) {
-                        self.delta_by_id.insert(sid, def);
-                    }
-                }
-            }
-        }
     }
 
     #[inline]
@@ -1792,21 +1895,9 @@ impl PrimarySeriesAllocator {
         scope_id: ScopeId,
         packed: &[u8],
     ) -> Option<IdentityHit> {
-        if !self.delta.is_empty() {
-            if let Some(entries) = self.delta.get(&fingerprint) {
-                if let Some(entry) = entries
-                    .iter()
-                    .find(|e| e.scope_id == scope_id && e.packed.as_ref() == packed)
-                {
-                    return Some(IdentityHit {
-                        series_id: entry.series_id,
-                        first_origin: entry.first_origin,
-                        durable: entry.durable,
-                    });
-                }
-            }
-        }
-        self.flat.find(fingerprint, scope_id, packed)
+        self.pending
+            .find(fingerprint, scope_id, packed)
+            .or_else(|| self.base_hit(fingerprint, scope_id, packed))
     }
 
     fn upsert_identity_delta(
@@ -1818,11 +1909,12 @@ impl PrimarySeriesAllocator {
         first_origin: OriginSeq,
         durable: bool,
     ) -> Arc<[u8]> {
-        let updated = self.delta.modify(&fingerprint, |entries| {
+        let updated = self.edits().identities.modify(&fingerprint, |entries| {
             let existing = entries
                 .iter_mut()
                 .find(|e| e.scope_id == scope_id && e.packed.as_ref() == packed)?;
             if series_id > existing.series_id {
+                existing.absent_from_base = false;
                 existing.series_id = series_id;
                 existing.first_origin = first_origin;
                 existing.durable = durable;
@@ -1847,9 +1939,10 @@ impl PrimarySeriesAllocator {
             series_id,
             first_origin,
             durable,
+            absent_from_base: false,
             packed: labels.clone(),
         };
-        if let Some(base) = self.flat.find(fingerprint, scope_id, packed) {
+        if let Some(base) = self.base_hit(fingerprint, scope_id, packed) {
             if series_id < base.series_id {
                 return labels;
             }
@@ -1873,12 +1966,7 @@ impl PrimarySeriesAllocator {
                 entry.durable = next_durable;
             }
         }
-        if updated.is_none() {
-            self.delta.insert(fingerprint, vec![entry]);
-        } else {
-            self.delta
-                .modify(&fingerprint, |entries| entries.push(entry));
-        }
+        self.edits().identities.append_new(fingerprint, entry);
         labels
     }
 
@@ -1893,7 +1981,7 @@ impl PrimarySeriesAllocator {
         durable: bool,
     ) {
         self.flush_fast_index_if_unique();
-        if let Some(flat) = Arc::get_mut(&mut self.flat) {
+        if let Some(flat) = self.writable_flat() {
             if flat.upsert_identity(
                 fingerprint,
                 scope_id,
@@ -1924,7 +2012,7 @@ impl PrimarySeriesAllocator {
         durable: bool,
     ) {
         self.flush_fast_index_if_unique();
-        if let Some(flat) = Arc::get_mut(&mut self.flat) {
+        if let Some(flat) = self.writable_flat() {
             if flat.upsert_identity(
                 fingerprint,
                 def.scope_id,
@@ -1934,7 +2022,6 @@ impl PrimarySeriesAllocator {
                 durable,
                 true,
             ) {
-                self.delta_by_id.remove(&def.series_id);
                 return;
             }
         }
@@ -1946,13 +2033,9 @@ impl PrimarySeriesAllocator {
             def.first_origin,
             durable,
         );
-        self.delta_by_id.insert(
+        self.edits().by_id.insert(
             def.series_id,
-            PendingDefinition {
-                scope_id: def.scope_id,
-                first_origin: def.first_origin,
-                packed,
-            },
+            PendingDefinition::from_validated(def, packed, durable),
         );
     }
 
@@ -1989,14 +2072,6 @@ impl PrimarySeriesAllocator {
         out
     }
 
-    #[inline]
-    fn first_origin_of(&self, series_id: SeriesId) -> Option<OriginSeq> {
-        if let Some(d) = self.delta_by_id.get(&series_id) {
-            return Some(d.first_origin);
-        }
-        self.flat.by_id.get(series_id).map(|s| s.first_origin())
-    }
-
     /// Looks up an existing identity without allocating or copying the input labels.
     pub fn find_existing(
         &self,
@@ -2020,13 +2095,21 @@ impl PrimarySeriesAllocator {
                 expected: self.slot_range,
             });
         }
-        validate_canonical_labels(canonical_labels)?;
+        PackedArena::check_key_size(validated_label_size(canonical_labels)?)?;
         let (fingerprint, hit) = with_packed_canonical_labels(canonical_labels, |packed| {
             let fp = fingerprint_packed_labels(scope_id, packed);
             let hit = self.lookup_packed_entry(fp, scope_id, packed);
             (fp, hit)
         });
-        let definition = hit.and_then(|h| self.get(h.series_id));
+        let definition = hit
+            .map(|h| {
+                self.get(h.series_id).ok_or(ContractError::UnknownSeriesId {
+                    tablet_id: self.tablet_id,
+                    scope_id,
+                    series_id: h.series_id,
+                })
+            })
+            .transpose()?;
         Ok((fingerprint, definition))
     }
 
@@ -2116,6 +2199,7 @@ impl PrimarySeriesAllocator {
                 expected: allocator.slot_range,
             });
         }
+        PackedArena::check_key_size(packed_labels.len())?;
         let fingerprint = fingerprint_packed_labels(scope_id, packed_labels);
         if let Some(hit) = allocator.lookup_packed_entry(fingerprint, scope_id, packed_labels) {
             if hit.durable {
@@ -2138,14 +2222,19 @@ impl PrimarySeriesAllocator {
                 };
                 return Ok((hit.series_id, hit.first_origin, def, false));
             }
-            let durable = directory
-                .get(hit.series_id)
-                .or_else(|| allocator.get(hit.series_id))
-                .ok_or(ContractError::UnknownSeriesId {
-                    tablet_id: allocator.tablet_id,
-                    scope_id,
-                    series_id: hit.series_id,
-                })?;
+            let Some(durable) = directory.get(hit.series_id) else {
+                // The reservation's sequence may fall below the commit cut
+                // without its definition ever reaching the durable directory.
+                let reserved =
+                    allocator
+                        .get(hit.series_id)
+                        .ok_or(ContractError::UnknownSeriesId {
+                            tablet_id: allocator.tablet_id,
+                            scope_id,
+                            series_id: hit.series_id,
+                        })?;
+                return Ok((hit.series_id, reserved.first_origin, Some(reserved), false));
+            };
             let need_def = durable.first_origin == OriginSeq::ZERO
                 || omit_def_if_committed_le
                     .is_none_or(|committed| durable.first_origin.tablet_seq > committed.0);
@@ -2206,15 +2295,45 @@ impl PrimarySeriesAllocator {
             first_origin: origin,
         };
         self.max_local_by_offset[idx] = next_local;
-        self.upsert_identity_and_def(fingerprint, packed, &def, false);
+        // Both allocation entry points already checked all overlays and
+        // sealed runs under this exclusive borrow. Draining cannot introduce
+        // new keys, so avoid faulting the same cold buckets a second time.
+        self.flush_fast_index_if_unique();
+        let reserved = IdentityHit {
+            series_id,
+            first_origin: origin,
+            durable: false,
+        };
+        let inserted = self
+            .writable_flat()
+            .map(|flat| flat.insert_missing(fingerprint, scope_id, packed, reserved, true));
+        if inserted != Some(true) {
+            let edits = self.edits();
+            let labels = Arc::<[u8]>::from(packed);
+            edits.identities.append_new(
+                fingerprint,
+                DeltaIdentityEntry {
+                    scope_id,
+                    series_id,
+                    first_origin: origin,
+                    durable: false,
+                    absent_from_base: inserted.is_none(),
+                    packed: labels.clone(),
+                },
+            );
+            edits.by_id.insert(
+                series_id,
+                PendingDefinition::from_validated(&def, labels, false),
+            );
+        }
         Ok((def, true))
     }
 
     /// Validates a restoration and reports whether it would change the allocator.
     pub fn needs_restore(&self, def: &SeriesDef) -> Result<bool> {
         def.series_id.validate_in_range(self.slot_range)?;
-        validate_canonical_labels(&def.canonical_labels)?;
-        if let Some(existing) = self.delta_by_id.get(&def.series_id) {
+        PackedArena::check_key_size(validated_label_size(&def.canonical_labels)?)?;
+        if let Some(existing) = self.pending_definition(def.series_id) {
             if existing.scope_id != def.scope_id
                 || !with_packed_canonical_labels(&def.canonical_labels, |packed| {
                     existing.packed.as_ref() == packed
@@ -2225,7 +2344,7 @@ impl PrimarySeriesAllocator {
                     reason: "same SeriesId mapped to different (scope_id, canonical_labels)",
                 });
             }
-            return Ok(def.first_origin < existing.first_origin);
+            return Ok(!existing.durable || def.first_origin < existing.first_origin);
         }
         let Some(slot) = self.flat.by_id.get(def.series_id) else {
             return Ok(true);
@@ -2243,7 +2362,7 @@ impl PrimarySeriesAllocator {
                 reason: "same SeriesId mapped to different (scope_id, canonical_labels)",
             });
         }
-        Ok(def.first_origin < slot.first_origin())
+        Ok(!slot.durable() || def.first_origin < slot.first_origin())
     }
 
     /// Restores an already-durable `SeriesDef` during WAL/Part recovery, promotion, or M2 historical backfill.
@@ -2268,14 +2387,7 @@ impl PrimarySeriesAllocator {
     /// Publishes the first durable definition for a previously unregistered ID.
     /// The caller must establish that the durable directory had no entry for the ID.
     pub fn publish_reserved_definition(&mut self, def: &SeriesDef) -> Result<()> {
-        let should_restore = self.needs_restore(def)?;
-        let can_share = self
-            .first_origin_of(def.series_id)
-            .is_some_and(|prior| prior == OriginSeq::ZERO || prior == def.first_origin);
-        if should_restore || can_share {
-            self.bind_restored_definition(def);
-        }
-        Ok(())
+        self.restore_existing_ref(def)
     }
 
     fn bind_restored_definition(&mut self, def: &SeriesDef) {
@@ -2288,7 +2400,7 @@ impl PrimarySeriesAllocator {
     }
 
     pub fn get(&self, series_id: SeriesId) -> Option<SeriesDef> {
-        if let Some(d) = self.delta_by_id.get(&series_id) {
+        if let Some(d) = self.pending_definition(series_id) {
             return Some(d.decode(series_id));
         }
         self.flat.get_def(series_id)
@@ -2412,7 +2524,7 @@ impl ReplicaSeriesDirectory {
             if let Some(existing) = self.delta.get(&def.series_id) {
                 return existing.scope_id == def.scope_id
                     && Self::no_later(existing.first_origin, def.first_origin)
-                    && existing.canonical_labels == def.canonical_labels;
+                    && existing.matches(&def.canonical_labels);
             }
         }
         self.store.get_slot(def.series_id).is_some_and(|slot| {
@@ -2441,10 +2553,8 @@ impl ReplicaSeriesDirectory {
                 return existing.scope_id == scope_id
                     && existing.first_origin.is_visible_at(watermark)
                     && existing
-                        .canonical_labels
-                        .binary_search_by(|label| label.name.as_str().cmp("__name__"))
-                        .ok()
-                        .is_some_and(|idx| existing.canonical_labels[idx].value == metric);
+                        .pairs()
+                        .any(|(name, value)| name == "__name__" && value == metric);
             }
         }
         self.store.get_slot(series_id).is_some_and(|slot| {
@@ -2468,8 +2578,8 @@ impl ReplicaSeriesDirectory {
     ) -> bool {
         if !self.delta.is_empty() {
             if let Some(existing) = self.delta.get(&series_id) {
-                for label in &existing.canonical_labels {
-                    if !f(&label.name, &label.value) {
+                for (name, value) in existing.pairs() {
+                    if !f(name, value) {
                         break;
                     }
                 }
@@ -2491,7 +2601,7 @@ impl ReplicaSeriesDirectory {
             if let Some(store) = Arc::get_mut(&mut self.store) {
                 let delta = std::mem::take(&mut self.delta);
                 for (sid, def) in delta {
-                    if !store.upsert_def(&def) {
+                    if !store.upsert_pending(sid, &def) {
                         self.delta.insert(sid, def);
                     }
                 }
@@ -2520,8 +2630,7 @@ impl ReplicaSeriesDirectory {
     ) -> bool {
         if !self.delta.is_empty() {
             if let Some(existing) = self.delta.get(&existing_id) {
-                return existing.scope_id == scope_id
-                    && existing.canonical_labels.as_slice() == labels;
+                return existing.scope_id == scope_id && existing.matches(labels);
             }
         }
         self.store.get_slot(existing_id).is_some_and(|slot| {
@@ -2581,25 +2690,26 @@ impl ReplicaSeriesDirectory {
         }
     }
 
-    fn insert_definition(&mut self, def: SeriesDef) {
+    fn insert_definition(&mut self, def: &SeriesDef) {
         self.definition_seq_ceiling = self.definition_seq_ceiling.max(def.first_origin.tablet_seq);
         if !self.delta.is_empty() {
             if let Some(store) = Arc::get_mut(&mut self.store) {
                 let delta = std::mem::take(&mut self.delta);
                 for (sid, pending) in delta {
-                    if !store.upsert_def(&pending) {
+                    if !store.upsert_pending(sid, &pending) {
                         self.delta.insert(sid, pending);
                     }
                 }
             }
         }
         if let Some(store) = Arc::get_mut(&mut self.store) {
-            if store.upsert_def(&def) {
+            if store.upsert_def(def) {
                 self.delta.remove(&def.series_id);
                 return;
             }
         }
-        self.delta.insert(def.series_id, Arc::new(def));
+        self.delta
+            .insert(def.series_id, PendingDefinition::pack(def));
     }
 
     /// Applies a `SeriesDef` idempotently (D2 rule 6, M1, M2, Invariant 4).
@@ -2610,20 +2720,24 @@ impl ReplicaSeriesDirectory {
     ///   by historical backfill): retains both `SeriesId -> SeriesDef` entries (merged by labels
     ///   at query time) and records `has_label_aliases() == true`.
     pub fn apply_series_def(&mut self, def: SeriesDef) -> Result<()> {
+        self.apply_series_def_ref(&def)
+    }
+
+    /// Keep the caller's definition for its WAL frame. Store only a
+    /// packed copy while a reader pins the base directory.
+    pub fn apply_series_def_ref(&mut self, def: &SeriesDef) -> Result<()> {
         def.series_id.validate_in_range(self.slot_range)?;
-        validate_canonical_labels(&def.canonical_labels)?;
+        PackedArena::check_key_size(validated_label_size(&def.canonical_labels)?)?;
 
         if !self.delta.is_empty() {
             if let Some(existing) = self.delta.get(&def.series_id) {
-                if existing.scope_id != def.scope_id
-                    || existing.canonical_labels != def.canonical_labels
-                {
+                if existing.scope_id != def.scope_id || !existing.matches(&def.canonical_labels) {
                     return Err(ContractError::SeriesDefinitionConflict {
                         series_id: def.series_id,
                         reason: "duplicate SeriesDef disagrees on scope_id or canonical_labels",
                     });
                 }
-                if Self::replaces_origin(&def, existing.first_origin)? {
+                if Self::replaces_origin(def, existing.first_origin)? {
                     self.insert_definition(def);
                 }
                 return Ok(());
@@ -2643,7 +2757,7 @@ impl ReplicaSeriesDirectory {
                     reason: "duplicate SeriesDef disagrees on scope_id or canonical_labels",
                 });
             }
-            if Self::replaces_origin(&def, slot.first_origin())? {
+            if Self::replaces_origin(def, slot.first_origin())? {
                 self.insert_definition(def);
             }
             return Ok(());
@@ -2656,7 +2770,7 @@ impl ReplicaSeriesDirectory {
         }
         if !self.has_aliases {
             let fingerprint = fingerprint_canonical_labels(def.scope_id, &def.canonical_labels);
-            self.record_identity_with_fingerprint(fingerprint, &def);
+            self.record_identity_with_fingerprint(fingerprint, def);
         }
         if let Some(version) = Arc::get_mut(&mut self.posting_version) {
             version.take();
@@ -2759,7 +2873,7 @@ impl ReplicaSeriesDirectory {
                     overflow.next();
                 }
                 if def.scope_id == scope_id && def.first_origin.is_visible_at(watermark) {
-                    out.push(def.as_ref().clone());
+                    out.push(def.decode(min_id));
                 }
             } else if d_id == Some(min_id) {
                 let Some((id, slot)) = dense.next() else {
@@ -2804,7 +2918,7 @@ impl ReplicaSeriesDirectory {
     pub fn get(&self, series_id: SeriesId) -> Option<SeriesDef> {
         if !self.delta.is_empty() {
             if let Some(d) = self.delta.get(&series_id) {
-                return Some(d.as_ref().clone());
+                return Some(d.decode(series_id));
             }
         }
         self.store.get(series_id)
@@ -2882,9 +2996,8 @@ impl ReplicaSeriesDirectory {
         for (&id, def) in self.delta.iter() {
             if def.scope_id == scope
                 && def
-                    .canonical_labels
-                    .iter()
-                    .any(|label| label.name == name && label.value.as_bytes() == value)
+                    .pairs()
+                    .any(|(key, text)| key == name && text.as_bytes() == value)
             {
                 if ids.len() == max {
                     return None;
@@ -2937,7 +3050,7 @@ impl SeriesDefinitionsSnapshot {
     pub fn get(&self, series_id: SeriesId) -> Option<SeriesDef> {
         if !self.delta.is_empty() {
             if let Some(d) = self.delta.get(&series_id) {
-                return Some(d.as_ref().clone());
+                return Some(d.decode(series_id));
             }
         }
         self.store.get(series_id)
@@ -2964,6 +3077,7 @@ mod tests {
                     (1, 65_535),
                     (0, 65_536),
                     (0, length),
+                    (0, 32 << 20),
                     (0, ARENA_MAX_LEN),
                 ] {
                     let meta = pack_arena_meta(index, at, bytes, flag).unwrap();
@@ -2978,6 +3092,54 @@ mod tests {
         assert!(pack_arena_meta(0, ARENA_MAX_OFFSET + 1, 0, false).is_none());
         assert!(pack_arena_meta(0, 1, 65_536, true).is_none());
         assert!(pack_arena_meta(0, 0, ARENA_MAX_LEN + 1, false).is_none());
+        assert!(PackedArena::check_key_size(ARENA_MAX_LEN as usize).is_ok());
+        assert!(PackedArena::check_key_size(ARENA_MAX_LEN as usize + 1).is_err());
+    }
+
+    #[test]
+    fn validated_ids_consume_one_record_and_reject_invalid_unmaterialized_labels() {
+        let mut definition = SeriesDef::new(
+            ScopeId(u32::MAX),
+            SeriesId::encode(SlotId(37), 99).unwrap(),
+            sample_labels("occupancy", "東京"),
+            OriginSeq::new(Epoch(u64::MAX), TabletSeq(u64::MAX), u32::MAX),
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        definition.encode(&mut bytes);
+        let size = bytes.len();
+        for end in 0..size {
+            assert!(SeriesDef::read_validated_id(&mut Reader::new(&bytes[..end])).is_err());
+        }
+        bytes.extend_from_within(..);
+        let mut reader = Reader::new(&bytes);
+        assert_eq!(
+            SeriesDef::read_validated_id(&mut reader).unwrap(),
+            definition.series_id
+        );
+        assert_eq!(reader.pos(), size);
+        assert_eq!(SeriesDef::decode(&mut reader).unwrap(), definition);
+        assert!(reader.is_empty());
+        bytes[size - 1] = 0xff;
+        assert!(SeriesDef::read_validated_id(&mut Reader::new(&bytes)).is_err());
+        let invalid = |row: &SeriesDef| {
+            let mut encoded = Vec::new();
+            row.encode(&mut encoded);
+            assert!(SeriesDef::read_validated_id(&mut Reader::new(&encoded)).is_err());
+            assert!(SeriesDef::decode(&mut Reader::new(&encoded)).is_err());
+        };
+        definition.canonical_labels.reverse();
+        invalid(&definition);
+        definition.canonical_labels[1].name = definition.canonical_labels[0].name.clone();
+        invalid(&definition);
+        definition.canonical_labels.truncate(1);
+        definition.canonical_labels[0].value.clear();
+        invalid(&definition);
+        definition.canonical_labels.clear();
+        invalid(&definition);
+        definition.canonical_labels = sample_labels("valid", "value");
+        definition.series_id = SeriesId(0);
+        invalid(&definition);
     }
 
     #[test]
@@ -3006,6 +3168,15 @@ mod tests {
             valid
         );
         assert!(define(&labels).is_err());
+        assert_eq!(
+            SeriesDef::read_validated_id(&mut Reader::new(&bytes)).unwrap(),
+            definition.series_id
+        );
+        let mut oversized = definition;
+        oversized.canonical_labels = labels.clone();
+        let mut wire = Vec::new();
+        oversized.encode(&mut wire);
+        assert!(SeriesDef::read_validated_id(&mut Reader::new(&wire)).is_err());
         assert!(decode_packed_canonical_labels(&encode_canonical_label_bytes(&labels)).is_err());
     }
 
@@ -3522,7 +3693,7 @@ mod tests {
         assert!(Arc::ptr_eq(&directory.store, &staged_directory.store));
         assert!(Arc::ptr_eq(&allocator.flat, &staged_allocator.flat));
         assert!(staged_directory.delta.is_empty());
-        assert!(staged_allocator.delta_by_id.is_empty());
+        assert!(staged_allocator.pending.by_id.is_empty());
 
         let mut correction = original.clone();
         correction.first_origin = older;
@@ -3572,8 +3743,8 @@ mod tests {
         drop(directory);
         staged_allocator.flush_fast_index_if_unique();
         staged_directory.flush_fast_index_if_unique();
-        assert!(staged_allocator.delta.is_empty());
-        assert!(staged_allocator.delta_by_id.is_empty());
+        assert!(staged_allocator.pending.identities.is_empty());
+        assert!(staged_allocator.pending.by_id.is_empty());
         assert!(staged_directory.delta.is_empty());
         assert!(staged_directory.delta_identities.is_empty());
         assert_eq!(
@@ -3709,7 +3880,7 @@ mod tests {
         // Force all definitions into the same bucket without changing production hashing.
         for def in [&old, &other_labels, &other_scope] {
             dir.record_identity_with_fingerprint(collision, def);
-            dir.insert_definition(def.clone());
+            dir.insert_definition(def);
             let packed = encode_canonical_label_bytes(&def.canonical_labels);
             alloc.upsert_identity_and_def(collision, &packed, def, true);
         }
@@ -3723,7 +3894,7 @@ mod tests {
             .is_none());
 
         dir.record_identity_with_fingerprint(collision, &latest);
-        dir.insert_definition(latest.clone());
+        dir.insert_definition(&latest);
         let latest_packed = encode_canonical_label_bytes(&latest.canonical_labels);
         alloc.upsert_identity_and_def(collision, &latest_packed, &latest, true);
 
@@ -4165,8 +4336,8 @@ mod tests {
             .unwrap();
         drop(snap);
         Arc::make_mut(&mut alloc).flush_fast_index_if_unique();
-        assert!(alloc.delta.is_empty());
-        assert!(alloc.delta_by_id.is_empty());
+        assert!(alloc.pending.identities.is_empty());
+        assert!(alloc.pending.by_id.is_empty());
 
         // Warm hit covered by committed watermark omits SeriesDef.
         let (sid2, orig2, def2, fresh2) =

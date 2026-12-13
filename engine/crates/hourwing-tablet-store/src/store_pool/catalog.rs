@@ -28,7 +28,7 @@ pub(super) fn apply_definition(
         // Identical definitions carried by replication do not dirty a page or copy the directory.
         return Ok(false);
     }
-    Arc::make_mut(directory).apply_series_def(definition.clone())?;
+    Arc::make_mut(directory).apply_series_def_ref(definition)?;
     Ok(true)
 }
 

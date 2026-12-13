@@ -34,9 +34,24 @@ impl Drop for Writing<'_> {
 }
 
 impl Foreground {
+    /// Even a fast device can share a CPU with catalog and part encoders.
+    /// This only lets background work spend its existing bounded yield
+    /// budget. Waiting to *combine* writes has stricter requirements below.
+    pub(super) fn begin_bulk(&self, inputs: &[PrimaryWriteInput]) -> Option<Writing<'_>> {
+        (inputs.len() >= 2
+            && inputs[0].sub.secondary_node.is_some()
+            && inputs.iter().map(|item| item.sample_count).sum::<usize>() >= BULK_ROWS)
+            .then(|| self.enter())
+    }
+
     pub(super) fn enter(&self) -> Writing<'_> {
         *self.active.lock() += 1;
         Writing(self)
+    }
+
+    pub(super) fn replica_flush<T>(&self, samples: usize, flush: impl FnOnce() -> T) -> T {
+        let _active = (samples >= BULK_ROWS).then(|| self.enter());
+        flush()
     }
 
     pub(super) fn yield_to_wal(&self, remaining: &mut Duration) -> Duration {
@@ -121,11 +136,8 @@ impl Traffic {
         self.0.lock().observe(from, started, started.elapsed());
     }
 
-    pub(super) fn begin(&self, rpc: &PeerRpc, inputs: &[PrimaryWriteInput]) -> Collect {
-        if inputs.len() < 2
-            || inputs[0].sub.secondary_node.is_none()
-            || inputs.iter().map(|item| item.sample_count).sum::<usize>() < BULK_ROWS
-            || !rpc.peers.values().all(loopback)
+    pub(super) fn begin(&self, rpc: &PeerRpc, _group: &Writing<'_>) -> Collect {
+        if !rpc.peers.values().all(loopback)
             || rpc.has_joins()
             || rpc.moving_tablets()
             || rpc.recent_reconfiguration()
@@ -175,6 +187,31 @@ mod tests {
         assert_eq!(left, Duration::ZERO);
         assert_eq!(foreground.yield_to_wal(&mut left), Duration::ZERO);
         drop(two);
+        assert_eq!(*foreground.active.lock(), 0);
+    }
+
+    #[test]
+    fn bulk_replication_shares_priority_and_releases_it_on_failure() {
+        let foreground = Foreground::default();
+        for small in [0, 1, BULK_ROWS - 1] {
+            foreground.replica_flush(small, || assert_eq!(*foreground.active.lock(), 0));
+        }
+        let primary = foreground.enter();
+        let mut left = Duration::from_millis(1);
+        let failed: Result<(), &str> = foreground.replica_flush(BULK_ROWS, || {
+            assert_eq!(*foreground.active.lock(), 2);
+            drop(primary);
+            assert_eq!(*foreground.active.lock(), 1);
+            foreground.yield_to_wal(&mut left);
+            assert_eq!(left, Duration::ZERO);
+            Err("sync failed")
+        });
+        assert_eq!(failed, Err("sync failed"));
+        assert_eq!(*foreground.active.lock(), 0);
+        foreground.replica_flush(2 * BULK_ROWS, || {
+            assert_eq!(*foreground.active.lock(), 1);
+            assert_eq!(foreground.yield_to_wal(&mut left), Duration::ZERO);
+        });
         assert_eq!(*foreground.active.lock(), 0);
     }
 

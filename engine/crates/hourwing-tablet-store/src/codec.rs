@@ -864,20 +864,44 @@ pub(crate) fn build_encoded_sample_section_in(
 /// Sorted input needs no scratch. Otherwise sort positions so the temporary
 /// buffer costs one word per row, including for histogram samples.
 pub(crate) fn sort_sample_rows<K: Ord>(rows: &mut [TimedSample], key: impl Fn(&TimedSample) -> K) {
-    if rows.is_sorted_by_key(&key) {
+    let mut breaks = rows.windows(2).filter(|pair| key(&pair[0]) > key(&pair[1]));
+    if breaks.next().is_none() {
         return;
+    }
+    // Compaction joins a few already sorted files. Adaptive stable sorting
+    // merges those runs and preserves input order on ties. The half-width
+    // positions leave the other half of the scratch budget for the merge.
+    if usize::BITS > u32::BITS && rows.len() >= 128 {
+        if let Ok(len) = u32::try_from(rows.len()) {
+            let max_runs = (rows.len() / 64).min(64);
+            if breaks.nth(max_runs - 2).is_none() {
+                let mut order: Vec<_> = (0..len).collect();
+                order.sort_by_key(|&index| key(&rows[index as usize]));
+                apply_order(rows, &mut order, |pos| pos as usize, |index| index as u32);
+                return;
+            }
+        }
     }
     let mut order: Vec<_> = (0..rows.len()).collect();
     order.sort_unstable_by_key(|&index| (key(&rows[index]), index));
+    apply_order(rows, &mut order, |pos| pos, |index| index);
+}
+
+fn apply_order<T: Copy>(
+    rows: &mut [TimedSample],
+    order: &mut [T],
+    offset: impl Fn(T) -> usize,
+    position: impl Fn(usize) -> T,
+) {
     // Each cycle maps a destination to the original row it should receive.
     for start in 0..order.len() {
         let mut dest = start;
-        while order[dest] != start {
-            let source = std::mem::replace(&mut order[dest], dest);
+        while offset(order[dest]) != start {
+            let source = offset(std::mem::replace(&mut order[dest], position(dest)));
             rows.swap(dest, source);
             dest = source;
         }
-        order[dest] = dest;
+        order[dest] = position(dest);
     }
 }
 
@@ -1493,6 +1517,37 @@ pub fn upsert_lww(map: &mut BTreeMap<(SeriesId, i64), TimedSample>, sample: Time
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sample_order_preserves_tied_rows_across_sorted_runs_and_disordered_checkpoints() {
+        let key = |sample: &TimedSample| (sample.series_id, sample.timestamp_ms, sample.origin);
+        for count in [0usize, 1, 63, 127, 128, 129, 1024, 8192] {
+            for width in [1, 2, 16, 63, 64, 257, 512, 8192] {
+                let mut rows: Vec<_> = (0..count)
+                    .map(|index| {
+                        let offset = index % width;
+                        TimedSample {
+                            series_id: SeriesId::encode(SlotId(1), (offset / 4 + 1) as u64)
+                                .unwrap(),
+                            timestamp_ms: (offset % 4) as i64,
+                            start_timestamp_ms: -(index as i64),
+                            value: SampleValue::Float(index as f64),
+                            origin: OriginSeq::new(Epoch(2), TabletSeq(1), 0),
+                        }
+                    })
+                    .collect();
+                let mut expected = rows.clone();
+                expected.sort_by_key(key);
+                sort_sample_rows(&mut rows, key);
+                assert_eq!(rows, expected, "count={count} width={width}");
+                rows.reverse();
+                expected = rows.clone();
+                expected.sort_by_key(key);
+                sort_sample_rows(&mut rows, key);
+                assert_eq!(rows, expected, "reversed count={count} width={width}");
+            }
+        }
+    }
 
     #[test]
     fn sample_buffer_skips_oversized_and_overflowing_hints() {

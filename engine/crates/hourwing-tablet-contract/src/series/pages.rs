@@ -3,7 +3,7 @@
 //! directory/allocator Arcs. A new write always goes to a mutable suffix or
 //! overlay. Repacking does not change series IDs, origins or slot high waters.
 mod overlay;
-pub use overlay::PreparedDirectoryFold;
+pub use overlay::{PreparedAllocatorFold, PreparedDirectoryFold};
 mod runs;
 use super::*;
 use hourwing_faultfs::{PageFile, PageWriter};
@@ -524,15 +524,75 @@ fn page_buffers(index: &Option<BucketPages>, slots: &DenseSlotTable) -> usize {
             .sum::<usize>()
 }
 
+// Each scratch bucket already has a 64-bit offset. When its record
+// stream fits in 32 bits, use the high half to rule out most misses before
+// faulting in the records. No extra heap entries, file bytes or I/O on seal.
+// Bucket selection uses at most the high 20 bits of the fingerprint.
+#[inline]
+fn bucket_mask(fingerprint: u64) -> u64 {
+    let mask = (1u32 << (fingerprint & 31))
+        | (1u32 << ((fingerprint >> 16) & 31))
+        | (1u32 << ((fingerprint >> 32) & 31));
+    u64::from(mask) << 32
+}
+
+struct BucketOffsets {
+    words: Vec<u64>,
+    narrow: bool,
+}
+
+impl BucketOffsets {
+    fn new(buckets: usize) -> io::Result<Self> {
+        Ok(Self {
+            words: scratch(buckets + 1)?,
+            narrow: true,
+        })
+    }
+
+    fn advance(&mut self, bucket: usize, offset: u64) {
+        // Include the sentinel in the decision. The last row may be the
+        // only one to cross the 4 GiB boundary. Widen at most once per file.
+        if self.narrow && offset > u64::from(u32::MAX) {
+            for value in &mut self.words {
+                *value &= u64::from(u32::MAX);
+            }
+            self.narrow = false;
+        }
+        self.words.resize(bucket + 1, offset);
+    }
+
+    fn record(&mut self, bucket: usize, offset: u64, fingerprint: u64) {
+        self.advance(bucket, offset);
+        if self.narrow {
+            self.words[bucket] |= bucket_mask(fingerprint);
+        }
+    }
+}
+
 impl Run {
     #[inline]
     fn bucket(&self, fingerprint: u64) -> &[u8] {
+        #[cfg(test)]
+        paging_tests::BUCKET_VISITS.set(paging_tests::BUCKET_VISITS.get() + 1);
         if !self.absent_filter.may_contain(fingerprint) {
             return &[];
         }
         let pos = ((fingerprint >> self.shift) as usize) * 8;
-        let start = word(&self.offsets, pos) as usize;
-        let end = word(&self.offsets, pos + 8) as usize;
+        let first = word(&self.offsets, pos);
+        let narrow = self.data.len() <= u32::MAX as usize;
+        if narrow {
+            let required = bucket_mask(fingerprint);
+            if first & required != required {
+                return &[];
+            }
+        }
+        let offset_mask = if narrow {
+            u64::from(u32::MAX)
+        } else {
+            u64::MAX
+        };
+        let start = (first & offset_mask) as usize;
+        let end = (word(&self.offsets, pos + 8) & offset_mask) as usize;
         &self.data[start..end]
     }
 }
@@ -872,14 +932,14 @@ fn build_image<T>(
     let rows = cut.rows(slots.len);
     let buckets = buckets_for(rows);
     let shift = 64 - buckets.trailing_zeros();
-    let mut offsets = scratch::<u64>(buckets + 1)?;
+    let mut offsets = BucketOffsets::new(buckets)?;
     let mut cold = cold.peekable();
     let mut absent_filter = FingerprintFilter::new(rows, cut.filter_budget);
     let mut emit = |row: T| -> io::Result<()> {
         let fingerprint = key(&row);
         absent_filter.insert(fingerprint);
         let bucket = (fingerprint >> shift) as usize;
-        offsets.resize(bucket + 1, (file.position() - start) as u64);
+        offsets.record(bucket, (file.position() - start) as u64, fingerprint);
         write_record(&row, &mut file)
     };
     visit_ordered(hot, SORT_LIMIT / std::mem::size_of::<T>(), &key, |row| {
@@ -895,8 +955,8 @@ fn build_image<T>(
     })?;
     cold.try_for_each(emit)?;
     let end = file.position();
-    offsets.resize(buckets + 1, (end - start) as u64);
-    write_words(&mut file, &offsets)?;
+    offsets.advance(buckets, (end - start) as u64);
+    write_words(&mut file, &offsets.words)?;
     let length = file.position();
     let pages = file.seal()?;
     // Retained runs share immutable mappings. Clone the handles, not
@@ -1253,6 +1313,12 @@ impl ReplicaSeriesDirectory {
     }
 }
 impl PrimarySeriesAllocator {
+    /// Prefer an off-lock fold when a generation is large or shared. Regular
+    /// seals share the pending maps and must not change their visibility.
+    pub fn can_detach_for_paging(&self) -> bool {
+        self.frozen.is_empty() && self.pending.small()
+    }
+
     pub fn unpin_identity_pages(&mut self) -> Option<PageFile> {
         if let Some(flat) = Arc::get_mut(&mut self.flat) {
             if let Some(index) = flat.cold.as_mut() {
@@ -1262,11 +1328,11 @@ impl PrimarySeriesAllocator {
         None
     }
 
-    /// Payload budget of both overlays and the slot corrections. Shared keys
+    /// Payload budget of the overlays and the slot corrections. Shared keys
     /// count in each overlay until that overlay drains.
     pub fn identity_mutation_bytes(&self) -> (usize, usize) {
         (
-            self.delta_by_id.payload_bytes() + self.delta.payload_bytes(),
+            self.overlays().map(|part| part.payload_bytes()).sum(),
             slot_patch_bytes(&self.flat.by_id),
         )
     }
@@ -1277,7 +1343,7 @@ impl PrimarySeriesAllocator {
             + page_buffers(&self.flat.cold, &self.flat.by_id)
             + self.flat.by_id.buffer_bytes()
             + self.flat.identity_table.capacity() * std::mem::size_of::<FlatIdentityEntry>();
-        (bytes, self.delta_by_id.len())
+        (bytes, self.overlays().map(|part| part.by_id.len()).sum())
     }
     pub fn paged_identities(&self) -> usize {
         sealed(&self.flat.cold)
@@ -1386,13 +1452,22 @@ impl PreparedIdentityPages {
                 true
             }
             (Base::Allocator(old), Base::Allocator(new)) => {
-                let Some(live) = allocator.and_then(Arc::get_mut) else {
+                let Some(live) = allocator else {
                     return false;
                 };
                 if !Arc::ptr_eq(old, &live.flat) {
                     return false;
                 }
-                live.flat = new.clone();
+                // Keep all reservations and slot maxima from this handle,
+                // even if a writer extended it after the plan was captured.
+                let target = if live.can_detach_for_paging() {
+                    Arc::make_mut(live)
+                } else if let Some(unique) = Arc::get_mut(live) {
+                    unique
+                } else {
+                    return false;
+                };
+                target.flat = new.clone();
                 true
             }
             _ => false,
@@ -1409,6 +1484,7 @@ mod paging_tests {
     use hourwing_faultfs::{Fs, RealFs};
 
     thread_local! {
+        pub(super) static BUCKET_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static UNPIN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
@@ -1491,16 +1567,105 @@ mod paging_tests {
     }
 
     #[test]
+    fn pinned_directory_keeps_one_packed_label_set_per_id_and_preserves_visibility() {
+        let (mut directory, _) = indexes();
+        let before = directory.definitions_snapshot();
+        let mut packed_bytes = 0;
+        let rows = (1..=1024)
+            .map(|local| {
+                let mut row = label_row(local, false);
+                row.canonical_labels
+                    .insert(0, CanonicalLabel::new("__name__", "latency").unwrap());
+                for index in 0..13 {
+                    row.canonical_labels
+                        .push(CanonicalLabel::new(format!("key_{index:02}"), "東京🌱").unwrap());
+                }
+                row
+            })
+            .collect::<Vec<_>>();
+        for row in &rows {
+            packed_bytes += encode_canonical_label_bytes(&row.canonical_labels).len();
+            Arc::make_mut(&mut directory)
+                .apply_series_def(row.clone())
+                .unwrap();
+        }
+        let bytes = directory.identity_mutation_bytes().0;
+        assert_eq!(directory.identity_buffers().1, rows.len());
+        assert_eq!(
+            bytes,
+            packed_bytes + size_of::<PendingDefinition>() * rows.len()
+        );
+        assert!(
+            bytes <= packed_bytes + 64 * rows.len(),
+            "pending {bytes}, packed {packed_bytes}"
+        );
+        assert!(before.all_defs().next().is_none());
+        let row = &rows[6];
+        let watermark = ReadWatermark::new(Epoch(2), TabletSeq(7));
+        assert!(directory.matches_metric_visible(
+            row.series_id,
+            row.scope_id,
+            watermark,
+            "latency"
+        ));
+        assert!(!directory.matches_metric_visible(
+            rows[7].series_id,
+            row.scope_id,
+            watermark,
+            "latency"
+        ));
+        assert_eq!(
+            directory.visible_series_in_scope(row.scope_id, watermark),
+            rows[..7]
+        );
+        let mut names = Vec::new();
+        assert!(directory.visit_labels(row.series_id, |name, value| {
+            names.push((name, value));
+            names.len() < 3
+        }));
+        assert_eq!(names[2], ("key_00", "東京🌱"));
+        assert_eq!(names.len(), 3);
+        assert!(directory.has_exact_definition_at_or_earlier(row));
+        let mut conflict = row.clone();
+        conflict.canonical_labels[14].value.push('!');
+        assert!(!directory.has_exact_definition_at_or_earlier(&conflict));
+        assert!(Arc::make_mut(&mut directory)
+            .apply_series_def(conflict)
+            .is_err());
+        assert!(!directory.has_label_aliases());
+        let mut alias = row.clone();
+        alias.series_id = SeriesId::encode(SlotId(1), 1025).unwrap();
+        Arc::make_mut(&mut directory)
+            .apply_series_def(alias.clone())
+            .unwrap();
+        assert!(directory.has_label_aliases());
+        drop(before);
+        let prepared =
+            PreparedDirectoryFold::prepare(directory.clone(), 1, (8, 128 << 10), 4096, || {
+                RealFs::default().page_writer(&std::env::temp_dir())
+            })
+            .unwrap();
+        let reader = directory.definitions_snapshot();
+        assert!(prepared.install(&mut directory).is_some());
+        assert_eq!(directory.identity_mutation_bytes().0, 0);
+        for expected in rows.into_iter().chain([alias]) {
+            assert_eq!(reader.get(expected.series_id).as_ref(), Some(&expected));
+            assert_eq!(directory.get(expected.series_id).as_ref(), Some(&expected));
+        }
+        assert!(reader.all_defs().eq(directory.all_defs()));
+    }
+
+    #[test]
     fn overlay_payload_is_charged_on_insert_replacement_and_drain() {
         let mut entries = DeltaDefinitionsMap::default();
         let definition = label_row(1, false);
         let label = &definition.canonical_labels[0];
-        let initial = size_of::<CanonicalLabel>() + label.name.len() + label.value.len();
+        let initial = size_of::<PendingDefinition>() + label.name.len() + label.value.len() + 2;
         let key = definition.series_id;
-        entries.insert(key, Arc::new(definition));
+        entries.insert(key, PendingDefinition::pack(&definition));
         assert_eq!(entries.payload_bytes(), initial);
         let mut frozen = entries.clone();
-        entries.insert(key, Arc::new(label_row(1, true)));
+        entries.insert(key, PendingDefinition::pack(&label_row(1, true)));
         assert_eq!(entries.payload_bytes(), initial + (64 << 10) + 1);
         assert_eq!(frozen.payload_bytes(), initial);
         frozen.remove(&key);
@@ -1731,9 +1896,9 @@ mod paging_tests {
             assert!(SortedPackedDefsIter::new(
                 &alloc.flat.by_id,
                 &alloc.flat.arena,
-                &alloc.delta_by_id
+                &alloc.pending_by_id()
             )
-            .eq(expected.values().cloned()));
+            .eq(expected.values().cloned().map(|def| (def, true))));
         }
         for (slots, buckets) in [
             (&dir.store.slots, dir.fast_identities.cold.as_ref().unwrap()),
@@ -2365,6 +2530,42 @@ mod paging_tests {
                 local == 33
             );
         }
+    }
+
+    #[test]
+    fn bucket_masks_cover_repeated_keys_empty_buckets_and_the_wide_trailer() {
+        let last = u64::from(u32::MAX);
+        for end in [last, last + 1, last + 17] {
+            let mut offsets = BucketOffsets::new(4).unwrap();
+            offsets.record(1, 0, 1);
+            offsets.record(1, 48, 2);
+            offsets.record(1, 96, 1);
+            offsets.record(3, last - 16, u64::MAX);
+            offsets.advance(4, end);
+            if end == last {
+                assert_eq!(
+                    offsets.words,
+                    [
+                        0,
+                        bucket_mask(1) | bucket_mask(2),
+                        last - 16,
+                        (last - 16) | bucket_mask(u64::MAX),
+                        end
+                    ]
+                );
+            } else {
+                assert_eq!(offsets.words, [0, 0, last - 16, last - 16, end]);
+            }
+        }
+        let mut offsets = BucketOffsets::new(4).unwrap();
+        offsets.record(0, 0, u64::MAX);
+        offsets.record(0, last + 1, 0);
+        offsets.record(2, last + 49, 23);
+        offsets.advance(4, last + 97);
+        assert_eq!(
+            offsets.words,
+            [0, last + 49, last + 49, last + 97, last + 97]
+        );
     }
 
     #[test]

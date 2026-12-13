@@ -46,6 +46,7 @@ impl<'a, F: Fs> SyncedParts<'a, F> {
         scopes: BTreeMap<ScopeId, Vec<TimedSample>>,
         zstd_level: i32,
     ) -> Result<L0PartMeta> {
+        self.yield_before_sync();
         let (bytes, meta) = encode_l0_part_bytes(part_id, tablet_id, scopes, zstd_level)?;
         self.write(self.root.join(l0_part_filename(part_id)), &bytes, "L0")?;
         Ok(meta)
@@ -61,6 +62,7 @@ impl<'a, F: Fs> SyncedParts<'a, F> {
         if path != expected {
             return Err(ContractError::InvalidArgument("unexpected L1 output path"));
         }
+        self.yield_before_sync();
         let (bytes, meta) = encode_l1_rows(params, samples.into())?;
         self.write(expected, &bytes, "L1")?;
         Ok(meta)
@@ -110,11 +112,17 @@ impl<'a, F: Fs, const N: usize> From<&'a [PathBuf; N]> for PartOutputs<'a, F> {
 }
 
 impl<F: Fs> PartOutputs<'_, F> {
+    pub(super) fn yield_before_sync(&mut self) {
+        if let Self::Online(parts) = self {
+            parts.yield_before_sync();
+        }
+    }
+
     /// Returns whether the pre-rename directory barrier must cover new names.
-    pub(super) fn verify(self, fs: &F, dir: &Path) -> Result<bool> {
+    pub(super) fn verify(&self, fs: &F, dir: &Path) -> Result<bool> {
         match self {
             Self::Paths(paths) => {
-                for out in paths {
+                for out in *paths {
                     fs.open(out, Open::READ)
                         .and_then(|f| f.sync_all())
                         .map_err(|e| {

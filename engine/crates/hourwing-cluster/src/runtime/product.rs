@@ -229,6 +229,11 @@ pub(crate) struct MaintenanceStatus {
     expansion_deferrals: u64,
     #[serde(skip)]
     deferred_since: Option<Instant>,
+    bulk_deferrals: u64,
+    #[serde(skip)]
+    last_hot_flushes: Option<u64>,
+    #[serde(skip)]
+    skipped_bulk_pass: bool,
     pub(crate) checkpoint_parts: u64,
     pub(crate) checkpoint_rows: u64,
     pub(crate) compactions: u64,
@@ -246,6 +251,43 @@ pub(crate) struct MaintenanceStatus {
 }
 
 impl MaintenanceStatus {
+    /// Combine at most two visits' worth of small, compact checkpoints
+    /// during sustained shared-disk writes. A cold group, role change,
+    /// unavailable sample or skipped visit breaks the streak.
+    fn defer_bulk_checkpoint(
+        &mut self,
+        hot_flushes: Option<u64>,
+        backlog: &MaintenanceBacklog,
+        target: usize,
+    ) -> bool {
+        let prior = std::mem::replace(&mut self.last_hot_flushes, hot_flushes);
+        let Some((current, previous)) = hot_flushes.zip(prior) else {
+            return false;
+        };
+        let (rows, segments) = backlog.snapshot();
+        if self.skipped_bulk_pass
+            || current.saturating_sub(previous) < 8
+            || rows == 0
+            || segments >= 8
+            || backlog.staging_weight.load(Ordering::Relaxed)
+                >= (target / 64).min(16 * 1024 * 1024) as u64
+        {
+            return false;
+        }
+        self.bulk_deferrals += 1;
+        self.skipped_bulk_pass = true;
+        true
+    }
+
+    fn record_visit(&mut self, busy: bool) {
+        self.steps += 1;
+        self.busy_steps += u64::from(busy);
+        // Lock contention does not pay back a deferred checkpoint.
+        if !busy {
+            self.skipped_bulk_pass = false;
+        }
+    }
+
     /// Checkpoint publication excludes role changes. Allow a short, bounded delay
     /// for small WAL-backed queues while the new replica is being installed.
     fn defer_checkpoint(&mut self, moving: bool, backlog: (u64, u64), now: Instant) -> bool {
@@ -765,20 +807,32 @@ impl ClusterRuntime {
                 .update_active_series(cardinality.active_series_total());
         }
         let moving = product.rpc.moving_tablets();
-        if moving {
-            let Some(pool) = node.pool.try_read() else {
+        let mut hot_flushes = product
+            .writes
+            .hot_flushes()
+            .filter(|&count| count > 0 && !moving);
+        let backlog = &product.maintenance_backlog;
+        if moving || hot_flushes.is_some() {
+            if let Some(pool) = node.pool.try_read() {
+                let pending = pool.maintenance_backlog();
+                let compact = pool.compact_staging_rows();
+                backlog.update(pending, compact);
+                if compact != pending.0 {
+                    hot_flushes = None;
+                }
+            } else if moving {
                 return;
-            };
-            product
-                .maintenance_backlog
-                .update(pool.maintenance_backlog(), pool.compact_staging_rows());
+            } else {
+                hot_flushes = None;
+            }
         }
-        if product.maintenance.lock().defer_checkpoint(
-            moving,
-            product.maintenance_backlog.snapshot(),
-            started,
-        ) {
-            return;
+        {
+            let mut status = product.maintenance.lock();
+            if status.defer_bulk_checkpoint(hot_flushes, backlog, self.config.memory.target)
+                || status.defer_checkpoint(moving, backlog.snapshot(), started)
+            {
+                return;
+            }
         }
         let mut budget = product
             .maintenance_backlog
@@ -799,8 +853,7 @@ impl ClusterRuntime {
             }
         };
         let mut status = product.maintenance.lock();
-        status.steps += 1;
-        status.busy_steps += u64::from(step.busy);
+        status.record_visit(step.busy);
         status.checkpoint_parts += step.checkpoint_parts as u64;
         status.checkpoint_rows += step.checkpoint_rows as u64;
         status.compactions += step.compactions as u64;
@@ -1039,6 +1092,7 @@ impl ClusterRuntime {
             ("steps_total", status.steps),
             ("busy_steps_total", status.busy_steps),
             ("expansion_deferrals_total", status.expansion_deferrals),
+            ("bulk_deferrals_total", status.bulk_deferrals),
             ("checkpoint_rows_total", status.checkpoint_rows),
             ("checkpoint_parts_total", status.checkpoint_parts),
             ("compactions_total", status.compactions),
@@ -1374,7 +1428,13 @@ impl ClusterRuntime {
                 // WAL encoding, write_all_at, and sync_data run completely outside `node.pool`.
                 let flush_timer = crate::latency::REPLICA_FLUSH.timer();
                 let started = Instant::now();
-                let flush_result = flush.flush_durable();
+                let flush_result = if let Some(product) = &self.product {
+                    product
+                        .writes
+                        .replica_flush(flush.replica_sample_count(), || flush.flush_durable())
+                } else {
+                    flush.flush_durable()
+                };
                 drop(flush_timer);
                 if flush_result.is_ok() && receipts.len() > 1 {
                     if let Some(product) = &self.product {
@@ -2036,6 +2096,62 @@ fn check_product_storage_health(
 #[cfg(test)]
 mod maintenance_tests {
     use super::*;
+
+    #[test]
+    fn a_busy_step_cannot_renew_bulk_deferral() {
+        let mut status = MaintenanceStatus::default();
+        let backlog = MaintenanceBacklog::default();
+        backlog.update((64_000, 0), 64_000);
+        let target = 256 * 1024 * 1024;
+        assert!(!status.defer_bulk_checkpoint(Some(1), &backlog, target));
+        assert!(status.defer_bulk_checkpoint(Some(9), &backlog, target));
+        for count in [17, 25, 33] {
+            assert!(!status.defer_bulk_checkpoint(Some(count), &backlog, target));
+            status.record_visit(true);
+        }
+        assert_eq!(status.bulk_deferrals, 1);
+        assert_eq!(status.busy_steps, 3);
+        assert!(!status.defer_bulk_checkpoint(Some(41), &backlog, target));
+        status.record_visit(false);
+        assert!(status.defer_bulk_checkpoint(Some(49), &backlog, target));
+    }
+
+    #[test]
+    fn bulk_visits_cannot_renew_or_hide_a_backlog() {
+        let mut status = MaintenanceStatus::default();
+        let backlog = MaintenanceBacklog::default();
+        let target = 256 * 1024 * 1024;
+        backlog.update((128_000, 0), 128_000);
+        let mut check = |count, expected: bool| {
+            assert_eq!(
+                status.defer_bulk_checkpoint(count, &backlog, target),
+                expected
+            );
+            if !expected {
+                status.record_visit(false);
+            }
+        };
+        check(Some(10), false);
+        check(Some(17), false);
+        check(Some(25), true);
+        check(Some(40), false);
+        check(Some(60), true);
+        check(None, false);
+        check(Some(80), false);
+        backlog.update((128_000, 8), 128_000);
+        check(Some(90), false);
+        backlog.update((256_000, 0), 256_000);
+        check(Some(100), false);
+        backlog.update((0, 0), 0);
+        check(Some(110), false);
+        backlog.update((128_000, 0), 128_000);
+        check(Some(120), true);
+        check(Some(118), false);
+        check(Some(117), false);
+        assert_eq!(status.bulk_deferrals, 3);
+        backlog.update((850_000, 2), 850_000);
+        assert!(!status.defer_bulk_checkpoint(Some(140), &backlog, 8 * target));
+    }
 
     #[test]
     fn maintenance_accounts_for_work_only_under_pressure_and_never_spins() {

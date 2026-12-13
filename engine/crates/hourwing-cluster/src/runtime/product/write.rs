@@ -595,6 +595,15 @@ impl PrimaryWrites {
         self.traffic.replica(from, started);
     }
 
+    pub(super) fn replica_flush<T>(&self, rows: usize, flush: impl FnOnce() -> T) -> T {
+        self.foreground.replica_flush(rows, flush)
+    }
+
+    pub(super) fn hot_flushes(&self) -> Option<u64> {
+        (!self.cold_mode.load(Ordering::Relaxed))
+            .then(|| self.shared_flush_hints.load(Ordering::Relaxed))
+    }
+
     pub(super) fn yield_to_wal(&self, remaining: &mut Duration) {
         let waited = self.foreground.yield_to_wal(remaining);
         if !waited.is_zero() {
@@ -924,11 +933,13 @@ impl ClusterRuntime {
             }));
         }
 
-        let join = writes.traffic.begin(&product.rpc, &flattened);
-        let _priority = (join != colocated::Collect::Off).then(|| {
-            writes.shared_flush_hints.fetch_add(1, Ordering::Relaxed);
-            writes.foreground.enter()
+        let bulk = writes.foreground.begin_bulk(&flattened);
+        let join = bulk.as_ref().map_or(colocated::Collect::Off, |group| {
+            writes.traffic.begin(&product.rpc, group)
         });
+        if join != colocated::Collect::Off {
+            writes.shared_flush_hints.fetch_add(1, Ordering::Relaxed);
+        }
         let mut results = self.append_primary_by_sub(
             id,
             flattened,
@@ -1396,6 +1407,35 @@ mod tests {
         let pool = runtime.product_node().unwrap().1.pool.read();
         let fence = pool.tablet_fence_state(TabletId(1)).unwrap();
         (fence.durable_seq, fence.committed_seq)
+    }
+
+    #[test]
+    fn background_priority_tracks_only_large_replicated_groups_and_releases_on_drop() {
+        let foreground = colocated::Foreground::default();
+        let mut inputs = [
+            PrimaryWriteInput::measure(sub(1, 1)),
+            PrimaryWriteInput::measure(sub(2, 2)),
+        ];
+        inputs[1].sub.tablet_id = TabletId(2);
+        let mut allowance = Duration::from_millis(1);
+        assert!(foreground.begin_bulk(&[]).is_none());
+        inputs[0].sample_count = 1022;
+        assert!(foreground.begin_bulk(&inputs).is_none());
+        inputs[0].sample_count = 1024;
+        assert!(foreground.begin_bulk(&inputs[..1]).is_none());
+        inputs[0].sample_count = 1023;
+        {
+            let _writing = foreground.begin_bulk(&inputs).unwrap();
+            foreground.yield_to_wal(&mut allowance);
+            assert!(allowance.is_zero());
+        }
+        allowance = Duration::from_millis(1);
+        assert_eq!(foreground.yield_to_wal(&mut allowance), Duration::ZERO);
+        assert_eq!(allowance, Duration::from_millis(1));
+        for input in &mut inputs {
+            input.sub.secondary_node = None;
+        }
+        assert!(foreground.begin_bulk(&inputs).is_none());
     }
 
     #[test]

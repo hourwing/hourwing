@@ -746,6 +746,86 @@ fn part_references_restore_verified_metadata() {
 }
 
 #[test]
+fn leaf_merge_validates_unchanged_records_across_frames_and_buckets() {
+    let (fs, dir) = directory();
+    let row = |local, seq| {
+        let mut item = def(0, local, seq);
+        item.canonical_labels
+            .push(CanonicalLabel::new("city", "東京".repeat(900)).unwrap());
+        item
+    };
+    let original = (1..=265)
+        .filter(|local| local % 2 == 0)
+        .map(|local| row(local, 5));
+    let first = publish_manifest_v2(
+        &fs,
+        dir,
+        &snapshot(1),
+        None,
+        [(TABLET, CatalogEdit::Replace(Box::new(original)))],
+        &[],
+        1,
+    )
+    .unwrap();
+    let updates = (1..=265)
+        .filter(|local| local % 2 != 0 || [4, 88, 256].contains(local))
+        .map(|local| row(local, if local == 88 { 9 } else { 2 }));
+    let second = publish_manifest_v2(
+        &fs,
+        dir,
+        &snapshot(2),
+        Some(&first.catalog),
+        [(TABLET, CatalogEdit::Upsert(Box::new(updates)))],
+        &[],
+        1,
+    )
+    .unwrap();
+    let expected: Vec<_> = (1..=265)
+        .map(|local| {
+            row(
+                local,
+                if local % 2 != 0 || matches!(local, 4 | 256) {
+                    2
+                } else {
+                    5
+                },
+            )
+        })
+        .collect();
+    assert_eq!(definitions(&fs, dir, &second.catalog), expected);
+    assert_eq!(definitions(&fs, dir, &first.catalog).len(), 132);
+    for changed_scope in [false, true] {
+        let fs = fs.crash_image().recover();
+        let mut conflict = row(240, 1);
+        if changed_scope {
+            conflict.scope_id = ScopeId(2);
+        } else {
+            conflict.canonical_labels[1].value.push('x');
+        }
+        let result = publish_manifest_v2(
+            &fs,
+            dir,
+            &snapshot(3),
+            Some(&second.catalog),
+            [(
+                TABLET,
+                CatalogEdit::Upsert(Box::new(std::iter::once(conflict))),
+            )],
+            &[],
+            1,
+        );
+        let error = result.err().expect("conflicting definition accepted");
+        assert!(
+            matches!(error, ContractError::SeriesDefinitionConflict { .. }),
+            "{error:?}"
+        );
+        let reopened = read_manifest_generation(&fs, dir).unwrap().unwrap();
+        assert_eq!(reopened.snapshot, snapshot(2));
+        assert_eq!(definitions(&fs, dir, &reopened.catalog.unwrap()), expected);
+    }
+}
+
+#[test]
 fn packed_definition_frames_cross_the_v1_raw_limit_and_check_crc() {
     let tmp = tempfile::tempdir().expect("temp directory");
     let fs = RealFs::default();
@@ -800,6 +880,28 @@ fn packed_definition_frames_cross_the_v1_raw_limit_and_check_crc() {
     assert!(root
         .visit_tablet_defs(&fs, dir, TABLET, |_| Ok(()))
         .is_err());
+    let mut update = definitions[200].clone();
+    update.first_origin = OriginSeq::ZERO;
+    assert!(publish_manifest_v2(
+        &fs,
+        dir,
+        &snapshot(2),
+        Some(&root),
+        [(
+            TABLET,
+            CatalogEdit::Upsert(Box::new(std::iter::once(update)))
+        )],
+        &[],
+        1,
+    )
+    .is_err());
+    assert_eq!(
+        read_manifest_generation(&fs, dir)
+            .unwrap()
+            .unwrap()
+            .snapshot,
+        snapshot(1)
+    );
     file.set_len(body).expect("truncate a referenced pack");
     assert!(matches!(
         read_manifest_generation(&fs, dir),

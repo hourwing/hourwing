@@ -3,7 +3,7 @@
 //! Neither a failed build nor losing the race to publish changes durable state.
 use super::*;
 use hourwing_tablet_contract::series::{
-    IdentityPagePlan, PreparedDirectoryFold, PreparedIdentityPages,
+    IdentityPagePlan, PreparedAllocatorFold, PreparedDirectoryFold, PreparedIdentityPages,
 };
 
 mod rebuild;
@@ -55,11 +55,13 @@ pub(super) fn threshold(config: &TabletPoolConfig, tablets: usize) -> Option<Pag
 pub(super) enum Plan {
     Seal(IdentityPagePlan),
     Fold(Arc<ReplicaSeriesDirectory>, PageBudget),
+    FoldAllocator(Arc<PrimarySeriesAllocator>, PageBudget),
 }
 
 pub(super) enum Prepared {
     Seal(PreparedIdentityPages),
     Fold(PreparedDirectoryFold),
+    FoldAllocator(PreparedAllocatorFold),
 }
 
 impl Prepared {
@@ -69,6 +71,7 @@ impl Prepared {
                 .install(&mut state.directory, state.allocator.as_mut())
                 .then(|| pages.seal_bytes()),
             Self::Fold(fold) => fold.install(&mut state.directory),
+            Self::FoldAllocator(fold) => fold.install(state.allocator.as_mut()?),
         }
     }
 
@@ -115,6 +118,7 @@ impl DiskTabletState {
         &self,
         budget: PageBudget,
         early_cut: Option<(usize, usize)>,
+        pending: Option<&Self>,
     ) -> impl Iterator<Item = Plan> {
         let recovery = early_cut.is_none();
         // Bound wide tails left over from the last recovery chunk. The
@@ -136,16 +140,21 @@ impl DiskTabletState {
                 .page_plan_with_budget(budget.minimum, early_cut)
                 .map(prepare)
         };
-        directory.into_iter().chain(
-            self.allocator
-                .as_ref()
-                .filter(|allocator| {
-                    recovery
-                        || (Arc::strong_count(allocator) == 1 && Arc::weak_count(allocator) == 0)
-                })
-                .and_then(|allocator| allocator.page_plan_with_budget(budget.minimum, early_cut))
-                .map(prepare),
-        )
+        let allocator = pending
+            .unwrap_or(self)
+            .allocator
+            .as_ref()
+            .and_then(|primary| {
+                if !recovery && !primary.can_detach_for_paging() {
+                    // A continuously staged tablet may never drain its WAL queue.
+                    // Only the last staged version can survive the next publication.
+                    return Some(Plan::FoldAllocator(primary.clone(), budget));
+                }
+                primary
+                    .page_plan_with_budget(budget.minimum, early_cut)
+                    .map(prepare)
+            });
+        directory.into_iter().chain(allocator)
     }
 
     pub(super) fn page_recovered<F: Fs>(
@@ -157,7 +166,7 @@ impl DiskTabletState {
     ) {
         let Some(budget) = threshold else { return };
         let plans = self
-            .plans(budget, None)
+            .plans(budget, None, None)
             .map(|plan| (self.fence.tablet_id, plan))
             .collect();
         let (ready, errors) = prepare(fs, root, plans);
@@ -292,12 +301,15 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             )
         {
             *cursor = Some(id);
-            for plan in state.plans(budget, Some(budget.early_cut(id))) {
+            let pending = self.pending_tablets.get(&id).map(|(_, staged)| staged);
+            for plan in state.plans(budget, Some(budget.early_cut(id)), pending) {
                 planned_bytes = planned_bytes.saturating_add(match &plan {
                     Plan::Seal(plan) => plan.image_bytes(),
                     // Include scratch room for the private tail and the
-                    // overlay. A worker handles at most four folds per pass.
-                    Plan::Fold(_, budget) => budget.tail_bytes.saturating_mul(4).max(4 << 20),
+                    // overlay. Both indexes of a tablet can share the last turn.
+                    Plan::Fold(_, budget) | Plan::FoldAllocator(_, budget) => {
+                        budget.tail_bytes.saturating_mul(4).max(4 << 20)
+                    }
                 });
                 plans.push((id, plan));
             }
@@ -364,6 +376,14 @@ pub(super) fn prepare<F: Fs>(fs: &F, root: &Path, plans: Plans) -> (Ready, u64) 
                 || fs.page_writer(root),
             )
             .map(|fold| Some(Prepared::Fold(fold))),
+            Plan::FoldAllocator(source, budget) => PreparedAllocatorFold::prepare(
+                source,
+                budget.minimum,
+                budget.early_cut(id),
+                budget.filter_bytes,
+                || fs.page_writer(root),
+            )
+            .map(|fold| Some(Prepared::FoldAllocator(fold))),
         };
         match result {
             Ok(Some(pages)) => ready.push((id, pages)),
@@ -424,7 +444,6 @@ mod tests {
         };
         let online = Some(budget.early_cut(id));
         let root = tempfile::tempdir().unwrap();
-        let allocator = state.allocator.clone().unwrap();
         for round in 0..4 {
             let start = 2 * round + 2;
             for local in start..start + 2 {
@@ -435,6 +454,10 @@ mod tests {
                     OriginSeq::new(epoch, TabletSeq(local), 0),
                 )
                 .unwrap();
+                Arc::get_mut(state.allocator.as_mut().unwrap())
+                    .unwrap()
+                    .restore_existing_ref(&row)
+                    .unwrap();
                 Arc::get_mut(&mut state.directory)
                     .unwrap()
                     .apply_series_def(row)
@@ -443,22 +466,147 @@ mod tests {
             // Each reader arrives after the overlay drained and leaves
             // before the next batch. No pass can rely on a unique directory.
             let reader = state.directory.clone();
+            let writer = state.allocator.clone().unwrap();
             assert_eq!(reader.identity_buffers().1, 0);
-            let plans = state.plans(budget, online).map(|plan| (id, plan)).collect();
+            let plans = state
+                .plans(budget, online, None)
+                .map(|plan| (id, plan))
+                .collect();
             let (ready, errors) = prepare(&RealFs::default(), root.path(), plans);
             assert_eq!(errors, 0);
-            assert_eq!(ready.len(), 1);
-            assert!(ready[0].1.install(&mut state).is_some());
+            assert_eq!(ready.len(), 2);
+            for (_, item) in &ready {
+                assert!(item.install(&mut state).is_some());
+            }
             drop(ready);
+            let primary = state.allocator.as_ref().unwrap();
+            assert_eq!(primary.paged_identities(), reader.len());
+            assert!(writer.paged_identities() < reader.len());
+            assert_eq!(primary, &writer);
+            assert_eq!(Arc::strong_count(&writer), 1);
             assert_eq!(state.directory.paged_identities(), reader.len());
             assert!(reader.paged_identities() < reader.len());
             assert_eq!(state.directory, reader);
             assert_eq!(Arc::strong_count(&reader), 1);
         }
-        assert_eq!(state.plans(budget, None).count(), 1);
-        assert_eq!(state.plans(budget, online).count(), 0);
-        drop(allocator);
-        assert_eq!(state.plans(budget, online).count(), 1);
+        assert_eq!(state.plans(budget, None, None).count(), 0);
+        assert_eq!(state.plans(budget, online, None).count(), 0);
+    }
+
+    #[test]
+    fn large_allocator_folds_follow_new_writes_without_copying_or_advancing_the_live_tip() {
+        use hourwing_tablet_contract::SimClock;
+        const ROWS: u64 = 2049;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut pool = PersistentTabletPool::open(
+            RealFs::default(),
+            root.path(),
+            Arc::new(SimClock::default()),
+            TabletPoolConfig {
+                label_cache_bytes: Some(1 << 18),
+                ..TabletPoolConfig::default()
+            },
+        )
+        .unwrap();
+        let id = TabletId(11);
+        let slots = SlotRange::new(1, 1).unwrap();
+        let epoch = Epoch(1);
+        let state = pool
+            .new_registered_state(TabletRegistration::standard(
+                ScopeGroupId::SHARED,
+                id,
+                slots,
+                epoch,
+                TabletRole::Primary,
+                CoverageManifest::new_full(ScopeGroupId::SHARED, id, slots, epoch),
+            ))
+            .unwrap();
+        let original = state.allocator.clone().unwrap();
+        pool.tablets.insert(id, state);
+        let add_batch = |pool: &mut PersistentTabletPool<RealFs, SimClock>, lsn: u64| {
+            let (mut next, base) = pool.pending_or_live_tablet(id).unwrap().stage_for_wal();
+            let primary = Arc::make_mut(next.allocator.as_mut().unwrap());
+            for local in (lsn - 1) * ROWS + 1..=lsn * ROWS {
+                let def = SeriesDef::new(
+                    ScopeId(1),
+                    SeriesId::encode(SlotId(1), local).unwrap(),
+                    vec![CanonicalLabel::new("instance", format!("node-{local}")).unwrap()],
+                    OriginSeq::new(epoch, TabletSeq(lsn), 0),
+                )
+                .unwrap();
+                primary.restore_existing_ref(&def).unwrap();
+            }
+            pool.record_pending_batch(
+                lsn,
+                BTreeMap::from([(id, (next, base))]),
+                BTreeMap::new(),
+                true,
+            );
+        };
+        let prepare_pending = |pool: &PersistentTabletPool<RealFs, SimClock>| {
+            let plans = pool.plan_identity_pages(&mut None);
+            assert_eq!(plans.len(), 1);
+            let (ready, errors) = prepare(pool.fs.as_ref(), root.path(), plans);
+            assert_eq!(errors, 0);
+            assert_eq!(ready.len(), 1);
+            ready
+        };
+        let tip = |pool: &PersistentTabletPool<RealFs, SimClock>| {
+            pool.pending_or_live_tablet(id)
+                .unwrap()
+                .allocator
+                .clone()
+                .unwrap()
+        };
+        add_batch(&mut pool, 1);
+        let first = tip(&pool);
+        let stale = prepare_pending(&pool);
+        add_batch(&mut pool, 2);
+        let second = tip(&pool);
+        pool.install_identity_pages(&stale, 0);
+        assert_eq!(tip(&pool).paged_identities(), ROWS as usize);
+        assert_eq!(tip(&pool).identity_buffers().1, ROWS as usize);
+        assert_eq!(tip(&pool), second);
+        let written = pool.identity_seal_bytes().0;
+        assert!(written > 0);
+        let ready = prepare_pending(&pool);
+        add_batch(&mut pool, 3);
+        let third = tip(&pool);
+        pool.install_identity_pages(&ready, 0);
+        let after = pool.identity_seal_bytes().0;
+        assert!(after > written);
+        pool.install_identity_pages(&stale, 0);
+        pool.install_identity_pages(&ready, 0);
+        assert_eq!(pool.identity_seal_bytes().0, after);
+        assert!(Arc::ptr_eq(
+            pool.tablets[&id].allocator.as_ref().unwrap(),
+            &original
+        ));
+        assert_eq!(first.identity_buffers().1, ROWS as usize);
+        assert_eq!(second.identity_buffers().1, 2 * ROWS as usize);
+        assert_eq!(third.identity_buffers().1, 2 * ROWS as usize);
+        assert_eq!(tip(&pool).identity_buffers().1, ROWS as usize);
+        assert_eq!(tip(&pool).paged_identities(), 2 * ROWS as usize);
+        assert_eq!(tip(&pool), third);
+        drop((stale, ready));
+        for (lsn, expected) in [(1, &first), (2, &second), (3, &third)] {
+            pool.publish_wal_up_to(&WalFlushMeta {
+                flushed_lsn: lsn,
+                active_segment_seq: 1,
+                closed_segments: Vec::new(),
+                total_syncs: lsn,
+            });
+            let primary = pool.tablets[&id].allocator.as_ref().unwrap();
+            assert_eq!(primary.max_local_id(SlotId(1)).unwrap(), lsn * ROWS);
+            assert_eq!(
+                primary.paged_identities(),
+                (lsn as usize - 1) * ROWS as usize
+            );
+            assert_eq!(primary, expected);
+            let ahead = SeriesId::encode(SlotId(1), lsn * ROWS + 1).unwrap();
+            assert!(primary.get(ahead).is_none());
+        }
     }
 
     #[test]
@@ -508,17 +656,21 @@ mod tests {
                 OriginSeq::new(epoch, TabletSeq(local), 0),
             )
             .unwrap();
+            Arc::make_mut(state.allocator.as_mut().unwrap())
+                .restore_existing_ref(&def)
+                .unwrap();
             Arc::make_mut(&mut state.directory)
                 .apply_series_def(def)
                 .unwrap();
         }
         let recent = state.directory.clone();
+        let primary = state.allocator.clone().unwrap();
         pool.tablets.insert(tablet, state);
         let plans = pool.plan_identity_pages(&mut None);
-        assert_eq!(plans.len(), 1);
+        assert_eq!(plans.len(), 2);
         let (ready, errors) = prepare(pool.fs.as_ref(), dir.path(), plans);
         assert_eq!(errors, 0);
-        assert_eq!(ready.len(), 1);
+        assert_eq!(ready.len(), 2);
         let mut expected = recent.clone();
         let stage = |pool: &mut PersistentTabletPool<RealFs, SimClock>,
                      lsn: u64,
@@ -531,6 +683,9 @@ mod tests {
                 OriginSeq::new(epoch, TabletSeq(1024 + lsn), 0),
             )
             .unwrap();
+            Arc::make_mut(next.allocator.as_mut().unwrap())
+                .restore_existing_ref(&def)
+                .unwrap();
             Arc::make_mut(&mut next.directory)
                 .apply_series_def(def.clone())
                 .unwrap();
@@ -544,12 +699,38 @@ mod tests {
         };
         stage(&mut pool, 1, &mut expected);
         stage(&mut pool, 2, &mut expected);
+        let pending_primary = pool
+            .pending_or_live_tablet(tablet)
+            .unwrap()
+            .allocator
+            .clone()
+            .unwrap();
         let pinned_tip = pool
             .pending_or_live_tablet(tablet)
             .unwrap()
             .directory
             .clone();
         pool.install_identity_pages(&ready, errors);
+        let live_primary = pool.tablets[&tablet].allocator.as_ref().unwrap();
+        let queued_primary = pool
+            .pending_or_live_tablet(tablet)
+            .unwrap()
+            .allocator
+            .as_ref()
+            .unwrap();
+        assert_eq!(primary.paged_identities(), 0);
+        assert_eq!(live_primary, &primary);
+        assert_eq!(live_primary.paged_identities(), 1024);
+        assert_eq!(queued_primary, &pending_primary);
+        assert_eq!(pending_primary.paged_identities(), 0);
+        assert_eq!(queued_primary.paged_identities(), 1024);
+        assert!(Arc::ptr_eq(
+            queued_primary,
+            pool.pending_wal_queue.back().unwrap().deltas[&tablet]
+                .allocator
+                .as_ref()
+                .unwrap()
+        ));
         let live = &pool.tablets[&tablet].directory;
         assert_eq!(Arc::ptr_eq(&recent, live), fold);
         assert_eq!(live, &recent);
@@ -577,11 +758,18 @@ mod tests {
                 total_syncs: lsn,
             });
             let live = &pool.tablets[&tablet].directory;
+            let allocator = pool.tablets[&tablet].allocator.as_ref().unwrap();
+            assert_eq!(allocator.max_local_id(SlotId(1)).unwrap(), 1024 + lsn);
+            assert_eq!(
+                allocator.paged_identities(),
+                if lsn == 1 { 0 } else { 1024 }
+            );
             assert_eq!(live.len() as u64, 1024 + lsn);
             assert_eq!(live.paged_identities(), if lsn == 1 { 0 } else { 1024 });
             for suffix in 1..=3 {
                 let id = SeriesId::encode(SlotId(1), 1024 + suffix).unwrap();
                 assert_eq!(live.contains_series(id), suffix <= lsn);
+                assert_eq!(allocator.get(id), live.get(id));
             }
         }
         assert!(reader.is_none_or(|reader| reader.is_empty()));
