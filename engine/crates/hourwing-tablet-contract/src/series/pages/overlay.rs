@@ -33,7 +33,7 @@ impl PreparedAllocatorFold {
         let mut base = source.flat.as_ref().clone();
         let mut consumed = 0;
         let mut retained = AllocatorOverlay::default();
-        for part in source.overlays().take(PrimarySeriesAllocator::MAX_FROZEN) {
+        for part in source.overlays().take(PrimarySeriesAllocator::CUT_MAPS) {
             let mut changes = part.as_ref().clone();
             changes.drain_into(&mut base);
             consumed += 1;
@@ -42,6 +42,11 @@ impl PreparedAllocatorFold {
                 break;
             }
         }
+        // When the cut stops at a pending promotion, install the compact
+        // mutable index now. Sealing those reservations would make the next
+        // promotion invalidate every existing immutable run.
+        let split_reservation =
+            source.frozen.len() >= consumed && base.identity_table.iter().any(|row| !row.durable());
         let mut folded = PrimarySeriesAllocator {
             flat: Arc::new(base),
             pending: Arc::new(retained),
@@ -49,7 +54,10 @@ impl PreparedAllocatorFold {
             ..source.as_ref().clone()
         };
         let mut seal_bytes = (0, 0, 0);
-        if let Some(plan) = folded.page_plan_with_budget(minimum, Some(early_cut)) {
+        if let Some(plan) = folded
+            .page_plan_with_budget(minimum, Some(early_cut))
+            .filter(|_| !split_reservation)
+        {
             if let Some(writer) = open()? {
                 let pages = plan.with_filter_budget(filter_budget).prepare(writer)?;
                 seal_bytes = pages.seal_bytes();

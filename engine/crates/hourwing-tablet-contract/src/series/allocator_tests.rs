@@ -428,6 +428,15 @@ fn allocator_seal_preserves_pending_reservations_without_a_large_locked_clone() 
 
 #[test]
 fn a_large_promotion_batch_seals_durable_rows_without_shadowing_all_history() {
+    check_large_promotion(false)
+}
+
+#[test]
+fn the_cut_limit_does_not_split_a_reservation_from_its_durable_promotion() {
+    check_large_promotion(true)
+}
+
+fn check_large_promotion(saturated: bool) {
     let slots = SlotRange::new(1, 1).unwrap();
     let mut primary = Arc::new(
         PrimarySeriesAllocator::from_max_local_ids(TabletId(1), slots, &BTreeMap::new()).unwrap(),
@@ -447,6 +456,24 @@ fn a_large_promotion_batch_seals_durable_rows_without_shadowing_all_history() {
     assert!(initial.install(&mut primary).is_some());
     drop(initial);
     let old = primary.clone();
+    let mut readers = Vec::new();
+    let padding = if saturated {
+        PrimarySeriesAllocator::CUT_MAPS as u64 - 1
+    } else {
+        0
+    };
+    for id in 0..padding {
+        readers.push(primary.clone());
+        let def = SeriesDef {
+            series_id: SeriesId::encode(SlotId(1), 2 + id).unwrap(),
+            canonical_labels: labels(&format!("{id}{}", "x".repeat(66 << 10))),
+            ..historic.clone()
+        };
+        Arc::make_mut(&mut primary)
+            .restore_existing_ref(&def)
+            .unwrap();
+    }
+    readers.push(primary.clone());
     let reservations = (2..=2050)
         .map(|local| {
             let (reserved, new) = Arc::make_mut(&mut primary)
@@ -491,11 +518,18 @@ fn a_large_promotion_batch_seals_durable_rows_without_shadowing_all_history() {
     check(&committed, true);
     check(&primary, true);
     assert_eq!(old.get(historic.series_id), Some(historic));
-    assert_eq!(primary.paged_identities(), 2050);
-    assert_eq!(primary.identity_buffers().1, 0);
     drop((cut, committed));
     Arc::make_mut(&mut primary).flush_fast_index_if_unique();
     assert!(!primary.flat.cold.as_ref().unwrap().shadowed);
+    if saturated {
+        let retry =
+            PreparedAllocatorFold::prepare(primary.clone(), 1, (1, 0), 4096, || Ok(Some(writer())))
+                .unwrap();
+        assert!(retry.install(&mut primary).is_some());
+    }
+    assert_eq!(primary.paged_identities() as u64, 2050 + padding);
+    assert_eq!(primary.identity_buffers().1, 0);
+    check(&primary, true);
 }
 
 #[test]
@@ -513,7 +547,8 @@ fn repeated_overlapping_wal_writes_bound_the_private_suffix_until_a_delayed_seal
         first_origin: OriginSeq::new(Epoch(1), TabletSeq(local), 0),
     };
     const WIDTH: u64 = 2049;
-    for round in 0..12 {
+    const BATCHES: u64 = 35;
+    for round in 0..BATCHES {
         snapshots.push(primary.clone());
         for id in round * WIDTH + 1..=(round + 1) * WIDTH {
             Arc::make_mut(&mut primary)
@@ -529,6 +564,12 @@ fn repeated_overlapping_wal_writes_bound_the_private_suffix_until_a_delayed_seal
             );
         }
         assert_eq!(primary.pending.by_id.len() as u64, WIDTH);
+        let full = PrimarySeriesAllocator::CUT_MAPS;
+        let overflow = (round as usize).saturating_sub(full);
+        assert_eq!(
+            primary.frozen.len(),
+            full.min(round as usize) + overflow.count_ones() as usize
+        );
     }
     assert!(plan.unwrap().install(&mut primary).is_some());
     assert_eq!(primary.paged_identities() as u64, WIDTH);
@@ -543,7 +584,7 @@ fn repeated_overlapping_wal_writes_bound_the_private_suffix_until_a_delayed_seal
     drop(snapshots);
     Arc::make_mut(&mut primary).flush_fast_index_if_unique();
     assert_eq!(primary.identity_buffers().1, 0);
-    for id in 1..=12 * WIDTH {
+    for id in 1..=BATCHES * WIDTH {
         let def = def(id);
         assert_eq!(primary.get(def.series_id).as_ref(), Some(&def));
         let packed = encode_canonical_label_bytes(&def.canonical_labels);
@@ -573,7 +614,7 @@ fn saturated_cuts_make_progress_and_reject_other_branches_with_the_same_first_ma
         first_origin: OriginSeq::new(Epoch(2), TabletSeq(local), 0),
     };
     let mut readers = Vec::new();
-    let cap = PrimarySeriesAllocator::MAX_FROZEN as u64;
+    let cap = PrimarySeriesAllocator::CUT_MAPS as u64;
     for id in 1..=cap + 1 {
         readers.push(primary.clone());
         Arc::make_mut(&mut primary)
@@ -602,7 +643,7 @@ fn saturated_cuts_make_progress_and_reject_other_branches_with_the_same_first_ma
     }
     assert!(cut.install(&mut fork).is_none());
     assert!(cut.install(&mut readers[2]).is_none());
-    assert_eq!(primary.frozen.len() as u64, cap);
+    assert_eq!(primary.frozen.len() as u64, cap + 1);
     assert!(cut.install(&mut primary).is_some());
     assert_eq!(primary.paged_identities() as u64, cap);
     assert_eq!(primary.identity_buffers().1, 3);
@@ -612,6 +653,70 @@ fn saturated_cuts_make_progress_and_reject_other_branches_with_the_same_first_ma
     }
     assert_eq!(fork.get(def(cap + 4).series_id), Some(def(cap + 4)));
     assert!(fork.get(def(cap + 1).series_id).is_none());
+}
+
+#[test]
+fn overflow_keeps_collisions_and_each_alias_across_reservations_and_promotions() {
+    let slots = SlotRange::new(1, 1).unwrap();
+    let mut primary = Arc::new(
+        PrimarySeriesAllocator::from_max_local_ids(TabletId(1), slots, &BTreeMap::new()).unwrap(),
+    );
+    let mut readers = Vec::new();
+    let key = 47;
+    let origin = |id| OriginSeq::new(Epoch(2), TabletSeq(id), 0);
+    let mut write = |primary: &mut Arc<PrimarySeriesAllocator>, id, name: &str, durable| {
+        readers.push(primary.clone());
+        let def = SeriesDef {
+            series_id: SeriesId::encode(SlotId(1), id).unwrap(),
+            scope_id: ScopeId(3),
+            canonical_labels: labels(name),
+            first_origin: if durable { origin(id) } else { OriginSeq::ZERO },
+        };
+        let packed = encode_canonical_label_bytes(&def.canonical_labels);
+        Arc::make_mut(primary).upsert_identity_and_def(key, &packed, &def, durable);
+        def
+    };
+    let prefix = "x".repeat(66 << 10);
+    for id in 1..=PrimarySeriesAllocator::CUT_MAPS as u64 {
+        write(&mut primary, id, &format!("{prefix}{id}"), true);
+    }
+    write(&mut primary, 101, "web", false);
+    let first = write(&mut primary, 101, "web", true);
+    let other = write(&mut primary, 102, "db", true);
+    let highest = write(&mut primary, 104, "web", true);
+    let lower = write(&mut primary, 103, "web", true);
+    let check = |primary: &PrimarySeriesAllocator| {
+        for def in [&first, &other, &lower, &highest] {
+            assert_eq!(primary.get(def.series_id).as_ref(), Some(def));
+        }
+        for def in [&highest, &other] {
+            let bytes = encode_canonical_label_bytes(&def.canonical_labels);
+            let hit = primary
+                .lookup_packed_entry(key, def.scope_id, &bytes)
+                .unwrap();
+            assert_eq!(hit.series_id, def.series_id);
+            assert_eq!(hit.first_origin, def.first_origin);
+            assert!(hit.durable);
+        }
+    };
+    check(&primary);
+    for _ in 0..2 {
+        let cut =
+            PreparedAllocatorFold::prepare(primary.clone(), 1, (1, 0), 4096, || Ok(Some(writer())))
+                .unwrap();
+        assert!(cut.install(&mut primary).is_some());
+        check(&primary);
+    }
+    assert_eq!(primary.identity_buffers().1, 0);
+    let previous = &readers[PrimarySeriesAllocator::CUT_MAPS + 1];
+    let bytes = encode_canonical_label_bytes(&first.canonical_labels);
+    assert!(
+        !previous
+            .lookup_packed_entry(key, first.scope_id, &bytes)
+            .unwrap()
+            .durable
+    );
+    assert!(previous.get(other.series_id).is_none());
 }
 
 #[test]
@@ -733,10 +838,22 @@ fn folding_a_pinned_allocator_does_not_turn_a_reservation_into_a_durable_definit
     assert_eq!(read(&primary).first_origin, origin);
     assert_eq!(before.max_local_id(SlotId(1)).unwrap(), 0);
     drop(fold);
+    let mut actual = reservation.clone();
+    actual.first_origin = OriginSeq::new(Epoch(2), TabletSeq(18), 0);
     Arc::make_mut(&mut primary)
-        .publish_reserved_definition(&reservation)
+        .publish_reserved_definition(&actual)
         .unwrap();
     assert!(read(&primary).durable);
+    assert_eq!(read(&primary).first_origin, actual.first_origin);
+    assert_eq!(primary.get(actual.series_id), Some(actual.clone()));
+    let mut later = actual.clone();
+    later.first_origin = OriginSeq::new(Epoch(2), TabletSeq(19), 0);
+    Arc::make_mut(&mut primary)
+        .publish_reserved_definition(&later)
+        .unwrap();
+    assert_eq!(read(&primary).first_origin, actual.first_origin);
+    assert_eq!(primary.get(actual.series_id), Some(actual));
+    assert_eq!(read(&reserved).first_origin, origin);
     assert!(!read(&reserved).durable);
 }
 

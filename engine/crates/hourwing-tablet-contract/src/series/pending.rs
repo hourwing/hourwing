@@ -9,9 +9,35 @@ use std::borrow::Cow;
 pub(super) struct AllocatorOverlay {
     pub(super) identities: DeltaIdentityMap,
     pub(super) by_id: DeltaDefinitionsMap,
+    // Only the overflow after the next installable cut combines maps.
+    order: u8,
 }
 
 impl AllocatorOverlay {
+    // Every edit already resolved aliases and origins against its base.
+    // Replace matching identities with those resolved entries. Keep distinct
+    // colliding labels and every older ID, even one no longer used for writes.
+    fn append(&mut self, newer: Self) {
+        debug_assert_eq!(self.order, newer.order);
+        self.order += 1;
+        for (id, definition) in newer.by_id {
+            self.by_id.insert(id, definition);
+        }
+        for (fingerprint, mut entries) in newer.identities {
+            if let Some(previous) = self.identities.get(&fingerprint) {
+                for prior in previous {
+                    if !entries
+                        .iter()
+                        .any(|e| e.scope_id == prior.scope_id && e.packed == prior.packed)
+                    {
+                        entries.push(prior.clone());
+                    }
+                }
+            }
+            self.identities.insert(fingerprint, entries);
+        }
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.identities.is_empty() && self.by_id.is_empty()
     }
@@ -91,10 +117,28 @@ impl AllocatorOverlay {
 }
 
 impl PrimarySeriesAllocator {
-    // Never grow a lookup chain with the lifetime of a pinned reader. At
-    // saturation the next off-lock build always consumes a stable prefix,
-    // leaving the current map writable even if more WAL batches arrive.
-    pub(super) const MAX_FROZEN: usize = 16;
+    // The next build owns a stable prefix. Even a build delayed for many WAL
+    // batches can install without comparing or copying the subsequent keys.
+    pub(super) const CUT_MAPS: usize = 16;
+    const MAX_FROZEN: usize = Self::CUT_MAPS + u64::BITS as usize;
+
+    fn freeze_pending(&mut self) {
+        let mut incoming = std::mem::take(&mut self.pending);
+        // A delayed builder must never cause a growing map to be copied on
+        // EVERY new batch. Outside the stable prefix use binary carries. Each
+        // overflow order occurs at most once per 2^order incoming maps.
+        while self.frozen.len() > Self::CUT_MAPS
+            && self
+                .frozen
+                .last()
+                .is_some_and(|last| last.order == incoming.order)
+        {
+            let mut older = self.frozen.pop().expect("matching order");
+            Arc::make_mut(&mut older).append(Arc::unwrap_or_clone(incoming));
+            incoming = older;
+        }
+        self.frozen.push(incoming);
+    }
 
     pub(super) fn overlays(&self) -> impl DoubleEndedIterator<Item = &Arc<AllocatorOverlay>> {
         self.frozen.iter().chain(std::iter::once(&self.pending))
@@ -109,7 +153,7 @@ impl PrimarySeriesAllocator {
             && !self.pending.is_empty()
             && (!self.frozen.is_empty() || !self.pending.small())
         {
-            self.frozen.push(std::mem::take(&mut self.pending));
+            self.freeze_pending();
         }
         Arc::make_mut(&mut self.pending)
     }

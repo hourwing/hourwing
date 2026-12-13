@@ -2316,10 +2316,20 @@ impl PrimarySeriesAllocator {
         let can_share = self
             .first_origin_of(def.series_id)
             .is_some_and(|prior| prior == OriginSeq::ZERO || prior == def.first_origin);
-        if should_restore || can_share {
+        // A nonzero reservation can precede the actual WAL sequence. Check
+        // the durable bit before replacing an earlier origin in that case.
+        if should_restore || can_share || self.is_unpublished_reservation(def) {
             self.bind_restored_definition(def);
         }
         Ok(())
+    }
+
+    fn is_unpublished_reservation(&self, def: &SeriesDef) -> bool {
+        with_packed_canonical_labels(&def.canonical_labels, |packed| {
+            let key = fingerprint_packed_labels(def.scope_id, packed);
+            self.lookup_packed_entry(key, def.scope_id, packed)
+                .is_some_and(|hit| hit.series_id == def.series_id && !hit.durable)
+        })
     }
 
     fn bind_restored_definition(&mut self, def: &SeriesDef) {
