@@ -1555,7 +1555,8 @@ mod tests {
             value: SampleValue::Float(1.0),
             origin: OriginSeq::new(EPOCH, TabletSeq(2), 0),
         };
-        let fits = |rows, watermark| fits_single_l1(rows, watermark, &classifier, Some(1000));
+        let fits =
+            |rows: &ScopeRows, watermark| fits_single_l1(rows, watermark, &classifier, Some(1000));
         let mut by_scope =
             ScopeRows::from([(ScopeId(1), vec![sample.clone(); SMALL_MERGE_ROWS as usize])]);
         assert!(!fits(&by_scope, last));
