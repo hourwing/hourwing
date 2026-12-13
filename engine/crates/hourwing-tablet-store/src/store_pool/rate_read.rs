@@ -9,6 +9,7 @@ use crate::codec::{
 };
 use crate::part_pages::{keep_listed, PageBuffers, PartPages, PartPagesCache};
 use hourwing_faultfs::read_exact_at;
+use hourwing_tablet_contract::parts::SeriesTimeIndex;
 use hourwing_tablet_contract::{LabelTerm, SampleValue, ValueSelector};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
@@ -164,6 +165,8 @@ fn missing_part() -> ContractError {
 struct PartScan<F: File> {
     part: Part<F>,
     page: usize,
+    #[cfg(test)]
+    decoded_pages: usize,
     previous: Option<(SeriesId, i64)>,
     rows: VecDeque<Row>,
 }
@@ -173,6 +176,8 @@ impl<F: File> PartScan<F> {
         Self {
             part,
             page: 0,
+            #[cfg(test)]
+            decoded_pages: 0,
             previous: None,
             rows: VecDeque::new(),
         }
@@ -210,6 +215,10 @@ impl<F: File> PartScan<F> {
             } = scratch;
             self.part
                 .read(page, filter.candidates.as_deref(), buffers, rows)?;
+            #[cfg(test)]
+            {
+                self.decoded_pages += 1;
+            }
             for sample in rows.iter() {
                 let Some(row) = filter.row(sample, &mut match_cache)? else {
                     continue;
@@ -243,11 +252,50 @@ struct RateFilter {
     range: TimeRange,
     metric: String,
     use_start_timestamps: bool,
-    /// Ascending label-index candidates for the metric name, a superset of its series.
+    /// Sorted candidates. A disk-only list is installed only after staging is filtered.
     candidates: Option<Vec<SeriesId>>,
 }
 
 impl RateFilter {
+    /// On a cold miss, probe just the distinct IDs in the pinned time indexes.
+    /// A broad metric, a large window or a tight budget keeps the ordinary page
+    /// scan. A partial list must never filter data or enter the posting cache.
+    fn disk_candidates(
+        &self,
+        indexes: &[&SeriesTimeIndex],
+        left: usize,
+        time_expired: &impl Fn() -> bool,
+    ) -> ReadResult<Option<Vec<SeriesId>>> {
+        const MAX_BOUNDS: usize = 128 * 1024;
+        const MAX_MATCHES: usize = 4096;
+        let bounds = indexes.iter().map(|index| index.len()).sum::<usize>();
+        let capacity = bounds.min(MAX_MATCHES);
+        // Allow for the merge heap, per-index iterators and pinned block handles.
+        let scratch = (indexes.len() + 1) * 512 + capacity * size_of::<SeriesId>();
+        if bounds > MAX_BOUNDS || left < scratch {
+            return Ok(None);
+        }
+        let mut matches = Vec::with_capacity(capacity);
+        for (number, id) in selected_read::window_ids(indexes, &self.range).enumerate() {
+            if number % 256 == 0 && time_expired() {
+                return Err(RateReadError::Timeout);
+            }
+            if self
+                .directory
+                .matches_metric_visible(id, self.scope, self.watermark, &self.metric)
+            {
+                if matches.len() == capacity {
+                    return Ok(None);
+                }
+                matches.push(id);
+            }
+            if number == 31 && matches.len() >= 16 {
+                return Ok(None);
+            }
+        }
+        Ok(Some(matches))
+    }
+
     fn page_may_match(&self, page: &PageIndexEntry) -> bool {
         self.candidates.as_ref().is_none_or(|ids| {
             let at = ids.partition_point(|id| *id < page.first_sid);
@@ -374,6 +422,8 @@ impl<F: Fs> RateReadView<F> {
             (self.l0.len() + self.l1.len()) * MAX_SAMPLES_PER_PAGE * size_of::<Row>(),
         )?;
         let mut parts = Vec::new();
+        let mut indexes = Vec::with_capacity(self.l1.len() + self.l0.len());
+        let mut disk_samples = 0u64;
         // Preserve the L1, then L0, then staging tie order of the normal read.
         for (part_id, file) in self.l1 {
             if time_expired() {
@@ -383,6 +433,8 @@ impl<F: Fs> RateReadView<F> {
             reserve_frame(&file, at, len, &mut left)?;
             let meta = self.l1_parts.get(&part_id).ok_or_else(missing_part)?;
             let (pages, file) = self.part_pages.l1(meta, file)?;
+            indexes.push(&meta.series_time_bounds);
+            disk_samples = disk_samples.saturating_add(meta.sample_count);
             parts.push(PartScan::new(Part { file, pages }));
         }
         for (part_id, file, at, len) in self.l0 {
@@ -400,25 +452,26 @@ impl<F: Fs> RateReadView<F> {
             let meta = self.l0_parts.get(&part_id).ok_or_else(missing_part)?;
             // A miss checks the section summary, including this index span, against the catalog.
             let (pages, file) = self.part_pages.l0(meta, self.scope, file)?;
+            let section = meta
+                .section_for_scope(self.scope)
+                .ok_or_else(missing_part)?;
+            indexes.push(&section.series_time_bounds);
+            disk_samples = disk_samples.saturating_add(section.sample_count);
             parts.push(PartScan::new(Part { file, pages }));
         }
-        // Without a posting, rate decodes only pages overlapping the range.
-        let counts = parts
-            .iter()
-            .flat_map(|part| part.part.pages())
-            .filter(|page| page.overlaps_time(self.range))
-            .map(|page| page.sample_count as usize);
-        let candidates = selected_read::window_candidates(
-            &self.directory,
+        // A busy five-minute range can contain millions of samples from
+        // a few IDs. Use eager and cached postings, but never walk a paged
+        // directory to build one on a miss. RateFilter checks every ID it
+        // encounters in the time window against this exact read version.
+        let candidates = self.directory.label_candidates_with_scan_check(
             self.scope,
             &[vec![LabelTerm::Require {
                 name: b"__name__",
                 values: ValueSelector::Exact(metric.as_bytes()),
             }]],
-            self.staging.len(),
-            counts,
+            || self.directory.paged_identities() == 0,
         );
-        let filter = RateFilter {
+        let mut filter = RateFilter {
             directory: self.directory,
             scope: self.scope,
             watermark: self.watermark,
@@ -439,6 +492,9 @@ impl<F: Fs> RateReadView<F> {
                     staging.push(row);
                 }
             }
+        }
+        if filter.candidates.is_none() && disk_samples >= MAX_SAMPLES_PER_PAGE as u64 {
+            filter.candidates = filter.disk_candidates(&indexes, left, time_expired)?;
         }
         // Stable ordering preserves the last staged sample on an exact origin tie.
         staging.sort_by_key(|row| row.key());
@@ -574,6 +630,238 @@ mod tests {
     #[test]
     fn merges_visible_float_pages_and_staging_in_origin_order() {
         check_rate_merge(false);
+    }
+
+    #[test]
+    fn repeated_hot_points_do_not_trigger_a_full_cold_metric_index_build() {
+        let scope = ScopeId(1);
+        let cache = Arc::new(LabelCache::new(4096));
+        let mut base = ReplicaSeriesDirectory::with_label_cache(
+            TabletId(1),
+            SlotRange::new(0, 127).unwrap(),
+            Some(cache.clone()),
+        );
+        let id = |local| SeriesId::encode(SlotId(0), local).unwrap();
+        let origin = OriginSeq::new(Epoch(1), TabletSeq(1), 0);
+        let metric = "requests_total";
+        let definition = |local| {
+            SeriesDef::new(
+                scope,
+                id(local),
+                vec![
+                    CanonicalLabel::new("__name__", if local == 1 { metric } else { "noise" })
+                        .unwrap(),
+                    CanonicalLabel::new("id", local.to_string()).unwrap(),
+                ],
+                origin,
+            )
+            .unwrap()
+        };
+        for local in 1..=4 {
+            base.apply_series_def(definition(local)).unwrap();
+        }
+        let mut directory = selected_read::test_snapshot(base, Some(&cache));
+        let scan = |snapshot: &Arc<ReplicaSeriesDirectory>, warm: bool| {
+            let view = RateReadView::<CrashFs> {
+                directory: snapshot.clone(),
+                staging: StagingRows::from_iter((1..=60).flat_map(|tick| {
+                    [1, 2].map(|local| {
+                        (
+                            scope,
+                            TimedSample {
+                                series_id: id(local),
+                                timestamp_ms: tick * 5000,
+                                start_timestamp_ms: 0,
+                                origin,
+                                value: SampleValue::Float(tick as f64),
+                            },
+                        )
+                    })
+                })),
+                scope,
+                watermark: ReadWatermark::new(Epoch(1), TabletSeq(1)),
+                range: TimeRange::inclusive(0, 300_000).unwrap(),
+                l0_parts: Arc::default(),
+                l1_parts: Arc::default(),
+                l0: vec![],
+                l1: vec![],
+                part_pages: Arc::new(PartPagesCache::new(1 << 20)),
+            };
+            let mut read = view.prepare(metric.to_owned(), true, &|| false).unwrap();
+            assert_eq!(read.filter.candidates.is_some(), warm);
+            let mut points = Vec::new();
+            assert_eq!(
+                read.next_series(&mut points, &|| false).unwrap(),
+                Some(id(1))
+            );
+            assert!(points
+                .into_iter()
+                .eq((1..=60).map(|tick| (tick * 5000, tick as f64))));
+            assert_eq!(read.next_series(&mut Vec::new(), &|| false).unwrap(), None);
+        };
+        scan(&directory, false);
+        assert_eq!(cache.stats().hot_bytes, 0);
+
+        // An exact-label query has warmed this version of the posting.
+        let clause = vec![LabelTerm::Require {
+            name: b"__name__",
+            values: ValueSelector::Exact(metric.as_bytes()),
+        }];
+        assert_eq!(
+            directory.label_candidates(scope, &[clause]),
+            Some(vec![id(1)])
+        );
+        let pinned = directory.clone();
+        scan(&pinned, true);
+        assert_eq!(cache.stats().hits, 1);
+        let hot_bytes = cache.stats().hot_bytes;
+        assert!(hot_bytes > 0);
+
+        // Continuous arrivals invalidate the posting for the new version.
+        // Old readers keep their own hit without another scan of the directory.
+        for local in 5..=12 {
+            directory
+                .apply_shared_definition(&definition(local))
+                .unwrap();
+            scan(&directory, false);
+            assert_eq!(cache.stats().hot_bytes, hot_bytes);
+        }
+        scan(&pinned, true);
+    }
+
+    #[test]
+    fn rate_window_prunes_unrelated_parts_without_hiding_staged_or_l0_rows() {
+        let fs = CrashFs::new();
+        let root = Path::new("/rate-prune");
+        fs.mkdir(root).unwrap();
+        let scope = ScopeId(1);
+        let tablet = TabletId(1);
+        let cache = Arc::new(LabelCache::new(4096));
+        let mut directory = ReplicaSeriesDirectory::with_label_cache(
+            tablet,
+            SlotRange::new(0, 127).unwrap(),
+            Some(cache.clone()),
+        );
+        let active = |local| SeriesId::encode(SlotId(0), local).unwrap();
+        let origin = OriginSeq::new(Epoch(1), TabletSeq(1), 0);
+        for local in 1..=4 {
+            directory
+                .apply_series_def(
+                    SeriesDef::new(
+                        scope,
+                        active(local),
+                        vec![
+                            CanonicalLabel::new("__name__", "requests_total").unwrap(),
+                            CanonicalLabel::new("pod", local.to_string()).unwrap(),
+                        ],
+                        origin,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        // test_snapshot adds 60 IDs on slot 1 under another metric.
+        let directory = selected_read::test_snapshot(directory, Some(&cache));
+        let row = |series_id, tick: i64| TimedSample {
+            series_id,
+            timestamp_ms: tick * 5000,
+            start_timestamp_ms: 0,
+            value: SampleValue::Float(tick as f64),
+            origin,
+        };
+        let first = root.join("cold.l1");
+        let history = write_l1_part_file(
+            &fs,
+            &first,
+            L1PartBuildParams {
+                part_id: 1,
+                level: 1,
+                tablet_id: tablet,
+                scope_id: scope,
+                hash_shard: (0, 0),
+                zstd_level: 1,
+            },
+            (1..=60)
+                .flat_map(|number| {
+                    let id = SeriesId::encode(SlotId(1), number).unwrap();
+                    (1..=60).map(move |tick| row(id, tick))
+                })
+                .collect(),
+        )
+        .unwrap();
+        let recent = root.join("recent.l0");
+        let hot = write_l0_part_file(
+            &fs,
+            &recent,
+            2,
+            tablet,
+            BTreeMap::from([(scope, vec![row(active(1), 1), row(active(1), 2)])]),
+            1,
+        )
+        .unwrap();
+        let section = &hot.sections[0];
+        let make_view = || RateReadView::<CrashFs> {
+            directory: directory.clone(),
+            staging: StagingRows::from_iter([
+                (scope, row(active(2), 1)),
+                (scope, row(active(2), 2)),
+            ]),
+            scope,
+            watermark: ReadWatermark::new(Epoch(1), TabletSeq(1)),
+            range: TimeRange::inclusive(0, 300_000).unwrap(),
+            l0: vec![(
+                2,
+                fs.open(&recent, Open::READ).unwrap(),
+                section.index_offset,
+                section.index_len,
+            )],
+            l1: vec![(1, fs.open(&first, Open::READ).unwrap())],
+            l0_parts: Arc::new(BTreeMap::from([(2, hot.clone())])),
+            l1_parts: Arc::new(BTreeMap::from([(1, history.clone())])),
+            part_pages: Arc::new(PartPagesCache::new(1 << 20)),
+        };
+        let mut read = make_view()
+            .prepare("requests_total".into(), true, &|| false)
+            .unwrap();
+        let mut points = Vec::new();
+        for local in 1..=2 {
+            assert_eq!(
+                read.next_series(&mut points, &|| false).unwrap(),
+                Some(active(local))
+            );
+            assert_eq!(points, [(5000, 1.0), (10_000, 2.0)]);
+        }
+        assert_eq!(read.next_series(&mut points, &|| false).unwrap(), None);
+        assert!(read.parts[0].part.pages().len() >= 2);
+        assert_eq!(read.parts[0].decoded_pages, 0);
+        assert_eq!(read.parts[1].decoded_pages, 1);
+        let indexes = [&section.series_time_bounds, &history.series_time_bounds];
+        assert_eq!(
+            read.filter.candidates.as_deref(),
+            Some([active(1)].as_slice())
+        );
+        assert!(read
+            .filter
+            .disk_candidates(&indexes, 0, &|| false)
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            read.filter
+                .disk_candidates(&indexes, MAX_SCAN_BYTES, &|| true),
+            Err(RateReadError::Timeout)
+        ));
+        assert_eq!(cache.stats().hot_bytes, 0);
+        let mut read = make_view()
+            .prepare("historical".into(), true, &|| false)
+            .unwrap();
+        assert!(read.filter.candidates.is_none());
+        for number in 1..=60 {
+            let id = SeriesId::encode(SlotId(1), number).unwrap();
+            assert_eq!(read.next_series(&mut points, &|| false).unwrap(), Some(id));
+            assert_eq!(points.len(), 60);
+        }
+        assert_eq!(read.next_series(&mut points, &|| false).unwrap(), None);
+        assert_eq!(cache.stats().hot_bytes, 0);
     }
 
     #[test]

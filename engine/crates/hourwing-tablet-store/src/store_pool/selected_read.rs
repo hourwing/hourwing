@@ -139,6 +139,19 @@ fn candidate_ids<'a>(
         .filter_map(|bound| overlaps(windows, bound.time_range).then_some(bound.series_id))
 }
 
+pub(super) fn window_ids<'a>(
+    indexes: &[&'a SeriesTimeIndex],
+    range: &'a TimeRange,
+) -> impl Iterator<Item = SeriesId> + 'a {
+    let sources = indexes
+        .iter()
+        .map(|index| {
+            Box::new(candidate_ids(index, std::slice::from_ref(range))) as CandidateIds<'a>
+        })
+        .collect();
+    merged_candidate_ids(sources, None)
+}
+
 fn visible_def(
     directory: &ReplicaSeriesDirectory,
     scope: ScopeId,
