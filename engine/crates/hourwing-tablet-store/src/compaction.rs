@@ -2108,6 +2108,18 @@ mod tests {
     }
 
     #[test]
+    fn merging_two_ordered_parts_keeps_every_field_of_the_last_exact_tie() {
+        let left: Vec<_> = (1..=256).map(|id| window_row(id, 100, 7, 2)).collect();
+        let mut right = left.clone();
+        for row in &mut right {
+            row.start_timestamp_ms = 42;
+            row.value = hourwing_tablet_contract::SampleValue::Float(29.0);
+        }
+        let input = left.into_iter().chain(right.iter().cloned()).collect();
+        assert_eq!(compact_versions(input), right);
+    }
+
+    #[test]
     fn compaction_preserves_the_last_exact_tie_while_versions_remain_clampable() {
         use hourwing_tablet_contract::SampleValue;
         let mut rows = Vec::new();
