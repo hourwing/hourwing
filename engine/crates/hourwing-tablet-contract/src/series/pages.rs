@@ -3,7 +3,7 @@
 //! directory/allocator Arcs. A new write always goes to a mutable suffix or
 //! overlay. Repacking does not change series IDs, origins or slot high waters.
 mod overlay;
-pub use overlay::PreparedDirectoryFold;
+pub use overlay::{PreparedAllocatorFold, PreparedDirectoryFold};
 mod runs;
 use super::*;
 use hourwing_faultfs::{PageFile, PageWriter};

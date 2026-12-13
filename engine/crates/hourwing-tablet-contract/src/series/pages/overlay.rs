@@ -9,6 +9,55 @@ pub struct PreparedDirectoryFold {
     seal_bytes: (u64, u64, u64),
 }
 
+/// A pending allocator includes reservations that may be newer than the
+/// live directory. Copy and drain it outside the pool lock. Installation
+/// only replaces the exact handle captured for this WAL prefix.
+pub struct PreparedAllocatorFold {
+    source: Arc<PrimarySeriesAllocator>,
+    folded: Arc<PrimarySeriesAllocator>,
+    seal_bytes: (u64, u64, u64),
+}
+
+impl PreparedAllocatorFold {
+    pub fn prepare(
+        source: Arc<PrimarySeriesAllocator>,
+        minimum: usize,
+        early_cut: (usize, usize),
+        filter_budget: usize,
+        open: impl FnOnce() -> io::Result<Option<PageWriter>>,
+    ) -> io::Result<Self> {
+        let mut folded = source.as_ref().clone();
+        // The cold runs share their immutable backing. The private mutable
+        // suffix is the only place a reservation may become a flat row.
+        Arc::make_mut(&mut folded.flat);
+        folded.flush_fast_index_if_unique();
+        let mut seal_bytes = (0, 0, 0);
+        if let Some(plan) = folded.page_plan_with_budget(minimum, Some(early_cut)) {
+            if let Some(writer) = open()? {
+                let pages = plan.with_filter_budget(filter_budget).prepare(writer)?;
+                seal_bytes = pages.seal_bytes();
+                let Base::Allocator(base) = pages.paged else {
+                    return Err(io::Error::other("expected allocator pages"));
+                };
+                folded.flat = base;
+            }
+        }
+        Ok(Self {
+            source,
+            folded: Arc::new(folded),
+            seal_bytes,
+        })
+    }
+
+    pub fn install(&self, current: &mut Arc<PrimarySeriesAllocator>) -> Option<(u64, u64, u64)> {
+        if !Arc::ptr_eq(current, &self.source) {
+            return None;
+        }
+        *current = self.folded.clone();
+        Some(self.seal_bytes)
+    }
+}
+
 impl ReplicaSeriesDirectory {
     // Cloning a directory copies the maps but shares the label payloads.
     pub(super) fn overlay_maps_full(&self) -> bool {

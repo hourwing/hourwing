@@ -424,6 +424,49 @@ fn allocator_seal_preserves_pending_reservations_without_a_large_locked_clone() 
 }
 
 #[test]
+fn folding_a_pinned_allocator_does_not_turn_a_reservation_into_a_durable_definition() {
+    let slots = SlotRange::new(1, 1).unwrap();
+    let mut primary = Arc::new(
+        PrimarySeriesAllocator::from_max_local_ids(TabletId(1), slots, &BTreeMap::new()).unwrap(),
+    );
+    let before = primary.clone();
+    let scope = ScopeId(7);
+    let origin = OriginSeq::new(Epoch(2), TabletSeq(17), 0);
+    let (reservation, new) = Arc::make_mut(&mut primary)
+        .get_or_allocate(scope, SlotId(1), labels("reserved"), origin)
+        .unwrap();
+    assert!(new);
+    let read = |current: &PrimarySeriesAllocator| {
+        let bytes = encode_canonical_label_bytes(&reservation.canonical_labels);
+        current
+            .lookup_packed_entry(fingerprint_packed_labels(scope, &bytes), scope, &bytes)
+            .unwrap()
+    };
+    let reserved = primary.clone();
+    let fold =
+        PreparedAllocatorFold::prepare(primary.clone(), 1, (1, 0), 4096, || Ok(Some(writer())))
+            .unwrap();
+    let mut published = primary.clone();
+    Arc::make_mut(&mut published)
+        .publish_reserved_definition(&reservation)
+        .unwrap();
+    assert!(read(&published).durable);
+    assert!(fold.install(&mut published).is_none());
+    assert!(fold.install(&mut primary).is_some());
+    assert_eq!(primary.paged_identities(), 1);
+    assert!(!read(&primary).durable);
+    assert!(!read(&reserved).durable);
+    assert_eq!(read(&primary).first_origin, origin);
+    assert_eq!(before.max_local_id(SlotId(1)).unwrap(), 0);
+    drop(fold);
+    Arc::make_mut(&mut primary)
+        .publish_reserved_definition(&reservation)
+        .unwrap();
+    assert!(read(&primary).durable);
+    assert!(!read(&reserved).durable);
+}
+
+#[test]
 fn colliding_keys_survive_paging_alias_promotion_and_repacking() {
     let slots = SlotRange::new(1, 8).unwrap();
     let mut directory = Arc::new(ReplicaSeriesDirectory::new(TabletId(1), slots));

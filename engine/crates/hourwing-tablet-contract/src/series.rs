@@ -15,7 +15,9 @@ use std::sync::{Arc, LazyLock};
 mod overlay_map;
 mod pages;
 use pages::{BucketPages, Column, LabelSlabs};
-pub use pages::{IdentityPagePlan, PreparedDirectoryFold, PreparedIdentityPages};
+pub use pages::{
+    IdentityPagePlan, PreparedAllocatorFold, PreparedDirectoryFold, PreparedIdentityPages,
+};
 
 /// One canonical `(name, value)` UTF-8 label pair (`name` non-empty, `value` non-empty).
 #[derive(
