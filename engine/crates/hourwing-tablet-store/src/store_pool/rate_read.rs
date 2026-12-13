@@ -7,10 +7,10 @@ use super::*;
 use crate::codec::{
     PageIndexEntry, MAX_DECOMPRESSED_META_BYTES, MAX_DECOMPRESSED_PAGE_BYTES, MAX_SAMPLES_PER_PAGE,
 };
-use crate::part_pages::{keep_listed, PageBuffers, PartPages, PartPagesCache};
+use crate::part_pages::{keep_listed, PageBuffers, PageLookups, PartPages, PartPagesCache};
 use hourwing_faultfs::read_exact_at;
 use hourwing_tablet_contract::parts::SeriesTimeIndex;
-use hourwing_tablet_contract::{LabelTerm, SampleValue, ValueSelector};
+use hourwing_tablet_contract::SampleValue;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::mem::size_of;
@@ -20,7 +20,7 @@ const MAX_SERIES_POINTS: usize = 4096;
 const MAX_SCAN_BYTES: usize = 64 << 20;
 const FOOTER_BYTES: u64 = 32;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum RateReadError {
     Storage(ContractError),
     Budget,
@@ -188,7 +188,7 @@ impl<F: File> PartScan<F> {
         filter: &RateFilter,
         scratch: &mut ScanBuffers,
         time_expired: &impl Fn() -> bool,
-    ) -> ReadResult<Option<Row>> {
+    ) -> ReadResult<()> {
         while self.rows.is_empty() {
             let Some(page) = self.part.pages().get(self.page) else {
                 break;
@@ -212,6 +212,7 @@ impl<F: File> PartScan<F> {
             let ScanBuffers {
                 page: buffers,
                 rows,
+                matches,
             } = scratch;
             self.part
                 .read(page, filter.candidates.as_deref(), buffers, rows)?;
@@ -220,7 +221,7 @@ impl<F: File> PartScan<F> {
                 self.decoded_pages += 1;
             }
             for sample in rows.iter() {
-                let Some(row) = filter.row(sample, &mut match_cache)? else {
+                let Some(row) = filter.row(sample, &mut match_cache, Some(matches))? else {
                     continue;
                 };
                 let key = row.key();
@@ -234,7 +235,7 @@ impl<F: File> PartScan<F> {
                 self.rows.push_back(row);
             }
         }
-        Ok(self.rows.front().copied())
+        Ok(())
     }
 }
 
@@ -243,6 +244,73 @@ impl<F: File> PartScan<F> {
 struct ScanBuffers {
     page: PageBuffers,
     rows: Vec<TimedSample>,
+    matches: DiskMatches,
+}
+
+// A single pinned directory, scope, metric and watermark for all disk parts.
+// A collision evicts the old answer. Only an exact ID can reuse it.
+#[derive(Default)]
+struct DiskMatches {
+    slots: Vec<Option<(SeriesId, bool)>>,
+    #[cfg(test)]
+    hits: usize,
+}
+
+impl DiskMatches {
+    const SLOTS: usize = 4096;
+    const ENTRY: usize = size_of::<Option<(SeriesId, bool)>>();
+
+    fn slots_for(max_ids: u64) -> usize {
+        match max_ids {
+            0 => 0,
+            _ => (max_ids.min(Self::SLOTS as u64) as usize).next_power_of_two(),
+        }
+    }
+
+    fn new(left: &mut usize, max_ids: u64) -> Self {
+        let count = Self::slots_for(max_ids);
+        if count == 0 {
+            return Self::default();
+        }
+        let mut slots = Vec::new();
+        if *left < count * Self::ENTRY
+            || slots.try_reserve_exact(count).is_err()
+            || slots.capacity() > count
+            || charge(left, slots.capacity() * Self::ENTRY).is_err()
+        {
+            return Self::default();
+        }
+        slots.resize(count, None);
+        Self {
+            slots,
+            #[cfg(test)]
+            hits: 0,
+        }
+    }
+
+    fn index(id: SeriesId) -> usize {
+        // Mix both the slot and the local counter into the high bits.
+        (id.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (u64::BITS - Self::SLOTS.ilog2())) as usize
+    }
+
+    fn get(&mut self, id: SeriesId, check: impl FnOnce() -> bool) -> bool {
+        let index = Self::index(id) & self.slots.len().saturating_sub(1);
+        let Some(slot) = self.slots.get_mut(index) else {
+            return check();
+        };
+        if let Some((key, matched)) = *slot {
+            if key == id {
+                #[cfg(test)]
+                {
+                    self.hits += 1;
+                }
+                return matched;
+            }
+        }
+        let matched = check();
+        *slot = Some((id, matched));
+        matched
+    }
 }
 
 struct RateFilter {
@@ -257,6 +325,23 @@ struct RateFilter {
 }
 
 impl RateFilter {
+    // A candidate set is only an accelerator. If it cannot stay resident,
+    // the full directory check still enforces tenant, watermark and metric.
+    fn retain_candidates(&mut self, left: &mut usize) -> usize {
+        if let Some(ids) = self.candidates.as_mut() {
+            let bytes = ids.capacity() * size_of::<SeriesId>();
+            if ids.is_empty() {
+                *ids = Vec::new();
+            } else if bytes <= *left {
+                *left -= bytes;
+                return bytes;
+            } else {
+                self.candidates = None;
+            }
+        }
+        0
+    }
+
     /// On a cold miss, probe just the distinct IDs in the pinned time indexes.
     /// A broad metric, a large window or a tight budget keeps the ordinary page
     /// scan. A partial list must never filter data or enter the posting cache.
@@ -307,6 +392,7 @@ impl RateFilter {
         &self,
         sample: &TimedSample,
         known: &mut Option<(SeriesId, bool)>,
+        disk: Option<&mut DiskMatches>,
     ) -> ReadResult<Option<Row>> {
         // The unmodified matrix selector for rate takes an open left boundary.
         if sample.timestamp_ms <= self.range.min_ts
@@ -318,18 +404,27 @@ impl RateFilter {
         let (id, matched) = known
             .filter(|(id, _)| *id == sample.series_id)
             .unwrap_or_else(|| {
-                let indexed = self
-                    .candidates
-                    .as_ref()
-                    .is_none_or(|ids| ids.binary_search(&sample.series_id).is_ok());
-                let matches = indexed
-                    && self.directory.matches_metric_visible(
-                        sample.series_id,
+                let id = sample.series_id;
+                let check = || {
+                    self.directory.matches_metric_visible(
+                        id,
                         self.scope,
                         self.watermark,
                         &self.metric,
-                    );
-                (sample.series_id, matches)
+                    )
+                };
+                // Part::read already applied keep_listed to every decoded run.
+                // Staging precedes disk_candidates and has no such filter.
+                let matched = match disk {
+                    Some(cache) => cache.get(id, check),
+                    None => {
+                        self.candidates
+                            .as_ref()
+                            .is_none_or(|ids| ids.binary_search(&id).is_ok())
+                            && check()
+                    }
+                };
+                (id, matched)
             });
         *known = Some((id, matched));
         if !matched {
@@ -350,11 +445,18 @@ impl RateFilter {
     }
 }
 
+type Head = (SeriesId, i64, usize);
+
 pub struct RateReadScan<F: Fs> {
     filter: RateFilter,
+    failed: Option<RateReadError>,
     parts: Vec<PartScan<F::File>>,
     staging: std::vec::IntoIter<Row>,
-    head_by_part: BinaryHeap<Reverse<(SeriesId, i64, usize)>>,
+    first: Option<Head>,
+    head_by_part: BinaryHeap<Reverse<Head>>,
+    _lookups: PageLookups,
+    #[cfg(test)]
+    heap_swaps: usize,
     scratch: ScanBuffers,
 }
 
@@ -463,14 +565,17 @@ impl<F: Fs> RateReadView<F> {
         // a few IDs. Use eager and cached postings, but never walk a paged
         // directory to build one on a miss. RateFilter checks every ID it
         // encounters in the time window against this exact read version.
-        let candidates = self.directory.label_candidates_with_scan_check(
-            self.scope,
-            &[vec![LabelTerm::Require {
-                name: b"__name__",
-                values: ValueSelector::Exact(metric.as_bytes()),
-            }]],
-            || self.directory.paged_identities() == 0,
-        );
+        const MAX_CANDIDATES: usize = 8192;
+        const LOOKUP_BYTES: usize = MAX_CANDIDATES * size_of::<SeriesId>();
+        let mut lookups = self.part_pages.lookups();
+        let mut allow_candidates = left >= LOOKUP_BYTES && lookups.resize(LOOKUP_BYTES);
+        let candidates = if allow_candidates {
+            left -= LOOKUP_BYTES;
+            self.directory
+                .bounded_metric_candidates(self.scope, &metric, MAX_CANDIDATES)
+        } else {
+            None
+        };
         let mut filter = RateFilter {
             directory: self.directory,
             scope: self.scope,
@@ -487,46 +592,132 @@ impl<F: Fs> RateReadView<F> {
                 return Err(RateReadError::Timeout);
             }
             if *scope == filter.scope {
-                if let Some(row) = filter.row(&sample, &mut match_cache)? {
-                    charge(&mut left, size_of::<Row>() * 3)?;
+                if let Some(row) = filter.row(&sample, &mut match_cache, None)? {
+                    let bytes = size_of::<Row>() * 3;
+                    if allow_candidates && left < bytes {
+                        // A staging row has priority over either accelerator.
+                        filter.candidates = None;
+                        lookups.resize(0);
+                        left += LOOKUP_BYTES;
+                        allow_candidates = false;
+                    }
+                    charge(&mut left, bytes)?;
                     staging.push(row);
                 }
             }
         }
-        if filter.candidates.is_none() && disk_samples >= MAX_SAMPLES_PER_PAGE as u64 {
-            filter.candidates = filter.disk_candidates(&indexes, left, time_expired)?;
+        if allow_candidates
+            && filter.candidates.is_none()
+            && disk_samples >= MAX_SAMPLES_PER_PAGE as u64
+        {
+            filter.candidates =
+                filter.disk_candidates(&indexes, left + LOOKUP_BYTES, time_expired)?;
         }
         // Stable ordering preserves the last staged sample on an exact origin tie.
         staging.sort_by_key(|row| row.key());
+        let mut scratch = ScanBuffers::default();
+        if parts.is_empty() {
+            filter.candidates = None;
+        }
+        if allow_candidates {
+            left += LOOKUP_BYTES;
+        }
+        let retained = filter.retain_candidates(&mut left);
+        lookups.resize(retained);
+        if parts.len() > 1 {
+            let max_ids = filter
+                .candidates
+                .as_ref()
+                .map_or(disk_samples, |ids| disk_samples.min(ids.len() as u64));
+            let bytes = DiskMatches::slots_for(max_ids) * DiskMatches::ENTRY;
+            if bytes > 0 && bytes <= left && lookups.resize(retained + bytes) {
+                scratch.matches = DiskMatches::new(&mut left, max_ids);
+                if scratch.matches.slots.is_empty() {
+                    lookups.resize(retained);
+                }
+            }
+        }
         let mut scan = RateReadScan {
             filter,
+            failed: None,
             parts,
             staging: staging.into_iter(),
-            scratch: ScanBuffers::default(),
+            scratch,
+            first: None,
             head_by_part: BinaryHeap::new(),
+            _lookups: lookups,
+            #[cfg(test)]
+            heap_swaps: 0,
         };
         for source in 0..=scan.parts.len() {
-            scan.push_head(source, time_expired)?;
+            if let Some(head) = scan.source_head(source, time_expired)? {
+                scan.head_by_part.push(Reverse(head));
+            }
         }
         Ok(scan)
     }
 }
 
 impl<F: Fs> RateReadScan<F> {
-    fn push_head(&mut self, source: usize, time_expired: &impl Fn() -> bool) -> ReadResult<()> {
+    fn source_head(
+        &mut self,
+        source: usize,
+        time_expired: &impl Fn() -> bool,
+    ) -> ReadResult<Option<Head>> {
         let head = match self.parts.get_mut(source) {
-            Some(part) => part.ensure_head(&self.filter, &mut self.scratch, time_expired)?,
-            None => self.staging.as_slice().first().copied(),
+            Some(part) => {
+                if part.rows.is_empty() {
+                    part.ensure_head(&self.filter, &mut self.scratch, time_expired)?;
+                }
+                part.rows.front()
+            }
+            None => self.staging.as_slice().first(),
         };
-        if let Some(row) = head {
-            self.head_by_part
-                .push(Reverse((row.id, row.timestamp, source)));
-        }
-        Ok(())
+        Ok(head.map(|row| (row.id, row.timestamp, source)))
     }
 
-    /// Fill one bounded, deduplicated series in timestamp order.
+    fn head(&mut self) -> Option<Head> {
+        if self.first.is_none() {
+            self.first = self.head_by_part.pop().map(|Reverse(head)| head);
+        }
+        self.first
+    }
+
+    // The previous winner is out of the heap. Its successor only competes
+    // with the smallest remaining head, including source order on ties.
+    fn advance(&mut self, mut next: Head) {
+        if let Some(mut other) = self.head_by_part.peek_mut() {
+            if other.0 < next {
+                std::mem::swap(&mut other.0, &mut next);
+                #[cfg(test)]
+                {
+                    self.heap_swaps += 1;
+                }
+            }
+        }
+        self.first = Some(next);
+    }
+
+    /// Fill one bounded, deduplicated series in timestamp order. A failed scan
+    /// may have consumed half a series. Never expose that prefix or resume it.
     pub fn next_series(
+        &mut self,
+        out: &mut Vec<(i64, f64)>,
+        time_expired: &impl Fn() -> bool,
+    ) -> ReadResult<Option<SeriesId>> {
+        out.clear();
+        if let Some(error) = &self.failed {
+            return Err(error.clone());
+        }
+        let result = self.read_series(out, time_expired);
+        if let Err(error) = &result {
+            out.clear();
+            self.failed = Some(error.clone());
+        }
+        result
+    }
+
+    fn read_series(
         &mut self,
         out: &mut Vec<(i64, f64)>,
         time_expired: &impl Fn() -> bool,
@@ -534,13 +725,12 @@ impl<F: Fs> RateReadScan<F> {
         if time_expired() {
             return Err(RateReadError::Timeout);
         }
-        out.clear();
-        let Some(Reverse((id, _, _))) = self.head_by_part.peek().copied() else {
+        let Some((id, _, _)) = self.head() else {
             return Ok(None);
         };
         let mut latest = None::<Row>;
         let mut scanned = 0usize;
-        while let Some(Reverse((next, _, source))) = self.head_by_part.peek().copied() {
+        while let Some((next, _, source)) = self.head() {
             if next != id {
                 break;
             }
@@ -548,7 +738,7 @@ impl<F: Fs> RateReadScan<F> {
             if scanned % 256 == 0 && time_expired() {
                 return Err(RateReadError::Timeout);
             }
-            self.head_by_part.pop();
+            self.first = None;
             let row = match self.parts.get_mut(source) {
                 Some(part) => part.rows.pop_front(),
                 None => self.staging.next(),
@@ -570,7 +760,9 @@ impl<F: Fs> RateReadScan<F> {
                     latest = Some(row);
                 }
             }
-            self.push_head(source, time_expired)?;
+            if let Some(head) = self.source_head(source, time_expired)? {
+                self.advance(head);
+            }
         }
         if let Some(row) = latest {
             out.push((row.timestamp, row.value));
@@ -583,7 +775,31 @@ impl<F: Fs> RateReadScan<F> {
 mod tests {
     use super::*;
     use hourwing_faultfs::CrashFs;
-    use hourwing_tablet_contract::SlotRange;
+    use hourwing_tablet_contract::{LabelTerm, SlotRange, ValueSelector};
+
+    #[test]
+    fn disk_matches_checks_the_full_id_and_falls_back_without_budget() {
+        let first = SeriesId::encode(SlotId(0), 1).unwrap();
+        let other_slot = SeriesId::encode(SlotId(1), 1).unwrap();
+        let mut left = DiskMatches::ENTRY - 1;
+        let mut disabled = DiskMatches::new(&mut left, 1);
+        assert_eq!(left, DiskMatches::ENTRY - 1);
+        assert!(disabled.get(first, || true));
+        assert!(!disabled.get(first, || false));
+
+        let mut left = MAX_SCAN_BYTES;
+        let mut cache = DiskMatches::new(&mut left, 1);
+        assert_eq!(
+            MAX_SCAN_BYTES - left,
+            cache.slots.capacity() * DiskMatches::ENTRY
+        );
+        assert!(cache.get(first, || true));
+        assert!(cache.get(first, || panic!("positive hit")));
+        assert!(!cache.get(other_slot, || false));
+        assert!(!cache.get(other_slot, || panic!("negative hit")));
+        assert!(cache.get(first, || true));
+        assert_eq!(cache.hits, 2);
+    }
 
     #[test]
     fn nonzero_start_timestamp_declines_only_when_the_request_enables_it() {
@@ -612,7 +828,7 @@ mod tests {
             use_start_timestamps: true,
             candidates: None,
         };
-        let sample = TimedSample {
+        let mut sample = TimedSample {
             series_id: id,
             timestamp_ms: 9,
             start_timestamp_ms: 2,
@@ -620,11 +836,30 @@ mod tests {
             value: SampleValue::Float(5.0),
         };
         assert!(matches!(
-            filter.row(&sample, &mut None),
+            filter.row(&sample, &mut None, None),
             Err(RateReadError::Ineligible)
         ));
         filter.use_start_timestamps = false;
-        assert!(filter.row(&sample, &mut None).unwrap().is_some());
+        assert!(filter.row(&sample, &mut None, None).unwrap().is_some());
+        // A disk hit only reuses the label check, never sample eligibility.
+        let mut left = MAX_SCAN_BYTES;
+        let mut disk = DiskMatches::new(&mut left, 1);
+        assert!(filter
+            .row(&sample, &mut None, Some(&mut disk))
+            .unwrap()
+            .is_some());
+        filter.use_start_timestamps = true;
+        sample.origin = OriginSeq::new(Epoch(1), TabletSeq(2), 0);
+        assert!(filter
+            .row(&sample, &mut None, Some(&mut disk))
+            .unwrap()
+            .is_none());
+        sample.origin = origin;
+        assert!(matches!(
+            filter.row(&sample, &mut None, Some(&mut disk)),
+            Err(RateReadError::Ineligible)
+        ));
+        assert_eq!(disk.hits, 1);
     }
 
     #[test]
@@ -687,8 +922,10 @@ mod tests {
                 l1: vec![],
                 part_pages: Arc::new(PartPagesCache::new(1 << 20)),
             };
+            let hits = cache.stats().hits;
             let mut read = view.prepare(metric.to_owned(), true, &|| false).unwrap();
-            assert_eq!(read.filter.candidates.is_some(), warm);
+            assert_eq!(cache.stats().hits - hits, u64::from(warm));
+            assert!(read.filter.candidates.is_none());
             let mut points = Vec::new();
             assert_eq!(
                 read.next_series(&mut points, &|| false).unwrap(),
@@ -869,7 +1106,13 @@ mod tests {
         check_rate_merge(true);
     }
 
-    fn check_rate_merge(paged: bool) {
+    const STALE: u64 = 0x7ff0_0000_0000_0002;
+
+    fn rate_merge_scan(paged: bool) -> RateReadScan<CrashFs> {
+        merge_with_budget(paged, Arc::new(PartPagesCache::new(1 << 20)))
+    }
+
+    fn merge_with_budget(paged: bool, part_pages: Arc<PartPagesCache>) -> RateReadScan<CrashFs> {
         let fs = CrashFs::new();
         let dir = Path::new("/rate");
         fs.mkdir(dir).unwrap();
@@ -945,11 +1188,10 @@ mod tests {
                 hash_shard: (0, 0),
                 zstd_level: 1,
             },
-            vec![
-                row(1, 1000, 1, 10.0),
-                row(1, 2000, 2, 40.0),
-                row(1, 3000, 1, 120.0),
-            ],
+            (1000..=1256)
+                .map(|ts| row(1, ts, 1, ts as f64))
+                .chain([row(1, 2000, 2, 40.0), row(1, 3000, 1, 120.0)])
+                .collect(),
         )
         .unwrap();
         let section = l0.sections.iter().find(|s| s.scope_id == scope).unwrap();
@@ -959,6 +1201,8 @@ mod tests {
                 (scope, row(1, 2000, 3, 90.0)),
                 (scope, row(1, 3000, 6, 300.0)),
                 (scope, row(2, 2300, 4, 25.0)),
+                (scope, row(2, 2400, 4, 26.0)),
+                (scope, row(2, 2400, 4, f64::from_bits(STALE))),
             ]),
             scope,
             watermark,
@@ -972,11 +1216,11 @@ mod tests {
             l1: vec![(l1.part_id, fs.open(&l1_name, Open::READ).unwrap())],
             l0_parts: Arc::new(BTreeMap::from([(l0.part_id, l0.clone())])),
             l1_parts: Arc::new(BTreeMap::from([(l1.part_id, l1.clone())])),
-            part_pages: Arc::new(PartPagesCache::new(1 << 20)),
+            part_pages,
         };
         fs.unlink(&l0_name).unwrap();
         fs.unlink(&l1_name).unwrap();
-        let mut scan = rate
+        let scan = rate
             .prepare("requests_total".to_owned(), true, &|| false)
             .unwrap();
         if let Some(cache) = cache {
@@ -984,17 +1228,154 @@ mod tests {
             assert_eq!(cache.stats().misses, 1);
             assert_eq!(cache.stats().hot_bytes, 0);
         }
+        scan
+    }
+
+    #[test]
+    fn refused_optional_caches_keep_every_point_and_recheck_the_snapshot() {
+        let budget = Arc::new(PartPagesCache::new(1 << 20));
+        let mut cached = merge_with_budget(false, Arc::clone(&budget));
+        let candidate_bytes =
+            cached.filter.candidates.as_ref().unwrap().capacity() * size_of::<SeriesId>();
+        let charged =
+            candidate_bytes + cached.scratch.matches.slots.capacity() * DiskMatches::ENTRY;
+        assert_eq!(budget.stats().lookup_bytes, charged);
+        let mut busy = budget.lookups();
+        assert!(busy.resize((1 << 17) - charged));
+        let mut uncached = merge_with_budget(false, Arc::clone(&budget));
+        assert_eq!(budget.stats().lookup_misses, 2);
+        drop(busy);
+        assert_eq!(budget.stats().lookup_bytes, charged);
+        assert!(uncached.filter.candidates.is_none());
+        assert!(uncached.scratch.matches.slots.is_empty());
+        let mut reference = Vec::new();
+        let mut actual = Vec::new();
+        loop {
+            let id = cached.next_series(&mut reference, &|| false).unwrap();
+            assert_eq!(uncached.next_series(&mut actual, &|| false).unwrap(), id);
+            let bits = |&(timestamp, value): &(i64, f64)| (timestamp, value.to_bits());
+            assert!(reference.iter().map(bits).eq(actual.iter().map(bits)));
+            if id.is_none() {
+                break;
+            }
+        }
+        let mut left = candidate_bytes - 1;
+        assert_eq!(cached.filter.retain_candidates(&mut left), 0);
+        assert!(cached.filter.candidates.is_none());
+        assert_eq!(left, candidate_bytes - 1);
+        drop(cached);
+        assert_eq!(budget.stats().lookup_bytes, 0);
+    }
+
+    #[test]
+    fn advancing_the_winner_matches_full_sort_with_ties_and_exhausted_sources() {
+        let mut scan = rate_merge_scan(false);
+        for sources in [1, 2, 5, 32, MAX_PARTS + 1] {
+            let mut streams = Vec::new();
+            let mut sorted = Vec::new();
+            scan.head_by_part.clear();
+            for source in 0..sources {
+                let mut stream = (0..(source % 23 + 1))
+                    .map(|index| {
+                        let id = SeriesId::encode(SlotId(0), 1 + (index / 8) as u64).unwrap();
+                        let stamp = ((index % 8 + source % 3) / 2) as i64 - 1;
+                        (id, stamp, source)
+                    })
+                    .collect::<Vec<_>>();
+                sorted.extend_from_slice(&stream);
+                stream.reverse();
+                scan.head_by_part.push(Reverse(stream.pop().unwrap()));
+                streams.push(stream);
+            }
+            sorted.sort_unstable();
+            for expected in sorted {
+                assert_eq!(scan.head(), Some(expected));
+                let (_, _, source) = scan.first.take().unwrap();
+                if let Some(next) = streams[source].pop() {
+                    scan.advance(next);
+                }
+            }
+            assert_eq!(scan.head(), None);
+        }
+    }
+
+    #[test]
+    fn timeout_before_point_256_discards_the_prefix_and_stops_the_scan() {
+        let mut scan = rate_merge_scan(true);
+        let polled = std::cell::Cell::new(false);
+        let mut points = Vec::new();
+        assert!(matches!(
+            scan.next_series(&mut points, &|| polled.replace(true)),
+            Err(RateReadError::Timeout)
+        ));
+        assert!(points.is_empty());
+        assert!(matches!(
+            scan.next_series(&mut points, &|| false),
+            Err(RateReadError::Timeout)
+        ));
+        assert!(points.is_empty());
+        let id = SeriesId::encode(SlotId(0), 1).unwrap();
+        assert_eq!(scan.head(), Some((id, 1256, 0)));
+        assert_eq!(scan.heap_swaps, 0);
+    }
+
+    #[test]
+    fn a_series_that_exceeds_the_point_budget_cannot_be_resumed_or_return_a_prefix() {
+        let id = SeriesId::encode(SlotId(0), 7).unwrap();
+        for count in [MAX_SERIES_POINTS, MAX_SERIES_POINTS + 1] {
+            let mut scan = rate_merge_scan(false);
+            scan.parts.clear();
+            scan.head_by_part.clear();
+            scan.first = Some((id, 1, 0));
+            scan.staging = (1..=count)
+                .map(|n| Row {
+                    id,
+                    timestamp: n as i64,
+                    origin: OriginSeq::new(Epoch(1), TabletSeq(1), 0),
+                    value: n as f64,
+                })
+                .collect::<Vec<_>>()
+                .into_iter();
+            let mut points = vec![(0, 0.0)];
+            if count == MAX_SERIES_POINTS {
+                assert_eq!(scan.next_series(&mut points, &|| false).unwrap(), Some(id));
+                assert_eq!(points.len(), count);
+                assert_eq!(scan.next_series(&mut points, &|| false).unwrap(), None);
+                assert!(points.is_empty());
+            } else {
+                for _ in 0..2 {
+                    assert!(matches!(
+                        scan.next_series(&mut points, &|| false),
+                        Err(RateReadError::Budget)
+                    ));
+                    assert!(points.is_empty());
+                }
+            }
+        }
+    }
+
+    fn check_rate_merge(paged: bool) {
+        let id = |n| SeriesId::encode(SlotId(0), n).unwrap();
+        let mut scan = rate_merge_scan(paged);
+        // Both L1 and L0 contain ID 1. Staging has its own candidate filter.
+        assert_eq!(scan.scratch.matches.hits, 1);
         let mut points = Vec::new();
         assert_eq!(
             scan.next_series(&mut points, &|| false).unwrap(),
             Some(id(1))
         );
-        assert_eq!(points, [(2000, 90.0), (3000, 120.0)]);
+        assert!(points.iter().copied().eq((1001..=1256)
+            .map(|ts| (ts, ts as f64))
+            .chain([(2000, 90.0), (3000, 120.0)])));
+        assert_eq!(scan.heap_swaps, 3);
         assert_eq!(
             scan.next_series(&mut points, &|| false).unwrap(),
             Some(id(2))
         );
-        assert_eq!(points, [(2010, 7.0), (2300, 25.0)]);
+        assert_eq!(points.len(), 3);
+        assert_eq!(points[..2], [(2010, 7.0), (2300, 25.0)]);
+        assert_eq!((points[2].0, points[2].1.to_bits()), (2400, STALE));
         assert_eq!(scan.next_series(&mut points, &|| false).unwrap(), None);
+        assert_eq!(scan.heap_swaps, 3);
     }
 }

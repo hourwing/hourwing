@@ -166,7 +166,19 @@ pub fn keep_listed(ids: Option<&[SeriesId]>, first: SeriesId) -> impl FnMut(Seri
     move |sid| match &mut rest {
         None => true,
         Some(rest) => {
-            *rest = &rest[rest.partition_point(|id| *id < sid)..];
+            // A dense posting usually advances by one entry per run. Keep
+            // binary search for a jump across many unrelated series.
+            let Some((&next, tail)) = rest.split_first() else {
+                return false;
+            };
+            if next >= sid {
+                return next == sid;
+            }
+            *rest = if tail.first().is_some_and(|id| *id < sid) {
+                &tail[tail.partition_point(|id| *id < sid)..]
+            } else {
+                tail
+            };
             rest.first() == Some(&sid)
         }
     }
@@ -188,6 +200,8 @@ pub struct PartPagesCache {
 #[derive(Debug, Default)]
 struct CacheState {
     entries: BTreeMap<Key, (Arc<PartPages>, u64)>,
+    lookups: usize,
+    lookup_misses: u64,
     /// `(tick, key)` in use order. A use that a later use replaced is skipped on eviction.
     order: VecDeque<(u64, Key)>,
     tick: u64,
@@ -200,13 +214,58 @@ struct CacheState {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PartPagesCacheStats {
     pub entries: usize,
+    /// Total occupied bytes, including the scan-local lookup tables.
     pub bytes: usize,
     pub budget: usize,
     pub hits: u64,
     pub misses: u64,
+    pub lookup_bytes: usize,
+    pub lookup_misses: u64,
+}
+
+/// Temporary rate lookups share the page cache, never the memory needed
+/// by a concurrent reader to return its samples. No lookup survives a scan.
+pub(crate) struct PageLookups {
+    cache: Arc<PartPagesCache>,
+    bytes: usize,
+}
+
+impl PageLookups {
+    pub(crate) fn resize(&mut self, bytes: usize) -> bool {
+        if bytes == self.bytes {
+            return true;
+        }
+        let mut state = self.cache.state.lock();
+        let others = state.lookups - self.bytes;
+        let limit = (self.cache.budget / 8).min(8 << 20);
+        if bytes > limit - others {
+            state.lookup_misses = state.lookup_misses.saturating_add(1);
+            return false;
+        }
+        state.lookups = others + bytes;
+        self.bytes = bytes;
+        state.evict(self.cache.budget);
+        state.compact_order();
+        true
+    }
+}
+
+impl Drop for PageLookups {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.cache.state.lock().lookups -= self.bytes;
+        }
+    }
 }
 
 impl PartPagesCache {
+    pub(crate) fn lookups(self: &Arc<Self>) -> PageLookups {
+        PageLookups {
+            cache: Arc::clone(self),
+            bytes: 0,
+        }
+    }
+
     pub fn new(budget: usize) -> Self {
         Self {
             budget,
@@ -318,10 +377,10 @@ impl PartPagesCache {
 
     fn insert(&self, key: Key, pages: Arc<PartPages>) {
         let bytes = pages.heap_bytes();
-        if bytes > self.budget {
+        let mut state = self.state.lock();
+        if bytes > self.budget - state.lookups {
             return;
         }
-        let mut state = self.state.lock();
         state.tick += 1;
         let tick = state.tick;
         if let Some((old, _)) = state.entries.insert(key, (pages, tick)) {
@@ -329,20 +388,7 @@ impl PartPagesCache {
         }
         state.bytes += bytes;
         state.order.push_back((tick, key));
-        while state.bytes > self.budget {
-            let Some((used, victim)) = state.order.pop_front() else {
-                break;
-            };
-            if state
-                .entries
-                .get(&victim)
-                .is_some_and(|(_, last)| *last == used)
-            {
-                if let Some((evicted, _)) = state.entries.remove(&victim) {
-                    state.bytes -= evicted.heap_bytes();
-                }
-            }
-        }
+        state.evict(self.budget);
         state.compact_order();
     }
 
@@ -368,15 +414,34 @@ impl PartPagesCache {
         let state = self.state.lock();
         PartPagesCacheStats {
             entries: state.entries.len(),
-            bytes: state.bytes,
+            bytes: state.bytes + state.lookups,
             budget: self.budget,
             hits: state.hits,
             misses: state.misses,
+            lookup_bytes: state.lookups,
+            lookup_misses: state.lookup_misses,
         }
     }
 }
 
 impl CacheState {
+    fn evict(&mut self, budget: usize) {
+        while self.bytes > budget - self.lookups {
+            let Some((used, victim)) = self.order.pop_front() else {
+                break;
+            };
+            if self
+                .entries
+                .get(&victim)
+                .is_some_and(|(_, last)| *last == used)
+            {
+                if let Some((evicted, _)) = self.entries.remove(&victim) {
+                    self.bytes -= evicted.heap_bytes();
+                }
+            }
+        }
+    }
+
     /// Keeps the use queue proportional to the live entries.
     fn compact_order(&mut self) {
         if self.order.len() > 2 * self.entries.len() + 64 {
@@ -493,6 +558,78 @@ mod tests {
         meta.series_bitmap.insert(SeriesId(3));
         assert!(get(&meta).is_err());
         assert_eq!((cache.stats().hits, cache.stats().misses), (1, 3));
+    }
+
+    #[test]
+    fn posting_cursor_matches_binary_search_across_repeats_gaps_and_page_boundaries() {
+        let ids = (1..=8192).map(SeriesId).collect::<Vec<_>>();
+        let sparse = ids.iter().step_by(137).copied().collect::<Vec<_>>();
+        for posting in [None, Some(&ids[..]), Some(&sparse[..]), Some(&ids[0..0])] {
+            for first in [1, 137, 4095, 8192, 9000] {
+                let mut keep = keep_listed(posting, SeriesId(first));
+                for raw in (first..first + 250).chain([first + 4096, first + 9000]) {
+                    let id = SeriesId(raw);
+                    let expected = posting.is_none_or(|ids| ids.binary_search(&id).is_ok());
+                    assert_eq!(keep(id), expected);
+                    assert_eq!(keep(id), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_scans_share_only_one_eighth_of_the_page_budget() {
+        let cache = Arc::new(PartPagesCache::new(512 << 10));
+        let mut first = cache.lookups();
+        assert!(first.resize(64 << 10));
+        let other = Arc::clone(&cache);
+        let mut second = std::thread::spawn(move || {
+            let mut scan = other.lookups();
+            assert!(!scan.resize(512));
+            scan
+        })
+        .join()
+        .unwrap();
+        assert_eq!(cache.stats().lookup_bytes, 64 << 10);
+        assert_eq!(cache.stats().lookup_misses, 1);
+        assert!(first.resize(1024));
+        assert!(second.resize(63 << 10));
+        assert!(!second.resize(64 << 10));
+        drop(first);
+        assert_eq!(cache.stats().bytes, 63 << 10);
+        assert!(second.resize(64 << 10));
+        drop(second);
+        assert_eq!(cache.stats().bytes, 0);
+        assert_eq!(cache.stats().lookup_misses, 2);
+        let big = Arc::new(PartPagesCache::new(128 << 20));
+        let mut at_cap = big.lookups();
+        assert!(at_cap.resize(8 << 20));
+        assert!(!at_cap.resize((8 << 20) + 1));
+    }
+
+    #[test]
+    fn a_lookup_evicts_the_cache_reference_but_preserves_pinned_pages() {
+        let fs = CrashFs::new();
+        fs.mkdir(Path::new("/p")).unwrap();
+        let meta = part(&fs, 1, 1, 1);
+        let get = |cache: &PartPagesCache| cache.l1(&meta, open(&fs, &meta)).unwrap().0;
+        let bytes = get(&PartPagesCache::new(0)).heap_bytes();
+        let cache = Arc::new(PartPagesCache::new(bytes));
+        let pinned = get(&cache);
+        assert_eq!(cache.stats().bytes, bytes);
+        let mut lookup = cache.lookups();
+        assert!(lookup.resize(1));
+        assert_eq!(cache.stats().entries, 0);
+        assert_eq!(cache.stats().bytes, 1);
+        let fresh = get(&cache);
+        assert!(!Arc::ptr_eq(&pinned, &fresh));
+        assert_eq!(pinned.pages(), fresh.pages());
+        assert_eq!(cache.stats().bytes, 1);
+        drop(lookup);
+        assert_eq!(cache.stats().bytes, 0);
+        drop(get(&cache));
+        assert_eq!(cache.stats().bytes, bytes);
+        assert_eq!(cache.stats().entries, 1);
     }
 
     #[test]

@@ -1130,6 +1130,8 @@ impl ClusterRuntime {
                 ("budget_bytes", "gauge", pages.budget as u64),
                 ("hits_total", "counter", pages.hits),
                 ("misses_total", "counter", pages.misses),
+                ("lookup_bytes", "gauge", pages.lookup_bytes as u64),
+                ("lookup_misses_total", "counter", pages.lookup_misses),
             ] {
                 let _ = writeln!(out, "# TYPE hourwing_part_pages_cache_{name} {kind}");
                 let _ = writeln!(out, "hourwing_part_pages_cache_{name} {value}");
