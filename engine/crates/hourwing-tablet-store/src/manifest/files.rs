@@ -184,10 +184,18 @@ pub(super) struct OutputFiles<'a, F: Fs> {
     ordinal: u64,
     current: Option<OpenPack<F::File>>,
     pub packs: Packs,
+    before_sync: &'a mut dyn FnMut(),
 }
 
 impl<'a, F: Fs> OutputFiles<'a, F> {
-    pub fn new(fs: &'a F, dir: &'a Path, generation: u64, zstd_level: i32, packs: Packs) -> Self {
+    pub fn new(
+        fs: &'a F,
+        dir: &'a Path,
+        generation: u64,
+        zstd_level: i32,
+        packs: Packs,
+        before_sync: &'a mut dyn FnMut(),
+    ) -> Self {
         Self {
             fs,
             dir,
@@ -196,6 +204,7 @@ impl<'a, F: Fs> OutputFiles<'a, F> {
             ordinal: 0,
             current: None,
             packs,
+            before_sync,
         }
     }
 
@@ -205,6 +214,7 @@ impl<'a, F: Fs> OutputFiles<'a, F> {
             if pack.written != pack.end {
                 return Err(corrupt("incomplete catalog pack"));
             }
+            (self.before_sync)();
             pack.file
                 .sync_all()
                 .map_err(|e| storage("sync catalog pack", e))?;

@@ -359,7 +359,9 @@ impl OnlineMaintenance {
     }
 
     /// A serving node may yield briefly to foreground WAL traffic before
-    /// each immutable part barrier and before starting manifest publication.
+    /// each immutable part, catalog pack and manifest publication barrier.
+    /// The callback shares one wait budget across the pass. The atomic
+    /// replacement itself runs without a pause between rename and sync.
     /// The callback runs only outside pool, writer and filesystem locks.
     pub fn step_with_pacing<F: Fs, C: Clock, L: SharedPoolLock<F, C>>(
         &mut self,
@@ -710,7 +712,6 @@ impl OnlineMaintenance {
             return Ok(stats);
         }
 
-        outputs.yield_before_sync();
         let publish_started = Instant::now();
         let publication = manifest.publish(fs.as_ref(), &root, outputs, config.zstd_level)?;
         let next_catalog = publication
@@ -2132,8 +2133,8 @@ mod tests {
         let before = pool.manifest_seq();
         let path = Path::new(ROOT).join(l1_part_filename(pool.next_part_id));
         drop(pool);
-        let verify = |pool: &PersistentTabletPool<CrashFs, SimClock>| {
-            for seq in [first, last] {
+        let verify = |pool: &PersistentTabletPool<CrashFs, SimClock>, through: TabletSeq| {
+            for seq in (first.0..=through.0).map(TabletSeq) {
                 let view = pool
                     .open_read_view(TABLET, scope, ReadWatermark::new(EPOCH, seq))
                     .unwrap();
@@ -2163,29 +2164,41 @@ mod tests {
         let recovered = open_pool(fs.clone());
         assert_eq!(recovered.manifest_seq(), before);
         assert!(recovered.l1_parts(TABLET).unwrap().is_empty());
-        verify(&recovered);
+        verify(&recovered, last);
         let pool = Mutex::new(recovered);
         let mut yields = 0;
         let step = OnlineMaintenance::default()
             .step_with_pacing(&pool, || {
-                let guard = pool
+                let mut guard = pool
                     .try_lock()
                     .expect("a foreground writer must be able to enter");
                 assert_eq!(guard.manifest_seq(), before);
                 assert!(guard.l1_parts(TABLET).unwrap().is_empty());
                 yields += 1;
+                let seq = TabletSeq(last.0 + yields);
+                let receipts = guard.apply_node_replicate_batch(NodeReplicateBatch {
+                    frames: vec![frame(seq, vec![row(seq, 0)], Vec::new())],
+                });
+                assert_eq!(receipts.results.len(), 1);
+                for ack in receipts.results {
+                    ack.unwrap();
+                }
             })
             .unwrap();
-        assert_eq!(yields, 2);
+        // One L1 part, one directory pack, one metadata pack, then the
+        // pre-publication directory sync and the atomic root replacement.
+        assert_eq!(yields, 5);
         assert_eq!(
             (step.checkpoint_parts, step.checkpoint_rows),
             (1, count as usize + 1)
         );
+        let through = TabletSeq(last.0 + yields);
+        verify(&pool.lock(), through);
         drop(pool);
         let recovered = open_pool(fs.crash_image().recover());
         assert!(recovered.l0_part_ids(TABLET).unwrap().is_empty());
         assert_eq!(recovered.l1_parts(TABLET).unwrap().len(), 1);
-        verify(&recovered);
+        verify(&recovered, through);
     }
 
     #[test]

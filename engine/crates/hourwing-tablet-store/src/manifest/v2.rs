@@ -329,7 +329,9 @@ pub(crate) fn publish_manifest_v2<'a, 'p, F: Fs + 'p>(
     }
     let mut roots = prior.map(|root| root.roots.clone()).unwrap_or_default();
     let packs = prior.map(|root| root.packs.clone()).unwrap_or_default();
-    let mut files = OutputFiles::new(fs, dir, generation, zstd_level, packs);
+    let mut parts = new_part_outputs.into();
+    let mut before_seal = || parts.yield_before_sync();
+    let mut files = OutputFiles::new(fs, dir, generation, zstd_level, packs, &mut before_seal);
     if let Some(root) = prior {
         files.retire(root.metadata)?;
     }
@@ -415,7 +417,7 @@ pub(crate) fn publish_manifest_v2<'a, 'p, F: Fs + 'p>(
     let encoded = encode_root(&catalog)?;
     // Use the same pre-rename directory sync for the already synced packs and
     // any new parts. Their names must all be durable before replacing the root.
-    publish_encoded_manifest_with_synced_files(fs, dir, &encoded, new_part_outputs.into(), true)?;
+    publish_encoded_manifest_with_synced_files(fs, dir, &encoded, parts, true)?;
     let retired_packs = prior
         .into_iter()
         .flat_map(|root| root.packs.keys().copied())
