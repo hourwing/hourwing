@@ -1,10 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Bound the unpaged input to one index while streaming a recovered tablet.
+//! Bound unpaged input per manifest index and across the shared WAL.
 //! The manifest and its WAL remain authoritative if scratch space is unavailable.
 use super::*;
 
 const RESTORE_ROWS: usize = 32 << 10;
 const RESTORE_LABEL_BYTES: usize = 8 << 20;
+// Express a tablet's share of the WAL input in bytes, charging narrow
+// definitions as well as label payload. Only scheduling uses this estimate.
+const ROW_CHARGE: usize = RESTORE_LABEL_BYTES / RESTORE_ROWS;
+
+fn label_bytes(def: &SeriesDef) -> usize {
+    def.canonical_labels.iter().fold(0usize, |bytes, label| {
+        bytes
+            .saturating_add(label.name.len())
+            .saturating_add(label.value.len())
+    })
+}
 
 pub(in crate::store_pool) struct Rebuild<'a, F> {
     fs: &'a F,
@@ -13,6 +24,8 @@ pub(in crate::store_pool) struct Rebuild<'a, F> {
     failures: &'a mut u64,
     rows: usize,
     bytes: usize,
+    wal_growth: BTreeMap<TabletId, usize>,
+    wal_sweep: bool,
 }
 
 impl<'a, F: Fs> Rebuild<'a, F> {
@@ -29,20 +42,18 @@ impl<'a, F: Fs> Rebuild<'a, F> {
             failures,
             rows: 0,
             bytes: 0,
+            wal_growth: BTreeMap::new(),
+            wal_sweep: false,
         }
     }
 
     fn boundary(&mut self, def: &SeriesDef) -> bool {
-        if self.filter.is_none() {
-            return false;
-        }
+        self.filter.is_some() && self.charge(label_bytes(def))
+    }
+
+    fn charge(&mut self, bytes: usize) -> bool {
         self.rows += 1;
-        for label in &def.canonical_labels {
-            self.bytes = self
-                .bytes
-                .saturating_add(label.name.len())
-                .saturating_add(label.value.len());
-        }
+        self.bytes = self.bytes.saturating_add(bytes);
         if self.rows < RESTORE_ROWS && self.bytes < RESTORE_LABEL_BYTES {
             return false;
         }
@@ -53,6 +64,10 @@ impl<'a, F: Fs> Rebuild<'a, F> {
 
     fn seal(&mut self, plan: Option<IdentityPagePlan>) -> Option<PreparedIdentityPages> {
         let plan = plan?.with_filter_budget(self.filter?);
+        self.prepare(plan)
+    }
+
+    fn prepare(&mut self, plan: IdentityPagePlan) -> Option<PreparedIdentityPages> {
         let ready = self
             .fs
             .page_writer(self.root)
@@ -68,6 +83,77 @@ impl<'a, F: Fs> Rebuild<'a, F> {
                 self.filter = None;
                 None
             }
+        }
+    }
+
+    // Shared across the entire WAL, including rotations. Keep the original
+    // validation and dirty-LSN path even for duplicates and origin corrections.
+    pub(in crate::store_pool) fn apply_wal(
+        &mut self,
+        state: &mut DiskTabletState,
+        def: &SeriesDef,
+        node_lsn: u64,
+    ) -> Result<()> {
+        let added = self.filter.is_some() && !state.directory.contains_series(def.series_id);
+        state.apply_durable_definition(def, node_lsn)?;
+        if added {
+            let bytes = label_bytes(def);
+            let tid = state.fence.tablet_id;
+            let growth = self.wal_growth.entry(tid).or_default();
+            *growth = growth.saturating_add(ROW_CHARGE).saturating_add(bytes);
+            let growth = *growth;
+            if self.charge(bytes) {
+                // A single frame can contain many cuts. Other tablets become
+                // available once replay releases its borrow of this one.
+                if growth >= RESTORE_LABEL_BYTES {
+                    self.cut_wal(state, growth);
+                }
+                self.wal_sweep = !self.wal_growth.is_empty();
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::store_pool) fn finish_wal_record(
+        &mut self,
+        tablets: &mut BTreeMap<TabletId, DiskTabletState>,
+    ) {
+        if !std::mem::take(&mut self.wal_sweep) || self.filter.is_none() {
+            return;
+        }
+        // Skip tiny tails, but cap their combined allowance at one window.
+        let minimum = (1024 * ROW_CHARGE).min(RESTORE_LABEL_BYTES / tablets.len().max(1));
+        for (tid, state) in tablets {
+            if let Some(&growth) = self.wal_growth.get(tid) {
+                if growth >= minimum {
+                    self.cut_wal(state, growth);
+                }
+            }
+        }
+    }
+
+    fn cut_wal(&mut self, state: &mut DiskTabletState, growth: usize) {
+        let tid = state.fence.tablet_id;
+        let directory = &mut state.directory;
+        let Some(filter) = self.filter else { return };
+        // Sparse IDs and edits to a sealed prefix can force a full rewrite.
+        // Defer an expensive cut until enough new input amortizes it. The
+        // normal end-of-recovery pass still handles the final suffix.
+        let pages = directory
+            .page_plan(1)
+            .map(|plan| plan.with_filter_budget(filter))
+            .filter(|plan| {
+                directory.paged_identities() == 0 || plan.image_bytes() <= growth.saturating_mul(4)
+            })
+            .and_then(|plan| self.prepare(plan));
+        if let Some(pages) = pages {
+            if pages.install(directory, None) {
+                self.wal_growth.remove(&tid);
+            }
+        }
+        // Release the prepared view before unpinning either generation.
+        if let Some(owner) = Arc::get_mut(directory) {
+            retire(|| owner.unpin_identity_pages());
         }
     }
 
@@ -124,7 +210,9 @@ pub(super) fn retire(mut next: impl FnMut() -> Option<hourwing_faultfs::PageFile
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hourwing_faultfs::{CrashFs, RealFs};
+    use hourwing_faultfs::{CrashFs, CrashLimits, RealFs};
+    use hourwing_tablet_contract::lease::SimClock;
+    use hourwing_tablet_contract::{SampleValue, SubBatchId};
 
     fn definition(local: u64, name: u64) -> SeriesDef {
         SeriesDef::new(
@@ -141,6 +229,264 @@ mod tests {
         filter_bytes: 256 << 10,
         tail_bytes: 128 << 10,
     });
+
+    fn replay_interleaved_wal<F: Fs + Clone>(
+        fs: F,
+        root: &Path,
+        restart: impl Fn(&F) -> F,
+        paged: usize,
+    ) {
+        let config = TabletPoolConfig {
+            // Neither tablet reaches the normal final cut or the allocator
+            // rebuild boundary. Only a shared WAL cut can produce pages.
+            label_cache_bytes: Some(64 << 20),
+            ..TabletPoolConfig::default()
+        };
+        let open = |disk| {
+            PersistentTabletPool::open(disk, root, Arc::new(SimClock::new(0)), config).unwrap()
+        };
+        let mut pool = open(fs.clone());
+        pool.enable_catalog_v2();
+        let group = ScopeGroupId::SHARED;
+        let epoch = Epoch(2);
+        let scope = ScopeId(2);
+        let primary = TabletId(1);
+        let replica = TabletId(2);
+        for (tid, role) in [
+            (primary, TabletRole::Primary),
+            (replica, TabletRole::Secondary),
+        ] {
+            let slot = tid.0 as u16;
+            let range = SlotRange::new(slot, slot).unwrap();
+            pool.register_tablet(TabletRegistration::standard(
+                group,
+                tid,
+                range,
+                epoch,
+                role,
+                CoverageManifest::new_full(group, tid, range, epoch),
+            ))
+            .unwrap();
+        }
+        let half = RESTORE_ROWS as u64 / 2;
+        let def = |slot, local, first| {
+            SeriesDef::new(
+                scope,
+                SeriesId::encode(SlotId(slot), local).unwrap(),
+                vec![CanonicalLabel::new("id", local.to_string()).unwrap()],
+                OriginSeq::new(first, TabletSeq::FIRST, 0),
+            )
+            .unwrap()
+        };
+        let last = def(1, half, epoch);
+        let write = TabletWriteSubBatch {
+            tablet_id: primary,
+            epoch,
+            scope_id: scope,
+            sub_batch_id: SubBatchId(1),
+            payload_sha256: [1; 32],
+            series_defs: (1..=half).map(|n| def(1, n, epoch)).collect(),
+            samples: vec![(last.series_id, 100, SampleValue::Float(1.0))],
+        };
+        assert!(pool
+            .submit_node_write_batch(NodeWriteBatch {
+                sub_batches: vec![write.clone()],
+            })
+            .results[0]
+            .is_ok());
+        pool.advance_committed_seq(primary, epoch, TabletSeq::FIRST)
+            .unwrap();
+
+        // A sparse replica prefix, an earlier origin and then a durable
+        // duplicate (omitted on the wire). All must survive the first cut.
+        let earlier = def(2, 1_000_001, Epoch(1));
+        for seq in 1..=3 {
+            let frame = TabletReplicateFrame {
+                tablet_id: replica,
+                epoch,
+                tablet_seq: TabletSeq(seq),
+                scope_id: scope,
+                sub_batch_id: SubBatchId(u128::from(seq)),
+                payload_sha256: [seq as u8; 32],
+                piggybacked_committed_seq: TabletSeq(seq),
+                inline_series_defs: if seq == 1 {
+                    (1..=half).map(|n| def(2, 1_000_000 + n, epoch)).collect()
+                } else {
+                    vec![earlier.clone()]
+                },
+                samples: vec![TimedSample {
+                    series_id: earlier.series_id,
+                    timestamp_ms: seq as i64,
+                    start_timestamp_ms: 0,
+                    value: SampleValue::Float(seq as f64),
+                    origin: OriginSeq::new(epoch, TabletSeq(seq), 0),
+                }],
+            };
+            assert!(pool
+                .apply_node_replicate_batch(NodeReplicateBatch {
+                    frames: vec![frame],
+                })
+                .results[0]
+                .is_ok());
+        }
+        let expected = [primary, replica].map(|tid| {
+            let state = &pool.tablets[&tid];
+            assert_eq!(state.dirty_defs.len(), half as usize);
+            (
+                state.fence.clone(),
+                state.coverage.clone(),
+                state.dirty_defs.clone(),
+            )
+        });
+        assert!(pool.active_wal_segment_seq() > 1);
+        let tip = root.join(wal_segment_filename(pool.active_wal_segment_seq()));
+        drop(pool);
+        let tear = |fs: &F, path: &Path| {
+            let valid = fs.metadata(path).unwrap().len;
+            fs.open(path, Open::RW)
+                .unwrap()
+                .persist_torn(&[0xaa; 7], Some(valid))
+                .unwrap();
+            valid
+        };
+        let valid = tear(&fs, &tip);
+        let mut disk = fs;
+        for _ in 0..2 {
+            disk = restart(&disk);
+            let mut pool = open(disk.clone());
+            assert_eq!(disk.metadata(&tip).unwrap().len, valid);
+            assert_eq!(pool.identity_page_stats(), (paged as u64, 0, 0));
+            for (tid, (fence, coverage, dirty)) in [primary, replica].into_iter().zip(&expected) {
+                let state = &pool.tablets[&tid];
+                assert_eq!(&state.fence, fence);
+                assert_eq!(&state.coverage, coverage);
+                assert_eq!(&state.dirty_defs, dirty);
+                assert_eq!(state.directory.paged_identities(), paged / 2);
+                assert_eq!(state.directory.len(), half as usize);
+            }
+            let owner = &pool.tablets[&primary];
+            assert_eq!(
+                owner.allocator.as_ref().unwrap().get(last.series_id),
+                Some(last.clone())
+            );
+            assert_eq!(
+                pool.tablets[&replica].directory.get(earlier.series_id),
+                Some(earlier.clone())
+            );
+            assert!(pool.tablets[&replica].allocator.is_none());
+            let retry = pool.submit_node_write_batch(NodeWriteBatch {
+                sub_batches: vec![write.clone()],
+            });
+            assert!(retry.results[0].as_ref().unwrap().deduplicated_from_ledger);
+        }
+
+        // A CRC-valid conflicting definition after the shared cut must
+        // reject the open before the later torn tail can be truncated.
+        let mut pool = open(disk.clone());
+        let mut conflict = last;
+        conflict.canonical_labels = vec![CanonicalLabel::new("id", "conflict").unwrap()];
+        let payload = WalRecordPayload::PrimaryWrite {
+            recorded_at: MonoMillis(0),
+            sub_batch_id: SubBatchId(2),
+            payload_sha256: [2; 32],
+            series_defs: vec![conflict],
+            samples: vec![],
+        };
+        pool.append_wal_or_poison(&[(primary, epoch, TabletSeq(2), scope, payload)])
+            .unwrap();
+        let tip = root.join(wal_segment_filename(pool.active_wal_segment_seq()));
+        drop(pool);
+        let valid = tear(&disk, &tip);
+        let disk = restart(&disk);
+        assert!(matches!(
+            PersistentTabletPool::open(disk.clone(), root, Arc::new(SimClock::new(0)), config),
+            Err(ContractError::SeriesDefinitionConflict { .. })
+        ));
+        assert_eq!(disk.metadata(&tip).unwrap().len, valid + 7);
+    }
+
+    #[test]
+    fn wal_rebuild_shares_one_cut_across_roles_and_rotations() {
+        let root = tempfile::tempdir().unwrap();
+        replay_interleaved_wal(
+            RealFs::default(),
+            root.path(),
+            |_| RealFs::default(),
+            RESTORE_ROWS,
+        );
+    }
+
+    #[test]
+    fn wal_rebuild_survives_crashes_without_scratch() {
+        let fs = CrashFs::with_limits(CrashLimits {
+            max_file_bytes: 4 << 20,
+            max_total_bytes: 16 << 20,
+            ..CrashLimits::default()
+        });
+        replay_interleaved_wal(
+            fs,
+            Path::new("/wal-rebuild"),
+            |fs| fs.crash_image().recover(),
+            0,
+        );
+    }
+
+    #[test]
+    fn wal_rebuild_cuts_inside_one_frame_and_defers_sparse_rewrites() {
+        let root = tempfile::tempdir().unwrap();
+        let fs = RealFs::default();
+        let mut errors = 0;
+        let mut rebuild = Rebuild::new(&fs, root.path(), BUDGET, &mut errors);
+        let mut pool = PersistentTabletPool::open(
+            CrashFs::new(),
+            "/state",
+            Arc::new(SimClock::new(0)),
+            TabletPoolConfig::default(),
+        )
+        .unwrap();
+        pool.enable_catalog_v2();
+        let group = ScopeGroupId::SHARED;
+        let tid = TabletId(1);
+        let range = SlotRange::new(1, 1).unwrap();
+        let epoch = Epoch(1);
+        let mut state = pool
+            .new_registered_state(TabletRegistration::standard(
+                group,
+                tid,
+                range,
+                epoch,
+                TabletRole::Secondary,
+                CoverageManifest::new_full(group, tid, range, epoch),
+            ))
+            .unwrap();
+        let sparse = |n| definition(1_000_000 + n, n);
+        for n in 1..=RESTORE_ROWS as u64 {
+            rebuild.apply_wal(&mut state, &sparse(n), 1).unwrap();
+        }
+        // No finish_wal_record or final page_recovered has run yet.
+        assert_eq!(state.directory.paged_identities(), RESTORE_ROWS);
+        let first = sparse(1);
+        rebuild.apply_wal(&mut state, &first, 2).unwrap();
+        assert_eq!(state.dirty_defs[&first.series_id], 1);
+        assert!(rebuild.wal_growth.is_empty());
+        assert!(matches!(
+            rebuild.apply_wal(&mut state, &definition(1_000_001, 2), 3),
+            Err(ContractError::SeriesDefinitionConflict { .. })
+        ));
+        // Simulate pressure from the other tablets. A thousand new sparse
+        // rows do not justify rewriting the previous 32K-row image.
+        rebuild.rows = RESTORE_ROWS - 1024;
+        for n in RESTORE_ROWS + 1..=RESTORE_ROWS + 1024 {
+            rebuild.apply_wal(&mut state, &sparse(n as u64), 4).unwrap();
+        }
+        pool.tablets.insert(tid, state);
+        rebuild.finish_wal_record(&mut pool.tablets);
+        let state = &pool.tablets[&tid];
+        assert_eq!(state.directory.paged_identities(), RESTORE_ROWS);
+        let tail = sparse(RESTORE_ROWS as u64 + 1024);
+        assert_eq!(state.directory.get(tail.series_id), Some(tail));
+        assert_eq!(errors, 0);
+    }
 
     #[test]
     fn primary_recovery_seals_a_concentrated_history_before_finishing_the_tablet() {

@@ -1128,6 +1128,12 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         let mut pending_wal_sync = Vec::new();
 
         let valid_wal_count = scanned_valid_wals.len();
+        let mut wal_rebuild = identity::Rebuild::new(
+            fs.as_ref(),
+            &root,
+            identity_threshold,
+            &mut identity_page_failures,
+        );
         for (idx, (seg_seq, seg_path, seg_header, records, valid_byte_len, had_torn_tail)) in
             scanned_valid_wals.into_iter().enumerate()
         {
@@ -1276,7 +1282,14 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     }
                 }
 
-                Self::replay_wal_record(&mut tablets, rec, snapshot.manifest_node_lsn, reopen_now)?;
+                Self::replay_wal_record(
+                    &mut tablets,
+                    rec,
+                    snapshot.manifest_node_lsn,
+                    reopen_now,
+                    &mut wal_rebuild,
+                )?;
+                wal_rebuild.finish_wal_record(&mut tablets);
             }
 
             if is_last {
@@ -1409,6 +1422,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         rec: &DecodedWalRecord,
         manifest_node_lsn: u64,
         reopen_now: MonoMillis,
+        rebuild: &mut identity::Rebuild<'_, F>,
     ) -> Result<()> {
         let tid = rec.header.tablet_id;
         let Some(state) = tablets.get_mut(&tid) else {
@@ -1451,7 +1465,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 }
                 let mut slot_updates = Vec::new();
                 for def in series_defs {
-                    state.apply_durable_definition(def, rec.node_lsn)?;
+                    rebuild.apply_wal(state, def, rec.node_lsn)?;
                     slot_updates.push((def.series_id.slot(), def.series_id.local()));
                 }
                 state
@@ -1489,7 +1503,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 if seq > state.fence.durable_seq {
                     let mut slot_updates = Vec::new();
                     for def in inline_series_defs {
-                        state.apply_durable_definition(def, rec.node_lsn)?;
+                        rebuild.apply_wal(state, def, rec.node_lsn)?;
                         slot_updates.push((def.series_id.slot(), def.series_id.local()));
                     }
                     // A replica frame can omit definitions already covered by the durable prefix.
