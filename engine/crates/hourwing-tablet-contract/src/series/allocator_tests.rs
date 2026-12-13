@@ -527,6 +527,72 @@ fn append_only_cuts_share_old_files_bound_filters_and_merge_sorted_runs() {
 }
 
 #[test]
+fn a_growing_suffix_keeps_the_first_image_until_its_filter_no_longer_fits() {
+    let slots = SlotRange::new(1, 1).unwrap();
+    let mut directory = Arc::new(ReplicaSeriesDirectory::new(TabletId(1), slots));
+    let mut allocator = Arc::new(
+        PrimarySeriesAllocator::from_max_local_ids(TabletId(1), slots, &BTreeMap::new()).unwrap(),
+    );
+    let mut first_bytes = [0; 2];
+    let mut prior = 0;
+    for (total, budget, expected_runs) in [
+        (1024, 4096, 1),
+        (2048, 4096, 2),
+        (4096, 4096, 2),
+        (8192, 4096, 2),
+        (16384, 512, 1),
+    ] {
+        for local in prior + 1..=total {
+            let def = run_row(local);
+            Arc::make_mut(&mut allocator)
+                .restore_existing_ref(&def)
+                .unwrap();
+            Arc::make_mut(&mut directory).apply_series_def(def).unwrap();
+        }
+        let before = directory.definitions_snapshot();
+        let plans = [directory.page_plan(1), allocator.page_plan(1)];
+        for (which, plan) in plans.into_iter().enumerate() {
+            let plan = plan.unwrap().with_filter_budget(budget);
+            let predicted = plan.image_bytes();
+            let prepared = plan.prepare(writer()).unwrap();
+            assert!(prepared.install(&mut directory, Some(&mut allocator)));
+            let pages = if which == 0 {
+                directory.fast_identities.cold.as_ref().unwrap()
+            } else {
+                allocator.flat.cold.as_ref().unwrap()
+            };
+            let (written, replaced, kept) = prepared.seal_bytes();
+            assert!(written as usize <= predicted);
+            assert_eq!(pages.runs.len(), expected_runs);
+            assert!(pages.runs.iter().map(Run::filter_bytes).sum::<usize>() <= budget);
+            if prior == 0 {
+                first_bytes[which] = written;
+                assert_ne!(written, 0);
+            } else if expected_runs == 2 {
+                assert_eq!(kept, first_bytes[which]);
+                assert_eq!(pages.runs[0].sealed, 1024);
+            } else {
+                assert_eq!(kept, 0);
+                assert!(replaced >= first_bytes[which]);
+            }
+        }
+        for local in [1, 1024, prior + 1, total] {
+            let def = run_row(local);
+            let packed = encode_canonical_label_bytes(&def.canonical_labels);
+            let key = fingerprint_packed_labels(def.scope_id, &packed);
+            let hit = allocator
+                .lookup_packed_entry(key, def.scope_id, &packed)
+                .unwrap();
+            assert_eq!(hit.series_id, def.series_id);
+            assert_eq!(hit.first_origin, def.first_origin);
+            assert_eq!(directory.get(def.series_id).as_ref(), Some(&def));
+            assert_eq!(before.get(def.series_id).as_ref(), Some(&def));
+        }
+        prior = total;
+    }
+}
+
+#[test]
 fn a_promoted_alias_folds_every_run_even_when_old_slots_are_unchanged() {
     let slots = SlotRange::new(1, 1).unwrap();
     let mut directory = Arc::new(ReplicaSeriesDirectory::new(TabletId(1), slots));

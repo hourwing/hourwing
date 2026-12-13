@@ -58,7 +58,14 @@ impl<'a> Cut<'a> {
             let preceding = &runs[..count - 1];
             let previous = runs[count - 1].sealed;
             let head = preceding.last().map_or(0, |run| run.sealed);
-            // Adjacent runs differ geometrically. Fold a small older run
+            // A stable first generation keeps repeated lookups from pulling
+            // a growing suffix of newer IDs into the same working set. Only
+            // reserve it when it has a filter and leaves at least half the
+            // allowance for that suffix. Empty filters cannot skip misses.
+            if count == 1 && (1..=budget / 2).contains(&runs[0].filter_bytes()) {
+                break;
+            }
+            // Remaining runs differ geometrically. Fold a small older run
             // into this cut, but leave a much larger one completely cold.
             if count < MAX_RUNS && previous - head > (slots.len - previous).saturating_mul(2) {
                 break;
