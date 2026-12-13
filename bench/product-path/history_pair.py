@@ -86,6 +86,8 @@ def compare(fixed, rotating, block):
         control = statistics.median(stable[start:stop])
         actual = statistics.median(fresh[start:stop])
         blocks.append(dict(first=start + 1, last=stop, fixed_mib=round(control, 2),
+                           fixed_min_mib=min(stable[start:stop]),
+                           rotating_min_mib=min(fresh[start:stop]),
                            rotating_mib=round(actual, 2), difference_mib=round(actual - control, 2)))
     # A flat difference never overrides either absolute memory or deadline gate.
     passed = all(r["passed"] and not r["failure_reasons"] and r["within_deadlines"]
@@ -100,7 +102,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fixed", type=Path)
     parser.add_argument("rotating", type=Path)
-    parser.add_argument("--block", type=int, default=8, help="rounds per median")
+    parser.add_argument("--block", type=int, default=8, help="rounds per minimum and median")
     args = parser.parse_args()
     try:
         result = compare(json.loads(args.fixed.read_text()), json.loads(args.rotating.read_text()), args.block)

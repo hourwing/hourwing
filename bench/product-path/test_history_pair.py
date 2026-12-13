@@ -38,12 +38,24 @@ class PairedHistory(unittest.TestCase):
         self.assertEqual(result["fixed_span_mib"], 3)
         self.assertEqual([v["difference_mib"] for v in result["median_blocks"]], [15] * 3)
         self.assertEqual(result["median_blocks"][-1]["last"], 9)
+        self.assertEqual([v["fixed_min_mib"] for v in result["median_blocks"]], [300, 304, 308])
+        self.assertEqual([v["rotating_min_mib"] for v in result["median_blocks"]], [315, 319, 323])
         self.assertEqual(result["tail_difference"]["change_mib"], 0)
         self.assertEqual(result["tail_difference"]["slope_mib_per_round"], 0)
         fresh["round_end_nodes_mib"] = [v["rss_mib"] for v in fresh.pop("waves") if v["kind"] == "cold"]
         fresh["audits"] = fresh.pop("stages")
         fresh["expiry"] = fresh["audits"].pop("expiry")
         self.assertEqual(history_pair.compare(fixed, fresh, 4), result)
+
+    def test_minimum_uses_simultaneous_nodes_and_does_not_hide_a_higher_floor(self):
+        fixed, fresh = report(True), report(False)
+        for index, sample in enumerate(v for v in fresh["waves"] if v["kind"] == "cold"):
+            sample["rss_mib"] = ([50 + index, 100, 150 - index] if index % 4
+                                  else [90, 100, 90 + index])
+        fresh["memory"] = churn.memory_summary(fresh["waves"], fresh["plateau_mib"], False)
+        blocks = history_pair.compare(fixed, fresh, 4)["median_blocks"]
+        self.assertEqual([b["rotating_min_mib"] for b in blocks], [280, 284, 288])
+        self.assertEqual(blocks[0]["rotating_mib"], blocks[1]["rotating_mib"])
 
     def test_history_slope_subtracts_common_drift_and_ignores_warmup(self):
         fixed = [300 + 5 * i for i in range(11)]

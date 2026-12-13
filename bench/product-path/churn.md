@@ -67,8 +67,10 @@ python3 -B bench/product-path/history_pair.py mixed-fixed.json mixed.json --bloc
 This checks that both receipts use the same executable, load and limits.
 Also keep the host, allocator environment and competing work identical.
 The command checks four audits per run and reconstructs the aggregate RSS at
-each cold-wave end. Each block shows the two medians and their difference
-(rotating minus fixed). A widening gap warrants investigation even if each run
+each cold-wave end. Each block shows the minimum and median for both runs and
+the difference between medians (rotating minus fixed). The minimum is the
+lowest simultaneous three-process total. A rising minimum can reveal growth
+under transient peaks. A widening gap warrants investigation even if each run
 passes. A flat gap cannot clear a failed deadline or the absolute RSS gate.
 The command exits with 0 for two passing runs, 1 for a completed pair with a
 failed gate and 2 for incomplete, inconsistent or mismatched inputs.
