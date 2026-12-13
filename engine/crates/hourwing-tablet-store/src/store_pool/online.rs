@@ -142,6 +142,38 @@ type L0Catalog = Arc<BTreeMap<u64, L0PartMeta>>;
 type L1Catalog = Arc<BTreeMap<u64, SingleScopePartMeta>>;
 type ScopeRows = BTreeMap<ScopeId, Vec<TimedSample>>;
 
+// A large, fully visible, single-scope checkpoint already has the shape
+// of an L1 part. Wide windows still need the regular time-splitting pass.
+fn fits_single_l1(
+    by_scope: &ScopeRows,
+    watermark: ReadWatermark,
+    classifier: &ScopeTierClassifier,
+    max_part_span_ms: Option<i64>,
+) -> bool {
+    if by_scope.len() != 1 {
+        return false;
+    }
+    let (&scope, rows) = by_scope.first_key_value().expect("one scope");
+    if rows.len() as u64 <= SMALL_MERGE_ROWS || rows.len() > CHECKPOINT_ROWS_PER_TABLET {
+        return false;
+    }
+    let policy = classifier.policy_for_scope(scope);
+    let max_span = max_part_span_ms
+        .unwrap_or(i64::MAX)
+        .min(policy.t_max_ms)
+        .max(1);
+    let mut earliest = i64::MAX;
+    let mut latest = i64::MIN;
+    for row in rows {
+        if !row.origin.is_visible_at(watermark) {
+            return false;
+        }
+        earliest = earliest.min(row.timestamp_ms);
+        latest = latest.max(row.timestamp_ms);
+    }
+    latest.saturating_sub(earliest) < max_span && rows.len() as u64 <= policy.samples_max
+}
+
 /// Move whole scopes into successive parts without copying sample buffers.
 /// The usual single-part checkpoint reuses the original map.
 fn l0_scope_groups(mut rows: ScopeRows, limit: usize) -> impl Iterator<Item = ScopeRows> {
@@ -470,12 +502,34 @@ impl OnlineMaintenance {
                     CompactionKind::L1Split => {}
                 }
             }
-            let (cut, count, by_scope) = work.checkpoint_prefix();
+            let (cut, count, mut by_scope) = work.checkpoint_prefix();
             let checkpointed = cut > work.cut;
             if checkpointed {
                 update.cut = cut;
                 update.staged_rows = count;
-                if !by_scope.is_empty() {
+                if split_windows
+                    && fits_single_l1(&by_scope, work.watermark, &classifier, max_part_span_ms)
+                {
+                    // Preserve every version just as an L0 checkpoint would.
+                    // The same part, directory and manifest barriers guard this cut.
+                    let (scope_id, rows) = by_scope.pop_first().expect("single-scope checkpoint");
+                    let part_id = take_part_id(&mut next_part_id)?;
+                    let meta = outputs.write_l1(
+                        &root.join(l1_part_filename(part_id)),
+                        L1PartBuildParams {
+                            part_id,
+                            level: 1,
+                            tablet_id: work.id,
+                            scope_id,
+                            hash_shard: (0, 0),
+                            zstd_level: config.zstd_level,
+                        },
+                        rows,
+                    )?;
+                    Arc::make_mut(&mut update.l1).insert(part_id, meta);
+                    stats.checkpoint_parts += 1;
+                    stats.checkpoint_rows += count;
+                } else if !by_scope.is_empty() {
                     // One update owns the entire prefix. Publish every part together before
                     // retiring any of its staging rows or reclaiming the corresponding WAL.
                     let l0 = Arc::make_mut(&mut update.l0);
@@ -1321,6 +1375,132 @@ mod tests {
             assert_eq!(rows[0].value, SampleValue::Float(n as f64));
             assert_eq!(rows[0].origin, OriginSeq::new(EPOCH, TabletSeq(n), 0));
         }
+    }
+
+    #[test]
+    fn aligned_checkpoint_preserves_versions_and_replays_wal_after_a_failed_barrier() {
+        let fs = CrashFs::new();
+        let mut pool = open_pool(fs.clone());
+        pool.enable_catalog_v2();
+        let slots = SlotRange::new(0, 63).unwrap();
+        pool.register_tablet(TabletRegistration::standard(
+            ScopeGroupId::SHARED,
+            TABLET,
+            slots,
+            EPOCH,
+            TabletRole::Secondary,
+            CoverageManifest::new_full(ScopeGroupId::SHARED, TABLET, slots, EPOCH),
+        ))
+        .unwrap();
+        let scope = ScopeId(3);
+        let series_id = SeriesId::encode(SlotId(0), 1).unwrap();
+        let first = TabletSeq(1);
+        let last = TabletSeq(2);
+        let def = SeriesDef::new(
+            scope,
+            series_id,
+            vec![CanonicalLabel::new("__name__", "aligned").unwrap()],
+            OriginSeq::new(EPOCH, first, 0),
+        )
+        .unwrap();
+        let row = |seq: TabletSeq, index: u32| TimedSample {
+            series_id,
+            timestamp_ms: i64::from(index),
+            start_timestamp_ms: 0,
+            value: SampleValue::Float(seq.0 as f64),
+            origin: OriginSeq::new(EPOCH, seq, index),
+        };
+        let count = SMALL_MERGE_ROWS as u32;
+        let frame = |seq: TabletSeq, samples, inline_series_defs| TabletReplicateFrame {
+            tablet_id: TABLET,
+            epoch: EPOCH,
+            tablet_seq: seq,
+            scope_id: scope,
+            sub_batch_id: SubBatchId(seq.0.into()),
+            payload_sha256: [seq.0 as u8; 32],
+            piggybacked_committed_seq: seq,
+            inline_series_defs,
+            samples,
+        };
+        let receipts = pool.apply_node_replicate_batch(NodeReplicateBatch {
+            frames: vec![
+                frame(
+                    first,
+                    (0..count).map(|i| row(first, i)).collect(),
+                    vec![def],
+                ),
+                frame(last, vec![row(last, 0)], Vec::new()),
+            ],
+        });
+        assert!(receipts.results.iter().all(|ack| ack.is_ok()));
+        let before = pool.manifest_seq();
+        let path = Path::new(ROOT).join(l1_part_filename(pool.next_part_id));
+        drop(pool);
+        let verify = |pool: &PersistentTabletPool<CrashFs, SimClock>| {
+            for seq in [first, last] {
+                let view = pool
+                    .open_read_view(TABLET, scope, ReadWatermark::new(EPOCH, seq))
+                    .unwrap();
+                let rows = view
+                    .query_series_samples(series_id, CoverageManifest::ALL_TIME)
+                    .unwrap();
+                assert_eq!(rows.len(), count as usize);
+                assert_eq!(rows[0], row(seq, 0));
+                assert_eq!(rows.last().unwrap(), &row(first, count - 1));
+            }
+        };
+        let rule = Rule::once(Op::SyncAll, PathMatch::Exact(path), Action::SyncFailure);
+        let faulty = FaultFs::new(fs.clone(), 1, vec![rule]).unwrap();
+        let failed = Mutex::new(open_pool(faulty.clone()));
+        assert!(matches!(
+            OnlineMaintenance::default().step(&failed),
+            Err(ContractError::StorageIo(_))
+        ));
+        assert_eq!(faulty.faults().len(), 1);
+        drop(failed);
+        let fs = fs.crash_image().recover();
+        let recovered = open_pool(fs.clone());
+        assert_eq!(recovered.manifest_seq(), before);
+        assert!(recovered.l1_parts(TABLET).unwrap().is_empty());
+        verify(&recovered);
+        let pool = Mutex::new(recovered);
+        let step = OnlineMaintenance::default().step(&pool).unwrap();
+        assert_eq!(
+            (step.checkpoint_parts, step.checkpoint_rows),
+            (1, count as usize + 1)
+        );
+        drop(pool);
+        let recovered = open_pool(fs.crash_image().recover());
+        assert!(recovered.l0_part_ids(TABLET).unwrap().is_empty());
+        assert_eq!(recovered.l1_parts(TABLET).unwrap().len(), 1);
+        verify(&recovered);
+    }
+
+    #[test]
+    fn direct_l1_rejects_small_partial_mixed_scope_or_wide_checkpoints() {
+        let classifier = ScopeTierClassifier::new(Default::default()).unwrap();
+        let first = ReadWatermark::new(EPOCH, TabletSeq(1));
+        let last = ReadWatermark::new(EPOCH, TabletSeq(2));
+        let sample = TimedSample {
+            series_id: SeriesId::encode(SlotId(0), 1).unwrap(),
+            timestamp_ms: 0,
+            start_timestamp_ms: 0,
+            value: SampleValue::Float(1.0),
+            origin: OriginSeq::new(EPOCH, TabletSeq(2), 0),
+        };
+        let fits = |rows, watermark| fits_single_l1(rows, watermark, &classifier, Some(1000));
+        let mut by_scope =
+            ScopeRows::from([(ScopeId(1), vec![sample.clone(); SMALL_MERGE_ROWS as usize])]);
+        assert!(!fits(&by_scope, last));
+        by_scope.get_mut(&ScopeId(1)).unwrap().push(sample.clone());
+        assert!(fits(&by_scope, last));
+        assert!(!fits(&by_scope, first));
+        by_scope.get_mut(&ScopeId(1)).unwrap()[0].timestamp_ms = 1000;
+        assert!(!fits(&by_scope, last));
+        by_scope.get_mut(&ScopeId(1)).unwrap()[0].timestamp_ms = 999;
+        assert!(fits(&by_scope, last));
+        by_scope.insert(ScopeId(2), vec![sample]);
+        assert!(!fits(&by_scope, last));
     }
 
     #[test]
