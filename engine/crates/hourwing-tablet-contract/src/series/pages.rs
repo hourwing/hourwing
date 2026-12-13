@@ -1862,6 +1862,60 @@ mod paging_tests {
     }
 
     #[test]
+    fn both_identity_indexes_obey_a_smaller_filter_budget_on_the_next_seal() {
+        let (mut directory, mut allocator) = indexes();
+        let mut end = 0;
+        for (added, budget, expected_runs) in [
+            (256, 2048, 1),
+            (64, 2048, 2),
+            (16, 2048, 3),
+            (8, 64, 1),
+            (8, 0, 1),
+            (8, 7, 2),
+        ] {
+            for local in end + 1..=end + added {
+                let def = label_row(local, false);
+                Arc::make_mut(&mut allocator)
+                    .restore_existing_ref(&def)
+                    .unwrap();
+                Arc::make_mut(&mut directory).apply_series_def(def).unwrap();
+            }
+            end += added;
+            let old = directory.definitions_snapshot();
+            for plan in [directory.page_plan(1), allocator.page_plan(1)] {
+                let file = RealFs::default()
+                    .page_writer(&std::env::temp_dir())
+                    .unwrap()
+                    .unwrap();
+                let plan = plan.unwrap().with_filter_budget(budget);
+                let estimate = plan.image_bytes();
+                let sealed = plan.prepare(file).unwrap();
+                assert!(sealed.seal_bytes().0 <= estimate as u64);
+                assert!(sealed.install(&mut directory, Some(&mut allocator)));
+            }
+            for index in [&directory.fast_identities.cold, &allocator.flat.cold] {
+                let runs = &index.as_ref().unwrap().runs;
+                assert_eq!(runs.len(), expected_runs);
+                let bytes: usize = runs.iter().map(Run::filter_bytes).sum();
+                assert!(bytes <= budget);
+                assert_eq!(bytes == 0, budget < 8);
+            }
+            for local in 1..=end {
+                let def = label_row(local, false);
+                assert_eq!(old.get(def.series_id).as_ref(), Some(&def));
+                assert!(directory.has_exact_definition_at_or_earlier(&def));
+                assert_eq!(
+                    allocator
+                        .find_existing(def.scope_id, SlotId(1), &def.canonical_labels)
+                        .unwrap()
+                        .as_ref(),
+                    Some(&def)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn sparse_backfills_merge_only_the_suffix_until_a_cold_id_changes() {
         let (mut dir, mut alloc) = indexes();
         let mut expected = BTreeMap::new();
