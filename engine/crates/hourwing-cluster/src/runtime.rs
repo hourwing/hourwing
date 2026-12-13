@@ -1053,15 +1053,17 @@ impl StorageNode {
         control_plane: &dyn ControlPlaneService,
         node_id: NodeId,
         clock: &dyn Clock,
-        watermarks: &[ReplicaWatermark],
-        tablets: impl Iterator<Item = (ScopeGroupId, TabletId)>,
+        report: impl FnOnce() -> Vec<ReplicaWatermark>,
+        extra_tablets: impl Iterator<Item = (ScopeGroupId, TabletId)>,
     ) -> Result<Arc<RoutingTableSnapshot>, ClusterHttpError> {
-        // Order grant requests and their installation, even at identical clock readings.
+        // Serialize the snapshot too. A parked sender must never report an older
+        // installation after a concurrent renewal has reported a new epoch.
         // Never acquires `self.pool`: reads fence metadata from the leaf `self.fences` snapshot.
         let _renewal = self.renewal.lock();
+        let watermarks = report();
         let sent = clock.now();
         let grant = control_plane
-            .process_heartbeat_in_memory(node_id, sent, sent, watermarks)
+            .process_heartbeat_in_memory(node_id, sent, sent, &watermarks)
             .map_err(|_| ClusterHttpError::unavailable("primary lease heartbeat failed"))?;
         if !grant.leader_quorum_valid || grant.granted_local_lease_ns == 0 {
             return Err(ClusterHttpError::unavailable(
@@ -1070,7 +1072,8 @@ impl StorageNode {
         }
         {
             let mut leases = self.leases.write();
-            for (group, tid) in tablets {
+            let reported = watermarks.iter().map(|wm| (wm.group, wm.tablet));
+            for (group, tid) in reported.chain(extra_tablets) {
                 let fence = self
                     .fences
                     .get(tid)
@@ -1428,8 +1431,8 @@ impl ClusterRuntime {
                 control_plane.as_ref(),
                 node_id,
                 clock.as_ref(),
-                &watermarks,
-                watermarks.iter().map(|wm| (wm.group, wm.tablet)),
+                || watermarks,
+                std::iter::empty(),
             );
             nodes.insert(node_id, node);
         }
@@ -2386,23 +2389,23 @@ impl ClusterRuntime {
         // Carry the locally committed watermarks: a freshly elected control-plane leader starts
         // with none, and without them it would plan strong reads at seq 0.
         // Read directly from the leaf atomic fence snapshot without acquiring `node.pool`.
-        let watermarks: Vec<_> = node
-            .fences
-            .installed_watermarks()
-            .into_iter()
-            .map(|(group, tablet, committed, epoch)| ReplicaWatermark {
-                group,
-                tablet,
-                committed,
-                epoch,
-            })
-            .collect();
         node.renew_primary_leases(
             self.control_plane.as_ref(),
             node_id,
             self.clock.as_ref(),
-            &watermarks,
-            watermarks.iter().map(|wm| (wm.group, wm.tablet)),
+            || {
+                node.fences
+                    .installed_watermarks()
+                    .into_iter()
+                    .map(|(group, tablet, committed, epoch)| ReplicaWatermark {
+                        group,
+                        tablet,
+                        committed,
+                        epoch,
+                    })
+                    .collect()
+            },
+            std::iter::empty(),
         )
     }
 
@@ -2825,7 +2828,7 @@ impl ClusterRuntime {
                 self.control_plane.as_ref(),
                 nid,
                 self.clock.as_ref(),
-                &[],
+                Vec::new,
                 subs.iter().map(|s| (s.scope_group, s.tablet_id)),
             )?
         };

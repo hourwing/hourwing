@@ -2487,6 +2487,7 @@ impl LeaderVolatileMemory {
         reports: &[ReplicaWatermark],
     ) {
         let seen = self.heartbeat_seen_mono.entry(node).or_insert(received);
+        let current = received >= *seen;
         *seen = (*seen).max(received);
         for wm in reports {
             let seq = self
@@ -2494,7 +2495,11 @@ impl LeaderVolatileMemory {
                 .entry((wm.group, wm.tablet, node))
                 .or_insert(0);
             *seq = (*seq).max(wm.committed);
-            self.installed.insert((wm.tablet, node), wm.epoch);
+            // A delayed completion can raise a committed floor, but cannot
+            // replace the installation reported by a newer heartbeat.
+            if current {
+                self.installed.insert((wm.tablet, node), wm.epoch);
+            }
         }
     }
 
@@ -2811,12 +2816,13 @@ impl OpenRaftVoterHandle {
     /// Whether this voter's durable vote is still its own committed leadership of `term`.
     fn holds_leader_vote(&self, term: u64) -> bool {
         let state = self.store.inner.read();
-        applied_by(state.last_applied_log, term, self.voter_id)
-            && state.vote.is_some_and(|vote| {
-                vote.committed
-                    && vote.leader_id.term == term
-                    && vote.leader_id.node_id == self.voter_id.0
-            })
+        applied_by(state.last_applied_log, term, self.voter_id) && self.owns_vote(state.vote, term)
+    }
+
+    fn owns_vote(&self, vote: Option<CpVote>, term: u64) -> bool {
+        vote.is_some_and(|v| {
+            v.committed && v.leader_id.term == term && v.leader_id.node_id == self.voter_id.0
+        })
     }
 
     /// The age of this voter's newest contact by a leader of a term before `term`, for the
@@ -2918,25 +2924,67 @@ impl OpenRaftVoterHandle {
         // expired majority, even when the leader term has not changed.
         let checked_at = self.clock.now().max(now_mono);
         vol.quorum_ack_sent_mono.insert(self.voter_id.0, checked_at);
-        let quorum_needed = (self.all_voters.len() / 2) + 1;
+        let silence_rem = vol.silence_remaining_ns(now_mono);
+        let applied_in_term = vol.applied_as_leader(self.voter_id, metrics.last_applied);
+        (
+            applied_in_term && self.fresh_quorum(&vol, checked_at),
+            term,
+            silence_rem,
+        )
+    }
+
+    fn fresh_quorum(&self, vol: &LeaderVolatileMemory, checked_at: MonoInstant) -> bool {
         let lease_budget_ns = self.quorum_lease_budget_ns();
-        let valid_contacts = self
-            .all_voters
+        self.all_voters
             .iter()
             .filter(|&&vid| {
                 vol.quorum_ack_sent_mono
                     .get(&vid)
                     .is_some_and(|&ack_at| checked_at.0.saturating_sub(ack_at.0) <= lease_budget_ns)
             })
-            .count();
+            .count()
+            > self.all_voters.len() / 2
+    }
 
-        let silence_rem = vol.silence_remaining_ns(now_mono);
-        let applied_in_term = vol.applied_as_leader(self.voter_id, metrics.last_applied);
-        (
-            applied_in_term && valid_contacts >= quorum_needed,
-            term,
-            silence_rem,
-        )
+    fn accept_heartbeat(
+        &self,
+        vol: &mut LeaderVolatileMemory,
+        term: u64,
+        quorum_valid: bool,
+        node: NodeId,
+        received: MonoInstant,
+        reports: &[ReplicaWatermark],
+    ) -> Result<(bool, CpReplicatedCatalog), ControlPlaneError> {
+        // The first quorum check released volatile. Reject a change of leader
+        // before recording observations, even when no grant was requested.
+        let state = self.store.inner.read();
+        let current = self.raft_metrics();
+        if vol.observed_leader_term != term
+            || current.state != ServerState::Leader
+            || current.current_term != term
+            || !self.owns_vote(state.vote, term)
+            || self.store.disk.as_ref().is_some_and(|d| d.is_failed())
+        {
+            return Err(ControlPlaneError::NotLeader { leader_hint: None });
+        }
+        let catalog = state.catalog.clone();
+        self.presence.record(node, received);
+        vol.generation = vol.generation.wrapping_add(1);
+        vol.observe_heartbeat(node, received, reports);
+
+        // Keep the durable vote pinned through contact recording. Re-age
+        // existing ACKs here without simulating another round or moving the grant.
+        let grant = quorum_valid
+            && self.contacts.touch_if(term, || {
+                applied_by(state.last_applied_log, term, self.voter_id)
+                    && self.fresh_quorum(vol, self.clock.now().max(received))
+                    && !self
+                        .store
+                        .disk
+                        .as_ref()
+                        .is_some_and(|disk| disk.is_failed())
+            });
+        Ok((grant, catalog))
     }
 
     fn leader_routing_probe(
@@ -3857,18 +3905,18 @@ impl ControlPlaneService for OpenRaftVoterHandle {
         // lease of the older epoch had ended, so its live grants can name only the same holder.
         // The silence window keeps guarding every epoch change.
         let (quorum_valid, term, _) = self.refresh_quorum_contact(received_mono);
-        self.presence.record(node_id, received_mono);
+        if term != metrics.current_term {
+            return Err(ControlPlaneError::NotLeader { leader_hint: None });
+        }
         let mut vol = self.volatile.lock();
-        vol.generation = vol.generation.wrapping_add(1);
-        // A grant is recorded as this voter's own contact before it is made, and never after
-        // this voter voted for a newer term, so the report of that vote covers it.
-        let quorum_valid = quorum_valid
-            && vol.observed_leader_term == term
-            && self
-                .contacts
-                .touch_if(term, || self.holds_leader_vote(term));
-        let catalog = self.store.catalog_snapshot();
-        vol.observe_heartbeat(node_id, received_mono, committed_watermarks);
+        let (quorum_valid, catalog) = self.accept_heartbeat(
+            &mut vol,
+            term,
+            quorum_valid,
+            node_id,
+            received_mono,
+            committed_watermarks,
+        )?;
 
         let mut granted_tablets = Vec::new();
         let node_healthy = catalog
@@ -4540,5 +4588,152 @@ mod quorum_contact_tests {
         clock.advance_ns(1);
         assert!(!leader.refresh_quorum_contact(received).0);
         cluster.shutdown().unwrap();
+    }
+
+    fn report(epoch: u64, committed: u64) -> ReplicaWatermark {
+        ReplicaWatermark {
+            group: ScopeGroupId::SHARED,
+            tablet: TabletId(1),
+            epoch: Epoch(epoch),
+            committed,
+        }
+    }
+
+    #[test]
+    fn grant_rechecks_ack_age_after_refresh_but_keeps_same_term_reports() {
+        let clock = Arc::new(SimClock::new(1_000_000_000));
+        let cluster =
+            OpenRaftCluster::bootstrap_with_sim_clock(clock.clone(), &[], 1, &[]).unwrap();
+        let leader = cluster.wait_for_leader(Duration::from_secs(4)).unwrap();
+        let node = NodeId(1);
+        let received = clock.now();
+        let (ok, term, _) = leader.refresh_quorum_contact(received);
+        assert!(ok);
+        // Two requests passed the first check. Resume one exactly at the
+        // inclusive deadline, the other one nanosecond later.
+        clock.advance_ns(leader.quorum_lease_budget_ns());
+        let mut vol = leader.volatile.lock();
+        assert!(
+            leader
+                .accept_heartbeat(&mut vol, term, ok, node, received, &[])
+                .unwrap()
+                .0
+        );
+        clock.advance_ns(1);
+        assert!(
+            !leader
+                .accept_heartbeat(&mut vol, term, ok, node, received, &[report(2, 7)])
+                .unwrap()
+                .0
+        );
+        assert_eq!(leader.vote_report(term + 1), 1);
+        assert_eq!(vol.installed[&(TabletId(1), node)], Epoch(2));
+        assert_eq!(vol.heartbeat_seen_mono[&node], received);
+        drop(vol);
+        cluster.shutdown().unwrap();
+    }
+
+    #[test]
+    fn disk_failure_between_heartbeat_observation_and_contact_blocks_a_grant() {
+        struct FailAtGrant {
+            now: MonoInstant,
+            disk: Arc<socket::RaftDisk>,
+        }
+        impl Clock for FailAtGrant {
+            fn now(&self) -> MonoInstant {
+                self.disk.persist(&CpStoreInner::default()).unwrap_err();
+                self.now
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let disk = socket::RaftDisk::open_store(
+            dir.path().join("raft-state.json"),
+            false,
+            cluster_versions(),
+        )
+        .unwrap()
+        .disk
+        .unwrap();
+        // Make the next persist fail without touching the running cluster.
+        dir.close().unwrap();
+        let clock = Arc::new(SimClock::new(1_000_000_000));
+        let cluster =
+            OpenRaftCluster::bootstrap_with_sim_clock(clock.clone(), &[], 1, &[]).unwrap();
+        let mut leader = cluster.wait_for_leader(Duration::from_secs(4)).unwrap();
+        let now = clock.now();
+        let (ok, term, _) = leader.refresh_quorum_contact(now);
+        assert!(ok);
+        leader.store.disk = Some(disk.clone());
+        leader.clock = Arc::new(FailAtGrant {
+            now,
+            disk: disk.clone(),
+        });
+        assert!(!disk.is_failed());
+        let mut vol = leader.volatile.lock();
+        let (granted, _) = leader
+            .accept_heartbeat(&mut vol, term, ok, NodeId(1), now, &[])
+            .unwrap();
+        assert!(disk.is_failed());
+        assert!(!granted);
+        drop(vol);
+        cluster.shutdown().unwrap();
+    }
+
+    #[test]
+    fn old_leader_completion_cannot_write_into_the_next_term() {
+        let clock = Arc::new(SimClock::new(1_000_000_000));
+        let cluster =
+            OpenRaftCluster::bootstrap_with_sim_clock(clock.clone(), &[], 1, &[]).unwrap();
+        let leader = cluster.wait_for_leader(Duration::from_secs(4)).unwrap();
+        let node = NodeId(2);
+        let now = clock.now();
+        let (ok, term, _) = leader.refresh_quorum_contact(now);
+        assert!(ok);
+        let mut vol = leader.volatile.lock();
+        // The durable vote can change before metrics and volatile notice.
+        let mut lost = leader.clone();
+        let mut state = leader.store.inner.read().clone();
+        state.vote = None;
+        lost.store.inner = Arc::new(RwLock::new(state));
+        assert!(matches!(
+            lost.accept_heartbeat(&mut vol, term, ok, node, now, &[report(1, 99)]),
+            Err(ControlPlaneError::NotLeader { .. })
+        ));
+        assert!(!vol.heartbeat_seen_mono.contains_key(&node));
+
+        vol.begin_leader_term(term + 1, now, &leader.presence);
+        vol.observe_heartbeat(node, now, &[report(2, 7)]);
+        let generation = vol.generation;
+        assert!(matches!(
+            leader.accept_heartbeat(&mut vol, term, ok, node, now, &[report(1, 99)]),
+            Err(ControlPlaneError::NotLeader { .. })
+        ));
+        assert_eq!(vol.generation, generation);
+        assert_eq!(vol.installed[&(TabletId(1), node)], Epoch(2));
+        assert_eq!(
+            vol.watermarks[&(ScopeGroupId::SHARED, TabletId(1), node)],
+            7
+        );
+        assert!(!leader.presence.snapshot().contains_key(&node));
+        drop(vol);
+        cluster.shutdown().unwrap();
+    }
+
+    #[test]
+    fn reordered_reports_keep_the_newest_installation_and_highest_commit() {
+        let mut vol = LeaderVolatileMemory::new();
+        let node = NodeId(1);
+        vol.observe_heartbeat(node, MonoInstant(2), &[report(2, 7)]);
+        vol.observe_heartbeat(node, MonoInstant(1), &[report(1, 8)]);
+        assert_eq!(vol.installed[&(TabletId(1), node)], Epoch(2));
+        assert_eq!(vol.heartbeat_seen_mono[&node], MonoInstant(2));
+        assert_eq!(
+            vol.watermarks[&(ScopeGroupId::SHARED, TabletId(1), node)],
+            8
+        );
+        // Ordered calls can share a simulation clock tick.
+        vol.observe_heartbeat(node, MonoInstant(2), &[report(3, 6)]);
+        assert_eq!(vol.installed[&(TabletId(1), node)], Epoch(3));
     }
 }

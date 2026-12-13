@@ -259,7 +259,10 @@ fn storage_renewal_preserves_revocation_and_reply_time_bound() {
             cp.as_ref(),
             NodeId(1),
             &clock,
-            &[],
+            || {
+                assert!(node.renewal.try_lock().is_none());
+                Vec::new()
+            },
             [(ScopeGroupId::SHARED, tid)].into_iter(),
         )
     };
