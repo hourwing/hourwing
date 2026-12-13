@@ -8,6 +8,7 @@ const RESTORE_LABEL_BYTES: usize = 8 << 20;
 // Express a tablet's share of the WAL input in bytes, charging narrow
 // definitions as well as label payload. Only scheduling uses this estimate.
 const ROW_CHARGE: usize = RESTORE_LABEL_BYTES / RESTORE_ROWS;
+const WAL_BATCH_ROWS: usize = 1024;
 
 fn label_bytes(def: &SeriesDef) -> usize {
     def.canonical_labels.iter().fold(0usize, |bytes, label| {
@@ -94,9 +95,8 @@ impl<'a, F: Fs> Rebuild<'a, F> {
         def: &SeriesDef,
         node_lsn: u64,
     ) -> Result<()> {
-        let added = self.filter.is_some() && !state.directory.contains_series(def.series_id);
-        state.apply_durable_definition(def, node_lsn)?;
-        if added {
+        let changed = state.apply_durable_definition(def, node_lsn)?;
+        if changed && self.filter.is_some() {
             let bytes = label_bytes(def);
             let tid = state.fence.tablet_id;
             let growth = self.wal_growth.entry(tid).or_default();
@@ -106,7 +106,7 @@ impl<'a, F: Fs> Rebuild<'a, F> {
                 // A single frame can contain many cuts. Other tablets become
                 // available once replay releases its borrow of this one.
                 if growth >= RESTORE_LABEL_BYTES {
-                    self.cut_wal(state, growth);
+                    self.cut_wal(state, growth, RESTORE_ROWS);
                 }
                 self.wal_sweep = !self.wal_growth.is_empty();
             }
@@ -122,28 +122,39 @@ impl<'a, F: Fs> Rebuild<'a, F> {
             return;
         }
         // Skip tiny tails, but cap their combined allowance at one window.
-        let minimum = (1024 * ROW_CHARGE).min(RESTORE_LABEL_BYTES / tablets.len().max(1));
+        let minimum = (WAL_BATCH_ROWS * ROW_CHARGE).min(RESTORE_LABEL_BYTES / tablets.len().max(1));
+        // Share the correction window among active tablets, but don't force
+        // a cold rewrite for a handful of edits on a high-fanout node.
+        let hard_rows = RESTORE_ROWS
+            .div_ceil(self.wal_growth.len().max(1))
+            .max(WAL_BATCH_ROWS);
         for (tid, state) in tablets {
             if let Some(&growth) = self.wal_growth.get(tid) {
                 if growth >= minimum {
-                    self.cut_wal(state, growth);
+                    self.cut_wal(state, growth, hard_rows);
                 }
             }
         }
     }
 
-    fn cut_wal(&mut self, state: &mut DiskTabletState, growth: usize) {
+    fn cut_wal(&mut self, state: &mut DiskTabletState, growth: usize, hard_rows: usize) {
         let tid = state.fence.tablet_id;
         let directory = &mut state.directory;
         let Some(filter) = self.filter else { return };
-        // Edits to a sealed prefix can force a full rewrite.
-        // Defer an expensive cut until enough new input amortizes it. The
-        // normal end-of-recovery pass still handles the final suffix.
+        // Pure corrections only need a cut for distinct hot slots. Replaying
+        // earlier origins for one ID can fill many input windows in one slot.
+        let paged = directory.paged_identities();
+        let corrections_only = directory.len() == paged;
         let pages = directory
-            .page_plan(1)
+            .page_plan(if corrections_only { hard_rows } else { 1 })
             .map(|plan| plan.with_filter_budget(filter))
             .filter(|plan| {
-                directory.paged_identities() == 0 || plan.image_bytes() <= growth.saturating_mul(4)
+                // Keep cheap incremental appends. A correction can prevent
+                // reuse of the prefix, so bound expensive mixed tails too.
+                corrections_only
+                    || paged == 0
+                    || plan.image_bytes() <= growth.saturating_mul(4)
+                    || directory.page_plan(hard_rows).is_some()
             })
             .and_then(|plan| self.prepare(plan));
         if let Some(pages) = pages {
@@ -431,12 +442,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn wal_rebuild_seals_sparse_appends_and_defers_rewriting_a_corrected_prefix() {
-        let root = tempfile::tempdir().unwrap();
-        let fs = RealFs::default();
-        let mut errors = 0;
-        let mut rebuild = Rebuild::new(&fs, root.path(), BUDGET, &mut errors);
+    fn wal_replica(tid: TabletId) -> DiskTabletState {
         let mut pool = PersistentTabletPool::open(
             CrashFs::new(),
             "/state",
@@ -446,19 +452,125 @@ mod tests {
         .unwrap();
         pool.enable_catalog_v2();
         let group = ScopeGroupId::SHARED;
-        let tid = TabletId(1);
         let range = SlotRange::new(1, 1).unwrap();
         let epoch = Epoch(1);
-        let mut state = pool
-            .new_registered_state(TabletRegistration::standard(
-                group,
-                tid,
-                range,
-                epoch,
-                TabletRole::Secondary,
-                CoverageManifest::new_full(group, tid, range, epoch),
-            ))
-            .unwrap();
+        pool.new_registered_state(TabletRegistration::standard(
+            group,
+            tid,
+            range,
+            epoch,
+            TabletRole::Secondary,
+            CoverageManifest::new_full(group, tid, range, epoch),
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn wal_rebuild_seals_origin_corrections_inside_one_frame() {
+        let root = tempfile::tempdir().unwrap();
+        let fs = RealFs::default();
+        let mut errors = 0;
+        let mut rebuild = Rebuild::new(&fs, root.path(), BUDGET, &mut errors);
+        let tid = TabletId(1);
+        let mut state = wal_replica(tid);
+        let window = RESTORE_ROWS as u64;
+        let late = |n| SeriesDef {
+            first_origin: OriginSeq::new(Epoch(1), TabletSeq(3 * window + 1), 0),
+            ..definition(n, n)
+        };
+        for n in 1..=2 * window {
+            rebuild.apply(&mut state.directory, late(n)).unwrap();
+        }
+        assert_eq!(state.directory.paged_identities(), 2 * RESTORE_ROWS);
+
+        // A window of real changes to just one slot should leave it hot.
+        let mut hot = late(1);
+        for seq in (2 * window + 1..=3 * window).rev() {
+            hot.first_origin = OriginSeq::new(Epoch(1), TabletSeq(seq), 0);
+            rebuild.apply_wal(&mut state, &hot, 1).unwrap();
+        }
+        assert!(rebuild.wal_growth[&tid] >= RESTORE_LABEL_BYTES);
+        assert!(state.directory.page_plan(1).is_some());
+
+        // No new IDs, record sweep or final recovery cut. The sealed count
+        // cannot show a rewrite, so check the absence of pending slots.
+        for n in 1..=2 * window {
+            rebuild.apply_wal(&mut state, &definition(n, n), 2).unwrap();
+            if n % window == 0 {
+                assert!(state.directory.page_plan(1).is_none());
+                assert!(rebuild.wal_growth.is_empty());
+                let row = definition(n, n);
+                assert_eq!(state.directory.get(row.series_id), Some(row));
+            }
+        }
+        let first = definition(1, 1);
+        rebuild.apply_wal(&mut state, &first, 3).unwrap();
+        rebuild.apply_wal(&mut state, &late(1), 4).unwrap();
+        assert!(matches!(
+            rebuild.apply_wal(&mut state, &definition(1, 2), 5),
+            Err(ContractError::SeriesDefinitionConflict { .. })
+        ));
+        assert_eq!(state.dirty_defs[&first.series_id], 2);
+        assert_eq!((rebuild.rows, rebuild.bytes), (0, 0));
+        assert!(rebuild.wal_growth.is_empty());
+        assert!(state
+            .directory
+            .all_defs()
+            .eq((1..=2 * window).map(|n| definition(n, n))));
+        assert_eq!(errors, 0);
+    }
+
+    #[test]
+    fn wal_rebuild_corrections_share_a_sweep_and_survive_scratch_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("missing");
+        let fs = RealFs::default();
+        let mut errors = 0;
+        let mut rebuild = Rebuild::new(&fs, root.path(), BUDGET, &mut errors);
+        let ids = [TabletId(1), TabletId(2)];
+        let mut tablets = BTreeMap::from(ids.map(|tid| (tid, wal_replica(tid))));
+        let window = RESTORE_ROWS as u64;
+        let sparse = |n| definition(1_000_000 + n, n);
+        let corrected = |n| SeriesDef {
+            first_origin: OriginSeq::new(Epoch(1), TabletSeq(n), 0),
+            ..sparse(n)
+        };
+        for state in tablets.values_mut() {
+            state.track_dirty_defs = false;
+            for n in 1..=window {
+                rebuild.apply(&mut state.directory, sparse(n)).unwrap();
+            }
+        }
+        for n in 1..=window {
+            let row = corrected(n);
+            for tid in ids {
+                rebuild
+                    .apply_wal(tablets.get_mut(&tid).unwrap(), &row, n)
+                    .unwrap();
+                rebuild.finish_wal_record(&mut tablets);
+            }
+            if n == window / 2 {
+                assert!(rebuild.wal_growth.is_empty());
+                assert!(tablets.values().all(|s| s.directory.page_plan(1).is_none()));
+                rebuild.root = &missing;
+            }
+        }
+        assert!(rebuild.filter.is_none());
+        assert_eq!(errors, 1);
+        for state in tablets.values() {
+            assert!(state.dirty_defs.is_empty());
+            assert!(state.directory.all_defs().eq((1..=window).map(corrected)));
+        }
+    }
+
+    #[test]
+    fn wal_rebuild_seals_sparse_appends_and_defers_rewriting_a_corrected_prefix() {
+        let root = tempfile::tempdir().unwrap();
+        let fs = RealFs::default();
+        let mut errors = 0;
+        let mut rebuild = Rebuild::new(&fs, root.path(), BUDGET, &mut errors);
+        let tid = TabletId(1);
+        let mut state = wal_replica(tid);
         let sparse = |n| definition(1_000_000 + n, n);
         for n in 1..=RESTORE_ROWS as u64 {
             rebuild.apply_wal(&mut state, &sparse(n), 1).unwrap();
@@ -479,14 +591,14 @@ mod tests {
         for n in RESTORE_ROWS + 1..=RESTORE_ROWS + 1024 {
             rebuild.apply_wal(&mut state, &sparse(n as u64), 4).unwrap();
         }
-        pool.tablets.insert(tid, state);
-        rebuild.finish_wal_record(&mut pool.tablets);
-        let state = pool.tablets.get_mut(&tid).unwrap();
+        let mut tablets = BTreeMap::from([(tid, state)]);
+        rebuild.finish_wal_record(&mut tablets);
+        let state = tablets.get_mut(&tid).unwrap();
         let prefix = RESTORE_ROWS + 1024;
         assert_eq!(state.directory.paged_identities(), prefix);
         assert!(rebuild.wal_growth.is_empty());
         let mut corrected = first;
-        corrected.first_origin = OriginSeq::new(epoch, TabletSeq(1), 0);
+        corrected.first_origin = OriginSeq::new(Epoch(1), TabletSeq(1), 0);
         rebuild.apply_wal(state, &corrected, 5).unwrap();
         assert_eq!(state.dirty_defs[&corrected.series_id], 5);
         // This edit spans the cut. A small append can no longer pay for
@@ -495,8 +607,8 @@ mod tests {
         for n in prefix + 1..=prefix + 1024 {
             rebuild.apply_wal(state, &sparse(n as u64), 6).unwrap();
         }
-        rebuild.finish_wal_record(&mut pool.tablets);
-        let state = &pool.tablets[&tid];
+        rebuild.finish_wal_record(&mut tablets);
+        let state = &tablets[&tid];
         assert_eq!(state.directory.paged_identities(), prefix);
         assert_eq!(state.directory.get(corrected.series_id), Some(corrected));
         let tail = sparse(prefix as u64 + 1024);

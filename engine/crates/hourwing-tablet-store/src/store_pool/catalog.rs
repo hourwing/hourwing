@@ -40,15 +40,17 @@ impl DiskTabletState {
         }
     }
 
+    /// Report a directory change even when catalog dirty tracking is disabled.
     pub(super) fn apply_durable_definition(
         &mut self,
         definition: &SeriesDef,
         node_lsn: u64,
-    ) -> Result<()> {
-        if apply_definition(&mut self.directory, definition)? && self.track_dirty_defs {
+    ) -> Result<bool> {
+        let changed = apply_definition(&mut self.directory, definition)?;
+        if changed && self.track_dirty_defs {
             Arc::make_mut(&mut self.dirty_defs).insert(definition.series_id, node_lsn);
         }
-        Ok(())
+        Ok(changed)
     }
 
     pub(super) fn retain_dirty_definitions_after(&mut self, node_lsn: u64) {
