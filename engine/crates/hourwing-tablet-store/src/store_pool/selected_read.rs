@@ -320,6 +320,7 @@ impl<F: Fs> SelectedReadView<F> {
 
         let mut selected = Vec::new();
         let mut best_multi: Vec<Latest> = Vec::new();
+        let mut scratch = ScanScratch::default();
         for id in candidate_order {
             if probe.is_some()
                 && !staging.contains_key(&id)
@@ -352,7 +353,7 @@ impl<F: Fs> SelectedReadView<F> {
                 }
                 for &index in &by_recency {
                     cursors[index]
-                        .scan_latest_single(id, watermark, win, &mut best)
+                        .scan_latest_single(id, watermark, win, &mut best, &mut scratch)
                         .map_err(&storage_error)?;
                 }
                 if let Some((row, _)) = best {
@@ -373,7 +374,7 @@ impl<F: Fs> SelectedReadView<F> {
                 }
                 for &index in &by_recency {
                     cursors[index]
-                        .scan_latest_multi(id, watermark, &selected, &mut best_multi)
+                        .scan_latest_multi(id, watermark, &selected, &mut best_multi, &mut scratch)
                         .map_err(&storage_error)?;
                 }
                 let mut dedup: BTreeMap<i64, TimedSample> = BTreeMap::new();
@@ -397,7 +398,7 @@ impl<F: Fs> SelectedReadView<F> {
                 let mut rows = BTreeMap::new();
                 for cursor in &mut cursors {
                     cursor
-                        .append_series(id, watermark, &selected, &mut rows)
+                        .append_series(id, watermark, &selected, &mut rows, &mut scratch)
                         .map_err(&storage_error)?;
                 }
                 if let Some(staged) = staging.get(&id) {
@@ -483,6 +484,13 @@ fn consider_latest_multi(
     }
 }
 
+/// A scan decodes one page at a time, even when many parts remain pinned.
+#[derive(Default)]
+struct ScanScratch {
+    page: PageBuffers,
+    spare: Vec<TimedSample>,
+}
+
 /// The read scope's rows in one pinned part: the catalog's time index and the cached pages.
 struct SeriesCursor<'a, Fl: File> {
     source: Source,
@@ -501,7 +509,6 @@ struct SeriesCursor<'a, Fl: File> {
     candidates: Option<&'a [SeriesId]>,
     page_hint: usize,
     cached_page: Option<(usize, Vec<TimedSample>)>,
-    buffers: PageBuffers,
 }
 
 impl<'a, Fl: File> SeriesCursor<'a, Fl> {
@@ -534,7 +541,6 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
             candidates,
             page_hint: 0,
             cached_page: None,
-            buffers: PageBuffers::default(),
         }))
     }
 
@@ -560,7 +566,6 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
             candidates,
             page_hint: 0,
             cached_page: None,
-            buffers: PageBuffers::default(),
         })
     }
 
@@ -599,12 +604,13 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
 
     /// The rows of `series_id` in page `idx`, decoding the page unless it is cached. With
     /// candidates, only their runs are decoded.
-    fn page_rows(
-        &mut self,
+    fn page_rows<'scan>(
+        &'scan mut self,
         idx: usize,
         page: &PageIndexEntry,
         series_id: SeriesId,
-    ) -> Result<&[TimedSample]> {
+        scratch: &'scan mut ScanScratch,
+    ) -> Result<&'scan [TimedSample]> {
         if self
             .cached_page
             .as_ref()
@@ -614,23 +620,37 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
                 .cached_page
                 .take()
                 .map(|(_, rows)| rows)
-                .unwrap_or_default();
+                .unwrap_or_else(|| std::mem::take(&mut scratch.spare));
             decoded.clear();
             self.pages.read_rows(
                 &self.file,
                 page,
-                &mut self.buffers,
+                &mut scratch.page,
                 keep_listed(self.candidates, page.first_sid),
                 &mut decoded,
             )?;
             self.cached_page = Some((idx, decoded));
         }
-        let rows = self
+        // All candidate runs were decoded in ID order. Once the last one is
+        // reached, no later ID can need this page, even on a split series.
+        if let Some((_, rows)) = self
+            .cached_page
+            .take_if(|(_, rows)| rows.last().is_none_or(|row| row.series_id <= series_id))
+        {
+            self.page_hint = idx + 1;
+            scratch.spare = rows;
+            let start = scratch
+                .spare
+                .partition_point(|row| row.series_id < series_id);
+            return Ok(&scratch.spare[start..]);
+        }
+        let rows = &self
             .cached_page
             .as_ref()
-            .map_or(&[][..], |(_, rows)| rows.as_slice());
-        let start = rows.partition_point(|s| s.series_id < series_id);
-        let len = rows[start..].partition_point(|s| s.series_id == series_id);
+            .expect("page has later candidates")
+            .1;
+        let start = rows.partition_point(|row| row.series_id < series_id);
+        let len = rows[start..].partition_point(|row| row.series_id == series_id);
         Ok(&rows[start..start + len])
     }
 
@@ -640,6 +660,7 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
         watermark: ReadWatermark,
         selected: &[TimeRange],
         rows: &mut BTreeMap<(SeriesId, i64), TimedSample>,
+        scratch: &mut ScanScratch,
     ) -> Result<()> {
         if self.skips(series_id, selected) {
             return Ok(());
@@ -655,7 +676,7 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
             }
             let page_visible = self.whole_visible
                 || origin_bounds_fully_visible(page.min_origin, page.max_origin, watermark);
-            for s in self.page_rows(idx, page, series_id)? {
+            for s in self.page_rows(idx, page, series_id, scratch)? {
                 if contains(selected, s.timestamp_ms)
                     && (page_visible || s.origin.is_visible_at(watermark))
                 {
@@ -672,6 +693,7 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
         watermark: ReadWatermark,
         win: TimeRange,
         best: &mut Latest,
+        scratch: &mut ScanScratch,
     ) -> Result<()> {
         let source = self.source;
         let older = |max_ts: i64, best: &Latest| {
@@ -703,7 +725,7 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
             }
             let page_visible = self.whole_visible
                 || origin_bounds_fully_visible(page.min_origin, page.max_origin, watermark);
-            for s in self.page_rows(idx, page, series_id)? {
+            for s in self.page_rows(idx, page, series_id, scratch)? {
                 if win.min_ts <= s.timestamp_ms
                     && s.timestamp_ms <= win.max_ts
                     && (page_visible || s.origin.is_visible_at(watermark))
@@ -721,6 +743,7 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
         watermark: ReadWatermark,
         selected: &[TimeRange],
         slots: &mut [Latest],
+        scratch: &mut ScanScratch,
     ) -> Result<()> {
         let source = self.source;
         if self.skips(series_id, selected) {
@@ -737,7 +760,7 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
             }
             let page_visible = self.whole_visible
                 || origin_bounds_fully_visible(page.min_origin, page.max_origin, watermark);
-            for s in self.page_rows(idx, page, series_id)? {
+            for s in self.page_rows(idx, page, series_id, scratch)? {
                 if page_visible || s.origin.is_visible_at(watermark) {
                     consider_latest_multi(slots, selected, s, source);
                 }
@@ -803,6 +826,165 @@ mod tests {
     use proptest::prelude::*;
 
     type Visited = Vec<(SeriesId, Vec<TimedSample>)>;
+
+    #[test]
+    fn selected_scan_releases_finished_pages_instead_of_pinning_every_historical_part() {
+        let fs = CrashFs::new();
+        let scope = ScopeId(1);
+        let watermark = ReadWatermark::new(Epoch(1), TabletSeq(10));
+        let cache = PartPagesCache::new(DEFAULT_PART_PAGES_CACHE_BYTES);
+        let first = SeriesId::encode(SlotId(0), 1).unwrap();
+        let second = SeriesId::encode(SlotId(0), 2).unwrap();
+        let candidate = [first];
+        let window = TimeRange {
+            min_ts: 0,
+            max_ts: 10_000,
+        };
+        let row = |series_id, timestamp_ms| TimedSample {
+            series_id,
+            timestamp_ms,
+            start_timestamp_ms: 0,
+            value: SampleValue::Float(timestamp_ms as f64),
+            origin: OriginSeq::new(Epoch(1), TabletSeq(1), 0),
+        };
+        let parts: Vec<_> = (1..=32)
+            .map(|part| {
+                let path = PathBuf::from(format!("/old-{part}.part"));
+                let start = (part as i64 - 1) * 256;
+                let samples = (start..start + 256)
+                    .map(|stamp| row(first, stamp))
+                    .chain(std::iter::once(row(second, start)))
+                    .collect();
+                let meta = write_l0_part_file(
+                    &fs,
+                    &path,
+                    part,
+                    TabletId(1),
+                    BTreeMap::from([(scope, samples)]),
+                    1,
+                )
+                .unwrap();
+                (meta, path)
+            })
+            .collect();
+        let mut cursors: Vec<_> = parts
+            .iter()
+            .map(|(meta, path)| {
+                SeriesCursor::l0(
+                    meta,
+                    scope,
+                    fs.open(path, Open::READ).unwrap(),
+                    &cache,
+                    watermark,
+                    Some(&candidate),
+                )
+                .unwrap()
+                .unwrap()
+            })
+            .collect();
+        let mut rows = BTreeMap::new();
+        let mut scratch = ScanScratch::default();
+        let mut reuse = None;
+        for cursor in &mut cursors {
+            cursor
+                .append_series(first, watermark, &[window], &mut rows, &mut scratch)
+                .unwrap();
+            let buffer = scratch.spare.as_ptr();
+            assert_eq!(buffer, *reuse.get_or_insert(buffer));
+        }
+        assert_eq!(rows.len(), 8192);
+        assert!(rows
+            .into_values()
+            .eq((0..8192).map(|stamp| row(first, stamp))));
+        let retained: usize = cursors
+            .iter()
+            .map(|cursor| {
+                cursor
+                    .cached_page
+                    .as_ref()
+                    .map_or(0, |(_, decoded)| decoded.capacity())
+            })
+            .sum();
+        assert_eq!(retained, 0, "one selected series exhausted all 32 parts");
+    }
+
+    #[test]
+    fn split_series_and_later_candidates_survive_reusing_scratch_across_cursors() {
+        let fs = CrashFs::new();
+        let path = Path::new("/split.part");
+        let scope = ScopeId(1);
+        let watermark = ReadWatermark::new(Epoch(1), TabletSeq(1));
+        let first = SeriesId::encode(SlotId(0), 1).unwrap();
+        let second = SeriesId::encode(SlotId(0), 2).unwrap();
+        let row = |series_id, timestamp_ms| TimedSample {
+            series_id,
+            timestamp_ms,
+            start_timestamp_ms: 0,
+            value: SampleValue::Float(timestamp_ms as f64),
+            origin: OriginSeq::new(Epoch(1), TabletSeq(1), 0),
+        };
+        let last = crate::codec::MAX_SAMPLES_PER_PAGE as i64;
+        let samples = (0..=last)
+            .map(|stamp| row(first, stamp))
+            .chain([row(second, 1), row(second, 9)])
+            .collect();
+        let part = write_l1_part_file(
+            &fs,
+            path,
+            L1PartBuildParams {
+                part_id: 1,
+                level: 1,
+                tablet_id: TabletId(1),
+                scope_id: scope,
+                hash_shard: (0, 0),
+                zstd_level: 1,
+            },
+            samples,
+        )
+        .unwrap();
+        let cache = PartPagesCache::new(DEFAULT_PART_PAGES_CACHE_BYTES);
+        let open = || fs.open(path, Open::READ).unwrap();
+        let mut full = SeriesCursor::l1(&part, open(), &cache, watermark, None).unwrap();
+        let mut scratch = ScanScratch::default();
+        let window = TimeRange {
+            min_ts: 0,
+            max_ts: last,
+        };
+        let mut latest = None;
+        full.scan_latest_single(first, watermark, window, &mut latest, &mut scratch)
+            .unwrap();
+        assert_eq!(latest.unwrap().0, row(first, last));
+        assert!(full.cached_page.is_some());
+
+        let candidates = [first];
+        let mut other =
+            SeriesCursor::l1(&part, open(), &cache, watermark, Some(&candidates)).unwrap();
+        let mut rows = BTreeMap::new();
+        other
+            .append_series(first, watermark, &[window], &mut rows, &mut scratch)
+            .unwrap();
+        assert!(rows
+            .into_values()
+            .eq((0..=last).map(|stamp| row(first, stamp))));
+        assert!(other.cached_page.is_none());
+        assert_eq!(other.page_hint, other.pages.pages().len());
+
+        let windows = [
+            TimeRange {
+                min_ts: 0,
+                max_ts: 4,
+            },
+            window,
+        ];
+        let mut results = [None, None];
+        full.scan_latest_multi(second, watermark, &windows, &mut results, &mut scratch)
+            .unwrap();
+        assert_eq!(
+            results.map(|item| item.unwrap().0),
+            [row(second, 1), row(second, 9)]
+        );
+        assert!(full.cached_page.is_none());
+    }
 
     #[test]
     fn candidate_merge_stops_with_the_consumer_and_intersects_in_order() {
