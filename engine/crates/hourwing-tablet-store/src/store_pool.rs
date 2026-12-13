@@ -58,7 +58,7 @@ use hourwing_tablet_contract::series::{
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 mod bounds;
 mod catalog;
@@ -223,9 +223,19 @@ impl DiskTabletState {
     /// only legacy replay can require scanning the complete staging prefix.
     /// Return the number of old rows actually present in this private stage.
     fn stage_for_wal(&self) -> (Self, usize) {
-        if self.staging_has_mismatched_seq {
-            return (self.clone(), self.staging_samples.len());
-        }
+        // Part catalogs and the dirty-definition journal belong to the live
+        // tablet. A chain of pending writes can outlive many checkpoints.
+        // Reusing empty maps keeps it from pinning the first generation.
+        static EMPTY_L0: LazyLock<Arc<BTreeMap<u64, L0PartMeta>>> = LazyLock::new(Arc::default);
+        static EMPTY_L1: LazyLock<Arc<BTreeMap<u64, SingleScopePartMeta>>> =
+            LazyLock::new(Arc::default);
+        static EMPTY_JOURNAL: LazyLock<Arc<BTreeMap<SeriesId, u64>>> = LazyLock::new(Arc::default);
+        let (staging_samples, sealed_staging_count) = if self.staging_has_mismatched_seq {
+            (self.staging_samples.clone(), self.sealed_staging_count)
+        } else {
+            (StagingRows::new(), 0)
+        };
+        let base = staging_samples.len();
         // Construct directly: cloning then clearing would still walk every
         // chunk and increment/decrement its reference count under the lock.
         let staged = Self {
@@ -234,18 +244,18 @@ impl DiskTabletState {
             coverage: Arc::clone(&self.coverage),
             allocator: self.allocator.clone(),
             directory: Arc::clone(&self.directory),
-            dirty_defs: Arc::clone(&self.dirty_defs),
+            dirty_defs: Arc::clone(&EMPTY_JOURNAL),
             track_dirty_defs: self.track_dirty_defs,
             retry_ledger: Arc::clone(&self.retry_ledger),
-            staging_samples: StagingRows::new(),
-            sealed_staging_count: 0,
+            staging_samples,
+            sealed_staging_count,
             uncommitted_seq_bounds: self.uncommitted_seq_bounds.clone(),
-            l0_parts: Arc::clone(&self.l0_parts),
-            l1_parts: Arc::clone(&self.l1_parts),
-            staging_has_mismatched_seq: false,
-            replay_frames: None,
+            l0_parts: Arc::clone(&EMPTY_L0),
+            l1_parts: Arc::clone(&EMPTY_L1),
+            staging_has_mismatched_seq: self.staging_has_mismatched_seq,
+            replay_frames: self.replay_frames.clone(),
         };
-        (staged, 0)
+        (staged, base)
     }
 
     fn flush_fast_indexes(&mut self) {
@@ -1881,12 +1891,8 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 StagingRows::new()
             };
             let added_dirty_defs = staged_dirty.remove(&tid).unwrap_or_default();
-            if !added_dirty_defs.is_empty() {
-                // Pending states seed later writes, which only need the directory.
-                // Pinning the live journal here would force a full copy on WAL
-                // publication. Keep it intact on the no-WAL immediate paths.
-                staged.dirty_defs = Arc::default();
-            }
+            debug_assert!(staged.dirty_defs.is_empty());
+            debug_assert!(staged.l0_parts.is_empty() && staged.l1_parts.is_empty());
             deltas.insert(
                 tid,
                 PendingTabletDelta {
@@ -5566,6 +5572,73 @@ mod tests {
         assert_eq!(
             times(reopened.open_read_view(tid, scope, watermark).unwrap()),
             [1_000, 2_000, 3_000]
+        );
+    }
+
+    #[test]
+    fn pending_wal_does_not_pin_retired_parts_or_pre_checkpoint_journals() {
+        let fs = CrashFs::new();
+        let path = "/wal-catalog-pins";
+        let clock = Arc::new(SimClock::new(0));
+        let config = TabletPoolConfig::default();
+        let mut pool = PersistentTabletPool::open(fs.clone(), path, clock.clone(), config).unwrap();
+        pool.enable_catalog_v2();
+        let [series, _] = seed_commit_batch(&mut pool);
+        pool.advance_committed_batch(&COMMIT_BATCH).unwrap();
+        let (tablet, epoch, _) = COMMIT_BATCH[0];
+        let initial = &pool.tablets[&tablet];
+        assert!(!initial.dirty_defs.is_empty());
+        for legacy in [false, true] {
+            let mut seed = initial.clone();
+            seed.staging_has_mismatched_seq = legacy;
+            let (staged, base) = seed.stage_for_wal();
+            assert!(staged.dirty_defs.is_empty());
+            assert_eq!(base, usize::from(legacy));
+        }
+
+        pool.sim_step_checkpoint_l0().unwrap();
+        let old = Arc::downgrade(&pool.tablets[&tablet].l0_parts);
+        assert_eq!(old.upgrade().unwrap().len(), 1);
+        let watermark = ReadWatermark::new(epoch, TabletSeq(3));
+        let view = pool.open_read_view(tablet, ScopeId(2), watermark).unwrap();
+        let second = prepare_existing_row(&mut pool, series, 2);
+        let shared = parking_lot::Mutex::new(pool);
+        let stats = OnlineMaintenance::default().step(&shared).unwrap();
+        assert!(stats.l0_splits > 0);
+        let mut pool = shared.into_inner();
+        let select = |view: DiskCommittedReadView<CrashFs>| {
+            view.query_series_samples(series, TimeRange::inclusive(0, 3000).unwrap())
+                .unwrap()
+                .into_iter()
+                .map(|row| row.timestamp_ms)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(select(view), [1000]);
+        assert!(old.upgrade().is_none());
+        assert!(!pool.tablets[&tablet].l1_parts.is_empty());
+        let third = prepare_existing_row(&mut pool, series, 3);
+        let staged = &pool.pending_tablets[&tablet].1;
+        assert!(staged.l0_parts.is_empty() && staged.l1_parts.is_empty());
+        assert!(pool.tablets[&tablet].stage_for_wal().0.l1_parts.is_empty());
+        assert_eq!(
+            select(pool.open_read_view(tablet, ScopeId(2), watermark).unwrap()),
+            [1000]
+        );
+        let older = second.flush_durable().unwrap();
+        pool.publish_wal_up_to(&third.flush_durable().unwrap());
+        pool.publish_wal_up_to(&older);
+        pool.advance_committed_batch(&[(tablet, epoch, TabletSeq(3))])
+            .unwrap();
+        drop(pool);
+        let reopened =
+            PersistentTabletPool::open(fs.crash_image().recover(), path, clock, config).unwrap();
+        assert_eq!(
+            select(
+                reopened
+                    .open_read_view(tablet, ScopeId(2), watermark)
+                    .unwrap()
+            ),
+            [1000, 2000, 3000]
         );
     }
 
