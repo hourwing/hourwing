@@ -2985,7 +2985,7 @@ impl ClusterRuntime {
             .into_iter()
             .map(PrimaryWriteInput::measure)
             .collect();
-        self.append_primary_by_sub(primary_nid, inputs, write_tickets, &empty, None, None)?
+        self.append_primary_by_sub(primary_nid, inputs, write_tickets, &empty, None, || None)?
             .into_iter()
             .collect()
     }
@@ -2997,7 +2997,7 @@ impl ClusterRuntime {
         write_tickets: &WriteTickets,
         caught_up_tablets: &BTreeSet<TabletId>,
         product_snapshot: Option<&RoutingTableSnapshot>,
-        collect_until: Option<Instant>,
+        collect_until: impl FnOnce() -> Option<Instant>,
     ) -> Result<Vec<Result<PrimaryDurableSub, ClusterHttpError>>, ClusterHttpError> {
         let mut primary_durable = Vec::with_capacity(planned_subs.len());
         let primary_node = self
@@ -3026,7 +3026,7 @@ impl ClusterRuntime {
         let gate_wait = crate::latency::WAL_GATE.timer();
         let _wal = primary_node.wal_gate.read();
         drop(gate_wait);
-        let prepared_write = {
+        let (prepared_write, collect_until) = {
             let wait = crate::latency::PRIMARY_LOCK_WAIT.timer();
             let mut pool = primary_node.pool.write();
             drop(wait);
@@ -3233,12 +3233,15 @@ impl ClusterRuntime {
                     Err(err) => return Err(err),
                 }
             }
-            pool.prepare_node_write_batch_for_replicate(
+            let batch = pool.prepare_node_write_batch_for_replicate(
                 NodeWriteBatch {
                     sub_batches: node_write_subs,
                 },
                 &starts_per_sub,
-            )
+            );
+            // Freeze the hint in WAL reservation order, before a later replica
+            // can reserve a successor and become a natural coalescing partner.
+            (batch, collect_until())
         };
         drop(prepared);
 

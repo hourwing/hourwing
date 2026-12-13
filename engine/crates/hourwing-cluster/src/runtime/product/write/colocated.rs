@@ -5,6 +5,8 @@
 
 use super::{Condvar, Duration, Instant, Mutex, NodeId, PeerRpc, PrimaryWriteInput};
 use crate::peer_addr::PeerAddr;
+use crate::product::MAX_STORAGE_NODES;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const ACTIVE: Duration = Duration::from_millis(250);
 const BULK_ROWS: usize = 1024;
@@ -79,52 +81,70 @@ impl Foreground {
 }
 
 #[derive(Default)]
-pub(super) struct Traffic(Mutex<Recent>);
+pub(super) struct Traffic {
+    recent: Mutex<Recent>,
+    // One counter per incoming edge. The existing pool write lock orders
+    // reservations on this node, including concurrent primary workers.
+    reserved: [AtomicU64; MAX_STORAGE_NODES],
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(in crate::runtime::product) struct Replica {
+    from: NodeId,
+    serial: u64,
+}
 
 #[derive(Default)]
 struct Recent {
     primary: Option<Instant>,
-    incoming: Option<(NodeId, Instant)>,
-    previous: Option<NodeId>,
+    incoming: Option<(Replica, Instant)>,
+    previous: Option<Replica>,
 }
 
 #[derive(Default, Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum Collect {
     #[default]
     Off,
-    Append(Instant),
-    Advance(Instant),
+    Append(Replica, Instant),
+    Advance(Replica, Instant),
 }
 
 impl Recent {
-    fn observe(&mut self, from: NodeId, started: Instant, took: Duration) {
+    fn observe(&mut self, replica: Replica, started: Instant, took: Duration) {
         if self.incoming.is_some_and(|(_, prior)| started < prior) {
             return;
         }
-        self.incoming = (took >= SLOW_BARRIER).then_some((from, started));
+        self.incoming = (took >= SLOW_BARRIER).then_some((replica, started));
     }
 
     fn start(&mut self, id: NodeId, now: Instant) -> Collect {
         // Require the same replica stream in two consecutive busy groups.
         // One missed opportunity disarms the hint until it is observed again.
         let prior = self.primary.replace(now);
-        let peer = self.incoming.and_then(|(from, arrival)| {
+        let observed = self.incoming.and_then(|(replica, arrival)| {
             let prior = prior?;
-            (arrival >= prior && now.saturating_duration_since(prior) < ACTIVE).then_some(from)
+            (arrival >= prior && now.saturating_duration_since(prior) < ACTIVE).then_some(replica)
         });
-        let previous = std::mem::replace(&mut self.previous, peer);
+        let previous = std::mem::replace(&mut self.previous, observed);
+        // Two completions between starts can include this group's early
+        // replica. Never train twice on one reservation either.
+        let (Some(last), Some(replica)) = (previous, observed) else {
+            return Collect::Off;
+        };
+        if last.from != replica.from || last.serial.wrapping_add(1) != replica.serial {
+            return Collect::Off;
+        }
         // Break each cycle at a descending edge. That primary starts now
         // and may share its later commit barrier instead of its append.
-        match peer {
-            Some(from) if previous == peer && from < id => Collect::Append(now + APPEND_LIMIT),
-            Some(from) if previous == peer && from > id => Collect::Advance(now),
-            _ => Collect::Off,
+        match replica.from.cmp(&id) {
+            std::cmp::Ordering::Less => Collect::Append(replica, now + APPEND_LIMIT),
+            std::cmp::Ordering::Greater => Collect::Advance(replica, now),
+            std::cmp::Ordering::Equal => Collect::Off,
         }
     }
 
     fn advance(&self, group: Instant, now: Instant) -> Option<Instant> {
-        if self.primary != Some(group) || self.incoming.is_some_and(|(_, arrived)| arrived >= group)
-        {
+        if self.primary != Some(group) {
             return None;
         }
         (now.saturating_duration_since(group) < ACTIVE).then_some(now + ADVANCE_LIMIT)
@@ -132,8 +152,38 @@ impl Recent {
 }
 
 impl Traffic {
-    pub(super) fn replica(&self, from: NodeId, started: Instant) {
-        self.0.lock().observe(from, started, started.elapsed());
+    fn counter(&self, from: NodeId) -> Option<&AtomicU64> {
+        self.reserved
+            .get(usize::try_from(from.0.checked_sub(1)?).ok()?)
+    }
+
+    // Called once per multi-frame data reservation under the pool write
+    // lock. A wait-only retry or a commit-only advance has no new data.
+    pub(super) fn reserve(
+        &self,
+        from: NodeId,
+        frames: usize,
+        wal_sync_ops: u64,
+    ) -> Option<Replica> {
+        if frames < 2 || wal_sync_ops == 0 {
+            return None;
+        }
+        let counter = self.counter(from)?;
+        let serial = counter.load(Ordering::Relaxed).wrapping_add(1);
+        counter.store(serial, Ordering::Relaxed);
+        Some(Replica { from, serial })
+    }
+
+    fn current(&self, replica: Replica) -> bool {
+        self.counter(replica.from)
+            .is_some_and(|counter| counter.load(Ordering::Relaxed) == replica.serial)
+    }
+
+    pub(super) fn replica(&self, replica: Replica, started: Instant, took: Duration) {
+        let mut recent = self.recent.lock();
+        if self.current(replica) {
+            recent.observe(replica, started, took);
+        }
     }
 
     pub(super) fn begin(&self, rpc: &PeerRpc, _group: &Writing<'_>) -> Collect {
@@ -144,28 +194,34 @@ impl Traffic {
         {
             return Collect::Off;
         }
-        self.0.lock().start(NodeId(rpc.id), Instant::now())
+        self.recent.lock().start(NodeId(rpc.id), Instant::now())
     }
 
-    pub(super) fn before_commit(&self, hint: Collect) -> Option<Instant> {
+    // Sample under the same pool write lock that reserves this append or
+    // commit. An earlier reservation can only be a WAL predecessor: the
+    // contiguous prefix already joins it or waits for it. A successor
+    // reserved after we unlock can still share our barrier.
+    pub(super) fn before_append(&self, hint: Collect) -> Option<Instant> {
         match hint {
-            Collect::Advance(group) => self.0.lock().advance(group, Instant::now()),
+            Collect::Append(replica, deadline) if self.current(replica) => Some(deadline),
             _ => None,
         }
+    }
+
+    pub(super) fn commit_group(&self, hint: Collect) -> Option<Instant> {
+        match hint {
+            Collect::Advance(replica, group) if self.current(replica) => Some(group),
+            _ => None,
+        }
+    }
+
+    pub(super) fn before_commit(&self, group: Instant) -> Option<Instant> {
+        self.recent.lock().advance(group, Instant::now())
     }
 }
 
 fn loopback(peer: &PeerAddr) -> bool {
     matches!(peer, PeerAddr::Socket(addr) if addr.ip().is_loopback())
-}
-
-impl Collect {
-    pub(super) fn before_append(self) -> Option<Instant> {
-        match self {
-            Collect::Append(deadline) => Some(deadline),
-            _ => None,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -215,52 +271,179 @@ mod tests {
         assert_eq!(*foreground.active.lock(), 0);
     }
 
+    // All times are relative to one origin. Each reserve call is one turn
+    // under the pool lock, independent of the order flushes finish in.
+    fn trained(id: NodeId, from: NodeId) -> (Traffic, Instant) {
+        let traffic = Traffic::default();
+        let mut now = Instant::now();
+        for _ in 0..2 {
+            assert_eq!(traffic.recent.lock().start(id, now), Collect::Off);
+            let replica = traffic.reserve(from, 2, 1).unwrap();
+            traffic.replica(replica, now + Duration::from_millis(4), SLOW_BARRIER);
+            now += Duration::from_millis(50);
+        }
+        (traffic, now)
+    }
+
     #[test]
     fn one_edge_of_a_local_replication_cycle_always_starts_immediately() {
         for (id, from) in [(1, 3), (2, 1), (3, 2)] {
-            let mut observed = Recent::default();
-            let mut now = Instant::now();
-            for _ in 0..2 {
-                assert_eq!(observed.start(NodeId(id), now), Collect::Off);
-                observed.observe(NodeId(from), now + Duration::from_millis(4), SLOW_BARRIER);
-                now += Duration::from_millis(50);
-            }
-            let hint = observed.start(NodeId(id), now);
+            let (traffic, now) = trained(NodeId(id), NodeId(from));
+            let hint = traffic.recent.lock().start(NodeId(id), now);
             if id == 1 {
-                assert_eq!(hint, Collect::Advance(now));
-                assert_eq!(observed.advance(now, now), Some(now + ADVANCE_LIMIT));
-                observed.observe(NodeId(from), now, SLOW_BARRIER);
-                assert_eq!(observed.advance(now, now), None);
+                assert_eq!(traffic.before_append(hint), None);
+                assert_eq!(traffic.commit_group(hint), Some(now));
+                assert_eq!(
+                    traffic.recent.lock().advance(now, now),
+                    Some(now + ADVANCE_LIMIT)
+                );
+                let replica = traffic.reserve(NodeId(from), 2, 1).unwrap();
+                traffic.replica(replica, now, SLOW_BARRIER);
+                assert_eq!(traffic.commit_group(hint), None);
             } else {
-                assert_eq!(hint.before_append(), Some(now + APPEND_LIMIT));
+                assert_eq!(traffic.before_append(hint), Some(now + APPEND_LIMIT));
+                assert_eq!(traffic.commit_group(hint), None);
             }
         }
     }
 
     #[test]
+    fn append_skips_a_replica_already_queued_or_flushed_before_reservation() {
+        let (id, from) = (NodeId(2), NodeId(1));
+        let (traffic, now) = trained(id, from);
+        let hint = traffic.recent.lock().start(id, now);
+        assert_eq!(traffic.before_append(hint), Some(now + APPEND_LIMIT));
+        let replica = traffic.reserve(from, 2, 1).unwrap();
+        // The peer won the pool lock. Its WAL is still queued.
+        assert_eq!(traffic.before_append(hint), None);
+        traffic.replica(
+            replica,
+            now + Duration::from_millis(1),
+            Duration::from_millis(4),
+        );
+        // The same hint must stay cancelled if the peer already finished
+        // at +5ms, before the primary's +26ms deadline.
+        assert_eq!(traffic.before_append(hint), None);
+
+        let (traffic, now) = trained(id, from);
+        let early = traffic.reserve(from, 2, 1).unwrap();
+        let hint = traffic.recent.lock().start(id, now);
+        assert!(matches!(hint, Collect::Append(..)));
+        assert_eq!(traffic.before_append(hint), None);
+        traffic.replica(early, now, SLOW_BARRIER);
+    }
+
+    #[test]
+    fn only_new_data_on_the_predicted_edge_cancels_the_wait() {
+        for from in [NodeId(1), NodeId(3)] {
+            let id = NodeId(2);
+            let (traffic, now) = trained(id, from);
+            let hint = traffic.recent.lock().start(id, now);
+            let other = traffic.reserve(NodeId(4), 2, 1).unwrap();
+            traffic.replica(other, now, SLOW_BARRIER);
+            assert_eq!(traffic.reserve(from, 2, 0), None);
+            assert_eq!(traffic.reserve(from, 1, 1), None);
+            let append = traffic.before_append(hint);
+            let commit = traffic.commit_group(hint);
+            if from < id {
+                assert_eq!(append, Some(now + APPEND_LIMIT));
+            } else {
+                assert_eq!(commit, Some(now));
+                assert_eq!(
+                    traffic.recent.lock().advance(now, now),
+                    Some(now + ADVANCE_LIMIT)
+                );
+            }
+            let matching = traffic.reserve(from, 2, 1).unwrap();
+            traffic.replica(
+                matching,
+                now + Duration::from_millis(2),
+                Duration::from_micros(10),
+            );
+            assert_eq!(traffic.before_append(hint), None);
+            assert_eq!(traffic.commit_group(hint), None);
+        }
+    }
+
+    #[test]
+    fn a_replica_reserved_after_the_commit_can_still_join_it() {
+        let (id, from) = (NodeId(1), NodeId(3));
+        let (traffic, now) = trained(id, from);
+        let hint = traffic.recent.lock().start(id, now);
+        let group = traffic.commit_group(hint).unwrap();
+        // The commit released the pool. The replica reserves the successor
+        // before the commit thread enters the WAL coordinator.
+        let _successor = traffic.reserve(from, 2, 1).unwrap();
+        let ready = now + Duration::from_millis(8);
+        assert_eq!(
+            traffic.recent.lock().advance(group, ready),
+            Some(ready + ADVANCE_LIMIT)
+        );
+        // An overlapping local primary still supersedes the older commit hint.
+        traffic.recent.lock().start(id, ready);
+        assert_eq!(traffic.recent.lock().advance(group, ready), None);
+    }
+
+    #[test]
+    fn overlapping_primaries_keep_their_own_replica_prediction() {
+        let (id, from) = (NodeId(2), NodeId(1));
+        let (traffic, now) = trained(id, from);
+        let first = traffic.recent.lock().start(id, now);
+        let replica = traffic.reserve(from, 2, 1).unwrap();
+        traffic.replica(replica, now + Duration::from_millis(1), SLOW_BARRIER);
+        let next = now + Duration::from_millis(4);
+        let second = traffic.recent.lock().start(id, next);
+        assert_eq!(traffic.before_append(first), None);
+        assert_eq!(traffic.before_append(second), Some(next + APPEND_LIMIT));
+    }
+
+    #[test]
+    fn extra_early_completions_cannot_train_a_wait_for_a_third_batch() {
+        let (id, from) = (NodeId(2), NodeId(1));
+        let (traffic, now) = trained(id, from);
+        let extra = traffic.reserve(from, 2, 1).unwrap();
+        traffic.replica(extra, now - Duration::from_millis(5), SLOW_BARRIER);
+        assert_eq!(traffic.recent.lock().start(id, now), Collect::Off);
+    }
+
+    #[test]
     fn idle_fast_missing_and_changed_replica_streams_disable_collection() {
         let now = Instant::now();
+        let replica = Replica {
+            from: NodeId(1),
+            serial: 2,
+        };
         let start = || Recent {
             primary: Some(now),
-            incoming: Some((NodeId(1), now)),
-            previous: Some(NodeId(1)),
+            incoming: Some((replica, now)),
+            previous: Some(Replica {
+                serial: 1,
+                ..replica
+            }),
         };
         assert_eq!(start().start(NodeId(2), now + ACTIVE), Collect::Off);
         let mut fast = start();
-        fast.observe(NodeId(1), now, Duration::from_micros(20));
+        fast.observe(replica, now, Duration::from_micros(20));
         assert_eq!(fast.start(NodeId(2), now), Collect::Off);
         let mut busy = start();
         let next = now + Duration::from_millis(30);
         assert_eq!(
             busy.start(NodeId(2), next),
-            Collect::Append(next + APPEND_LIMIT)
+            Collect::Append(replica, next + APPEND_LIMIT)
         );
         assert_eq!(
             busy.start(NodeId(2), next + Duration::from_millis(35)),
             Collect::Off
         );
         let mut changed = start();
-        changed.observe(NodeId(3), next, SLOW_BARRIER);
+        changed.observe(
+            Replica {
+                from: NodeId(3),
+                ..replica
+            },
+            next,
+            SLOW_BARRIER,
+        );
         assert_eq!(changed.start(NodeId(2), next), Collect::Off);
         assert!(!loopback(&PeerAddr::Name("storage".to_string(), 9990)));
         assert!(!loopback(&PeerAddr::Socket(

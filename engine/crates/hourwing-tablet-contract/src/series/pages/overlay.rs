@@ -20,6 +20,19 @@ pub struct PreparedAllocatorFold {
     seal_bytes: (u64, u64, u64),
 }
 
+impl PrimarySeriesAllocator {
+    /// Scheduling estimate for an overlay fold. Before inspecting aliases,
+    /// any existing file could be rewritten. Count only the bounded prefix
+    /// the builder can consume. No mapped rows are read under the pool lock.
+    pub fn fold_input_bytes(&self) -> usize {
+        let files = self.flat.cold.as_ref().map_or(0, BucketPages::file_bytes);
+        let base = files.saturating_add(self.flat.arena.slabs.tail_bytes());
+        self.overlays()
+            .take(Self::CUT_MAPS)
+            .fold(base, |total, map| total.saturating_add(map.payload_bytes()))
+    }
+}
+
 impl PreparedAllocatorFold {
     pub fn prepare(
         source: Arc<PrimarySeriesAllocator>,
@@ -106,6 +119,16 @@ impl PreparedAllocatorFold {
 }
 
 impl ReplicaSeriesDirectory {
+    /// Conservative file and label payload estimate, as for the primary.
+    pub fn fold_input_bytes(&self) -> usize {
+        self.fast_identities
+            .cold
+            .as_ref()
+            .map_or(0, BucketPages::file_bytes)
+            .saturating_add(self.store.arena.slabs.tail_bytes())
+            .saturating_add(self.delta.payload_bytes())
+    }
+
     // Cloning a directory copies the maps but shares the label payloads.
     pub(super) fn overlay_maps_full(&self) -> bool {
         self.delta.len() >= 512 || self.delta_identities.len() >= 512

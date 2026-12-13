@@ -591,8 +591,25 @@ impl PrimaryWrites {
         }
     }
 
-    pub(super) fn note_replica_flush(&self, from: NodeId, started: Instant) {
-        self.traffic.replica(from, started);
+    pub(super) fn reserve_replica<F: hourwing_faultfs::Fs>(
+        &self,
+        from: NodeId,
+        prepared: &PreparedReplicateBatch<F>,
+    ) -> Option<colocated::Replica> {
+        match prepared {
+            PreparedReplicateBatch::Pending {
+                tentative_results,
+                wal_sync_ops,
+                ..
+            } => self
+                .traffic
+                .reserve(from, tentative_results.len(), *wal_sync_ops),
+            PreparedReplicateBatch::Immediate(_) => None,
+        }
+    }
+
+    pub(super) fn note_replica_flush(&self, replica: colocated::Replica, started: Instant) {
+        self.traffic.replica(replica, started, started.elapsed());
     }
 
     pub(super) fn replica_flush<T>(&self, rows: usize, flush: impl FnOnce() -> T) -> T {
@@ -946,7 +963,7 @@ impl ClusterRuntime {
             &tickets,
             &caught_up_tablets,
             Some(&snapshot),
-            join.before_append(),
+            || writes.traffic.before_append(join),
         )?;
         let mut replication = ReplicaBatches::new();
         let mut had_new_series = false;
@@ -1225,7 +1242,7 @@ impl ClusterRuntime {
         let gate_wait = crate::latency::WAL_GATE.timer();
         let _wal = node.wal_gate.read();
         drop(gate_wait);
-        let prepared_commit = {
+        let (prepared_commit, commit_group) = {
             let mut pool = node.pool.write();
             check_product_storage_health(&pool)?;
             let mut advances = Vec::new();
@@ -1260,19 +1277,22 @@ impl ClusterRuntime {
                     failed.insert(tablet, error);
                 }
             }
-            if !advances.is_empty() {
+            let prepared = if !advances.is_empty() {
                 pool.prepare_advance_committed_batch(&advances)
                     .map_err(storage_error)?
             } else {
                 PreparedCommitAdvance::Noop
-            }
+            };
+            (prepared, product.writes.traffic.commit_group(join))
         };
         if let PreparedCommitAdvance::Pending(flush) = prepared_commit {
             // WAL commit-advance sync runs outside `node.pool` and can coalesce with
             // concurrent secondary replication frames on the same node!
             let flush_timer = crate::latency::COMMIT_FLUSH.timer();
             let flush_result = flush
-                .collect_until(product.writes.traffic.before_commit(join))
+                .collect_until(
+                    commit_group.and_then(|group| product.writes.traffic.before_commit(group)),
+                )
                 .flush_durable();
             drop(flush_timer);
             {
@@ -1693,6 +1713,93 @@ mod tests {
                 assert_eq!(watermarks(&primary), (TabletSeq::ZERO, TabletSeq::ZERO));
             }
         }
+    }
+
+    #[test]
+    fn pending_replica_retry_does_not_count_as_another_wal_reservation() {
+        use hourwing_faultfs::CrashFs;
+        use hourwing_tablet_contract::SimClock;
+
+        let mut pool = PersistentTabletPool::open(
+            CrashFs::new(),
+            "/replica-reservations",
+            Arc::new(SimClock::default()),
+            TabletPoolConfig::default(),
+        )
+        .unwrap();
+        let (group, tablet, epoch) = (ScopeGroupId::SHARED, TabletId(1), Epoch(1));
+        let slots = SlotRange::new(0, 63).unwrap();
+        pool.register_tablet(TabletRegistration::standard(
+            group,
+            tablet,
+            slots,
+            epoch,
+            TabletRole::Secondary,
+            CoverageManifest::new_full(group, tablet, slots, epoch),
+        ))
+        .unwrap();
+        let frame = |n: u64| {
+            let series_id = SeriesId::encode(SlotId(0), n).unwrap();
+            let origin = OriginSeq::new(epoch, TabletSeq(n), 0);
+            let definition = SeriesDef::new(
+                ScopeId::DEFAULT,
+                series_id,
+                vec![CanonicalLabel::new("__name__", format!("series_{n}")).unwrap()],
+                origin,
+            )
+            .unwrap();
+            TabletReplicateFrame {
+                tablet_id: tablet,
+                epoch,
+                scope_id: ScopeId::DEFAULT,
+                tablet_seq: TabletSeq(n),
+                sub_batch_id: SubBatchId(u128::from(n)),
+                payload_sha256: [n as u8; 32],
+                piggybacked_committed_seq: TabletSeq(n),
+                inline_series_defs: vec![definition],
+                samples: vec![TimedSample {
+                    series_id,
+                    timestamp_ms: 1,
+                    start_timestamp_ms: 0,
+                    value: SampleValue::Float(1.0),
+                    origin,
+                }],
+            }
+        };
+        let batch = NodeReplicateBatch {
+            frames: vec![frame(1), frame(2)],
+        };
+        let writes = PrimaryWrites::default();
+        let from = NodeId(1);
+        let first = pool.prepare_verified_primary_batch(batch.clone());
+        assert!(writes.reserve_replica(from, &first).is_some());
+        // Before the first flush the retry is also Pending, but only waits
+        // for the already reserved prefix. Publish in order without sleeps.
+        let retry = pool.prepare_verified_primary_batch(batch.clone());
+        assert!(writes.reserve_replica(from, &retry).is_none());
+        for prepared in [first, retry] {
+            let PreparedReplicateBatch::Pending {
+                flush,
+                tentative_results,
+                wal_sync_ops,
+            } = prepared
+            else {
+                panic!("expected a data flush followed by a wait-only flush");
+            };
+            assert!(tentative_results.iter().all(|(ack, _)| ack.is_ok()));
+            let outcome = pool.finish_prepared_replicate_batch(
+                tentative_results,
+                wal_sync_ops,
+                flush.flush_durable(),
+            );
+            assert!(outcome.results.iter().all(Result::is_ok));
+        }
+        let done = pool.prepare_verified_primary_batch(batch);
+        assert!(writes.reserve_replica(from, &done).is_none());
+        let PreparedReplicateBatch::Immediate(outcome) = done else {
+            panic!("a published retry must not need another flush");
+        };
+        assert!(outcome.results.iter().all(Result::is_ok));
     }
 
     #[test]
@@ -2931,7 +3038,14 @@ mod tests {
                 let tickets = primary.pin_write_tickets(NodeId(1), &items).unwrap();
                 let items = items.into_iter().map(PrimaryWriteInput::measure).collect();
                 let res = primary
-                    .append_primary_by_sub(NodeId(1), items, &tickets, &BTreeSet::new(), None, None)
+                    .append_primary_by_sub(
+                        NodeId(1),
+                        items,
+                        &tickets,
+                        &BTreeSet::new(),
+                        None,
+                        || None,
+                    )
                     .unwrap();
                 assert!(res[0].is_ok());
             }
