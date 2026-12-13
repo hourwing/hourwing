@@ -320,7 +320,7 @@ impl<F: Fs> SelectedReadView<F> {
         };
 
         let mut selected = Vec::new();
-        let mut best_multi: Vec<Option<TimedSample>> = Vec::new();
+        let mut best_multi: Vec<Latest> = Vec::new();
         for id in candidate_order {
             if probe.is_some()
                 && !staging.contains_key(&id)
@@ -338,12 +338,12 @@ impl<F: Fs> SelectedReadView<F> {
             }
             if latest_only && selected.len() == 1 {
                 let win = selected[0];
-                let mut best: Option<TimedSample> = None;
+                let mut best = None;
                 if let Some(staged) = staging.get(&id) {
                     for &index in staged {
                         let row = staged_rows.sample_at(index);
                         if win.min_ts <= row.timestamp_ms && row.timestamp_ms <= win.max_ts {
-                            consider_latest(&mut best, &row);
+                            consider_latest(&mut best, &row, Source::Staging);
                         }
                     }
                 }
@@ -352,7 +352,7 @@ impl<F: Fs> SelectedReadView<F> {
                         .scan_latest_single(id, watermark, win, &mut best)
                         .map_err(&storage_error)?;
                 }
-                if let Some(row) = best {
+                if let Some((row, _)) = best {
                     visit(&def, vec![row])?;
                 }
             } else if latest_only {
@@ -364,6 +364,7 @@ impl<F: Fs> SelectedReadView<F> {
                             &mut best_multi,
                             &selected,
                             &staged_rows.sample_at(index),
+                            Source::Staging,
                         );
                     }
                 }
@@ -373,7 +374,7 @@ impl<F: Fs> SelectedReadView<F> {
                         .map_err(&storage_error)?;
                 }
                 let mut dedup: BTreeMap<i64, TimedSample> = BTreeMap::new();
-                for slot in best_multi.iter_mut().filter_map(Option::take) {
+                for (slot, _) in best_multi.iter_mut().filter_map(Option::take) {
                     match dedup.entry(slot.timestamp_ms) {
                         std::collections::btree_map::Entry::Vacant(v) => {
                             v.insert(slot);
@@ -445,34 +446,43 @@ fn merged_candidate_ids<'a>(
     })
 }
 
+// Full reads apply upsert_lww in this order. Latest scans the sources in
+// reverse for pruning, but retains the same row order within each source.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Source {
+    L1,
+    L0,
+    Staging,
+}
+
+type Latest = Option<(TimedSample, Source)>;
+
 #[inline]
-fn consider_latest(best: &mut Option<TimedSample>, row: &TimedSample) {
-    match best {
-        None => *best = Some(row.clone()),
-        Some(cur) => {
-            if row.timestamp_ms > cur.timestamp_ms
-                || (row.timestamp_ms == cur.timestamp_ms && row.origin > cur.origin)
-            {
-                *cur = row.clone();
-            }
-        }
+fn consider_latest(best: &mut Latest, row: &TimedSample, source: Source) {
+    // An exact tie within a source goes to the last row, including across pages.
+    if best.as_ref().is_none_or(|(cur, prev)| {
+        (row.timestamp_ms, row.origin, source) >= (cur.timestamp_ms, cur.origin, *prev)
+    }) {
+        *best = Some((row.clone(), source));
     }
 }
 
 fn consider_latest_multi(
-    slots: &mut [Option<TimedSample>],
+    slots: &mut [Latest],
     windows: &[TimeRange],
     row: &TimedSample,
+    source: Source,
 ) {
     for (slot, win) in slots.iter_mut().zip(windows.iter()) {
         if win.min_ts <= row.timestamp_ms && row.timestamp_ms <= win.max_ts {
-            consider_latest(slot, row);
+            consider_latest(slot, row, source);
         }
     }
 }
 
 /// The read scope's rows in one pinned part: the catalog's time index and the cached pages.
 struct SeriesCursor<'a, Fl: File> {
+    source: Source,
     file: Fl,
     pages: Arc<PartPages>,
     time_range: TimeRange,
@@ -506,6 +516,7 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
         };
         let (pages, file) = cache.l0(meta, scope, file)?;
         Ok(Some(Self {
+            source: Source::L0,
             file,
             pages,
             time_range: section.section_time_range,
@@ -533,6 +544,7 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
     ) -> Result<Self> {
         let (pages, file) = cache.l1(meta, file)?;
         Ok(Self {
+            source: Source::L1,
             file,
             pages,
             time_range: meta.time_window,
@@ -656,10 +668,12 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
         series_id: SeriesId,
         watermark: ReadWatermark,
         win: TimeRange,
-        best: &mut Option<TimedSample>,
+        best: &mut Latest,
     ) -> Result<()> {
-        let older = |max_ts: i64, best: &Option<TimedSample>| {
-            best.as_ref().is_some_and(|cur| max_ts < cur.timestamp_ms)
+        let source = self.source;
+        let older = |max_ts: i64, best: &Latest| {
+            best.as_ref()
+                .is_some_and(|(cur, _)| max_ts < cur.timestamp_ms)
         };
         if self.time_range.intersect(win).is_none()
             || older(self.time_range.max_ts, best)
@@ -691,7 +705,7 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
                     && s.timestamp_ms <= win.max_ts
                     && (page_visible || s.origin.is_visible_at(watermark))
                 {
-                    consider_latest(best, s);
+                    consider_latest(best, s, source);
                 }
             }
         }
@@ -703,8 +717,9 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
         series_id: SeriesId,
         watermark: ReadWatermark,
         selected: &[TimeRange],
-        slots: &mut [Option<TimedSample>],
+        slots: &mut [Latest],
     ) -> Result<()> {
+        let source = self.source;
         if self.skips(series_id, selected) {
             return Ok(());
         }
@@ -721,7 +736,7 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
                 || origin_bounds_fully_visible(page.min_origin, page.max_origin, watermark);
             for s in self.page_rows(idx, page, series_id)? {
                 if page_visible || s.origin.is_visible_at(watermark) {
-                    consider_latest_multi(slots, selected, s);
+                    consider_latest_multi(slots, selected, s, source);
                 }
             }
         }
@@ -1158,6 +1173,115 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rows, [visible]);
+    }
+
+    #[test]
+    fn latest_breaks_exact_ties_in_full_scan_order_across_storage_layers() {
+        let fs = CrashFs::new();
+        let (tablet, scope) = (TabletId(1), ScopeId(1));
+        let id = SeriesId::encode(SlotId(0), 1).unwrap();
+        let row = |timestamp_ms, value, seq| TimedSample {
+            series_id: id,
+            timestamp_ms,
+            start_timestamp_ms: 0,
+            value: SampleValue::Float(value),
+            origin: OriginSeq::new(Epoch(1), TabletSeq(seq), 0),
+        };
+        let mut directory = ReplicaSeriesDirectory::new(tablet, SlotRange::new(0, 127).unwrap());
+        directory
+            .apply_series_def(
+                SeriesDef::new(
+                    scope,
+                    id,
+                    vec![CanonicalLabel::new("__name__", "gauge").unwrap()],
+                    OriginSeq::new(Epoch(1), TabletSeq(1), 0),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let directory = Arc::new(directory);
+        let l1_path = Path::new("/ties-l1.part");
+        let l1 = write_l1_part_file(
+            &fs,
+            l1_path,
+            L1PartBuildParams {
+                part_id: 1,
+                level: 1,
+                tablet_id: tablet,
+                scope_id: scope,
+                hash_shard: (0, 0),
+                zstd_level: 1,
+            },
+            vec![
+                row(10, 1.0, 1),
+                row(10, 2.0, 1),
+                row(20, 3.0, 1),
+                row(30, 4.0, 1),
+                row(40, 5.0, 2),
+            ],
+        )
+        .unwrap();
+        let l0_path = Path::new("/ties-l0.part");
+        let l0 = write_l0_part_file(
+            &fs,
+            l0_path,
+            2,
+            tablet,
+            BTreeMap::from([(
+                scope,
+                vec![row(20, 6.0, 1), row(20, 7.0, 1), row(30, 8.0, 1)],
+            )]),
+            1,
+        )
+        .unwrap();
+        let staging = StagingRows::from_iter([(scope, row(30, 9.0, 1)), (scope, row(40, 10.0, 1))]);
+        let cache = Arc::new(PartPagesCache::new(DEFAULT_PART_PAGES_CACHE_BYTES));
+        let read = |windows: &[TimeRange], latest| {
+            let view = pinned_view(
+                &fs,
+                (scope, ReadWatermark::new(Epoch(1), TabletSeq(2))),
+                directory.clone(),
+                staging.clone(),
+                &[(l0_path, &l0)],
+                &[(l1_path, &l1)],
+                &cache,
+            );
+            let mut found = Vec::new();
+            view.visit_series_selected(
+                windows,
+                None,
+                |_, out| {
+                    out.extend_from_slice(windows);
+                    latest
+                },
+                |e| e,
+                |_, rows| {
+                    found.extend(rows);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            found
+        };
+        let windows = [10, 20, 30, 40].map(|ts| TimeRange::inclusive(ts, ts).unwrap());
+        let full = read(&windows, false);
+        // Last L1 row, last L0 row over L1, staging over both, newer origin over staging.
+        assert_eq!(
+            full,
+            [
+                row(10, 2.0, 1),
+                row(20, 7.0, 1),
+                row(30, 9.0, 1),
+                row(40, 5.0, 2)
+            ]
+        );
+        assert_eq!(read(&windows, true), full);
+        for (window, winner) in windows.iter().zip(&full) {
+            assert_eq!(
+                read(std::slice::from_ref(window), true),
+                std::slice::from_ref(winner)
+            );
+        }
     }
 
     #[test]

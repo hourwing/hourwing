@@ -3,10 +3,11 @@
 use hourwing_faultfs::{CrashFs, Fs, PageFile, RealFs};
 use hourwing_tablet_contract::parts::{SeriesIdBitmap, SeriesTimeBatch};
 use hourwing_tablet_contract::{
-    CanonicalLabel, CoverageManifest, Epoch, NodeWriteBatch, OriginSeq, ReadWatermark, SampleValue,
-    ScopeGroupId, ScopeId, SeriesId, SeriesTimeBounds, SeriesTimeIndex, SimClock, SimStepEngine,
-    SlotId, SlotRange, SubBatchId, TabletId, TabletRegistration, TabletRole, TabletSeq,
-    TabletStorageEngine, TabletWriteSubBatch, TimeRange,
+    CanonicalLabel, CoverageManifest, Epoch, NodeReplicateBatch, NodeWriteBatch, OriginSeq,
+    ReadWatermark, SampleValue, ScopeGroupId, ScopeId, SeriesDef, SeriesId, SeriesTimeBounds,
+    SeriesTimeIndex, SimClock, SimStepEngine, SlotId, SlotRange, SubBatchId, TabletId,
+    TabletRegistration, TabletReplicateFrame, TabletRole, TabletSeq, TabletStorageEngine,
+    TabletWriteSubBatch, TimeRange, TimedSample,
 };
 use hourwing_tablet_store::{
     OnlineMaintenance, PersistentTabletPool, TabletPoolConfig, WindowQueryError,
@@ -141,6 +142,118 @@ fn scratch_failure_keeps_the_entire_batch_readable() {
 }
 
 type Pool<F> = PersistentTabletPool<F, SimClock>;
+
+#[test]
+fn latest_matches_full_read_for_exact_replica_ties_in_staging_and_l0() {
+    let _serial = MAPPINGS.lock();
+    let mut pool = Pool::open(
+        CrashFs::new(),
+        "/replica-ties",
+        Arc::new(SimClock::new(1)),
+        TabletPoolConfig::default(),
+    )
+    .unwrap();
+    let tablet = TabletId(1);
+    let group = ScopeGroupId::SHARED;
+    let slots = SlotRange::new(0, 127).unwrap();
+    pool.register_tablet(TabletRegistration::standard(
+        group,
+        tablet,
+        slots,
+        EPOCH,
+        TabletRole::Secondary,
+        CoverageManifest::new_full(group, tablet, slots, EPOCH),
+    ))
+    .unwrap();
+
+    // A primary assigns distinct ordinals to repeats. Replication preserves
+    // supplied origins, so exact ties can also reach the shared float header.
+    let id = SeriesId::encode(SlotId(0), 1).unwrap();
+    let mut defs = vec![SeriesDef::new(
+        SCOPE,
+        id,
+        vec![CanonicalLabel::new("__name__", "gauge").unwrap()],
+        OriginSeq::new(EPOCH, TabletSeq::FIRST, 0),
+    )
+    .unwrap()];
+    let stale = f64::from_bits(0x7ff0_0000_0000_0002);
+    let mut windows = Vec::new();
+    let mut expected = Vec::new();
+    for count in [2, 64] {
+        for (first, last) in [(1.0, 2.0), (3.0, stale), (stale, 4.0), (5.0, 5.0)] {
+            let seq = TabletSeq(expected.len() as u64 + 1);
+            let origin = OriginSeq::new(EPOCH, seq, 0);
+            let ts = seq.0 as i64 * 10;
+            let mut samples = vec![
+                TimedSample {
+                    series_id: id,
+                    timestamp_ms: ts,
+                    start_timestamp_ms: 0,
+                    value: SampleValue::Float(first),
+                    origin,
+                };
+                count
+            ];
+            samples[count - 1].value = SampleValue::Float(last);
+            let ack = pool.apply_node_replicate_batch(NodeReplicateBatch {
+                frames: vec![TabletReplicateFrame {
+                    tablet_id: tablet,
+                    epoch: EPOCH,
+                    tablet_seq: seq,
+                    scope_id: SCOPE,
+                    sub_batch_id: SubBatchId(seq.0.into()),
+                    payload_sha256: [seq.0 as u8; 32],
+                    piggybacked_committed_seq: seq,
+                    inline_series_defs: std::mem::take(&mut defs),
+                    samples,
+                }],
+            });
+            assert!(matches!(ack.results.as_slice(), [Ok(_)]), "{ack:?}");
+            windows.push(TimeRange::inclusive(ts - 1, ts).unwrap());
+            expected.push((ts, origin, last.to_bits()));
+        }
+    }
+    assert_eq!(pool.compact_staging_rows(), 4 * 64);
+    let wm = ReadWatermark::new(EPOCH, TabletSeq(expected.len() as u64));
+    let check = |pool: &Pool<CrashFs>| {
+        let read = |ranges: &[TimeRange], latest| {
+            let mut found = Vec::new();
+            pool.open_selected_read_view(tablet, SCOPE, wm, ranges)
+                .unwrap()
+                .visit_series_selected(
+                    ranges,
+                    None,
+                    |_, out| {
+                        out.extend_from_slice(ranges);
+                        latest
+                    },
+                    |e| e,
+                    |def, rows| {
+                        assert_eq!(def.series_id, id);
+                        for row in rows {
+                            let SampleValue::Float(value) = row.value else {
+                                panic!("expected float");
+                            };
+                            found.push((row.timestamp_ms, row.origin, value.to_bits()));
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            found
+        };
+        let full = read(&windows, false);
+        assert_eq!(full, expected);
+        for (window, winner) in windows.iter().zip(&full) {
+            assert_eq!(read(std::slice::from_ref(window), true), [*winner]);
+        }
+        assert_eq!(read(&windows, true), full);
+    };
+    check(&pool);
+    assert_eq!(pool.sim_step_checkpoint_l0().unwrap().len(), 1);
+    assert_eq!(pool.maintenance_backlog().0, 0);
+    check(&pool);
+}
 
 fn seed<F: Fs>(pool: &mut Pool<F>, tablet: TabletId, slot: SlotId) {
     let group = ScopeGroupId::SHARED;
