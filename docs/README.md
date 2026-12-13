@@ -54,6 +54,7 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 
 - [Single-node mode](evidence/2026-12-13-single-node-mode.md) and [receipts](evidence/2026-12-13-single-node-mode.json). Crashes and a planned restart under continuous writes, the acknowledgement ledger and the refusal of a lost disk.
 - [OTLP metrics and exemplars](evidence/2026-12-13-otlp-and-exemplars.md) and [receipts](evidence/2026-12-13-otlp-and-exemplars.json). The same OTLP and Remote Write requests sent to Prometheus 3.17 and Hourwing, the series, samples and exemplars each stored, the samples of an OpenTelemetry Collector exporting to both, two converter crashes the fuzz target found, and exemplars that survive a replica crash.
+- [Peer certificate revocation](evidence/2026-12-13-certificate-revocation.md) and [receipts](evidence/2026-12-13-certificate-revocation.json). A gateway and then a storage node revoked while six writers continue: when each process applied the list, which connections closed, the writes refused per entry point, the failover without the revoked node and the replacement identities.
 
 - [Recovery, catalog I/O and capacity under dashboard traffic](evidence/2026-12-12-recovery-and-capacity.md) · [Measurements](evidence/2026-12-12-recovery-and-capacity.json). Includes failed deadlines and the host's resource stop.
 

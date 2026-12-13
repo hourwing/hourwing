@@ -32,7 +32,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub use crate::peer_tls::{create_peer_certificates, create_peer_certificates_for_nodes};
+pub use crate::peer_tls::{
+    create_peer_certificates, create_peer_certificates_for_nodes, revoke_peer_certificate,
+    RevokedCertificate,
+};
 
 mod auth_config;
 mod expansion;
@@ -222,7 +225,7 @@ impl ProductNode {
             .chain(join_peers.keys())
             .copied()
             .collect();
-        let tls = Arc::new(PeerTls::load(tls_dir, PeerIdentity::Node(node), &peer_ids)?);
+        let tls = PeerTls::load(tls_dir, PeerIdentity::Node(node), &peer_ids)?;
 
         if bootstrap {
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -641,7 +644,7 @@ impl GatewayNode {
             ..
         } = load_and_validate_manifest(manifest_path, None, &options)?;
         let peer_ids: Vec<u64> = manifest.peers.keys().copied().collect();
-        let tls = Arc::new(PeerTls::load(tls_dir, PeerIdentity::Gateway, &peer_ids)?);
+        let tls = PeerTls::load(tls_dir, PeerIdentity::Gateway, &peer_ids)?;
         let cluster_name = manifest.cluster.clone();
         let peer_count = manifest.peers.len();
         let expansion = PeerExpansion::new(manifest_path, &manifest, None);

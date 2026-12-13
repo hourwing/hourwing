@@ -45,6 +45,11 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- printf "%s-peers" (include "hourwing.fullname" .) }}
 {{- end }}
 
+{{/* The ConfigMap with the peer certificate revocation list. */}}
+{{- define "hourwing.crlConfigMap" -}}
+{{- default (printf "%s-crl" .Values.peerTLS.existingSecret) .Values.peerTLS.crlConfigMap }}
+{{- end }}
+
 {{/* Peer address of storage node N (1-based): the stable DNS name of StatefulSet pod N-1. */}}
 {{- define "hourwing.peerAddress" -}}
 {{- $root := index . 0 }}
@@ -150,6 +155,8 @@ app.kubernetes.io/instance: {{ .Release.Name }}
       cp "/peer-tls-secret/$identity.cert.pem" /etc/hourwing/tls/cert.pem
       cp "/peer-tls-secret/$identity.key.pem" /etc/hourwing/tls/key.pem
       chmod 0600 /etc/hourwing/tls/key.pem
+      # The revocation list stays in its ConfigMap volume, which the kubelet keeps current.
+      ln -s /etc/hourwing/crl/crl.pem /etc/hourwing/tls/crl.pem
   securityContext:
     {{- toYaml .root.Values.securityContext | nindent 4 }}
   volumeMounts:

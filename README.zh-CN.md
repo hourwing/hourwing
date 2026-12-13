@@ -81,7 +81,7 @@ hourwing start --single-node --dir ./hourwing-single
 
 - 如果某个分片找不到第二个能落盘的副本，写入这个分片会收到 `HTTP 503`。在[首页示意图](https://hourwing.com/?lang=zh)上切换副本状态，就能看到确认条件的变化，不会影响真实集群。
 - [有界模型检查](specs/tla/README.md)覆盖特定故障场景。到目前为止，所有故障实测（包括下表里的时间）都来自同一台主机上的三个进程（[故障切换探针](bench/product-path/failover-probe.py)），说明不了整台机器、一块磁盘或机器之间的网络出故障时会怎样。
-- Hourwing 目前是**开发预览版**。[兼容策略](docs/compatibility.md)说明了节点如何协商协议版本、通过 Raft 维护集群版本。节点重启回来后，现在会[把副本迁回去](docs/evidence/2026-12-13-planned-return.md)；每次发版都要先通过从上一版开始的[滚动升级门槛](docs/evidence/2026-12-13-rolling-upgrade.md)：在一台主机上逐台重启，每台停 1 秒或 10 秒，都没有拒绝任何写入。两个正式版本之间的升级，要等 `v0.1` 发布后才能实测。在一台 Linux 主机上做的[断电、网络分区和慢盘测试](docs/evidence/2026-12-13-single-host-failure-gate.md)没有丢失任何已确认的写入；共享 WAL 微基准（[`M1-G3`](docs/evidence/2026-12-13-m1-g3-product-engine.md)）发现，一个请求写 16 或 32 个 tablet，吞吐比只写一个 tablet 低 9% 到 45%。之前在 [Kubernetes 上逐台重启](docs/evidence/2026-12-12-helm-elasticity-on-kind.md)后大部分主副本集中到一个节点，那是副本迁回功能合入之前测的，之后还没有在 Kubernetes 上复测。评估和小规模部署可以用[单节点模式](docs/configuration.md#single-node-mode)：一个进程，数据只存一份。同样的 [OTLP 请求](docs/evidence/2026-12-13-otlp-and-exemplars.md)，Hourwing 存下的序列和 exemplar 与 Prometheus 3.17 一致；exemplar 由两个副本各存一份在内存里，和 Prometheus 一样是尽力而为。按[路线图](ROADMAP.md)，`v0.1` 之后会优先控制内存用量，并验证持续负载下的恢复。发布 `v1.0` 前，还要在独立主机上完成千万序列测试（G7）和三台扩至六台的在线扩容测试（G8）。
+- Hourwing 目前是**开发预览版**。[兼容策略](docs/compatibility.md)说明了节点如何协商协议版本、通过 Raft 维护集群版本。节点重启回来后，现在会[把副本迁回去](docs/evidence/2026-12-13-planned-return.md)；每次发版都要先通过从上一版开始的[滚动升级门槛](docs/evidence/2026-12-13-rolling-upgrade.md)：在一台主机上逐台重启，每台停 1 秒或 10 秒，都没有拒绝任何写入。两个正式版本之间的升级，要等 `v0.1` 发布后才能实测。在一台 Linux 主机上做的[断电、网络分区和慢盘测试](docs/evidence/2026-12-13-single-host-failure-gate.md)没有丢失任何已确认的写入；共享 WAL 微基准（[`M1-G3`](docs/evidence/2026-12-13-m1-g3-product-engine.md)）发现，一个请求写 16 或 32 个 tablet，吞吐比只写一个 tablet 低 9% 到 45%。之前在 [Kubernetes 上逐台重启](docs/evidence/2026-12-12-helm-elasticity-on-kind.md)后大部分主副本集中到一个节点，那是副本迁回功能合入之前测的，之后还没有在 Kubernetes 上复测。评估和小规模部署可以用[单节点模式](docs/configuration.md#single-node-mode)：一个进程，数据只存一份。同样的 [OTLP 请求](docs/evidence/2026-12-13-otlp-and-exemplars.md)，Hourwing 存下的序列和 exemplar 与 Prometheus 3.17 一致；exemplar 由两个副本各存一份在内存里，和 Prometheus 一样是尽力而为。节点或网关的密钥泄露后，可以在不重启集群的情况下[吊销其证书](docs/evidence/2026-12-13-certificate-revocation.md)。按[路线图](ROADMAP.md)，`v0.1` 之后会优先控制内存用量，并验证持续负载下的恢复。发布 `v1.0` 前，还要在独立主机上完成千万序列测试（G7）和三台扩至六台的在线扩容测试（G8）。
 
 #### 故障时客户端会看到什么
 
@@ -150,10 +150,10 @@ cargo build --release --locked -p hourwing --bin hourwing
 节点与网关之间使用双向 TLS 1.3 通信。在一台可信机器上创建集群 CA 和每个进程的身份：
 
 ```bash
-hourwing cert --out ./hourwing-tls   # ca.pem、ca.key、node-1/、node-2/、node-3/、gateway/
+hourwing cert --out ./hourwing-tls   # ca.pem、ca.key、crl.pem、node-1/、node-2/、node-3/、gateway/
 ```
 
-只把 `node-N/` 拷到第 N 个存储节点、把 `gateway/` 拷到各网关（目录内含 `ca.pem`、`cert.pem` 和权限 `0600` 的 `key.pem`），`ca.key` 离线保存。然后在所有存储节点与网关之间共享同一份 `cluster.json`：
+只把 `node-N/` 拷到第 N 个存储节点、把 `gateway/` 拷到各网关（目录内含 `ca.pem`、`cert.pem`、权限 `0600` 的 `key.pem` 和吊销列表 `crl.pem`），`ca.key` 离线保存。密钥泄露时可以[吊销对应证书](docs/configuration.md#revoking-a-certificate)：运行中的进程会重新读取 `crl.pem`，不用重启就能把持有者隔离出去。然后在所有存储节点与网关之间共享同一份 `cluster.json`：
 
 ```json
 {

@@ -154,6 +154,9 @@ spec:
             - name: peer-tls
               mountPath: /etc/hourwing/tls
               readOnly: true
+            - name: peer-crl
+              mountPath: /etc/hourwing/crl
+              readOnly: true
             {{- if .Values.auth.existingSecret }}
             - name: auth
               mountPath: /etc/hourwing/auth
@@ -173,6 +176,10 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: 1Mi
+        - name: peer-crl
+          configMap:
+            name: {{ include "hourwing.crlConfigMap" . }}
+            optional: true
         {{- if .Values.auth.existingSecret }}
         - name: auth
           secret:

@@ -32,10 +32,11 @@
 
 use crate::memory::{QueryMemory, QueryReservation, QUERY_BUSY};
 use crate::peer_addr::PeerAddr;
-use crate::peer_tls::{self, PeerIdentity, PeerTls};
+use crate::peer_tls::{self, PeerIdentity, PeerTls, RevocationWatch};
 use crate::version::{peer_protocol, VersionRange};
 use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
+use rustls::pki_types::CertificateDer;
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
@@ -700,7 +701,7 @@ impl PeerRpc {
             &handle,
             addr,
             target,
-            Arc::clone(&self.tls.client),
+            Arc::clone(&self.tls),
             self.mux.keepalive,
         );
         state.links.insert((target, lane), Arc::clone(&link));
@@ -762,15 +763,17 @@ impl PeerRpc {
                 continue;
             };
             let _ = socket.set_nodelay(true);
-            let acceptor = self.tls.acceptor.clone();
+            let tls = Arc::clone(&self.tls);
             let server = Arc::clone(&server);
             tasks.spawn(async move {
                 let _open_permit = open_permit;
-                let Some((tls, sender)) = accept_peer(acceptor, socket, &server).await else {
+                let Some((stream, sender, peer)) =
+                    accept_peer(tls.acceptor(), socket, &server).await
+                else {
                     return;
                 };
                 drop(handshake);
-                let _ = server.connection(tls, sender).await;
+                let _ = server.connection(stream, sender, tls.watch(peer)).await;
             });
         }
     }
@@ -854,7 +857,7 @@ impl Link {
         runtime: &tokio::runtime::Handle,
         addr: PeerAddr,
         target: u64,
-        config: Arc<rustls::ClientConfig>,
+        tls: Arc<PeerTls>,
         keepalive: Keepalive,
     ) -> Arc<Self> {
         let (out, rx) = mpsc::unbounded_channel();
@@ -870,7 +873,7 @@ impl Link {
         runtime.spawn(run_link(
             addr,
             target,
-            config,
+            tls,
             keepalive,
             Arc::clone(&shared),
             out.clone(),
@@ -960,13 +963,13 @@ type ServerTls = tokio_rustls::server::TlsStream<BufReader<TcpStream>>;
 async fn run_link(
     addr: PeerAddr,
     target: u64,
-    config: Arc<rustls::ClientConfig>,
+    tls: Arc<PeerTls>,
     keepalive: Keepalive,
     shared: Arc<LinkShared>,
     out: mpsc::UnboundedSender<Out>,
     rx: mpsc::UnboundedReceiver<Out>,
 ) {
-    let error = match drive_link(addr, target, config, keepalive, &shared, out, rx).await {
+    let error = match drive_link(addr, target, &tls, keepalive, &shared, out, rx).await {
         Ok(()) => io::Error::new(io::ErrorKind::ConnectionAborted, "peer connection closed"),
         Err(error) => error,
     };
@@ -976,17 +979,19 @@ async fn run_link(
 async fn drive_link(
     addr: PeerAddr,
     target: u64,
-    config: Arc<rustls::ClientConfig>,
+    tls: &Arc<PeerTls>,
     keepalive: Keepalive,
     shared: &Arc<LinkShared>,
     out: mpsc::UnboundedSender<Out>,
     rx: mpsc::UnboundedReceiver<Out>,
 ) -> io::Result<()> {
-    let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, connect_peer(&addr, target, config))
+    let stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, connect_peer(&addr, target, tls.client()))
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "peer connection timed out"))??;
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "peer connection timed out"))?
+        .inspect_err(peer_tls::note_handshake_error)?;
+    let mut revocation = tls.watch(peer_certificate(stream.get_ref().1.peer_certificates())?);
     shared.touch();
-    let (rd, wr) = tokio::io::split(tls);
+    let (rd, wr) = tokio::io::split(stream);
     let mut reader = AbortOnDrop(tokio::spawn(read_replies(
         rd,
         Arc::clone(shared),
@@ -999,6 +1004,10 @@ async fn drive_link(
         tokio::select! {
             joined = &mut reader.0 => break joined.map_err(io::Error::other).and_then(|r| r),
             joined = &mut writer.0 => break joined.map_err(io::Error::other).and_then(|r| r),
+            () = revocation.revoked() => {
+                tracing::warn!(peer = %format_args!("node-{target}"), "closed a peer connection: the CRL revokes the peer's certificate");
+                break Err(revoked_peer());
+            }
             _ = tick.tick() => {
                 if shared.quiet() >= keepalive.timeout {
                     break Err(io::Error::new(io::ErrorKind::TimedOut, "peer stopped answering"));
@@ -1007,6 +1016,23 @@ async fn drive_link(
             }
         }
     }
+}
+
+/// The certificate the other side of a TLS connection presented.
+fn peer_certificate(
+    chain: Option<&[CertificateDer<'static>]>,
+) -> io::Result<CertificateDer<'static>> {
+    chain
+        .and_then(<[_]>::first)
+        .cloned()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "peer presented no certificate"))
+}
+
+fn revoked_peer() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "the CRL revokes the peer's certificate",
+    )
 }
 
 /// Aborts a connection task when its owner ends, so the socket always closes with it.
@@ -1554,21 +1580,25 @@ async fn accept_peer(
     acceptor: tokio_rustls::TlsAcceptor,
     socket: TcpStream,
     server: &Server,
-) -> Option<(ServerTls, u64)> {
+) -> Option<(ServerTls, u64, CertificateDer<'static>)> {
     let accept = async {
         // Batch small TLS record reads from the kernel.
         let socket = BufReader::with_capacity(64 << 10, socket);
-        let mut tls = acceptor.accept(socket).await.ok()?;
+        let mut tls = acceptor
+            .accept(socket)
+            .await
+            .inspect_err(peer_tls::note_handshake_error)
+            .ok()?;
+        let leaf = peer_certificate(tls.get_ref().1.peer_certificates()).ok()?;
         let sender = {
-            let leaf = tls.get_ref().1.peer_certificates().and_then(<[_]>::first)?;
             let ids = server.nodes.read().keys().copied().collect::<Vec<_>>();
-            match peer_tls::identify(leaf, &ids)? {
+            match peer_tls::identify(&leaf, &ids)? {
                 PeerIdentity::Node(id) => id,
                 PeerIdentity::Gateway => GATEWAY_SENDER_ID,
             }
         };
         match pick_version(&mut tls, peer_protocol()).await.ok()? {
-            Ok(_) => Some((tls, sender)),
+            Ok(_) => Some((tls, sender, leaf)),
             Err(refusal) => {
                 server.refusals.log(sender, &refusal);
                 None
@@ -1605,7 +1635,12 @@ impl Server {
         }
     }
 
-    async fn connection(self: Arc<Self>, tls: ServerTls, sender: u64) -> io::Result<()> {
+    async fn connection(
+        self: Arc<Self>,
+        tls: ServerTls,
+        sender: u64,
+        mut revocation: RevocationWatch,
+    ) -> io::Result<()> {
         let (rd, wr) = tokio::io::split(tls);
         let (out, rx) = mpsc::unbounded_channel();
         let conn = Arc::new(Conn {
@@ -1616,6 +1651,14 @@ impl Server {
         let result = tokio::select! {
             result = Arc::clone(&self).read_requests(rd, sender, Arc::clone(&conn)) => result,
             joined = &mut writer.0 => joined.map_err(io::Error::other).and_then(|r| r),
+            () = revocation.revoked() => {
+                let peer = match sender {
+                    GATEWAY_SENDER_ID => "a gateway".to_owned(),
+                    id => format!("node-{id}"),
+                };
+                tracing::warn!(%peer, "closed a peer connection: the CRL revokes the peer's certificate");
+                Err(revoked_peer())
+            }
         };
         // Cancels every primary write of the connection; other replies have nowhere to go.
         conn.running.lock().clear();
@@ -2478,7 +2521,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (client, _) = pair(listener.local_addr().unwrap());
         let client = client.with_keepalive(Duration::from_millis(50), Duration::from_millis(400));
-        let acceptor = peer_tls::test_tls(PeerIdentity::Node(2)).acceptor.clone();
+        let acceptor = peer_tls::test_tls(PeerIdentity::Node(2)).acceptor();
         let silent = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
             let mut tls = acceptor.accept(socket).await.unwrap();
@@ -2606,7 +2649,7 @@ mod tests {
             )
             .await;
         let socket = client.addr(2).unwrap().connect().await.unwrap();
-        let mut tls = tokio_rustls::TlsConnector::from(Arc::clone(&client.tls.client))
+        let mut tls = tokio_rustls::TlsConnector::from(client.tls.client())
             .connect(PeerIdentity::Node(2).server_name().unwrap(), socket)
             .await
             .unwrap();
@@ -2743,7 +2786,7 @@ mod tests {
         let foreign_dir = other.path().join("node-1");
         let foreign = PeerTls::load(&foreign_dir, PeerIdentity::Node(1), &[1, 2, 3]).unwrap();
         let addresses = peers.iter().map(|(&id, &addr)| (id, addr.into())).collect();
-        let foreign = PeerRpc::new(1, Arc::new(addresses), Arc::new(foreign));
+        let foreign = PeerRpc::new(1, Arc::new(addresses), foreign);
         assert!(foreign
             .call_async::<_, u64>(2, STATUS, &(), TIMEOUT)
             .await
@@ -2782,6 +2825,85 @@ mod tests {
         let at = FRAME_HEADER_LEN + REPLY_PREFIX_LEN;
         let answered = reply.len() > at && decode_reply::<u64>(&reply[at..]).is_ok();
         assert!(!answered, "{reply:?}");
+        server_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_revoked_certificate_loses_its_connections_and_cannot_reconnect() {
+        let temp = tempfile::tempdir().unwrap();
+        let out = temp.path().join("tls");
+        peer_tls::create_peer_certificates(&out).unwrap();
+        let load =
+            |dir: &str, identity| PeerTls::load(&out.join(dir), identity, &[1, 2, 3]).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peers: BTreeMap<u64, PeerAddr> = [1, 2, 3].map(|id| (id, addr.into())).into();
+        let peers = Arc::new(peers);
+        let rpc = |id: u64, dir: &str, identity| {
+            PeerRpc::new(id, Arc::clone(&peers), load(dir, identity))
+        };
+        let server = rpc(2, "node-2", PeerIdentity::Node(2));
+        let server_tls = Arc::clone(&server.tls);
+        let server_task = tokio::spawn(server.serve(listener, |peer, _, _| async move {
+            reply(Ok(peer)).map_err(|e| e.to_string())
+        }));
+        let first = rpc(1, "node-1", PeerIdentity::Node(1));
+        let third = rpc(3, "node-3", PeerIdentity::Node(3));
+        let gateway = rpc(GATEWAY_SENDER_ID, "gateway", PeerIdentity::Gateway);
+        for client in [&first, &third, &gateway] {
+            let peer: u64 = client.call_async(2, STATUS, &(), TIMEOUT).await.unwrap();
+            assert_eq!(peer, client.id);
+        }
+        let opened = [first.links_opened(), gateway.links_opened()];
+
+        // The CA revokes node 3. The server rereads its list: the established connection with
+        // node 3 closes and node 3 cannot connect again, while the others keep theirs.
+        peer_tls::revoke_peer_certificate(&out, "node-3").unwrap();
+        server_tls.reload();
+        let refused = timeout(TIMEOUT, async {
+            loop {
+                match third.call_async::<_, u64>(2, STATUS, &(), TIMEOUT).await {
+                    Err(error) => break error,
+                    Ok(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(refused.to_string().contains("peer connection"), "{refused}");
+        for _ in 0..3 {
+            assert!(third
+                .call_async::<_, u64>(2, STATUS, &(), TIMEOUT)
+                .await
+                .is_err());
+        }
+        for client in [&first, &gateway] {
+            let peer: u64 = client.call_async(2, STATUS, &(), TIMEOUT).await.unwrap();
+            assert_eq!(peer, client.id);
+        }
+        assert_eq!([first.links_opened(), gateway.links_opened()], opened);
+
+        // A client rereading the list also drops its own connection to a revoked server, and
+        // refuses it again: node 1 no longer trusts a server presenting node 2's certificate.
+        peer_tls::revoke_peer_certificate(&out, "node-2").unwrap();
+        first.tls.reload();
+        let refused = timeout(TIMEOUT, async {
+            loop {
+                match first.call_async::<_, u64>(2, STATUS, &(), TIMEOUT).await {
+                    Err(error) => break error,
+                    Ok(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(refused.to_string().contains("peer connection"), "{refused}");
+        assert!(first
+            .call_async::<_, u64>(2, STATUS, &(), TIMEOUT)
+            .await
+            .is_err());
+        let peer: u64 = gateway.call_async(2, STATUS, &(), TIMEOUT).await.unwrap();
+        assert_eq!(peer, GATEWAY_SENDER_ID);
         server_task.abort();
     }
 

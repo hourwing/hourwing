@@ -406,6 +406,7 @@ impl ClusterHttpApp {
         self.runtime.config().memory.append_metrics(&mut out);
         self.runtime.query_memory.append_metrics(&mut out);
         self.runtime.append_exemplar_metrics(&mut out);
+        crate::peer_tls::append_metrics(&mut out);
         self.runtime.append_product_maintenance_metrics(&mut out);
         crate::latency::append(&mut out);
         let mut resp = plain_reply(StatusCode::OK, out);

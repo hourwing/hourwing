@@ -32,6 +32,25 @@ refuses() {
         exit 1
     fi
 }
+
+# Storage nodes and gateways read crl.pem through a symlink into the CRL ConfigMap volume.
+for kind in statefulset gateway; do
+    pod="$(render --set auth.allowAnonymous=true --set gateway.enabled=true \
+        --show-only "templates/$kind.yaml")"
+    for want in 'ln -s /etc/hourwing/crl/crl.pem /etc/hourwing/tls/crl.pem' \
+        'mountPath: /etc/hourwing/crl' 'name: tls-crl' 'optional: true'; do
+        case "$pod" in
+        *"$want"*) ;;
+        *) echo "the rendered $kind lacks $want" >&2; exit 1 ;;
+        esac
+    done
+done
+case "$(render --set auth.allowAnonymous=true --set peerTLS.crlConfigMap=revocations \
+    --show-only templates/statefulset.yaml)" in
+*'name: revocations'*) ;;
+*) echo "the chart ignored peerTLS.crlConfigMap" >&2; exit 1 ;;
+esac
+
 if helm template t "$chart" --set auth.allowAnonymous=true >/dev/null 2>&1; then
     echo "the chart accepted values without peerTLS.existingSecret" >&2
     exit 1

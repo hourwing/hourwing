@@ -6,13 +6,16 @@
 //! hourwing --tablet-cluster-dir DIR [--tablet-nodes N] [--tablet-count M]
 //! hourwing status [--url URL] [--json] [--bearer-token-file PATH]
 //! hourwing cert --out DIR [--nodes N]
+//! hourwing cert --out DIR --revoke node-N|gateway|CERT_FILE
 //! hourwing --version
 //! ```
 //!
 //! The first form runs one storage node of a cluster, the second a stateless query and write
 //! gateway, and the third a single-process development cluster whose nodes share one data
 //! directory. `cert` creates the cluster CA and the mutual TLS identities that nodes and gateways
-//! use for peer RPC. `--version` prints the release with the peer protocol versions it speaks
+//! use for peer RPC; `cert --revoke` adds a certificate to the CA's revocation list, which
+//! running processes reread from `crl.pem` in their identity directory. `--version` prints the
+//! release with the peer protocol versions it speaks
 //! and the cluster versions it runs. Common options: `--retention-period DUR`, `--self-monitoring`,
 //! `--self-monitoring-interval DUR`, `--listen ADDR`, `--allow-anonymous`, `--threads N`,
 //! `--memory-percent N`, `--memory-budget-mib N`, `--label-cache-mib N`,
@@ -52,6 +55,7 @@ fn usage() -> ! {
         "       hourwing status [--url http://127.0.0.1:9201] [--json] [--bearer-token-file PATH]"
     );
     eprintln!("       hourwing cert --out DIR [--nodes N]");
+    eprintln!("       hourwing cert --out DIR --revoke node-N|gateway|CERT_FILE");
     eprintln!("       hourwing --version");
     eprintln!("{}", host::USAGE);
     eprintln!("{}", single::USAGE);
@@ -395,15 +399,23 @@ fn runtime(threads: usize) -> tokio::runtime::Runtime {
 fn cert(mut args: impl Iterator<Item = String>) -> ExitCode {
     let mut out = None;
     let mut nodes = None;
+    let mut revoke = None;
     while let Some(flag) = args.next() {
         let value = args.next().unwrap_or_else(|| usage());
         match flag.as_str() {
             "--out" if out.is_none() => out = Some(PathBuf::from(value)),
             "--nodes" if nodes.is_none() => nodes = Some(value.parse().unwrap_or_else(|_| usage())),
+            "--revoke" if revoke.is_none() => revoke = Some(value),
             _ => usage(),
         }
     }
     let out = out.unwrap_or_else(|| usage());
+    if let Some(target) = revoke {
+        if nodes.is_some() {
+            usage();
+        }
+        return revoke_certificate(&out, &target);
+    }
     match hourwing_cluster::product::create_peer_certificates_for_nodes(&out, nodes.unwrap_or(3)) {
         Ok(created) => {
             for dir in &created {
@@ -419,4 +431,43 @@ fn cert(mut args: impl Iterator<Item = String>) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn revoke_certificate(out: &std::path::Path, target: &str) -> ExitCode {
+    let done = match hourwing_cluster::product::revoke_peer_certificate(out, target) {
+        Ok(done) => done,
+        Err(error) => {
+            eprintln!("hourwing: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let name = if done.name.is_empty() {
+        "certificate"
+    } else {
+        &done.name
+    };
+    if done.newly {
+        println!(
+            "revoked {name} (serial {}); {} now lists {} certificate(s)",
+            done.serial,
+            out.join("crl.pem").display(),
+            done.revoked
+        );
+    } else {
+        println!("{name} (serial {}) was already revoked", done.serial);
+    }
+    if let Some(moved) = &done.moved {
+        println!("moved its identity directory to {}", moved.display());
+    }
+    for dir in &done.updated {
+        println!("updated {}", dir.join("crl.pem").display());
+    }
+    println!("Copy crl.pem into the identity directory of every running node and gateway; each rereads it within two seconds and closes connections with the revoked certificate.");
+    if done.moved.is_some() {
+        println!(
+            "Run `hourwing cert --out {} --nodes N` to issue a replacement identity.",
+            out.display()
+        );
+    }
+    ExitCode::SUCCESS
 }

@@ -81,7 +81,7 @@ for port in 9201 9202 9203; do
 done
 ```
 
-> **Security note**: Before the nodes start, the one-shot `hourwing-certs` service runs `hourwing cert` and creates a CA and mutual-TLS identities for this installation in the `hourwing-tls` volume; later runs reuse them. Every container mounts that volume read-only, including the CA key, so treat this setup as local evaluation only. In production, give each process only its own identity directory and keep `ca.key` offline (see [SECURITY.md](../../SECURITY.md)).
+> **Security note**: Before the nodes start, the one-shot `hourwing-certs` service runs `hourwing cert` and creates a CA and mutual-TLS identities for this installation in the `hourwing-tls` volume; later runs reuse them. Every container mounts that volume read-only, including the CA key, so treat this setup as local evaluation only. In production, give each process only its own identity directory and keep `ca.key` offline (see [SECURITY.md](../../SECURITY.md)). To revoke an identity here, run `docker compose run --rm hourwing-certs --revoke node-2`: the containers reread `crl.pem` from the volume within two seconds and cut node 2 off. `docker compose run --rm hourwing-certs` then issues its replacement, and `docker compose restart hourwing-2` starts the node with it ([revocation](../../docs/configuration.md#revoking-a-certificate)).
 
 ## Verify Cross-Entry RF=2 Writes & Reads
 

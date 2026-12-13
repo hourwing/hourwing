@@ -131,11 +131,24 @@ hourwing \
 
 ```bash
 hourwing cert --out DIR [--nodes N]
+hourwing cert --out DIR --revoke node-N|gateway|CERT_FILE
 ```
 
-The default is three storage nodes. For a new six-node cluster, run `hourwing cert --out DIR --nodes 6`. This creates `DIR/ca.pem` and `DIR/ca.key` (a private ECDSA P-256 CA valid for 10 years) and directories `node-1` through `node-N` and `gateway`. Each contains `ca.pem`, `cert.pem` and `key.pem` (5-year certificates, keys written `0600`). Node certificates name `node-N.hourwing` and work as server and client. The shared gateway certificate names `gateway.hourwing` and works only as a client. Existing files are never overwritten. Repeating the command with the same node count reissues any missing identity directory from the same CA. Issuing a certificate does not change membership. `--nodes 1` issues the identities for a manually configured [single-node](#single-node-mode) manifest.
+The default is three storage nodes. For a new six-node cluster, run `hourwing cert --out DIR --nodes 6`. This creates `DIR/ca.pem` and `DIR/ca.key` (a private ECDSA P-256 CA valid for 10 years), an empty certificate revocation list `DIR/crl.pem` signed by the CA, and directories `node-1` through `node-N` and `gateway`. Each contains `ca.pem`, `cert.pem`, `key.pem` (5-year certificates, keys written `0600`) and a copy of `crl.pem`. Node certificates name `node-N.hourwing` and work as server and client. The shared gateway certificate names `gateway.hourwing` and works only as a client. Existing files are never overwritten, except `crl.pem` by `--revoke`. Repeating the command with the same node count reissues any missing identity directory from the same CA. Issuing a certificate does not change membership. `--nodes 1` issues the identities for a manually configured [single-node](#single-node-mode) manifest.
 
-All peer RPC (Raft, replication, primary writes, reads, status) uses TLS 1.3 with mandatory client certificates from this CA. A client checks that the server is `node-<target>`, and a server takes the caller's identity from its certificate, so a request cannot name another sender. Gateways may only call client and status methods. At startup a process refuses a certificate that does not chain to its `ca.pem` or does not name exactly its own identity.
+All peer RPC (Raft, replication, primary writes, reads, status) uses TLS 1.3 with mandatory client certificates from this CA. A client checks that the server is `node-<target>`, and a server takes the caller's identity from its certificate, so a request cannot name another sender. Gateways may only call client and status methods. At startup a process refuses a certificate that does not chain to its `ca.pem`, does not name exactly its own identity, or is revoked by its `crl.pem`.
+
+#### Revoking a Certificate
+
+`--revoke` adds a certificate to the CA's revocation list. `node-N` or `gateway` names an identity directory in `DIR`; any other value is the path of a certificate file of this CA. The command needs `DIR/ca.key`. It rewrites `DIR/crl.pem`, replaces `crl.pem` in every identity directory of `DIR`, and moves a named identity directory to `DIR/revoked/`, so that the next `hourwing cert --out DIR --nodes N` issues a replacement with a new key. Revocations accumulate, and revoking a certificate again changes nothing.
+
+Every node and gateway rereads `crl.pem` in its `--peer-tls-dir` every two seconds. Once it applies a list, it refuses handshakes with a revoked certificate and closes its established connections with one, in both directions; its other connections continue and nothing restarts. Copy the new `crl.pem` into the identity directory of every process that does not read it from `DIR`.
+
+- **Leaked node key**: revoke the node. The other processes cut it off as in a network partition, so its tablets move to their secondaries after the failure-detection delay, about 8 seconds, as in a crash. Stop it, issue its replacement identity, and start it on the same data directory: it rejoins and catches up.
+- **Leaked gateway key**: all gateways share one certificate, so revoking it stops every gateway until it restarts with the replacement identity. Clients that also write to storage nodes are not affected.
+- **Planned rotation without a gap**: move the identity directory aside (for example `mv DIR/gateway DIR/gateway.old`), issue the replacement with `hourwing cert`, restart the processes that use it, then revoke the old certificate by file: `hourwing cert --out DIR --revoke DIR/gateway.old/cert.pem`.
+
+A process keeps the list in force when `crl.pem` disappears, and refuses a new list that does not verify against its CA, such as one of another cluster (every cluster's CA carries the same name), or that drops a revocation it applied. Only a restart applies a shorter list. `hourwing_peer_crl_revoked` reports how many certificates the list in force revokes, `hourwing_peer_crl_refused_total` counts refused lists, `hourwing_peer_certificate_revoked` is 1 when the list revokes the process's own certificate, and `hourwing_peer_revoked_total{event="handshake"|"connection"}` counts refused handshakes and closed connections. A leaked CA key still requires a new CA, new identities and a restart of every process.
 
 ### Single-Process Development Cluster
 
@@ -167,7 +180,7 @@ Prints the release, the peer protocol versions it speaks and the cluster version
 | `--tablet-cluster-dir` | Path | — | `all`, `storage` | Persistent data directory for WAL, L0/L1 parts, catalogs, manifests, and Raft state. |
 | `--tablet-config` | Path (`cluster.json`) | — | Cluster | Path to the JSON cluster manifest shared across all nodes and gateways. |
 | `--tablet-node` | `1..=6` | — | `all`, `storage` | Local storage ID listed in `peers` or `join_peers`. |
-| `--peer-tls-dir` | Path | — | Cluster | This process's identity from `hourwing cert`: `ca.pem`, `cert.pem` and `key.pem` (`node-N` for storage node N, `gateway` for gateways). |
+| `--peer-tls-dir` | Path | — | Cluster | This process's identity from `hourwing cert`: `ca.pem`, `cert.pem` and `key.pem` (`node-N` for storage node N, `gateway` for gateways), and the optional `crl.pem`, reread every two seconds ([revocation](#revoking-a-certificate)). |
 | `--tablet-bootstrap` | Boolean flag | `false` | `all`, `storage` | Required **only on first boot** of an empty `--tablet-cluster-dir` to initialize disk identity and Raft genesis. Omit on restarts. |
 | `--retention-period` | Duration (`ms`/`s`/`m`/`h`/`d`/`w`) | From `cluster.json` (none = infinite) | `all`, `storage` | Overrides `retention_period` in `cluster.json`. Safe to change across restarts; expires parts atomically via manifest publication. |
 | `--self-monitoring` | Boolean flag | From `cluster.json` (`false`) | Cluster | Enables built-in self-monitoring emission into the isolated `hourwing-internal` RouteKey. |

@@ -51,6 +51,7 @@ Prometheus writes to `http://hourwing.monitoring.svc:9201/r/<route>/api/v1/write
 | `storage.terminationGracePeriodSeconds` | `60` | A stopping node first moves its primaries to their secondaries. |
 | `storage.minReadySeconds` | `30` | Pause after a node is ready before a rolling update restarts the next one. |
 | `gateway.enabled`, `gateway.replicas` | `false`, `2` | Stateless gateways scale freely. |
+| `peerTLS.existingSecret`, `peerTLS.crlConfigMap` | required, `<existingSecret>-crl` | The identities from `hourwing cert`, and the ConfigMap with its revocation list `crl.pem`. Pods start without the ConfigMap. |
 | `service.type` | `ClusterIP` | |
 
 ## How Storage Nodes Find Each Other
@@ -74,6 +75,18 @@ Storage nodes cannot be removed yet: the chart refuses to lower `storage.replica
 A node that comes back catches up the replicas it still holds. Primaries, and the replicas that moved to other nodes while it was away, do not move back yet, so a series of restarts can leave most primaries on one node and a node with no replicas at all. See the [kind report](../../../docs/evidence/2026-12-12-helm-elasticity-on-kind.md).
 
 A pod that does not stop within `terminationGracePeriodSeconds` is killed, which the cluster treats as a crash: writes to that node's tablets fail for up to about 8 seconds until their secondaries take over.
+
+## Revoking a Certificate
+
+Each pod reads `crl.pem` from the ConfigMap `peerTLS.crlConfigMap` through a symlink in its TLS directory and rereads it every two seconds, so an updated list applies once the kubelet refreshes the mounted file, typically within a minute, without a restart. On the host that keeps `ca.key`, revoke the certificate and run the Secret script again: it issues the replacement identity, updates the Secret and publishes the new list.
+
+```bash
+hourwing cert --out hourwing-peer-tls --revoke node-2
+deploy/helm/create-peer-tls-secret.sh hourwing-peer-tls monitoring
+kubectl -n monitoring delete pod hourwing-storage-1
+```
+
+The other pods close their connections with node 2 and refuse it, so its tablets move to their secondaries as after a crash. The recreated pod copies the replacement identity from the Secret and rejoins on its volume. Revoking `gateway` stops every gateway until its pods are recreated (`kubectl -n monitoring rollout restart deployment/hourwing-gateway`). The [configuration guide](../../../docs/configuration.md#revoking-a-certificate) describes the list and a rotation without a gap.
 
 ## Testing on One Machine
 

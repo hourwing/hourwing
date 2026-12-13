@@ -5,33 +5,60 @@
 //! usable as server and client) and one certificate shared by gateways (`gateway.hourwing`,
 //! client only). Peers prove who they are with these certificates, so request frames carry no
 //! secret and no claimed sender.
+//!
+//! The CA revokes a certificate by listing it in a CRL, `crl.pem`. Each process rereads the
+//! `crl.pem` of its identity directory every two seconds: later handshakes check it, and
+//! connections with a peer whose certificate it revokes close.
 
 use crate::product::{MAX_STORAGE_NODES, VOTERS};
+use parking_lot::{Mutex, RwLock};
 use rcgen::{
-    date_time_ymd, BasicConstraints, CertificateParams, DistinguishedName, DnType,
-    ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType,
-    PKCS_ECDSA_P256_SHA256,
+    date_time_ymd, BasicConstraints, CertificateParams, CertificateRevocationListParams,
+    DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyIdMethod, KeyPair,
+    KeyUsagePurpose, RevokedCertParams, SanType, SerialNumber, PKCS_ECDSA_P256_SHA256,
 };
 use rustls::client::danger::ServerCertVerifier;
 use rustls::client::{verify_server_name, Resumption, WebPkiServerVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::pki_types::{
+    CertificateDer, CertificateRevocationListDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName,
+    UnixTime,
+};
+use rustls::server::danger::ClientCertVerifier;
 use rustls::server::{ParsedCertificate, WebPkiClientVerifier};
-use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use rustls::{CertificateError, ClientConfig, RootCertStore, ServerConfig};
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::watch;
 
 pub(crate) const CA_FILE: &str = "ca.pem";
 pub(crate) const CERT_FILE: &str = "cert.pem";
 pub(crate) const KEY_FILE: &str = "key.pem";
+/// The CA's revocation list, in the CA directory and in every identity directory.
+pub(crate) const CRL_FILE: &str = "crl.pem";
 const CA_KEY_FILE: &str = "ca.key";
+/// Where `hourwing cert --revoke` moves a revoked identity directory.
+const REVOKED_DIR: &str = "revoked";
 const CA_COMMON_NAME: &str = "Hourwing cluster CA";
 const CA_LIFETIME: Duration = Duration::from_secs(10 * 365 * 86_400);
 const LEAF_LIFETIME: Duration = Duration::from_secs(5 * 365 * 86_400);
 const CLOCK_SKEW: Duration = Duration::from_secs(3_600);
+/// How often a process rereads its `crl.pem`.
+const CRL_POLL: Duration = Duration::from_secs(2);
+
+// A process runs one peer TLS identity, so its revocation metrics are process-wide.
+static CRL_REVOKED: AtomicU64 = AtomicU64::new(0);
+static CRL_REFUSED: AtomicU64 = AtomicU64::new(0);
+static SELF_REVOKED: AtomicU64 = AtomicU64::new(0);
+static REVOKED_HANDSHAKES: AtomicU64 = AtomicU64::new(0);
+static REVOKED_CONNECTIONS: AtomicU64 = AtomicU64::new(0);
+static HANDSHAKE_LOGGED: Mutex<Option<Instant>> = Mutex::new(None);
 
 fn identities(nodes: &[u64]) -> impl Iterator<Item = PeerIdentity> + '_ {
     nodes
@@ -69,16 +96,57 @@ impl PeerIdentity {
     }
 }
 
-/// TLS 1.3 client and server configuration for one process, both pinned to the cluster CA.
+/// Whether `name` is the directory name of an identity: `gateway` or `node-<id>`.
+fn is_identity_name(name: &str) -> bool {
+    name == PeerIdentity::Gateway.dir_name()
+        || name
+            .strip_prefix("node-")
+            .and_then(|id| id.parse().ok())
+            .is_some_and(|id| PeerIdentity::Node(id).dir_name() == name)
+}
+
+/// TLS 1.3 client and server configuration for one process, both pinned to the cluster CA and
+/// to the CRL in force.
 pub(crate) struct PeerTls {
-    pub(crate) client: Arc<ClientConfig>,
-    pub(crate) acceptor: tokio_rustls::TlsAcceptor,
+    identity: PeerIdentity,
+    material: Material,
+    crl_path: Option<PathBuf>,
+    state: RwLock<State>,
+    changes: watch::Sender<u64>,
+}
+
+/// The certificate chain and key a process proves itself with, and the CA it trusts.
+struct Material {
+    provider: Arc<CryptoProvider>,
+    roots: Arc<RootCertStore>,
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+}
+
+struct State {
+    configs: Configs,
+    /// The `crl.pem` in force and the serial numbers it revokes.
+    crl: Option<(Vec<u8>, BTreeSet<Vec<u8>>)>,
+    /// The last `crl.pem` refused, so that each bad file is reported once.
+    refused: Option<Vec<u8>>,
+    unreadable: bool,
+}
+
+struct Configs {
+    client: Arc<ClientConfig>,
+    acceptor: tokio_rustls::TlsAcceptor,
+    verifier: Arc<dyn ClientCertVerifier>,
 }
 
 impl PeerTls {
-    /// Loads `ca.pem`, `cert.pem` and `key.pem` from `dir`. Fails unless the certificate chains to
-    /// the CA and names exactly `identity` among the gateway and `nodes`.
-    pub(crate) fn load(dir: &Path, identity: PeerIdentity, nodes: &[u64]) -> Result<Self, String> {
+    /// Loads `ca.pem`, `cert.pem`, `key.pem` and, when present, `crl.pem` from `dir`, then
+    /// rereads `crl.pem` every two seconds. Fails unless the certificate chains to the CA, names
+    /// exactly `identity` among the gateway and `nodes`, and is not revoked by the CRL.
+    pub(crate) fn load(
+        dir: &Path,
+        identity: PeerIdentity,
+        nodes: &[u64],
+    ) -> Result<Arc<Self>, String> {
         let path = |file: &str| dir.join(file);
         warn_if_shared(&path(KEY_FILE));
         let read_err = |file: &str, err: rustls::pki_types::pem::Error| {
@@ -90,8 +158,38 @@ impl PeerTls {
             .map_err(|e| read_err(CERT_FILE, e))?;
         let key =
             PrivateKeyDer::from_pem_file(path(KEY_FILE)).map_err(|e| read_err(KEY_FILE, e))?;
-        Self::new(ca, chain, key, identity, nodes)
-            .map_err(|err| format!("peer TLS in {}: {err}", dir.display()))
+        let in_dir = |err: String| format!("peer TLS in {}: {err}", dir.display());
+        let mut tls = Self::new(ca, chain, key, identity, nodes).map_err(in_dir)?;
+        let crl_path = path(CRL_FILE);
+        match std::fs::read(&crl_path) {
+            Ok(file) => {
+                let (configs, revoked, own) = tls
+                    .material
+                    .revocations(&file)
+                    .map_err(|err| in_dir(format!("{CRL_FILE}: {err}")))?;
+                if own {
+                    return Err(in_dir(format!(
+                        "{CRL_FILE} revokes the certificate of {}; issue a new identity with `hourwing cert`",
+                        identity.dns_name()
+                    )));
+                }
+                tracing::info!(
+                    path = %crl_path.display(),
+                    revoked = revoked.len(),
+                    "loaded the peer certificate revocation list"
+                );
+                CRL_REVOKED.store(revoked.len() as u64, Ordering::Relaxed);
+                let state = tls.state.get_mut();
+                state.configs = configs;
+                state.crl = Some((file, revoked));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("read {}: {err}", crl_path.display())),
+        }
+        tls.crl_path = Some(crl_path);
+        let tls = Arc::new(tls);
+        watch_crl(Arc::downgrade(&tls));
+        Ok(tls)
     }
 
     fn new(
@@ -101,23 +199,21 @@ impl PeerTls {
         identity: PeerIdentity,
         nodes: &[u64],
     ) -> Result<Self, String> {
-        let provider = crypto_provider();
         let mut roots = RootCertStore::empty();
         roots
-            .add(ca.clone())
+            .add(ca)
             .map_err(|err| format!("CA certificate: {err}"))?;
-        let roots = Arc::new(roots);
-        let (leaf, intermediates) = chain
+        let material = Material {
+            provider: crypto_provider(),
+            roots: Arc::new(roots),
+            chain,
+            key,
+        };
+        let (configs, _) = material.configs(&[])?;
+        let (leaf, intermediates) = material
+            .chain
             .split_first()
             .ok_or("certificate file holds no certificate")?;
-        let now = UnixTime::now();
-        let client_verifier =
-            WebPkiClientVerifier::builder_with_provider(roots.clone(), provider.clone())
-                .build()
-                .map_err(|err| err.to_string())?;
-        client_verifier
-            .verify_client_cert(leaf, intermediates, now)
-            .map_err(|err| format!("certificate is not a client certificate of this CA: {err}"))?;
         if identify(leaf, nodes) != Some(identity) {
             return Err(format!(
                 "certificate must name exactly {} among the cluster identities",
@@ -125,38 +221,352 @@ impl PeerTls {
             ));
         }
         if let PeerIdentity::Node(_) = identity {
-            WebPkiServerVerifier::builder_with_provider(roots.clone(), provider.clone())
-                .build()
-                .map_err(|err| err.to_string())?
-                .verify_server_cert(
-                    leaf,
-                    intermediates,
-                    &identity.server_name().map_err(|err| err.to_string())?,
-                    &[],
-                    now,
-                )
-                .map_err(|err| format!("certificate is not a server certificate: {err}"))?;
+            WebPkiServerVerifier::builder_with_provider(
+                Arc::clone(&material.roots),
+                Arc::clone(&material.provider),
+            )
+            .build()
+            .map_err(|err| err.to_string())?
+            .verify_server_cert(
+                leaf,
+                intermediates,
+                &identity.server_name().map_err(|err| err.to_string())?,
+                &[],
+                UnixTime::now(),
+            )
+            .map_err(|err| format!("certificate is not a server certificate: {err}"))?;
         }
+        Ok(Self {
+            identity,
+            material,
+            crl_path: None,
+            state: RwLock::new(State {
+                configs,
+                crl: None,
+                refused: None,
+                unreadable: false,
+            }),
+            changes: watch::channel(0).0,
+        })
+    }
+
+    /// The client configuration for a new connection.
+    pub(crate) fn client(&self) -> Arc<ClientConfig> {
+        Arc::clone(&self.state.read().configs.client)
+    }
+
+    /// The acceptor for a new connection.
+    pub(crate) fn acceptor(&self) -> tokio_rustls::TlsAcceptor {
+        self.state.read().configs.acceptor.clone()
+    }
+
+    /// Watches whether the CRL in force revokes `peer`, the certificate the other side of an
+    /// established connection presented.
+    pub(crate) fn watch(self: &Arc<Self>, peer: CertificateDer<'static>) -> RevocationWatch {
+        let changes = self.changes.subscribe();
+        // A list applied after the handshake verified the peer and before the subscription.
+        let revoked = self.revokes(&peer);
+        RevocationWatch {
+            tls: Arc::clone(self),
+            peer,
+            changes,
+            revoked,
+        }
+    }
+
+    fn revokes(&self, cert: &CertificateDer<'_>) -> bool {
+        let verifier = {
+            let state = self.state.read();
+            if state.crl.is_none() {
+                return false;
+            }
+            Arc::clone(&state.configs.verifier)
+        };
+        matches!(
+            verifier.verify_client_cert(cert, &[], UnixTime::now()),
+            Err(rustls::Error::InvalidCertificate(CertificateError::Revoked))
+        )
+    }
+
+    /// Applies a changed `crl.pem`. A file that does not verify against the CA, or that no longer
+    /// revokes a certificate the list in force revokes, is refused once and the list in force
+    /// stays, as it does when the file disappears.
+    pub(crate) fn reload(&self) {
+        let Some(path) = &self.crl_path else {
+            return;
+        };
+        let file = match std::fs::read(path) {
+            Ok(file) => file,
+            Err(err) => {
+                let mut state = self.state.write();
+                if state.crl.is_some() && !std::mem::replace(&mut state.unreadable, true) {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "cannot read the peer certificate revocation list; the list in force stays"
+                    );
+                }
+                return;
+            }
+        };
+        let current = {
+            let state = self.state.read();
+            let applied = state
+                .crl
+                .as_ref()
+                .is_some_and(|(applied, _)| *applied == file);
+            if applied || state.refused.as_ref() == Some(&file) {
+                return;
+            }
+            state.crl.as_ref().map(|(_, revoked)| revoked.clone())
+        };
+        let checked = self
+            .material
+            .revocations(&file)
+            .and_then(|(configs, revoked, own)| {
+                let withdrawn = current
+                    .as_ref()
+                    .map_or(0, |current| current.difference(&revoked).count());
+                if withdrawn > 0 {
+                    return Err(format!(
+                        "it no longer revokes {withdrawn} certificate(s) in force; restart the process to withdraw a revocation"
+                    ));
+                }
+                Ok((configs, revoked, own))
+            });
+        let mut state = self.state.write();
+        match checked {
+            Ok((configs, revoked, own)) => {
+                let count = revoked.len();
+                *state = State {
+                    configs,
+                    crl: Some((file, revoked)),
+                    refused: None,
+                    unreadable: false,
+                };
+                drop(state);
+                CRL_REVOKED.store(count as u64, Ordering::Relaxed);
+                SELF_REVOKED.store(u64::from(own), Ordering::Relaxed);
+                self.changes.send_modify(|generation| *generation += 1);
+                tracing::info!(
+                    path = %path.display(),
+                    revoked = count,
+                    "applied the peer certificate revocation list"
+                );
+                if own {
+                    tracing::error!(
+                        identity = %self.identity.dns_name(),
+                        "the peer certificate revocation list revokes this process's certificate: peers refuse it until it restarts with a new identity from `hourwing cert`"
+                    );
+                }
+            }
+            Err(err) => {
+                state.refused = Some(file);
+                drop(state);
+                CRL_REFUSED.fetch_add(1, Ordering::Relaxed);
+                tracing::error!(
+                    path = %path.display(),
+                    error = %err,
+                    "refused the peer certificate revocation list; the list in force stays"
+                );
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn revoked(&self) -> Option<usize> {
+        self.state
+            .read()
+            .crl
+            .as_ref()
+            .map(|(_, revoked)| revoked.len())
+    }
+}
+
+impl Material {
+    /// Configurations that trust the CA and honour `crls`, and whether `crls` revoke this
+    /// process's own certificate. Fails unless that certificate otherwise verifies: all Hourwing
+    /// CAs share one name, so a CRL of another cluster's CA fails here instead of making every
+    /// peer untrusted.
+    fn configs(
+        &self,
+        crls: &[CertificateRevocationListDer<'static>],
+    ) -> Result<(Configs, bool), String> {
+        let (leaf, intermediates) = self
+            .chain
+            .split_first()
+            .ok_or("certificate file holds no certificate")?;
+        let verifier = WebPkiClientVerifier::builder_with_provider(
+            Arc::clone(&self.roots),
+            Arc::clone(&self.provider),
+        )
+        .with_crls(crls.iter().cloned())
+        .build()
+        .map_err(|err| err.to_string())?;
+        let own_revoked = match verifier.verify_client_cert(leaf, intermediates, UnixTime::now()) {
+            Ok(_) => false,
+            Err(rustls::Error::InvalidCertificate(CertificateError::Revoked)) => true,
+            Err(err) if crls.is_empty() => {
+                return Err(format!(
+                    "certificate is not a client certificate of this CA: {err}"
+                ))
+            }
+            Err(err) => return Err(format!("does not verify against this identity's CA: {err}")),
+        };
+        let server_verifier = WebPkiServerVerifier::builder_with_provider(
+            Arc::clone(&self.roots),
+            Arc::clone(&self.provider),
+        )
+        .with_crls(crls.iter().cloned())
+        .build()
+        .map_err(|err| err.to_string())?;
         let tls13 = [&rustls::version::TLS13];
-        let mut client = ClientConfig::builder_with_provider(provider.clone())
+        let mut client = ClientConfig::builder_with_provider(Arc::clone(&self.provider))
             .with_protocol_versions(&tls13)
             .map_err(|err| err.to_string())?
-            .with_root_certificates(roots)
-            .with_client_auth_cert(chain.clone(), key.clone_key())
+            .with_webpki_verifier(server_verifier)
+            .with_client_auth_cert(self.chain.clone(), self.key.clone_key())
             .map_err(|err| format!("private key: {err}"))?;
         client.resumption = Resumption::disabled();
-        let mut server = ServerConfig::builder_with_provider(provider)
+        let mut server = ServerConfig::builder_with_provider(Arc::clone(&self.provider))
             .with_protocol_versions(&tls13)
             .map_err(|err| err.to_string())?
-            .with_client_cert_verifier(client_verifier)
-            .with_single_cert(chain, key)
+            .with_client_cert_verifier(Arc::clone(&verifier))
+            .with_single_cert(self.chain.clone(), self.key.clone_key())
             .map_err(|err| format!("private key: {err}"))?;
         // Peer connections are long-lived and never resume, so tickets would only add bytes.
         server.send_tls13_tickets = 0;
-        Ok(Self {
+        let configs = Configs {
             client: Arc::new(client),
             acceptor: Arc::new(server).into(),
-        })
+            verifier,
+        };
+        Ok((configs, own_revoked))
+    }
+
+    /// The configurations for the CRLs in a `crl.pem` file, the serial numbers they revoke and
+    /// whether they revoke this process's certificate.
+    fn revocations(&self, file: &[u8]) -> Result<(Configs, BTreeSet<Vec<u8>>, bool), String> {
+        let crls = parse_crls(file)?;
+        let revoked = revoked_entries(&crls)?
+            .into_iter()
+            .map(|(serial, _)| serial)
+            .collect();
+        let (configs, own) = self.configs(&crls)?;
+        Ok((configs, revoked, own))
+    }
+}
+
+/// Ends once the CRL in force revokes the certificate the other side of one connection
+/// presented.
+pub(crate) struct RevocationWatch {
+    tls: Arc<PeerTls>,
+    peer: CertificateDer<'static>,
+    changes: watch::Receiver<u64>,
+    revoked: bool,
+}
+
+impl RevocationWatch {
+    /// Resolves once the peer's certificate is revoked, and never otherwise. Cancel safe.
+    pub(crate) async fn revoked(&mut self) {
+        while !self.revoked {
+            if self.changes.changed().await.is_err() {
+                return std::future::pending().await;
+            }
+            self.revoked = self.tls.revokes(&self.peer);
+        }
+        REVOKED_CONNECTIONS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Rereads `crl.pem` every [`CRL_POLL`] until the identity is dropped.
+fn watch_crl(tls: Weak<PeerTls>) {
+    let watcher = std::thread::Builder::new()
+        .name("hourwing-peer-crl".into())
+        .spawn(move || loop {
+            std::thread::sleep(CRL_POLL);
+            let Some(tls) = tls.upgrade() else {
+                return;
+            };
+            tls.reload();
+        });
+    if let Err(err) = watcher {
+        tracing::error!(
+            error = %err,
+            "cannot reread the peer certificate revocation list; a changed crl.pem applies after a restart"
+        );
+    }
+}
+
+fn parse_crls(file: &[u8]) -> Result<Vec<CertificateRevocationListDer<'static>>, String> {
+    let crls = CertificateRevocationListDer::pem_slice_iter(file)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| format!("read: {err}"))?;
+    if crls.is_empty() {
+        return Err("holds no CRL".into());
+    }
+    Ok(crls)
+}
+
+/// The serial number and revocation time of every certificate `crls` revoke.
+fn revoked_entries(
+    crls: &[CertificateRevocationListDer<'_>],
+) -> Result<Vec<(Vec<u8>, UnixTime)>, String> {
+    let mut entries = Vec::new();
+    for crl in crls {
+        let parsed = webpki::BorrowedCertRevocationList::from_der(crl)
+            .map_err(|err| format!("parse: {err}"))?;
+        for entry in &parsed {
+            let entry = entry.map_err(|err| format!("parse: {err}"))?;
+            entries.push((entry.serial_number.to_vec(), entry.revocation_date));
+        }
+    }
+    Ok(entries)
+}
+
+/// Counts a handshake that failed because the peer's certificate is revoked, and logs one such
+/// refusal a minute.
+pub(crate) fn note_handshake_error(error: &io::Error) {
+    let revoked = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        .is_some_and(|inner| {
+            matches!(
+                inner,
+                rustls::Error::InvalidCertificate(CertificateError::Revoked)
+            )
+        });
+    if !revoked {
+        return;
+    }
+    REVOKED_HANDSHAKES.fetch_add(1, Ordering::Relaxed);
+    let mut logged = HANDSHAKE_LOGGED.lock();
+    if logged.is_none_or(|at| at.elapsed() >= Duration::from_secs(60)) {
+        *logged = Some(Instant::now());
+        tracing::warn!("refused a peer connection: the CRL revokes the peer's certificate");
+    }
+}
+
+/// Appends this process's peer certificate revocation metrics.
+pub(crate) fn append_metrics(out: &mut String) {
+    for (name, kind, value) in [
+        ("hourwing_peer_crl_revoked", "gauge", &CRL_REVOKED),
+        ("hourwing_peer_crl_refused_total", "counter", &CRL_REFUSED),
+        ("hourwing_peer_certificate_revoked", "gauge", &SELF_REVOKED),
+    ] {
+        let value = value.load(Ordering::Relaxed);
+        let _ = writeln!(out, "# TYPE {name} {kind}\n{name} {value}");
+    }
+    let _ = writeln!(out, "# TYPE hourwing_peer_revoked_total counter");
+    for (event, counter) in [
+        ("handshake", &REVOKED_HANDSHAKES),
+        ("connection", &REVOKED_CONNECTIONS),
+    ] {
+        let value = counter.load(Ordering::Relaxed);
+        let _ = writeln!(
+            out,
+            "hourwing_peer_revoked_total{{event=\"{event}\"}} {value}"
+        );
     }
 }
 
@@ -204,8 +614,9 @@ fn warn_if_shared(key: &Path) {
     let _ = key;
 }
 
-/// Creates peer TLS material under `out`: `ca.pem` and `ca.key`, then one directory per identity
-/// (`node-1` to `node-3` and `gateway`) holding `ca.pem`, `cert.pem` and `key.pem`.
+/// Creates peer TLS material under `out`: `ca.pem`, `ca.key` and an empty revocation list
+/// `crl.pem`, then one directory per identity (`node-1` to `node-3` and `gateway`) holding
+/// `ca.pem`, `cert.pem`, `key.pem` and `crl.pem`.
 ///
 /// Existing files are never overwritten. A missing identity directory is issued from the existing
 /// CA, which is how a node certificate is rotated. Returns the directories it created.
@@ -214,7 +625,8 @@ pub fn create_peer_certificates(out: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 /// Issue identities for a fresh, fixed-size storage cluster using the same CA on repeat calls:
-/// one node in single-node mode, or three to six.
+/// one node in single-node mode, or three to six. A new identity directory also gets the CA's
+/// `crl.pem`, when it has one.
 pub fn create_peer_certificates_for_nodes(
     out: &Path,
     count: usize,
@@ -246,11 +658,19 @@ pub fn create_peer_certificates_for_nodes(
             let ca = ca_params()
                 .self_signed(&key)
                 .map_err(|err| format!("create CA: {err}"))?;
+            let crl = sign_crl(&key, &[])?;
             write_new(&ca_key_path, key.serialize_pem().as_bytes(), 0o600)?;
             write_new(&ca_path, ca.pem().as_bytes(), 0o644)?;
+            write_new(&out.join(CRL_FILE), crl.as_bytes(), 0o644)?;
             (ca.pem(), key)
         }
         Err(err) => return Err(format!("read {}: {err}", ca_key_path.display())),
+    };
+    let crl_path = out.join(CRL_FILE);
+    let crl = match std::fs::read(&crl_path) {
+        Ok(crl) => Some(crl),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(format!("read {}: {err}", crl_path.display())),
     };
     let ca_der = CertificateDer::from_pem_slice(ca_pem.as_bytes())
         .map_err(|err| format!("parse {}: {err}", ca_path.display()))?;
@@ -285,11 +705,176 @@ pub fn create_peer_certificates_for_nodes(
             key.serialize_pem().as_bytes(),
             0o600,
         )?;
+        if let Some(crl) = &crl {
+            write_new(&staging.join(CRL_FILE), crl, 0o644)?;
+        }
         std::fs::rename(&staging, &dir)
             .map_err(|err| format!("publish {}: {err}", dir.display()))?;
         created.push(dir);
     }
     Ok(created)
+}
+
+/// What [`revoke_peer_certificate`] did.
+#[derive(Debug)]
+pub struct RevokedCertificate {
+    /// The name the certificate carries, such as `node-2.hourwing`.
+    pub name: String,
+    /// The certificate's serial number in hex.
+    pub serial: String,
+    /// False when the CRL already revoked the certificate.
+    pub newly: bool,
+    /// How many certificates the CRL revokes.
+    pub revoked: usize,
+    /// Where the identity directory moved, when `target` named one.
+    pub moved: Option<PathBuf>,
+    /// The identity directories whose `crl.pem` changed.
+    pub updated: Vec<PathBuf>,
+}
+
+/// Revokes a certificate of the CA in `out`. `target` names an identity directory there
+/// (`node-<id>` or `gateway`) or a certificate file.
+///
+/// Adds the certificate to `out/crl.pem`, signed with `out/ca.key`, copies that file into every
+/// identity directory of `out` and moves a named identity directory to `out/revoked/`, so that
+/// [`create_peer_certificates_for_nodes`] issues a replacement. Revocations accumulate, and
+/// revoking a certificate again changes nothing.
+pub fn revoke_peer_certificate(out: &Path, target: &str) -> Result<RevokedCertificate, String> {
+    let ca_key_path = out.join(CA_KEY_FILE);
+    let key_pem = std::fs::read_to_string(&ca_key_path).map_err(|err| {
+        format!(
+            "read {}: {err}; revoke on the host that keeps the CA key",
+            ca_key_path.display()
+        )
+    })?;
+    let ca_key = KeyPair::from_pem(&key_pem).map_err(|err| format!("parse CA key: {err}"))?;
+    let ca_path = out.join(CA_FILE);
+    let ca = CertificateDer::from_pem_file(&ca_path)
+        .map_err(|err| format!("read {}: {err}", ca_path.display()))?;
+    let named = is_identity_name(target).then(|| out.join(target));
+    let cert_path = match &named {
+        Some(dir) if !dir.is_dir() => {
+            return Err(format!(
+                "{} is not an identity directory; pass the certificate file to revoke",
+                dir.display()
+            ))
+        }
+        Some(dir) => dir.join(CERT_FILE),
+        None => PathBuf::from(target),
+    };
+    let cert = CertificateDer::from_pem_file(&cert_path)
+        .map_err(|err| format!("read {}: {err}", cert_path.display()))?;
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(ca)
+        .map_err(|err| format!("CA certificate: {err}"))?;
+    WebPkiClientVerifier::builder_with_provider(Arc::new(roots), crypto_provider())
+        .build()
+        .map_err(|err| err.to_string())?
+        .verify_client_cert(&cert, &[], UnixTime::now())
+        .map_err(|err| {
+            format!(
+                "{} is not a certificate of this CA: {err}",
+                cert_path.display()
+            )
+        })?;
+    let parsed = webpki::EndEntityCert::try_from(&cert)
+        .map_err(|err| format!("parse {}: {err}", cert_path.display()))?;
+    let serial = parsed.serial().to_vec();
+    let name = parsed
+        .valid_dns_names()
+        .next()
+        .unwrap_or_default()
+        .to_owned();
+
+    let crl_path = out.join(CRL_FILE);
+    let mut entries = match std::fs::read(&crl_path) {
+        Ok(file) => parse_crls(&file)
+            .and_then(|crls| revoked_entries(&crls))
+            .map_err(|err| format!("{}: {err}", crl_path.display()))?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => return Err(format!("read {}: {err}", crl_path.display())),
+    };
+    let newly = entries.iter().all(|(revoked, _)| *revoked != serial);
+    if newly {
+        entries.push((serial.clone(), UnixTime::now()));
+        let crl = sign_crl(&ca_key, &entries)?;
+        replace_file(&crl_path, crl.as_bytes(), 0o644)?;
+    }
+    let moved = match named {
+        Some(dir) => {
+            let revoked_dir = out.join(REVOKED_DIR);
+            if !revoked_dir.is_dir() {
+                create_private_dir(&revoked_dir, false)?;
+            }
+            let to = revoked_dir.join(format!("{target}-{}", hex(&serial)));
+            std::fs::rename(&dir, &to)
+                .map_err(|err| format!("move {} to {}: {err}", dir.display(), to.display()))?;
+            Some(to)
+        }
+        None => None,
+    };
+    let crl =
+        std::fs::read(&crl_path).map_err(|err| format!("read {}: {err}", crl_path.display()))?;
+    let mut dirs = std::fs::read_dir(out)
+        .and_then(Iterator::collect::<Result<Vec<_>, _>>)
+        .map_err(|err| format!("list {}: {err}", out.display()))?;
+    dirs.sort_by_key(std::fs::DirEntry::file_name);
+    let mut updated = Vec::new();
+    for entry in dirs {
+        let identity = entry.file_name().to_str().is_some_and(is_identity_name);
+        if !identity || !entry.path().is_dir() {
+            continue;
+        }
+        let path = entry.path().join(CRL_FILE);
+        if std::fs::read(&path).ok().as_deref() != Some(crl.as_slice()) {
+            replace_file(&path, &crl, 0o644)?;
+            updated.push(entry.path());
+        }
+    }
+    Ok(RevokedCertificate {
+        name,
+        serial: hex(&serial),
+        newly,
+        revoked: entries.len(),
+        moved,
+        updated,
+    })
+}
+
+/// A CRL in PEM, signed by the CA key, that revokes `entries` (serial number and time). The
+/// CRL number counts the revocations, which only accumulate.
+fn sign_crl(ca_key: &KeyPair, entries: &[(Vec<u8>, UnixTime)]) -> Result<String, String> {
+    let epoch = date_time_ymd(1970, 1, 1);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    CertificateRevocationListParams {
+        this_update: epoch + now,
+        next_update: epoch + now + CA_LIFETIME,
+        crl_number: SerialNumber::from(entries.len() as u64 + 1),
+        issuing_distribution_point: None,
+        revoked_certs: entries
+            .iter()
+            .map(|(serial, at)| RevokedCertParams {
+                serial_number: SerialNumber::from_slice(serial),
+                revocation_time: epoch + Duration::from_secs(at.as_secs()),
+                reason_code: None,
+                invalidity_date: None,
+            })
+            .collect(),
+        key_identifier_method: KeyIdMethod::Sha256,
+    }
+    .signed_by(&Issuer::new(ca_params(), ca_key))
+    .and_then(|crl| crl.pem())
+    .map_err(|err| format!("sign the CRL: {err}"))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut out, byte| {
+        let _ = write!(out, "{byte:02x}");
+        out
+    })
 }
 
 fn new_key() -> Result<KeyPair, String> {
@@ -380,6 +965,23 @@ fn write_new(path: &Path, contents: &[u8], mode: u32) -> Result<(), String> {
     file.write_all(contents)
         .and_then(|()| file.sync_all())
         .map_err(|err| format!("write {}: {err}", path.display()))
+}
+
+/// Replaces `path` with `contents` in one rename, so a process rereading it never sees part of
+/// a file.
+fn replace_file(path: &Path, contents: &[u8], mode: u32) -> Result<(), String> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file");
+    let staging = path.with_file_name(format!(".{name}.tmp"));
+    match std::fs::remove_file(&staging) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("remove {}: {err}", staging.display())),
+    }
+    write_new(&staging, contents, mode)?;
+    std::fs::rename(&staging, path).map_err(|err| format!("replace {}: {err}", path.display()))
 }
 
 #[cfg(test)]
@@ -498,5 +1100,94 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.contains("not a client certificate"), "{err}");
+    }
+
+    #[test]
+    fn revocations_reach_every_identity_and_only_valid_growing_lists_apply() {
+        let temp = tempfile::tempdir().unwrap();
+        let out = temp.path().join("tls");
+        create_peer_certificates(&out).unwrap();
+        let node = |id: u64| out.join(format!("node-{id}"));
+        let cert = |dir: &Path| CertificateDer::from_pem_file(dir.join(CERT_FILE)).unwrap();
+        // A new CA starts with an empty list, copied into every identity directory.
+        let empty = std::fs::read(out.join(CRL_FILE)).unwrap();
+        for dir in [node(1), node(2), node(3), out.join("gateway")] {
+            assert_eq!(std::fs::read(dir.join(CRL_FILE)).unwrap(), empty);
+        }
+        let third = PeerTls::load(&node(3), PeerIdentity::Node(3), &STORAGE_NODES).unwrap();
+        assert_eq!(third.revoked(), Some(0));
+        let first_cert = cert(&node(1));
+        assert!(!third.revokes(&first_cert));
+
+        let done = revoke_peer_certificate(&out, "node-2").unwrap();
+        assert_eq!(
+            (done.name.as_str(), done.newly, done.revoked),
+            ("node-2.hourwing", true, 1)
+        );
+        let moved = done.moved.clone().unwrap();
+        assert!(moved.starts_with(out.join(REVOKED_DIR)) && !node(2).exists());
+        assert_eq!(done.updated, [out.join("gateway"), node(1), node(3)]);
+        let crl = std::fs::read(out.join(CRL_FILE)).unwrap();
+        for dir in &done.updated {
+            assert_eq!(std::fs::read(dir.join(CRL_FILE)).unwrap(), crl);
+        }
+
+        // A running process applies the list when it rereads it.
+        third.reload();
+        assert_eq!(third.revoked(), Some(1));
+        let old = cert(&moved);
+        assert!(third.revokes(&old) && !third.revokes(&first_cert));
+
+        // The revoked identity cannot start once it sees the list; its replacement can.
+        std::fs::copy(out.join(CRL_FILE), moved.join(CRL_FILE)).unwrap();
+        let err = PeerTls::load(&moved, PeerIdentity::Node(2), &STORAGE_NODES)
+            .err()
+            .unwrap();
+        assert!(
+            err.contains("revokes the certificate of node-2.hourwing"),
+            "{err}"
+        );
+        assert_eq!(create_peer_certificates(&out).unwrap(), [node(2)]);
+        assert_eq!(std::fs::read(node(2).join(CRL_FILE)).unwrap(), crl);
+        PeerTls::load(&node(2), PeerIdentity::Node(2), &STORAGE_NODES).unwrap();
+
+        // Revoking the same certificate again, here by its file, changes nothing.
+        let old_file = moved.join(CERT_FILE);
+        let again = revoke_peer_certificate(&out, old_file.to_str().unwrap()).unwrap();
+        assert!(!again.newly && again.moved.is_none() && again.updated.is_empty());
+        assert_eq!(std::fs::read(out.join(CRL_FILE)).unwrap(), crl);
+
+        // All Hourwing CAs share one name. A list of another cluster's CA is refused at
+        // startup and when reread, and the list in force stays.
+        let other = temp.path().join("other");
+        create_peer_certificates(&other).unwrap();
+        revoke_peer_certificate(&other, "node-1").unwrap();
+        std::fs::copy(other.join(CRL_FILE), node(1).join(CRL_FILE)).unwrap();
+        let err = PeerTls::load(&node(1), PeerIdentity::Node(1), &STORAGE_NODES)
+            .err()
+            .unwrap();
+        assert!(err.contains("crl.pem: does not verify"), "{err}");
+        std::fs::copy(other.join(CRL_FILE), node(3).join(CRL_FILE)).unwrap();
+        third.reload();
+        assert_eq!(third.revoked(), Some(1));
+        assert!(third.revokes(&old));
+
+        // A later list must keep every revocation in force; a removed file keeps them too.
+        revoke_peer_certificate(&out, "gateway").unwrap();
+        third.reload();
+        assert_eq!(third.revoked(), Some(2));
+        std::fs::write(node(3).join(CRL_FILE), &crl).unwrap();
+        third.reload();
+        assert_eq!(third.revoked(), Some(2));
+        std::fs::remove_file(node(3).join(CRL_FILE)).unwrap();
+        third.reload();
+        assert_eq!(third.revoked(), Some(2));
+
+        // Only certificates of this CA can be revoked by it, and not the CA itself.
+        let foreign = other.join("node-2").join(CERT_FILE);
+        assert!(revoke_peer_certificate(&out, foreign.to_str().unwrap()).is_err());
+        let own_ca = out.join(CA_FILE);
+        assert!(revoke_peer_certificate(&out, own_ca.to_str().unwrap()).is_err());
+        assert!(revoke_peer_certificate(&out, "node-9").is_err());
     }
 }
