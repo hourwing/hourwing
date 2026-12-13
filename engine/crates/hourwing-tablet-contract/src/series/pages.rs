@@ -1253,17 +1253,10 @@ impl ReplicaSeriesDirectory {
     }
 }
 impl PrimarySeriesAllocator {
-    /// Copying the outer allocator shares the flat index, but copies the
-    /// per-slot high watermarks and pending maps. Charge both the entries
-    /// and collision vectors before detaching a WAL snapshot under lock.
+    /// Prefer an off-lock fold when either generation is large. Regular
+    /// seals share the pending maps and must not change their visibility.
     pub fn can_detach_for_paging(&self) -> bool {
-        self.delta.len() < 512
-            && self.delta_by_id.len() < 512
-            && self
-                .delta
-                .payload_bytes()
-                .saturating_add(self.delta_by_id.payload_bytes())
-                <= 128 << 10
+        self.frozen.is_none() && self.pending.small()
     }
 
     pub fn unpin_identity_pages(&mut self) -> Option<PageFile> {
@@ -1279,7 +1272,7 @@ impl PrimarySeriesAllocator {
     /// count in each overlay until that overlay drains.
     pub fn identity_mutation_bytes(&self) -> (usize, usize) {
         (
-            self.delta_by_id.payload_bytes() + self.delta.payload_bytes(),
+            self.pending.payload_bytes() + self.frozen.as_ref().map_or(0, |p| p.payload_bytes()),
             slot_patch_bytes(&self.flat.by_id),
         )
     }
@@ -1290,7 +1283,10 @@ impl PrimarySeriesAllocator {
             + page_buffers(&self.flat.cold, &self.flat.by_id)
             + self.flat.by_id.buffer_bytes()
             + self.flat.identity_table.capacity() * std::mem::size_of::<FlatIdentityEntry>();
-        (bytes, self.delta_by_id.len())
+        (
+            bytes,
+            self.pending.by_id.len() + self.frozen.as_ref().map_or(0, |p| p.by_id.len()),
+        )
     }
     pub fn paged_identities(&self) -> usize {
         sealed(&self.flat.cold)
@@ -1842,7 +1838,7 @@ mod paging_tests {
             assert!(SortedPackedDefsIter::new(
                 &alloc.flat.by_id,
                 &alloc.flat.arena,
-                &alloc.delta_by_id
+                &alloc.pending_by_id()
             )
             .eq(expected.values().cloned()));
         }

@@ -14,10 +14,12 @@ use std::sync::{Arc, LazyLock};
 
 mod overlay_map;
 mod pages;
+mod pending;
 use pages::{BucketPages, Column, LabelSlabs};
 pub use pages::{
     IdentityPagePlan, PreparedAllocatorFold, PreparedDirectoryFold, PreparedIdentityPages,
 };
+use pending::AllocatorOverlay;
 
 /// One canonical `(name, value)` UTF-8 label pair (`name` non-empty, `value` non-empty).
 #[derive(
@@ -1769,10 +1771,8 @@ pub struct PrimarySeriesAllocator {
     max_local_by_offset: Vec<u64>,
     /// Unified flat identity + `by_id` index mutated in place when unshared (`Arc::strong_count == 1`).
     flat: Arc<FlatAllocatorStore>,
-    /// Identity overlay for staged clones while `flat` is shared; flushed as soon as unshared.
-    delta: DeltaIdentityMap,
-    /// `SeriesId` overlay for staged clones while `flat` is shared; flushed as soon as unshared.
-    delta_by_id: overlay_map::OverlayMap<SeriesId, PendingDefinition>,
+    pending: Arc<AllocatorOverlay>,
+    frozen: Option<Arc<AllocatorOverlay>>,
 }
 
 impl PartialEq for PrimarySeriesAllocator {
@@ -1783,11 +1783,13 @@ impl PartialEq for PrimarySeriesAllocator {
         {
             return false;
         }
-        if Arc::ptr_eq(&self.flat, &other.flat) && self.delta_by_id == other.delta_by_id {
+        let left = self.pending_by_id();
+        let right = other.pending_by_id();
+        if Arc::ptr_eq(&self.flat, &other.flat) && left == right {
             return true;
         }
-        SortedPackedDefsIter::new(&self.flat.by_id, &self.flat.arena, &self.delta_by_id).eq(
-            SortedPackedDefsIter::new(&other.flat.by_id, &other.flat.arena, &other.delta_by_id),
+        SortedPackedDefsIter::new(&self.flat.by_id, &self.flat.arena, &left).eq(
+            SortedPackedDefsIter::new(&other.flat.by_id, &other.flat.arena, &right),
         )
     }
 }
@@ -1820,56 +1822,9 @@ impl PrimarySeriesAllocator {
             slot_range,
             max_local_by_offset,
             flat: Arc::new(FlatAllocatorStore::new(slot_range)),
-            delta: DeltaIdentityMap::default(),
-            delta_by_id: Default::default(),
+            pending: Arc::default(),
+            frozen: None,
         })
-    }
-
-    /// Drains any staged delta entries into the flat store if no snapshot shares it.
-    pub fn flush_fast_index_if_unique(&mut self) {
-        if self.delta.is_empty() && self.delta_by_id.is_empty() {
-            return;
-        }
-        if let Some(flat) = Arc::get_mut(&mut self.flat) {
-            if !self.delta.is_empty() {
-                let delta = std::mem::take(&mut self.delta);
-                for (fp, entries) in delta {
-                    let mut retained = Vec::new();
-                    for entry in entries {
-                        let in_delta_by_id = self.delta_by_id.contains_key(&entry.series_id);
-                        if !flat.upsert_identity(
-                            fp,
-                            entry.scope_id,
-                            &entry.packed,
-                            entry.series_id,
-                            entry.first_origin,
-                            entry.durable,
-                            in_delta_by_id,
-                        ) {
-                            retained.push(entry);
-                        } else if in_delta_by_id {
-                            // Keep `delta_by_id` entry if its `first_origin` differs from `entry.first_origin`.
-                            if let Some(def) = self.delta_by_id.get(&entry.series_id) {
-                                if def.first_origin == entry.first_origin {
-                                    self.delta_by_id.remove(&entry.series_id);
-                                }
-                            }
-                        }
-                    }
-                    if !retained.is_empty() {
-                        self.delta.insert(fp, retained);
-                    }
-                }
-            }
-            if !self.delta_by_id.is_empty() {
-                let delta_by_id = std::mem::take(&mut self.delta_by_id);
-                for (sid, def) in delta_by_id {
-                    if !flat.upsert_by_id_def(sid, &def) {
-                        self.delta_by_id.insert(sid, def);
-                    }
-                }
-            }
-        }
     }
 
     #[inline]
@@ -1879,21 +1834,9 @@ impl PrimarySeriesAllocator {
         scope_id: ScopeId,
         packed: &[u8],
     ) -> Option<IdentityHit> {
-        if !self.delta.is_empty() {
-            if let Some(entries) = self.delta.get(&fingerprint) {
-                if let Some(entry) = entries
-                    .iter()
-                    .find(|e| e.scope_id == scope_id && e.packed.as_ref() == packed)
-                {
-                    return Some(IdentityHit {
-                        series_id: entry.series_id,
-                        first_origin: entry.first_origin,
-                        durable: entry.durable,
-                    });
-                }
-            }
-        }
-        self.flat.find(fingerprint, scope_id, packed)
+        self.pending
+            .find(fingerprint, scope_id, packed)
+            .or_else(|| self.base_hit(fingerprint, scope_id, packed))
     }
 
     fn upsert_identity_delta(
@@ -1905,7 +1848,7 @@ impl PrimarySeriesAllocator {
         first_origin: OriginSeq,
         durable: bool,
     ) -> Arc<[u8]> {
-        let updated = self.delta.modify(&fingerprint, |entries| {
+        let updated = self.edits().identities.modify(&fingerprint, |entries| {
             let existing = entries
                 .iter_mut()
                 .find(|e| e.scope_id == scope_id && e.packed.as_ref() == packed)?;
@@ -1936,7 +1879,7 @@ impl PrimarySeriesAllocator {
             durable,
             packed: labels.clone(),
         };
-        if let Some(base) = self.flat.find(fingerprint, scope_id, packed) {
+        if let Some(base) = self.base_hit(fingerprint, scope_id, packed) {
             if series_id < base.series_id {
                 return labels;
             }
@@ -1961,9 +1904,10 @@ impl PrimarySeriesAllocator {
             }
         }
         if updated.is_none() {
-            self.delta.insert(fingerprint, vec![entry]);
+            self.edits().identities.insert(fingerprint, vec![entry]);
         } else {
-            self.delta
+            self.edits()
+                .identities
                 .modify(&fingerprint, |entries| entries.push(entry));
         }
         labels
@@ -1980,7 +1924,7 @@ impl PrimarySeriesAllocator {
         durable: bool,
     ) {
         self.flush_fast_index_if_unique();
-        if let Some(flat) = Arc::get_mut(&mut self.flat) {
+        if let Some(flat) = self.writable_flat() {
             if flat.upsert_identity(
                 fingerprint,
                 scope_id,
@@ -2011,7 +1955,7 @@ impl PrimarySeriesAllocator {
         durable: bool,
     ) {
         self.flush_fast_index_if_unique();
-        if let Some(flat) = Arc::get_mut(&mut self.flat) {
+        if let Some(flat) = self.writable_flat() {
             if flat.upsert_identity(
                 fingerprint,
                 def.scope_id,
@@ -2021,7 +1965,6 @@ impl PrimarySeriesAllocator {
                 durable,
                 true,
             ) {
-                self.delta_by_id.remove(&def.series_id);
                 return;
             }
         }
@@ -2033,7 +1976,7 @@ impl PrimarySeriesAllocator {
             def.first_origin,
             durable,
         );
-        self.delta_by_id.insert(
+        self.edits().by_id.insert(
             def.series_id,
             PendingDefinition::from_validated(def, packed),
         );
@@ -2074,7 +2017,7 @@ impl PrimarySeriesAllocator {
 
     #[inline]
     fn first_origin_of(&self, series_id: SeriesId) -> Option<OriginSeq> {
-        if let Some(d) = self.delta_by_id.get(&series_id) {
+        if let Some(d) = self.pending_definition(series_id) {
             return Some(d.first_origin);
         }
         self.flat.by_id.get(series_id).map(|s| s.first_origin())
@@ -2297,7 +2240,7 @@ impl PrimarySeriesAllocator {
     pub fn needs_restore(&self, def: &SeriesDef) -> Result<bool> {
         def.series_id.validate_in_range(self.slot_range)?;
         validate_canonical_labels(&def.canonical_labels)?;
-        if let Some(existing) = self.delta_by_id.get(&def.series_id) {
+        if let Some(existing) = self.pending_definition(def.series_id) {
             if existing.scope_id != def.scope_id
                 || !with_packed_canonical_labels(&def.canonical_labels, |packed| {
                     existing.packed.as_ref() == packed
@@ -2371,7 +2314,7 @@ impl PrimarySeriesAllocator {
     }
 
     pub fn get(&self, series_id: SeriesId) -> Option<SeriesDef> {
-        if let Some(d) = self.delta_by_id.get(&series_id) {
+        if let Some(d) = self.pending_definition(series_id) {
             return Some(d.decode(series_id));
         }
         self.flat.get_def(series_id)
@@ -3661,7 +3604,7 @@ mod tests {
         assert!(Arc::ptr_eq(&directory.store, &staged_directory.store));
         assert!(Arc::ptr_eq(&allocator.flat, &staged_allocator.flat));
         assert!(staged_directory.delta.is_empty());
-        assert!(staged_allocator.delta_by_id.is_empty());
+        assert!(staged_allocator.pending.by_id.is_empty());
 
         let mut correction = original.clone();
         correction.first_origin = older;
@@ -3711,8 +3654,8 @@ mod tests {
         drop(directory);
         staged_allocator.flush_fast_index_if_unique();
         staged_directory.flush_fast_index_if_unique();
-        assert!(staged_allocator.delta.is_empty());
-        assert!(staged_allocator.delta_by_id.is_empty());
+        assert!(staged_allocator.pending.identities.is_empty());
+        assert!(staged_allocator.pending.by_id.is_empty());
         assert!(staged_directory.delta.is_empty());
         assert!(staged_directory.delta_identities.is_empty());
         assert_eq!(
@@ -4304,8 +4247,8 @@ mod tests {
             .unwrap();
         drop(snap);
         Arc::make_mut(&mut alloc).flush_fast_index_if_unique();
-        assert!(alloc.delta.is_empty());
-        assert!(alloc.delta_by_id.is_empty());
+        assert!(alloc.pending.identities.is_empty());
+        assert!(alloc.pending.by_id.is_empty());
 
         // Warm hit covered by committed watermark omits SeriesDef.
         let (sid2, orig2, def2, fresh2) =

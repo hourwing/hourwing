@@ -494,8 +494,9 @@ mod tests {
     }
 
     #[test]
-    fn oversized_allocator_overlay_folds_off_lock_and_only_installs_on_its_exact_wal_tip() {
+    fn large_allocator_folds_follow_new_writes_without_copying_or_advancing_the_live_tip() {
         use hourwing_tablet_contract::SimClock;
+        const ROWS: u64 = 2049;
 
         let root = tempfile::tempdir().unwrap();
         let mut pool = PersistentTabletPool::open(
@@ -526,7 +527,7 @@ mod tests {
         let add_batch = |pool: &mut PersistentTabletPool<RealFs, SimClock>, lsn: u64| {
             let (mut next, base) = pool.pending_or_live_tablet(id).unwrap().stage_for_wal();
             let primary = Arc::make_mut(next.allocator.as_mut().unwrap());
-            for local in (lsn - 1) * 1024 + 1..=lsn * 1024 {
+            for local in (lsn - 1) * ROWS + 1..=lsn * ROWS {
                 let def = SeriesDef::new(
                     ScopeId(1),
                     SeriesId::encode(SlotId(1), local).unwrap(),
@@ -564,21 +565,32 @@ mod tests {
         add_batch(&mut pool, 2);
         let second = tip(&pool);
         pool.install_identity_pages(&stale, 0);
-        assert!(Arc::ptr_eq(&tip(&pool), &second));
-        assert_eq!(pool.identity_seal_bytes().0, 0);
+        assert_eq!(tip(&pool).paged_identities(), ROWS as usize);
+        assert_eq!(tip(&pool).identity_buffers().1, ROWS as usize);
+        assert_eq!(tip(&pool), second);
+        let written = pool.identity_seal_bytes().0;
+        assert!(written > 0);
         let ready = prepare_pending(&pool);
+        add_batch(&mut pool, 3);
+        let third = tip(&pool);
         pool.install_identity_pages(&ready, 0);
+        let after = pool.identity_seal_bytes().0;
+        assert!(after > written);
+        pool.install_identity_pages(&stale, 0);
+        pool.install_identity_pages(&ready, 0);
+        assert_eq!(pool.identity_seal_bytes().0, after);
         assert!(Arc::ptr_eq(
             pool.tablets[&id].allocator.as_ref().unwrap(),
             &original
         ));
-        assert_eq!(first.identity_buffers().1, 1024);
-        assert_eq!(second.identity_buffers().1, 2048);
-        assert_eq!(tip(&pool).identity_buffers().1, 0);
-        assert_eq!(tip(&pool).paged_identities(), 2048);
-        assert_eq!(tip(&pool), second);
+        assert_eq!(first.identity_buffers().1, ROWS as usize);
+        assert_eq!(second.identity_buffers().1, 2 * ROWS as usize);
+        assert_eq!(third.identity_buffers().1, 2 * ROWS as usize);
+        assert_eq!(tip(&pool).identity_buffers().1, ROWS as usize);
+        assert_eq!(tip(&pool).paged_identities(), 2 * ROWS as usize);
+        assert_eq!(tip(&pool), third);
         drop((stale, ready));
-        for lsn in 1..=2 {
+        for (lsn, expected) in [(1, &first), (2, &second), (3, &third)] {
             pool.publish_wal_up_to(&WalFlushMeta {
                 flushed_lsn: lsn,
                 active_segment_seq: 1,
@@ -586,9 +598,14 @@ mod tests {
                 total_syncs: lsn,
             });
             let primary = pool.tablets[&id].allocator.as_ref().unwrap();
-            assert_eq!(primary.max_local_id(SlotId(1)).unwrap(), lsn * 1024);
-            assert_eq!(primary.paged_identities(), if lsn == 1 { 0 } else { 2048 });
-            assert_eq!(primary, if lsn == 1 { &first } else { &second });
+            assert_eq!(primary.max_local_id(SlotId(1)).unwrap(), lsn * ROWS);
+            assert_eq!(
+                primary.paged_identities(),
+                (lsn as usize - 1) * ROWS as usize
+            );
+            assert_eq!(primary, expected);
+            let ahead = SeriesId::encode(SlotId(1), lsn * ROWS + 1).unwrap();
+            assert!(primary.get(ahead).is_none());
         }
     }
 

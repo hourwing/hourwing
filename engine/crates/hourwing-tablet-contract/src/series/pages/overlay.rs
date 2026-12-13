@@ -10,8 +10,9 @@ pub struct PreparedDirectoryFold {
 }
 
 /// A pending allocator includes reservations that may be newer than the
-/// live directory. Copy and drain it outside the pool lock. Installation
-/// only replaces the exact handle captured for this WAL prefix.
+/// live directory. Fold only the oldest immutable changes. Later writes
+/// and new reservations stay in a separate suffix, even on a commit tip
+/// shared with the live allocator.
 pub struct PreparedAllocatorFold {
     source: Arc<PrimarySeriesAllocator>,
     folded: Arc<PrimarySeriesAllocator>,
@@ -26,10 +27,12 @@ impl PreparedAllocatorFold {
         filter_budget: usize,
         open: impl FnOnce() -> io::Result<Option<PageWriter>>,
     ) -> io::Result<Self> {
-        let mut folded = source.as_ref().clone();
-        // The cold runs share their immutable backing. The private mutable
-        // suffix is the only place a reservation may become a flat row.
-        Arc::make_mut(&mut folded.flat);
+        let mut folded = PrimarySeriesAllocator {
+            flat: Arc::new(source.flat.as_ref().clone()),
+            pending: Arc::new(source.prefix().as_ref().clone()),
+            frozen: None,
+            ..source.as_ref().clone()
+        };
         folded.flush_fast_index_if_unique();
         let mut seal_bytes = (0, 0, 0);
         if let Some(plan) = folded.page_plan_with_budget(minimum, Some(early_cut)) {
@@ -50,10 +53,20 @@ impl PreparedAllocatorFold {
     }
 
     pub fn install(&self, current: &mut Arc<PrimarySeriesAllocator>) -> Option<(u64, u64, u64)> {
-        if !Arc::ptr_eq(current, &self.source) {
+        if !Arc::ptr_eq(&current.flat, &self.source.flat)
+            || !Arc::ptr_eq(current.prefix(), self.source.prefix())
+        {
             return None;
         }
-        *current = self.folded.clone();
+        // Detach only the outer handle. The base and both overlay maps
+        // are shared. Never copy slot high watermarks from the plan.
+        let next = Arc::make_mut(current);
+        next.flat = self.folded.flat.clone();
+        if next.frozen.is_some() {
+            next.frozen = (!self.folded.pending.is_empty()).then(|| self.folded.pending.clone());
+        } else {
+            next.pending = self.folded.pending.clone();
+        }
         Some(self.seal_bytes)
     }
 }
