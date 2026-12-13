@@ -281,18 +281,18 @@ impl<F: Fs> SelectedReadView<F> {
         l0.sort_unstable_by(|a, b| b.time_range.max_ts.cmp(&a.time_range.max_ts));
         l1.sort_unstable_by(|a, b| b.time_range.max_ts.cmp(&a.time_range.max_ts));
 
-        // Staging is in WAL order. Group borrowed in-window rows by ID first without cloning
-        // `SeriesDef` from the compacted directory per sample row; matcher checks run once per ID.
-        let mut staging: BTreeMap<SeriesId, Vec<&TimedSample>> = BTreeMap::new();
-        for (row_scope, sample) in staged_rows.iter() {
-            if *row_scope != scope
-                || !sample.origin.is_visible_at(watermark)
-                || !contains(windows, sample.timestamp_ms)
-                || candidates.is_some_and(|ids| ids.binary_search(&sample.series_id).is_err())
+        // Keep positions in the pinned snapshot in WAL order. Even a full-window
+        // scan stores only an index per match. Matcher checks still run once per ID.
+        let mut staging: BTreeMap<SeriesId, Vec<staging::RowIndex>> = BTreeMap::new();
+        for row in staged_rows.indexed_iter() {
+            if row.scope != scope
+                || !row.origin.is_visible_at(watermark)
+                || !contains(windows, row.timestamp_ms)
+                || candidates.is_some_and(|ids| ids.binary_search(&row.series_id).is_err())
             {
                 continue;
             }
-            staging.entry(sample.series_id).or_default().push(sample);
+            staging.entry(row.series_id).or_default().push(row.index);
         }
 
         // Candidate IDs in strictly ascending order, so each L0/L1 page cursor advances
@@ -340,9 +340,10 @@ impl<F: Fs> SelectedReadView<F> {
                 let win = selected[0];
                 let mut best: Option<TimedSample> = None;
                 if let Some(staged) = staging.get(&id) {
-                    for row in staged {
+                    for &index in staged {
+                        let row = staged_rows.sample_at(index);
                         if win.min_ts <= row.timestamp_ms && row.timestamp_ms <= win.max_ts {
-                            consider_latest(&mut best, row);
+                            consider_latest(&mut best, &row);
                         }
                     }
                 }
@@ -358,8 +359,12 @@ impl<F: Fs> SelectedReadView<F> {
                 best_multi.clear();
                 best_multi.resize(selected.len(), None);
                 if let Some(staged) = staging.get(&id) {
-                    for row in staged {
-                        consider_latest_multi(&mut best_multi, &selected, row);
+                    for &index in staged {
+                        consider_latest_multi(
+                            &mut best_multi,
+                            &selected,
+                            &staged_rows.sample_at(index),
+                        );
                     }
                 }
                 for cursor in l0.iter_mut().chain(&mut l1) {
@@ -392,9 +397,10 @@ impl<F: Fs> SelectedReadView<F> {
                         .map_err(&storage_error)?;
                 }
                 if let Some(staged) = staging.get(&id) {
-                    for row in staged {
+                    for &index in staged {
+                        let row = staged_rows.sample_at(index);
                         if contains(&selected, row.timestamp_ms) {
-                            upsert_lww(&mut rows, (**row).clone());
+                            upsert_lww(&mut rows, row.into_owned());
                         }
                     }
                 }

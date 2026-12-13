@@ -257,6 +257,7 @@ def write_wave(args, report, guard, writers, wave, due=None, span=None, deadline
                          "hourwing_identity_seal_replaced_bytes_total",
                          "hourwing_identity_seal_reused_bytes_total",
                          "hourwing_tablet_maintenance_pending_durable_staging_rows",
+                         "hourwing_storage_compact_staging_rows",
                          "hourwing_label_cache_eager_charge_bytes", "hourwing_label_cache_hot_charge_bytes",
                          "hourwing_identity_overlay_series", "hourwing_identity_dirty_definitions",
                          "hourwing_series_bounds_packed_bytes", "hourwing_series_bounds_heap_bytes",

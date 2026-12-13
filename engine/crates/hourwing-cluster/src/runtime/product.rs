@@ -827,6 +827,7 @@ impl ClusterRuntime {
                 (seal_written, seal_replaced, seal_reused),
                 bounds,
                 late_wal_batches,
+                compact_rows,
                 (l0_parts, l1_parts, receipts, ledger_charge),
             ) = {
                 let pool = node.pool.read();
@@ -844,10 +845,16 @@ impl ClusterRuntime {
                     pool.identity_seal_bytes(),
                     pool.series_time_bounds_stats(),
                     pool.late_wal_batches(),
+                    pool.compact_staging_rows(),
                     pool.part_and_retry_counts(),
                 )
             };
             for (name, kind, value) in [
+                (
+                    "hourwing_storage_compact_staging_rows",
+                    "gauge",
+                    compact_rows,
+                ),
                 ("hourwing_storage_l0_parts", "gauge", l0_parts),
                 ("hourwing_storage_l1_parts", "gauge", l1_parts),
                 ("hourwing_storage_retry_ledger_entries", "gauge", receipts),

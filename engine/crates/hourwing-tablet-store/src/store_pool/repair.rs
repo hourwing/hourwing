@@ -309,7 +309,7 @@ impl<F: Fs> SliceExport<F> {
             }
         }
         for (scope, s) in self.staging.iter() {
-            record(*scope, s.clone());
+            record(*scope, s.into_owned());
         }
         let mut header = LogicalSliceHeader {
             selector: selector.clone(),
@@ -624,7 +624,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         if !keep_wal {
             for (scope, row) in state.staging_samples.iter() {
                 if row.origin.tablet_seq <= keep.0 {
-                    by_scope.entry(*scope).or_default().push(row.clone());
+                    by_scope.entry(*scope).or_default().push(row.into_owned());
                 }
             }
             state.staging_samples = StagingRows::new();

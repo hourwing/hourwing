@@ -255,6 +255,8 @@ def run(args, cluster, report):
     prefixes = ("hourwing_operation_max_seconds", "hourwing_operation_seconds_count",
                 "hourwing_operation_seconds_sum", "hourwing_storage_slow_syncs_total",
                 "hourwing_storage_wal_late_batches_total",
+                "hourwing_storage_compact_staging_rows", "hourwing_storage_l0_parts",
+                "hourwing_storage_l1_parts", "hourwing_storage_retry_ledger_",
                 "hourwing_identity_", "hourwing_series_bounds_", "hourwing_memory_",
                 "hourwing_label_", "hourwing_part_pages_cache_", "hourwing_tablet_maintenance_")
     report["storage_metrics"] = [

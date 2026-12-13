@@ -67,6 +67,7 @@ mod online;
 mod rate_read;
 mod repair;
 mod selected_read;
+mod staging;
 pub use bounds::SeriesTimeBoundsStats;
 pub use online::{OnlineMaintenance, OnlineMaintenanceStep, SharedPoolLock};
 pub use rate_read::{RateReadError, RateReadScan, RateReadView};
@@ -75,6 +76,7 @@ pub use repair::{
     PreparedPromotion, PromotionSeed, Rejoin, RoleChange, SliceExport,
 };
 pub use selected_read::{InspectionRead, SelectedReadView};
+use staging::StagingRows;
 
 /// Series definitions and timed samples moved out of a primary WAL write for secondary replication.
 pub type ReplicateSubBatchPayload = (Vec<SeriesDef>, Vec<TimedSample>);
@@ -182,216 +184,6 @@ pub fn parse_retention_duration_ms(spec: &str) -> std::result::Result<u64, Strin
 type StagedWalItem = (Epoch, TabletSeq, ScopeId, WalRecordPayload);
 type StagedSecondaryOutcome = (TabletReplicateAck, Option<StagedWalItem>, bool);
 
-/// Maximum rows stored in a single staging chunk before starting a fresh `Arc<Vec<_>>`.
-const STAGING_CHUNK_CAP: usize = 4096;
-
-/// Copy-on-write chunked staging buffer (`#![forbid(unsafe_code)]`).
-///
-/// Replaces `im::Vector` (which triggered `sized-chunks 0.6.5` `Chunk::split_off` panics under
-/// interleaved `append` + `clone` + `split_off` maintenance/WAL workloads) while keeping `clone`,
-/// `append`, and boundary `split_off` O(chunks) with cache-friendly contiguous iteration.
-#[derive(Debug, Default)]
-#[cfg_attr(not(test), derive(Clone))]
-struct StagingRows {
-    chunks: Vec<Arc<Vec<(ScopeId, TimedSample)>>>,
-    len: usize,
-}
-
-impl StagingRows {
-    #[inline]
-    fn new() -> Self {
-        Self {
-            chunks: Vec::new(),
-            len: 0,
-        }
-    }
-
-    #[inline]
-    fn len(&self) -> usize {
-        self.len
-    }
-
-    #[inline]
-    fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    #[cfg(test)]
-    fn back(&self) -> Option<&(ScopeId, TimedSample)> {
-        self.chunks.iter().rev().find_map(|c| c.last())
-    }
-
-    fn push_back(&mut self, item: (ScopeId, TimedSample)) {
-        if let Some(last) = self.chunks.last_mut() {
-            if last.len() < STAGING_CHUNK_CAP {
-                if let Some(vec) = Arc::get_mut(last) {
-                    vec.push(item);
-                    self.len += 1;
-                    return;
-                }
-            }
-        }
-        let mut chunk = Vec::with_capacity(64);
-        chunk.push(item);
-        self.chunks.push(Arc::new(chunk));
-        self.len += 1;
-    }
-
-    fn extend_batch(&mut self, scope: ScopeId, samples: &[TimedSample]) {
-        if samples.is_empty() {
-            return;
-        }
-        let mut remaining = samples;
-        if let Some(last) = self.chunks.last_mut() {
-            let room = STAGING_CHUNK_CAP.saturating_sub(last.len());
-            if room > 0 {
-                if let Some(vec) = Arc::get_mut(last) {
-                    let take = remaining.len().min(room);
-                    vec.reserve(take);
-                    for s in &remaining[..take] {
-                        vec.push((scope, s.clone()));
-                    }
-                    self.len += take;
-                    remaining = &remaining[take..];
-                }
-            }
-        }
-        while !remaining.is_empty() {
-            let take = remaining.len().min(STAGING_CHUNK_CAP);
-            let mut chunk = Vec::with_capacity(take);
-            for s in &remaining[..take] {
-                chunk.push((scope, s.clone()));
-            }
-            self.chunks.push(Arc::new(chunk));
-            self.len += take;
-            remaining = &remaining[take..];
-        }
-    }
-
-    fn append(&mut self, other: Self) {
-        if other.is_empty() {
-            return;
-        }
-        self.chunks.extend(other.chunks);
-        self.len += other.len;
-    }
-
-    fn split_off(&mut self, at: usize) -> Self {
-        if at >= self.len {
-            return Self::new();
-        }
-        if at == 0 {
-            return std::mem::take(self);
-        }
-        let mut acc = 0usize;
-        for idx in 0..self.chunks.len() {
-            let chunk_len = self.chunks[idx].len();
-            if acc + chunk_len > at {
-                let offset = at - acc;
-                let tail_chunks = if offset == 0 {
-                    self.chunks.split_off(idx)
-                } else {
-                    let mut tail = Vec::with_capacity(self.chunks.len() - idx);
-                    let tail_slice = self.chunks[idx][offset..].to_vec();
-                    tail.push(Arc::new(tail_slice));
-                    tail.extend(self.chunks.drain((idx + 1)..));
-                    if let Some(vec) = Arc::get_mut(&mut self.chunks[idx]) {
-                        vec.truncate(offset);
-                    } else {
-                        let head_slice = self.chunks[idx][..offset].to_vec();
-                        self.chunks[idx] = Arc::new(head_slice);
-                    }
-                    tail
-                };
-                let tail_len = self.len - at;
-                self.len = at;
-                return Self {
-                    chunks: tail_chunks,
-                    len: tail_len,
-                };
-            }
-            acc += chunk_len;
-        }
-        Self::new()
-    }
-
-    fn iter(&self) -> impl Iterator<Item = &(ScopeId, TimedSample)> {
-        self.chunks.iter().flat_map(|c| c.iter())
-    }
-}
-
-struct StagingRowsIter<'a> {
-    chunks: std::slice::Iter<'a, Arc<Vec<(ScopeId, TimedSample)>>>,
-    current: std::slice::Iter<'a, (ScopeId, TimedSample)>,
-}
-
-impl<'a> Iterator for StagingRowsIter<'a> {
-    type Item = &'a (ScopeId, TimedSample);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some(item) = self.current.next() {
-                return Some(item);
-            }
-            let next_chunk = self.chunks.next()?;
-            self.current = next_chunk.iter();
-        }
-    }
-}
-
-impl<'a> IntoIterator for &'a StagingRows {
-    type Item = &'a (ScopeId, TimedSample);
-    type IntoIter = StagingRowsIter<'a>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        StagingRowsIter {
-            chunks: self.chunks.iter(),
-            current: [].iter(),
-        }
-    }
-}
-
-struct StagingRowsIntoIter {
-    chunks: std::vec::IntoIter<Arc<Vec<(ScopeId, TimedSample)>>>,
-    current: std::vec::IntoIter<(ScopeId, TimedSample)>,
-}
-
-impl Iterator for StagingRowsIntoIter {
-    type Item = (ScopeId, TimedSample);
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some(item) = self.current.next() {
-                return Some(item);
-            }
-            let next_chunk = self.chunks.next()?;
-            self.current = Arc::unwrap_or_clone(next_chunk).into_iter();
-        }
-    }
-}
-
-impl IntoIterator for StagingRows {
-    type Item = (ScopeId, TimedSample);
-    type IntoIter = StagingRowsIntoIter;
-
-    fn into_iter(self) -> Self::IntoIter {
-        StagingRowsIntoIter {
-            chunks: self.chunks.into_iter(),
-            current: Vec::new().into_iter(),
-        }
-    }
-}
-
-impl FromIterator<(ScopeId, TimedSample)> for StagingRows {
-    fn from_iter<T: IntoIterator<Item = (ScopeId, TimedSample)>>(iter: T) -> Self {
-        let mut out = Self::new();
-        for item in iter {
-            out.push_back(item);
-        }
-        out
-    }
-}
-
 #[derive(Clone, Debug)]
 struct DiskTabletState {
     scope_group: ScopeGroupId,
@@ -464,25 +256,19 @@ impl DiskTabletState {
         seq: TabletSeq,
         samples: &[TimedSample],
     ) -> Result<()> {
-        self.record_uncommitted_bounds(seq, samples)?;
-        for sample in samples {
-            self.staging_has_mismatched_seq |= sample.origin.tablet_seq != seq.0;
+        let Some(batch) = staging::Batch::new(scope, samples) else {
+            return Ok(());
+        };
+        let (lo, hi, mismatched) = batch.bounds(seq);
+        if seq > self.fence.committed_seq {
+            self.record_uncommitted_bounds(seq, TimeRange::inclusive(lo, hi)?);
         }
-        self.staging_samples.extend_batch(scope, samples);
+        self.staging_has_mismatched_seq |= mismatched;
+        self.staging_samples.extend_verified(batch);
         Ok(())
     }
 
-    fn record_uncommitted_bounds(&mut self, seq: TabletSeq, samples: &[TimedSample]) -> Result<()> {
-        if seq <= self.fence.committed_seq || samples.is_empty() {
-            return Ok(());
-        }
-        let mut lo = samples[0].timestamp_ms;
-        let mut hi = samples[0].timestamp_ms;
-        for s in samples {
-            lo = lo.min(s.timestamp_ms);
-            hi = hi.max(s.timestamp_ms);
-        }
-        let tr = TimeRange::inclusive(lo, hi)?;
+    fn record_uncommitted_bounds(&mut self, seq: TabletSeq, tr: TimeRange) {
         match self.uncommitted_seq_bounds.get_mut(&seq) {
             Some(cur) => {
                 cur.min_ts = cur.min_ts.min(tr.min_ts);
@@ -492,7 +278,6 @@ impl DiskTabletState {
                 self.uncommitted_seq_bounds.insert(seq, tr);
             }
         }
-        Ok(())
     }
 
     fn sync_committed_coverage(
@@ -2460,6 +2245,15 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         (rows, self.published_closed_segments.len() as u64)
     }
 
+    /// Durable rows currently using shared float headers. Like maintenance_backlog,
+    /// this reads one cached count per live tablet, without walking staging chunks.
+    pub fn compact_staging_rows(&self) -> u64 {
+        self.tablets
+            .values()
+            .map(|tablet| tablet.staging_samples.compact_len() as u64)
+            .sum()
+    }
+
     /// Counts referenced parts and retained retry receipts, with the ledger's
     /// logical charge. No part, receipt or mapped label payload is visited.
     pub fn part_and_retry_counts(&self) -> (u64, u64, u64, u64) {
@@ -3284,7 +3078,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                         max_series_quota,
                     });
                 }
-                upsert_lww(&mut merged_lww, s.clone());
+                upsert_lww(&mut merged_lww, s.into_owned());
             }
         }
 
@@ -4593,7 +4387,7 @@ impl<F: Fs, C: Clock> TabletStorageEngine for PersistentTabletPool<F, C> {
         let mut staging_lww: BTreeMap<(SeriesId, i64), TimedSample> = BTreeMap::new();
         for (s_scope, s) in state.staging_samples.iter() {
             if *s_scope == scope_id && s.origin.is_visible_at(effective_wm) {
-                upsert_lww(&mut staging_lww, s.clone());
+                upsert_lww(&mut staging_lww, s.into_owned());
             }
         }
         let mut staging_by_series: BTreeMap<SeriesId, Vec<TimedSample>> = BTreeMap::new();
@@ -5331,6 +5125,7 @@ mod tests {
             Self {
                 chunks: self.chunks.clone(),
                 len: self.len,
+                compact_len: self.compact_len,
             }
         }
     }
@@ -7024,6 +6819,222 @@ mod tests {
                 assert_eq!(got[0].value, SampleValue::Float(7.0));
             }
         }
+    }
+
+    #[test]
+    fn compact_staging_survives_wal_replay_pinned_reads_export_and_checkpoint() {
+        let fs = CrashFs::new();
+        let dir = "/compact-staging";
+        let clock = Arc::new(SimClock::new(0));
+        let config = TabletPoolConfig::default();
+        let mut pool = PersistentTabletPool::open(fs.clone(), dir, clock.clone(), config).unwrap();
+        let [first, _] = seed_commit_batch(&mut pool);
+        pool.advance_committed_batch(&COMMIT_BATCH).unwrap();
+        let (tid, epoch, _) = COMMIT_BATCH[0];
+        let scope = ScopeId(2);
+        let mut ids = vec![first];
+        let mut defs = Vec::new();
+        for n in 1..80 {
+            let (def, _) = pool
+                .allocate_series(
+                    tid,
+                    scope,
+                    SlotId(0),
+                    vec![
+                        CanonicalLabel::new("__name__", "commit_batch").unwrap(),
+                        CanonicalLabel::new("id", n.to_string()).unwrap(),
+                    ],
+                    OriginSeq::ZERO,
+                )
+                .unwrap();
+            ids.push(def.series_id);
+            defs.push(def);
+        }
+        let value = |n: usize| match n {
+            0 => -0.0,
+            1 => f64::from_bits(0x7ff0_0000_0000_0002),
+            2 => f64::from_bits(0xfff8_0000_0000_1234),
+            _ => n as f64,
+        };
+        let sub = TabletWriteSubBatch {
+            tablet_id: tid,
+            epoch,
+            scope_id: scope,
+            sub_batch_id: SubBatchId(20),
+            payload_sha256: [20; 32],
+            series_defs: defs,
+            samples: ids
+                .iter()
+                .enumerate()
+                .map(|(n, &id)| (id, 2_000, SampleValue::Float(value(n))))
+                .collect(),
+        };
+        let before = STAGING_CLONES.get();
+        let outcome = pool.submit_node_write_batch_with_starts(
+            NodeWriteBatch {
+                sub_batches: vec![sub],
+            },
+            &[vec![1_500; ids.len()]],
+        );
+        assert_eq!(
+            outcome.results[0].as_ref().unwrap().receipt.tablet_seq,
+            TabletSeq(2)
+        );
+        assert_eq!(STAGING_CLONES.get(), before);
+        assert_eq!(pool.compact_staging_rows(), ids.len() as u64);
+        let point = TimeRange::inclusive(2_000, 2_000).unwrap();
+        let range = TimeRange::inclusive(0, 3_000).unwrap();
+        let watermark = ReadWatermark::new(epoch, TabletSeq(3));
+        let hidden = pool
+            .open_selected_read_view(tid, scope, watermark, &[point])
+            .unwrap();
+        pool.advance_committed_batch(&[(tid, epoch, TabletSeq(2))])
+            .unwrap();
+        hidden
+            .visit_series(
+                &[point],
+                |_, out| out.push(point),
+                |e| e,
+                |_, _| panic!("uncommitted row escaped the pinned watermark"),
+            )
+            .unwrap();
+        drop(pool);
+
+        let fs = fs.crash_image().recover();
+        let mut pool = PersistentTabletPool::open(fs.clone(), dir, clock.clone(), config).unwrap();
+        assert_eq!(pool.compact_staging_rows(), ids.len() as u64);
+        let check_point = |pool: &PersistentTabletPool<CrashFs, SimClock>| {
+            let result = pool
+                .query_scope_window_with_quota(tid, scope, watermark, point, ids.len())
+                .unwrap();
+            assert_eq!(result.series_samples.len(), ids.len());
+            for (n, id) in ids.iter().enumerate() {
+                let samples = &result.series_samples[id];
+                assert_eq!(samples.len(), 1);
+                let row = &samples[0];
+                assert_eq!(row.series_id, *id);
+                assert_eq!((row.timestamp_ms, row.start_timestamp_ms), (2_000, 1_500));
+                assert_eq!(row.origin, OriginSeq::new(epoch, TabletSeq(2), 0));
+                let SampleValue::Float(actual) = row.value else {
+                    panic!("expected float")
+                };
+                assert_eq!(actual.to_bits(), value(n).to_bits());
+            }
+        };
+        check_point(&pool);
+        let export = pool
+            .prepare_slice_export(&LogicalSliceSelector {
+                scope_group: ScopeGroupId::SHARED,
+                tablet_id: tid,
+                slot_range: SlotRange::new(0, 63).unwrap(),
+                scope_filter: Some(scope),
+                seq_range: SeqRange::new(TabletSeq(2), TabletSeq(2)).unwrap(),
+                time_range: point,
+            })
+            .unwrap();
+
+        // A subsequent small write uses full rows and assigns two distinct ordinals.
+        let outcome = pool.submit_node_write_batch(NodeWriteBatch {
+            sub_batches: vec![TabletWriteSubBatch {
+                tablet_id: tid,
+                epoch,
+                scope_id: scope,
+                sub_batch_id: SubBatchId(30),
+                payload_sha256: [30; 32],
+                series_defs: vec![],
+                samples: vec![
+                    (first, 3_000, SampleValue::Float(30.0)),
+                    (first, 3_000, SampleValue::Float(31.0)),
+                ],
+            }],
+        });
+        assert_eq!(
+            outcome.results[0].as_ref().unwrap().receipt.tablet_seq,
+            TabletSeq(3)
+        );
+        pool.advance_committed_batch(&[(tid, epoch, TabletSeq(3))])
+            .unwrap();
+        let rate = pool.pin_rate_read(tid, scope, watermark, range).unwrap();
+        let pinned = pool
+            .open_selected_read_view(tid, scope, watermark, &[range])
+            .unwrap();
+        let last = TimeRange::inclusive(3_000, 3_000).unwrap();
+        for (windows, latest, expected) in [
+            (vec![point], true, vec![(2_000, 0)]),
+            (vec![point, last], true, vec![(2_000, 0), (3_000, 1)]),
+            (vec![range], false, vec![(1_000, 0), (2_000, 0), (3_000, 1)]),
+        ] {
+            let mut observed = Vec::new();
+            pool.open_selected_read_view(tid, scope, watermark, &windows)
+                .unwrap()
+                .visit_series_selected(
+                    &windows,
+                    Some(&[first]),
+                    |_, out| {
+                        out.extend_from_slice(&windows);
+                        latest
+                    },
+                    |e| e,
+                    |def, rows| {
+                        assert_eq!(def.series_id, first);
+                        observed.extend(rows.iter().map(|s| (s.timestamp_ms, s.origin.ordinal)));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert_eq!(observed, expected);
+        }
+
+        let shared = parking_lot::Mutex::new(pool);
+        assert!(
+            OnlineMaintenance::default()
+                .step(&shared)
+                .unwrap()
+                .manifest_published
+        );
+        let pool = shared.into_inner();
+        assert_eq!(pool.compact_staging_rows(), 0);
+        check_point(&pool);
+        // All three snapshots still reference the original, now retired chunks.
+        let mut count = 0;
+        pinned
+            .visit_series(
+                &[point],
+                |_, out| out.push(point),
+                |e| e,
+                |_, rows| {
+                    count += rows.len();
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(count, ids.len());
+        let mut scan = rate
+            .prepare("commit_batch".to_owned(), false, &|| false)
+            .unwrap();
+        let mut points = Vec::new();
+        assert_eq!(
+            scan.next_series(&mut points, &|| false).unwrap(),
+            Some(first)
+        );
+        assert_eq!(points, [(1_000, 0.0), (2_000, -0.0), (3_000, 31.0)]);
+        assert_eq!(points[1].1.to_bits(), (-0.0_f64).to_bits());
+        let (_, chunks) = export.run(ids.len()).unwrap().unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].samples.len(), ids.len());
+        for (n, row) in chunks[0].samples.iter().enumerate() {
+            assert_eq!(row.series_id, ids[n]);
+            assert_eq!(row.start_timestamp_ms, 1_500);
+            let SampleValue::Float(actual) = row.value else {
+                panic!("expected float")
+            };
+            assert_eq!(actual.to_bits(), value(n).to_bits());
+        }
+        drop(pool);
+        let reopened =
+            PersistentTabletPool::open(fs.crash_image().recover(), dir, clock, config).unwrap();
+        assert_eq!(reopened.compact_staging_rows(), 0);
+        check_point(&reopened);
     }
 
     #[test]

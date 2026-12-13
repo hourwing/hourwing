@@ -925,7 +925,7 @@ impl Work {
                         active_rows = existing;
                     }
                 }
-                active_rows.push(row.clone());
+                active_rows.push(row.into_owned());
             }
             count += 1;
             last_seq = seq;

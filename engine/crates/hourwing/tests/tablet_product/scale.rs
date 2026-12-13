@@ -262,6 +262,10 @@ fn cold_time_index_reads_survive_restart_and_late_writes_without_label_cache() {
         );
         metric_count(node, "hourwing_storage_l0_parts");
         metric_count(node, "hourwing_storage_l1_parts");
+        assert_eq!(
+            metric_count(node, "hourwing_storage_compact_staging_rows"),
+            0
+        );
     }
     assert!(total_receipts > 0);
     assert!(nodes

@@ -434,7 +434,7 @@ impl<F: Fs> RateReadView<F> {
                 return Err(RateReadError::Timeout);
             }
             if *scope == filter.scope {
-                if let Some(row) = filter.row(sample, &mut match_cache)? {
+                if let Some(row) = filter.row(&sample, &mut match_cache)? {
                     charge(&mut left, size_of::<Row>() * 3)?;
                     staging.push(row);
                 }
