@@ -14,7 +14,7 @@ use std::sync::{Arc, LazyLock};
 
 mod pages;
 use pages::{BucketPages, Column, LabelSlabs, Slab};
-pub use pages::{IdentityPagePlan, PreparedIdentityPages};
+pub use pages::{IdentityPagePlan, PreparedDirectoryFold, PreparedIdentityPages};
 
 /// One canonical `(name, value)` UTF-8 label pair (`name` non-empty, `value` non-empty).
 #[derive(
@@ -2262,7 +2262,7 @@ pub struct ReplicaSeriesDirectory {
     label_index: Arc<LabelIndex>,
     /// A clone initially sees the same identities. Its first new ID forks the cache key,
     /// including when a staged batch is discarded and the ID is subsequently reused.
-    posting_version: std::sync::OnceLock<u64>,
+    posting_version: Arc<std::sync::OnceLock<u64>>,
 }
 
 impl PartialEq for ReplicaSeriesDirectory {
@@ -2305,7 +2305,7 @@ impl ReplicaSeriesDirectory {
             definition_seq_ceiling: 0,
             max_local_by_slot: Arc::new(BTreeMap::new()),
             label_index: Arc::new(LabelIndex::with_cache(cache)),
-            posting_version: std::sync::OnceLock::new(),
+            posting_version: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -2607,7 +2607,7 @@ impl ReplicaSeriesDirectory {
             let fingerprint = fingerprint_canonical_labels(def.scope_id, &def.canonical_labels);
             self.record_identity_with_fingerprint(fingerprint, &def);
         }
-        self.posting_version.take();
+        Arc::make_mut(&mut self.posting_version).take();
         self.label_index
             .insert(def.scope_id, def.series_id, &def.canonical_labels);
         self.insert_definition(def);

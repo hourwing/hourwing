@@ -2,7 +2,9 @@
 //! Optional secondary representation of already validated series indexes.
 //! Neither a failed build nor losing the race to publish changes durable state.
 use super::*;
-use hourwing_tablet_contract::series::{IdentityPagePlan, PreparedIdentityPages};
+use hourwing_tablet_contract::series::{
+    IdentityPagePlan, PreparedDirectoryFold, PreparedIdentityPages,
+};
 
 mod rebuild;
 pub(super) use rebuild::Rebuild;
@@ -42,8 +44,18 @@ pub(super) fn threshold(config: &TabletPoolConfig, tablets: usize) -> Option<Pag
     })
 }
 
-pub(super) type Plans = Vec<(TabletId, IdentityPagePlan)>;
-pub(super) type Ready = Vec<(TabletId, PreparedIdentityPages)>;
+pub(super) enum Plan {
+    Seal(IdentityPagePlan),
+    Fold(Arc<ReplicaSeriesDirectory>, PageBudget),
+}
+
+pub(super) enum Prepared {
+    Seal(PreparedIdentityPages),
+    Fold(PreparedDirectoryFold),
+}
+
+pub(super) type Plans = Vec<(TabletId, Plan)>;
+pub(super) type Ready = Vec<(TabletId, Prepared)>;
 
 #[derive(Default)]
 pub(super) struct SealStats {
@@ -57,7 +69,7 @@ impl DiskTabletState {
         &self,
         budget: PageBudget,
         early_cut: Option<(usize, usize)>,
-    ) -> impl Iterator<Item = IdentityPagePlan> {
+    ) -> impl Iterator<Item = Plan> {
         // Online cuts cannot install while another owner holds the outer Arc.
         // This is a hint only: install still checks uniqueness and generation.
         fn available<T>(owner: &Arc<T>) -> bool {
@@ -69,23 +81,26 @@ impl DiskTabletState {
         let early_cut = Some(
             early_cut.unwrap_or_else(|| (usize::MAX, budget.early_cut(self.fence.tablet_id).1)),
         );
-        let directory = if recovery || available(&self.directory) {
+        let prepare =
+            |plan: IdentityPagePlan| Plan::Seal(plan.with_filter_budget(budget.filter_bytes));
+        let directory = if !recovery && self.directory.needs_overlay_fold(budget.tail_bytes) {
+            // Readers can keep the old generation shared across every WAL
+            // publication. Compact a private copy outside the pool lock.
+            Some(Plan::Fold(self.directory.clone(), budget))
+        } else if recovery || available(&self.directory) {
             self.directory
                 .page_plan_with_budget(budget.minimum, early_cut)
+                .map(prepare)
         } else {
             None
         };
-        directory
-            .into_iter()
-            .chain(
-                self.allocator
-                    .as_ref()
-                    .filter(|allocator| recovery || available(allocator))
-                    .and_then(|allocator| {
-                        allocator.page_plan_with_budget(budget.minimum, early_cut)
-                    }),
-            )
-            .map(move |plan| plan.with_filter_budget(budget.filter_bytes))
+        directory.into_iter().chain(
+            self.allocator
+                .as_ref()
+                .filter(|allocator| recovery || available(allocator))
+                .and_then(|allocator| allocator.page_plan_with_budget(budget.minimum, early_cut))
+                .map(prepare),
+        )
     }
 
     pub(super) fn page_recovered<F: Fs>(
@@ -102,8 +117,10 @@ impl DiskTabletState {
             .collect();
         let (ready, errors) = prepare(fs, root, plans);
         *failures = failures.saturating_add(errors);
-        for (_, pages) in ready {
-            pages.install(&mut self.directory, self.allocator.as_mut());
+        for (_, item) in ready {
+            if let Prepared::Seal(pages) = item {
+                pages.install(&mut self.directory, self.allocator.as_mut());
+            }
         }
         // Restoring definitions, validating parts and seeding the allocator
         // can fault the whole directory back in. No online readers exist yet.
@@ -209,7 +226,12 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         {
             *cursor = Some(id);
             for plan in state.plans(budget, Some(budget.early_cut(id))) {
-                planned_bytes = planned_bytes.saturating_add(plan.image_bytes());
+                planned_bytes = planned_bytes.saturating_add(match &plan {
+                    Plan::Seal(plan) => plan.image_bytes(),
+                    // Include scratch room for the private tail and the
+                    // overlay. A worker handles at most four folds per pass.
+                    Plan::Fold(_, budget) => budget.tail_bytes.saturating_mul(4).max(4 << 20),
+                });
                 plans.push((id, plan));
             }
             // A tablet is always considered as a unit to avoid starving the allocator.
@@ -224,10 +246,40 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             return;
         }
         self.identity_page_failures = self.identity_page_failures.saturating_add(errors);
-        for (id, pages) in ready {
+        for (id, item) in ready {
             if let Some(state) = self.tablets.get_mut(id) {
-                if pages.install(&mut state.directory, state.allocator.as_mut()) {
-                    let (written, replaced, reused) = pages.seal_bytes();
+                let installed = match item {
+                    Prepared::Seal(pages) => pages
+                        .install(&mut state.directory, state.allocator.as_mut())
+                        .then(|| pages.seal_bytes()),
+                    Prepared::Fold(fold) => match self.pending_tablets.get_mut(id) {
+                        None => fold.install(&mut state.directory),
+                        Some((lsn, staged)) => {
+                            // The newest queued delta and the seed for later WAL
+                            // reservations must share one generation. Change only
+                            // their representation. The published state and all
+                            // earlier prefixes stay untouched until their barrier.
+                            let Some(tip) = self
+                                .pending_wal_queue
+                                .iter_mut()
+                                .rev()
+                                .find(|batch| batch.end_lsn == *lsn)
+                                .and_then(|batch| batch.deltas.get_mut(id))
+                            else {
+                                continue;
+                            };
+                            if !Arc::ptr_eq(&tip.directory, &staged.directory) {
+                                continue;
+                            }
+                            let installed = fold.install(&mut staged.directory);
+                            if installed.is_some() {
+                                tip.directory = staged.directory.clone();
+                            }
+                            installed
+                        }
+                    },
+                };
+                if let Some((written, replaced, reused)) = installed {
                     let stats = &mut self.identity_seals;
                     stats.written = stats.written.saturating_add(written);
                     stats.replaced = stats.replaced.saturating_add(replaced);
@@ -242,10 +294,21 @@ pub(super) fn prepare<F: Fs>(fs: &F, root: &Path, plans: Plans) -> (Ready, u64) 
     let mut ready = Vec::new();
     let mut errors = 0;
     for (id, plan) in plans {
-        match fs
-            .page_writer(root)
-            .and_then(|writer| writer.map(|file| plan.prepare(file)).transpose())
-        {
+        let result = match plan {
+            Plan::Seal(plan) => fs
+                .page_writer(root)
+                .and_then(|writer| writer.map(|file| plan.prepare(file)).transpose())
+                .map(|prepared| prepared.map(Prepared::Seal)),
+            Plan::Fold(source, budget) => PreparedDirectoryFold::prepare(
+                source,
+                budget.minimum,
+                budget.early_cut(id),
+                budget.filter_bytes,
+                || fs.page_writer(root),
+            )
+            .map(|fold| Some(Prepared::Fold(fold))),
+        };
+        match result {
             Ok(Some(pages)) => ready.push((id, pages)),
             Ok(None) => break,
             Err(_) => errors += 1,
@@ -317,6 +380,110 @@ mod tests {
     }
 
     #[test]
+    fn online_fold_keeps_a_pinned_reader_and_never_overwrites_pending_wal() {
+        use hourwing_tablet_contract::SimClock;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = TabletPoolConfig::default();
+        config.label_cache_bytes = Some(1 << 18);
+        let mut pool = PersistentTabletPool::open(
+            RealFs::default(),
+            dir.path(),
+            Arc::new(SimClock::default()),
+            config,
+        )
+        .unwrap();
+        let tablet = TabletId(9);
+        let slots = SlotRange::new(1, 1).unwrap();
+        let epoch = Epoch(1);
+        let mut state = pool
+            .new_registered_state(TabletRegistration::standard(
+                ScopeGroupId::SHARED,
+                tablet,
+                slots,
+                epoch,
+                TabletRole::Primary,
+                CoverageManifest::new_full(ScopeGroupId::SHARED, tablet, slots, epoch),
+            ))
+            .unwrap();
+        let reader = state.directory.clone();
+        for local in 1..=1024 {
+            let def = SeriesDef::new(
+                ScopeId(1),
+                SeriesId::encode(SlotId(1), local).unwrap(),
+                vec![CanonicalLabel::new("host", format!("node-{local}")).unwrap()],
+                OriginSeq::new(epoch, TabletSeq(local), 0),
+            )
+            .unwrap();
+            Arc::make_mut(&mut state.directory)
+                .apply_series_def(def)
+                .unwrap();
+        }
+        let recent = state.directory.clone();
+        pool.tablets.insert(tablet, state);
+        let plans = pool.plan_identity_pages(&mut None);
+        assert_eq!(plans.len(), 1);
+        let (ready, errors) = prepare(pool.fs.as_ref(), dir.path(), plans);
+        assert_eq!(errors, 0);
+        assert_eq!(ready.len(), 1);
+        let mut expected = recent.clone();
+        let stage = |pool: &mut PersistentTabletPool<RealFs, SimClock>,
+                     lsn: u64,
+                     expected: &mut Arc<ReplicaSeriesDirectory>| {
+            let (mut next, base) = pool.pending_or_live_tablet(tablet).unwrap().stage_for_wal();
+            let def = SeriesDef::new(
+                ScopeId(1),
+                SeriesId::encode(SlotId(1), 1024 + lsn).unwrap(),
+                vec![CanonicalLabel::new("host", format!("late-{lsn}")).unwrap()],
+                OriginSeq::new(epoch, TabletSeq(1024 + lsn), 0),
+            )
+            .unwrap();
+            Arc::make_mut(&mut next.directory)
+                .apply_series_def(def.clone())
+                .unwrap();
+            Arc::make_mut(expected).apply_series_def(def).unwrap();
+            pool.record_pending_batch(
+                lsn,
+                BTreeMap::from([(tablet, (next, base))]),
+                BTreeMap::new(),
+                true,
+            );
+        };
+        stage(&mut pool, 1, &mut expected);
+        stage(&mut pool, 2, &mut expected);
+        pool.install_identity_pages(&ready, errors);
+        assert!(Arc::ptr_eq(&recent, &pool.tablets[&tablet].directory));
+        assert!(pool.identity_seal_bytes().0 > 0);
+        let queued = &pool.pending_or_live_tablet(tablet).unwrap().directory;
+        assert_eq!(queued.paged_identities(), 1024);
+        assert_eq!(queued.identity_buffers().1, 2);
+        assert_eq!(queued, &expected);
+        // Another reservation must start from the same folded suffix, while
+        // the live directory advances by exactly one prefix at each barrier.
+        stage(&mut pool, 3, &mut expected);
+        for lsn in 1..=3 {
+            pool.publish_wal_up_to(&WalFlushMeta {
+                flushed_lsn: lsn,
+                active_segment_seq: 1,
+                closed_segments: Vec::new(),
+                total_syncs: lsn,
+            });
+            let live = &pool.tablets[&tablet].directory;
+            assert_eq!(live.len() as u64, 1024 + lsn);
+            assert_eq!(live.paged_identities(), if lsn == 1 { 0 } else { 1024 });
+            for suffix in 1..=3 {
+                let id = SeriesId::encode(SlotId(1), 1024 + suffix).unwrap();
+                assert_eq!(live.contains_series(id), suffix <= lsn);
+            }
+        }
+        assert!(reader.is_empty());
+        assert_eq!(recent.paged_identities(), 0);
+        assert_eq!(recent.identity_buffers().1, 1024);
+        assert_eq!(pool.tablets[&tablet].directory, expected);
+        assert!(pool.plan_identity_pages(&mut None).is_empty());
+    }
+
+    #[test]
     fn online_cut_is_staggered_without_changing_batch_or_filter_budgets() {
         let mut config = TabletPoolConfig::default();
         assert!(threshold(&config, 32).is_none());
@@ -367,8 +534,8 @@ mod tests {
         .unwrap();
         state.apply_series_def(def.clone()).unwrap();
         let plans = vec![
-            (tablet, state.page_plan(1).unwrap()),
-            (tablet, state.page_plan(1).unwrap()),
+            (tablet, Plan::Seal(state.page_plan(1).unwrap())),
+            (tablet, Plan::Seal(state.page_plan(1).unwrap())),
         ];
         let missing = std::path::Path::new(file!()).join("missing");
         let (ready, errors) = prepare(&RealFs::default(), &missing, plans);

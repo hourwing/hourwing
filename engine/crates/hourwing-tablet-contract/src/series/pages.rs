@@ -2,6 +2,8 @@
 //! Immutable identity pages. Readers pin their generation through the ordinary
 //! directory/allocator Arcs. A new write always goes to a mutable suffix or
 //! overlay. Repacking does not change series IDs, origins or slot high waters.
+mod overlay;
+pub use overlay::PreparedDirectoryFold;
 mod runs;
 use super::*;
 use hourwing_faultfs::{PageFile, PageWriter};
@@ -1379,6 +1381,108 @@ mod paging_tests {
             canonical_labels: vec![CanonicalLabel::new("host", host).unwrap()],
             first_origin: OriginSeq::new(Epoch(2), TabletSeq(local), 0),
         }
+    }
+
+    #[test]
+    fn rotating_readers_cannot_pin_the_next_overlay_forever() {
+        let root = std::env::temp_dir();
+        let fs = RealFs::default();
+        let mut dir = Arc::new(ReplicaSeriesDirectory::new(
+            TabletId(1),
+            SlotRange::new(1, 1).unwrap(),
+        ));
+        let mut next_id = 1;
+        for round in 0..8 {
+            let reader = dir.clone();
+            let before = next_id;
+            for local in before..before + 512 {
+                Arc::make_mut(&mut dir)
+                    .apply_series_def(label_row(local, false))
+                    .unwrap();
+            }
+            next_id += 512;
+            Arc::make_mut(&mut dir).flush_fast_index_if_unique();
+            assert!(dir.needs_overlay_fold(512 << 10));
+            let fold =
+                PreparedDirectoryFold::prepare(dir.clone(), 512, (1024, 512 << 10), 4096, || {
+                    fs.page_writer(&root)
+                })
+                .unwrap();
+            let in_progress = dir.clone();
+            let version = *dir.posting_version.get_or_init(|| next_id);
+            if round % 2 == 1 {
+                Arc::make_mut(&mut dir)
+                    .apply_series_def(label_row(next_id, false))
+                    .unwrap();
+                next_id += 1;
+            }
+            let held_at_install = dir.clone();
+            assert!(fold.install(&mut dir).is_some());
+            if round % 2 == 0 {
+                assert_eq!(dir.posting_version.get(), Some(&version));
+            } else {
+                assert!(dir.posting_version.get().is_none());
+                assert_eq!(in_progress.posting_version.get(), Some(&version));
+            }
+            assert!(dir.identity_buffers().1 <= 1);
+            // The geometric seal may wait for one more batch, never a
+            // third one at this minimum. Include any concurrently added ID.
+            assert!(dir.paged_identities() > 0);
+            assert!(dir.len() - dir.paged_identities() < 1024);
+            assert_eq!(reader.len() as u64, before - 1);
+            assert!(!reader.contains_series(label_row(before, false).series_id));
+            assert_eq!(in_progress.len() as u64, before + 511);
+            assert_eq!(held_at_install.len(), dir.len());
+            assert_eq!(dir.len() as u64, next_id - 1);
+            assert!(!dir.needs_overlay_fold(512 << 10));
+        }
+        for local in 1..next_id {
+            let row = label_row(local, false);
+            assert_eq!(dir.get(row.series_id), Some(row));
+        }
+        let mut alias = label_row(1, false);
+        alias.series_id = SeriesId::encode(SlotId(1), next_id).unwrap();
+        Arc::make_mut(&mut dir).apply_series_def(alias).unwrap();
+        assert!(dir.has_label_aliases());
+    }
+
+    #[test]
+    fn overlay_fold_handles_wide_rows_and_refuses_conflicting_updates() {
+        let mut dir = Arc::new(ReplicaSeriesDirectory::new(
+            TabletId(1),
+            SlotRange::new(1, 1).unwrap(),
+        ));
+        let reader = dir.clone();
+        for local in 1..=2 {
+            Arc::make_mut(&mut dir)
+                .apply_series_def(label_row(local, true))
+                .unwrap();
+        }
+        assert!(dir.needs_overlay_fold(128 << 10));
+        let fold = PreparedDirectoryFold::prepare(dir.clone(), 1024, (2048, 128 << 10), 0, || {
+            panic!("tiny fold should not cut a new image")
+        })
+        .unwrap();
+        let mut earlier = label_row(2, true);
+        earlier.first_origin = OriginSeq::new(Epoch(1), TabletSeq(1), 0);
+        Arc::make_mut(&mut dir)
+            .apply_series_def(earlier.clone())
+            .unwrap();
+        assert!(fold.install(&mut dir).is_none());
+        assert_eq!(dir.get(earlier.series_id), Some(earlier.clone()));
+        let fresh =
+            PreparedDirectoryFold::prepare(dir.clone(), 1024, (2048, 128 << 10), 0, || Ok(None))
+                .unwrap();
+        assert_eq!(fresh.install(&mut dir), Some((0, 0, 0)));
+        assert_eq!(dir.get(earlier.series_id), Some(earlier));
+        assert_eq!(dir.identity_buffers().1, 0);
+        assert!(reader.is_empty());
+        let mut replacement = Arc::new(ReplicaSeriesDirectory::new(
+            TabletId(1),
+            SlotRange::new(1, 1).unwrap(),
+        ));
+        assert!(fresh.install(&mut replacement).is_none());
+        assert!(replacement.is_empty());
     }
 
     fn seal_indexes(
