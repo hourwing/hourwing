@@ -35,6 +35,7 @@
 //! (`cert --nodes 1` issues its identities). `hourwing start --single-node` sets it up in one
 //! directory and runs it in this process.
 
+mod allocator;
 mod host;
 mod single;
 mod status_cli;
@@ -65,9 +66,6 @@ fn usage() -> ! {
     );
     std::process::exit(2);
 }
-
-#[global_allocator]
-static ALLOCATOR: hourwing_cluster::ProcessAllocator = hourwing_cluster::ProcessAllocator;
 
 fn main() -> ExitCode {
     let mut tablet_cluster_dir: Option<PathBuf> = None;

@@ -582,7 +582,9 @@ The official container entrypoint ([`deploy/docker-compose/entrypoint.sh`](../de
 
 ## 7. Build-Time Allocator Configuration
 
-On Linux and macOS the `hourwing` binary uses `jemalloc` by default. Allocation patterns affect peak RSS and how quickly freed buffers return to the OS. Compare allocator builds with the same load and process targets. To use the system allocator, run the following commands from the repository root.
+Linux and macOS builds use jemalloc by default. Each process starts with `narenas_ratio:0.25,dirty_decay_ms:800,muzzy_decay_ms:0`. Fewer arenas share freed buffers across workers. Shorter decay lets the OS reclaim unused pages sooner after large writes. These settings control reuse and reclamation. The RSS of a busy service also includes live objects, stacks and mapped files and can exceed the [process target](#process-memory-targets).
+
+The trade-off is more allocator contention or page faults under heavy concurrency. For a comparison under the same load and memory targets, set `_RJEM_MALLOC_CONF` before launching the process. For example, `_RJEM_MALLOC_CONF=narenas_ratio:4,dirty_decay_ms:10000,muzzy_decay_ms:0` restores the upstream ratios and decay times. Each process reads its environment at startup. To build with the system allocator instead, run the following commands from the repository root.
 
 ```bash
 cd engine

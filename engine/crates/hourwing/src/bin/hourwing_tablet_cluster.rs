@@ -3,6 +3,9 @@
 //! (`--data-dir DIR [--listen ADDR] [--allow-anonymous] [--threads N] [--nodes 3] [--tablets 8]`).
 //! Logs follow `HOURWING_LOG_FORMAT` and `HOURWING_LOG`, as for `hourwing`.
 
+#[path = "../allocator.rs"]
+mod allocator;
+
 use hourwing_cluster::http_server::serve_cluster_http;
 use hourwing_cluster::runtime::{ClusterRuntime, ClusterRuntimeConfig};
 use std::path::PathBuf;
@@ -14,9 +17,6 @@ fn usage() -> ! {
     );
     std::process::exit(2);
 }
-
-#[global_allocator]
-static ALLOCATOR: hourwing_cluster::ProcessAllocator = hourwing_cluster::ProcessAllocator;
 
 fn main() -> ExitCode {
     let mut data_dir: Option<PathBuf> = None;
