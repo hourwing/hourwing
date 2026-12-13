@@ -114,6 +114,8 @@ impl PartPages {
     }
 
     fn heap_bytes(&self) -> usize {
+        // Self includes the Weak handles. Account separately for allocations
+        // that cannot be freed until those handles are dropped.
         size_of::<Self>()
             + self.pages.capacity() * size_of::<PageIndexEntry>()
             + self.stamp.index.retained_bytes()
@@ -487,6 +489,41 @@ mod tests {
         meta.series_bitmap.insert(SeriesId(3));
         assert!(get(&meta).is_err());
         assert_eq!((cache.stats().hits, cache.stats().misses), (1, 3));
+    }
+
+    #[test]
+    fn cache_charges_weak_allocations_on_admission_and_after_owner_drop() {
+        let fs = CrashFs::new();
+        fs.mkdir(Path::new("/p")).unwrap();
+        let shared = part(&fs, 1, 1, 1);
+        let detached = L1PartReader::open(open(&fs, &shared))
+            .unwrap()
+            .meta()
+            .clone();
+        let check = |meta: SingleScopePartMeta| {
+            let get = |cache: &PartPagesCache| cache.l1(&meta, open(&fs, &meta)).unwrap().0;
+            let probe = get(&PartPagesCache::new(0));
+            let inline =
+                size_of::<PartPages>() + probe.pages.capacity() * size_of::<PageIndexEntry>();
+            let charge = probe.heap_bytes();
+            assert!(charge > inline);
+            drop(probe);
+
+            let small = PartPagesCache::new(charge - 1);
+            drop(get(&small));
+            assert_eq!(small.stats().entries, 0);
+            let exact = PartPagesCache::new(charge);
+            drop(get(&exact));
+            drop(get(&exact));
+            assert_eq!(exact.stats().hits, 1);
+            drop(meta);
+            assert_eq!(exact.stats().bytes, charge);
+            exact.retain_parts(|_| false);
+            assert_eq!(exact.stats().bytes, 0);
+            charge
+        };
+        // One SID has no packed payload but still owns a bounds allocation.
+        assert!(check(detached) > check(shared));
     }
 
     #[test]

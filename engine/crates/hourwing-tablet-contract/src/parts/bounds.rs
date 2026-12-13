@@ -6,7 +6,7 @@ use hourwing_faultfs::{PageFile, PageWriter};
 use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 
 // At most 192 KiB of packed payload per block even for full-width IDs and times.
 const ROWS: usize = 8192;
@@ -20,7 +20,7 @@ pub struct SeriesTimeIndex {
     data: Option<Arc<IndexData>>,
 }
 
-struct IndexData {
+pub(super) struct IndexData {
     blocks: Box<[Block]>,
     packed_bytes: usize,
     heap_bytes: AtomicUsize,
@@ -181,6 +181,11 @@ impl SeriesTimeIndex {
 
     pub(super) fn shares_storage(&self, other: &Self) -> bool {
         std::ptr::eq(self.blocks(), other.blocks())
+    }
+
+    // Identify the stable owner, not the block payloads replaced during paging.
+    pub(super) fn weak_data(&self) -> Weak<IndexData> {
+        self.data.as_ref().map_or_else(Weak::new, Arc::downgrade)
     }
 
     // For sorted rows the minimum ID in each header is the first ID.
@@ -394,6 +399,36 @@ mod tests {
     // Count even transient reads that immediately unpin the image.
     thread_local! {
         pub(super) static PAGE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn independent_stamp_survives_paging_without_pinning_the_scratch_file() {
+        let mut ids = SeriesIdBitmap::new();
+        let rows = [SeriesId(1), SeriesId(2)].map(|series_id| {
+            ids.insert(series_id);
+            SeriesTimeBounds {
+                series_id,
+                time_range: TimeRange::inclusive(1, 2).unwrap(),
+            }
+        });
+        let index = SeriesTimeIndex::from(rows.to_vec());
+        let stamp = ids.index_stamp(&index);
+        let charge = stamp.retained_bytes();
+        let mut batch = SeriesTimeBatch::default();
+        batch.push(&index, 0);
+        let writer = RealFs::default()
+            .page_writer(&std::env::temp_dir())
+            .unwrap()
+            .unwrap();
+        batch.seal(writer).unwrap();
+        let file = match &*index.blocks()[0].storage.read().unwrap() {
+            Storage::Paged(file, _) => Arc::downgrade(file),
+            Storage::Heap(_) => panic!("expected paged bounds"),
+        };
+        assert_eq!(stamp, ids.index_stamp(&index));
+        drop(index);
+        assert!(file.upgrade().is_none());
+        assert_eq!(stamp.retained_bytes(), charge);
     }
 
     #[test]

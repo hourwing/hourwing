@@ -7,6 +7,7 @@ use crate::format::{L0_PART_MAGIC, PART_MAGIC};
 use crate::ids::{OriginSeq, ReadWatermark, ScopeId, SeriesId, TabletId};
 use roaring::{RoaringBitmap, RoaringTreemap};
 use std::borrow::Cow;
+use std::mem::size_of;
 use std::sync::{Arc, Weak};
 
 mod bounds;
@@ -40,9 +41,9 @@ enum IdSet {
 #[derive(Debug)]
 pub struct SeriesIndexStamp {
     ids: Weak<IdSet>,
-    // A standalone reader can supply two independent objects. Only this case
-    // needs a separate identity for the bounds, charged to the page cache.
-    independent: Option<SeriesTimeIndex>,
+    // None means the bitmap already identifies the bounds. Some(Weak::new())
+    // denotes separate empty bounds and must not hit a shared nonempty index.
+    independent: Option<Weak<bounds::IndexData>>,
 }
 
 impl PartialEq for SeriesIndexStamp {
@@ -50,7 +51,7 @@ impl PartialEq for SeriesIndexStamp {
         self.ids.ptr_eq(&other.ids)
             && match (&self.independent, &other.independent) {
                 (None, None) => true,
-                (Some(a), Some(b)) => a.shares_storage(b),
+                (Some(a), Some(b)) => a.ptr_eq(b),
                 _ => false,
             }
     }
@@ -59,11 +60,19 @@ impl PartialEq for SeriesIndexStamp {
 impl Eq for SeriesIndexStamp {}
 
 impl SeriesIndexStamp {
-    /// Charge the standalone payload even if a later seal moves it off heap.
+    /// Estimate the Arc allocations held by Weak, including both counters.
+    /// The handles are inline in the stamp. Nested payloads drop with the last
+    /// strong owner, so the charge stays the same from admission to eviction.
     pub fn retained_bytes(&self) -> usize {
-        self.independent
+        let mut bytes = size_of::<([usize; 2], IdSet)>();
+        if self
+            .independent
             .as_ref()
-            .map_or(0, SeriesTimeIndex::packed_bytes)
+            .is_some_and(|w| !w.ptr_eq(&Weak::new()))
+        {
+            bytes += size_of::<([usize; 2], bounds::IndexData)>();
+        }
+        bytes
     }
 }
 
@@ -224,7 +233,7 @@ impl SeriesIdBitmap {
     pub fn index_stamp(&self, index: &SeriesTimeIndex) -> SeriesIndexStamp {
         SeriesIndexStamp {
             ids: Arc::downgrade(&self.0),
-            independent: (!self.shares_index(index)).then(|| index.clone()),
+            independent: (!self.shares_index(index)).then(|| index.weak_data()),
         }
     }
 
@@ -751,6 +760,13 @@ mod tests {
             .series_bitmap
             .index_stamp(&section.series_time_bounds);
         assert!(stamp.independent.is_none());
+        let charge = stamp.retained_bytes();
+        assert!(charge >= size_of::<IdSet>() + 2 * size_of::<usize>());
+        let empty = section
+            .series_bitmap
+            .index_stamp(&SeriesTimeIndex::default());
+        assert_ne!(stamp, empty);
+        assert_eq!(charge, empty.retained_bytes());
         let mut writer = section.clone();
         assert_eq!(
             stamp,
@@ -763,6 +779,24 @@ mod tests {
         );
         drop(section);
         assert!(stamp.ids.upgrade().is_none());
+        assert_eq!(stamp.retained_bytes(), charge);
+    }
+
+    #[test]
+    fn independent_stamp_tracks_allocation_even_for_zero_payload_bounds() {
+        let section = make_section(1, 0, 1);
+        let bitmap = section.series_bitmap;
+        let bounds = section.series_time_bounds;
+        assert_eq!(bounds.packed_bytes(), 0);
+        let stamp = bitmap.index_stamp(&bounds);
+        let charge = stamp.retained_bytes();
+        assert_eq!(stamp, bitmap.index_stamp(&bounds.clone()));
+        let rows: Vec<_> = bounds.iter().collect();
+        drop(bounds);
+        assert!(stamp.independent.as_ref().unwrap().upgrade().is_none());
+        assert_eq!(stamp.retained_bytes(), charge);
+        // Rebuilding identical rows cannot revive the expired cache identity.
+        assert_ne!(stamp, bitmap.index_stamp(&rows.into()));
     }
 
     fn make_section(scope: u32, offset: u64, sid_local: u64) -> L0ScopeSection {

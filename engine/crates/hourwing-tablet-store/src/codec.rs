@@ -1085,9 +1085,17 @@ pub(crate) fn decode_page_index(
 
         // A series can span adjacent pages. Its first and last timestamps
         // must be in the pages where its run begins and ends, respectively.
-        let continues = pages
-            .get(i + 1)
-            .is_some_and(|p| p.first_sid == page.last_sid);
+        let next = pages.get(i + 1).filter(|p| p.first_sid == page.last_sid);
+        // Only two single-series pages expose the boundary timestamps
+        // directly. Equal timestamps may carry distinct origin versions.
+        if page.first_sid == page.last_sid
+            && next.is_some_and(|p| p.first_sid == p.last_sid && page.max_ts > p.min_ts)
+        {
+            return Err(ContractError::CorruptFormat(
+                "single-series pages out of time order",
+            ));
+        }
+        let continues = next.is_some();
         let mut earliest = i64::MAX;
         let mut latest = i64::MIN;
         let mut required_rows = 0;
@@ -1550,6 +1558,73 @@ mod tests {
         ));
     }
 
+    fn read_test_index(
+        section: &EncodedSampleSection,
+        entries: &[PageIndexEntry],
+        bounds: &[SeriesTimeBounds],
+    ) -> Result<Vec<PageIndexEntry>> {
+        let mut raw = Vec::new();
+        put_uvarint(&mut raw, entries.len() as u64);
+        for page in entries {
+            page.encode(&mut raw);
+        }
+        decode_page_index(
+            &mut Reader::new(&raw),
+            section.page_bytes.len() as u64,
+            bounds,
+            section.time_range,
+            section.sample_count,
+            section.min_origin,
+            section.max_origin,
+        )
+    }
+
+    #[test]
+    fn single_series_pages_allow_equal_versions_but_reject_a_reversed_middle_page() {
+        let split = MAX_SAMPLES_PER_PAGE as i64;
+        let rows = (0..=3 * split)
+            .map(|i| {
+                // The first two pages meet at the same timestamp across epochs.
+                // The fourth starts a different series with an earlier timestamp.
+                let (sid, ts, epoch, seq) = if i < split {
+                    (1, i, 1, 9)
+                } else if i < 3 * split {
+                    (1, i - 1, 2, 1)
+                } else {
+                    (2, 0, 2, 1)
+                };
+                TimedSample {
+                    series_id: SeriesId(sid),
+                    timestamp_ms: ts,
+                    start_timestamp_ms: 0,
+                    value: SampleValue::Float(i as f64),
+                    origin: OriginSeq::new(Epoch(epoch), TabletSeq(seq), 0),
+                }
+            })
+            .collect();
+        let section = build_encoded_sample_section(rows, 1).unwrap();
+        let pages = &section.page_entries;
+        assert_eq!(pages.len(), 4);
+        assert_eq!(pages[0].max_ts, pages[1].min_ts);
+        assert!(pages[1].max_ts < pages[2].min_ts);
+        assert!(pages[2].max_ts > pages[3].min_ts);
+        let read = |entries: &[PageIndexEntry]| {
+            read_test_index(&section, entries, &section.series_time_bounds)
+        };
+        assert_eq!(&read(pages).unwrap(), pages);
+        // The section and series extrema still agree, but the middle page
+        // could now be pruned for timestamps actually present in its body.
+        let mut bad = pages.clone();
+        bad[1].min_ts = 1;
+        bad[1].max_ts = 2;
+        assert!(matches!(
+            read(&bad),
+            Err(ContractError::CorruptFormat(
+                "single-series pages out of time order"
+            ))
+        ));
+    }
+
     #[test]
     fn page_index_checks_split_runs_and_lexicographic_origins() {
         let row = |id, ts, epoch, seq| TimedSample {
@@ -1566,21 +1641,10 @@ mod tests {
         let pages = &section.page_entries;
         let bounds = &section.series_time_bounds;
         assert_eq!(pages.len(), 2);
+        // The second page also contains SID 3, so its minimum can go backwards.
+        assert!(pages[0].max_ts > pages[1].min_ts);
         let read = |entries: &[PageIndexEntry], index: &[SeriesTimeBounds]| {
-            let mut raw = Vec::new();
-            put_uvarint(&mut raw, entries.len() as u64);
-            for page in entries {
-                page.encode(&mut raw);
-            }
-            decode_page_index(
-                &mut Reader::new(&raw),
-                section.page_bytes.len() as u64,
-                index,
-                section.time_range,
-                section.sample_count,
-                section.min_origin,
-                section.max_origin,
-            )
+            read_test_index(&section, entries, index)
         };
         assert_eq!(&read(pages, bounds).unwrap(), pages);
 
