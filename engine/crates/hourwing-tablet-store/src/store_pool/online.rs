@@ -834,7 +834,20 @@ impl OnlineMaintenance {
         version.blocked_at =
             (l0.len() < work.l0.len() || l1.len() < work.l1.len()).then_some(work.watermark);
         let max_batch = config.planner_config.max_l0_batch;
-        let small = work.can_batch_small_l0(&l0, max_batch);
+        // A scrape feeds many empty tablets together. Spread the first
+        // small split over the existing batch window. Later batches use
+        // the full width. Idle, blocked and large inputs never wait longer.
+        let fill_limit = if split_windows && work.l1.is_empty() && max_batch > 1 {
+            // Both adjacent and round-robin tablets need separate turns.
+            // Using the low digit alone aligns every fourth tablet.
+            let width = max_batch as u64;
+            let index = work.id.0.saturating_sub(1);
+            let offset = (index % width + index / width % width) % width;
+            max_batch - offset as usize
+        } else {
+            max_batch
+        };
+        let small = work.can_batch_small_l0(&l0, fill_limit);
         let batching = !l0.is_empty() && small;
         let limit = regular_merge_turn(config, split_windows && l1.len() >= 2);
         let costly = matches!(limit, MergeTurn::Writing(rows)
@@ -2583,6 +2596,120 @@ mod tests {
             )
             .unwrap();
         assert!(rows.into_iter().eq(expected), "wrong at cut {cut}");
+    }
+
+    #[test]
+    fn adjacent_tablets_spread_their_first_small_checkpoint_splits() {
+        check_split_phases(1);
+    }
+
+    #[test]
+    fn round_robin_placement_keeps_small_checkpoint_splits_spread() {
+        for nodes in 3..=6 {
+            check_split_phases(nodes);
+        }
+    }
+
+    fn check_split_phases(stride: u64) {
+        const TABLETS: usize = 2 * TABLETS_PER_STEP;
+        let fs = CrashFs::with_limits(hourwing_faultfs::CrashLimits {
+            max_file_bytes: 4 << 20,
+            max_total_bytes: 32 << 20,
+            max_nodes: 4096,
+        });
+        let mut pool = paced_store(fs.clone());
+        pool.enable_catalog_v2();
+        let scope = ScopeId(3);
+        let group = ScopeGroupId::SHARED;
+        let tablets = || (0..TABLETS as u64).map(|index| TabletId(1 + index * stride));
+        let series = |tablet: TabletId| SeriesId::encode(SlotId(tablet.0 as u16), 1).unwrap();
+        for tablet in tablets() {
+            let slots = SlotRange::new(tablet.0 as u16, tablet.0 as u16).unwrap();
+            pool.register_tablet(TabletRegistration::standard(
+                group,
+                tablet,
+                slots,
+                EPOCH,
+                TabletRole::Secondary,
+                CoverageManifest::new_full(group, tablet, slots, EPOCH),
+            ))
+            .unwrap();
+        }
+        let pool = Mutex::new(pool);
+        let mut worker = OnlineMaintenance::default();
+        let point = |tablet: TabletId, seq: u64, old: bool| {
+            let time = seq as i64 + if old { 0 } else { 9 * 86_400_000 };
+            TimedSample {
+                series_id: series(tablet),
+                origin: OriginSeq::new(EPOCH, TabletSeq(seq), u32::from(!old)),
+                ..paced_row(seq, time)
+            }
+        };
+        let mut splits = Vec::new();
+        for seq in 1..=24 {
+            let frames = tablets()
+                .map(|tablet| {
+                    let origin = OriginSeq::new(EPOCH, TabletSeq(seq), 0);
+                    let def = SeriesDef::new(
+                        scope,
+                        series(tablet),
+                        vec![
+                            CanonicalLabel::new("__name__", format!("paced_{}", tablet.0)).unwrap(),
+                        ],
+                        origin,
+                    )
+                    .unwrap();
+                    TabletReplicateFrame {
+                        tablet_id: tablet,
+                        epoch: EPOCH,
+                        tablet_seq: TabletSeq(seq),
+                        scope_id: scope,
+                        sub_batch_id: SubBatchId((seq * 32 + tablet.0).into()),
+                        payload_sha256: [seq as u8; 32],
+                        piggybacked_committed_seq: TabletSeq(seq),
+                        inline_series_defs: (seq == 1).then_some(def).into_iter().collect(),
+                        samples: vec![point(tablet, seq, true), point(tablet, seq, false)],
+                    }
+                })
+                .collect();
+            let outcome = pool
+                .lock()
+                .apply_node_replicate_batch(NodeReplicateBatch { frames });
+            assert_eq!(outcome.results.len(), TABLETS);
+            for result in outcome.results {
+                result.unwrap();
+            }
+            let mut total = 0;
+            for _ in 0..TABLETS / TABLETS_PER_STEP {
+                let step = worker.step(&pool).unwrap();
+                assert_eq!(step.checkpoint_rows, 2 * TABLETS_PER_STEP);
+                total += step.l0_splits;
+            }
+            splits.push(total);
+        }
+        // The default four-file batch should keep its phase beyond the
+        // first split, even as the two time windows are merged independently.
+        assert_eq!(splits[0], 0);
+        assert_eq!(splits[1..], [TABLETS / 4; 23], "stride {stride}");
+        drop(pool);
+        let restored = paced_store(fs.crash_image().recover());
+        for tablet in tablets() {
+            for cut in [7, 24] {
+                let view = restored
+                    .open_read_view(tablet, scope, ReadWatermark::new(EPOCH, TabletSeq(cut)))
+                    .unwrap();
+                let actual = view
+                    .query_series_samples(series(tablet), CoverageManifest::ALL_TIME)
+                    .unwrap();
+                let expected = [true, false]
+                    .into_iter()
+                    .flat_map(|old| (1..=cut).map(move |seq| point(tablet, seq, old)));
+                assert!(
+                    actual.into_iter().eq(expected),
+                    "tablet {tablet:?} cut {cut}"
+                );
+            }
+        }
     }
 
     #[test]

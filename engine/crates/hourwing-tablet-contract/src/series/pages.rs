@@ -2120,7 +2120,12 @@ mod paging_tests {
                     row.canonical_labels = label_row(500_000, false).canonical_labels;
                 }
                 let packed = encode_canonical_label_bytes(&row.canonical_labels);
-                Arc::make_mut(&mut alloc).upsert_identity_and_def(77, &packed, &row, true);
+                Arc::make_mut(&mut alloc).upsert_identity_and_def(
+                    77,
+                    packed.as_slice(),
+                    &row,
+                    true,
+                );
                 rows.push(row);
             }
             let plan = alloc.page_plan(1).unwrap();

@@ -195,6 +195,25 @@ fn with_packed_canonical_labels<R>(labels: &[CanonicalLabel], f: impl FnOnce(&[u
     }
 }
 
+fn packed_matches_labels(packed: &[u8], labels: &[CanonicalLabel]) -> bool {
+    let mut pos = 0usize;
+    for lbl in labels {
+        let nb = lbl.name.as_bytes();
+        let n_end = pos + nb.len();
+        if packed.get(pos..n_end) != Some(nb) || packed.get(n_end) != Some(&0xff) {
+            return false;
+        }
+        pos = n_end + 1;
+        let vb = lbl.value.as_bytes();
+        let v_end = pos + vb.len();
+        if packed.get(pos..v_end) != Some(vb) || packed.get(v_end) != Some(&0xff) {
+            return false;
+        }
+        pos = v_end + 1;
+    }
+    pos == packed.len()
+}
+
 fn fingerprint_canonical_labels(scope: ScopeId, labels: &[CanonicalLabel]) -> u64 {
     with_packed_canonical_labels(labels, |packed| fingerprint_packed_labels(scope, packed))
 }
@@ -1404,22 +1423,7 @@ impl PackedArena {
             });
         }
         let packed = self.parts(slab_idx, offset, len)[1];
-        let mut pos = 0usize;
-        for lbl in labels {
-            let nb = lbl.name.as_bytes();
-            let n_end = pos + nb.len();
-            if packed.get(pos..n_end) != Some(nb) || packed.get(n_end) != Some(&0xff) {
-                return false;
-            }
-            pos = n_end + 1;
-            let vb = lbl.value.as_bytes();
-            let v_end = pos + vb.len();
-            if packed.get(pos..v_end) != Some(vb) || packed.get(v_end) != Some(&0xff) {
-                return false;
-            }
-            pos = v_end + 1;
-        }
-        pos == packed.len()
+        packed_matches_labels(packed, labels)
     }
 
     fn decode_labels(&self, slab_idx: u32, offset: u32, len: u32) -> Vec<CanonicalLabel> {
@@ -1751,11 +1755,7 @@ impl PendingDefinition {
     }
 
     fn matches(&self, labels: &[CanonicalLabel]) -> bool {
-        usize::from(self.label_count) == labels.len()
-            && self
-                .pairs()
-                .zip(labels)
-                .all(|((name, value), expected)| name == expected.name && value == expected.value)
+        usize::from(self.label_count) == labels.len() && packed_matches_labels(&self.packed, labels)
     }
 
     fn decode(&self, series_id: SeriesId) -> SeriesDef {
@@ -1911,11 +1911,12 @@ impl PrimarySeriesAllocator {
         &mut self,
         fingerprint: u64,
         scope_id: ScopeId,
-        packed: &[u8],
+        key: impl AsRef<[u8]> + Into<Arc<[u8]>>,
         series_id: SeriesId,
         first_origin: OriginSeq,
         durable: bool,
     ) -> Arc<[u8]> {
+        let packed = key.as_ref();
         let updated = self.edits().identities.modify(&fingerprint, |entries| {
             let existing = entries
                 .iter_mut()
@@ -1940,7 +1941,8 @@ impl PrimarySeriesAllocator {
         if let Some(Some(labels)) = updated {
             return labels;
         }
-        let labels = Arc::<[u8]>::from(packed);
+        let labels = key.into();
+        let packed = labels.as_ref();
         let mut entry = DeltaIdentityEntry {
             scope_id,
             series_id,
@@ -2014,7 +2016,7 @@ impl PrimarySeriesAllocator {
     fn upsert_identity_and_def(
         &mut self,
         fingerprint: u64,
-        packed: &[u8],
+        packed: impl AsRef<[u8]> + Into<Arc<[u8]>>,
         def: &SeriesDef,
         durable: bool,
     ) {
@@ -2023,7 +2025,7 @@ impl PrimarySeriesAllocator {
             if flat.upsert_identity(
                 fingerprint,
                 def.scope_id,
-                packed,
+                packed.as_ref(),
                 def.series_id,
                 def.first_origin,
                 durable,
@@ -2340,12 +2342,16 @@ impl PrimarySeriesAllocator {
     pub fn needs_restore(&self, def: &SeriesDef) -> Result<bool> {
         def.series_id.validate_in_range(self.slot_range)?;
         PackedArena::check_key_size(validated_label_size(&def.canonical_labels)?)?;
-        if let Some(existing) = self.pending_definition(def.series_id) {
-            if existing.scope_id != def.scope_id
-                || !with_packed_canonical_labels(&def.canonical_labels, |packed| {
-                    existing.packed.as_ref() == packed
-                })
-            {
+        self.needs_validated_restore(def, self.pending_definition(def.series_id))
+    }
+
+    fn needs_validated_restore(
+        &self,
+        def: &SeriesDef,
+        pending: Option<&PendingDefinition>,
+    ) -> Result<bool> {
+        if let Some(existing) = pending {
+            if existing.scope_id != def.scope_id || !existing.matches(&def.canonical_labels) {
                 return Err(ContractError::SeriesDefinitionConflict {
                     series_id: def.series_id,
                     reason: "same SeriesId mapped to different (scope_id, canonical_labels)",
@@ -2398,12 +2404,21 @@ impl PrimarySeriesAllocator {
     }
 
     fn bind_restored_definition(&mut self, def: &SeriesDef) {
-        let idx = usize::from(def.series_id.slot().0 - self.slot_range.start);
-        self.max_local_by_offset[idx] = self.max_local_by_offset[idx].max(def.series_id.local());
         with_packed_canonical_labels(&def.canonical_labels, |packed| {
             let fingerprint = fingerprint_packed_labels(def.scope_id, packed);
-            self.upsert_identity_and_def(fingerprint, packed, def, true);
+            self.bind_validated(def, fingerprint, packed);
         });
+    }
+
+    fn bind_validated(
+        &mut self,
+        def: &SeriesDef,
+        fingerprint: u64,
+        packed: impl AsRef<[u8]> + Into<Arc<[u8]>>,
+    ) {
+        let idx = usize::from(def.series_id.slot().0 - self.slot_range.start);
+        self.max_local_by_offset[idx] = self.max_local_by_offset[idx].max(def.series_id.local());
+        self.upsert_identity_and_def(fingerprint, packed, def, true);
     }
 
     pub fn get(&self, series_id: SeriesId) -> Option<SeriesDef> {
@@ -2728,7 +2743,7 @@ impl ReplicaSeriesDirectory {
         }
     }
 
-    fn insert_definition(&mut self, def: &SeriesDef) {
+    fn insert_definition(&mut self, def: &SeriesDef, packed: Option<Arc<[u8]>>) {
         self.definition_seq_ceiling = self.definition_seq_ceiling.max(def.first_origin.tablet_seq);
         if !self.delta.is_empty() {
             if let Some(store) = Arc::get_mut(&mut self.store) {
@@ -2746,8 +2761,11 @@ impl ReplicaSeriesDirectory {
                 return;
             }
         }
-        self.delta
-            .insert(def.series_id, PendingDefinition::pack(def));
+        let entry = match packed {
+            Some(bytes) => PendingDefinition::from_validated(def, bytes, true),
+            None => PendingDefinition::pack(def),
+        };
+        self.delta.insert(def.series_id, entry);
     }
 
     /// Applies a `SeriesDef` idempotently (D2 rule 6, M1, M2, Invariant 4).
@@ -2765,7 +2783,7 @@ impl ReplicaSeriesDirectory {
     /// packed copy while a reader pins the base directory.
     pub fn apply_series_def_ref(&mut self, def: &SeriesDef) -> Result<()> {
         let change = self.classify_definition(def)?;
-        self.install_definition(def, change);
+        self.install_definition(def, change, None);
         Ok(())
     }
 
@@ -2776,9 +2794,38 @@ impl ReplicaSeriesDirectory {
         self: &mut Arc<Self>,
         def: &SeriesDef,
     ) -> Result<DefinitionChange> {
+        self.apply_wal_definition(def, None)
+    }
+
+    /// Stage a WAL definition in the directory and optional primary allocator.
+    /// Check both views before changing either one. Only label bytes may be
+    /// shared with a reservation. The WAL supplies the new origin.
+    pub fn apply_wal_definition(
+        self: &mut Arc<Self>,
+        def: &SeriesDef,
+        allocator: Option<&mut Arc<PrimarySeriesAllocator>>,
+    ) -> Result<DefinitionChange> {
         let change = self.classify_definition(def)?;
+        let mut key = None;
+        if let Some(primary) = allocator {
+            if primary.tablet_id != self.tablet_id || primary.slot_range != self.slot_range {
+                return Err(ContractError::InvalidArgument(
+                    "allocator does not belong to this tablet",
+                ));
+            }
+            let pending = primary.pending_definition(def.series_id);
+            if primary.needs_validated_restore(def, pending)? {
+                let packed = pending.map_or_else(
+                    || PendingDefinition::pack(def).packed,
+                    |entry| Arc::clone(&entry.packed),
+                );
+                let fingerprint = fingerprint_packed_labels(def.scope_id, &packed);
+                Arc::make_mut(primary).bind_validated(def, fingerprint, Arc::clone(&packed));
+                key = Some((fingerprint, packed));
+            }
+        }
         if change.changed() {
-            Arc::make_mut(self).install_definition(def, change);
+            Arc::make_mut(self).install_definition(def, change, key);
         }
         Ok(change)
     }
@@ -2824,11 +2871,16 @@ impl ReplicaSeriesDirectory {
         Ok(DefinitionChange::Backfilled)
     }
 
-    fn install_definition(&mut self, def: &SeriesDef, change: DefinitionChange) {
+    fn install_definition(
+        &mut self,
+        def: &SeriesDef,
+        change: DefinitionChange,
+        mut key: Option<(u64, Arc<[u8]>)>,
+    ) {
         match change {
             DefinitionChange::Unchanged => return,
             DefinitionChange::EarlierOrigin => {
-                self.insert_definition(def);
+                self.insert_definition(def, key.map(|(_, bytes)| bytes));
                 return;
             }
             DefinitionChange::Appended => {
@@ -2838,7 +2890,16 @@ impl ReplicaSeriesDirectory {
             DefinitionChange::Backfilled => {}
         }
         if !self.has_aliases {
-            let fingerprint = fingerprint_canonical_labels(def.scope_id, &def.canonical_labels);
+            // A pinned store must keep a packed copy. Hash that same copy
+            // instead of packing all labels again when installing the ID.
+            if key.is_none() && Arc::get_mut(&mut self.store).is_none() {
+                let packed = PendingDefinition::pack(def).packed;
+                key = Some((fingerprint_packed_labels(def.scope_id, &packed), packed));
+            }
+            let fingerprint = key.as_ref().map_or_else(
+                || fingerprint_canonical_labels(def.scope_id, &def.canonical_labels),
+                |(fingerprint, _)| *fingerprint,
+            );
             self.record_identity_with_fingerprint(fingerprint, def);
         }
         if let Some(version) = Arc::get_mut(&mut self.posting_version) {
@@ -2851,7 +2912,7 @@ impl ReplicaSeriesDirectory {
         }
         self.label_index
             .insert(def.scope_id, def.series_id, &def.canonical_labels);
-        self.insert_definition(def);
+        self.insert_definition(def, key.map(|(_, bytes)| bytes));
     }
 
     /// Fast O(1) check that `series_id` is durably known under `scope_id` (M1 fail-closed).
@@ -3525,7 +3586,12 @@ mod tests {
         ];
         for row in &rows {
             let packed = encode_canonical_label_bytes(&row.canonical_labels);
-            Arc::make_mut(&mut allocator).upsert_identity_and_def(collision, &packed, row, true);
+            Arc::make_mut(&mut allocator).upsert_identity_and_def(
+                collision,
+                packed.as_slice(),
+                row,
+                true,
+            );
         }
         let pages = write_pages(allocator.page_plan(1).unwrap());
         assert!(pages.install(&mut directory, Some(&mut allocator)));
@@ -4016,9 +4082,9 @@ mod tests {
         // Force all definitions into the same bucket without changing production hashing.
         for def in [&old, &other_labels, &other_scope] {
             dir.record_identity_with_fingerprint(collision, def);
-            dir.insert_definition(def);
+            dir.insert_definition(def, None);
             let packed = encode_canonical_label_bytes(&def.canonical_labels);
-            alloc.upsert_identity_and_def(collision, &packed, def, true);
+            alloc.upsert_identity_and_def(collision, packed.as_slice(), def, true);
         }
         assert!(!dir.has_label_aliases());
         assert!(alloc
@@ -4030,9 +4096,9 @@ mod tests {
             .is_none());
 
         dir.record_identity_with_fingerprint(collision, &latest);
-        dir.insert_definition(&latest);
+        dir.insert_definition(&latest, None);
         let latest_packed = encode_canonical_label_bytes(&latest.canonical_labels);
-        alloc.upsert_identity_and_def(collision, &latest_packed, &latest, true);
+        alloc.upsert_identity_and_def(collision, latest_packed.as_slice(), &latest, true);
 
         assert!(dir.has_label_aliases());
         assert_eq!(dir.get(old.series_id), Some(old.clone()));

@@ -305,6 +305,107 @@ fn packed_keys_share_nearby_literals_and_compare_every_byte() {
 }
 
 #[test]
+fn primary_registration_shares_verified_bytes_and_keeps_each_origin() {
+    let slots = SlotRange::new(1, 1).unwrap();
+    let mut directory = Arc::new(ReplicaSeriesDirectory::new(TabletId(1), slots));
+    let mut primary = Arc::new(
+        PrimarySeriesAllocator::from_max_local_ids(TabletId(1), slots, &BTreeMap::new()).unwrap(),
+    );
+    let old_directory = directory.clone();
+    let old_primary = primary.clone();
+    let mut fresh = run_row(1);
+    fresh.first_origin = OriginSeq::new(Epoch(2), TabletSeq(10), 0);
+    fresh.canonical_labels = labels(&"wide".repeat(2048));
+    let packed = encode_canonical_label_bytes(&fresh.canonical_labels);
+    let (id, _, _, allocated) = PrimarySeriesAllocator::resolve_or_allocate_packed_shared(
+        &mut primary,
+        fresh.scope_id,
+        fresh.series_id.slot(),
+        &packed,
+        OriginSeq::ZERO,
+        None,
+        &directory,
+    )
+    .unwrap();
+    assert!(allocated);
+    assert_eq!(id, fresh.series_id);
+    let reserved = primary.clone();
+    let key = &reserved.pending_definition(id).unwrap().packed;
+    let mut conflict = fresh.clone();
+    conflict.canonical_labels[1].value.push('x');
+    assert!(matches!(
+        directory.apply_wal_definition(&conflict, Some(&mut primary)),
+        Err(ContractError::SeriesDefinitionConflict { .. })
+    ));
+    assert!(Arc::ptr_eq(&old_directory, &directory));
+    assert!(Arc::ptr_eq(&reserved, &primary));
+    assert_eq!(
+        directory
+            .apply_wal_definition(&fresh, Some(&mut primary))
+            .unwrap(),
+        DefinitionChange::Appended
+    );
+    assert!(Arc::ptr_eq(key, &directory.delta[&id].packed));
+    assert!(Arc::ptr_eq(
+        key,
+        &primary.pending_definition(id).unwrap().packed
+    ));
+    assert_eq!(primary.get(id), Some(fresh.clone()));
+    assert_eq!(reserved.get(id).unwrap().first_origin, OriginSeq::ZERO);
+    assert!(old_primary.get(id).is_none());
+    assert!(old_directory.get(id).is_none());
+    let pinned = directory.clone();
+    let inconsistent = SeriesDef {
+        first_origin: OriginSeq::new(Epoch(1), TabletSeq(11), 0),
+        ..fresh.clone()
+    };
+    assert!(matches!(
+        directory.apply_wal_definition(&inconsistent, Some(&mut primary)),
+        Err(ContractError::SeriesDefinitionConflict { .. })
+    ));
+    assert!(Arc::ptr_eq(&pinned, &directory));
+    let alias = SeriesDef {
+        canonical_labels: fresh.canonical_labels.clone(),
+        first_origin: OriginSeq::new(Epoch(2), TabletSeq(11), 0),
+        ..run_row(3)
+    };
+    let earlier = SeriesDef {
+        first_origin: OriginSeq::new(Epoch(1), TabletSeq(7), 0),
+        ..fresh.clone()
+    };
+    for def in [&alias, &earlier, &fresh] {
+        directory
+            .apply_wal_definition(def, Some(&mut primary))
+            .unwrap();
+    }
+    assert!(directory.has_label_aliases());
+    assert_eq!(directory.get(id), Some(earlier.clone()));
+    assert_eq!(primary.get(id), Some(earlier));
+    assert_eq!(pinned.get(id), Some(fresh));
+    assert_eq!(
+        primary
+            .find_existing(alias.scope_id, id.slot(), &alias.canonical_labels)
+            .unwrap(),
+        Some(alias)
+    );
+    let durable = primary.clone();
+    let installed = directory.clone();
+    let repeated = directory.get(id).unwrap();
+    assert_eq!(
+        directory
+            .apply_wal_definition(&repeated, Some(&mut primary))
+            .unwrap(),
+        DefinitionChange::Unchanged
+    );
+    assert!(matches!(
+        directory.apply_wal_definition(&run_row(3), Some(&mut primary)),
+        Err(ContractError::SeriesDefinitionConflict { .. })
+    ));
+    assert!(Arc::ptr_eq(&primary, &durable));
+    assert!(Arc::ptr_eq(&directory, &installed));
+}
+
+#[test]
 fn pending_aliases_share_packed_labels_without_sharing_origins() {
     let slots = SlotRange::new(1, 8).unwrap();
     let mut allocator =
@@ -333,7 +434,7 @@ fn pending_aliases_share_packed_labels_without_sharing_origins() {
     };
     let insert = |target: &mut PrimarySeriesAllocator, def: &SeriesDef, durable| {
         let packed = encode_canonical_label_bytes(&def.canonical_labels);
-        target.upsert_identity_and_def(fingerprint, &packed, def, durable);
+        target.upsert_identity_and_def(fingerprint, packed.as_slice(), def, durable);
     };
     insert(&mut allocator, &reservation, false);
     let pinned = allocator.clone();
@@ -758,7 +859,7 @@ fn overflow_keeps_collisions_and_each_alias_across_reservations_and_promotions()
             first_origin: if durable { origin(id) } else { OriginSeq::ZERO },
         };
         let packed = encode_canonical_label_bytes(&def.canonical_labels);
-        Arc::make_mut(primary).upsert_identity_and_def(key, &packed, &def, durable);
+        Arc::make_mut(primary).upsert_identity_and_def(key, packed.as_slice(), &def, durable);
         def
     };
     let prefix = "x".repeat(66 << 10);
@@ -820,7 +921,7 @@ fn frozen_allocator_prefix_preserves_promotions_aliases_and_colliding_newer_edit
     };
     let write = |to: &mut Arc<PrimarySeriesAllocator>, def: &SeriesDef, durable| {
         let packed = encode_canonical_label_bytes(&def.canonical_labels);
-        Arc::make_mut(to).upsert_identity_and_def(key, &packed, def, durable);
+        Arc::make_mut(to).upsert_identity_and_def(key, packed.as_slice(), def, durable);
     };
     let check = |to: &PrimarySeriesAllocator, def: &SeriesDef, durable| {
         let packed = encode_canonical_label_bytes(&def.canonical_labels);
@@ -1102,7 +1203,7 @@ fn colliding_keys_survive_paging_alias_promotion_and_repacking() {
     let alias = row(500_000, 1, "host-002", 5);
     let insert = |alloc: &mut Arc<PrimarySeriesAllocator>, def: &SeriesDef, durable| {
         let packed = encode_canonical_label_bytes(&def.canonical_labels);
-        Arc::make_mut(alloc).upsert_identity_and_def(fp, &packed, def, durable);
+        Arc::make_mut(alloc).upsert_identity_and_def(fp, packed.as_slice(), def, durable);
     };
     let lookup = |alloc: &PrimarySeriesAllocator, def: &SeriesDef| {
         let packed = encode_canonical_label_bytes(&def.canonical_labels);
@@ -1531,7 +1632,7 @@ fn a_promoted_alias_folds_every_run_even_when_old_slots_are_unchanged() {
     // Force one bucket, including unrelated keys in three different runs.
     let insert = |allocator: &mut Arc<PrimarySeriesAllocator>, def: &SeriesDef| {
         let packed = encode_canonical_label_bytes(&def.canonical_labels);
-        Arc::make_mut(allocator).upsert_identity_and_def(77, &packed, def, true);
+        Arc::make_mut(allocator).upsert_identity_and_def(77, packed.as_slice(), def, true);
     };
     for (start, end, runs) in [(1, 180, 1), (181, 210, 2), (211, 218, 3), (219, 220, 1)] {
         for local in start..=end {
