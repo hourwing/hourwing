@@ -207,10 +207,11 @@ class Cluster:
                          'disk_bytes': du_bytes(self.work / f'data-{n}')}
                 for n, p in self.procs.items()}
 
-    def stop(self):
+    def stop(self, *, signalled=False):
         """Stops the nodes, returns each node's peak RSS in bytes and fills `cpu_seconds`."""
-        for proc in self.procs.values():
-            proc.terminate()
+        if not signalled:
+            for proc in self.procs.values():
+                proc.terminate()
         peaks = {}
         for node, proc in self.procs.items():
             status, usage = reap(proc, timeout=120)

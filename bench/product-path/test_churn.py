@@ -6,7 +6,7 @@ import json
 import unittest
 from collections import defaultdict
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import churn
@@ -498,12 +498,38 @@ class ChurnTests(unittest.TestCase):
         self.assertIsNone(receipt["within_deadlines"])
         self.assertIsNone(receipt["memory"])
 
+    def test_guard_shutdown_reaps_each_node_without_signalling_twice(self):
+        cluster = object.__new__(churn.latency.Cluster)
+        cluster.work = MagicMock()
+        cluster.cpu_seconds = {}
+        processes = [Mock() for _ in range(3)]
+        cluster.procs = dict(enumerate(processes, 1))
+        guard = SimpleNamespace(cluster=cluster, error=None, sample=lambda: [],
+                                monitoring=contextlib.nullcontext)
+        usage = SimpleNamespace(ru_maxrss=42, ru_utime=3, ru_stime=2)
+        report = churn.new_report(options())
+        with (patch.object(cluster, "launch"), patch.object(churn, "wait_ready"),
+              patch.object(churn.latency, "reap", return_value=(0, usage)) as reap,
+              contextlib.redirect_stdout(io.StringIO()),
+              self.assertRaisesRegex(RuntimeError, "resource guard")):
+            with churn.running(report, guard, "fresh"):
+                guard.error = RuntimeError("resource guard")
+                for proc in processes:
+                    proc.terminate()
+                raise guard.error
+        self.assertEqual([item.args[0] for item in reap.call_args_list], processes)
+        for proc in processes:
+            proc.terminate.assert_called_once()
+        self.assertEqual(cluster.cpu_seconds, {"1": 5, "2": 5, "3": 5})
+        self.assertTrue(report["stages"]["fresh_stop"]["completed"])
+        self.assertNotIn("stop_error", report)
+
     def test_failed_shutdown_preserves_original_error(self):
         proc = Mock()
         proc.poll.return_value = None
         cluster = Mock(procs={1: proc})
         cluster.stop.side_effect = RuntimeError("failed stop")
-        guard = SimpleNamespace(cluster=cluster, sample=lambda: [], monitoring=contextlib.nullcontext)
+        guard = SimpleNamespace(cluster=cluster, error=None, sample=lambda: [], monitoring=contextlib.nullcontext)
         report = churn.new_report(options())
         with (patch.object(churn, "wait_ready"), contextlib.redirect_stdout(io.StringIO()),
               self.assertRaisesRegex(RuntimeError, "original failure")):

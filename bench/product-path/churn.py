@@ -385,7 +385,10 @@ def running(report, guard, label):
         failed = sys.exc_info()[0] is not None
         try:
             with stage(report, label + "_stop") as entry:
-                peaks = cluster.stop()
+                # Popen.terminate() polls first. After the guard has sent
+                # SIGTERM, a second call can consume the child's wait status
+                # and leave wait4 without its peak RSS or exit code.
+                peaks = cluster.stop(signalled=guard.error is not None)
                 capacity.record_lifetime(report, label, peaks)
                 entry["peak_mib"] = [round(value / capacity.MIB, 1) for value in peaks.values()]
         except Exception as error:
