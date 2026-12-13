@@ -39,6 +39,7 @@ jobs:
           python3 -B -m unittest discover -s tools/backup
           python3 -B -m unittest discover -s bench/product-path -p test_churn.py
           python3 -B -m unittest discover -s bench/product-path -p test_return_prefix.py
+          python3 -B -m unittest discover -s bench/product-path -p test_failover_probe.py
           python3 -B -m unittest discover -s bench/product-path -p test_rolling_upgrade.py
           python3 -B -m unittest discover -s bench/product-path -p test_failure_gate.py
           python3 -B -m unittest discover -s bench/product-path -p test_single_node.py

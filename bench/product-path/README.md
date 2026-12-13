@@ -219,10 +219,24 @@ python3 bench/product-path/failover-probe.py "$HOURWING_BINARY" "$OTHER_EMPTY_DI
 `--planned-gate` requires an acknowledged write while the process is absent,
 a clean exit and restart, less than 500 ms between the start of the first
 refused request and the end of the last one, and both roles balanced after
-recovery. In a crash run, `--retry-uncertain` first audits the original ACKs.
-It then resends the original unsuccessful requests through the returning node
-and a surviving ingress. It requires an exact export and stable disk watermarks
-on the second pass. Retries never contribute to the original success count.
+recovery. In a crash run, `--retry-uncertain` first checks the original ACKs
+against the raw export between two matching replica snapshots. A failed HTTP
+request may already be visible. Those requests are retried first, through the
+returning node, and must leave all replica watermarks unchanged. The probe then
+retries missing requests through that node. A surviving ingress handles a
+second replay of all unsuccessful requests. Both passes check exact labels,
+timestamps and values. The second pass must leave the replica cut unchanged.
+Retries never contribute to the original success count.
+
+The probe fails if a writer exits unexpectedly or loses a request outcome.
+Each complete half-second interval appears in the timeline. An interval with
+zero starts can contain in-flight writes. It counts toward `empty_buckets_s`
+and contributes to neither the success nor the failure count. The ledger
+checks exported points through the public path and separately checks the
+roles, epochs and watermarks reported by both local replicas.
+
+Run the offline failure cases with
+`python3 -B -m unittest discover -s bench/product-path -p test_failover_probe.py`.
 
 `failover-probe.py` measures write availability while one node stops and restarts. It creates a fresh loopback 3-process RF=2 cluster with 32 tablets in an empty or absent `WORK_DIR` and runs six writers, one single-sample write every 20 ms each, against a node that stays up. After 10 seconds it stops the Raft leader (`leader`) or another node (`follower`), with `SIGTERM` (`stop`, the default, a planned shutdown) or `SIGKILL` (`kill`, a crash), keeps it down for the given number of seconds, restarts it on its data and keeps writing until 45 seconds after the restart. `timeline.json` records the exit, restart and readiness times, the HTTP status counts, the first and last failed write, every distinct error with its first and last time and count, in seconds after the signal, the restarted node's repair counters (whether it kept its data and how many rows it copied), plus acknowledged and attempted writes per half second. See the [leader change report](../../docs/evidence/2026-12-11-m1-leader-change-availability.md) and the [interim replica report](../../docs/evidence/2026-12-12-m1-interim-wal-replicas.md).
 

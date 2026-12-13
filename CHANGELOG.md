@@ -11,6 +11,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Legacy single-node engine**: Deleted the `hourwing-engine` crate (~30k lines) and its single-node, fixed-shard and RF2-successor server modes (`--data-dir`, `--shard-dir`, `--cluster-config`, `--successor-dir`, `hourwing fence`, `hourwing-rf2-pair`, `hourwing-rf2-successor`), together with their benchmark harnesses, replay tooling and results. `hourwing --data-dir` now exits with a pointer to `--tablet-cluster-dir`. The removed code remains in Git history at commit `29416b9`.
 
 ### Changed
+- Online compaction with a paged catalog can separate recent samples from much older samples in the same checkpoint. Both files become visible in one manifest publication. Each scope gets at most one extra file and the smaller window must fit within 65,536 rows.
+- Clean primary handoffs can skip scanning the cold series directory. Retry checkpoints now collect local timestamps and portable ages in one pass.
 - Online maintenance now staggers identity paging by bytes and trims touched mappings in bounded passes. The [fixed and rotating ID comparison](docs/evidence/2026-12-13-paging-pressure.md) includes the two-million-series deadline failure.
 - The preview Rust type `SeriesIdBitmap` now encapsulates its backing store. Use `SeriesIdBitmap::from(tree)`, `iter()` or `as_roaring()` in place of accessing the tuple field. Durable part and manifest formats are unchanged. Cold catalog membership shares the paged time index after an exact ID check, and label lookup uses compact blocks with full-width fallback.
 - Storage now pages series time ranges, shares unchanged part bitmaps across snapshots and compacts parts of similar sizes first. The label index can narrow exact lookups with fingerprints and checks the original labels before returning a match. See the [memory counters](docs/configuration.md) and [Rust API changes](docs/compatibility.md#rust-callers-using-development-snapshots).
@@ -74,6 +76,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Docker Compose Local Evaluation Kit**: 3-node RF=2 cluster + Prometheus + Grafana under `deploy/docker-compose/`.
 
 ### Fixed
+- The expansion planner waits for confirmation of remote lease releases before coalescing a normal handoff. A separate timer lets already confirmed transfers proceed when a peer stalls. Each transfer still requires its own lease, coverage and installation checks.
+- The failover probe reports missing worker outcomes, duplicate raw points and unexpected watermark changes on replay. The history probe avoids signalling processes twice when a memory guard fires.
 - A late heartbeat cannot overwrite a newer installation report. Lease renewals take the local fence snapshot in send order and recheck the durable vote, disk health and quorum age at grant.
 - A writer waiting for a busy tablet now gets a response on queue expiry even when no new request arrives. Workers choose group limits after waking up.
 - An earlier WAL flush that has yet to publish cannot acknowledge new work after a later sync failure. Index cache entries no longer retain obsolete time indexes and recovery rejects inconsistent series and page ranges.
