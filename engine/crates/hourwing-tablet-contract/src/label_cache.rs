@@ -2,7 +2,7 @@
 //! A shared pool budget for the incremental label indexes and the hot postings of
 //! directories that outgrow them. A cold miss is never evidence that a series is absent.
 
-use crate::ids::{ScopeId, SeriesId};
+use crate::ids::{ScopeId, SeriesId, TabletId};
 use crate::label_index::{LabelTerm, ValueSelector};
 use crate::series::CanonicalLabel;
 use std::collections::BTreeMap;
@@ -23,8 +23,11 @@ pub struct LabelCache {
     // Shared across tablets. Never evict bits while a directory can refer
     // to this cache. A full filter simply falls back to exact lookup.
     metric_words: Box<[AtomicU64]>,
-    metric_hasher: RandomState,
+    filter_hasher: RandomState,
     metric_rejects: AtomicU64,
+    label_words: Box<[AtomicU64]>,
+    label_rejects: AtomicU64,
+    inspected_definitions: AtomicU64,
     hot: Mutex<HotPostings>,
 }
 
@@ -35,6 +38,9 @@ pub struct LabelCacheStats {
     pub hot_bytes: usize,
     pub metric_filter_bytes: usize,
     pub metric_rejects: u64,
+    pub label_filter_bytes: usize,
+    pub label_rejects: u64,
+    pub inspected_definitions: u64,
     pub hits: u64,
     pub misses: u64,
     pub evictions: u64,
@@ -148,8 +154,36 @@ impl HotPostings {
     }
 }
 
+// A disjunction needs negative evidence for every branch. An empty
+// value might also match an absent label and cannot disprove a match.
+fn rejects_all(clauses: &[Vec<LabelTerm<'_>>], missing: impl Fn(&[u8], &[u8]) -> bool) -> bool {
+    !clauses.is_empty()
+        && clauses.iter().all(|terms| {
+            terms.iter().any(|term| {
+                let LabelTerm::Require { name, values } = term else {
+                    return false;
+                };
+                let absent = |value: &[u8]| !value.is_empty() && missing(name, value);
+                match values {
+                    ValueSelector::Exact(value) => absent(value),
+                    ValueSelector::AnyOf(choices) => {
+                        !choices.is_empty() && choices.iter().all(|value| absent(value))
+                    }
+                    ValueSelector::Matching(_) => false,
+                }
+            })
+        })
+}
+
 impl LabelCache {
     pub fn new(budget: usize) -> Self {
+        // Share one fixed allocation across all scopes and tablets. Tiny caches
+        // keep their posting space instead of filling a small filter immediately.
+        let label_bytes = if budget >= 1 << 20 {
+            (budget / 32).min(8 << 20)
+        } else {
+            0
+        };
         Self {
             budget,
             eager_bytes: AtomicUsize::new(0),
@@ -160,8 +194,13 @@ impl LabelCache {
             metric_words: (0..(budget / 256).min(64 << 10) / size_of::<AtomicU64>())
                 .map(|_| AtomicU64::new(0))
                 .collect(),
-            metric_hasher: RandomState::new(),
+            filter_hasher: RandomState::new(),
             metric_rejects: AtomicU64::new(0),
+            label_words: (0..label_bytes / size_of::<AtomicU64>())
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+            label_rejects: AtomicU64::new(0),
+            inspected_definitions: AtomicU64::new(0),
             hot: Mutex::default(),
         }
     }
@@ -174,12 +213,22 @@ impl LabelCache {
             hot_bytes: hot.bytes,
             metric_filter_bytes: std::mem::size_of_val(&*self.metric_words),
             metric_rejects: self.metric_rejects.load(Ordering::Relaxed),
+            label_filter_bytes: std::mem::size_of_val(&*self.label_words),
+            label_rejects: self.label_rejects.load(Ordering::Relaxed),
+            inspected_definitions: self.inspected_definitions.load(Ordering::Relaxed),
             hits: hot.hits,
             misses: hot.misses,
             evictions: hot.evictions,
             demotions: self.demotions.load(Ordering::Relaxed),
             scans: self.scans.load(Ordering::Relaxed),
         }
+    }
+
+    /// Count each slot visited while filling a cold posting, including fills
+    /// stopped by the size limit. Hot hits never start a fill.
+    pub(crate) fn record_inspected(&self, count: u64) {
+        self.inspected_definitions
+            .fetch_add(count, Ordering::Relaxed);
     }
 
     /// Pending payload reservations alone must not trigger compaction.
@@ -233,16 +282,83 @@ impl LabelCache {
         self.demotions.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn metric_word(&self, scope: ScopeId, value: &[u8]) -> (&AtomicU64, u64) {
-        let hash = self.metric_hasher.hash_one((scope, value));
-        let index = (hash >> 32) as usize % self.metric_words.len();
+    fn filter_word(words: &[AtomicU64], hash: u64) -> (&AtomicU64, u64) {
+        let index = (hash >> 32) as usize % words.len();
         let mask = 1u64 << (hash & 63) | 1u64 << ((hash >> 6) & 63) | 1u64 << ((hash >> 12) & 63);
-        (&self.metric_words[index], mask)
+        (&words[index], mask)
+    }
+
+    fn metric_word(&self, scope: ScopeId, value: &[u8]) -> (&AtomicU64, u64) {
+        Self::filter_word(
+            &self.metric_words,
+            self.filter_hasher.hash_one((scope, value)),
+        )
+    }
+
+    fn label_word(
+        &self,
+        tablet: TabletId,
+        scope: ScopeId,
+        name: &[u8],
+        value: &[u8],
+    ) -> (&AtomicU64, u64) {
+        Self::filter_word(
+            &self.label_words,
+            self.filter_hasher.hash_one((tablet, scope, name, value)),
+        )
+    }
+
+    // All directory branches record before publication. Never clear a bit
+    // when a branch is discarded, a tablet moves or an eager index retires.
+    pub(crate) fn record_labels(
+        &self,
+        tablet: TabletId,
+        scope: ScopeId,
+        labels: &[CanonicalLabel],
+    ) {
+        self.record_metric(scope, labels);
+        if self.label_words.is_empty() {
+            return;
+        }
+        for label in labels {
+            if label.name == "__name__" || label.value.is_empty() {
+                continue;
+            }
+            let (word, bits) =
+                self.label_word(tablet, scope, label.name.as_bytes(), label.value.as_bytes());
+            if word.load(Ordering::Relaxed) & bits != bits {
+                word.fetch_or(bits, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// A missing bit rules out one required, nonempty label on this tablet.
+    /// Collisions and unknown predicates always defer to the exact read.
+    pub(crate) fn rejects_labels(
+        &self,
+        tablet: TabletId,
+        scope: ScopeId,
+        clauses: &[Vec<LabelTerm<'_>>],
+    ) -> bool {
+        if self.label_words.is_empty() {
+            return false;
+        }
+        let rejected = rejects_all(clauses, |name, value| {
+            if name == b"__name__" {
+                return false;
+            }
+            let (word, bits) = self.label_word(tablet, scope, name, value);
+            word.load(Ordering::Relaxed) & bits != bits
+        });
+        if rejected {
+            self.label_rejects.fetch_add(1, Ordering::Relaxed);
+        }
+        rejected
     }
 
     /// Record before a new definition can be published, including after an
     /// index demotion. Bits set by an aborted branch only cause extra probes.
-    pub(crate) fn record_metric(&self, scope: ScopeId, labels: &[CanonicalLabel]) {
+    fn record_metric(&self, scope: ScopeId, labels: &[CanonicalLabel]) {
         if self.metric_words.is_empty() {
             return;
         }
@@ -256,25 +372,15 @@ impl LabelCache {
     }
 
     fn rejects_metric(&self, scope: ScopeId, clauses: &[Vec<LabelTerm<'_>>]) -> bool {
-        if self.metric_words.is_empty() || clauses.is_empty() {
+        if self.metric_words.is_empty() {
             return false;
         }
-        let absent = |value: &[u8]| {
+        rejects_all(clauses, |name, value| {
+            if name != b"__name__" {
+                return false;
+            }
             let (word, bits) = self.metric_word(scope, value);
-            !value.is_empty() && word.load(Ordering::Relaxed) & bits != bits
-        };
-        // A disjunction needs independent negative evidence for every branch.
-        clauses.iter().all(|terms| {
-            terms.iter().any(|term| match term {
-                LabelTerm::Require { name, values } if *name == b"__name__" => match values {
-                    ValueSelector::Exact(value) => absent(value),
-                    ValueSelector::AnyOf(choices) => {
-                        !choices.is_empty() && choices.iter().all(|v| absent(v))
-                    }
-                    ValueSelector::Matching(_) => false,
-                },
-                _ => false,
-            })
+            word.load(Ordering::Relaxed) & bits != bits
         })
     }
 
@@ -322,7 +428,9 @@ impl LabelCache {
                 _ => None,
             })
             .min_by_key(|(name, _)| *name == b"__name__")?;
-        let budget = self.budget / 4 - std::mem::size_of_val(&*self.metric_words);
+        let budget = self.budget / 4
+            - std::mem::size_of_val(&*self.metric_words)
+            - std::mem::size_of_val(&*self.label_words);
         if name.len() + value.len() + 256 > budget {
             return None;
         }
@@ -375,6 +483,45 @@ mod tests {
             word.store(u64::MAX, Ordering::Relaxed);
         }
         assert!(!cache.rejects_metric(ScopeId(42), &query));
+    }
+
+    #[test]
+    fn label_misses_need_a_nonempty_positive_term_in_every_branch() {
+        let tablet = TabletId(7);
+        let scope = ScopeId(42);
+        let cache = LabelCache::new(1 << 20);
+        let require = |values| LabelTerm::Require {
+            name: b"host",
+            values,
+        };
+        let absent = || require(ValueSelector::Exact(b"missing"));
+        let present = || require(ValueSelector::Exact("深圳".as_bytes()));
+        let choices = [b"missing".to_vec(), "深圳".as_bytes().to_vec()];
+        let misses = |clauses: &[Vec<LabelTerm<'_>>]| cache.rejects_labels(tablet, scope, clauses);
+        assert_eq!(cache.stats().label_filter_bytes, 1 << 15);
+        assert_eq!(LabelCache::new(4096).stats().label_filter_bytes, 0);
+        assert!(misses(&[vec![absent()], vec![present()]]));
+        assert!(!misses(&[]));
+        assert!(!misses(&[vec![absent()], vec![]]));
+        assert!(!misses(&[vec![require(ValueSelector::Exact(b""))]]));
+        assert!(!misses(&[vec![require(ValueSelector::AnyOf(&[]))]]));
+        assert!(!misses(&[vec![LabelTerm::Exclude {
+            name: b"host",
+            value: b"other"
+        }]]));
+        assert!(misses(&[vec![require(ValueSelector::AnyOf(&choices))]]));
+        cache.record_labels(
+            tablet,
+            scope,
+            &[CanonicalLabel::new("host", "深圳").unwrap()],
+        );
+        assert!(!misses(&[vec![require(ValueSelector::AnyOf(&choices))]]));
+        assert!(!misses(&[vec![absent()], vec![present()]]));
+        for word in &cache.label_words {
+            word.store(u64::MAX, Ordering::Relaxed);
+        }
+        assert!(!misses(&[vec![absent()]]));
+        assert_eq!(cache.stats().label_rejects, 2);
     }
 
     #[test]

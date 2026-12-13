@@ -360,7 +360,13 @@ fn repeated_expiry_pages_unique_ids_and_reuses_old_labels_after_restart() {
         assert_eq!((overlay, dirty), (0, 0));
         assert_eq!(pool.identity_mutation_bytes(), (0, 0), "round {round}");
         let cache = pool.label_cache_stats().unwrap();
-        assert!(cache.eager_bytes + cache.hot_bytes + cache.metric_filter_bytes <= LABEL_BYTES);
+        assert!(
+            cache.eager_bytes
+                + cache.hot_bytes
+                + cache.metric_filter_bytes
+                + cache.label_filter_bytes
+                <= LABEL_BYTES
+        );
     }
     drop(shared);
     let mut pool = open();

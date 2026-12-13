@@ -169,6 +169,8 @@ pub fn fingerprint_packed_labels(scope: ScopeId, packed: &[u8]) -> u64 {
 }
 
 fn with_packed_canonical_labels<R>(labels: &[CanonicalLabel], f: impl FnOnce(&[u8]) -> R) -> R {
+    #[cfg(test)]
+    LABEL_PACKS.with(|calls| calls.set(calls.get() + 1));
     let total: usize = labels
         .iter()
         .map(|l| l.name.len() + l.value.len() + 2)
@@ -1128,6 +1130,7 @@ impl DenseSlotTable {
 #[cfg(test)]
 thread_local! {
     static SLOT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LABEL_PACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Compact series storage backing [`ReplicaSeriesDirectory`] and [`SeriesDefinitionsSnapshot`].
@@ -1449,14 +1452,29 @@ impl PackedArena {
     }
 
     #[inline]
-    fn eq_labels(&self, slab_idx: u32, offset: u32, len: u32, labels: &[CanonicalLabel]) -> bool {
+    fn match_labels(
+        &self,
+        slab_idx: u32,
+        offset: u32,
+        len: u32,
+        labels: &[CanonicalLabel],
+        on_match: impl FnOnce(&[u8]),
+    ) -> bool {
+        // A shared row is three byte slices, possibly split inside a code point.
+        // Reuse the contiguous probe only after comparing every slice.
+        let checked = |packed: &[u8], matches: bool| {
+            if matches {
+                on_match(packed);
+            }
+            matches
+        };
         if offset & Self::SHARED != 0 {
             return with_packed_canonical_labels(labels, |packed| {
-                self.matches(slab_idx, offset, len, packed)
+                checked(packed, self.matches(slab_idx, offset, len, packed))
             });
         }
         let packed = self.parts(slab_idx, offset, len)[1];
-        packed_matches_labels(packed, labels)
+        checked(packed, packed_matches_labels(packed, labels))
     }
 
     fn decode_labels(&self, slab_idx: u32, offset: u32, len: u32) -> Vec<CanonicalLabel> {
@@ -2376,13 +2394,14 @@ impl PrimarySeriesAllocator {
     pub fn needs_restore(&self, def: &SeriesDef) -> Result<bool> {
         def.series_id.validate_in_range(self.slot_range)?;
         PackedArena::check_key_size(validated_label_size(&def.canonical_labels)?)?;
-        self.needs_validated_restore(def, self.pending_definition(def.series_id))
+        self.needs_validated_restore(def, self.pending_definition(def.series_id), |_| {})
     }
 
     fn needs_validated_restore(
         &self,
         def: &SeriesDef,
         pending: Option<&PendingDefinition>,
+        on_flat_restore: impl FnOnce(&[u8]),
     ) -> Result<bool> {
         if let Some(existing) = pending {
             if existing.scope_id != def.scope_id || !existing.matches(&def.canonical_labels) {
@@ -2396,12 +2415,18 @@ impl PrimarySeriesAllocator {
         let Some(slot) = self.flat.by_id.get(def.series_id) else {
             return Ok(true);
         };
+        let restore = !slot.durable() || def.first_origin < slot.first_origin();
         if slot.scope_id != def.scope_id
-            || !self.flat.arena.eq_labels(
+            || !self.flat.arena.match_labels(
                 slot.slab_idx(),
                 slot.offset(),
                 slot.len(),
                 &def.canonical_labels,
+                |packed| {
+                    if restore {
+                        on_flat_restore(packed);
+                    }
+                },
             )
         {
             return Err(ContractError::SeriesDefinitionConflict {
@@ -2409,7 +2434,7 @@ impl PrimarySeriesAllocator {
                 reason: "same SeriesId mapped to different (scope_id, canonical_labels)",
             });
         }
-        Ok(!slot.durable() || def.first_origin < slot.first_origin())
+        Ok(restore)
     }
 
     /// Restores an already-durable `SeriesDef` during WAL/Part recovery, promotion, or M2 historical backfill.
@@ -2839,11 +2864,13 @@ impl ReplicaSeriesDirectory {
                 ));
             }
             let pending = primary.pending_definition(def.series_id);
-            if primary.needs_validated_restore(def, pending)? {
-                let packed = pending.map_or_else(
-                    || PendingDefinition::pack(def).packed,
-                    |entry| Arc::clone(&entry.packed),
-                );
+            let mut matched = None;
+            if primary.needs_validated_restore(def, pending, |bytes| {
+                matched = Some(Arc::from(bytes));
+            })? {
+                let packed = matched
+                    .or_else(|| pending.map(|entry| Arc::clone(&entry.packed)))
+                    .unwrap_or_else(|| PendingDefinition::pack(def).packed);
                 let fingerprint = fingerprint_packed_labels(def.scope_id, &packed);
                 Arc::make_mut(primary).bind_validated(def, fingerprint, Arc::clone(&packed));
                 key = Some((fingerprint, packed));
@@ -2933,7 +2960,7 @@ impl ReplicaSeriesDirectory {
             self.posting_version = Arc::default();
         }
         if let Some(cache) = &self.label_index.cache {
-            cache.record_metric(def.scope_id, &def.canonical_labels);
+            cache.record_labels(self.tablet_id, def.scope_id, &def.canonical_labels);
         }
         self.label_index
             .insert(def.scope_id, def.series_id, &def.canonical_labels);
@@ -3130,13 +3157,20 @@ impl ReplicaSeriesDirectory {
         if let Some(ids) = self.label_index.candidates(scope_id, clauses) {
             return Some(ids);
         }
-        self.label_index.cache.as_ref()?.candidates(
+        let cache = self.label_index.cache.as_ref()?;
+        if cache.rejects_labels(self.tablet_id, scope_id, clauses) {
+            return Some(Vec::new());
+        }
+        cache.candidates(
             &self.posting_version,
             scope_id,
             clauses,
             |name, value, max| {
                 if allow_scan() {
-                    self.exact_posting(scope_id, name, value, max)
+                    let mut inspected = 0;
+                    let ids = self.exact_posting(scope_id, name, value, max, &mut inspected);
+                    cache.record_inspected(inspected);
+                    ids
                 } else {
                     None
                 }
@@ -3150,6 +3184,7 @@ impl ReplicaSeriesDirectory {
         name: &[u8],
         value: &[u8],
         max: usize,
+        inspected: &mut u64,
     ) -> Option<Vec<SeriesId>> {
         let name = std::str::from_utf8(name).ok()?;
         let mut ids = Vec::new();
@@ -3157,6 +3192,7 @@ impl ReplicaSeriesDirectory {
         let dense = DenseSlotsIter::new(slots);
         let sparse = slots.overflow.iter();
         for (id, slot) in dense.chain(sparse) {
+            *inspected += 1;
             // An earlier origin can shadow a frozen ID. Count it only in
             // the overlay below, before enforcing the posting size limit.
             if slot.scope_id == scope
@@ -3174,6 +3210,7 @@ impl ReplicaSeriesDirectory {
             }
         }
         for (&id, def) in self.delta.iter() {
+            *inspected += 1;
             if def.scope_id == scope
                 && def
                     .pairs()
@@ -3729,6 +3766,93 @@ mod tests {
         }
         drop(dir);
         assert_eq!(cache.stats().hot_bytes, 0);
+    }
+
+    #[test]
+    fn old_label_miss_skips_cold_scans_until_the_tablet_publishes_a_match() {
+        let budget = 1 << 20;
+        let cache = Arc::new(LabelCache::new(budget));
+        assert!(cache.resize(0, budget * 3 / 4));
+        let mut directories = (1..=32)
+            .map(|tablet| {
+                let mut directory = ReplicaSeriesDirectory::with_label_cache(
+                    TabletId(tablet),
+                    SlotRange::new(0, 127).unwrap(),
+                    Some(cache.clone()),
+                );
+                let mut row = cold_definition(1, 3, "common");
+                row.canonical_labels.truncate(1);
+                assert_eq!(row.canonical_labels[0].name, "__name__");
+                directory.apply_series_def(row).unwrap();
+                directory
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(cache.stats().demotions, 32);
+        assert!(cache.resize(budget * 3 / 4, 0));
+        let query = || vec![vec![exact_label(b"host", b"needle")]];
+        let scope = ScopeId(3);
+        for directory in &directories {
+            assert_eq!(
+                directory
+                    .label_candidates_with_scan_check(scope, &query(), || panic!("miss scanned")),
+                Some(Vec::new())
+            );
+        }
+        let baseline = cache.stats();
+        assert_eq!(baseline.label_rejects, 32);
+        assert_eq!(baseline.inspected_definitions, 0);
+        let before = directories[0].clone();
+        let needle = cold_definition(2, 3, "needle");
+        directories[0].apply_series_def(needle.clone()).unwrap();
+        let mut scans = 0;
+        for (index, directory) in directories.iter().enumerate() {
+            let result = directory.label_candidates_with_scan_check(scope, &query(), || {
+                scans += 1;
+                true
+            });
+            let expected = if index == 0 {
+                vec![needle.series_id]
+            } else {
+                vec![]
+            };
+            assert_eq!(result, Some(expected));
+        }
+        let filled = cache.stats();
+        assert_eq!(scans + filled.label_rejects - baseline.label_rejects, 32);
+        assert_eq!(filled.inspected_definitions, scans + 1);
+        assert_eq!(
+            directories[0].label_candidates(scope, &query()),
+            Some(vec![needle.series_id])
+        );
+        assert_eq!(
+            cache.stats().inspected_definitions,
+            filled.inspected_definitions
+        );
+        assert_eq!(before.label_candidates(scope, &query()), Some(Vec::new()));
+        assert_eq!(
+            directories[0].label_candidates(ScopeId(4), &query()),
+            Some(Vec::new())
+        );
+        let mut discarded = directories[1].clone();
+        discarded.apply_series_def(needle.clone()).unwrap();
+        drop(discarded);
+        assert_eq!(
+            directories[1].label_candidates(scope, &query()),
+            Some(Vec::new())
+        );
+        directories[1].apply_series_def(needle.clone()).unwrap();
+        assert_eq!(
+            directories[1].label_candidates(scope, &query()),
+            Some(vec![needle.series_id])
+        );
+        let stats = cache.stats();
+        assert!(
+            stats.eager_bytes
+                + stats.metric_filter_bytes
+                + stats.label_filter_bytes
+                + stats.hot_bytes
+                <= budget
+        );
     }
 
     #[test]
