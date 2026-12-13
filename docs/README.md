@@ -28,6 +28,8 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 
 ## Benchmarks & Machine-Readable Evidence
 
+- [Fixed and growing history under paging pressure](evidence/2026-12-13-paging-pressure.md) and [receipts](evidence/2026-12-13-paging-pressure.json). Five memory checks, a 48-round low-water trend, WAL counters and two missed collection deadlines.
+
 - [Paged series membership and label IDs](evidence/2026-12-13-index-residency.md) and [receipts](evidence/2026-12-13-index-residency.json). Includes all four churn results, an interrupted run and a full two-million-series repeat.
 
 - [Longer history and low-rate maintenance](evidence/2026-12-13-maintenance.md) and [receipts](evidence/2026-12-13-maintenance.json). Includes on-disk file counts, a 48-round memory miss and a two-million-series deadline miss.
