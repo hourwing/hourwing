@@ -1409,9 +1409,9 @@ impl<F: Fs> WalIo<F> {
         self.rotate_if_sync(fs, |_| Ok(true))
     }
 
-    /// Leave a small, partially checkpointed segment open. A later cut can
-    /// make the entire segment reclaimable. The normal append limit still
-    /// forces rotation independently of maintenance.
+    /// Only pay for segment creation under the pool lock when this checkpoint
+    /// can reclaim the entire segment. The append limit still forces rotation
+    /// independently of checkpoint progress.
     pub(crate) fn rotate_for_checkpoint_sync(
         &self,
         fs: &F,
@@ -1419,14 +1419,12 @@ impl<F: Fs> WalIo<F> {
         published_lsn: u64,
     ) -> Result<WalFlushMeta> {
         self.rotate_if_sync(fs, |writer| {
-            let threshold = (writer.max_segment_bytes / 2).min(16 << 20);
             if writer.last_durable_node_lsn() != published_lsn {
                 return Err(ContractError::CorruptFormat(
                     "checkpoint and WAL disagree on the published node LSN",
                 ));
             }
-            Ok(writer.active_offset >= threshold
-                || cuts.covers_tablet_sequences(&writer.active_tablet_max_seq))
+            Ok(cuts.covers_tablet_sequences(&writer.active_tablet_max_seq))
         })
     }
 
@@ -1663,6 +1661,27 @@ mod wait_tests {
         assert_eq!(writer.active_offset, valid_byte_len);
         assert_eq!(writer.active_max_node_lsn, 3);
         assert_eq!(writer.active_tablet_max_seq[&TabletId(1)], TabletSeq(3));
+    }
+
+    #[test]
+    fn partial_checkpoint_does_not_rotate_a_half_full_segment() {
+        let fs = CrashFs::new();
+        let wal = open_wal(&fs);
+        let (bytes, last, seqs) = batch(1, 3);
+        let used = (WAL_SEGMENT_HEADER_LEN + bytes.len()) as u64;
+        wal.lock_writer().max_segment_bytes = used * 2;
+        wal.flush_encoded_batch(&fs, 1, last, bytes, seqs).unwrap();
+        let mut cuts = NodeWalCheckpointTracker::new();
+        cuts.upsert_tablet_cut(TabletId(1), TabletSeq(2)).unwrap();
+        let partial = wal.rotate_for_checkpoint_sync(&fs, &cuts, last).unwrap();
+        assert!(partial.closed_segments.is_empty());
+        assert_eq!(wal.lock_writer().active_offset, used);
+        cuts.upsert_tablet_cut(TabletId(1), TabletSeq(3)).unwrap();
+        let complete = wal.rotate_for_checkpoint_sync(&fs, &cuts, last).unwrap();
+        assert_eq!(complete.closed_segments.len(), 1);
+        let closed = &complete.closed_segments[0];
+        assert_eq!(closed.max_node_lsn, last);
+        assert!(closed.can_reclaim_at(closed.span.segment_seq + 1, last, &cuts));
     }
 
     #[test]
