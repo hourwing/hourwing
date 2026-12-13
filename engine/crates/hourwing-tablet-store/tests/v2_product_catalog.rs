@@ -151,7 +151,10 @@ fn converts_a_v1_wal_catalog_over_64_mib_and_reclaims_old_packs_and_wal() {
     let second = worker.step(&pool).unwrap();
     assert!(second.manifest_published);
     assert_eq!(second.checkpoint_rows, 1);
-    assert_eq!(second.l0_splits, 1);
+    // The two small checkpoints may batch while new rows are arriving.
+    // Verify pack reuse at this cut and force the split on the idle turn.
+    assert_eq!(second.l0_splits, 0);
+    assert_eq!(pool.lock().l0_parts(TABLET).unwrap().len(), 2);
     let updated_packs = packs(dir);
     assert!(
         original_packs.intersection(&updated_packs).next().is_some(),
@@ -163,6 +166,12 @@ fn converts_a_v1_wal_catalog_over_64_mib_and_reclaims_old_packs_and_wal() {
         "sample-only maintenance must reclaim the previous metadata pack"
     );
     assert_eq!(updated_packs.difference(&original_packs).count(), 1);
+    let idle = worker.step(&pool).unwrap();
+    assert_eq!(idle.l0_splits, 1);
+    assert!(idle.manifest_published);
+    assert!(pool.lock().l0_parts(TABLET).unwrap().is_empty());
+    assert!(!pool.lock().l1_parts(TABLET).unwrap().is_empty());
+    assert_eq!(updated_packs.difference(&packs(dir)).count(), 1);
     drop(pool);
     let reopened = open();
     assert_point(&reopened, BACKGROUND, next);

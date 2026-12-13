@@ -111,7 +111,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             watermark,
             directory: Arc::clone(&state.directory),
             staging: if read {
-                state.staging_samples.clone()
+                state.committed_staging()
             } else {
                 StagingRows::new()
             },
@@ -253,7 +253,20 @@ impl<F: Fs> SelectedReadView<F> {
             l1: l1_files,
             part_pages,
         } = self;
-        let mut l0 = Vec::with_capacity(l0_files.len());
+        // Both file lists are pinned in ascending part ID order. Full scans
+        // need that order to resolve exact origin ties, including old WAL
+        // frames with the same origin in two different checkpoints.
+        let mut cursors = Vec::with_capacity(l1_files.len() + l0_files.len());
+        for (part_id, file) in l1_files {
+            let meta = l1_parts
+                .get(&part_id)
+                .ok_or_else(missing_part)
+                .map_err(&storage_error)?;
+            cursors.push(
+                SeriesCursor::l1(meta, file, &part_pages, watermark, candidates)
+                    .map_err(&storage_error)?,
+            );
+        }
         for (part_id, file) in l0_files {
             let meta = l0_parts
                 .get(&part_id)
@@ -263,23 +276,10 @@ impl<F: Fs> SelectedReadView<F> {
                 SeriesCursor::l0(meta, scope, file, &part_pages, watermark, candidates)
                     .map_err(&storage_error)?
             {
-                l0.push(cursor);
+                cursors.push(cursor);
             }
         }
-        let mut l1 = Vec::with_capacity(l1_files.len());
-        for (part_id, file) in l1_files {
-            let meta = l1_parts
-                .get(&part_id)
-                .ok_or_else(missing_part)
-                .map_err(&storage_error)?;
-            l1.push(
-                SeriesCursor::l1(meta, file, &part_pages, watermark, candidates)
-                    .map_err(&storage_error)?,
-            );
-        }
-        // Scan newest parts first so latest-only instant reads can skip older parts/pages.
-        l0.sort_unstable_by(|a, b| b.time_range.max_ts.cmp(&a.time_range.max_ts));
-        l1.sort_unstable_by(|a, b| b.time_range.max_ts.cmp(&a.time_range.max_ts));
+        let mut by_recency = Vec::new();
 
         // Keep positions in the pinned snapshot in WAL order. Even a full-window
         // scan stores only an index per match. Matcher checks still run once per ID.
@@ -297,13 +297,12 @@ impl<F: Fs> SelectedReadView<F> {
 
         // Candidate IDs in strictly ascending order, so each L0/L1 page cursor advances
         // monotonically and decompresses each page at most once.
-        let indexed_rows = l0
+        let indexed_rows = cursors
             .iter()
-            .chain(&l1)
             .map(|cursor| cursor.bounds.len())
             .sum::<usize>()
             + staging.len();
-        let probes_per_id = l0.len() + l1.len() + 1;
+        let probes_per_id = cursors.len() + 1;
         let probe = candidates.filter(|ids| ids.len().saturating_mul(probes_per_id) < indexed_rows);
         let candidate_order: CandidateIds<'_> = match probe {
             Some(ids) => Box::new(ids.iter().copied()),
@@ -311,7 +310,7 @@ impl<F: Fs> SelectedReadView<F> {
                 // Each iterator pins the shared index blocks independently of the
                 // mutable page cursor, so we can decode rows before the merge ends.
                 let mut sources: Vec<CandidateIds<'_>> = Vec::with_capacity(probes_per_id);
-                for cursor in l0.iter().chain(&l1) {
+                for cursor in &cursors {
                     sources.push(Box::new(candidate_ids(cursor.index, windows)));
                 }
                 sources.push(Box::new(staging.keys().copied()));
@@ -324,7 +323,7 @@ impl<F: Fs> SelectedReadView<F> {
         for id in candidate_order {
             if probe.is_some()
                 && !staging.contains_key(&id)
-                && !l0.iter().chain(&l1).any(|c| c.may_have_rows(id, windows))
+                && !cursors.iter().any(|c| c.may_have_rows(id, windows))
             {
                 continue;
             }
@@ -335,6 +334,10 @@ impl<F: Fs> SelectedReadView<F> {
             let latest_only = select(&def, &mut selected);
             if selected.is_empty() {
                 continue;
+            }
+            if latest_only && by_recency.is_empty() {
+                by_recency.extend(0..cursors.len());
+                by_recency.sort_unstable_by_key(|&i| Reverse(cursors[i].time_range.max_ts));
             }
             if latest_only && selected.len() == 1 {
                 let win = selected[0];
@@ -347,8 +350,8 @@ impl<F: Fs> SelectedReadView<F> {
                         }
                     }
                 }
-                for cursor in l0.iter_mut().chain(&mut l1) {
-                    cursor
+                for &index in &by_recency {
+                    cursors[index]
                         .scan_latest_single(id, watermark, win, &mut best)
                         .map_err(&storage_error)?;
                 }
@@ -368,8 +371,8 @@ impl<F: Fs> SelectedReadView<F> {
                         );
                     }
                 }
-                for cursor in l0.iter_mut().chain(&mut l1) {
-                    cursor
+                for &index in &by_recency {
+                    cursors[index]
                         .scan_latest_multi(id, watermark, &selected, &mut best_multi)
                         .map_err(&storage_error)?;
                 }
@@ -392,7 +395,7 @@ impl<F: Fs> SelectedReadView<F> {
             } else {
                 // Later sources win exact origin ties: L1, then L0, then staging.
                 let mut rows = BTreeMap::new();
-                for cursor in l1.iter_mut().chain(&mut l0) {
+                for cursor in &mut cursors {
                     cursor
                         .append_series(id, watermark, &selected, &mut rows)
                         .map_err(&storage_error)?;
@@ -446,12 +449,12 @@ fn merged_candidate_ids<'a>(
     })
 }
 
-// Full reads apply upsert_lww in this order. Latest scans the sources in
-// reverse for pruning, but retains the same row order within each source.
+// Latest scans by time for pruning. Its tie break must still match full
+// scans, down to the part ID within a layer and the row within a part.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Source {
-    L1,
-    L0,
+    L1(u64),
+    L0(u64),
     Staging,
 }
 
@@ -516,7 +519,7 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
         };
         let (pages, file) = cache.l0(meta, scope, file)?;
         Ok(Some(Self {
-            source: Source::L0,
+            source: Source::L0(meta.part_id),
             file,
             pages,
             time_range: section.section_time_range,
@@ -544,7 +547,7 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
     ) -> Result<Self> {
         let (pages, file) = cache.l1(meta, file)?;
         Ok(Self {
-            source: Source::L1,
+            source: Source::L1(meta.part_id),
             file,
             pages,
             time_range: meta.time_window,

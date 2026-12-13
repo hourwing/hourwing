@@ -151,6 +151,7 @@ fn prepare_single_l1(
     watermark: ReadWatermark,
     classifier: &ScopeTierClassifier,
     max_part_span_ms: Option<i64>,
+    remaining_l0: &BTreeMap<u64, L0PartMeta>,
 ) -> bool {
     if by_scope.len() != 1 {
         return false;
@@ -169,15 +170,46 @@ fn prepare_single_l1(
         .max(1);
     let mut earliest = i64::MAX;
     let mut latest = i64::MIN;
+    let mut min_origin = rows[0].origin;
+    let mut max_origin = min_origin;
     for row in rows.iter() {
         if !row.origin.is_visible_at(watermark) {
             return false;
         }
         earliest = earliest.min(row.timestamp_ms);
         latest = latest.max(row.timestamp_ms);
+        if !remaining_l0.is_empty() {
+            min_origin = min_origin.min(row.origin);
+            max_origin = max_origin.max(row.origin);
+        }
     }
     if latest.saturating_sub(earliest) >= max_span {
         return false;
+    }
+    // Readers visit L1 before L0. An earlier WAL frame can leave a future
+    // origin in L0 even after its replay marker has been retired. Only check
+    // surviving sections, and probe IDs only for overlapping origin/time ranges.
+    for section in remaining_l0
+        .values()
+        .filter_map(|part| part.section_for_scope(scope))
+    {
+        let time = section.section_time_range;
+        if max_origin < section.min_origin
+            || min_origin > section.max_origin
+            || latest < time.min_ts
+            || earliest > time.max_ts
+        {
+            continue;
+        }
+        if rows.iter().any(|row| {
+            section.min_origin <= row.origin
+                && row.origin <= section.max_origin
+                && time.min_ts <= row.timestamp_ms
+                && row.timestamp_ms <= time.max_ts
+                && section.series_bitmap.contains(row.series_id)
+        }) {
+            return false;
+        }
     }
     if rows.len() as u64 <= policy.s_max {
         return true;
@@ -555,16 +587,14 @@ impl OnlineMaintenance {
             if checkpointed {
                 update.cut = cut;
                 update.staged_rows = count;
-                // Readers visit L1 before L0. A legacy WAL origin can tie an
-                // older row still in L0, so do not move that replay ahead of it.
                 if fold_l0
                     || (split_windows
-                        && (work.replay_frames.is_none() || update.l0.is_empty())
                         && prepare_single_l1(
                             &mut by_scope,
                             work.watermark,
                             &classifier,
                             max_part_span_ms,
+                            &update.l0,
                         ))
                 {
                     // The same part, directory and manifest barriers guard this cut.
@@ -727,15 +757,24 @@ impl OnlineMaintenance {
                 return Ok(None);
             }
         }
-        let l0: Vec<_> = work
-            .l0
-            .values()
-            .filter(|part| {
-                part.sections
+        // The planner takes an oldest-first prefix of eligible files.
+        // Skip blocked sections without preventing disjoint work from draining.
+        let mut blocked = Vec::new();
+        let mut l0 = Vec::new();
+        for part in work.l0.values() {
+            if part
+                .sections
+                .iter()
+                .all(|sec| work.can_rewrite(sec.min_origin, sec.max_origin))
+                && !blocked
                     .iter()
-                    .all(|sec| work.can_rewrite(sec.min_origin, sec.max_origin))
-            })
-            .collect();
+                    .any(|&prior| crate::compaction::l0_may_tie(prior, part))
+            {
+                l0.push(part);
+            } else {
+                blocked.push(part);
+            }
+        }
         let l1: Vec<_> = work
             .l1
             .values()
@@ -859,7 +898,7 @@ impl OnlineMaintenance {
                     w,
                     policy,
                     next_part_id,
-                    None,
+                    Some(&work.l1),
                     config.zstd_level,
                     |path, params, rows| outputs.write_l1(path, params, rows),
                 )?;
@@ -894,7 +933,7 @@ impl OnlineMaintenance {
                     w,
                     policy,
                     next_part_id,
-                    None,
+                    Some(&work.l1),
                     config.zstd_level,
                     |path, params, rows| outputs.write_l1(path, params, rows),
                 )?;
@@ -1245,6 +1284,26 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     {
                         state.replay_frames = None;
                         state.staging_has_mismatched_seq = false;
+                    }
+                }
+                // A reservation made before this cut can seed another one
+                // before its flush completes. Trim its private replay view
+                // too. The deltas own all unpublished appends independently.
+                if let Some((_, pending)) = self.pending_tablets.get_mut(&update.id) {
+                    if pending.staging_has_mismatched_seq {
+                        debug_assert!(pending.staging_samples.len() >= update.staged_rows);
+                        pending.replay_frames.clone_from(&state.replay_frames);
+                        pending.staging_has_mismatched_seq = state.staging_has_mismatched_seq;
+                        let keep = if state.staging_has_mismatched_seq {
+                            pending.sealed_staging_count = pending
+                                .sealed_staging_count
+                                .saturating_sub(update.staged_rows);
+                            pending.staging_samples.split_off(update.staged_rows)
+                        } else {
+                            pending.sealed_staging_count = 0;
+                            StagingRows::new()
+                        };
+                        retired_rows.push(std::mem::replace(&mut pending.staging_samples, keep));
                     }
                 }
             }
@@ -1760,14 +1819,18 @@ mod tests {
         }
     }
 
-    #[test]
-    fn large_replayed_checkpoint_does_not_jump_a_matching_origin_still_in_l0() {
-        let fs = CrashFs::with_limits(hourwing_faultfs::CrashLimits {
-            max_file_bytes: 2 << 20,
-            max_total_bytes: 8 << 20,
-            ..Default::default()
-        });
-        let mut pool = open_pool(fs.clone());
+    fn replay_sample(seq: u64, index: u32, value: f64) -> TimedSample {
+        TimedSample {
+            series_id: SeriesId::encode(SlotId(0), 1).unwrap(),
+            timestamp_ms: 1000 + i64::from(index),
+            start_timestamp_ms: value as i64,
+            value: SampleValue::Float(value),
+            origin: OriginSeq::new(EPOCH, TabletSeq(seq), index),
+        }
+    }
+
+    fn pool_with_two_l0(fs: CrashFs, scope: ScopeId) -> PersistentTabletPool<CrashFs, SimClock> {
+        let mut pool = open_pool(fs);
         let slots = SlotRange::new(0, 63).unwrap();
         let group = ScopeGroupId::SHARED;
         pool.register_tablet(TabletRegistration::standard(
@@ -1779,22 +1842,14 @@ mod tests {
             CoverageManifest::new_full(group, TABLET, slots, EPOCH),
         ))
         .unwrap();
-        let scope = ScopeId(3);
-        let series_id = SeriesId::encode(SlotId(0), 1).unwrap();
-        let make = |seq, index, value| TimedSample {
-            series_id,
-            timestamp_ms: 1000 + i64::from(index),
-            start_timestamp_ms: value as i64,
-            value: SampleValue::Float(value),
-            origin: OriginSeq::new(EPOCH, TabletSeq(seq), index),
-        };
         for seq in [1, 2] {
+            let sample = replay_sample(seq, 0, seq as f64 * 10.0);
             let mut defs = Vec::new();
             if seq == 1 {
                 defs.push(
                     SeriesDef::new(
                         scope,
-                        series_id,
+                        sample.series_id,
                         vec![CanonicalLabel::new("__name__", "replayed").unwrap()],
                         OriginSeq::new(EPOCH, TabletSeq(1), 0),
                     )
@@ -1811,36 +1866,68 @@ mod tests {
                     payload_sha256: [seq as u8; 32],
                     piggybacked_committed_seq: TabletSeq(seq),
                     inline_series_defs: defs,
-                    samples: vec![make(seq, 0, seq as f64 * 10.0)],
+                    samples: vec![sample],
                 }],
             });
             result.results[0].as_ref().unwrap();
             pool.sim_step_checkpoint_l0().unwrap();
         }
-        // A replayed WAL frame can carry a different sequence in its rows.
-        // The first row is a later occurrence of the exact origin in L0 #2.
-        pool.append_wal_or_poison(&[(
+        pool
+    }
+
+    fn replay_record(
+        scope: ScopeId,
+        seq: u64,
+        samples: Vec<TimedSample>,
+    ) -> (TabletId, Epoch, TabletSeq, ScopeId, WalRecordPayload) {
+        (
             TABLET,
             EPOCH,
-            TabletSeq(3),
+            TabletSeq(seq),
             scope,
             WalRecordPayload::SecondaryReplicate {
                 recorded_at: MonoMillis(0),
-                sub_batch_id: SubBatchId(3),
-                payload_sha256: [3; 32],
-                piggybacked_committed_seq: TabletSeq(3),
+                sub_batch_id: SubBatchId(seq.into()),
+                payload_sha256: [seq as u8; 32],
+                piggybacked_committed_seq: TabletSeq(seq),
                 inline_series_defs: Vec::new(),
-                samples: (0..=SMALL_MERGE_ROWS as u32)
-                    .map(|index| make(2, index, 30.0))
-                    .collect(),
+                samples,
             },
-        )])
-        .unwrap();
+        )
+    }
+
+    #[test]
+    fn large_replayed_checkpoint_does_not_jump_a_matching_origin_still_in_l0() {
+        // Splitting only L0 #1 leaves the matching origin in #2.
+        check_large_replay(2, 1, 2);
+    }
+
+    #[test]
+    fn replay_can_write_direct_l1_when_the_matching_l0_was_split_this_turn() {
+        // Either consume both L0s, or consume just #1 and leave the
+        // unrelated origin in #2. Neither case needs a new L0.
+        check_large_replay(2, 2, 0);
+        check_large_replay(1, 1, 1);
+    }
+
+    fn check_large_replay(origin: u64, split_batch: usize, expected_l0: usize) {
+        let fs = CrashFs::with_limits(hourwing_faultfs::CrashLimits {
+            max_file_bytes: 2 << 20,
+            max_total_bytes: 8 << 20,
+            ..Default::default()
+        });
+        let scope = ScopeId(3);
+        let mut pool = pool_with_two_l0(fs.clone(), scope);
+        let samples = (0..=SMALL_MERGE_ROWS as u32)
+            .map(|index| replay_sample(origin, index, 30.0))
+            .collect();
+        pool.append_wal_or_poison(&[replay_record(scope, 3, samples)])
+            .unwrap();
         drop(pool);
         let fs = fs.crash_image().recover();
         let mut pool = open_pool(fs.clone());
         pool.enable_catalog_v2();
-        pool.config.planner_config.max_l0_batch = 1;
+        pool.config.planner_config.max_l0_batch = split_batch;
         *pool.tier_classifier_mut() =
             ScopeTierClassifier::new(crate::compaction::ScopeTierConfig {
                 small_to_medium_series: 3,
@@ -1848,17 +1935,20 @@ mod tests {
             })
             .unwrap();
         let verify = |pool: &PersistentTabletPool<CrashFs, SimClock>| {
+            // At the first timestamp the later tie beats #2, but an older
+            // origin cannot. All other timestamps occur only in the replay.
+            let first = replay_sample(2, 0, if origin == 2 { 30.0 } else { 20.0 });
             let view = pool
                 .open_read_view(TABLET, scope, ReadWatermark::new(EPOCH, TabletSeq(3)))
                 .unwrap();
             let rows = view
-                .query_series_samples(series_id, CoverageManifest::ALL_TIME)
+                .query_series_samples(first.series_id, CoverageManifest::ALL_TIME)
                 .unwrap();
             assert_eq!(rows.len(), SMALL_MERGE_ROWS as usize + 1);
-            assert_eq!(rows[0], make(2, 0, 30.0));
+            assert_eq!(rows[0], first);
             assert_eq!(
                 rows.last().unwrap(),
-                &make(2, SMALL_MERGE_ROWS as u32, 30.0)
+                &replay_sample(origin, SMALL_MERGE_ROWS as u32, 30.0)
             );
         };
         verify(&pool);
@@ -1867,12 +1957,102 @@ mod tests {
         let step = worker.step(&shared).unwrap();
         assert_eq!(step.l0_splits, 1);
         assert_eq!(step.checkpoint_rows, SMALL_MERGE_ROWS as usize + 1);
+        assert_eq!(
+            shared.lock().l0_part_ids(TABLET).unwrap().len(),
+            expected_l0
+        );
         verify(&shared.lock());
         drop(shared);
         let pool = Mutex::new(open_pool(fs.crash_image().recover()));
         verify(&pool.lock());
         OnlineMaintenance::default().step(&pool).unwrap();
         verify(&pool.lock());
+    }
+
+    #[test]
+    fn later_frame_wins_over_future_origin_in_l0_across_two_cuts_and_restart() {
+        let fs = CrashFs::with_limits(hourwing_faultfs::CrashLimits {
+            max_file_bytes: 16 << 20,
+            max_total_bytes: 32 << 20,
+            ..Default::default()
+        });
+        let scope = ScopeId(3);
+        let mut pool = pool_with_two_l0(fs.clone(), scope);
+        // Frame 3 fills the first cut. Its first row ties L0 #2, forcing
+        // another L0, and its second row shares frame 4's future origin.
+        let first = (0..CHECKPOINT_ROWS_PER_TABLET as u32)
+            .map(|index| {
+                let seq = match index {
+                    0 => 2,
+                    1 => 4,
+                    _ => 3,
+                };
+                replay_sample(seq, index, 30.0)
+            })
+            .collect();
+        let second = (0..=SMALL_MERGE_ROWS as u32)
+            .map(|index| replay_sample(4, index, 40.0))
+            .collect();
+        pool.append_wal_or_poison(&[
+            replay_record(scope, 3, first),
+            replay_record(scope, 4, second),
+        ])
+        .unwrap();
+        drop(pool);
+
+        let fs = fs.crash_image().recover();
+        let mut pool = open_pool(fs.clone());
+        pool.enable_catalog_v2();
+        pool.config.planner_config.max_l0_batch = 1;
+        let shared = Mutex::new(pool);
+        let mut worker = OnlineMaintenance::default();
+        let verify = |pool: &PersistentTabletPool<CrashFs, SimClock>| {
+            let expected = replay_sample(4, 1, 40.0);
+            let view = pool
+                .open_read_view(TABLET, scope, ReadWatermark::new(EPOCH, TabletSeq(4)))
+                .unwrap();
+            let point = TimeRange::inclusive(expected.timestamp_ms, expected.timestamp_ms).unwrap();
+            assert_eq!(
+                view.query_series_samples(expected.series_id, point)
+                    .unwrap(),
+                [expected]
+            );
+        };
+        let step = worker.step(&shared).unwrap();
+        assert_eq!(step.l0_splits, 1);
+        assert_eq!(step.checkpoint_rows, CHECKPOINT_ROWS_PER_TABLET);
+        {
+            let pool = shared.lock();
+            let state = &pool.tablets[&TABLET];
+            assert_eq!(state.fence.checkpoint_cut_seq, TabletSeq(3));
+            assert!(state.replay_frames.is_none());
+            assert_eq!(state.l0_parts.len(), 2);
+            verify(&pool);
+        }
+        let after_first_cut = fs.crash_image();
+        // Only L0 #2 is split. The matching row in frame 3's L0 must not
+        // override frame 4 just because the latter has no replay marker.
+        let step = worker.step(&shared).unwrap();
+        assert_eq!(step.l0_splits, 1);
+        assert_eq!(step.checkpoint_rows, SMALL_MERGE_ROWS as usize + 1);
+        let pool = shared.into_inner();
+        verify(&pool);
+        assert_eq!(pool.l0_part_ids(TABLET).unwrap().len(), 2);
+        drop(pool);
+        let recovered = open_pool(fs.crash_image().recover());
+        assert_eq!(
+            recovered.tablets[&TABLET].fence.checkpoint_cut_seq,
+            TabletSeq(4)
+        );
+        verify(&recovered);
+
+        // A restart between cuts only replays the ordinary frame 4.
+        let mut restarted = open_pool(after_first_cut.recover());
+        restarted.config.planner_config.max_l0_batch = 1;
+        let shared = Mutex::new(restarted);
+        let step = OnlineMaintenance::default().step(&shared).unwrap();
+        assert_eq!(step.checkpoint_rows, SMALL_MERGE_ROWS as usize + 1);
+        verify(&shared.lock());
     }
 
     #[test]
@@ -1992,8 +2172,9 @@ mod tests {
             value: SampleValue::Float(1.0),
             origin: OriginSeq::new(EPOCH, TabletSeq(2), 0),
         };
+        let l0 = BTreeMap::new();
         let fits = |rows: &mut ScopeRows, watermark| {
-            prepare_single_l1(rows, watermark, &classifier, Some(1000))
+            prepare_single_l1(rows, watermark, &classifier, Some(1000), &l0)
         };
         let mut by_scope =
             ScopeRows::from([(ScopeId(1), vec![sample.clone(); SMALL_MERGE_ROWS as usize])]);
@@ -2005,7 +2186,7 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        assert!(prepare_single_l1(&mut by_scope, last, &small, None));
+        assert!(prepare_single_l1(&mut by_scope, last, &small, None, &l0));
         assert!(!fits(&mut by_scope, first));
         by_scope.get_mut(&ScopeId(1)).unwrap()[0].timestamp_ms = 1000;
         assert!(!fits(&mut by_scope, last));
@@ -2013,6 +2194,36 @@ mod tests {
         assert!(fits(&mut by_scope, last));
         by_scope.insert(ScopeId(2), vec![sample]);
         assert!(!fits(&mut by_scope, last));
+    }
+
+    #[test]
+    fn direct_l1_accepts_disjoint_remaining_l0_sections() {
+        let classifier = ScopeTierClassifier::new(Default::default()).unwrap();
+        let scope = ScopeId(3);
+        let mark = ReadWatermark::new(EPOCH, TabletSeq(4));
+        let sample = replay_sample(4, 0, 40.0);
+        let mut rows = ScopeRows::from([(scope, vec![sample; SMALL_MERGE_ROWS as usize + 1])]);
+        let mut fits = |old_scope, old_row| {
+            let (_, part) = crate::l0_part::encode_l0_part_bytes(
+                1,
+                TABLET,
+                BTreeMap::from([(old_scope, vec![old_row])]),
+                L0_FAST_ZSTD_LEVEL,
+            )
+            .unwrap();
+            let remaining = BTreeMap::from([(1, part)]);
+            prepare_single_l1(&mut rows, mark, &classifier, None, &remaining)
+        };
+        let old = replay_sample(4, 0, 30.0);
+        assert!(!fits(scope, old.clone()));
+        assert!(fits(ScopeId(2), old.clone()));
+        assert!(fits(scope, replay_sample(3, 0, 30.0)));
+        let mut other_time = old.clone();
+        other_time.timestamp_ms += 1;
+        assert!(fits(scope, other_time));
+        let mut other_series = old;
+        other_series.series_id = SeriesId::encode(SlotId(0), 2).unwrap();
+        assert!(fits(scope, other_series));
     }
 
     #[test]
@@ -2035,12 +2246,25 @@ mod tests {
         let mut samples = vec![row(3, 0.0); SMALL_MERGE_ROWS as usize];
         samples.extend([row(2, 1.0), row(1, 2.0), row(2, 3.0)]);
         let mut by_scope = ScopeRows::from([(scope, samples)]);
-        assert!(prepare_single_l1(&mut by_scope, mark, &classifier, None));
+        let l0 = BTreeMap::new();
+        assert!(prepare_single_l1(
+            &mut by_scope,
+            mark,
+            &classifier,
+            None,
+            &l0
+        ));
         let sorted = by_scope.get_mut(&scope).unwrap();
         assert_eq!(&sorted[..3], &[row(1, 2.0), row(2, 1.0), row(2, 3.0)]);
         assert_eq!(sorted.len(), SMALL_MERGE_ROWS as usize + 3);
         sorted.insert(0, row(4, 4.0));
-        assert!(!prepare_single_l1(&mut by_scope, mark, &classifier, None));
+        assert!(!prepare_single_l1(
+            &mut by_scope,
+            mark,
+            &classifier,
+            None,
+            &l0
+        ));
         assert_eq!(by_scope[&scope].last().unwrap(), &row(4, 4.0));
     }
 
@@ -2343,9 +2567,13 @@ mod tests {
         };
         part.sections[0].sample_count = (SMALL_MERGE_ROWS - 1) / 3;
         assert!(folds(&work, &part));
-        part.sections[0].sample_count += 1;
-        assert!(work.can_batch_small_l0(&[&part, &part, &part], 4));
-        assert!(!folds(&work, &part));
+        let mut last = part.clone();
+        last.sections[0].sample_count += 1;
+        let full = [&part, &part, &last];
+        assert!(work.can_batch_small_l0(&full, 4));
+        assert!(!work.can_fold_small_l0(&full, |_| policy));
+        last.sections[0].sample_count += 1;
+        assert!(!work.can_batch_small_l0(&[&part, &part, &last], 4));
         part.sections[0].sample_count = 1;
         assert!(!work.can_fold_small_l0(&[&part], |_| CompactionPolicy { s_max: 1, ..policy }));
         part.sections[0].section_time_range = TimeRange::inclusive(-999, -999).unwrap();

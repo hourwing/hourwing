@@ -9,6 +9,14 @@ use hourwing_tablet_contract::series::{
 mod rebuild;
 pub(super) use rebuild::Rebuild;
 
+pub(super) fn record_failures(counter: &AtomicU64, errors: u64) {
+    if errors != 0 {
+        let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            Some(count.saturating_add(errors))
+        });
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct PageBudget {
     minimum: usize,
@@ -224,7 +232,8 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         }
         (buffers, overlay, dirty)
     }
-    /// Counts for installed indexes only. Pinned older generations may still be live.
+    /// Paged row counts cover installed indexes. Scratch failures also
+    /// include off-lock promotion attempts, even when their seed goes stale.
     pub fn identity_page_stats(&self) -> (u64, u64, u64) {
         let mut directory = 0;
         let mut allocator = 0;
@@ -235,7 +244,11 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 .as_ref()
                 .map_or(0, |a| a.paged_identities() as u64);
         }
-        (directory, allocator, self.identity_page_failures)
+        (
+            directory,
+            allocator,
+            self.identity_page_failures.load(Ordering::Relaxed),
+        )
     }
 
     /// Logical byte lengths for installed online seals. These counters
@@ -283,21 +296,29 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         if self.is_poisoned() {
             return;
         }
-        self.identity_page_failures = self.identity_page_failures.saturating_add(errors);
+        record_failures(&self.identity_page_failures, errors);
         for (id, item) in ready {
             if let Some(state) = self.tablets.get_mut(id) {
-                // The next WAL publication replaces both live indexes. Apply
-                // the new representation to the newest unpublished state so
-                // that no older prefix exposes a later definition.
+                // The next WAL publication replaces both live indexes. Also
+                // seal an unpinned live base while its replacement is queued.
+                // The immutable base matches by pointer, and only the tip can
+                // receive a fold containing later definitions.
                 let installed = match self.pending_tablets.get_mut(id) {
                     None => item.install(state),
-                    Some((lsn, staged)) => self
-                        .pending_wal_queue
-                        .iter_mut()
-                        .rev()
-                        .find(|batch| batch.end_lsn == *lsn)
-                        .and_then(|batch| batch.deltas.get_mut(id))
-                        .and_then(|tip| item.install_pending(state, staged, tip)),
+                    Some((lsn, staged)) => {
+                        let live = if matches!(item, Prepared::Seal(_)) {
+                            item.install(state)
+                        } else {
+                            None
+                        };
+                        self.pending_wal_queue
+                            .iter_mut()
+                            .rev()
+                            .find(|batch| batch.end_lsn == *lsn)
+                            .and_then(|batch| batch.deltas.get_mut(id))
+                            .and_then(|tip| item.install_pending(state, staged, tip))
+                            .or(live)
+                    }
                 };
                 if let Some((written, replaced, reused)) = installed {
                     let stats = &mut self.identity_seals;

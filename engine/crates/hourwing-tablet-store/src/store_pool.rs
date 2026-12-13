@@ -4,7 +4,7 @@
 
 use crate::codec::{compute_logical_slice_digest, upsert_lww};
 use crate::compaction::{
-    execute_l1_compaction, l0_part_filename, l1_part_filename, plan_next_compaction,
+    execute_l1_compaction_with_writer, l0_part_filename, l1_part_filename, plan_next_compaction,
     split_l0_parts_to_l1, CompactionExecution, CompactionPlannerConfig, CompactionTask,
     ScopeTierClassifier, ScopeTierConfig,
 };
@@ -291,6 +291,35 @@ impl DiskTabletState {
         }
         self.staging_samples.extend_verified(batch);
         Ok(())
+    }
+
+    /// Legacy WAL rows can have an origin older than their enclosing frame.
+    /// Origin visibility alone must not expose those rows before the frame
+    /// commits. Later reads of the committed data still use origin watermarks,
+    /// exactly like a checkpoint that has retired the WAL frame numbers.
+    fn staging_frame_prefix(&self, through: TabletSeq) -> usize {
+        let length = self.staging_samples.len();
+        let Some(frames) = self.replay_frames.as_ref() else {
+            return length;
+        };
+        let first_future = frames.spans.partition_point(|(_, seq)| *seq <= through);
+        frames.spans.get(first_future).map_or(length, |(range, _)| {
+            range.start.saturating_sub(frames.retired).min(length)
+        })
+    }
+
+    fn committed_staging_len(&self) -> usize {
+        let mut through = self.fence.committed_seq;
+        if let Some(limit) = self.fence.donor_clamp {
+            through = through.min(limit.committed_seq);
+        }
+        self.staging_frame_prefix(through)
+    }
+
+    fn committed_staging(&self) -> StagingRows {
+        let mut rows = self.staging_samples.clone();
+        rows.split_off(self.committed_staging_len());
+        rows
     }
 
     fn record_uncommitted_bounds(&mut self, seq: TabletSeq, tr: TimeRange) {
@@ -782,7 +811,8 @@ pub struct PersistentTabletPool<F: Fs, C: Clock> {
     /// Decoded page indexes of live parts, shared by reads.
     part_pages: Arc<PartPagesCache>,
     label_cache: Option<Arc<LabelCache>>,
-    identity_page_failures: u64,
+    // Off-lock promotion builders report even if their seed is later discarded.
+    identity_page_failures: Arc<AtomicU64>,
     identity_seals: identity::SealStats,
     bounds_stats: SeriesTimeBoundsStats,
 }
@@ -1348,7 +1378,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     identity_threshold,
                     &mut identity_page_failures,
                 )
-                .seed(&mut state.directory, &mut alloc)?;
+                .seed(&mut state.directory, &mut alloc, None)?;
                 state.allocator = Some(alloc);
             } else {
                 state.allocator = None;
@@ -1421,7 +1451,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             catalog_root,
             part_pages: Arc::new(PartPagesCache::new(config.page_cache_bytes)),
             label_cache,
-            identity_page_failures,
+            identity_page_failures: Arc::new(AtomicU64::new(identity_page_failures)),
             identity_seals: identity::SealStats::default(),
             bounds_stats,
         })
@@ -3098,7 +3128,11 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         }
 
         // 3) Scan in-memory uncheckpointed staging rows.
-        for (s_scope, s) in state.staging_samples.iter() {
+        for (s_scope, s) in state
+            .staging_samples
+            .iter()
+            .take(state.committed_staging_len())
+        {
             if *s_scope == scope_id
                 && s.timestamp_ms >= query_window.min_ts
                 && s.timestamp_ms <= query_window.max_ts
@@ -3148,6 +3182,10 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             .get(&tablet_id)
             .ok_or(ContractError::UnknownTablet(tablet_id))?;
 
+        let selected: BTreeSet<_> = l0_part_ids.iter().copied().collect();
+        if selected.len() != l0_part_ids.len() {
+            return Err(ContractError::InvalidArgument("duplicate l0_part_id"));
+        }
         let mut l0_paths = Vec::with_capacity(l0_part_ids.len());
         let mut any_straddles_commit = false;
         let committed_wm =
@@ -3157,6 +3195,13 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 .l0_parts
                 .get(&id)
                 .ok_or(ContractError::InvalidArgument("unknown l0_part_id"))?;
+            if state.l0_parts.range(..id).any(|(older, part)| {
+                !selected.contains(older) && crate::compaction::l0_may_tie(part, meta)
+            }) {
+                return Err(ContractError::InvalidArgument(
+                    "L0 split would change precedence over an earlier file",
+                ));
+            }
             if meta
                 .sections
                 .iter()
@@ -3232,10 +3277,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             .get(&tablet_id)
             .ok_or(ContractError::UnknownTablet(tablet_id))?;
 
-        let committed_wm =
-            ReadWatermark::new(state.fence.installed_epoch, state.fence.committed_seq);
         let mut candidates = Vec::with_capacity(candidate_part_ids.len());
-        let mut any_straddles_commit = false;
         for &id in candidate_part_ids {
             let meta = state
                 .l1_parts
@@ -3243,22 +3285,20 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 .ok_or(ContractError::InvalidArgument(
                     "unknown L1 candidate part_id",
                 ))?;
-            if !meta.is_fully_visible_at(committed_wm) {
-                any_straddles_commit = true;
-            }
             candidates.push((self.root.join(l1_part_filename(id)), meta.clone()));
         }
 
         let mut staged_next_part_id = self.next_part_id;
-        let exec = match execute_l1_compaction(
+        let exec = match execute_l1_compaction_with_writer(
             self.fs.as_ref(),
             &self.root,
             &candidates,
             mean_window_active_series_w,
             policy,
             &mut staged_next_part_id,
-            any_straddles_commit.then_some(committed_wm),
+            Some(&state.l1_parts),
             self.config.zstd_level,
+            |path, params, rows| write_l1_part_file(self.fs.as_ref(), path, params, rows),
         ) {
             Ok(res) => res,
             Err(e) => {
@@ -3785,6 +3825,11 @@ impl<F: Fs, C: Clock> SimStepEngine for PersistentTabletPool<F, C> {
         let mut new_part_paths = Vec::new();
 
         for (&tid, state) in &mut staged_tablets {
+            // A part stores row origins, not the WAL envelope. Retain a
+            // mismatched tail in the WAL until the envelope is visible.
+            if state.committed_staging_len() < state.staging_samples.len() {
+                continue;
+            }
             if state.staging_samples.is_empty() {
                 state
                     .fence
@@ -4273,7 +4318,7 @@ impl<F: Fs, C: Clock> TabletStorageEngine for PersistentTabletPool<F, C> {
             .get(&tablet_id)
             .ok_or(ContractError::UnknownTablet(tablet_id))?
             .clone();
-        let record = staged.stage_promotion(tablet_id, new_epoch, None)?;
+        let record = self.stage_promotion(&mut staged, tablet_id, new_epoch, None)?;
         let new_committed = staged.fence.committed_seq;
         self.append_wal_or_poison(&[record])?;
         self.fences.sync_tablet(staged.scope_group, &staged.fence);
@@ -4423,7 +4468,11 @@ impl<F: Fs, C: Clock> TabletStorageEngine for PersistentTabletPool<F, C> {
         }
 
         let mut staging_lww: BTreeMap<(SeriesId, i64), TimedSample> = BTreeMap::new();
-        for (s_scope, s) in state.staging_samples.iter() {
+        for (s_scope, s) in state
+            .staging_samples
+            .iter()
+            .take(state.committed_staging_len())
+        {
             if *s_scope == scope_id && s.origin.is_visible_at(effective_wm) {
                 upsert_lww(&mut staging_lww, s.into_owned());
             }
@@ -5354,7 +5403,11 @@ mod tests {
         pool.install_identity_pages(&ready, errors);
         let written = pool.identity_seal_bytes();
         assert!(written.0 > 0);
-        assert_eq!(pool.identity_page_stats(), (0, 0, 0));
+        // Both unpinned representations can share the seal, but the live
+        // directory still exposes only the previously committed ID.
+        assert_eq!(pool.identity_page_stats(), (1, 1, 0));
+        assert_eq!(pool.tablets[&tablet].directory.len(), 1);
+        assert!(pool.tablets[&tablet].directory.contains_series(original));
         assert!(!pool.tablets[&tablet].directory.contains_series(added));
         // The old bases no longer match. Reject both stale pages without
         // breaking the shared directory or allocator in the queue.
@@ -5690,6 +5743,237 @@ mod tests {
         assert_eq!(
             pool.tablet_coverage(tid).unwrap().covered_time_ranges(),
             &[TimeRange::inclusive(-5_000, 2_000).unwrap()]
+        );
+    }
+
+    #[test]
+    fn exact_ties_preserve_file_order_across_reads_partial_merge_and_restart() {
+        let open = |fs| {
+            PersistentTabletPool::open(
+                fs,
+                "/overlapping-replay",
+                Arc::new(SimClock::default()),
+                TabletPoolConfig::default(),
+            )
+            .unwrap()
+        };
+        let mut fs = CrashFs::new();
+        let mut pool = open(fs.clone());
+        let [series, _] = seed_commit_batch(&mut pool);
+        pool.advance_committed_batch(&COMMIT_BATCH).unwrap();
+        let (tablet, epoch, _) = COMMIT_BATCH[0];
+        let scope = ScopeId(2);
+        let point = |ts, seq| TimedSample {
+            series_id: series,
+            timestamp_ms: ts,
+            start_timestamp_ms: if ts > 100 { seq as i64 } else { 0 },
+            value: SampleValue::Float(seq as f64),
+            origin: OriginSeq::new(epoch, TabletSeq::FIRST, 0),
+        };
+        // Part 3 starts before part 2 and ends after it, so both time
+        // planning and newest-first pruning visit the newer file first.
+        for (seq, timestamps) in [
+            (2u64, vec![100, 150, 160, 200]),
+            (3, vec![0, 150, 160, 3000]),
+            (4, vec![160, 4000]),
+        ] {
+            let frame = WalRecordPayload::PrimaryWrite {
+                recorded_at: MonoMillis(0),
+                sub_batch_id: SubBatchId(seq.into()),
+                payload_sha256: [seq as u8; 32],
+                series_defs: vec![],
+                samples: timestamps.into_iter().map(|ts| point(ts, seq)).collect(),
+            };
+            pool.append_wal_or_poison(&[(tablet, epoch, TabletSeq(seq), scope, frame)])
+                .unwrap();
+            drop(pool);
+            fs = fs.crash_image().recover();
+            pool = open(fs.clone());
+            if seq == 3 {
+                let wm = ReadWatermark::new(epoch, TabletSeq(3));
+                let window = TimeRange::inclusive(150, 150).unwrap();
+                pool.sim_step_checkpoint_l0().unwrap();
+                let read = pool.open_read_view(tablet, scope, wm).unwrap();
+                assert_eq!(
+                    read.query_series_samples(series, window).unwrap(),
+                    [point(150, 2)]
+                );
+                let mut found = Vec::new();
+                pool.open_selected_read_view(tablet, scope, wm, &[window])
+                    .unwrap()
+                    .visit_series_selected(
+                        &[window],
+                        Some(&[series]),
+                        |_, out| {
+                            out.push(window);
+                            true
+                        },
+                        |e| e,
+                        |_, rows| {
+                            found.extend(rows);
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(found, [point(150, 2)]);
+            }
+            pool.advance_committed_seq(tablet, epoch, TabletSeq(seq))
+                .unwrap();
+            pool.sim_step_checkpoint_l0().unwrap();
+        }
+        let check = |pool: &PersistentTabletPool<CrashFs, SimClock>| {
+            let wm = ReadWatermark::new(epoch, TabletSeq(4));
+            let expected = [point(150, 3), point(160, 4)];
+            let window = TimeRange::inclusive(150, 160).unwrap();
+            let ordinary = pool
+                .open_read_view(tablet, scope, wm)
+                .unwrap()
+                .query_series_samples(series, window)
+                .unwrap();
+            assert_eq!(ordinary, expected);
+            let windows = [150, 160].map(|ts| TimeRange::inclusive(ts, ts).unwrap());
+            for latest in [true, false] {
+                for count in [1, 2] {
+                    let selected = &windows[..count];
+                    let mut found = Vec::new();
+                    pool.open_selected_read_view(tablet, scope, wm, selected)
+                        .unwrap()
+                        .visit_series_selected(
+                            selected,
+                            Some(&[series]),
+                            |_, out| {
+                                out.extend_from_slice(selected);
+                                latest
+                            },
+                            |e| e,
+                            |_, rows| {
+                                found.extend(rows);
+                                Ok(())
+                            },
+                        )
+                        .unwrap();
+                    assert_eq!(found, expected[..count]);
+                }
+            }
+        };
+        check(&pool);
+        let later = pool.l0_parts(tablet).unwrap()[1].part_id;
+        assert!(matches!(
+            pool.compact_l0_batch_to_l1(tablet, &[later]),
+            Err(ContractError::InvalidArgument(
+                "L0 split would change precedence over an earlier file"
+            ))
+        ));
+        check(&pool);
+        let mut files = Vec::new();
+        for part in pool.l0_parts(tablet).unwrap() {
+            let made = pool
+                .compact_l0_batch_to_l1(tablet, &[part.part_id])
+                .unwrap();
+            files.push(made[0].part_id);
+        }
+        assert_eq!(files.len(), 3);
+        check(&pool);
+        // Leave the winner at 160 outside the merge. A new output ID may
+        // not turn the old version into the new winner.
+        let policy = ScopeTierConfig::default().default_policy_for_tier(ScopeTier::Small);
+        let merged = pool
+            .compact_l1_parts(tablet, &[files[1], files[0]], 1, policy)
+            .unwrap();
+        assert!(matches!(merged, CompactionExecution::Merged { .. }));
+        check(&pool);
+        drop(pool);
+        check(&open(fs.crash_image().recover()));
+    }
+
+    #[test]
+    fn pending_wal_chain_releases_legacy_rows_as_the_live_checkpoint_advances() {
+        let open = |fs| {
+            PersistentTabletPool::open(
+                fs,
+                "/pending-replay-cut",
+                Arc::new(SimClock::default()),
+                TabletPoolConfig::default(),
+            )
+            .unwrap()
+        };
+        let fs = CrashFs::new();
+        let mut pool = open(fs.clone());
+        let [series, _] = seed_commit_batch(&mut pool);
+        pool.advance_committed_batch(&COMMIT_BATCH).unwrap();
+        let (tablet, epoch, _) = COMMIT_BATCH[0];
+        let scope = ScopeId(2);
+        let frame = |seq: u64, origin| {
+            (
+                tablet,
+                epoch,
+                TabletSeq(seq),
+                scope,
+                WalRecordPayload::PrimaryWrite {
+                    recorded_at: MonoMillis(0),
+                    sub_batch_id: SubBatchId(seq.into()),
+                    payload_sha256: [seq as u8; 32],
+                    series_defs: vec![],
+                    samples: vec![TimedSample {
+                        series_id: series,
+                        timestamp_ms: seq as i64 * 1_000,
+                        start_timestamp_ms: 0,
+                        value: SampleValue::Float(seq as f64),
+                        origin: OriginSeq::new(epoch, TabletSeq(origin), 0),
+                    }],
+                },
+            )
+        };
+        pool.append_wal_or_poison(&[frame(2, 1), frame(3, 4)])
+            .unwrap();
+        drop(pool);
+        let fs = fs.crash_image().recover();
+        let shared = parking_lot::Mutex::new(open(fs.clone()));
+        let mut pool = shared.lock();
+        pool.advance_committed_seq(tablet, epoch, TabletSeq(3))
+            .unwrap();
+        let fourth = prepare_existing_row(&mut pool, series, 4);
+        assert_eq!(pool.pending_tablets[&tablet].1.staging_samples.len(), 4);
+        drop(pool);
+        OnlineMaintenance::default().step(&shared).unwrap();
+        let mut pool = shared.lock();
+        let pending = &pool.pending_tablets[&tablet].1;
+        assert_eq!(pool.tablets[&tablet].fence.checkpoint_cut_seq, TabletSeq(2));
+        assert_eq!(pending.staging_samples.len(), 2);
+        assert_eq!(pending.replay_frames.as_ref().unwrap().retired, 2);
+        let PreparedCommitAdvance::Pending(commit) = pool
+            .prepare_advance_committed_batch(&[(tablet, epoch, TabletSeq(4))])
+            .unwrap()
+        else {
+            panic!("expected a commit record");
+        };
+        let fifth = prepare_existing_row(&mut pool, series, 5);
+        pool.publish_wal_up_to(&fourth.flush_durable().unwrap());
+        pool.publish_wal_up_to(&commit.flush_durable().unwrap());
+        drop(pool);
+        OnlineMaintenance::default().step(&shared).unwrap();
+        let mut pool = shared.into_inner();
+        let pending = &pool.pending_tablets[&tablet].1;
+        assert_eq!(pool.tablets[&tablet].fence.checkpoint_cut_seq, TabletSeq(4));
+        assert!(pending.staging_samples.is_empty());
+        assert!(pending.replay_frames.is_none());
+        assert!(!pending.staging_has_mismatched_seq);
+        let sixth = prepare_existing_row(&mut pool, series, 6);
+        assert!(pool.pending_tablets[&tablet].1.staging_samples.is_empty());
+        pool.publish_wal_up_to(&fifth.flush_durable().unwrap());
+        pool.publish_wal_up_to(&sixth.flush_durable().unwrap());
+        pool.advance_committed_seq(tablet, epoch, TabletSeq(6))
+            .unwrap();
+        drop(pool);
+        let pool = open(fs.crash_image().recover());
+        let rows = pool
+            .open_read_view(tablet, scope, ReadWatermark::new(epoch, TabletSeq(6)))
+            .unwrap()
+            .query_series_samples(series, CoverageManifest::ALL_TIME)
+            .unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.timestamp_ms).collect::<Vec<_>>(),
+            [1000, 2000, 3000, 4000, 5000, 6000]
         );
     }
 

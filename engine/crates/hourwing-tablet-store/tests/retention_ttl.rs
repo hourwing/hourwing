@@ -301,6 +301,82 @@ fn expires_fully_committed_old_l0_parts_directly_without_splitting() {
 }
 
 #[test]
+fn repeated_expiry_pages_unique_ids_and_reuses_old_labels_after_restart() {
+    const ROWS: u64 = 2048;
+    const ROUNDS: u64 = 10;
+    const LABEL_BYTES: usize = 512 << 10;
+    let root = tempfile::tempdir().unwrap();
+    let open = || {
+        let mut pool = PersistentTabletPool::open(
+            RealFs::default(),
+            root.path(),
+            Arc::new(SimClock::default()),
+            TabletPoolConfig {
+                label_cache_bytes: Some(LABEL_BYTES),
+                retention_period_ms: Some(60_000),
+                ..TabletPoolConfig::default()
+            },
+        )
+        .unwrap();
+        pool.enable_catalog_v2();
+        pool
+    };
+    let mut pool = open();
+    let slots = SlotRange::new(0, 127).unwrap();
+    pool.register_tablet(TabletRegistration::standard(
+        ScopeGroupId::SHARED,
+        TABLET,
+        slots,
+        EPOCH,
+        TabletRole::Secondary,
+        CoverageManifest::new_full(ScopeGroupId::SHARED, TABLET, slots, EPOCH),
+    ))
+    .unwrap();
+    let shared = Mutex::new(pool);
+    let mut worker = OnlineMaintenance::default();
+    let base = 1_700_000_000_000i64;
+    for round in 1..=ROUNDS {
+        let now = base + round as i64 * 120_000;
+        let seq = TabletSeq(round);
+        let ids = ((round - 1) * ROWS + 1)..=round * ROWS;
+        let definitions = ids.clone().map(|id| def_for(id, seq)).collect();
+        let samples = ids.map(|id| sample_at(id, seq, now, id as f64)).collect();
+        let ack = shared
+            .lock()
+            .apply_node_replicate_batch(NodeReplicateBatch {
+                frames: vec![replicate_frame(seq, seq, definitions, samples)],
+            });
+        assert!(ack.results[0].is_ok(), "{ack:?}");
+        worker.step_at_wall_ms(&shared, now).unwrap();
+        worker.step_at_wall_ms(&shared, now + 60_001).unwrap();
+        let pool = shared.lock();
+        assert!(pool.l0_parts(TABLET).unwrap().is_empty());
+        assert!(pool.l1_parts(TABLET).unwrap().is_empty());
+        // Retention releases samples. A late write must still resolve the
+        // original ID. Its labels need no per-ID entry in the heap tail.
+        assert_eq!(pool.identity_page_stats(), (round * ROWS, 0, 0));
+        let (bytes, overlay, dirty) = pool.identity_buffer_stats();
+        assert!(bytes <= LABEL_BYTES as u64, "round {round}: {bytes}");
+        assert_eq!((overlay, dirty), (0, 0));
+        let cache = pool.label_cache_stats().unwrap();
+        assert!(cache.eager_bytes + cache.hot_bytes + cache.metric_filter_bytes <= LABEL_BYTES);
+    }
+    drop(shared);
+    let mut pool = open();
+    assert_eq!(pool.identity_page_stats(), (ROUNDS * ROWS, 0, 0));
+    let now = base + (ROUNDS + 1) as i64 * 120_000;
+    assert!(query_all(&pool, TabletSeq(ROUNDS), 1, base, now).is_empty());
+    let seq = TabletSeq(ROUNDS + 1);
+    let row = sample_at(1, seq, now, 42.0);
+    let ack = pool.apply_node_replicate_batch(NodeReplicateBatch {
+        frames: vec![replicate_frame(seq, seq, vec![], vec![row.clone()])],
+    });
+    assert!(ack.results[0].is_ok(), "{ack:?}");
+    drop(pool);
+    assert_eq!(query_all(&open(), seq, 1, base, now), [row]);
+}
+
+#[test]
 fn disabled_retention_never_expires_historical_data() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();

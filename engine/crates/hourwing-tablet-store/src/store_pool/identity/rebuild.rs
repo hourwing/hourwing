@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Bound unpaged input per manifest index and across the shared WAL.
+//! Bound unpaged input during recovery and primary promotion.
 //! The manifest and its WAL remain authoritative if scratch space is unavailable.
 use super::*;
 
@@ -176,36 +176,84 @@ impl<'a, F: Fs> Rebuild<'a, F> {
         let seal = self.boundary(&def);
         Arc::make_mut(directory).apply_series_def(def)?;
         if seal {
-            if let Some(pages) = self.seal(directory.page_plan(1)) {
-                pages.install(directory, None);
-            }
-            if let Some(owner) = Arc::get_mut(directory) {
-                retire(|| owner.unpin_identity_pages());
-            }
+            let plan = directory.page_plan(1);
+            self.cut_directory(directory, plan);
         }
         Ok(())
+    }
+
+    pub(in crate::store_pool) fn finish_directory(
+        &mut self,
+        directory: &mut Arc<ReplicaSeriesDirectory>,
+        tablet: TabletId,
+        budget: PageBudget,
+    ) {
+        if self.filter.is_none() || self.rows == 0 {
+            return;
+        }
+        let plan = directory.page_plan_with_budget(budget.minimum, Some(budget.early_cut(tablet)));
+        self.cut_directory(directory, plan);
+    }
+
+    fn cut_directory(
+        &mut self,
+        directory: &mut Arc<ReplicaSeriesDirectory>,
+        plan: Option<IdentityPagePlan>,
+    ) {
+        if let Some(pages) = self.seal(plan) {
+            pages.install(directory, None);
+        }
+        if let Some(owner) = Arc::get_mut(directory) {
+            retire(|| owner.unpin_identity_pages());
+        }
     }
 
     pub(in crate::store_pool) fn seed(
         &mut self,
         directory: &mut Arc<ReplicaSeriesDirectory>,
         allocator: &mut Arc<PrimarySeriesAllocator>,
+        promotion_tail: Option<PageBudget>,
     ) -> Result<()> {
-        // The frozen view pins the directory, never the allocator. Rebuilding
-        // in ID order preserves the original highest-ID alias choice.
-        let definitions = directory.definitions_snapshot();
-        for def in definitions.all_defs() {
-            Arc::make_mut(allocator).restore_existing_ref(&def)?;
+        // Pin the outer handle only. A promotion can arrive with a large
+        // unflushed overlay, so avoid cloning the map in definitions_snapshot.
+        // ID order keeps the highest alias authoritative. Take the mutable
+        // allocator once per chunk, since a cut can swap its backing store.
+        let source = Arc::clone(directory);
+        let mut target = Arc::make_mut(allocator);
+        for def in source.all_defs() {
+            target.restore_existing_ref(&def)?;
             if self.boundary(&def) {
-                if let Some(pages) = self.seal(allocator.page_plan(1)) {
-                    pages.install(directory, Some(allocator));
-                }
-                if let Some(owner) = Arc::get_mut(allocator) {
-                    retire(|| owner.unpin_identity_pages());
-                }
+                let plan = target.page_plan(1);
+                self.cut_allocator(directory, allocator, plan);
+                target = Arc::make_mut(allocator);
             }
         }
+        // Recovery finishes both indexes in page_recovered. A batch of
+        // promotions may hold many ready allocators before installation.
+        // Apply the normal per-tablet gate to each remaining tail and
+        // release cold runs touched by its lookups, even without a new cut.
+        if let Some(budget) = promotion_tail.filter(|_| self.rows != 0 && self.filter.is_some()) {
+            let plan = allocator.page_plan_with_budget(
+                budget.minimum,
+                Some(budget.early_cut(allocator.tablet_id())),
+            );
+            self.cut_allocator(directory, allocator, plan);
+        }
         Ok(())
+    }
+
+    fn cut_allocator(
+        &mut self,
+        directory: &mut Arc<ReplicaSeriesDirectory>,
+        allocator: &mut Arc<PrimarySeriesAllocator>,
+        plan: Option<IdentityPagePlan>,
+    ) {
+        if let Some(pages) = self.seal(plan) {
+            pages.install(directory, Some(allocator));
+        }
+        if let Some(owner) = Arc::get_mut(allocator) {
+            retire(|| owner.unpin_identity_pages());
+        }
     }
 }
 
@@ -644,7 +692,7 @@ mod tests {
             PrimarySeriesAllocator::from_max_local_ids(tablet, range, &BTreeMap::new()).unwrap(),
         );
         Rebuild::new(&fs, &root, BUDGET, &mut failures)
-            .seed(&mut dir, &mut allocator)
+            .seed(&mut dir, &mut allocator, None)
             .unwrap();
         assert_eq!(failures, 0);
         assert_eq!(allocator.paged_identities(), RESTORE_ROWS * 2);

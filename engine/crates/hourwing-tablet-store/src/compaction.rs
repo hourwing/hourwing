@@ -527,6 +527,7 @@ pub(crate) fn split_l0_parts_to_l1_with_writer<F: Fs>(
         readers.push(reader);
     }
 
+    readers.sort_unstable_by_key(L0PartReader::part_id);
     let mut outputs = Vec::with_capacity(scopes.len());
     let mut extra = MAX_EXTRA_WINDOWS_PER_SPLIT;
     for scope_id in scopes {
@@ -613,9 +614,44 @@ pub enum CompactionExecution {
     },
 }
 
+/// An L0 file is read after all L1 files. Moving its later exact tie to
+/// L1 is safe only when no older copy can remain in L0. The section
+/// bounds are conservative even for files mixing multiple epochs.
+pub(crate) fn l0_may_tie(older: &L0PartMeta, later: &L0PartMeta) -> bool {
+    later.sections.iter().any(|right| {
+        let Some(left) = older.section_for_scope(right.scope_id) else {
+            return false;
+        };
+        if left.max_origin < right.min_origin
+            || right.max_origin < left.min_origin
+            || left
+                .section_time_range
+                .intersect(right.section_time_range)
+                .is_none()
+        {
+            return false;
+        }
+        let (short, long) = if left.series_bitmap.len() < right.series_bitmap.len() {
+            (&left.series_bitmap, &right.series_bitmap)
+        } else {
+            (&right.series_bitmap, &left.series_bitmap)
+        };
+        let mut other = long.iter().peekable();
+        short.iter().any(|id| {
+            while other.peek().is_some_and(|&next| next < id) {
+                other.next();
+            }
+            other.peek() == Some(&id)
+        })
+    })
+}
+
 /// Evaluates a [`CompactionWindow`] on `candidates` and executes either `Merge`, `HoldSeparate`,
 /// or `HashSplit` into `2^k` disjoint `HWPART01` files on `fs` (Spec §5.3, M3).
 /// Both rewrites preserve earlier sequence cuts even for fully committed inputs.
+/// This standalone encoder takes a complete input set. Use
+/// [`crate::PersistentTabletPool::compact_l1_parts`] for a partial rewrite
+/// so that exact ties in surviving files keep their precedence.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_l1_compaction<F: Fs>(
     fs: &F,
@@ -624,7 +660,7 @@ pub fn execute_l1_compaction<F: Fs>(
     mean_window_active_series_w: u64,
     policy: CompactionPolicy,
     next_part_id: &mut u64,
-    committed_watermark: Option<ReadWatermark>,
+    _committed_watermark: Option<ReadWatermark>,
     zstd_level: i32,
 ) -> Result<CompactionExecution> {
     execute_l1_compaction_with_writer(
@@ -634,10 +670,80 @@ pub fn execute_l1_compaction<F: Fs>(
         mean_window_active_series_w,
         policy,
         next_part_id,
-        committed_watermark,
+        None,
         zstd_level,
         |path, params, samples| write_l1_part_file(fs, path, params, samples),
     )
+}
+
+/// A replacement gets a fresh part ID. Do not let it outrank a later file
+/// left outside the merge. Only rows with an identical origin, series and
+/// timestamp can be affected, and those rows share every visibility cut.
+/// Both ordinary (disjoint origin) and disjoint historical runs skip I/O.
+fn preserve_later_ties<F: Fs>(
+    fs: &F,
+    dir: &Path,
+    input: &SingleScopePartMeta,
+    rows: &mut [TimedSample],
+    live: &BTreeMap<u64, SingleScopePartMeta>,
+    ordered: &[&(PathBuf, SingleScopePartMeta)],
+) -> Result<()> {
+    let key = |sample: &TimedSample| (sample.series_id, sample.timestamp_ms, sample.origin);
+    let mut buffer = Vec::new();
+    for (&id, other) in live.range((Excluded(input.part_id), Unbounded)) {
+        if input.scope_id != other.scope_id
+            || input.max_origin < other.min_origin
+            || input.min_origin > other.max_origin
+            || input.time_window.intersect(other.time_window).is_none()
+            || ordered
+                .binary_search_by_key(&id, |(_, part)| part.part_id)
+                .is_ok()
+        {
+            continue;
+        }
+        let bounds = other.series_time_bounds.view();
+        if !rows.iter().any(|row| {
+            (other.min_origin..=other.max_origin).contains(&row.origin)
+                && bounds
+                    .lookup(row.series_id)
+                    .is_some_and(|range| (range.min_ts..=range.max_ts).contains(&row.timestamp_ms))
+        }) {
+            continue;
+        }
+        drop(bounds);
+        let file = fs
+            .open(&dir.join(l1_part_filename(id)), Open::READ)
+            .map_err(|e| ContractError::StorageIo(format!("open overlapping L1 {id}: {e}")))?;
+        let reader = L1PartReader::open(file)?;
+        let meta = reader.meta();
+        if meta.part_id != id
+            || meta.tablet_id != input.tablet_id
+            || meta.scope_id != input.scope_id
+        {
+            return Err(ContractError::CorruptFormat(
+                "overlapping L1 disagrees with catalog",
+            ));
+        }
+        for page in reader.pages() {
+            if page.min_origin > input.max_origin
+                || page.max_origin < input.min_origin
+                || !page.overlaps_time(input.time_window)
+            {
+                continue;
+            }
+            // Part rows are ordered by the full key. The last duplicate
+            // is the one retained by compact_versions.
+            for winner in reader.read_page(page, &mut buffer)? {
+                let end = rows.partition_point(|row| key(row) <= key(&winner));
+                if let Some(row) = rows[..end].last_mut() {
+                    if key(row) == key(&winner) {
+                        *row = winner;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -648,7 +754,7 @@ pub(crate) fn execute_l1_compaction_with_writer<F: Fs>(
     mean_window_active_series_w: u64,
     policy: CompactionPolicy,
     next_part_id: &mut u64,
-    _committed_watermark: Option<ReadWatermark>,
+    live: Option<&BTreeMap<u64, SingleScopePartMeta>>,
     zstd_level: i32,
     mut write_part: impl FnMut(
         &Path,
@@ -684,7 +790,11 @@ pub(crate) fn execute_l1_compaction_with_writer<F: Fs>(
     let read_inputs = |kind: &str| -> Result<Vec<TimedSample>> {
         let mut all_samples = sample_buffer(candidates.iter().map(|(_, m)| m.sample_count))?;
         let mut scratch = SamplePageScratch::default();
-        for (path, expected_meta) in candidates {
+        // The planner ranks time windows. Decode in the same order as a
+        // full read so a later part still wins an exact origin tie.
+        let mut ordered: Vec<_> = candidates.iter().collect();
+        ordered.sort_unstable_by_key(|(_, meta)| meta.part_id);
+        for &(path, expected_meta) in &ordered {
             let file = fs.open(path, Open::READ).map_err(|e| {
                 ContractError::StorageIo(format!("open L1 {kind} {}: {e}", path.display()))
             })?;
@@ -699,7 +809,19 @@ pub(crate) fn execute_l1_compaction_with_writer<F: Fs>(
                     "on-disk L1 part_id mismatches manifest",
                 ));
             }
+            let first_row = all_samples.len();
             reader.read_all_samples_into(&mut all_samples, &mut scratch)?;
+            drop(reader);
+            if let Some(parts) = live {
+                preserve_later_ties(
+                    fs,
+                    dir,
+                    expected_meta,
+                    &mut all_samples[first_row..],
+                    parts,
+                    &ordered,
+                )?;
+            }
         }
         Ok(all_samples)
     };

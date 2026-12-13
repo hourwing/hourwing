@@ -106,7 +106,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         }
         Ok(RateReadView {
             directory: Arc::clone(&state.directory),
-            staging: state.staging_samples.clone(),
+            staging: state.committed_staging(),
             scope,
             watermark,
             range,

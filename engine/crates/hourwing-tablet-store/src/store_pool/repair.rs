@@ -134,7 +134,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             source_epoch: effective_wm.epoch,
             l1_files,
             l0_files,
-            staging: state.staging_samples.clone(),
+            staging: state.committed_staging(),
             directory: Arc::clone(&state.directory),
             max_local_by_slot,
             retry_ledger_entries,
@@ -622,7 +622,11 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             && old.uncommitted_seq_bounds.is_empty();
         let mut by_scope: BTreeMap<ScopeId, Vec<TimedSample>> = BTreeMap::new();
         if !keep_wal {
-            for (scope, row) in state.staging_samples.iter() {
+            for (scope, row) in state
+                .staging_samples
+                .iter()
+                .take(state.staging_frame_prefix(keep))
+            {
                 if row.origin.tablet_seq <= keep.0 {
                     by_scope.entry(*scope).or_default().push(row.into_owned());
                 }
@@ -644,19 +648,8 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         }
         state.uncommitted_seq_bounds.clear();
         if old.directory.has_definition_after(keep) {
-            // Stream into a fresh index so readers of the old generation keep their tail.
-            let mut directory = ReplicaSeriesDirectory::with_label_cache(
-                tablet_id,
-                state.fence.slot_range,
-                self.label_cache.clone(),
-            );
-            for def in old.directory.all_defs() {
-                if def.first_origin.tablet_seq <= keep.0 {
-                    directory.apply_series_def(def)?;
-                }
-            }
             // Both rejoin paths publish a replacement catalog for a new directory.
-            state.directory = Arc::new(directory);
+            state.directory = self.retained_directory(old, keep)?;
             state.dirty_defs = Arc::new(BTreeMap::new());
         }
         let mut ledger = RetryLedger::new(self.config.ledger_config)?;
@@ -790,60 +783,127 @@ fn committed_prefix(state: &DiskTabletState) -> TabletSeq {
     covered_prefix(&state.coverage, state.fence.committed_seq)
 }
 
-/// Copy-on-write identity inputs for building an allocator outside the WAL gate.
-/// Only the exclusive install may advance a fence or publish the allocator.
-pub struct PromotionSeed {
+struct PromotionSource {
     directory: Arc<ReplicaSeriesDirectory>,
     tablet: TabletId,
     slots: SlotRange,
     maxima: BTreeMap<SlotId, u64>,
 }
 
-pub struct PreparedPromotion {
-    seed: PromotionSeed,
-    allocator: PrimarySeriesAllocator,
+/// The same optional scratch budget and storage session as recovery. No
+/// durable file or pool lock is needed to prepare the new index.
+struct PromotionPaging<F> {
+    fs: Arc<F>,
+    root: PathBuf,
+    budget: Option<identity::PageBudget>,
+    failures: Arc<AtomicU64>,
 }
 
-impl PromotionSeed {
-    pub fn build(self) -> Result<PreparedPromotion> {
-        let mut allocator =
-            PrimarySeriesAllocator::from_max_local_ids(self.tablet, self.slots, &self.maxima)?;
-        for definition in self.directory.all_defs() {
-            allocator.restore_existing(definition)?;
-        }
-        Ok(PreparedPromotion {
-            seed: self,
-            allocator,
-        })
+impl<F: Fs> PromotionPaging<F> {
+    fn rebuild(
+        &self,
+        directory: &mut Arc<ReplicaSeriesDirectory>,
+        initial: PrimarySeriesAllocator,
+    ) -> Result<Arc<PrimarySeriesAllocator>> {
+        let mut allocator = Arc::new(initial);
+        let mut errors = 0;
+        let result = identity::Rebuild::new(self.fs.as_ref(), &self.root, self.budget, &mut errors)
+            .seed(directory, &mut allocator, self.budget);
+        identity::record_failures(&self.failures, errors);
+        result?;
+        Ok(allocator)
     }
 }
 
-impl DiskTabletState {
+/// Copy-on-write identity inputs for building an allocator outside the WAL gate.
+/// Only the exclusive install may advance a fence or publish the allocator.
+pub struct PromotionSeed<F = hourwing_faultfs::RealFs> {
+    source: PromotionSource,
+    paging: PromotionPaging<F>,
+}
+
+pub struct PreparedPromotion {
+    seed: PromotionSource,
+    allocator: Arc<PrimarySeriesAllocator>,
+}
+
+impl<F: Fs> PromotionSeed<F> {
+    pub fn build(self) -> Result<PreparedPromotion> {
+        let mut seed = self.source;
+        let initial =
+            PrimarySeriesAllocator::from_max_local_ids(seed.tablet, seed.slots, &seed.maxima)?;
+        let allocator = self.paging.rebuild(&mut seed.directory, initial)?;
+        Ok(PreparedPromotion { seed, allocator })
+    }
+}
+
+impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
+    /// Truncating a rejected tail can keep almost the entire old history.
+    /// Build the replacement with recovery's paging allowance while older
+    /// readers continue to hold the original directory.
+    fn retained_directory(
+        &self,
+        old: &DiskTabletState,
+        keep: TabletSeq,
+    ) -> Result<Arc<ReplicaSeriesDirectory>> {
+        let tablet = old.fence.tablet_id;
+        let budget = identity::threshold(&self.config, self.tablets.len());
+        let mut errors = 0;
+        let mut directory = Arc::new(ReplicaSeriesDirectory::with_label_cache(
+            tablet,
+            old.fence.slot_range,
+            self.label_cache.clone(),
+        ));
+        let mut rebuild = identity::Rebuild::new(self.fs.as_ref(), &self.root, budget, &mut errors);
+        let result = old
+            .directory
+            .all_defs()
+            .filter(|def| def.first_origin.tablet_seq <= keep.0)
+            .try_for_each(|def| rebuild.apply(&mut directory, def));
+        if let Some(budget) = budget.filter(|_| result.is_ok()) {
+            rebuild.finish_directory(&mut directory, tablet, budget);
+        }
+        identity::record_failures(&self.identity_page_failures, errors);
+        result?;
+        Ok(directory)
+    }
+
+    fn promotion_paging(&self) -> PromotionPaging<F> {
+        PromotionPaging {
+            fs: self.fs.clone(),
+            root: self.root.clone(),
+            budget: identity::threshold(&self.config, self.tablets.len()),
+            failures: self.identity_page_failures.clone(),
+        }
+    }
+
     pub(super) fn stage_promotion(
-        &mut self,
+        &self,
+        state: &mut DiskTabletState,
         tablet_id: TabletId,
         new_epoch: Epoch,
         prepared: Option<PreparedPromotion>,
     ) -> Result<RoleRecord> {
-        let prev_committed = self.fence.committed_seq;
-        let mut alloc = self.fence.promote_to_primary(new_epoch)?;
+        let prev_committed = state.fence.committed_seq;
+        let initial = state.fence.promote_to_primary(new_epoch)?;
         // A concurrent write can register an ID or advance a slot high-water
         // mark. A different allocation, even with the same length, is stale.
-        if let Some(valid) = prepared.filter(|ready| {
+        let allocator = if let Some(valid) = prepared.filter(|ready| {
             ready.seed.tablet == tablet_id
-                && ready.seed.slots == self.fence.slot_range
-                && ready.seed.maxima == self.fence.max_local_by_slot
-                && Arc::ptr_eq(&ready.seed.directory, &self.directory)
+                && ready.seed.slots == state.fence.slot_range
+                && ready.seed.maxima == state.fence.max_local_by_slot
+                && Arc::ptr_eq(&ready.seed.directory, &state.directory)
         }) {
-            alloc = valid.allocator;
+            valid.allocator
         } else {
-            for def in self.directory.all_defs() {
-                alloc.restore_existing(def)?;
-            }
-        }
-        self.allocator = Some(Arc::new(alloc));
-        Arc::make_mut(&mut self.coverage).advance_epoch(new_epoch)?;
-        self.sync_committed_coverage(prev_committed, self.fence.committed_seq)?;
+            // Rebuild only after the fence check. A valid prepared index
+            // does no scratch I/O in the exclusive installation path.
+            self.promotion_paging()
+                .rebuild(&mut state.directory, initial)?
+        };
+        state.allocator = Some(allocator);
+        Arc::make_mut(&mut state.coverage).advance_epoch(new_epoch)?;
+        state.sync_committed_coverage(prev_committed, state.fence.committed_seq)?;
         Ok((
             tablet_id,
             new_epoch,
@@ -852,7 +912,9 @@ impl DiskTabletState {
             WalRecordPayload::PromoteToPrimary { new_epoch },
         ))
     }
+}
 
+impl DiskTabletState {
     pub(super) fn stage_incumbent_advance(
         &mut self,
         tablet_id: TabletId,
@@ -962,13 +1024,16 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         self.apply_prepared_role_changes(changes, BTreeMap::new())
     }
 
-    pub fn promotion_seed(&self, tablet: TabletId) -> Option<PromotionSeed> {
+    pub fn promotion_seed(&self, tablet: TabletId) -> Option<PromotionSeed<F>> {
         let state = self.tablets.get(&tablet)?;
         (state.fence.role == TabletRole::Secondary).then(|| PromotionSeed {
-            directory: state.directory.clone(),
-            tablet,
-            slots: state.fence.slot_range,
-            maxima: state.fence.max_local_by_slot.clone(),
+            source: PromotionSource {
+                directory: state.directory.clone(),
+                tablet,
+                slots: state.fence.slot_range,
+                maxima: state.fence.max_local_by_slot.clone(),
+            },
+            paging: self.promotion_paging(),
         })
     }
 
@@ -993,8 +1058,8 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             };
             let mut state = current.clone();
             let staged_records = match change {
-                RoleChange::Promote(_, epoch) => state
-                    .stage_promotion(tablet_id, epoch, promotions.remove(&tablet_id))
+                RoleChange::Promote(_, epoch) => self
+                    .stage_promotion(&mut state, tablet_id, epoch, promotions.remove(&tablet_id))
                     .map(|r| vec![r]),
                 RoleChange::AdvanceIncumbent(_, epoch) => state
                     .stage_incumbent_advance(tablet_id, epoch)
@@ -1440,6 +1505,170 @@ fn decode_observed(
         content_sha256,
     };
     Ok((header, chunks))
+}
+
+#[cfg(test)]
+mod promotion_tests {
+    use super::*;
+    use hourwing_faultfs::RealFs;
+    use hourwing_tablet_contract::{SampleValue, SimClock, SubBatchId};
+
+    #[test]
+    fn prepared_and_stale_promotions_page_history_across_the_restore_cut() {
+        const CUT: u64 = 32 << 10;
+        let root = tempfile::tempdir().unwrap();
+        let open = || {
+            PersistentTabletPool::open(
+                RealFs::default(),
+                root.path(),
+                Arc::new(SimClock::new(0)),
+                TabletPoolConfig {
+                    label_cache_bytes: Some(512 << 10),
+                    ..TabletPoolConfig::default()
+                },
+            )
+            .unwrap()
+        };
+        let mut pool = open();
+        pool.enable_catalog_v2();
+        let group = ScopeGroupId::SHARED;
+        let epoch = Epoch(1);
+        let scope = ScopeId(2);
+        let [fresh, stale, small] = [TabletId(1), TabletId(2), TabletId(3)];
+        let slot = |tid: TabletId| SlotId(tid.0 as u16);
+        for tid in [fresh, stale, small] {
+            let slots = SlotRange::new(slot(tid).0, slot(tid).0).unwrap();
+            pool.register_tablet(TabletRegistration::standard(
+                group,
+                tid,
+                slots,
+                epoch,
+                TabletRole::Secondary,
+                CoverageManifest::new_full(group, tid, slots, epoch),
+            ))
+            .unwrap();
+        }
+        let def = |tid, local, name: u64, seq| {
+            SeriesDef::new(
+                scope,
+                SeriesId::encode(slot(tid), local).unwrap(),
+                vec![CanonicalLabel::new("id", name.to_string()).unwrap()],
+                OriginSeq::new(epoch, TabletSeq(seq), 0),
+            )
+            .unwrap()
+        };
+        let replicate = |pool: &mut PersistentTabletPool<RealFs, SimClock>,
+                         tid,
+                         seq: u64,
+                         defs: Vec<SeriesDef>| {
+            let frame = TabletReplicateFrame {
+                tablet_id: tid,
+                epoch,
+                tablet_seq: TabletSeq(seq),
+                scope_id: scope,
+                sub_batch_id: SubBatchId(u128::from(seq)),
+                payload_sha256: [seq as u8; 32],
+                piggybacked_committed_seq: TabletSeq::FIRST,
+                samples: vec![TimedSample {
+                    series_id: defs[0].series_id,
+                    timestamp_ms: seq as i64,
+                    start_timestamp_ms: 0,
+                    value: SampleValue::Float(1.0),
+                    origin: OriginSeq::new(epoch, TabletSeq(seq), 0),
+                }],
+                inline_series_defs: defs,
+            };
+            let batch = NodeReplicateBatch {
+                frames: vec![frame],
+            };
+            pool.apply_node_replicate_batch(batch)
+                .results
+                .pop()
+                .unwrap()
+                .unwrap();
+        };
+        for tid in [fresh, stale] {
+            let mut defs: Vec<_> = (1..=CUT).map(|id| def(tid, id, id, 1)).collect();
+            // The newest alias is in the hot suffix. Leave one hole below
+            // the high-water mark so filling it invalidates only the directory.
+            defs.push(def(tid, CUT + 2, 1, 1));
+            replicate(&mut pool, tid, 1, defs);
+        }
+        let tail = (1..=1024).map(|id| def(small, id, id, 1)).collect();
+        replicate(&mut pool, small, 1, tail);
+        drop(pool);
+        let mut pool = open();
+        for tid in [fresh, stale] {
+            assert!(pool.tablets[&tid].directory.paged_identities() > 0);
+        }
+
+        let ready = pool.promotion_seed(fresh).unwrap().build().unwrap();
+        assert_eq!(ready.allocator.paged_identities(), CUT as usize);
+        let built = Arc::clone(&ready.allocator);
+        let mut seed = pool.promotion_seed(stale).unwrap();
+        // An optional scratch error must be counted even if this build is
+        // discarded. It must leave a usable allocator and a healthy session.
+        seed.paging.root = root.path().join("missing");
+        let outdated = seed.build().unwrap();
+        assert_eq!(outdated.allocator.paged_identities(), 0);
+        let last = def(stale, CUT + 2, 1, 1);
+        assert_eq!(outdated.allocator.get(last.series_id), Some(last));
+        assert_eq!(pool.identity_page_stats().2, 1);
+        let late = def(stale, CUT + 1, CUT + 1, 2);
+        replicate(&mut pool, stale, 2, vec![late.clone()]);
+        let old = &pool.tablets[&stale];
+        let retained = pool.retained_directory(old, TabletSeq::FIRST).unwrap();
+        assert_eq!(retained.len(), CUT as usize + 1);
+        assert_eq!(retained.paged_identities(), CUT as usize);
+        assert_eq!(retained.get(late.series_id), None);
+        assert_eq!(old.directory.get(late.series_id).as_ref(), Some(&late));
+        let alias = def(stale, CUT + 2, 1, 1);
+        assert_eq!(retained.get(alias.series_id), Some(alias));
+        drop(retained);
+        assert_eq!(
+            outdated.seed.maxima,
+            pool.tablets[&stale].fence.max_local_by_slot
+        );
+
+        let changes = [fresh, stale].map(|tid| RoleChange::Promote(tid, Epoch(2)));
+        let prepared = BTreeMap::from([(fresh, ready), (stale, outdated)]);
+        let results = pool
+            .apply_prepared_role_changes(&changes, prepared)
+            .unwrap();
+        for result in results {
+            result.unwrap();
+        }
+        let installed = pool.tablets[&fresh].allocator.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&built, installed));
+        drop(built);
+        let rebuilt = pool.tablets[&stale].allocator.as_ref().unwrap();
+        assert_eq!(rebuilt.paged_identities(), CUT as usize);
+        assert_eq!(rebuilt.get(late.series_id), Some(late));
+        assert_eq!(pool.tablets[&stale].fence.committed_seq, TabletSeq(2));
+        assert_eq!(pool.identity_page_stats().2, 1);
+        // A direct promotion has no seed. Its entire history fits inside
+        // one rebuild window but already meets the per-tablet budget.
+        pool.promote_to_primary(small, Epoch(2)).unwrap();
+        let direct = pool.tablets[&small].allocator.as_ref().unwrap();
+        assert_eq!(direct.paged_identities(), 1024);
+        for tid in [fresh, stale] {
+            let first = def(tid, 1, 1, 1);
+            let allocator = pool.tablets[&tid].allocator.as_ref().unwrap();
+            assert_eq!(allocator.get(first.series_id), Some(first.clone()));
+            let mut allocate = |labels| {
+                pool.allocate_series(tid, scope, slot(tid), labels, OriginSeq::ZERO)
+                    .unwrap()
+            };
+            assert_eq!(
+                allocate(first.canonical_labels),
+                (def(tid, CUT + 2, 1, 1), false)
+            );
+            let next = def(tid, CUT + 3, CUT + 3, 1);
+            let (allocated, new) = allocate(next.canonical_labels);
+            assert!(new);
+            assert_eq!(allocated.series_id, next.series_id);
+        }
+    }
 }
 
 #[cfg(test)]
