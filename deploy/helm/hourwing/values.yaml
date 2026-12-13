@@ -32,6 +32,11 @@ peerTLS:
   # node-N.cert.pem and node-N.key.pem, plus gateway.cert.pem and gateway.key.pem when the
   # gateway is enabled. deploy/helm/create-peer-tls-secret.sh creates it from `hourwing cert`.
   existingSecret: ""
+  # ConfigMap holding crl.pem, the cluster CA's certificate revocation list. Empty means
+  # "<existingSecret>-crl", which create-peer-tls-secret.sh creates. Pods also start without it.
+  # Each process rereads the list every two seconds, so an updated ConfigMap applies once the
+  # kubelet refreshes the mounted file, without a restart.
+  crlConfigMap: ""
 
 auth:
   # Serve anonymous reads and writes. Only for a network where every client is trusted.

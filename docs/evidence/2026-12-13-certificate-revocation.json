@@ -1,0 +1,1059 @@
+{
+ "code": "working tree on top of faa9daa, uncommitted when measured",
+ "binary_sha256_prefix": "91715b29",
+ "environment": "Apple silicon macOS laptop, loopback only, other workloads running",
+ "runs": [
+  {
+   "binary": {
+    "sha256": "91715b29a8a81abb9c77d49d9f1bf6a2efe5e2298684f58b4693ccf98d2519c3"
+   },
+   "nodes": [
+    1,
+    2,
+    3
+   ],
+   "leader": 1,
+   "revoked_node": 3,
+   "gateway": {
+    "revoked": "gateway",
+    "cert_output": [
+     "revoked gateway.hourwing (serial 708af1ef767ea4ed34377ab3633b4a3f7ab69b3a); WORK/tls/crl.pem now lists 1 certificate(s)",
+     "moved its identity directory to WORK/tls/revoked/gateway-708af1ef767ea4ed34377ab3633b4a3f7ab69b3a",
+     "updated WORK/tls/node-1/crl.pem",
+     "updated WORK/tls/node-2/crl.pem",
+     "updated WORK/tls/node-3/crl.pem",
+     "Copy crl.pem into the identity directory of every running node and gateway; each rereads it within two seconds and closes connections with the revoked certificate.",
+     "Run `hourwing cert --out WORK/tls --nodes N` to issue a replacement identity."
+    ],
+    "revoke_command_s": 0.09,
+    "applied_s": {
+     "1": 0.81,
+     "2": 0.81,
+     "3": 0.81
+    },
+    "counters": {
+     "1": {
+      "hourwing_peer_crl_revoked": 1,
+      "hourwing_peer_crl_refused_total": 0,
+      "hourwing_peer_revoked_total{event=\"handshake\"}": 271,
+      "hourwing_peer_revoked_total{event=\"connection\"}": 2
+     },
+     "2": {
+      "hourwing_peer_crl_revoked": 1,
+      "hourwing_peer_crl_refused_total": 0,
+      "hourwing_peer_revoked_total{event=\"handshake\"}": 282,
+      "hourwing_peer_revoked_total{event=\"connection\"}": 1
+     },
+     "3": {
+      "hourwing_peer_crl_revoked": 1,
+      "hourwing_peer_crl_refused_total": 0,
+      "hourwing_peer_revoked_total{event=\"handshake\"}": 268,
+      "hourwing_peer_revoked_total{event=\"connection\"}": 1
+     }
+    },
+    "closed_connections": {
+     "1": 2,
+     "2": 1,
+     "3": 1
+    },
+    "old_gateway_exit": 0,
+    "replacement_ready_s": 0.18,
+    "at_s": 10.1,
+    "cut": {
+     "first_refusal_s": 0.77,
+     "last_ack_s": 0.63,
+     "acks_after_refusal": 0
+    },
+    "writes_while_revoked": {
+     "gateway": {
+      "attempts": 203,
+      "refused": 184,
+      "bursts": [
+       [
+        0.7,
+        5.94,
+        184
+       ]
+      ],
+      "longest_burst_s": 5.23,
+      "longest_without_ack_s": 5.32,
+      "slowest_write_s": 0.1,
+      "errors": {
+       "primary RPC: peer connection lost: peer closed connection without sending TLS close_notify: https://docs.rs/rustls/lates": 2,
+       "primary RPC: peer connection lost: received fatal alert: CertificateRevoked": 179,
+       "control plane quorum unavailable: peer connection lost: received fatal alert: CertificateRevoked": 3
+      }
+     },
+     "node-1": {
+      "attempts": 204,
+      "refused": 0,
+      "bursts": [],
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.14,
+      "slowest_write_s": 0.15,
+      "errors": {}
+     },
+     "node-2": {
+      "attempts": 202,
+      "refused": 0,
+      "bursts": [],
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.18,
+      "slowest_write_s": 0.15,
+      "errors": {}
+     },
+     "all": {
+      "attempts": 609,
+      "refused": 184,
+      "bursts": [
+       [
+        0.7,
+        5.94,
+        184
+       ]
+      ],
+      "longest_burst_s": 5.23,
+      "longest_without_ack_s": 0.1,
+      "slowest_write_s": 0.15,
+      "errors": {
+       "primary RPC: peer connection lost: peer closed connection without sending TLS close_notify: https://docs.rs/rustls/lates": 2,
+       "primary RPC: peer connection lost: received fatal alert: CertificateRevoked": 179,
+       "control plane quorum unavailable: peer connection lost: received fatal alert: CertificateRevoked": 3
+      }
+     }
+    },
+    "replacement_first_ack_s": 0.13,
+    "writes_after_replacement": {
+     "gateway": {
+      "attempts": 75,
+      "refused": 2,
+      "bursts": [
+       [
+        0.05,
+        0.07,
+        2
+       ]
+      ],
+      "longest_burst_s": 0.02,
+      "longest_without_ack_s": 0.23,
+      "slowest_write_s": 0.17,
+      "errors": {
+       "connection error: ConnectionRefusedError": 2
+      }
+     },
+     "node-1": {
+      "attempts": 77,
+      "refused": 0,
+      "bursts": [],
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.16,
+      "slowest_write_s": 0.21,
+      "errors": {}
+     },
+     "node-2": {
+      "attempts": 78,
+      "refused": 0,
+      "bursts": [],
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.18,
+      "slowest_write_s": 0.18,
+      "errors": {}
+     },
+     "all": {
+      "attempts": 230,
+      "refused": 2,
+      "bursts": [
+       [
+        0.05,
+        0.07,
+        2
+       ]
+      ],
+      "longest_burst_s": 0.02,
+      "longest_without_ack_s": 0.12,
+      "slowest_write_s": 0.21,
+      "errors": {
+       "connection error: ConnectionRefusedError": 2
+      }
+     }
+    }
+   },
+   "node": {
+    "revoked": "node-3",
+    "cert_output": [
+     "revoked node-3.hourwing (serial 20a3945a9d7e76fe419ee28196bd2aec7c7915db); WORK/tls/crl.pem now lists 2 certificate(s)",
+     "moved its identity directory to WORK/tls/revoked/node-3-20a3945a9d7e76fe419ee28196bd2aec7c7915db",
+     "updated WORK/tls/gateway/crl.pem",
+     "updated WORK/tls/node-1/crl.pem",
+     "updated WORK/tls/node-2/crl.pem",
+     "Copy crl.pem into the identity directory of every running node and gateway; each rereads it within two seconds and closes connections with the revoked certificate.",
+     "Run `hourwing cert --out WORK/tls --nodes N` to issue a replacement identity."
+    ],
+    "revoke_command_s": 0.14,
+    "applied_s": {
+     "1": 0.55,
+     "2": 0.55
+    },
+    "failed_over_s": 8.17,
+    "placement_without_target": [
+     [
+      21,
+      11,
+      0
+     ],
+     [
+      11,
+      21,
+      0
+     ]
+    ],
+    "counters": {
+     "1": {
+      "hourwing_peer_crl_revoked": 2,
+      "hourwing_peer_crl_refused_total": 0,
+      "hourwing_peer_revoked_total{event=\"handshake\"}": 480,
+      "hourwing_peer_revoked_total{event=\"connection\"}": 6
+     },
+     "2": {
+      "hourwing_peer_crl_revoked": 2,
+      "hourwing_peer_crl_refused_total": 0,
+      "hourwing_peer_revoked_total{event=\"handshake\"}": 616,
+      "hourwing_peer_revoked_total{event=\"connection\"}": 4
+     }
+    },
+    "closed_connections": {
+     "1": 4,
+     "2": 3
+    },
+    "exit_status": 0,
+    "exit_s": 15.07,
+    "replacement_ready_s": 3.51,
+    "settled_s": 17.16,
+    "placement": [
+     [
+      11,
+      11,
+      10
+     ],
+     [
+      10,
+      11,
+      11
+     ]
+    ],
+    "at_s": 24.38,
+    "writes_while_revoked": {
+     "gateway": {
+      "attempts": 649,
+      "refused": 153,
+      "bursts": [
+       [
+        0.53,
+        4.94,
+        153
+       ]
+      ],
+      "longest_burst_s": 4.41,
+      "longest_without_ack_s": 3.42,
+      "slowest_write_s": 3.57,
+      "errors": {
+       "primary RPC: secondary durability RPC: peer connection lost: Connection reset by peer (os error 54)": 1,
+       "primary RPC: secondary durability RPC: peer connection lost: invalid peer certificate: Revoked": 87,
+       "primary RPC: secondary durability RPC: peer connection lost: received fatal alert: CertificateRevoked": 16,
+       "primary RPC: peer connection lost: invalid peer certificate: Revoked": 49
+      }
+     },
+     "node-1": {
+      "attempts": 652,
+      "refused": 153,
+      "bursts": [
+       [
+        0.54,
+        4.97,
+        153
+       ]
+      ],
+      "longest_burst_s": 4.43,
+      "longest_without_ack_s": 3.39,
+      "slowest_write_s": 3.65,
+      "errors": {
+       "primary RPC: secondary durability RPC: peer connection lost: the CRL revokes the peer's certificate": 1,
+       "primary RPC: peer connection lost: invalid peer certificate: Revoked": 70,
+       "primary RPC: secondary durability RPC: peer connection lost: invalid peer certificate: Revoked": 82
+      }
+     },
+     "node-2": {
+      "attempts": 650,
+      "refused": 151,
+      "bursts": [
+       [
+        0.55,
+        4.98,
+        151
+       ]
+      ],
+      "longest_burst_s": 4.44,
+      "longest_without_ack_s": 3.42,
+      "slowest_write_s": 3.59,
+      "errors": {
+       "primary RPC: peer connection lost: invalid peer certificate: Revoked": 65,
+       "secondary durability RPC: peer connection lost: invalid peer certificate: Revoked": 86
+      }
+     },
+     "all": {
+      "attempts": 1951,
+      "refused": 457,
+      "bursts": [
+       [
+        0.53,
+        4.98,
+        457
+       ]
+      ],
+      "longest_burst_s": 4.46,
+      "longest_without_ack_s": 3.36,
+      "slowest_write_s": 3.65,
+      "errors": {
+       "primary RPC: secondary durability RPC: peer connection lost: Connection reset by peer (os error 54)": 1,
+       "primary RPC: secondary durability RPC: peer connection lost: the CRL revokes the peer's certificate": 1,
+       "primary RPC: peer connection lost: invalid peer certificate: Revoked": 184,
+       "primary RPC: secondary durability RPC: peer connection lost: invalid peer certificate: Revoked": 169,
+       "secondary durability RPC: peer connection lost: invalid peer certificate: Revoked": 86,
+       "primary RPC: secondary durability RPC: peer connection lost: received fatal alert: CertificateRevoked": 16
+      }
+     }
+    },
+    "writes_after_replacement": {
+     "gateway": {
+      "attempts": 378,
+      "refused": 0,
+      "bursts": [],
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.4,
+      "slowest_write_s": 0.44,
+      "errors": {}
+     },
+     "node-1": {
+      "attempts": 377,
+      "refused": 0,
+      "bursts": [],
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.55,
+      "slowest_write_s": 0.43,
+      "errors": {}
+     },
+     "node-2": {
+      "attempts": 377,
+      "refused": 0,
+      "bursts": [],
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.34,
+      "slowest_write_s": 0.65,
+      "errors": {}
+     },
+     "all": {
+      "attempts": 1132,
+      "refused": 0,
+      "bursts": [],
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.23,
+      "slowest_write_s": 0.65,
+      "errors": {}
+     }
+    }
+   },
+   "final": {
+    "placement": [
+     [
+      11,
+      11,
+      10
+     ],
+     [
+      10,
+      11,
+      11
+     ]
+    ],
+    "counters": {
+     "1": {
+      "hourwing_peer_crl_revoked": 2,
+      "hourwing_peer_crl_refused_total": 0,
+      "hourwing_peer_revoked_total{event=\"handshake\"}": 671,
+      "hourwing_peer_revoked_total{event=\"connection\"}": 6
+     },
+     "2": {
+      "hourwing_peer_crl_revoked": 2,
+      "hourwing_peer_crl_refused_total": 0,
+      "hourwing_peer_revoked_total{event=\"handshake\"}": 658,
+      "hourwing_peer_revoked_total{event=\"connection\"}": 4
+     },
+     "3": {
+      "hourwing_peer_crl_revoked": 2,
+      "hourwing_peer_crl_refused_total": 0,
+      "hourwing_peer_revoked_total{event=\"handshake\"}": 0,
+      "hourwing_peer_revoked_total{event=\"connection\"}": 0
+     }
+    },
+    "ledger": {
+     "verified": 4799,
+     "unacknowledged_visible": 12
+    },
+    "pairs": 32
+   },
+   "overall": {
+    "gateway": {
+     "attempts": 1814,
+     "refused": 339,
+     "bursts": [
+      [
+       10.81,
+       16.12,
+       186
+      ],
+      [
+       24.91,
+       29.32,
+       153
+      ]
+     ],
+     "longest_burst_s": 5.31,
+     "longest_without_ack_s": 5.45,
+     "slowest_write_s": 3.57,
+     "errors": {
+      "primary RPC: peer connection lost: peer closed connection without sending TLS close_notify: https://docs.rs/rustls/lates": 2,
+      "primary RPC: peer connection lost: received fatal alert: CertificateRevoked": 179,
+      "control plane quorum unavailable: peer connection lost: received fatal alert: CertificateRevoked": 3,
+      "connection error: ConnectionRefusedError": 2,
+      "primary RPC: secondary durability RPC: peer connection lost: Connection reset by peer (os error 54)": 1,
+      "primary RPC: secondary durability RPC: peer connection lost: invalid peer certificate: Revoked": 87,
+      "primary RPC: secondary durability RPC: peer connection lost: received fatal alert: CertificateRevoked": 16,
+      "primary RPC: peer connection lost: invalid peer certificate: Revoked": 49
+     }
+    },
+    "node-1": {
+     "attempts": 1814,
+     "refused": 153,
+     "bursts": [
+      [
+       24.92,
+       29.35,
+       153
+      ]
+     ],
+     "longest_burst_s": 4.43,
+     "longest_without_ack_s": 3.39,
+     "slowest_write_s": 3.65,
+     "errors": {
+      "primary RPC: secondary durability RPC: peer connection lost: the CRL revokes the peer's certificate": 1,
+      "primary RPC: peer connection lost: invalid peer certificate: Revoked": 70,
+      "primary RPC: secondary durability RPC: peer connection lost: invalid peer certificate: Revoked": 82
+     }
+    },
+    "node-2": {
+     "attempts": 1814,
+     "refused": 151,
+     "bursts": [
+      [
+       24.92,
+       29.36,
+       151
+      ]
+     ],
+     "longest_burst_s": 4.44,
+     "longest_without_ack_s": 3.42,
+     "slowest_write_s": 3.59,
+     "errors": {
+      "primary RPC: peer connection lost: invalid peer certificate: Revoked": 65,
+      "secondary durability RPC: peer connection lost: invalid peer certificate: Revoked": 86
+     }
+    },
+    "all": {
+     "attempts": 5442,
+     "refused": 643,
+     "bursts": [
+      [
+       10.81,
+       16.12,
+       186
+      ],
+      [
+       24.91,
+       29.36,
+       457
+      ]
+     ],
+     "longest_burst_s": 5.31,
+     "longest_without_ack_s": 3.36,
+     "slowest_write_s": 3.65,
+     "errors": {
+      "primary RPC: peer connection lost: peer closed connection without sending TLS close_notify: https://docs.rs/rustls/lates": 2,
+      "primary RPC: peer connection lost: received fatal alert: CertificateRevoked": 179,
+      "control plane quorum unavailable: peer connection lost: received fatal alert: CertificateRevoked": 3,
+      "connection error: ConnectionRefusedError": 2,
+      "primary RPC: secondary durability RPC: peer connection lost: Connection reset by peer (os error 54)": 1,
+      "primary RPC: secondary durability RPC: peer connection lost: the CRL revokes the peer's certificate": 1,
+      "primary RPC: peer connection lost: invalid peer certificate: Revoked": 184,
+      "primary RPC: secondary durability RPC: peer connection lost: invalid peer certificate: Revoked": 169,
+      "secondary durability RPC: peer connection lost: invalid peer certificate: Revoked": 86,
+      "primary RPC: secondary durability RPC: peer connection lost: received fatal alert: CertificateRevoked": 16
+     }
+    }
+   },
+   "writes": {
+    "204": 4799,
+    "503": 641,
+    "-1": 2
+   },
+   "failures": []
+  },
+  {
+   "binary": {
+    "sha256": "91715b29a8a81abb9c77d49d9f1bf6a2efe5e2298684f58b4693ccf98d2519c3"
+   },
+   "nodes": [
+    1,
+    2,
+    3
+   ],
+   "leader": 1,
+   "revoked_node": 3,
+   "gateway": {
+    "revoked": "gateway",
+    "cert_output": [
+     "revoked gateway.hourwing (serial 34082816ef909d075d0413c8cc0ff7571fa18f46); WORK/tls/crl.pem now lists 1 certificate(s)",
+     "moved its identity directory to WORK/tls/revoked/gateway-34082816ef909d075d0413c8cc0ff7571fa18f46",
+     "updated WORK/tls/node-1/crl.pem",
+     "updated WORK/tls/node-2/crl.pem",
+     "updated WORK/tls/node-3/crl.pem",
+     "Copy crl.pem into the identity directory of every running node and gateway; each rereads it within two seconds and closes connections with the revoked certificate.",
+     "Run `hourwing cert --out WORK/tls --nodes N` to issue a replacement identity."
+    ],
+    "revoke_command_s": 0.12,
+    "applied_s": {
+     "1": 0.74,
+     "2": 0.8,
+     "3": 0.74
+    },
+    "counters": {
+     "1": {
+      "hourwing_peer_crl_revoked": 1,
+      "hourwing_peer_crl_refused_total": 0,
+      "hourwing_peer_revoked_total{event=\"handshake\"}": 266,
+      "hourwing_peer_revoked_total{event=\"connection\"}": 2
+     },
+     "2": {
+      "hourwing_peer_crl_revoked": 1,
+      "hourwing_peer_crl_refused_total": 0,
+      "hourwing_peer_revoked_total{event=\"handshake\"}": 280,
+      "hourwing_peer_revoked_total{event=\"connection\"}": 1
+     },
+     "3": {
+      "hourwing_peer_crl_revoked": 1,
+      "hourwing_peer_crl_refused_total": 0,
+      "hourwing_peer_revoked_total{event=\"handshake\"}": 266,
+      "hourwing_peer_revoked_total{event=\"connection\"}": 1
+     }
+    },
+    "closed_connections": {
+     "1": 2,
+     "2": 1,
+     "3": 1
+    },
+    "old_gateway_exit": 0,
+    "replacement_ready_s": 0.18,
+    "at_s": 10.14,
+    "cut": {
+     "first_refusal_s": 0.76,
+     "last_ack_s": 0.6,
+     "acks_after_refusal": 0
+    },
+    "writes_while_revoked": {
+     "gateway": {
+      "attempts": 200,
+      "refused": 181,
+      "bursts": [
+       [
+        0.66,
+        5.9,
+        181
+       ]
+      ],
+      "longest_burst_s": 5.25,
+      "longest_without_ack_s": 5.33,
+      "slowest_write_s": 0.1,
+      "errors": {
+       "primary RPC: peer connection lost: peer closed connection without sending TLS close_notify: https://docs.rs/rustls/lates": 2,
+       "primary RPC: peer connection lost: received fatal alert: CertificateRevoked": 176,
+       "control plane quorum unavailable: peer connection lost: received fatal alert: CertificateRevoked": 3
+      }
+     },
+     "node-1": {
+      "attempts": 202,
+      "refused": 0,
+      "bursts": [],
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.26,
+      "slowest_write_s": 0.18,
+      "errors": {}
+     },
+     "node-2": {
+      "attempts": 202,
+      "refused": 0,
+      "bursts": [],
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.31,
+      "slowest_write_s": 0.29,
+      "errors": {}
+     },
+     "all": {
+      "attempts": 604,
+      "refused": 181,
+      "bursts": [
+       [
+        0.66,
+        5.9,
+        181
+       ]
+      ],
+      "longest_burst_s": 5.25,
+      "longest_without_ack_s": 0.12,
+      "slowest_write_s": 0.29,
+      "errors": {
+       "primary RPC: peer connection lost: peer closed connection without sending TLS close_notify: https://docs.rs/rustls/lates": 2,
+       "primary RPC: peer connection lost: received fatal alert: CertificateRevoked": 176,
+       "control plane quorum unavailable: peer connection lost: received fatal alert: CertificateRevoked": 3
+      }
+     }
+    },
+    "replacement_first_ack_s": 0.14,
+    "writes_after_replacement": {
+     "gateway": {
+      "attempts": 76,
+      "refused": 4,
+      "bursts": [
+       [
+        0.0,
+        0.06,
+        4
+       ]
+      ],
+      "longest_burst_s": 0.06,
+      "longest_without_ack_s": 0.23,
+      "slowest_write_s": 0.22,
+      "errors": {
+       "connection error: ConnectionRefusedError": 4
+      }
+     },
+     "node-1": {
+      "attempts": 76,
+      "refused": 0,
+      "bursts": [],
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.18,
+      "slowest_write_s": 0.19,
+      "errors": {}
+     },
+     "node-2": {
+      "attempts": 76,
+      "refused": 0,
+      "bursts": [],
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.18,
+      "slowest_write_s": 0.14,
+      "errors": {}
+     },
+     "all": {
+      "attempts": 228,
+      "refused": 4,
+      "bursts": [
+       [
+        0.0,
+        0.06,
+        4
+       ]
+      ],
+      "longest_burst_s": 0.06,
+      "longest_without_ack_s": 0.09,
+      "slowest_write_s": 0.22,
+      "errors": {
+       "connection error: ConnectionRefusedError": 4
+      }
+     }
+    }
+   },
+   "node": {
+    "revoked": "node-3",
+    "cert_output": [
+     "revoked node-3.hourwing (serial 12d230f315da70fc7d6a79e3191e379c4534c925); WORK/tls/crl.pem now lists 2 certificate(s)",
+     "moved its identity directory to WORK/tls/revoked/node-3-12d230f315da70fc7d6a79e3191e379c4534c925",
+     "updated WORK/tls/gateway/crl.pem",
+     "updated WORK/tls/node-1/crl.pem",
+     "updated WORK/tls/node-2/crl.pem",
+     "Copy crl.pem into the identity directory of every running node and gateway; each rereads it within two seconds and closes connections with the revoked certificate.",
+     "Run `hourwing cert --out WORK/tls --nodes N` to issue a replacement identity."
+    ],
+    "revoke_command_s": 0.08,
+    "applied_s": {
+     "1": 0.55,
+     "2": 0.61
+    },
+    "failed_over_s": 8.16,
+    "placement_without_target": [
+     [
+      21,
+      11,
+      0
+     ],
+     [
+      11,
+      21,
+      0
+     ]
+    ],
+    "counters": {
+     "1": {
+      "hourwing_peer_crl_revoked": 2,
+      "hourwing_peer_crl_refused_total": 0,
+      "hourwing_peer_revoked_total{event=\"handshake\"}": 489,
+      "hourwing_peer_revoked_total{event=\"connection\"}": 6
+     },
+     "2": {
+      "hourwing_peer_crl_revoked": 2,
+      "hourwing_peer_crl_refused_total": 0,
+      "hourwing_peer_revoked_total{event=\"handshake\"}": 613,
+      "hourwing_peer_revoked_total{event=\"connection\"}": 4
+     }
+    },
+    "closed_connections": {
+     "1": 4,
+     "2": 3
+    },
+    "exit_status": 0,
+    "exit_s": 15.12,
+    "replacement_ready_s": 3.79,
+    "settled_s": 16.45,
+    "placement": [
+     [
+      11,
+      11,
+      10
+     ],
+     [
+      10,
+      11,
+      11
+     ]
+    ],
+    "at_s": 24.36,
+    "writes_while_revoked": {
+     "gateway": {
+      "attempts": 668,
+      "refused": 160,
+      "bursts": [
+       [
+        0.58,
+        4.95,
+        160
+       ]
+      ],
+      "longest_burst_s": 4.38,
+      "longest_without_ack_s": 3.28,
+      "slowest_write_s": 3.4,
+      "errors": {
+       "primary RPC: secondary durability RPC: peer connection lost: the CRL revokes the peer's certificate": 1,
+       "primary RPC: secondary durability RPC: peer connection lost: received fatal alert: CertificateRevoked": 20,
+       "primary RPC: secondary durability RPC: peer connection lost: invalid peer certificate: Revoked": 89,
+       "primary RPC: peer connection lost: invalid peer certificate: Revoked": 50
+      }
+     },
+     "node-1": {
+      "attempts": 669,
+      "refused": 158,
+      "bursts": [
+       [
+        0.55,
+        4.98,
+        158
+       ]
+      ],
+      "longest_burst_s": 4.43,
+      "longest_without_ack_s": 3.43,
+      "slowest_write_s": 3.35,
+      "errors": {
+       "primary RPC: peer connection lost: invalid peer certificate: Revoked": 71,
+       "primary RPC: secondary durability RPC: peer connection lost: invalid peer certificate: Revoked": 87
+      }
+     },
+     "node-2": {
+      "attempts": 670,
+      "refused": 157,
+      "bursts": [
+       [
+        0.53,
+        5.0,
+        157
+       ]
+      ],
+      "longest_burst_s": 4.47,
+      "longest_without_ack_s": 3.28,
+      "slowest_write_s": 3.29,
+      "errors": {
+       "primary RPC: secondary durability RPC: peer connection lost: Connection reset by peer (os error 54)": 1,
+       "secondary durability RPC: peer connection lost: invalid peer certificate: Revoked": 93,
+       "primary RPC: peer connection lost: invalid peer certificate: Revoked": 63
+      }
+     },
+     "all": {
+      "attempts": 2007,
+      "refused": 475,
+      "bursts": [
+       [
+        0.53,
+        5.0,
+        475
+       ]
+      ],
+      "longest_burst_s": 4.47,
+      "longest_without_ack_s": 3.26,
+      "slowest_write_s": 3.4,
+      "errors": {
+       "primary RPC: secondary durability RPC: peer connection lost: Connection reset by peer (os error 54)": 1,
+       "primary RPC: peer connection lost: invalid peer certificate: Revoked": 184,
+       "primary RPC: secondary durability RPC: peer connection lost: the CRL revokes the peer's certificate": 1,
+       "primary RPC: secondary durability RPC: peer connection lost: received fatal alert: CertificateRevoked": 20,
+       "secondary durability RPC: peer connection lost: invalid peer certificate: Revoked": 93,
+       "primary RPC: secondary durability RPC: peer connection lost: invalid peer certificate: Revoked": 176
+      }
+     }
+    },
+    "writes_after_replacement": {
+     "gateway": {
+      "attempts": 379,
+      "refused": 0,
+      "bursts": [],
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.3,
+      "slowest_write_s": 0.56,
+      "errors": {}
+     },
+     "node-1": {
+      "attempts": 380,
+      "refused": 0,
+      "bursts": [],
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.46,
+      "slowest_write_s": 0.45,
+      "errors": {}
+     },
+     "node-2": {
+      "attempts": 377,
+      "refused": 0,
+      "bursts": [],
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.31,
+      "slowest_write_s": 0.48,
+      "errors": {}
+     },
+     "all": {
+      "attempts": 1136,
+      "refused": 0,
+      "bursts": [],
+      "longest_burst_s": 0.0,
+      "longest_without_ack_s": 0.26,
+      "slowest_write_s": 0.56,
+      "errors": {}
+     }
+    }
+   },
+   "final": {
+    "placement": [
+     [
+      11,
+      11,
+      10
+     ],
+     [
+      10,
+      11,
+      11
+     ]
+    ],
+    "counters": {
+     "1": {
+      "hourwing_peer_crl_revoked": 2,
+      "hourwing_peer_crl_refused_total": 0,
+      "hourwing_peer_revoked_total{event=\"handshake\"}": 684,
+      "hourwing_peer_revoked_total{event=\"connection\"}": 6
+     },
+     "2": {
+      "hourwing_peer_crl_revoked": 2,
+      "hourwing_peer_crl_refused_total": 0,
+      "hourwing_peer_revoked_total{event=\"handshake\"}": 655,
+      "hourwing_peer_revoked_total{event=\"connection\"}": 4
+     },
+     "3": {
+      "hourwing_peer_crl_revoked": 2,
+      "hourwing_peer_crl_refused_total": 0,
+      "hourwing_peer_revoked_total{event=\"handshake\"}": 0,
+      "hourwing_peer_revoked_total{event=\"connection\"}": 0
+     }
+    },
+    "ledger": {
+     "verified": 4832,
+     "unacknowledged_visible": 14
+    },
+    "pairs": 32
+   },
+   "overall": {
+    "gateway": {
+     "attempts": 1831,
+     "refused": 345,
+     "bursts": [
+      [
+       10.8,
+       16.14,
+       185
+      ],
+      [
+       24.94,
+       29.31,
+       160
+      ]
+     ],
+     "longest_burst_s": 5.33,
+     "longest_without_ack_s": 5.47,
+     "slowest_write_s": 3.4,
+     "errors": {
+      "primary RPC: peer connection lost: peer closed connection without sending TLS close_notify: https://docs.rs/rustls/lates": 2,
+      "primary RPC: peer connection lost: received fatal alert: CertificateRevoked": 176,
+      "control plane quorum unavailable: peer connection lost: received fatal alert: CertificateRevoked": 3,
+      "connection error: ConnectionRefusedError": 4,
+      "primary RPC: secondary durability RPC: peer connection lost: the CRL revokes the peer's certificate": 1,
+      "primary RPC: secondary durability RPC: peer connection lost: received fatal alert: CertificateRevoked": 20,
+      "primary RPC: secondary durability RPC: peer connection lost: invalid peer certificate: Revoked": 89,
+      "primary RPC: peer connection lost: invalid peer certificate: Revoked": 50
+     }
+    },
+    "node-1": {
+     "attempts": 1831,
+     "refused": 158,
+     "bursts": [
+      [
+       24.91,
+       29.34,
+       158
+      ]
+     ],
+     "longest_burst_s": 4.43,
+     "longest_without_ack_s": 3.43,
+     "slowest_write_s": 3.35,
+     "errors": {
+      "primary RPC: peer connection lost: invalid peer certificate: Revoked": 71,
+      "primary RPC: secondary durability RPC: peer connection lost: invalid peer certificate: Revoked": 87
+     }
+    },
+    "node-2": {
+     "attempts": 1830,
+     "refused": 157,
+     "bursts": [
+      [
+       24.89,
+       29.36,
+       157
+      ]
+     ],
+     "longest_burst_s": 4.47,
+     "longest_without_ack_s": 3.28,
+     "slowest_write_s": 3.29,
+     "errors": {
+      "primary RPC: secondary durability RPC: peer connection lost: Connection reset by peer (os error 54)": 1,
+      "secondary durability RPC: peer connection lost: invalid peer certificate: Revoked": 93,
+      "primary RPC: peer connection lost: invalid peer certificate: Revoked": 63
+     }
+    },
+    "all": {
+     "attempts": 5492,
+     "refused": 660,
+     "bursts": [
+      [
+       10.8,
+       16.14,
+       185
+      ],
+      [
+       24.89,
+       29.36,
+       475
+      ]
+     ],
+     "longest_burst_s": 5.33,
+     "longest_without_ack_s": 3.26,
+     "slowest_write_s": 3.4,
+     "errors": {
+      "primary RPC: peer connection lost: peer closed connection without sending TLS close_notify: https://docs.rs/rustls/lates": 2,
+      "primary RPC: peer connection lost: received fatal alert: CertificateRevoked": 176,
+      "control plane quorum unavailable: peer connection lost: received fatal alert: CertificateRevoked": 3,
+      "connection error: ConnectionRefusedError": 4,
+      "primary RPC: secondary durability RPC: peer connection lost: Connection reset by peer (os error 54)": 1,
+      "primary RPC: peer connection lost: invalid peer certificate: Revoked": 184,
+      "primary RPC: secondary durability RPC: peer connection lost: the CRL revokes the peer's certificate": 1,
+      "primary RPC: secondary durability RPC: peer connection lost: received fatal alert: CertificateRevoked": 20,
+      "secondary durability RPC: peer connection lost: invalid peer certificate: Revoked": 93,
+      "primary RPC: secondary durability RPC: peer connection lost: invalid peer certificate: Revoked": 176
+     }
+    }
+   },
+   "writes": {
+    "204": 4832,
+    "503": 656,
+    "-1": 4
+   },
+   "failures": []
+  }
+ ],
+ "first_run_with_an_earlier_probe": {
+  "note": "the probe then waited for caught-up secondaries without the revoked node, which interim replicas only reach after dead_node_delay (5 minutes); it timed out after 120 s although every tablet had failed over, and passed every other check",
+  "failures": [
+   "node: tablets did not fail over without the revoked node"
+  ],
+  "writes": {
+   "204": 14557,
+   "503": 652,
+   "-1": 3
+  },
+  "gateway_cut": {
+   "first_refusal_s": 0.73,
+   "last_ack_s": 0.67,
+   "acks_after_refusal": 0
+  },
+  "node_applied_s": {
+   "1": 0.64,
+   "2": 0.64
+  },
+  "final": {
+   "placement": [
+    [
+     11,
+     11,
+     10
+    ],
+    [
+     10,
+     11,
+     11
+    ]
+   ],
+   "ledger": {
+    "verified": 14557,
+    "unacknowledged_visible": 11
+   },
+   "pairs": 32
+  }
+ },
+ "workspace_tests": {
+  "passed": 912,
+  "failed": 0,
+  "ignored": 1
+ }
+}
