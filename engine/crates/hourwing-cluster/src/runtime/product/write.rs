@@ -692,6 +692,7 @@ impl ClusterRuntime {
         &self,
         requests: Vec<Vec<PrimaryWriteInput>>,
     ) -> Result<(Vec<WriteReply>, Instant, bool), ClusterHttpError> {
+        let _group = crate::latency::PRIMARY_GROUP.timer();
         let (id, node) = self.product_node()?;
         let product = self.product()?;
         let single = self.single_replica();

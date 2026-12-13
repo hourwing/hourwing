@@ -2722,6 +2722,10 @@ impl ClusterRuntime {
 
         let mut final_tickets = Vec::new();
         let mut local_completion = None;
+        let verify_write = |tickets: &[PinnedReadTicket]| {
+            let _verify = crate::latency::WRITE_VERIFY.timer();
+            self.verify_tickets_before_return(tickets)
+        };
         if let Some(product) = &self.product {
             let mut first_err = None;
             if by_primary.len() <= 1 {
@@ -2766,7 +2770,7 @@ impl ClusterRuntime {
             }
             if let Some(mut error) = first_err {
                 if error.status_code == 429 {
-                    self.verify_tickets_before_return(&final_tickets)?;
+                    verify_write(&final_tickets)?;
                     let rejected = error.rejected;
                     if rejected.floats > decoded.floats
                         || rejected.histograms > decoded.histograms
@@ -2798,7 +2802,7 @@ impl ClusterRuntime {
         if let Some((primary_durable, write_tickets)) = local_completion {
             self.verify_local_write_completion(&primary_durable, &write_tickets)?;
         } else {
-            self.verify_tickets_before_return(&final_tickets)?;
+            verify_write(&final_tickets)?;
         }
         self.metrics.samples_ingested.fetch_add(
             (decoded.floats + decoded.histograms) as u64,
@@ -2907,7 +2911,10 @@ impl ClusterRuntime {
         let _wal = primary_node.wal_gate.read();
         drop(gate_wait);
         let prepared_write = {
+            let wait = crate::latency::PRIMARY_LOCK_WAIT.timer();
             let mut pool = primary_node.pool.write();
+            drop(wait);
+            let _prepare = crate::latency::PRIMARY_PREPARE.timer();
             let mut cardinality_guard =
                 cardinality_group
                     .as_mut()

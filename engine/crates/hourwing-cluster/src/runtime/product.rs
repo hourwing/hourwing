@@ -1145,7 +1145,10 @@ impl ClusterRuntime {
         let _wal = node.wal_gate.read();
         drop(gate_wait);
         let prepared = {
+            let wait = crate::latency::REPLICA_LOCK_WAIT.timer();
             let mut pool = node.pool.write();
+            drop(wait);
+            let _prepare = crate::latency::REPLICA_PREPARE.timer();
             check_product_storage_health(&pool)?;
             let mut frames = Vec::new();
             for item in batch {

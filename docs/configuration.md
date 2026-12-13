@@ -355,6 +355,10 @@ round trip includes its disk flush. Do not sum stage percentiles.
 
 | Stage | What the timer measures |
 | --- | --- |
+| `primary_queue`, `primary_group` | Time before a request starts and time to run a group of requests, respectively. A group can include multiple requests. |
+| `primary_prepare_wait`, `replica_prepare_wait` | Time waiting for the node's exclusive pool lock before preparing a WAL batch. |
+| `primary_prepare`, `replica_prepare` | Work under that lock before the WAL flush, including series resolution on the primary. |
+| `write_verify` | Final ingress lease checks after dispatch, including checks for partially accepted writes. |
 | `session_write_wait` | Waiting for shared permission to modify files on the real filesystem. A concurrent sync can delay the write. |
 | `session_sync_wait` | Waiting for exclusive access before a file or directory sync. The timer stops before the system call. |
 | `wal_prefix_wait` | Time spent asleep waiting for earlier WAL positions and reacquiring the lock, summed across wakeups in one call. Only calls that waited contribute an observation. |

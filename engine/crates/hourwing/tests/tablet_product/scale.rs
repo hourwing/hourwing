@@ -53,6 +53,25 @@ fn exercise_cluster(count: u64) {
     };
     write_wave(&gateway, 1);
     write_wave(nodes.last().unwrap(), 2);
+    assert!(
+        metric_count(
+            &gateway,
+            "hourwing_operation_seconds_count{stage=\"write_verify\"}"
+        ) > 0
+    );
+    let (code, body) = nodes[0].http("GET", "/metrics", &[]).unwrap();
+    assert_eq!(code, 200);
+    let metrics = std::str::from_utf8(&body).unwrap();
+    for stage in [
+        "primary_group",
+        "primary_prepare_wait",
+        "primary_prepare",
+        "replica_prepare_wait",
+        "replica_prepare",
+    ] {
+        let name = format!("hourwing_operation_seconds_count{{stage=\"{stage}\"}}");
+        assert!(parse_count(metrics, &name) > 0, "missing {stage}");
+    }
     let mut copies = BTreeMap::<u64, BTreeSet<String>>::new();
     for node in &nodes {
         let status = node.status().unwrap();
@@ -155,12 +174,15 @@ fn storage_rate_count(node: &Node) -> usize {
 fn metric_count(node: &Node, metric: &str) -> usize {
     let (code, body) = node.http("GET", "/metrics", &[]).unwrap();
     assert_eq!(code, 200);
+    parse_count(std::str::from_utf8(&body).unwrap(), metric)
+}
+
+fn parse_count(metrics: &str, metric: &str) -> usize {
     let prefix = format!("{metric} ");
-    std::str::from_utf8(&body)
-        .unwrap()
+    metrics
         .lines()
         .find_map(|line| line.strip_prefix(&prefix))
-        .unwrap()
+        .unwrap_or_else(|| panic!("missing {metric}"))
         .parse()
         .unwrap()
 }
