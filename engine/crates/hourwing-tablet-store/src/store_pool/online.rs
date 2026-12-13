@@ -555,8 +555,11 @@ impl OnlineMaintenance {
             if checkpointed {
                 update.cut = cut;
                 update.staged_rows = count;
+                // Readers visit L1 before L0. A legacy WAL origin can tie an
+                // older row still in L0, so do not move that replay ahead of it.
                 if fold_l0
                     || (split_windows
+                        && (work.replay_frames.is_none() || update.l0.is_empty())
                         && prepare_single_l1(
                             &mut by_scope,
                             work.watermark,
@@ -1755,6 +1758,121 @@ mod tests {
             check(&pool, TabletSeq(3), true);
             check(&pool, TabletSeq(1), !future);
         }
+    }
+
+    #[test]
+    fn large_replayed_checkpoint_does_not_jump_a_matching_origin_still_in_l0() {
+        let fs = CrashFs::with_limits(hourwing_faultfs::CrashLimits {
+            max_file_bytes: 2 << 20,
+            max_total_bytes: 8 << 20,
+            ..Default::default()
+        });
+        let mut pool = open_pool(fs.clone());
+        let slots = SlotRange::new(0, 63).unwrap();
+        let group = ScopeGroupId::SHARED;
+        pool.register_tablet(TabletRegistration::standard(
+            group,
+            TABLET,
+            slots,
+            EPOCH,
+            TabletRole::Secondary,
+            CoverageManifest::new_full(group, TABLET, slots, EPOCH),
+        ))
+        .unwrap();
+        let scope = ScopeId(3);
+        let series_id = SeriesId::encode(SlotId(0), 1).unwrap();
+        let make = |seq, index, value| TimedSample {
+            series_id,
+            timestamp_ms: 1000 + i64::from(index),
+            start_timestamp_ms: value as i64,
+            value: SampleValue::Float(value),
+            origin: OriginSeq::new(EPOCH, TabletSeq(seq), index),
+        };
+        for seq in [1, 2] {
+            let mut defs = Vec::new();
+            if seq == 1 {
+                defs.push(
+                    SeriesDef::new(
+                        scope,
+                        series_id,
+                        vec![CanonicalLabel::new("__name__", "replayed").unwrap()],
+                        OriginSeq::new(EPOCH, TabletSeq(1), 0),
+                    )
+                    .unwrap(),
+                );
+            }
+            let result = pool.apply_node_replicate_batch(NodeReplicateBatch {
+                frames: vec![TabletReplicateFrame {
+                    tablet_id: TABLET,
+                    epoch: EPOCH,
+                    tablet_seq: TabletSeq(seq),
+                    scope_id: scope,
+                    sub_batch_id: SubBatchId(seq.into()),
+                    payload_sha256: [seq as u8; 32],
+                    piggybacked_committed_seq: TabletSeq(seq),
+                    inline_series_defs: defs,
+                    samples: vec![make(seq, 0, seq as f64 * 10.0)],
+                }],
+            });
+            result.results[0].as_ref().unwrap();
+            pool.sim_step_checkpoint_l0().unwrap();
+        }
+        // A replayed WAL frame can carry a different sequence in its rows.
+        // The first row is a later occurrence of the exact origin in L0 #2.
+        pool.append_wal_or_poison(&[(
+            TABLET,
+            EPOCH,
+            TabletSeq(3),
+            scope,
+            WalRecordPayload::SecondaryReplicate {
+                recorded_at: MonoMillis(0),
+                sub_batch_id: SubBatchId(3),
+                payload_sha256: [3; 32],
+                piggybacked_committed_seq: TabletSeq(3),
+                inline_series_defs: Vec::new(),
+                samples: (0..=SMALL_MERGE_ROWS as u32)
+                    .map(|index| make(2, index, 30.0))
+                    .collect(),
+            },
+        )])
+        .unwrap();
+        drop(pool);
+        let fs = fs.crash_image().recover();
+        let mut pool = open_pool(fs.clone());
+        pool.enable_catalog_v2();
+        pool.config.planner_config.max_l0_batch = 1;
+        *pool.tier_classifier_mut() =
+            ScopeTierClassifier::new(crate::compaction::ScopeTierConfig {
+                small_to_medium_series: 3,
+                ..Default::default()
+            })
+            .unwrap();
+        let verify = |pool: &PersistentTabletPool<CrashFs, SimClock>| {
+            let view = pool
+                .open_read_view(TABLET, scope, ReadWatermark::new(EPOCH, TabletSeq(3)))
+                .unwrap();
+            let rows = view
+                .query_series_samples(series_id, CoverageManifest::ALL_TIME)
+                .unwrap();
+            assert_eq!(rows.len(), SMALL_MERGE_ROWS as usize + 1);
+            assert_eq!(rows[0], make(2, 0, 30.0));
+            assert_eq!(
+                rows.last().unwrap(),
+                &make(2, SMALL_MERGE_ROWS as u32, 30.0)
+            );
+        };
+        verify(&pool);
+        let shared = Mutex::new(pool);
+        let mut worker = OnlineMaintenance::default();
+        let step = worker.step(&shared).unwrap();
+        assert_eq!(step.l0_splits, 1);
+        assert_eq!(step.checkpoint_rows, SMALL_MERGE_ROWS as usize + 1);
+        verify(&shared.lock());
+        drop(shared);
+        let pool = Mutex::new(open_pool(fs.crash_image().recover()));
+        verify(&pool.lock());
+        OnlineMaintenance::default().step(&pool).unwrap();
+        verify(&pool.lock());
     }
 
     #[test]
