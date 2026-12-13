@@ -223,7 +223,20 @@ fn parse_label_fields(b: &[u8]) -> Result<Label<'_>, ProtoError> {
     Ok(l)
 }
 
+#[inline]
 fn parse_sample(b: &[u8]) -> Result<Sample, ProtoError> {
+    // Only the exact fixed64 + timestamp pair can bypass field dispatch.
+    // A trailing field may override either value or invalidate the sample.
+    if b.len() >= 11 && b[0] == 0x09 && b[9] == 0x10 {
+        let mut c = Cur { b, p: 10 };
+        let timestamp = c.varint()? as i64;
+        if c.eof() {
+            return Ok(Sample {
+                value: f64::from_le_bytes(b[1..9].try_into().unwrap()),
+                timestamp,
+            });
+        }
+    }
     parse_sample_fields::<false>(b).map(|(sample, _)| sample)
 }
 
@@ -286,8 +299,42 @@ fn parse_series<'a>(
     limits: Limits,
 ) -> Result<&'a [u8], ProtoError> {
     out.clear();
-    let mut c = Cur { b, p: 0 };
+    let mut rest = b;
     let mut labels_end = 0;
+    // Consume complete fields with one-byte keys and lengths. Leave the first
+    // exceptional field intact so the general parser retains error precedence.
+    while let [key @ (0x0a | 0x12), len @ 0..=0x7f, bytes @ ..] = rest {
+        let Some((body, tail)) = bytes.split_at_checked(usize::from(*len)) else {
+            break;
+        };
+        match *key {
+            0x0a if out.labels.len() < limits.max_labels => {
+                out.labels.push(parse_label(body)?);
+                labels_end = b.len() - tail.len();
+            }
+            0x12 if out.samples.len() + out.histograms.len() < limits.max_samples => {
+                out.samples.push(parse_sample(body)?);
+            }
+            _ => break,
+        }
+        rest = tail;
+    }
+    if rest.is_empty() {
+        return Ok(&b[..labels_end]);
+    }
+    let c = Cur {
+        b,
+        p: b.len() - rest.len(),
+    };
+    parse_series_fields(c, out, limits, labels_end)
+}
+
+fn parse_series_fields<'a>(
+    mut c: Cur<'a>,
+    out: &mut SeriesBuf<'a>,
+    limits: Limits,
+    mut labels_end: usize,
+) -> Result<&'a [u8], ProtoError> {
     while !c.eof() {
         match c.key()? {
             (1, 2) => {
@@ -301,7 +348,8 @@ fn parse_series<'a>(
                 if out.samples.len() + out.histograms.len() >= limits.max_samples {
                     return Err(ProtoError("too many samples in one request"));
                 }
-                out.samples.push(parse_sample(c.len_delim()?)?)
+                out.samples
+                    .push(parse_sample_fields::<false>(c.len_delim()?)?.0)
             }
             (3, 2) => parse_exemplar(c.len_delim()?, out, limits)?,
             (4, 2) => {
@@ -315,7 +363,7 @@ fn parse_series<'a>(
             (_, w) => c.skip(w)?,
         }
     }
-    Ok(&b[..labels_end])
+    Ok(&c.b[..labels_end])
 }
 
 /// Calls `f` once per time series in a decoded (not snappy-compressed) `WriteRequest`.
@@ -508,7 +556,49 @@ mod tests {
 
     type Series = (Vec<(String, String)>, Vec<(u64, i64)>);
 
+    // Start the general decoder at byte zero, including on errors where the
+    // caller can observe the part of the series already added to scratch.
+    fn check_rw1_series(b: &[u8], limits: Limits) {
+        let mut fast = SeriesBuf::default();
+        let mut reference = SeriesBuf::default();
+        let actual = parse_series(b, &mut fast, limits);
+        let expected = parse_series_fields(Cur { b, p: 0 }, &mut reference, limits, 0);
+        assert_eq!(actual, expected, "label prefix or error for {b:?}");
+        assert_eq!(fast.labels, reference.labels);
+        assert_eq!(fast.samples.len(), reference.samples.len());
+        for (a, r) in fast.samples.iter().zip(&reference.samples) {
+            assert_eq!(a.value.to_bits(), r.value.to_bits());
+            assert_eq!(a.timestamp, r.timestamp);
+        }
+        assert_eq!(fast.histograms, reference.histograms);
+        assert_eq!(fast.start_timestamps, reference.start_timestamps);
+        assert_eq!(fast.exemplars, reference.exemplars);
+        assert_eq!(fast.exemplar_labels, reference.exemplar_labels);
+    }
+
     proptest! {
+        #[test]
+        fn rw1_shortcuts_match_random_valid_fields(
+            fields in proptest::collection::vec((
+                "[a-z]{1,12}", "[a-z]{0,16}", any::<u64>(),
+                prop_oneof![0i64..128, 128i64..16384, 0i64..(1i64 << 42), any::<i64>()],
+                any::<bool>(),
+            ), 1..8),
+        ) {
+            let mut b = Vec::new();
+            for (name, value, bits, timestamp, label_first) in fields {
+                let labels = [(name, value)];
+                if label_first {
+                    append_labels(&mut b, &labels);
+                }
+                append_sample(&mut b, &Sample { value: f64::from_bits(bits), timestamp });
+                if !label_first {
+                    append_labels(&mut b, &labels);
+                }
+            }
+            check_rw1_series(&b, limits());
+        }
+
         #[test]
         fn label_shortcut_matches_field_parser(
             name in proptest::collection::vec(any::<u8>(), 0..160),
@@ -568,6 +658,88 @@ mod tests {
             let mut scratch = SeriesBuf::default();
             let _ = for_each_series(&b, &mut scratch, |_| Ok(()));
         }
+    }
+
+    #[test]
+    fn rw1_shortcuts_match_partial_and_noncanonical_samples() {
+        let mut body = vec![0x09];
+        body.extend_from_slice(&0x7ff0_0000_0000_0002u64.to_le_bytes());
+        body.push(0x10);
+        put_varint(&mut body, 1_700_000_000_000);
+        // Reframe each truncation so the sample decoder also sees partial varints.
+        for end in 0..=body.len() {
+            let mut b = vec![0x12, end as u8];
+            b.extend_from_slice(&body[..end]);
+            check_rw1_series(&b, limits());
+        }
+        for suffix in [
+            &[0x10, 0x81, 0][..],                              // Overlong timestamp.
+            &[0x10, 1, 0x10, 2, 0x09, 0, 0, 0, 0, 0, 0, 0, 0], // Both repeated.
+            &[0x10, 1, 0x18, 7],                               // Unknown RW1 field.
+            &[0x10, 1, 0x12, 0], // Wrong wire type after a valid pair.
+            &[
+                0x10, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2,
+            ],
+        ] {
+            let mut b = vec![0x12, (9 + suffix.len()) as u8];
+            b.extend_from_slice(&body[..9]);
+            b.extend_from_slice(suffix);
+            check_rw1_series(&b, limits());
+        }
+        // Timestamp before value, with a non-minimal encoding of the value key.
+        let mut reversed = vec![0x12, 12, 0x10, 7, 0x89, 0];
+        reversed.extend_from_slice(&body[1..9]);
+        check_rw1_series(&reversed, limits());
+    }
+
+    #[test]
+    fn rw1_shortcuts_preserve_prefix_limits_and_fallback_order() {
+        let mut b = Vec::new();
+        append_labels(&mut b, &[("a", "b")]);
+        append_sample(
+            &mut b,
+            &Sample {
+                value: -0.0,
+                timestamp: 127,
+            },
+        );
+        let one = Limits {
+            max_labels: 1,
+            max_samples: 1,
+        };
+        for extra in [
+            &[0x0a, 1, 0][..],
+            &[0x12, 1, 0],
+            &[0x0a, 1],
+            &[0x12, 1],
+            &[0x0a, 0x80],
+            &[0x12, 0x80],
+            &[0x8a, 0, 0x80, 0],
+            &[0x92, 0, 0],
+            &[0x22, 2, 0x78, 7],
+        ] {
+            check_rw1_series(&[b.as_slice(), extra].concat(), one);
+        }
+        b.extend([0x0a, 0, 0x1a, 0, 0x22, 2, 0x78, 7, 0x28, 1]);
+        b.extend([0x8a, 0, 0x80, 0, 0x92, 0, 2, 0x10, 1]);
+        append_labels(&mut b, &[("long", "x".repeat(128))]);
+        append_sample(
+            &mut b,
+            &Sample {
+                value: 1.0,
+                timestamp: -1,
+            },
+        );
+        for end in 0..=b.len() {
+            check_rw1_series(&b[..end], limits());
+        }
+        check_rw1_series(
+            &b,
+            Limits {
+                max_samples: 2,
+                ..limits()
+            },
+        );
     }
 
     #[test]
