@@ -495,10 +495,13 @@ impl FingerprintFilter {
         })
     }
 
-    fn insert(&mut self, fingerprint: u64) {
-        if !self.words.is_empty() {
-            let words = Arc::get_mut(&mut self.words).expect("private filter under construction");
-            for (word, bit) in Self::positions(fingerprint, words.len(), self.probes) {
+    fn inserter(&mut self) -> impl FnMut(u64) + '_ {
+        // Only the completed filter can be shared. Acquire the private
+        // slice once for the entire ordered stream, including old runs.
+        let words = Arc::get_mut(&mut self.words).expect("private filter under construction");
+        let probes = self.probes;
+        move |fingerprint| {
+            for (word, bit) in Self::positions(fingerprint, words.len(), probes) {
                 words[word] |= bit;
             }
         }
@@ -947,25 +950,28 @@ fn build_image<T>(
         rows
     };
     let mut absent_filter = FingerprintFilter::new(indexed, cut.filter_budget);
-    let mut emit = |row: T| -> io::Result<()> {
-        let fingerprint = key(&row);
-        absent_filter.insert(fingerprint);
-        let bucket = (fingerprint >> shift) as usize;
-        offsets.record(bucket, (file.position() - start) as u64, fingerprint);
-        write_record(&row, &mut file)
-    };
-    visit_ordered(hot, SORT_LIMIT / std::mem::size_of::<T>(), &key, |row| {
-        while cold
-            .peek()
-            .is_some_and(|previous| key(previous) < key(&row))
-        {
-            if let Some(previous) = cold.next() {
-                emit(previous)?;
+    {
+        let mut add_fingerprint = absent_filter.inserter();
+        let mut emit = |row: T| -> io::Result<()> {
+            let fingerprint = key(&row);
+            add_fingerprint(fingerprint);
+            let bucket = (fingerprint >> shift) as usize;
+            offsets.record(bucket, (file.position() - start) as u64, fingerprint);
+            write_record(&row, &mut file)
+        };
+        visit_ordered(hot, SORT_LIMIT / std::mem::size_of::<T>(), &key, |row| {
+            while cold
+                .peek()
+                .is_some_and(|previous| key(previous) < key(&row))
+            {
+                if let Some(previous) = cold.next() {
+                    emit(previous)?;
+                }
             }
-        }
-        emit(row)
-    })?;
-    cold.try_for_each(emit)?;
+            emit(row)
+        })?;
+        cold.try_for_each(emit)?;
+    }
     let end = file.position();
     offsets.advance(buckets, (end - start) as u64);
     write_words(&mut file, &offsets.words)?;
@@ -2690,9 +2696,16 @@ mod paging_tests {
         let hashes = (0..20_000u64).map(|id| id.wrapping_mul(0x9e3779b97f4a7c15));
         for budget in [0, 7, 8, 4096, 40_000] {
             let mut filter = FingerprintFilter::new(20_000, budget);
+            let mut expected = vec![0u64; filter.words.len()];
             for fingerprint in hashes.clone() {
-                filter.insert(fingerprint);
+                for (word, mask) in
+                    FingerprintFilter::positions(fingerprint, expected.len(), filter.probes)
+                {
+                    expected[word] |= mask;
+                }
             }
+            hashes.clone().for_each(filter.inserter());
+            assert_eq!(&*filter.words, expected);
             assert!(size_of_val(&*filter.words) <= budget);
             assert!(hashes
                 .clone()
@@ -2709,9 +2722,7 @@ mod paging_tests {
         for (bytes, expected) in [(0, 0), (5000, 1), (10_000, 3), (20_000, 6), (40_000, 7)] {
             let mut filter = FingerprintFilter::new(20_000, bytes);
             assert_eq!(filter.probes, expected);
-            for ordinal in 0..20_000 {
-                filter.insert(key(ordinal));
-            }
+            (0..20_000).map(key).for_each(filter.inserter());
             assert!((0..20_000).all(|ordinal| filter.may_contain(key(ordinal))));
             let rejected = (20_000..30_000)
                 .filter(|&ordinal| !filter.may_contain(key(ordinal)))
