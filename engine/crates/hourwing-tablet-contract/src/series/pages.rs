@@ -1253,10 +1253,10 @@ impl ReplicaSeriesDirectory {
     }
 }
 impl PrimarySeriesAllocator {
-    /// Prefer an off-lock fold when either generation is large. Regular
+    /// Prefer an off-lock fold when a generation is large or shared. Regular
     /// seals share the pending maps and must not change their visibility.
     pub fn can_detach_for_paging(&self) -> bool {
-        self.frozen.is_none() && self.pending.small()
+        self.frozen.is_empty() && self.pending.small()
     }
 
     pub fn unpin_identity_pages(&mut self) -> Option<PageFile> {
@@ -1268,11 +1268,11 @@ impl PrimarySeriesAllocator {
         None
     }
 
-    /// Payload budget of both overlays and the slot corrections. Shared keys
+    /// Payload budget of the overlays and the slot corrections. Shared keys
     /// count in each overlay until that overlay drains.
     pub fn identity_mutation_bytes(&self) -> (usize, usize) {
         (
-            self.pending.payload_bytes() + self.frozen.as_ref().map_or(0, |p| p.payload_bytes()),
+            self.overlays().map(|part| part.payload_bytes()).sum(),
             slot_patch_bytes(&self.flat.by_id),
         )
     }
@@ -1283,10 +1283,7 @@ impl PrimarySeriesAllocator {
             + page_buffers(&self.flat.cold, &self.flat.by_id)
             + self.flat.by_id.buffer_bytes()
             + self.flat.identity_table.capacity() * std::mem::size_of::<FlatIdentityEntry>();
-        (
-            bytes,
-            self.pending.by_id.len() + self.frozen.as_ref().map_or(0, |p| p.by_id.len()),
-        )
+        (bytes, self.overlays().map(|part| part.by_id.len()).sum())
     }
     pub fn paged_identities(&self) -> usize {
         sealed(&self.flat.cold)

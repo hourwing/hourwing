@@ -1772,7 +1772,7 @@ pub struct PrimarySeriesAllocator {
     /// Unified flat identity + `by_id` index mutated in place when unshared (`Arc::strong_count == 1`).
     flat: Arc<FlatAllocatorStore>,
     pending: Arc<AllocatorOverlay>,
-    frozen: Option<Arc<AllocatorOverlay>>,
+    frozen: Vec<Arc<AllocatorOverlay>>,
 }
 
 impl PartialEq for PrimarySeriesAllocator {
@@ -1823,7 +1823,7 @@ impl PrimarySeriesAllocator {
             max_local_by_offset,
             flat: Arc::new(FlatAllocatorStore::new(slot_range)),
             pending: Arc::default(),
-            frozen: None,
+            frozen: Vec::new(),
         })
     }
 

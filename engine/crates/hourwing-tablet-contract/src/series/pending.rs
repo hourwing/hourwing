@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! A WAL tip can advance while its identity pages are being built. Keep one
-//! immutable prefix and one writable suffix, never a chain of old generations.
-//! A suffix shadows the prefix in both directions, including alias and origin
-//! corrections. A page builder may replace the prefix without touching it.
+//! Keep a bounded list of shared maps while a WAL tip advances during
+//! identity paging. Changes to a label and its ID always move together.
 
 use super::*;
 use std::borrow::Cow;
@@ -50,7 +48,7 @@ impl AllocatorOverlay {
         })
     }
 
-    fn drain_into(&mut self, flat: &mut FlatAllocatorStore) {
+    pub(super) fn drain_into(&mut self, flat: &mut FlatAllocatorStore) {
         if !self.identities.is_empty() {
             let delta = std::mem::take(&mut self.identities);
             for (fp, entries) in delta {
@@ -93,15 +91,25 @@ impl AllocatorOverlay {
 }
 
 impl PrimarySeriesAllocator {
-    pub(super) fn prefix(&self) -> &Arc<AllocatorOverlay> {
-        self.frozen.as_ref().unwrap_or(&self.pending)
+    // Never grow a lookup chain with the lifetime of a pinned reader. At
+    // saturation the next off-lock build always consumes a stable prefix,
+    // leaving the current map writable even if more WAL batches arrive.
+    pub(super) const MAX_FROZEN: usize = 16;
+
+    pub(super) fn overlays(&self) -> impl DoubleEndedIterator<Item = &Arc<AllocatorOverlay>> {
+        self.frozen.iter().chain(std::iter::once(&self.pending))
     }
 
     pub(super) fn edits(&mut self) -> &mut AllocatorOverlay {
-        // A builder or earlier WAL batch may hold the large current overlay.
-        // Move both lookup directions together before modifying either one.
-        if self.frozen.is_none() && Arc::strong_count(&self.pending) > 1 && !self.pending.small() {
-            self.frozen = Some(std::mem::take(&mut self.pending));
+        // Detach both directions at once. Small independent tips are cheaper
+        // to copy. An existing prefix may be in a build with its promotions,
+        // so preserve the exact tail in that case, too.
+        if self.frozen.len() < Self::MAX_FROZEN
+            && Arc::strong_count(&self.pending) > 1
+            && !self.pending.is_empty()
+            && (!self.frozen.is_empty() || !self.pending.small())
+        {
+            self.frozen.push(std::mem::take(&mut self.pending));
         }
         Arc::make_mut(&mut self.pending)
     }
@@ -114,59 +122,63 @@ impl PrimarySeriesAllocator {
         packed: &[u8],
     ) -> Option<IdentityHit> {
         self.frozen
-            .as_ref()
-            .and_then(|older| older.find(fingerprint, scope_id, packed))
+            .iter()
+            .rev()
+            .find_map(|older| older.find(fingerprint, scope_id, packed))
             .or_else(|| self.flat.find(fingerprint, scope_id, packed))
     }
 
     #[inline]
     pub(super) fn pending_definition(&self, id: SeriesId) -> Option<&PendingDefinition> {
-        self.pending
-            .by_id
-            .get(&id)
-            .or_else(|| self.frozen.as_ref()?.by_id.get(&id))
+        self.overlays().rev().find_map(|part| part.by_id.get(&id))
     }
 
     // Only used for equality. Normal lookups never materialize the union.
     pub(super) fn pending_by_id(&self) -> Cow<'_, DeltaDefinitionsMap> {
-        let Some(frozen) = &self.frozen else {
+        if self.frozen.is_empty() {
             return Cow::Borrowed(&self.pending.by_id);
-        };
-        let mut merged = frozen.by_id.clone();
-        for (&id, def) in self.pending.by_id.iter() {
-            merged.insert(id, def.clone());
+        }
+        let mut merged = DeltaDefinitionsMap::default();
+        for part in self.overlays() {
+            for (&id, def) in part.by_id.iter() {
+                merged.insert(id, def.clone());
+            }
         }
         Cow::Owned(merged)
     }
 
     pub(super) fn writable_flat(&mut self) -> Option<&mut FlatAllocatorStore> {
-        if self.frozen.is_some() || !self.pending.is_empty() {
+        if !self.frozen.is_empty() || !self.pending.is_empty() {
             return None;
         }
         Arc::get_mut(&mut self.flat)
     }
 
-    /// Drain changes in prefix order if neither a reader nor a builder
-    /// needs the prior state. A retained entry keeps the suffix separate.
+    /// Drain in write order only while both the flat index and the next
+    /// edit are unique. Stop at a reader or a retained overflow row.
     pub fn flush_fast_index_if_unique(&mut self) {
-        if self.pending.is_empty() && self.frozen.is_none() {
+        if self.pending.is_empty() && self.frozen.is_empty() {
             return;
         }
         let Some(flat) = Arc::get_mut(&mut self.flat) else {
             return;
         };
-        if let Some(older) = &mut self.frozen {
-            let Some(prefix) = Arc::get_mut(older) else {
-                return;
+        let mut drained = 0;
+        for older in &mut self.frozen {
+            let Some(part) = Arc::get_mut(older) else {
+                break;
             };
-            prefix.drain_into(flat);
-            if !prefix.is_empty() {
-                return;
+            part.drain_into(flat);
+            if !part.is_empty() {
+                break;
             }
-            self.frozen = None;
+            drained += 1;
         }
-        if let Some(current) = Arc::get_mut(&mut self.pending) {
-            current.drain_into(flat);
+        self.frozen.drain(..drained);
+        if self.frozen.is_empty() {
+            if let Some(current) = Arc::get_mut(&mut self.pending) {
+                current.drain_into(flat);
+            }
         }
     }
 }

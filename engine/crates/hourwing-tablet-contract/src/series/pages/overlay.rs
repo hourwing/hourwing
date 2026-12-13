@@ -10,12 +10,13 @@ pub struct PreparedDirectoryFold {
 }
 
 /// A pending allocator includes reservations that may be newer than the
-/// live directory. Fold only the oldest immutable changes. Later writes
-/// and new reservations stay in a separate suffix, even on a commit tip
-/// shared with the live allocator.
+/// live directory. Seal their promotions in the same cut when available,
+/// avoiding a new shadow of the same label in every subsequent run.
 pub struct PreparedAllocatorFold {
     source: Arc<PrimarySeriesAllocator>,
-    folded: Arc<PrimarySeriesAllocator>,
+    folded: Arc<FlatAllocatorStore>,
+    consumed: usize,
+    retained: Arc<AllocatorOverlay>,
     seal_bytes: (u64, u64, u64),
 }
 
@@ -27,13 +28,26 @@ impl PreparedAllocatorFold {
         filter_budget: usize,
         open: impl FnOnce() -> io::Result<Option<PageWriter>>,
     ) -> io::Result<Self> {
+        // Never clone a stack of pending maps at once. The new flat index is
+        // private. Copy and drain one overlay at a time in mutation order.
+        let mut base = source.flat.as_ref().clone();
+        let mut consumed = 0;
+        let mut retained = AllocatorOverlay::default();
+        for part in source.overlays().take(PrimarySeriesAllocator::MAX_FROZEN) {
+            let mut changes = part.as_ref().clone();
+            changes.drain_into(&mut base);
+            consumed += 1;
+            if !changes.is_empty() {
+                retained = changes;
+                break;
+            }
+        }
         let mut folded = PrimarySeriesAllocator {
-            flat: Arc::new(source.flat.as_ref().clone()),
-            pending: Arc::new(source.prefix().as_ref().clone()),
-            frozen: None,
+            flat: Arc::new(base),
+            pending: Arc::new(retained),
+            frozen: Vec::new(),
             ..source.as_ref().clone()
         };
-        folded.flush_fast_index_if_unique();
         let mut seal_bytes = (0, 0, 0);
         if let Some(plan) = folded.page_plan_with_budget(minimum, Some(early_cut)) {
             if let Some(writer) = open()? {
@@ -47,25 +61,37 @@ impl PreparedAllocatorFold {
         }
         Ok(Self {
             source,
-            folded: Arc::new(folded),
+            folded: folded.flat,
+            consumed,
+            retained: folded.pending,
             seal_bytes,
         })
     }
 
     pub fn install(&self, current: &mut Arc<PrimarySeriesAllocator>) -> Option<(u64, u64, u64)> {
+        // Pointer equality proves that no reservation, alias, or origin in
+        // the cut changed. A sibling with a different suffix must not pass.
         if !Arc::ptr_eq(&current.flat, &self.source.flat)
-            || !Arc::ptr_eq(current.prefix(), self.source.prefix())
+            || current.frozen.len() + 1 < self.consumed
+            || !current
+                .overlays()
+                .zip(self.source.overlays())
+                .take(self.consumed)
+                .all(|(now, old)| Arc::ptr_eq(now, old))
         {
             return None;
         }
-        // Detach only the outer handle. The base and both overlay maps
-        // are shared. Never copy slot high watermarks from the plan.
+        // The live slot high watermarks and all post-cut edits stay current.
         let next = Arc::make_mut(current);
-        next.flat = self.folded.flat.clone();
-        if next.frozen.is_some() {
-            next.frozen = (!self.folded.pending.is_empty()).then(|| self.folded.pending.clone());
+        next.flat = self.folded.clone();
+        if next.frozen.len() < self.consumed {
+            next.frozen.clear();
+            next.pending = self.retained.clone();
         } else {
-            next.pending = self.folded.pending.clone();
+            next.frozen.drain(..self.consumed);
+            if !self.retained.is_empty() {
+                next.frozen.insert(0, self.retained.clone());
+            }
         }
         Some(self.seal_bytes)
     }
