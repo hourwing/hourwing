@@ -13,7 +13,7 @@ use crate::codec::PageIndexEntry;
 use crate::l1_part::hash_shard_for_series;
 use crate::part_pages::{keep_listed, PageBuffers, PartPages};
 use hourwing_tablet_contract::parts::{
-    origin_bounds_fully_visible, SeriesIdBitmap, SeriesTimeBounds, SeriesTimeView,
+    origin_bounds_fully_visible, SeriesIdBitmap, SeriesTimeBounds, SeriesTimeIndex, SeriesTimeView,
 };
 use hourwing_tablet_contract::LabelTerm;
 use std::cmp::Reverse;
@@ -24,6 +24,7 @@ pub use inspection::InspectionRead;
 
 type L0Catalog = Arc<BTreeMap<u64, L0PartMeta>>;
 type L1Catalog = Arc<BTreeMap<u64, SingleScopePartMeta>>;
+type CandidateIds<'a> = Box<dyn Iterator<Item = SeriesId> + 'a>;
 
 pub struct SelectedReadView<F: Fs> {
     scope: ScopeId,
@@ -130,7 +131,7 @@ fn overlaps(windows: &[TimeRange], range: TimeRange) -> bool {
 }
 
 fn candidate_ids<'a>(
-    bounds: &'a SeriesTimeView<'a>,
+    bounds: &'a SeriesTimeIndex,
     windows: &'a [TimeRange],
 ) -> impl Iterator<Item = SeriesId> + 'a {
     bounds
@@ -303,31 +304,30 @@ impl<F: Fs> SelectedReadView<F> {
             .sum::<usize>()
             + staging.len();
         let probes_per_id = l0.len() + l1.len() + 1;
-        let candidate_order = match candidates {
-            // Probing every part per candidate is cheaper than merging the time indexes.
-            Some(ids) if ids.len().saturating_mul(probes_per_id) < indexed_rows => ids
-                .iter()
-                .copied()
-                .filter(|id| {
-                    staging.contains_key(id)
-                        || l0
-                            .iter()
-                            .chain(&l1)
-                            .any(|cursor| cursor.may_have_rows(*id, windows))
-                })
-                .collect(),
-            _ => {
-                let mut order = merged_candidate_ids(l0.iter().chain(&l1), &staging, windows);
-                if let Some(ids) = candidates {
-                    retain_sorted_intersection(&mut order, ids);
+        let probe = candidates.filter(|ids| ids.len().saturating_mul(probes_per_id) < indexed_rows);
+        let candidate_order: CandidateIds<'_> = match probe {
+            Some(ids) => Box::new(ids.iter().copied()),
+            None => {
+                // Each iterator pins the shared index blocks independently of the
+                // mutable page cursor, so we can decode rows before the merge ends.
+                let mut sources: Vec<CandidateIds<'_>> = Vec::with_capacity(probes_per_id);
+                for cursor in l0.iter().chain(&l1) {
+                    sources.push(Box::new(candidate_ids(cursor.index, windows)));
                 }
-                order
+                sources.push(Box::new(staging.keys().copied()));
+                Box::new(merged_candidate_ids(sources, candidates))
             }
         };
 
         let mut selected = Vec::new();
         let mut best_multi: Vec<Option<TimedSample>> = Vec::new();
         for id in candidate_order {
+            if probe.is_some()
+                && !staging.contains_key(&id)
+                && !l0.iter().chain(&l1).any(|c| c.may_have_rows(id, windows))
+            {
+                continue;
+            }
             let Some(def) = visible_def(&directory, scope, watermark, id) else {
                 continue;
             };
@@ -407,42 +407,36 @@ impl<F: Fs> SelectedReadView<F> {
     }
 }
 
-/// All IDs with rows in `windows`, ascending, from the part time indexes and staging.
-fn merged_candidate_ids<'a, Fl: File + 'a>(
-    cursors: impl Iterator<Item = &'a SeriesCursor<'a, Fl>>,
-    staging: &BTreeMap<SeriesId, Vec<&TimedSample>>,
-    windows: &[TimeRange],
-) -> Vec<SeriesId> {
-    let mut sources: Vec<Box<dyn Iterator<Item = SeriesId> + '_>> = Vec::new();
-    for cursor in cursors {
-        sources.push(Box::new(candidate_ids(&cursor.bounds, windows)));
-    }
-    sources.push(Box::new(staging.keys().copied()));
+/// Keep one head per source, even when a cold posting miss admits the whole window.
+fn merged_candidate_ids<'a>(
+    mut sources: Vec<CandidateIds<'a>>,
+    mut allowed: Option<&'a [SeriesId]>,
+) -> impl Iterator<Item = SeriesId> + 'a {
     let mut heap: BinaryHeap<Reverse<(SeriesId, usize)>> = sources
         .iter_mut()
         .enumerate()
         .filter_map(|(number, ids)| ids.next().map(|id| Reverse((id, number))))
         .collect();
     let mut previous = None;
-    let mut order = Vec::new();
-    while let Some(Reverse((id, source))) = heap.pop() {
-        if let Some(next) = sources[source].next() {
-            heap.push(Reverse((next, source)));
+    std::iter::from_fn(move || {
+        while let Some(Reverse((id, source))) = heap.pop() {
+            if let Some(next) = sources[source].next() {
+                heap.push(Reverse((next, source)));
+            }
+            if previous.replace(id) == Some(id) {
+                continue;
+            }
+            if let Some(rest) = allowed {
+                let rest = &rest[rest.partition_point(|other| *other < id)..];
+                allowed = Some(rest);
+                if *rest.first()? != id {
+                    continue;
+                }
+            }
+            return Some(id);
         }
-        if previous.replace(id) != Some(id) {
-            order.push(id);
-        }
-    }
-    order
-}
-
-/// Keeps the IDs of ascending `order` that also occur in ascending `allowed`.
-fn retain_sorted_intersection(order: &mut Vec<SeriesId>, allowed: &[SeriesId]) {
-    let mut rest = allowed;
-    order.retain(|id| {
-        rest = &rest[rest.partition_point(|other| other < id)..];
-        rest.first() == Some(id)
-    });
+        None
+    })
 }
 
 #[inline]
@@ -479,6 +473,7 @@ struct SeriesCursor<'a, Fl: File> {
     // A shared ID column is searched through the pinned view below. Only
     // independent bitmaps need a separate membership check.
     independent_bitmap: Option<&'a SeriesIdBitmap>,
+    index: &'a SeriesTimeIndex,
     bounds: SeriesTimeView<'a>,
     /// `(shard, fanout)` of a hash-split L1 part, `(0, 0)` otherwise.
     hash_shard: (u16, u8),
@@ -512,6 +507,7 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
                 .series_bitmap
                 .shares_index(&section.series_time_bounds))
             .then_some(&section.series_bitmap),
+            index: &section.series_time_bounds,
             bounds: section.series_time_bounds.view(),
             hash_shard: (0, 0),
             whole_visible: section.is_fully_visible_at(watermark),
@@ -536,6 +532,7 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
             time_range: meta.time_window,
             independent_bitmap: (!meta.series_bitmap.shares_index(&meta.series_time_bounds))
                 .then_some(&meta.series_bitmap),
+            index: &meta.series_time_bounds,
             bounds: meta.series_time_bounds.view(),
             hash_shard: meta.hash_shard,
             whole_visible: meta.is_fully_visible_at(watermark),
@@ -746,7 +743,9 @@ pub(super) fn test_snapshot(
     mut directory: ReplicaSeriesDirectory,
     cache: Option<&LabelCache>,
 ) -> Arc<ReplicaSeriesDirectory> {
-    let Some(cache) = cache else { return Arc::new(directory) };
+    let Some(cache) = cache else {
+        return Arc::new(directory);
+    };
     for n in 1..=60 {
         let def = SeriesDef::new(
             ScopeId(1),
@@ -780,6 +779,26 @@ mod tests {
     use proptest::prelude::*;
 
     type Visited = Vec<(SeriesId, Vec<TimedSample>)>;
+
+    #[test]
+    fn candidate_merge_stops_with_the_consumer_and_intersects_in_order() {
+        let pulled = std::cell::Cell::new(0);
+        let long = (1..=100_000)
+            .map(SeriesId)
+            .inspect(|_| pulled.set(pulled.get() + 1));
+        let other = [SeriesId(1), SeriesId(3)].into_iter();
+        let mut ids = merged_candidate_ids(vec![Box::new(long), Box::new(other)], None);
+        assert_eq!(ids.next(), Some(SeriesId(1)));
+        assert_eq!(ids.next(), Some(SeriesId(2)));
+        drop(ids);
+        assert!(pulled.get() <= 3, "at most one head beyond the last result");
+
+        let left = [1, 3, 5, 7].into_iter().map(SeriesId);
+        let right = [2, 3, 6, 7].into_iter().map(SeriesId);
+        let allowed = [2, 3, 4, 6].map(SeriesId);
+        let ids = merged_candidate_ids(vec![Box::new(left), Box::new(right)], Some(&allowed));
+        assert_eq!(ids.collect::<Vec<_>>(), [2, 3, 6].map(SeriesId));
+    }
 
     /// A view pinning the given part files and catalog entries, like `pin_selected_parts`.
     fn pinned_view(
