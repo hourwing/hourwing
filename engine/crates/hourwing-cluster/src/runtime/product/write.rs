@@ -126,6 +126,16 @@ impl QueuedWrite {
     fn collect_until(&self) -> Instant {
         (self.queued_at + COLLECT_FOR).min(self.start_by)
     }
+
+    fn record_wait(&self, now: Instant) {
+        crate::latency::PRIMARY_QUEUE.observe(now.saturating_duration_since(self.queued_at));
+    }
+
+    fn reply_expired(self) {
+        self.reply.send(Err(ClusterHttpError::unavailable(
+            "primary write expired in the queue",
+        )));
+    }
 }
 
 fn collect_sorted_tablets(subs: &[PrimaryWriteInput]) -> Vec<TabletId> {
@@ -327,11 +337,13 @@ impl PrimaryWrites {
                 let mut idx = 0usize;
                 while idx < state.pending.len() {
                     if state.pending[idx].reply.is_closed() {
+                        state.pending[idx].record_wait(now);
                         state.pending.remove(idx);
                         continue;
                     }
                     if now >= state.pending[idx].start_by {
                         if let Some(item) = state.pending.remove(idx) {
+                            item.record_wait(now);
                             expired.push(item);
                         }
                         continue;
@@ -359,9 +371,7 @@ impl PrimaryWrites {
                 if !expired.is_empty() {
                     drop(state);
                     for item in expired.drain(..) {
-                        item.reply.send(Err(ClusterHttpError::unavailable(
-                            "primary write expired in the queue",
-                        )));
+                        item.reply_expired();
                     }
                     state = queue.state.lock();
                     continue;
@@ -378,9 +388,7 @@ impl PrimaryWrites {
         };
 
         for item in expired {
-            item.reply.send(Err(ClusterHttpError::unavailable(
-                "primary write expired in the queue",
-            )));
+            item.reply_expired();
         }
 
         // Guard ensures `claimed` is always released back to `active_tablets` even on early exit.
@@ -413,11 +421,13 @@ impl PrimaryWrites {
                     && amount < max_bytes
                 {
                     if state.pending[idx].reply.is_closed() {
+                        state.pending[idx].record_wait(now);
                         state.pending.remove(idx);
                         continue;
                     }
                     if now >= state.pending[idx].start_by {
                         if let Some(item) = state.pending.remove(idx) {
+                            item.record_wait(now);
                             coalesced_expired.push(item);
                         }
                         continue;
@@ -473,9 +483,7 @@ impl PrimaryWrites {
         }
 
         for item in coalesced_expired {
-            item.reply.send(Err(ClusterHttpError::unavailable(
-                "primary write expired in the queue",
-            )));
+            item.reply_expired();
         }
 
         Some((requests, guard))
@@ -492,15 +500,12 @@ impl PrimaryWrites {
             let mut responders = Vec::with_capacity(requests.len());
             for request in requests {
                 let now = Instant::now();
-                crate::latency::PRIMARY_QUEUE
-                    .observe(now.saturating_duration_since(request.queued_at));
+                request.record_wait(now);
                 if request.reply.is_closed() {
                     continue;
                 }
                 if now >= request.start_by {
-                    request.reply.send(Err(ClusterHttpError::unavailable(
-                        "primary write expired in the queue",
-                    )));
+                    request.reply_expired();
                 } else {
                     work.push(request.subs);
                     responders.push((request.reply, request.credit, request.queued_at));
@@ -1641,6 +1646,8 @@ mod tests {
 
     #[test]
     fn blocked_request_expires_without_another_arrival_or_tablet_release() {
+        let waits = || *crate::latency::PRIMARY_QUEUE.cumulative().last().unwrap();
+        let before = waits();
         let queue = Arc::new(WriteQueue::new(QUEUE_BYTES));
         let writes = PrimaryWrites::default();
         assert!(writes.queue.set(Arc::clone(&queue)).is_ok());
@@ -1675,6 +1682,7 @@ mod tests {
         queue.close();
         handle.join().unwrap();
         assert!(matches!(result, Ok(Err(_))));
+        assert!(waits() > before);
         assert_eq!(writes.bytes.load(Ordering::Relaxed), 0);
     }
 
