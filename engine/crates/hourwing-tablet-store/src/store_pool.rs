@@ -759,6 +759,7 @@ pub enum PreparedWriteBatch<F: Fs> {
     Pending {
         flush: PreparedWalFlush<F>,
         tentative_results: Vec<(Result<TabletWriteDurableAck>, bool, Option<usize>)>,
+        /// One logical write batch, or zero for a wait-only retry.
         wal_sync_ops: u64,
     },
 }
@@ -769,6 +770,7 @@ pub enum PreparedReplicateBatch<F: Fs> {
     Pending {
         flush: PreparedWalFlush<F>,
         tentative_results: Vec<(Result<TabletReplicateAck>, bool)>,
+        /// One logical data batch, or zero for retries and commit-only advances.
         wal_sync_ops: u64,
     },
 }
@@ -2392,12 +2394,16 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         Arc::clone(&self.poisoned_flag)
     }
 
+    /// Logical count since open. Each published data batch counts once even
+    /// when several share a barrier. Synchronous admin appends and slice installs
+    /// also count. Wait-only retries and prepared commit-only advances add zero.
+    /// Use filesystem metrics for physical sync calls.
     #[inline]
     pub const fn total_wal_syncs(&self) -> u64 {
         self.total_wal_syncs
     }
 
-    /// Extra contiguous batches picked up by an in-flight writer before sync.
+    /// Extra contiguous batches picked up after the first write and synced successfully.
     pub fn late_wal_batches(&self) -> u64 {
         self.wal.late_coalesced_batches()
     }
@@ -3067,6 +3073,10 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         flush_result: Result<(WalFlushMeta, Vec<Option<ReplicateSubBatchPayload>>)>,
     ) -> (NodeWriteOutcome, Vec<Option<ReplicateSubBatchPayload>>) {
         let sub_count = tentative_results.len();
+        // A later flush may have poisoned the pool before we regained the lock.
+        // Reuse the failure path so only previously durable receipts survive.
+        let flush_result =
+            flush_result.and_then(|synced| self.check_not_poisoned().map(|()| synced));
         match flush_result {
             Ok((meta, mut extracted)) => {
                 self.publish_wal_up_to(&meta);
@@ -4103,6 +4113,9 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         wal_sync_ops: u64,
         flush_result: Result<WalFlushMeta>,
     ) -> NodeReplicateOutcome {
+        // A late success cannot acknowledge an unpublished replica watermark.
+        let flush_result =
+            flush_result.and_then(|synced| self.check_not_poisoned().map(|()| synced));
         match flush_result {
             Ok(meta) => {
                 self.publish_wal_up_to(&meta);
@@ -6171,6 +6184,160 @@ mod tests {
         assert!(state.dirty_defs.is_empty());
         assert_eq!(state.directory.get(id(1)), Some(definition(1, 1)));
         assert_eq!(state.directory.get(id(2)), Some(definition(2, 3)));
+    }
+
+    // Keep the real WAL and ledger from the first receipt. The next batch
+    // syncs, then a separate barrier fails before the first finish runs.
+    fn fail_second_wal_sync(
+        pool: PersistentTabletPool<CrashFs, SimClock>,
+    ) -> PersistentTabletPool<FaultFs<CrashFs>, SimClock> {
+        let path = pool
+            .root
+            .join(wal_segment_filename(pool.active_wal_segment_seq()));
+        let mut rule = Rule::once(Op::SyncData, PathMatch::Exact(path), Action::SyncFailure);
+        rule.nth = Some(2);
+        let fs = FaultFs::new(pool.fs.crash_image().recover(), 42, vec![rule]).unwrap();
+        PersistentTabletPool::open(fs, pool.root, pool.clock, pool.config).unwrap()
+    }
+
+    #[test]
+    fn reversed_primary_finish_after_poison_preserves_only_prior_receipts() {
+        let mut pool = PersistentTabletPool::open(
+            CrashFs::new(),
+            "/primary-finish",
+            Arc::new(SimClock::default()),
+            TabletPoolConfig::default(),
+        )
+        .unwrap();
+        let [series, _] = seed_commit_batch(&mut pool);
+        let mut pool = fail_second_wal_sync(pool);
+        let published = pool.published_node_lsn;
+        let write = |seq: u8| TabletWriteSubBatch {
+            tablet_id: TabletId(1),
+            epoch: Epoch(1),
+            scope_id: ScopeId(2),
+            sub_batch_id: SubBatchId(u128::from(seq)),
+            payload_sha256: [seq - 1; 32],
+            series_defs: vec![],
+            samples: vec![(
+                series,
+                i64::from(seq) * 1_000,
+                SampleValue::Float(f64::from(seq - 1)),
+            )],
+        };
+        let PreparedWriteBatch::Pending {
+            flush,
+            tentative_results,
+            wal_sync_ops,
+        } = pool.prepare_node_write_batch_for_replicate(
+            NodeWriteBatch {
+                sub_batches: vec![write(1), write(2), write(2)],
+            },
+            &[],
+        )
+        else {
+            panic!("expected a new write alongside both retries");
+        };
+        assert_eq!(wal_sync_ops, 1);
+        assert!(tentative_results.iter().all(|item| item.0.is_ok()));
+        let synced = flush.flush_durable_for_replicate().unwrap();
+        assert_eq!(synced.0.flushed_lsn, published + 1);
+        assert!(synced.1[0].is_some());
+        // Complete the later batch first, while seq 2 is durable but unpublished.
+        let later = pool.submit_node_write_batch(NodeWriteBatch {
+            sub_batches: vec![write(3)],
+        });
+        assert!(matches!(later.results[0], Err(ContractError::StorageIo(_))));
+        assert!(pool.is_poisoned());
+        assert_eq!(pool.inflight_wal_flushes, 0);
+        assert_eq!(pool.fs.faults().len(), 1);
+
+        let (outcome, payloads) =
+            pool.finish_prepared_write_batch(tentative_results, wal_sync_ops, Ok(synced));
+        let prior = outcome.results[0].as_ref().unwrap();
+        assert!(prior.deduplicated_from_ledger);
+        assert_eq!(prior.receipt.tablet_seq, TabletSeq(1));
+        assert!(outcome.results[1..]
+            .iter()
+            .all(|r| matches!(r, Err(ContractError::StorageIo(_)))));
+        assert_eq!(payloads.len(), 3);
+        assert!(payloads.iter().all(Option::is_none));
+        assert_eq!(outcome.wal_sync_ops, 0);
+        assert_eq!(pool.published_node_lsn, published);
+        assert_eq!(pool.tablets[&TabletId(1)].fence.durable_seq, TabletSeq(1));
+        assert_eq!(pool.inflight_wal_flushes, 0);
+    }
+
+    #[test]
+    fn reversed_secondary_finish_after_poison_preserves_only_prior_receipts() {
+        let fs = CrashFs::new();
+        let clock = Arc::new(SimClock::default());
+        let config = TabletPoolConfig::default();
+        let tid = TabletId(1);
+        let mut source =
+            PersistentTabletPool::open(fs.clone(), "/source", clock.clone(), config).unwrap();
+        let [series, _] = seed_commit_batch(&mut source);
+        for seq in [2, 3] {
+            let flush = prepare_existing_row(&mut source, series, seq);
+            source.publish_wal_up_to(&flush.flush_durable().unwrap());
+        }
+        let [prior, next, last]: [_; 3] = source
+            .pending_primary_replication(tid, Epoch(1))
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let mut pool = PersistentTabletPool::open(fs, "/secondary-finish", clock, config).unwrap();
+        let slots = SlotRange::new(0, 63).unwrap();
+        pool.register_tablet(TabletRegistration::standard(
+            ScopeGroupId::SHARED,
+            tid,
+            slots,
+            Epoch(1),
+            TabletRole::Secondary,
+            CoverageManifest::new_full(ScopeGroupId::SHARED, tid, slots, Epoch(1)),
+        ))
+        .unwrap();
+        let first = pool.apply_node_replicate_batch(NodeReplicateBatch {
+            frames: vec![prior.clone()],
+        });
+        let receipt = first.results[0].as_ref().unwrap();
+        assert_eq!(receipt.visible_committed_seq, TabletSeq(1));
+        let mut pool = fail_second_wal_sync(pool);
+        let published = pool.published_node_lsn;
+        let PreparedReplicateBatch::Pending {
+            flush,
+            tentative_results,
+            wal_sync_ops,
+        } = pool.prepare_node_replicate_batch(NodeReplicateBatch {
+            frames: vec![prior, next.clone(), next],
+        })
+        else {
+            panic!("expected a new frame alongside both retries");
+        };
+        assert_eq!(wal_sync_ops, 1);
+        assert!(tentative_results.iter().all(|item| item.0.is_ok()));
+        let synced = flush.flush_durable().unwrap();
+        assert_eq!(synced.flushed_lsn, published + 1);
+        let later = pool.apply_node_replicate_batch(NodeReplicateBatch { frames: vec![last] });
+        assert!(matches!(later.results[0], Err(ContractError::StorageIo(_))));
+        assert!(pool.is_poisoned());
+        assert_eq!(pool.inflight_wal_flushes, 0);
+        assert_eq!(pool.fs.faults().len(), 1);
+
+        let outcome =
+            pool.finish_prepared_replicate_batch(tentative_results, wal_sync_ops, Ok(synced));
+        assert_eq!(outcome.results[0].as_ref().unwrap(), receipt);
+        assert!(outcome.results[1..]
+            .iter()
+            .all(|r| matches!(r, Err(ContractError::StorageIo(_)))));
+        assert_eq!(outcome.wal_sync_ops, 0);
+        assert_eq!(pool.published_node_lsn, published);
+        let fence = &pool.tablets[&tid].fence;
+        assert_eq!(
+            (fence.durable_seq, fence.committed_seq),
+            (TabletSeq(1), TabletSeq(1))
+        );
+        assert_eq!(pool.inflight_wal_flushes, 0);
     }
 
     #[test]
