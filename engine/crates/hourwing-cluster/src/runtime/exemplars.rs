@@ -233,12 +233,11 @@ impl Collected {
         }
     }
 
-    /// Adds the exemplars of a series whose labels are canonical and packed in `packed`.
+    /// Route exemplars with the same scope-prefixed key as the samples.
     pub(super) fn add(
         &mut self,
-        snapshot: &RoutingTableSnapshot,
-        scope: ScopeId,
-        packed: &[u8],
+        routes: &hourwing_router::topology::ScopeWriteRoutes<'_>,
+        key: &[u8],
         series: &SeriesBuf<'_>,
     ) {
         let probe = series
@@ -247,7 +246,7 @@ impl Collected {
             .map(|s| s.timestamp)
             .or_else(|| series.histograms.first().map(|(t, _)| *t))
             .unwrap_or_else(|| series.exemplars[0].timestamp);
-        let Ok(target) = snapshot.route_write_target(scope, packed, probe) else {
+        let Ok((_, target)) = routes.resolve_prefixed(key, probe) else {
             self.dropped += series.exemplars.len();
             return;
         };

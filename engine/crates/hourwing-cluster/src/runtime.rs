@@ -5090,8 +5090,8 @@ struct DecodedWritePlan {
 }
 
 /// Empty values have already been dropped. Sort the decoder's reusable labels in place
-/// and pack them as `name 0xFF value 0xFF ...`. Nameless series are permitted.
-fn canonicalize_into_packed(
+/// and append `name 0xFF value 0xFF ...` after any routing prefix.
+fn append_canonical_labels(
     labels: &mut [hourwing_remote::Label<'_>],
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
@@ -5114,7 +5114,6 @@ fn canonicalize_into_packed(
         }
     }
 
-    out.clear();
     let total_bytes: usize = labels
         .iter()
         .map(|l| l.name.len() + l.value.len() + 2)
@@ -5156,7 +5155,8 @@ fn validate_write_payload_before_route_alloc(
     let mut on_meta = |_rec: MetricMetadata<'_>| {};
     visit_write_series(protocol, raw, Some(&mut on_meta), None, |s| {
         if semantic_err.is_none() {
-            semantic_err = canonicalize_into_packed(&mut s.labels, &mut packed_buf).err();
+            packed_buf.clear();
+            semantic_err = append_canonical_labels(&mut s.labels, &mut packed_buf).err();
         }
     })?;
     if let Some(err_msg) = semantic_err {
@@ -5310,16 +5310,23 @@ fn decode_and_route_write<'a>(
     let mut positions = vec![u16::MAX; routes.as_ref().map_or(0, |plan| plan.tablet_count())];
     let mut by_tablet: Vec<((ScopeGroupId, TabletId), TabletAcc)> = Vec::new();
     let dedup_hasher = hashbrown::DefaultHashBuilder::default();
+    let scope_prefix = scope_id.0.to_le_bytes();
+    let plan = || {
+        routes
+            .as_ref()
+            .map_err(|error| ClusterHttpError::unavailable(error.to_string()))
+    };
 
     let mut stage_part = |probe_ts: i64,
-                          packed_labels: &[u8],
+                          key: &[u8],
                           part_samples: RoutedSamples|
      -> Result<(), ClusterHttpError> {
-        let (index, target) = routes
-            .as_ref()
-            .map_err(|error| ClusterHttpError::unavailable(error.to_string()))?
-            .resolve(packed_labels, probe_ts)
+        let (index, target) = plan()?
+            .resolve_prefixed(key, probe_ts)
             .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+        // Only routing includes the scope. Deduplication, digests and peer
+        // offsets all refer to the original canonical label bytes.
+        let packed_labels = &key[scope_prefix.len()..];
         if !target.tablet.primary.healthy {
             let viewer = if is_platform_admin {
                 ViewerPrivilege::PlatformAdmin
@@ -5414,7 +5421,8 @@ fn decode_and_route_write<'a>(
         Ok(())
     };
 
-    let mut scratch_packed = Vec::with_capacity(512);
+    let mut scratch_key = Vec::with_capacity(512);
+    scratch_key.extend_from_slice(&scope_prefix);
     let (metadata, receiver) = match extras {
         Some(extra) => (Some(extra.metadata), Some(extra.exemplars)),
         None => (None, None),
@@ -5423,10 +5431,11 @@ fn decode_and_route_write<'a>(
         .map(exemplars::Exemplars::collect)
         .unwrap_or_default();
     let mut route_series = |s: &mut SeriesBuf<'a>| -> Result<(), ClusterHttpError> {
-        canonicalize_into_packed(&mut s.labels, &mut scratch_packed)
+        scratch_key.truncate(scope_prefix.len());
+        append_canonical_labels(&mut s.labels, &mut scratch_key)
             .map_err(ClusterHttpError::bad_data)?;
         if !s.exemplars.is_empty() {
-            exemplars.add(snapshot, scope_id, &scratch_packed, s);
+            exemplars.add(plan()?, &scratch_key, s);
         }
         let count = s.samples.len() + s.histograms.len();
         let starts = &s.start_timestamps;
@@ -5450,7 +5459,7 @@ fn decode_and_route_write<'a>(
         };
         let first_ts = first.timestamp_ms;
         if count == 1 {
-            return stage_part(first_ts, &scratch_packed, RoutedSamples::One(first));
+            return stage_part(first_ts, &scratch_key, RoutedSamples::One(first));
         }
         let mut vec = Vec::with_capacity(count);
         vec.push(first);
@@ -5472,13 +5481,13 @@ fn decode_and_route_write<'a>(
                 }
                 stage_part(
                     cut.saturating_sub(1),
-                    &scratch_packed,
+                    &scratch_key,
                     RoutedSamples::from_vec(before),
                 )?;
-                return stage_part(cut, &scratch_packed, RoutedSamples::from_vec(after));
+                return stage_part(cut, &scratch_key, RoutedSamples::from_vec(after));
             }
         }
-        stage_part(first_ts, &scratch_packed, RoutedSamples::Many(vec))
+        stage_part(first_ts, &scratch_key, RoutedSamples::Many(vec))
     };
 
     let mut missing_labels = false;
@@ -5513,7 +5522,7 @@ fn decode_and_route_write<'a>(
 
     // Packing is done. Reuse its allocation for all tablet digests in this request.
     let _sort = crate::latency::SORT_DIGEST.timer();
-    let mut digest_buf = scratch_packed;
+    let mut digest_buf = scratch_key;
     let mut buckets = Vec::new();
     let mut tablet_batches = Vec::with_capacity(by_tablet.len());
     by_tablet.sort_unstable_by_key(|(key, _)| *key);
@@ -5923,6 +5932,69 @@ fn routed_write_preserves_tenant_and_rw2_starts_across_series() {
         [(41, 31), (42, 0), (43, 32)]
     );
     assert!(matches!(&samples[2].value, SampleValue::Histogram(_)));
+}
+
+#[cfg(test)]
+#[test]
+fn routing_prefix_stays_out_of_both_label_arenas_across_promotion() {
+    use hourwing_remote::{encode_series, Sample};
+
+    let snapshot = write_test_snapshot();
+    let scope = ScopeId::DEFAULT;
+    let decode = |raw: &[u8]| {
+        decode_and_route_write(WriteProtocol::V1, raw, raw, scope, false, &snapshot, None)
+    };
+    let samples = [
+        Sample {
+            timestamp: 100,
+            value: 1.0,
+        },
+        Sample {
+            timestamp: 99,
+            value: 2.0,
+        },
+    ];
+    let long = "é".repeat(MAX_VALUE_LEN / 2);
+    let mut raw = Vec::new();
+    let mut arena = Vec::new();
+    for value in [long.as_str(), "短"] {
+        encode_series(&mut raw, &[("id", value)], &samples);
+        arena.extend_from_slice(b"id\xff");
+        arena.extend_from_slice(value.as_bytes());
+        arena.push(0xff);
+    }
+    let split = MAX_VALUE_LEN + 4;
+    let plan = decode(&raw).unwrap();
+    assert_eq!(plan.tablet_batches.len(), 2);
+    for (batch, ts) in plan.tablet_batches.iter().zip([99, 100]) {
+        assert_eq!(batch.label_arena, arena);
+        assert_eq!(batch.series.len(), 2);
+        for range in [0..split, split..arena.len()] {
+            let target = snapshot
+                .route_write_target(scope, &arena[range.clone()], ts)
+                .unwrap();
+            assert_eq!(
+                (batch.scope_group, batch.tablet_id),
+                (target.scope_group, target.tablet.tablet_id)
+            );
+            let series = batch
+                .series
+                .iter()
+                .find(|s| s.label_range() == range)
+                .unwrap();
+            assert_eq!(series.slot, target.slot);
+            assert_eq!(series.samples.as_slice()[0].timestamp_ms, ts);
+        }
+    }
+    encode_series(&mut raw, &[("id", long + "x")], &samples);
+    let Err(err) = decode(&raw) else {
+        panic!("accepted overlong label")
+    };
+    assert_eq!(err.status_code, 400);
+    assert_eq!(
+        err.message,
+        format!("label value longer than {MAX_VALUE_LEN} bytes")
+    );
 }
 
 #[cfg(test)]

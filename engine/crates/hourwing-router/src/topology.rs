@@ -5,6 +5,7 @@
 use crate::error::{Result, RouterError};
 use crate::route_key::RouteKey;
 use hashbrown::HashMap;
+use hourwing_tablet_contract::ids::route_prefixed_slot;
 use hourwing_tablet_contract::{
     route_dedicated_slot, route_shared_slot, select_shared_macro_subset, CoverageManifest, Epoch,
     NodeId, ScopeGroupId, ScopeId, SlotId, SlotRange, TabletId, TabletSeq, TimeRange,
@@ -537,21 +538,42 @@ impl<'a> ScopeWriteRoutes<'a> {
         canonical_label_bytes: &[u8],
         at_ts_ms: i64,
     ) -> Result<(usize, RoutedWriteTarget<'a>)> {
+        self.resolve_with(at_ts_ms, |subset| match subset {
+            Some(set) => route_shared_slot(
+                self.scope_id,
+                canonical_label_bytes,
+                set,
+                SLOTS_PER_MACRO_SEGMENT,
+            ),
+            None => Ok(route_dedicated_slot(self.scope_id, canonical_label_bytes)),
+        })
+    }
+
+    /// Resolve a canonical label key prefixed with this plan's little-endian scope.
+    #[inline]
+    pub fn resolve_prefixed(
+        &self,
+        key: &[u8],
+        at_ts_ms: i64,
+    ) -> Result<(usize, RoutedWriteTarget<'a>)> {
+        self.resolve_with(at_ts_ms, |subset| {
+            route_prefixed_slot(self.scope_id, key, subset)
+        })
+    }
+
+    #[inline]
+    fn resolve_with(
+        &self,
+        at_ts_ms: i64,
+        slot_for: impl FnOnce(Option<&[u16]>) -> hourwing_tablet_contract::Result<SlotId>,
+    ) -> Result<(usize, RoutedWriteTarget<'a>)> {
         let (offset, group, subset) = match self.promotion {
             Some((cut, promoted)) if at_ts_ms >= cut => {
                 (self.initial.tablets.len(), promoted, None)
             }
             _ => (0, self.initial, self.shared_subset),
         };
-        let slot = match subset {
-            Some(set) => route_shared_slot(
-                self.scope_id,
-                canonical_label_bytes,
-                set,
-                SLOTS_PER_MACRO_SEGMENT,
-            )?,
-            None => route_dedicated_slot(self.scope_id, canonical_label_bytes),
-        };
+        let slot = slot_for(subset)?;
         let tablet = group.tablet_for_slot(slot)?;
         let index = usize::from(group.slot_to_tablet_idx[usize::from(slot.0)]);
         Ok((
@@ -1155,10 +1177,20 @@ mod tests {
         assert_eq!(all.shared_slots(), None);
         assert_eq!(all.switch_ts_ms(), None);
         let subset = snapshot.shared_macro_subset(tenant).unwrap().unwrap();
+        let prefix = tenant.0.to_le_bytes();
+        for len in 0..=prefix.len() {
+            assert!(routes.resolve_prefixed(&prefix[..len], -2).is_err());
+        }
         for index in 0..1024u32 {
             let labels = index.to_le_bytes();
+            let key = [prefix, labels].concat();
+            assert!(all.resolve_prefixed(&key, -1).is_err());
             for timestamp in [i64::MIN, -2, -1, i64::MAX] {
                 let (position, target) = routes.resolve(&labels, timestamp).unwrap();
+                assert_eq!(
+                    routes.resolve_prefixed(&key, timestamp).unwrap(),
+                    (position, target.clone())
+                );
                 let (group, base, slot) = if timestamp < -1 {
                     (
                         shared,

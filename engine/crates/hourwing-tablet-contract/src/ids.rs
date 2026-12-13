@@ -521,8 +521,30 @@ fn with_route_key<T>(scope_id: ScopeId, labels: &[u8], hash: impl FnOnce(&[u8]) 
 
 /// Deterministic slot mapping for a dedicated scope group: `hash(scope_id, canonical_labels) mod 4096` (D4).
 pub fn route_dedicated_slot(scope_id: ScopeId, canonical_label_bytes: &[u8]) -> SlotId {
-    let h = with_route_key(scope_id, canonical_label_bytes, xxh3_128);
-    SlotId((h % u128::from(SLOTS_PER_GROUP)) as u16)
+    with_route_key(scope_id, canonical_label_bytes, dedicated_key_slot)
+}
+
+#[inline]
+fn dedicated_key_slot(key: &[u8]) -> SlotId {
+    SlotId((xxh3_128(key) % u128::from(SLOTS_PER_GROUP)) as u16)
+}
+
+/// Hash an already packed D4 key for the given scope. The prefix must match
+/// the routing plan even when the label buffer is reused across requests.
+#[inline]
+pub fn route_prefixed_slot(
+    scope_id: ScopeId,
+    key: &[u8],
+    shared_subset: Option<&[u16]>,
+) -> Result<SlotId> {
+    let prefix = scope_id.0.to_le_bytes();
+    if key.len() <= prefix.len() || !key.starts_with(&prefix) {
+        return Err(ContractError::InvalidArgument("invalid scoped routing key"));
+    }
+    match shared_subset {
+        Some(set) => shared_key_slot(set, SLOTS_PER_MACRO_SEGMENT, || shared_hashes(key)),
+        None => Ok(dedicated_key_slot(key)),
+    }
 }
 
 /// Deterministic `k`-of-`M` macro-segment subset selection for `shared` Shuffle Sharding (D4).
@@ -555,17 +577,31 @@ pub fn route_shared_slot(
     macro_subset: &[u16],
     slots_per_macro: u16,
 ) -> Result<SlotId> {
+    shared_key_slot(macro_subset, slots_per_macro, || {
+        with_route_key(scope_id, canonical_label_bytes, shared_hashes)
+    })
+}
+
+#[inline]
+fn shared_hashes(key: &[u8]) -> (u64, u64) {
+    (
+        xxh3_64_with_seed(key, 0x4857_4d41_4352_4f31),
+        xxh3_64_with_seed(key, 0x4857_534c_4f54_3032),
+    )
+}
+
+#[inline]
+fn shared_key_slot(
+    macro_subset: &[u16],
+    slots_per_macro: u16,
+    hashes: impl FnOnce() -> (u64, u64),
+) -> Result<SlotId> {
     if macro_subset.is_empty() || slots_per_macro == 0 {
         return Err(ContractError::InvalidArgument(
             "macro_subset and slots_per_macro must be non-empty",
         ));
     }
-    let (h1, h2) = with_route_key(scope_id, canonical_label_bytes, |key| {
-        (
-            xxh3_64_with_seed(key, 0x4857_4d41_4352_4f31),
-            xxh3_64_with_seed(key, 0x4857_534c_4f54_3032),
-        )
-    });
+    let (h1, h2) = hashes();
     let macro_id = macro_subset[(h1 as usize) % macro_subset.len()];
     let offset = (h2 % u64::from(slots_per_macro)) as u16;
     let raw_slot = macro_id
@@ -745,6 +781,16 @@ mod tests {
                 old.extend_from_slice(bytes);
                 // Check exact bytes too. Different keys can map to the same slot.
                 with_route_key(scope, bytes, |key| assert_eq!(key, old.as_slice()));
+                if !bytes.is_empty() {
+                    assert_eq!(
+                        route_prefixed_slot(scope, &old, None),
+                        Ok(route_dedicated_slot(scope, bytes))
+                    );
+                    assert_eq!(
+                        route_prefixed_slot(scope, &old, Some(&all)),
+                        route_shared_slot(scope, bytes, &all, SLOTS_PER_MACRO_SEGMENT)
+                    );
+                }
                 assert_eq!(
                     route_dedicated_slot(scope, bytes),
                     SlotId((xxh3_128(&old) % 4096) as u16)
