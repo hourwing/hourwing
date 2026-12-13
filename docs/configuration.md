@@ -219,7 +219,7 @@ Each independent process calculates its own target. For three processes sharing 
 | Accounted query bytes | 1/4 | Shared by local query coordination and storage readers. Reject an over-budget operation with HTTP 503 and `errorType=query_memory`. |
 | HTTP PromQL | Slots derived from the same 1/4 | Run 1–32 queries. Waiting counts against the query deadline. |
 | HTTP reads and peer reads | 1/8 in 64 MiB slots per lane | Each lane has 1–16 slots. Keep separate replication and control capacity. |
-| [Exemplars](#8-otlp-metrics--exemplars) | 1/128, between 1 and 64 MiB | Three quarters hold exemplars, one quarter those waiting for a replica. Evict the oldest exemplar; drop new ones when the send queue is full. |
+| [Exemplars](#8-otlp-metrics--exemplars) | 1/128, between 1 and 64 MiB | Storage uses three quarters. Concurrent decoders and the send queue share the remaining quarter. When full, storage evicts the oldest exemplar and the ingress drops excess exemplars. |
 
 The byte pool tracks decoded series, selected merge and evaluation buffers, peer payloads and pending HTTP bodies. A buffer remains charged while a response owns it. Read slots still enforce separate concurrency limits. On a memory rejection, lower concurrency or narrow the selector and time range. Monitor `hourwing_memory_query_limit_bytes`, `hourwing_memory_query_retained_bytes`, `hourwing_memory_query_peak_bytes` and `hourwing_memory_query_rejections_total`. Some library scratch space, allocator overhead and transient allocations before measurement remain outside this pool.
 
@@ -590,16 +590,16 @@ A request succeeds with HTTP 200 once all of its samples are on two disks. Data 
 
 **Exemplars.** Remote Write 1.0, Remote Write 2.0 and OTLP exemplars are accepted, and `GET` or `POST /api/v1/query_exemplars?query=…&start=…&end=…` returns them as Prometheus does, so Grafana can link a metric to its trace. As in Prometheus, they are best effort and kept in memory only:
 
-- Both replicas of a series keep its exemplars, so they survive one storage node restarting at a time, but not both replicas of a series restarting.
+- Each available replica can keep its own copy. Restarting both replicas loses both in-memory copies.
 - Each storage node keeps exemplars within 1/128 of its memory target (1–64 MiB) and evicts the oldest first. An exemplar older than the newest of its series, a duplicate of it, an exemplar whose labels exceed 128 characters or repeat a name is dropped.
-- Exemplars travel to the replicas after the samples are acknowledged and never delay or fail a write. During a rolling upgrade, nodes of earlier builds keep none.
-- A query response names in `warnings` any storage node that did not answer or returned only part of its exemplars.
+- The ingress charges the estimated size of the expanded series labels and each replica copy before buffering a series. This includes repeated references to the same Remote Write 2.0 symbol. A full allowance drops excess exemplars without rejecting valid metric samples. Forwarding starts only after the samples pass the usual durable write checks. The sample response does not wait for exemplar delivery.
+- Local selection, decoded peer results, merging and the response body use the query memory allowance. If the coordinator runs out of query memory, narrow the selector or time range. A query response names in `warnings` any storage node that did not answer or returned only part of its exemplars.
 
 | Metric | Meaning |
 | --- | --- |
 | `hourwing_exemplars_stored`, `hourwing_exemplars_series`, `hourwing_exemplars_tenants` | Exemplars, series and tenants this node holds |
 | `hourwing_exemplars_stored_bytes`, `hourwing_exemplars_limit_bytes`, `hourwing_exemplars_limit` | Estimated bytes held and the byte and count limits |
-| `hourwing_exemplars_pending_bytes` | Exemplars this ingress is still sending to replicas |
+| `hourwing_exemplars_pending_bytes` | Estimated bytes reserved during collection, queueing and delivery to replicas |
 | `hourwing_exemplars_accepted_total` | Exemplars of acknowledged writes handed to the replicas |
-| `hourwing_exemplars_dropped_total{reason}` | `invalid` labels, `out_of_order`, `queue_full` on the ingress, `send_failed` to a replica |
+| `hourwing_exemplars_dropped_total{reason}` | `invalid` labels or request count limit, `memory_limit` at collection, `rejected_tablet` on partial ingestion, `out_of_order`, `queue_full` on the ingress, `send_failed` to a replica |
 | `hourwing_exemplars_evicted_total` | Exemplars evicted by newer ones |
