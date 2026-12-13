@@ -505,6 +505,66 @@ pub struct RoutedWriteTarget<'a> {
     pub tablet: &'a TabletRouteEntry,
 }
 
+/// Routing resolved once for one scope in one immutable snapshot. A promotion
+/// can use both groups in the same request, even at the same local slot.
+pub struct ScopeWriteRoutes<'a> {
+    scope_id: ScopeId,
+    initial: &'a ScopeGroupTopology,
+    shared_subset: Option<&'a [u16]>,
+    promotion: Option<(i64, &'a ScopeGroupTopology)>,
+}
+
+impl<'a> ScopeWriteRoutes<'a> {
+    /// At most two groups, each partitioning 4096 nonempty slots.
+    pub fn tablet_count(&self) -> usize {
+        self.initial.tablets.len() + self.promotion.map_or(0, |(_, group)| group.tablets.len())
+    }
+
+    pub fn switch_ts_ms(&self) -> Option<i64> {
+        self.promotion.map(|(cut, _)| cut)
+    }
+
+    pub fn shared_slots(&self) -> Option<u16> {
+        self.shared_subset
+            .map(|set| set.len() as u16 * SLOTS_PER_MACRO_SEGMENT)
+    }
+
+    /// The dense index is valid only for this plan and lies in 0..tablet_count().
+    /// Durable IDs and network requests always use the real group and tablet.
+    #[inline]
+    pub fn resolve(
+        &self,
+        canonical_label_bytes: &[u8],
+        at_ts_ms: i64,
+    ) -> Result<(usize, RoutedWriteTarget<'a>)> {
+        let (offset, group, subset) = match self.promotion {
+            Some((cut, promoted)) if at_ts_ms >= cut => {
+                (self.initial.tablets.len(), promoted, None)
+            }
+            _ => (0, self.initial, self.shared_subset),
+        };
+        let slot = match subset {
+            Some(set) => route_shared_slot(
+                self.scope_id,
+                canonical_label_bytes,
+                set,
+                SLOTS_PER_MACRO_SEGMENT,
+            )?,
+            None => route_dedicated_slot(self.scope_id, canonical_label_bytes),
+        };
+        let tablet = group.tablet_for_slot(slot)?;
+        let index = usize::from(group.slot_to_tablet_idx[usize::from(slot.0)]);
+        Ok((
+            offset + index,
+            RoutedWriteTarget {
+                scope_group: group.scope_group(),
+                slot,
+                tablet,
+            },
+        ))
+    }
+}
+
 /// Builder for constructing a validated immutable [`RoutingTableSnapshot`].
 #[derive(Clone, Debug)]
 pub struct RoutingTableBuilder {
@@ -761,6 +821,38 @@ impl RoutingTableSnapshot {
         })
     }
 
+    /// Resolve all group lookups once before decoding a request.
+    pub fn scope_write_routes(&self, scope_id: ScopeId) -> Result<ScopeWriteRoutes<'_>> {
+        let entry = self
+            .scopes
+            .get(&scope_id)
+            .ok_or(RouterError::UnknownScopeId(scope_id))?;
+        let shared = || {
+            entry
+                .shared_macro_subset
+                .as_deref()
+                .ok_or(RouterError::TopologyInvalid("missing cached macro subset"))
+        };
+        let (initial, shared_subset, promotion) = match entry.placement {
+            ScopePlacement::Shared { .. } => (ScopeGroupId::SHARED, Some(shared()?), None),
+            ScopePlacement::Dedicated { group_id } => (group_id, None, None),
+            ScopePlacement::Promoted(placement) => (
+                ScopeGroupId::SHARED,
+                Some(shared()?),
+                Some((
+                    placement.switch_ts_ms,
+                    self.group_topology(placement.new_group)?,
+                )),
+            ),
+        };
+        Ok(ScopeWriteRoutes {
+            scope_id,
+            initial: self.group_topology(initial)?,
+            shared_subset,
+            promotion,
+        })
+    }
+
     /// Routes one series write `(scope_id, canonical_label_bytes, at_ts_ms)` to its exact `(ScopeGroupId, SlotId, TabletRouteEntry)`.
     ///
     /// For `PromotedScopePlacement`, timestamps `>= switch_ts_ms` route to `new_group` while pre-cutover
@@ -771,72 +863,10 @@ impl RoutingTableSnapshot {
         canonical_label_bytes: &[u8],
         at_ts_ms: i64,
     ) -> Result<RoutedWriteTarget<'a>> {
-        let entry = self
-            .scopes
-            .get(&scope_id)
-            .ok_or(RouterError::UnknownScopeId(scope_id))?;
-
-        match entry.placement {
-            ScopePlacement::Shared { .. } => {
-                let subset = entry
-                    .shared_macro_subset
-                    .as_deref()
-                    .ok_or(RouterError::TopologyInvalid("missing cached macro subset"))?;
-                let slot = route_shared_slot(
-                    scope_id,
-                    canonical_label_bytes,
-                    subset,
-                    SLOTS_PER_MACRO_SEGMENT,
-                )?;
-                let group = self.group_topology(ScopeGroupId::SHARED)?;
-                let tablet = group.tablet_for_slot(slot)?;
-                Ok(RoutedWriteTarget {
-                    scope_group: ScopeGroupId::SHARED,
-                    slot,
-                    tablet,
-                })
-            }
-            ScopePlacement::Dedicated { group_id } => {
-                let slot = route_dedicated_slot(scope_id, canonical_label_bytes);
-                let group = self.group_topology(group_id)?;
-                let tablet = group.tablet_for_slot(slot)?;
-                Ok(RoutedWriteTarget {
-                    scope_group: group_id,
-                    slot,
-                    tablet,
-                })
-            }
-            ScopePlacement::Promoted(p) => {
-                if at_ts_ms >= p.switch_ts_ms {
-                    let slot = route_dedicated_slot(scope_id, canonical_label_bytes);
-                    let group = self.group_topology(p.new_group)?;
-                    let tablet = group.tablet_for_slot(slot)?;
-                    Ok(RoutedWriteTarget {
-                        scope_group: p.new_group,
-                        slot,
-                        tablet,
-                    })
-                } else {
-                    let subset = entry
-                        .shared_macro_subset
-                        .as_deref()
-                        .ok_or(RouterError::TopologyInvalid("missing cached macro subset"))?;
-                    let slot = route_shared_slot(
-                        scope_id,
-                        canonical_label_bytes,
-                        subset,
-                        SLOTS_PER_MACRO_SEGMENT,
-                    )?;
-                    let group = self.group_topology(ScopeGroupId::SHARED)?;
-                    let tablet = group.tablet_for_slot(slot)?;
-                    Ok(RoutedWriteTarget {
-                        scope_group: ScopeGroupId::SHARED,
-                        slot,
-                        tablet,
-                    })
-                }
-            }
-        }
+        let (_, target) = self
+            .scope_write_routes(scope_id)?
+            .resolve(canonical_label_bytes, at_ts_ms)?;
+        Ok(target)
     }
 
     fn append_shared_subset_tablets<'a>(
@@ -1075,6 +1105,86 @@ mod tests {
         };
         assert!(ScopeGroupTopology::new(ScopeGroupId(1), vec![colocated]).is_err());
         let _ = t1;
+    }
+
+    #[test]
+    fn dense_write_positions_keep_both_sides_of_a_promotion_distinct() {
+        let shared = ScopeGroupId::SHARED;
+        let dedicated = ScopeGroupId(7);
+        let tenant = ScopeId::DEFAULT;
+        let mut builder = RoutingTableBuilder::new(2);
+        // Reuse the same tablet numbers. Positions must also distinguish groups.
+        for group in [shared, dedicated] {
+            builder.add_scope_group(
+                ScopeGroupTopology::uniform(
+                    group,
+                    8,
+                    100,
+                    &[NodeId(1), NodeId(2)],
+                    Epoch(3),
+                    TabletSeq(6),
+                )
+                .unwrap(),
+            );
+        }
+        builder
+            .set_builtin_placement(
+                tenant,
+                ScopePlacement::Promoted(PromotedScopePlacement {
+                    old_shared_k: 4,
+                    new_group: dedicated,
+                    switch_ts_ms: -1,
+                }),
+            )
+            .unwrap();
+        builder
+            .set_builtin_placement(
+                ScopeId::PLATFORM,
+                ScopePlacement::Dedicated {
+                    group_id: dedicated,
+                },
+            )
+            .unwrap();
+        let snapshot = builder.build().unwrap();
+        let routes = snapshot.scope_write_routes(tenant).unwrap();
+        let all = snapshot.scope_write_routes(ScopeId::PLATFORM).unwrap();
+        assert_eq!(routes.tablet_count(), 16);
+        assert_eq!(routes.shared_slots(), Some(4 * SLOTS_PER_MACRO_SEGMENT));
+        assert_eq!(routes.switch_ts_ms(), Some(-1));
+        assert_eq!(all.tablet_count(), 8);
+        assert_eq!(all.shared_slots(), None);
+        assert_eq!(all.switch_ts_ms(), None);
+        let subset = snapshot.shared_macro_subset(tenant).unwrap().unwrap();
+        for index in 0..1024u32 {
+            let labels = index.to_le_bytes();
+            for timestamp in [i64::MIN, -2, -1, i64::MAX] {
+                let (position, target) = routes.resolve(&labels, timestamp).unwrap();
+                let (group, base, slot) = if timestamp < -1 {
+                    (
+                        shared,
+                        0,
+                        route_shared_slot(tenant, &labels, subset, SLOTS_PER_MACRO_SEGMENT)
+                            .unwrap(),
+                    )
+                } else {
+                    (dedicated, 8, route_dedicated_slot(tenant, &labels))
+                };
+                assert_eq!((target.scope_group, target.slot), (group, slot));
+                let topology = snapshot.group_topology(group).unwrap();
+                assert_eq!(target.tablet, topology.tablet_for_slot(slot).unwrap());
+                assert_eq!(target.tablet, &topology.tablets()[position - base]);
+                let (index, target) = all.resolve(&labels, timestamp).unwrap();
+                assert_eq!(
+                    target.slot,
+                    route_dedicated_slot(ScopeId::PLATFORM, &labels)
+                );
+                assert_eq!(target.scope_group, dedicated);
+                assert_eq!(
+                    target.tablet,
+                    &snapshot.group_topology(dedicated).unwrap().tablets()[index]
+                );
+            }
+        }
     }
 
     #[test]

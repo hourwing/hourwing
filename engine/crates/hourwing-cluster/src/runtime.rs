@@ -57,7 +57,7 @@ use hourwing_tablet_contract::{
     OriginSeq, PrimarySeriesAllocator, ReadExecutionTicket, ReadWatermark, ScopeGroupId, ScopeId,
     SeriesDef, SimStepEngine, SlotId, SlotRange, SubBatchId, TabletFenceState, TabletId,
     TabletRegistration, TabletReplicateFrame, TabletRole, TabletSeq, TabletStorageEngine,
-    TabletWriteSubBatch, TimeRange, TimedSample, SLOTS_PER_GROUP, SLOTS_PER_MACRO_SEGMENT,
+    TabletWriteSubBatch, TimeRange, TimedSample, SLOTS_PER_GROUP,
 };
 use hourwing_tablet_store::{
     PersistentTabletPool, PreparedCommitAdvance, PreparedReplicateBatch, PreparedWriteBatch,
@@ -5171,31 +5171,37 @@ fn decode_and_route_write<'a>(
 
     // Defer placement and per-series errors until the wire checks and the request-wide
     // missing-label check have succeeded, as in the two-pass decoder.
-    let placement = snapshot.scope_placement(scope_id);
-    let mut route_error = placement
+    let routes = snapshot.scope_write_routes(scope_id);
+    let mut route_error = routes
         .as_ref()
         .err()
         .map(|e| ClusterHttpError::unavailable(e.to_string()));
-    let shared_slots = match placement {
-        Ok(ScopePlacement::Shared { k }) => k * SLOTS_PER_MACRO_SEGMENT,
-        Ok(ScopePlacement::Promoted(p)) => p.old_shared_k * SLOTS_PER_MACRO_SEGMENT,
-        _ => SLOTS_PER_GROUP,
-    };
+    let shared_slots = routes
+        .as_ref()
+        .ok()
+        .and_then(|plan| plan.shared_slots())
+        .unwrap_or(SLOTS_PER_GROUP);
+    let switch = routes.as_ref().ok().and_then(|plan| plan.switch_ts_ms());
     // The series count is unknown while streaming. Cap the size hint before taking
     // slot shares so the first few tablets don't consume the whole reserve on large writes.
     const MAX_RESERVE_PER_REQUEST: usize = 4096;
     const MAX_RESERVE_PER_TABLET: usize = 512;
     let series_hint = (raw.len() / 160).clamp(1, MAX_RESERVE_PER_REQUEST);
     let mut reserve_budget = MAX_RESERVE_PER_REQUEST;
-    let mut by_tablet: BTreeMap<(ScopeGroupId, TabletId), TabletAcc> = BTreeMap::new();
+    // At most 2 * 4096 dense positions. Allocate heavy accumulators only
+    // for touched tablets, then restore the canonical group/tablet order once.
+    let mut positions = vec![u16::MAX; routes.as_ref().map_or(0, |plan| plan.tablet_count())];
+    let mut by_tablet: Vec<((ScopeGroupId, TabletId), TabletAcc)> = Vec::new();
     let dedup_hasher = hashbrown::DefaultHashBuilder::default();
 
     let mut stage_part = |probe_ts: i64,
                           packed_labels: &[u8],
                           part_samples: RoutedSamples|
      -> Result<(), ClusterHttpError> {
-        let target = snapshot
-            .route_write_target(scope_id, packed_labels, probe_ts)
+        let (index, target) = routes
+            .as_ref()
+            .map_err(|error| ClusterHttpError::unavailable(error.to_string()))?
+            .resolve(packed_labels, probe_ts)
             .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
         if !target.tablet.primary.healthy {
             let viewer = if is_platform_admin {
@@ -5225,22 +5231,24 @@ fn decode_and_route_write<'a>(
                 rerr.to_client_response(viewer),
             ));
         }
-        let acc = by_tablet
-            .entry((target.scope_group, target.tablet.tablet_id))
-            .or_insert_with(|| {
-                let routed_slots = if target.scope_group.is_shared() {
-                    shared_slots
-                } else {
-                    SLOTS_PER_GROUP
-                };
-                // Use the tablet's share of the routed slots as a hint; shared subsets may overlap only part of it.
-                let tablet_slots = target.tablet.slot_range.len().min(routed_slots);
-                let capacity = series_hint
-                    .saturating_mul(usize::from(tablet_slots))
-                    .div_ceil(usize::from(routed_slots).max(1))
-                    .min(MAX_RESERVE_PER_TABLET)
-                    .min(reserve_budget);
-                reserve_budget -= capacity;
+        let position = &mut positions[index];
+        if *position == u16::MAX {
+            *position = by_tablet.len() as u16;
+            let routed_slots = if target.scope_group.is_shared() {
+                shared_slots
+            } else {
+                SLOTS_PER_GROUP
+            };
+            // Use the tablet's share of the routed slots as a hint; shared subsets may overlap only part of it.
+            let tablet_slots = target.tablet.slot_range.len().min(routed_slots);
+            let capacity = series_hint
+                .saturating_mul(usize::from(tablet_slots))
+                .div_ceil(usize::from(routed_slots).max(1))
+                .min(MAX_RESERVE_PER_TABLET)
+                .min(reserve_budget);
+            reserve_budget -= capacity;
+            by_tablet.push((
+                (target.scope_group, target.tablet.tablet_id),
                 TabletAcc {
                     epoch: target.tablet.epoch,
                     slot_range: target.tablet.slot_range,
@@ -5249,8 +5257,10 @@ fn decode_and_route_write<'a>(
                     by_key: hashbrown::HashTable::with_capacity(capacity),
                     label_arena: Vec::with_capacity(capacity.saturating_mul(160)),
                     series: Vec::with_capacity(capacity),
-                }
-            });
+                },
+            ));
+        }
+        let acc = &mut by_tablet[usize::from(*position)].1;
         use hashbrown::hash_table::Entry;
         use std::hash::BuildHasher as _;
         let key_hash = dedup_hasher.hash_one((target.slot.0, packed_labels));
@@ -5328,31 +5338,27 @@ fn decode_and_route_write<'a>(
         let mut vec = Vec::with_capacity(count);
         vec.push(first);
         vec.extend(items);
-        if let Ok(ScopePlacement::Promoted(p)) = placement {
-            let first_is_before = first_ts < p.switch_ts_ms;
+        if let Some(cut) = switch {
+            let first_is_before = first_ts < cut;
             if vec[1..]
                 .iter()
-                .any(|s| (s.timestamp_ms < p.switch_ts_ms) != first_is_before)
+                .any(|s| (s.timestamp_ms < cut) != first_is_before)
             {
                 let mut before = Vec::new();
                 let mut after = Vec::new();
                 for item in vec {
-                    if item.timestamp_ms < p.switch_ts_ms {
+                    if item.timestamp_ms < cut {
                         before.push(item);
                     } else {
                         after.push(item);
                     }
                 }
                 stage_part(
-                    p.switch_ts_ms.saturating_sub(1),
+                    cut.saturating_sub(1),
                     &scratch_packed,
                     RoutedSamples::from_vec(before),
                 )?;
-                return stage_part(
-                    p.switch_ts_ms,
-                    &scratch_packed,
-                    RoutedSamples::from_vec(after),
-                );
+                return stage_part(cut, &scratch_packed, RoutedSamples::from_vec(after));
             }
         }
         stage_part(first_ts, &scratch_packed, RoutedSamples::Many(vec))
@@ -5393,6 +5399,7 @@ fn decode_and_route_write<'a>(
     let mut digest_buf = scratch_packed;
     let mut buckets = Vec::new();
     let mut tablet_batches = Vec::with_capacity(by_tablet.len());
+    by_tablet.sort_unstable_by_key(|(key, _)| *key);
     for ((scope_group, tablet_id), mut acc) in by_tablet {
         if acc.series.is_empty() {
             continue;
