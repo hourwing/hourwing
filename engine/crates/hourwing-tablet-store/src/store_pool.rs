@@ -922,7 +922,10 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
 
         let identity_threshold = identity::threshold(&config, snapshot.tablets.len());
         let mut identity_page_failures = 0;
+        let recovery_limit = identity::RecoveryLimit::new(&config);
+        let mut restored = 0usize;
         for entry in snapshot.tablets {
+            let prior_failures = identity_page_failures;
             let tid = entry.fence.tablet_id;
             manifest_bounds.insert(
                 tid,
@@ -940,7 +943,8 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 &root,
                 identity_threshold,
                 &mut identity_page_failures,
-            );
+            )
+            .with_limit(recovery_limit.after(restored));
             if let Some(catalog) = &catalog_root {
                 catalog.visit_tablet_defs(fs.as_ref(), &root, tid, |def| {
                     rebuild.apply(&mut directory, def)
@@ -1086,6 +1090,10 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     identity_threshold,
                     &mut identity_page_failures,
                 );
+                restored = restored.saturating_add(state.directory.unpaged_work_bytes());
+                if identity_page_failures > prior_failures {
+                    recovery_limit.check(identity_page_failures, || restored)?;
+                }
             }
         }
 
@@ -1370,6 +1378,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     }
                 }
 
+                let prior_failures = wal_rebuild.failure_count();
                 Self::replay_wal_record(
                     &mut tablets,
                     rec,
@@ -1378,6 +1387,16 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     &mut wal_rebuild,
                 )?;
                 wal_rebuild.finish_wal_record(&mut tablets);
+                if wal_rebuild.failure_count() > prior_failures {
+                    // WAL frames interleave tablets. Only a failed cut needs
+                    // to inspect all live tails, and no allocator exists yet.
+                    recovery_limit.check(wal_rebuild.failure_count(), || {
+                        tablets
+                            .values()
+                            .map(|state| state.directory.unpaged_work_bytes())
+                            .sum()
+                    })?;
+                }
             }
 
             if is_last {
@@ -1423,7 +1442,13 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         }
 
         // Seed PrimarySeriesAllocator for all recovered Primary tablets.
+        restored = tablets
+            .values()
+            .map(|state| state.directory.unpaged_work_bytes())
+            .sum();
         for (&tid, state) in &mut tablets {
+            let prior_failures = identity_page_failures;
+            let previous = state.directory.unpaged_work_bytes();
             wal_tracker.upsert_tablet_cut(tid, state.fence.checkpoint_cut_seq)?;
             if state.fence.role == TabletRole::Primary {
                 let mut alloc = Arc::new(PrimarySeriesAllocator::from_max_local_ids(
@@ -1437,6 +1462,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     identity_threshold,
                     &mut identity_page_failures,
                 )
+                .with_limit(recovery_limit.after(restored))
                 .seed(&mut state.directory, &mut alloc, None)?;
                 state.allocator = Some(alloc);
             } else {
@@ -1448,6 +1474,18 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 identity_threshold,
                 &mut identity_page_failures,
             );
+            restored = restored
+                .saturating_sub(previous)
+                .saturating_add(state.directory.unpaged_work_bytes())
+                .saturating_add(
+                    state
+                        .allocator
+                        .as_ref()
+                        .map_or(0, |primary| primary.unpaged_work_bytes()),
+                );
+            if identity_page_failures > prior_failures {
+                recovery_limit.check(identity_page_failures, || restored)?;
+            }
         }
 
         // Stage 3 (`S2-STORE-1`): NEVER reclaim any segment with `max_node_lsn > snapshot.manifest_node_lsn`

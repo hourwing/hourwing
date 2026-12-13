@@ -544,7 +544,7 @@ fn a_recovered_replica_reports_pressure_before_the_next_write() {
         append(&mut pool, seq);
     }
     drop(pool);
-    let pool = open(true).unwrap();
+    let mut pool = open(true).unwrap();
     assert!(pool.identity_page_stats().2 >= 2);
     assert!(pool.identity_unpaged_bytes() > 16 << 20);
     assert!(pool.identity_paused());
@@ -552,13 +552,37 @@ fn a_recovered_replica_reports_pressure_before_the_next_write() {
         pool.tablet_fence_state(tablet).unwrap().committed_seq,
         TabletSeq(4)
     );
+    // A primary may already have these frames in its WAL when it learns
+    // about replica pressure. Durability still takes precedence.
+    for seq in 5..=9 {
+        append(&mut pool, seq);
+    }
     drop(pool);
+    let segments = || {
+        let mut files = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|item| item.unwrap())
+            .filter(|item| {
+                item.path()
+                    .extension()
+                    .is_some_and(|suffix| suffix == "log")
+            })
+            .map(|item| (item.file_name(), item.metadata().unwrap().len()))
+            .collect::<Vec<_>>();
+        files.sort();
+        files
+    };
+    let before = segments();
+    assert!(!before.is_empty());
+    assert!(matches!(open(true), Err(ContractError::StorageIo(message))
+            if message.contains("identity recovery") && message.contains("scratch")));
+    assert_eq!(before, segments());
     let pool = open(false).unwrap();
     assert!(!pool.identity_paused());
-    assert!(pool.identity_page_stats().0 >= 1000);
+    assert!(pool.identity_page_stats().0 >= 2400);
     assert_eq!(
         pool.tablet_fence_state(tablet).unwrap().durable_seq,
-        TabletSeq(4)
+        TabletSeq(9)
     );
 }
 

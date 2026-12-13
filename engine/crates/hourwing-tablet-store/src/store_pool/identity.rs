@@ -17,6 +17,39 @@ pub(super) struct Admission {
     paused: bool,
 }
 
+fn high_watermark(budget: usize) -> usize {
+    budget.max(16 << 20)
+}
+
+/// Opening a node cannot rely on online admission. Allow a transient
+/// failure and extra space for replay, but stop a repeated scratch I/O
+/// failure from turning a large history into an all-heap recovery.
+#[derive(Clone, Copy)]
+pub(super) struct RecoveryLimit(usize);
+
+impl RecoveryLimit {
+    pub(super) fn new(config: &TabletPoolConfig) -> Self {
+        Self(
+            config
+                .label_cache_bytes
+                .map_or(usize::MAX, |bytes| high_watermark(bytes).saturating_mul(2)),
+        )
+    }
+
+    pub(super) fn after(self, other_bytes: usize) -> Self {
+        Self(self.0.saturating_sub(other_bytes))
+    }
+
+    pub(super) fn check(self, failures: u64, used: impl FnOnce() -> usize) -> Result<()> {
+        if failures >= 2 && used() > self.0 {
+            return Err(ContractError::StorageIo(
+                "identity recovery stopped after repeated scratch write failures and excessive unpaged data; check data volume space and I/O before reopening".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn record_failures(counter: &AtomicU64, errors: u64) {
     if errors != 0 {
         let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
@@ -357,7 +390,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         let Some(budget) = self.config.label_cache_bytes else {
             return;
         };
-        let high = budget.max(16 << 20);
+        let high = high_watermark(budget);
         let bytes = self.identity_unpaged_bytes();
         if bytes >= high {
             self.identity_admission.paused = true;

@@ -24,6 +24,7 @@ pub(in crate::store_pool) struct Rebuild<'a, F> {
     filter: Option<usize>,
     failures: &'a mut u64,
     retry_at_boundary: bool,
+    limit: super::RecoveryLimit,
     rows: usize,
     bytes: usize,
     wal_growth: BTreeMap<TabletId, usize>,
@@ -43,11 +44,21 @@ impl<'a, F: Fs> Rebuild<'a, F> {
             filter: budget.map(|budget| budget.filter_bytes),
             failures,
             retry_at_boundary: false,
+            limit: super::RecoveryLimit(usize::MAX),
             rows: 0,
             bytes: 0,
             wal_growth: BTreeMap::new(),
             wal_sweep: false,
         }
+    }
+
+    pub(in crate::store_pool) fn with_limit(mut self, limit: super::RecoveryLimit) -> Self {
+        self.limit = limit;
+        self
+    }
+
+    pub(in crate::store_pool) fn failure_count(&self) -> u64 {
+        *self.failures
     }
 
     fn boundary(&mut self, def: &SeriesDef) -> bool {
@@ -201,6 +212,10 @@ impl<'a, F: Fs> Rebuild<'a, F> {
         if seal {
             let plan = directory.page_plan(0);
             self.cut_directory(directory, plan);
+            if self.retry_at_boundary {
+                self.limit
+                    .check(*self.failures, || directory.unpaged_work_bytes())?;
+            }
         }
         Ok(())
     }
@@ -248,6 +263,10 @@ impl<'a, F: Fs> Rebuild<'a, F> {
             if self.boundary(&def) {
                 let plan = target.page_plan(0);
                 self.cut_allocator(directory, allocator, plan);
+                if self.retry_at_boundary {
+                    self.limit
+                        .check(*self.failures, || allocator.unpaged_work_bytes())?;
+                }
                 target = Arc::make_mut(allocator);
             }
         }
@@ -870,6 +889,49 @@ mod tests {
             assert!(state.directory.unpaged_label_bytes() < (1 << 20));
             assert_eq!(*replay.failures, 1);
             assert!(state.directory.all_defs().eq((1..=1024).map(wide)));
+        }
+    }
+
+    #[test]
+    fn failed_catalog_and_primary_cuts_share_the_remaining_node_allowance() {
+        let volume = tempfile::tempdir().unwrap();
+        let missing = volume.path().join("missing");
+        let fs = RealFs::default();
+        let tablet = TabletId(1);
+        let slots = SlotRange::new(1, 1).unwrap();
+        let config = TabletPoolConfig {
+            label_cache_bytes: Some(1 << 18),
+            ..TabletPoolConfig::default()
+        };
+        let limit = super::super::RecoveryLimit::new(&config).after((32 << 20) - 1);
+        for seeding in [false, true] {
+            let mut directory = Arc::new(ReplicaSeriesDirectory::new(tablet, slots));
+            let mut failures = 1;
+            let mut loader = Rebuild::new(&fs, &missing, BUDGET, &mut failures).with_limit(limit);
+            loader.rows = RESTORE_ROWS - 1;
+            let result = if seeding {
+                Arc::make_mut(&mut directory)
+                    .apply_series_def(definition(1, 1))
+                    .unwrap();
+                let mut allocator = Arc::new(
+                    PrimarySeriesAllocator::from_max_local_ids(tablet, slots, &BTreeMap::new())
+                        .unwrap(),
+                );
+                loader.seed(&mut directory, &mut allocator, None)
+            } else {
+                loader.apply(&mut directory, definition(1, 1))
+            };
+            assert!(
+                matches!(result, Err(ContractError::StorageIo(reason)) if reason.contains("identity recovery"))
+            );
+            assert_eq!(failures, 2);
+            // Prior failures and a full budget must not block a working cut.
+            let mut retry =
+                Rebuild::new(&fs, volume.path(), BUDGET, &mut failures).with_limit(limit);
+            retry.rows = RESTORE_ROWS - 1;
+            retry.apply(&mut directory, definition(2, 2)).unwrap();
+            assert_eq!(directory.paged_identities(), 2);
+            assert_eq!(failures, 2);
         }
     }
 
