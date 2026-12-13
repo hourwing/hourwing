@@ -72,6 +72,15 @@ the difference between medians (rotating minus fixed). The minimum is the
 lowest simultaneous three-process total. A rising minimum can reveal growth
 under transient peaks. A widening gap warrants investigation even if each run
 passes. A flat gap cannot clear a failed deadline or the absolute RSS gate.
+
+Check `hot_phase` as well. It repeats the comparison **after the hot writes**
+in each period, before the cold labels arrive. File pages touched by the hot
+path can already have been reclaimed by the time the cold wave ends.
+`both_phases_within_band` requires all four tail spans to fit the same band.
+Both fields are null for two older compact receipts without hot samples.
+The comparison rejects a pair with only one set of hot samples. These extra
+diagnostics leave the original end-of-period acceptance gate unchanged.
+
 The command exits with 0 for two passing runs, 1 for a completed pair with a
 failed gate and 2 for incomplete, inconsistent or mismatched inputs.
 For a longer comparison, use 144 rounds on **both** sides and `--block 24`.

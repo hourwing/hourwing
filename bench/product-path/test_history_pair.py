@@ -42,10 +42,41 @@ class PairedHistory(unittest.TestCase):
         self.assertEqual([v["rotating_min_mib"] for v in result["median_blocks"]], [315, 319, 323])
         self.assertEqual(result["tail_difference"]["change_mib"], 0)
         self.assertEqual(result["tail_difference"]["slope_mib_per_round"], 0)
+        fresh["hot_end_nodes_mib"] = [v["rss_mib"] for v in fresh["waves"] if v["kind"] == "hot"]
         fresh["round_end_nodes_mib"] = [v["rss_mib"] for v in fresh.pop("waves") if v["kind"] == "cold"]
         fresh["audits"] = fresh.pop("stages")
         fresh["expiry"] = fresh["audits"].pop("expiry")
         self.assertEqual(history_pair.compare(fixed, fresh, 4), result)
+
+    def test_hot_drift_cannot_hide_behind_steady_cold_round_ends(self):
+        fixed, fresh = report(True), report(False)
+        for index, wave in enumerate(fresh["waves"][::2]):
+            wave["rss_mib"][0] += 32 * index
+        result = history_pair.compare(fixed, fresh, 3)
+        self.assertTrue(result["passed"])
+        self.assertFalse(result["both_phases_within_band"])
+        self.assertEqual(result["rotating_span_mib"], 3)
+        self.assertEqual(result["hot_phase"]["rotating_span_mib"], 96)
+        self.assertEqual(result["hot_phase"]["tail_difference"]["slope_mib_per_round"], 32)
+        self.assertEqual(result["hot_phase"]["median_blocks"][-1]["difference_mib"], 224)
+
+    def test_hot_samples_must_be_ordered_complete_and_present_on_both_sides(self):
+        fixed, fresh = report(True), report(False)
+        for bad in (None, False, 0, float("inf"), float("nan")):
+            fresh["waves"][2]["rss_mib"][1] = bad
+            with self.assertRaisesRegex(ValueError, "RSS"):
+                history_pair.compare(fixed, fresh, 4)
+        fresh = report(False)
+        fresh["waves"][0:2] = reversed(fresh["waves"][0:2])
+        with self.assertRaisesRegex(ValueError, "out-of-order"):
+            history_pair.compare(fixed, fresh, 4)
+        fixed["round_end_nodes_mib"] = [v["rss_mib"] for v in fixed.pop("waves") if v["kind"] == "cold"]
+        with self.assertRaisesRegex(ValueError, "sampling"):
+            history_pair.compare(fixed, report(False), 4)
+        fresh["round_end_nodes_mib"] = [v["rss_mib"] for v in fresh.pop("waves") if v["kind"] == "cold"]
+        result = history_pair.compare(fixed, fresh, 4)
+        self.assertIsNone(result["hot_phase"])
+        self.assertIsNone(result["both_phases_within_band"])
 
     def test_minimum_uses_simultaneous_nodes_and_does_not_hide_a_higher_floor(self):
         fixed, fresh = report(True), report(False)

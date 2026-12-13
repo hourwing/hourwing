@@ -40,19 +40,33 @@ def checked_samples(run, reuse):
                 or len(audit["directory"]) != 3 or sum(audit["directory"]) != 2 * ids
                 or audit["page_failures_total"] != [0] * 3):
             raise ValueError(f"incomplete data or replica audit at {name}")
-    # Saved evidence can carry the round-end samples instead of every hot batch.
-    nodes = ([v["rss_mib"] for v in run["waves"] if v["kind"] == "cold"]
-             if "waves" in run else run["round_end_nodes_mib"])
-    if len(nodes) != rounds or any(len(row) != 3 or any(not math.isfinite(x) or x <= 0 for x in row)
-                                   for row in nodes):
-        raise ValueError("missing round or invalid process RSS")
-    samples = [round(sum(row), 1) for row in nodes]
-    tail = samples[-(rounds // 2):]
-    span = round(max(tail) - min(tail), 1)
+    if "waves" in run:
+        timed = [wave for wave in run["waves"] if wave["kind"] in ("hot", "cold")]
+        if [wave["kind"] for wave in timed] != ["hot", "cold"] * rounds:
+            raise ValueError("missing or out-of-order hot and cold observations")
+        hot_nodes = [wave["rss_mib"] for wave in timed[::2]]
+        cold_nodes = [wave["rss_mib"] for wave in timed[1::2]]
+    else:
+        # Older compact receipts only kept the last sample of each period.
+        hot_nodes = run.get("hot_end_nodes_mib")
+        cold_nodes = run["round_end_nodes_mib"]
+    samples, span = phase_samples(cold_nodes, rounds)
     memory = run["memory"]
     if samples != memory["round_end_mib"] or span != memory["tail_span_mib"]:
         raise ValueError("RSS observations and reported tail disagree")
-    return samples, span
+    return (samples, span), None if hot_nodes is None else phase_samples(hot_nodes, rounds)
+
+
+def phase_samples(nodes, rounds):
+    def valid_row(row):
+        return (isinstance(row, list) and len(row) == 3
+                and all(type(x) in (int, float) and math.isfinite(x) and x > 0 for x in row))
+
+    if not isinstance(nodes, list) or len(nodes) != rounds or not all(map(valid_row, nodes)):
+        raise ValueError("missing round or invalid process RSS")
+    samples = [round(sum(row), 1) for row in nodes]
+    tail = samples[-(rounds // 2):]
+    return samples, round(max(tail) - min(tail), 1)
 
 
 def tail_difference(stable, fresh, cold):
@@ -70,16 +84,9 @@ def tail_difference(stable, fresh, cold):
                 slope_mib_per_10k_new_ids=round(slope * 10_000 / cold, 4))
 
 
-def compare(fixed, rotating, block):
-    for name in SAME:
-        if fixed[name] != rotating[name]:
-            raise ValueError(f"different {name}")
-    if fixed.get("dashboard_qps", 0) != rotating.get("dashboard_qps", 0):
-        raise ValueError("different dashboard load")
-    if not 1 <= block <= fixed["rounds"]:
-        raise ValueError("block size must be in 1..rounds")
-    stable, fixed_span = checked_samples(fixed, True)
-    fresh, rotating_span = checked_samples(rotating, False)
+def phase_summary(fixed, rotating, block, cold):
+    stable, fixed_span = fixed
+    fresh, rotating_span = rotating
     blocks = []
     for start in range(0, len(fresh), block):
         stop = min(start + block, len(fresh))
@@ -89,13 +96,34 @@ def compare(fixed, rotating, block):
                            fixed_min_mib=min(stable[start:stop]),
                            rotating_min_mib=min(fresh[start:stop]),
                            rotating_mib=round(actual, 2), difference_mib=round(actual - control, 2)))
-    # A flat difference never overrides either absolute memory or deadline gate.
+    return dict(fixed_span_mib=fixed_span, rotating_span_mib=rotating_span,
+                tail_difference=tail_difference(stable, fresh, cold), median_blocks=blocks)
+
+
+def compare(fixed, rotating, block):
+    for name in SAME:
+        if fixed[name] != rotating[name]:
+            raise ValueError(f"different {name}")
+    if fixed.get("dashboard_qps", 0) != rotating.get("dashboard_qps", 0):
+        raise ValueError("different dashboard load")
+    if not 1 <= block <= fixed["rounds"]:
+        raise ValueError("block size must be in 1..rounds")
+    stable, stable_hot = checked_samples(fixed, True)
+    fresh, fresh_hot = checked_samples(rotating, False)
+    cold = rotating["cold_per_period"]
+    if (stable_hot is None) != (fresh_hot is None):
+        raise ValueError("different hot-phase sampling")
+    hot_phase = both_phases_within_band = None
+    if stable_hot is not None:
+        hot_phase = phase_summary(stable_hot, fresh_hot, block, cold)
+        spans = [stable[1], fresh[1], stable_hot[1], fresh_hot[1]]
+        both_phases_within_band = max(spans) <= fixed["plateau_mib"]
+    # The diagnostic does not redefine the probe's round-end memory and deadline gates.
     passed = all(r["passed"] and not r["failure_reasons"] and r["within_deadlines"]
                  and r["memory"]["tail_span_mib"] <= r["plateau_mib"] for r in (fixed, rotating))
-    return dict(passed=passed, fixed_span_mib=fixed_span, rotating_span_mib=rotating_span,
+    return dict(passed=passed, hot_phase=hot_phase, both_phases_within_band=both_phases_within_band,
                 fixed_failures=fixed["failure_reasons"], rotating_failures=rotating["failure_reasons"],
-                tail_difference=tail_difference(stable, fresh, rotating["cold_per_period"]),
-                median_blocks=blocks)
+                **phase_summary(stable, fresh, block, cold))
 
 
 def main():
