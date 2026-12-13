@@ -38,6 +38,7 @@ jobs:
         run: |
           python3 -B -m unittest discover -s tools/backup
           python3 -B -m unittest discover -s bench/product-path -p test_churn.py
+          python3 -B -m unittest discover -s bench/product-path -p test_capacity_deadlines.py
           python3 -B -m unittest discover -s bench/product-path -p test_history_pair.py
           python3 -B -m unittest discover -s bench/product-path -p test_return_prefix.py
           python3 -B -m unittest discover -s bench/product-path -p test_failover_probe.py

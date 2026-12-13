@@ -215,6 +215,13 @@ python3 -B bench/product-path/capacity.py "$binary" --series 200000 --out capaci
   queue before a worker starts, client encoding and HTTP through the ACK.
   Per-node lifetime peaks need not occur simultaneously. See
   [churn](churn.md) for the fixed-active-set memory checks.
+  Run `python3 -B bench/product-path/capacity_deadlines.py capacity.json`
+  offline to identify the last ACK in each wave. Batch numbers start at
+  zero and requests can finish out of order. A negative `ack_slack_ms`
+  means the ACK itself missed the deadline. The wave also includes client
+  result collection. The analyzer preserves the original pass or fail verdict.
+  At two million series and 20,000 samples per request, the final batch
+  has 50 ms from its scheduled dispatch to the end of the period.
 
 For the next steps, set `--series` to 1000000, 3000000, 5000000 and 10000000,
 using a separate output file each time. Stop increasing the load if memory pressure
