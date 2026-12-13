@@ -905,10 +905,21 @@ impl<F: Fs> SharedWalWriter<F> {
         end_lsn: u64,
         seq_updates: &[(TabletId, TabletSeq)],
     ) -> Result<()> {
+        self.append_with_late_batch(fs, encoded_batch, end_lsn, seq_updates, None)
+    }
+
+    fn append_with_late_batch(
+        &mut self,
+        fs: &F,
+        encoded_batch: &[u8],
+        end_lsn: u64,
+        seq_updates: &[(TabletId, TabletSeq)],
+        coord: Option<&Mutex<WalIoCoord>>,
+    ) -> Result<()> {
         if encoded_batch.is_empty() {
             return Ok(());
         }
-        let next_lsn = end_lsn
+        let mut next_lsn = end_lsn
             .checked_add(1)
             .ok_or(ContractError::InvalidArgument("node_lsn overflow"))?;
         if self.active_offset > WAL_SEGMENT_HEADER_LEN as u64
@@ -920,17 +931,42 @@ impl<F: Fs> SharedWalWriter<F> {
             self.rotate_if_non_empty(fs)?;
         }
 
+        let len = encoded_batch.len() as u64;
+        let mut offset = self
+            .active_offset
+            .checked_add(len)
+            .ok_or(ContractError::InvalidArgument("WAL offset overflow"))?;
         write_all_at(&self.active_file, encoded_batch, self.active_offset)
             .map_err(|e| ContractError::StorageIo(format!("write WAL batch: {e}")))?;
+
+        // Only this flusher owns the writer. A batch that became ready during
+        // the write can still share its barrier, without rotating or waiting.
+        let late = coord.and_then(|c| {
+            try_take_late(
+                c,
+                next_lsn,
+                len,
+                self.max_segment_bytes.saturating_sub(offset),
+            )
+        });
+        if let Some(batch) = &late {
+            write_all_at(&self.active_file, &batch.bytes, offset)
+                .map_err(|e| ContractError::StorageIo(format!("write late WAL batch: {e}")))?;
+            offset += batch.bytes.len() as u64;
+            next_lsn = batch.end_lsn + 1;
+        }
         self.active_file
             .sync_data()
             .map_err(|e| ContractError::StorageIo(format!("sync_data WAL batch: {e}")))?;
 
-        self.active_offset += encoded_batch.len() as u64;
+        self.active_offset = offset;
         self.next_node_lsn = next_lsn;
-        self.active_max_node_lsn = self.active_max_node_lsn.max(end_lsn);
+        self.active_max_node_lsn = self.active_max_node_lsn.max(next_lsn - 1);
         self.total_syncs += 1;
-        for &(tid, seq) in seq_updates {
+        for &(tid, seq) in seq_updates
+            .iter()
+            .chain(late.iter().flat_map(|b| &b.seq_updates))
+        {
             let entry = self
                 .active_tablet_max_seq
                 .entry(tid)
@@ -1029,11 +1065,41 @@ struct ReadyWalBatch {
 
 struct WalIoCoord {
     flushed_lsn: u64,
+    late_coalesced_batches: u64,
     ready: BTreeMap<u64, ReadyWalBatch>,
     flushing: bool,
     poisoned: Option<ContractError>,
     pending_reclaimed: BTreeSet<u64>,
     last_meta: WalFlushMeta,
+}
+
+// Cap the combined bytes only when extending. Never split the original prefix.
+const MAX_LATE_GROUP_BYTES: u64 = 1 << 20;
+
+fn try_take_late(
+    coord: &Mutex<WalIoCoord>,
+    next_lsn: u64,
+    first_bytes: u64,
+    segment_left: u64,
+) -> Option<ReadyWalBatch> {
+    let room = segment_left.min(MAX_LATE_GROUP_BYTES.saturating_sub(first_bytes));
+    if room == 0 {
+        return None;
+    }
+    // Called with the writer locked. Never block on coord or hold it across I/O.
+    let mut coord = coord.try_lock()?;
+    if coord.poisoned.is_some() || !coord.flushing {
+        return None;
+    }
+    let batch = coord.ready.get(&next_lsn)?;
+    if batch.bytes.is_empty()
+        || batch.bytes.len() as u64 > room
+        || batch.end_lsn < next_lsn
+        || batch.end_lsn == u64::MAX
+    {
+        return None;
+    }
+    coord.ready.remove(&next_lsn)
 }
 
 /// One sample per call that waited for a contiguous WAL prefix, including
@@ -1079,6 +1145,7 @@ impl<F: Fs> WalIo<F> {
         Self {
             coord: Mutex::new(WalIoCoord {
                 flushed_lsn,
+                late_coalesced_batches: 0,
                 ready: BTreeMap::new(),
                 flushing: false,
                 poisoned: None,
@@ -1097,6 +1164,11 @@ impl<F: Fs> WalIo<F> {
     #[inline]
     pub fn total_syncs(&self) -> u64 {
         self.coord.lock().last_meta.total_syncs
+    }
+
+    /// Additional batches picked up after the first write and synced successfully.
+    pub fn late_coalesced_batches(&self) -> u64 {
+        self.coord.lock().late_coalesced_batches
     }
 
     #[inline]
@@ -1150,8 +1222,8 @@ impl<F: Fs> WalIo<F> {
     }
 
     /// Submits a pre-encoded contiguous batch `[start_lsn..=end_lsn]` and blocks until at least
-    /// `end_lsn` is durably synced on disk, coalescing any contiguous concurrent batches into
-    /// ONE `write_all_at` + `sync_data`.
+    /// `end_lsn` is durably synced on disk. The ready prefix and at most one
+    /// late contiguous batch share a single `sync_data`.
     pub fn flush_encoded_batch(
         &self,
         fs: &F,
@@ -1205,11 +1277,12 @@ impl<F: Fs> WalIo<F> {
                     }
                     if batches.len() == 1 {
                         let item = &batches[0];
-                        writer.append_encoded_durable(
+                        writer.append_with_late_batch(
                             fs,
                             &item.bytes,
                             item.end_lsn,
                             &item.seq_updates,
+                            Some(&self.coord),
                         )?;
                     } else {
                         let total_len: usize = batches.iter().map(|b| b.bytes.len()).sum();
@@ -1219,7 +1292,13 @@ impl<F: Fs> WalIo<F> {
                             merged.extend_from_slice(&item.bytes);
                             merged_seqs.extend(item.seq_updates);
                         }
-                        writer.append_encoded_durable(fs, &merged, batch_end, &merged_seqs)?;
+                        writer.append_with_late_batch(
+                            fs,
+                            &merged,
+                            batch_end,
+                            &merged_seqs,
+                            Some(&self.coord),
+                        )?;
                     }
                     Ok(writer.flush_meta())
                 })();
@@ -1228,6 +1307,9 @@ impl<F: Fs> WalIo<F> {
                 coord.flushing = false;
                 match io_res {
                     Ok(mut meta) => {
+                        if meta.flushed_lsn > batch_end {
+                            coord.late_coalesced_batches += 1;
+                        }
                         if !coord.pending_reclaimed.is_empty() {
                             let active = meta.active_segment_seq;
                             meta.closed_segments.retain(|seg| {
@@ -1377,14 +1459,12 @@ impl<F: Fs> WalIo<F> {
 #[cfg(test)]
 mod wait_tests {
     use super::*;
-    use hourwing_faultfs::{latency::BOUNDS_US, CrashFs};
+    use hourwing_faultfs::{latency::BOUNDS_US, Action, CrashFs, FaultFs, Op, PathMatch, Rule};
 
-    #[test]
-    fn missing_prefix_records_wait_on_both_group_flush_and_poison() {
-        for poison in [false, true] {
-            let fs = CrashFs::new();
-            let writer = SharedWalWriter::open_recovered(
-                &fs,
+    fn open_wal<F: Fs>(fs: &F) -> WalIo<F> {
+        WalIo::new(
+            SharedWalWriter::open_recovered(
+                fs,
                 PathBuf::from("/"),
                 4096,
                 1,
@@ -1393,8 +1473,185 @@ mod wait_tests {
                 0,
                 Vec::new(),
             )
-            .unwrap();
-            let wal = WalIo::new(writer);
+            .unwrap(),
+        )
+    }
+
+    fn batch(start: u64, end: u64) -> EncodedWalBatch {
+        let records: Vec<_> = (start..=end)
+            .map(|n| {
+                (
+                    TabletId(1),
+                    Epoch(1),
+                    TabletSeq(n),
+                    ScopeId::DEFAULT,
+                    WalRecordPayload::PrimaryWrite {
+                        recorded_at: MonoMillis(1),
+                        sub_batch_id: SubBatchId(n.into()),
+                        payload_sha256: [0; 32],
+                        series_defs: vec![],
+                        samples: vec![],
+                    },
+                )
+            })
+            .collect();
+        encode_wal_batch(start, &records).unwrap()
+    }
+
+    // Hold the writer until the first flusher has drained ready and the second
+    // submitter has parked. No sleeps or test-only hooks in the write path.
+    fn flush_pair<F: Fs>(wal: &WalIo<F>, fs: &F) -> (Result<WalFlushMeta>, Result<WalFlushMeta>) {
+        let submit = |start, end| {
+            let (bytes, last, seqs) = batch(start, end);
+            wal.flush_encoded_batch(fs, start, last, bytes, seqs)
+        };
+        std::thread::scope(|scope| {
+            let writer = wal.lock_writer();
+            let mut coord = wal.coord.lock();
+            let first = scope.spawn(|| submit(1, 1));
+            let timeout = Duration::from_secs(5);
+            assert!(!wal.ready_cv.wait_for(&mut coord, timeout).timed_out());
+            assert!(coord.flushing && coord.ready.is_empty());
+            let second = scope.spawn(|| submit(2, 3));
+            assert!(!wal.ready_cv.wait_for(&mut coord, timeout).timed_out());
+            assert!(coord.ready.contains_key(&2));
+            assert_eq!(coord.flushed_lsn, 0);
+            drop(coord);
+            drop(writer);
+            (first.join().unwrap(), second.join().unwrap())
+        })
+    }
+
+    #[test]
+    fn late_batch_shares_one_barrier_and_recovers_the_whole_prefix() {
+        let fs = CrashFs::new();
+        let wal = open_wal(&fs);
+        fs.start_recording(8).unwrap();
+        let (a, b) = flush_pair(&wal, &fs);
+        for meta in [a.unwrap(), b.unwrap(), wal.wait_flushed(3).unwrap()] {
+            assert_eq!((meta.flushed_lsn, meta.total_syncs), (3, 1));
+        }
+        assert_eq!(wal.late_coalesced_batches(), 1);
+        let steps = fs.steps();
+        assert_eq!(
+            steps.iter().map(|s| s.op).collect::<Vec<_>>(),
+            [Op::Checkpoint, Op::WriteAt, Op::WriteAt, Op::SyncData]
+        );
+        let path = Path::new("/").join(wal_segment_filename(1));
+        assert_eq!(
+            steps[2].durable_image().files()[&path].len(),
+            WAL_SEGMENT_HEADER_LEN
+        );
+        let recovered = fs.crash_image().recover();
+        let SegmentScanOutcome::Valid {
+            records,
+            valid_byte_len,
+            had_torn_tail,
+            ..
+        } = scan_wal_segment(&recovered, &path).unwrap()
+        else {
+            panic!("lost WAL header")
+        };
+        assert!(!had_torn_tail);
+        assert_eq!(
+            records.iter().map(|r| r.node_lsn).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        let writer = wal.lock_writer();
+        assert_eq!(writer.active_offset, valid_byte_len);
+        assert_eq!(writer.active_max_node_lsn, 3);
+        assert_eq!(writer.active_tablet_max_seq[&TabletId(1)], TabletSeq(3));
+    }
+
+    #[test]
+    fn late_batch_respects_segment_boundary_and_normal_rotation() {
+        for short in [0, 1] {
+            let fs = CrashFs::new();
+            let wal = open_wal(&fs);
+            let exact = WAL_SEGMENT_HEADER_LEN + batch(1, 1).0.len() + batch(2, 3).0.len();
+            wal.lock_writer().max_segment_bytes = (exact - short) as u64;
+            let (a, b) = flush_pair(&wal, &fs);
+            let a = a.unwrap();
+            let b = b.unwrap();
+            assert_eq!(b.flushed_lsn, 3);
+            if short == 0 {
+                assert_eq!(
+                    (a.flushed_lsn, b.active_segment_seq, b.total_syncs),
+                    (3, 1, 1)
+                );
+            } else {
+                assert_eq!(
+                    (a.flushed_lsn, b.active_segment_seq, b.total_syncs),
+                    (1, 2, 2)
+                );
+                assert_eq!(b.closed_segments[0].max_node_lsn, 1);
+                assert_eq!(wal.late_coalesced_batches(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn late_pickup_requires_an_uncontended_lock_and_one_bounded_successor() {
+        let wal = open_wal(&CrashFs::new());
+        let mut coord = wal.coord.lock();
+        coord.flushing = true;
+        for n in [3, 4] {
+            let (bytes, end_lsn, seq_updates) = batch(n, n);
+            coord.ready.insert(
+                n,
+                ReadyWalBatch {
+                    end_lsn,
+                    bytes,
+                    seq_updates,
+                },
+            );
+        }
+        let len = coord.ready[&3].bytes.len() as u64;
+        let take = |next, first| try_take_late(&wal.coord, next, first, u64::MAX);
+        assert!(take(3, 1).is_none()); // coord busy
+        drop(coord);
+        assert!(take(2, 1).is_none()); // missing LSN
+        assert!(take(3, MAX_LATE_GROUP_BYTES).is_none());
+        assert!(take(3, MAX_LATE_GROUP_BYTES - len + 1).is_none());
+        assert_eq!(take(3, MAX_LATE_GROUP_BYTES - len).unwrap().end_lsn, 3);
+        wal.coord.lock().ready.get_mut(&4).unwrap().end_lsn = u64::MAX;
+        assert!(take(4, 1).is_none()); // no representable successor LSN
+        assert!(wal.coord.lock().ready.contains_key(&4));
+    }
+
+    #[test]
+    fn either_write_or_shared_sync_failure_poisons_both_submitters() {
+        for (op, nth, action) in [
+            (Op::WriteAt, 1, Action::Eio),
+            (Op::WriteAt, 2, Action::Eio),
+            (Op::WriteAt, 2, Action::TornWrite(1)),
+            (Op::SyncData, 1, Action::SyncFailure),
+        ] {
+            let disk = CrashFs::new();
+            drop(open_wal(&disk)); // Create the durable header before arming faults.
+            let mut rule = Rule::once(op, PathMatch::Any, action);
+            rule.nth = Some(nth);
+            let fs = FaultFs::new(disk, 1, vec![rule]).unwrap();
+            let wal = open_wal(&fs);
+            let (a, b) = flush_pair(&wal, &fs);
+            assert!(a.is_err() && b.is_err());
+            assert_eq!(fs.faults().len(), 1);
+            assert!(wal.wait_flushed(1).is_err());
+            assert!(wal.wait_flushed(3).is_err());
+            assert_eq!(wal.last_durable_node_lsn(), 0);
+            assert_eq!((wal.total_syncs(), wal.late_coalesced_batches()), (0, 0));
+            let writer = wal.lock_writer();
+            assert_eq!(writer.active_offset, WAL_SEGMENT_HEADER_LEN as u64);
+            assert_eq!(writer.next_node_lsn(), 1);
+            assert!(writer.active_tablet_max_seq.is_empty());
+        }
+    }
+
+    #[test]
+    fn missing_prefix_records_wait_on_both_group_flush_and_poison() {
+        for poison in [false, true] {
+            let fs = CrashFs::new();
+            let wal = open_wal(&fs);
             let submit = |lsn| {
                 let records = [(
                     TabletId(lsn),
@@ -1430,6 +1687,7 @@ mod wait_tests {
                     assert_eq!(wal.total_syncs(), 1);
                     assert_eq!(wal.wait_flushed(2).unwrap().flushed_lsn, 2);
                 }
+                assert_eq!(wal.late_coalesced_batches(), 0);
                 assert!(blocked);
             });
             // Other tests may use the process histogram concurrently.

@@ -715,6 +715,7 @@ impl ClusterRuntime {
                 (directory_paged, allocator_paged, page_failures),
                 (heap_buffers, overlay, dirty),
                 bounds,
+                late_wal_batches,
             ) = {
                 let pool = node.pool.read();
                 // A busy maintenance worker can miss every try_read. Sample staging under
@@ -729,9 +730,15 @@ impl ClusterRuntime {
                     pool.identity_page_stats(),
                     pool.identity_buffer_stats(),
                     pool.series_time_bounds_stats(),
+                    pool.late_wal_batches(),
                 )
             };
             for (name, kind, value) in [
+                (
+                    "hourwing_storage_wal_late_batches_total",
+                    "counter",
+                    late_wal_batches,
+                ),
                 (
                     "hourwing_identity_directory_paged_series",
                     "gauge",

@@ -254,6 +254,7 @@ def run(args, cluster, report):
     report["memory"] = rss_trend([w["rss_mib"] for w in report["waves"] if not w["warmup"]])
     prefixes = ("hourwing_operation_max_seconds", "hourwing_operation_seconds_count",
                 "hourwing_operation_seconds_sum", "hourwing_storage_slow_syncs_total",
+                "hourwing_storage_wal_late_batches_total",
                 "hourwing_identity_", "hourwing_series_bounds_", "hourwing_memory_",
                 "hourwing_label_", "hourwing_part_pages_cache_", "hourwing_tablet_maintenance_")
     report["storage_metrics"] = [

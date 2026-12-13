@@ -2397,6 +2397,11 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         self.total_wal_syncs
     }
 
+    /// Extra contiguous batches picked up by an in-flight writer before sync.
+    pub fn late_wal_batches(&self) -> u64 {
+        self.wal.late_coalesced_batches()
+    }
+
     #[inline]
     pub const fn manifest_seq(&self) -> u64 {
         self.manifest_seq
