@@ -3143,6 +3143,7 @@ impl ClusterRuntime {
                 };
                 Ok((write, flat_starts, (sub, committed, known_defs, changes)))
             };
+            let resolve = crate::latency::PRIMARY_RESOLVE.timer();
             for input in planned_subs {
                 prepared.push(if product_snapshot.is_some() {
                     pool.with_series_reservations(input.sub.tablet_id, |pool| prepare(pool, input))
@@ -3150,6 +3151,7 @@ impl ClusterRuntime {
                     prepare(&mut pool, input)
                 });
             }
+            drop(resolve);
             drop(cardinality_guard);
             for entry in prepared.drain(..) {
                 let ready = entry.and_then(|(write, starts, meta)| {
@@ -3194,6 +3196,7 @@ impl ClusterRuntime {
                 let flush_timer = crate::latency::PRIMARY_FLUSH.timer();
                 let flush_result = flush.flush_durable_for_replicate();
                 drop(flush_timer);
+                let _publish = crate::latency::PRIMARY_PUBLISH.timer();
                 let mut pool = primary_node.pool.write();
                 let (outcome, payloads) =
                     pool.finish_prepared_write_batch(tentative_results, wal_sync_ops, flush_result);
@@ -5343,12 +5346,14 @@ fn decode_and_route_write<'a>(
     };
 
     let mut missing_labels = false;
+    let route_timer = crate::latency::SERIES_ROUTE.timer();
     let counts = visit_write_series(protocol, raw, metadata, |s| {
         missing_labels |= s.labels.is_empty();
         if !missing_labels && route_error.is_none() {
             route_error = route_series(s).err();
         }
     })?;
+    drop(route_timer);
     if missing_labels {
         return Err(ClusterHttpError::bad_data("series without labels"));
     }
@@ -5365,9 +5370,12 @@ fn decode_and_route_write<'a>(
         WriteProtocol::V1 => b"remote-write-request-body-v1",
         WriteProtocol::V2 => b"remote-write-request-body-v2",
     };
+    let hash_timer = crate::latency::BODY_DIGEST.timer();
     let request_sha256 = protocol_digest(domain, request_body);
+    drop(hash_timer);
 
     // Packing is done. Reuse its allocation for all tablet digests in this request.
+    let _sort = crate::latency::SORT_DIGEST.timer();
     let mut digest_buf = scratch_packed;
     let mut buckets = Vec::new();
     let mut tablet_batches = Vec::with_capacity(by_tablet.len());

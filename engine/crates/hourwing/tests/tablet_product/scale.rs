@@ -53,12 +53,13 @@ fn exercise_cluster(count: u64) {
     };
     write_wave(&gateway, 1);
     write_wave(nodes.last().unwrap(), 2);
-    assert!(
-        metric_count(
-            &gateway,
-            "hourwing_operation_seconds_count{stage=\"write_verify\"}"
-        ) > 0
-    );
+    let (code, body) = gateway.http("GET", "/metrics", &[]).unwrap();
+    assert_eq!(code, 200);
+    let metrics = std::str::from_utf8(&body).unwrap();
+    for stage in ["series_route", "body_digest", "sort_digest", "write_verify"] {
+        let name = format!("hourwing_operation_seconds_count{{stage=\"{stage}\"}}");
+        assert!(parse_count(metrics, &name) > 0, "missing {stage}");
+    }
     let (code, body) = nodes[0].http("GET", "/metrics", &[]).unwrap();
     assert_eq!(code, 200);
     let metrics = std::str::from_utf8(&body).unwrap();
@@ -66,6 +67,8 @@ fn exercise_cluster(count: u64) {
         "primary_group",
         "primary_prepare_wait",
         "primary_prepare",
+        "primary_resolve",
+        "primary_publish",
         "replica_prepare_wait",
         "replica_prepare",
     ] {
