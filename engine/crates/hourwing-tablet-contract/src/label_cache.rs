@@ -6,7 +6,7 @@ use crate::ids::{ScopeId, SeriesId};
 use crate::label_index::{LabelTerm, ValueSelector};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 #[derive(Debug)]
 pub struct LabelCache {
@@ -31,6 +31,24 @@ pub struct LabelCacheStats {
     pub evictions: u64,
     pub demotions: u64,
     pub scans: u64,
+}
+
+/// A version is shared by all snapshots of exactly the same ID set.
+#[derive(Debug)]
+pub(crate) struct PostingVersion {
+    id: u64,
+    cache: Weak<LabelCache>,
+}
+
+impl Drop for PostingVersion {
+    fn drop(&mut self) {
+        let Some(cache) = self.cache.upgrade() else { return };
+        // Never wait for a reader or sweep an entire cache on the write path.
+        // Contended and oversized retirements are covered by the normal LRU.
+        if let Ok(mut hot) = cache.hot.try_lock() {
+            hot.retire(self.id);
+        };
+    }
 }
 
 #[derive(Debug, Default)]
@@ -60,6 +78,30 @@ impl Key {
 }
 
 impl HotPostings {
+    fn retire(&mut self, version: u64) {
+        const RETIRE_LIMIT: usize = 16;
+        let floor = Key {
+            version,
+            scope: ScopeId(0),
+            name: Box::default(),
+            value: Box::default(),
+        };
+        for _ in 0..RETIRE_LIMIT {
+            let Some((key, _)) = self.entries.range::<Key, _>(&floor..).next() else {
+                break;
+            };
+            if key.version != version {
+                break;
+            }
+            let key = key.clone();
+            if let Some((tick, ids)) = self.entries.remove(&key) {
+                self.order.remove(&tick);
+                self.bytes -= key.charge(&ids);
+                self.evictions += 1;
+            }
+        }
+    }
+
     fn get(&mut self, key: &Key) -> Option<Arc<[SeriesId]>> {
         let Some((tick, ids)) = self.entries.get_mut(key) else {
             self.misses += 1;
@@ -174,8 +216,8 @@ impl LabelCache {
     }
 
     pub(crate) fn candidates(
-        &self,
-        version: &OnceLock<u64>,
+        self: &Arc<Self>,
+        version: &OnceLock<PostingVersion>,
         scope: ScopeId,
         clauses: &[Vec<LabelTerm<'_>>],
         collect: impl FnOnce(&[u8], &[u8], usize) -> Option<Vec<SeriesId>>,
@@ -188,8 +230,8 @@ impl LabelCache {
     }
 
     fn hot_candidates(
-        &self,
-        version: &OnceLock<u64>,
+        self: &Arc<Self>,
+        version: &OnceLock<PostingVersion>,
         scope: ScopeId,
         clauses: &[Vec<LabelTerm<'_>>],
         collect: impl FnOnce(&[u8], &[u8], usize) -> Option<Vec<SeriesId>>,
@@ -211,7 +253,12 @@ impl LabelCache {
             return None;
         }
         let key = Key {
-            version: *version.get_or_init(|| self.next_version.fetch_add(1, Ordering::Relaxed)),
+            version: version
+                .get_or_init(|| PostingVersion {
+                    id: self.next_version.fetch_add(1, Ordering::Relaxed),
+                    cache: Arc::downgrade(self),
+                })
+                .id,
             scope,
             name: name.into(),
             value: value.into(),
@@ -227,5 +274,53 @@ impl LabelCache {
         let posting = Arc::from(ids.as_slice());
         self.hot.lock().ok()?.put(key, posting, budget);
         Some(ids)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_retirement_is_bounded_and_never_waits_for_a_cache_reader() {
+        let cache = Arc::new(LabelCache::new(1 << 16));
+        let fill = |version: &OnceLock<PostingVersion>, count| {
+            for value in 0..count {
+                let bytes = [value];
+                let terms = [vec![LabelTerm::Require {
+                    name: b"host",
+                    values: ValueSelector::Exact(&bytes),
+                }]];
+                assert_eq!(
+                    cache.candidates(version, ScopeId(1), &terms, |_, _, _| Some(Vec::new())),
+                    Some(Vec::new()),
+                );
+            }
+        };
+        let first = OnceLock::new();
+        let second = OnceLock::new();
+        fill(&first, 18);
+        fill(&second, 1);
+        drop(first);
+        assert_eq!(cache.stats().evictions, 16);
+        let second_id = second.get().unwrap().id;
+        let held = cache.hot.lock().unwrap();
+        drop(second);
+        assert_eq!(held.entries.len(), 3);
+        assert_eq!(held.entries.len(), held.order.len());
+        assert_eq!(
+            held.entries
+                .keys()
+                .filter(|key| key.version == second_id)
+                .count(),
+            1
+        );
+        assert_eq!(
+            held.bytes,
+            held.entries
+                .keys()
+                .map(|key| key.charge(&[]))
+                .sum::<usize>()
+        );
     }
 }

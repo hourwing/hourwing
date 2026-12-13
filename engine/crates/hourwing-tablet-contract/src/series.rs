@@ -5,7 +5,7 @@ use crate::error::{ContractError, Result};
 use crate::ids::{
     Epoch, OriginSeq, ReadWatermark, ScopeId, SeriesId, SlotId, SlotRange, TabletId, TabletSeq,
 };
-use crate::label_cache::LabelCache;
+use crate::label_cache::{LabelCache, PostingVersion};
 use crate::label_index::{LabelIndex, LabelIndexStats, LabelTerm};
 use hourwing_encoding::varint::{put_len_bytes, put_uvarint, Reader};
 use std::collections::BTreeMap;
@@ -2262,7 +2262,7 @@ pub struct ReplicaSeriesDirectory {
     label_index: Arc<LabelIndex>,
     /// A clone initially sees the same identities. Its first new ID forks the cache key,
     /// including when a staged batch is discarded and the ID is subsequently reused.
-    posting_version: Arc<std::sync::OnceLock<u64>>,
+    posting_version: Arc<std::sync::OnceLock<PostingVersion>>,
 }
 
 impl PartialEq for ReplicaSeriesDirectory {
@@ -2607,7 +2607,11 @@ impl ReplicaSeriesDirectory {
             let fingerprint = fingerprint_canonical_labels(def.scope_id, &def.canonical_labels);
             self.record_identity_with_fingerprint(fingerprint, &def);
         }
-        Arc::make_mut(&mut self.posting_version).take();
+        if let Some(version) = Arc::get_mut(&mut self.posting_version) {
+            version.take();
+        } else {
+            self.posting_version = Arc::default();
+        }
         self.label_index
             .insert(def.scope_id, def.series_id, &def.canonical_labels);
         self.insert_definition(def);
@@ -3174,12 +3178,16 @@ mod tests {
         assert_eq!(read(&dir), vec![sparse.series_id]);
         assert_eq!(cache.stats().hits, 1);
         let pinned = dir.clone();
+        let first_charge = cache.stats().hot_bytes;
+        assert!(first_charge > 0);
         let mut discarded = dir.clone();
         discarded
             .apply_series_def(cold_definition(42, 2, "other"))
             .unwrap();
         assert_eq!(read(&discarded), vec![sparse.series_id]);
+        assert_eq!(cache.stats().hot_bytes, first_charge * 2);
         drop(discarded);
+        assert_eq!(cache.stats().hot_bytes, first_charge);
         let newest = cold_definition(42, 2, "match");
         dir.apply_series_def(newest.clone()).unwrap();
         assert_eq!(read(&dir), vec![newest.series_id, sparse.series_id]);
@@ -3188,11 +3196,21 @@ mod tests {
             dir.label_candidates(ScopeId(3), &query()).unwrap(),
             vec![cold_definition(41, 3, "match").series_id]
         );
+        let held = cache.stats().hot_bytes;
         drop(pinned);
+        assert_eq!(cache.stats().hot_bytes, held - first_charge);
         dir.flush_fast_index_if_unique();
         assert_eq!(read(&dir), vec![newest.series_id, sparse.series_id]);
         assert!(cache.stats().evictions > 0);
         assert!(cache.stats().hot_bytes <= cache.stats().budget / 4);
+        for local in 43..=100 {
+            dir.apply_series_def(cold_definition(local, 2, "unrelated"))
+                .unwrap();
+            assert_eq!(cache.stats().hot_bytes, 0);
+            assert_eq!(read(&dir), vec![newest.series_id, sparse.series_id]);
+        }
+        drop(dir);
+        assert_eq!(cache.stats().hot_bytes, 0);
     }
 
     #[test]
