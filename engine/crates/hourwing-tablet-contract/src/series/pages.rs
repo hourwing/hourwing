@@ -439,35 +439,50 @@ pub(super) struct BucketPages {
 /// A positive result still goes through the full scope and label comparison.
 /// No space (or a saturated filter) simply means more cold page reads.
 #[derive(Clone, Debug)]
-struct FingerprintFilter(Arc<[u64]>);
+struct FingerprintFilter {
+    words: Arc<[u64]>,
+    probes: u8,
+}
 
 impl FingerprintFilter {
     fn new(entries: usize, budget: usize) -> Self {
         let words = entries.div_ceil(4).min(budget / size_of::<u64>());
-        Self(vec![0; words].into())
+        // A fixed probe count sets nearly every bit on a long cold run.
+        // Use (bits per entry) * ln(2), rounded and capped at seven probes.
+        let probes = if words == 0 {
+            0
+        } else {
+            let bits = (words as u128) * u128::from(u64::BITS);
+            let count = entries as u128;
+            ((bits * 693 + count * 500) / (count * 1000)).clamp(1, 7) as u8
+        };
+        Self {
+            words: vec![0; words].into(),
+            probes,
+        }
     }
 
-    fn positions(fingerprint: u64, words: usize) -> impl Iterator<Item = (usize, u64)> {
+    fn positions(fingerprint: u64, words: usize, probes: u8) -> impl Iterator<Item = (usize, u64)> {
         let step = fingerprint.rotate_left(31) | 1;
         let bits = (words * u64::BITS as usize) as u64;
-        (0..7).map(move |probe| {
+        (0..u64::from(probes)).map(move |probe| {
             let offset = fingerprint.wrapping_add(step.wrapping_mul(probe)) % bits;
             ((offset / 64) as usize, 1u64 << (offset % 64))
         })
     }
 
     fn insert(&mut self, fingerprint: u64) {
-        if !self.0.is_empty() {
-            let words = Arc::get_mut(&mut self.0).expect("private filter under construction");
-            for (word, bit) in Self::positions(fingerprint, words.len()) {
+        if !self.words.is_empty() {
+            let words = Arc::get_mut(&mut self.words).expect("private filter under construction");
+            for (word, bit) in Self::positions(fingerprint, words.len(), self.probes) {
                 words[word] |= bit;
             }
         }
     }
 
     fn may_contain(&self, fingerprint: u64) -> bool {
-        self.0.is_empty()
-            || Self::positions(fingerprint, self.0.len()).all(|(word, bit)| self.0[word] & bit != 0)
+        Self::positions(fingerprint, self.words.len(), self.probes)
+            .all(|(word, bit)| self.words[word] & bit != 0)
     }
 }
 
@@ -2121,12 +2136,34 @@ mod paging_tests {
             for fingerprint in hashes.clone() {
                 filter.insert(fingerprint);
             }
-            assert!(size_of_val(&*filter.0) <= budget);
+            assert!(size_of_val(&*filter.words) <= budget);
             assert!(hashes
                 .clone()
                 .all(|fingerprint| filter.may_contain(fingerprint)));
             if budget == 40_000 {
                 assert!((1..1000).filter(|&fp| !filter.may_contain(fp)).count() > 900);
+            }
+        }
+    }
+
+    #[test]
+    fn small_bloom_budget_keeps_rejecting_misses_on_large_runs() {
+        let key = |ordinal: u64| xxhash_rust::xxh3::xxh3_64(&ordinal.to_le_bytes());
+        for (bytes, expected) in [(0, 0), (5000, 1), (10_000, 3), (20_000, 6), (40_000, 7)] {
+            let mut filter = FingerprintFilter::new(20_000, bytes);
+            assert_eq!(filter.probes, expected);
+            for ordinal in 0..20_000 {
+                filter.insert(key(ordinal));
+            }
+            assert!((0..20_000).all(|ordinal| filter.may_contain(key(ordinal))));
+            let rejected = (20_000..30_000)
+                .filter(|&ordinal| !filter.may_contain(key(ordinal)))
+                .count();
+            if bytes == 0 {
+                assert_eq!(rejected, 0);
+            } else {
+                // With two bits per row, seven probes would reject under 25%.
+                assert!(rejected > 5500, "{bytes} bytes rejected {rejected}");
             }
         }
     }

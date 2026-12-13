@@ -29,7 +29,7 @@ impl Run {
     }
 
     pub(super) fn filter_bytes(&self) -> usize {
-        size_of_val(&*self.absent_filter.0)
+        size_of_val(&*self.absent_filter.words)
     }
 }
 
