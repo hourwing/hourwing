@@ -78,11 +78,15 @@ impl<'a, F: Fs> Rebuild<'a, F> {
         Ok(())
     }
 
-    fn tail_minimum(&self, budget: PageBudget, used: impl FnOnce() -> usize) -> usize {
-        if self
-            .repair
-            .as_ref()
-            .is_some_and(|charge| charge.needs_cut(used()))
+    // Match page_recovered even with healthy scratch: many prepared
+    // indexes may coexist before publication. After repeated failures
+    // the shared allowance can force a cut below the per-index share.
+    fn tail_minimum(&self, budget: PageBudget, bytes: usize) -> usize {
+        if bytes >= budget.index_share
+            || self
+                .repair
+                .as_ref()
+                .is_some_and(|charge| charge.needs_cut(bytes))
         {
             0
         } else {
@@ -257,7 +261,7 @@ impl<'a, F: Fs> Rebuild<'a, F> {
         budget: PageBudget,
     ) -> Result<()> {
         if self.filter.is_some() && self.rows != 0 {
-            let minimum = self.tail_minimum(budget, || directory.unpaged_work_bytes());
+            let minimum = self.tail_minimum(budget, directory.unpaged_work_bytes());
             let plan = directory.page_plan_with_budget(minimum, Some(budget.early_cut(tablet)));
             self.cut_directory(directory, plan);
         }
@@ -300,11 +304,11 @@ impl<'a, F: Fs> Rebuild<'a, F> {
         }
         // Recovery finishes both indexes in page_recovered. A batch of
         // promotions may hold many ready allocators before installation.
-        // Apply the normal per-tablet gate to each remaining tail and
+        // Apply the per-index share to each remaining tail and
         // release cold runs touched by its lookups, even without a new cut.
         if let Some(budget) = promotion_tail.filter(|_| self.rows != 0 && self.filter.is_some()) {
             let plan = allocator.page_plan_with_budget(
-                self.tail_minimum(budget, || allocator.unpaged_work_bytes()),
+                self.tail_minimum(budget, allocator.unpaged_work_bytes()),
                 Some(budget.early_cut(allocator.tablet_id())),
             );
             self.cut_allocator(directory, allocator, plan);
@@ -922,6 +926,58 @@ mod tests {
             assert_eq!(*replay.failures, 1);
             assert!(state.directory.all_defs().eq((1..=1024).map(wide)));
         }
+    }
+
+    #[test]
+    fn retained_tail_seals_at_its_share_and_charges_only_unpaged_bytes() {
+        let volume = tempfile::tempdir().unwrap();
+        let missing = volume.path().join("missing");
+        let pool = PersistentTabletPool::open(
+            RealFs::default(),
+            volume.path(),
+            Arc::new(SimClock::default()),
+            TabletPoolConfig {
+                label_cache_bytes: Some(0),
+                ..TabletPoolConfig::default()
+            },
+        )
+        .unwrap();
+        let limit = pool.repair_allowance().after(32 << 20);
+        let tablet = TabletId(1);
+        let slots = SlotRange::new(1, 1).unwrap();
+        let attempt = |root: &Path, spare: usize| -> Result<usize> {
+            let mut charge = pool.repair_charge(limit);
+            let mut errors = 0;
+            let mut directory = Arc::new(ReplicaSeriesDirectory::new(tablet, slots));
+            let mut loader =
+                Rebuild::new(pool.fs.as_ref(), root, BUDGET, &mut errors).with_repair(&mut charge);
+            let def = definition(1, 1);
+            loader.apply(&mut directory, def.clone())?;
+            let bytes = directory.unpaged_work_bytes();
+            let budget = PageBudget {
+                index_share: bytes + spare,
+                ..BUDGET.unwrap()
+            };
+            loader.finish_directory(&mut directory, tablet, budget)?;
+            assert_eq!(charge.bytes, directory.unpaged_work_bytes());
+            assert_eq!(directory.get(def.series_id), Some(def));
+            Ok(directory.paged_identities())
+        };
+        // One byte below the share is left alone. Equality seals even
+        // without a single prior failure. A zero remaining allowance is
+        // enforced only after the second failed attempt.
+        assert_eq!(attempt(volume.path(), 1).unwrap(), 0);
+        assert_eq!(attempt(volume.path(), 0).unwrap(), 1);
+        assert_eq!(pool.identity_page_stats().2, 0);
+        assert_eq!(attempt(&missing, 0).unwrap(), 0);
+        assert_eq!(pool.identity_page_stats().2, 1);
+        assert!(matches!(
+            attempt(&missing, 0),
+            Err(ContractError::StorageIo(_))
+        ));
+        assert_eq!(pool.identity_page_stats().2, 2);
+        assert_eq!(attempt(volume.path(), 0).unwrap(), 1);
+        assert_eq!(pool.identity_admission.rebuilding.lock().bytes, 0);
     }
 
     #[test]

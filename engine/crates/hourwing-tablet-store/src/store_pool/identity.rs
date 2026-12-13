@@ -1179,6 +1179,7 @@ mod tests {
         root: &Path,
         tablets: u64,
         rows: u64,
+        role: TabletRole,
     ) -> PersistentTabletPool<RealFs, hourwing_tablet_contract::SimClock> {
         use hourwing_tablet_contract::SimClock;
 
@@ -1203,7 +1204,7 @@ mod tests {
                     tablet,
                     slots,
                     epoch,
-                    TabletRole::Primary,
+                    role,
                     CoverageManifest::new_full(ScopeGroupId::SHARED, tablet, slots, epoch),
                 ))
                 .unwrap();
@@ -1216,9 +1217,9 @@ mod tests {
                     OriginSeq::new(epoch, TabletSeq(local), 0),
                 )
                 .unwrap();
-                Arc::make_mut(state.allocator.as_mut().unwrap())
-                    .restore_existing_ref(&def)
-                    .unwrap();
+                if let Some(allocator) = &mut state.allocator {
+                    Arc::make_mut(allocator).restore_existing_ref(&def).unwrap();
+                }
                 Arc::make_mut(&mut state.directory)
                     .apply_series_def(def)
                     .unwrap();
@@ -1231,7 +1232,7 @@ mod tests {
     #[test]
     fn recovery_seals_short_tails_before_admitting_the_rest_of_the_tablets() {
         let root = tempfile::tempdir().unwrap();
-        let mut pool = pool_with_unsealed_labels(root.path(), 3, 32);
+        let mut pool = pool_with_unsealed_labels(root.path(), 3, 32, TabletRole::Primary);
         let budget = threshold(&pool.config, 64);
         let mut failures = 0;
         for state in pool.tablets.values_mut() {
@@ -1249,9 +1250,49 @@ mod tests {
     }
 
     #[test]
+    fn healthy_promotion_batch_seals_short_tails_before_install() {
+        let root = tempfile::tempdir().unwrap();
+        // Each wide tail exceeds 16 MiB / 17 / 2, but fits below both
+        // the 1024-row gate and the 1 MiB wide-tail floor.
+        let mut pool = pool_with_unsealed_labels(root.path(), 17, 32, TabletRole::Secondary);
+        let budget = threshold(&pool.config, pool.tablets.len());
+        let mut failures = 0;
+        for state in pool.tablets.values_mut() {
+            state.page_recovered(pool.fs.as_ref(), root.path(), budget, &mut failures);
+        }
+        assert_eq!(failures, 0);
+        assert_eq!(pool.identity_page_stats(), (16 * 32, 0, 0));
+
+        let mut prepared = BTreeMap::new();
+        let mut changes = Vec::new();
+        for &id in pool.tablets.keys() {
+            prepared.insert(id, pool.promotion_seed(id).unwrap().build().unwrap());
+            changes.push(RoleChange::Promote(id, Epoch(2)));
+        }
+        // Only the one-row tablet should still have a charged heap tail.
+        let pending = pool.identity_admission.rebuilding.lock().bytes;
+        assert!((1..4096).contains(&pending));
+        for result in pool
+            .apply_prepared_role_changes(&changes, prepared)
+            .unwrap()
+        {
+            result.unwrap();
+        }
+        assert_eq!(pool.identity_admission.rebuilding.lock().bytes, 0);
+        assert_eq!(pool.identity_page_stats(), (16 * 32, 16 * 32, 0));
+        assert!(pool.identity_unpaged_bytes() < 4096);
+        for state in pool.tablets.values() {
+            let primary = state.allocator.as_ref().unwrap();
+            for def in state.directory.all_defs() {
+                assert_eq!(primary.get(def.series_id), Some(def));
+            }
+        }
+    }
+
+    #[test]
     fn many_short_tails_share_a_node_budget_without_pausing_healthy_writes() {
         let root = tempfile::tempdir().unwrap();
-        let mut pool = pool_with_unsealed_labels(root.path(), 25, 32);
+        let mut pool = pool_with_unsealed_labels(root.path(), 25, 32, TabletRole::Primary);
         let original = pool.tablets[&TabletId(2)].directory.clone();
         let high = high_watermark(pool.config.label_cache_bytes.unwrap());
         assert!(pool.identity_unpaged_bytes() > high);
@@ -1281,7 +1322,7 @@ mod tests {
     #[test]
     fn failed_seals_pause_growth_and_drain_to_low_water_without_new_writes() {
         let root = tempfile::tempdir().unwrap();
-        let mut pool = pool_with_unsealed_labels(root.path(), 4, 224);
+        let mut pool = pool_with_unsealed_labels(root.path(), 4, 224, TabletRole::Primary);
         let epoch = Epoch(1);
         let bytes = pool.identity_unpaged_bytes();
         assert!(bytes > 16 << 20);
