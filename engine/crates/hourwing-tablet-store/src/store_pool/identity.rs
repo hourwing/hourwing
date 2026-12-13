@@ -15,6 +15,9 @@ pub(super) use rebuild::Rebuild;
 pub(super) struct Admission {
     recovered_through: u64,
     paused: bool,
+    // Payload of off-lock seeds and unpublished replacements, shared by this
+    // pool only. Never acquire a pool lock or perform I/O under this lock.
+    rebuilding: Arc<parking_lot::Mutex<RepairLoad>>,
 }
 
 fn high_watermark(budget: usize) -> usize {
@@ -41,12 +44,91 @@ impl RecoveryLimit {
     }
 
     pub(super) fn check(self, failures: u64, used: impl FnOnce() -> usize) -> Result<()> {
-        if failures >= 2 && used() > self.0 {
+        if self.exceeded(failures, used) {
             return Err(ContractError::StorageIo(
                 "identity recovery stopped after repeated scratch write failures and excessive unpaged data; check data volume space and I/O before reopening".into(),
             ));
         }
         Ok(())
+    }
+
+    fn exceeded(self, failures: u64, used: impl FnOnce() -> usize) -> bool {
+        failures >= 2 && used() > self.0
+    }
+}
+
+#[derive(Default)]
+struct RepairLoad {
+    bytes: usize,
+    // A successful online seal sees only installed indexes. It cannot clear
+    // earlier failures of a repair batch that still holds unpaged work.
+    recovered_through: u64,
+}
+
+/// A replacement coexists with its source through publication. Charge only
+/// its new, unpaged index, never the Arc pointing at the source directory.
+pub(super) struct RepairCharge {
+    shared: Arc<parking_lot::Mutex<RepairLoad>>,
+    failures: Arc<AtomicU64>,
+    recovered_through: u64,
+    remaining: RecoveryLimit,
+    bytes: usize,
+}
+
+impl RepairCharge {
+    fn baseline(&self, load: &RepairLoad) -> u64 {
+        if load.bytes == 0 {
+            self.recovered_through
+        } else {
+            self.recovered_through.min(load.recovered_through)
+        }
+    }
+
+    fn over_budget(&self, load: &RepairLoad, bytes: usize) -> bool {
+        let failures = self
+            .failures
+            .load(Ordering::Relaxed)
+            .saturating_sub(self.baseline(load));
+        self.remaining
+            .after(load.bytes - self.bytes)
+            .exceeded(failures, || bytes)
+    }
+
+    // Short tails may be the last work before publication. Give a repaired
+    // scratch volume a chance to seal them even below the usual row gate.
+    fn needs_cut(&self, bytes: usize) -> bool {
+        bytes != 0 && self.over_budget(&self.shared.lock(), bytes)
+    }
+
+    // Called at each rebuild cut and at the final (possibly short) tail.
+    // A healthy cut can always retire a failed tail, even above the limit.
+    fn resize(&mut self, bytes: usize, errors: u64) -> Result<()> {
+        let mut load = self.shared.lock();
+        record_failures(&self.failures, errors);
+        if self.over_budget(&load, bytes) {
+            return Err(ContractError::StorageIo(
+                "identity rebuild exceeds node budget after repeated scratch write failures; retry after restoring scratch space".into(),
+            ));
+        }
+        load.recovered_through = self.baseline(&load);
+        load.bytes = load.bytes - self.bytes + bytes;
+        self.bytes = bytes;
+        Ok(())
+    }
+
+    /// Writes or another successful install may have grown the live pool
+    /// since this allocator was built outside the exclusive section.
+    pub(super) fn recheck(&mut self, remaining: RecoveryLimit) -> Result<()> {
+        self.remaining = remaining;
+        self.resize(self.bytes, 0)
+    }
+}
+
+impl Drop for RepairCharge {
+    fn drop(&mut self) {
+        if self.bytes != 0 {
+            self.shared.lock().bytes -= self.bytes;
+        }
     }
 }
 
@@ -260,6 +342,20 @@ impl DiskTabletState {
 }
 
 impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
+    pub(super) fn repair_allowance(&self) -> RecoveryLimit {
+        RecoveryLimit::new(&self.config).after(self.identity_unpaged_bytes())
+    }
+
+    pub(super) fn repair_charge(&self, remaining: RecoveryLimit) -> RepairCharge {
+        RepairCharge {
+            shared: self.identity_admission.rebuilding.clone(),
+            failures: self.identity_page_failures.clone(),
+            recovered_through: self.identity_admission.recovered_through,
+            remaining,
+            bytes: 0,
+        }
+    }
+
     /// Detach only uniquely owned views. Retire the images after releasing the pool lock.
     pub(super) fn trim_identity_pages(
         &mut self,
@@ -552,6 +648,40 @@ pub(super) fn prepare<F: Fs>(fs: &F, root: &Path, plans: Plans) -> (Ready, u64) 
 mod tests {
     use super::*;
     use hourwing_faultfs::RealFs;
+
+    #[test]
+    fn repair_allowance_includes_live_and_other_seeds_and_releases_on_drop() {
+        let root = tempfile::tempdir().unwrap();
+        let mut pool = PersistentTabletPool::open(
+            RealFs::default(),
+            root.path(),
+            Arc::new(hourwing_tablet_contract::SimClock::default()),
+            TabletPoolConfig {
+                label_cache_bytes: Some(1 << 18),
+                ..TabletPoolConfig::default()
+            },
+        )
+        .unwrap();
+        // Model a live tail leaving 100 bytes free at the 32 MiB boundary.
+        let limit = pool.repair_allowance().after((32 << 20) - 100);
+        let mut a = pool.repair_charge(limit);
+        // One transient failure still gets a retry window.
+        a.resize(101, 1).unwrap();
+        a.resize(60, 0).unwrap();
+        pool.update_identity_pressure(true);
+        assert_eq!(pool.identity_admission.recovered_through, 1);
+        let mut b = pool.repair_charge(limit);
+        b.resize(40, 1).unwrap();
+        assert!(b.resize(41, 0).is_err());
+        assert!(a.recheck(limit.after(1)).is_err());
+        // A rejected resize must not replace the prior reservation.
+        drop(b);
+        a.recheck(limit.after(40)).unwrap();
+        drop(a);
+        let mut retry = pool.repair_charge(limit);
+        retry.resize(100, 0).unwrap();
+        assert_eq!(pool.identity_page_stats().2, 2);
+    }
 
     #[test]
     fn online_seals_progress_with_a_fresh_reader_at_every_cut() {

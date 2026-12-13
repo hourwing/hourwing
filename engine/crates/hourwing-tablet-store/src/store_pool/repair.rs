@@ -504,6 +504,25 @@ fn clip_rejoined_coverage(coverage: &CoverageManifest, source: NodeId) -> Result
     Ok(clipped)
 }
 
+/// One exclusive WAL or catalog publication. Scan the live pool only on
+/// the first rebuild and hold successful replacements through the barrier.
+#[derive(Default)]
+struct StagedIdentities {
+    remaining: Option<identity::RecoveryLimit>,
+    charges: Vec<identity::RepairCharge>,
+}
+
+impl StagedIdentities {
+    fn remaining<F: Fs, C: Clock>(
+        &mut self,
+        pool: &PersistentTabletPool<F, C>,
+    ) -> identity::RecoveryLimit {
+        *self
+            .remaining
+            .get_or_insert_with(|| pool.repair_allowance())
+    }
+}
+
 impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
     /// Re-enrolls a stale or retained replica as the backfilling secondary of `rejoin.epoch`
     /// without copying the history it already holds. Rows above the verified prefix were never
@@ -515,13 +534,19 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         let old = self
             .tablets
             .get(&tablet_id)
+            .cloned()
             .ok_or(ContractError::UnknownTablet(tablet_id))?;
         let mut next_part_id = self.next_part_id;
         let mut new_parts = Vec::new();
-        let staged = self.stage_rejoin(old, tablet_id, rejoin, &mut next_part_id, &mut new_parts);
-        if matches!(staged, Err(ContractError::StorageIo(_))) {
-            self.set_poisoned();
-        }
+        let mut identities = StagedIdentities::default();
+        let staged = self.stage_rejoin(
+            old,
+            tablet_id,
+            rejoin,
+            &mut next_part_id,
+            &mut new_parts,
+            &mut identities,
+        );
         let Some((state, _)) = staged? else {
             return Ok(false);
         };
@@ -543,12 +568,13 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
     /// The state of `old` re-enrolled per `rejoin`, or `None` when it cannot be kept. Kept rows
     /// that cannot stay in the WAL move into a new L0 part, added to `new_parts`.
     fn stage_rejoin(
-        &self,
-        old: &DiskTabletState,
+        &mut self,
+        old: DiskTabletState,
         tablet_id: TabletId,
         rejoin: &Rejoin,
         next_part_id: &mut u64,
         new_parts: &mut Vec<PathBuf>,
+        identities: &mut StagedIdentities,
     ) -> Result<Option<(DiskTabletState, TabletSeq)>> {
         if rejoin.epoch <= old.fence.installed_epoch || rejoin.epoch < old.fence.fenced_epoch {
             return Err(ContractError::StaleEpoch {
@@ -608,7 +634,6 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             ));
         }
 
-        let mut state = old.clone();
         let now = self.clock.now_millis();
         // A clean handoff changes no local sequence or origin. Keep the old checkpoint
         // cut so recovery replays the same WAL records and GC cannot reclaim them.
@@ -620,6 +645,14 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             && old.coverage.is_fully_caught_up()
             && !old.staging_has_mismatched_seq
             && old.uncommitted_seq_bounds.is_empty();
+        let mut state = old;
+        let mut replacement = None;
+        if state.directory.has_definition_after(keep) {
+            let mut charge = self.repair_charge(identities.remaining(self));
+            state.directory = self.retained_directory(&state, keep, &mut charge)?;
+            state.dirty_defs = Arc::new(BTreeMap::new());
+            replacement = Some(charge);
+        }
         let mut by_scope: BTreeMap<ScopeId, Vec<TimedSample>> = BTreeMap::new();
         if !keep_wal {
             for (scope, row) in state
@@ -647,11 +680,6 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             }
         }
         state.uncommitted_seq_bounds.clear();
-        if old.directory.has_definition_after(keep) {
-            // Both rejoin paths publish a replacement catalog for a new directory.
-            state.directory = self.retained_directory(old, keep)?;
-            state.dirty_defs = Arc::new(BTreeMap::new());
-        }
         let mut ledger = RetryLedger::new(self.config.ledger_config)?;
         let kept_receipts: Vec<ExportedRetryLedgerEntry> = state
             .retry_ledger
@@ -721,13 +749,19 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 by_scope,
                 self.config.zstd_level,
             )
-            .inspect_err(|_| {
+            .inspect_err(|error| {
                 let _ = self.fs.unlink(&path);
+                // Only the durable part write can poison this session. A
+                // rejected scratch rebuild above leaves the old copy usable.
+                if matches!(error, ContractError::StorageIo(_)) {
+                    self.set_poisoned();
+                }
             })?;
             Arc::make_mut(&mut state.l0_parts).insert(part_id, meta);
             *next_part_id = next;
             new_parts.push(path);
         }
+        identities.charges.extend(replacement);
         Ok(Some((state, keep)))
     }
 }
@@ -806,22 +840,21 @@ struct PromotionPaging<F> {
     fs: Arc<F>,
     root: PathBuf,
     budget: Option<identity::PageBudget>,
-    failures: Arc<AtomicU64>,
+    charge: identity::RepairCharge,
 }
 
 impl<F: Fs> PromotionPaging<F> {
     fn rebuild(
-        &self,
+        mut self,
         directory: &mut Arc<ReplicaSeriesDirectory>,
         initial: PrimarySeriesAllocator,
-    ) -> Result<Arc<PrimarySeriesAllocator>> {
+    ) -> Result<(Arc<PrimarySeriesAllocator>, identity::RepairCharge)> {
         let mut allocator = Arc::new(initial);
         let mut errors = 0;
-        let result = identity::Rebuild::new(self.fs.as_ref(), &self.root, self.budget, &mut errors)
-            .seed(directory, &mut allocator, self.budget);
-        identity::record_failures(&self.failures, errors);
-        result?;
-        Ok(allocator)
+        identity::Rebuild::new(self.fs.as_ref(), &self.root, self.budget, &mut errors)
+            .with_repair(&mut self.charge)
+            .seed(directory, &mut allocator, self.budget)?;
+        Ok((allocator, self.charge))
     }
 }
 
@@ -835,6 +868,7 @@ pub struct PromotionSeed<F = hourwing_faultfs::RealFs> {
 pub struct PreparedPromotion {
     seed: PromotionSource,
     allocator: Arc<PrimarySeriesAllocator>,
+    charge: identity::RepairCharge,
 }
 
 impl<F: Fs> PromotionSeed<F> {
@@ -842,8 +876,12 @@ impl<F: Fs> PromotionSeed<F> {
         let mut seed = self.source;
         let initial =
             PrimarySeriesAllocator::from_max_local_ids(seed.tablet, seed.slots, &seed.maxima)?;
-        let allocator = self.paging.rebuild(&mut seed.directory, initial)?;
-        Ok(PreparedPromotion { seed, allocator })
+        let (allocator, charge) = self.paging.rebuild(&mut seed.directory, initial)?;
+        Ok(PreparedPromotion {
+            seed,
+            allocator,
+            charge,
+        })
     }
 }
 
@@ -855,6 +893,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         &self,
         old: &DiskTabletState,
         keep: TabletSeq,
+        charge: &mut identity::RepairCharge,
     ) -> Result<Arc<ReplicaSeriesDirectory>> {
         let tablet = old.fence.tablet_id;
         let budget = identity::threshold(&self.config, self.tablets.len());
@@ -864,26 +903,24 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             old.fence.slot_range,
             self.label_cache.clone(),
         ));
-        let mut rebuild = identity::Rebuild::new(self.fs.as_ref(), &self.root, budget, &mut errors);
-        let result = old
-            .directory
+        let mut rebuild = identity::Rebuild::new(self.fs.as_ref(), &self.root, budget, &mut errors)
+            .with_repair(charge);
+        old.directory
             .all_defs()
             .filter(|def| def.first_origin.tablet_seq <= keep.0)
-            .try_for_each(|def| rebuild.apply(&mut directory, def));
-        if let Some(budget) = budget.filter(|_| result.is_ok()) {
-            rebuild.finish_directory(&mut directory, tablet, budget);
+            .try_for_each(|def| rebuild.apply(&mut directory, def))?;
+        if let Some(budget) = budget {
+            rebuild.finish_directory(&mut directory, tablet, budget)?;
         }
-        identity::record_failures(&self.identity_page_failures, errors);
-        result?;
         Ok(directory)
     }
 
-    fn promotion_paging(&self) -> PromotionPaging<F> {
+    fn promotion_paging(&self, remaining: identity::RecoveryLimit) -> PromotionPaging<F> {
         PromotionPaging {
             fs: self.fs.clone(),
             root: self.root.clone(),
             budget: identity::threshold(&self.config, self.tablets.len()),
-            failures: self.identity_page_failures.clone(),
+            charge: self.repair_charge(remaining),
         }
     }
 
@@ -894,26 +931,46 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         new_epoch: Epoch,
         prepared: Option<PreparedPromotion>,
     ) -> Result<RoleRecord> {
+        self.stage_charged_promotion(
+            state,
+            tablet_id,
+            new_epoch,
+            prepared,
+            &mut StagedIdentities::default(),
+        )
+    }
+
+    fn stage_charged_promotion(
+        &self,
+        state: &mut DiskTabletState,
+        tablet_id: TabletId,
+        new_epoch: Epoch,
+        prepared: Option<PreparedPromotion>,
+        identities: &mut StagedIdentities,
+    ) -> Result<RoleRecord> {
         let prev_committed = state.fence.committed_seq;
         let initial = state.fence.promote_to_primary(new_epoch)?;
+        let remaining = identities.remaining(self);
         // A concurrent write can register an ID or advance a slot high-water
         // mark. A different allocation, even with the same length, is stale.
-        let allocator = if let Some(valid) = prepared.filter(|ready| {
+        let (allocator, charge) = if let Some(mut valid) = prepared.filter(|ready| {
             ready.seed.tablet == tablet_id
                 && ready.seed.slots == state.fence.slot_range
                 && ready.seed.maxima == state.fence.max_local_by_slot
                 && Arc::ptr_eq(&ready.seed.directory, &state.directory)
         }) {
-            valid.allocator
+            valid.charge.recheck(remaining)?;
+            (valid.allocator, valid.charge)
         } else {
             // Rebuild only after the fence check. A valid prepared index
             // does no scratch I/O in the exclusive installation path.
-            self.promotion_paging()
+            self.promotion_paging(remaining)
                 .rebuild(&mut state.directory, initial)?
         };
         state.allocator = Some(allocator);
         Arc::make_mut(&mut state.coverage).advance_epoch(new_epoch)?;
         state.sync_committed_coverage(prev_committed, state.fence.committed_seq)?;
+        identities.charges.push(charge);
         Ok((
             tablet_id,
             new_epoch,
@@ -1043,7 +1100,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 slots: state.fence.slot_range,
                 maxima: state.fence.max_local_by_slot.clone(),
             },
-            paging: self.promotion_paging(),
+            paging: self.promotion_paging(self.repair_allowance()),
         })
     }
 
@@ -1055,6 +1112,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
     ) -> Result<Vec<Result<()>>> {
         self.check_exclusive_storage()?;
         let mut staged: BTreeMap<TabletId, DiskTabletState> = BTreeMap::new();
+        let mut identities = StagedIdentities::default();
         let mut records = Vec::new();
         let mut results = Vec::with_capacity(changes.len());
         for &change in changes {
@@ -1069,7 +1127,13 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             let mut state = current.clone();
             let staged_records = match change {
                 RoleChange::Promote(_, epoch) => self
-                    .stage_promotion(&mut state, tablet_id, epoch, promotions.remove(&tablet_id))
+                    .stage_charged_promotion(
+                        &mut state,
+                        tablet_id,
+                        epoch,
+                        promotions.remove(&tablet_id),
+                        &mut identities,
+                    )
                     .map(|r| vec![r]),
                 RoleChange::AdvanceIncumbent(_, epoch) => state
                     .stage_incumbent_advance(tablet_id, epoch)
@@ -1123,6 +1187,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         let mut new_parts = Vec::new();
         let mut obsolete = Vec::new();
         let mut changed = Vec::new();
+        let mut identities = StagedIdentities::default();
         let mut publish = false;
         let mut results = Vec::with_capacity(changes.len());
         for change in changes {
@@ -1131,17 +1196,15 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     let tablet_id = fresh.tablet_id;
                     let kept = match (&rejoin, staged_tablets.get(&tablet_id)) {
                         (Some(rejoin), Some(old)) => self.stage_rejoin(
-                            old,
+                            old.clone(),
                             tablet_id,
                             rejoin,
                             &mut next_part_id,
                             &mut new_parts,
+                            &mut identities,
                         ),
                         _ => Ok(None),
                     };
-                    if matches!(kept, Err(ContractError::StorageIo(_))) {
-                        self.set_poisoned();
-                    }
                     kept.and_then(|kept| {
                         let (state, kept_through) = match kept {
                             Some((state, keep)) => (state, Some(keep)),
@@ -1520,8 +1583,292 @@ fn decode_observed(
 #[cfg(test)]
 mod promotion_tests {
     use super::*;
-    use hourwing_faultfs::RealFs;
+    use hourwing_faultfs::{DirEntry, LockGuard, Metadata, PageWriter, RealFs};
     use hourwing_tablet_contract::{SampleValue, SimClock, SubBatchId};
+    use std::io;
+
+    // Only temporary pages fail. WAL, parts, manifest and syncs use real storage.
+    #[derive(Default)]
+    struct ScratchFs {
+        disk: RealFs,
+        fail: AtomicBool,
+    }
+
+    impl Fs for ScratchFs {
+        type File = <RealFs as Fs>::File;
+
+        fn page_writer(&self, path: &Path) -> io::Result<Option<PageWriter>> {
+            if self.fail.load(Ordering::Relaxed) {
+                return Err(io::Error::other("scratch unavailable"));
+            }
+            self.disk.page_writer(path)
+        }
+
+        fn open(&self, path: &Path, flags: Open) -> io::Result<Self::File> {
+            self.disk.open(path, flags)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.disk.rename(from, to)
+        }
+        fn unlink(&self, path: &Path) -> io::Result<()> {
+            self.disk.unlink(path)
+        }
+        fn mkdir(&self, path: &Path) -> io::Result<()> {
+            self.disk.mkdir(path)
+        }
+        fn read_dir(&self, path: &Path) -> io::Result<Vec<DirEntry>> {
+            self.disk.read_dir(path)
+        }
+        fn sync_dir(&self, path: &Path) -> io::Result<()> {
+            self.disk.sync_dir(path)
+        }
+        fn metadata(&self, path: &Path) -> io::Result<Metadata> {
+            self.disk.metadata(path)
+        }
+        fn lock_exclusive(&self, path: &Path) -> io::Result<LockGuard> {
+            self.disk.lock_exclusive(path)
+        }
+    }
+
+    type Pool = PersistentTabletPool<ScratchFs, SimClock>;
+    const LARGE: TabletId = TabletId(1);
+    const SMALL: TabletId = TabletId(2);
+
+    fn open_pool(root: &Path) -> Pool {
+        Pool::open(
+            ScratchFs::default(),
+            root,
+            Arc::new(SimClock::default()),
+            TabletPoolConfig {
+                label_cache_bytes: Some(512 << 10),
+                max_wal_segment_bytes: 32 << 20,
+                ..TabletPoolConfig::default()
+            },
+        )
+        .unwrap()
+    }
+
+    fn registration(tid: TabletId, epoch: Epoch) -> TabletRegistration {
+        let slot = tid.0 as u16;
+        let slots = SlotRange::new(slot, slot).unwrap();
+        let group = ScopeGroupId::SHARED;
+        TabletRegistration::standard(
+            group,
+            tid,
+            slots,
+            epoch,
+            TabletRole::Secondary,
+            CoverageManifest::new_full(group, tid, slots, epoch),
+        )
+    }
+
+    fn append(
+        pool: &mut Pool,
+        tid: TabletId,
+        seq: u64,
+        ids: std::ops::RangeInclusive<u64>,
+    ) -> SeriesId {
+        let origin = OriginSeq::new(Epoch(1), TabletSeq(seq), 0);
+        let defs: Vec<_> = ids
+            .map(|local| {
+                SeriesDef::new(
+                    ScopeId(1),
+                    SeriesId::encode(SlotId(tid.0 as u16), local).unwrap(),
+                    vec![CanonicalLabel::new("id", format!("{local:08192}")).unwrap()],
+                    origin,
+                )
+                .unwrap()
+            })
+            .collect();
+        let id = defs[0].series_id;
+        let frame = TabletReplicateFrame {
+            tablet_id: tid,
+            epoch: Epoch(1),
+            tablet_seq: TabletSeq(seq),
+            scope_id: ScopeId(1),
+            sub_batch_id: SubBatchId(u128::from(seq)),
+            payload_sha256: [seq as u8; 32],
+            piggybacked_committed_seq: TabletSeq::FIRST,
+            inline_series_defs: defs,
+            samples: vec![TimedSample {
+                series_id: id,
+                timestamp_ms: seq as i64,
+                start_timestamp_ms: 0,
+                value: SampleValue::Float(1.0),
+                origin,
+            }],
+        };
+        pool.apply_node_replicate_batch(NodeReplicateBatch {
+            frames: vec![frame],
+        })
+        .results
+        .pop()
+        .unwrap()
+        .unwrap();
+        id
+    }
+
+    fn secondaries(root: &Path) -> Pool {
+        let mut pool = open_pool(root);
+        pool.enable_catalog_v2();
+        for tablet in [LARGE, SMALL] {
+            pool.register_tablet(registration(tablet, Epoch(1)))
+                .unwrap();
+        }
+        // 18 MiB live. Each new index fits alone. Together they exceed 32 MiB.
+        // The second index is shorter than one 8 MiB input window.
+        append(&mut pool, LARGE, 1, 1..=1536);
+        append(&mut pool, SMALL, 1, 1..=768);
+        assert!((18 << 20..19 << 20).contains(&pool.identity_unpaged_bytes()));
+        pool
+    }
+
+    fn assert_budget_rejection<T>(result: Result<T>) {
+        assert!(matches!(result, Err(ContractError::StorageIo(message))
+            if message.contains("identity rebuild") && message.contains("scratch")));
+    }
+
+    fn assert_original_readable(pool: &Pool) {
+        let view = pool
+            .open_read_view(
+                SMALL,
+                ScopeId(1),
+                ReadWatermark::new(Epoch(1), TabletSeq::FIRST),
+            )
+            .unwrap();
+        let rows = view
+            .query_series_samples(
+                SeriesId::encode(SlotId(SMALL.0 as u16), 1).unwrap(),
+                TimeRange::inclusive(1, 2).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].timestamp_ms, 1);
+    }
+
+    #[test]
+    fn failed_seeds_share_the_node_budget_through_stale_and_direct_promotions() {
+        let root = tempfile::tempdir().unwrap();
+        let mut pool = secondaries(root.path());
+        let stale = pool.promotion_seed(SMALL).unwrap().build().unwrap();
+        let late = append(&mut pool, SMALL, 2, 769..=769);
+        pool.fs.fail.store(true, Ordering::Relaxed);
+        let first = pool.promotion_seed(LARGE).unwrap().build().unwrap();
+        assert_eq!(pool.identity_page_stats().2, 1);
+        assert_budget_rejection(pool.promotion_seed(SMALL).unwrap().build());
+        assert_eq!(pool.identity_page_stats().2, 2);
+        let changes = [LARGE, SMALL].map(|tid| RoleChange::Promote(tid, Epoch(2)));
+        let prepared = BTreeMap::from([(LARGE, first), (SMALL, stale)]);
+        let mut results = pool
+            .apply_prepared_role_changes(&changes, prepared)
+            .unwrap()
+            .into_iter();
+        results.next().unwrap().unwrap();
+        assert_budget_rejection(results.next().unwrap());
+        assert_eq!(pool.identity_page_stats().2, 3);
+        assert_eq!(pool.tablets[&LARGE].fence.role, TabletRole::Primary);
+        assert_eq!(pool.tablets[&SMALL].fence.role, TabletRole::Secondary);
+        assert_eq!(pool.tablets[&SMALL].fence.installed_epoch, Epoch(1));
+        assert!(pool.tablets[&SMALL].directory.contains_series(late));
+        assert_budget_rejection(pool.promote_to_primary(SMALL, Epoch(2)));
+        assert_eq!(pool.identity_page_stats().2, 4);
+        assert!(!pool.is_poisoned());
+        assert_original_readable(&pool);
+        pool.fs.fail.store(false, Ordering::Relaxed);
+        pool.promote_to_primary(SMALL, Epoch(2)).unwrap();
+        assert_eq!(pool.identity_page_stats().2, 4);
+        drop(pool);
+        let reopened = open_pool(root.path());
+        for tid in [LARGE, SMALL] {
+            assert_eq!(reopened.tablets[&tid].fence.role, TabletRole::Primary);
+        }
+        assert!(reopened.tablets[&SMALL]
+            .allocator
+            .as_ref()
+            .unwrap()
+            .get(late)
+            .is_some());
+    }
+
+    fn clip(pool: &Pool, tid: TabletId) -> Rejoin {
+        let fence = &pool.tablets[&tid].fence;
+        Rejoin {
+            epoch: Epoch(2),
+            cut: TabletSeq::FIRST,
+            authoritative: fence.lineage.clone(),
+            max_local_by_slot: fence.max_local_by_slot.clone(),
+            retry_ledger: vec![],
+            source: NodeId(3),
+        }
+    }
+
+    #[test]
+    fn a_durable_l0_failure_during_rejoin_still_poisons_the_pool() {
+        let root = tempfile::tempdir().unwrap();
+        let mut pool = open_pool(root.path());
+        pool.register_tablet(registration(SMALL, Epoch(1))).unwrap();
+        append(&mut pool, SMALL, 1, 1..=1);
+        append(&mut pool, SMALL, 2, 2..=2);
+        let request = clip(&pool, SMALL);
+        // No scratch cut for this single retained definition. The first
+        // filesystem operation must be the durable part write.
+        pool.root = root.path().join("missing");
+        assert!(matches!(pool.rejoin_secondary(SMALL, &request),
+            Err(ContractError::StorageIo(message)) if message.contains("open L0 part")));
+        assert!(pool.is_poisoned());
+        assert_eq!(pool.identity_page_stats().2, 0);
+    }
+
+    #[test]
+    fn failed_clips_share_the_manifest_budget_without_poisoning_or_losing_the_tail() {
+        let root = tempfile::tempdir().unwrap();
+        let mut pool = secondaries(root.path());
+        let removed = append(&mut pool, LARGE, 2, 1537..=1537);
+        let preserved = append(&mut pool, SMALL, 2, 769..=769);
+        let retry = clip(&pool, SMALL);
+        let changes = [LARGE, SMALL].map(|tid| CatalogChange::Enroll {
+            rejoin: Some(Box::new(clip(&pool, tid))),
+            fresh: Box::new(registration(tid, Epoch(2))),
+        });
+        pool.fs.fail.store(true, Ordering::Relaxed);
+        let mut results = pool
+            .apply_catalog_changes_with_report(Vec::from(changes))
+            .unwrap()
+            .into_iter();
+        assert_eq!(
+            results.next().unwrap().unwrap().kept_through,
+            Some(TabletSeq::FIRST)
+        );
+        assert_budget_rejection(results.next().unwrap());
+        assert_eq!(pool.identity_page_stats().2, 2);
+        assert!(!pool.is_poisoned());
+        assert!(!pool.tablets[&LARGE].directory.contains_series(removed));
+        assert!(pool.tablets[&SMALL].directory.contains_series(preserved));
+        assert_eq!(pool.tablets[&SMALL].fence.installed_epoch, Epoch(1));
+        assert_eq!(pool.tablets[&SMALL].fence.durable_seq, TabletSeq(2));
+        // A detached seed also competes with a standalone clip. Rejection
+        // must occur before writing its L0 part or changing its fence.
+        let held = pool.promotion_seed(LARGE).unwrap().build().unwrap();
+        let next = pool.next_part_id;
+        assert_budget_rejection(pool.rejoin_secondary(SMALL, &retry));
+        assert_eq!(pool.next_part_id, next);
+        assert_eq!(pool.identity_page_stats().2, 4);
+        assert!(!pool.is_poisoned());
+        assert_original_readable(&pool);
+        pool.fs.fail.store(false, Ordering::Relaxed);
+        assert!(pool.rejoin_secondary(SMALL, &retry).unwrap());
+        assert_eq!(pool.identity_page_stats().2, 4);
+        drop(held);
+        drop(pool);
+        let reopened = open_pool(root.path());
+        assert!(!reopened.tablets[&SMALL]
+            .directory
+            .contains_series(preserved));
+        for tid in [LARGE, SMALL] {
+            assert_eq!(reopened.tablets[&tid].fence.installed_epoch, Epoch(2));
+            assert_eq!(reopened.tablets[&tid].fence.durable_seq, TabletSeq::FIRST);
+        }
+    }
 
     #[test]
     fn prepared_and_stale_promotions_page_history_across_the_restore_cut() {
@@ -1627,7 +1974,10 @@ mod promotion_tests {
         let late = def(stale, CUT + 1, CUT + 1, 2);
         replicate(&mut pool, stale, 2, vec![late.clone()]);
         let old = &pool.tablets[&stale];
-        let retained = pool.retained_directory(old, TabletSeq::FIRST).unwrap();
+        let mut charge = pool.repair_charge(pool.repair_allowance());
+        let retained = pool
+            .retained_directory(old, TabletSeq::FIRST, &mut charge)
+            .unwrap();
         assert_eq!(retained.len(), CUT as usize + 1);
         assert_eq!(retained.paged_identities(), CUT as usize);
         assert_eq!(retained.get(late.series_id), None);
@@ -1635,6 +1985,7 @@ mod promotion_tests {
         let alias = def(stale, CUT + 2, 1, 1);
         assert_eq!(retained.get(alias.series_id), Some(alias));
         drop(retained);
+        drop(charge);
         assert_eq!(
             outdated.seed.maxima,
             pool.tablets[&stale].fence.max_local_by_slot

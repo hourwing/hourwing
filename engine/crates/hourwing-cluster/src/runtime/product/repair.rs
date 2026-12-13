@@ -1017,16 +1017,28 @@ impl ClusterRuntime {
         };
         let stats = &product.repair;
         let mut prepared = BTreeMap::new();
-        for (assignment, role) in &primaries {
+        primaries.retain(|(assignment, role)| {
             if *role == TabletRole::Secondary {
                 let seed = node.pool.read().promotion_seed(assignment.tablet);
                 if let Some(seed) = seed {
                     let _build = crate::latency::PROMOTION_BUILD.timer();
-                    if let Ok(ready) = seed.build() {
-                        prepared.insert(assignment.tablet, ready);
+                    match seed.build() {
+                        Ok(ready) => {
+                            prepared.insert(assignment.tablet, ready);
+                        }
+                        Err(error) => {
+                            // A rejected build must not immediately repeat under
+                            // the exclusive WAL gate. Retry on the next pass.
+                            pass.fail(assignment, error);
+                            return false;
+                        }
                     }
                 }
             }
+            true
+        });
+        if primaries.is_empty() && retain.is_empty() {
+            return;
         }
         let mut pool = match self.exclusive_pool(node) {
             Ok(pool) => pool,

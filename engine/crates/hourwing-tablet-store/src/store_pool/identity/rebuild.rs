@@ -25,6 +25,7 @@ pub(in crate::store_pool) struct Rebuild<'a, F> {
     failures: &'a mut u64,
     retry_at_boundary: bool,
     limit: super::RecoveryLimit,
+    repair: Option<&'a mut super::RepairCharge>,
     rows: usize,
     bytes: usize,
     wal_growth: BTreeMap<TabletId, usize>,
@@ -45,6 +46,7 @@ impl<'a, F: Fs> Rebuild<'a, F> {
             failures,
             retry_at_boundary: false,
             limit: super::RecoveryLimit(usize::MAX),
+            repair: None,
             rows: 0,
             bytes: 0,
             wal_growth: BTreeMap::new(),
@@ -55,6 +57,37 @@ impl<'a, F: Fs> Rebuild<'a, F> {
     pub(in crate::store_pool) fn with_limit(mut self, limit: super::RecoveryLimit) -> Self {
         self.limit = limit;
         self
+    }
+
+    pub(in crate::store_pool) fn with_repair(
+        mut self,
+        charge: &'a mut super::RepairCharge,
+    ) -> Self {
+        self.repair = Some(charge);
+        self
+    }
+
+    fn account(&mut self, used: impl FnOnce() -> usize) -> Result<()> {
+        if let Some(charge) = &mut self.repair {
+            // Publish each failed cut once, including the one that aborts a
+            // build. Recovery instead owns a cumulative counter at open.
+            charge.resize(used(), std::mem::take(self.failures))?;
+        } else if self.retry_at_boundary {
+            self.limit.check(*self.failures, used)?;
+        }
+        Ok(())
+    }
+
+    fn tail_minimum(&self, budget: PageBudget, used: impl FnOnce() -> usize) -> usize {
+        if self
+            .repair
+            .as_ref()
+            .is_some_and(|charge| charge.needs_cut(used()))
+        {
+            0
+        } else {
+            budget.minimum
+        }
     }
 
     pub(in crate::store_pool) fn failure_count(&self) -> u64 {
@@ -212,10 +245,7 @@ impl<'a, F: Fs> Rebuild<'a, F> {
         if seal {
             let plan = directory.page_plan(0);
             self.cut_directory(directory, plan);
-            if self.retry_at_boundary {
-                self.limit
-                    .check(*self.failures, || directory.unpaged_work_bytes())?;
-            }
+            self.account(|| directory.unpaged_work_bytes())?;
         }
         Ok(())
     }
@@ -225,12 +255,13 @@ impl<'a, F: Fs> Rebuild<'a, F> {
         directory: &mut Arc<ReplicaSeriesDirectory>,
         tablet: TabletId,
         budget: PageBudget,
-    ) {
-        if self.filter.is_none() || self.rows == 0 {
-            return;
+    ) -> Result<()> {
+        if self.filter.is_some() && self.rows != 0 {
+            let minimum = self.tail_minimum(budget, || directory.unpaged_work_bytes());
+            let plan = directory.page_plan_with_budget(minimum, Some(budget.early_cut(tablet)));
+            self.cut_directory(directory, plan);
         }
-        let plan = directory.page_plan_with_budget(budget.minimum, Some(budget.early_cut(tablet)));
-        self.cut_directory(directory, plan);
+        self.account(|| directory.unpaged_work_bytes())
     }
 
     fn cut_directory(
@@ -263,10 +294,7 @@ impl<'a, F: Fs> Rebuild<'a, F> {
             if self.boundary(&def) {
                 let plan = target.page_plan(0);
                 self.cut_allocator(directory, allocator, plan);
-                if self.retry_at_boundary {
-                    self.limit
-                        .check(*self.failures, || allocator.unpaged_work_bytes())?;
-                }
+                self.account(|| allocator.unpaged_work_bytes())?;
                 target = Arc::make_mut(allocator);
             }
         }
@@ -276,10 +304,13 @@ impl<'a, F: Fs> Rebuild<'a, F> {
         // release cold runs touched by its lookups, even without a new cut.
         if let Some(budget) = promotion_tail.filter(|_| self.rows != 0 && self.filter.is_some()) {
             let plan = allocator.page_plan_with_budget(
-                budget.minimum,
+                self.tail_minimum(budget, || allocator.unpaged_work_bytes()),
                 Some(budget.early_cut(allocator.tablet_id())),
             );
             self.cut_allocator(directory, allocator, plan);
+        }
+        if self.repair.is_some() {
+            self.account(|| allocator.unpaged_work_bytes())?;
         }
         Ok(())
     }
@@ -891,6 +922,51 @@ mod tests {
             assert_eq!(*replay.failures, 1);
             assert!(state.directory.all_defs().eq((1..=1024).map(wide)));
         }
+    }
+
+    #[test]
+    fn a_short_repair_tail_can_seal_after_the_node_allowance_is_exhausted() {
+        let volume = tempfile::tempdir().unwrap();
+        let missing = volume.path().join("missing");
+        let pool = PersistentTabletPool::open(
+            RealFs::default(),
+            volume.path(),
+            Arc::new(SimClock::default()),
+            TabletPoolConfig {
+                label_cache_bytes: Some(0),
+                ..TabletPoolConfig::default()
+            },
+        )
+        .unwrap();
+        let limit = pool.repair_allowance().after(32 << 20);
+        super::super::record_failures(&pool.identity_page_failures, 2);
+        let tablet = TabletId(1);
+        let slots = SlotRange::new(1, 1).unwrap();
+        for seeding in [false, true] {
+            for (root, healthy) in [(missing.as_path(), false), (volume.path(), true)] {
+                let mut charge = pool.repair_charge(limit);
+                let mut errors = 0;
+                let mut loader = Rebuild::new(pool.fs.as_ref(), root, BUDGET, &mut errors)
+                    .with_repair(&mut charge);
+                let mut directory = Arc::new(ReplicaSeriesDirectory::new(tablet, slots));
+                loader.apply(&mut directory, definition(1, 1)).unwrap();
+                let result = if seeding {
+                    let mut allocator = Arc::new(
+                        PrimarySeriesAllocator::from_max_local_ids(tablet, slots, &BTreeMap::new())
+                            .unwrap(),
+                    );
+                    let result = loader.seed(&mut directory, &mut allocator, BUDGET);
+                    assert_eq!(allocator.paged_identities(), usize::from(healthy));
+                    result
+                } else {
+                    let result = loader.finish_directory(&mut directory, tablet, BUDGET.unwrap());
+                    assert_eq!(directory.paged_identities(), usize::from(healthy));
+                    result
+                };
+                assert_eq!(result.is_ok(), healthy);
+            }
+        }
+        assert_eq!(pool.identity_page_stats().2, 4);
     }
 
     #[test]
