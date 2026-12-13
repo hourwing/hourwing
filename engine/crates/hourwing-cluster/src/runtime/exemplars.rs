@@ -395,12 +395,27 @@ impl ExemplarStore {
                 if list.is_empty() {
                     map.remove(&key);
                     buffer.bytes -= SERIES_OVERHEAD + labels_bytes(&key);
+                    if !map.is_empty() && map.capacity() > map.len().saturating_mul(4).max(7) {
+                        map.shrink_to(map.len().saturating_mul(2));
+                    }
+                } else if list.capacity() > list.len().saturating_mul(4).max(4) {
+                    // A single fresh exemplar can keep an old burst's entire
+                    // allocation alive in each series. Keep room for refills.
+                    list.shrink_to(list.len().saturating_mul(2));
                 }
             }
             if map.is_empty() {
                 buffer.scopes.remove(&scope);
                 buffer.bytes -= SCOPE_OVERHEAD;
             }
+        }
+        if evicted > 0 && buffer.order.capacity() > buffer.order.len().saturating_mul(4).max(4) {
+            buffer.order.shrink_to(buffer.order.len().saturating_mul(2));
+        }
+        if evicted > 0 && buffer.scopes.capacity() > buffer.scopes.len().saturating_mul(4).max(7) {
+            buffer
+                .scopes
+                .shrink_to(buffer.scopes.len().saturating_mul(2));
         }
         evicted
     }
@@ -1459,6 +1474,82 @@ mod tests {
         assert!(!buffer.scopes.contains_key(&tenant));
         assert_eq!(buffer.order.len(), 2);
         assert_eq!(buffer.bytes, SCOPE_OVERHEAD + 2 * (series_cost + one));
+    }
+
+    #[test]
+    fn rotating_exemplar_bursts_release_peak_storage_for_every_series_and_scope() {
+        let store = ExemplarStore::new(256 * BYTES_PER_EXEMPLAR, Arc::default());
+        let scope = ScopeId(1);
+        for round in 1..=24 {
+            let burst = (0..256)
+                .map(|index| exemplar("x", 1.0, round * 1000 + index))
+                .collect();
+            let mut entries = vec![series(&format!("metric_{round}"), burst)];
+            for previous in 1..round {
+                entries.push(series(
+                    &format!("metric_{previous}"),
+                    vec![exemplar("x", 1.0, round * 1000)],
+                ));
+            }
+            store.insert(scope, entries);
+        }
+        {
+            let buffer = store.buffer.read();
+            let series = &buffer.scopes[&scope];
+            assert_eq!(series.len(), 24);
+            assert_eq!(
+                series.values().filter(|values| values.len() == 1).count(),
+                23
+            );
+            assert_eq!(
+                series.values().map(VecDeque::len).sum::<usize>(),
+                buffer.order.len()
+            );
+            assert!(
+                series.values().map(VecDeque::capacity).sum::<usize>() <= 4 * buffer.order.len()
+            );
+            assert!(buffer.bytes <= store.limit_bytes);
+        }
+        let selected = select_all(&store, scope);
+        assert_eq!(selected.len(), 24);
+        for entry in selected {
+            let latest = entry.exemplars.last().unwrap();
+            let expected = if entry.labels[0].1 == "metric_24" {
+                24_255
+            } else {
+                24_000
+            };
+            assert_eq!(latest.timestamp, expected);
+        }
+
+        // Scopes can have the same pattern one level higher. Preserve one
+        // recent metric in each while evicting all earlier labels.
+        for active in 2..=20 {
+            store.insert(
+                ScopeId(active),
+                (0..96)
+                    .map(|i| series(&format!("old_{i}"), vec![exemplar("y", 2.0, 0)]))
+                    .collect(),
+            );
+            for id in 2..=active {
+                store.insert(
+                    ScopeId(id),
+                    vec![series("alive", vec![exemplar("z", 3.0, i64::from(active))])],
+                );
+            }
+        }
+        let buffer = store.buffer.read();
+        assert_eq!(buffer.scopes.len(), 19);
+        assert!(buffer.bytes <= store.limit_bytes);
+        for id in 2..20 {
+            let metrics = &buffer.scopes[&ScopeId(id)];
+            assert_eq!(metrics.len(), 1);
+            assert!(metrics.capacity() <= 8);
+            assert_eq!(
+                metrics.values().next().unwrap().back().unwrap().timestamp,
+                20
+            );
+        }
     }
 
     #[test]
