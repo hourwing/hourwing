@@ -299,6 +299,7 @@ impl OnlineMaintenance {
         section_limit: usize,
     ) -> Result<OnlineMaintenanceStep> {
         let mut stats = OnlineMaintenanceStep::default();
+        let split_windows;
         let (mut guard, fs, root, mut config, classifier, mut next_part_id, work, pages, mut scan) = {
             let Some(mut pool) = shared_pool.try_lock_exclusive() else {
                 stats.busy = true;
@@ -353,6 +354,8 @@ impl OnlineMaintenance {
             } else {
                 pool.plan_identity_pages(&mut self.identity_cursor)
             };
+            // Only the paged catalog can grow beyond V1's inline part limits.
+            split_windows = pool.catalog_v2_enabled;
             let scan = self.bounds.snapshot(&config, &pool.tablets);
             pool.online_maintenance = true;
             drop(pool);
@@ -453,6 +456,7 @@ impl OnlineMaintenance {
                 &config,
                 &classifier,
                 max_part_span_ms,
+                split_windows,
                 &work,
                 &mut update,
                 &mut next_part_id,
@@ -580,6 +584,7 @@ impl OnlineMaintenance {
         config: &TabletPoolConfig,
         classifier: &ScopeTierClassifier,
         max_part_span_ms: Option<i64>,
+        split_windows: bool,
         work: &Work,
         update: &mut Update,
         next_part_id: &mut u64,
@@ -686,7 +691,7 @@ impl OnlineMaintenance {
                     work.id,
                     &paths,
                     next_part_id,
-                    None,
+                    |scope| split_windows.then(|| policy_for(scope).t_max_ms),
                     config.zstd_level,
                     |path, params, rows| outputs.write_l1(path, params, rows),
                 )?;
@@ -694,7 +699,12 @@ impl OnlineMaintenance {
                     Arc::make_mut(&mut update.l0).remove(&id);
                 }
                 obsolete.extend(paths);
-                turns.l0_splits = turns.l0_splits.saturating_add(1);
+                // Two windows from one scope consume two merge turns worth
+                // of file production. Distinct scopes retain the old cadence.
+                let paired = parts
+                    .windows(2)
+                    .any(|pair| pair[0].1.scope_id == pair[1].1.scope_id);
+                turns.l0_splits = turns.l0_splits.saturating_add(1 + u8::from(paired));
                 (Vec::new(), parts, CompactionKind::L0Split)
             }
             CompactionTask::OversizedSplit {
@@ -846,7 +856,7 @@ impl Work {
 }
 
 // V1 decode_tablet_entry also bounds the number of files per tablet. A split
-// checkpoint can add several L0s, then compaction can emit one L1 per scope.
+// checkpoint can add several L0s, then V1 compaction emits one L1 per scope.
 fn check_v1_part_counts(l0: usize, l1: usize) -> Result<()> {
     if l0 > (1 << 16) || l1 > (1 << 18) {
         return Err(ContractError::InvalidArgument(
@@ -1242,6 +1252,10 @@ mod tests {
     }
 
     fn seed_scopes(v2: bool) -> CrashFs {
+        seed_scopes_at(v2, 100)
+    }
+
+    fn seed_scopes_at(v2: bool, last_ts: i64) -> CrashFs {
         let fs = CrashFs::new();
         let mut pool = open_pool(fs.clone());
         if v2 {
@@ -1282,7 +1296,7 @@ mod tests {
                 inline_series_defs: vec![def],
                 samples: vec![TimedSample {
                     series_id,
-                    timestamp_ms: 100,
+                    timestamp_ms: if i + 1 == SCOPES.len() { last_ts } else { 100 },
                     start_timestamp_ms: 0,
                     value: SampleValue::Float(n as f64),
                     origin,
@@ -1306,6 +1320,147 @@ mod tests {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].value, SampleValue::Float(n as f64));
             assert_eq!(rows[0].origin, OriginSeq::new(EPOCH, TabletSeq(n), 0));
+        }
+    }
+
+    #[test]
+    fn online_split_keeps_distant_history_and_current_writes_in_mergeable_windows() {
+        let week = 7 * 86_400_000;
+        for v2 in [false, true] {
+            for (span, count) in [(week - 1, 1), (week, 2), (18 * 86_400_000, 2)] {
+                let fs = seed_scopes_at(v2, 100 + span);
+                let pool = Mutex::new(open_pool(fs.clone()));
+                let mut worker = OnlineMaintenance::default();
+                assert_eq!(worker.step(&pool).unwrap().checkpoint_parts, 1);
+                let before = pool.lock().manifest_seq();
+                assert_eq!(worker.step(&pool).unwrap().l0_splits, 1);
+                drop(pool);
+                let recovered = open_pool(fs.crash_image().recover());
+                assert_eq!(recovered.manifest_seq(), before + 1);
+                let windows: Vec<_> = recovered
+                    .l1_parts(TABLET)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|part| part.scope_id == ScopeId(3))
+                    .map(|part| part.time_window)
+                    .collect();
+                let emitted = if v2 { count } else { 1 };
+                assert_eq!(windows.len(), emitted);
+                assert_eq!(
+                    worker.merge_turns[&TABLET].l0_splits as usize,
+                    initial_merge_phase(TABLET) as usize + emitted
+                );
+                if v2 {
+                    assert!(windows
+                        .iter()
+                        .all(|window| window.max_ts - window.min_ts < week));
+                }
+                assert_eq!(windows.iter().map(|window| window.min_ts).min(), Some(100));
+                assert_eq!(
+                    windows.iter().map(|window| window.max_ts).max(),
+                    Some(100 + span)
+                );
+                assert_scope_rows(&recovered);
+            }
+        }
+    }
+
+    #[test]
+    fn sustained_backfill_merges_both_windows_and_keeps_historical_reads_after_restart() {
+        let fs = seed_scopes(true);
+        let pool = Mutex::new(open_pool(fs.clone()));
+        let mut worker = OnlineMaintenance::default();
+        worker.step(&pool).unwrap();
+        let scope = ScopeId(3);
+        let series_id = SeriesId::encode(SlotId(0), 2).unwrap();
+        let recent = 18 * 86_400_000;
+        let mut merges = 0;
+        for number in 7..=42u64 {
+            let seq = TabletSeq(number);
+            let samples = [100, recent]
+                .into_iter()
+                .enumerate()
+                .map(|(ordinal, timestamp_ms)| TimedSample {
+                    series_id,
+                    timestamp_ms,
+                    start_timestamp_ms: 0,
+                    value: SampleValue::Float(number as f64),
+                    origin: OriginSeq::new(EPOCH, seq, ordinal as u32),
+                })
+                .collect();
+            let batch = NodeReplicateBatch {
+                frames: vec![TabletReplicateFrame {
+                    tablet_id: TABLET,
+                    epoch: EPOCH,
+                    tablet_seq: seq,
+                    scope_id: scope,
+                    sub_batch_id: SubBatchId(number.into()),
+                    payload_sha256: [number as u8; 32],
+                    piggybacked_committed_seq: seq,
+                    inline_series_defs: Vec::new(),
+                    samples,
+                }],
+            };
+            let result = pool.lock().apply_node_replicate_batch(batch);
+            assert!(result.results.iter().all(|ack| ack.is_ok()));
+            merges += worker.step(&pool).unwrap().l1_merges;
+        }
+        assert!(merges > 0);
+        drop(pool);
+        let recovered = open_pool(fs.crash_image().recover());
+        let parts = recovered.l1_parts(TABLET).unwrap();
+        assert!(parts.len() < 36);
+        for cut in [2, 7, 23, 41, 42] {
+            let view = recovered
+                .open_read_view(TABLET, scope, ReadWatermark::new(EPOCH, TabletSeq(cut)))
+                .unwrap();
+            let all = view
+                .query_series_samples(series_id, CoverageManifest::ALL_TIME)
+                .unwrap();
+            assert_eq!(all.len(), if cut == 2 { 1 } else { 2 });
+            assert_eq!(all[0].timestamp_ms, 100);
+            for row in &all {
+                assert_eq!(row.value, SampleValue::Float(cut as f64));
+                assert_eq!(row.origin.tablet_seq, cut);
+            }
+            let recent_only = view
+                .query_series_samples(series_id, TimeRange::inclusive(recent, recent).unwrap())
+                .unwrap();
+            assert_eq!(recent_only, all[1..]);
+        }
+    }
+
+    #[test]
+    fn second_window_sync_failure_cannot_publish_half_a_scope() {
+        let fs = seed_scopes_at(true, 18 * 86_400_000);
+        let pool = Mutex::new(open_pool(fs.clone()));
+        assert_eq!(
+            OnlineMaintenance::default()
+                .step(&pool)
+                .unwrap()
+                .checkpoint_parts,
+            1
+        );
+        let before = pool.lock().manifest_seq();
+        let second_window = pool.lock().next_part_id + 2;
+        drop(pool);
+        // Scope 2 precedes the two outputs for scope 3.
+        let path = Path::new(ROOT).join(l1_part_filename(second_window));
+        let rule = Rule::once(Op::SyncAll, PathMatch::Exact(path), Action::SyncFailure);
+        let faulty = FaultFs::new(fs.clone(), 1, vec![rule]).unwrap();
+        let pool = Mutex::new(open_pool(faulty.clone()));
+        assert!(matches!(
+            OnlineMaintenance::default().step(&pool),
+            Err(ContractError::StorageIo(_))
+        ));
+        assert_eq!(faulty.faults().len(), 1);
+        drop(pool);
+        for image in [fs.process_restart(), fs.crash_image().recover()] {
+            let restored = open_pool(image);
+            assert_eq!(restored.manifest_seq(), before);
+            assert_eq!(restored.l0_part_ids(TABLET).unwrap().len(), 1);
+            assert!(restored.l1_parts(TABLET).unwrap().is_empty());
+            assert_scope_rows(&restored);
         }
     }
 

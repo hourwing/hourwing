@@ -182,7 +182,7 @@ mod tests {
                 TabletId(1),
                 &[root.join(l0_part_filename(1))],
                 &mut next,
-                None,
+                |_| None,
                 1,
                 |path, params, rows| parts.write_l1(path, params, rows),
             );
