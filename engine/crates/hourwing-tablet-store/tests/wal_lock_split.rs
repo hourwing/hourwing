@@ -929,10 +929,15 @@ mod identity_pages {
     }
 
     #[test]
-    fn pending_commit_pins_both_heap_indexes_until_publish() {
+    fn pending_commit_allows_a_directory_seal_without_advancing_visibility() {
         let temp = tempfile::tempdir().unwrap();
         let shared = seed(temp.path());
         let mut maint = OnlineMaintenance::default();
+        let pinned = shared
+            .lock()
+            .open_read_view(TABLET, ScopeId(2), REQUEST)
+            .unwrap();
+        assert_view(&pinned, 0);
         let PreparedCommitAdvance::Pending(flush) = shared
             .lock()
             .prepare_advance_committed_batch(&[(TABLET, Epoch(1), TabletSeq(1))])
@@ -944,14 +949,19 @@ mod identity_pages {
         let step = maint.step(&shared).expect("maintenance before publish");
         assert!(!step.busy);
         assert_eq!(step.checkpoint_rows, 0);
-        assert_eq!(shared.lock().identity_page_stats(), (0, 0, 0));
+        // The directory can detach a reader. The queued allocator still
+        // has to remain on its original generation until publication.
+        assert_eq!(shared.lock().identity_page_stats(), (BASE, 0, 0));
         assert_state(&mut shared.lock(), 1, 0);
 
         shared.lock().publish_wal_up_to(&meta);
+        assert_eq!(shared.lock().identity_page_stats(), (BASE, 0, 0));
+        assert_view(&pinned, 0);
         let step = maint.step(&shared).expect("maintenance after publish");
         assert_eq!(step.checkpoint_rows, BASE as usize);
         assert_eq!(shared.lock().identity_page_stats(), (BASE, BASE, 0));
         assert_state(&mut shared.lock(), 1, 1);
+        assert_view(&pinned, 0);
     }
 
     #[test]
@@ -982,10 +992,10 @@ mod identity_pages {
         let step = maint.step(&shared).expect("checkpoint published prefix");
         assert!(step.manifest_published);
         assert_eq!(step.checkpoint_rows, BASE as usize);
-        assert_eq!(shared.lock().identity_page_stats(), (0, BASE, 0));
+        assert_eq!(shared.lock().identity_page_stats(), (BASE, BASE, 0));
+        assert_eq!(heap.paged_identities(), 0);
         assert!(heap.get(sid).is_none());
         assert_state(&mut shared.lock(), 1, 1);
-        drop(heap);
 
         let synced = flush.flush_durable_for_replicate();
         assert!(
@@ -993,7 +1003,9 @@ mod identity_pages {
             "WAL sync failed: {:?}",
             synced.as_ref().err()
         );
-        maint.step(&shared).expect("page released directory");
+        maint
+            .step(&shared)
+            .expect("maintain while the old heap remains pinned");
         assert_eq!(shared.lock().identity_page_stats(), (BASE, BASE, 0));
         assert_state(&mut shared.lock(), 1, 1);
         let paged = shared.lock().series_directories().pop().unwrap();
@@ -1019,6 +1031,8 @@ mod identity_pages {
         assert_view(&old_view, 1);
         assert!(paged.get(sid).is_none());
         assert_eq!(paged.len(), BASE as usize);
+        assert_eq!(heap.paged_identities(), 0);
+        assert!(heap.all_defs().eq(paged.all_defs()));
         drop(old_view);
         drop(shared);
 
@@ -1055,5 +1069,7 @@ mod identity_pages {
             last.canonical_labels
         );
         assert!(paged.get(sid).is_none());
+        assert_eq!(heap.paged_identities(), 0);
+        assert!(heap.all_defs().eq(paged.all_defs()));
     }
 }
