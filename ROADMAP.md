@@ -50,6 +50,8 @@ No release has been tagged, and the unreleased changes include six that require 
 
 ### P0 — Memory: Headroom for 10M Series
 
+The [144-round baseline](docs/evidence/2026-12-13-long-history.md) exceeded the RSS band with rotating IDs. Both audit sequences stopped at the host pressure guard. Keep long-history acceptance open until the full live, restart, late-write and second-restart checks pass with bounded memory.
+
 The [handoff and memory repeat](docs/evidence/2026-12-13-handoff-and-memory.md) passed five short memory checks. The 48-round span reached 63.2 MiB, with increasing eight-round minima. The two-million-series capacity test missed both deadlines, and one 200,000-series wave finished 471 ms late during the fifth-to-sixth storage node transition. All confirmed points were readable. Keep the gates open.
 
 The [paging runs](docs/evidence/2026-12-13-paging-pressure.md) passed five finite memory checks, including the 24-round check that [previously failed](docs/evidence/2026-12-13-index-residency.md). Rotating IDs still added 45 MiB to the median over a fixed set with the same number of points. The 48-round minimum continued to rise. At 2M active IDs, five-second waves missed their deadlines by 63 and 75 ms. All eight million points matched before and after restart. Compare fixed and rotating IDs across several expiry intervals and meet the two-million write deadline before advancing the active set.

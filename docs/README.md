@@ -28,6 +28,8 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 
 ## Benchmarks & Machine-Readable Evidence
 
+- [Twelve-minute history baseline](evidence/2026-12-13-long-history.md) and [receipts](evidence/2026-12-13-long-history.json). Both 144-round runs hit the host pressure guard during verification. New cold IDs exceeded the RSS band.
+
 - [Replica handoff, fixed and growing history](evidence/2026-12-13-handoff-and-memory.md) and [receipts](evidence/2026-12-13-handoff-and-memory.json). Includes the five passing short memory checks, two missed capacity deadlines, crash recovery and one missed wave during expansion.
 
 - [Fixed and growing history under paging pressure](evidence/2026-12-13-paging-pressure.md) and [receipts](evidence/2026-12-13-paging-pressure.json). Five memory checks, a 48-round low-water trend, WAL counters and two missed collection deadlines.
