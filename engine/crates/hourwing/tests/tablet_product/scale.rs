@@ -65,6 +65,8 @@ fn exercise_cluster(count: u64) {
     let metrics = std::str::from_utf8(&body).unwrap();
     for stage in [
         "primary_group",
+        "verify_routing",
+        "verify_lock_wait",
         "primary_prepare_wait",
         "primary_prepare",
         "primary_resolve",

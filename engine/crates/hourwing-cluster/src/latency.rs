@@ -44,6 +44,8 @@ stages! {
     REPLICA_FLUSH => "replica_flush",
     COMMIT_FLUSH => "commit_flush",
     WRITE_VERIFY => "write_verify",
+    VERIFY_ROUTING => "verify_routing",
+    VERIFY_LOCK_WAIT => "verify_lock_wait",
     REPAIR_WAIT => "repair_wait",
     PROMOTION_BUILD => "promotion_build",
     ROLE_INSTALL => "role_install",
@@ -117,6 +119,8 @@ mod tests {
     #[test]
     fn storage_waits_use_separate_operation_histograms() {
         let waits = [
+            ("verify_routing", &VERIFY_ROUTING),
+            ("verify_lock_wait", &VERIFY_LOCK_WAIT),
             ("session_write_wait", &SESSION_WRITE_WAIT),
             ("session_sync_wait", &SESSION_SYNC_WAIT),
             ("wal_prefix_wait", &WAL_PREFIX_WAIT),

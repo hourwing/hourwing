@@ -382,6 +382,7 @@ round trip includes its disk flush. Do not sum stage percentiles.
 | `primary_prepare`, `replica_prepare` | Work under that lock before the WAL flush, including series resolution on the primary. |
 | `primary_resolve`, `primary_publish` | Resolve identities and reserve cardinality inside `primary_prepare`, then reacquire the lock and publish the primary WAL result after `primary_flush`. |
 | `write_verify` | Final ingress lease checks after dispatch, including checks for partially accepted writes. |
+| `verify_routing`, `verify_lock_wait` | Per primary, time spent obtaining the current routing snapshot and then waiting to read the storage pool during final ticket verification. Reads and writes both use this path. Nodes check in parallel. |
 | `session_write_wait` | Waiting for shared permission to modify files on the real filesystem. A concurrent sync can delay the write. |
 | `session_sync_wait` | Waiting for exclusive access before a file or directory sync. The timer stops before the system call. |
 | `wal_prefix_wait` | Time spent asleep waiting for earlier WAL positions and reacquiring the lock, summed across wakeups in one call. Only calls that waited contribute an observation. |

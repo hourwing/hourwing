@@ -1749,8 +1749,12 @@ impl ClusterRuntime {
                 return Err(ClusterHttpError::unavailable("read primary restarted"));
             }
         }
+        let route = crate::latency::VERIFY_ROUTING.timer();
         let snapshot = self.refresh_snapshot()?;
+        drop(route);
+        let wait = crate::latency::VERIFY_LOCK_WAIT.timer();
         let pool = node.pool.read();
+        drop(wait);
         check_product_storage_health(&pool)?;
         for ticket in tickets {
             let fence = node.check_primary_ticket(&pool, &ticket.ticket, self.clock.as_ref())?;
