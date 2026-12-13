@@ -24,18 +24,26 @@ def checked_samples(run, reuse):
     ids = hot + cold * (1 if reuse else rounds) + run["probe_ids"]
     if (run["unique_ids"], run["planned_points"], run["acknowledged_points"]) != (ids, total, total):
         raise ValueError("wrong identity count or incomplete writes")
+    expiry = run["stages"]["expiry"] if "stages" in run else run["expiry"]
+    if (not expiry["completed"]
+            or any(len(expiry[name]) != 3 for name in ("baseline", "before", "after"))
+            or sum(expiry["baseline"]) != hot or sum(expiry["after"]) != hot
+            or sum(expiry["before"]) != hot + run["probe_ids"]
+            or not expiry["before_unix_s"] < expiry["expires_unix_s"] <= expiry["after_unix_s"]):
+        raise ValueError("missing or inconsistent active expiry")
     audits = run["stages"] if "stages" in run else run["audits"]
     for name in AUDITS:
         audit = audits[name]
         expected = total if name.startswith("late_") else total - hot - cold
         if (not audit["completed"] or audit["pairs"] != 64 or audit["verified_points"] != expected
                 or len(audit["active"]) != 3 or sum(audit["active"]) != hot
+                or len(audit["directory"]) != 3 or sum(audit["directory"]) != 2 * ids
                 or audit["page_failures_total"] != [0] * 3):
             raise ValueError(f"incomplete data or replica audit at {name}")
     # Saved evidence can carry the round-end samples instead of every hot batch.
     nodes = ([v["rss_mib"] for v in run["waves"] if v["kind"] == "cold"]
              if "waves" in run else run["round_end_nodes_mib"])
-    if len(nodes) != rounds or any(len(row) != 3 or any(not math.isfinite(x) or x < 0 for x in row)
+    if len(nodes) != rounds or any(len(row) != 3 or any(not math.isfinite(x) or x <= 0 for x in row)
                                    for row in nodes):
         raise ValueError("missing round or invalid process RSS")
     samples = [round(sum(row), 1) for row in nodes]
@@ -45,6 +53,21 @@ def checked_samples(run, reuse):
     if samples != memory["round_end_mib"] or span != memory["tail_span_mib"]:
         raise ValueError("RSS observations and reported tail disagree")
     return samples, span
+
+
+def tail_difference(stable, fresh, cold):
+    """Descriptive trend over the same final rounds as the absolute RSS gate."""
+    count = len(fresh) // 2
+    differences = [actual - control for control, actual in zip(stable[-count:], fresh[-count:])]
+    center = (count - 1) / 2
+    slope = (sum((i - center) * value for i, value in enumerate(differences))
+             / sum((i - center) ** 2 for i in range(count)))
+    # Use two equal windows and omit the middle sample from the medians for odd tails.
+    half = count // 2
+    first, last = statistics.median(differences[:half]), statistics.median(differences[-half:])
+    return dict(rounds=count, first_median_mib=round(first, 2), last_median_mib=round(last, 2),
+                change_mib=round(last - first, 2), slope_mib_per_round=round(slope, 4),
+                slope_mib_per_10k_new_ids=round(slope * 10_000 / cold, 4))
 
 
 def compare(fixed, rotating, block):
@@ -69,6 +92,7 @@ def compare(fixed, rotating, block):
                  and r["memory"]["tail_span_mib"] <= r["plateau_mib"] for r in (fixed, rotating))
     return dict(passed=passed, fixed_span_mib=fixed_span, rotating_span_mib=rotating_span,
                 fixed_failures=fixed["failure_reasons"], rotating_failures=rotating["failure_reasons"],
+                tail_difference=tail_difference(stable, fresh, rotating["cold_per_period"]),
                 median_blocks=blocks)
 
 

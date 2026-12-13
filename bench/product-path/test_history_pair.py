@@ -14,9 +14,14 @@ def report(reuse, offset=0):
     run = churn.new_report(churn.parse_args(args))
     run.update(completed=True, passed=True, within_deadlines=True, binary_sha256="a" * 64,
                acknowledged_points=run["planned_points"])
+    run["stages"]["expiry"] = dict(completed=True, baseline=[30000] * 3, after=[30000] * 3,
+                                    before=[31000, 30000, 30000], before_unix_s=9,
+                                    expires_unix_s=10, after_unix_s=11)
+    copies = 2 * run["unique_ids"]
     for name in history_pair.AUDITS:
         points = run["planned_points"] - (0 if name.startswith("late_") else 100000)
         run["stages"][name] = dict(verified_points=points, completed=True, pairs=64,
+                                   directory=[copies // 3, copies // 3, copies - 2 * (copies // 3)],
                                    active=[30000] * 3, page_failures_total=[0] * 3)
     for index in range(9):
         run["waves"].append(dict(kind="hot", rss_mib=[999] * 3))
@@ -33,9 +38,20 @@ class PairedHistory(unittest.TestCase):
         self.assertEqual(result["fixed_span_mib"], 3)
         self.assertEqual([v["difference_mib"] for v in result["median_blocks"]], [15] * 3)
         self.assertEqual(result["median_blocks"][-1]["last"], 9)
+        self.assertEqual(result["tail_difference"]["change_mib"], 0)
+        self.assertEqual(result["tail_difference"]["slope_mib_per_round"], 0)
         fresh["round_end_nodes_mib"] = [v["rss_mib"] for v in fresh.pop("waves") if v["kind"] == "cold"]
         fresh["audits"] = fresh.pop("stages")
+        fresh["expiry"] = fresh["audits"].pop("expiry")
         self.assertEqual(history_pair.compare(fixed, fresh, 4), result)
+
+    def test_history_slope_subtracts_common_drift_and_ignores_warmup(self):
+        fixed = [300 + 5 * i for i in range(11)]
+        rotating = [0] * 6 + [fixed[i] + 2 * i for i in range(6, 11)]
+        result = history_pair.tail_difference(fixed, rotating, 20000)
+        self.assertEqual(result, dict(rounds=5, first_median_mib=13, last_median_mib=19,
+                                      change_mib=6, slope_mib_per_round=2,
+                                      slope_mib_per_10k_new_ids=1))
 
     def test_rejects_different_conditions_incomplete_or_inconsistent_evidence(self):
         fixed = report(True)
@@ -47,6 +63,14 @@ class PairedHistory(unittest.TestCase):
         fresh = report(False)
         fresh["stages"]["late_restarted"]["pairs"] = 63
         with self.assertRaisesRegex(ValueError, "late_restarted"):
+            history_pair.compare(fixed, fresh, 4)
+        fresh = report(False)
+        fresh["stages"]["live"]["directory"][1] -= 1
+        with self.assertRaisesRegex(ValueError, "live"):
+            history_pair.compare(fixed, fresh, 4)
+        fresh = report(False)
+        fresh["stages"]["expiry"]["after_unix_s"] = 8
+        with self.assertRaisesRegex(ValueError, "expiry"):
             history_pair.compare(fixed, fresh, 4)
         fresh = report(False)
         fresh["waves"][-1]["rss_mib"][1] = 102
