@@ -94,7 +94,9 @@ impl AllocatorOverlay {
                     } else if in_delta_by_id {
                         // Keep the by-ID entry if its `first_origin` differs from `entry.first_origin`.
                         if let Some(def) = self.by_id.get(&entry.series_id) {
-                            if def.first_origin == entry.first_origin {
+                            if def.first_origin == entry.first_origin
+                                && def.durable == entry.durable
+                            {
                                 self.by_id.remove(&entry.series_id);
                             }
                         }

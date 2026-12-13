@@ -803,6 +803,73 @@ fn frozen_allocator_prefix_preserves_promotions_aliases_and_colliding_newer_edit
 }
 
 #[test]
+fn a_newer_alias_does_not_hide_a_pending_lower_id_at_publication() {
+    let slots = SlotRange::new(1, 1).unwrap();
+    for (pin, seal) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut primary = Arc::new(
+            PrimarySeriesAllocator::from_max_local_ids(TabletId(1), slots, &BTreeMap::new())
+                .unwrap(),
+        );
+        let reader = pin.then(|| primary.clone());
+        let (reserved, new) = Arc::make_mut(&mut primary)
+            .get_or_allocate(
+                ScopeId(7),
+                SlotId(1),
+                labels("same"),
+                OriginSeq::new(Epoch(2), TabletSeq(17), 0),
+            )
+            .unwrap();
+        assert!(new);
+        let higher = SeriesDef {
+            series_id: SeriesId::encode(SlotId(1), 2).unwrap(),
+            first_origin: OriginSeq::new(Epoch(2), TabletSeq(16), 0),
+            ..reserved.clone()
+        };
+        Arc::make_mut(&mut primary)
+            .restore_existing_ref(&higher)
+            .unwrap();
+        let fold = |to: &mut Arc<PrimarySeriesAllocator>| {
+            let cut =
+                PreparedAllocatorFold::prepare(to.clone(), 1, (1, 0), 4096, || Ok(Some(writer())))
+                    .unwrap();
+            assert!(cut.install(to).is_some());
+        };
+        if seal {
+            fold(&mut primary);
+        }
+        let before = primary.clone();
+        let actual = SeriesDef {
+            first_origin: OriginSeq::new(Epoch(2), TabletSeq(18), 0),
+            ..reserved.clone()
+        };
+        let later = SeriesDef {
+            first_origin: OriginSeq::new(Epoch(2), TabletSeq(19), 0),
+            ..reserved.clone()
+        };
+        for def in [&actual, &later] {
+            Arc::make_mut(&mut primary)
+                .publish_reserved_definition(def)
+                .unwrap();
+            assert_eq!(primary.get(reserved.series_id).as_ref(), Some(&actual));
+            fold(&mut primary);
+            assert_eq!(primary.get(reserved.series_id).as_ref(), Some(&actual));
+            assert_eq!(primary.get(higher.series_id).as_ref(), Some(&higher));
+            assert_eq!(
+                primary
+                    .find_existing(higher.scope_id, SlotId(1), &higher.canonical_labels)
+                    .unwrap()
+                    .as_ref(),
+                Some(&higher)
+            );
+        }
+        assert_eq!(before.get(reserved.series_id), Some(reserved));
+        if let Some(reader) = reader {
+            assert!(reader.get(actual.series_id).is_none());
+        }
+    }
+}
+
+#[test]
 fn folding_a_pinned_allocator_does_not_turn_a_reservation_into_a_durable_definition() {
     let slots = SlotRange::new(1, 1).unwrap();
     let mut primary = Arc::new(

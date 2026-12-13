@@ -818,7 +818,9 @@ impl CompactLabelArena {
 
 /// Compact 32-byte per-series descriptor stored densely per slot.
 ///
-/// The high bit marks occupancy. See `pack_arena_meta` for both encodings.
+/// Zero means a hole. A present slot has a nonempty encoded key. The
+/// high bit marks durability independently for each ID, even when a
+/// newer alias already owns the reverse label lookup.
 #[derive(Clone, Copy, Debug, Default)]
 struct CompactSeriesSlot {
     origin_epoch: u64,
@@ -859,7 +861,19 @@ impl CompactSeriesSlot {
 
     #[inline]
     const fn is_present(self) -> bool {
+        self.arena_meta != 0
+    }
+
+    #[inline]
+    const fn durable(self) -> bool {
         (self.arena_meta & ARENA_FLAG_BIT) != 0
+    }
+
+    #[inline]
+    fn with_durability(mut self, durable: bool) -> Self {
+        debug_assert!(self.len() > 0);
+        self.arena_meta = (self.arena_meta & !ARENA_FLAG_BIT) | (u64::from(durable) << 63);
+        self
     }
 
     #[inline]
@@ -1593,7 +1607,7 @@ impl FlatAllocatorStore {
                 else {
                     return false;
                 };
-                self.by_id.insert(series_id, slot);
+                self.by_id.insert(series_id, slot.with_durability(durable));
             }
             return true;
         }
@@ -1641,7 +1655,7 @@ impl FlatAllocatorStore {
             else {
                 return false;
             };
-            self.by_id.insert(series_id, slot);
+            self.by_id.insert(series_id, slot.with_durability(durable));
         }
         true
     }
@@ -1649,6 +1663,7 @@ impl FlatAllocatorStore {
     fn upsert_by_id_def(&mut self, id: SeriesId, def: &PendingDefinition) -> bool {
         if let Some(existing) = self.by_id.get_mut(id) {
             existing.set_first_origin(def.first_origin);
+            *existing = existing.with_durability(def.durable);
             return true;
         }
         let Some((slab_idx, offset, len)) = self.arena.push(&def.packed) else {
@@ -1659,7 +1674,7 @@ impl FlatAllocatorStore {
         else {
             return false;
         };
-        self.by_id.insert(id, slot);
+        self.by_id.insert(id, slot.with_durability(def.durable));
         true
     }
 }
@@ -1670,13 +1685,15 @@ impl FlatAllocatorStore {
 struct PendingDefinition {
     scope_id: ScopeId,
     label_count: u16,
+    durable: bool,
     first_origin: OriginSeq,
     packed: Arc<[u8]>,
 }
 
 impl PendingDefinition {
-    fn from_validated(def: &SeriesDef, packed: Arc<[u8]>) -> Self {
+    fn from_validated(def: &SeriesDef, packed: Arc<[u8]>, durable: bool) -> Self {
         Self {
+            durable,
             scope_id: def.scope_id,
             first_origin: def.first_origin,
             label_count: u16::try_from(def.canonical_labels.len()).expect("validated label count"),
@@ -1686,7 +1703,7 @@ impl PendingDefinition {
 
     fn pack(def: &SeriesDef) -> Self {
         with_packed_canonical_labels(&def.canonical_labels, |bytes| {
-            Self::from_validated(def, Arc::from(bytes))
+            Self::from_validated(def, Arc::from(bytes), true)
         })
     }
 
@@ -1995,7 +2012,7 @@ impl PrimarySeriesAllocator {
         );
         self.edits().by_id.insert(
             def.series_id,
-            PendingDefinition::from_validated(def, packed),
+            PendingDefinition::from_validated(def, packed, durable),
         );
     }
 
@@ -2030,14 +2047,6 @@ impl PrimarySeriesAllocator {
             }
         }
         out
-    }
-
-    #[inline]
-    fn first_origin_of(&self, series_id: SeriesId) -> Option<OriginSeq> {
-        if let Some(d) = self.pending_definition(series_id) {
-            return Some(d.first_origin);
-        }
-        self.flat.by_id.get(series_id).map(|s| s.first_origin())
     }
 
     /// Looks up an existing identity without allocating or copying the input labels.
@@ -2269,7 +2278,7 @@ impl PrimarySeriesAllocator {
                     reason: "same SeriesId mapped to different (scope_id, canonical_labels)",
                 });
             }
-            return Ok(def.first_origin < existing.first_origin);
+            return Ok(!existing.durable || def.first_origin < existing.first_origin);
         }
         let Some(slot) = self.flat.by_id.get(def.series_id) else {
             return Ok(true);
@@ -2287,7 +2296,7 @@ impl PrimarySeriesAllocator {
                 reason: "same SeriesId mapped to different (scope_id, canonical_labels)",
             });
         }
-        Ok(def.first_origin < slot.first_origin())
+        Ok(!slot.durable() || def.first_origin < slot.first_origin())
     }
 
     /// Restores an already-durable `SeriesDef` during WAL/Part recovery, promotion, or M2 historical backfill.
@@ -2312,24 +2321,7 @@ impl PrimarySeriesAllocator {
     /// Publishes the first durable definition for a previously unregistered ID.
     /// The caller must establish that the durable directory had no entry for the ID.
     pub fn publish_reserved_definition(&mut self, def: &SeriesDef) -> Result<()> {
-        let should_restore = self.needs_restore(def)?;
-        let can_share = self
-            .first_origin_of(def.series_id)
-            .is_some_and(|prior| prior == OriginSeq::ZERO || prior == def.first_origin);
-        // A nonzero reservation can precede the actual WAL sequence. Check
-        // the durable bit before replacing an earlier origin in that case.
-        if should_restore || can_share || self.is_unpublished_reservation(def) {
-            self.bind_restored_definition(def);
-        }
-        Ok(())
-    }
-
-    fn is_unpublished_reservation(&self, def: &SeriesDef) -> bool {
-        with_packed_canonical_labels(&def.canonical_labels, |packed| {
-            let key = fingerprint_packed_labels(def.scope_id, packed);
-            self.lookup_packed_entry(key, def.scope_id, packed)
-                .is_some_and(|hit| hit.series_id == def.series_id && !hit.durable)
-        })
+        self.restore_existing_ref(def)
     }
 
     fn bind_restored_definition(&mut self, def: &SeriesDef) {
@@ -2669,7 +2661,7 @@ impl ReplicaSeriesDirectory {
     /// packed copy while a reader pins the base directory.
     pub fn apply_series_def_ref(&mut self, def: &SeriesDef) -> Result<()> {
         def.series_id.validate_in_range(self.slot_range)?;
-        validate_canonical_labels(&def.canonical_labels)?;
+        PackedArena::check_key_size(validated_label_size(&def.canonical_labels)?)?;
 
         if !self.delta.is_empty() {
             if let Some(existing) = self.delta.get(&def.series_id) {
