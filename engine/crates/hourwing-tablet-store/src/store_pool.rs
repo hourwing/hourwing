@@ -1117,107 +1117,69 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             manifest_closed_map.insert(closed_meta.span.segment_seq, closed_meta.clone());
         }
 
-        let relevant_wals: Vec<(u64, PathBuf)> = wal_files
+        let mut relevant_wals: Vec<(u64, PathBuf)> = wal_files
             .into_iter()
             .filter(|&(seq, _)| {
                 seq >= snapshot.active_wal_segment_seq || manifest_closed_map.contains_key(&seq)
             })
             .collect();
 
-        // Stage 1 (`S2-STORE-2` & `S1-STORE-3`): pre-scan all relevant segments and strip ONLY an
-        // unreferenced trailing `TornSegmentHeader` segment (from a mid-rotation or initial-open crash)
-        // BEFORE classifying `closed_segments` vs `active_segment_seq`.
-        let mut scanned_valid_wals = Vec::with_capacity(relevant_wals.len());
-        for (idx, (seg_seq, seg_path)) in relevant_wals.iter().enumerate() {
-            let is_raw_last = idx + 1 == relevant_wals.len();
-            match scan_wal_segment(fs.as_ref(), seg_path)? {
-                SegmentScanOutcome::TornSegmentHeader => {
-                    if !is_raw_last {
-                        return Err(ContractError::CorruptFormat(
-                            "non-tail WAL segment has corrupt or truncated header",
-                        ));
-                    }
-                    if *seg_seq > snapshot.active_wal_segment_seq || snapshot.manifest_seq == 0 {
-                        fs.unlink(seg_path).map_err(|e| {
-                            ContractError::StorageIo(format!(
-                                "unlink torn tail WAL {}: {e}",
-                                seg_path.display()
-                            ))
-                        })?;
-                        fs.sync_dir(&root).map_err(|e| {
-                            ContractError::StorageIo(format!(
-                                "sync_dir after unlinking torn tail WAL: {e}"
-                            ))
-                        })?;
-                    } else {
-                        return Err(ContractError::CorruptFormat(
-                            "active WAL segment referenced by HWTBMAN1 has corrupt header",
-                        ));
-                    }
-                }
-                SegmentScanOutcome::Valid {
-                    seg_header,
-                    records,
-                    valid_byte_len,
-                    had_torn_tail,
-                } => {
-                    if seg_header.segment_seq != *seg_seq {
-                        return Err(ContractError::CorruptFormat(
-                            "WAL segment_seq mismatches filename",
-                        ));
-                    }
-                    if serving {
-                        for record in &records {
-                            record.verify_frame_sequence()?;
-                        }
-                    }
-                    scanned_valid_wals.push((
-                        *seg_seq,
-                        seg_path.clone(),
-                        seg_header,
-                        records,
-                        valid_byte_len,
-                        had_torn_tail,
-                    ));
-                }
-            }
-        }
-
-        // Stage 2 (`S1-STORE-3`): verify presence and continuity of every referenced and post-manifest segment.
-        for &req_closed_seq in manifest_closed_map.keys() {
-            if !scanned_valid_wals
-                .iter()
-                .any(|(seq, _, _, _, _, _)| *seq == req_closed_seq)
+        // Resolve the physical tip before classifying any segment as closed.
+        // Only an unreferenced, header-sized tail can be a torn rotation.
+        // Delay removing it until the rest of the chain has passed validation.
+        let torn_tip = match relevant_wals.last() {
+            Some((seq, path))
+                if *seq > snapshot.active_wal_segment_seq || snapshot.manifest_seq == 0 =>
             {
-                return Err(ContractError::CorruptFormat(
-                    "closed WAL segment referenced by HWTBMAN1 is missing",
-                ));
+                let len = fs
+                    .metadata(path)
+                    .map_err(|error| {
+                        ContractError::StorageIo(format!("stat WAL {}: {error}", path.display()))
+                    })?
+                    .len;
+                if len <= hourwing_tablet_contract::format::WAL_SEGMENT_HEADER_LEN as u64
+                    && matches!(
+                        scan_wal_segment(fs.as_ref(), path)?,
+                        SegmentScanOutcome::TornSegmentHeader
+                    )
+                {
+                    relevant_wals.pop()
+                } else {
+                    None
+                }
             }
+            _ => None,
+        };
+
+        // Validate the manifest and rotation chain using just the ordered names.
+        let missing = |seq: u64| {
+            relevant_wals
+                .binary_search_by_key(&seq, |(id, _)| *id)
+                .is_err()
+        };
+        if manifest_closed_map.keys().any(|&seq| missing(seq)) {
+            return Err(ContractError::CorruptFormat(
+                "closed WAL segment referenced by HWTBMAN1 is missing",
+            ));
         }
-        if snapshot.manifest_seq > 0
-            && !scanned_valid_wals
-                .iter()
-                .any(|(seq, _, _, _, _, _)| *seq == snapshot.active_wal_segment_seq)
-        {
+        if snapshot.manifest_seq > 0 && missing(snapshot.active_wal_segment_seq) {
             return Err(ContractError::CorruptFormat(
                 "active WAL segment referenced by HWTBMAN1 is missing",
             ));
         }
+        let mut expected_chain_seq = snapshot.active_wal_segment_seq;
+        for (seq, _) in relevant_wals
+            .iter()
+            .filter(|(seq, _)| *seq >= snapshot.active_wal_segment_seq)
         {
-            let mut expected_chain_seq = snapshot.active_wal_segment_seq;
-            for (seq, _, _, _, _, _) in scanned_valid_wals
-                .iter()
-                .filter(|(s, _, _, _, _, _)| *s >= snapshot.active_wal_segment_seq)
-            {
-                if *seq != expected_chain_seq {
-                    return Err(ContractError::CorruptFormat(
-                        "missing WAL segment in active rotation chain",
-                    ));
-                }
-                expected_chain_seq = expected_chain_seq
-                    .checked_add(1)
-                    .ok_or(ContractError::CorruptFormat("WAL segment_seq overflow"))?;
+            if *seq != expected_chain_seq {
+                return Err(ContractError::CorruptFormat(
+                    "missing WAL segment in active rotation chain",
+                ));
             }
+            expected_chain_seq = expected_chain_seq
+                .checked_add(1)
+                .ok_or(ContractError::CorruptFormat("WAL segment_seq overflow"))?;
         }
 
         let mut closed_segments: Vec<ClosedWalSegmentMeta> = Vec::new();
@@ -1229,17 +1191,40 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         let mut checked_pre_manifest_bounds = false;
         let mut pending_wal_sync = Vec::new();
 
-        let valid_wal_count = scanned_valid_wals.len();
+        let valid_wal_count = relevant_wals.len();
         let mut wal_rebuild = identity::Rebuild::new(
             fs.as_ref(),
             &root,
             identity_threshold,
             &mut identity_page_failures,
         );
-        for (idx, (seg_seq, seg_path, seg_header, records, valid_byte_len, had_torn_tail)) in
-            scanned_valid_wals.into_iter().enumerate()
-        {
+        // Replay a single segment at a time. The decoded labels and samples
+        // from this file drop before the next WAL body is read.
+        for (idx, (seg_seq, seg_path)) in relevant_wals.into_iter().enumerate() {
             let is_last = idx + 1 == valid_wal_count;
+            let SegmentScanOutcome::Valid {
+                seg_header,
+                records,
+                valid_byte_len,
+                had_torn_tail,
+            } = scan_wal_segment(fs.as_ref(), &seg_path)?
+            else {
+                return Err(ContractError::CorruptFormat(if is_last {
+                    "active WAL segment referenced by HWTBMAN1 has corrupt header"
+                } else {
+                    "non-tail WAL segment has corrupt or truncated header"
+                }));
+            };
+            if seg_header.segment_seq != seg_seq {
+                return Err(ContractError::CorruptFormat(
+                    "WAL segment_seq mismatches filename",
+                ));
+            }
+            if serving {
+                for record in &records {
+                    record.verify_frame_sequence()?;
+                }
+            }
             if !is_last && had_torn_tail {
                 return Err(ContractError::CorruptFormat(
                     "corrupt or truncated frame in closed non-tail WAL segment",
@@ -1424,6 +1409,17 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         // Finish validation before truncation. Replayed receipts can ACK retries without
         // another write, so recovery must fail before publishing them if a barrier fails.
         stabilize_recovered_wal(fs.as_ref(), &root, &pending_wal_sync)?;
+        if let Some((_, path)) = torn_tip {
+            fs.unlink(&path).map_err(|error| {
+                ContractError::StorageIo(format!(
+                    "unlink torn tail WAL {}: {error}",
+                    path.display()
+                ))
+            })?;
+            fs.sync_dir(&root).map_err(|error| {
+                ContractError::StorageIo(format!("sync_dir after unlinking torn tail WAL: {error}"))
+            })?;
+        }
 
         // Seed PrimarySeriesAllocator for all recovered Primary tablets.
         for (&tid, state) in &mut tablets {
