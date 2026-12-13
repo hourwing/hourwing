@@ -144,7 +144,7 @@ fn scratch_failure_keeps_the_entire_batch_readable() {
 type Pool<F> = PersistentTabletPool<F, SimClock>;
 
 #[test]
-fn latest_matches_full_read_for_exact_replica_ties_in_staging_and_l0() {
+fn latest_matches_full_read_for_exact_replica_ties_through_compaction() {
     let _serial = MAPPINGS.lock();
     let mut pool = Pool::open(
         CrashFs::new(),
@@ -250,8 +250,11 @@ fn latest_matches_full_read_for_exact_replica_ties_in_staging_and_l0() {
         assert_eq!(read(&windows, true), full);
     };
     check(&pool);
-    assert_eq!(pool.sim_step_checkpoint_l0().unwrap().len(), 1);
+    let parts = pool.sim_step_checkpoint_l0().unwrap();
+    assert_eq!(parts.len(), 1);
     assert_eq!(pool.maintenance_backlog().0, 0);
+    check(&pool);
+    pool.sim_step_compact_l0_to_l1(parts[0].part_id).unwrap();
     check(&pool);
 }
 

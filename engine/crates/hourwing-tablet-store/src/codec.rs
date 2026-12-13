@@ -859,6 +859,28 @@ pub(crate) fn build_encoded_sample_section_in(
     build_encoded_sample_section_slice(&mut samples, zstd_level, page_bytes)
 }
 
+/// A full origin tie is rare but possible on replay. Preserve input order so
+/// the last visible sample stays the winner after a checkpoint or merge.
+/// Sorted input needs no scratch. Otherwise sort positions so the temporary
+/// buffer costs one word per row, including for histogram samples.
+pub(crate) fn sort_sample_rows<K: Ord>(rows: &mut [TimedSample], key: impl Fn(&TimedSample) -> K) {
+    if rows.is_sorted_by_key(&key) {
+        return;
+    }
+    let mut order: Vec<_> = (0..rows.len()).collect();
+    order.sort_unstable_by_key(|&index| (key(&rows[index]), index));
+    // Each cycle maps a destination to the original row it should receive.
+    for start in 0..order.len() {
+        let mut dest = start;
+        while order[dest] != start {
+            let source = std::mem::replace(&mut order[dest], dest);
+            rows.swap(dest, source);
+            dest = source;
+        }
+        order[dest] = dest;
+    }
+}
+
 pub(crate) fn build_encoded_sample_section_slice(
     samples: &mut [TimedSample],
     zstd_level: i32,
@@ -872,15 +894,7 @@ pub(crate) fn build_encoded_sample_section_slice(
 
     let min_pages = samples.len().div_ceil(MAX_SAMPLES_PER_PAGE);
     check_page_count(min_pages)?;
-    let cmp_sample = |a: &TimedSample, b: &TimedSample| {
-        a.series_id
-            .cmp(&b.series_id)
-            .then_with(|| a.timestamp_ms.cmp(&b.timestamp_ms))
-            .then_with(|| a.origin.cmp(&b.origin))
-    };
-    if !samples.is_sorted_by(|a, b| cmp_sample(a, b) != std::cmp::Ordering::Greater) {
-        samples.sort_unstable_by(cmp_sample);
-    }
+    sort_sample_rows(samples, |s| (s.series_id, s.timestamp_ms, s.origin));
 
     // Build with exclusive ownership and share only the completed bitmap.
     let mut series_bitmap = RoaringTreemap::new();

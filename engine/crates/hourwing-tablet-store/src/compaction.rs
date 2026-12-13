@@ -3,7 +3,7 @@
 //! oversized `2^k` deterministic hash splitting, and `1.2x` / `0.5x` hysteresis `ScopeTierClassifier`
 //! (Spec §5.1–§5.5, H4, M3).
 
-use crate::codec::{sample_buffer, SamplePageScratch};
+use crate::codec::{sample_buffer, sort_sample_rows, SamplePageScratch};
 use crate::l0_part::L0PartReader;
 use crate::l1_part::{
     hash_shard_for_series, write_l1_part_file, write_l1_rows, L1PartBuildParams, L1PartReader,
@@ -254,12 +254,7 @@ pub fn dedup_samples_lww(
     if samples.len() <= 1 {
         return samples;
     }
-    samples.sort_unstable_by(|a, b| {
-        a.series_id
-            .cmp(&b.series_id)
-            .then_with(|| a.timestamp_ms.cmp(&b.timestamp_ms))
-            .then_with(|| a.origin.cmp(&b.origin))
-    });
+    sort_sample_rows(&mut samples, |s| (s.series_id, s.timestamp_ms, s.origin));
 
     let mut write_idx = 0usize;
     let mut i = 0usize;
@@ -295,14 +290,13 @@ pub fn dedup_samples_lww(
                     }
                     write_idx += 1;
                 }
-                let mut prev_uncommitted_origin = None;
                 for k in i..j {
                     if Some(k) == best_visible {
                         continue;
                     }
                     let origin = samples[k].origin;
-                    if !origin.is_visible_at(wm) && prev_uncommitted_origin != Some(origin) {
-                        prev_uncommitted_origin = Some(origin);
+                    if !origin.is_visible_at(wm) && (k + 1 == j || samples[k + 1].origin != origin)
+                    {
                         if write_idx != k {
                             samples.swap(write_idx, k);
                         }
@@ -349,14 +343,16 @@ fn compact_by_window<K: Ord>(samples: &mut Vec<TimedSample>, window: impl Fn(i64
             s.origin.tablet_seq,
         )
     };
-    samples.sort_unstable_by_key(|s| {
-        (
-            window(s.timestamp_ms),
-            version(s),
-            std::cmp::Reverse(s.origin.ordinal),
-        )
+    sort_sample_rows(samples, |s| {
+        (window(s.timestamp_ms), version(s), s.origin.ordinal)
     });
-    samples.dedup_by_key(|s| version(s));
+    samples.dedup_by(|later, kept| {
+        if version(later) != version(kept) {
+            return false;
+        }
+        std::mem::swap(kept, later);
+        true
+    });
 }
 
 // At most six scans for older boundaries per mixed scope and sixteen extra
@@ -1918,6 +1914,43 @@ mod tests {
         let compacted = compact_versions(input);
         assert_eq!(compacted, expected);
         assert_eq!(compact_versions(compacted), expected);
+    }
+
+    #[test]
+    fn compaction_preserves_the_last_exact_tie_while_versions_remain_clampable() {
+        use hourwing_tablet_contract::SampleValue;
+        let mut rows = Vec::new();
+        for index in 0..4099 {
+            let mut row = window_row(
+                1 + (index % 7),
+                ((index * 13) % 43) as i64,
+                1 + index % 5,
+                0,
+            );
+            row.value = SampleValue::Float(index as f64);
+            rows.push(row);
+        }
+        let mut reference = rows.clone();
+        reference.sort_by_key(|row| (row.series_id, row.timestamp_ms, row.origin));
+        let mut sorted = rows;
+        sort_sample_rows(&mut sorted, |row| {
+            (row.series_id, row.timestamp_ms, row.origin)
+        });
+        assert_eq!(sorted, reference);
+        let mut older = window_row(1, 10, 1, 0);
+        let mut newer = window_row(1, 10, 2, 0);
+        let mut later_ordinal = window_row(1, 10, 2, 1);
+        let mut input = vec![later_ordinal.clone(), newer.clone(), older.clone()];
+        older.value = SampleValue::Float(17.0);
+        newer.value = SampleValue::Float(18.0);
+        later_ordinal.value = SampleValue::Float(19.0);
+        input.extend([older.clone(), later_ordinal.clone(), newer.clone()]);
+        let wm = ReadWatermark::new(Epoch(1), TabletSeq(1));
+        assert_eq!(
+            dedup_samples_lww(input.clone(), Some(wm)),
+            [older.clone(), newer, later_ordinal.clone()]
+        );
+        assert_eq!(compact_versions(input), [older, later_ordinal]);
     }
 
     #[test]
