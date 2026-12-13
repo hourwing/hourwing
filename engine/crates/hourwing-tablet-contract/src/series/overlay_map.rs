@@ -3,7 +3,7 @@
 //! a metrics scrape or a maintenance admission check must not walk label
 //! strings under the pool lock.
 
-use super::{CanonicalLabel, DeltaIdentityEntry, SeriesDef};
+use super::{CanonicalLabel, DeltaIdentityEntry, PendingDefinition, SeriesDef};
 use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::sync::Arc;
@@ -18,6 +18,13 @@ impl Payload for Arc<SeriesDef> {
             .iter()
             .map(|label| size_of::<CanonicalLabel>() + label.name.len() + label.value.len())
             .sum()
+    }
+}
+
+impl Payload for PendingDefinition {
+    fn payload_bytes(&self) -> usize {
+        // Either map may outlive the other. Budget each independently.
+        size_of::<Self>() + self.packed.len()
     }
 }
 
@@ -61,6 +68,14 @@ impl<K: Ord, V: Payload> OverlayMap<K, V> {
         if let Some(prior) = self.values.remove(key) {
             self.bytes -= prior.payload_bytes();
         }
+    }
+
+    pub(super) fn modify<R>(&mut self, key: &K, change: impl FnOnce(&mut V) -> R) -> Option<R> {
+        let value = self.values.get_mut(key)?;
+        let prior = value.payload_bytes();
+        let result = change(value);
+        self.bytes = self.bytes - prior + value.payload_bytes();
+        Some(result)
     }
 }
 

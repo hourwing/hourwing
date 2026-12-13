@@ -1262,7 +1262,8 @@ impl PrimarySeriesAllocator {
         None
     }
 
-    /// Current packed and structured overlay payloads and slot corrections.
+    /// Payload budget of both overlays and the slot corrections. Shared keys
+    /// count in each overlay until that overlay drains.
     pub fn identity_mutation_bytes(&self) -> (usize, usize) {
         (
             self.delta_by_id.payload_bytes() + self.delta.payload_bytes(),

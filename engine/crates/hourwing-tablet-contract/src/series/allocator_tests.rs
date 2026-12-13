@@ -305,6 +305,86 @@ fn packed_keys_share_nearby_literals_and_compare_every_byte() {
 }
 
 #[test]
+fn pending_aliases_share_packed_labels_without_sharing_origins() {
+    let slots = SlotRange::new(1, 8).unwrap();
+    let mut allocator =
+        PrimarySeriesAllocator::from_max_local_ids(TabletId(1), slots, &BTreeMap::new()).unwrap();
+    let previous = allocator.clone();
+    let fingerprint = 27;
+    let reservation = SeriesDef {
+        series_id: SeriesId::encode(SlotId(3), 2).unwrap(),
+        scope_id: ScopeId(1),
+        canonical_labels: labels(&"wide".repeat(2048)),
+        first_origin: OriginSeq::ZERO,
+    };
+    let promoted = SeriesDef {
+        first_origin: OriginSeq::new(Epoch(2), TabletSeq(7), 3),
+        ..reservation.clone()
+    };
+    let older = SeriesDef {
+        series_id: SeriesId::encode(SlotId(3), 1).unwrap(),
+        first_origin: OriginSeq::new(Epoch(1), TabletSeq(2), 0),
+        ..reservation.clone()
+    };
+    let collision = SeriesDef {
+        series_id: SeriesId::encode(SlotId(3), 3).unwrap(),
+        canonical_labels: labels("different"),
+        ..promoted.clone()
+    };
+    let insert = |target: &mut PrimarySeriesAllocator, def: &SeriesDef, durable| {
+        let packed = encode_canonical_label_bytes(&def.canonical_labels);
+        target.upsert_identity_and_def(fingerprint, &packed, def, durable);
+    };
+    insert(&mut allocator, &reservation, false);
+    let pinned = allocator.clone();
+    let bytes = &pinned.delta_by_id[&reservation.series_id].packed;
+    let charged = allocator.identity_mutation_bytes();
+    insert(&mut allocator, &promoted, true);
+    assert_eq!(allocator.identity_mutation_bytes(), charged);
+    insert(&mut allocator, &collision, true);
+    insert(&mut allocator, &older, true);
+    assert_eq!(allocator.delta[&fingerprint].len(), 2);
+    assert!(Arc::ptr_eq(bytes, &allocator.delta[&fingerprint][0].packed));
+    for def in [&older, &promoted] {
+        assert!(Arc::ptr_eq(
+            bytes,
+            &allocator.delta_by_id[&def.series_id].packed
+        ));
+        assert_eq!(allocator.get(def.series_id).as_ref(), Some(def));
+    }
+    assert!(!Arc::ptr_eq(
+        bytes,
+        &allocator.delta_by_id[&collision.series_id].packed
+    ));
+    assert!(previous.get(promoted.series_id).is_none());
+    assert_eq!(pinned.get(promoted.series_id).as_ref(), Some(&reservation));
+    let conflict = SeriesDef {
+        series_id: older.series_id,
+        ..collision.clone()
+    };
+    assert!(matches!(
+        allocator.restore_existing_ref(&conflict),
+        Err(ContractError::SeriesDefinitionConflict { .. })
+    ));
+    let verify = |target: &PrimarySeriesAllocator| {
+        for def in [&older, &promoted, &collision] {
+            let packed = encode_canonical_label_bytes(&def.canonical_labels);
+            assert_eq!(target.get(def.series_id).as_ref(), Some(def));
+            let hit = target
+                .lookup_packed_entry(fingerprint, def.scope_id, &packed)
+                .unwrap();
+            assert!(hit.durable);
+            assert_eq!(hit.series_id, def.series_id.max(promoted.series_id));
+        }
+    };
+    verify(&allocator);
+    drop((pinned, previous));
+    allocator.flush_fast_index_if_unique();
+    assert_eq!(allocator.identity_mutation_bytes(), (0, 0));
+    verify(&allocator);
+}
+
+#[test]
 fn colliding_keys_survive_paging_alias_promotion_and_repacking() {
     let slots = SlotRange::new(1, 8).unwrap();
     let mut directory = Arc::new(ReplicaSeriesDirectory::new(TabletId(1), slots));

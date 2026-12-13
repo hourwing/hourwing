@@ -1353,14 +1353,14 @@ struct SortedPackedDefsIter<'a> {
     arena: &'a PackedArena,
     dense: std::iter::Peekable<DenseSlotsIter<'a>>,
     overflow: std::iter::Peekable<pages::SparseIter<'a>>,
-    delta: std::iter::Peekable<std::collections::btree_map::Iter<'a, SeriesId, Arc<SeriesDef>>>,
+    delta: std::iter::Peekable<std::collections::btree_map::Iter<'a, SeriesId, PendingDefinition>>,
 }
 
 impl<'a> SortedPackedDefsIter<'a> {
     fn new(
         table: &'a DenseSlotTable,
         arena: &'a PackedArena,
-        delta: &'a BTreeMap<SeriesId, Arc<SeriesDef>>,
+        delta: &'a BTreeMap<SeriesId, PendingDefinition>,
     ) -> Self {
         Self {
             arena,
@@ -1387,7 +1387,7 @@ impl Iterator for SortedPackedDefsIter<'_> {
             if o_id == Some(min_id) {
                 self.overflow.next();
             }
-            return Some(def.as_ref().clone());
+            return Some(def.decode(min_id));
         }
         if d_id == Some(min_id) {
             let (id, slot) = self.dense.next()?;
@@ -1576,14 +1576,12 @@ impl FlatAllocatorStore {
         true
     }
 
-    fn upsert_by_id_def(&mut self, def: &SeriesDef) -> bool {
-        if let Some(existing) = self.by_id.get_mut(def.series_id) {
+    fn upsert_by_id_def(&mut self, id: SeriesId, def: &PendingDefinition) -> bool {
+        if let Some(existing) = self.by_id.get_mut(id) {
             existing.set_first_origin(def.first_origin);
             return true;
         }
-        let Some((slab_idx, offset, len)) =
-            with_packed_canonical_labels(&def.canonical_labels, |packed| self.arena.push(packed))
-        else {
+        let Some((slab_idx, offset, len)) = self.arena.push(&def.packed) else {
             return false;
         };
         let Some(slot) =
@@ -1591,8 +1589,29 @@ impl FlatAllocatorStore {
         else {
             return false;
         };
-        self.by_id.insert(def.series_id, slot);
+        self.by_id.insert(id, slot);
         true
+    }
+}
+
+/// Only the canonical bytes are shared. Two IDs for the same labels may
+/// have different origins and only the newest one owns the lookup entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingDefinition {
+    scope_id: ScopeId,
+    first_origin: OriginSeq,
+    packed: Arc<[u8]>,
+}
+
+impl PendingDefinition {
+    fn decode(&self, series_id: SeriesId) -> SeriesDef {
+        SeriesDef {
+            scope_id: self.scope_id,
+            series_id,
+            canonical_labels: decode_packed_canonical_labels(&self.packed)
+                .expect("pending labels are validated before insertion"),
+            first_origin: self.first_origin,
+        }
     }
 }
 
@@ -1666,7 +1685,7 @@ pub struct PrimarySeriesAllocator {
     /// Identity overlay for staged clones while `flat` is shared; flushed as soon as unshared.
     delta: DeltaIdentityMap,
     /// `SeriesId` overlay for staged clones while `flat` is shared; flushed as soon as unshared.
-    delta_by_id: DeltaDefinitionsMap,
+    delta_by_id: overlay_map::OverlayMap<SeriesId, PendingDefinition>,
 }
 
 impl PartialEq for PrimarySeriesAllocator {
@@ -1715,7 +1734,7 @@ impl PrimarySeriesAllocator {
             max_local_by_offset,
             flat: Arc::new(FlatAllocatorStore::new(slot_range)),
             delta: DeltaIdentityMap::default(),
-            delta_by_id: DeltaDefinitionsMap::default(),
+            delta_by_id: Default::default(),
         })
     }
 
@@ -1758,7 +1777,7 @@ impl PrimarySeriesAllocator {
             if !self.delta_by_id.is_empty() {
                 let delta_by_id = std::mem::take(&mut self.delta_by_id);
                 for (sid, def) in delta_by_id {
-                    if !flat.upsert_by_id_def(&def) {
+                    if !flat.upsert_by_id_def(sid, &def) {
                         self.delta_by_id.insert(sid, def);
                     }
                 }
@@ -1798,13 +1817,11 @@ impl PrimarySeriesAllocator {
         series_id: SeriesId,
         first_origin: OriginSeq,
         durable: bool,
-    ) {
-        let base_hit = self.flat.find(fingerprint, scope_id, packed);
-        let mut entries = self.delta.get(&fingerprint).cloned().unwrap_or_default();
-        if let Some(existing) = entries
-            .iter_mut()
-            .find(|e| e.scope_id == scope_id && e.packed.as_ref() == packed)
-        {
+    ) -> Arc<[u8]> {
+        let updated = self.delta.modify(&fingerprint, |entries| {
+            let existing = entries
+                .iter_mut()
+                .find(|e| e.scope_id == scope_id && e.packed.as_ref() == packed)?;
             if series_id > existing.series_id {
                 existing.series_id = series_id;
                 existing.first_origin = first_origin;
@@ -1819,12 +1836,22 @@ impl PrimarySeriesAllocator {
                     existing.first_origin = first_origin;
                 }
             }
-            self.delta.insert(fingerprint, entries);
-            return;
+            Some(existing.packed.clone())
+        });
+        if let Some(Some(labels)) = updated {
+            return labels;
         }
-        if let Some(base) = base_hit {
+        let labels = Arc::<[u8]>::from(packed);
+        let mut entry = DeltaIdentityEntry {
+            scope_id,
+            series_id,
+            first_origin,
+            durable,
+            packed: labels.clone(),
+        };
+        if let Some(base) = self.flat.find(fingerprint, scope_id, packed) {
             if series_id < base.series_id {
-                return;
+                return labels;
             }
             if series_id == base.series_id {
                 let next_origin = if durable {
@@ -1840,27 +1867,19 @@ impl PrimarySeriesAllocator {
                 };
                 let next_durable = base.durable || durable;
                 if next_origin == base.first_origin && next_durable == base.durable {
-                    return;
+                    return labels;
                 }
-                entries.push(DeltaIdentityEntry {
-                    scope_id,
-                    series_id,
-                    first_origin: next_origin,
-                    durable: next_durable,
-                    packed: Arc::from(packed),
-                });
-                self.delta.insert(fingerprint, entries);
-                return;
+                entry.first_origin = next_origin;
+                entry.durable = next_durable;
             }
         }
-        entries.push(DeltaIdentityEntry {
-            scope_id,
-            series_id,
-            first_origin,
-            durable,
-            packed: Arc::from(packed),
-        });
-        self.delta.insert(fingerprint, entries);
+        if updated.is_none() {
+            self.delta.insert(fingerprint, vec![entry]);
+        } else {
+            self.delta
+                .modify(&fingerprint, |entries| entries.push(entry));
+        }
+        labels
     }
 
     #[cfg(test)]
@@ -1919,7 +1938,7 @@ impl PrimarySeriesAllocator {
                 return;
             }
         }
-        self.upsert_identity_delta(
+        let packed = self.upsert_identity_delta(
             fingerprint,
             def.scope_id,
             packed,
@@ -1927,8 +1946,14 @@ impl PrimarySeriesAllocator {
             def.first_origin,
             durable,
         );
-        self.delta_by_id
-            .insert(def.series_id, Arc::new(def.clone()));
+        self.delta_by_id.insert(
+            def.series_id,
+            PendingDefinition {
+                scope_id: def.scope_id,
+                first_origin: def.first_origin,
+                packed,
+            },
+        );
     }
 
     #[inline]
@@ -2191,7 +2216,9 @@ impl PrimarySeriesAllocator {
         validate_canonical_labels(&def.canonical_labels)?;
         if let Some(existing) = self.delta_by_id.get(&def.series_id) {
             if existing.scope_id != def.scope_id
-                || existing.canonical_labels != def.canonical_labels
+                || !with_packed_canonical_labels(&def.canonical_labels, |packed| {
+                    existing.packed.as_ref() == packed
+                })
             {
                 return Err(ContractError::SeriesDefinitionConflict {
                     series_id: def.series_id,
@@ -2262,7 +2289,7 @@ impl PrimarySeriesAllocator {
 
     pub fn get(&self, series_id: SeriesId) -> Option<SeriesDef> {
         if let Some(d) = self.delta_by_id.get(&series_id) {
-            return Some(d.as_ref().clone());
+            return Some(d.decode(series_id));
         }
         self.flat.get_def(series_id)
     }
