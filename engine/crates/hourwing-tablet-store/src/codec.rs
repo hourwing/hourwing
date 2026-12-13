@@ -960,7 +960,7 @@ pub(crate) fn build_encoded_sample_section_in(
 pub fn encode_series_bitmap(out: &mut Vec<u8>, bitmap: &SeriesIdBitmap) -> Result<()> {
     let mut raw = Vec::new();
     bitmap
-        .0
+        .as_roaring()
         .serialize_into(&mut raw)
         .map_err(|_| ContractError::CorruptFormat("RoaringTreemap serialize failed"))?;
     put_len_bytes(out, &raw);
@@ -969,15 +969,38 @@ pub fn encode_series_bitmap(out: &mut Vec<u8>, bitmap: &SeriesIdBitmap) -> Resul
 
 /// Deserializes a length-delimited [`SeriesIdBitmap`] and validates every `SeriesId`.
 pub fn decode_series_bitmap(r: &mut Reader<'_>) -> Result<SeriesIdBitmap> {
-    let raw = r
-        .len_bytes()
-        .map_err(|_| ContractError::CorruptFormat("truncated SeriesIdBitmap"))?;
-    let treemap = RoaringTreemap::deserialize_from(raw)
-        .map_err(|_| ContractError::CorruptFormat("corrupt RoaringTreemap"))?;
+    let treemap = read_treemap(r)?;
     for id in treemap.iter() {
         SeriesId::try_from_raw(id)?;
     }
     Ok(SeriesIdBitmap::from(treemap))
+}
+
+fn read_treemap(r: &mut Reader<'_>) -> Result<RoaringTreemap> {
+    let raw = r
+        .len_bytes()
+        .map_err(|_| ContractError::CorruptFormat("truncated SeriesIdBitmap"))?;
+    RoaringTreemap::deserialize_from(raw)
+        .map_err(|_| ContractError::CorruptFormat("corrupt RoaringTreemap"))
+}
+
+/// Each bounds ID is validated by decode_series_time_bounds. Compare every
+/// bitmap ID against those rows in the same pass that used to validate IDs.
+pub(crate) fn decode_part_series_index(
+    r: &mut Reader<'_>,
+    base_ts: i64,
+) -> Result<(SeriesIdBitmap, Vec<SeriesTimeBounds>)> {
+    let tree = read_treemap(r)?;
+    let rows = decode_series_time_bounds(r, base_ts)?;
+    if tree.is_empty()
+        || tree.len() != rows.len() as u64
+        || !tree.iter().eq(rows.iter().map(|row| row.series_id.0))
+    {
+        return Err(ContractError::CorruptFormat(
+            "part series bitmap and time bounds must agree and be nonempty",
+        ));
+    }
+    Ok((tree.into(), rows))
 }
 
 /// Compact delta+uvarint encoding of per-series `[min_ts, max_ts]` relative to `base_ts` (Spec §5.4).
@@ -1363,6 +1386,35 @@ mod tests {
         let mut encoded = Vec::new();
         encode_series_bitmap(&mut encoded, &decoded).unwrap();
         assert_eq!(encoded, legacy);
+
+        let mut indexed = decoded.clone();
+        let rows = [first, last].map(|series_id| SeriesTimeBounds {
+            series_id,
+            time_range: TimeRange::inclusive(-1, 1).unwrap(),
+        });
+        indexed.share_index(&rows.to_vec().into()).unwrap();
+        encoded.clear();
+        encode_series_bitmap(&mut encoded, &indexed).unwrap();
+        assert_eq!(encoded, legacy);
+        assert_eq!(indexed, decoded);
+    }
+
+    #[test]
+    fn part_index_rejects_equal_count_different_ids() {
+        let mut bitmap = SeriesIdBitmap::new();
+        bitmap.insert(SeriesId(1));
+        bitmap.insert(SeriesId(3));
+        let rows = [1, 2].map(|id| SeriesTimeBounds {
+            series_id: SeriesId(id),
+            time_range: TimeRange::inclusive(0, 1).unwrap(),
+        });
+        let mut encoded = Vec::new();
+        encode_series_bitmap(&mut encoded, &bitmap).unwrap();
+        encode_series_time_bounds(&mut encoded, 0, &rows).unwrap();
+        assert!(matches!(
+            decode_part_series_index(&mut Reader::new(&encoded), 0),
+            Err(ContractError::CorruptFormat(_))
+        ));
     }
 
     #[test]

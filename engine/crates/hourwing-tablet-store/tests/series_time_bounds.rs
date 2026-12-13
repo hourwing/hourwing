@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Exact part indexes across paging, cold queries and recovery.
 use hourwing_faultfs::{CrashFs, Fs, PageFile, RealFs};
-use hourwing_tablet_contract::parts::SeriesTimeBatch;
+use hourwing_tablet_contract::parts::{SeriesIdBitmap, SeriesTimeBatch};
 use hourwing_tablet_contract::{
     CanonicalLabel, CoverageManifest, Epoch, NodeWriteBatch, OriginSeq, ReadWatermark, SampleValue,
     ScopeGroupId, ScopeId, SeriesId, SeriesTimeBounds, SeriesTimeIndex, SimClock, SimStepEngine,
@@ -26,12 +26,20 @@ fn shared_image_preserves_old_pins_and_faults_back_after_the_last_reader() {
     let fs = RealFs::default();
     let rows: Vec<_> = (1..=8200)
         .map(|i| SeriesTimeBounds {
-            series_id: SeriesId::encode(SlotId(5), i).unwrap(),
+            series_id: SeriesId::encode(SlotId(5), 2 * i).unwrap(),
             time_range: TimeRange::inclusive(-(i as i64), i as i64).unwrap(),
         })
         .collect();
     let a = SeriesTimeIndex::from(rows.clone());
     let b = SeriesTimeIndex::from(rows[..37].to_vec());
+    let mut ids = SeriesIdBitmap::new();
+    for row in &rows {
+        ids.insert(row.series_id);
+    }
+    ids.share_index(&a).unwrap();
+    let mut scan = ids.iter();
+    assert_eq!(scan.next(), Some(rows[0].series_id.0));
+    let mut writer = ids.clone();
     let old = a.view();
     let mut batch = SeriesTimeBatch::default();
     for index in [&a, &b] {
@@ -60,6 +68,9 @@ fn shared_image_preserves_old_pins_and_faults_back_after_the_last_reader() {
     assert_eq!(PageFile::mapped_bytes(), baseline + bytes);
     assert_eq!(PageFile::touched_bytes(), touched);
     assert!(old.iter().eq(rows.iter().copied()));
+    assert_eq!(ids.len(), rows.len() as u64);
+    assert!(ids.shares_index(&a));
+    assert_eq!(PageFile::touched_bytes(), touched);
     let pin = b.view();
     assert_eq!(pin.lookup(rows[1].series_id), Some(rows[1].time_range));
     assert_eq!(PageFile::touched_bytes(), touched + bytes);
@@ -68,16 +79,33 @@ fn shared_image_preserves_old_pins_and_faults_back_after_the_last_reader() {
             let read = a.view();
             for i in [0, 1, 8191, 8192, 8199] {
                 assert_eq!(read.lookup(rows[i].series_id), Some(rows[i].time_range));
+                assert!(ids.contains(rows[i].series_id));
             }
-            assert!(read.lookup(SeriesId(0)).is_none());
+            for local in [1, 16383, 16385, 16387, 16401] {
+                let missing = SeriesId::encode(SlotId(5), local).unwrap();
+                assert!(!ids.contains(missing));
+                assert!(read.lookup(missing).is_none());
+            }
             assert!(read.iter().eq(rows.iter().copied()));
         });
+        let extra = SeriesId::encode(SlotId(5), 16385).unwrap();
+        assert!(!writer.insert(rows[8192].series_id));
+        assert!(writer.shares_index(&a));
+        assert!(writer.insert(extra));
+        assert!(!writer.insert(extra));
+        assert!(!writer.shares_index(&a));
+        assert!(!ids.contains(extra));
+        assert!(scan.eq(rows[1..].iter().map(|row| row.series_id.0)));
+        assert_eq!(SeriesIdBitmap::union_cardinality([&ids, &writer]), 8201);
     });
     assert_eq!(PageFile::touched_bytes(), touched + bytes);
     assert!(pin.iter().eq(rows[..37].iter().copied()));
     drop(pin);
     assert_eq!(PageFile::touched_bytes(), touched);
     assert_eq!(PageFile::released_bytes(), released + bytes);
+    assert!(ids.iter().eq(rows.iter().map(|row| row.series_id.0)));
+    assert_eq!(PageFile::released_bytes(), released + 2 * bytes);
+    assert_eq!(PageFile::touched_bytes(), touched);
     assert_eq!(a, SeriesTimeIndex::from(rows));
     assert_eq!(PageFile::touched_bytes(), touched);
     assert_eq!(tmp.path().read_dir().unwrap().count(), 0);
@@ -228,14 +256,11 @@ fn l0_and_l1_share_a_recovery_budget_and_survive_cold_reads_in_both_catalogs() {
         let id = pool.l0_parts(TabletId(1)).unwrap()[0].part_id;
         pool.compact_l0_batch_to_l1(TabletId(1), &[id]).unwrap();
         let indexes = |pool: &Pool<RealFs>| {
-            [
-                pool.l1_parts(TabletId(1)).unwrap()[0]
-                    .series_time_bounds
-                    .clone(),
-                pool.l0_parts(TabletId(2)).unwrap()[0].sections[0]
-                    .series_time_bounds
-                    .clone(),
-            ]
+            let l1 = &pool.l1_parts(TabletId(1)).unwrap()[0];
+            let l0 = &pool.l0_parts(TabletId(2)).unwrap()[0].sections[0];
+            assert!(l1.series_bitmap.shares_index(&l1.series_time_bounds));
+            assert!(l0.series_bitmap.shares_index(&l0.series_time_bounds));
+            [l1.series_time_bounds.clone(), l0.series_time_bounds.clone()]
         };
         let original = indexes(&pool);
         let size = original[0].heap_bytes();
@@ -327,6 +352,7 @@ fn maintenance_pages_new_checkpoint_indexes_and_keeps_unsupported_backends_on_he
         let pool = shared.lock();
         let l0 = pool.l0_parts(TabletId(1)).unwrap();
         let index = &l0[0].sections[0].series_time_bounds;
+        assert!(l0[0].sections[0].series_bitmap.shares_index(index));
         let stats = pool.series_time_bounds_stats();
         assert_eq!((stats.indexes, stats.created_indexes), (1, 1));
         assert_eq!(stats.created_bytes, index.packed_bytes() as u64);

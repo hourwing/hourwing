@@ -142,11 +142,143 @@ struct QueuedSeries {
     labels: Vec<CanonicalLabel>,
 }
 
+// Store IDs in insertion order. Only the current block can change width.
+// Keep its Vec inline so a small tablet needs neither a block directory nor
+// a full block's worth of storage.
+const IDS_PER_BLOCK: usize = 512;
+const NARROW_LOCAL_BITS: u32 = 20;
+const NARROW_LOCAL_MASK: u64 = (1 << NARROW_LOCAL_BITS) - 1;
+const _: () = assert!(crate::ids::SLOTS_PER_GROUP <= 1 << (u32::BITS - NARROW_LOCAL_BITS));
+
+// SeriesId has a 16-bit slot field and a 48-bit local field. Product slots
+// need only 12 bits. Check both fields even for raw IDs supplied by callers.
+fn narrow_id(id: SeriesId) -> Option<u32> {
+    let slot = u32::from(id.slot().0);
+    let local = id.local();
+    (slot <= u32::MAX >> NARROW_LOCAL_BITS && local <= NARROW_LOCAL_MASK)
+        .then_some((slot << NARROW_LOCAL_BITS) | local as u32)
+}
+
+fn expand_id(id: u32) -> SeriesId {
+    let slot = u64::from(id >> NARROW_LOCAL_BITS);
+    SeriesId((slot << SeriesId::LOCAL_BITS) | (u64::from(id) & NARROW_LOCAL_MASK))
+}
+
+enum IdBlock {
+    Narrow(Vec<u32>),
+    Wide(Vec<SeriesId>),
+}
+
+impl Default for IdBlock {
+    fn default() -> Self {
+        Self::Narrow(Vec::new())
+    }
+}
+
+impl IdBlock {
+    fn len(&self) -> usize {
+        match self {
+            Self::Narrow(ids) => ids.len(),
+            Self::Wide(ids) => ids.len(),
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Narrow(ids) => ids.capacity() * size_of::<u32>(),
+            Self::Wide(ids) => ids.capacity() * size_of::<SeriesId>(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct SeriesIds {
+    full: Vec<IdBlock>,
+    full_bytes: usize,
+    tail: IdBlock,
+}
+
+impl SeriesIds {
+    fn len(&self) -> usize {
+        self.full.len() * IDS_PER_BLOCK + self.tail.len()
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.full.capacity() * size_of::<IdBlock>() + self.full_bytes + self.tail.heap_bytes()
+    }
+
+    fn get(&self, ordinal: usize) -> Option<SeriesId> {
+        let block = ordinal / IDS_PER_BLOCK;
+        let ids = if block == self.full.len() {
+            &self.tail
+        } else {
+            self.full.get(block)?
+        };
+        let offset = ordinal % IDS_PER_BLOCK;
+        match ids {
+            IdBlock::Narrow(ids) => ids.get(offset).copied().map(expand_id),
+            IdBlock::Wide(ids) => ids.get(offset).copied(),
+        }
+    }
+
+    fn wide_capacity(len: usize) -> usize {
+        (len + 1).next_power_of_two().max(4)
+    }
+
+    // Additional reservation and whether to reconcile immediately after the
+    // append. Normal Vec growth doubles capacity, starting with four elements.
+    fn append_cost(&self, id: SeriesId) -> (usize, bool) {
+        fn growth<T>(items: &Vec<T>) -> usize {
+            if items.len() == items.capacity() {
+                items.capacity().max(4) * size_of::<T>()
+            } else {
+                0
+            }
+        }
+        if self.tail.len() == IDS_PER_BLOCK {
+            let width = if narrow_id(id).is_some() {
+                size_of::<u32>()
+            } else {
+                size_of::<SeriesId>()
+            };
+            return (growth(&self.full) + 4 * width, true);
+        }
+        match &self.tail {
+            IdBlock::Narrow(ids) if narrow_id(id).is_none() => {
+                // The narrow buffer stays live until the entire copy is ready.
+                (Self::wide_capacity(ids.len()) * size_of::<SeriesId>(), true)
+            }
+            IdBlock::Narrow(ids) => (growth(ids), false),
+            IdBlock::Wide(ids) => (growth(ids), false),
+        }
+    }
+
+    fn push(&mut self, id: SeriesId) {
+        if self.tail.len() == IDS_PER_BLOCK {
+            self.full_bytes += self.tail.heap_bytes();
+            self.full.push(std::mem::take(&mut self.tail));
+        }
+        match &mut self.tail {
+            IdBlock::Wide(ids) => ids.push(id),
+            IdBlock::Narrow(ids) => {
+                if let Some(raw) = narrow_id(id) {
+                    ids.push(raw);
+                } else {
+                    let mut wide = Vec::with_capacity(Self::wide_capacity(ids.len()));
+                    wide.extend(ids.iter().copied().map(expand_id));
+                    wide.push(id);
+                    self.tail = IdBlock::Wide(wide);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct IndexState {
     charge: Option<IndexCharge>,
     /// Insertion ordinal to series ID.
-    series: Vec<SeriesId>,
+    series: SeriesIds,
     scopes: HashMap<ScopeId, ScopeIndex>,
     bitmaps: Vec<BitmapPosting>,
     /// Allocations inside scopes and bitmaps. Updated only for touched columns.
@@ -440,7 +572,7 @@ impl Posting<'_> {
 
 impl IndexState {
     fn heap_bytes(&self) -> usize {
-        self.series.capacity() * size_of::<SeriesId>()
+        self.series.heap_bytes()
             + self.bitmaps.capacity() * size_of::<BitmapPosting>()
             + self.scopes.allocation_size()
             + self.nested_bytes as usize
@@ -460,9 +592,6 @@ impl IndexState {
             // The first four buckets, or the increase when doubling.
             let initial = 4 * (size_of::<(ScopeId, ScopeIndex)>() + 1) + 16;
             cost = cost.saturating_add(self.scopes.allocation_size().max(initial));
-        }
-        if self.series.len() == self.series.capacity() {
-            cost = cost.saturating_add(self.series.capacity().max(4) * size_of::<SeriesId>());
         }
         // Each exact dictionary starts with two u32 vectors, four hash
         // buckets and a byte vector with a minimum capacity of eight.
@@ -507,12 +636,12 @@ impl IndexState {
 
     /// A scope's first row or a capacity jump can cost more than the payload.
     /// Settle it under the write lock even if this is the tablet's last insert.
-    fn settle(&mut self, first_row: bool) -> bool {
+    fn settle(&mut self, reconcile: bool) -> bool {
         let measured = self.heap_bytes();
         let Some(charge) = &mut self.charge else {
             return true;
         };
-        let reserved = if first_row {
+        let reserved = if reconcile {
             measured
         } else {
             charge.bytes.max(measured)
@@ -531,8 +660,11 @@ impl IndexState {
         if self.overflowed {
             return false;
         }
-        let first_row = self.charge.is_some() && !self.scopes.contains_key(&scope);
+        let mut reconcile = false;
         if self.charge.is_some() {
+            let (id_cost, changed_block) = self.series.append_cost(series);
+            let first_row = !self.scopes.contains_key(&scope);
+            reconcile = first_row || changed_block;
             let cost = if first_row {
                 self.first_row_cost(labels)
             } else {
@@ -540,13 +672,13 @@ impl IndexState {
                     total.saturating_add(64 + label.name.len() + label.value.len())
                 })
             };
-            if self.reserve(cost).is_none() {
+            if self.reserve(cost.saturating_add(id_cost)).is_none() {
                 self.demote();
                 return false;
             }
         }
         self.insert(scope, series, pairs(labels));
-        if self.overflowed || !self.settle(first_row) {
+        if self.overflowed || !self.settle(reconcile) {
             self.demote();
             return false;
         }
@@ -887,7 +1019,7 @@ impl LabelIndex {
         }
         let mut out: Vec<SeriesId> = ordinals
             .iter()
-            .filter_map(|ordinal| state.series.get(ordinal as usize).copied())
+            .filter_map(|ordinal| state.series.get(ordinal as usize))
             .collect();
         // Hold the read lock so no insert can fold the queue between the two reads.
         let queued = self.queued.lock().ok()?;
@@ -964,6 +1096,177 @@ mod tests {
         LabelTerm::Require {
             name: name.as_bytes(),
             values: ValueSelector::Exact(value.as_bytes()),
+        }
+    }
+
+    // Independent allocation census, including unused directory and tail capacity.
+    fn series_allocations(series: &SeriesIds) -> usize {
+        let payload = series
+            .full
+            .iter()
+            .chain([&series.tail])
+            .map(|block| match block {
+                IdBlock::Narrow(ids) => ids.capacity() * size_of::<u32>(),
+                IdBlock::Wide(ids) => ids.capacity() * size_of::<SeriesId>(),
+            });
+        series.full.capacity() * size_of::<IdBlock>() + payload.sum::<usize>()
+    }
+
+    #[test]
+    fn ordinal_blocks_widen_locally_and_preserve_raw_ids_and_order() {
+        let max = id(4095, (1 << 20) - 1);
+        let wide = id(0, 1 << 20);
+        assert_eq!(narrow_id(max), Some(u32::MAX));
+        assert_eq!(narrow_id(wide), None);
+        for at in [0, 1, 4, IDS_PER_BLOCK / 2, IDS_PER_BLOCK - 1] {
+            let mut ids = SeriesIds::default();
+            let mut expected = Vec::new();
+            for n in 0..3 * IDS_PER_BLOCK {
+                let next = if n == IDS_PER_BLOCK + at {
+                    wide
+                } else if n % 3 == 0 {
+                    max
+                } else {
+                    id((n % 4096) as u16, n as u64 + 1)
+                };
+                let before = ids.heap_bytes();
+                let (cost, _) = ids.append_cost(next);
+                ids.push(next);
+                expected.push(next);
+                assert!(ids.heap_bytes() <= before + cost);
+            }
+            assert!(matches!(ids.full[0], IdBlock::Narrow(_)));
+            assert!(matches!(ids.full[1], IdBlock::Wide(_)));
+            assert!(matches!(ids.tail, IdBlock::Narrow(_)));
+            for extra in [
+                SeriesId(4096 << 48),
+                SeriesId(u64::MAX),
+                id(4095, SeriesId::MAX_LOCAL_ID),
+            ] {
+                ids.push(extra);
+                expected.push(extra);
+            }
+            assert_eq!(ids.len(), expected.len());
+            assert_eq!(ids.heap_bytes(), series_allocations(&ids));
+            for (n, id) in expected.into_iter().enumerate() {
+                assert_eq!(ids.get(n), Some(id));
+            }
+            assert_eq!(ids.get(ids.len()), None);
+        }
+    }
+
+    #[test]
+    fn ordinal_blocks_reduce_allocated_capacity_against_flat_ids() {
+        let mut ids = SeriesIds::default();
+        let mut wide = SeriesIds::default();
+        let mut flat = Vec::with_capacity(64 * IDS_PER_BLOCK);
+        for n in 0..64 * IDS_PER_BLOCK {
+            let next = id((n % 4096) as u16, (n / 4096 + 1) as u64);
+            flat.push(next);
+            ids.push(next);
+            // The last append upgrades every block in this worst case.
+            wide.push(if (n + 1) % IDS_PER_BLOCK == 0 {
+                id(4095, SeriesId::MAX_LOCAL_ID)
+            } else {
+                next
+            });
+        }
+        let old = flat.capacity() * size_of::<SeriesId>();
+        let new = series_allocations(&ids);
+        let worst = series_allocations(&wide);
+        assert_eq!(ids.heap_bytes(), new);
+        assert_eq!(wide.heap_bytes(), worst);
+        assert!(new * 100 <= old * 52, "flat={old} blocked={new}");
+        assert!(worst * 100 <= old * 102, "flat={old} wide={worst}");
+        eprintln!(
+            "rows={} flat_bytes={old} narrow_bytes={new} wide_bytes={worst}",
+            flat.len()
+        );
+    }
+
+    #[test]
+    fn small_cache_and_queued_wide_ids_keep_exact_candidates() {
+        let scope = ScopeId(1);
+        let row = labels(&[("job", "m")]);
+        let terms = [vec![exact("job", "m")]];
+        let cache = Arc::new(LabelCache::new(2048));
+        let index = LabelIndex::with_cache(Some(cache.clone()));
+        let first = id(4095, (1 << 20) - 1);
+        let wide = id(1, SeriesId::MAX_LOCAL_ID);
+        index.insert(scope, first, &row);
+        {
+            let state = index.state.read().unwrap();
+            assert_eq!(series_allocations(&state.series), 4 * size_of::<u32>());
+            assert_eq!(cache.measured_bytes(), state.heap_bytes());
+            assert_eq!(cache.stats().eager_bytes, state.heap_bytes());
+        }
+        assert_eq!(index.candidates(scope, &terms), Some(vec![first]));
+        drop(index);
+        assert_eq!(cache.measured_bytes(), 0);
+
+        let cache = Arc::new(LabelCache::new(64 << 10));
+        let index = LabelIndex::with_cache(Some(cache.clone()));
+        index.insert(scope, first, &row);
+        let held = index.state.read().unwrap();
+        index.insert(scope, wide, &row);
+        index.insert(ScopeId(2), id(0, 1), &row);
+        drop(held);
+        assert_eq!(index.candidates(scope, &terms), Some(vec![wide, first]));
+        index.insert(scope, first, &row);
+        assert_eq!(index.candidates(scope, &terms), Some(vec![wide, first]));
+        assert_eq!(index.candidates(ScopeId(2), &terms), Some(vec![id(0, 1)]));
+        assert_eq!(index.stats().series, 4);
+        assert_eq!(cache.measured_bytes(), index.stats().heap_bytes as usize);
+        drop(index);
+        assert_eq!(cache.stats().eager_bytes, 0);
+    }
+
+    #[test]
+    fn widening_reserves_the_whole_replacement_then_releases_the_narrow_charge() {
+        let scope = ScopeId(1);
+        let row = labels(&[("job", "m")]);
+        let wide = id(4095, 1 << 20);
+        let budget = 64 << 10;
+        let replacement = IDS_PER_BLOCK * size_of::<SeriesId>();
+        for fits in [false, true] {
+            let cache = Arc::new(LabelCache::new(budget));
+            let index = LabelIndex::with_cache(Some(cache.clone()));
+            for n in 1..IDS_PER_BLOCK {
+                index.insert(scope, id(1, n as u64), &row);
+            }
+            let before = {
+                let mut state = index.state.write().unwrap();
+                assert!(state.settle(true));
+                assert_eq!(state.series.append_cost(wide).0, replacement);
+                state.heap_bytes()
+            };
+            // The smaller allowance covers the net increase but cannot hold
+            // both buffers. The larger includes the existing label estimate.
+            let room = if fits {
+                replacement + 64 + 64 + 3 + 1
+            } else {
+                replacement - 1
+            };
+            let other = budget * 3 / 4 - before - room;
+            assert!(cache.resize(0, other));
+            index.insert(scope, wide, &row);
+            assert!(cache.resize(other, 0));
+            let found = index.candidates(scope, &[vec![exact("job", "m")]]);
+            if fits {
+                let expected = before + replacement - IDS_PER_BLOCK * size_of::<u32>();
+                assert_eq!(cache.measured_bytes(), expected);
+                assert_eq!(cache.stats().eager_bytes, expected);
+                assert_eq!(cache.stats().demotions, 0);
+                let found = found.unwrap();
+                assert_eq!(found.len(), IDS_PER_BLOCK);
+                assert_eq!(found.last(), Some(&wide));
+            } else {
+                assert!(found.is_none());
+                assert_eq!(cache.stats().demotions, 1);
+            }
+            drop(index);
+            assert_eq!(cache.measured_bytes(), 0);
+            assert_eq!(cache.stats().eager_bytes, 0);
         }
     }
 
@@ -1082,16 +1385,19 @@ mod tests {
         let row = labels(&[("__name__", "m")]);
         for n in 1..=512 {
             let before = cache.measured_bytes();
-            let allowance = index.state.read().unwrap().first_row_cost(&row);
-            index.insert(ScopeId(n), id(1, u64::from(n)), &row);
+            let next = id(1, u64::from(n));
+            let allowance = {
+                let state = index.state.read().unwrap();
+                state.first_row_cost(&row) + state.series.append_cost(next).0
+            };
+            index.insert(ScopeId(n), next, &row);
             let state = index.state.read().unwrap();
             if n <= 32 {
                 assert_eq!(state.scopes.len(), n as usize);
             }
             // Independent census of the allocations in this singleton workload.
             assert!(state.bitmaps.is_empty());
-            let mut bytes =
-                state.series.capacity() * size_of::<SeriesId>() + state.scopes.allocation_size();
+            let mut bytes = series_allocations(&state.series) + state.scopes.allocation_size();
             for scope in state.scopes.values() {
                 bytes += scope.buffer_bytes() as usize;
                 for (name, values) in &scope.names {
@@ -1192,7 +1498,7 @@ mod tests {
         }
         let stats = index.stats();
         assert_eq!((stats.series, stats.postings), (series, series + 2));
-        // 12 value bytes, 8 for the series, and about 14 for the posting and its hash slot.
+        // 12 value bytes, 4 for a narrow ID, and about 14 for the posting and its hash slot.
         let per_series = stats.heap_bytes / series;
         assert!(per_series < 64, "{per_series} heap bytes per series");
         assert_eq!(
@@ -1201,8 +1507,9 @@ mod tests {
         );
     }
 
-    // The 512-row heap exceeds the 24 KiB early compaction threshold.
-    const CONSTRAINED: usize = 96 << 10;
+    // The packed 512-row table crosses 22 KiB, but fits below the original
+    // 24 KiB threshold. Exercise both sides at the same cardinality.
+    const CONSTRAINED: usize = 88 << 10;
 
     fn task(n: u64) -> Vec<CanonicalLabel> {
         labels(&[
@@ -1229,7 +1536,7 @@ mod tests {
 
     #[test]
     fn shared_pressure_counts_resident_buffers_and_ignores_pending_charges() {
-        let budget = 192 << 10;
+        let budget = 184 << 10;
         let index = tasks(Some(budget));
         let cache = index.cache.clone().unwrap();
         let heap = index.stats().heap_bytes as usize;
@@ -1238,8 +1545,16 @@ mod tests {
 
         // Counting the other tablet's reservation would cause a false alarm.
         let other = LabelIndex::with_cache(Some(cache.clone()));
-        for n in 1..=120 {
+        let mut next = 1;
+        while heap + cache.stats().eager_bytes - reserved < budget / 4 {
+            let n = next;
+            assert!(
+                n < 512,
+                "heap={heap} reserved={reserved} actual={}",
+                cache.stats().eager_bytes
+            );
             other.insert(ScopeId(2), id(2, n), &task(n));
+            next += 1;
         }
         assert!(heap + cache.stats().eager_bytes - reserved >= budget / 4);
         assert!(heap + (other.stats().heap_bytes as usize) < budget / 4);
@@ -1260,10 +1575,10 @@ mod tests {
 
         // Once both tablets have grown, their combined size warrants early
         // compaction even though neither alone reaches the threshold.
-        for n in 121..=512 {
+        for n in next..=512 {
             other.insert(ScopeId(2), id(2, n), &task(n));
         }
-        assert!(2 * heap >= budget / 4);
+        assert!(2 * heap >= budget / 4, "heap={heap} reserved={reserved}");
         assert!(!compacted(&other, ScopeId(2), b"id"));
         other.insert(ScopeId(2), id(2, 513), &task(513));
         assert!(compacted(&other, ScopeId(2), b"id"));
@@ -1326,10 +1641,14 @@ mod tests {
 
     #[test]
     fn pressure_compacts_only_the_high_cardinality_dictionary() {
-        for budget in [None, Some(4 << 20), Some(CONSTRAINED)] {
+        for budget in [None, Some(4 << 20), Some(96 << 10), Some(CONSTRAINED)] {
             let index = tasks(budget);
             let scope = ScopeId(1);
             let before = index.stats().heap_bytes;
+            assert!(
+                before >= (CONSTRAINED / 4) as u64 && before < 24 << 10,
+                "{before}"
+            );
             assert!(!compacted(&index, scope, b"id"));
             // Reuse the most recent value when switching representations.
             index.insert(scope, id(1, 513), &task(512));
@@ -1493,8 +1812,8 @@ mod tests {
         assert_eq!(cache.stats().misses, 0);
         assert_eq!(cache.stats().demotions, 0);
 
-        // Another tablet claims the rest of the eager budget. The series
-        // vector just grew at row 1025, so reconciling cannot free enough.
+        // Another tablet claims the rest of the eager budget. The new ID
+        // block at row 1025 has already reconciled its reservation.
         let other = CONSTRAINED * 3 / 4 - cache.stats().eager_bytes;
         assert!(cache.resize(0, other));
         add(&mut dir, 1026, 1026);

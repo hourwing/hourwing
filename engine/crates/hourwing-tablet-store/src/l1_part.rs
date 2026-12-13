@@ -16,10 +16,10 @@
 //! ```
 
 use crate::codec::{
-    append_framed_block, build_encoded_sample_section, decode_origin_seq, decode_samples_page,
-    decode_series_bitmap, decode_series_time_bounds, decompress_framed_block, encode_origin_seq,
-    encode_series_bitmap, encode_series_time_bounds_iter, part_metadata_buffer, sample_buffer,
-    upsert_lww, PageIndexEntry, SamplePageScratch,
+    append_framed_block, build_encoded_sample_section, decode_origin_seq, decode_part_series_index,
+    decode_samples_page, decompress_framed_block, encode_origin_seq, encode_series_bitmap,
+    encode_series_time_bounds_iter, part_metadata_buffer, sample_buffer, upsert_lww,
+    PageIndexEntry, SamplePageScratch,
 };
 use crate::l0_part::{WindowQueryError, WindowQueryOutcome};
 use hourwing_encoding::varint::{put_uvarint, put_varint, Reader};
@@ -95,7 +95,7 @@ pub fn encode_l1_part_bytes(
     }
 
     let encoded = build_encoded_sample_section(samples, params.zstd_level)?;
-    let meta = SingleScopePartMeta {
+    let mut meta = SingleScopePartMeta {
         part_id: params.part_id,
         level: params.level,
         tablet_id: params.tablet_id,
@@ -125,6 +125,7 @@ pub fn encode_l1_part_bytes(
     encode_origin_seq(&mut raw_meta, meta.min_origin);
     encode_origin_seq(&mut raw_meta, meta.max_origin);
     encode_series_bitmap(&mut raw_meta, &meta.series_bitmap)?;
+    meta.series_bitmap.share_index(&meta.series_time_bounds)?;
     encode_series_time_bounds_iter(
         &mut raw_meta,
         meta.time_window.min_ts,
@@ -281,13 +282,8 @@ impl<Fl: File> L1PartReader<Fl> {
         }
         let min_origin = decode_origin_seq(&mut r)?;
         let max_origin = decode_origin_seq(&mut r)?;
-        let series_bitmap = decode_series_bitmap(&mut r)?;
-        let series_time_bounds = decode_series_time_bounds(&mut r, time_window.min_ts)?;
-        if series_bitmap.is_empty() || series_bitmap.len() != series_time_bounds.len() as u64 {
-            return Err(ContractError::CorruptFormat(
-                "L1 series_bitmap / series_time_bounds count mismatch",
-            ));
-        }
+        let (series_bitmap, series_time_bounds) =
+            decode_part_series_index(&mut r, time_window.min_ts)?;
 
         let page_count = usize::try_from(
             r.uvarint()
@@ -585,6 +581,11 @@ mod tests {
         write_all_at(&fs.open(path, Open::NEW).unwrap(), &bytes, 0).unwrap();
         let mut reader = L1PartReader::open(fs.open(path, Open::READ).unwrap()).unwrap();
         assert_eq!(reader.meta(), &meta);
+        assert!(meta.series_bitmap.shares_index(&meta.series_time_bounds));
+        assert!(!reader
+            .meta
+            .series_bitmap
+            .shares_index(&reader.meta.series_time_bounds));
         let mut out = vec![row(0)];
         let mut scratch = SamplePageScratch::default();
         assert!(matches!(

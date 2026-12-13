@@ -24,7 +24,7 @@ use hourwing_tablet_contract::ids::{
     TabletId, TabletSeq,
 };
 use hourwing_tablet_contract::parts::{
-    L0PartMeta, L0ScopeSection, SeriesTimeIndex, SingleScopePartMeta,
+    L0PartMeta, L0ScopeSection, SeriesIdBitmap, SeriesTimeIndex, SingleScopePartMeta,
 };
 use hourwing_tablet_contract::retry_ledger::{
     ExportedRetryLedgerEntry, MonoMillis, RetryLedger, RetryLedgerEntry, RetryLedgerKey,
@@ -950,6 +950,31 @@ pub fn decode_coverage_manifest(r: &mut Reader<'_>) -> Result<CoverageManifest> 
     Ok(cm)
 }
 
+fn encode_v1_index(
+    out: &mut Vec<u8>,
+    base_ts: i64,
+    bitmap: &SeriesIdBitmap,
+    bounds: &SeriesTimeIndex,
+) -> Result<()> {
+    if !bitmap.shares_index(bounds) {
+        bitmap.verify_index(bounds)?;
+        encode_series_bitmap(out, bitmap)?;
+        return encode_series_time_bounds_iter(out, base_ts, bounds.iter());
+    }
+    // Fault in the shared rows once. Rotate just this pair into V1 wire order
+    // (bitmap, bounds) without allocating another bounds buffer.
+    let start = out.len();
+    let mut tree = roaring::RoaringTreemap::new();
+    let rows = bounds.iter().inspect(|row| {
+        tree.insert(row.series_id.0);
+    });
+    encode_series_time_bounds_iter(out, base_ts, rows)?;
+    let bounds_len = out.len() - start;
+    encode_series_bitmap(out, &tree.into())?;
+    out[start..].rotate_left(bounds_len);
+    Ok(())
+}
+
 fn encode_l0_part_meta(out: &mut Vec<u8>, m: &L0PartMeta) -> Result<()> {
     m.validate()?;
     put_uvarint(out, m.part_id);
@@ -966,11 +991,11 @@ fn encode_l0_part_meta(out: &mut Vec<u8>, m: &L0PartMeta) -> Result<()> {
         put_uvarint(out, sec.sample_count);
         encode_origin_seq(out, sec.min_origin);
         encode_origin_seq(out, sec.max_origin);
-        encode_series_bitmap(out, &sec.series_bitmap)?;
-        encode_series_time_bounds_iter(
+        encode_v1_index(
             out,
             sec.section_time_range.min_ts,
-            sec.series_time_bounds.iter(),
+            &sec.series_bitmap,
+            &sec.series_time_bounds,
         )?;
     }
     Ok(())
@@ -1027,8 +1052,9 @@ fn decode_l0_part_meta(r: &mut Reader<'_>) -> Result<L0PartMeta> {
             .map_err(|_| ContractError::CorruptFormat("manifest L0 sample_count"))?;
         let min_origin = decode_origin_seq(r)?;
         let max_origin = decode_origin_seq(r)?;
-        let series_bitmap = decode_series_bitmap(r)?;
-        let series_time_bounds = decode_series_time_bounds(r, min_ts)?;
+        let mut series_bitmap = decode_series_bitmap(r)?;
+        let series_time_bounds = decode_series_time_bounds(r, min_ts)?.into();
+        series_bitmap.share_index(&series_time_bounds)?;
         sections.push(L0ScopeSection {
             scope_id,
             page_offset,
@@ -1036,7 +1062,7 @@ fn decode_l0_part_meta(r: &mut Reader<'_>) -> Result<L0PartMeta> {
             index_offset,
             index_len,
             series_bitmap,
-            series_time_bounds: series_time_bounds.into(),
+            series_time_bounds,
             section_time_range,
             sample_count,
             min_origin,
@@ -1066,8 +1092,12 @@ fn encode_l1_part_meta(out: &mut Vec<u8>, m: &SingleScopePartMeta) -> Result<()>
     put_uvarint(out, m.sample_count);
     encode_origin_seq(out, m.min_origin);
     encode_origin_seq(out, m.max_origin);
-    encode_series_bitmap(out, &m.series_bitmap)?;
-    encode_series_time_bounds_iter(out, m.time_window.min_ts, m.series_time_bounds.iter())?;
+    encode_v1_index(
+        out,
+        m.time_window.min_ts,
+        &m.series_bitmap,
+        &m.series_time_bounds,
+    )?;
     Ok(())
 }
 
@@ -1108,8 +1138,9 @@ fn decode_l1_part_meta(r: &mut Reader<'_>) -> Result<SingleScopePartMeta> {
         .map_err(|_| ContractError::CorruptFormat("manifest L1 sample_count"))?;
     let min_origin = decode_origin_seq(r)?;
     let max_origin = decode_origin_seq(r)?;
-    let series_bitmap = decode_series_bitmap(r)?;
-    let series_time_bounds = decode_series_time_bounds(r, min_ts)?;
+    let mut series_bitmap = decode_series_bitmap(r)?;
+    let series_time_bounds = decode_series_time_bounds(r, min_ts)?.into();
+    series_bitmap.share_index(&series_time_bounds)?;
     let meta = SingleScopePartMeta {
         part_id,
         level,
@@ -1119,7 +1150,7 @@ fn decode_l1_part_meta(r: &mut Reader<'_>) -> Result<SingleScopePartMeta> {
         time_window,
         hash_shard: (shard_idx, fanout_pow2),
         series_bitmap,
-        series_time_bounds: series_time_bounds.into(),
+        series_time_bounds,
         sample_count,
         min_origin,
         max_origin,
@@ -1438,6 +1469,31 @@ pub(crate) fn remove_obsolete_files<F: Fs>(fs: &F, dir: &Path, paths: &[PathBuf]
 mod tests {
     use super::*;
     use hourwing_tablet_contract::retry_ledger::RetryLedgerConfig;
+
+    #[test]
+    fn v1_index_bytes_match_for_hot_and_shared_dense_and_sparse_ids() {
+        let mut bitmap = SeriesIdBitmap::new();
+        let mut rows = Vec::new();
+        for raw in (1..=4097).chain([1 << 32, (1 << 48) + 1]) {
+            let series_id = SeriesId(raw);
+            bitmap.insert(series_id);
+            rows.push(hourwing_tablet_contract::SeriesTimeBounds {
+                series_id,
+                time_range: TimeRange::inclusive(-1, raw as i64).unwrap(),
+            });
+        }
+        let index = SeriesTimeIndex::from(rows);
+        let mut legacy = vec![7, 8];
+        encode_series_bitmap(&mut legacy, &bitmap).unwrap();
+        encode_series_time_bounds_iter(&mut legacy, -1, index.iter()).unwrap();
+        bitmap.share_index(&index).unwrap();
+        let mut encoded = vec![7, 8];
+        encode_v1_index(&mut encoded, -1, &bitmap, &index).unwrap();
+        assert_eq!(encoded, legacy);
+        bitmap.insert(SeriesId(5000));
+        assert!(encode_v1_index(&mut encoded, -1, &bitmap, &index).is_err());
+        assert_eq!(encoded, legacy);
+    }
 
     #[test]
     fn v1_encoder_rejects_a_body_its_decoder_cannot_open() {

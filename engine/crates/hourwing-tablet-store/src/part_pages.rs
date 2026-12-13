@@ -199,7 +199,10 @@ impl PartPagesCache {
             || summary.sample_count != section.sample_count
             || summary.min_origin != section.min_origin
             || summary.max_origin != section.max_origin
-            || index.series_bitmap != section.series_bitmap
+            // The reader checked every bitmap ID against the decoded rows.
+            // Full row equality also proves membership for a shared index.
+            || (!section.series_bitmap.shares_index(&section.series_time_bounds)
+                && index.series_bitmap != section.series_bitmap)
             || !index
                 .series_time_bounds
                 .iter()
@@ -231,10 +234,15 @@ impl PartPagesCache {
             return Ok((hit, file));
         }
         let reader = L1PartReader::open(file)?;
-        if reader.meta() != meta {
+        let (mut disk, pages, pages_end, file) = reader.into_parts();
+        if meta.series_bitmap.shares_index(&meta.series_time_bounds) {
+            // Both ID sets are proven identical to their own bounds. Let the
+            // full metadata comparison below read the catalog's pages once.
+            disk.series_bitmap = meta.series_bitmap.clone();
+        }
+        if &disk != meta {
             return Err(mismatch());
         }
-        let (_, pages, pages_end, file) = reader.into_parts();
         let pages = Arc::new(PartPages {
             pages,
             location: Location::L1 { pages_end },
@@ -367,6 +375,27 @@ mod tests {
         let seq = meta.max_origin.tablet_seq;
         let path = Path::new("/p").join(format!("{}-{seq}", meta.part_id));
         fs.open(&path, Open::READ).unwrap()
+    }
+
+    #[test]
+    fn miss_checks_shared_ids_and_detached_bitmap_against_disk() {
+        let fs = CrashFs::new();
+        fs.mkdir(Path::new("/p")).unwrap();
+        let mut meta = part(&fs, 1, 2, 1);
+        let cache = PartPagesCache::new(0);
+        meta.series_bitmap.insert(SeriesId(3));
+        assert!(cache.l1(&meta, open(&fs, &meta)).is_err());
+
+        let mut rows: Vec<_> = meta.series_time_bounds.iter().collect();
+        rows[1].series_id = SeriesId(3);
+        meta.series_time_bounds = rows.into();
+        meta.series_bitmap = Default::default();
+        meta.series_bitmap.insert(SeriesId(1));
+        meta.series_bitmap.insert(SeriesId(3));
+        meta.series_bitmap
+            .share_index(&meta.series_time_bounds)
+            .unwrap();
+        assert!(cache.l1(&meta, open(&fs, &meta)).is_err());
     }
 
     #[test]

@@ -28,6 +28,7 @@ struct IndexData {
 
 struct Block {
     base: [u64; 3],
+    max_id: u64,
     width: [u8; 3],
     // Only the backing changes, once, after the entire batch seals successfully.
     storage: RwLock<Storage>,
@@ -73,9 +74,39 @@ impl Block {
         *packed_bytes += bytes.len();
         Self {
             base,
+            max_id: high[0],
             width,
             storage: RwLock::new(Storage::Heap(bytes.into())),
         }
+    }
+
+    fn pin(&self) -> Pin {
+        match &*self.storage.read().expect("bounds lock poisoned") {
+            Storage::Heap(bytes) => Pin::Heap(bytes.clone()),
+            Storage::Paged(file, offset) => Pin::Paged(file.as_ref().clone(), *offset),
+        }
+    }
+
+    // Bitmap operations only need the first column.
+    fn raw_id(&self, bytes: &[u8], row: usize) -> u64 {
+        let pos = row * self.width.iter().copied().sum::<u8>() as usize;
+        let width = self.width[0] as usize;
+        let mut raw = [0; 8];
+        raw[..width].copy_from_slice(&bytes[pos..pos + width]);
+        self.base[0] + u64::from_le_bytes(raw)
+    }
+
+    fn find_id(&self, bytes: &[u8], count: usize, id: SeriesId) -> Option<usize> {
+        let (mut lo, mut hi) = (0, count);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match self.raw_id(bytes, mid).cmp(&id.0) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Some(mid),
+            }
+        }
+        None
     }
 
     fn read(&self, bytes: &[u8], row: usize) -> SeriesTimeBounds {
@@ -129,8 +160,7 @@ impl fmt::Debug for SeriesTimeIndex {
 
 impl PartialEq for SeriesTimeIndex {
     fn eq(&self, other: &Self) -> bool {
-        self.len == other.len
-            && (std::ptr::eq(self.blocks(), other.blocks()) || self.iter().eq(other.iter()))
+        self.len == other.len && (self.shares_storage(other) || self.iter().eq(other.iter()))
     }
 }
 
@@ -147,6 +177,37 @@ impl SeriesTimeIndex {
 
     fn blocks(&self) -> &[Block] {
         self.data.as_ref().map_or(&[], |data| &data.blocks)
+    }
+
+    pub(super) fn shares_storage(&self, other: &Self) -> bool {
+        std::ptr::eq(self.blocks(), other.blocks())
+    }
+
+    // For sorted rows the minimum ID in each header is the first ID.
+    // Return the candidate block and its actual length, including a short tail.
+    fn block_for(&self, id: SeriesId) -> Option<(usize, usize)> {
+        let blocks = self.blocks();
+        let end = blocks.partition_point(|block| block.base[0] <= id.0);
+        let i = end.checked_sub(1)?;
+        // Reject gaps and IDs past the tail before accessing the packed bytes.
+        if id.0 > blocks[i].max_id {
+            return None;
+        }
+        Some((i, (self.len - i * ROWS).min(ROWS)))
+    }
+
+    pub(super) fn contains_id(&self, id: SeriesId) -> bool {
+        let Some((i, count)) = self.block_for(id) else {
+            return false;
+        };
+        let block = &self.blocks()[i];
+        block.base[0] == id.0
+            || block.max_id == id.0
+            || block.find_id(block.pin().bytes(), count, id).is_some()
+    }
+
+    pub(super) fn ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.view().into_ids()
     }
 
     pub fn block_count(&self) -> usize {
@@ -179,16 +240,7 @@ impl SeriesTimeIndex {
 
     /// Capture once per part cursor. No storage lock is held during the scan.
     pub fn view(&self) -> SeriesTimeView<'_> {
-        let pins = self
-            .blocks()
-            .iter()
-            .map(
-                |block| match &*block.storage.read().expect("bounds lock poisoned") {
-                    Storage::Heap(bytes) => Pin::Heap(bytes.clone()),
-                    Storage::Paged(file, offset) => Pin::Paged(file.as_ref().clone(), *offset),
-                },
-            )
-            .collect();
+        let pins = self.blocks().iter().map(Block::pin).collect();
         SeriesTimeView { index: self, pins }
     }
 
@@ -201,6 +253,19 @@ impl SeriesTimeIndex {
 enum Pin {
     Heap(Arc<[u8]>),
     Paged(PageFile, usize),
+}
+
+impl Pin {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Heap(bytes) => bytes.as_ref(),
+            Self::Paged(file, offset) => {
+                #[cfg(test)]
+                tests::PAGE_READS.set(tests::PAGE_READS.get() + 1);
+                &file.as_ref()[*offset..]
+            }
+        }
+    }
 }
 
 impl Drop for Pin {
@@ -219,7 +284,7 @@ pub struct SeriesTimeView<'a> {
     pins: Vec<Pin>,
 }
 
-impl SeriesTimeView<'_> {
+impl<'a> SeriesTimeView<'a> {
     pub fn len(&self) -> usize {
         self.index.len
     }
@@ -230,11 +295,16 @@ impl SeriesTimeView<'_> {
 
     fn at(&self, i: usize) -> SeriesTimeBounds {
         let block = i / ROWS;
-        let bytes = match &self.pins[block] {
-            Pin::Heap(bytes) => bytes.as_ref(),
-            Pin::Paged(file, offset) => &file.as_ref()[*offset..],
-        };
-        self.index.blocks()[block].read(bytes, i % ROWS)
+        self.index.blocks()[block].read(self.pins[block].bytes(), i % ROWS)
+    }
+
+    fn raw_id(&self, i: usize) -> u64 {
+        let block = i / ROWS;
+        self.index.blocks()[block].raw_id(self.pins[block].bytes(), i % ROWS)
+    }
+
+    pub(super) fn into_ids(self) -> impl Iterator<Item = u64> + 'a {
+        (0..self.len()).map(move |i| self.raw_id(i))
     }
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = SeriesTimeBounds> + '_ {
@@ -242,17 +312,11 @@ impl SeriesTimeView<'_> {
     }
 
     pub fn lookup(&self, id: SeriesId) -> Option<TimeRange> {
-        let (mut lo, mut hi) = (0, self.len());
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let row = self.at(mid);
-            match row.series_id.cmp(&id) {
-                std::cmp::Ordering::Less => lo = mid + 1,
-                std::cmp::Ordering::Greater => hi = mid,
-                std::cmp::Ordering::Equal => return Some(row.time_range),
-            }
-        }
-        None
+        let (i, count) = self.index.block_for(id)?;
+        let block = &self.index.blocks()[i];
+        let bytes = self.pins[i].bytes();
+        let row = block.find_id(bytes, count, id)?;
+        Some(block.read(bytes, row).time_range)
     }
 }
 
@@ -317,5 +381,68 @@ impl SeriesTimeBatch {
             offset += bytes.len();
         }
         Ok(moved)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parts::SeriesIdBitmap;
+    use hourwing_faultfs::{Fs, RealFs};
+
+    // Process-wide PageFile counters also include concurrent paging tests.
+    // Count even transient reads that immediately unpin the image.
+    thread_local! {
+        pub(super) static PAGE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn gaps_and_tail_misses_leave_paged_bounds_cold() {
+        let first_max = 2 * ROWS as u64;
+        let last = SeriesId::MAX_LOCAL_ID - 1;
+        let time_range = TimeRange::inclusive(-1, 1).unwrap();
+        let mut ids = SeriesIdBitmap::new();
+        let rows = (1..=ROWS as u64)
+            .map(|i| 2 * i)
+            .chain([last - 2, last])
+            .map(|raw| {
+                let series_id = SeriesId(raw);
+                ids.insert(series_id);
+                SeriesTimeBounds {
+                    series_id,
+                    time_range,
+                }
+            })
+            .collect::<Vec<_>>();
+        let index = SeriesTimeIndex::from(rows);
+        ids.share_index(&index).unwrap();
+        let mut batch = SeriesTimeBatch::default();
+        for block in 0..index.block_count() {
+            batch.push(&index, block);
+        }
+        let writer = RealFs::default()
+            .page_writer(&std::env::temp_dir())
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.seal_with_counts(writer).unwrap().0, 2);
+
+        let before = PAGE_READS.get();
+        let view = index.view();
+        for raw in [1, first_max + 1, last - 3, last + 1] {
+            assert!(!ids.contains(SeriesId(raw)));
+            assert_eq!(view.lookup(SeriesId(raw)), None);
+        }
+        for raw in [2, first_max, last - 2, last] {
+            assert!(ids.contains(SeriesId(raw)));
+        }
+        assert_eq!(PAGE_READS.get(), before);
+
+        // Endpoints still have readable times. Interior holes need an exact search.
+        for raw in [first_max, last - 2, last] {
+            assert_eq!(view.lookup(SeriesId(raw)), Some(time_range));
+        }
+        assert!(PAGE_READS.get() > before);
+        assert!(!ids.contains(SeriesId(3)));
+        assert_eq!(view.lookup(SeriesId(last - 1)), None);
     }
 }

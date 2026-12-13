@@ -37,11 +37,15 @@ The cold directory and the primary lookup both have paged representations. A bou
 
 Each immutable part stores per-series time bounds in packed blocks. Old blocks can move to scratch files. A reader pins the backing it observed and can finish even if maintenance changes the next reader's backing. The last reader can release the clean mapping. Scratch files can be rebuilt from durable data. A scratch write failure leaves the old data readable and increments a failure counter.
 
-Track the size of mapped files, touched pages, resident heap buffers, pending staging rows and actual process RSS separately. The sum of file lengths can grow while RAM use stays within budget. A growing heap of per-part bitmaps and block descriptors can still raise the long-term floor. Large scans, concurrent compaction and recovery need their own peak measurements.
+The in-memory catalog verifies the full ordered sequence of IDs before sharing the time index as a membership set. On disk the bitmap and bounds remain separate for validation. A writer that mutates a shared set materializes a private Roaring tree. Point lookups check each block’s ID range, and a selected read reuses one view. Holes within a block can still require a cold lookup. The compaction planner first uses the largest input and the sum of input cardinalities as lower and upper bounds for a union. It reads the exact IDs when those bounds leave the decision open.
+
+The label index maps insertion ordinals back to IDs in blocks of 512. A four-byte entry has 12 bits for the slot and 20 for the local number. When either field cannot fit, the current block widens to full 64-bit IDs. Cache admission accounts for both allocations during the copy. Index eviction leaves the durable identity untouched.
+
+Track the size of mapped files, touched pages, resident heap buffers, pending staging rows and actual process RSS separately. The sum of file lengths can grow while RAM use stays within budget. Block descriptors, per-part metadata and long-lived snapshots can still raise the floor. Large scans, concurrent compaction and recovery need separate peak measurements.
 
 ### Remaining work
 
-Measure both identity directions, part metadata and reader pins under sustained churn. Bound duplicated membership data in cold parts, reduce tiny files under continuous low-rate writes, and repeat the run across several expiry intervals. Keep the following invariants.
+Measure both identity directions, part metadata and reader pins under sustained churn. Repeat the [small-file and memory tests](../evidence/2026-12-13-maintenance.md) across several expiry intervals, including sparse negative lookups and rewrites near the union limit. Keep the following invariants.
 
 1. Look up the scoped canonical labels on disk after a hot miss. Compare full labels even when hashes match. Concurrent cold writes for the same identity must resolve to one ID.
 2. Resolve an ID back to its labels at the reader's snapshot. Keep pages needed by readers and replicas available across checkpoint publication, compaction and handoff. Budget the memory held by pins and outstanding loads.

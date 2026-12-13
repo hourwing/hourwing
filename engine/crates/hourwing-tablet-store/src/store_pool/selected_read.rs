@@ -434,7 +434,9 @@ struct SeriesCursor<'a, Fl: File> {
     file: Fl,
     pages: Arc<PartPages>,
     time_range: TimeRange,
-    bitmap: &'a SeriesIdBitmap,
+    // A shared ID column is searched through the pinned view below. Only
+    // independent bitmaps need a separate membership check.
+    independent_bitmap: Option<&'a SeriesIdBitmap>,
     bounds: SeriesTimeView<'a>,
     /// `(shard, fanout)` of a hash-split L1 part, `(0, 0)` otherwise.
     hash_shard: (u16, u8),
@@ -464,7 +466,10 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
             file,
             pages,
             time_range: section.section_time_range,
-            bitmap: &section.series_bitmap,
+            independent_bitmap: (!section
+                .series_bitmap
+                .shares_index(&section.series_time_bounds))
+            .then_some(&section.series_bitmap),
             bounds: section.series_time_bounds.view(),
             hash_shard: (0, 0),
             whole_visible: section.is_fully_visible_at(watermark),
@@ -487,7 +492,8 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
             file,
             pages,
             time_range: meta.time_window,
-            bitmap: &meta.series_bitmap,
+            independent_bitmap: (!meta.series_bitmap.shares_index(&meta.series_time_bounds))
+                .then_some(&meta.series_bitmap),
             bounds: meta.series_time_bounds.view(),
             hash_shard: meta.hash_shard,
             whole_visible: meta.is_fully_visible_at(watermark),
@@ -498,11 +504,13 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
         })
     }
 
-    /// Whether a part holds rows of `series_id`, from its hash shard and series bitmap.
-    fn may_contain(&self, series_id: SeriesId) -> bool {
+    /// Apply cheap filters before looking up both membership and time bounds.
+    fn passes_filters(&self, series_id: SeriesId) -> bool {
         let (shard, fanout) = self.hash_shard;
         (fanout == 0 || hash_shard_for_series(series_id, fanout) == shard)
-            && self.bitmap.contains(series_id)
+            && self
+                .independent_bitmap
+                .is_none_or(|bitmap| bitmap.contains(series_id))
     }
 
     fn series_bounds(&self, series_id: SeriesId) -> Option<TimeRange> {
@@ -512,7 +520,7 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
     /// Whether this part's time index places `series_id` in one of `windows`.
     fn may_have_rows(&self, series_id: SeriesId, windows: &[TimeRange]) -> bool {
         overlaps(windows, self.time_range)
-            && self.may_contain(series_id)
+            && self.passes_filters(series_id)
             && self
                 .series_bounds(series_id)
                 .is_some_and(|bounds| overlaps(windows, bounds))
@@ -521,10 +529,12 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
     /// Whether the time index rules out rows of `series_id` in `windows`.
     fn skips(&self, series_id: SeriesId, windows: &[TimeRange]) -> bool {
         !overlaps(windows, self.time_range)
-            || !self.may_contain(series_id)
+            || !self.passes_filters(series_id)
             || self
                 .series_bounds(series_id)
-                .is_some_and(|bounds| !overlaps(windows, bounds))
+                .map_or(self.independent_bitmap.is_none(), |bounds| {
+                    !overlaps(windows, bounds)
+                })
     }
 
     /// The rows of `series_id` in page `idx`, decoding the page unless it is cached. With
@@ -608,7 +618,7 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
         };
         if self.time_range.intersect(win).is_none()
             || older(self.time_range.max_ts, best)
-            || !self.may_contain(series_id)
+            || !self.passes_filters(series_id)
         {
             return Ok(());
         }
@@ -616,6 +626,8 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
             if bounds.intersect(win).is_none() || older(bounds.max_ts, best) {
                 return Ok(());
             }
+        } else if self.independent_bitmap.is_none() {
+            return Ok(());
         }
         let pages = Arc::clone(&self.pages);
         self.page_hint = first_page_from(pages.pages(), self.page_hint, series_id);

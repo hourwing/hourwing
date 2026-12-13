@@ -600,6 +600,9 @@ fn inspection_counts_definitions_and_reads_only_ambiguous_sample_pages() {
 
 #[test]
 fn v2_churn_compaction_narrow_window_quota_pruning_and_v3_bounded_parts_touched() {
+    use hourwing_faultfs::RealFs;
+    use hourwing_tablet_contract::parts::SeriesTimeBatch;
+
     let clock = Arc::new(SimClock::new(1_000_000_000));
     let fs = MeteredFs::new(CrashFs::new());
     let cfg = TabletPoolConfig {
@@ -776,6 +779,25 @@ fn v2_churn_compaction_narrow_window_quota_pruning_and_v3_bounded_parts_touched(
         .collect();
     assert_eq!(s3_part_ids.len(), 6);
 
+    // Page the actual catalog indexes through their snapshot handles before
+    // planning the overlapping union. The metered part files stay on CrashFs.
+    let scratch = tempfile::tempdir().unwrap();
+    let page_inputs = |ids: &[u64], parts: &[hourwing_tablet_contract::SingleScopePartMeta]| {
+        let mut batch = SeriesTimeBatch::default();
+        for part in parts.iter().filter(|m| ids.contains(&m.part_id)) {
+            assert!(part.series_bitmap.shares_index(&part.series_time_bounds));
+            for block in 0..part.series_time_bounds.block_count() {
+                batch.push(&part.series_time_bounds, block);
+            }
+        }
+        assert!(batch.bytes() > 0);
+        let fs = RealFs::default();
+        batch
+            .seal(fs.page_writer(scratch.path()).unwrap().unwrap())
+            .unwrap();
+    };
+    page_inputs(&s3_part_ids[..4], &pool.l1_parts(TabletId(1)).unwrap());
+
     let merge_policy = CompactionPolicy {
         tier: ScopeTier::Small,
         s_max: 200,
@@ -789,6 +811,7 @@ fn v2_churn_compaction_narrow_window_quota_pruning_and_v3_bounded_parts_touched(
     let merged_part_id = match merge_exec {
         CompactionExecution::Merged { output, .. } => {
             assert_eq!(output.1.series_bitmap.len(), 130);
+            page_inputs(&[output.1.part_id], std::slice::from_ref(&output.1));
             output.1.part_id
         }
         other => panic!("expected Merged, got {other:?}"),
@@ -847,7 +870,7 @@ fn v2_churn_compaction_narrow_window_quota_pruning_and_v3_bounded_parts_touched(
     for m in &shard_metas {
         assert_eq!(m.hash_shard.1, 2);
         let expected_idx = m.hash_shard.0;
-        for raw_sid in m.series_bitmap.0.iter() {
+        for raw_sid in m.series_bitmap.iter() {
             assert_eq!(hash_shard_for_series(SeriesId(raw_sid), 2), expected_idx);
         }
     }

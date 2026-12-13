@@ -20,8 +20,8 @@
 //! ```
 
 use crate::codec::{
-    append_framed_block, build_encoded_sample_section_in, decode_origin_seq, decode_samples_page,
-    decode_series_bitmap, decode_series_time_bounds, decompress_framed_block, encode_origin_seq,
+    append_framed_block, build_encoded_sample_section_in, decode_origin_seq,
+    decode_part_series_index, decode_samples_page, decompress_framed_block, encode_origin_seq,
     encode_series_bitmap, encode_series_time_bounds, part_metadata_buffer, sample_buffer,
     upsert_lww, PageIndexEntry, SamplePageScratch,
 };
@@ -167,13 +167,7 @@ fn decode_section_index(
 ) -> Result<L0DecodedSectionIndex> {
     let raw = decompress_framed_block(framed)?;
     let mut r = Reader::new(&raw);
-    let series_bitmap = decode_series_bitmap(&mut r)?;
-    let series_time_bounds = decode_series_time_bounds(&mut r, base_ts)?;
-    if series_bitmap.len() != series_time_bounds.len() as u64 {
-        return Err(ContractError::CorruptFormat(
-            "L0 section series_bitmap len != series_time_bounds len",
-        ));
-    }
+    let (series_bitmap, series_time_bounds) = decode_part_series_index(&mut r, base_ts)?;
     let page_count = usize::try_from(
         r.uvarint()
             .map_err(|_| ContractError::CorruptFormat("L0 section page_count"))?,
@@ -250,14 +244,17 @@ pub fn encode_l0_part_bytes(
 
         let index_len = file_bytes.len() as u64 - index_offset;
 
+        let series_time_bounds = encoded.series_time_bounds.into();
+        let mut series_bitmap = encoded.series_bitmap;
+        series_bitmap.share_index(&series_time_bounds)?;
         sections.push(L0ScopeSection {
             scope_id,
             page_offset,
             page_len,
             index_offset,
             index_len,
-            series_bitmap: encoded.series_bitmap,
-            series_time_bounds: encoded.series_time_bounds.into(),
+            series_bitmap,
+            series_time_bounds,
             section_time_range: encoded.time_range,
             sample_count: encoded.sample_count,
             min_origin: encoded.min_origin,
@@ -595,14 +592,17 @@ impl<Fl: File> L0PartReader<Fl> {
             let idx = self
                 .read_section_index(sec.scope_id)?
                 .ok_or(ContractError::CorruptFormat("missing L0 section index"))?;
+            let series_time_bounds = idx.series_time_bounds.into();
+            let mut series_bitmap = idx.series_bitmap;
+            series_bitmap.share_index(&series_time_bounds)?;
             full_sections.push(L0ScopeSection {
                 scope_id: sec.scope_id,
                 page_offset: sec.page_offset,
                 page_len: sec.page_len,
                 index_offset: sec.index_offset,
                 index_len: sec.index_len,
-                series_bitmap: idx.series_bitmap,
-                series_time_bounds: idx.series_time_bounds.into(),
+                series_bitmap,
+                series_time_bounds,
                 section_time_range: sec.section_time_range,
                 sample_count: sec.sample_count,
                 min_origin: sec.min_origin,

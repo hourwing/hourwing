@@ -6,6 +6,7 @@ use crate::error::{ContractError, Result};
 use crate::format::{L0_PART_MAGIC, PART_MAGIC};
 use crate::ids::{OriginSeq, ReadWatermark, ScopeId, SeriesId, TabletId};
 use roaring::{RoaringBitmap, RoaringTreemap};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 mod bounds;
@@ -22,17 +23,40 @@ pub enum ScopeTier {
     Large,
 }
 
-/// 64-bit `SeriesId` bitmap backed by `roaring::RoaringTreemap` (partitioning `[slot:16][local_hi:16]` into `RoaringBitmap`s).
-/// Cloning part metadata shares the treemap. The first write to a shared bitmap
-/// detaches the writer, leaving existing snapshots unchanged.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct SeriesIdBitmap(pub Arc<RoaringTreemap>);
+/// Builders and short-lived readers use Roaring. Catalogs can share the ID
+/// column of the immutable time index, including its transition to pages.
+#[derive(Clone, Debug)]
+pub struct SeriesIdBitmap(Arc<IdSet>);
+
+#[derive(Clone, Debug)]
+enum IdSet {
+    Tree(RoaringTreemap),
+    Indexed(SeriesTimeIndex),
+}
+
+impl Default for SeriesIdBitmap {
+    fn default() -> Self {
+        Self::from(RoaringTreemap::new())
+    }
+}
+
+impl PartialEq for SeriesIdBitmap {
+    fn eq(&self, other: &Self) -> bool {
+        if Arc::ptr_eq(&self.0, &other.0) {
+            return true;
+        }
+        match (&*self.0, &*other.0) {
+            (IdSet::Tree(a), IdSet::Tree(b)) => a == b,
+            _ => self.len() == other.len() && self.iter().eq(other.iter()),
+        }
+    }
+}
 
 impl Eq for SeriesIdBitmap {}
 
 impl From<RoaringTreemap> for SeriesIdBitmap {
     fn from(bitmap: RoaringTreemap) -> Self {
-        Self(Arc::new(bitmap))
+        Self(Arc::new(IdSet::Tree(bitmap)))
     }
 }
 
@@ -41,24 +65,90 @@ impl SeriesIdBitmap {
         Self::default()
     }
 
-    #[inline]
+    /// Check exact membership and order, independent of timestamps.
+    pub fn verify_index(&self, index: &SeriesTimeIndex) -> Result<()> {
+        if !self.shares_index(index)
+            && (self.len() != index.len() as u64 || !self.iter().eq(index.ids()))
+        {
+            return Err(ContractError::CorruptFormat(
+                "series bitmap and time bounds have different IDs",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Only discard the tree after proving exact equality, including order.
+    /// Call before handing the index to the pager.
+    pub fn share_index(&mut self, index: &SeriesTimeIndex) -> Result<()> {
+        self.verify_index(index)?;
+        if !index.is_empty() && !self.shares_index(index) {
+            self.0 = Arc::new(IdSet::Indexed(index.clone()));
+        }
+        Ok(())
+    }
+
+    pub fn shares_index(&self, index: &SeriesTimeIndex) -> bool {
+        matches!(&*self.0, IdSet::Indexed(ids) if ids.shares_storage(index))
+    }
+
+    /// Ascending raw IDs. A scan pins the index once and reads only IDs.
+    pub fn iter(&self) -> impl Iterator<Item = u64> + '_ {
+        let (tree, indexed) = match &*self.0 {
+            IdSet::Tree(tree) => (Some(tree.iter()), None),
+            IdSet::Indexed(index) => (None, Some(index.ids())),
+        };
+        tree.into_iter()
+            .flatten()
+            .chain(indexed.into_iter().flatten())
+    }
+
+    /// The wire format always uses Roaring. Do not cache the reconstructed tree.
+    pub fn as_roaring(&self) -> Cow<'_, RoaringTreemap> {
+        match &*self.0 {
+            IdSet::Tree(tree) => Cow::Borrowed(tree),
+            IdSet::Indexed(index) => Cow::Owned(index.ids().collect()),
+        }
+    }
+
     pub fn insert(&mut self, series_id: SeriesId) -> bool {
-        Arc::make_mut(&mut self.0).insert(series_id.0)
+        let set = Arc::make_mut(&mut self.0);
+        match set {
+            IdSet::Tree(tree) => tree.insert(series_id.0),
+            IdSet::Indexed(index) => {
+                let view = index.view();
+                if view.lookup(series_id).is_some() {
+                    return false;
+                }
+                let mut tree: RoaringTreemap = view.into_ids().collect();
+                let added = tree.insert(series_id.0);
+                *set = IdSet::Tree(tree);
+                added
+            }
+        }
     }
 
     #[inline]
     pub fn contains(&self, series_id: SeriesId) -> bool {
-        self.0.contains(series_id.0)
+        match &*self.0 {
+            IdSet::Tree(tree) => tree.contains(series_id.0),
+            IdSet::Indexed(index) => index.contains_id(series_id),
+        }
     }
 
     #[inline]
     pub fn len(&self) -> u64 {
-        self.0.len()
+        match &*self.0 {
+            IdSet::Tree(tree) => tree.len(),
+            IdSet::Indexed(index) => index.len() as u64,
+        }
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        match &*self.0 {
+            IdSet::Tree(tree) => tree.is_empty(),
+            IdSet::Indexed(index) => index.is_empty(),
+        }
     }
 
     /// Projects the lower 32 bits for a specific upper 32-bit key `([slot:16][local_hi:16])` into a `RoaringBitmap`.
@@ -66,7 +156,7 @@ impl SeriesIdBitmap {
         let mut bm = RoaringBitmap::new();
         let prefix = u64::from(upper_u32) << 32;
         let end = prefix | u64::from(u32::MAX);
-        for raw in self.0.iter() {
+        for raw in self.iter() {
             if raw < prefix {
                 continue;
             }
@@ -78,11 +168,19 @@ impl SeriesIdBitmap {
         bm
     }
 
+    /// Stream a catalog's IDs straight into the working union.
+    fn union_into(&self, acc: &mut RoaringTreemap) {
+        match &*self.0 {
+            IdSet::Tree(tree) => *acc |= tree,
+            IdSet::Indexed(index) => acc.extend(index.ids()),
+        }
+    }
+
     /// Computes exact union cardinality `U = |∪ series(Mi)|` across candidate parts (§5.3).
     pub fn union_cardinality<'a>(bitmaps: impl IntoIterator<Item = &'a Self>) -> u64 {
         let mut acc = RoaringTreemap::new();
         for bm in bitmaps {
-            acc |= bm.0.as_ref();
+            bm.union_into(&mut acc);
         }
         acc.len()
     }
@@ -367,7 +465,7 @@ impl CompactionWindow {
                 "cannot evaluate or merge parts across different tablet_id or scope_id",
             ));
         }
-        self.series |= part.series_bitmap.0.as_ref();
+        part.series_bitmap.union_into(&mut self.series);
         self.min_ts = self.min_ts.min(part.time_window.min_ts);
         self.max_ts = self.max_ts.max(part.time_window.max_ts);
         self.total_samples = self.total_samples.saturating_add(part.sample_count);
@@ -463,6 +561,50 @@ mod tests {
         section.min_origin = OriginSeq::new(Epoch(2), TabletSeq(1), 0);
         assert!(!section.is_fully_visible_at(wm(1, 5)));
         assert!(section.is_fully_visible_at(wm(2, 5)));
+    }
+
+    #[test]
+    fn catalog_ids_require_exact_order_and_ignore_time_in_set_equality() {
+        let ids = [SeriesId(1), SeriesId(3), SeriesId((1 << 32) + 2)];
+        let bounds = |ids: &[SeriesId], ts| {
+            SeriesTimeIndex::from(
+                ids.iter()
+                    .map(|&series_id| SeriesTimeBounds {
+                        series_id,
+                        time_range: TimeRange::inclusive(ts, ts).unwrap(),
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let mut hot = SeriesIdBitmap::new();
+        for id in ids {
+            hot.insert(id);
+        }
+        let mut copy = hot.clone();
+        for bad in [
+            &ids[..2],
+            &[ids[0], SeriesId(2), ids[2]],
+            &[ids[0], ids[0], ids[2]],
+            &[ids[2], ids[1], ids[0]],
+        ] {
+            assert!(matches!(
+                copy.share_index(&bounds(bad, 0)),
+                Err(ContractError::CorruptFormat(_))
+            ));
+            assert!(Arc::ptr_eq(&copy.0, &hot.0));
+        }
+        let index = bounds(&ids, 1);
+        copy.share_index(&index).unwrap();
+        assert!(copy.shares_index(&index));
+        assert_eq!(copy, hot);
+        assert!(!copy.contains(SeriesId(2)));
+        for key in [0, 1, 2] {
+            assert_eq!(copy.bucket_bitmap(key), hot.bucket_bitmap(key));
+        }
+        let different_times = bounds(&ids, 2);
+        hot.share_index(&different_times).unwrap();
+        assert!(!copy.shares_index(&different_times));
+        assert_eq!(copy, hot);
     }
 
     #[test]

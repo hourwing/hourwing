@@ -626,13 +626,11 @@ pub(crate) fn execute_l1_compaction_with_writer<F: Fs>(
             // Defense-in-depth invariant check: shards are strictly pairwise disjoint in SeriesId!
             let mut seen = roaring::RoaringTreemap::new();
             for (_, m) in &outputs {
-                let bitmap = m.series_bitmap.0.as_ref();
-                if !seen.is_disjoint(bitmap) {
+                if !m.series_bitmap.iter().all(|id| seen.insert(id)) {
                     return Err(ContractError::CorruptFormat(
                         "hash-split shards produced overlapping SeriesIds",
                     ));
                 }
-                seen |= bitmap;
             }
             if seen.len() != union_series {
                 return Err(ContractError::CorruptFormat(
@@ -767,6 +765,96 @@ pub(crate) fn plan_compaction_from_refs(
     )
 }
 
+/// One growing, time-sorted planner run. Execution still needs the exact
+/// cardinality in its public decision, whereas planning only needs a yes/no.
+struct MergeProbe {
+    total_samples: u64,
+    max_ts: i64,
+    lower: u64,
+    upper: u64,
+    // Exact union and the number of leading parts it already includes.
+    exact: Option<(CompactionWindow, usize)>,
+}
+
+impl MergeProbe {
+    fn new(first: &SingleScopePartMeta) -> Result<Self> {
+        first.validate()?;
+        let count = first.series_bitmap.len();
+        Ok(Self {
+            total_samples: first.sample_count,
+            max_ts: first.time_window.max_ts,
+            lower: count,
+            upper: count,
+            exact: None,
+        })
+    }
+
+    fn push(&mut self, first: &SingleScopePartMeta, part: &SingleScopePartMeta) -> Result<()> {
+        // Keep CompactionWindow::push's validation order even below min_merge_width.
+        part.validate()?;
+        if part.tablet_id != first.tablet_id || part.scope_id != first.scope_id {
+            return Err(ContractError::CrossScopePartViolation(
+                "cannot evaluate or merge parts across different tablet_id or scope_id",
+            ));
+        }
+        self.total_samples = self.total_samples.saturating_add(part.sample_count);
+        self.max_ts = self.max_ts.max(part.time_window.max_ts);
+        let count = part.series_bitmap.len();
+        self.lower = self.lower.max(count);
+        self.upper = self.upper.saturating_add(count);
+        Ok(())
+    }
+
+    fn can_merge(
+        &mut self,
+        run: &[&SingleScopePartMeta],
+        w: u64,
+        policy: CompactionPolicy,
+    ) -> Result<bool> {
+        // Within one shard the first part has the minimum timestamp.
+        let span = self
+            .max_ts
+            .saturating_sub(run[0].time_window.min_ts)
+            .saturating_add(1);
+        if self.total_samples > policy.samples_max
+            || span > policy.t_max_ms
+            || self.lower > policy.s_max
+        {
+            return Ok(false);
+        }
+        // ceil(U * 10_000 / W) <= A iff U * 10_000 <= A * W.
+        let denominator = u128::from(w.max(1));
+        let budget = u128::from(policy.a_max_bps) * denominator;
+        let scaled_upper = u128::from(self.upper) * 10_000;
+        if self.upper <= policy.s_max && scaled_upper <= budget {
+            return Ok(true);
+        }
+        // evaluate casts the quotient to u64. Defer to it if that can wrap.
+        if u128::from(self.lower) * 10_000 > budget
+            && scaled_upper <= u128::from(u64::MAX) * denominator
+        {
+            return Ok(false);
+        }
+
+        // Only an ambiguous interval needs IDs. Reuse the exact prefix even
+        // if later extensions were decided from bounds alone.
+        let (window, included) = match self.exact {
+            Some(ref mut pair) => pair,
+            None => self.exact.insert((CompactionWindow::new(run[0])?, 1)),
+        };
+        for part in &run[*included..] {
+            window.push(part)?;
+        }
+        *included = run.len();
+        let CompactionDecision::Merge { union_series, .. } = window.evaluate(w, policy) else {
+            return Ok(false);
+        };
+        self.lower = union_series;
+        self.upper = union_series;
+        Ok(true)
+    }
+}
+
 pub(crate) fn plan_l1_merge_from_refs(
     l1_parts: &[&SingleScopePartMeta],
     classifier: &ScopeTierClassifier,
@@ -831,7 +919,7 @@ pub(crate) fn plan_l1_merge_from_refs(
             if extra_turn_rows.is_some_and(|limit| first.sample_count > limit) {
                 continue;
             }
-            let mut window = CompactionWindow::new(first)?;
+            let mut window = MergeProbe::new(first)?;
             let mut largest = first.sample_count;
             let mut balanced = None;
             let upper = start.saturating_add(max_w).min(parts.len());
@@ -841,16 +929,16 @@ pub(crate) fn plan_l1_merge_from_refs(
                 {
                     break;
                 }
-                window.push(part)?;
+                window.push(first, part)?;
                 largest = largest.max(part.sample_count);
                 let end = start + offset + 2;
                 if end - start < min_w {
                     continue;
                 }
-                let CompactionDecision::Merge { total_samples, .. } = window.evaluate(w, policy)
-                else {
+                if !window.can_merge(&parts[start..end], w, policy)? {
                     break;
-                };
+                }
+                let total_samples = window.total_samples;
                 let rest = total_samples.saturating_sub(largest);
                 if largest <= rest.saturating_mul(2) {
                     balanced = Some(end);
@@ -957,6 +1045,147 @@ mod tests {
             sample_count: count,
             min_origin: OriginSeq::new(Epoch(1), TabletSeq(1), 0),
             max_origin: OriginSeq::new(Epoch(1), TabletSeq(2), 0),
+        }
+    }
+
+    #[test]
+    fn merge_probe_matches_eager_union_and_skips_decidable_prefixes() {
+        let part = |id: u64, ids: &[u64]| {
+            let mut p = synth_l1(id, ScopeId(2), 0, id as i64, id as i64);
+            let mut bounds = Vec::new();
+            for &raw in ids {
+                let series_id = SeriesId(raw);
+                p.series_bitmap.insert(series_id);
+                bounds.push(SeriesTimeBounds {
+                    series_id,
+                    time_range: p.time_window,
+                });
+            }
+            p.sample_count = ids.len() as u64;
+            p.series_time_bounds = bounds.into();
+            p.series_bitmap.share_index(&p.series_time_bounds).unwrap();
+            p
+        };
+        let parts = [
+            part(1, &[1, 2, 3]),
+            part(2, &[1, 2, 3]),
+            part(3, &[4]),
+            part(4, &[1, 5]),
+            part(5, &[6]),
+        ];
+        let refs: Vec<_> = parts.iter().collect();
+        let compare = |w, policy: CompactionPolicy, min_width| {
+            let mut eager = CompactionWindow::new(refs[0]).unwrap();
+            let mut probe = MergeProbe::new(refs[0]).unwrap();
+            let mut scanned = Vec::new();
+            for end in 2..=refs.len() {
+                eager.push(refs[end - 1]).unwrap();
+                probe.push(refs[0], refs[end - 1]).unwrap();
+                if end < min_width {
+                    continue;
+                }
+                let expected = eager.evaluate(w, policy);
+                let merge = probe.can_merge(&refs[..end], w, policy).unwrap();
+                assert_eq!(
+                    merge,
+                    matches!(expected, CompactionDecision::Merge { .. }),
+                    "prefix={end}, w={w}, policy={policy:?}"
+                );
+                scanned.push(probe.exact.as_ref().map_or(0, |(_, n)| *n));
+                let CompactionDecision::Merge { total_samples, .. } = expected else {
+                    break;
+                };
+                assert_eq!(probe.total_samples, total_samples);
+            }
+            scanned
+        };
+        let policy = CompactionPolicy {
+            tier: ScopeTier::Small,
+            s_max: 10,
+            a_max_bps: 10_000,
+            samples_max: 10,
+            t_max_ms: 5,
+        };
+        assert_eq!(compare(10, policy, 2), [0, 0, 0, 0]);
+        assert_eq!(compare(2, policy, 2), [0]);
+        // Exact U=3, then U<=4 suffices, then catch up the skipped and new parts.
+        assert_eq!(compare(5, policy, 2), [2, 2, 4, 5]);
+        for w in [0, 3, u64::MAX] {
+            for s_max in [2, 3, 5, 10] {
+                for a_max_bps in [9_999, 10_000, 16_666, 16_667, u64::MAX] {
+                    let limits = CompactionPolicy {
+                        s_max,
+                        a_max_bps,
+                        ..policy
+                    };
+                    compare(w, limits, 2);
+                    compare(w, limits, 3);
+                }
+            }
+        }
+        let mut limited = policy;
+        limited.samples_max = 5;
+        assert_eq!(compare(5, limited, 2), [0]);
+        limited = policy;
+        limited.t_max_ms = 1;
+        assert_eq!(compare(5, limited, 2), [0]);
+
+        // All prefixes here are balanced and the first pair fits. Compare
+        // the actual plan with the longest exact prefix, including its order.
+        let scope_id = ScopeId(2);
+        for w in 3..=6 {
+            let mut classifier = ScopeTierClassifier::new(ScopeTierConfig::default()).unwrap();
+            classifier.observe_window(scope_id, w);
+            let mut eager = CompactionWindow::new(refs[0]).unwrap();
+            let mut candidate_part_ids = vec![refs[0].part_id];
+            for part in &refs[1..] {
+                eager.push(part).unwrap();
+                if !matches!(eager.evaluate(w, policy), CompactionDecision::Merge { .. }) {
+                    break;
+                }
+                candidate_part_ids.push(part.part_id);
+            }
+            let plan =
+                plan_next_compaction(&[], &parts, &classifier, Some(policy), Default::default());
+            assert_eq!(
+                plan,
+                Ok(Some(CompactionTask::RegularUnionMerge {
+                    scope_id,
+                    candidate_part_ids
+                }))
+            );
+        }
+    }
+
+    #[test]
+    fn merge_probe_preserves_validation_before_the_first_policy_check() {
+        let classifier = ScopeTierClassifier::new(ScopeTierConfig::default()).unwrap();
+        let cfg = CompactionPlannerConfig {
+            min_merge_width: 3,
+            ..Default::default()
+        };
+        let mut first = synth_l1(1, ScopeId(2), 1, 0, 1);
+        first.sample_count = u64::MAX;
+        let second = synth_l1(2, ScopeId(2), 1, 2, 3);
+        let mut last = synth_l1(3, ScopeId(2), 1, 4, 5);
+        last.tablet_id = TabletId(2);
+        for level in [0, 1] {
+            last.level = level;
+            let mut eager = CompactionWindow::new(&first).unwrap();
+            eager.push(&second).unwrap();
+            let expected = eager.push(&last).unwrap_err();
+            // The sample budget already fails, but the third part still needs
+            // validation, including metadata errors before cross-tablet errors.
+            let plan = plan_l1_merge_from_refs(
+                &[&last, &second, &first],
+                &classifier,
+                None,
+                cfg,
+                None,
+                None,
+                None,
+            );
+            assert_eq!(plan, Err(expected));
         }
     }
 

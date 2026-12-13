@@ -332,10 +332,11 @@ fn read_tablet<F: Fs>(
             L1_FOOTER_LEN,
             MAX_FRAME_BYTES,
         )?)?;
-        let (meta, _, _, _) = part.into_parts();
+        let (mut meta, _, _, _) = part.into_parts();
         if meta.part_id != id || meta.tablet_id != tid || meta.scope_id != scope {
             return Err(corrupt("V2 L1 part reference mismatch"));
         }
+        meta.series_bitmap.share_index(&meta.series_time_bounds)?;
         visit(&meta.series_time_bounds);
         l1_parts.push(meta);
         Ok(())
