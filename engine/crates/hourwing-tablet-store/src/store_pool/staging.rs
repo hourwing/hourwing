@@ -208,7 +208,7 @@ impl StagingRows {
     }
 
     #[cfg(test)]
-    fn extend_batch(&mut self, scope: ScopeId, samples: &[TimedSample]) {
+    pub(super) fn extend_batch(&mut self, scope: ScopeId, samples: &[TimedSample]) {
         if let Some(batch) = Batch::new(scope, samples) {
             self.extend_verified(batch);
         }
