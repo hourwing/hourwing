@@ -1915,8 +1915,28 @@ mod scale;
 #[path = "tablet_product/online.rs"]
 mod online;
 
+#[cfg(debug_assertions)]
 #[path = "tablet_product/upgrade.rs"]
 mod upgrade;
+
+#[cfg(not(debug_assertions))]
+#[test]
+fn release_binary_ignores_test_versions() {
+    let version = |forced: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hourwing"));
+        cmd.arg("--version").env_remove("HOURWING_TEST_VERSIONS");
+        if let Some(value) = forced {
+            cmd.env("HOURWING_TEST_VERSIONS", value);
+        }
+        let output = cmd.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let actual = version(None);
+    assert!(actual.contains("peer protocol") && actual.contains("cluster versions"));
+    assert_eq!(version(Some("peer=9..=9,cluster=9..=9")), actual);
+    assert_eq!(version(Some("invalid")), actual);
+}
 
 #[path = "tablet_product/names.rs"]
 mod names;

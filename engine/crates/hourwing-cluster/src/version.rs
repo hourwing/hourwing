@@ -86,7 +86,7 @@ fn process_versions() -> (VersionRange, VersionRange) {
     }
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(debug_assertions, test))]
 fn parse_test_versions(spec: &str) -> Option<(VersionRange, VersionRange)> {
     let range = |text: &str| {
         let (min, max) = text.split_once("..=")?;
