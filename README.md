@@ -37,6 +37,16 @@ This starts three storage processes, one gateway and 64 tablets. Use `http://127
 
 To move a local cluster, follow the [offline backup and restore guide](docs/offline-backup.md). Stop all processes before copying. Store the backup securely because it includes private keys. See [memory targets](docs/configuration.md#process-memory-targets) for query limits and how to measure temporary index pages.
 
+### One process with one copy
+
+For an evaluation or a small installation that accepts a single copy of the data, run one process instead:
+
+```bash
+hourwing start --single-node --dir ./hourwing-single
+```
+
+It keeps the only replica of every tablet and acknowledges a write after one local `fdatasync`, so **losing this disk loses acknowledged writes**. `hourwing status` prints a warning. The directory can never join or become a cluster. See [single-node mode](docs/configuration.md#single-node-mode).
+
 ### Docker Compose with the console
 
 > If you want to keep a running Hourwing cluster while trying a fresh setup, use a [separate Docker environment](deploy/docker-compose/README.md#try-a-second-copy).
@@ -71,7 +81,7 @@ Use your existing Prometheus remote write configuration and query the data with 
 
 - A successful write requires both copies of the write-ahead log to reach disk. If a tablet has no second durable copy available, writes to it return `HTTP 503`. Test this behavior in the [interactive illustration](https://hourwing.com/) without taking a node offline.
 - [Bounded model checking](specs/tla/README.md) covers specific failure scenarios. Every failure measurement so far, including the timings in the table below, comes from three processes on one host ([failover probe](bench/product-path/failover-probe.py)). One host cannot show what happens when a machine, a disk or the network between machines fails.
-- Hourwing is a **developer preview**. The [compatibility policy](docs/compatibility.md) describes protocol negotiation and the replicated cluster version. Returning nodes now [take their replicas back](docs/evidence/2026-12-13-planned-return.md), and every release must pass a [rolling-upgrade gate](docs/evidence/2026-12-13-rolling-upgrade.md) from the previous one: on one host, rolling restarts with one- and ten-second outages refuse no write. The first upgrade between two releases can only be measured after `v0.1`. On one Linux host, [power cuts, network partitions and a slow disk](docs/evidence/2026-12-13-single-host-failure-gate.md) lost no acknowledged write, while the shared WAL benchmark ([`M1-G3`](docs/evidence/2026-12-13-m1-g3-product-engine.md)) found that writing 16 or 32 tablets per request costs 9 to 45% of the throughput of writing one. The [rolling restart on Kubernetes](docs/evidence/2026-12-12-helm-elasticity-on-kind.md) that left most primaries on one node was measured before replicas moved back and has not been repeated. After `v0.1`, the [roadmap](ROADMAP.md) prioritizes memory limits and recovery under sustained load. The 10 million series test (G7) and three-to-six-host expansion (G8) still require independent machines before `v1.0`.
+- Hourwing is a **developer preview**. The [compatibility policy](docs/compatibility.md) describes protocol negotiation and the replicated cluster version. Returning nodes now [take their replicas back](docs/evidence/2026-12-13-planned-return.md), and every release must pass a [rolling-upgrade gate](docs/evidence/2026-12-13-rolling-upgrade.md) from the previous one: on one host, rolling restarts with one- and ten-second outages refuse no write. The first upgrade between two releases can only be measured after `v0.1`. On one Linux host, [power cuts, network partitions and a slow disk](docs/evidence/2026-12-13-single-host-failure-gate.md) lost no acknowledged write, while the shared WAL benchmark ([`M1-G3`](docs/evidence/2026-12-13-m1-g3-product-engine.md)) found that writing 16 or 32 tablets per request costs 9 to 45% of the throughput of writing one. The [rolling restart on Kubernetes](docs/evidence/2026-12-12-helm-elasticity-on-kind.md) that left most primaries on one node was measured before replicas moved back and has not been repeated. [Single-node mode](docs/configuration.md#single-node-mode) runs one process with one copy for evaluations and small installations. After `v0.1`, the [roadmap](ROADMAP.md) prioritizes memory limits and recovery under sustained load. The 10 million series test (G7) and three-to-six-host expansion (G8) still require independent machines before `v1.0`.
 
 #### What clients see during failures
 

@@ -1,0 +1,293 @@
+{
+  "report": "2026-12-13-single-node-mode.md",
+  "code": {
+    "base": "a72524c",
+    "change": "single-node mode, uncommitted when measured",
+    "binary": {
+      "version": "hourwing 0.1.0 (peer protocol 1, cluster versions 1)",
+      "file": "Mach-O 64-bit executable arm64",
+      "sha256_prefix": "3a7e1877"
+    }
+  },
+  "environment": "Apple silicon (arm64) macOS laptop with other workloads running; loopback only. Functional receipts: not a capacity comparison.",
+  "workspace_tests": {
+    "passed": 813,
+    "failed": 0,
+    "ignored": 1
+  },
+  "g6": {
+    "gate": "M1-G6",
+    "criterion": "G6-3",
+    "profile": "v2",
+    "seeds": 1000,
+    "steps_per_seed": 20,
+    "invariant_violations": 0,
+    "harness_errors": 0,
+    "acked_samples": 9280,
+    "attempted_samples": 9579,
+    "elapsed_seconds": 319.155469875,
+    "passed": true
+  },
+  "process_test": {
+    "name": "single_node_mode_keeps_acknowledged_writes_and_never_reinitializes_a_lost_disk",
+    "build": "debug",
+    "acknowledged_samples_read_back": 200,
+    "sigkill_to_first_ack_s": 0.147,
+    "sigterm_exit_s": 0.005,
+    "sigterm_restart_to_first_ack_s": 0.151,
+    "lost_disk": "refused: lost its data"
+  },
+  "probe_runs": [
+    {
+      "build": {
+        "version": "hourwing 0.1.0 (peer protocol 1, cluster versions 1)",
+        "file": "Mach-O 64-bit executable arm64",
+        "sha256_prefix": "3a7e1877"
+      },
+      "host": {
+        "system": "Darwin",
+        "release": "25.6.0",
+        "cpus": 14
+      },
+      "settings": {
+        "seconds": 20.0,
+        "kills": 3,
+        "writers": 6,
+        "batch": 10,
+        "interval_ms": 20,
+        "threads": 4,
+        "tablets": 8,
+        "timeout": 60,
+        "compare": true
+      },
+      "single": {
+        "steady": {
+          "requests": 2471,
+          "acknowledged": 2471,
+          "refused": 0,
+          "samples_per_s": 1219.4,
+          "latency_ms": {
+            "p50": 18.91,
+            "p99": 70.5,
+            "max": 109.05
+          },
+          "errors": {},
+          "seconds": 20.26
+        },
+        "kills": [
+          {
+            "exit_status": -9,
+            "exit_s": 0.01,
+            "restart_to_ready_s": 0.116,
+            "restart_to_first_ack_s": 0.125,
+            "signal_to_first_ack_s": 0.14,
+            "refused": 19,
+            "errors": {
+              "connection error: ConnectionResetError": 1,
+              "connection error: ConnectionRefusedError": 15,
+              "control plane quorum unavailable: routing requires a current majority": 3
+            }
+          },
+          {
+            "exit_status": -9,
+            "exit_s": 0.005,
+            "restart_to_ready_s": 0.109,
+            "restart_to_first_ack_s": 0.126,
+            "signal_to_first_ack_s": 0.135,
+            "refused": 20,
+            "errors": {
+              "connection error: ConnectionRefusedError": 13,
+              "control plane quorum unavailable: routing requires a current majority": 7
+            }
+          },
+          {
+            "exit_status": -9,
+            "exit_s": 0.011,
+            "restart_to_ready_s": 0.104,
+            "restart_to_first_ack_s": 0.11,
+            "signal_to_first_ack_s": 0.126,
+            "refused": 21,
+            "errors": {
+              "connection error: ConnectionRefusedError": 15,
+              "control plane quorum unavailable: routing requires a current majority": 6
+            }
+          }
+        ],
+        "planned": {
+          "exit_status": 0,
+          "exit_s": 0.011,
+          "restart_to_ready_s": 0.118,
+          "restart_to_first_ack_s": 0.115,
+          "signal_to_first_ack_s": 0.131,
+          "refused": 18,
+          "errors": {
+            "connection error: ConnectionRefusedError": 15,
+            "control plane quorum unavailable: routing requires a current majority": 3
+          }
+        },
+        "ledger": {
+          "acknowledged_samples": 38150,
+          "missing": 0,
+          "unacknowledged_visible_requests": 8
+        },
+        "status": {
+          "replication_factor": 1,
+          "durability": "one replica: a write is acknowledged after one local fdatasync, and losing this disk loses acknowledged writes",
+          "tablets": 8
+        },
+        "final_stop": {
+          "exit_status": 0,
+          "exit_s": 0.004622833999995635
+        },
+        "data_bytes": 3936256
+      },
+      "cluster": {
+        "steady": {
+          "requests": 1328,
+          "acknowledged": 1328,
+          "refused": 0,
+          "samples_per_s": 656.8,
+          "latency_ms": {
+            "p50": 58.15,
+            "p99": 157.04,
+            "max": 182.86
+          },
+          "errors": {},
+          "seconds": 20.22
+        },
+        "final_stop": {
+          "exit_status": 0,
+          "exit_s": 2.1476546250000013
+        },
+        "data_bytes": 1826816
+      },
+      "issues": []
+    },
+    {
+      "build": {
+        "version": "hourwing 0.1.0 (peer protocol 1, cluster versions 1)",
+        "file": "Mach-O 64-bit executable arm64",
+        "sha256_prefix": "3a7e1877"
+      },
+      "host": {
+        "system": "Darwin",
+        "release": "25.6.0",
+        "cpus": 14
+      },
+      "settings": {
+        "seconds": 20.0,
+        "kills": 3,
+        "writers": 6,
+        "batch": 10,
+        "interval_ms": 20,
+        "threads": 4,
+        "tablets": 8,
+        "timeout": 60,
+        "compare": true
+      },
+      "single": {
+        "steady": {
+          "requests": 2261,
+          "acknowledged": 2261,
+          "refused": 0,
+          "samples_per_s": 1115.7,
+          "latency_ms": {
+            "p50": 23.93,
+            "p99": 88.26,
+            "max": 134.15
+          },
+          "errors": {},
+          "seconds": 20.27
+        },
+        "kills": [
+          {
+            "exit_status": -9,
+            "exit_s": 0.004,
+            "restart_to_ready_s": 0.105,
+            "restart_to_first_ack_s": 0.109,
+            "signal_to_first_ack_s": 0.119,
+            "refused": 20,
+            "errors": {
+              "connection error: ConnectionRefusedError": 14,
+              "control plane quorum unavailable: routing requires a current majority": 6
+            }
+          },
+          {
+            "exit_status": -9,
+            "exit_s": 0.005,
+            "restart_to_ready_s": 0.191,
+            "restart_to_first_ack_s": 0.217,
+            "signal_to_first_ack_s": 0.228,
+            "refused": 38,
+            "errors": {
+              "connection error: ConnectionRefusedError": 19,
+              "control plane quorum unavailable: routing requires a current majority": 19
+            }
+          },
+          {
+            "exit_status": -9,
+            "exit_s": 0.023,
+            "restart_to_ready_s": 0.181,
+            "restart_to_first_ack_s": 0.211,
+            "signal_to_first_ack_s": 0.239,
+            "refused": 39,
+            "errors": {
+              "connection error: ConnectionResetError": 2,
+              "connection error: ConnectionRefusedError": 31,
+              "control plane quorum unavailable: routing requires a current majority": 6
+            }
+          }
+        ],
+        "planned": {
+          "exit_status": 0,
+          "exit_s": 0.04,
+          "restart_to_ready_s": 0.124,
+          "restart_to_first_ack_s": 0.124,
+          "signal_to_first_ack_s": 0.17,
+          "refused": 29,
+          "errors": {
+            "connection error: ConnectionRefusedError": 25,
+            "connection error: ConnectionResetError": 3,
+            "control plane quorum unavailable: routing requires a current majority": 1
+          }
+        },
+        "ledger": {
+          "acknowledged_samples": 33170,
+          "missing": 0,
+          "unacknowledged_visible_requests": 5
+        },
+        "status": {
+          "replication_factor": 1,
+          "durability": "one replica: a write is acknowledged after one local fdatasync, and losing this disk loses acknowledged writes",
+          "tablets": 8
+        },
+        "final_stop": {
+          "exit_status": 0,
+          "exit_s": 0.010275165999999558
+        },
+        "data_bytes": 3866624
+      },
+      "cluster": {
+        "steady": {
+          "requests": 1244,
+          "acknowledged": 1244,
+          "refused": 0,
+          "samples_per_s": 612.5,
+          "latency_ms": {
+            "p50": 61.22,
+            "p99": 187.1,
+            "max": 223.96
+          },
+          "errors": {},
+          "seconds": 20.31
+        },
+        "final_stop": {
+          "exit_status": 0,
+          "exit_s": 2.1875989169999954
+        },
+        "data_bytes": 2453504
+      },
+      "issues": []
+    }
+  ]
+}

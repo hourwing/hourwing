@@ -20,7 +20,8 @@ pub(super) const USAGE:&str="usage: hourwing start [--dir ./hourwing-data] [--pe
        hourwing join --cluster HOST_DIR --node N [--peer ADDR --out NEW_BUNDLE_DIR]
        hourwing join --cluster BUNDLE_DIR --dir DATA_DIR [--memory-percent N] [--memory-budget-mib N]
 Start runs three RF=2 storage processes and one loopback gateway. For cross-host joins,
-supply a routable private --peer on first start. Adding storage does not move the three voters.";
+supply a routable private --peer on first start. Adding storage does not move the three voters.
+For one process that keeps one replica instead, see hourwing start --single-node --help.";
 
 fn parse<T: std::str::FromStr>(key: &str, value: &str) -> Result<T, String> {
     value.parse().map_err(|_| format!("invalid {key}: {value}"))
@@ -67,14 +68,17 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> 
     }
     if start {
         let dir = dir.unwrap_or_else(|| PathBuf::from("./hourwing-data"));
+        crate::single::refuse_cluster_use(&dir)?;
         let host = Host::start(&dir, options)?;
         return supervise(host);
     }
     let cluster = cluster.ok_or("join requires --cluster HOST_DIR or --cluster BUNDLE_DIR")?;
+    crate::single::refuse_cluster_use(&cluster)?;
     if let Some(dir) = dir {
         if options.peer.is_some() || out.is_some() || node.is_some() {
             return Err(USAGE.into());
         }
+        crate::single::refuse_cluster_use(&dir)?;
         let memory =
             MemoryBudget::detect(options.memory_percent.unwrap_or(60), options.memory_mib)?;
         let member = managed::join_node(

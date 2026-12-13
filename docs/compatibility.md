@@ -85,6 +85,8 @@ A release refuses data it cannot read with an error that names the format and th
 
 Configuration follows the same rules: `cluster.json` keys and command-line flags are removed or renamed only in a minor release, and the `cluster.json` fields that form a node's disk identity (`cluster`, `peers`, `tablets`) never change meaning. A peer address is an `IP:PORT` or a `HOST:PORT` from `v0.1` on, and the disk identity records it as written, so a manifest that names peers by host name cannot be renamed to IP addresses later, or the reverse.
 
+A manifest whose `peers` lists only node 1 selects [single-node mode](configuration.md#single-node-mode) from `v0.1` on. It adds no Raft command and no disk format, so it needs no cluster version; development snapshots without it refuse such a manifest at startup. A single-node directory never becomes a cluster directory, or the reverse.
+
 Log lines are not an interface. `--log-format`, `--log-level` and the JSON keys `timestamp`, `level`, `target` and `message` follow the configuration rules, but messages, fields and targets may change in any release. Build automation on the status API and `/metrics`.
 
 ## Downgrades

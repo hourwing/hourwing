@@ -2,8 +2,8 @@
 //! Operator CLI subcommand `hourwing status [--url URL] [--json] [--bearer-token-file PATH]`.
 //!
 //! Queries `GET /api/v1/status/cluster` over plain HTTP/1.1 without external client crates
-//! and renders a clean cluster topology, Raft consensus, node health, RF=2 tablet placement,
-//! and self-monitoring summary.
+//! and renders a clean cluster topology, Raft consensus, node health, tablet placement (RF=2, or
+//! RF=1 in single-node mode, which the output warns about), and self-monitoring summary.
 
 use serde_json::Value;
 use std::io::{Read, Write};
@@ -291,6 +291,11 @@ fn print_human_status(url: &str, doc: &Value) {
         sh["arch"].as_str().unwrap_or("-"),
     );
     println!("  Storage  : host={storage_spec} | active_series={active_series}");
+    if let Some(durability) = data["durability"].as_str() {
+        let rf = data["replication_factor"].as_u64().unwrap_or(2);
+        let warning = if rf == 1 { " | WARNING" } else { "" };
+        println!("  Replicas : RF={rf}{warning} | {durability}");
+    }
     println!(
         "  Raft     : leader={leader} term={term} catalog_version={catalog_ver} cluster_version={cluster_ver}"
     );
@@ -378,8 +383,9 @@ fn print_human_status(url: &str, doc: &Value) {
             .max()
             .unwrap_or(0);
         println!();
+        let rf = data["replication_factor"].as_u64().unwrap_or(2);
         println!(
-            "  Tablets  : {total} RF=2 tablets | active_primary_leases={leases_ok}/{total} | max_committed_seq={max_seq}"
+            "  Tablets  : {total} RF={rf} tablets | active_primary_leases={leases_ok}/{total} | max_committed_seq={max_seq}"
         );
     }
 

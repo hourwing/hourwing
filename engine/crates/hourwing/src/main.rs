@@ -26,8 +26,14 @@
 //!
 //! A storage node listens for peer RPC on its manifest address, or on `--peer-listen ADDR`, such
 //! as `0.0.0.0:9301` in a Kubernetes pod that peers reach by its DNS name.
+//!
+//! A manifest with one peer runs single-node mode: node 1 keeps the only replica of every tablet,
+//! acknowledges a write after one local `fdatasync`, and can never join or become a cluster
+//! (`cert --nodes 1` issues its identities). `hourwing start --single-node` sets it up in one
+//! directory and runs it in this process.
 
 mod host;
+mod single;
 mod status_cli;
 
 use hourwing_cluster::product::{GatewayNode, ProductNode, ProductOpenOptions};
@@ -48,6 +54,7 @@ fn usage() -> ! {
     eprintln!("       hourwing cert --out DIR [--nodes N]");
     eprintln!("       hourwing --version");
     eprintln!("{}", host::USAGE);
+    eprintln!("{}", single::USAGE);
     eprintln!("Server memory targets: [--memory-percent 1..90] [--memory-budget-mib N] [--label-cache-mib N]");
     eprintln!(
         "Server logs: [--log-format text|json] [--log-level FILTER, e.g. info,openraft=warn]"
@@ -86,7 +93,13 @@ fn main() -> ExitCode {
         .peek()
         .is_some_and(|arg| matches!(arg.as_str(), "start" | "join"))
     {
-        return match host::run(args) {
+        let args: Vec<String> = args.collect();
+        let result = if args[0] == "start" && args.iter().any(|arg| arg == "--single-node") {
+            single::run(args.into_iter().skip(1))
+        } else {
+            host::run(args.into_iter())
+        };
+        return match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("hourwing: {error}");
@@ -149,7 +162,7 @@ fn main() -> ExitCode {
             "--role" => role_arg = Some(val()),
             "--data-dir" => {
                 eprintln!(
-                    "hourwing: --data-dir started the removed single-node engine; use --tablet-cluster-dir DIR for a single-process development cluster"
+                    "hourwing: --data-dir started the removed single-node engine; use hourwing start --single-node --dir DIR for one storage process that keeps one replica, or --tablet-cluster-dir DIR for a single-process development cluster"
                 );
                 return ExitCode::from(2);
             }

@@ -499,6 +499,7 @@ version = "0.1.0"
 dependencies = [
  "form_urlencoded",
  "hourwing-cluster",
+ "hourwing-faultfs",
  "hourwing-remote",
  "hourwing-tablet-contract",
  "rustls",
