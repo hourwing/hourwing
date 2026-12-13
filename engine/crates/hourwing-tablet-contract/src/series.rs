@@ -13,7 +13,7 @@ use std::hash::BuildHasher;
 use std::sync::{Arc, LazyLock};
 
 mod pages;
-use pages::{BucketPages, Column, Slab};
+use pages::{BucketPages, Column, LabelSlabs, Slab};
 pub use pages::{IdentityPagePlan, PreparedIdentityPages};
 
 /// One canonical `(name, value)` UTF-8 label pair (`name` non-empty, `value` non-empty).
@@ -390,7 +390,7 @@ const fn unpack_len(meta: u64) -> u32 {
 /// Dictionary-compressed slab arena storing canonical series label sets with zero per-string
 /// heap allocations.
 ///
-/// Record layout in each 256 KiB slab:
+/// Record layout in each 64 KiB slab (larger records get their own slab):
 /// - `label_count: uvarint`
 /// - `label_count` pairs of `(name_token, value_token)`:
 ///   - `token & 1 == 0` => interned ID `token >> 1` into `name_str` / `value_str`
@@ -404,7 +404,7 @@ struct CompactLabelArena {
     value_offsets: Vec<u32>,
     value_map: hashbrown::HashTable<u32>,
     recent_values: Option<Box<[u32; 512]>>,
-    slabs: Vec<Slab>,
+    slabs: LabelSlabs,
     scratch: Vec<u8>,
 }
 
@@ -418,7 +418,7 @@ impl Default for CompactLabelArena {
             value_offsets: vec![0],
             value_map: hashbrown::HashTable::new(),
             recent_values: None,
-            slabs: Vec::new(),
+            slabs: LabelSlabs::default(),
             scratch: Vec::new(),
         }
     }
@@ -524,7 +524,7 @@ impl CompactLabelArena {
             return None;
         }
         let last_idx = self.slabs.len().saturating_sub(1);
-        if let Some(Slab::Heap(last)) = self.slabs.last_mut() {
+        if let Some(Slab::Heap(last)) = self.slabs.tail.last_mut() {
             let offset = last.len();
             if offset.saturating_add(len) <= Self::SLAB_BYTES
                 && offset <= ARENA_MAX_OFFSET as usize
@@ -545,7 +545,7 @@ impl CompactLabelArena {
         }
         let mut slab = Vec::with_capacity(len.max(Self::SLAB_BYTES));
         slab.extend_from_slice(&self.scratch);
-        self.slabs.push(Slab::Heap(slab));
+        self.slabs.tail.push(Slab::Heap(slab));
         self.scratch.clear();
         if self.scratch.capacity() > 4096 {
             self.scratch = Vec::new();
@@ -741,7 +741,7 @@ impl CompactLabelArena {
                 .recent_values
                 .as_deref()
                 .map_or(0, std::mem::size_of_val)
-            + self.slabs.iter().map(|s| s.capacity()).sum::<usize>()
+            + self.slabs.heap_bytes()
             + self.scratch.capacity()
     }
 }
@@ -1182,7 +1182,7 @@ impl Iterator for SortedCompactDefsIter<'_> {
 /// literal. References stay inside the same slab and never form chains.
 #[derive(Clone, Debug, Default)]
 struct PackedArena {
-    slabs: Vec<Slab>,
+    slabs: LabelSlabs,
     // Only the writable suffix needs an anchor. Sealed slabs are self-contained.
     anchor: std::ops::Range<usize>,
 }
@@ -1226,7 +1226,7 @@ impl PackedArena {
             return None;
         }
         let last_idx = self.slabs.len().saturating_sub(1);
-        if let Some(Slab::Heap(last)) = self.slabs.last_mut() {
+        if let Some(Slab::Heap(last)) = self.slabs.tail.last_mut() {
             let offset = last.len();
             if offset.saturating_add(len) <= Self::SLAB_BYTES
                 && offset <= ARENA_MAX_OFFSET as usize
@@ -1246,7 +1246,7 @@ impl PackedArena {
         }
         let mut slab = Vec::with_capacity(len.max(Self::SLAB_BYTES));
         slab.extend_from_slice(packed);
-        self.slabs.push(Slab::Heap(slab));
+        self.slabs.tail.push(Slab::Heap(slab));
         self.anchor = 0..len;
         Some((slab_idx as u32, 0, len as u32))
     }
@@ -1323,7 +1323,7 @@ impl PackedArena {
     }
 
     fn heap_bytes_estimate(&self) -> usize {
-        self.slabs.iter().map(|s| s.capacity()).sum()
+        self.slabs.heap_bytes()
     }
 }
 

@@ -62,6 +62,118 @@ fn word(data: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes)
 }
 
+// One handle per run, including runs with no new label bytes. Its range
+// contains one little-endian u64 end per slab, followed by the payload.
+// Ends count label bytes from logical slab zero, excluding all tables and
+// other columns. A merge can concatenate tables without rebasing any IDs,
+// rewriting packed anchors or building a temporary array of offsets.
+#[derive(Clone, Debug)]
+struct SlabRun {
+    ids: Range<usize>,
+    base: usize,
+    bytes: Slab,
+}
+
+impl SlabRun {
+    fn parts(&self) -> (&[u8], &[u8]) {
+        self.bytes.split_at(self.ids.len() * size_of::<u64>())
+    }
+
+    #[inline]
+    fn slab(&self, id: usize) -> &[u8] {
+        let (ends, payload) = self.parts();
+        let pos = (id - self.ids.start) * size_of::<u64>();
+        let local = |at| {
+            usize::try_from(word(ends, at))
+                .ok()
+                .and_then(|end| end.checked_sub(self.base))
+                .expect("invalid scratch slab offset")
+        };
+        let start = if pos == 0 {
+            0
+        } else {
+            local(pos - size_of::<u64>())
+        };
+        &payload[start..local(pos)]
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct LabelSlabs {
+    runs: Vec<SlabRun>,
+    pub(super) tail: Vec<Slab>,
+}
+
+impl LabelSlabs {
+    #[inline]
+    fn frozen_len(&self) -> usize {
+        self.runs.last().map_or(0, |run| run.ids.end)
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.frozen_len() + self.tail.len()
+    }
+
+    #[inline]
+    pub(super) fn get(&self, id: usize) -> Option<&[u8]> {
+        let frozen = self.frozen_len();
+        if id >= frozen {
+            return self.tail.get(id - frozen).map(Deref::deref);
+        }
+        let pos = self.runs.partition_point(|run| run.ids.end <= id);
+        Some(self.runs[pos].slab(id))
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.runs.capacity() * size_of::<SlabRun>()
+            + self.tail.capacity() * size_of::<Slab>()
+            + self.tail.iter().map(Slab::capacity).sum::<usize>()
+    }
+
+    fn append_suffix(&self, file: &mut PageWriter, cut: Cut<'_>) -> io::Result<usize> {
+        let merged = &self.runs[cut.kept.len()..];
+        debug_assert_eq!(merged.len(), cut.merged.len());
+        for run in merged {
+            file.append(run.parts().0)?;
+        }
+        let mut end = cut
+            .merged
+            .last()
+            .map_or(cut.slab_bytes(), |run| run.sealed_slab_bytes);
+        for slab in &self.tail {
+            end = end.checked_add(slab.len()).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "label arena size overflow")
+            })?;
+            file.append(&(end as u64).to_le_bytes())?;
+        }
+        let start = file.position();
+        for run in merged {
+            for chunk in run.parts().1.chunks(1 << 20) {
+                file.append(chunk)?;
+            }
+        }
+        for slab in &self.tail {
+            file.append(slab)?;
+        }
+        if cut.slab_bytes().checked_add(file.position() - start) != Some(end) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "inconsistent label payload",
+            ));
+        }
+        Ok(end)
+    }
+}
+
+impl std::ops::Index<usize> for LabelSlabs {
+    type Output = [u8];
+
+    #[inline]
+    fn index(&self, id: usize) -> &[u8] {
+        self.get(id).expect("invalid label slab ID")
+    }
+}
+
 fn write_words(file: &mut PageWriter, words: &[u64]) -> io::Result<()> {
     // Append a slot under one scratch-session check, preserving the
     // little-endian layout even on hosts with a different native order.
@@ -322,13 +434,8 @@ impl FingerprintFilter {
     }
 }
 
-fn page_buffers(
-    index: &Option<BucketPages>,
-    slab_capacity: usize,
-    slots: &DenseSlotTable,
-) -> usize {
+fn page_buffers(index: &Option<BucketPages>, slots: &DenseSlotTable) -> usize {
     index.as_ref().map_or(0, BucketPages::buffer_bytes)
-        + slab_capacity * size_of::<Slab>()
         + slots
             .by_slot
             .iter()
@@ -542,7 +649,7 @@ impl FlatAllocatorStore {
 }
 
 struct Image {
-    slabs: Vec<Slab>,
+    slabs: LabelSlabs,
     slots: DenseSlotTable,
     buckets: BucketPages,
 }
@@ -564,7 +671,7 @@ fn buckets_for(length: usize) -> usize {
     (length / 8).clamp(2, 1 << 20).next_power_of_two()
 }
 fn image_size(
-    slabs: &[Slab],
+    slabs: &LabelSlabs,
     slots: &DenseSlotTable,
     hot: usize,
     cut: Cut<'_>,
@@ -573,12 +680,11 @@ fn image_size(
     let mut size = (buckets_for(cut.rows(slots.len)) + 1) * 8;
     // Only the merged suffix and the writable tail need space in this
     // file. The pool lock never faults in a previous generation.
-    let mut frozen_slabs = cut.slabs();
+    size = size.saturating_add((slabs.len() - cut.slabs()).saturating_mul(size_of::<u64>()));
     if let Some(last) = cut.merged.last() {
         size = size.saturating_add(last.sealed_slab_bytes - cut.slab_bytes());
-        frozen_slabs = last.sealed_slabs;
     }
-    for slab in &slabs[frozen_slabs..] {
+    for slab in &slabs.tail {
         size = size.saturating_add(slab.len())
     }
     for column in &slots.by_slot {
@@ -651,26 +757,21 @@ fn visit_ordered<T>(
 fn build_image<T>(
     mut file: PageWriter,
     cut: Cut<'_>,
-    slabs: &[Slab],
+    slabs: &LabelSlabs,
     slots: &DenseSlotTable,
     hot: impl ExactSizeIterator<Item = T> + Clone,
     cold: impl Iterator<Item = T>,
     key: impl Fn(&T) -> u64,
     write_record: impl Fn(&T, &mut PageWriter) -> io::Result<()>,
 ) -> io::Result<Image> {
-    // These handles become the live arena. They are not transient sort
-    // records. Reserve before writing, including the immutable prefix.
-    let mut arena = Vec::new();
+    let mut arena = LabelSlabs::default();
     arena
-        .try_reserve_exact(slabs.len())
+        .runs
+        .try_reserve_exact(cut.kept.len() + 1)
         .map_err(io::Error::other)?;
     let slab_start = file.position();
-    for slab in &slabs[cut.slabs()..] {
-        file.append(slab)?;
-    }
-    let sealed_slab_bytes = cut
-        .slab_bytes()
-        .saturating_add(file.position() - slab_start);
+    let sealed_slab_bytes = slabs.append_suffix(&mut file, cut)?;
+    let slab_end = file.position();
     let mut columns = scratch(slots.by_slot.len())?;
     for column in &slots.by_slot {
         let start = file.position();
@@ -733,13 +834,12 @@ fn build_image<T>(
             }
         })
         .collect();
-    arena.extend_from_slice(&slabs[..cut.slabs()]);
-    let mut offset = slab_start;
-    for slab in &slabs[cut.slabs()..] {
-        let end = offset + slab.len();
-        arena.push(slice(offset..end));
-        offset = end;
-    }
+    arena.runs.extend_from_slice(&slabs.runs[..cut.kept.len()]);
+    arena.runs.push(SlabRun {
+        ids: cut.slabs()..slabs.len(),
+        base: cut.slab_bytes(),
+        bytes: slice(slab_start..slab_end),
+    });
     let mut runs = Vec::with_capacity(cut.kept.len() + 1);
     runs.extend_from_slice(cut.kept);
     runs.push(Run {
@@ -872,14 +972,13 @@ pub struct PreparedIdentityPages {
 }
 
 impl DenseSlotTable {
-    fn unpin(&mut self, slabs: &mut [Slab], index: &mut BucketPages) -> Option<PageFile> {
+    fn unpin(&mut self, slabs: &mut LabelSlabs, index: &mut BucketPages) -> Option<PageFile> {
         // Retire at most one run per call, outside the pool lock. Skip
         // busy mappings. A pinned oldest run must not starve younger runs.
         let count = index.runs.len();
         for _ in 0..count {
             let pos = index.trim_next;
             index.trim_next = (pos + 1) % count;
-            let start = index.runs[..pos].last().map_or(0, |run| run.sealed_slabs);
             let run = &mut index.runs[pos];
             let Slab::File(file, _) = &run.data else {
                 continue;
@@ -888,9 +987,7 @@ impl DenseSlotTable {
                 continue;
             }
             let candidate = file.clone();
-            for slab in &mut slabs[start..run.sealed_slabs] {
-                slab.unpin();
-            }
+            slabs.runs[pos].bytes.unpin();
             for column in &mut self.by_slot {
                 column.sections[pos].bytes.unpin();
             }
@@ -946,7 +1043,7 @@ fn eligible(
     index: &Option<BucketPages>,
     minimum: usize,
     early_cut: Option<(usize, usize)>,
-    slabs: &[Slab],
+    tail: &[Slab],
     table_bytes: usize,
 ) -> bool {
     let old = sealed(index);
@@ -977,16 +1074,12 @@ fn eligible(
     };
     if added < rows {
         let Some(cold) = index else { return false };
-        return wide_tail(
-            &slabs[cold.sealed().sealed_slabs..],
-            limit,
-            cold.file_bytes(),
-        );
+        return wide_tail(tail, limit, cold.file_bytes());
     }
     // Only count buffers retired by a cut. Dictionaries, filters, overlays
     // and mapped prefixes must never cause another rewrite. Bound the work
     // for very large budgets; an underestimate retains the normal row cut.
-    for slab in slabs.iter().rev().take(128) {
+    for slab in tail.iter().rev().take(128) {
         if bytes >= limit || matches!(slab, Slab::File(..)) {
             break;
         }
@@ -1013,11 +1106,7 @@ impl ReplicaSeriesDirectory {
     pub fn identity_buffers(&self) -> (usize, usize) {
         let arena = &self.store.arena;
         let bytes = arena.heap_bytes_estimate()
-            + page_buffers(
-                &self.fast_identities.cold,
-                arena.slabs.capacity(),
-                &self.store.slots,
-            )
+            + page_buffers(&self.fast_identities.cold, &self.store.slots)
             + (arena.name_map.capacity() + arena.value_map.capacity()) * std::mem::size_of::<u32>()
             + self.store.slots.buffer_bytes()
             + self.fast_identities.table.capacity() * ALIAS;
@@ -1040,7 +1129,7 @@ impl ReplicaSeriesDirectory {
             &self.fast_identities.cold,
             minimum,
             early_cut,
-            &self.store.arena.slabs,
+            &self.store.arena.slabs.tail,
             self.fast_identities.table.allocation_size(),
         )
         .then(|| {
@@ -1067,11 +1156,7 @@ impl PrimarySeriesAllocator {
     /// Capacity of heap-backed label, slot and hash-table payloads plus overlay row count.
     pub fn identity_buffers(&self) -> (usize, usize) {
         let bytes = self.flat.arena.heap_bytes_estimate()
-            + page_buffers(
-                &self.flat.cold,
-                self.flat.arena.slabs.capacity(),
-                &self.flat.by_id,
-            )
+            + page_buffers(&self.flat.cold, &self.flat.by_id)
             + self.flat.by_id.buffer_bytes()
             + self.flat.identity_table.capacity() * std::mem::size_of::<FlatIdentityEntry>();
         (bytes, self.delta_by_id.len())
@@ -1093,7 +1178,7 @@ impl PrimarySeriesAllocator {
             &self.flat.cold,
             minimum,
             early_cut,
-            &self.flat.arena.slabs,
+            &self.flat.arena.slabs.tail,
             self.flat.identity_table.allocation_size(),
         )
         .then(|| IdentityPagePlan(Base::Allocator(self.flat.clone()), 0))
@@ -1204,13 +1289,17 @@ mod paging_tests {
         pub(super) static UNPIN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
-    fn check_image(slabs: &[Slab], slots: &DenseSlotTable, index: &BucketPages) {
+    fn check_image(slabs: &LabelSlabs, slots: &DenseSlotTable, index: &BucketPages) {
         assert_eq!(index.runs.len(), 1);
         let run = index.sealed();
         assert_eq!(slabs.len(), run.sealed_slabs);
+        assert_eq!(slabs.runs.len(), 1);
+        assert!(slabs.tail.is_empty());
         let check = |expected| {
             for part in slabs
+                .runs
                 .iter()
+                .map(|run| &run.bytes)
                 .chain(slots.by_slot.iter().map(|col| &col.sections[0].bytes))
                 .chain(slots.overflow.prefix.iter())
                 .chain([&run.data, &run.offsets])
@@ -1252,6 +1341,231 @@ mod paging_tests {
         assert!(dir.unpin_identity_pages().is_some());
         assert!(alloc.unpin_identity_pages().is_some());
         assert!(UNPIN_VISITS.get() > before);
+    }
+
+    fn indexes() -> (Arc<ReplicaSeriesDirectory>, Arc<PrimarySeriesAllocator>) {
+        let slots = SlotRange::new(1, 1).unwrap();
+        (
+            Arc::new(ReplicaSeriesDirectory::new(TabletId(1), slots)),
+            Arc::new(
+                PrimarySeriesAllocator::from_max_local_ids(TabletId(1), slots, &BTreeMap::new())
+                    .unwrap(),
+            ),
+        )
+    }
+
+    fn label_row(local: u64, wide: bool) -> SeriesDef {
+        let mut host = format!("server-{local:04}-shared-suffix");
+        if wide {
+            host.push_str(&"x".repeat((64 << 10) + local as usize));
+        }
+        SeriesDef {
+            series_id: SeriesId::encode(SlotId(1), local).unwrap(),
+            scope_id: ScopeId(1),
+            canonical_labels: vec![CanonicalLabel::new("host", host).unwrap()],
+            first_origin: OriginSeq::new(Epoch(2), TabletSeq(local), 0),
+        }
+    }
+
+    fn seal_indexes(
+        dir: &mut Arc<ReplicaSeriesDirectory>,
+        alloc: &mut Arc<PrimarySeriesAllocator>,
+        expected_runs: usize,
+    ) {
+        for (i, plan) in [dir.page_plan(1), alloc.page_plan(1)]
+            .into_iter()
+            .enumerate()
+        {
+            let plan = plan.unwrap();
+            let estimate = plan.image_bytes();
+            let file = RealFs::default()
+                .page_writer(&std::env::temp_dir())
+                .unwrap()
+                .unwrap();
+            let pages = plan.prepare(file).unwrap();
+            let written = pages.seal_bytes().0 as usize;
+            assert!(written <= estimate);
+            if i == 0 {
+                assert_eq!(written, estimate);
+            }
+            assert!(pages.install(dir, Some(alloc)));
+        }
+        for slabs in [&dir.store.arena.slabs, &alloc.flat.arena.slabs] {
+            assert_eq!(slabs.runs.len(), expected_runs);
+            assert_eq!(slabs.tail.capacity(), 0);
+            assert_eq!(slabs.heap_bytes(), expected_runs * size_of::<SlabRun>());
+        }
+    }
+
+    #[test]
+    fn cold_slab_growth_keeps_heap_and_trim_work_constant() {
+        let (mut dir, mut alloc) = indexes();
+        let mut baseline = None;
+        let mut previous = 0;
+        // One oversized record per slab. No dictionaries, filters or hot
+        // buffers grow between measurements of the two public estimates.
+        for total in [2, 12, 64] {
+            for local in previous + 1..=total {
+                let row = label_row(local, true);
+                Arc::make_mut(&mut alloc)
+                    .restore_existing_ref(&row)
+                    .unwrap();
+                Arc::make_mut(&mut dir).apply_series_def(row).unwrap();
+            }
+            seal_indexes(&mut dir, &mut alloc, 1);
+            let buffers = (dir.identity_buffers(), alloc.identity_buffers());
+            assert_eq!(*baseline.get_or_insert(buffers), buffers);
+            for slabs in [&dir.store.arena.slabs, &alloc.flat.arena.slabs] {
+                assert_eq!(slabs.len(), total as usize);
+                let (ends, data) = slabs.runs[0].parts();
+                assert_eq!(ends.len(), total as usize * 8);
+                assert_eq!(word(ends, ends.len() - 8), data.len() as u64);
+                assert!(data.len() > (total as usize) << 16);
+            }
+            let visits = UNPIN_VISITS.get();
+            for mut page in [
+                Arc::make_mut(&mut dir).unpin_identity_pages().unwrap(),
+                Arc::make_mut(&mut alloc).unpin_identity_pages().unwrap(),
+            ] {
+                assert!(page.unpin());
+            }
+            // One slab range, one dense column, bucket data and bucket offsets.
+            assert_eq!(UNPIN_VISITS.get() - visits, 2 * 4);
+            for local in [1, previous + 1, total] {
+                let row = label_row(local, true);
+                assert_eq!(dir.get(row.series_id).as_ref(), Some(&row));
+                assert_eq!(alloc.get(row.series_id).as_ref(), Some(&row));
+            }
+            previous = total;
+        }
+    }
+
+    #[test]
+    fn slab_coordinates_survive_suffix_merge_then_correction_and_alias_fold() {
+        let (mut dir, mut alloc) = indexes();
+        let row = |id| label_row(id, id % 4 == 3);
+        let mut before_merge = None;
+        for (first, last, runs) in [(1, 60, 1), (61, 76, 2), (77, 80, 3), (81, 84, 2)] {
+            for local in first..=last {
+                let def = row(local);
+                Arc::make_mut(&mut alloc)
+                    .restore_existing_ref(&def)
+                    .unwrap();
+                Arc::make_mut(&mut dir).apply_series_def(def).unwrap();
+            }
+            let literal = alloc.flat.by_id.get(row(first).series_id).unwrap();
+            let shared = alloc.flat.by_id.get(row(first + 1).series_id).unwrap();
+            assert_eq!(literal.offset(), 0);
+            assert_eq!(literal.slab_idx(), shared.slab_idx());
+            assert_ne!(shared.offset() & PackedArena::SHARED, 0);
+            if last == 84 {
+                before_merge = Some((dir.definitions_snapshot(), (*alloc).clone()));
+            }
+            seal_indexes(&mut dir, &mut alloc, runs);
+            assert_eq!(
+                alloc
+                    .flat
+                    .by_id
+                    .get(row(first + 1).series_id)
+                    .unwrap()
+                    .arena_meta,
+                shared.arena_meta
+            );
+        }
+        let corrected_id = row(78).series_id;
+        let shared = alloc.flat.by_id.get(corrected_id).unwrap();
+        assert_ne!(shared.offset() & PackedArena::SHARED, 0);
+        // The snapshots still see three runs and a tail. The live indexes
+        // share only their first run and can independently release its view.
+        let (old_dir, old_alloc) = before_merge.unwrap();
+        for local in 1..=84 {
+            let def = row(local);
+            assert_eq!(old_dir.get(def.series_id).as_ref(), Some(&def));
+            assert_eq!(old_alloc.get(def.series_id).as_ref(), Some(&def));
+        }
+        for mut page in [
+            Arc::make_mut(&mut dir).unpin_identity_pages().unwrap(),
+            Arc::make_mut(&mut alloc).unpin_identity_pages().unwrap(),
+        ] {
+            assert!(!page.unpin(), "old reader still pins the retained run");
+        }
+        let mut correction = row(78);
+        correction.first_origin = OriginSeq::ZERO;
+        let mut alias = row(85);
+        alias.canonical_labels = row(2).canonical_labels;
+        for def in [&correction, &alias] {
+            Arc::make_mut(&mut alloc).restore_existing_ref(def).unwrap();
+            Arc::make_mut(&mut dir)
+                .apply_series_def(def.clone())
+                .unwrap();
+        }
+        assert!(dir.has_label_aliases());
+        assert!(alloc.flat.arena.slabs.tail.is_empty());
+        seal_indexes(&mut dir, &mut alloc, 1);
+        assert_eq!(
+            alloc.flat.by_id.get(corrected_id).unwrap().arena_meta,
+            shared.arena_meta
+        );
+        assert_eq!(old_dir.get(corrected_id), Some(row(78)));
+        assert_eq!(old_alloc.get(corrected_id), Some(row(78)));
+        assert!(old_dir.get(alias.series_id).is_none());
+        assert!(old_alloc.get(alias.series_id).is_none());
+        for local in 1..=85 {
+            let def = match local {
+                78 => correction.clone(),
+                85 => alias.clone(),
+                _ => row(local),
+            };
+            assert_eq!(dir.get(def.series_id).as_ref(), Some(&def));
+            assert_eq!(alloc.get(def.series_id).as_ref(), Some(&def));
+            let latest = if local == 2 { &alias } else { &def };
+            assert_eq!(
+                alloc
+                    .find_existing(def.scope_id, SlotId(1), &def.canonical_labels)
+                    .unwrap()
+                    .as_ref(),
+                Some(latest)
+            );
+        }
+    }
+
+    #[test]
+    fn failed_preflight_leaves_the_cold_run_untouched_and_the_tail_retryable() {
+        let (mut dir, mut alloc) = indexes();
+        for local in 1..=6 {
+            let def = label_row(local, true);
+            Arc::make_mut(&mut alloc)
+                .restore_existing_ref(&def)
+                .unwrap();
+            Arc::make_mut(&mut dir).apply_series_def(def).unwrap();
+            if local == 2 {
+                seal_indexes(&mut dir, &mut alloc, 1);
+            }
+        }
+        let first = label_row(1, true);
+        assert_eq!(dir.get(first.series_id).as_ref(), Some(&first));
+        assert_eq!(alloc.get(first.series_id).as_ref(), Some(&first));
+        for mut page in [
+            Arc::make_mut(&mut dir).unpin_identity_pages().unwrap(),
+            Arc::make_mut(&mut alloc).unpin_identity_pages().unwrap(),
+        ] {
+            assert!(page.unpin());
+        }
+        for plan in [dir.page_plan(1), alloc.page_plan(1)] {
+            let fs = RealFs::default();
+            let file = fs.page_writer(&std::env::temp_dir()).unwrap().unwrap();
+            // Opening a missing directory invalidates this writer's session.
+            assert!(fs.sync_dir(std::path::Path::new("")).is_err());
+            assert!(plan.unwrap().prepare(file).is_err());
+        }
+        assert!(Arc::make_mut(&mut dir).unpin_identity_pages().is_none());
+        assert!(Arc::make_mut(&mut alloc).unpin_identity_pages().is_none());
+        for local in [1, 6] {
+            let def = label_row(local, true);
+            assert_eq!(dir.get(def.series_id).as_ref(), Some(&def));
+            assert_eq!(alloc.get(def.series_id).as_ref(), Some(&def));
+        }
+        seal_indexes(&mut dir, &mut alloc, 1);
     }
 
     #[test]
@@ -1341,7 +1655,7 @@ mod paging_tests {
         let slabs = &dir.store.arena.slabs;
         let bytes = dir.store.slots.buffer_bytes()
             + dir.fast_identities.table.allocation_size()
-            + slabs.iter().map(Slab::capacity).sum::<usize>();
+            + slabs.tail.iter().map(Slab::capacity).sum::<usize>();
         assert!(dir.page_plan(4).is_none());
         assert!(alloc.page_plan(4).is_none());
         assert!(dir.page_plan_with_budget(4, Some((7, 1))).is_none());
