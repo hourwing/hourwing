@@ -42,12 +42,19 @@ type SendMembership<'a> = dyn Fn(&[Membership], Duration) -> Option<Vec<bool>> +
 
 struct ProofRequest<'a> {
     deadline: Instant,
+    now: &'a dyn Fn() -> Instant,
     send: &'a SendMembership<'a>,
 }
 
 impl ProofRequest<'_> {
+    fn remaining(&self) -> Option<Duration> {
+        self.deadline
+            .checked_duration_since((self.now)())
+            .filter(|wait| !wait.is_zero())
+    }
+
     fn query(&self, items: &[Membership]) -> Option<Vec<bool>> {
-        let wait = self.deadline.checked_duration_since(Instant::now())?;
+        let wait = self.remaining()?;
         (self.send)(items, wait).filter(|reply| reply.len() == items.len())
     }
 
@@ -59,27 +66,14 @@ impl ProofRequest<'_> {
         let mut frame = ProofFrame::default();
         'sub: for input in inputs {
             let sub = &input.sub;
-            if sub.series.is_empty() {
-                continue;
-            }
-            let Some(wait) = self.deadline.checked_duration_since(Instant::now()) else {
+            let Some(wait) = self.remaining() else {
                 break;
             };
+            // Take the weak version only when this peer gets its turn.
             let version = {
-                let Some(mut pool) = node.pool.try_write_for(wait) else {
+                let Some(pool) = node.pool.try_read_for(wait) else {
                     break;
                 };
-                // The authoritative receipt lookup is repeated under the
-                // ticket. A large retry must not consume a new proof slot.
-                if pool.is_durable_retry(
-                    sub.tablet_id,
-                    sub.scope_id,
-                    sub.sub_batch_id,
-                    &sub.payload_sha256,
-                    sub.epoch,
-                ) {
-                    continue;
-                }
                 let Some(version) = pool.primary_identity_version(sub.tablet_id) else {
                     continue;
                 };
@@ -87,6 +81,9 @@ impl ProofRequest<'_> {
             };
             if frame.items.len() == MAX_SUBS || frame.ids + sub.series.len() > MAX_IDS {
                 frame.flush(self);
+                if self.remaining().is_none() {
+                    break;
+                }
             }
             // The limits apply to a single message. An oversized sub-batch
             // needs every chunk confirmed before its last chunk can qualify.
@@ -98,6 +95,9 @@ impl ProofRequest<'_> {
                 };
                 if self.query(&[part]).as_deref() != Some(&[true]) {
                     continue 'sub;
+                }
+                if self.remaining().is_none() {
+                    break 'sub;
                 }
                 rows = tail;
             }
@@ -150,27 +150,72 @@ impl pressure::ReplicaPressure {
         if !self.any_paused() {
             return;
         }
-        let deadline = Instant::now() + PROOF_WAIT;
-        let peers: BTreeSet<_> = inputs
-            .iter()
-            .filter_map(|input| input.sub.secondary_node)
-            .filter(|peer| self.paused(*peer))
-            .collect();
-        for peer in peers {
-            let request = ProofRequest {
-                deadline,
-                send: &|items, wait| {
-                    rpc.call_with_timeout(peer.0, peer_rpc::KNOWN_SERIES, items, wait)
-                        .ok()
-                },
+        self.verify_with(
+            node,
+            caught_up,
+            inputs,
+            Instant::now,
+            |peer, items, wait| {
+                rpc.call_with_timeout(peer.0, peer_rpc::KNOWN_SERIES, items, wait)
+                    .ok()
+            },
+        );
+    }
+
+    fn verify_with(
+        &self,
+        node: &StorageNode,
+        caught_up: &BTreeSet<TabletId>,
+        inputs: &mut [PrimaryWriteInput],
+        now: impl Fn() -> Instant,
+        send: impl Fn(NodeId, &[Membership], Duration) -> Option<Vec<bool>>,
+    ) {
+        let deadline = now() + PROOF_WAIT;
+        let mut peers = BTreeMap::<NodeId, Vec<_>>::new();
+        for input in inputs {
+            let sub = &input.sub;
+            let Some(peer) = sub.secondary_node else {
+                continue;
             };
-            request.admit(
-                node,
-                inputs.iter_mut().filter(|input| {
-                    input.sub.secondary_node == Some(peer)
-                        && !caught_up.contains(&input.sub.tablet_id)
-                }),
-            );
+            if sub.series.is_empty() || caught_up.contains(&sub.tablet_id) || !self.paused(peer) {
+                continue;
+            }
+            // Retry-only peers need no time share. The authoritative receipt
+            // lookup is repeated under the ticket during append.
+            let wait = deadline.saturating_duration_since(now());
+            if wait.is_zero() {
+                return;
+            }
+            let Some(mut pool) = node.pool.try_write_for(wait) else {
+                return;
+            };
+            if pool.is_durable_retry(
+                sub.tablet_id,
+                sub.scope_id,
+                sub.sub_batch_id,
+                &sub.payload_sha256,
+                sub.epoch,
+            ) {
+                continue;
+            }
+            drop(pool);
+            peers.entry(peer).or_default().push(input);
+        }
+
+        // All chunks for one peer share its deadline. Unused time goes
+        // to the remaining peers without extending the group deadline.
+        while let Some((peer, pending)) = peers.pop_first() {
+            let start = now();
+            let share = deadline.saturating_duration_since(start) / (peers.len() as u32 + 1);
+            if share.is_zero() {
+                break;
+            }
+            let request = ProofRequest {
+                deadline: start + share,
+                now: &now,
+                send: &|items, wait| send(peer, items, wait),
+            };
+            request.admit(node, pending.into_iter());
         }
     }
 }
@@ -181,7 +226,7 @@ pub(super) fn check_proof_frames(
     known: impl Fn(u8) -> RoutedTabletWrite,
     unknown: impl Fn() -> RoutedTabletWrite,
 ) {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     // Repeat the same physical ID so the boundary test needs only a single
     // committed definition. The client has already verified its WAL receipt.
     let wide = |mut sub: RoutedTabletWrite, count: usize| {
@@ -199,20 +244,21 @@ pub(super) fn check_proof_frames(
         });
         PrimaryWriteInput::measure(sub)
     };
+    let pressure = pressure::ReplicaPressure::default();
+    for peer in 2..=6 {
+        pressure.mark(NodeId(peer));
+    }
     let run = |inputs: &mut [PrimaryWriteInput], deny: Option<usize>| {
         let calls = RefCell::new(Vec::new());
-        let send = |items: &[Membership], _: Duration| {
+        let send = |_: NodeId, items: &[Membership], _: Duration| {
             let mut recorded = calls.borrow_mut();
             let count = items.iter().map(|m| m.ids.len()).sum::<usize>();
             assert!(count <= MAX_IDS && items.len() <= MAX_SUBS);
             recorded.push(count);
             Some(vec![deny != Some(recorded.len()); items.len()])
         };
-        let request = ProofRequest {
-            deadline: Instant::now() + Duration::from_secs(30),
-            send: &send,
-        };
-        request.admit(node, inputs.iter_mut());
+        let start = Instant::now();
+        pressure.verify_with(node, &BTreeSet::new(), inputs, || start, send);
         calls.into_inner()
     };
     let mut split = [wide(known(6), MAX_IDS), wide(known(7), 1)];
@@ -244,6 +290,76 @@ pub(super) fn check_proof_frames(
         .collect::<Vec<_>>();
     assert_eq!(run(&mut many, None), [MAX_SUBS, 1]);
     assert!(many.iter().all(|input| input.verified_replica.is_some()));
+
+    // Reuse the fixture's committed ID for both proof targets. The first
+    // target has two sub-batches but only one share. A caught-up tablet,
+    // a durable retry and an empty sub-batch consume no shares.
+    let target = |peer, id| {
+        let mut input = wide(known(id), 1);
+        input.sub.secondary_node = Some(NodeId(peer));
+        input
+    };
+    let half = PROOF_WAIT / 2;
+    for elapsed in [half, Duration::from_millis(10)] {
+        let mut inputs = [
+            target(3, 6),
+            target(2, 7),
+            target(2, 8),
+            target(4, 9),
+            target(5, 1),
+            target(6, 10),
+        ];
+        inputs[3].sub.tablet_id = TabletId(2);
+        inputs[5].sub.series.clear();
+        let time = Cell::new(Instant::now());
+        let calls = RefCell::new(Vec::new());
+        pressure.verify_with(
+            node,
+            &BTreeSet::from([TabletId(2)]),
+            &mut inputs,
+            || time.get(),
+            |peer, items, wait| {
+                calls.borrow_mut().push((peer, items.len(), wait));
+                if peer == NodeId(2) {
+                    // Timeout or early failure, without sleeping.
+                    time.set(time.get() + elapsed);
+                    return None;
+                }
+                Some(vec![true; items.len()])
+            },
+        );
+        assert_eq!(
+            calls.into_inner(),
+            [(NodeId(2), 2, half), (NodeId(3), 1, PROOF_WAIT - elapsed)]
+        );
+        assert!(inputs[0].verified_replica.is_some());
+        assert!(inputs[1..]
+            .iter()
+            .all(|input| input.verified_replica.is_none()));
+    }
+
+    // A successful first chunk cannot reset the peer's deadline or
+    // authorize the unsent tail of an oversized sub-batch.
+    let time = Cell::new(Instant::now());
+    let mut chunked = [wide(known(6), MAX_IDS + 1), target(3, 7)];
+    pressure.verify_with(
+        node,
+        &BTreeSet::new(),
+        &mut chunked,
+        || time.get(),
+        |peer, items, wait| {
+            assert_eq!(wait, half);
+            assert_eq!(
+                items[0].ids.len(),
+                if peer == NodeId(2) { MAX_IDS } else { 1 }
+            );
+            time.set(time.get() + wait);
+            Some(vec![true; items.len()])
+        },
+    );
+    assert!(chunked[0].verified_replica.is_none());
+    assert!(chunked[1].verified_replica.is_some());
+
     let version = split[0].verified_replica.as_ref().unwrap();
     let mut pool = node.pool.write();
     assert!(pool.primary_identity_unchanged(TabletId(1), version));
