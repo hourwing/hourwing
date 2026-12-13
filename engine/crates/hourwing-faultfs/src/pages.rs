@@ -25,13 +25,26 @@ struct Mapping {
 #[derive(Debug)]
 struct PageState {
     pages: Arc<Mmap>,
-    touched: bool,
+    usage: PageUse,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PageUse {
+    Cold,
+    Touched,
+    /// Still charged. Defer further hints until the next read pin.
+    #[cfg(target_os = "macos")]
+    HintAttempted,
 }
 
 impl Drop for Mapping {
     fn drop(&mut self) {
         MAPPED_BYTES.fetch_sub(self.len as u64, Ordering::Relaxed);
-        if self.state.get_mut().is_ok_and(|state| state.touched) {
+        if self
+            .state
+            .get_mut()
+            .is_ok_and(|state| state.usage != PageUse::Cold)
+        {
             TOUCHED_BYTES.fetch_sub(self.len as u64, Ordering::Relaxed);
         }
     }
@@ -68,14 +81,16 @@ impl PageFile {
     }
 
     /// Nonblocking hint for a maintenance pass. All clones see the same
-    /// mapping, even if this handle has no view. Defer on contention.
+    /// mapping, even if this handle has no view. Defer on contention or
+    /// after a best-effort Darwin hint until another reader pins the image.
     /// Only `unpin` can decide whether the last reader has released its pin.
     pub fn try_is_touched(&self) -> Option<bool> {
-        self.mapping
-            .state
-            .try_lock()
-            .ok()
-            .map(|state| state.touched)
+        match self.mapping.state.try_lock().ok()?.usage {
+            PageUse::Cold => Some(false),
+            PageUse::Touched => Some(true),
+            #[cfg(target_os = "macos")]
+            PageUse::HintAttempted => None,
+        }
     }
 
     /// Logical image lengths successfully retired, including untouched
@@ -86,6 +101,8 @@ impl PageFile {
 
     /// Drop this handle's read pin. Only the last reader can retire pages.
     /// An unpinned handle can subsequently read the same immutable image.
+    /// On Darwin without a spare descriptor, a reclamation hint alone
+    /// returns false and leaves the image charged until the mapping drops.
     pub fn unpin(&mut self) -> bool {
         self.retire(Mapping::retire)
     }
@@ -96,19 +113,19 @@ impl PageFile {
         self.view.take();
     }
 
-    fn retire(&mut self, release: impl FnOnce(&Mapping, &mut Mmap) -> bool) -> bool {
+    fn retire(&mut self, release: impl FnOnce(&Mapping, &mut Mmap) -> PageUse) -> bool {
         self.forget_view();
         let mut state = self.mapping.state.lock().expect("scratch mapping poisoned");
-        if !state.touched {
+        if state.usage != PageUse::Touched {
             return false;
         }
         let Some(pages) = Arc::get_mut(&mut state.pages) else {
             return false;
         };
-        if !release(&self.mapping, pages) {
+        state.usage = release(&self.mapping, pages);
+        if state.usage != PageUse::Cold {
             return false;
         }
-        state.touched = false;
         TOUCHED_BYTES.fetch_sub(self.mapping.len as u64, Ordering::Relaxed);
         RELEASED_BYTES.fetch_add(self.mapping.len as u64, Ordering::Relaxed);
         true
@@ -119,10 +136,10 @@ impl AsRef<[u8]> for PageFile {
     fn as_ref(&self) -> &[u8] {
         self.view.get_or_init(|| {
             let mut state = self.mapping.state.lock().expect("scratch mapping poisoned");
-            if !state.touched {
+            if state.usage == PageUse::Cold {
                 TOUCHED_BYTES.fetch_add(self.mapping.len as u64, Ordering::Relaxed);
-                state.touched = true;
             }
+            state.usage = PageUse::Touched;
             state.pages.clone()
         })
     }
@@ -177,9 +194,13 @@ impl Drop for ReopenFile {
 
 impl Mapping {
     #[cfg(target_os = "macos")]
-    fn retire(&self, pages: &mut Mmap) -> bool {
+    fn retire(&self, pages: &mut Mmap) -> PageUse {
         let Some(file) = &self.backing else {
-            return false;
+            // No descriptor can be recovered for this unnamed file. Ask
+            // Darwin once per pin cycle, even if the kernel rejects the hint.
+            // Neither outcome proves eviction. Keep the full charge.
+            let _ = Self::advise_dont_need(pages);
+            return PageUse::HintAttempted;
         };
         // SAFETY: same sealed, unnamed file. Its only remaining descriptor
         // is private here. No writes, truncation or writable views exist.
@@ -187,14 +208,22 @@ impl Mapping {
         match replacement {
             Ok(new_view) => {
                 *pages = new_view;
-                true
+                PageUse::Cold
             }
-            Err(_) => false,
+            Err(_) => PageUse::Touched,
         }
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn retire(&self, pages: &mut Mmap) -> bool {
+    fn retire(&self, pages: &mut Mmap) -> PageUse {
+        if Self::advise_dont_need(pages) {
+            PageUse::Cold
+        } else {
+            PageUse::Touched
+        }
+    }
+
+    fn advise_dont_need(pages: &mut Mmap) -> bool {
         // SAFETY: exclusive access, a clean private mapping of a sealed file
         // and no writable aliases. Refaults read identical bytes.
         unsafe {
@@ -334,7 +363,7 @@ impl PageWriter {
                 len: pages.len(),
                 state: Mutex::new(PageState {
                     pages: Arc::new(pages),
-                    touched: false,
+                    usage: PageUse::Cold,
                 }),
             }),
         })
@@ -364,8 +393,44 @@ mod tests {
         fs.page_writer(root).unwrap().unwrap()
     }
 
+    // Tests that seal mappings share process-wide byte counters.
+    static MAPPING_TEST: Mutex<()> = Mutex::new(());
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn descriptor_exhaustion_defers_repeat_hints_without_crediting_eviction() {
+        let _guard = MAPPING_TEST.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut w = writer(&RealFs::default(), root.path());
+        let bytes = b"sealed";
+        w.append(bytes).unwrap();
+        let touched = PageFile::touched_bytes();
+        let released = PageFile::released_bytes();
+        let mut image = w.seal().unwrap();
+        // Reproduce capture failure without changing the process fd limit.
+        Arc::get_mut(&mut image.mapping).unwrap().backing = None;
+        drop(root);
+        let mut reader = image.clone();
+        for _ in 0..2 {
+            let view = reader.as_ref();
+            assert_eq!(image.try_is_touched(), Some(true));
+            assert!(!image.unpin());
+            assert_eq!(image.try_is_touched(), Some(true));
+            assert_eq!(view, bytes);
+            assert!(!reader.unpin());
+            assert_eq!(image.try_is_touched(), None);
+            assert!(!image.retire(|_, _| panic!("repeated hint without a read")));
+            assert_eq!(PageFile::touched_bytes(), touched + bytes.len() as u64);
+            assert_eq!(PageFile::released_bytes(), released);
+        }
+        drop(reader);
+        drop(image);
+        assert_eq!(PageFile::touched_bytes(), touched);
+    }
+
     #[test]
     fn pages_have_no_namespace_and_outlive_the_writer() {
+        let _guard = MAPPING_TEST.lock().unwrap();
         let root = tempfile::tempdir().unwrap();
         let fs = RealFs::default();
         let baseline = PageFile::mapped_bytes();
@@ -397,7 +462,7 @@ mod tests {
         assert!(fs.sync_dir(&root.path().join("missing")).is_err());
         assert_eq!(root.path().read_dir().unwrap().count(), 0);
         drop(root);
-        assert!(!pin.retire(|_, _| false));
+        assert!(!pin.retire(|_, _| PageUse::Touched));
         assert_eq!(pin.try_is_touched(), Some(true));
         assert_eq!(pin.as_ref(), b"old data");
         assert!(pin.unpin());
