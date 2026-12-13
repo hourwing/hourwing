@@ -184,6 +184,14 @@ pub fn parse_retention_duration_ms(spec: &str) -> std::result::Result<u64, Strin
 type StagedWalItem = (Epoch, TabletSeq, ScopeId, WalRecordPayload);
 type StagedSecondaryOutcome = (TabletReplicateAck, Option<StagedWalItem>, bool);
 
+/// Only legacy frames with a mismatched origin need an explicit WAL position.
+/// Ranges refer to the original replay buffer, even after a prefix is retired.
+#[derive(Clone, Debug, Default)]
+struct ReplayFrames {
+    spans: Arc<Vec<(std::ops::Range<usize>, TabletSeq)>>,
+    retired: usize,
+}
+
 #[derive(Clone, Debug)]
 struct DiskTabletState {
     scope_group: ScopeGroupId,
@@ -206,6 +214,7 @@ struct DiskTabletState {
     l1_parts: Arc<BTreeMap<u64, SingleScopePartMeta>>,
     /// Legacy WAL replay accepts a row origin sequence that differs from its frame sequence.
     staging_has_mismatched_seq: bool,
+    replay_frames: Option<ReplayFrames>,
 }
 
 impl DiskTabletState {
@@ -234,6 +243,7 @@ impl DiskTabletState {
             l0_parts: Arc::clone(&self.l0_parts),
             l1_parts: Arc::clone(&self.l1_parts),
             staging_has_mismatched_seq: false,
+            replay_frames: None,
         };
         (staged, 0)
     }
@@ -263,7 +273,12 @@ impl DiskTabletState {
         if seq > self.fence.committed_seq {
             self.record_uncommitted_bounds(seq, TimeRange::inclusive(lo, hi)?);
         }
-        self.staging_has_mismatched_seq |= mismatched;
+        if mismatched {
+            let frames = self.replay_frames.get_or_insert_with(ReplayFrames::default);
+            let start = frames.retired + self.staging_samples.len();
+            Arc::make_mut(&mut frames.spans).push((start..start + samples.len(), seq));
+            self.staging_has_mismatched_seq = true;
+        }
         self.staging_samples.extend_verified(batch);
         Ok(())
     }
@@ -412,7 +427,6 @@ struct PendingTabletDelta {
     directory: Arc<ReplicaSeriesDirectory>,
     retry_ledger: Arc<RetryLedger>,
     uncommitted_seq_bounds: BTreeMap<TabletSeq, TimeRange>,
-    staging_has_mismatched_seq: bool,
     appended_staging: StagingRows,
     added_dirty_defs: Vec<StagedDefinitions>,
 }
@@ -964,6 +978,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     l0_parts: Arc::new(l0_parts),
                     l1_parts: Arc::new(l1_parts),
                     staging_has_mismatched_seq: false,
+                    replay_frames: None,
                 },
             );
             if let Some(state) = tablets.get_mut(&tid) {
@@ -1763,7 +1778,8 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     live.directory = delta.directory;
                     live.retry_ledger = delta.retry_ledger;
                     live.uncommitted_seq_bounds = delta.uncommitted_seq_bounds;
-                    live.staging_has_mismatched_seq |= delta.staging_has_mismatched_seq;
+                    // Only recovery can introduce mismatched frames. Never
+                    // restore a replay prefix retired while this WAL was pending.
                     if !delta.appended_staging.is_empty() {
                         live.staging_samples.append(delta.appended_staging);
                     }
@@ -1866,7 +1882,6 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     directory: Arc::clone(&staged.directory),
                     retry_ledger: Arc::clone(&staged.retry_ledger),
                     uncommitted_seq_bounds: staged.uncommitted_seq_bounds.clone(),
-                    staging_has_mismatched_seq: staged.staging_has_mismatched_seq,
                     appended_staging,
                     added_dirty_defs,
                 },
@@ -3763,6 +3778,8 @@ impl<F: Fs, C: Clock> SimStepEngine for PersistentTabletPool<F, C> {
                 by_scope.entry(scope).or_default().push(sample);
             }
             state.sealed_staging_count = 0;
+            state.replay_frames = None;
+            state.staging_has_mismatched_seq = false;
 
             let part_id = staged_next_part_id;
             staged_next_part_id = staged_next_part_id
@@ -4055,6 +4072,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             l0_parts: Arc::default(),
             l1_parts: Arc::default(),
             staging_has_mismatched_seq: false,
+            replay_frames: None,
         })
     }
 
@@ -4698,6 +4716,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 new_part_paths.push(path);
                 state.sealed_staging_count = 0;
                 state.staging_has_mismatched_seq = false;
+                state.replay_frames = None;
             }
             state.fence.durable_seq = end;
             state.fence.committed_seq = state.fence.committed_seq.max(end);
@@ -5505,6 +5524,87 @@ mod tests {
         assert_eq!(
             pool.tablet_coverage(tid).unwrap().covered_time_ranges(),
             &[TimeRange::inclusive(-5_000, 2_000).unwrap()]
+        );
+    }
+
+    #[test]
+    fn legacy_wal_checkpoint_keeps_mixed_frames_and_uncommitted_tail_intact() {
+        let fs = CrashFs::new();
+        let open = |fs| {
+            PersistentTabletPool::open(
+                fs,
+                "/mixed-replay",
+                Arc::new(SimClock::default()),
+                TabletPoolConfig::default(),
+            )
+            .unwrap()
+        };
+        let mut pool = open(fs.clone());
+        let [series, _] = seed_commit_batch(&mut pool);
+        pool.advance_committed_batch(&COMMIT_BATCH).unwrap();
+        let (tid, epoch, _) = COMMIT_BATCH[0];
+        let scope = ScopeId(2);
+        let frame = |seq: u64, origins: &[u64]| {
+            let samples = origins
+                .iter()
+                .enumerate()
+                .map(|(i, &origin)| TimedSample {
+                    series_id: series,
+                    timestamp_ms: seq as i64 * 1000 + i as i64,
+                    start_timestamp_ms: 0,
+                    value: SampleValue::Float(1.0),
+                    origin: OriginSeq::new(epoch, TabletSeq(origin), 0),
+                })
+                .collect();
+            (
+                tid,
+                epoch,
+                TabletSeq(seq),
+                scope,
+                WalRecordPayload::PrimaryWrite {
+                    recorded_at: MonoMillis(0),
+                    sub_batch_id: SubBatchId(seq.into()),
+                    payload_sha256: [seq as u8; 32],
+                    series_defs: vec![],
+                    samples,
+                },
+            )
+        };
+        pool.append_wal_or_poison(&[
+            frame(2, &[1]),
+            frame(3, &[3, 4]),
+            frame(4, &[1]),
+            frame(5, &[2]),
+        ])
+        .unwrap();
+        drop(pool);
+        let fs = fs.crash_image().recover();
+        let shared = parking_lot::Mutex::new(open(fs.clone()));
+        // The second row of frame 3 pins the whole frame. At commit 4
+        // frame 5 is still not reclaimable despite its visible origin.
+        for (commit, cut, remaining) in [(3, 2, 4), (4, 4, 1), (5, 5, 0)] {
+            shared
+                .lock()
+                .advance_committed_seq(tid, epoch, TabletSeq(commit))
+                .unwrap();
+            OnlineMaintenance::default().step(&shared).unwrap();
+            let pool = shared.lock();
+            let state = &pool.tablets[&tid];
+            assert_eq!(state.fence.checkpoint_cut_seq, TabletSeq(cut));
+            assert_eq!(state.staging_samples.len(), remaining);
+            assert_eq!(state.staging_has_mismatched_seq, remaining != 0);
+        }
+        drop(shared);
+        let pool = open(fs.crash_image().recover());
+        let view = pool
+            .open_read_view(tid, scope, ReadWatermark::new(epoch, TabletSeq(5)))
+            .unwrap();
+        let rows = view
+            .query_series_samples(series, CoverageManifest::ALL_TIME)
+            .unwrap();
+        assert_eq!(
+            rows.iter().map(|s| s.timestamp_ms).collect::<Vec<_>>(),
+            [1000, 2000, 3000, 3001, 4000, 5000]
         );
     }
 

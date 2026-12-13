@@ -630,6 +630,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             state.staging_samples = StagingRows::new();
             state.sealed_staging_count = 0;
             state.staging_has_mismatched_seq = false;
+            state.replay_frames = None;
             state.fence.checkpoint_cut_seq = rejoin.cut;
         }
         let mut kept_bounds: Option<TimeRange> = None;

@@ -210,6 +210,7 @@ struct Work {
     cut: TabletSeq,
     durable: TabletSeq,
     watermark: ReadWatermark,
+    replay_frames: Option<ReplayFrames>,
     staging: StagingRows,
     l0: L0Catalog,
     l1: L1Catalog,
@@ -374,6 +375,11 @@ impl OnlineMaintenance {
                         state.fence.installed_epoch,
                         state.fence.committed_seq,
                     ),
+                    // Rejoin can replace staging wholesale and clear the flag.
+                    replay_frames: state
+                        .replay_frames
+                        .clone()
+                        .filter(|_| state.staging_has_mismatched_seq),
                     staging: state.staging_samples.clone(),
                     l0: state.l0_parts.clone(),
                     l1: state.l1_parts.clone(),
@@ -890,6 +896,45 @@ impl Work {
             || (self.watermark.committed_seq == self.durable && max.epoch <= self.watermark.epoch.0)
     }
 
+    /// A WAL cut retires whole frames. An origin only determines visibility,
+    /// so even an origin below the previous cut can represent a new point.
+    fn replay_prefix(&self, frames: &ReplayFrames) -> (TabletSeq, usize) {
+        let first = frames
+            .spans
+            .partition_point(|(range, _)| range.end <= frames.retired);
+        let mut spans = &frames.spans[first..];
+        let mut frame = self.cut;
+        let mut before_frame = (self.cut, 0);
+        for (i, row) in self.staging.indexed_iter().enumerate() {
+            let index = frames.retired + i;
+            if spans.first().is_some_and(|(range, _)| range.end <= index) {
+                spans = &spans[1..];
+            }
+            let seq = spans
+                .first()
+                .filter(|(range, _)| range.contains(&index))
+                .map_or(TabletSeq(row.origin.tablet_seq), |(_, seq)| *seq);
+            if seq <= self.cut || seq < frame {
+                return (self.cut, 0);
+            }
+            if seq != frame {
+                if i >= CHECKPOINT_ROWS_PER_TABLET {
+                    return (frame, i);
+                }
+                if seq > self.watermark.committed_seq {
+                    return (self.watermark.committed_seq, i);
+                }
+                before_frame = (frame, i);
+                frame = seq;
+            }
+            if !row.origin.is_visible_at(self.watermark) {
+                // Keep earlier rows of this same frame in the WAL as well.
+                return before_frame;
+            }
+        }
+        (self.watermark.committed_seq, self.staging.len())
+    }
+
     fn checkpoint_prefix(&self) -> (TabletSeq, usize, ScopeRows) {
         let mut by_scope = ScopeRows::new();
         let mut count = 0;
@@ -897,6 +942,13 @@ impl Work {
         let mut cut = self.watermark.committed_seq;
         if cut <= self.cut {
             return (self.cut, count, by_scope);
+        }
+        if let Some(frames) = &self.replay_frames {
+            let (cut, count) = self.replay_prefix(frames);
+            for (scope, row) in self.staging.iter().take(count) {
+                by_scope.entry(*scope).or_default().push(row.into_owned());
+            }
+            return (cut, count, by_scope);
         }
         let mut active_scope: Option<ScopeId> = None;
         let mut active_rows: Vec<TimedSample> = Vec::new();
@@ -1092,6 +1144,17 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     std::mem::replace(&mut state.staging_samples, suffix)
                 };
                 retired_rows.push(retired);
+                if let Some(frames) = &mut state.replay_frames {
+                    frames.retired += update.staged_rows;
+                    if frames
+                        .spans
+                        .last()
+                        .is_none_or(|(range, _)| range.end <= frames.retired)
+                    {
+                        state.replay_frames = None;
+                        state.staging_has_mismatched_seq = false;
+                    }
+                }
             }
             self.bounds_stats
                 .published(&update.l0, &update.l1, self.next_part_id);
@@ -1444,6 +1507,165 @@ mod tests {
         }
         assert!(!worker.step(&pool).unwrap().manifest_published);
         assert!(pool.lock().tablets[&TABLET].retry_ledger.is_empty());
+    }
+
+    #[test]
+    fn legacy_wal_checkpoint_preserves_compact_rows_and_future_origins_across_restart() {
+        let scope = ScopeId(2);
+        let slots = SlotRange::new(0, 63).unwrap();
+        let group = ScopeGroupId::SHARED;
+        let id = |local| SeriesId::encode(SlotId(0), local).unwrap();
+        let rows = |time, seq| {
+            (1..=64)
+                .map(|n| TimedSample {
+                    series_id: id(n),
+                    timestamp_ms: time,
+                    start_timestamp_ms: 0,
+                    value: SampleValue::Float(n as f64),
+                    origin: OriginSeq::new(EPOCH, seq, 0),
+                })
+                .collect::<Vec<_>>()
+        };
+        let replicate =
+            |pool: &mut PersistentTabletPool<CrashFs, SimClock>, seq: TabletSeq, defs| {
+                let outcome = pool.apply_node_replicate_batch(NodeReplicateBatch {
+                    frames: vec![TabletReplicateFrame {
+                        tablet_id: TABLET,
+                        epoch: EPOCH,
+                        tablet_seq: seq,
+                        scope_id: scope,
+                        sub_batch_id: SubBatchId(seq.0.into()),
+                        payload_sha256: [seq.0 as u8; 32],
+                        piggybacked_committed_seq: seq,
+                        inline_series_defs: defs,
+                        samples: rows(seq.0 as i64 * 1000, seq),
+                    }],
+                });
+                outcome.results[0].as_ref().unwrap();
+            };
+        for origin in [TabletSeq(1), TabletSeq(3)] {
+            let fs = CrashFs::new();
+            let mut pool = open_pool(fs.clone());
+            pool.register_tablet(TabletRegistration::standard(
+                group,
+                TABLET,
+                slots,
+                EPOCH,
+                TabletRole::Secondary,
+                CoverageManifest::new_full(group, TABLET, slots, EPOCH),
+            ))
+            .unwrap();
+            let defs = (1..=64)
+                .map(|n| {
+                    SeriesDef::new(
+                        scope,
+                        id(n),
+                        vec![CanonicalLabel::new("__name__", format!("series_{n}")).unwrap()],
+                        OriginSeq::new(EPOCH, TabletSeq(1), 0),
+                    )
+                    .unwrap()
+                })
+                .collect();
+            replicate(&mut pool, TabletSeq(1), defs);
+            pool.sim_step_checkpoint_l0().unwrap();
+            // Current admission rejects this mismatch. Exercise the actual WAL
+            // decoder and replay path with a distinct time for the same series.
+            let samples = rows(2000, origin);
+            pool.append_wal_or_poison(&[(
+                TABLET,
+                EPOCH,
+                TabletSeq(2),
+                scope,
+                WalRecordPayload::SecondaryReplicate {
+                    recorded_at: MonoMillis(0),
+                    sub_batch_id: SubBatchId(2),
+                    payload_sha256: [2; 32],
+                    piggybacked_committed_seq: TabletSeq(2),
+                    inline_series_defs: vec![],
+                    samples: samples.clone(),
+                },
+            )])
+            .unwrap();
+            drop(pool);
+            let fs = fs.crash_image().recover();
+            let mut pool = open_pool(fs.clone());
+            let fence = &pool.tablets[&TABLET].fence;
+            assert_eq!(
+                (fence.checkpoint_cut_seq, fence.committed_seq),
+                (TabletSeq(1), TabletSeq(2))
+            );
+            assert_eq!(pool.compact_staging_rows(), 64);
+            let pinned = pool.tablets[&TABLET].staging_samples.clone();
+            let point = TimeRange::inclusive(2000, 2000).unwrap();
+            let check = |pool: &PersistentTabletPool<CrashFs, SimClock>, seq, visible| {
+                let found = pool
+                    .query_scope_window_with_quota(
+                        TABLET,
+                        scope,
+                        ReadWatermark::new(EPOCH, seq),
+                        point,
+                        64,
+                    )
+                    .unwrap()
+                    .series_samples;
+                if visible {
+                    assert_eq!(found.len(), 64);
+                    for sample in &samples {
+                        assert_eq!(
+                            found[&sample.series_id].as_slice(),
+                            std::slice::from_ref(sample)
+                        );
+                    }
+                } else {
+                    assert!(found.is_empty());
+                }
+            };
+            let future = origin > TabletSeq(2);
+            check(&pool, TabletSeq(3), !future);
+            // Publish a manifest even when the future origin pins the old cut.
+            pool.enable_catalog_v2();
+            let shared = Mutex::new(pool);
+            let step = OnlineMaintenance::default().step(&shared).unwrap();
+            assert!(step.manifest_published);
+            assert_eq!(step.checkpoint_rows, if future { 0 } else { 64 });
+            let pool = shared.into_inner();
+            assert_eq!(pool.compact_staging_rows(), if future { 64 } else { 0 });
+            assert_eq!(
+                pool.tablets[&TABLET].fence.checkpoint_cut_seq,
+                if future { TabletSeq(1) } else { TabletSeq(2) }
+            );
+            assert_eq!(pinned.compact_len(), 64);
+            assert!(pinned
+                .iter()
+                .map(|(_, row)| row.into_owned())
+                .eq(samples.iter().cloned()));
+            check(&pool, TabletSeq(3), !future);
+            drop(pool);
+            let fs = fs.crash_image().recover();
+            let mut pool = open_pool(fs.clone());
+            check(&pool, TabletSeq(3), !future);
+            if future {
+                assert_eq!(pool.tablets[&TABLET].fence.checkpoint_cut_seq, TabletSeq(1));
+                assert_eq!(pool.compact_staging_rows(), 64);
+                replicate(&mut pool, TabletSeq(3), vec![]);
+                check(&pool, TabletSeq(2), false);
+                check(&pool, TabletSeq(3), true);
+                let shared = Mutex::new(pool);
+                assert_eq!(
+                    OnlineMaintenance::default()
+                        .step(&shared)
+                        .unwrap()
+                        .checkpoint_rows,
+                    128
+                );
+                drop(shared);
+                pool = open_pool(fs.crash_image().recover());
+                check(&pool, TabletSeq(2), false);
+            }
+            assert_eq!(pool.compact_staging_rows(), 0);
+            check(&pool, TabletSeq(3), true);
+            check(&pool, TabletSeq(1), !future);
+        }
     }
 
     #[test]
@@ -1861,6 +2083,7 @@ mod tests {
             cut: TabletSeq::ZERO,
             durable: TabletSeq(1),
             watermark: ReadWatermark::new(EPOCH, TabletSeq(1)),
+            replay_frames: None,
             staging: [(scope, row)].into_iter().collect(),
             l0: Arc::default(),
             l1: Arc::default(),
@@ -1915,6 +2138,7 @@ mod tests {
             cut: TabletSeq::ZERO,
             durable: TabletSeq(4),
             watermark: ReadWatermark::new(epoch, TabletSeq(3)),
+            replay_frames: None,
             staging,
             l0: Arc::default(),
             l1: Arc::default(),
