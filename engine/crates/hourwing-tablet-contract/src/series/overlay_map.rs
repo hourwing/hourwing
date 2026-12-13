@@ -4,7 +4,7 @@
 //! strings under the pool lock.
 
 use super::{DeltaIdentityEntry, PendingDefinition};
-use std::collections::BTreeMap;
+use std::collections::{btree_map, BTreeMap};
 use std::ops::Deref;
 
 pub(super) trait Payload {
@@ -40,6 +40,20 @@ pub(super) struct OverlayMap<K, V> {
     bytes: usize,
 }
 
+/// Keep the original lookup through a conditional removal and charge it once.
+pub(super) struct Occupied<'a, K, V> {
+    entry: btree_map::OccupiedEntry<'a, K, V>,
+    bytes: &'a mut usize,
+}
+
+impl<K: Ord, V: Payload> Occupied<'_, K, V> {
+    pub(super) fn remove_if(self, matches: impl FnOnce(&V) -> bool) {
+        if matches(self.entry.get()) {
+            *self.bytes -= self.entry.remove().payload_bytes();
+        }
+    }
+}
+
 impl<K, V> Default for OverlayMap<K, V> {
     fn default() -> Self {
         Self {
@@ -66,6 +80,16 @@ impl<K: Ord, V: Payload> OverlayMap<K, V> {
         if let Some(prior) = self.values.remove(key) {
             self.bytes -= prior.payload_bytes();
         }
+    }
+
+    pub(super) fn occupied(&mut self, key: K) -> Option<Occupied<'_, K, V>> {
+        let btree_map::Entry::Occupied(entry) = self.values.entry(key) else {
+            return None;
+        };
+        Some(Occupied {
+            entry,
+            bytes: &mut self.bytes,
+        })
     }
 
     pub(super) fn modify<R>(&mut self, key: &K, change: impl FnOnce(&mut V) -> R) -> Option<R> {

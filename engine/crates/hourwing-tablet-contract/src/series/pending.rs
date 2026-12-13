@@ -80,7 +80,8 @@ impl AllocatorOverlay {
             for (fp, entries) in delta {
                 let mut retained = Vec::new();
                 for mut entry in entries {
-                    let in_delta_by_id = self.by_id.contains_key(&entry.series_id);
+                    let by_id = self.by_id.occupied(entry.series_id);
+                    let in_delta_by_id = by_id.is_some();
                     // Older maps drain in order. Combining maps replaces a
                     // matching entry with the newer edit, never the reverse.
                     // A later promotion of the same reservation preserves
@@ -111,15 +112,11 @@ impl AllocatorOverlay {
                     if !applied {
                         entry.absent_from_base = false;
                         retained.push(entry);
-                    } else if in_delta_by_id {
-                        // Keep the by-ID entry if its `first_origin` differs from `entry.first_origin`.
-                        if let Some(def) = self.by_id.get(&entry.series_id) {
-                            if def.first_origin == entry.first_origin
-                                && def.durable == entry.durable
-                            {
-                                self.by_id.remove(&entry.series_id);
-                            }
-                        }
+                    } else if let Some(by_id) = by_id {
+                        // A different version still needs the by-ID pass below.
+                        by_id.remove_if(|def| {
+                            def.first_origin == entry.first_origin && def.durable == entry.durable
+                        });
                     }
                 }
                 if !retained.is_empty() {
