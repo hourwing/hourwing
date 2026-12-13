@@ -22,6 +22,7 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 - **[Interim WAL Replicas & Streaming Backfill](design-proposals/interim-wal-replicas.md)** — M1 availability design, implemented: writes stay on two disks while a node is down, a returning node catches up without copying history, and backfill streams without freezing writes.
 - **[Rolling Upgrades](design-proposals/rolling-upgrades.md)** — Per-connection peer protocol negotiation and the replicated cluster version: when the leader may raise it, what each build refuses, and the TLA+ model `ClusterVersion.tla`.
 - **[Single-Node Mode](design-proposals/single-node-mode.md)** — One storage process with one replica on the same engine: what selects it, how the write path counts one local `fdatasync` as durable, and the guards that keep a cluster at two replicas.
+- **[OTLP Metrics and Exemplars](design-proposals/otlp-and-exemplars.md)** — How OTLP metrics get Prometheus 3's names and take the remote write path, which points come back as a partial success, and how both replicas keep exemplars in a bounded in-memory buffer.
 - **[Compatibility and Upgrade Policy](compatibility.md)** — What each release promises about the next and previous ones: wire protocol, on-disk formats, HTTP API, configuration and downgrades.
 - **[TLA+ Formal Specification & TLC Model Checking](../specs/tla/README.md)** — `PacificATablet.tla` with 10 core safety invariants (`Inv1`–`Inv10`), `ClusterVersion.tla` for rolling upgrades, exhaustive BFS state counts, 18 anti-vacuity mutation checks and reachability probes.
 - **[PromQL 3.16.0 Compatibility Report](../engine/bench/promql/compatibility.md)** — Upstream evaluation corpus methodology and reproduction instructions (`2,434/2,434`, 0 skipped).
@@ -52,6 +53,7 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 - [M1-G3 on the product engine](evidence/2026-12-13-m1-g3-product-engine.md) and [receipts](evidence/2026-12-13-m1-g3-product-engine.json). The shared WAL microbenchmark through the storage pool's write path: 16 and 32 tablets miss the gate against one tablet, with the CPU cost per tablet under the pool lock.
 
 - [Single-node mode](evidence/2026-12-13-single-node-mode.md) and [receipts](evidence/2026-12-13-single-node-mode.json). Crashes and a planned restart under continuous writes, the acknowledgement ledger and the refusal of a lost disk.
+- [OTLP metrics and exemplars](evidence/2026-12-13-otlp-and-exemplars.md) and [receipts](evidence/2026-12-13-otlp-and-exemplars.json). The same OTLP and Remote Write requests sent to Prometheus 3.17 and Hourwing, the series, samples and exemplars each stored, the samples of an OpenTelemetry Collector exporting to both, two converter crashes the fuzz target found, and exemplars that survive a replica crash.
 
 - [Recovery, catalog I/O and capacity under dashboard traffic](evidence/2026-12-12-recovery-and-capacity.md) · [Measurements](evidence/2026-12-12-recovery-and-capacity.json). Includes failed deadlines and the host's resource stop.
 

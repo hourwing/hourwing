@@ -3,7 +3,7 @@
 
 use crate::runtime::{
     first_param, parse_duration_nanos_param, percent_decode, ClusterHttpError, ClusterRuntime,
-    DiscoveryEndpoint, WriteProtocol,
+    DiscoveryEndpoint, WriteProtocol, WriteSummary,
 };
 use crate::selector::RequestError;
 use bytes::Bytes;
@@ -23,6 +23,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+mod otlp;
 
 /// Maximum compressed Remote Write request body (`32 MiB`).
 pub const MAX_WRITE_BODY_BYTES: usize = 32 << 20;
@@ -209,7 +211,7 @@ impl ClusterHttpApp {
                             == Some(WriteProtocol::V2);
                         let mut r = plain_reply(status_from_u16(c_err.status_code), c_err.message);
                         if is_v2 && r.status().is_client_error() {
-                            add_v2_written_headers(&mut r, 0, 0);
+                            add_v2_written_headers(&mut r, WriteSummary::default());
                         }
                         return r;
                     }
@@ -274,7 +276,7 @@ impl ClusterHttpApp {
                         == Some(WriteProtocol::V2);
                     let mut resp = plain_reply(StatusCode::FORBIDDEN, MSG);
                     if is_v2 {
-                        add_v2_written_headers(&mut resp, 0, 0);
+                        add_v2_written_headers(&mut resp, WriteSummary::default());
                     }
                     return resp;
                 }
@@ -291,6 +293,12 @@ impl ClusterHttpApp {
                 self.handle_write(req, raw_uri).await
             }
             (_, "/api/v1/write" | "/api/v1/push") => method_not_allowed("POST"),
+            (Method::POST, otlp::PATH) => self.handle_otlp(req, raw_uri).await,
+            (_, otlp::PATH) => method_not_allowed("POST"),
+            (Method::GET | Method::POST, "/api/v1/query_exemplars") => {
+                self.handle_query_exemplars(req, raw_uri).await
+            }
+            (_, "/api/v1/query_exemplars") => method_not_allowed("GET, POST"),
             (Method::GET | Method::POST, "/api/v1/query") => {
                 self.handle_promql(req, raw_uri, false).await
             }
@@ -397,6 +405,7 @@ impl ClusterHttpApp {
         );
         self.runtime.config().memory.append_metrics(&mut out);
         self.runtime.query_memory.append_metrics(&mut out);
+        self.runtime.append_exemplar_metrics(&mut out);
         self.runtime.append_product_maintenance_metrics(&mut out);
         crate::latency::append(&mut out);
         let mut resp = plain_reply(StatusCode::OK, out);
@@ -453,7 +462,7 @@ impl ClusterHttpApp {
                 .headers()
                 .contains_key("x-prometheus-remote-write-samples-written")
         {
-            add_v2_written_headers(&mut resp, 0, 0);
+            add_v2_written_headers(&mut resp, WriteSummary::default());
         }
         resp
     }
@@ -541,8 +550,8 @@ impl ClusterHttpApp {
         }
 
         let rt = Arc::clone(&self.runtime);
-        let task_res = tokio::task::spawn_blocking(
-            move || -> Result<(usize, usize, Option<String>), ClusterHttpError> {
+        let task_res =
+            tokio::task::spawn_blocking(move || -> Result<WriteSummary, ClusterHttpError> {
                 // The blocking job can outlive its HTTP connection.
                 let _permits = permits;
                 let mut decompressed = Vec::new();
@@ -557,15 +566,14 @@ impl ClusterHttpApp {
                     .map(|(k, v)| (k.as_slice(), v.as_slice()))
                     .collect();
                 rt.ingest_remote_write(&raw_uri, &borrowed_hdrs, protocol, &body, &decompressed)
-            },
-        )
-        .await;
+            })
+            .await;
 
         match task_res {
-            Ok(Ok((floats, histograms, _passthrough))) => {
+            Ok(Ok(written)) => {
                 let mut resp = plain_reply(StatusCode::NO_CONTENT, Bytes::new());
                 if protocol == WriteProtocol::V2 {
-                    add_v2_written_headers(&mut resp, floats, histograms);
+                    add_v2_written_headers(&mut resp, written);
                 }
                 resp
             }
@@ -579,8 +587,11 @@ impl ClusterHttpApp {
                 if protocol == WriteProtocol::V2 && err.status_code == 429 {
                     add_v2_written_headers(
                         &mut response,
-                        err.written.floats,
-                        err.written.histograms,
+                        WriteSummary {
+                            floats: err.written.floats,
+                            histograms: err.written.histograms,
+                            exemplars: 0,
+                        },
                     );
                 }
                 response
@@ -1267,19 +1278,19 @@ fn matches_proto_name(value: &str, expected_name: &str) -> bool {
     }) && bytes.next().is_none()
 }
 
-fn add_v2_written_headers(response: &mut Response<Full<Bytes>>, floats: usize, histograms: usize) {
+fn add_v2_written_headers(response: &mut Response<Full<Bytes>>, written: WriteSummary) {
     let headers = response.headers_mut();
     headers.insert(
         "x-prometheus-remote-write-samples-written",
-        HeaderValue::from(floats),
+        HeaderValue::from(written.floats),
     );
     headers.insert(
         "x-prometheus-remote-write-histograms-written",
-        HeaderValue::from(histograms),
+        HeaderValue::from(written.histograms),
     );
     headers.insert(
         "x-prometheus-remote-write-exemplars-written",
-        HeaderValue::from_static("0"),
+        HeaderValue::from(written.exemplars),
     );
 }
 

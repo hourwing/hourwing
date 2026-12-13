@@ -78,6 +78,12 @@ pub(crate) const EXPANSION_PROBE: u8 = 22;
 
 pub(crate) const METADATA_WRITE: u8 = 28;
 pub(crate) const METADATA_READ: u8 = 29;
+/// An ingress hands the exemplars of an acknowledged write to a replica of their series. A node
+/// that does not know the method answers with an error and the exemplars are dropped.
+pub(crate) const EXEMPLAR_WRITE: u8 = 30;
+/// A coordinator asks a storage node for its exemplars. A node that does not know the method
+/// is reported in the response's warnings.
+pub(crate) const EXEMPLAR_READ: u8 = 31;
 
 /// Sender ID of stateless gateways (`--role=gateway`). Gateways prove the shared gateway
 /// certificate and may call only client-coordinator and status RPCs (never Raft or replication).
@@ -199,7 +205,9 @@ impl Frame {
 fn is_known_method(method: u8) -> bool {
     matches!(
         method,
-        VOTE..=VERIFY_BATCH | TRANSFER_LEADER..=EXPANSION_PROBE | METADATA_WRITE | METADATA_READ
+        VOTE..=VERIFY_BATCH
+            | TRANSFER_LEADER..=EXPANSION_PROBE
+            | METADATA_WRITE..=EXEMPLAR_READ
     )
 }
 
@@ -237,6 +245,8 @@ pub(crate) fn is_gateway_method(method: u8) -> bool {
             | VERIFY_BATCH
             | METADATA_READ
             | METADATA_WRITE
+            | EXEMPLAR_WRITE
+            | EXEMPLAR_READ
             | STATUS
     )
 }
@@ -245,7 +255,14 @@ pub(crate) fn is_gateway_method(method: u8) -> bool {
 fn is_retryable(method: u8) -> bool {
     matches!(
         method,
-        ROUTING | HEARTBEAT | READ | READ_PARTIAL_RATE | VERIFY | VERIFY_BATCH | STATUS
+        ROUTING
+            | HEARTBEAT
+            | READ
+            | READ_PARTIAL_RATE
+            | VERIFY
+            | VERIFY_BATCH
+            | STATUS
+            | EXEMPLAR_READ
     )
 }
 
@@ -2629,6 +2646,8 @@ mod tests {
             VERIFY_BATCH,
             METADATA_WRITE,
             METADATA_READ,
+            EXEMPLAR_WRITE,
+            EXEMPLAR_READ,
             STATUS,
         ] {
             let resp: u8 = gateway

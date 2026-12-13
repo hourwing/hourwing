@@ -1,7 +1,7 @@
 name: Fuzz
 
-# Coverage-guided fuzzing of client inputs (engine/fuzz/README.md): Remote Write, remote read
-# and PromQL. Runs each target twice a week and on demand, carries the corpus from run to run
+# Coverage-guided fuzzing of client inputs (engine/fuzz/README.md): Remote Write, OTLP, remote
+# read and PromQL. Runs each target twice a week and on demand, carries the corpus from run to run
 # (a cache unused for seven days is evicted, so one run a week could lose it) and keeps any
 # failing input.
 
@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [remote_write, remote_read, promql]
+        target: [remote_write, otlp, remote_read, promql]
     steps:
       - uses: actions/checkout@v4
 

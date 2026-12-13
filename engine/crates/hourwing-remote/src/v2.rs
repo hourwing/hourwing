@@ -2,7 +2,9 @@
 
 use std::collections::HashSet;
 
-use crate::{histogram, limits, metadata::metric_kind, parse_sample_fields, Cur, Label, Limits};
+use crate::{
+    histogram, limits, metadata::metric_kind, parse_sample_fields, Cur, Exemplar, Label, Limits,
+};
 use crate::{MetricMetadata, ProtoError, SeriesBuf};
 
 /// Visit each time series and any metadata in a decompressed RW2 request.
@@ -13,7 +15,8 @@ use crate::{MetricMetadata, ProtoError, SeriesBuf};
 ///
 /// On each successful visit, the sample and histogram counts are the lengths of
 /// their vectors in `scratch`. Start timestamps align with those values. The
-/// caller decides whether to accept nonzero starts. Exemplars return an error.
+/// caller decides whether to accept nonzero starts. Exemplars are decoded into
+/// `scratch.exemplars`, with their labels in `scratch.exemplar_labels`.
 /// Callers must stage callback effects until the whole request succeeds.
 pub fn visit_series_and_metadata<'a, F>(
     raw: &'a [u8],
@@ -175,8 +178,10 @@ fn parse_series<'a>(
                 out.start_timestamps.push(start);
             }
             (4, 2) => {
-                cursor.len_delim()?;
-                return Err(ProtoError("exemplars are not supported"));
+                if out.exemplars.len() >= limits.max_samples {
+                    return Err(ProtoError("too many exemplars in one series"));
+                }
+                parse_exemplar(cursor.len_delim()?, symbols, out, limits)?;
             }
             (5, 2) => {
                 // Protobuf merges repeated occurrences of the singular message.
@@ -210,6 +215,65 @@ fn parse_series<'a>(
         record.family = std::str::from_utf8(metric_name.value).expect("validated RW2 symbol");
     }
     Ok(metadata)
+}
+
+/// `Exemplar { repeated uint32 labels_refs = 1; double value = 2; int64 timestamp = 3; }`
+fn parse_exemplar<'a>(
+    body: &[u8],
+    symbols: &[&'a str],
+    out: &mut SeriesBuf<'a>,
+    limits: Limits,
+) -> Result<(), ProtoError> {
+    let start = out.exemplar_labels.len();
+    let mut cursor = Cur { b: body, p: 0 };
+    let (mut value, mut timestamp) = (0.0, 0);
+    let mut name: Option<&str> = None;
+    let mut push = |part: &'a str, out: &mut SeriesBuf<'a>| -> Result<(), ProtoError> {
+        match name.take() {
+            None if part.is_empty() => Err(ProtoError("empty RW2 exemplar label name")),
+            None if out.exemplar_labels.len() - start >= limits.max_labels => {
+                Err(ProtoError("too many labels in one exemplar"))
+            }
+            None => {
+                name = Some(part);
+                Ok(())
+            }
+            Some(label) => {
+                out.exemplar_labels.push(Label {
+                    name: label.as_bytes(),
+                    value: part.as_bytes(),
+                });
+                Ok(())
+            }
+        }
+    };
+    while !cursor.eof() {
+        match cursor.key()? {
+            (1, 0) => push(symbol(&mut cursor, symbols)?, out)?,
+            (1, 2) => {
+                let mut refs = Cur {
+                    b: cursor.len_delim()?,
+                    p: 0,
+                };
+                while !refs.eof() {
+                    push(symbol(&mut refs, symbols)?, out)?;
+                }
+            }
+            (2, 1) => value = f64::from_le_bytes(cursor.bytes(8)?.try_into().unwrap()),
+            (3, 0) => timestamp = cursor.varint()? as i64,
+            (1..=3, _) => return Err(ProtoError("wrong wire type for RW2 Exemplar field")),
+            (_, wire) => cursor.skip(wire)?,
+        }
+    }
+    if name.is_some() {
+        return Err(ProtoError("odd number of RW2 exemplar label references"));
+    }
+    out.exemplars.push(Exemplar {
+        labels: start..out.exemplar_labels.len(),
+        value,
+        timestamp,
+    });
+    Ok(())
 }
 
 fn merge_metadata<'a>(
@@ -476,24 +540,54 @@ mod tests {
     }
 
     #[test]
-    fn late_exemplar_or_visitor_error_flows_to_the_caller() {
+    fn exemplars_decode_and_visitor_errors_flow_to_the_caller() {
         let mut valid = LABELS.to_vec();
         message(&mut valid, 2, &[]);
         let mut with_exemplar = valid.clone();
-        message(&mut with_exemplar, 4, &[]);
+        // trace_id=edge (symbols 3 and 4 name job and edge), value 2.5 at 7 ms.
+        let mut exemplar = vec![0x0a, 2, 3, 4, 0x11];
+        exemplar.extend(2.5f64.to_le_bytes());
+        exemplar.extend([0x18, 7]);
+        message(&mut with_exemplar, 4, &exemplar);
         let raw = request(SYMBOLS, &[&valid, &with_exemplar]);
-        let mut staged = 0;
-        let result = visit_series_and_metadata(
+        let mut staged = Vec::new();
+        visit_series_and_metadata(
             &raw,
             &mut SeriesBuf::default(),
             |s| {
-                staged += s.samples.len();
+                let labels: Vec<_> = s
+                    .exemplars
+                    .iter()
+                    .map(|e| (s.labels_of(e).to_vec(), e.value, e.timestamp))
+                    .collect();
+                staged.push((s.samples.len(), labels));
                 Ok(())
             },
             None,
-        );
-        assert_eq!(result, Err(ProtoError("exemplars are not supported")));
-        assert_eq!(staged, 1);
+        )
+        .unwrap();
+        let job = Label {
+            name: b"job",
+            value: b"edge",
+        };
+        assert_eq!(staged, [(1, vec![]), (1, vec![(vec![job], 2.5, 7)])]);
+
+        for (body, error) in [
+            (
+                &[0x0a, 1, 3][..],
+                "odd number of RW2 exemplar label references",
+            ),
+            (&[0x0a, 2, 0, 4], "empty RW2 exemplar label name"),
+            (&[0x10, 1], "wrong wire type for RW2 Exemplar field"),
+            (&[0x08, 9], "RW2 symbol reference out of bounds"),
+        ] {
+            let mut series = valid.clone();
+            message(&mut series, 4, body);
+            assert_eq!(
+                decode(&request(SYMBOLS, &[&series])),
+                Err(ProtoError(error))
+            );
+        }
         assert_eq!(
             visit_series_and_metadata(
                 &raw,

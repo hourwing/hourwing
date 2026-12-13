@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Distributed multi-tablet PacificA + `PersistentTabletPool<RealFs>` + `StatelessRouter` runtime (M1-G6).
 
+mod exemplars;
 mod metadata;
 pub(crate) mod product;
 mod query_memory;
@@ -39,7 +40,7 @@ use hourwing_remote::read::{
     SamplesResponse,
 };
 use hourwing_remote::{
-    encode_series, snappy_compress, snappy_decoded_len, snappy_decompress, MetricMetadata,
+    encode_series, otlp, snappy_compress, snappy_decoded_len, snappy_decompress, MetricMetadata,
     ProtoError, Sample as RemoteSample, SeriesBuf,
 };
 use hourwing_router::{
@@ -98,6 +99,8 @@ const REGEX_DFA_BYTES: usize = 256 << 10;
 const MAX_LABELS: usize = 512;
 const MAX_NAME_LEN: usize = 1024;
 const MAX_VALUE_LEN: usize = 16 * 1024;
+/// The Remote Write requests into which an OTLP request is converted.
+const OTLP_CHUNK_BYTES: usize = 4 << 20;
 
 const DISCOVERY_MAX_CANDIDATES: u64 = 2_000_000;
 const DISCOVERY_MAX_SCAN_ROWS: usize = 50_000_000;
@@ -134,6 +137,15 @@ pub enum DiscoveryEndpoint {
 pub(crate) struct WriteCounts {
     pub floats: usize,
     pub histograms: usize,
+}
+
+/// What an acknowledged write stored: samples durable on both replicas, and exemplars handed
+/// to the best-effort in-memory buffers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WriteSummary {
+    pub floats: usize,
+    pub histograms: usize,
+    pub exemplars: usize,
 }
 
 /// Structured HTTP error surfaced by [`ClusterRuntime`].
@@ -1134,6 +1146,7 @@ pub struct ClusterRuntime {
     persist_lock: Mutex<()>,
     metrics: ClusterAtomicMetrics,
     pub(crate) query_memory: Arc<QueryMemory>,
+    exemplars: exemplars::Exemplars,
     // Set once readiness has seen every tablet served by a live, leased primary.
     serving_observed: AtomicBool,
 }
@@ -1485,6 +1498,10 @@ impl ClusterRuntime {
 
         Arc::new(Self {
             query_memory: QueryMemory::new(config.memory.query_bytes()),
+            exemplars: exemplars::Exemplars::new(
+                config.memory.exemplar_bytes(),
+                product.as_ref().map(|p| p.rpc.clone()),
+            ),
             config,
             node_role,
             started_at: Instant::now(),
@@ -1675,6 +1692,10 @@ impl ClusterRuntime {
 
     pub fn record_write_error(&self) {
         self.metrics.write_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn append_exemplar_metrics(&self, out: &mut String) {
+        self.exemplars.append_metrics(out);
     }
 
     pub fn record_query_request(&self) {
@@ -1889,10 +1910,10 @@ impl ClusterRuntime {
                 &raw_pb,
             )
             .map_err(|err| err.message)?;
-        let (floats, _, _) = self
+        let written = self
             .ingest_authorized_write(auth, snapshot, WriteProtocol::V1, &compressed, &raw_pb)
             .map_err(|e| e.message)?;
-        Ok(floats)
+        Ok(written.floats)
     }
 
     /// Aggregates cluster topology, Raft consensus state, per-node live telemetry,
@@ -2588,7 +2609,7 @@ impl ClusterRuntime {
         protocol: WriteProtocol,
         request_body: &[u8],
         decompressed_pb: &[u8],
-    ) -> Result<(usize, usize, Option<String>), ClusterHttpError> {
+    ) -> Result<WriteSummary, ClusterHttpError> {
         let (auth, snapshot) = self.authorize_write_with_policy(
             raw_uri,
             headers,
@@ -2597,6 +2618,52 @@ impl ClusterRuntime {
             decompressed_pb,
         )?;
         self.ingest_authorized_write(auth, snapshot, protocol, request_body, decompressed_pb)
+    }
+
+    /// OTLP metrics, converted to Remote Write 1.0 requests of at most `OTLP_CHUNK_BYTES` that
+    /// each take the remote write path. A chunk that fails fails the request, so that the
+    /// client retries it; chunks written before are overwritten with the same values.
+    pub fn ingest_otlp(
+        &self,
+        raw_uri: &str,
+        headers: &[(&[u8], &[u8])],
+        request: &otlp::Request<'_>,
+    ) -> Result<(otlp::Conversion, WriteSummary), ClusterHttpError> {
+        // Decoding succeeded, so even an unknown route key may be registered, as an empty remote
+        // write registers it.
+        let (auth, snapshot) = self.authorize_write_with_policy(
+            raw_uri,
+            headers,
+            &self.config.auth_policy,
+            WriteProtocol::V1,
+            &[],
+        )?;
+        let limits = otlp::SeriesLimits {
+            max_labels: MAX_LABELS,
+            max_name_bytes: MAX_NAME_LEN,
+            max_value_bytes: MAX_VALUE_LEN,
+        };
+        let mut first = Some(snapshot);
+        let mut total = WriteSummary::default();
+        let mut write_chunk = |chunk: &[u8]| -> Result<(), ClusterHttpError> {
+            let snapshot = match first.take() {
+                Some(snapshot) => snapshot,
+                None => self.refresh_snapshot()?,
+            };
+            let written = self.ingest_authorized_write(
+                auth.clone(),
+                snapshot,
+                WriteProtocol::V1,
+                chunk,
+                chunk,
+            )?;
+            total.floats += written.floats;
+            total.histograms += written.histograms;
+            total.exemplars += written.exemplars;
+            Ok(())
+        };
+        let conversion = otlp::convert(request, limits, OTLP_CHUNK_BYTES, &mut write_chunk)?;
+        Ok((conversion, total))
     }
 
     /// Keep the caller's request and deadline across a planned epoch transition.
@@ -2661,7 +2728,7 @@ impl ClusterRuntime {
         protocol: WriteProtocol,
         request_body: &[u8],
         decompressed_pb: &[u8],
-    ) -> Result<(usize, usize, Option<String>), ClusterHttpError> {
+    ) -> Result<WriteSummary, ClusterHttpError> {
         let viewer = auth.viewer_privilege();
         let now_ms = self.clock.now_millis();
         let mut first = Some(snapshot);
@@ -2673,7 +2740,7 @@ impl ClusterRuntime {
             };
             let mut metadata_updates = MetadataUpdates::default();
             let decode_timer = crate::latency::DECODE.timer();
-            let decoded = decode_and_route_write(
+            let mut decoded = decode_and_route_write(
                 protocol,
                 decompressed_pb,
                 request_body,
@@ -2704,7 +2771,15 @@ impl ClusterRuntime {
                     })?;
                 charged = true;
             }
-            self.dispatch_authorized_write(&auth, decoded, &metadata_updates)
+            let exemplars = std::mem::take(&mut decoded.exemplars);
+            let (floats, histograms) =
+                self.dispatch_authorized_write(&auth, decoded, &metadata_updates)?;
+            self.exemplars.note_dropped(exemplars.dropped);
+            Ok(WriteSummary {
+                floats,
+                histograms,
+                exemplars: self.exemplars.submit(auth.scope_id, exemplars.routed),
+            })
         })
     }
 
@@ -2713,7 +2788,7 @@ impl ClusterRuntime {
         auth: &AuthorizedWriteContext,
         decoded: DecodedWritePlan,
         metadata_updates: &MetadataUpdates,
-    ) -> Result<(usize, usize, Option<String>), ClusterHttpError> {
+    ) -> Result<(usize, usize), ClusterHttpError> {
         // Group routed tablet sub-batches by primary NodeId (D12 node-coalesced WAL group commit).
         let mut by_primary: BTreeMap<NodeId, Vec<RoutedTabletWrite>> = BTreeMap::new();
         for sub in decoded.tablet_batches {
@@ -2808,11 +2883,7 @@ impl ClusterRuntime {
             (decoded.floats + decoded.histograms) as u64,
             Ordering::Relaxed,
         );
-        Ok((
-            decoded.floats,
-            decoded.histograms,
-            auth.passthrough_scope_org_id.clone(),
-        ))
+        Ok((decoded.floats, decoded.histograms))
     }
 
     fn pin_write_tickets(
@@ -4874,6 +4945,7 @@ struct DecodedWritePlan {
     floats: usize,
     histograms: usize,
     tablet_batches: Vec<RoutedTabletWrite>,
+    exemplars: exemplars::Collected,
 }
 
 /// Empty values have already been dropped. Sort the decoder's reusable labels in place
@@ -4963,9 +5035,6 @@ fn visit_write_series<'a>(
     let mut counts = WriteCounts::default();
     let mut scratch = SeriesBuf::default();
     let mut check = |s: &mut SeriesBuf<'a>| -> Result<(), ProtoError> {
-        if s.exemplars != 0 {
-            return Err(ProtoError("exemplars are not supported"));
-        }
         if protocol == WriteProtocol::V1
             && s.histograms.iter().any(|(_, h)| h.uses_custom_buckets())
         {
@@ -5135,9 +5204,13 @@ fn decode_and_route_write<'a>(
     };
 
     let mut scratch_packed = Vec::with_capacity(512);
+    let mut exemplars = exemplars::Collected::default();
     let mut route_series = |s: &mut SeriesBuf<'a>| -> Result<(), ClusterHttpError> {
         canonicalize_into_packed(&mut s.labels, &mut scratch_packed)
             .map_err(ClusterHttpError::bad_data)?;
+        if !s.exemplars.is_empty() {
+            exemplars.add(snapshot, scope_id, &scratch_packed, s);
+        }
         let count = s.samples.len() + s.histograms.len();
         let starts = &s.start_timestamps;
         let mut items = s
@@ -5260,6 +5333,7 @@ fn decode_and_route_write<'a>(
         floats: counts.floats,
         histograms: counts.histograms,
         tablet_batches,
+        exemplars,
     })
 }
 

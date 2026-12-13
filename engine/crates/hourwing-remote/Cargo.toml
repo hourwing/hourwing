@@ -3,9 +3,11 @@ name = "hourwing-remote"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Prometheus remote write 1.0 protobuf encode/decode (zero-copy) and snappy framing"
+description = "Prometheus remote write 1.0 and 2.0, remote read and OTLP metrics decoding (zero-copy) and snappy framing"
 
 [dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
 snap = { workspace = true }
 
 [dev-dependencies]
