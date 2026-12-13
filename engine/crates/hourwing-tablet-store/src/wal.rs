@@ -3,7 +3,7 @@
 //! segment rotation, `WalSegmentSpan` tracking, and torn-tail-safe crash recovery
 //! (Contract Item 1, D11, D12, H3).
 
-use crate::codec::{check_stored_value, decode_timed_sample, encode_timed_sample};
+use crate::codec::{check_stored_value, decode_timed_sample, encode_timed_samples};
 use hourwing_encoding::varint::{put_uvarint, Reader};
 use hourwing_faultfs::latency::Histogram;
 use hourwing_faultfs::{read_exact_at, write_all_at, File, Fs, Open};
@@ -93,6 +93,11 @@ pub(crate) fn check_item_count(count: usize) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn append_samples(body: &mut Vec<u8>, samples: &[TimedSample]) -> Result<()> {
+    put_uvarint(body, samples.len() as u64);
+    encode_timed_samples(body, samples, check_stored_value, |_| Ok(()))
 }
 
 pub(crate) fn encode_portable_entries(out: &mut Vec<u8>, entries: &[ExportedRetryLedgerEntry]) {
@@ -248,11 +253,7 @@ impl WalRecordPayload {
                 for d in series_defs {
                     d.encode(body);
                 }
-                put_uvarint(body, samples.len() as u64);
-                for s in samples {
-                    check_stored_value(&s.value)?;
-                    encode_timed_sample(body, s);
-                }
+                append_samples(body, samples)?;
                 let has_defs = !series_defs.is_empty();
                 (
                     if has_defs {
@@ -287,11 +288,7 @@ impl WalRecordPayload {
                 for d in inline_series_defs {
                     d.encode(body);
                 }
-                put_uvarint(body, samples.len() as u64);
-                for s in samples {
-                    check_stored_value(&s.value)?;
-                    encode_timed_sample(body, s);
-                }
+                append_samples(body, samples)?;
                 let has_defs = !inline_series_defs.is_empty();
                 (
                     if has_defs {
@@ -1556,12 +1553,25 @@ mod encoding_tests {
             value: SampleValue::Float(42.5),
             origin,
         };
+        let samples = vec![
+            sample.clone(),
+            TimedSample {
+                series_id: SeriesId(201),
+                value: SampleValue::Float(-0.0),
+                ..sample
+            },
+        ];
+        let mut legacy_rows = Vec::new();
+        put_uvarint(&mut legacy_rows, samples.len() as u64);
+        for row in &samples {
+            crate::codec::encode_timed_sample(&mut legacy_rows, row);
+        }
         let primary = WalRecordPayload::PrimaryWrite {
             recorded_at: MonoMillis(5000),
             sub_batch_id: SubBatchId(1),
             payload_sha256: [1; 32],
             series_defs: vec![def.clone()],
-            samples: vec![sample.clone()],
+            samples: samples.clone(),
         };
         let secondary = WalRecordPayload::SecondaryReplicate {
             recorded_at: MonoMillis(5001),
@@ -1569,7 +1579,7 @@ mod encoding_tests {
             payload_sha256: [2; 32],
             piggybacked_committed_seq: TabletSeq(149),
             inline_series_defs: vec![def],
-            samples: vec![sample],
+            samples,
         };
         let fence = WalRecordPayload::Fence { min_epoch: epoch };
         let records = [
@@ -1580,6 +1590,9 @@ mod encoding_tests {
         let mut expected = Vec::new();
         for (lsn, (id, ep, sq, sc, payload)) in (127..).zip(&records) {
             let (header, body) = payload.encode_with_lsn(lsn, *id, *ep, *sq, *sc).unwrap();
+            if *sq != TabletSeq::ZERO {
+                assert!(body.ends_with(&legacy_rows));
+            }
             header.encode_frame(&body, &mut expected).unwrap();
         }
         let (bytes, end, updates) = encode_wal_batch(127, &records).unwrap();
