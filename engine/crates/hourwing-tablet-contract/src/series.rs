@@ -263,7 +263,7 @@ impl SeriesDef {
     pub fn decode(r: &mut Reader<'_>) -> Result<Self> {
         let mut canonical_labels = Vec::new();
         let (scope_id, series_id, first_origin) =
-            Self::read_fields(r, Some(&mut canonical_labels))?;
+            Self::read_fields(r, Some(&mut canonical_labels), |_, _| {})?;
         Ok(Self {
             scope_id,
             series_id,
@@ -275,12 +275,25 @@ impl SeriesDef {
     /// Advance over one complete definition and validate every field, including
     /// UTF-8 and canonical label order. No label strings need to be retained.
     pub fn read_validated_id(r: &mut Reader<'_>) -> Result<SeriesId> {
-        Self::read_fields(r, None).map(|(_, id, _)| id)
+        Self::read_fields(r, None, |_, _| {}).map(|(_, id, _)| id)
+    }
+
+    /// Validate one encoded definition without allocating, returning the exact
+    /// label count and string bytes needed by `decode` on the same input.
+    pub fn read_validated_label_size(r: &mut Reader<'_>) -> Result<(usize, usize)> {
+        let mut count = 0;
+        let mut bytes = 0;
+        Self::read_fields(r, None, |name, value| {
+            count += 1;
+            bytes += name.len() + value.len();
+        })?;
+        Ok((count, bytes))
     }
 
     fn read_fields(
         r: &mut Reader<'_>,
         mut labels: Option<&mut Vec<CanonicalLabel>>,
+        mut visit: impl FnMut(&str, &str),
     ) -> Result<(ScopeId, SeriesId, OriginSeq)> {
         let scope_raw = u32::try_from(
             r.uvarint()
@@ -328,6 +341,7 @@ impl SeriesDef {
                 .map_err(|_| ContractError::CorruptFormat("SeriesDef label value UTF-8"))?;
             validate_label(previous, name, value)?;
             previous = Some(name);
+            visit(name, value);
             if let Some(output) = &mut labels {
                 output.push(CanonicalLabel {
                     name: name.to_owned(),
@@ -2984,21 +2998,46 @@ impl ReplicaSeriesDirectory {
         scope_id: ScopeId,
         watermark: ReadWatermark,
     ) -> Vec<SeriesDef> {
+        self.visible_in_scope(
+            scope_id,
+            watermark,
+            |id, slot| self.store.decode_def(id, slot),
+            |id, def| def.decode(id),
+        )
+        .collect()
+    }
+
+    /// Ascending visible IDs and their first origins, without decoding or copying labels.
+    pub fn visible_series_ids_in_scope(
+        &self,
+        scope_id: ScopeId,
+        watermark: ReadWatermark,
+    ) -> impl Iterator<Item = (SeriesId, OriginSeq)> + '_ {
+        self.visible_in_scope(
+            scope_id,
+            watermark,
+            |id, slot| (id, slot.first_origin()),
+            |id, def| (id, def.first_origin),
+        )
+    }
+
+    fn visible_in_scope<'a, T>(
+        &'a self,
+        scope_id: ScopeId,
+        watermark: ReadWatermark,
+        compact: impl Fn(SeriesId, CompactSeriesSlot) -> T + 'a,
+        pending: impl Fn(SeriesId, &PendingDefinition) -> T + 'a,
+    ) -> impl Iterator<Item = T> + 'a {
         let mut dense = DenseSlotsIter::new(&self.store.slots).peekable();
         let mut overflow = self.store.slots.overflow.iter().peekable();
         let mut delta = self.delta.iter().peekable();
-        let mut out = Vec::new();
-        loop {
+        std::iter::from_fn(move || loop {
             let d_id = dense.peek().map(|&(id, _)| id);
             let o_id = overflow.peek().map(|(id, _)| *id);
             let dl_id = delta.peek().map(|(&id, _)| id);
-            let Some(min_id) = [d_id, o_id, dl_id].into_iter().flatten().min() else {
-                break;
-            };
+            let min_id = [d_id, o_id, dl_id].into_iter().flatten().min()?;
             if dl_id == Some(min_id) {
-                let Some((_, def)) = delta.next() else {
-                    break;
-                };
+                let (_, def) = delta.next()?;
                 if d_id == Some(min_id) {
                     dense.next();
                 }
@@ -3006,25 +3045,19 @@ impl ReplicaSeriesDirectory {
                     overflow.next();
                 }
                 if def.scope_id == scope_id && def.first_origin.is_visible_at(watermark) {
-                    out.push(def.decode(min_id));
-                }
-            } else if d_id == Some(min_id) {
-                let Some((id, slot)) = dense.next() else {
-                    break;
-                };
-                if slot.scope_id == scope_id && slot.first_origin().is_visible_at(watermark) {
-                    out.push(self.store.decode_def(id, slot));
+                    return Some(pending(min_id, def));
                 }
             } else {
-                let Some((id, slot)) = overflow.next() else {
-                    break;
+                let (id, slot) = if d_id == Some(min_id) {
+                    dense.next()?
+                } else {
+                    overflow.next()?
                 };
                 if slot.scope_id == scope_id && slot.first_origin().is_visible_at(watermark) {
-                    out.push(self.store.decode_def(id, slot));
+                    return Some(compact(id, slot));
                 }
             }
-        }
-        out
+        })
     }
 
     pub fn max_local_by_slot(&self) -> &BTreeMap<SlotId, u64> {

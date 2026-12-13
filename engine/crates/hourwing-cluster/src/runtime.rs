@@ -4576,73 +4576,76 @@ impl ClusterRuntime {
         )?;
 
         let mut retained = self.query_memory.reservation();
-        let mut distinct_series: BTreeSet<(ScopeId, Vec<CanonicalLabel>)> = BTreeSet::new();
         let mut min_time = i64::MAX;
         let mut max_time = i64::MIN;
         let mut chunk_count = 0u64;
 
         for pv in &pinned.views {
-            let stats = pv.stats.ok_or_else(|| {
-                ClusterHttpError::unavailable("missing committed TSDB statistics")
-            })?;
+            let stats = pv
+                .peer
+                .as_ref()
+                .and_then(|view| view.stats)
+                .ok_or_else(|| {
+                    ClusterHttpError::unavailable("missing committed TSDB statistics")
+                })?;
             min_time = min_time.min(stats.min_time);
             max_time = max_time.max(stats.max_time);
             chunk_count += stats.chunk_count;
-            for def in pv.view.visible_series() {
-                let key = (pv.scope_id, def.canonical_labels);
-                let bytes = size_of_val(&key) + label_bytes(&key.1);
-                if distinct_series.insert(key) {
-                    retained.add(bytes)?;
-                }
-            }
         }
 
+        let distinct_series = pinned.distinct_inspection_series(&mut retained)?;
         let num_series = distinct_series.len() as u64;
         if num_series == 0 {
             min_time = i64::MAX;
             max_time = i64::MIN;
         }
 
-        let mut pair_counts: BTreeMap<(String, String), u64> = BTreeMap::new();
-        for (_, labels) in &distinct_series {
+        use std::collections::btree_map::Entry;
+        let mut pair_memory = self.query_memory.reservation();
+        let mut pair_counts: BTreeMap<(&str, &str), u64> = BTreeMap::new();
+        for (_, labels) in distinct_series {
             for lbl in labels {
-                let count = pair_counts
-                    .entry((lbl.name.clone(), lbl.value.clone()))
-                    .or_insert(0);
-                if *count == 0 {
-                    retained.add(
-                        size_of::<(String, String, u64)>() + lbl.name.len() + lbl.value.len(),
-                    )?;
+                match pair_counts.entry((&lbl.name, &lbl.value)) {
+                    Entry::Occupied(mut e) => *e.get_mut() += 1,
+                    Entry::Vacant(e) => {
+                        pair_memory.add(size_of::<(&str, &str, u64)>())?;
+                        e.insert(1);
+                    }
                 }
-                *count += 1;
             }
         }
 
-        let mut metrics_rank = StatusRanking::new(limit);
-        let mut pairs_rank = StatusRanking::new(limit);
-        let mut per_label: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+        drop(retained);
+        let mut label_memory = self.query_memory.reservation();
+        let mut metrics_rank = StatusRanking::new(limit, &self.query_memory);
+        let mut pairs_rank = StatusRanking::new(limit, &self.query_memory);
+        let mut per_label: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
         let num_label_pairs = pair_counts.len();
 
-        for ((name, value), series_cnt) in &pair_counts {
+        for ((name, value), series_cnt) in pair_counts {
             if name == "__name__" {
-                metrics_rank.push(value.as_bytes(), None, *series_cnt);
+                metrics_rank.push(value.as_bytes(), None, series_cnt)?;
             }
-            pairs_rank.push(name.as_bytes(), Some(value.as_bytes()), *series_cnt);
-            let (cnt, footprint) = per_label.entry(name.clone()).or_default();
-            if *cnt == 0 {
-                retained.add(size_of::<(String, u64, u64)>() + name.len())?;
-            }
+            pairs_rank.push(name.as_bytes(), Some(value.as_bytes()), series_cnt)?;
+            let (cnt, footprint) = match per_label.entry(name) {
+                Entry::Occupied(e) => e.into_mut(),
+                Entry::Vacant(e) => {
+                    label_memory.add(size_of::<(&str, u64, u64)>())?;
+                    e.insert((0, 0))
+                }
+            };
             *cnt += 1;
             *footprint += (prom_string_bytes(name.as_bytes())
                 + prom_string_bytes(value.as_bytes()))
-                * (*series_cnt);
+                * series_cnt;
         }
 
-        let mut value_counts_rank = StatusRanking::new(limit);
-        let mut bytes_rank = StatusRanking::new(limit);
-        for (name, (cnt, footprint)) in &per_label {
-            value_counts_rank.push(name.as_bytes(), None, *cnt);
-            bytes_rank.push(name.as_bytes(), None, *footprint);
+        drop(pair_memory);
+        let mut value_counts_rank = StatusRanking::new(limit, &self.query_memory);
+        let mut bytes_rank = StatusRanking::new(limit, &self.query_memory);
+        for (name, (cnt, footprint)) in per_label {
+            value_counts_rank.push(name.as_bytes(), None, cnt)?;
+            bytes_rank.push(name.as_bytes(), None, footprint)?;
         }
 
         let stats = json!({
@@ -4652,21 +4655,18 @@ impl ClusterRuntime {
             "minTime": min_time,
             "maxTime": max_time,
         });
-        let mut output = self.query_memory.reservation();
-        let mut out = String::from("{\"status\":\"success\",\"data\":");
-        let _ = write!(out, "{{\"headStats\":{stats}");
-        metrics_rank.write(&mut out, "seriesCountByMetricName")?;
-        value_counts_rank.write(&mut out, "labelValueCountByLabelName")?;
-        bytes_rank.write(&mut out, "memoryInBytesByLabelName")?;
-        pairs_rank.write(&mut out, "seriesCountByLabelValuePair")?;
-        out.push_str("}}");
-        check_json_response_len(&out)?;
-        output.resize(out.capacity())?;
+        drop(label_memory);
+        let output = inspection_output(&self.query_memory, |out| {
+            out.write_all(br#"{"status":"success","data":"#)?;
+            write!(out, "{{\"headStats\":{stats}")?;
+            metrics_rank.write(out, "seriesCountByMetricName")?;
+            value_counts_rank.write(out, "labelValueCountByLabelName")?;
+            bytes_rank.write(out, "memoryInBytesByLabelName")?;
+            pairs_rank.write(out, "seriesCountByLabelValuePair")?;
+            out.write_all(b"}}")
+        })?;
         self.verify_tickets_before_return(&pinned.tickets)?;
-        Ok((
-            QueryOutput::new(out.into_bytes(), output)?,
-            auth.passthrough_scope_org_id,
-        ))
+        Ok((output, auth.passthrough_scope_org_id))
     }
 
     /// Executes `GET /api/v1/series/count` isolated to the caller's authorized `ScopeId`s.
@@ -4693,22 +4693,13 @@ impl ClusterRuntime {
             &ReadSelection::Definitions,
         )?;
         let mut retained = self.query_memory.reservation();
-        let mut distinct: BTreeSet<(ScopeId, Vec<CanonicalLabel>)> = BTreeSet::new();
-        for pv in &pinned.views {
-            for def in pv.view.visible_series() {
-                let key = (pv.scope_id, def.canonical_labels);
-                let bytes = size_of_val(&key) + label_bytes(&key.1);
-                if distinct.insert(key) {
-                    retained.add(bytes)?;
-                }
-            }
-        }
-        let body = format!("{{\"status\":\"success\",\"data\":[{}]}}", distinct.len()).into_bytes();
+        let count = pinned.distinct_inspection_series(&mut retained)?.len();
+        drop(retained);
+        let body = inspection_output(&self.query_memory, |out| {
+            write!(out, "{{\"status\":\"success\",\"data\":[{count}]}}")
+        })?;
         self.verify_tickets_before_return(&pinned.tickets)?;
-        Ok((
-            QueryOutput::new(body, self.query_memory.reservation())?,
-            auth.passthrough_scope_org_id,
-        ))
+        Ok((body, auth.passthrough_scope_org_id))
     }
 
     /// Executes `GET|POST /api/v1/export` (JSONL float export) isolated to the caller's authorized `ScopeId`s.
@@ -6011,7 +6002,8 @@ struct PinnedTabletView {
     planned: PlannedTabletRead,
     pinned_rows: bool,
     scope_id: ScopeId,
-    stats: Option<InspectionStats>,
+    // Borrow inspection labels without cloning visible_series() through the trait.
+    peer: Option<Arc<product::PeerView>>,
     view: Arc<dyn CommittedReadView + Send + Sync>,
 }
 
@@ -6041,6 +6033,28 @@ struct PinnedClusterRead {
     spans_promotion_switch: bool,
     views: Vec<PinnedTabletView>,
     tickets: Vec<PinnedReadTicket>,
+}
+
+impl PinnedClusterRead {
+    fn distinct_inspection_series(
+        &self,
+        retained: &mut QueryReservation,
+    ) -> Result<BTreeSet<(ScopeId, &[CanonicalLabel])>, ClusterHttpError> {
+        let mut distinct = BTreeSet::new();
+        for pv in &self.views {
+            let peer = pv.peer.as_ref().ok_or_else(|| {
+                ClusterHttpError::unavailable("missing committed inspection definitions")
+            })?;
+            for labels in peer.labels() {
+                let key = (pv.scope_id, labels);
+                if !distinct.contains(&key) {
+                    retained.add(size_of_val(&key))?;
+                    distinct.insert(key);
+                }
+            }
+        }
+        Ok(distinct)
+    }
 }
 
 struct StreamReadBudget {
@@ -6088,11 +6102,25 @@ impl StreamReadBudget {
         &mut self,
         labels: &[CanonicalLabel],
     ) -> Result<(), ClusterHttpError> {
+        self.charge_series_and_label_bytes(
+            labels.iter().map(|l| l.name.len() + l.value.len()).sum(),
+        )
+    }
+
+    fn charge_series_and_label_bytes(&mut self, lbytes: usize) -> Result<(), ClusterHttpError> {
+        self.charge_series_count(1)?;
+        self.charge_label_bytes(lbytes)
+    }
+
+    fn charge_series_count(&mut self, count: u64) -> Result<(), ClusterHttpError> {
         self.remaining_series = self
             .remaining_series
-            .checked_sub(1)
+            .checked_sub(count)
             .ok_or_else(|| ClusterHttpError::cost_limit("query selected series budget exceeded"))?;
-        let lbytes: usize = labels.iter().map(|l| l.name.len() + l.value.len()).sum();
+        Ok(())
+    }
+
+    fn charge_label_bytes(&mut self, lbytes: usize) -> Result<(), ClusterHttpError> {
         self.remaining_label_bytes =
             self.remaining_label_bytes
                 .checked_sub(lbytes)
@@ -7227,8 +7255,13 @@ fn write_wire_metric(out: &mut BoundedResponseWriter, labels: &PromLabels) -> io
 }
 
 fn write_jsoniter_raw_string(out: &mut BoundedResponseWriter, bytes: &[u8]) -> io::Result<()> {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     out.write_all(b"\"")?;
+    write_json_string_contents(out, bytes)?;
+    out.write_all(b"\"")
+}
+
+fn write_json_string_contents(out: &mut BoundedResponseWriter, bytes: &[u8]) -> io::Result<()> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut start = 0;
     for (i, &byte) in bytes.iter().enumerate() {
         let control;
@@ -7255,8 +7288,7 @@ fn write_jsoniter_raw_string(out: &mut BoundedResponseWriter, bytes: &[u8]) -> i
         out.write_all(escaped)?;
         start = i + 1;
     }
-    out.write_all(&bytes[start..])?;
-    out.write_all(b"\"")
+    out.write_all(&bytes[start..])
 }
 
 fn write_wire_sample(
@@ -7392,52 +7424,87 @@ fn prom_string_bytes(s: &[u8]) -> u64 {
     s.len() as u64 + if s.len() < 255 { 1 } else { 4 }
 }
 
+fn inspection_output(
+    memory: &Arc<QueryMemory>,
+    encode: impl FnOnce(&mut BoundedResponseWriter) -> io::Result<()>,
+) -> Result<QueryOutput, ClusterHttpError> {
+    let mut out = BoundedResponseWriter {
+        bytes: Vec::new(),
+        held: memory.reservation(),
+        busy: false,
+        exceeded: false,
+    };
+    let result = encode(&mut out);
+    if out.busy {
+        return Err(QueryBusy.into());
+    }
+    if out.exceeded {
+        return Err(ClusterHttpError::cost_limit(
+            "inspection response exceeds 16 MiB",
+        ));
+    }
+    result.map_err(|e| ClusterHttpError::internal(e.to_string()))?;
+    Ok(QueryOutput::new(out.bytes, out.held)?)
+}
+
 type StatusRankItem<'a> = (Reverse<u64>, &'a [u8], Option<&'a [u8]>);
 
 struct StatusRanking<'a> {
     limit: usize,
     items: BinaryHeap<StatusRankItem<'a>>,
+    held: QueryReservation,
 }
 
 impl<'a> StatusRanking<'a> {
-    fn new(limit: usize) -> Self {
+    fn new(limit: usize, memory: &Arc<QueryMemory>) -> Self {
         Self {
             limit,
             items: BinaryHeap::new(),
+            held: memory.reservation(),
         }
     }
 
-    fn push(&mut self, name: &'a [u8], value: Option<&'a [u8]>, count: u64) {
-        self.items.push((Reverse(count), name, value));
-        if self.items.len() > self.limit {
-            self.items.pop();
+    fn push(
+        &mut self,
+        name: &'a [u8],
+        value: Option<&'a [u8]>,
+        count: u64,
+    ) -> Result<(), QueryBusy> {
+        let item = (Reverse(count), name, value);
+        if self.items.len() == self.limit {
+            if let Some(mut worst) = self.items.peek_mut() {
+                if item < *worst {
+                    *worst = item;
+                }
+            }
+            return Ok(());
         }
+        if self.items.len() == self.items.capacity() {
+            let extra = self.items.len().max(1).min(self.limit - self.items.len());
+            self.held.add(extra * size_of::<StatusRankItem<'_>>())?;
+            self.items.reserve_exact(extra);
+        }
+        self.items.push(item);
+        Ok(())
     }
 
-    fn write(self, out: &mut String, key: &str) -> Result<(), ClusterHttpError> {
-        let _ = write!(out, ",\"{key}\":");
-        out.push('[');
+    fn write(self, out: &mut BoundedResponseWriter, key: &str) -> io::Result<()> {
+        write!(out, ",\"{key}\":[")?;
         for (i, (Reverse(count), name, value)) in
             self.items.into_sorted_vec().into_iter().enumerate()
         {
             if i != 0 {
-                out.push(',');
+                out.write_all(b",")?;
             }
-            out.push_str("{\"name\":");
+            out.write_all(b"{\"name\":\"")?;
+            write_json_string_contents(out, name)?;
             if let Some(value) = value {
-                let mut pair = Vec::with_capacity(name.len() + 1 + value.len());
-                pair.extend_from_slice(name);
-                pair.push(b'=');
-                pair.extend_from_slice(value);
-                write_json_str(out, &pair);
-            } else {
-                write_json_str(out, name);
+                out.write_all(b"=")?;
+                write_json_string_contents(out, value)?;
             }
-            let _ = write!(out, ",\"value\":{count}}}");
-            check_json_response_len(out)?;
+            write!(out, "\",\"value\":{count}}}")?;
         }
-        out.push(']');
-        Ok(())
+        out.write_all(b"]")
     }
 }
 
@@ -7448,6 +7515,36 @@ mod http_write_lease_tests;
 mod budget_tests {
     use super::*;
     use hourwing_remote::histogram::{Histogram, HistogramCounts, ResetHint, Span};
+
+    #[test]
+    fn inspection_rank_reuses_its_limit_and_streams_escaped_pairs() {
+        let heap = QueryMemory::new(2 * size_of::<StatusRankItem<'_>>());
+        let mut rank = StatusRanking::new(2, &heap);
+        rank.push(b"z", None, 5).unwrap();
+        rank.push(b"b", None, 5).unwrap();
+        rank.push(b"a", Some(b"\n\"\x01"), 5).unwrap();
+        rank.push(b"m", Some(b"v"), 6).unwrap();
+        let memory = QueryMemory::new(1024);
+        let result = inspection_output(&memory, |out| {
+            out.write_all(br#"{"other":0"#)?;
+            rank.write(out, "pairs")?;
+            out.write_all(b"}")
+        })
+        .unwrap();
+        assert_eq!(heap.used(), 0);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&result.bytes).unwrap()["pairs"],
+            json!([{"name": "m=v", "value": 6}, {"name": "a=\n\"\u{1}", "value": 5}])
+        );
+        drop(result);
+        assert_eq!(memory.used(), 0);
+        let tiny = QueryMemory::new(1);
+        let err = inspection_output(&tiny, |out| out.write_all(b"[]"))
+            .err()
+            .unwrap();
+        assert_eq!(err.error_type, "query_memory");
+        assert_eq!(tiny.used(), 0);
+    }
 
     #[test]
     fn discovery_budget_exempts_native_histograms_and_formats_actual_label_limit() {
