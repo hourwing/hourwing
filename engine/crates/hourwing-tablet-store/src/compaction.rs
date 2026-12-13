@@ -331,6 +331,16 @@ fn compact_versions(mut samples: Vec<TimedSample>) -> Vec<TimedSample> {
 /// deduplication. All versions of a point share the same window. The usual
 /// single-window path keeps the original sort key and skips the boundary search.
 fn compact_versions_in_windows(samples: &mut Vec<TimedSample>, recent_start: Option<i64>) -> usize {
+    if let Some(start) = recent_start {
+        compact_by_window(samples, |ts| ts >= start);
+        samples.partition_point(|s| s.timestamp_ms < start)
+    } else {
+        compact_by_window(samples, |_| ());
+        samples.len()
+    }
+}
+
+fn compact_by_window<K: Ord>(samples: &mut Vec<TimedSample>, window: impl Fn(i64) -> K) {
     let version = |s: &TimedSample| {
         (
             s.series_id,
@@ -339,16 +349,80 @@ fn compact_versions_in_windows(samples: &mut Vec<TimedSample>, recent_start: Opt
             s.origin.tablet_seq,
         )
     };
-    let key = |s: &TimedSample| (version(s), std::cmp::Reverse(s.origin.ordinal));
-    if let Some(start) = recent_start {
-        samples.sort_unstable_by_key(|s| (s.timestamp_ms >= start, key(s)));
-    } else {
-        samples.sort_unstable_by_key(key);
-    }
+    samples.sort_unstable_by_key(|s| {
+        (
+            window(s.timestamp_ms),
+            version(s),
+            std::cmp::Reverse(s.origin.ordinal),
+        )
+    });
     samples.dedup_by_key(|s| version(s));
-    recent_start.map_or(samples.len(), |start| {
-        samples.partition_point(|s| s.timestamp_ms < start)
-    })
+}
+
+// At most six scans for older boundaries per mixed scope and sixteen extra
+// files held until publication per split. The first two outputs of each
+// scope never consume this budget, even when earlier scopes exhausted it.
+const MAX_WINDOWS_PER_SCOPE: usize = 8;
+const MAX_EXTRA_WINDOWS_PER_SPLIT: usize = 16;
+
+/// Peel windows from the newest occupied timestamp, skipping arbitrary gaps.
+/// Keep one slot for the entire oldest remainder, even if it exceeds T_max.
+/// Only mixed scopes enter here. Boundaries and ranges are per window, never
+/// per sample. Return ranges in part ID order after ordinal deduplication.
+fn compact_mixed_windows(
+    samples: &mut Vec<TimedSample>,
+    earliest: i64,
+    recent_start: i64,
+    span: i64,
+    extra: &mut usize,
+) -> Vec<std::ops::Range<usize>> {
+    let limit = (MAX_WINDOWS_PER_SCOPE - 2).min(*extra);
+    let mut starts = Vec::with_capacity(1 + limit);
+    starts.push(recent_start);
+    let mut start = recent_start;
+    for _ in 0..limit {
+        // Even the widest possible remainder fits in one more window.
+        if earliest >= start.saturating_sub(span) {
+            break;
+        }
+        let latest = samples
+            .iter()
+            .map(|s| s.timestamp_ms)
+            .filter(|&ts| ts < start)
+            .max();
+        let Some(latest) = latest else {
+            break;
+        };
+        start = latest.saturating_sub(span - 1);
+        if earliest >= start {
+            break;
+        }
+        starts.push(start);
+    }
+
+    let mut ranges = Vec::with_capacity(starts.len() + 1);
+    if starts.len() == 1 {
+        let split = compact_versions_in_windows(samples, Some(recent_start));
+        ranges.push(0..split);
+        ranges.push(split..samples.len());
+    } else {
+        starts.reverse();
+        // Bucket zero includes the oldest remainder. Every comparison uses
+        // at most seven boundaries, even for timestamps at opposite i64 ends.
+        compact_by_window(samples, |ts| starts.partition_point(|&lower| lower <= ts));
+        let mut offset = 0;
+        for lower in starts {
+            let end = offset + samples[offset..].partition_point(|s| s.timestamp_ms < lower);
+            ranges.push(offset..end);
+            offset = end;
+        }
+        ranges.push(offset..samples.len());
+    }
+    ranges.retain(|r| !r.is_empty());
+    *extra -= ranges.len().saturating_sub(2);
+    // Largest first, newest first on ties, including the original two-window case.
+    ranges.sort_unstable_by_key(|r| std::cmp::Reverse((r.len(), r.start)));
+    ranges
 }
 
 /// Splits and merges 1..N `HWTBL0P1` L0 multi-scope files of the same `TabletId` into isolated
@@ -415,6 +489,7 @@ pub(crate) fn split_l0_parts_to_l1_with_writer<F: Fs>(
     }
 
     let mut outputs = Vec::with_capacity(scopes.len());
+    let mut extra = MAX_EXTRA_WINDOWS_PER_SPLIT;
     for scope_id in scopes {
         let mut combined = sample_buffer(
             readers
@@ -431,30 +506,19 @@ pub(crate) fn split_l0_parts_to_l1_with_writer<F: Fs>(
         }
         // A mixed hot/backfill part wider than T_max cannot participate in
         // any ordinary merge. Use section summaries to skip the common path.
-        let recent_start = merge_span(scope_id).and_then(|span| {
+        let mixed = merge_span(scope_id).and_then(|span| {
             let ranges = readers.iter().filter_map(|reader| {
                 reader
                     .summary_for_scope(scope_id)
                     .map(|summary| summary.section_time_range)
             });
             let latest = ranges.clone().map(|range| range.max_ts).max()?;
-            let recent_start = latest.saturating_sub(span.max(1) - 1);
-            (ranges.map(|range| range.min_ts).min()? < recent_start).then_some(recent_start)
+            let earliest = ranges.map(|range| range.min_ts).min()?;
+            let span = span.max(1);
+            let recent_start = latest.saturating_sub(span - 1);
+            (earliest < recent_start).then_some((earliest, recent_start, span))
         });
-        let split = compact_versions_in_windows(&mut combined, recent_start);
-        let (first, second) = if split == 0 || split == combined.len() {
-            (L1Rows::Owned(combined), None)
-        } else {
-            // Preserve part ID order: larger window first, recent first on ties.
-            let (older, recent) = combined.split_at_mut(split);
-            let (first, second) = if older.len() > recent.len() {
-                (older, recent)
-            } else {
-                (recent, older)
-            };
-            (L1Rows::Window(first), Some(L1Rows::Window(second)))
-        };
-        for rows in std::iter::once(first).chain(second) {
+        let mut emit = |rows: L1Rows<'_>| -> Result<()> {
             let part_id = *next_part_id;
             *next_part_id = next_part_id
                 .checked_add(1)
@@ -473,6 +537,16 @@ pub(crate) fn split_l0_parts_to_l1_with_writer<F: Fs>(
                 rows,
             )?;
             outputs.push((out_path, meta));
+            Ok(())
+        };
+        if let Some((earliest, recent_start, span)) = mixed {
+            let ranges =
+                compact_mixed_windows(&mut combined, earliest, recent_start, span, &mut extra);
+            for range in ranges {
+                emit(L1Rows::Window(&mut combined[range]))?;
+            }
+        } else {
+            emit(L1Rows::Owned(compact_versions(combined)))?;
         }
     }
 
@@ -1496,6 +1570,178 @@ mod tests {
             edges,
             [row(1, 0, 1), row(1, i64::MAX, 3), row(2, i64::MIN, 2)]
         );
+    }
+
+    fn window_row(local: u64, timestamp_ms: i64, seq: u64, ordinal: u32) -> TimedSample {
+        TimedSample {
+            series_id: SeriesId::encode(SlotId(1), local).unwrap(),
+            timestamp_ms,
+            start_timestamp_ms: i64::from(ordinal),
+            value: hourwing_tablet_contract::SampleValue::Float(seq as f64 + f64::from(ordinal)),
+            origin: OriginSeq::new(Epoch(1), TabletSeq(seq), ordinal),
+        }
+    }
+
+    #[test]
+    fn sparse_windows_skip_gaps_and_keep_inclusive_edges_in_place() {
+        let (lo, hi) = (i64::MIN, i64::MAX);
+        let row = |ts| window_row(1, ts, 1, 0);
+        let mut rows = vec![
+            row(0),
+            row(hi),
+            row(lo),
+            row(hi - 3),
+            row(lo + 1),
+            row(hi - 2),
+            row(-2),
+            row(hi - 5),
+            row(0),
+        ];
+        let base = rows.as_ptr();
+        let mut extra = MAX_EXTRA_WINDOWS_PER_SPLIT;
+        let ranges = compact_mixed_windows(&mut rows, lo, hi - 2, 3, &mut extra);
+        assert_eq!(rows.as_ptr(), base);
+        assert_eq!(ranges.len(), 4);
+        assert_eq!(extra, MAX_EXTRA_WINDOWS_PER_SPLIT - 2);
+        for (range, (a, b)) in
+            ranges
+                .into_iter()
+                .zip([(hi - 2, hi), (hi - 5, hi - 3), (-2, 0), (lo, lo + 1)])
+        {
+            assert_eq!(rows[range], [row(a), row(b)]);
+        }
+    }
+
+    #[test]
+    fn mixed_windows_bound_files_per_scope_and_across_the_split() {
+        use crate::l0_part::write_l0_part_file;
+        use hourwing_faultfs::CrashFs;
+
+        let fs = CrashFs::new();
+        let dir = Path::new("/");
+        let tablet = TabletId(1);
+        let path = dir.join(l0_part_filename(1));
+        let count = MAX_WINDOWS_PER_SCOPE as i64 + 3;
+        let rows: Vec<_> = (0..count).rev().map(|ts| window_row(1, ts, 1, 0)).collect();
+        let mut sections: BTreeMap<_, _> = (2..=5).map(|id| (ScopeId(id), rows.clone())).collect();
+        sections.insert(ScopeId(6), vec![window_row(2, 1, 1, 0)]);
+        write_l0_part_file(&fs, &path, 1, tablet, sections, 1).unwrap();
+        let mut next = 2;
+        let parts = split_l0_parts_to_l1_with_writer(
+            &fs,
+            dir,
+            tablet,
+            &[path],
+            &mut next,
+            |_| Some(1),
+            1,
+            |path, params, rows| {
+                assert_eq!(
+                    matches!(&rows, L1Rows::Owned(_)),
+                    params.scope_id == ScopeId(6)
+                );
+                write_l1_rows(&fs, path, params, rows)
+            },
+        )
+        .unwrap();
+        assert_eq!(parts.len(), 4 * 2 + MAX_EXTRA_WINDOWS_PER_SPLIT + 1);
+        assert_eq!(next, 2 + parts.len() as u64);
+        // The last mixed scope gets the original two outputs, larger (older) first.
+        for (id, expected) in [(2, 8), (3, 8), (4, 6), (5, 2)] {
+            let group: Vec<_> = parts
+                .iter()
+                .filter(|(_, m)| m.scope_id == ScopeId(id))
+                .collect();
+            assert_eq!(group.len(), expected);
+            let oldest_end = count - expected as i64;
+            assert_eq!(
+                group[0].1.time_window,
+                TimeRange::inclusive(0, oldest_end).unwrap()
+            );
+            let mut recovered = Vec::new();
+            for (index, (path, meta)) in group.into_iter().enumerate() {
+                if index > 0 {
+                    let ts = count - index as i64;
+                    assert_eq!(meta.time_window, TimeRange::inclusive(ts, ts).unwrap());
+                }
+                let reader = L1PartReader::open(fs.open(path, Open::READ).unwrap()).unwrap();
+                recovered.extend(reader.read_all_samples().unwrap());
+            }
+            recovered.sort_unstable_by_key(|s| std::cmp::Reverse(s.timestamp_ms));
+            assert_eq!(recovered, rows);
+        }
+    }
+
+    #[test]
+    fn mixed_backfills_recover_historical_cuts_and_allow_ordinary_merges() {
+        use crate::l0_part::write_l0_part_file;
+        use hourwing_faultfs::CrashFs;
+
+        let fs = CrashFs::new();
+        let dir = Path::new("/");
+        let tablet = TabletId(1);
+        let scope = ScopeId(2);
+        let policy = ScopeTierConfig::default().default_policy_for_tier(ScopeTier::Small);
+        let span = policy.t_max_ms;
+        let day = 86_400_000_i64;
+        let ends = [30 * day, 20 * day, 10 * day];
+        let inputs = [dir.join(l0_part_filename(1)), dir.join(l0_part_filename(2))];
+        let base = ends
+            .into_iter()
+            .flat_map(|ts| [window_row(2, ts - span + 1, 1, 0), window_row(1, ts, 1, 0)])
+            .collect();
+        let updates = ends
+            .into_iter()
+            .flat_map(|ts| [window_row(1, ts, 2, 0), window_row(1, ts, 1, 3)])
+            .collect();
+        for (id, path, rows) in [(1, &inputs[0], base), (2, &inputs[1], updates)] {
+            write_l0_part_file(&fs, path, id, tablet, BTreeMap::from([(scope, rows)]), 1).unwrap();
+        }
+        let mut next = 3;
+        let parts = split_l0_parts_to_l1_with_writer(
+            &fs,
+            dir,
+            tablet,
+            &inputs,
+            &mut next,
+            |_| Some(span),
+            1,
+            |path, params, rows| {
+                assert!(matches!(&rows, L1Rows::Window(_)));
+                write_l1_rows(&fs, path, params, rows)
+            },
+        )
+        .unwrap();
+        assert_eq!(parts.len(), ends.len());
+        fs.sync_dir(dir).unwrap();
+        let restored = fs.crash_image().recover();
+        for ((path, meta), ts) in parts.iter().zip(ends) {
+            let start = ts - span + 1;
+            assert_eq!(meta.time_window, TimeRange::inclusive(start, ts).unwrap());
+            let reader = L1PartReader::open(restored.open(path, Open::READ).unwrap()).unwrap();
+            assert_eq!(
+                reader.read_all_samples().unwrap(),
+                [
+                    window_row(1, ts, 1, 3),
+                    window_row(1, ts, 2, 0),
+                    window_row(2, start, 1, 0),
+                ]
+            );
+            for (seq, ordinal) in [(1, 3), (2, 0)] {
+                let expected = window_row(1, ts, seq, ordinal);
+                let cut = ReadWatermark::new(Epoch(1), TabletSeq(seq));
+                assert_eq!(
+                    reader
+                        .query_series(expected.series_id, cut, meta.time_window)
+                        .unwrap(),
+                    [expected]
+                );
+            }
+            let peer = synth_l1(next, scope, 2, start, ts);
+            let mut probe = MergeProbe::new(meta).unwrap();
+            probe.push(meta, &peer).unwrap();
+            assert!(probe.can_merge(&[meta, &peer], 2, policy).unwrap());
+        }
     }
 
     #[test]
