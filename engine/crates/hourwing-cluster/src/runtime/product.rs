@@ -156,6 +156,7 @@ impl PrimaryReply {
 #[derive(Default)]
 pub(crate) struct MaintenanceBacklog {
     staging_rows: AtomicU64,
+    staging_weight: AtomicU64,
     closed_wals: AtomicU64,
     active_series: AtomicU64,
 }
@@ -165,8 +166,8 @@ impl MaintenanceBacklog {
     /// interval. Under staging pressure, count that work towards the next
     /// interval, but always yield time for foreground WAL and replica work.
     fn delay(&self, target: usize, elapsed: Duration) -> Duration {
-        let (rows, segments) = self.snapshot();
-        let bytes = rows.saturating_mul(size_of::<(ScopeId, TimedSample)>() as u64);
+        let segments = self.closed_wals.load(Ordering::Relaxed);
+        let bytes = self.staging_weight.load(Ordering::Relaxed);
         let interval = Duration::from_secs(1);
         if segments >= 24 || bytes >= (target / 32) as u64 {
             interval
@@ -177,7 +178,18 @@ impl MaintenanceBacklog {
         }
     }
 
-    fn update(&self, (staging_rows, closed_wals): (u64, u64)) {
+    /// Only the maintenance cadence uses this estimate. Keep the row limits
+    /// for admission, expansion deferral, and checkpoint size unchanged.
+    fn update(&self, (staging_rows, closed_wals): (u64, u64), compact: u64) {
+        let compact = compact.min(staging_rows);
+        // A compact batch shares one header over at least 64 samples.
+        // Include an extra word per row for chunk overhead and partial cuts.
+        let weight = compact
+            .saturating_mul((size_of::<(SeriesId, f64)>() + size_of::<usize>()) as u64)
+            .saturating_add(
+                (staging_rows - compact).saturating_mul(size_of::<(ScopeId, TimedSample)>() as u64),
+            );
+        self.staging_weight.store(weight, Ordering::Relaxed);
         self.staging_rows.store(staging_rows, Ordering::Relaxed);
         self.closed_wals.store(closed_wals, Ordering::Relaxed);
     }
@@ -610,7 +622,7 @@ impl ClusterRuntime {
             .update_active_series(product.cardinality.get_mut().active_series_total());
         product
             .maintenance_backlog
-            .update(pool.maintenance_backlog());
+            .update(pool.maintenance_backlog(), pool.compact_staging_rows());
         let fences = pool.fence_snapshot();
         let poisoned = pool.poisoned_handle();
         let node = StorageNode {
@@ -743,7 +755,7 @@ impl ClusterRuntime {
             };
             product
                 .maintenance_backlog
-                .update(pool.maintenance_backlog());
+                .update(pool.maintenance_backlog(), pool.compact_staging_rows());
         }
         if product.maintenance.lock().defer_checkpoint(
             moving,
@@ -757,7 +769,7 @@ impl ClusterRuntime {
         if let Some(pool) = node.pool.try_read() {
             product
                 .maintenance_backlog
-                .update(pool.maintenance_backlog());
+                .update(pool.maintenance_backlog(), pool.compact_staging_rows());
         }
         let step = match result {
             Ok(step) => step,
@@ -831,11 +843,12 @@ impl ClusterRuntime {
                 (l0_parts, l1_parts, receipts, ledger_charge),
             ) = {
                 let pool = node.pool.read();
+                let compact = pool.compact_staging_rows();
                 // A busy maintenance worker can miss every try_read. Sample staging under
                 // the read guard already held for the index, even during sustained ingest.
                 product
                     .maintenance_backlog
-                    .update(pool.maintenance_backlog());
+                    .update(pool.maintenance_backlog(), compact);
                 (
                     pool.series_directories(),
                     pool.part_pages_stats(),
@@ -845,7 +858,7 @@ impl ClusterRuntime {
                     pool.identity_seal_bytes(),
                     pool.series_time_bounds_stats(),
                     pool.late_wal_batches(),
-                    pool.compact_staging_rows(),
+                    compact,
                     pool.part_and_retry_counts(),
                 )
             };
@@ -1978,15 +1991,34 @@ mod maintenance_tests {
         let target = 256 * 1024 * 1024;
         let elapsed = Duration::from_millis(400);
         assert_eq!(backlog.delay(target, elapsed), Duration::from_secs(1));
-        backlog.update((1, 24));
+        backlog.update((1, 24), 1);
         assert_eq!(backlog.delay(target, elapsed), Duration::from_millis(600));
-        backlog.update((u64::MAX, 0));
+        backlog.update((u64::MAX, 0), 0);
         assert_eq!(
             backlog.delay(target, Duration::from_secs(4)),
             Duration::from_millis(250)
         );
-        backlog.update((0, 23));
+        backlog.update((0, 23), 0);
         assert_eq!(backlog.delay(target, elapsed), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn maintenance_uses_compact_weight_without_disguising_rows_or_closed_segments() {
+        let backlog = MaintenanceBacklog::default();
+        let target = 256 * 1024 * 1024;
+        let elapsed = Duration::from_millis(400);
+        let rows = 200_000;
+        backlog.update((rows, 0), rows);
+        assert_eq!(backlog.snapshot(), (rows, 0));
+        assert_eq!(backlog.delay(target, elapsed), Duration::from_secs(1));
+        backlog.update((rows, 0), rows / 4);
+        assert_eq!(backlog.delay(target, elapsed), Duration::from_millis(600));
+        backlog.update((rows, 24), rows);
+        assert_eq!(backlog.delay(target, elapsed), Duration::from_millis(600));
+        backlog.update((rows * 2, 0), rows * 2);
+        assert_eq!(backlog.delay(target, elapsed), Duration::from_millis(600));
+        backlog.update((u64::MAX, 0), u64::MAX);
+        assert_eq!(backlog.delay(target, elapsed), Duration::from_millis(600));
     }
 
     #[test]
