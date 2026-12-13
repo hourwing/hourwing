@@ -413,7 +413,8 @@ impl ExemplarStore {
         selectors: &[Vec<PromMatcher>],
         (start, end): (i64, i64),
         max_bytes: usize,
-    ) -> ReadReply {
+        mut held: QueryReservation,
+    ) -> Result<RetainedReply, QueryBusy> {
         let buffer = self.buffer.read();
         let mut reply = ReadReply::default();
         let mut bytes = 0;
@@ -431,26 +432,30 @@ impl ExemplarStore {
                 {
                     continue;
                 }
-                let series = SeriesExemplars {
-                    labels: Labels::clone(labels),
-                    exemplars: list
-                        .iter()
-                        .filter(|e| (start..=end).contains(&e.timestamp))
-                        .cloned()
-                        .collect(),
-                };
-                if series.exemplars.is_empty() {
+                // Insertion keeps timestamps ordered. Size the matching slice by
+                // reference, including when a single series exceeds the reply cap.
+                let first = list.partition_point(|e| e.timestamp < start);
+                let past = list.partition_point(|e| e.timestamp <= end);
+                if first >= past {
                     continue;
                 }
-                bytes += series.bytes();
+                let matches = list.range(first..past);
+                let cost =
+                    labels_bytes(labels) + matches.clone().map(Exemplar::bytes).sum::<usize>();
+                bytes += cost;
                 if bytes > max_bytes {
                     reply.truncated = true;
-                    return reply;
+                    return Ok(RetainedReply { reply, held });
                 }
-                reply.series.push(series);
+                reserve_one(&mut reply.series, &mut held)?;
+                held.add(cost)?;
+                reply.series.push(SeriesExemplars {
+                    labels: Labels::clone(labels),
+                    exemplars: matches.cloned().collect(),
+                });
             }
         }
-        reply
+        Ok(RetainedReply { reply, held })
     }
 
     fn append_metrics(&self, out: &mut String) {
@@ -498,6 +503,232 @@ pub(crate) struct ReadRequest {
 pub(crate) struct ReadReply {
     series: Vec<SeriesExemplars>,
     truncated: bool,
+}
+
+/// Never put a decoded reply in a fanout slot without its reservation.
+struct RetainedReply {
+    reply: ReadReply,
+    held: QueryReservation,
+}
+
+// The mux already owns and charges the wire bytes. Measure the *additional*
+// allocation before serde builds any Vec or owned label. A wire length alone
+// badly underestimates short label pairs and many one-point series.
+mod reply_size {
+    use super::*;
+    use serde::de::{Deserializer, SeqAccess, Visitor};
+    use std::fmt;
+    use std::marker::PhantomData;
+    use std::mem::size_of;
+
+    // serde_json borrows plain strings from the frame. Escapes use one
+    // reusable scratch Vec during both passes. Bound it by the longest
+    // escaped token, allowing for Vec growth. Serde still validates the JSON.
+    pub(super) fn scratch_bytes(raw: &[u8]) -> usize {
+        if !raw.contains(&b'\\') {
+            return 0;
+        }
+        let mut longest = 0;
+        let mut bytes = raw.iter().copied().enumerate();
+        while let Some((start, _)) = bytes.find(|&(_, b)| b == b'"') {
+            let mut escaped = false;
+            loop {
+                match bytes.next() {
+                    Some((_, b'\\')) => {
+                        escaped = true;
+                        let _ = bytes.next();
+                    }
+                    Some((end, b'"')) => {
+                        if escaped {
+                            longest = longest.max(end - start - 1);
+                        }
+                        break;
+                    }
+                    Some(_) => {}
+                    None => return longest.max(raw.len() - start).saturating_mul(2).max(8),
+                }
+            }
+        }
+        longest.saturating_mul(2).max(8)
+    }
+
+    #[derive(Deserialize)]
+    pub(super) struct Reply {
+        #[serde(deserialize_with = "series")]
+        pub(super) series: usize,
+        #[serde(rename = "truncated")]
+        _truncated: bool,
+    }
+
+    #[derive(Deserialize)]
+    struct Series {
+        #[serde(deserialize_with = "labels")]
+        labels: usize,
+        #[serde(deserialize_with = "exemplars")]
+        exemplars: usize,
+    }
+
+    #[derive(Deserialize)]
+    struct Point {
+        #[serde(deserialize_with = "labels")]
+        labels: usize,
+        #[serde(rename = "value")]
+        _value: u64,
+        #[serde(rename = "timestamp")]
+        _timestamp: i64,
+    }
+
+    struct Text(usize);
+
+    impl<'de> Deserialize<'de> for Text {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct Length;
+            impl Visitor<'_> for Length {
+                type Value = Text;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a label string")
+                }
+
+                fn visit_str<E>(self, s: &str) -> Result<Text, E> {
+                    Ok(Text(s.len()))
+                }
+            }
+            d.deserialize_str(Length)
+        }
+    }
+
+    struct Array<T, U>(fn(T) -> usize, PhantomData<U>);
+
+    impl<'de, T: Deserialize<'de>, U> Visitor<'de> for Array<T, U> {
+        type Value = usize;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an array")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<usize, A::Error> {
+            let mut bytes = 0;
+            let mut len = 0usize;
+            while let Some(item) = seq.next_element::<T>()? {
+                bytes += (self.0)(item);
+                len += 1;
+            }
+            // JSON gives serde no size hint. Vec::push starts at four slots
+            // for all three element types here, then doubles.
+            let capacity = if len == 0 {
+                0
+            } else {
+                len.next_power_of_two().max(4)
+            };
+            Ok(bytes + capacity * size_of::<U>())
+        }
+    }
+
+    fn labels<'de, D: Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+        d.deserialize_seq(Array::<(Text, Text), (String, String)>(
+            |(name, value)| name.0 + value.0,
+            PhantomData,
+        ))
+    }
+
+    fn exemplars<'de, D: Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+        d.deserialize_seq(Array::<Point, Exemplar>(|p| p.labels, PhantomData))
+    }
+
+    fn series<'de, D: Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+        d.deserialize_seq(Array::<Series, SeriesExemplars>(
+            |s| s.labels + s.exemplars,
+            PhantomData,
+        ))
+    }
+
+    pub(super) fn retained(reply: &ReadReply) -> usize {
+        fn labels_heap(labels: &Labels) -> usize {
+            vec_bytes(labels)
+                + labels
+                    .iter()
+                    .map(|(k, v)| k.capacity() + v.capacity())
+                    .sum::<usize>()
+        }
+        let mut heap = vec_bytes(&reply.series);
+        for s in &reply.series {
+            heap += labels_heap(&s.labels) + vec_bytes(&s.exemplars);
+            for e in &s.exemplars {
+                heap += labels_heap(&e.labels);
+            }
+        }
+        heap
+    }
+}
+
+// A peer's Err envelope is still a missing-node warning, even when that
+// node ran out of memory. An admission failure here belongs to this query.
+#[derive(Debug)]
+enum PeerReadError {
+    Missing(io::Error),
+    Busy(QueryBusy),
+}
+
+impl PeerReadError {
+    fn transport(error: io::Error) -> Self {
+        if error.to_string() == QUERY_BUSY {
+            Self::Busy(QueryBusy)
+        } else {
+            Self::Missing(error)
+        }
+    }
+}
+
+impl RetainedReply {
+    fn decode(raw: &[u8], mut held: QueryReservation) -> Result<Self, PeerReadError> {
+        let mut scratch = held.temporary();
+        scratch
+            .add(reply_size::scratch_bytes(raw))
+            .map_err(PeerReadError::Busy)?;
+        let size =
+            peer_rpc::decode_reply::<reply_size::Reply>(raw).map_err(PeerReadError::Missing)?;
+        held.add(size.series).map_err(PeerReadError::Busy)?;
+        let reply = peer_rpc::decode_reply::<ReadReply>(raw).map_err(PeerReadError::Missing)?;
+        // Reconcile actual capacities even if a future decoder grows Vec differently.
+        held.resize(reply_size::retained(&reply))
+            .map_err(PeerReadError::Busy)?;
+        Ok(Self { reply, held })
+    }
+
+    fn encode(&self) -> Result<bytes::Bytes, String> {
+        // Same Result envelope as peer_rpc::reply. The HTTP writer has a
+        // separate 16 MiB limit which does not apply to peer frames.
+        let mut out = PeerReplyWriter {
+            bytes: Vec::new(),
+            held: self.held.temporary(),
+        };
+        serde_json::to_writer(&mut out, &Result::<_, String>::Ok(&self.reply))
+            .map_err(|e| e.to_string())?;
+        Ok(out.held.bind(out.bytes)?)
+    }
+}
+
+struct PeerReplyWriter {
+    bytes: Vec<u8>,
+    held: QueryReservation,
+}
+
+impl io::Write for PeerReplyWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let required = self.bytes.len() + buf.len();
+        if required > self.bytes.capacity() {
+            let capacity = required.max(self.bytes.capacity() * 2);
+            self.held.resize(capacity)?;
+            self.bytes.reserve_exact(capacity - self.bytes.len());
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 fn compile(selectors: &[Vec<(String, String, String)>]) -> Result<Vec<Vec<PromMatcher>>, String> {
@@ -815,10 +1046,9 @@ impl ClusterRuntime {
             &selectors,
             (request.start, request.end),
             request.max_bytes.min(MAX_NODE_REPLY),
-        );
-        let held = self.query_memory.reservation();
-        let raw = peer_rpc::reply(Ok(&reply)).map_err(|e| e.to_string())?;
-        held.bind(raw).map_err(|_| QUERY_BUSY.to_owned())
+            self.query_memory.reservation(),
+        )?;
+        reply.encode()
     }
 
     /// `GET|POST /api/v1/query_exemplars`, as in Prometheus. Storage nodes that do not answer
@@ -857,20 +1087,23 @@ impl ClusterRuntime {
             end,
             max_bytes: MAX_NODE_REPLY,
         });
-        let mut warnings = Vec::new();
         let mut replies = Vec::new();
+        let mut warnings = Vec::new();
         let local = || {
-            compile(&request.selectors).map(|selectors| {
-                self.exemplars.store.select(
+            let selectors = compile(&request.selectors).map_err(ClusterHttpError::bad_data)?;
+            self.exemplars
+                .store
+                .select(
                     &request.scopes,
                     &selectors,
                     (start, end),
                     MAX_NODE_REPLY,
+                    self.query_memory.reservation(),
                 )
-            })
+                .map_err(ClusterHttpError::from)
         };
         match &self.product {
-            None => replies.push(local().map_err(ClusterHttpError::bad_data)?),
+            None => replies.push(local()?),
             Some(product) => {
                 let local_id = product.rpc.id;
                 let mut tasks = Vec::new();
@@ -885,7 +1118,8 @@ impl ClusterRuntime {
                     tasks.push(move || {
                         let reply = rpc
                             .call_query(node, EXEMPLAR_READ, &*request, &memory)
-                            .and_then(|bytes| peer_rpc::decode_reply::<ReadReply>(&bytes));
+                            .map_err(PeerReadError::transport)
+                            .and_then(|bytes| RetainedReply::decode(&bytes, memory.reservation()));
                         (node, reply)
                     });
                 }
@@ -895,64 +1129,88 @@ impl ClusterRuntime {
                     .execute(|| is_storage.then(local), tasks)
                     .map_err(|_| ClusterHttpError::internal("exemplar read worker panicked"))?;
                 if let Some(reply) = inline {
-                    replies.push(reply.map_err(ClusterHttpError::bad_data)?);
+                    replies.push(reply?);
                 }
                 for (node, reply) in remote {
                     match reply {
                         Ok(reply) => replies.push(reply),
-                        Err(error) => warnings.push(format!(
+                        Err(PeerReadError::Busy(error)) => return Err(error.into()),
+                        Err(PeerReadError::Missing(error)) => warnings.push(format!(
                             "exemplars of storage node {node} are missing: {error}"
                         )),
                     }
                 }
             }
         }
-        // The decoded replies hold query memory until the response is written.
-        let mut merging = self.query_memory.reservation();
-        let mut merged_bytes = 0;
-        let mut merged: BTreeMap<Labels, Vec<Exemplar>> = BTreeMap::new();
-        for reply in replies {
-            let bytes: usize = reply.series.iter().map(SeriesExemplars::bytes).sum();
-            merged_bytes += bytes;
-            if merged_bytes > MAX_MERGED_BYTES {
-                return Err(ClusterHttpError::cost_limit(format!(
-                    "exemplars exceed {} MiB before merging replicas; narrow the selectors or the time range",
-                    MAX_MERGED_BYTES >> 20
-                )));
-            }
-            merging.add(bytes)?;
-            if reply.truncated {
-                warnings.push(format!(
-                    "a storage node returned only part of its exemplars: its reply is limited to {} MiB",
-                    MAX_NODE_REPLY >> 20
-                ));
-            }
-            for series in reply.series {
-                merged
-                    .entry(series.labels)
-                    .or_default()
-                    .extend(series.exemplars);
-            }
+        merge_replies(replies, warnings, held)
+    }
+}
+
+fn merge_replies(
+    replies: Vec<RetainedReply>,
+    mut warnings: Vec<String>,
+    held: QueryReservation,
+) -> Result<QueryOutput, ClusterHttpError> {
+    // Payloads move into the map. Keep their original charges through JSON
+    // encoding and admit only new map entries and growing replica lists.
+    let mut retained = Vec::with_capacity(replies.len());
+    let mut merging = held.temporary();
+    let mut merged_bytes = 0;
+    let mut merged: BTreeMap<Labels, Vec<Exemplar>> = BTreeMap::new();
+    for RetainedReply { reply, held } in replies {
+        retained.push(held);
+        let bytes: usize = reply.series.iter().map(SeriesExemplars::bytes).sum();
+        merged_bytes += bytes;
+        if merged_bytes > MAX_MERGED_BYTES {
+            return Err(ClusterHttpError::cost_limit(format!(
+                "exemplars exceed {} MiB before merging replicas; narrow the selectors or the time range",
+                MAX_MERGED_BYTES >> 20
+            )));
         }
-        warnings.dedup();
-        let mut out = BoundedResponseWriter {
-            bytes: Vec::new(),
-            held,
-            busy: false,
-            exceeded: false,
-        };
-        let written = write_exemplars_json(&mut out, merged, &warnings);
-        if out.busy {
-            return Err(QueryBusy.into());
-        }
-        if out.exceeded {
-            return Err(ClusterHttpError::cost_limit(
-                "query response exceeds 16 MiB",
+        if reply.truncated {
+            warnings.push(format!(
+                "a storage node returned only part of its exemplars: its reply is limited to {} MiB",
+                MAX_NODE_REPLY >> 20
             ));
         }
-        written.map_err(|e| ClusterHttpError::internal(e.to_string()))?;
-        Ok(QueryOutput::new(out.bytes, out.held)?)
+        for series in reply.series {
+            use std::collections::btree_map::Entry;
+            match merged.entry(series.labels) {
+                Entry::Vacant(entry) => {
+                    merging.add(std::mem::size_of::<SeriesExemplars>())?;
+                    entry.insert(series.exemplars);
+                }
+                Entry::Occupied(mut entry) => {
+                    let list = entry.get_mut();
+                    let extra =
+                        (list.len() + series.exemplars.len()).saturating_sub(list.capacity());
+                    if extra != 0 {
+                        merging.add(extra * std::mem::size_of::<Exemplar>())?;
+                        list.reserve_exact(series.exemplars.len());
+                    }
+                    list.extend(series.exemplars);
+                }
+            }
+        }
     }
+    warnings.dedup();
+    let mut out = BoundedResponseWriter {
+        bytes: Vec::new(),
+        held,
+        busy: false,
+        exceeded: false,
+    };
+    let written = write_exemplars_json(&mut out, merged, &warnings);
+    if out.busy {
+        return Err(QueryBusy.into());
+    }
+    if out.exceeded {
+        return Err(ClusterHttpError::cost_limit(
+            "query response exceeds 16 MiB",
+        ));
+    }
+    written.map_err(|e| ClusterHttpError::internal(e.to_string()))?;
+    Ok(QueryOutput::new(out.bytes, out.held)?)
 }
 
 fn write_exemplars_json(
@@ -974,7 +1232,7 @@ fn write_exemplars_json(
     };
     out.write_all(br#"{"status":"success","data":["#)?;
     for (i, (labels, mut exemplars)) in merged.into_iter().enumerate() {
-        exemplars.sort_by(Exemplar::order);
+        exemplars.sort_unstable_by(Exemplar::order);
         exemplars.dedup();
         if i > 0 {
             out.write_all(b",")?;
@@ -1033,7 +1291,15 @@ mod tests {
     fn select_all(store: &ExemplarStore, scope: ScopeId) -> Vec<SeriesExemplars> {
         let all = compile(&[vec![("job".into(), "=".into(), "api".into())]]).unwrap();
         let mut series = store
-            .select(&[scope], &all, (i64::MIN, i64::MAX), usize::MAX)
+            .select(
+                &[scope],
+                &all,
+                (i64::MIN, i64::MAX),
+                usize::MAX,
+                QueryMemory::new(1 << 20).reservation(),
+            )
+            .unwrap()
+            .reply
             .series;
         series.sort_by(|a, b| a.labels.cmp(&b.labels));
         series
@@ -1218,20 +1484,235 @@ mod tests {
             ],
         );
         let only_a = compile(&[vec![("__name__".into(), "=~".into(), "a|z".into())]]).unwrap();
-        let reply = store.select(&[scope], &only_a, (15, 40), usize::MAX);
+        let pool = QueryMemory::new(1 << 20);
+        let reply = store
+            .select(&[scope], &only_a, (15, 40), usize::MAX, pool.reservation())
+            .unwrap()
+            .reply;
         assert_eq!(reply.series.len(), 1);
         assert_eq!(reply.series[0].exemplars, [exemplar("2", 1.0, 20)]);
         let missing = compile(&[vec![("env".into(), "=".into(), "".into())]]).unwrap();
         assert_eq!(
             store
-                .select(&[scope], &missing, (0, 99), usize::MAX)
+                .select(&[scope], &missing, (0, 99), usize::MAX, pool.reservation())
+                .unwrap()
+                .reply
                 .series
                 .len(),
             2
         );
-        let tiny = store.select(&[scope], &missing, (0, 99), 10);
+        let tiny = store
+            .select(&[scope], &missing, (0, 99), 10, pool.reservation())
+            .unwrap()
+            .reply;
         assert!(tiny.truncated && tiny.series.is_empty());
         assert!(compile(&[vec![("a".into(), "~".into(), "b".into())]]).is_err());
+    }
+
+    #[test]
+    fn local_selection_charges_only_matching_series_before_copying() {
+        let store = ExemplarStore::new(1 << 20, Arc::default());
+        let scope = ScopeId(5);
+        let first = series("a", vec![exemplar("1", 1.0, 10)]);
+        let cost = std::mem::size_of::<SeriesExemplars>() + first.bytes();
+        store.insert(
+            scope,
+            vec![first, series("b", vec![exemplar("2", 1.0, 20)])],
+        );
+        let pool = QueryMemory::new(cost);
+        let select =
+            |times, limit| store.select(&[scope], &[vec![]], times, limit, pool.reservation());
+        let one = select((10, 10), MAX_NODE_REPLY).unwrap();
+        assert_eq!(pool.used(), cost);
+        assert!(select((11, 19), MAX_NODE_REPLY)
+            .unwrap()
+            .reply
+            .series
+            .is_empty());
+        assert!(select((10, 20), 1).unwrap().reply.truncated);
+        assert!(matches!(select((20, 20), MAX_NODE_REPLY), Err(QueryBusy)));
+        assert_eq!(pool.used(), cost);
+        drop(one);
+        // Failure while adding the second series also unwinds the first.
+        assert!(matches!(select((10, 20), MAX_NODE_REPLY), Err(QueryBusy)));
+        assert_eq!(pool.used(), 0);
+    }
+
+    #[test]
+    fn peer_output_keeps_only_encoded_bytes_until_the_last_slice() {
+        let store = ExemplarStore::new(1 << 20, Arc::default());
+        store.insert(ScopeId(5), vec![series("a", vec![exemplar("1", 1.0, 10)])]);
+        let pool = QueryMemory::new(4096);
+        let selected = store
+            .select(
+                &[ScopeId(5)],
+                &[vec![]],
+                (0, 10),
+                MAX_NODE_REPLY,
+                pool.reservation(),
+            )
+            .unwrap();
+        let decoded = pool.used();
+        let mut other = pool.reservation();
+        other.add(4096 - decoded).unwrap();
+        assert_eq!(selected.encode().unwrap_err(), QUERY_BUSY);
+        drop(other);
+        assert_eq!(pool.used(), decoded);
+        let body = selected.encode().unwrap();
+        assert_eq!(
+            body.as_ref(),
+            peer_rpc::reply(Ok(&selected.reply)).unwrap().as_slice()
+        );
+        let encoded = pool.used() - decoded;
+        assert!(encoded >= body.len());
+        let last = body.slice(1..);
+        drop(selected);
+        drop(body);
+        assert_eq!(pool.used(), encoded);
+        drop(last);
+        assert_eq!(pool.used(), 0);
+    }
+
+    fn reply_wire(count: usize) -> Vec<u8> {
+        peer_rpc::reply(Ok(ReadReply {
+            series: (0..count)
+                .map(|i| {
+                    series(
+                        &format!("s{i}"),
+                        (0..=i)
+                            .map(|t| exemplar("a\n\"雪", 1.0, t as i64))
+                            .collect(),
+                    )
+                })
+                .collect(),
+            truncated: false,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn remote_admission_covers_vec_capacity_and_decoded_text_while_wire_is_live() {
+        for count in [0, 1, 4, 5, 9] {
+            let raw = reply_wire(count);
+            let pool = QueryMemory::new(64 << 10);
+            let wire = pool.reservation().bind(raw).unwrap();
+            let wire_charge = pool.used();
+            let reply = RetainedReply::decode(&wire, pool.reservation()).unwrap();
+            let heap = reply_size::retained(&reply.reply);
+            assert_eq!(
+                peer_rpc::decode_reply::<reply_size::Reply>(&wire)
+                    .unwrap()
+                    .series,
+                heap
+            );
+            assert_eq!(pool.used(), wire_charge + heap);
+            drop(wire);
+            assert_eq!(pool.used(), heap);
+            drop(reply);
+            assert_eq!(pool.used(), 0);
+        }
+    }
+
+    #[test]
+    fn escaped_labels_reserve_only_one_temporary_unescape_buffer() {
+        let raw = reply_wire(9);
+        let scratch = reply_size::scratch_bytes(&raw);
+        assert_eq!(scratch, 2 * r#"a\n\"雪"#.len());
+        let size = peer_rpc::decode_reply::<reply_size::Reply>(&raw)
+            .unwrap()
+            .series;
+        let tight = QueryMemory::new(size + scratch - 1);
+        assert!(matches!(
+            RetainedReply::decode(&raw, tight.reservation()),
+            Err(PeerReadError::Busy(_))
+        ));
+        assert_eq!(tight.used(), 0);
+        let exact = QueryMemory::new(size + scratch);
+        let reply = RetainedReply::decode(&raw, exact.reservation()).unwrap();
+        assert_eq!(exact.used(), size);
+        drop(reply);
+        assert_eq!(exact.used(), 0);
+    }
+
+    #[test]
+    fn waiting_peer_replies_compete_before_merge_and_release_on_http_failure() {
+        let raw = reply_wire(1);
+        let size = peer_rpc::decode_reply::<reply_size::Reply>(&raw)
+            .unwrap()
+            .series;
+        // Enough for both replies and one map entry, but not the HTTP body.
+        let pool = QueryMemory::new(2 * size + std::mem::size_of::<SeriesExemplars>());
+        let first = RetainedReply::decode(&raw, pool.reservation()).unwrap();
+        // The mux has already reserved the second frame. It must coexist
+        // with the first result and any decoded copy of the second.
+        let wire = pool.reservation().bind(raw.clone()).unwrap();
+        assert!(matches!(
+            RetainedReply::decode(&wire, pool.reservation()),
+            Err(PeerReadError::Busy(QueryBusy))
+        ));
+        drop(wire);
+        assert_eq!(pool.used(), size);
+        let second = RetainedReply::decode(&raw, pool.reservation()).unwrap();
+        let error = merge_replies(vec![first, second], Vec::new(), pool.reservation())
+            .err()
+            .unwrap();
+        assert_eq!(error.status_code, 503);
+        assert_eq!(error.error_type, "query_memory");
+        assert_eq!(error.message, QUERY_BUSY);
+        assert_eq!(pool.used(), 0);
+    }
+
+    #[test]
+    fn remote_errors_are_warnings_but_local_mux_rejections_are_busy() {
+        let pool = QueryMemory::new(128);
+        for message in ["peer unavailable", QUERY_BUSY] {
+            let raw = peer_rpc::reply::<ReadReply>(Err(message.to_owned())).unwrap();
+            assert!(matches!(
+                RetainedReply::decode(&raw, pool.reservation()),
+                Err(PeerReadError::Missing(error)) if error.to_string() == message
+            ));
+        }
+        assert!(matches!(
+            PeerReadError::transport(QueryBusy.into()),
+            PeerReadError::Busy(_)
+        ));
+        assert!(matches!(
+            PeerReadError::transport(io::Error::other("timeout")),
+            PeerReadError::Missing(_)
+        ));
+        assert_eq!(pool.used(), 0);
+    }
+
+    #[test]
+    fn small_http_budget_handles_empty_replies_duplicates_and_truncation() {
+        let pool = QueryMemory::new(128);
+        let empty = RetainedReply::decode(&reply_wire(0), pool.reservation()).unwrap();
+        let output = merge_replies(vec![empty], Vec::new(), pool.reservation()).unwrap();
+        assert_eq!(output.bytes, br#"{"status":"success","data":[]}"#);
+        drop(output);
+        assert_eq!(pool.used(), 0);
+
+        let pool = QueryMemory::new(4096);
+        let raw = reply_wire(1);
+        let replies = (0..2)
+            .map(|_| {
+                let mut reply = RetainedReply::decode(&raw, pool.reservation()).unwrap();
+                reply.reply.truncated = true;
+                reply
+            })
+            .collect();
+        let output = merge_replies(replies, vec!["missing".into()], pool.reservation()).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&output.bytes).unwrap();
+        assert_eq!(body["data"][0]["exemplars"].as_array().unwrap().len(), 1);
+        assert_eq!(body["warnings"].as_array().unwrap().len(), 2);
+        assert_eq!(body["warnings"][0], "missing");
+        assert!(body["warnings"][1].as_str().unwrap().contains("8 MiB"));
+        let encoded = output.bytes.capacity();
+        assert_eq!(pool.used(), encoded);
+        let tail = bytes::Bytes::from_owner(output).slice(1..);
+        assert_eq!(pool.used(), encoded);
+        drop(tail);
+        assert_eq!(pool.used(), 0);
     }
 
     #[test]
