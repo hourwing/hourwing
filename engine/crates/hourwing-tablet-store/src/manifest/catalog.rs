@@ -78,7 +78,10 @@ impl<F: File> LeafReader<F> {
         }
     }
 
-    fn next_def(&mut self) -> Result<Option<SeriesDef>> {
+    fn next_record<T>(
+        &mut self,
+        decode: impl FnOnce(&mut Reader<'_>) -> Result<(SeriesId, T)>,
+    ) -> Result<Option<(&[u8], T)>> {
         if self.offset == self.raw.len() {
             // Drop the previous decoded frame before reading the next one.
             self.raw = Vec::new();
@@ -91,18 +94,32 @@ impl<F: File> LeafReader<F> {
             self.raw = raw;
             self.offset = 0;
         }
-        let mut r = Reader::new(&self.raw[self.offset..]);
-        let def = SeriesDef::decode(&mut r)?;
-        if def.series_id.0 >> LEAF_BITS != self.bucket
-            || self.previous.is_some_and(|prior| prior >= def.series_id)
-        {
+        let start = self.offset;
+        let mut r = Reader::new(&self.raw[start..]);
+        let (id, item) = decode(&mut r)?;
+        if id.0 >> LEAF_BITS != self.bucket || self.previous.is_some_and(|prior| prior >= id) {
             return Err(corrupt(
                 "catalog leaf IDs out of order or outside its range",
             ));
         }
         self.offset += r.pos();
-        self.previous = Some(def.series_id);
-        Ok(Some(def))
+        self.previous = Some(id);
+        Ok(Some((&self.raw[start..self.offset], item)))
+    }
+
+    fn next_def(&mut self) -> Result<Option<SeriesDef>> {
+        let row = self.next_record(|reader| {
+            let def = SeriesDef::decode(reader)?;
+            Ok((def.series_id, def))
+        })?;
+        Ok(row.map(|(_, def)| def))
+    }
+
+    fn next_encoded(&mut self) -> Result<Option<(&[u8], SeriesId)>> {
+        self.next_record(|reader| {
+            let id = SeriesDef::read_validated_id(reader)?;
+            Ok((id, id))
+        })
     }
 }
 
@@ -200,21 +217,38 @@ fn write_leaf<F: Fs>(
         .map(|reference| readers.open(reference, leaf_key))
         .transpose()?
         .map(|input| LeafReader::new(input, bucket));
-    let mut old_def = match old.as_mut() {
-        Some(input) => input.next_def()?,
-        None => None,
-    };
+    enum Row<'a> {
+        Checked(&'a [u8]),
+        Changed(&'a SeriesDef),
+    }
     let mut output = files.create(leaf_key)?;
     let mut raw = Vec::new();
-    while old_def.is_some() || dirty.has_prefix(0, bucket) {
-        let update = dirty
-            .next
-            .as_ref()
-            .filter(|def| def.series_id.0 >> LEAF_BITS == bucket);
-        let mut advance_old = false;
-        let mut advance_dirty = false;
-        let def = match (old_def.as_ref(), update) {
-            (Some(existing), Some(changed)) if existing.series_id == changed.series_id => {
+    let mut append = |row: Row<'_>| -> Result<()> {
+        let size = match row {
+            Row::Checked(bytes) => bytes.len(),
+            Row::Changed(def) => encoded_size(def)?,
+        };
+        if !raw.is_empty() && raw.len() + size > TARGET_RAW_BYTES {
+            output.frame(&raw)?;
+            raw = Vec::new();
+        }
+        match row {
+            Row::Checked(bytes) => raw.extend_from_slice(bytes),
+            Row::Changed(def) => def.encode(&mut raw),
+        }
+        Ok(())
+    };
+
+    if let Some(input) = old.as_mut() {
+        // Validate every old definition, including records copied without
+        // materializing their strings. Only equal IDs need an owned comparison.
+        while let Some((bytes, id)) = input.next_encoded()? {
+            while let Some(changed) = dirty.next.as_ref().filter(|def| def.series_id < id) {
+                append(Row::Changed(changed))?;
+                dirty.advance()?;
+            }
+            if let Some(changed) = dirty.next.as_ref().filter(|def| def.series_id == id) {
+                let existing = SeriesDef::decode(&mut Reader::new(bytes))?;
                 if existing.scope_id != changed.scope_id
                     || existing.canonical_labels != changed.canonical_labels
                 {
@@ -223,43 +257,24 @@ fn write_leaf<F: Fs>(
                         reason: "catalog upsert disagrees on scope or canonical labels",
                     });
                 }
-                advance_old = true;
-                advance_dirty = true;
-                if existing.first_origin <= changed.first_origin {
-                    existing
+                if changed.first_origin < existing.first_origin {
+                    append(Row::Changed(changed))?;
                 } else {
-                    changed
+                    append(Row::Checked(bytes))?;
                 }
+                dirty.advance()?;
+            } else {
+                append(Row::Checked(bytes))?;
             }
-            (Some(existing), Some(changed)) if existing.series_id < changed.series_id => {
-                advance_old = true;
-                existing
-            }
-            (_, Some(changed)) => {
-                advance_dirty = true;
-                changed
-            }
-            (Some(existing), None) => {
-                advance_old = true;
-                existing
-            }
-            (None, None) => return Err(corrupt("catalog leaf merge lost its input")),
-        };
-        let size = encoded_size(def)?;
-        if !raw.is_empty() && raw.len() + size > TARGET_RAW_BYTES {
-            output.frame(&raw)?;
-            raw = Vec::new();
         }
-        def.encode(&mut raw);
-        if advance_old {
-            old_def = match old.as_mut() {
-                Some(input) => input.next_def()?,
-                None => None,
-            };
-        }
-        if advance_dirty {
-            dirty.advance()?;
-        }
+    }
+    while let Some(changed) = dirty
+        .next
+        .as_ref()
+        .filter(|def| def.series_id.0 >> LEAF_BITS == bucket)
+    {
+        append(Row::Changed(changed))?;
+        dirty.advance()?;
     }
     if !raw.is_empty() {
         output.frame(&raw)?;

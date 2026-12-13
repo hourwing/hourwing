@@ -30,16 +30,26 @@ impl CanonicalLabel {
     pub fn new(name: impl Into<String>, value: impl Into<String>) -> Result<Self> {
         let name = name.into();
         let value = value.into();
-        if name.is_empty() || value.is_empty() {
-            return Err(ContractError::InvalidArgument(
-                "canonical label name and value must be non-empty",
-            ));
-        }
+        validate_label(None, &name, &value)?;
         Ok(Self { name, value })
     }
 }
 
 const MAX_SERIES_LABELS: usize = 512;
+
+fn validate_label(previous: Option<&str>, name: &str, value: &str) -> Result<()> {
+    if name.is_empty() || value.is_empty() {
+        return Err(ContractError::InvalidArgument(
+            "canonical label name and value must be non-empty",
+        ));
+    }
+    if previous.is_some_and(|prior| prior >= name) {
+        return Err(ContractError::InvalidArgument(
+            "canonical labels must be strictly sorted by unique name",
+        ));
+    }
+    Ok(())
+}
 
 /// Validates that the labels fit a durable series definition and have unique, sorted names.
 pub fn validate_canonical_labels(labels: &[CanonicalLabel]) -> Result<()> {
@@ -53,19 +63,10 @@ pub fn validate_canonical_labels(labels: &[CanonicalLabel]) -> Result<()> {
             "series must contain at least one canonical label",
         ));
     }
-    for pair in labels.windows(2) {
-        if pair[0].name >= pair[1].name {
-            return Err(ContractError::InvalidArgument(
-                "canonical labels must be strictly sorted by unique name",
-            ));
-        }
-    }
-    for l in labels {
-        if l.name.is_empty() || l.value.is_empty() {
-            return Err(ContractError::InvalidArgument(
-                "canonical label name and value must be non-empty",
-            ));
-        }
+    let mut previous = None;
+    for label in labels {
+        validate_label(previous, &label.name, &label.value)?;
+        previous = Some(label.name.as_str());
     }
     Ok(())
 }
@@ -114,22 +115,11 @@ pub fn decode_packed_canonical_labels(packed: &[u8]) -> Result<Vec<CanonicalLabe
                 "packed canonical labels has odd token count",
             ));
         };
-        if name_bytes.is_empty() || val_bytes.is_empty() {
-            return Err(ContractError::InvalidArgument(
-                "canonical label name and value must be non-empty",
-            ));
-        }
         let name = std::str::from_utf8(name_bytes)
             .map_err(|_| ContractError::InvalidArgument("canonical label name must be UTF-8"))?;
         let value = std::str::from_utf8(val_bytes)
             .map_err(|_| ContractError::InvalidArgument("canonical label value must be UTF-8"))?;
-        if let Some(prev) = prev_name {
-            if prev >= name {
-                return Err(ContractError::InvalidArgument(
-                    "canonical labels must be strictly sorted by unique name",
-                ));
-            }
-        }
+        validate_label(prev_name, name, value)?;
         prev_name = Some(name);
         labels.push(CanonicalLabel {
             name: name.to_owned(),
@@ -242,6 +232,27 @@ impl SeriesDef {
 
     /// Bounds-checked varint decoding of a [`SeriesDef`].
     pub fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        let mut canonical_labels = Vec::new();
+        let (scope_id, series_id, first_origin) =
+            Self::read_fields(r, Some(&mut canonical_labels))?;
+        Ok(Self {
+            scope_id,
+            series_id,
+            canonical_labels,
+            first_origin,
+        })
+    }
+
+    /// Advance over one complete definition and validate every field, including
+    /// UTF-8 and canonical label order. No label strings need to be retained.
+    pub fn read_validated_id(r: &mut Reader<'_>) -> Result<SeriesId> {
+        Self::read_fields(r, None).map(|(_, id, _)| id)
+    }
+
+    fn read_fields(
+        r: &mut Reader<'_>,
+        mut labels: Option<&mut Vec<CanonicalLabel>>,
+    ) -> Result<(ScopeId, SeriesId, OriginSeq)> {
         let scope_raw = u32::try_from(
             r.uvarint()
                 .map_err(|_| ContractError::CorruptFormat("SeriesDef scope_id varint"))?,
@@ -271,7 +282,10 @@ impl SeriesDef {
                 "SeriesDef label_count out of bounds",
             ));
         }
-        let mut labels = Vec::with_capacity(count);
+        if let Some(output) = &mut labels {
+            output.reserve_exact(count);
+        }
+        let mut previous = None;
         for _ in 0..count {
             let name_bytes = r
                 .len_bytes()
@@ -283,14 +297,20 @@ impl SeriesDef {
                 .map_err(|_| ContractError::CorruptFormat("SeriesDef label name UTF-8"))?;
             let value = std::str::from_utf8(val_bytes)
                 .map_err(|_| ContractError::CorruptFormat("SeriesDef label value UTF-8"))?;
-            labels.push(CanonicalLabel::new(name, value)?);
+            validate_label(previous, name, value)?;
+            previous = Some(name);
+            if let Some(output) = &mut labels {
+                output.push(CanonicalLabel {
+                    name: name.to_owned(),
+                    value: value.to_owned(),
+                });
+            }
         }
-        Self::new(
+        Ok((
             ScopeId(scope_raw),
-            SeriesId(sid_raw),
-            labels,
+            SeriesId::try_from_raw(sid_raw)?,
             OriginSeq::new(Epoch(epoch), TabletSeq(tablet_seq), ordinal),
-        )
+        ))
     }
 }
 
@@ -3043,6 +3063,52 @@ mod tests {
     }
 
     #[test]
+    fn validated_ids_consume_one_record_and_reject_invalid_unmaterialized_labels() {
+        let mut definition = SeriesDef::new(
+            ScopeId(u32::MAX),
+            SeriesId::encode(SlotId(37), 99).unwrap(),
+            sample_labels("occupancy", "東京"),
+            OriginSeq::new(Epoch(u64::MAX), TabletSeq(u64::MAX), u32::MAX),
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        definition.encode(&mut bytes);
+        let size = bytes.len();
+        for end in 0..size {
+            assert!(SeriesDef::read_validated_id(&mut Reader::new(&bytes[..end])).is_err());
+        }
+        bytes.extend_from_within(..);
+        let mut reader = Reader::new(&bytes);
+        assert_eq!(
+            SeriesDef::read_validated_id(&mut reader).unwrap(),
+            definition.series_id
+        );
+        assert_eq!(reader.pos(), size);
+        assert_eq!(SeriesDef::decode(&mut reader).unwrap(), definition);
+        assert!(reader.is_empty());
+        bytes[size - 1] = 0xff;
+        assert!(SeriesDef::read_validated_id(&mut Reader::new(&bytes)).is_err());
+        let invalid = |row: &SeriesDef| {
+            let mut encoded = Vec::new();
+            row.encode(&mut encoded);
+            assert!(SeriesDef::read_validated_id(&mut Reader::new(&encoded)).is_err());
+            assert!(SeriesDef::decode(&mut Reader::new(&encoded)).is_err());
+        };
+        definition.canonical_labels.reverse();
+        invalid(&definition);
+        definition.canonical_labels[1].name = definition.canonical_labels[0].name.clone();
+        invalid(&definition);
+        definition.canonical_labels.truncate(1);
+        definition.canonical_labels[0].value.clear();
+        invalid(&definition);
+        definition.canonical_labels.clear();
+        invalid(&definition);
+        definition.canonical_labels = sample_labels("valid", "value");
+        definition.series_id = SeriesId(0);
+        invalid(&definition);
+    }
+
+    #[test]
     fn packed_and_structured_definitions_obey_the_wal_label_limit() {
         let labels: Vec<_> = (0..=512)
             .map(|label| CanonicalLabel::new(format!("key{label:03}"), "v").unwrap())
@@ -3068,6 +3134,15 @@ mod tests {
             valid
         );
         assert!(define(&labels).is_err());
+        assert_eq!(
+            SeriesDef::read_validated_id(&mut Reader::new(&bytes)).unwrap(),
+            definition.series_id
+        );
+        let mut oversized = definition;
+        oversized.canonical_labels = labels.clone();
+        let mut wire = Vec::new();
+        oversized.encode(&mut wire);
+        assert!(SeriesDef::read_validated_id(&mut Reader::new(&wire)).is_err());
         assert!(decode_packed_canonical_labels(&encode_canonical_label_bytes(&labels)).is_err());
     }
 
