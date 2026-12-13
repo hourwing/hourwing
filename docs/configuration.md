@@ -240,6 +240,8 @@ Storage also builds **temporary identity pages** on the data volume. Each tablet
 
 Compare `hourwing_identity_heap_buffer_bytes` (selected label, hash and slot buffer capacities) with `hourwing_identity_overlay_series` (pending directory and allocator definitions), `hourwing_identity_dirty_definitions` (entries since the manifest cut) and `hourwing_tablet_maintenance_pending_durable_staging_rows` (rows awaiting checkpoint). One series may appear in several counts. The buffer gauge excludes tree nodes, pending definitions, old snapshots and allocator overhead.
 
+Two more gauges describe the writable portion. `hourwing_identity_overlay_payload_bytes` sums label lengths, label descriptors and packed allocator keys. A label can appear in both indexes. `hourwing_identity_slot_patch_bytes` counts key and slot bytes for sparse entries and corrections to immutable slots. Both exclude tree overhead, allocation slack and pinned snapshots. Track their trends alongside RSS. For wide labels the new payload needed to trigger an early seal stops growing at twice the local byte threshold, even when the old file is much larger.
+
 An append-only seal keeps up to six sorted files for each identity index. The next seal combines adjacent small files. New sparse IDs can reuse earlier files even when the ID ranges overlap. A lookup checks each relevant range. A correction to an older row or a changed identity mapping triggers a complete rebuild. Fingerprint filters share one allowance across the files. A lookup always verifies the full identity on a positive match.
 
 Track the rates of `hourwing_identity_seal_written_bytes_total`, `hourwing_identity_seal_replaced_bytes_total` and `hourwing_identity_seal_reused_bytes_total`. They count logical file sizes at each successful online installation. Written counts the new file, replaced counts previous inputs folded into it and reused counts untouched files shared with the next generation. Reuse can count the same file on successive seals. Recovery and discarded preparations are excluded. Use disk and RSS telemetry for actual I/O and residency.
@@ -323,6 +325,8 @@ some requests returned 503 even though the points were visible after recovery.
 Preserve the original payload, tenant and timestamps when retrying. The
 per-tablet write identity includes a digest of the original request bytes.
 
+Each tablet also keeps local evidence for up to 32 recent replication frames, counted by `hourwing_storage_replica_replay_entries`. This lets the current primary repair a missing acknowledgement after the ordinary client receipt has expired. The secondary checks the write identity, digest, sequence, epoch history and durable prefix before replying. An unproved frame cannot advance the primary. These records stay on the receiving replica and do not extend the client retry window.
+
 An explicit join takes priority. Otherwise the leader waits for four seconds of stable
 placement in the same term. Every storage member must be healthy, installed at the
 catalog epochs and able to participate in redistribution. A pending learner, retained
@@ -392,6 +396,8 @@ round trip includes its disk flush. Do not sum stage percentiles.
 | `session_sync_wait` | Waiting for exclusive access before a file or directory sync. The timer stops before the system call. |
 | `wal_prefix_wait` | Time spent asleep waiting for earlier WAL positions and reacquiring the lock, summed across wakeups in one call. Only calls that waited contribute an observation. |
 | `sync_data`, `sync_all` | The actual filesystem sync operations. |
+
+On a stable loopback cluster, consecutive large write groups with slow replica flushes may briefly wait to share a local WAL barrier. `hourwing_primary_write_shared_flush_hints_total` counts opportunities, including waits that expire without a partner. `hourwing_primary_write_maintenance_yield_microseconds_total` records how long checkpoint workers yield to these writes outside the storage lock. A worker yields for at most 40 ms per opportunity with a 240 ms budget per pass. A backlog of at least 24 closed segments or estimated staging weight of at least 1/16 of the node target disables this pacing. RF=2 still requires a durable primary append, durable replica confirmation, durable primary commit and a current lease before success.
 
 Compare both the rate of observations and their duration. A high conditional P99
 for a handful of WAL waiters can coexist with a low request P99. The session

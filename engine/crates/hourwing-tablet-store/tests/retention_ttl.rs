@@ -358,12 +358,14 @@ fn repeated_expiry_pages_unique_ids_and_reuses_old_labels_after_restart() {
         let (bytes, overlay, dirty) = pool.identity_buffer_stats();
         assert!(bytes <= LABEL_BYTES as u64, "round {round}: {bytes}");
         assert_eq!((overlay, dirty), (0, 0));
+        assert_eq!(pool.identity_mutation_bytes(), (0, 0), "round {round}");
         let cache = pool.label_cache_stats().unwrap();
         assert!(cache.eager_bytes + cache.hot_bytes + cache.metric_filter_bytes <= LABEL_BYTES);
     }
     drop(shared);
     let mut pool = open();
     assert_eq!(pool.identity_page_stats(), (ROUNDS * ROWS, 0, 0));
+    assert_eq!(pool.identity_mutation_bytes(), (0, 0));
     let now = base + (ROUNDS + 1) as i64 * 120_000;
     assert!(query_all(&pool, TabletSeq(ROUNDS), 1, base, now).is_empty());
     let seq = TabletSeq(ROUNDS + 1);
