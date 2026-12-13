@@ -79,17 +79,37 @@ impl AllocatorOverlay {
             let delta = std::mem::take(&mut self.identities);
             for (fp, entries) in delta {
                 let mut retained = Vec::new();
-                for entry in entries {
+                for mut entry in entries {
                     let in_delta_by_id = self.by_id.contains_key(&entry.series_id);
-                    if !flat.upsert_identity(
-                        fp,
-                        entry.scope_id,
-                        &entry.packed,
-                        entry.series_id,
-                        entry.first_origin,
-                        entry.durable,
-                        in_delta_by_id,
-                    ) {
+                    // Older maps drain in order. Combining maps replaces a
+                    // matching entry with the newer edit, never the reverse.
+                    // A later promotion of the same reservation preserves
+                    // the original miss. Aliases still check the full key.
+                    let applied = if entry.absent_from_base && in_delta_by_id {
+                        flat.insert_missing(
+                            fp,
+                            entry.scope_id,
+                            &entry.packed,
+                            IdentityHit {
+                                series_id: entry.series_id,
+                                first_origin: entry.first_origin,
+                                durable: entry.durable,
+                            },
+                            true,
+                        )
+                    } else {
+                        flat.upsert_identity(
+                            fp,
+                            entry.scope_id,
+                            &entry.packed,
+                            entry.series_id,
+                            entry.first_origin,
+                            entry.durable,
+                            in_delta_by_id,
+                        )
+                    };
+                    if !applied {
+                        entry.absent_from_base = false;
                         retained.push(entry);
                     } else if in_delta_by_id {
                         // Keep the by-ID entry if its `first_origin` differs from `entry.first_origin`.

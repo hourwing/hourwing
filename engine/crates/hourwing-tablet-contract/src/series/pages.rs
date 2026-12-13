@@ -1898,7 +1898,7 @@ mod paging_tests {
                 &alloc.flat.arena,
                 &alloc.pending_by_id()
             )
-            .eq(expected.values().cloned()));
+            .eq(expected.values().cloned().map(|def| (def, true))));
         }
         for (slots, buckets) in [
             (&dir.store.slots, dir.fast_identities.cold.as_ref().unwrap()),

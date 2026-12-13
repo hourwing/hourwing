@@ -1456,7 +1456,7 @@ impl<'a> SortedPackedDefsIter<'a> {
 }
 
 impl Iterator for SortedPackedDefsIter<'_> {
-    type Item = SeriesDef;
+    type Item = (SeriesDef, bool);
 
     fn next(&mut self) -> Option<Self::Item> {
         let d_id = self.dense.peek().map(|&(id, _)| id);
@@ -1471,11 +1471,15 @@ impl Iterator for SortedPackedDefsIter<'_> {
             if o_id == Some(min_id) {
                 self.overflow.next();
             }
-            return Some(def.decode(min_id));
+            return Some((def.decode(min_id), def.durable));
         }
-        if d_id == Some(min_id) {
-            let (id, slot) = self.dense.next()?;
-            return Some(SeriesDef {
+        let (id, slot) = if d_id == Some(min_id) {
+            self.dense.next()?
+        } else {
+            self.overflow.next()?
+        };
+        Some((
+            SeriesDef {
                 scope_id: slot.scope_id,
                 series_id: id,
                 canonical_labels: self.arena.decode_labels(
@@ -1484,17 +1488,9 @@ impl Iterator for SortedPackedDefsIter<'_> {
                     slot.len(),
                 ),
                 first_origin: slot.first_origin(),
-            });
-        }
-        let (id, slot) = self.overflow.next()?;
-        Some(SeriesDef {
-            scope_id: slot.scope_id,
-            series_id: id,
-            canonical_labels: self
-                .arena
-                .decode_labels(slot.slab_idx(), slot.offset(), slot.len()),
-            first_origin: slot.first_origin(),
-        })
+            },
+            slot.durable(),
+        ))
     }
 }
 
@@ -1772,6 +1768,9 @@ struct DeltaIdentityEntry {
     series_id: SeriesId,
     first_origin: OriginSeq,
     durable: bool,
+    /// Only a new reservation that has not attempted a flat insert can
+    /// carry a full-key miss through an immutable overlay prefix.
+    absent_from_base: bool,
     packed: Arc<[u8]>,
 }
 
@@ -1915,6 +1914,7 @@ impl PrimarySeriesAllocator {
                 .iter_mut()
                 .find(|e| e.scope_id == scope_id && e.packed.as_ref() == packed)?;
             if series_id > existing.series_id {
+                existing.absent_from_base = false;
                 existing.series_id = series_id;
                 existing.first_origin = first_origin;
                 existing.durable = durable;
@@ -1939,6 +1939,7 @@ impl PrimarySeriesAllocator {
             series_id,
             first_origin,
             durable,
+            absent_from_base: false,
             packed: labels.clone(),
         };
         if let Some(base) = self.base_hit(fingerprint, scope_id, packed) {
@@ -2221,14 +2222,19 @@ impl PrimarySeriesAllocator {
                 };
                 return Ok((hit.series_id, hit.first_origin, def, false));
             }
-            let durable = directory
-                .get(hit.series_id)
-                .or_else(|| allocator.get(hit.series_id))
-                .ok_or(ContractError::UnknownSeriesId {
-                    tablet_id: allocator.tablet_id,
-                    scope_id,
-                    series_id: hit.series_id,
-                })?;
+            let Some(durable) = directory.get(hit.series_id) else {
+                // The reservation's sequence may fall below the commit cut
+                // without its definition ever reaching the durable directory.
+                let reserved =
+                    allocator
+                        .get(hit.series_id)
+                        .ok_or(ContractError::UnknownSeriesId {
+                            tablet_id: allocator.tablet_id,
+                            scope_id,
+                            series_id: hit.series_id,
+                        })?;
+                return Ok((hit.series_id, reserved.first_origin, Some(reserved), false));
+            };
             let need_def = durable.first_origin == OriginSeq::ZERO
                 || omit_def_if_committed_le
                     .is_none_or(|committed| durable.first_origin.tablet_seq > committed.0);
@@ -2300,8 +2306,8 @@ impl PrimarySeriesAllocator {
         };
         let inserted = self
             .writable_flat()
-            .is_some_and(|flat| flat.insert_missing(fingerprint, scope_id, packed, reserved, true));
-        if !inserted {
+            .map(|flat| flat.insert_missing(fingerprint, scope_id, packed, reserved, true));
+        if inserted != Some(true) {
             let edits = self.edits();
             let labels = Arc::<[u8]>::from(packed);
             edits.identities.append_new(
@@ -2311,6 +2317,7 @@ impl PrimarySeriesAllocator {
                     series_id,
                     first_origin: origin,
                     durable: false,
+                    absent_from_base: inserted.is_none(),
                     packed: labels.clone(),
                 },
             );

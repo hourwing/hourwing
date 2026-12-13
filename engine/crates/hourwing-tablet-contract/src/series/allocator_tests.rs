@@ -870,6 +870,79 @@ fn a_newer_alias_does_not_hide_a_pending_lower_id_at_publication() {
 }
 
 #[test]
+fn covered_sequence_does_not_hide_an_unpublished_reservation() {
+    let slots = SlotRange::new(1, 1).unwrap();
+    let mut primary = Arc::new(
+        PrimarySeriesAllocator::from_max_local_ids(TabletId(1), slots, &BTreeMap::new()).unwrap(),
+    );
+    let mut directory = ReplicaSeriesDirectory::new(TabletId(1), slots);
+    let bytes = encode_canonical_label_bytes(&labels("unpublished"));
+    let read = |state: &mut Arc<PrimarySeriesAllocator>, seq, dir: &ReplicaSeriesDirectory| {
+        PrimarySeriesAllocator::resolve_or_allocate_packed_shared(
+            state,
+            ScopeId(7),
+            SlotId(1),
+            &bytes,
+            OriginSeq::new(Epoch(2), TabletSeq(seq), 0),
+            Some(TabletSeq(17)),
+            dir,
+        )
+        .unwrap()
+    };
+    let (id, origin, def, fresh) = read(&mut primary, 17, &directory);
+    assert!(fresh);
+    let def = def.unwrap();
+    for sealed in [false, true] {
+        if sealed {
+            let fold = PreparedAllocatorFold::prepare(primary.clone(), 1, (1, 0), 4096, || {
+                Ok(Some(writer()))
+            })
+            .unwrap();
+            assert!(fold.install(&mut primary).is_some());
+        }
+        assert_eq!(
+            read(&mut primary, 18, &directory),
+            (id, origin, Some(def.clone()), false)
+        );
+    }
+    directory.apply_series_def(def).unwrap();
+    assert_eq!(
+        read(&mut primary, 18, &directory),
+        (id, origin, None, false)
+    );
+}
+
+#[test]
+fn allocator_equality_respects_publication_across_indexes() {
+    let slots = SlotRange::new(1, 1).unwrap();
+    let mut reserved = Arc::new(
+        PrimarySeriesAllocator::from_max_local_ids(TabletId(1), slots, &BTreeMap::new()).unwrap(),
+    );
+    let (def, _) = Arc::make_mut(&mut reserved)
+        .get_or_allocate(
+            ScopeId(7),
+            SlotId(1),
+            labels("publication"),
+            OriginSeq::new(Epoch(2), TabletSeq(17), 0),
+        )
+        .unwrap();
+    let mut published = reserved.clone();
+    Arc::make_mut(&mut published)
+        .publish_reserved_definition(&def)
+        .unwrap();
+    assert_ne!(reserved, published);
+    let before = published.clone();
+    for state in [&mut reserved, &mut published] {
+        let fold =
+            PreparedAllocatorFold::prepare(state.clone(), 1, (1, 0), 4096, || Ok(Some(writer())))
+                .unwrap();
+        assert!(fold.install(state).is_some());
+    }
+    assert_ne!(reserved, published);
+    assert_eq!(before, published);
+}
+
+#[test]
 fn folding_a_pinned_allocator_does_not_turn_a_reservation_into_a_durable_definition() {
     let slots = SlotRange::new(1, 1).unwrap();
     let mut primary = Arc::new(
@@ -1084,6 +1157,11 @@ fn each_new_id_checks_the_sealed_runs_once_even_with_a_pinned_base() {
             assert!(new);
             assert_eq!(id, def.series_id);
             assert_eq!(definition.unwrap().canonical_labels, def.canonical_labels);
+            if local % 2 == 0 {
+                Arc::make_mut(&mut primary)
+                    .publish_reserved_definition(&def)
+                    .unwrap();
+            }
             assert_eq!(
                 paging_tests::BUCKET_VISITS.get() - before,
                 1,
@@ -1094,7 +1172,13 @@ fn each_new_id_checks_the_sealed_runs_once_even_with_a_pinned_base() {
             assert_eq!(snapshot.get(run_row(1).series_id), Some(run_row(1)));
             assert!(snapshot.get(run_row(2).series_id).is_none());
         }
+        let before_flush = paging_tests::BUCKET_VISITS.get();
         Arc::make_mut(&mut primary).flush_fast_index_if_unique();
+        assert_eq!(
+            paging_tests::BUCKET_VISITS.get(),
+            before_flush,
+            "reprobed the sealed prefix on publication"
+        );
         assert_eq!(primary.identity_buffers().1, 0);
         for local in 2..=500 {
             let def = run_row(local);
@@ -1103,7 +1187,15 @@ fn each_new_id_checks_the_sealed_runs_once_even_with_a_pinned_base() {
                 .unwrap()
                 .unwrap();
             assert_eq!(hit.series_id, def.series_id);
-            assert_eq!(hit.first_origin, OriginSeq::ZERO);
+            assert_eq!(
+                hit.first_origin,
+                if local % 2 == 0 {
+                    def.first_origin
+                } else {
+                    OriginSeq::ZERO
+                }
+            );
+            assert_eq!(primary.needs_restore(&def).unwrap(), local % 2 != 0);
         }
     }
 }
