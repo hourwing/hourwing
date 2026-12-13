@@ -14,7 +14,7 @@ use std::sync::{Arc, LazyLock};
 
 mod overlay_map;
 mod pages;
-use pages::{BucketPages, Column, LabelSlabs, Slab};
+use pages::{BucketPages, Column, LabelSlabs};
 pub use pages::{IdentityPagePlan, PreparedDirectoryFold, PreparedIdentityPages};
 
 /// One canonical `(name, value)` UTF-8 label pair (`name` non-empty, `value` non-empty).
@@ -549,7 +549,7 @@ impl CompactLabelArena {
             return None;
         }
         let last_idx = self.slabs.len().saturating_sub(1);
-        if let Some(Slab::Heap(last)) = self.slabs.tail.last_mut() {
+        if let Some(last) = self.slabs.writable() {
             let offset = last.len();
             if offset.saturating_add(len) <= Self::SLAB_BYTES
                 && offset <= ARENA_MAX_OFFSET as usize
@@ -570,7 +570,7 @@ impl CompactLabelArena {
         }
         let mut slab = Vec::with_capacity(len.max(Self::SLAB_BYTES));
         slab.extend_from_slice(&self.scratch);
-        self.slabs.tail.push(Slab::Heap(slab));
+        self.slabs.push_slab(slab);
         self.scratch.clear();
         if self.scratch.capacity() > 4096 {
             self.scratch = Vec::new();
@@ -1247,7 +1247,7 @@ impl PackedArena {
             return None;
         }
         let last_idx = self.slabs.len().saturating_sub(1);
-        if let Some(Slab::Heap(last)) = self.slabs.tail.last_mut() {
+        if let Some(last) = self.slabs.writable() {
             let offset = last.len();
             if offset.saturating_add(len) <= Self::SLAB_BYTES
                 && offset <= ARENA_MAX_OFFSET as usize
@@ -1267,7 +1267,7 @@ impl PackedArena {
         }
         let mut slab = Vec::with_capacity(len.max(Self::SLAB_BYTES));
         slab.extend_from_slice(packed);
-        self.slabs.tail.push(Slab::Heap(slab));
+        self.slabs.push_slab(slab);
         self.anchor = 0..len;
         Some((slab_idx as u32, 0, len as u32))
     }
@@ -3037,8 +3037,6 @@ mod tests {
         let index = write_pages(directory.page_plan(1000).unwrap());
         let lookup = write_pages(allocator.page_plan(1000).unwrap());
         let pin = directory.clone();
-        assert!(!index.install(&mut directory, Some(&mut allocator)));
-        drop(pin);
         let extra = cold_definition(5002, 8, "received-while-building");
         Arc::make_mut(&mut directory)
             .apply_series_def(extra.clone())
@@ -3046,7 +3044,18 @@ mod tests {
         Arc::make_mut(&mut allocator)
             .restore_existing_ref(&extra)
             .unwrap();
+        let with_delta = directory.clone();
         assert!(index.install(&mut directory, Some(&mut allocator)));
+        assert_eq!(pin.paged_identities(), 0);
+        assert_eq!(with_delta.paged_identities(), 0);
+        assert!(!pin.contains_series(extra.series_id));
+        assert_eq!(with_delta.get(extra.series_id).as_ref(), Some(&extra));
+        assert_eq!(
+            directory.identity_mutation_bytes(),
+            with_delta.identity_mutation_bytes()
+        );
+        assert_eq!(directory, with_delta);
+        drop((pin, with_delta));
         assert!(lookup.install(&mut directory, Some(&mut allocator)));
         drop((lookup, index));
         assert_eq!(directory.paged_identities(), 5000);

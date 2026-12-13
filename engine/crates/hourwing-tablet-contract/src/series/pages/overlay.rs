@@ -10,9 +10,14 @@ pub struct PreparedDirectoryFold {
 }
 
 impl ReplicaSeriesDirectory {
+    // Cloning a directory copies the maps but shares the label payloads.
+    pub(super) fn overlay_maps_full(&self) -> bool {
+        self.delta.len() >= 512 || self.delta_identities.len() >= 512
+    }
+
     /// O(1) even when a pinned reader has forced wide rows into the overlay.
     pub fn needs_overlay_fold(&self, bytes: usize) -> bool {
-        self.delta.len() >= 512 || self.delta.payload_bytes() >= bytes.clamp(128 << 10, 512 << 10)
+        self.overlay_maps_full() || self.delta.payload_bytes() >= bytes.clamp(128 << 10, 512 << 10)
     }
 }
 

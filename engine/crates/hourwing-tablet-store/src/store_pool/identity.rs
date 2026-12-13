@@ -116,11 +116,6 @@ impl DiskTabletState {
         budget: PageBudget,
         early_cut: Option<(usize, usize)>,
     ) -> impl Iterator<Item = Plan> {
-        // Online cuts cannot install while another owner holds the outer Arc.
-        // This is a hint only: install still checks uniqueness and generation.
-        fn available<T>(owner: &Arc<T>) -> bool {
-            Arc::strong_count(owner) == 1 && Arc::weak_count(owner) == 0
-        }
         let recovery = early_cut.is_none();
         // Bound wide tails left over from the last recovery chunk. The
         // normal staggered table-capacity heuristic is online-only.
@@ -133,17 +128,21 @@ impl DiskTabletState {
             // Readers can keep the old generation shared across every WAL
             // publication. Compact a private copy outside the pool lock.
             Some(Plan::Fold(self.directory.clone(), budget))
-        } else if recovery || available(&self.directory) {
+        } else {
+            // A fresh read can pin the outer directory on every pass even
+            // when every WAL publication drained its overlay. A seal only
+            // swaps the immutable bases and can detach that reader at install.
             self.directory
                 .page_plan_with_budget(budget.minimum, early_cut)
                 .map(prepare)
-        } else {
-            None
         };
         directory.into_iter().chain(
             self.allocator
                 .as_ref()
-                .filter(|allocator| recovery || available(allocator))
+                .filter(|allocator| {
+                    recovery
+                        || (Arc::strong_count(allocator) == 1 && Arc::weak_count(allocator) == 0)
+                })
                 .and_then(|allocator| allocator.page_plan_with_budget(budget.minimum, early_cut))
                 .map(prepare),
         )
@@ -317,7 +316,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         for (id, item) in ready {
             if let Some(state) = self.tablets.get_mut(id) {
                 // The next WAL publication replaces both live indexes. Also
-                // seal an unpinned live base while its replacement is queued.
+                // seal the live base while its replacement is queued.
                 // The immutable base matches by pointer, and only the tip can
                 // receive a fold containing later definitions.
                 let installed = match self.pending_tablets.get_mut(id) {
@@ -381,7 +380,7 @@ mod tests {
     use hourwing_faultfs::RealFs;
 
     #[test]
-    fn online_plans_skip_only_the_shared_index_even_at_the_normal_cut() {
+    fn online_seals_progress_with_a_fresh_reader_at_every_cut() {
         use hourwing_faultfs::CrashFs;
         use hourwing_tablet_contract::SimClock;
 
@@ -424,21 +423,55 @@ mod tests {
             tail_bytes: 0,
         };
         let online = Some(budget.early_cut(id));
-        let reader = state.directory.clone();
-        assert_eq!(state.plans(budget, online).count(), 1);
+        let root = tempfile::tempdir().unwrap();
         let allocator = state.allocator.clone().unwrap();
-        for _ in 0..2 {
-            assert_eq!(state.plans(budget, online).count(), 0);
+        for round in 0..4 {
+            let start = 2 * round + 2;
+            for local in start..start + 2 {
+                let row = SeriesDef::new(
+                    ScopeId(1),
+                    SeriesId::encode(SlotId(1), local).unwrap(),
+                    vec![CanonicalLabel::new("host", local.to_string()).unwrap()],
+                    OriginSeq::new(epoch, TabletSeq(local), 0),
+                )
+                .unwrap();
+                Arc::get_mut(&mut state.directory)
+                    .unwrap()
+                    .apply_series_def(row)
+                    .unwrap();
+            }
+            // Each reader arrives after the overlay drained and leaves
+            // before the next batch. No pass can rely on a unique directory.
+            let reader = state.directory.clone();
+            assert_eq!(reader.identity_buffers().1, 0);
+            let plans = state.plans(budget, online).map(|plan| (id, plan)).collect();
+            let (ready, errors) = prepare(&RealFs::default(), root.path(), plans);
+            assert_eq!(errors, 0);
+            assert_eq!(ready.len(), 1);
+            assert!(ready[0].1.install(&mut state).is_some());
+            drop(ready);
+            assert_eq!(state.directory.paged_identities(), reader.len());
+            assert!(reader.paged_identities() < reader.len());
+            assert_eq!(state.directory, reader);
+            assert_eq!(Arc::strong_count(&reader), 1);
         }
-        assert_eq!(state.plans(budget, None).count(), 2);
-        drop(reader);
-        assert_eq!(state.plans(budget, online).count(), 1);
+        assert_eq!(state.plans(budget, None).count(), 1);
+        assert_eq!(state.plans(budget, online).count(), 0);
         drop(allocator);
-        assert_eq!(state.plans(budget, online).count(), 2);
+        assert_eq!(state.plans(budget, online).count(), 1);
     }
 
     #[test]
     fn online_fold_keeps_a_pinned_reader_and_never_overwrites_pending_wal() {
+        check_pinned_wal_install(true);
+    }
+
+    #[test]
+    fn online_seal_detaches_a_pinned_reader_and_preserves_pending_wal() {
+        check_pinned_wal_install(false);
+    }
+
+    fn check_pinned_wal_install(fold: bool) {
         use hourwing_tablet_contract::SimClock;
 
         let dir = tempfile::tempdir().unwrap();
@@ -466,7 +499,7 @@ mod tests {
                 CoverageManifest::new_full(ScopeGroupId::SHARED, tablet, slots, epoch),
             ))
             .unwrap();
-        let reader = state.directory.clone();
+        let reader = fold.then(|| state.directory.clone());
         for local in 1..=1024 {
             let def = SeriesDef::new(
                 ScopeId(1),
@@ -511,13 +544,28 @@ mod tests {
         };
         stage(&mut pool, 1, &mut expected);
         stage(&mut pool, 2, &mut expected);
+        let pinned_tip = pool
+            .pending_or_live_tablet(tablet)
+            .unwrap()
+            .directory
+            .clone();
         pool.install_identity_pages(&ready, errors);
-        assert!(Arc::ptr_eq(&recent, &pool.tablets[&tablet].directory));
+        let live = &pool.tablets[&tablet].directory;
+        assert_eq!(Arc::ptr_eq(&recent, live), fold);
+        assert_eq!(live, &recent);
+        assert_eq!(live.paged_identities(), if fold { 0 } else { 1024 });
         assert!(pool.identity_seal_bytes().0 > 0);
         let queued = &pool.pending_or_live_tablet(tablet).unwrap().directory;
+        assert!(Arc::ptr_eq(
+            queued,
+            &pool.pending_wal_queue.back().unwrap().deltas[&tablet].directory
+        ));
+        assert_eq!(pinned_tip.paged_identities(), 0);
+        assert_eq!(queued, &pinned_tip);
         assert_eq!(queued.paged_identities(), 1024);
         assert_eq!(queued.identity_buffers().1, 2);
         assert_eq!(queued, &expected);
+        drop((pinned_tip, ready));
         // Another reservation must start from the same folded suffix, while
         // the live directory advances by exactly one prefix at each barrier.
         stage(&mut pool, 3, &mut expected);
@@ -536,9 +584,9 @@ mod tests {
                 assert_eq!(live.contains_series(id), suffix <= lsn);
             }
         }
-        assert!(reader.is_empty());
+        assert!(reader.is_none_or(|reader| reader.is_empty()));
         assert_eq!(recent.paged_identities(), 0);
-        assert_eq!(recent.identity_buffers().1, 1024);
+        assert_eq!(recent.identity_buffers().1, if fold { 1024 } else { 0 });
         assert_eq!(pool.tablets[&tablet].directory, expected);
         assert!(pool.plan_identity_pages(&mut None).is_empty());
     }

@@ -102,12 +102,16 @@ impl<'a, F: Fs> Rebuild<'a, F> {
             let growth = self.wal_growth.entry(tid).or_default();
             *growth = growth.saturating_add(ROW_CHARGE).saturating_add(bytes);
             let growth = *growth;
-            if self.charge(bytes) {
-                // A single frame can contain many cuts. Other tablets become
-                // available once replay releases its borrow of this one.
-                if growth >= RESTORE_LABEL_BYTES {
-                    self.cut_wal(state, growth, RESTORE_ROWS);
-                }
+            let sweep = self.charge(bytes);
+            // Encoded bytes can cross the limit between input sweeps, even
+            // inside one frame. Repeated corrections add no label payload.
+            if (sweep && growth >= RESTORE_LABEL_BYTES)
+                || state.directory.unpaged_label_bytes() >= RESTORE_LABEL_BYTES
+            {
+                self.cut_wal(state, growth, RESTORE_ROWS);
+            }
+            if sweep {
+                // Other tablets become available once replay releases its borrow.
                 self.wal_sweep = !self.wal_growth.is_empty();
             }
         }
@@ -145,14 +149,18 @@ impl<'a, F: Fs> Rebuild<'a, F> {
         // earlier origins for one ID can fill many input windows in one slot.
         let paged = directory.paged_identities();
         let corrections_only = directory.len() == paged;
+        // The sweep shares row and byte limits across active tablets.
+        // Even one wide append must be able to trigger a cut.
+        let hard_bytes = hard_rows * ROW_CHARGE;
         let pages = directory
-            .page_plan(if corrections_only { hard_rows } else { 1 })
+            .page_plan(if corrections_only { hard_rows } else { 0 })
             .map(|plan| plan.with_filter_budget(filter))
             .filter(|plan| {
                 // Keep cheap incremental appends. A correction can prevent
                 // reuse of the prefix, so bound expensive mixed tails too.
                 corrections_only
                     || paged == 0
+                    || directory.unpaged_label_bytes() >= hard_bytes
                     || plan.image_bytes() <= growth.saturating_mul(4)
                     || directory.page_plan(hard_rows).is_some()
             })
@@ -176,7 +184,7 @@ impl<'a, F: Fs> Rebuild<'a, F> {
         let seal = self.boundary(&def);
         Arc::make_mut(directory).apply_series_def(def)?;
         if seal {
-            let plan = directory.page_plan(1);
+            let plan = directory.page_plan(0);
             self.cut_directory(directory, plan);
         }
         Ok(())
@@ -223,7 +231,7 @@ impl<'a, F: Fs> Rebuild<'a, F> {
         for def in source.all_defs() {
             target.restore_existing_ref(&def)?;
             if self.boundary(&def) {
-                let plan = target.page_plan(1);
+                let plan = target.page_plan(0);
                 self.cut_allocator(directory, allocator, plan);
                 target = Arc::make_mut(allocator);
             }
@@ -609,6 +617,70 @@ mod tests {
             assert!(state.dirty_defs.is_empty());
             assert!(state.directory.all_defs().eq((1..=window).map(corrected)));
         }
+    }
+
+    #[test]
+    fn wal_rebuild_bounds_wide_appends_even_when_a_correction_forces_a_full_rewrite() {
+        let root = tempfile::tempdir().unwrap();
+        let fs = RealFs::default();
+        let mut errors = 0;
+        let tid = TabletId(1);
+        let mut state = wal_replica(tid);
+        // Each definition occupies just over one 256 KiB tablet share
+        // when a WAL sweep spans 32 tablets. Keep the test image small.
+        let wide = |n| {
+            let mut row = definition(n, n);
+            for i in 0..16 {
+                row.canonical_labels
+                    .push(CanonicalLabel::new(format!("key{i:02}"), "x".repeat(16384)).unwrap());
+            }
+            row
+        };
+        let mut rebuild = Rebuild::new(&fs, root.path(), BUDGET, &mut errors);
+        for n in 1..=8 {
+            rebuild.apply(&mut state.directory, wide(n)).unwrap();
+        }
+        let plan = state.directory.page_plan(1);
+        rebuild.cut_directory(&mut state.directory, plan);
+        assert_eq!(state.directory.unpaged_label_bytes(), 0);
+
+        let mut correction = wide(2);
+        correction.first_origin = OriginSeq::new(Epoch(1), TabletSeq(1), 0);
+        rebuild.apply_wal(&mut state, &correction, 1).unwrap();
+        assert_eq!(state.directory.unpaged_label_bytes(), 0);
+        rebuild.apply_wal(&mut state, &wide(9), 2).unwrap();
+        let growth = rebuild.wal_growth[&tid];
+        assert!(state.directory.page_plan(1).unwrap().image_bytes() > 4 * growth);
+        assert!(state.directory.page_plan(WAL_BATCH_ROWS).is_none());
+        rebuild.cut_wal(&mut state, growth, WAL_BATCH_ROWS);
+        assert_eq!(state.directory.paged_identities(), 9);
+        assert_eq!(state.directory.get(correction.series_id), Some(correction));
+        assert_eq!(state.directory.unpaged_label_bytes(), 0);
+        assert!(rebuild.wal_growth.is_empty());
+
+        // Even without a correction a single wide append must be enough.
+        rebuild.apply_wal(&mut state, &wide(10), 3).unwrap();
+        assert!(state.directory.page_plan(1).is_none());
+        let growth = rebuild.wal_growth[&tid];
+        rebuild.cut_wal(&mut state, growth, WAL_BATCH_ROWS);
+        assert_eq!(state.directory.paged_identities(), 10);
+        assert_eq!(state.directory.unpaged_label_bytes(), 0);
+        assert!(rebuild.wal_growth.is_empty());
+        for n in [9, 10] {
+            let row = wide(n);
+            assert_eq!(state.directory.get(row.series_id), Some(row));
+        }
+        // Start replay with one unsealed manifest row. The arena fills
+        // before the first 8 MiB of WAL input or the end of this frame.
+        rebuild.apply(&mut state.directory, wide(11)).unwrap();
+        let mut replay = Rebuild::new(&fs, root.path(), BUDGET, &mut errors);
+        for n in 12..=42 {
+            replay.apply_wal(&mut state, &wide(n), 4).unwrap();
+        }
+        assert!(replay.bytes > 0 && replay.bytes < RESTORE_LABEL_BYTES);
+        assert_eq!(state.directory.paged_identities(), 42);
+        assert_eq!(state.directory.unpaged_label_bytes(), 0);
+        assert_eq!(errors, 0);
     }
 
     #[test]

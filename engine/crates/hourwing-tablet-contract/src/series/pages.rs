@@ -103,10 +103,29 @@ impl SlabRun {
 #[derive(Clone, Debug, Default)]
 pub(super) struct LabelSlabs {
     runs: Vec<SlabRun>,
-    pub(super) tail: Vec<Slab>,
+    tail: Vec<Slab>,
+    // Only the last heap slab can grow. Count the others once when
+    // starting a new slab, using encoded lengths even for shared keys.
+    prior_tail_bytes: usize,
 }
 
 impl LabelSlabs {
+    pub(super) fn writable(&mut self) -> Option<&mut Vec<u8>> {
+        match self.tail.last_mut()? {
+            Slab::Heap(bytes) => Some(bytes),
+            Slab::File(..) => unreachable!("mapped labels belong to immutable runs"),
+        }
+    }
+
+    pub(super) fn push_slab(&mut self, bytes: Vec<u8>) {
+        self.prior_tail_bytes = self.tail_bytes();
+        self.tail.push(Slab::Heap(bytes));
+    }
+
+    fn tail_bytes(&self) -> usize {
+        self.prior_tail_bytes + self.tail.last().map_or(0, Slab::len)
+    }
+
     #[inline]
     fn frozen_len(&self) -> usize {
         self.runs.last().map_or(0, |run| run.ids.end)
@@ -746,9 +765,7 @@ fn image_size(
     if let Some(last) = cut.merged.last() {
         size = size.saturating_add(last.sealed_slab_bytes - cut.slab_bytes());
     }
-    for slab in &slabs.tail {
-        size = size.saturating_add(slab.len())
-    }
+    size = size.saturating_add(slabs.tail_bytes());
     for column in &slots.by_slot {
         let rows = column.len() - column.before(cut.kept.len());
         size = size.saturating_add(rows.saturating_mul(SLOT));
@@ -1091,24 +1108,12 @@ fn sealed(index: &Option<BucketPages>) -> usize {
 // Defer small rewrites as the old image grows, but never let the cold
 // size set an unbounded threshold for the next resident suffix.
 // Hash growth or one mostly empty slab cannot trigger this path.
-fn wide_tail(tail: &[Slab], limit: usize, image_bytes: usize) -> bool {
+fn wide_tail(payload: usize, limit: usize, image_bytes: usize) -> bool {
     let floor = limit.saturating_mul(4).max(1 << 20);
     let required = image_bytes
         .div_ceil(32)
         .clamp(floor, floor.saturating_mul(2));
-    // Both arenas start another heap slab only when appending its first
-    // record to the previous slab would exceed SLAB_BYTES. That first
-    // record is stored in full. Each disjoint pair gives a lower bound.
-    let skipped = tail.len().saturating_sub(128);
-    let pair_bytes = CompactLabelArena::SLAB_BYTES.min(PackedArena::SLAB_BYTES);
-    let mut payload = (skipped / 2).saturating_mul(pair_bytes);
-    for slab in &tail[skipped..] {
-        payload = payload.saturating_add(slab.len());
-        if payload >= required {
-            return true;
-        }
-    }
-    false
+    payload >= required
 }
 
 fn eligible(
@@ -1116,12 +1121,14 @@ fn eligible(
     index: &Option<BucketPages>,
     minimum: usize,
     early_cut: Option<(usize, usize)>,
-    tail: &[Slab],
+    slabs: &LabelSlabs,
     table_bytes: usize,
 ) -> bool {
     let old = sealed(index);
     let added = slots.len.saturating_sub(old);
-    // Geometric compaction avoids rewriting a large cold base after every batch.
+    // Recovery already gated the work by input volume. A zero minimum
+    // allows even a single new wide row to seal after a large cold prefix.
+    // Online cuts grow geometrically up to twice the ordinary row gate.
     if added >= minimum.max(1).max((old / 3).min(minimum.saturating_mul(2))) {
         return true;
     }
@@ -1132,7 +1139,7 @@ fn eligible(
         && added < minimum
         && early_cut.is_some_and(|(_, limit)| {
             wide_tail(
-                tail,
+                slabs.tail_bytes(),
                 limit,
                 index.as_ref().map_or(0, BucketPages::file_bytes),
             )
@@ -1161,16 +1168,17 @@ fn eligible(
     };
     if added < rows {
         let Some(cold) = index else { return false };
-        return wide_tail(tail, limit, cold.file_bytes());
+        return wide_tail(slabs.tail_bytes(), limit, cold.file_bytes());
     }
     // Only count buffers retired by a cut. Dictionaries, filters, overlays
-    // and mapped prefixes must never cause another rewrite. Bound the work
-    // for very large budgets; an underestimate retains the normal row cut.
-    for slab in tail.iter().rev().take(128) {
-        if bytes >= limit || matches!(slab, Slab::File(..)) {
+    // and mapped prefixes must never cause another rewrite. Count all
+    // encoded bytes, but inspect spare capacity only in recent slabs.
+    bytes = bytes.saturating_add(slabs.tail_bytes());
+    for slab in slabs.tail.iter().rev().take(128) {
+        if bytes >= limit {
             break;
         }
-        bytes = bytes.saturating_add(slab.capacity());
+        bytes = bytes.saturating_add(slab.capacity() - slab.len());
     }
     bytes >= limit
 }
@@ -1211,6 +1219,11 @@ impl ReplicaSeriesDirectory {
     pub fn paged_identities(&self) -> usize {
         sealed(&self.fast_identities.cold)
     }
+    /// Encoded labels in the writable arena, excluding sealed runs, unused
+    /// capacity and the separate reader overlay. O(1) during WAL replay.
+    pub fn unpaged_label_bytes(&self) -> usize {
+        self.store.arena.slabs.tail_bytes()
+    }
     pub fn page_plan(&self, minimum: usize) -> Option<IdentityPagePlan> {
         self.page_plan_with_budget(minimum, None)
     }
@@ -1225,7 +1238,7 @@ impl ReplicaSeriesDirectory {
             &self.fast_identities.cold,
             minimum,
             early_cut,
-            &self.store.arena.slabs.tail,
+            &self.store.arena.slabs,
             self.fast_identities.table.allocation_size(),
         )
         .then(|| {
@@ -1282,7 +1295,7 @@ impl PrimarySeriesAllocator {
             &self.flat.cold,
             minimum,
             early_cut,
-            &self.flat.arena.slabs.tail,
+            &self.flat.arena.slabs,
             self.flat.identity_table.allocation_size(),
         )
         .then(|| IdentityPagePlan(Base::Allocator(self.flat.clone()), 0))
@@ -1354,14 +1367,19 @@ impl PreparedIdentityPages {
     ) -> bool {
         match (&self.original, &self.paged) {
             (Base::Directory(old), Base::Directory(new)) => {
-                let Some(live) = Arc::get_mut(dir) else {
-                    return false;
-                };
-                if !Arc::ptr_eq(&live.store, &old.store)
-                    || !Arc::ptr_eq(&live.fast_identities, &old.aliases)
+                if !Arc::ptr_eq(&dir.store, &old.store)
+                    || !Arc::ptr_eq(&dir.fast_identities, &old.aliases)
                 {
                     return false;
                 }
+                // Detach a reader only after checking both generations. The
+                // store and alias table are Arcs. Only the overlay maps can
+                // be copied here. Leave a large racing overlay for an
+                // off-lock fold rather than cloning it under the pool lock.
+                if Arc::strong_count(dir) > 1 && dir.overlay_maps_full() {
+                    return false;
+                }
+                let live = Arc::make_mut(dir);
                 live.store = new.store.clone();
                 live.fast_identities = new.aliases.clone();
                 true
@@ -1504,6 +1522,36 @@ mod paging_tests {
     }
 
     #[test]
+    fn seal_defers_a_large_shared_overlay_that_arrived_during_preparation() {
+        let (mut dir, _) = indexes();
+        Arc::make_mut(&mut dir)
+            .apply_series_def(label_row(1, false))
+            .unwrap();
+        let writer = RealFs::default()
+            .page_writer(&std::env::temp_dir())
+            .unwrap()
+            .unwrap();
+        let pages = dir.page_plan(1).unwrap().prepare(writer).unwrap();
+        for local in 2..=513 {
+            Arc::make_mut(&mut dir)
+                .apply_series_def(label_row(local, false))
+                .unwrap();
+        }
+        let reader = dir.clone();
+        assert!(dir.needs_overlay_fold(512 << 10));
+        assert!(!pages.install(&mut dir, None));
+        assert!(Arc::ptr_eq(&dir, &reader));
+        drop(reader);
+        // An unshared owner can swap the base without copying either map.
+        assert!(pages.install(&mut dir, None));
+        drop(pages);
+        assert_eq!(dir.identity_buffers().1, 512);
+        Arc::get_mut(&mut dir).unwrap().flush_fast_index_if_unique();
+        assert_eq!(dir.identity_mutation_bytes(), (0, 0));
+        assert!(dir.all_defs().eq((1..=513).map(|id| label_row(id, false))));
+    }
+
+    #[test]
     fn rotating_readers_cannot_pin_the_next_overlay_forever() {
         let root = std::env::temp_dir();
         let fs = RealFs::default();
@@ -1642,6 +1690,7 @@ mod paging_tests {
         for slabs in [&dir.store.arena.slabs, &alloc.flat.arena.slabs] {
             assert_eq!(slabs.runs.len(), expected_runs);
             assert_eq!(slabs.tail.capacity(), 0);
+            assert_eq!(slabs.tail_bytes(), 0);
             assert_eq!(slabs.heap_bytes(), expected_runs * size_of::<SlabRun>());
         }
     }
@@ -2092,37 +2141,57 @@ mod paging_tests {
         let target = 192 << 10;
         // 2048 labels of 2 KiB span 4 MiB. Use synthetic lengths for the
         // previous image so the test never writes or allocates that image.
-        let tail = vec![Slab::Heap(vec![0; 64 << 10]); 64];
-        assert!(!wide_tail(&tail[..15], target, 0));
-        assert!(wide_tail(&tail[..16], target, 0));
-        assert!(wide_tail(&tail[..24], target, 48 << 20));
-        assert!(!wide_tail(&tail[..24], target, (48 << 20) + 1));
+        let slab = 64 << 10;
+        assert!(!wide_tail(15 * slab, target, 0));
+        assert!(wide_tail(16 * slab, target, 0));
+        assert!(wide_tail(24 * slab, target, 48 << 20));
+        assert!(!wide_tail(24 * slab, target, (48 << 20) + 1));
         // The smallest node still retires 2 MiB of new payload, even if
         // its historical image has grown beyond the local memory target.
         for image in [128 << 20, 256 << 20, usize::MAX] {
-            assert!(!wide_tail(&tail[..31], target, image));
-            assert!(wide_tail(&tail[..32], target, image));
+            assert!(!wide_tail(31 * slab, target, image));
+            assert!(wide_tail(32 * slab, target, image));
         }
-        assert!(!wide_tail(&tail, (1 << 20) + 1, 0));
-        assert!(!wide_tail(&tail, usize::MAX, 0));
-        assert!(!wide_tail(
-            &[Slab::Heap(Vec::with_capacity(1 << 20))],
-            target,
-            0
-        ));
+        assert!(!wide_tail(64 * slab, (1 << 20) + 1, 0));
+        assert!(!wide_tail(64 * slab, usize::MAX, 0));
+        let mut empty = LabelSlabs::default();
+        empty.push_slab(Vec::with_capacity(1 << 20));
+        assert!(!wide_tail(empty.tail_bytes(), target, 0));
+    }
 
-        // 65 disjoint pairs of (full slab, one byte). Only the last 128
-        // lengths are inspected. The skipped pair contributes its floor,
-        // deliberately omitting the extra byte at the boundary.
-        let long: Vec<_> = tail
-            .into_iter()
-            .chain([Slab::Heap(vec![0; 64 << 10])])
-            .flat_map(|full| [full, Slab::Heap(vec![0])])
-            .collect();
-        let lower_bound = 65 * (64 << 10) + 64;
-        let target = 640 << 10;
-        assert!(wide_tail(&long, target, 32 * lower_bound));
-        assert!(!wide_tail(&long, target, 32 * lower_bound + 1));
+    #[test]
+    fn wide_first_slab_still_counts_after_128_smaller_slabs() {
+        let (mut dir, mut alloc) = indexes();
+        // A 1 MiB row followed by 128 separate 33 KiB rows. The last
+        // 128 slabs alone are below the 5 MiB trigger in both encodings.
+        let early = Some((1536, 1280 << 10));
+        for local in 1..=129 {
+            let (count, width) = if local == 1 { (64, 16384) } else { (3, 11264) };
+            let mut row = label_row(local, false);
+            row.canonical_labels = (0..count)
+                .map(|i| {
+                    CanonicalLabel::new(format!("key{i:02}"), format!("{local:0width$}")).unwrap()
+                })
+                .collect();
+            Arc::make_mut(&mut alloc)
+                .restore_existing_ref(&row)
+                .unwrap();
+            Arc::make_mut(&mut dir).apply_series_def(row).unwrap();
+            if local >= 128 {
+                assert!(dir.page_plan_with_budget(1024, early).is_some());
+                assert!(alloc.page_plan_with_budget(1024, early).is_some());
+            }
+        }
+        for slabs in [&dir.store.arena.slabs, &alloc.flat.arena.slabs] {
+            assert_eq!(slabs.tail.len(), 129);
+            assert_eq!(
+                slabs.tail_bytes(),
+                slabs.tail.iter().map(Slab::len).sum::<usize>()
+            );
+        }
+        seal_indexes(&mut dir, &mut alloc, 1);
+        assert!(dir.page_plan_with_budget(1024, early).is_none());
+        assert!(alloc.page_plan_with_budget(1024, early).is_none());
     }
 
     #[test]
