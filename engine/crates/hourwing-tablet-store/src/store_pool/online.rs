@@ -146,8 +146,8 @@ type ScopeRows = BTreeMap<ScopeId, Vec<TimedSample>>;
 
 // A large, fully visible, single-scope checkpoint already has the shape
 // of an L1 part. Wide windows still need the regular time-splitting pass.
-fn fits_single_l1(
-    by_scope: &ScopeRows,
+fn prepare_single_l1(
+    by_scope: &mut ScopeRows,
     watermark: ReadWatermark,
     classifier: &ScopeTierClassifier,
     max_part_span_ms: Option<i64>,
@@ -155,14 +155,12 @@ fn fits_single_l1(
     if by_scope.len() != 1 {
         return false;
     }
-    let (&scope, rows) = by_scope.first_key_value().expect("one scope");
+    let (&scope, rows) = by_scope.iter_mut().next().expect("one scope");
     if rows.len() as u64 <= SMALL_MERGE_ROWS || rows.len() > CHECKPOINT_ROWS_PER_TABLET {
         return false;
     }
     let policy = classifier.policy_for_scope(scope);
-    // Use row count as a conservative upper bound on distinct series.
-    // Avoid a second, unbudgeted set just to choose a checkpoint path.
-    if rows.len() as u64 > policy.s_max.min(policy.samples_max) {
+    if rows.len() as u64 > policy.samples_max {
         return false;
     }
     let max_span = max_part_span_ms
@@ -171,14 +169,25 @@ fn fits_single_l1(
         .max(1);
     let mut earliest = i64::MAX;
     let mut latest = i64::MIN;
-    for row in rows {
+    for row in rows.iter() {
         if !row.origin.is_visible_at(watermark) {
             return false;
         }
         earliest = earliest.min(row.timestamp_ms);
         latest = latest.max(row.timestamp_ms);
     }
-    latest.saturating_sub(earliest) < max_span
+    if latest.saturating_sub(earliest) >= max_span {
+        return false;
+    }
+    if rows.len() as u64 <= policy.s_max {
+        return true;
+    }
+    // Repeated samples can fit even if the row count exceeds the series cap.
+    // Both part encoders consume this same order, including exact ties.
+    crate::codec::sort_sample_rows(rows, |row| (row.series_id, row.timestamp_ms, row.origin));
+    rows.chunk_by(|left, right| left.series_id == right.series_id)
+        .count() as u64
+        <= policy.s_max
 }
 
 /// Move whole scopes into successive parts without copying sample buffers.
@@ -548,7 +557,12 @@ impl OnlineMaintenance {
                 update.staged_rows = count;
                 if fold_l0
                     || (split_windows
-                        && fits_single_l1(&by_scope, work.watermark, &classifier, max_part_span_ms))
+                        && prepare_single_l1(
+                            &mut by_scope,
+                            work.watermark,
+                            &classifier,
+                            max_part_span_ms,
+                        ))
                 {
                     // The same part, directory and manifest barriers guard this cut.
                     let (scope_id, mut rows) =
@@ -1860,26 +1874,56 @@ mod tests {
             value: SampleValue::Float(1.0),
             origin: OriginSeq::new(EPOCH, TabletSeq(2), 0),
         };
-        let fits =
-            |rows: &ScopeRows, watermark| fits_single_l1(rows, watermark, &classifier, Some(1000));
+        let fits = |rows: &mut ScopeRows, watermark| {
+            prepare_single_l1(rows, watermark, &classifier, Some(1000))
+        };
         let mut by_scope =
             ScopeRows::from([(ScopeId(1), vec![sample.clone(); SMALL_MERGE_ROWS as usize])]);
-        assert!(!fits(&by_scope, last));
+        assert!(!fits(&mut by_scope, last));
         by_scope.get_mut(&ScopeId(1)).unwrap().push(sample.clone());
-        assert!(fits(&by_scope, last));
+        assert!(fits(&mut by_scope, last));
         let small = ScopeTierClassifier::new(crate::compaction::ScopeTierConfig {
             small_to_medium_series: SMALL_MERGE_ROWS / 2,
             ..Default::default()
         })
         .unwrap();
-        assert!(!fits_single_l1(&by_scope, last, &small, None));
-        assert!(!fits(&by_scope, first));
+        assert!(prepare_single_l1(&mut by_scope, last, &small, None));
+        assert!(!fits(&mut by_scope, first));
         by_scope.get_mut(&ScopeId(1)).unwrap()[0].timestamp_ms = 1000;
-        assert!(!fits(&by_scope, last));
+        assert!(!fits(&mut by_scope, last));
         by_scope.get_mut(&ScopeId(1)).unwrap()[0].timestamp_ms = 999;
-        assert!(fits(&by_scope, last));
+        assert!(fits(&mut by_scope, last));
         by_scope.insert(ScopeId(2), vec![sample]);
-        assert!(!fits(&by_scope, last));
+        assert!(!fits(&mut by_scope, last));
+    }
+
+    #[test]
+    fn direct_l1_counts_distinct_series_only_when_the_row_bound_is_inconclusive() {
+        let classifier = ScopeTierClassifier::new(crate::compaction::ScopeTierConfig {
+            small_to_medium_series: 3,
+            ..Default::default()
+        })
+        .unwrap();
+        let scope = ScopeId(1);
+        let mark = ReadWatermark::new(EPOCH, TabletSeq(1));
+        assert_eq!(classifier.policy_for_scope(scope).s_max, 3);
+        let row = |local, value| TimedSample {
+            series_id: SeriesId::encode(SlotId(0), local).unwrap(),
+            timestamp_ms: 1,
+            start_timestamp_ms: 0,
+            value: SampleValue::Float(value),
+            origin: OriginSeq::new(EPOCH, TabletSeq(1), 0),
+        };
+        let mut samples = vec![row(3, 0.0); SMALL_MERGE_ROWS as usize];
+        samples.extend([row(2, 1.0), row(1, 2.0), row(2, 3.0)]);
+        let mut by_scope = ScopeRows::from([(scope, samples)]);
+        assert!(prepare_single_l1(&mut by_scope, mark, &classifier, None));
+        let sorted = by_scope.get_mut(&scope).unwrap();
+        assert_eq!(&sorted[..3], &[row(1, 2.0), row(2, 1.0), row(2, 3.0)]);
+        assert_eq!(sorted.len(), SMALL_MERGE_ROWS as usize + 3);
+        sorted.insert(0, row(4, 4.0));
+        assert!(!prepare_single_l1(&mut by_scope, mark, &classifier, None));
+        assert_eq!(by_scope[&scope].last().unwrap(), &row(4, 4.0));
     }
 
     #[test]
