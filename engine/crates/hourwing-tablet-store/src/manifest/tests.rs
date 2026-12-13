@@ -378,6 +378,66 @@ fn v1_migration_reuses_packs_and_retires_only_unreferenced_packs() {
 }
 
 #[test]
+fn repack_production_threshold_retires_small_packs_and_preserves_history() {
+    let (fs, dir) = directory();
+    let threshold = repack::LIMITS.soft;
+    let generations = threshold as u64 + 16;
+    fs.set_limits(hourwing_faultfs::CrashLimits {
+        max_file_bytes: 1 << 20,
+        max_total_bytes: 256 << 20,
+        max_nodes: 4 * threshold + 256,
+    });
+    let mut prior = None;
+    let mut peak = 0;
+    let mut merged = 0;
+    for generation in 1..=generations {
+        let rows = Box::new(std::iter::once(def(0, generation * 256, 1)));
+        let edit = if generation == 1 {
+            CatalogEdit::Replace(rows)
+        } else {
+            CatalogEdit::Upsert(rows)
+        };
+        let cut = publish_manifest_v2(
+            &fs,
+            dir,
+            &snapshot(generation),
+            prior.as_ref(),
+            [(TABLET, edit)],
+            &[],
+            1,
+        )
+        .unwrap();
+        let count = cut.catalog.packs.len();
+        peak = peak.max(count);
+        if cut.retired_packs.len() > 1 {
+            assert!(peak >= threshold);
+            assert!(count < threshold);
+            merged += 1;
+        }
+        cut.visit_obsolete_catalog_files(&fs, dir, |path| {
+            fs.unlink(path).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        fs.sync_dir(dir).unwrap();
+        prior = Some(cut.catalog);
+    }
+    assert_eq!(peak, threshold);
+    assert!(merged > 0);
+    let recovered = fs.crash_image().recover();
+    let root = read_manifest_generation(&recovered, dir)
+        .unwrap()
+        .unwrap()
+        .catalog
+        .unwrap();
+    let remaining = live(&recovered, dir, &root).len();
+    assert!(remaining < threshold);
+    assert!(definitions(&recovered, dir, &root)
+        .into_iter()
+        .eq((1..=generations).map(|generation| def(0, generation * 256, 1))));
+}
+
+#[test]
 fn repack_bounds_live_packs_while_appending_full_radix_leaves() {
     let (fs, dir) = directory();
     // CrashFs charges even unlinked inodes. Size the simulated disk for all
