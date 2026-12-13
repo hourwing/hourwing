@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use crate::{
     histogram, limits, metadata::metric_kind, parse_sample_fields, Cur, Exemplar, Label, Limits,
 };
-use crate::{MetricMetadata, ProtoError, SeriesBuf};
+use crate::{ExemplarBudget, MetricMetadata, ProtoError, SeriesBuf};
 
 /// Visit each time series and any metadata in a decompressed RW2 request.
 ///
@@ -21,12 +21,47 @@ use crate::{MetricMetadata, ProtoError, SeriesBuf};
 pub fn visit_series_and_metadata<'a, F>(
     raw: &'a [u8],
     scratch: &mut SeriesBuf<'a>,
-    mut visit_series: F,
-    mut metadata: Option<&mut dyn FnMut(MetricMetadata<'a>)>,
+    visit_series: F,
+    metadata: Option<&mut dyn FnMut(MetricMetadata<'a>)>,
 ) -> Result<(), ProtoError>
 where
     F: FnMut(&mut SeriesBuf<'a>) -> Result<(), ProtoError>,
 {
+    visit(
+        raw,
+        scratch,
+        visit_series,
+        metadata,
+        &mut ExemplarBudget::default(),
+    )
+}
+
+/// RW2 equivalent of [`crate::visit_series_with_exemplar_budget`]. Symbol
+/// references are checked even when the label cannot be retained.
+pub fn visit_series_with_exemplar_budget<'a>(
+    raw: &'a [u8],
+    visit_series: impl FnMut(&mut SeriesBuf<'a>) -> Result<(), ProtoError>,
+    metadata: Option<&mut dyn FnMut(MetricMetadata<'a>)>,
+    mut reserve: impl FnMut(usize) -> bool,
+) -> Result<usize, ProtoError> {
+    let mut budget = ExemplarBudget::new(&mut reserve);
+    visit(
+        raw,
+        &mut SeriesBuf::default(),
+        visit_series,
+        metadata,
+        &mut budget,
+    )?;
+    Ok(budget.limited)
+}
+
+fn visit<'a>(
+    raw: &'a [u8],
+    scratch: &mut SeriesBuf<'a>,
+    mut visit_series: impl FnMut(&mut SeriesBuf<'a>) -> Result<(), ProtoError>,
+    mut metadata: Option<&mut dyn FnMut(MetricMetadata<'a>)>,
+    budget: &mut ExemplarBudget<'_>,
+) -> Result<(), ProtoError> {
     // A field-5 series may appear before any or all of the field-4 symbols.
     let (symbols, first_series) = read_symbols(raw)?;
     let Some(first_series) = first_series else {
@@ -40,7 +75,7 @@ where
     while !cursor.eof() {
         match cursor.key()? {
             (5, 2) => {
-                let record = parse_series(cursor.len_delim()?, &symbols, scratch, limits)?;
+                let record = parse_series(cursor.len_delim()?, &symbols, scratch, limits, budget)?;
                 visit_series(scratch)?;
                 if let (Some(visit), Some(record)) = (&mut metadata, record) {
                     visit(record);
@@ -133,8 +168,10 @@ fn parse_series<'a>(
     symbols: &[&'a str],
     out: &mut SeriesBuf<'a>,
     limits: Limits,
+    budget: &mut ExemplarBudget<'_>,
 ) -> Result<Option<MetricMetadata<'a>>, ProtoError> {
     out.clear();
+    let mut exemplars = 0;
     let mut cursor = Cur { b: body, p: 0 };
     let mut label_name = None;
     let mut metadata = None;
@@ -178,10 +215,11 @@ fn parse_series<'a>(
                 out.start_timestamps.push(start);
             }
             (4, 2) => {
-                if out.exemplars.len() >= limits.max_samples {
+                if exemplars >= limits.max_samples {
                     return Err(ProtoError("too many exemplars in one series"));
                 }
-                parse_exemplar(cursor.len_delim()?, symbols, out, limits)?;
+                exemplars += 1;
+                parse_exemplar(cursor.len_delim()?, symbols, out, limits, budget)?;
             }
             (5, 2) => {
                 // Protobuf merges repeated occurrences of the singular message.
@@ -223,15 +261,17 @@ fn parse_exemplar<'a>(
     symbols: &[&'a str],
     out: &mut SeriesBuf<'a>,
     limits: Limits,
+    budget: &mut ExemplarBudget<'_>,
 ) -> Result<(), ProtoError> {
     let start = out.exemplar_labels.len();
+    let mut labels = 0;
     let mut cursor = Cur { b: body, p: 0 };
     let (mut value, mut timestamp) = (0.0, 0);
     let mut name: Option<&str> = None;
     let mut push = |part: &'a str, out: &mut SeriesBuf<'a>| -> Result<(), ProtoError> {
         match name.take() {
             None if part.is_empty() => Err(ProtoError("empty RW2 exemplar label name")),
-            None if out.exemplar_labels.len() - start >= limits.max_labels => {
+            None if labels >= limits.max_labels => {
                 Err(ProtoError("too many labels in one exemplar"))
             }
             None => {
@@ -239,10 +279,11 @@ fn parse_exemplar<'a>(
                 Ok(())
             }
             Some(label) => {
-                out.exemplar_labels.push(Label {
+                let label = Label {
                     name: label.as_bytes(),
                     value: part.as_bytes(),
-                });
+                };
+                budget.label(out, start, &mut labels, label);
                 Ok(())
             }
         }
@@ -268,11 +309,12 @@ fn parse_exemplar<'a>(
     if name.is_some() {
         return Err(ProtoError("odd number of RW2 exemplar label references"));
     }
-    out.exemplars.push(Exemplar {
+    let exemplar = Exemplar {
         labels: start..out.exemplar_labels.len(),
         value,
         timestamp,
-    });
+    };
+    budget.finish(out, exemplar, labels);
     Ok(())
 }
 
@@ -521,22 +563,58 @@ mod tests {
         };
         let symbols = ["", "__name__", "latency", "job", "edge"];
         let mut scratch = SeriesBuf::default();
+        let mut budget = ExemplarBudget::default();
         for tag in [0x12, 0x1a] {
             let mut series = LABELS.to_vec();
             series.extend([tag, 0]);
-            assert!(parse_series(&series, &symbols, &mut scratch, limits).is_ok());
+            assert!(parse_series(&series, &symbols, &mut scratch, limits, &mut budget).is_ok());
             series.extend([tag, 0]);
             assert_eq!(
-                parse_series(&series, &symbols, &mut scratch, limits).unwrap_err(),
+                parse_series(&series, &symbols, &mut scratch, limits, &mut budget).unwrap_err(),
                 ProtoError("too many samples in one series"),
             );
         }
         let mut series = LABELS.to_vec();
         series.extend([0x08, 3, 0x0a, 1, 4]);
         assert_eq!(
-            parse_series(&series, &symbols, &mut scratch, limits).unwrap_err(),
+            parse_series(&series, &symbols, &mut scratch, limits, &mut budget).unwrap_err(),
             ProtoError("too many labels in one series"),
         );
+    }
+
+    #[test]
+    fn rw2_discarded_exemplars_still_check_counts_and_references() {
+        let limits = Limits {
+            max_samples: 1,
+            max_labels: 2,
+        };
+        let symbols = ["", "__name__", "latency", "job", "edge"];
+        for (tail, error) in [
+            (&[0x22, 0, 0x22, 0][..], "too many exemplars in one series"),
+            (
+                &[0x22, 7, 0x0a, 5, 3, 4, 3, 4, 3],
+                "too many labels in one exemplar",
+            ),
+            (
+                &[0x22, 6, 0x0a, 2, 3, 4, 0x08, 9],
+                "RW2 symbol reference out of bounds",
+            ),
+            (
+                &[0x22, 6, 0x0a, 2, 3, 4, 0x08, 3],
+                "odd number of RW2 exemplar label references",
+            ),
+        ] {
+            let mut deny = |_| false;
+            let mut budget = ExemplarBudget::new(&mut deny);
+            let mut scratch = SeriesBuf::default();
+            let series = [LABELS, tail].concat();
+            assert_eq!(
+                parse_series(&series, &symbols, &mut scratch, limits, &mut budget).unwrap_err(),
+                ProtoError(error)
+            );
+            assert_eq!(scratch.exemplars.capacity(), 0);
+            assert_eq!(scratch.exemplar_labels.capacity(), 0);
+        }
     }
 
     #[test]

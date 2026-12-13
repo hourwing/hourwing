@@ -84,6 +84,62 @@ impl<'a> SeriesBuf<'a> {
     }
 }
 
+/// The ordinary visitors keep Vec's growth policy. Budgeted visitors own fresh
+/// scratch and charge its high-water capacities once, across all series.
+#[derive(Default)]
+struct ExemplarBudget<'b> {
+    reserve: Option<&'b mut dyn FnMut(usize) -> bool>,
+    limited: usize,
+}
+
+impl<'b> ExemplarBudget<'b> {
+    fn new(reserve: &'b mut dyn FnMut(usize) -> bool) -> Self {
+        Self {
+            reserve: Some(reserve),
+            limited: 0,
+        }
+    }
+
+    fn push<T>(&mut self, items: &mut Vec<T>, item: T) -> bool {
+        if let Some(reserve) = &mut self.reserve {
+            if items.len() == items.capacity() {
+                // After a refusal reuse existing slots but don't retry an atomic
+                // reservation for every subsequent label in a large request.
+                let extra = items.len().max(1);
+                if self.limited != 0 || !reserve(extra * std::mem::size_of::<T>()) {
+                    return false;
+                }
+                items.reserve_exact(extra);
+            }
+        }
+        items.push(item);
+        true
+    }
+
+    // Count wire labels independently of retained labels. Once one is missing
+    // the rest of this exemplar needs validation only.
+    fn label<'a>(
+        &mut self,
+        out: &mut SeriesBuf<'a>,
+        start: usize,
+        count: &mut usize,
+        label: Label<'a>,
+    ) {
+        if out.exemplar_labels.len() - start == *count {
+            self.push(&mut out.exemplar_labels, label);
+        }
+        *count += 1;
+    }
+
+    fn finish(&mut self, out: &mut SeriesBuf<'_>, exemplar: Exemplar, label_count: usize) {
+        let start = exemplar.labels.start;
+        if exemplar.labels.len() != label_count || !self.push(&mut out.exemplars, exemplar) {
+            out.exemplar_labels.truncate(start);
+            self.limited += 1;
+        }
+    }
+}
+
 /// Parse limits (per series for labels, per request for samples across all series is enforced
 /// by the caller; `max_samples` bounds one series).
 #[derive(Clone, Copy, Debug)]
@@ -244,20 +300,20 @@ fn parse_exemplar<'a>(
     b: &'a [u8],
     out: &mut SeriesBuf<'a>,
     limits: Limits,
+    budget: &mut ExemplarBudget<'_>,
 ) -> Result<(), ProtoError> {
-    if out.exemplars.len() >= limits.max_samples {
-        return Err(ProtoError("too many exemplars in one series"));
-    }
     let start = out.exemplar_labels.len();
+    let mut labels = 0;
     let mut c = Cur { b, p: 0 };
     let (mut value, mut timestamp) = (0.0, 0);
     while !c.eof() {
         match c.key()? {
             (1, 2) => {
-                if out.exemplar_labels.len() - start >= limits.max_labels {
+                if labels >= limits.max_labels {
                     return Err(ProtoError("too many labels in one exemplar"));
                 }
-                out.exemplar_labels.push(parse_label(c.len_delim()?)?);
+                let label = parse_label(c.len_delim()?)?;
+                budget.label(out, start, &mut labels, label);
             }
             (2, 1) => value = f64::from_le_bytes(c.bytes(8)?.try_into().unwrap()),
             (3, 0) => timestamp = c.varint()? as i64,
@@ -265,11 +321,12 @@ fn parse_exemplar<'a>(
             (_, w) => c.skip(w)?,
         }
     }
-    out.exemplars.push(Exemplar {
+    let exemplar = Exemplar {
         labels: start..out.exemplar_labels.len(),
         value,
         timestamp,
-    });
+    };
+    budget.finish(out, exemplar, labels);
     Ok(())
 }
 
@@ -297,6 +354,7 @@ fn parse_series<'a>(
     b: &'a [u8],
     out: &mut SeriesBuf<'a>,
     limits: Limits,
+    budget: &mut ExemplarBudget<'_>,
 ) -> Result<&'a [u8], ProtoError> {
     out.clear();
     let mut rest = b;
@@ -326,7 +384,7 @@ fn parse_series<'a>(
         b,
         p: b.len() - rest.len(),
     };
-    parse_series_fields(c, out, limits, labels_end)
+    parse_series_fields(c, out, limits, labels_end, budget)
 }
 
 fn parse_series_fields<'a>(
@@ -334,7 +392,9 @@ fn parse_series_fields<'a>(
     out: &mut SeriesBuf<'a>,
     limits: Limits,
     mut labels_end: usize,
+    budget: &mut ExemplarBudget<'_>,
 ) -> Result<&'a [u8], ProtoError> {
+    let mut exemplars = 0;
     while !c.eof() {
         match c.key()? {
             (1, 2) => {
@@ -351,7 +411,14 @@ fn parse_series_fields<'a>(
                 out.samples
                     .push(parse_sample_fields::<false>(c.len_delim()?)?.0)
             }
-            (3, 2) => parse_exemplar(c.len_delim()?, out, limits)?,
+            (3, 2) => {
+                let body = c.len_delim()?;
+                if exemplars >= limits.max_samples {
+                    return Err(ProtoError("too many exemplars in one series"));
+                }
+                exemplars += 1;
+                parse_exemplar(body, out, limits, budget)?;
+            }
             (4, 2) => {
                 if out.samples.len() + out.histograms.len() >= limits.max_samples {
                     return Err(ProtoError("too many samples in one request"));
@@ -399,18 +466,56 @@ where
 pub fn visit_series_and_metadata<'a, F>(
     buf: &'a [u8],
     scratch: &mut SeriesBuf<'a>,
-    mut visit_series: F,
-    mut metadata: Option<&mut dyn FnMut(MetricMetadata<'a>)>,
+    visit_series: F,
+    metadata: Option<&mut dyn FnMut(MetricMetadata<'a>)>,
 ) -> Result<(), ProtoError>
 where
     F: FnMut(&mut SeriesBuf<'a>, &'a [u8]) -> Result<(), ProtoError>,
 {
+    visit(
+        buf,
+        scratch,
+        visit_series,
+        metadata,
+        &mut ExemplarBudget::default(),
+    )
+}
+
+/// Like [`visit_series_and_metadata`], charging exemplar scratch growth in
+/// bytes before allocation. Hold grants until return. Refused exemplars are
+/// still validated and counted in the result. After a refusal the rest of
+/// the request can reuse existing slots but cannot grow either vector.
+/// Leave both exemplar vectors in place so the decoder can reuse them.
+pub fn visit_series_with_exemplar_budget<'a>(
+    buf: &'a [u8],
+    mut visit_series: impl FnMut(&mut SeriesBuf<'a>) -> Result<(), ProtoError>,
+    metadata: Option<&mut dyn FnMut(MetricMetadata<'a>)>,
+    mut reserve: impl FnMut(usize) -> bool,
+) -> Result<usize, ProtoError> {
+    let mut budget = ExemplarBudget::new(&mut reserve);
+    visit(
+        buf,
+        &mut SeriesBuf::default(),
+        |s, _| visit_series(s),
+        metadata,
+        &mut budget,
+    )?;
+    Ok(budget.limited)
+}
+
+fn visit<'a>(
+    buf: &'a [u8],
+    scratch: &mut SeriesBuf<'a>,
+    mut visit_series: impl FnMut(&mut SeriesBuf<'a>, &'a [u8]) -> Result<(), ProtoError>,
+    mut metadata: Option<&mut dyn FnMut(MetricMetadata<'a>)>,
+    budget: &mut ExemplarBudget<'_>,
+) -> Result<(), ProtoError> {
     let mut c = Cur { b: buf, p: 0 };
     while !c.eof() {
         match c.key()? {
             (1, 2) => {
                 let ts = c.len_delim()?;
-                let through_last_label = parse_series(ts, scratch, limits())?;
+                let through_last_label = parse_series(ts, scratch, limits(), budget)?;
                 visit_series(scratch, through_last_label)?;
             }
             (3, 2) => {
@@ -561,8 +666,9 @@ mod tests {
     fn check_rw1_series(b: &[u8], limits: Limits) {
         let mut fast = SeriesBuf::default();
         let mut reference = SeriesBuf::default();
-        let actual = parse_series(b, &mut fast, limits);
-        let expected = parse_series_fields(Cur { b, p: 0 }, &mut reference, limits, 0);
+        let mut budget = ExemplarBudget::default();
+        let actual = parse_series(b, &mut fast, limits, &mut budget);
+        let expected = parse_series_fields(Cur { b, p: 0 }, &mut reference, limits, 0, &mut budget);
         assert_eq!(actual, expected, "label prefix or error for {b:?}");
         assert_eq!(fast.labels, reference.labels);
         assert_eq!(fast.samples.len(), reference.samples.len());
@@ -784,6 +890,32 @@ mod tests {
     }
 
     #[test]
+    fn rw1_discarded_exemplars_still_obey_wire_limits() {
+        let limits = Limits {
+            max_samples: 1,
+            max_labels: 2,
+        };
+        for (body, error) in [
+            (&[0x1a, 0, 0x1a, 0][..], "too many exemplars in one series"),
+            (
+                &[0x1a, 6, 0x0a, 0, 0x0a, 0, 0x0a, 0],
+                "too many labels in one exemplar",
+            ),
+            (&[0x1a, 5, 0x0a, 0, 0x0a, 1, 0], "field number 0"),
+        ] {
+            let mut deny = |_| false;
+            let mut budget = ExemplarBudget::new(&mut deny);
+            let mut scratch = SeriesBuf::default();
+            assert_eq!(
+                parse_series(body, &mut scratch, limits, &mut budget),
+                Err(ProtoError(error))
+            );
+            assert_eq!(scratch.exemplars.capacity(), 0);
+            assert_eq!(scratch.exemplar_labels.capacity(), 0);
+        }
+    }
+
+    #[test]
     fn rw1_series_limit_accepts_exactly_one_label_and_one_sample() {
         let limits = Limits {
             max_labels: 1,
@@ -792,7 +924,8 @@ mod tests {
         // A valid label x=v followed by a sample at t=1.
         let accepted = [0x0a, 6, 0x0a, 1, b'x', 0x12, 1, b'v', 0x12, 2, 0x10, 1];
         let mut scratch = SeriesBuf::default();
-        parse_series(&accepted, &mut scratch, limits).unwrap();
+        let mut budget = ExemplarBudget::default();
+        parse_series(&accepted, &mut scratch, limits, &mut budget).unwrap();
         assert_eq!((scratch.labels.len(), scratch.samples.len()), (1, 1));
 
         for (extra, error) in [
@@ -805,7 +938,7 @@ mod tests {
             let series = [&accepted[..], extra].concat();
             let mut scratch = SeriesBuf::default();
             assert_eq!(
-                parse_series(&series, &mut scratch, limits),
+                parse_series(&series, &mut scratch, limits, &mut budget),
                 Err(ProtoError(error))
             );
         }

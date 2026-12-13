@@ -183,11 +183,28 @@ impl Drop for Reservation {
     }
 }
 
+/// The decoder owns this guard only while its scratch vectors are live. Do
+/// not clone the shared counter for writes with no exemplars. Route preflight
+/// has no receiver and validates the wire without retaining any exemplars.
+pub(super) fn scratch_budget(receiver: Option<&Exemplars>) -> impl FnMut(usize) -> bool + '_ {
+    let mut held = None;
+    move |bytes| {
+        let Some(receiver) = receiver else {
+            return false;
+        };
+        held.get_or_insert_with(|| Reservation {
+            pending: Arc::clone(&receiver.pending),
+            bytes: 0,
+        })
+        .reserve(bytes)
+    }
+}
+
 /// Collects the valid exemplars of a write request while it is decoded.
 pub(super) struct Collected {
     routed: Vec<RoutedExemplars>,
     dropped: usize,
-    limited: usize,
+    pub(super) limited: usize,
     budget: usize,
     held: Reservation,
 }
@@ -1318,6 +1335,117 @@ mod tests {
             .series;
         series.sort_by(|a, b| a.labels.cmp(&b.labels));
         series
+    }
+
+    #[test]
+    fn scratch_capacity_is_charged_before_visiting_and_shared_across_decoders() {
+        use std::mem::size_of;
+        let slot = size_of::<hourwing_remote::Exemplar>() + size_of::<hourwing_remote::Label<'_>>();
+        for protocol in [WriteProtocol::V1, WriteProtocol::V2] {
+            let raw = three_exemplars(protocol);
+            let (counts, limited) = visit_write_series(protocol, &raw, None, None, |s| {
+                assert_eq!(s.exemplars.capacity(), 0);
+                assert_eq!(s.exemplar_labels.capacity(), 0);
+            })
+            .unwrap();
+            assert_eq!((counts.floats, limited), (1, 3));
+            for (limit, kept) in [(2 * slot, 2), (2 * slot - 1, 1)] {
+                let receiver = Exemplars::new(4 * limit, None);
+                let pending = || receiver.pending.used.load(Ordering::Relaxed);
+                let (counts, limited) =
+                    visit_write_series(protocol, &raw, None, Some(&receiver), |s| {
+                        assert_eq!((s.exemplars.len(), s.exemplar_labels.len()), (kept, kept));
+                        assert_eq!(s.labels_of(&s.exemplars[0])[0].value, b"v");
+                        let charged = s.exemplars.capacity()
+                            * size_of::<hourwing_remote::Exemplar>()
+                            + s.exemplar_labels.capacity()
+                                * size_of::<hourwing_remote::Label<'_>>();
+                        assert_eq!(pending(), charged);
+                        assert!(charged <= limit);
+                        // Keep the first visitor live while a second decode competes.
+                        std::thread::scope(|scope| {
+                            scope.spawn(|| {
+                                let plan = decode_exemplars(protocol, &raw, &receiver).unwrap();
+                                assert_eq!((plan.floats, plan.exemplars.limited), (1, 3));
+                                assert_eq!(receiver.submit(ScopeId::DEFAULT, plan.exemplars), 0);
+                            });
+                        });
+                        assert_eq!(pending(), charged);
+                    })
+                    .unwrap();
+                assert_eq!((counts.floats, limited), (1, 3 - kept));
+                assert_eq!(receiver.stats.memory_limit.load(Ordering::Relaxed), 3);
+                assert_eq!(pending(), 0);
+            }
+        }
+    }
+
+    // One sample and three k=v exemplars. Put the sample last so even a
+    // decoder with no scratch allowance must continue past rejected fields.
+    fn three_exemplars(protocol: WriteProtocol) -> Vec<u8> {
+        let (mut raw, mut series, exemplar) = match protocol {
+            WriteProtocol::V1 => (
+                vec![0x0a],
+                b"\x0a\x0d\x0a\x08__name__\x12\x01m".to_vec(),
+                &b"\x1a\x0a\x0a\x06\x0a\x01k\x12\x01v\x18\x07"[..],
+            ),
+            WriteProtocol::V2 => (
+                b"\x22\x00\x22\x08__name__\x22\x01m\x22\x01k\x22\x01v\x2a".to_vec(),
+                vec![0x0a, 2, 1, 2],
+                &b"\x22\x06\x0a\x02\x03\x04\x18\x07"[..],
+            ),
+        };
+        series.extend(exemplar.repeat(3));
+        series.extend([0x12, 2, 0x10, 7]);
+        raw.push(series.len() as u8);
+        raw.extend(series);
+        raw
+    }
+
+    fn decode_exemplars(
+        protocol: WriteProtocol,
+        raw: &[u8],
+        receiver: &Exemplars,
+    ) -> Result<DecodedWritePlan, ClusterHttpError> {
+        decode_and_route_write(
+            protocol,
+            raw,
+            raw,
+            ScopeId::DEFAULT,
+            false,
+            &write_test_snapshot(),
+            Some(WriteExtras {
+                metadata: &mut |_| {},
+                exemplars: receiver,
+            }),
+        )
+    }
+
+    #[test]
+    fn malformed_tail_releases_scratch_and_owned_copies_before_retry() {
+        let receiver = Exemplars::new(1 << 20, None);
+        for protocol in [WriteProtocol::V1, WriteProtocol::V2] {
+            let raw = three_exemplars(protocol);
+            let mut bad = raw.clone();
+            // Invalid nested key in a second series, after RW2 symbol validation.
+            bad.extend(match protocol {
+                WriteProtocol::V1 => [0x0a, 3, 0x1a, 1, 0],
+                WriteProtocol::V2 => [0x2a, 3, 0x22, 1, 0],
+            });
+            assert!(validate_write_payload_before_route_alloc(protocol, &bad).is_err());
+            let full = Exemplars::new(0, None);
+            assert!(decode_exemplars(protocol, &bad, &full).is_err());
+            assert_eq!(full.stats.memory_limit.load(Ordering::Relaxed), 0);
+            assert!(decode_exemplars(protocol, &bad, &receiver).is_err());
+            assert_eq!(receiver.pending.used.load(Ordering::Relaxed), 0);
+            let plan = decode_exemplars(protocol, &raw, &receiver).unwrap();
+            assert_eq!(
+                receiver.pending.used.load(Ordering::Relaxed),
+                plan.exemplars.held.bytes
+            );
+            assert_eq!(receiver.submit(ScopeId::DEFAULT, plan.exemplars), 3);
+            assert_eq!(receiver.pending.used.load(Ordering::Relaxed), 0);
+        }
     }
 
     #[test]

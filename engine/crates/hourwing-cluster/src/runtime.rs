@@ -5037,7 +5037,7 @@ fn validate_write_payload_before_route_alloc(
     let mut packed_buf = Vec::with_capacity(256);
     let mut semantic_err = None;
     let mut on_meta = |_rec: MetricMetadata<'_>| {};
-    visit_write_series(protocol, raw, Some(&mut on_meta), |s| {
+    visit_write_series(protocol, raw, Some(&mut on_meta), None, |s| {
         if semantic_err.is_none() {
             semantic_err = canonicalize_into_packed(&mut s.labels, &mut packed_buf).err();
         }
@@ -5054,11 +5054,12 @@ fn visit_write_series<'a>(
     protocol: WriteProtocol,
     raw: &'a [u8],
     metadata: Option<&mut dyn FnMut(MetricMetadata<'a>)>,
+    receiver: Option<&exemplars::Exemplars>,
     mut visit: impl FnMut(&mut SeriesBuf<'a>),
-) -> Result<WriteCounts, ClusterHttpError> {
+) -> Result<(WriteCounts, usize), ClusterHttpError> {
     let mut counts = WriteCounts::default();
-    let mut scratch = SeriesBuf::default();
-    let mut check = |s: &mut SeriesBuf<'a>| -> Result<(), ProtoError> {
+    let reserve = exemplars::scratch_budget(receiver);
+    let check = |s: &mut SeriesBuf<'a>| -> Result<(), ProtoError> {
         if protocol == WriteProtocol::V1
             && s.histograms.iter().any(|(_, h)| h.uses_custom_buckets())
         {
@@ -5082,16 +5083,16 @@ fn visit_write_series<'a>(
         visit(s);
         Ok(())
     };
-    match protocol {
+    let limited = match protocol {
         WriteProtocol::V1 => {
-            hourwing_remote::visit_series_and_metadata(raw, &mut scratch, |s, _| check(s), metadata)
+            hourwing_remote::visit_series_with_exemplar_budget(raw, check, metadata, reserve)
         }
         WriteProtocol::V2 => {
-            hourwing_remote::v2::visit_series_and_metadata(raw, &mut scratch, check, metadata)
+            hourwing_remote::v2::visit_series_with_exemplar_budget(raw, check, metadata, reserve)
         }
     }
     .map_err(|e| ClusterHttpError::bad_data(e.to_string()))?;
-    Ok(counts)
+    Ok((counts, limited))
 }
 
 /// The snapshot gives each tablet a contiguous slot range. Partition large
@@ -5287,10 +5288,13 @@ fn decode_and_route_write<'a>(
     };
 
     let mut scratch_packed = Vec::with_capacity(512);
-    let (metadata, mut exemplars) = match extras {
-        Some(extra) => (Some(extra.metadata), extra.exemplars.collect()),
-        None => (None, exemplars::Collected::default()),
+    let (metadata, receiver) = match extras {
+        Some(extra) => (Some(extra.metadata), Some(extra.exemplars)),
+        None => (None, None),
     };
+    let mut exemplars = receiver
+        .map(exemplars::Exemplars::collect)
+        .unwrap_or_default();
     let mut route_series = |s: &mut SeriesBuf<'a>| -> Result<(), ClusterHttpError> {
         canonicalize_into_packed(&mut s.labels, &mut scratch_packed)
             .map_err(ClusterHttpError::bad_data)?;
@@ -5356,13 +5360,14 @@ fn decode_and_route_write<'a>(
 
     let mut missing_labels = false;
     let route_timer = crate::latency::SERIES_ROUTE.timer();
-    let counts = visit_write_series(protocol, raw, metadata, |s| {
+    let (counts, limited) = visit_write_series(protocol, raw, metadata, receiver, |s| {
         missing_labels |= s.labels.is_empty();
         if !missing_labels && route_error.is_none() {
             route_error = route_series(s).err();
         }
     })?;
     drop(route_timer);
+    exemplars.limited += limited;
     if missing_labels {
         return Err(ClusterHttpError::bad_data("series without labels"));
     }
