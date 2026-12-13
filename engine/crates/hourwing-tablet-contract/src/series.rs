@@ -1467,6 +1467,10 @@ impl FlatAllocatorStore {
         // its original coordinates and first-origin rules in the writable table.
         if self.cold.is_some() && !self.hot_contains(fingerprint, scope_id, packed) {
             if let Some(previous) = self.cold_identity(fingerprint, scope_id, packed) {
+                self.cold
+                    .as_mut()
+                    .expect("found sealed key")
+                    .record_shadow();
                 self.identity_table
                     .insert_unique(fingerprint, previous, |e| e.fingerprint);
             }

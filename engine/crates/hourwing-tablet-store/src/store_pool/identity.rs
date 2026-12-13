@@ -42,6 +42,13 @@ pub(super) fn threshold(config: &TabletPoolConfig, tablets: usize) -> Option<Pag
 pub(super) type Plans = Vec<(TabletId, IdentityPagePlan)>;
 pub(super) type Ready = Vec<(TabletId, PreparedIdentityPages)>;
 
+#[derive(Default)]
+pub(super) struct SealStats {
+    written: u64,
+    replaced: u64,
+    reused: u64,
+}
+
 impl DiskTabletState {
     fn plans(
         &self,
@@ -161,6 +168,13 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         (directory, allocator, self.identity_page_failures)
     }
 
+    /// Logical byte lengths for installed online seals. These counters
+    /// exclude recovery, failed builds and preparations that lost a race.
+    pub fn identity_seal_bytes(&self) -> (u64, u64, u64) {
+        let stats = &self.identity_seals;
+        (stats.written, stats.replaced, stats.reused)
+    }
+
     pub(super) fn plan_identity_pages(&self, cursor: &mut Option<TabletId>) -> Plans {
         let Some(budget) = threshold(&self.config, self.tablets.len()) else {
             return Vec::new();
@@ -197,7 +211,13 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         self.identity_page_failures = self.identity_page_failures.saturating_add(errors);
         for (id, pages) in ready {
             if let Some(state) = self.tablets.get_mut(id) {
-                pages.install(&mut state.directory, state.allocator.as_mut());
+                if pages.install(&mut state.directory, state.allocator.as_mut()) {
+                    let (written, replaced, reused) = pages.seal_bytes();
+                    let stats = &mut self.identity_seals;
+                    stats.written = stats.written.saturating_add(written);
+                    stats.replaced = stats.replaced.saturating_add(replaced);
+                    stats.reused = stats.reused.saturating_add(reused);
+                }
             }
         }
     }

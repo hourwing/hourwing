@@ -714,6 +714,7 @@ impl ClusterRuntime {
                 cache,
                 (directory_paged, allocator_paged, page_failures),
                 (heap_buffers, overlay, dirty),
+                (seal_written, seal_replaced, seal_reused),
                 bounds,
                 late_wal_batches,
             ) = {
@@ -729,6 +730,7 @@ impl ClusterRuntime {
                     pool.label_cache_stats(),
                     pool.identity_page_stats(),
                     pool.identity_buffer_stats(),
+                    pool.identity_seal_bytes(),
                     pool.series_time_bounds_stats(),
                     pool.late_wal_batches(),
                 )
@@ -752,6 +754,21 @@ impl ClusterRuntime {
                 ("hourwing_identity_heap_buffer_bytes", "gauge", heap_buffers),
                 ("hourwing_identity_overlay_series", "gauge", overlay),
                 ("hourwing_identity_dirty_definitions", "gauge", dirty),
+                (
+                    "hourwing_identity_seal_written_bytes_total",
+                    "counter",
+                    seal_written,
+                ),
+                (
+                    "hourwing_identity_seal_replaced_bytes_total",
+                    "counter",
+                    seal_replaced,
+                ),
+                (
+                    "hourwing_identity_seal_reused_bytes_total",
+                    "counter",
+                    seal_reused,
+                ),
                 (
                     "hourwing_identity_mapped_bytes",
                     "gauge",

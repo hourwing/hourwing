@@ -348,7 +348,7 @@ fn colliding_keys_survive_paging_alias_promotion_and_repacking() {
     insert(&mut allocator, &other, true);
     freeze(&mut allocator);
     assert_eq!(
-        allocator.flat.cold.as_ref().unwrap().data.len(),
+        allocator.flat.cold.as_ref().unwrap().sealed().data.len(),
         32 + 40 + 48
     );
     assert!(!lookup(&allocator, &b).durable);
@@ -369,7 +369,7 @@ fn colliding_keys_survive_paging_alias_promotion_and_repacking() {
     );
     freeze(&mut allocator);
     assert_eq!(
-        allocator.flat.cold.as_ref().unwrap().data.len(),
+        allocator.flat.cold.as_ref().unwrap().sealed().data.len(),
         32 + 32 + 48
     );
     for def in [&a, &b, &other, &alias] {
@@ -395,4 +395,183 @@ fn colliding_keys_survive_paging_alias_promotion_and_repacking() {
     assert!(allocator
         .lookup_packed_entry(fp, b.scope_id, &missing)
         .is_none());
+}
+
+fn run_row(local: u64) -> SeriesDef {
+    SeriesDef {
+        series_id: SeriesId::encode(SlotId(1), local).unwrap(),
+        scope_id: ScopeId(1),
+        canonical_labels: labels(&format!("server-{local:05}")),
+        first_origin: OriginSeq::new(Epoch(2), TabletSeq(local), 1),
+    }
+}
+
+#[test]
+fn append_only_cuts_share_old_files_bound_filters_and_merge_sorted_runs() {
+    const BUDGET: usize = 4096;
+    let slots = SlotRange::new(1, 4).unwrap();
+    let mut directory = Arc::new(ReplicaSeriesDirectory::new(TabletId(1), slots));
+    let mut allocator = Arc::new(
+        PrimarySeriesAllocator::from_max_local_ids(TabletId(1), slots, &BTreeMap::new()).unwrap(),
+    );
+    let mut total = 0;
+    let mut first_size = 0;
+    for (added, expected) in [
+        (4500, 1),
+        (1000, 2),
+        (200, 3),
+        (48, 4),
+        (12, 5),
+        (3, 6),
+        (2, 6),
+        (6000, 1),
+    ] {
+        for local in total + 1..=total + added {
+            let def = run_row(local);
+            Arc::make_mut(&mut allocator)
+                .restore_existing_ref(&def)
+                .unwrap();
+            Arc::make_mut(&mut directory).apply_series_def(def).unwrap();
+        }
+        total += added;
+        let plans = [
+            directory.page_plan(1).unwrap(),
+            allocator.page_plan(1).unwrap(),
+        ];
+        let old = directory.definitions_snapshot();
+        for (i, plan) in plans.into_iter().enumerate() {
+            let plan = plan.with_filter_budget(BUDGET);
+            let predicted = plan.image_bytes();
+            let prepared = plan.prepare(writer()).unwrap();
+            assert!(prepared.install(&mut directory, Some(&mut allocator)));
+            let index = if i == 0 {
+                &directory.fast_identities.cold
+            } else {
+                &allocator.flat.cold
+            };
+            let pages = index.as_ref().unwrap();
+            assert_eq!(pages.runs.len(), expected, "after {total} rows");
+            assert!(pages.runs.iter().map(Run::filter_bytes).sum::<usize>() <= BUDGET);
+            assert!(pages.sealed().file_size() <= predicted);
+            let (written, replaced, kept) = prepared.seal_bytes();
+            assert_eq!(written as usize, pages.sealed().file_size());
+            assert_eq!(kept > 0, expected > 1);
+            if total == 5500 {
+                assert_eq!(replaced, 0);
+            }
+            if total == 11765 {
+                assert!(replaced > 0);
+            }
+            if i == 0 {
+                assert_eq!(pages.sealed().file_size(), predicted);
+                match total {
+                    4500 => first_size = predicted,
+                    5500 => assert!(predicted < first_size / 2),
+                    _ => {}
+                }
+            }
+        }
+        let rows = [1, total - added + 1, total];
+        for local in rows {
+            let def = run_row(local);
+            assert_eq!(directory.get(def.series_id).as_ref(), Some(&def));
+            assert_eq!(old.get(def.series_id).as_ref(), Some(&def));
+            assert_eq!(allocator.get(def.series_id).as_ref(), Some(&def));
+        }
+        drop(old);
+        // There are three empty columns per run. IDs in the populated
+        // column must still resolve at every previous split point.
+        for local in 1..=total {
+            let def = run_row(local);
+            let packed = encode_canonical_label_bytes(&def.canonical_labels);
+            let key = fingerprint_packed_labels(def.scope_id, &packed);
+            let hit = allocator
+                .lookup_packed_entry(key, def.scope_id, &packed)
+                .unwrap();
+            assert_eq!(hit.series_id, def.series_id);
+            assert_eq!(hit.first_origin, def.first_origin);
+            assert!(hit.durable);
+            assert_eq!(directory.get(def.series_id).as_ref(), Some(&def));
+        }
+        assert_eq!(
+            directory.definitions_snapshot().all_defs().count(),
+            total as usize
+        );
+        assert!(!directory.has_label_aliases());
+        for _ in 0..expected {
+            let mut pages = Arc::get_mut(&mut directory)
+                .unwrap()
+                .unpin_identity_pages()
+                .unwrap();
+            pages.unpin();
+            let mut pages = Arc::get_mut(&mut allocator)
+                .unwrap()
+                .unpin_identity_pages()
+                .unwrap();
+            pages.unpin();
+        }
+    }
+}
+
+#[test]
+fn a_promoted_alias_folds_every_run_even_when_old_slots_are_unchanged() {
+    let slots = SlotRange::new(1, 1).unwrap();
+    let mut directory = Arc::new(ReplicaSeriesDirectory::new(TabletId(1), slots));
+    let mut allocator = Arc::new(
+        PrimarySeriesAllocator::from_max_local_ids(TabletId(1), slots, &BTreeMap::new()).unwrap(),
+    );
+    // Force one bucket, including unrelated keys in three different runs.
+    let insert = |allocator: &mut Arc<PrimarySeriesAllocator>, def: &SeriesDef| {
+        let packed = encode_canonical_label_bytes(&def.canonical_labels);
+        Arc::make_mut(allocator).upsert_identity_and_def(77, &packed, def, true);
+    };
+    for (start, end, runs) in [(1, 180, 1), (181, 210, 2), (211, 218, 3), (219, 220, 1)] {
+        for local in start..=end {
+            let mut def = run_row(local);
+            if local == 220 {
+                def.canonical_labels = run_row(2).canonical_labels;
+            }
+            insert(&mut allocator, &def);
+        }
+        let plan = allocator.page_plan(1).unwrap();
+        let pages = plan.prepare(writer()).unwrap();
+        assert!(pages.install(&mut directory, Some(&mut allocator)));
+        assert_eq!(allocator.flat.cold.as_ref().unwrap().runs.len(), runs);
+    }
+    for local in 1..220 {
+        let def = run_row(local);
+        let packed = encode_canonical_label_bytes(&def.canonical_labels);
+        let hit = allocator
+            .lookup_packed_entry(77, def.scope_id, &packed)
+            .unwrap();
+        let latest = if local == 2 { 220 } else { local };
+        assert_eq!(hit.series_id, run_row(latest).series_id);
+        assert_eq!(hit.first_origin, run_row(latest).first_origin);
+        assert_eq!(allocator.get(def.series_id).as_ref(), Some(&def));
+    }
+}
+
+#[test]
+fn empty_columns_and_corrections_cross_old_section_boundaries() {
+    let mut column = Column::default();
+    for end in [0, 2, 2, 5, 7, 7] {
+        let size = (end - column.prefix_len()) * SLOT;
+        column.sections.push(Section {
+            end,
+            bytes: Slab::Heap(vec![0; size]),
+        });
+    }
+    for index in [0, 1, 2, 4, 5, 6] {
+        column.existing_mut(index).origin_ordinal = index as u32 + 1;
+    }
+    let mut file = writer();
+    column.append_suffix(&mut file, 0).unwrap();
+    let bytes = file.seal().unwrap();
+    for (index, row) in bytes.as_ref().chunks_exact(SLOT).enumerate() {
+        assert_eq!(
+            CompactSeriesSlot::read_from(row).origin_ordinal,
+            column.get(index).unwrap().origin_ordinal
+        );
+    }
+    assert!(column.get(7).is_none());
 }

@@ -974,6 +974,7 @@ pub struct PersistentTabletPool<F: Fs, C: Clock> {
     part_pages: Arc<PartPagesCache>,
     label_cache: Option<Arc<LabelCache>>,
     identity_page_failures: u64,
+    identity_seals: identity::SealStats,
     bounds_stats: SeriesTimeBoundsStats,
 }
 
@@ -1585,6 +1586,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             part_pages: Arc::new(PartPagesCache::new(config.page_cache_bytes)),
             label_cache,
             identity_page_failures,
+            identity_seals: identity::SealStats::default(),
             bounds_stats,
         })
     }
