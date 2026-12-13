@@ -74,6 +74,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Docker Compose Local Evaluation Kit**: 3-node RF=2 cluster + Prometheus + Grafana under `deploy/docker-compose/`.
 
 ### Fixed
+- A late heartbeat cannot overwrite a newer installation report. Lease renewals take the local fence snapshot in send order and recheck the durable vote, disk health and quorum age at grant.
+- A writer waiting for a busy tablet now gets a response on queue expiry even when no new request arrives. Workers choose group limits after waking up.
+- An earlier WAL flush that has yet to publish cannot acknowledge new work after a later sync failure. Index cache entries no longer retain obsolete time indexes and recovery rejects inconsistent series and page ranges.
 - Recovery now stops on an unsupported checksummed WAL header or payload and preserves the segment. Keep the files intact and recover with a compatible build or verified backup. Writes exceeding the decoder limits for histogram vectors, definition labels or record counts are rejected before reserving log positions.
 - After a primary epoch change, a secondary can acknowledge a retried older write when the original receipt and its local sequence history agree. New write and replication records must carry samples. Recovery stops if a legacy empty replica record has an ambiguous origin. A primary can still look up an existing receipt without resending samples.
 - Maintenance rotates across pressured scopes and combines small files while inserts continue. The [local file and memory measurements](docs/evidence/2026-12-13-maintenance.md) include the longer runs that still missed their targets.

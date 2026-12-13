@@ -28,6 +28,8 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 
 ## Benchmarks & Machine-Readable Evidence
 
+- [Replica handoff, fixed and growing history](evidence/2026-12-13-handoff-and-memory.md) and [receipts](evidence/2026-12-13-handoff-and-memory.json). Includes the five passing short memory checks, two missed capacity deadlines, crash recovery and one missed wave during expansion.
+
 - [Fixed and growing history under paging pressure](evidence/2026-12-13-paging-pressure.md) and [receipts](evidence/2026-12-13-paging-pressure.json). Five memory checks, a 48-round low-water trend, WAL counters and two missed collection deadlines.
 
 - [Paged series membership and label IDs](evidence/2026-12-13-index-residency.md) and [receipts](evidence/2026-12-13-index-residency.json). Includes all four churn results, an interrupted run and a full two-million-series repeat.
