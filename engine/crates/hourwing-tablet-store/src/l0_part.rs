@@ -20,7 +20,7 @@
 //! ```
 
 use crate::codec::{
-    append_framed_block, build_encoded_sample_section_in, decode_origin_seq,
+    append_framed_block, build_encoded_sample_section_in, decode_origin_seq, decode_page_index,
     decode_part_series_index, decode_samples_page, decompress_framed_block, encode_origin_seq,
     encode_series_bitmap, encode_series_time_bounds, part_metadata_buffer, sample_buffer,
     upsert_lww, PageIndexEntry, SamplePageScratch,
@@ -162,36 +162,21 @@ fn encode_section_index(
 
 fn decode_section_index(
     framed: &[u8],
-    base_ts: i64,
-    page_len: u64,
+    section: &L0SectionSummary,
 ) -> Result<L0DecodedSectionIndex> {
     let raw = decompress_framed_block(framed)?;
     let mut r = Reader::new(&raw);
-    let (series_bitmap, series_time_bounds) = decode_part_series_index(&mut r, base_ts)?;
-    let page_count = usize::try_from(
-        r.uvarint()
-            .map_err(|_| ContractError::CorruptFormat("L0 section page_count"))?,
-    )
-    .map_err(|_| ContractError::CorruptFormat("L0 section page_count overflow"))?;
-    if page_count == 0 || page_count > (1 << 20) {
-        return Err(ContractError::CorruptFormat(
-            "L0 section page_count out of bounds",
-        ));
-    }
-    let mut pages = Vec::with_capacity(page_count.min(1024));
-    for _ in 0..page_count {
-        let p = PageIndexEntry::decode(&mut r)?;
-        let end = p
-            .rel_offset
-            .checked_add(u64::from(p.byte_len))
-            .ok_or(ContractError::CorruptFormat("L0 page rel_offset overflow"))?;
-        if end > page_len {
-            return Err(ContractError::CorruptFormat(
-                "L0 page entry exceeds section page_len",
-            ));
-        }
-        pages.push(p);
-    }
+    let (series_bitmap, series_time_bounds) =
+        decode_part_series_index(&mut r, section.section_time_range.min_ts)?;
+    let pages = decode_page_index(
+        &mut r,
+        section.page_len,
+        &series_time_bounds,
+        section.section_time_range,
+        section.sample_count,
+        section.min_origin,
+        section.max_origin,
+    )?;
     if !r.is_empty() {
         return Err(ContractError::CorruptFormat(
             "trailing bytes in L0 section index",
@@ -417,7 +402,7 @@ impl<Fl: File> L0PartReader<Fl> {
         validate_section_count(section_count)?;
 
         let mut sections: Vec<L0SectionSummary> = Vec::with_capacity(section_count.min(256));
-        let mut spans: Vec<(u64, u64)> = Vec::with_capacity(section_count * 2);
+        let mut next_offset = 0;
         for i in 0..section_count {
             let scope_raw = u32::try_from(
                 r.uvarint()
@@ -476,8 +461,14 @@ impl<Fl: File> L0PartReader<Fl> {
                     "L0 section byte span intrudes into directory/footer",
                 ));
             }
-            spans.push((page_offset, page_end));
-            spans.push((index_offset, index_end));
+            // The writer emits [pages, index] in increasing scope order.
+            // Disjoint spans alone would allow swapped or omitted sections.
+            if page_offset != next_offset || index_offset != page_end {
+                return Err(ContractError::CrossScopePartViolation(
+                    "L0 scope pages and indexes out of order or non-contiguous",
+                ));
+            }
+            next_offset = index_end;
 
             sections.push(L0SectionSummary {
                 scope_id,
@@ -497,13 +488,10 @@ impl<Fl: File> L0PartReader<Fl> {
             ));
         }
 
-        spans.sort_unstable_by_key(|&(s, _)| s);
-        for pair in spans.windows(2) {
-            if pair[0].1 > pair[1].0 {
-                return Err(ContractError::CrossScopePartViolation(
-                    "L0 section byte ranges overlap",
-                ));
-            }
+        if next_offset != dir_offset {
+            return Err(ContractError::CorruptFormat(
+                "unreferenced L0 section bytes",
+            ));
         }
 
         Ok(Self {
@@ -530,6 +518,8 @@ impl<Fl: File> L0PartReader<Fl> {
         self.file_size
     }
 
+    /// Directory only. Before pruning, use a part verified at publication or
+    /// recovery, or check the relevant section with `read_section_index`.
     #[inline]
     pub fn section_summaries(&self) -> &[L0SectionSummary] {
         &self.sections
@@ -539,6 +529,7 @@ impl<Fl: File> L0PartReader<Fl> {
         self.file
     }
 
+    /// Same directory-only guarantee as `section_summaries`.
     pub fn summary_for_scope(&self, scope_id: ScopeId) -> Option<&L0SectionSummary> {
         self.sections
             .binary_search_by_key(&scope_id, |s| s.scope_id)
@@ -551,13 +542,53 @@ impl<Fl: File> L0PartReader<Fl> {
         let Some(sec) = self.summary_for_scope(scope_id) else {
             return Ok(None);
         };
+        self.load_index(sec).map(Some)
+    }
+
+    fn load_index(&self, sec: &L0SectionSummary) -> Result<L0DecodedSectionIndex> {
         let len = usize::try_from(sec.index_len)
             .map_err(|_| ContractError::CorruptFormat("L0 index_len overflow"))?;
         let mut buf = part_metadata_buffer(len)?;
         read_exact_at(&self.file, &mut buf, sec.index_offset)
             .map_err(|e| ContractError::StorageIo(format!("read L0 section index: {e}")))?;
-        let decoded = decode_section_index(&buf, sec.section_time_range.min_ts, sec.page_len)?;
-        Ok(Some(decoded))
+        decode_section_index(&buf, sec)
+    }
+
+    /// V1 also stores the indexes in the manifest. Compare one scope at a
+    /// time so recovery never builds a second packed copy of the whole part.
+    pub(crate) fn verify_v1_sections(&self, sections: &[L0ScopeSection]) -> Result<()> {
+        if self.sections.len() != sections.len() {
+            return Err(ContractError::CorruptFormat("V1 L0 section count mismatch"));
+        }
+        for (disk, expected) in self.sections.iter().zip(sections) {
+            if disk.scope_id != expected.scope_id
+                || disk.page_offset != expected.page_offset
+                || disk.page_len != expected.page_len
+                || disk.index_offset != expected.index_offset
+                || disk.index_len != expected.index_len
+                || disk.section_time_range != expected.section_time_range
+                || disk.sample_count != expected.sample_count
+                || disk.min_origin != expected.min_origin
+                || disk.max_origin != expected.max_origin
+            {
+                return Err(ContractError::CorruptFormat("V1 L0 directory mismatch"));
+            }
+            let index = self.load_index(disk)?;
+            // Each decoder has verified the IDs before sharing them.
+            if (!expected
+                .series_bitmap
+                .shares_index(&expected.series_time_bounds)
+                && index.series_bitmap != expected.series_bitmap)
+                || !index
+                    .series_time_bounds
+                    .iter()
+                    .copied()
+                    .eq(expected.series_time_bounds.iter())
+            {
+                return Err(ContractError::CorruptFormat("V1 L0 series index mismatch"));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn read_page(
@@ -589,9 +620,7 @@ impl<Fl: File> L0PartReader<Fl> {
     pub fn read_full_meta(&self) -> Result<L0PartMeta> {
         let mut full_sections = Vec::with_capacity(self.sections.len());
         for sec in &self.sections {
-            let idx = self
-                .read_section_index(sec.scope_id)?
-                .ok_or(ContractError::CorruptFormat("missing L0 section index"))?;
+            let idx = self.load_index(sec)?;
             let series_time_bounds = idx.series_time_bounds.into();
             let mut series_bitmap = idx.series_bitmap;
             series_bitmap.share_index(&series_time_bounds)?;
@@ -630,10 +659,7 @@ impl<Fl: File> L0PartReader<Fl> {
         let Some(sec) = self.summary_for_scope(scope_id) else {
             return Ok(());
         };
-        let pages = self
-            .read_section_index(scope_id)?
-            .ok_or(ContractError::CorruptFormat("missing L0 section index"))?
-            .pages;
+        let pages = self.load_index(sec)?.pages;
         scratch.append_pages(
             &pages,
             sec.sample_count,
@@ -655,12 +681,7 @@ impl<Fl: File> L0PartReader<Fl> {
         let Some(&sec) = self.summary_for_scope(scope_id) else {
             return Ok(Vec::new());
         };
-        if sec.section_time_range.intersect(range).is_none() {
-            return Ok(Vec::new());
-        }
-        let Some(idx) = self.read_section_index(scope_id)? else {
-            return Ok(Vec::new());
-        };
+        let idx = self.load_index(&sec)?;
         self.query_indexed_series(&sec, &idx, series_id, watermark, range)
     }
 
@@ -736,18 +757,15 @@ impl<Fl: File> L0PartReader<Fl> {
                 series_samples: BTreeMap::new(),
             });
         };
+        let idx = self.load_index(&sec)?;
         if sec.section_time_range.intersect(query_window).is_none() {
             return Ok(WindowQueryOutcome {
                 active_series_in_window: 0,
-                touched_parts: 0,
+                touched_parts: 1,
                 decoded_pages: 0,
                 series_samples: BTreeMap::new(),
             });
         }
-
-        let idx = self
-            .read_section_index(scope_id)?
-            .ok_or(ContractError::CorruptFormat("missing L0 section index"))?;
 
         let candidate_sids: Vec<SeriesId> = idx
             .series_time_bounds
@@ -884,6 +902,66 @@ mod tests {
     }
 
     #[test]
+    fn l0_checks_the_selected_directory_entry_before_visibility_or_time_pruning() {
+        let sid = SeriesId::encode(SlotId(1), 1).unwrap();
+        let sample = TimedSample {
+            series_id: sid,
+            timestamp_ms: 10,
+            start_timestamp_ms: 0,
+            value: SampleValue::Float(2.0),
+            origin: OriginSeq::new(Epoch(1), TabletSeq(2), 0),
+        };
+        let scopes = BTreeMap::from([
+            (ScopeId(1), vec![sample.clone()]),
+            (ScopeId(2), vec![sample.clone()]),
+        ]);
+        let (bytes, _) = encode_l0_part_bytes(1, TabletId(1), scopes, 1).unwrap();
+        let wm = ReadWatermark::new(Epoch(1), TabletSeq(1));
+        let window = TimeRange::inclusive(10, 10).unwrap();
+        for (ts, seq) in [(10, 1), (11, 2)] {
+            let mut forged = bytes.clone();
+            let end = forged.len() - L0_FOOTER_LEN;
+            let (body, footer) = forged.split_at_mut(end);
+            let start = u64::from_le_bytes(footer[..8].try_into().unwrap()) as usize;
+            // Replace only the last section's time/count/origins, then reseal
+            // both CRCs. The independently encoded page index is untouched.
+            let tail = |ts, seq| {
+                let mut buf = Vec::new();
+                put_varint(&mut buf, ts);
+                put_varint(&mut buf, ts);
+                put_uvarint(&mut buf, 1);
+                let origin = OriginSeq::new(Epoch(1), TabletSeq(seq), 0);
+                encode_origin_seq(&mut buf, origin);
+                encode_origin_seq(&mut buf, origin);
+                buf
+            };
+            let replacement = tail(ts, seq);
+            assert!(body.ends_with(&tail(10, 2)));
+            body[end - replacement.len()..].copy_from_slice(&replacement);
+            footer[12..16].copy_from_slice(&crc32c::crc32c(&body[start..]).to_le_bytes());
+            let crc = crc32c::crc32c(&footer[..28]);
+            footer[28..].copy_from_slice(&crc.to_le_bytes());
+
+            let fs = CrashFs::new();
+            let path = Path::new("/directory.part");
+            write_all_at(&fs.open(path, Open::NEW).unwrap(), &forged, 0).unwrap();
+            let reader = L0PartReader::open(fs.open(path, Open::READ).unwrap()).unwrap();
+            assert_eq!(
+                reader.read_all_scope_samples(ScopeId(1)).unwrap(),
+                std::slice::from_ref(&sample)
+            );
+            assert!(matches!(
+                reader.query_scope_series(ScopeId(2), sid, wm, window),
+                Err(ContractError::CorruptFormat(_))
+            ));
+            assert!(matches!(
+                reader.query_scope_window(ScopeId(2), wm, window, 1),
+                Err(WindowQueryError::Contract(ContractError::CorruptFormat(_)))
+            ));
+        }
+    }
+
+    #[test]
     fn l0_part_rejects_empty_scopes_and_corrupt_footer_or_directory() {
         assert!(encode_l0_part_bytes(1, TabletId(1), BTreeMap::new(), 1).is_err());
 
@@ -903,6 +981,24 @@ mod tests {
         );
         let (mut bytes, meta) = encode_l0_part_bytes(1, TabletId(1), scopes, 1).expect("encode");
         assert_eq!(meta.part_id, 1);
+
+        // The directory still has a valid CRC but no longer covers all bytes.
+        let mut gap = bytes.clone();
+        let offset = meta.sections[0].index_offset + meta.sections[0].index_len;
+        gap.insert(offset as usize, 0);
+        let end = gap.len() - L0_FOOTER_LEN;
+        let footer = &mut gap[end..];
+        footer[..8].copy_from_slice(&(offset + 1).to_le_bytes());
+        let crc = crc32c::crc32c(&footer[..28]);
+        footer[28..].copy_from_slice(&crc.to_le_bytes());
+        let gap_path = Path::new("/gap.part");
+        write_all_at(&fs.open(gap_path, Open::NEW).unwrap(), &gap, 0).unwrap();
+        assert!(matches!(
+            L0PartReader::open(fs.open(gap_path, Open::READ).unwrap()),
+            Err(ContractError::CorruptFormat(
+                "unreferenced L0 section bytes"
+            ))
+        ));
 
         // Corrupt directory CRC
         let dir_pos = bytes.len() - L0_FOOTER_LEN - 2;

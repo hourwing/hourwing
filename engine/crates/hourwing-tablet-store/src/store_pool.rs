@@ -1074,10 +1074,18 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     ContractError::StorageIo(format!("verify L0 {}: {e}", p.display()))
                 })?;
                 let reader = L0PartReader::open(f)?;
-                if reader.part_id() != l0_meta.part_id || reader.tablet_id() != tid {
+                if reader.part_id() != l0_meta.part_id
+                    || reader.tablet_id() != tid
+                    || l0_meta.tablet_id != tid
+                {
                     return Err(ContractError::CorruptFormat(
                         "L0 on-disk header mismatches HWTBMAN1",
                     ));
+                }
+                // V2 already rebuilt its indexes from the part. V1 has an
+                // independent copy that must agree before any pruning.
+                if catalog_root.is_none() {
+                    reader.verify_v1_sections(&l0_meta.sections)?;
                 }
                 if l0_meta
                     .sections
@@ -1119,6 +1127,9 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     return Err(ContractError::CorruptFormat(
                         "L1 on-disk header mismatches HWTBMAN1",
                     ));
+                }
+                if catalog_root.is_none() {
+                    reader.verify_v1_meta(&l1_meta)?;
                 }
                 if may_contain_uncommitted(l1_meta.min_origin, l1_meta.max_origin) {
                     for s in reader.read_all_samples()? {
@@ -3173,7 +3184,16 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         }
 
         // 2) Scan L0 multi-scope parts strictly via zero-cross-tenant `query_scope_window`.
-        for &l0_id in state.l0_parts.keys() {
+        for (&l0_id, meta) in state.l0_parts.iter() {
+            // These bounds came from the writer or were checked at recovery.
+            // Avoid loading a section index just to discard a time miss.
+            if meta
+                .section_for_scope(scope_id)
+                .and_then(|section| section.section_time_range.intersect(query_window))
+                .is_none()
+            {
+                continue;
+            }
             let path = self.root.join(l0_part_filename(l0_id));
             let file = self.fs.open(&path, Open::READ).map_err(|e| {
                 ContractError::StorageIo(format!("open L0 {}: {e}", path.display()))
@@ -5573,6 +5593,95 @@ mod tests {
             pool.tablet_coverage(tid).unwrap().covered_time_ranges(),
             &[TimeRange::inclusive(-5_000, 2_000).unwrap()]
         );
+    }
+
+    #[test]
+    fn v1_reopen_compares_committed_part_indexes_before_pruning() {
+        use crate::manifest::read_manifest_if_present;
+        use hourwing_tablet_contract::parts::SeriesIdBitmap;
+
+        let fs = CrashFs::new();
+        let dir = Path::new("/v1-part-index");
+        let clock = Arc::new(SimClock::new(0));
+        let config = TabletPoolConfig::default();
+        let mut pool = PersistentTabletPool::open(fs.clone(), dir, clock.clone(), config).unwrap();
+        let [_, second] = seed_commit_batch(&mut pool);
+        pool.advance_committed_batch(&COMMIT_BATCH).unwrap();
+        let l0 = pool.sim_step_checkpoint_l0().unwrap();
+        let l1 = pool
+            .compact_l0_batch_to_l1(TabletId(1), &[l0[0].part_id])
+            .unwrap();
+        drop(pool);
+        let snapshot = read_manifest_if_present(&fs, dir).unwrap().unwrap();
+        // Publish each variant with a valid MANIFEST CRC. The part files and
+        // their own checksums remain unchanged across simulated power losses.
+        let reopen = |manifest: &NodeManifestSnapshot| {
+            let disk = fs.crash_image().recover();
+            publish_manifest_ordered(&disk, dir, manifest, &[], &[], 1).unwrap();
+            PersistentTabletPool::open(disk.crash_image().recover(), dir, clock.clone(), config)
+        };
+        let valid = reopen(&snapshot).unwrap();
+        assert_eq!(valid.l0_parts(TabletId(2)).unwrap(), l0[1..]);
+        assert_eq!(valid.l1_parts(TabletId(1)).unwrap(), l1);
+        drop(valid);
+
+        // Fully committed page bodies are still checked lazily. A corrupt
+        // frame must fail on read without turning recovery into a data scan.
+        let damaged = fs.crash_image().recover();
+        let paths = [
+            dir.join(l0_part_filename(l0[1].part_id)),
+            dir.join(l1_part_filename(l1[0].part_id)),
+        ];
+        for path in &paths {
+            let file = damaged.open(path, Open::RW).unwrap();
+            hourwing_faultfs::write_all_at(&file, &[0xff; 4], 0).unwrap();
+            file.sync_all().unwrap();
+        }
+        let recovered =
+            PersistentTabletPool::open(damaged.clone(), dir, clock.clone(), config).unwrap();
+        drop(recovered);
+        let reader = L0PartReader::open(damaged.open(&paths[0], Open::READ).unwrap()).unwrap();
+        assert!(matches!(
+            reader.read_all_scope_samples(ScopeId(2)),
+            Err(ContractError::CorruptFormat(_))
+        ));
+        let reader = L1PartReader::open(damaged.open(&paths[1], Open::READ).unwrap()).unwrap();
+        assert!(matches!(
+            reader.read_all_samples(),
+            Err(ContractError::CorruptFormat(_))
+        ));
+
+        let mut stale = snapshot.clone();
+        let section = &mut stale.tablets[1].l0_parts[0].sections[0];
+        section.max_origin.tablet_seq += 1;
+        assert!(matches!(
+            reopen(&stale),
+            Err(ContractError::CorruptFormat("V1 L0 directory mismatch"))
+        ));
+
+        // Same cardinality, time window and origins. Both ID sources in V1
+        // agree with one another but would prune the real ID on disk.
+        let mut stale = snapshot.clone();
+        let section = &mut stale.tablets[1].l0_parts[0].sections[0];
+        let mut rows: Vec<_> = section.series_time_bounds.iter().collect();
+        assert_eq!(rows[0].series_id, second);
+        rows[0].series_id = SeriesId::encode(second.slot(), second.local() + 1).unwrap();
+        section.series_bitmap = SeriesIdBitmap::new();
+        section.series_bitmap.insert(rows[0].series_id);
+        section.series_time_bounds = rows.into();
+        assert!(matches!(
+            reopen(&stale),
+            Err(ContractError::CorruptFormat("V1 L0 series index mismatch"))
+        ));
+
+        let mut stale = snapshot;
+        let part = &mut stale.tablets[0].l1_parts[0];
+        part.min_origin.tablet_seq += 1;
+        part.max_origin.tablet_seq += 1;
+        assert!(matches!(
+            reopen(&stale),
+            Err(ContractError::CorruptFormat("V1 L1 metadata mismatch"))
+        ));
     }
 
     #[test]

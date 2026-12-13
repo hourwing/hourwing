@@ -20,6 +20,9 @@ use std::sync::Arc;
 
 /// Maximum samples packed into a single encoded part page.
 pub const MAX_SAMPLES_PER_PAGE: usize = 2048;
+// One L0 section or L1 part must fit the existing reader limits.
+const MAX_PART_PAGES: usize = 1 << 20;
+const MAX_SERIES_TIME_BOUNDS: usize = 1 << 22;
 /// Target uncompressed byte budget before flushing a page.
 pub const TARGET_PAGE_RAW_BYTES: usize = 48 * 1024;
 /// Hard upper bound on decompressed page size to guard against corrupt inputs (`16 MiB`).
@@ -832,6 +835,15 @@ pub fn build_encoded_sample_section(
     build_encoded_sample_section_in(samples, zstd_level, Vec::new())
 }
 
+fn check_page_count(count: usize) -> Result<()> {
+    if !(1..=MAX_PART_PAGES).contains(&count) {
+        return Err(ContractError::InvalidArgument(
+            "part page count out of bounds",
+        ));
+    }
+    Ok(())
+}
+
 /// Append pages to a partially built file. The returned buffer includes the
 /// prefix, but each page offset is relative to the start of this section.
 pub(crate) fn build_encoded_sample_section_in(
@@ -845,6 +857,8 @@ pub(crate) fn build_encoded_sample_section_in(
         ));
     }
 
+    let min_pages = samples.len().div_ceil(MAX_SAMPLES_PER_PAGE);
+    check_page_count(min_pages)?;
     let cmp_sample = |a: &TimedSample, b: &TimedSample| {
         a.series_id
             .cmp(&b.series_id)
@@ -867,6 +881,11 @@ pub(crate) fn build_encoded_sample_section_in(
     // run yields exact `[min_ts, max_ts]` bounds in O(1) without a `BTreeMap`.
     let mut run_start = 0usize;
     while run_start < samples.len() {
+        if series_time_bounds.len() == MAX_SERIES_TIME_BOUNDS {
+            return Err(ContractError::InvalidArgument(
+                "series_time_bounds count exceeds sanity bound",
+            ));
+        }
         let sid = samples[run_start].series_id;
         let run_min_ts = samples[run_start].timestamp_ms;
         min_origin = min_origin.min(samples[run_start].origin);
@@ -900,7 +919,7 @@ pub(crate) fn build_encoded_sample_section_in(
     page_bytes
         .try_reserve(samples.len().saturating_mul(12))
         .map_err(|_| ContractError::StorageIo("reserve encoded pages".into()))?;
-    let mut page_entries = Vec::with_capacity(samples.len().div_ceil(MAX_SAMPLES_PER_PAGE).max(1));
+    let mut page_entries = Vec::with_capacity(min_pages);
     let mut start = 0usize;
     let mut approx_bytes = 0usize;
 
@@ -913,6 +932,8 @@ pub(crate) fn build_encoded_sample_section_in(
             && (idx - start >= MAX_SAMPLES_PER_PAGE
                 || approx_bytes + sample_est > TARGET_PAGE_RAW_BYTES)
         {
+            // This flush must leave room for the page starting at idx.
+            check_page_count(page_entries.len() + 2)?;
             let entry = encode_samples_page_with_ctx(
                 &samples[start..idx],
                 &mut compressor,
@@ -980,8 +1001,7 @@ fn read_treemap(r: &mut Reader<'_>) -> Result<RoaringTreemap> {
     let raw = r
         .len_bytes()
         .map_err(|_| ContractError::CorruptFormat("truncated SeriesIdBitmap"))?;
-    RoaringTreemap::deserialize_from(raw)
-        .map_err(|_| ContractError::CorruptFormat("corrupt RoaringTreemap"))
+    hourwing_tablet_contract::parts::decode_roaring_treemap(raw)
 }
 
 /// Each bounds ID is validated by decode_series_time_bounds. Compare every
@@ -1003,6 +1023,119 @@ pub(crate) fn decode_part_series_index(
     Ok((tree.into(), rows))
 }
 
+/// Validate the index against its enclosing L0 section or L1 part before
+/// allowing whole-part visibility, time pruning or a binary search on IDs.
+/// This only visits metadata. Page bodies are verified on demand.
+pub(crate) fn decode_page_index(
+    r: &mut Reader<'_>,
+    page_bytes: u64,
+    bounds: &[SeriesTimeBounds],
+    time: TimeRange,
+    samples: u64,
+    min_origin: OriginSeq,
+    max_origin: OriginSeq,
+) -> Result<Vec<PageIndexEntry>> {
+    let count = r
+        .uvarint()
+        .map_err(|_| ContractError::CorruptFormat("part page count"))?;
+    if !(1..=MAX_PART_PAGES as u64).contains(&count) {
+        return Err(ContractError::CorruptFormat(
+            "part page count out of bounds",
+        ));
+    }
+    let mut pages = Vec::with_capacity(count.min(1024) as usize);
+    let mut end = 0;
+    let mut rows = 0;
+    for _ in 0..count {
+        let page = PageIndexEntry::decode(r)?;
+        if page.rel_offset != end
+            || !(8..=MAX_DECOMPRESSED_PAGE_BYTES + (1 << 20)).contains(&(page.byte_len as usize))
+        {
+            return Err(ContractError::CorruptFormat("invalid part page span"));
+        }
+        if page.sample_count == 1
+            && (page.min_ts != page.max_ts || page.min_origin != page.max_origin)
+        {
+            return Err(ContractError::CorruptFormat(
+                "invalid single-row page bounds",
+            ));
+        }
+        // Each length and sample count fits u32 and there are at most 2^20 pages.
+        end += u64::from(page.byte_len);
+        rows += u64::from(page.sample_count);
+        pages.push(page);
+    }
+    if end != page_bytes || rows != samples {
+        return Err(ContractError::CorruptFormat("part page totals mismatch"));
+    }
+
+    // Origins use the writer's lexicographic order. Their sequence components
+    // need not be monotone across epochs.
+    let mut lo = pages[0].min_origin;
+    let mut hi = pages[0].max_origin;
+    let mut min_ts = i64::MAX;
+    let mut max_ts = i64::MIN;
+    let mut remaining = bounds;
+    let mut continued = false;
+    for (i, page) in pages.iter().enumerate() {
+        lo = lo.min(page.min_origin);
+        hi = hi.max(page.max_origin);
+        min_ts = min_ts.min(page.min_ts);
+        max_ts = max_ts.max(page.max_ts);
+
+        // A series can span adjacent pages. Its first and last timestamps
+        // must be in the pages where its run begins and ends, respectively.
+        let continues = pages
+            .get(i + 1)
+            .is_some_and(|p| p.first_sid == page.last_sid);
+        let mut earliest = i64::MAX;
+        let mut latest = i64::MIN;
+        let mut required_rows = 0;
+        let mut n = 0;
+        for b in remaining {
+            if b.series_id > page.last_sid {
+                break;
+            }
+            let t = b.time_range;
+            let from_previous = continued && n == 0;
+            let into_next = continues && b.series_id == page.last_sid;
+            if (n == 0 && b.series_id != page.first_sid)
+                || t.min_ts > page.max_ts
+                || t.max_ts < page.min_ts
+                || (t.min_ts < page.min_ts && !from_previous)
+                || (t.max_ts > page.max_ts && !into_next)
+            {
+                return Err(ContractError::CorruptFormat(
+                    "page and series bounds disagree",
+                ));
+            }
+            earliest = earliest.min(t.min_ts);
+            latest = latest.max(t.max_ts);
+            // A complete run with distinct endpoints needs at least two rows.
+            let both_endpoints = !from_previous && !into_next && t.min_ts != t.max_ts;
+            required_rows += 1 + usize::from(both_endpoints);
+            n += 1;
+        }
+        if n == 0
+            || required_rows > page.sample_count as usize
+            || remaining[n - 1].series_id != page.last_sid
+            || earliest > page.min_ts
+            || latest < page.max_ts
+        {
+            return Err(ContractError::CorruptFormat("part page series mismatch"));
+        }
+        remaining = &remaining[n - usize::from(continues)..];
+        continued = continues;
+    }
+    if !remaining.is_empty()
+        || (lo, hi) != (min_origin, max_origin)
+        || (min_ts, max_ts) != (time.min_ts, time.max_ts)
+    {
+        return Err(ContractError::CorruptFormat("part page extrema mismatch"));
+    }
+    Ok(pages)
+}
+
 /// Compact delta+uvarint encoding of per-series `[min_ts, max_ts]` relative to `base_ts` (Spec §5.4).
 pub fn encode_series_time_bounds(
     out: &mut Vec<u8>,
@@ -1017,9 +1150,15 @@ pub(crate) fn encode_series_time_bounds_iter(
     base_ts: i64,
     bounds: impl ExactSizeIterator<Item = SeriesTimeBounds>,
 ) -> Result<()> {
+    if bounds.len() > MAX_SERIES_TIME_BOUNDS {
+        return Err(ContractError::InvalidArgument(
+            "series_time_bounds count exceeds sanity bound",
+        ));
+    }
     put_uvarint(out, bounds.len() as u64);
     let mut prev_sid = 0u64;
     for (idx, b) in bounds.enumerate() {
+        SeriesId::try_from_raw(b.series_id.0)?;
         if idx > 0 && b.series_id.0 <= prev_sid {
             return Err(ContractError::InvalidArgument(
                 "series_time_bounds must be sorted by strictly ascending SeriesId",
@@ -1050,7 +1189,7 @@ pub fn decode_series_time_bounds(
             .map_err(|_| ContractError::CorruptFormat("series_time_bounds count"))?,
     )
     .map_err(|_| ContractError::CorruptFormat("series_time_bounds count overflow"))?;
-    if count > (1 << 22) {
+    if count > MAX_SERIES_TIME_BOUNDS {
         return Err(ContractError::CorruptFormat(
             "series_time_bounds count exceeds sanity bound",
         ));
@@ -1362,6 +1501,105 @@ mod tests {
         ));
     }
     use hourwing_tablet_contract::ids::SlotId;
+
+    #[test]
+    fn part_count_limits_are_inclusive_and_reject_before_encoding_rows() {
+        assert!(check_page_count(1 << 20).is_ok());
+        assert!(check_page_count((1 << 20) + 1).is_err());
+        let mut count = Vec::new();
+        put_uvarint(&mut count, (1 << 20) + 1);
+        assert!(matches!(
+            decode_page_index(
+                &mut Reader::new(&count),
+                0,
+                &[],
+                TimeRange::inclusive(0, 0).unwrap(),
+                0,
+                OriginSeq::ZERO,
+                OriginSeq::ZERO,
+            ),
+            Err(ContractError::CorruptFormat(
+                "part page count out of bounds"
+            ))
+        ));
+        let mut out = vec![42];
+        let oversized = (0..(1usize << 22) + 1)
+            .map(|_| -> SeriesTimeBounds { panic!("oversized index must not be visited") });
+        assert!(matches!(
+            encode_series_time_bounds_iter(&mut out, 0, oversized),
+            Err(ContractError::InvalidArgument(_))
+        ));
+        assert_eq!(out, [42]);
+        count.clear();
+        put_uvarint(&mut count, (1 << 22) + 1);
+        assert!(matches!(
+            decode_series_time_bounds(&mut Reader::new(&count), 0),
+            Err(ContractError::CorruptFormat(
+                "series_time_bounds count exceeds sanity bound"
+            ))
+        ));
+
+        // At the limit the writer reaches the first invalid ID.
+        let invalid = (0..(1usize << 22)).map(|_| SeriesTimeBounds {
+            series_id: SeriesId(0),
+            time_range: TimeRange::inclusive(0, 0).unwrap(),
+        });
+        assert!(matches!(
+            encode_series_time_bounds_iter(&mut out, 0, invalid),
+            Err(ContractError::InvalidSeriesId(0))
+        ));
+    }
+
+    #[test]
+    fn page_index_checks_split_runs_and_lexicographic_origins() {
+        let row = |id, ts, epoch, seq| TimedSample {
+            series_id: SeriesId(id),
+            timestamp_ms: ts,
+            start_timestamp_ms: 0,
+            value: SampleValue::Float(1.0),
+            origin: OriginSeq::new(Epoch(epoch), TabletSeq(seq), 0),
+        };
+        let split = MAX_SAMPLES_PER_PAGE as i64;
+        let mut rows: Vec<_> = (0..split).map(|ts| row(1, ts, 1, 9)).collect();
+        rows.extend([row(1, split, 2, 1), row(3, 3, 2, 1)]);
+        let section = build_encoded_sample_section(rows, 1).unwrap();
+        let pages = &section.page_entries;
+        let bounds = &section.series_time_bounds;
+        assert_eq!(pages.len(), 2);
+        let read = |entries: &[PageIndexEntry], index: &[SeriesTimeBounds]| {
+            let mut raw = Vec::new();
+            put_uvarint(&mut raw, entries.len() as u64);
+            for page in entries {
+                page.encode(&mut raw);
+            }
+            decode_page_index(
+                &mut Reader::new(&raw),
+                section.page_bytes.len() as u64,
+                index,
+                section.time_range,
+                section.sample_count,
+                section.min_origin,
+                section.max_origin,
+            )
+        };
+        assert_eq!(&read(pages, bounds).unwrap(), pages);
+
+        let mut bad = pages.clone();
+        bad[1].rel_offset -= 1;
+        assert!(read(&bad, bounds).is_err());
+        bad[1] = pages[1];
+        bad[1].sample_count += 1;
+        assert!(read(&bad, bounds).is_err());
+        bad[1] = pages[1];
+        bad[1].first_sid = SeriesId(2);
+        assert!(read(&bad, bounds).is_err());
+        let mut shortened = bounds.clone();
+        shortened[0].time_range.min_ts += 1;
+        assert!(read(pages, &shortened).is_err());
+        let mut impossible = bounds.clone();
+        impossible[1].time_range.max_ts += 1;
+        assert!(read(pages, &impossible).is_err());
+    }
 
     #[test]
     fn series_bitmap_preserves_owned_treemap_wire_bytes() {

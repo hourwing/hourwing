@@ -7,7 +7,7 @@ use crate::format::{L0_PART_MAGIC, PART_MAGIC};
 use crate::ids::{OriginSeq, ReadWatermark, ScopeId, SeriesId, TabletId};
 use roaring::{RoaringBitmap, RoaringTreemap};
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 mod bounds;
 pub use bounds::{SeriesTimeBatch, SeriesTimeIndex, SeriesTimeView};
@@ -34,6 +34,39 @@ enum IdSet {
     Indexed(SeriesTimeIndex),
 }
 
+/// Process-local identity of a verified bitmap and time index. Equality never
+/// reads a row. Weak keeps the allocation address unique across COW and reuse
+/// without retaining a catalog's index or its scratch mappings.
+#[derive(Debug)]
+pub struct SeriesIndexStamp {
+    ids: Weak<IdSet>,
+    // A standalone reader can supply two independent objects. Only this case
+    // needs a separate identity for the bounds, charged to the page cache.
+    independent: Option<SeriesTimeIndex>,
+}
+
+impl PartialEq for SeriesIndexStamp {
+    fn eq(&self, other: &Self) -> bool {
+        self.ids.ptr_eq(&other.ids)
+            && match (&self.independent, &other.independent) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.shares_storage(b),
+                _ => false,
+            }
+    }
+}
+
+impl Eq for SeriesIndexStamp {}
+
+impl SeriesIndexStamp {
+    /// Charge the standalone payload even if a later seal moves it off heap.
+    pub fn retained_bytes(&self) -> usize {
+        self.independent
+            .as_ref()
+            .map_or(0, SeriesTimeIndex::packed_bytes)
+    }
+}
+
 impl Default for SeriesIdBitmap {
     fn default() -> Self {
         Self::from(RoaringTreemap::new())
@@ -58,6 +91,103 @@ impl From<RoaringTreemap> for SeriesIdBitmap {
     fn from(bitmap: RoaringTreemap) -> Self {
         Self(Arc::new(IdSet::Tree(bitmap)))
     }
+}
+
+// Roaring 0.10 checks the individual arrays and bitsets, but accepts repeated
+// container keys and overwrites duplicate partitions. Iteration and point
+// lookup can then disagree. Check the framing before allocating the tree.
+fn check_roaring_layout(mut input: &[u8]) -> Option<()> {
+    fn take<'a>(input: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
+        let (head, tail) = input.split_at_checked(len)?;
+        *input = tail;
+        Some(head)
+    }
+    fn word(input: &mut &[u8]) -> Option<u32> {
+        Some(u32::from_le_bytes(take(input, 4)?.try_into().ok()?))
+    }
+    fn short(input: &mut &[u8]) -> Option<u16> {
+        Some(u16::from_le_bytes(take(input, 2)?.try_into().ok()?))
+    }
+
+    let partitions = u64::from_le_bytes(take(&mut input, 8)?.try_into().ok()?);
+    let mut previous_partition = None;
+    for _ in 0..partitions {
+        let partition = word(&mut input)?;
+        if previous_partition.is_some_and(|prev| prev >= partition) {
+            return None;
+        }
+        previous_partition = Some(partition);
+
+        // Portable Roaring offsets are relative to the bitmap cookie. The
+        // writer emits the no-run format. Also accept valid run containers.
+        let start = input.len();
+        let cookie = word(&mut input)?;
+        let (count, runs) = match cookie {
+            12346 => (word(&mut input)? as usize, None),
+            n if n as u16 == 12347 => {
+                let count = (n >> 16) as usize + 1;
+                (count, Some(take(&mut input, count.div_ceil(8))?))
+            }
+            _ => return None,
+        };
+        if count > 1 << 16 {
+            return None;
+        }
+        let mut headers = take(&mut input, count * 4)?;
+        let mut offsets = if runs.is_none() || count >= 4 {
+            take(&mut input, count * 4)?
+        } else {
+            &[]
+        };
+        let mut previous_key = None;
+        for i in 0..count {
+            let key = short(&mut headers)?;
+            if previous_key.is_some_and(|prev| prev >= key) {
+                return None;
+            }
+            previous_key = Some(key);
+            let cardinality = usize::from(short(&mut headers)?) + 1;
+            if !offsets.is_empty() && word(&mut offsets)? as usize != start - input.len() {
+                return None;
+            }
+            if runs.is_some_and(|flags| flags[i / 8] & (1 << (i % 8)) != 0) {
+                let mut previous_end = None;
+                let mut total = 0;
+                for _ in 0..short(&mut input)? {
+                    let first = short(&mut input)?;
+                    let delta = short(&mut input)?;
+                    if previous_end.is_some_and(|end| end >= first) {
+                        return None;
+                    }
+                    previous_end = Some(first.checked_add(delta)?);
+                    total += usize::from(delta) + 1;
+                }
+                if total != cardinality {
+                    return None;
+                }
+            } else {
+                take(
+                    &mut input,
+                    if cardinality <= 4096 {
+                        cardinality * 2
+                    } else {
+                        8192
+                    },
+                )?;
+            }
+        }
+    }
+    input.is_empty().then_some(())
+}
+
+/// Decode one length-delimited Roaring payload. The caller validates the
+/// SeriesIds directly or compares them with validated time-index rows.
+pub fn decode_roaring_treemap(raw: &[u8]) -> Result<RoaringTreemap> {
+    check_roaring_layout(raw).ok_or(ContractError::CorruptFormat(
+        "invalid RoaringTreemap layout",
+    ))?;
+    RoaringTreemap::deserialize_from(raw)
+        .map_err(|_| ContractError::CorruptFormat("corrupt RoaringTreemap"))
 }
 
 impl SeriesIdBitmap {
@@ -89,6 +219,13 @@ impl SeriesIdBitmap {
 
     pub fn shares_index(&self, index: &SeriesTimeIndex) -> bool {
         matches!(&*self.0, IdSet::Indexed(ids) if ids.shares_storage(index))
+    }
+
+    pub fn index_stamp(&self, index: &SeriesTimeIndex) -> SeriesIndexStamp {
+        SeriesIndexStamp {
+            ids: Arc::downgrade(&self.0),
+            independent: (!self.shares_index(index)).then(|| index.clone()),
+        }
     }
 
     /// Ascending raw IDs. A scan pins the index once and reads only IDs.
@@ -518,6 +655,115 @@ impl CompactionWindow {
 mod tests {
     use super::*;
     use crate::ids::{Epoch, SlotId, TabletSeq};
+
+    fn encoded_ids(ids: impl IntoIterator<Item = u64>) -> Vec<u8> {
+        let tree: RoaringTreemap = ids.into_iter().collect();
+        let mut bytes = Vec::new();
+        tree.serialize_into(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn duplicate_container_keys_can_pass_an_ordered_id_comparison() {
+        let mut bytes = encoded_ids([1, (1 << 16) + 2]);
+        // Treemap count + partition key + bitmap header + first descriptor.
+        // Give the second singleton the first container's key, leaving both
+        // offsets and the two sorted low words intact.
+        let second = 8 + 4 + 8 + 4;
+        bytes[second..second + 2].copy_from_slice(&0u16.to_le_bytes());
+        // Demonstrate the 0.10 reader discrepancy. A stricter future reader
+        // may reject this directly.
+        if let Ok(tree) = RoaringTreemap::deserialize_from(bytes.as_slice()) {
+            assert!(tree.iter().eq([1, 2]));
+            assert!(!tree.contains(1) || !tree.contains(2));
+        }
+        assert!(matches!(
+            decode_roaring_treemap(&bytes),
+            Err(ContractError::CorruptFormat(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_overwritten_partitions_disordered_keys_offsets_and_trailing_bytes() {
+        let mut partitions = encoded_ids([1, (1 << 32) + 2]);
+        let second = encoded_ids([1]).len();
+        partitions[second..second + 4].copy_from_slice(&0u32.to_le_bytes());
+        assert!(decode_roaring_treemap(&partitions).is_err());
+
+        let mut disordered = encoded_ids([(1 << 16) + 1, (2 << 16) + 2]);
+        disordered[24..26].copy_from_slice(&0u16.to_le_bytes());
+        assert!(decode_roaring_treemap(&disordered).is_err());
+        let mut offset = encoded_ids([1]);
+        offset[24] ^= 1;
+        assert!(decode_roaring_treemap(&offset).is_err());
+        let mut trailing = encoded_ids([1]);
+        trailing.push(0);
+        assert!(decode_roaring_treemap(&trailing).is_err());
+    }
+
+    #[test]
+    fn accepts_writer_arrays_bitsets_full_containers_and_distinct_partitions() {
+        let empty = encoded_ids([]);
+        assert!(decode_roaring_treemap(&empty).unwrap().is_empty());
+        let ids = (1..=4096)
+            .chain((1 << 16)..(1 << 16) + 4097)
+            .chain((2 << 16)..(3 << 16))
+            .chain([
+                (1 << 32) + 1,
+                SeriesId::encode(SlotId(4095), SeriesId::MAX_LOCAL_ID)
+                    .unwrap()
+                    .0,
+            ]);
+        let bytes = encoded_ids(ids.clone());
+        let decoded = decode_roaring_treemap(&bytes).unwrap();
+        assert!(decoded.iter().eq(ids));
+        for n in [0, 7, 12, 16, 23, bytes.len() - 1] {
+            assert!(decode_roaring_treemap(&bytes[..n]).is_err());
+        }
+    }
+
+    #[test]
+    fn portable_run_layout_checks_cardinality_and_range() {
+        let mut raw = 1u64.to_le_bytes().to_vec();
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&12347u32.to_le_bytes());
+        raw.push(1); // One run container, no offset table.
+        for word in [0u16, 1, 1, 1, 1] {
+            raw.extend_from_slice(&word.to_le_bytes());
+        }
+        let decoded = decode_roaring_treemap(&raw).unwrap();
+        assert!(decoded.iter().eq([1, 2]));
+        raw[19] = 2;
+        assert!(decode_roaring_treemap(&raw).is_err());
+        raw[19] = 1;
+        raw[23..25].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(decode_roaring_treemap(&raw).is_err());
+    }
+
+    #[test]
+    fn index_stamp_does_not_pin_a_shared_catalog_or_follow_cow() {
+        let mut section = make_section(1, 0, 1);
+        section
+            .series_bitmap
+            .share_index(&section.series_time_bounds)
+            .unwrap();
+        let stamp = section
+            .series_bitmap
+            .index_stamp(&section.series_time_bounds);
+        assert!(stamp.independent.is_none());
+        let mut writer = section.clone();
+        assert_eq!(
+            stamp,
+            writer.series_bitmap.index_stamp(&writer.series_time_bounds)
+        );
+        writer.series_bitmap.insert(SeriesId(3));
+        assert_ne!(
+            stamp,
+            writer.series_bitmap.index_stamp(&writer.series_time_bounds)
+        );
+        drop(section);
+        assert!(stamp.ids.upgrade().is_none());
+    }
 
     fn make_section(scope: u32, offset: u64, sid_local: u64) -> L0ScopeSection {
         let sid = SeriesId::encode(SlotId(1), sid_local).expect("sid");

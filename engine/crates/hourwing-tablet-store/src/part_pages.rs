@@ -6,7 +6,8 @@
 //! decompressing the whole part index: milliseconds per part at a million series. Parts never
 //! change, so the decoded pages are cached. On a miss they are decoded from the read's pinned
 //! handle, and the rest of the decoded index must equal the catalog's copy. Each entry also keeps
-//! a stamp of the catalog metadata, so a hit for a reused part ID with other contents reloads.
+//! a stamp of the catalog metadata. Only the same immutable index pair and layout
+//! can reuse the pages. All decoding and row comparisons happen outside the mutex.
 
 use crate::codec::{decode_samples_page_filtered, PageIndexEntry};
 use crate::l0_part::L0PartReader;
@@ -15,8 +16,10 @@ use hourwing_faultfs::{read_exact_at, File};
 use hourwing_tablet_contract::coverage::TimeRange;
 use hourwing_tablet_contract::engine::TimedSample;
 use hourwing_tablet_contract::error::{ContractError, Result};
-use hourwing_tablet_contract::ids::{OriginSeq, ScopeId, SeriesId};
-use hourwing_tablet_contract::parts::{L0PartMeta, L0ScopeSection, SingleScopePartMeta};
+use hourwing_tablet_contract::ids::{OriginSeq, ScopeId, SeriesId, TabletId};
+use hourwing_tablet_contract::parts::{
+    L0PartMeta, L0ScopeSection, SeriesIndexStamp, SingleScopePartMeta,
+};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, VecDeque};
 use std::mem::size_of;
@@ -41,33 +44,66 @@ enum Location {
     L1 { pages_end: u64 },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+enum Layout {
+    L0 {
+        page_offset: u64,
+        page_len: u64,
+        index_offset: u64,
+        index_len: u64,
+    },
+    L1 {
+        level: u8,
+        hash_shard: (u16, u8),
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
 struct Stamp {
+    tablet_id: TabletId,
+    magic: [u8; 8],
+    layout: Layout,
     time_range: TimeRange,
     sample_count: u64,
     min_origin: OriginSeq,
     max_origin: OriginSeq,
-    series: usize,
+    index: SeriesIndexStamp,
 }
 
 impl Stamp {
-    fn l0(section: &L0ScopeSection) -> Self {
+    fn l0(meta: &L0PartMeta, section: &L0ScopeSection) -> Self {
         Self {
+            tablet_id: meta.tablet_id,
+            magic: meta.magic,
+            layout: Layout::L0 {
+                page_offset: section.page_offset,
+                page_len: section.page_len,
+                index_offset: section.index_offset,
+                index_len: section.index_len,
+            },
             time_range: section.section_time_range,
             sample_count: section.sample_count,
             min_origin: section.min_origin,
             max_origin: section.max_origin,
-            series: section.series_time_bounds.len(),
+            index: section
+                .series_bitmap
+                .index_stamp(&section.series_time_bounds),
         }
     }
 
     fn l1(meta: &SingleScopePartMeta) -> Self {
         Self {
+            tablet_id: meta.tablet_id,
+            magic: meta.magic,
+            layout: Layout::L1 {
+                level: meta.level,
+                hash_shard: meta.hash_shard,
+            },
             time_range: meta.time_window,
             sample_count: meta.sample_count,
             min_origin: meta.min_origin,
             max_origin: meta.max_origin,
-            series: meta.series_time_bounds.len(),
+            index: meta.series_bitmap.index_stamp(&meta.series_time_bounds),
         }
     }
 }
@@ -78,7 +114,9 @@ impl PartPages {
     }
 
     fn heap_bytes(&self) -> usize {
-        size_of::<Self>() + self.pages.capacity() * size_of::<PageIndexEntry>()
+        size_of::<Self>()
+            + self.pages.capacity() * size_of::<PageIndexEntry>()
+            + self.stamp.index.retained_bytes()
     }
 
     /// Reads and verifies one page of this part from `file` and appends the rows of the series
@@ -182,8 +220,11 @@ impl PartPagesCache {
         file: Fl,
     ) -> Result<(Arc<PartPages>, Fl)> {
         let section = meta.section_for_scope(scope).ok_or_else(mismatch)?;
-        let stamp = Stamp::l0(section);
-        if let Some(hit) = self.lookup((meta.part_id, scope), stamp) {
+        if &meta.magic != hourwing_tablet_contract::format::L0_PART_MAGIC {
+            return Err(mismatch());
+        }
+        let stamp = Stamp::l0(meta, section);
+        if let Some(hit) = self.lookup((meta.part_id, scope), &stamp) {
             return Ok((hit, file));
         }
         let reader = L0PartReader::open(file)?;
@@ -230,7 +271,7 @@ impl PartPagesCache {
         file: Fl,
     ) -> Result<(Arc<PartPages>, Fl)> {
         let stamp = Stamp::l1(meta);
-        if let Some(hit) = self.lookup((meta.part_id, meta.scope_id), stamp) {
+        if let Some(hit) = self.lookup((meta.part_id, meta.scope_id), &stamp) {
             return Ok((hit, file));
         }
         let reader = L1PartReader::open(file)?;
@@ -252,12 +293,12 @@ impl PartPagesCache {
         Ok((pages, file))
     }
 
-    fn lookup(&self, key: Key, stamp: Stamp) -> Option<Arc<PartPages>> {
+    fn lookup(&self, key: Key, stamp: &Stamp) -> Option<Arc<PartPages>> {
         let mut state = self.state.lock();
         state.tick += 1;
         let tick = state.tick;
         let found = match state.entries.get_mut(&key) {
-            Some((pages, used)) if pages.stamp == stamp => {
+            Some((pages, used)) if &pages.stamp == stamp => {
                 *used = tick;
                 Some(Arc::clone(pages))
             }
@@ -343,14 +384,15 @@ impl CacheState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::l0_part::write_l0_part_file;
     use crate::l1_part::{write_l1_part_file, L1PartBuildParams};
     use hourwing_faultfs::{CrashFs, Fs, Open};
     use hourwing_tablet_contract::ids::{Epoch, SeriesId, SlotId, TabletId, TabletSeq};
     use hourwing_tablet_contract::SampleValue;
     use std::path::Path;
 
-    fn part(fs: &CrashFs, part_id: u64, rows: u64, seq: u64) -> SingleScopePartMeta {
-        let samples = (0..rows)
+    fn samples(rows: u64, seq: u64) -> Vec<TimedSample> {
+        (0..rows)
             .map(|n| TimedSample {
                 series_id: SeriesId::encode(SlotId(0), 1 + n).unwrap(),
                 timestamp_ms: n as i64,
@@ -358,7 +400,10 @@ mod tests {
                 value: SampleValue::Float(n as f64),
                 origin: OriginSeq::new(Epoch(1), TabletSeq(seq), 0),
             })
-            .collect();
+            .collect()
+    }
+
+    fn part(fs: &CrashFs, part_id: u64, rows: u64, seq: u64) -> SingleScopePartMeta {
         let params = L1PartBuildParams {
             part_id,
             level: 1,
@@ -368,7 +413,7 @@ mod tests {
             zstd_level: 1,
         };
         let path = Path::new("/p").join(format!("{part_id}-{seq}"));
-        write_l1_part_file(fs, &path, params, samples).unwrap()
+        write_l1_part_file(fs, &path, params, samples(rows, seq)).unwrap()
     }
 
     fn open(fs: &CrashFs, meta: &SingleScopePartMeta) -> hourwing_faultfs::CrashFile {
@@ -378,13 +423,17 @@ mod tests {
     }
 
     #[test]
-    fn miss_checks_shared_ids_and_detached_bitmap_against_disk() {
+    fn warm_l1_rechecks_changed_ids_bounds_and_layout_without_losing_the_old_hit() {
         let fs = CrashFs::new();
         fs.mkdir(Path::new("/p")).unwrap();
-        let mut meta = part(&fs, 1, 2, 1);
-        let cache = PartPagesCache::new(0);
+        let original = part(&fs, 1, 2, 1);
+        let cache = PartPagesCache::new(1 << 20);
+        let get = |meta: &SingleScopePartMeta| cache.l1(meta, open(&fs, &original));
+        let pages = get(&original).unwrap().0;
+        assert!(Arc::ptr_eq(&pages, &get(&original.clone()).unwrap().0));
+        let mut meta = original.clone();
         meta.series_bitmap.insert(SeriesId(3));
-        assert!(cache.l1(&meta, open(&fs, &meta)).is_err());
+        assert!(get(&meta).is_err());
 
         let mut rows: Vec<_> = meta.series_time_bounds.iter().collect();
         rows[1].series_id = SeriesId(3);
@@ -395,7 +444,91 @@ mod tests {
         meta.series_bitmap
             .share_index(&meta.series_time_bounds)
             .unwrap();
-        assert!(cache.l1(&meta, open(&fs, &meta)).is_err());
+        assert!(get(&meta).is_err());
+
+        let mut wrong = original.clone();
+        let mut rows: Vec<_> = wrong.series_time_bounds.iter().collect();
+        rows[0].time_range.max_ts += 1;
+        wrong.series_time_bounds = rows.into();
+        assert!(get(&wrong).is_err());
+        wrong
+            .series_bitmap
+            .share_index(&wrong.series_time_bounds)
+            .unwrap();
+        assert!(get(&wrong).is_err());
+        let mut layout = original.clone();
+        layout.hash_shard = (0, 1);
+        assert!(get(&layout).is_err());
+        assert!(Arc::ptr_eq(&pages, &get(&original).unwrap().0));
+        assert_eq!((cache.stats().hits, cache.stats().misses), (2, 6));
+    }
+
+    #[test]
+    fn detached_reader_hits_until_either_index_changes() {
+        let fs = CrashFs::new();
+        fs.mkdir(Path::new("/p")).unwrap();
+        let original = part(&fs, 1, 2, 1);
+        let mut meta = L1PartReader::open(open(&fs, &original))
+            .unwrap()
+            .meta()
+            .clone();
+        assert!(!meta.series_bitmap.shares_index(&meta.series_time_bounds));
+        let cache = PartPagesCache::new(1 << 20);
+        let get = |meta: &SingleScopePartMeta| cache.l1(meta, open(&fs, &original));
+        let pages = get(&meta).unwrap().0;
+        assert!(Arc::ptr_eq(&pages, &get(&meta.clone()).unwrap().0));
+        let mut wrong = meta.clone();
+        let mut rows: Vec<_> = wrong.series_time_bounds.iter().collect();
+        rows[0].time_range.max_ts += 1;
+        wrong.series_time_bounds = rows.into();
+        assert!(get(&wrong).is_err());
+        drop(wrong);
+        // Even a sole Arc owner must detach from the cache's weak identity.
+        meta.series_bitmap.insert(SeriesId(3));
+        assert!(get(&meta).is_err());
+        assert_eq!((cache.stats().hits, cache.stats().misses), (1, 3));
+    }
+
+    #[test]
+    fn warm_l0_rechecks_the_section_and_never_hits_an_l1_with_the_same_key() {
+        let fs = CrashFs::new();
+        fs.mkdir(Path::new("/p")).unwrap();
+        let scope = ScopeId(1);
+        let path = Path::new("/p/l0");
+        let meta = write_l0_part_file(
+            &fs,
+            path,
+            1,
+            TabletId(1),
+            BTreeMap::from([(scope, samples(2, 1))]),
+            1,
+        )
+        .unwrap();
+        let cache = PartPagesCache::new(1 << 20);
+        let get = |meta: &L0PartMeta| cache.l0(meta, scope, fs.open(path, Open::READ).unwrap());
+        let pages = get(&meta).unwrap().0;
+        assert!(Arc::ptr_eq(&pages, &get(&meta.clone()).unwrap().0));
+        let mut wrong = meta.clone();
+        wrong.sections[0].page_offset += 1;
+        assert!(get(&wrong).is_err());
+        let mut wrong = meta.clone();
+        let section = &mut wrong.sections[0];
+        let mut rows: Vec<_> = section.series_time_bounds.iter().collect();
+        rows[0].time_range.max_ts += 1;
+        section.series_time_bounds = rows.into();
+        section
+            .series_bitmap
+            .share_index(&section.series_time_bounds)
+            .unwrap();
+        assert!(get(&wrong).is_err());
+
+        let mut l1 = part(&fs, 1, 2, 1);
+        l1.series_bitmap = meta.sections[0].series_bitmap.clone();
+        l1.series_time_bounds = meta.sections[0].series_time_bounds.clone();
+        let other = cache.l1(&l1, open(&fs, &l1)).unwrap().0;
+        assert!(matches!(other.location, Location::L1 { .. }));
+        assert!(!Arc::ptr_eq(&pages, &other));
+        assert_eq!((cache.stats().hits, cache.stats().misses), (1, 4));
     }
 
     #[test]
