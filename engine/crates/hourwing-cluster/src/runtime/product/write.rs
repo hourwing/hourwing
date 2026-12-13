@@ -1656,6 +1656,82 @@ mod tests {
     }
 
     #[test]
+    fn oversized_retry_expiring_after_admission_cannot_append_an_unreplicable_tail() {
+        use hourwing_faultfs::CrashFs;
+        use hourwing_tablet_contract::{SimClock, DEFAULT_RETRY_LEDGER_TTL_MS};
+
+        let clock = Arc::new(SimClock::default());
+        let mut pool = PersistentTabletPool::open(
+            CrashFs::new(),
+            "/retry",
+            clock.clone(),
+            TabletPoolConfig::default(),
+        )
+        .unwrap();
+        let mut input = PrimaryWriteInput::measure_with_limit(sub(1, 1), 1);
+        assert_eq!(input.replica_frame, ReplicaFrameSize::TooLarge);
+        let request = &mut input.sub;
+        let (tablet, scope, epoch) = (request.tablet_id, request.scope_id, request.epoch);
+        let range = SlotRange::new(0, 127).unwrap();
+        pool.register_tablet(TabletRegistration::standard(
+            request.scope_group,
+            tablet,
+            range,
+            epoch,
+            TabletRole::Primary,
+            CoverageManifest::new_full(request.scope_group, tablet, range, epoch),
+        ))
+        .unwrap();
+        let (definition, _) = pool
+            .allocate_series(
+                tablet,
+                scope,
+                SlotId(0),
+                vec![CanonicalLabel::new("__name__", "grouped").unwrap()],
+                OriginSeq::ZERO,
+            )
+            .unwrap();
+        let original = TabletWriteSubBatch {
+            tablet_id: tablet,
+            epoch,
+            scope_id: scope,
+            sub_batch_id: request.sub_batch_id,
+            payload_sha256: request.payload_sha256,
+            samples: vec![(definition.series_id, 1, SampleValue::Float(1.0))],
+            series_defs: vec![definition],
+        };
+        let first = pool.submit_node_write_batch(NodeWriteBatch {
+            sub_batches: vec![original],
+        });
+        let seq = first.results[0].as_ref().unwrap().receipt.tablet_seq;
+        pool.advance_committed_seq(tablet, epoch, seq).unwrap();
+        let syncs = pool.total_wal_syncs();
+        assert!(pool.is_durable_retry(
+            tablet,
+            scope,
+            request.sub_batch_id,
+            &request.payload_sha256,
+            epoch
+        ));
+        let lookup = request.take_receipt_lookup();
+        let hit = pool.submit_node_write_batch(NodeWriteBatch {
+            sub_batches: vec![lookup.clone()],
+        });
+        assert!(hit.results[0].as_ref().unwrap().deduplicated_from_ledger);
+        clock.advance_ms(DEFAULT_RETRY_LEDGER_TTL_MS);
+        let expired = pool.submit_node_write_batch(NodeWriteBatch {
+            sub_batches: vec![lookup],
+        });
+        assert!(expired.results[0].is_err());
+        assert_eq!(pool.total_wal_syncs(), syncs);
+        assert_eq!(pool.tablet_fence_state(tablet).unwrap().durable_seq, seq);
+        assert!(pool
+            .pending_primary_replication(tablet, epoch)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
     fn recovery_frame_bounds_include_expanded_rw2_labels_and_length_varints() {
         let mut raw = b"\x22\x00\x22\x08__name__\x22\x01m\x22\x03job\x22\x80\x08".to_vec();
         raw.extend([b'z'; 1024]);
@@ -2165,6 +2241,27 @@ mod tests {
         assert_eq!(status["replica_calls"], 1);
         assert_eq!(status["primary_commit_groups"], 1);
         assert_eq!(status["multi_job_groups"], 0);
+
+        // An already committed retry is safe to look up even under a smaller
+        // transport limit. An equally large fresh request still fails closed.
+        let retried = tokio::task::spawn_blocking({
+            let primary = primary.clone();
+            move || {
+                primary
+                    .run_primary_group(vec![
+                        vec![PrimaryWriteInput::measure_with_limit(sub(1, 1), 1)],
+                        vec![PrimaryWriteInput::measure_with_limit(sub(8, 8), 1)],
+                    ])
+                    .unwrap()
+                    .0
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(&retried[0], Ok(PrimaryReply::Accepted(_))));
+        assert!(matches!(&retried[1], Err(err) if err.status_code == 503));
+        assert_eq!(watermarks(&primary), committed);
+        assert_eq!(watermarks(&secondary), committed);
 
         let server_a = tokio::spawn(primary_rpc.serve(listener_a, {
             let primary = primary.clone();

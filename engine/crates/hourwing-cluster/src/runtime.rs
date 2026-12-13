@@ -3065,15 +3065,21 @@ impl ClusterRuntime {
                         sub.epoch,
                     )
                 };
-                let oversized = || {
-                    ClusterHttpError::unavailable(
-                        "single secondary frame: recovery labels exceed frame limit",
-                    )
+                // Preflight can skip frame sizing or cardinality reservation only
+                // for a lookup. Even if this receipt expires or is evicted by
+                // another sub in this group, storage cannot append a new frame.
+                let receipt_only = |mut sub: RoutedTabletWrite| {
+                    let write = sub.take_receipt_lookup();
+                    (write, Vec::new(), (sub, committed, Vec::new(), Vec::new()))
                 };
                 // A compact RW2 symbol table can expand far beyond one frame.
-                // Reject before allocating the series, unless this may be a retry.
-                if frame_size == ReplicaFrameSize::TooLarge && !is_retry(pool) {
-                    return Err(oversized());
+                if frame_size != ReplicaFrameSize::Fits && is_retry(pool) {
+                    return Ok(receipt_only(sub));
+                }
+                if frame_size == ReplicaFrameSize::TooLarge {
+                    return Err(ClusterHttpError::unavailable(
+                        "single secondary frame: recovery labels exceed frame limit",
+                    ));
                 }
                 let omit_def_if_committed_le = if self.product.is_none() {
                     Some(TabletSeq(u64::MAX))
@@ -3146,24 +3152,18 @@ impl ClusterRuntime {
                     }
                 }
 
-                // Check again after resolution in case an old receipt expired.
-                let durable_retry =
-                    (frame_size != ReplicaFrameSize::Fits || !changes.is_empty()) && is_retry(pool);
-                if !durable_retry {
-                    match frame_size {
-                        ReplicaFrameSize::Fits => {}
-                        ReplicaFrameSize::TooLarge => return Err(oversized()),
-                        ReplicaFrameSize::Measure(limit) => {
-                            self.check_large_primary_frame(
-                                &sub,
-                                &new_defs,
-                                &known_defs,
-                                &flat_samples,
-                                &flat_starts,
-                                limit,
-                            )?;
-                        }
-                    }
+                if !changes.is_empty() && is_retry(pool) {
+                    return Ok(receipt_only(sub));
+                }
+                if let ReplicaFrameSize::Measure(limit) = frame_size {
+                    self.check_large_primary_frame(
+                        &sub,
+                        &new_defs,
+                        &known_defs,
+                        &flat_samples,
+                        &flat_starts,
+                        limit,
+                    )?;
                 }
                 if let (ReplicaFrameSize::Measure(_), Some(cut)) =
                     (frame_size, omit_def_if_committed_le)
@@ -3173,7 +3173,7 @@ impl ClusterRuntime {
                 if let Some((state, snapshot, group, now)) = &mut cardinality_guard {
                     // With no changes reserve() has zero projected cost and returns
                     // before touching the enforcer. Active-window extensions still count.
-                    if !changes.is_empty() && !durable_retry {
+                    if !changes.is_empty() {
                         group
                             .reserve(state, snapshot, sub.scope_id, &changes, *now)
                             .map_err(|mut error| {
@@ -5005,6 +5005,20 @@ struct RoutedTabletWrite {
 }
 
 impl RoutedTabletWrite {
+    fn take_receipt_lookup(&mut self) -> TabletWriteSubBatch {
+        self.label_arena = Vec::new();
+        self.series = Vec::new();
+        TabletWriteSubBatch {
+            tablet_id: self.tablet_id,
+            epoch: self.epoch,
+            scope_id: self.scope_id,
+            sub_batch_id: self.sub_batch_id,
+            payload_sha256: self.payload_sha256,
+            series_defs: Vec::new(),
+            samples: Vec::new(),
+        }
+    }
+
     #[inline]
     fn sample_count(&self) -> usize {
         self.series.iter().map(|s| s.samples.len()).sum()
