@@ -929,10 +929,20 @@ mod identity_pages {
     }
 
     #[test]
-    fn pending_commit_allows_a_directory_seal_without_advancing_visibility() {
+    fn pending_commit_allows_both_indexes_to_seal_without_advancing_visibility() {
         let temp = tempfile::tempdir().unwrap();
         let shared = seed(temp.path());
         let mut maint = OnlineMaintenance::default();
+        let allocator_snapshot = || {
+            shared
+                .lock()
+                .primary_allocator_and_directory_mut(TABLET)
+                .unwrap()
+                .0
+                .clone()
+        };
+        let heap = allocator_snapshot();
+        assert_eq!(heap.paged_identities(), 0);
         let pinned = shared
             .lock()
             .open_read_view(TABLET, ScopeId(2), REQUEST)
@@ -949,13 +959,18 @@ mod identity_pages {
         let step = maint.step(&shared).expect("maintenance before publish");
         assert!(!step.busy);
         assert_eq!(step.checkpoint_rows, 0);
-        // The directory can detach a reader. The queued allocator still
-        // has to remain on its original generation until publication.
-        assert_eq!(shared.lock().identity_page_stats(), (BASE, 0, 0));
+        // Both indexes may move the same prefix while the commit is pending.
+        // This must neither move the read watermark nor invalidate the reader.
+        assert_eq!(shared.lock().identity_page_stats(), (BASE, BASE, 0));
+        assert_eq!(heap.paged_identities(), 0);
+        assert_eq!(allocator_snapshot(), heap);
         assert_state(&mut shared.lock(), 1, 0);
+        assert_view(&pinned, 0);
 
         shared.lock().publish_wal_up_to(&meta);
-        assert_eq!(shared.lock().identity_page_stats(), (BASE, 0, 0));
+        assert_eq!(shared.lock().identity_page_stats(), (BASE, BASE, 0));
+        assert_eq!(allocator_snapshot(), heap);
+        assert_state(&mut shared.lock(), 1, 1);
         assert_view(&pinned, 0);
         let step = maint.step(&shared).expect("maintenance after publish");
         assert_eq!(step.checkpoint_rows, BASE as usize);
