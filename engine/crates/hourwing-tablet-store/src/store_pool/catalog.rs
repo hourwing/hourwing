@@ -20,18 +20,6 @@ pub(super) struct CatalogCut {
     edits: BTreeMap<TabletId, Edit>,
 }
 
-pub(super) fn apply_definition(
-    directory: &mut Arc<ReplicaSeriesDirectory>,
-    definition: &SeriesDef,
-) -> Result<bool> {
-    if directory.has_exact_definition_at_or_earlier(definition) {
-        // Identical definitions carried by replication do not dirty a page or copy the directory.
-        return Ok(false);
-    }
-    Arc::make_mut(directory).apply_series_def_ref(definition)?;
-    Ok(true)
-}
-
 impl DiskTabletState {
     pub(super) fn mark_dirty_definitions(&mut self, changed: Vec<SeriesId>, node_lsn: u64) {
         if self.track_dirty_defs && !changed.is_empty() {
@@ -46,7 +34,10 @@ impl DiskTabletState {
         definition: &SeriesDef,
         node_lsn: u64,
     ) -> Result<bool> {
-        let changed = apply_definition(&mut self.directory, definition)?;
+        let changed = self
+            .directory
+            .apply_shared_definition(definition)?
+            .changed();
         if changed && self.track_dirty_defs {
             Arc::make_mut(&mut self.dirty_defs).insert(definition.series_id, node_lsn);
         }
