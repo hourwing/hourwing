@@ -25,6 +25,13 @@ pub(super) struct PageBudget {
 }
 
 impl PageBudget {
+    fn fold_charge(self, input_bytes: usize) -> usize {
+        self.tail_bytes
+            .saturating_mul(4)
+            .max(4 << 20)
+            .max(input_bytes)
+    }
+
     // Stagger the usual early cut: tables and slabs grow in identical steps.
     // A wide label tail can cut before the row minimum, subject to a
     // separate payload and rewrite-cost check in the index.
@@ -287,6 +294,8 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
     }
 
     pub(super) fn plan_identity_pages(&self, cursor: &mut Option<TabletId>) -> Plans {
+        const PASS_BYTES: usize = 16 << 20;
+        const PASS_PLANS: usize = 8;
         let Some(budget) = threshold(&self.config, self.tablets.len()) else {
             return Vec::new();
         };
@@ -303,21 +312,26 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     .take_while(|(id, _)| previous.is_some_and(|last| **id <= last)),
             )
         {
-            *cursor = Some(id);
             let pending = self.pending_tablets.get(&id).map(|(_, staged)| staged);
+            let prior = plans.len();
             for plan in state.plans(budget, Some(budget.early_cut(id)), pending) {
                 planned_bytes = planned_bytes.saturating_add(match &plan {
                     Plan::Seal(plan) => plan.image_bytes(),
-                    // Include scratch room for the private tail and the
-                    // overlay. Both indexes of a tablet can share the last turn.
-                    Plan::Fold(_, budget) | Plan::FoldAllocator(_, budget) => {
-                        budget.tail_bytes.saturating_mul(4).max(4 << 20)
+                    Plan::Fold(source, budget) => budget.fold_charge(source.fold_input_bytes()),
+                    Plan::FoldAllocator(source, budget) => {
+                        budget.fold_charge(source.fold_input_bytes())
                     }
                 });
                 plans.push((id, plan));
             }
-            // A tablet is always considered as a unit to avoid starving the allocator.
-            if plans.len() >= 8 || planned_bytes >= 16 << 20 {
+            // Leave the first deferred tablet at the head of the next pass.
+            // A single oversized tablet may run alone with both indexes.
+            if prior != 0 && (plans.len() > PASS_PLANS || planned_bytes > PASS_BYTES) {
+                plans.truncate(prior);
+                break;
+            }
+            *cursor = Some(id);
+            if plans.len() >= PASS_PLANS || planned_bytes >= PASS_BYTES {
                 break;
             }
         }
@@ -780,6 +794,106 @@ mod tests {
         assert_eq!(recent.identity_buffers().1, if fold { 1024 } else { 0 });
         assert_eq!(pool.tablets[&tablet].directory, expected);
         assert!(pool.plan_identity_pages(&mut None).is_empty());
+    }
+
+    #[test]
+    fn oversized_tablet_waits_for_its_turn_and_keeps_both_identity_indexes() {
+        use hourwing_tablet_contract::SimClock;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut pool = PersistentTabletPool::open(
+            RealFs::default(),
+            root.path(),
+            Arc::new(SimClock::default()),
+            TabletPoolConfig {
+                label_cache_bytes: Some(1 << 18),
+                ..TabletPoolConfig::default()
+            },
+        )
+        .unwrap();
+        let epoch = Epoch(1);
+        let add = |state: &mut DiskTabletState,
+                   slot,
+                   range: std::ops::RangeInclusive<u64>,
+                   width: usize| {
+            for local in range {
+                let def = SeriesDef::new(
+                    ScopeId(1),
+                    SeriesId::encode(SlotId(slot), local).unwrap(),
+                    vec![CanonicalLabel::new("instance", format!("{local:0width$}")).unwrap()],
+                    OriginSeq::new(epoch, TabletSeq(local), 0),
+                )
+                .unwrap();
+                Arc::make_mut(state.allocator.as_mut().unwrap())
+                    .restore_existing_ref(&def)
+                    .unwrap();
+                Arc::make_mut(&mut state.directory)
+                    .apply_series_def(def)
+                    .unwrap();
+            }
+        };
+        let mut readers = Vec::new();
+        for number in 1..=3 {
+            let tablet = TabletId(number);
+            let slot = number as u16;
+            let slots = SlotRange::new(slot, slot).unwrap();
+            let mut state = pool
+                .new_registered_state(TabletRegistration::standard(
+                    ScopeGroupId::SHARED,
+                    tablet,
+                    slots,
+                    epoch,
+                    TabletRole::Primary,
+                    CoverageManifest::new_full(ScopeGroupId::SHARED, tablet, slots, epoch),
+                ))
+                .unwrap();
+            let width = if number == 2 {
+                // Both overlays exceed 8 MiB. Their ordinary 4 MiB estimates
+                // would let a second tablet start on the same turn.
+                readers.push((state.directory.clone(), state.allocator.clone().unwrap()));
+                9 << 10
+            } else {
+                12
+            };
+            add(&mut state, slot, 1..=1024, width);
+            pool.tablets.insert(tablet, state);
+        }
+        // Leave all jobs ready across multiple turns, including wraparound.
+        let mut cursor = None;
+        for expected in [vec![1, 1], vec![2, 2], vec![3, 3, 1, 1], vec![2, 2]] {
+            let plans = pool.plan_identity_pages(&mut cursor);
+            let ids: Vec<_> = plans.iter().map(|(tablet, _)| tablet.0).collect();
+            assert_eq!(ids, expected);
+            assert_eq!(cursor, ids.last().copied().map(TabletId));
+            if ids[0] == 2 {
+                assert!(matches!(plans[0].1, Plan::Fold(..)));
+                assert!(matches!(plans[1].1, Plan::FoldAllocator(..)));
+            }
+        }
+        assert_eq!(readers[0].0.len(), 0);
+        // Once the wide definitions are on disk, a small overlay can still
+        // cause a full rewrite. Planning counts the file without reading it.
+        let plans = pool.plan_identity_pages(&mut Some(TabletId(1)));
+        let (ready, errors) = prepare(pool.fs.as_ref(), root.path(), plans);
+        assert_eq!(errors, 0);
+        pool.install_identity_pages(&ready, errors);
+        drop(ready);
+        let state = pool.tablets.get_mut(&TabletId(2)).unwrap();
+        let old = state.directory.clone();
+        let primary = state.allocator.clone().unwrap();
+        assert_eq!(old.paged_identities(), 1024);
+        assert_eq!(primary.paged_identities(), 1024);
+        assert!(old.fold_input_bytes() > 8 << 20);
+        assert!(primary.fold_input_bytes() > 8 << 20);
+        add(state, 2, 1025..=1536, 12);
+        let mut cursor = None;
+        for next in [TabletId(1), TabletId(2)] {
+            let plans = pool.plan_identity_pages(&mut cursor);
+            assert_eq!(plans.len(), 2);
+            assert!(plans.iter().all(|(id, _)| *id == next));
+        }
+        assert_eq!(old.len(), 1024);
+        assert_eq!(primary.max_local_id(SlotId(2)).unwrap(), 1024);
     }
 
     #[test]
