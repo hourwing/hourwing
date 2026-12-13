@@ -344,6 +344,11 @@ pub struct CoverageManifest {
 }
 
 impl CoverageManifest {
+    /// Positive time hints already include gaps between samples of a single commit.
+    /// Keep a few disjoint hints for diagnostics without tracking every scrape forever.
+    /// Completion is proved by sequence coverage and the independent, exact pending sets.
+    pub const MAX_COVERED_TIME_RANGES: usize = 16;
+
     /// Creates an empty/complete manifest for a fresh replica with no missing historical slices.
     pub fn new_full(
         scope_group: ScopeGroupId,
@@ -412,6 +417,7 @@ impl CoverageManifest {
         &self.covered_seqs
     }
 
+    /// Conservative bounds for held samples. Never infer completion from these hints.
     #[inline]
     pub fn covered_time_ranges(&self) -> &[TimeRange] {
         &self.covered_time_ranges
@@ -453,7 +459,7 @@ impl CoverageManifest {
         insert_coalesced_seq_range(&mut self.covered_seqs, seq_range);
 
         if let Some(tr) = sample_time_range {
-            insert_coalesced_time_range(&mut self.covered_time_ranges, tr);
+            self.record_committed_time_range(tr);
         }
         Ok(())
     }
@@ -511,7 +517,7 @@ impl CoverageManifest {
     ) -> Result<CoverageMilestone> {
         self.cursor = None;
         subtract_time_range(&mut self.pending_time_ranges, time_range);
-        insert_coalesced_time_range(&mut self.covered_time_ranges, time_range);
+        self.record_committed_time_range(time_range);
 
         if let Some(sr) = seq_range {
             if sr.end_inclusive > self.committed_seq {
@@ -601,18 +607,22 @@ impl CoverageManifest {
         Ok(next)
     }
 
-    /// Records the time bounds of rows this replica holds without a commit record.
+    /// Widen only the positive time hints. In particular, foreground commits may
+    /// straddle an entire pending window without filling any of its history.
     pub fn record_committed_time_range(&mut self, time_range: TimeRange) {
-        insert_coalesced_time_range(&mut self.covered_time_ranges, time_range);
+        let hints = &mut self.covered_time_ranges;
+        insert_coalesced_time_range(hints, time_range);
+        if hints.len() > Self::MAX_COVERED_TIME_RANGES {
+            hints[0].max_ts = hints[hints.len() - 1].max_ts;
+            hints.truncate(1);
+        }
     }
 
     /// The earliest and latest covered timestamps, if any.
     pub fn covered_time_bounds(&self) -> Option<TimeRange> {
-        let lo = self.covered_time_ranges.iter().map(|r| r.min_ts).min()?;
-        let hi = self.covered_time_ranges.iter().map(|r| r.max_ts).max()?;
         Some(TimeRange {
-            min_ts: lo,
-            max_ts: hi,
+            min_ts: self.covered_time_ranges.first()?.min_ts,
+            max_ts: self.covered_time_ranges.last()?.max_ts,
         })
     }
 
@@ -792,6 +802,63 @@ impl CoverageManifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn foreground_time_hints_are_bounded_even_while_history_is_missing() {
+        let history = TimeRange::inclusive(-500, 500).unwrap();
+        let mut manifest = CoverageManifest::new_enrolling_with_backfill(
+            ScopeGroupId::SHARED,
+            TabletId(7),
+            SlotRange::new(0, 127).unwrap(),
+            Epoch(2),
+            TabletSeq(1),
+            Some(history),
+            NodeId(2),
+        )
+        .unwrap();
+        let middle = TimeRange::inclusive(-10, 10).unwrap();
+        manifest.install_backfill_slice(None, middle).unwrap();
+        let holes = manifest.pending_time_ranges().to_vec();
+        assert_eq!(holes.len(), 2);
+        for seq in 2..=20_000 {
+            let ts = seq as i64 * 5_000;
+            manifest
+                .record_committed_write(
+                    SeqRange::single(TabletSeq(seq)).unwrap(),
+                    Some(TimeRange::inclusive(ts, ts).unwrap()),
+                )
+                .unwrap();
+            assert!(
+                manifest.covered_time_ranges().len() <= CoverageManifest::MAX_COVERED_TIME_RANGES
+            );
+        }
+        manifest.record_committed_time_range(TimeRange::inclusive(i64::MIN, i64::MIN).unwrap());
+        let committed = manifest.committed_seq;
+        assert_eq!(
+            manifest.covered_time_bounds(),
+            Some(TimeRange::inclusive(i64::MIN, 100_000_000).unwrap())
+        );
+        assert_eq!(manifest.pending_time_ranges(), holes);
+        assert!(matches!(
+            manifest.evaluate_query(committed, middle),
+            CoverageCheck::Complete
+        ));
+        let CoverageCheck::Gap(gap) = manifest.evaluate_query(committed, history) else {
+            panic!("foreground hints hid missing history");
+        };
+        assert_eq!(gap.missing_time_ranges, holes);
+        let first_seq = SeqRange::single(TabletSeq(1)).unwrap();
+        assert!(manifest
+            .ensure_slice_exportable(first_seq, history)
+            .is_err());
+        for hole in holes {
+            manifest.install_backfill_slice(None, hole).unwrap();
+        }
+        assert!(manifest.is_fully_caught_up());
+        manifest
+            .ensure_slice_exportable(first_seq, history)
+            .unwrap();
+    }
 
     #[test]
     fn progressive_backfill_coalesces_segments_and_reports_exact_missing_subintervals() {

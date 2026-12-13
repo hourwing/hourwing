@@ -642,12 +642,30 @@ fn encode_time_ranges(out: &mut Vec<u8>, ranges: &[TimeRange]) {
     }
 }
 
-fn decode_time_ranges(r: &mut Reader<'_>) -> Result<Vec<TimeRange>> {
+fn time_range_count(r: &mut Reader<'_>) -> Result<usize> {
     let n = usize::try_from(
         r.uvarint()
             .map_err(|_| ContractError::CorruptFormat("TimeRange count"))?,
     )
     .map_err(|_| ContractError::CorruptFormat("TimeRange count overflow"))?;
+    if n > r.remaining() / 2 {
+        return Err(ContractError::CorruptFormat("truncated TimeRange list"));
+    }
+    Ok(n)
+}
+
+fn decode_time_range(r: &mut Reader<'_>) -> Result<TimeRange> {
+    let lo = r
+        .varint()
+        .map_err(|_| ContractError::CorruptFormat("TimeRange min_ts"))?;
+    let hi = r
+        .varint()
+        .map_err(|_| ContractError::CorruptFormat("TimeRange max_ts"))?;
+    TimeRange::inclusive(lo, hi)
+}
+
+fn decode_pending_times(r: &mut Reader<'_>) -> Result<Vec<TimeRange>> {
+    let n = time_range_count(r)?;
     if n > (1 << 20) {
         return Err(ContractError::CorruptFormat(
             "TimeRange count out of bounds",
@@ -655,15 +673,30 @@ fn decode_time_ranges(r: &mut Reader<'_>) -> Result<Vec<TimeRange>> {
     }
     let mut out = Vec::with_capacity(n.min(256));
     for _ in 0..n {
-        let lo = r
-            .varint()
-            .map_err(|_| ContractError::CorruptFormat("TimeRange min_ts"))?;
-        let hi = r
-            .varint()
-            .map_err(|_| ContractError::CorruptFormat("TimeRange max_ts"))?;
-        out.push(TimeRange::inclusive(lo, hi)?);
+        out.push(decode_time_range(r)?);
     }
     Ok(out)
+}
+
+// Older snapshots could accumulate a disjoint hint for every scrape. Consume
+// them in bounded space, including snapshots larger than the old reader limit.
+fn decode_covered_times(r: &mut Reader<'_>, count: usize) -> Result<Vec<TimeRange>> {
+    let limit = CoverageManifest::MAX_COVERED_TIME_RANGES;
+    let mut hints = Vec::<TimeRange>::with_capacity(count.min(limit));
+    for _ in 0..count {
+        let next = decode_time_range(r)?;
+        if let Some(previous) = hints.last_mut() {
+            if next.min_ts <= previous.max_ts.saturating_add(1) {
+                return Err(ContractError::CorruptFormat("noncanonical covered times"));
+            }
+            if count > limit {
+                previous.max_ts = next.max_ts;
+                continue;
+            }
+        }
+        hints.push(next);
+    }
+    Ok(hints)
 }
 
 pub fn encode_coverage_manifest(out: &mut Vec<u8>, cm: &CoverageManifest) {
@@ -757,9 +790,11 @@ pub fn decode_coverage_manifest(r: &mut Reader<'_>) -> Result<CoverageManifest> 
     );
 
     let covered_seqs = decode_seq_ranges(r)?;
-    let covered_time_ranges = decode_time_ranges(r)?;
+    let hint_count = time_range_count(r)?;
+    let mut original_hints = *r;
+    let covered_time_ranges = decode_covered_times(r, hint_count)?;
     let pending_seq_ranges = decode_seq_ranges(r)?;
-    let pending_time_ranges = decode_time_ranges(r)?;
+    let pending_time_ranges = decode_pending_times(r)?;
     let flags = r
         .u8()
         .map_err(|_| ContractError::CorruptFormat("coverage flags"))?;
@@ -884,6 +919,11 @@ pub fn decode_coverage_manifest(r: &mut Reader<'_>) -> Result<CoverageManifest> 
         init_source,
     )?;
 
+    // A higher rejoin cut can make an already copied window pending again.
+    // Restore its bounds without marking any window complete.
+    for &tr in &covered_time_ranges {
+        cm.record_committed_time_range(tr);
+    }
     if !unknown_time_bounds_pending {
         if pending_time_ranges.is_empty() {
             let sr0 = covered_seqs
@@ -898,6 +938,10 @@ pub fn decode_coverage_manifest(r: &mut Reader<'_>) -> Result<CoverageManifest> 
             });
             cm.install_backfill_slice(Some(sr0), tr0)?;
         } else {
+            // Validate each completed interior window against the original
+            // intervals, even when we reduced a legacy list to its bounds.
+            let mut hints = (0..hint_count).map(|_| decode_time_range(&mut original_hints));
+            let mut current = None::<TimeRange>;
             for pair in pending_time_ranges.windows(2) {
                 let hole_lo = pair[0]
                     .max_ts
@@ -908,17 +952,21 @@ pub fn decode_coverage_manifest(r: &mut Reader<'_>) -> Result<CoverageManifest> 
                     .checked_sub(1)
                     .ok_or(ContractError::CorruptFormat("pending time hole underflow"))?;
                 if hole_lo <= hole_hi {
-                    cm.install_backfill_slice(None, TimeRange::inclusive(hole_lo, hole_hi)?)?;
+                    let hole = TimeRange::inclusive(hole_lo, hole_hi)?;
+                    while current.is_none_or(|hint| hint.max_ts < hole.min_ts) {
+                        current = Some(hints.next().ok_or(ContractError::CorruptFormat(
+                            "completed window missing from covered times",
+                        ))??);
+                    }
+                    if !current.is_some_and(|hint| hint.contains_range(hole)) {
+                        return Err(ContractError::CorruptFormat("incomplete covered window"));
+                    }
+                    cm.install_backfill_slice(None, hole)?;
                 }
             }
         }
     }
 
-    // A higher rejoin cut can make an already copied window pending again
-    // for new sequences. Restore its bounds without completing that window.
-    for &tr in &covered_time_ranges {
-        cm.record_committed_time_range(tr);
-    }
     for &sr in &covered_seqs {
         cm.record_committed_write(sr, None)?;
     }

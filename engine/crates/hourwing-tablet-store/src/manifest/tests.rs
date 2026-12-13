@@ -15,6 +15,91 @@ use hourwing_tablet_contract::{CanonicalLabel, SampleValue};
 
 const TABLET: TabletId = TabletId(1);
 
+fn legacy_coverage_times(count: usize, pending: &[TimeRange]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    put_uvarint(&mut bytes, u64::from(ScopeGroupId::SHARED.0));
+    put_uvarint(&mut bytes, TABLET.0);
+    bytes.extend_from_slice(&0_u16.to_le_bytes());
+    bytes.extend_from_slice(&127_u16.to_le_bytes());
+    put_uvarint(&mut bytes, 1);
+    put_uvarint(&mut bytes, 2);
+    let first = if pending.is_empty() {
+        TabletSeq(1)
+    } else {
+        TabletSeq(2)
+    };
+    encode_seq_ranges(&mut bytes, &[SeqRange::new(first, TabletSeq(2)).unwrap()]);
+    put_uvarint(&mut bytes, count as u64);
+    for tick in 0..count {
+        let ts = tick as i64 * 5_000;
+        put_varint(&mut bytes, ts);
+        put_varint(&mut bytes, ts);
+    }
+    if pending.is_empty() {
+        encode_seq_ranges(&mut bytes, &[]);
+        encode_time_ranges(&mut bytes, &[]);
+        bytes.extend_from_slice(&[0, 0]);
+    } else {
+        encode_seq_ranges(&mut bytes, &[SeqRange::single(TabletSeq(1)).unwrap()]);
+        encode_time_ranges(&mut bytes, pending);
+        bytes.extend_from_slice(&[0, 1, 1]);
+    }
+    bytes
+}
+
+#[test]
+fn recover_more_than_a_million_scrapes_without_rebuilding_a_per_scrape_table() {
+    let last = 1 << 20;
+    let bytes = legacy_coverage_times(last + 1, &[]);
+    let mut reader = Reader::new(&bytes);
+    let restored = decode_coverage_manifest(&mut reader).unwrap();
+    assert!(reader.is_empty());
+    assert_eq!(
+        restored.covered_time_ranges(),
+        &[TimeRange::inclusive(0, last as i64 * 5000).unwrap()]
+    );
+    assert!(restored.is_fully_caught_up());
+    let mut compact = Vec::new();
+    encode_coverage_manifest(&mut compact, &restored);
+    assert!(compact.len() < 64);
+    assert_eq!(
+        decode_coverage_manifest(&mut Reader::new(&compact)).unwrap(),
+        restored
+    );
+}
+
+#[test]
+fn compact_legacy_hints_only_after_validation_and_preserve_backfill_gaps() {
+    let count = CoverageManifest::MAX_COVERED_TIME_RANGES + 1;
+    let pending = [
+        TimeRange::inclusive(-10, 4999).unwrap(),
+        TimeRange::inclusive(5001, 9000).unwrap(),
+    ];
+    let bytes = legacy_coverage_times(count, &pending);
+    let restored = decode_coverage_manifest(&mut Reader::new(&bytes)).unwrap();
+    assert_eq!(restored.pending_time_ranges(), pending);
+    assert_eq!(restored.covered_time_ranges().len(), 1);
+    assert!(!restored.is_fully_caught_up());
+    let mut compact = Vec::new();
+    encode_coverage_manifest(&mut compact, &restored);
+    assert_eq!(
+        decode_coverage_manifest(&mut Reader::new(&compact)).unwrap(),
+        restored
+    );
+
+    // The old evidence contains 5000 but not 5001. Bounding the hints before
+    // checking this gap would silently accept a corrupt snapshot.
+    let invalid = [pending[0], TimeRange::inclusive(5002, 9000).unwrap()];
+    let invalid = legacy_coverage_times(count, &invalid);
+    assert!(decode_coverage_manifest(&mut Reader::new(&invalid)).is_err());
+    let mut unordered = Vec::new();
+    for tick in [2, 0] {
+        put_varint(&mut unordered, tick);
+        put_varint(&mut unordered, tick);
+    }
+    assert!(decode_covered_times(&mut Reader::new(&unordered), 2).is_err());
+}
+
 #[test]
 fn timestamp_only_cursor_replays_the_whole_unfinished_window() {
     let slots = SlotRange::new(0, 127).unwrap();
