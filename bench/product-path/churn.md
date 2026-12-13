@@ -60,6 +60,25 @@ Compare RSS growth per round and the storage counters under both workloads.
 The control holds cold cardinality fixed while history per cold ID grows.
 Differences can also reflect changes in data placement and compaction.
 
+### Concurrent dashboards
+
+To test reads in a separate experiment, add `--dashboard-qps 2` to the
+shared-period command and pick a fresh output file. Use a five-second
+period and at least three rounds. After two complete rounds, a four-thread
+pool schedules a total of two reads per second across the three entry
+points. Queries rotate among a single hot series, the hot set's summed
+five-minute counter rate, and the first cold series at its oldest
+timestamp. The most recent hot timestamp is the previous acknowledged
+round. The rate expectation includes the partial window before five
+minutes have elapsed.
+
+The `dashboard` receipt counts planned and completed queries and records
+per-panel latency from the scheduled tick, including queueing. Each reply
+must contain exactly one matching label set, timestamp and value.
+Errors are recorded without retries. Missing or incorrect results fail
+the run even when every writer met its deadline. Omit the option to keep
+the original write-only schedule during churn.
+
 ### Alternating waves
 
 The default alternating workload writes 1,801,000 samples across 901,000 distinct IDs.
@@ -82,7 +101,7 @@ python3 -B -m unittest discover -s bench/product-path -p test_churn.py -v
 ## What the run checks
 
 1. A round has two timed waves. The hot wave refreshes `--series` IDs from
-   zero on every round, with sample timestamps 15 seconds apart. The cold
+   zero on every round, with sample timestamps five seconds apart. The cold
    wave writes `--cold-per-period` IDs when specified and `--series` otherwise.
    Each cold wave gets a new, disjoint block by default. With
    `--reuse-cold-ids`, all cold waves start at ID `--series`. Cold timestamps
@@ -152,7 +171,10 @@ physical copies.
 - Each cold wave records `memory_counters` from the three nodes after the
   timed ACK and RSS sample. Compare heap buffers, mapped and touched file
   lengths, released bytes, postings charges, packed time ranges and pending
-  staging rows and compactions across rounds. These counters overlap. The RSS band still
+  staging rows and compactions across rounds. Seal counters describe new
+  scratch bytes, replaced older runs and reused prefixes. They count
+  successful installs. They do not measure physical disk traffic. These
+  counters overlap. The RSS band still
   uses the operating system samples alone. A released byte can be read
   again and counted again on the next pass.
 
