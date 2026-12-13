@@ -1275,6 +1275,18 @@ impl<F: Fs> WalIo<F> {
         bytes: Vec<u8>,
         seq_updates: Vec<(TabletId, TabletSeq)>,
     ) -> Result<WalFlushMeta> {
+        self.flush_ready(fs, start_lsn, end_lsn, bytes, seq_updates, None)
+    }
+
+    pub(crate) fn flush_ready(
+        &self,
+        fs: &F,
+        start_lsn: u64,
+        end_lsn: u64,
+        bytes: Vec<u8>,
+        seq_updates: Vec<(TabletId, TabletSeq)>,
+        collect_until: Option<Instant>,
+    ) -> Result<WalFlushMeta> {
         let mut prefix_wait = PrefixWait::default();
         let mut coord = self.coord.lock();
         if let Some(err) = &coord.poisoned {
@@ -1289,6 +1301,20 @@ impl<F: Fs> WalIo<F> {
             },
         );
         self.ready_cv.notify_all();
+
+        // One notification (including a spurious wakeup) ends collection.
+        // With no writer or pool lock held, a second submitter can become
+        // the flusher immediately. Durable visibility still follows only
+        // the shared sync, including on poison and rotation.
+        if let Some(deadline) = collect_until {
+            if !coord.flushing
+                && coord.ready.len() == 1
+                && coord.flushed_lsn.checked_add(1) == Some(start_lsn)
+                && deadline > Instant::now()
+            {
+                self.ready_cv.wait_until(&mut coord, deadline);
+            }
+        }
 
         loop {
             if let Some(err) = &coord.poisoned {
@@ -1641,6 +1667,53 @@ mod wait_tests {
             drop(writer);
             (first.join().unwrap(), second.join().unwrap())
         })
+    }
+
+    fn submit_together<F: Fs>(
+        wal: &WalIo<F>,
+        fs: &F,
+    ) -> (Result<WalFlushMeta>, Result<WalFlushMeta>) {
+        std::thread::scope(|scope| {
+            let mut coord = wal.coord.lock();
+            let timeout = Duration::from_secs(5);
+            let first = scope.spawn(move || {
+                let (bytes, last, seqs) = batch(1, 1);
+                wal.flush_ready(fs, 1, last, bytes, seqs, Some(Instant::now() + timeout))
+            });
+            assert!(!wal.ready_cv.wait_for(&mut coord, timeout).timed_out());
+            assert!(!coord.flushing && coord.ready.contains_key(&1));
+            assert_eq!(coord.flushed_lsn, 0);
+            drop(coord);
+            let (bytes, last, seqs) = batch(2, 3);
+            let second = wal.flush_ready(fs, 2, last, bytes, seqs, Some(Instant::now() + timeout));
+            (first.join().unwrap(), second)
+        })
+    }
+
+    #[test]
+    fn collecting_a_successor_waits_for_one_durable_barrier_and_propagates_sync_failure() {
+        let disk = CrashFs::new();
+        let wal = open_wal(&disk);
+        let (first, second) = submit_together(&wal, &disk);
+        assert_eq!(first.unwrap().flushed_lsn, 3);
+        assert_eq!(second.unwrap().flushed_lsn, 3);
+        assert_eq!(wal.total_syncs(), 1);
+        let (bytes, end, updates) = batch(4, 4);
+        let meta = wal
+            .flush_ready(&disk, 4, end, bytes, updates, Some(Instant::now()))
+            .unwrap();
+        assert_eq!((meta.flushed_lsn, wal.total_syncs()), (4, 2));
+
+        let disk = CrashFs::new();
+        drop(open_wal(&disk));
+        let rule = Rule::once(Op::SyncData, PathMatch::Any, Action::SyncFailure);
+        let fs = FaultFs::new(disk, 1, vec![rule]).unwrap();
+        let wal = open_wal(&fs);
+        let (first, second) = submit_together(&wal, &fs);
+        assert!(first.is_err() && second.is_err());
+        assert!(wal.wait_flushed(1).is_err());
+        assert_eq!(wal.last_durable_node_lsn(), 0);
+        assert_eq!(fs.faults().len(), 1);
     }
 
     #[test]

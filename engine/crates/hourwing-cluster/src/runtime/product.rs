@@ -1349,8 +1349,14 @@ impl ClusterRuntime {
             } => {
                 // WAL encoding, write_all_at, and sync_data run completely outside `node.pool`.
                 let flush_timer = crate::latency::REPLICA_FLUSH.timer();
+                let started = Instant::now();
                 let flush_result = flush.flush_durable();
                 drop(flush_timer);
+                if flush_result.is_ok() && receipts.len() > 1 {
+                    if let Some(product) = &self.product {
+                        product.writes.note_replica_flush(from, started);
+                    }
+                }
                 let mut pool = node.pool.write();
                 let outcome = pool.finish_prepared_replicate_batch(
                     tentative_results,

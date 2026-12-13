@@ -482,6 +482,7 @@ struct PendingWalBatch {
 pub struct PreparedWalFlush<F: Fs> {
     fs: Arc<F>,
     wal_io: Arc<WalIo<F>>,
+    collect_until: Option<std::time::Instant>,
     start_lsn: u64,
     end_lsn: u64,
     records: Vec<(TabletId, Epoch, TabletSeq, ScopeId, WalRecordPayload)>,
@@ -499,6 +500,7 @@ impl<F: Fs> PreparedWalFlush<F> {
         Self {
             fs,
             wal_io,
+            collect_until: None,
             start_lsn,
             end_lsn,
             records,
@@ -510,11 +512,20 @@ impl<F: Fs> PreparedWalFlush<F> {
         Self {
             fs,
             wal_io,
+            collect_until: None,
             start_lsn: target_lsn,
             end_lsn: target_lsn,
             records: Vec::new(),
             completed: false,
         }
+    }
+
+    /// Allow another ready batch to share the next barrier on an idle WAL.
+    /// Encoding consumes the same time budget. A waiter never delays an
+    /// existing flusher or an already assembled prefix.
+    pub fn collect_until(mut self, deadline: Option<std::time::Instant>) -> Self {
+        self.collect_until = deadline;
+        self
     }
 
     /// Encodes frames (pure CPU, no locks) and syncs them durably via `WalIo` (no pool lock).
@@ -532,12 +543,13 @@ impl<F: Fs> PreparedWalFlush<F> {
                 }
             };
         debug_assert_eq!(encoded_end_lsn, self.end_lsn);
-        self.wal_io.flush_encoded_batch(
+        self.wal_io.flush_ready(
             self.fs.as_ref(),
             self.start_lsn,
             self.end_lsn,
             bytes,
             seq_updates,
+            self.collect_until,
         )
     }
 
@@ -570,12 +582,13 @@ impl<F: Fs> PreparedWalFlush<F> {
                 _ => None,
             })
             .collect();
-        let meta = self.wal_io.flush_encoded_batch(
+        let meta = self.wal_io.flush_ready(
             self.fs.as_ref(),
             self.start_lsn,
             self.end_lsn,
             bytes,
             seq_updates,
+            self.collect_until,
         )?;
         Ok((meta, extracted))
     }

@@ -2985,7 +2985,7 @@ impl ClusterRuntime {
             .into_iter()
             .map(PrimaryWriteInput::measure)
             .collect();
-        self.append_primary_by_sub(primary_nid, inputs, write_tickets, &empty, None)?
+        self.append_primary_by_sub(primary_nid, inputs, write_tickets, &empty, None, None)?
             .into_iter()
             .collect()
     }
@@ -2997,6 +2997,7 @@ impl ClusterRuntime {
         write_tickets: &WriteTickets,
         caught_up_tablets: &BTreeSet<TabletId>,
         product_snapshot: Option<&RoutingTableSnapshot>,
+        collect_until: Option<Instant>,
     ) -> Result<Vec<Result<PrimaryDurableSub, ClusterHttpError>>, ClusterHttpError> {
         let mut primary_durable = Vec::with_capacity(planned_subs.len());
         let primary_node = self
@@ -3254,7 +3255,9 @@ impl ClusterRuntime {
                 // WAL frame encoding, write_all_at, and sync_data execute completely outside
                 // `primary_node.pool` and `product.cardinality.lock()`.
                 let flush_timer = crate::latency::PRIMARY_FLUSH.timer();
-                let flush_result = flush.flush_durable_for_replicate();
+                let flush_result = flush
+                    .collect_until(collect_until)
+                    .flush_durable_for_replicate();
                 drop(flush_timer);
                 let _publish = crate::latency::PRIMARY_PUBLISH.timer();
                 let mut pool = primary_node.pool.write();

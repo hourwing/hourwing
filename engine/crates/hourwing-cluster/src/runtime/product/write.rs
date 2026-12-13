@@ -6,6 +6,8 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{mpsc, OnceLock, Weak};
 
+mod colocated;
+
 const QUEUE_DEPTH: usize = 64;
 #[cfg(test)]
 const QUEUE_BYTES: usize = 192 << 20;
@@ -97,6 +99,8 @@ pub(crate) struct PrimaryWrites {
     wal_groups: AtomicU64,
     replica_calls: AtomicU64,
     commit_groups: AtomicU64,
+    traffic: colocated::Traffic,
+    shared_flush_hints: AtomicU64,
     /// Shrinks group batch limits while new series definitions are being cold-allocated.
     cold_mode: Arc<AtomicBool>,
 }
@@ -585,6 +589,10 @@ impl PrimaryWrites {
         }
     }
 
+    pub(super) fn note_replica_flush(&self, from: NodeId, started: Instant) {
+        self.traffic.replica(from, started);
+    }
+
     pub(super) fn status(&self) -> serde_json::Value {
         json!({
             "groups": self.groups.load(Ordering::Relaxed),
@@ -600,6 +608,10 @@ impl PrimaryWrites {
         for (name, value) in [
             ("groups_total", self.groups.load(Ordering::Relaxed)),
             ("wal_groups_total", self.wal_groups.load(Ordering::Relaxed)),
+            (
+                "shared_flush_hints_total",
+                self.shared_flush_hints.load(Ordering::Relaxed),
+            ),
             (
                 "replica_calls_total",
                 self.replica_calls.load(Ordering::Relaxed),
@@ -873,7 +885,8 @@ impl ClusterRuntime {
                 }
             }
         }
-        let (recovery_failed, _) = self.replicate_primary_prefix(id, node, &tickets, recovery)?;
+        let (recovery_failed, _) =
+            self.replicate_primary_prefix(id, node, &tickets, recovery, colocated::Collect::Off)?;
         failed.extend(recovery_failed);
 
         let mut sizes = Vec::with_capacity(inputs.len());
@@ -897,12 +910,17 @@ impl ClusterRuntime {
             }));
         }
 
+        let join = writes.traffic.begin(&product.rpc, &flattened);
+        if join != colocated::Collect::Off {
+            writes.shared_flush_hints.fetch_add(1, Ordering::Relaxed);
+        }
         let mut results = self.append_primary_by_sub(
             id,
             flattened,
             &tickets,
             &caught_up_tablets,
             Some(&snapshot),
+            join.before_append(),
         )?;
         let mut replication = ReplicaBatches::new();
         let mut had_new_series = false;
@@ -933,7 +951,7 @@ impl ClusterRuntime {
             );
         }
         let (failed, post_commit_snapshot) =
-            self.replicate_primary_prefix(id, node, &tickets, replication)?;
+            self.replicate_primary_prefix(id, node, &tickets, replication, join)?;
         let snapshot = match post_commit_snapshot {
             Some(snapshot) => snapshot,
             None => self.refresh_snapshot()?,
@@ -997,6 +1015,7 @@ impl ClusterRuntime {
         node: &StorageNode,
         tickets: &WriteTickets,
         batches: ReplicaBatches,
+        join: colocated::Collect,
     ) -> Result<(TabletFailures, Option<Arc<RoutingTableSnapshot>>), ClusterHttpError> {
         let mut failed = TabletFailures::new();
         if batches.is_empty() {
@@ -1226,7 +1245,9 @@ impl ClusterRuntime {
             // WAL commit-advance sync runs outside `node.pool` and can coalesce with
             // concurrent secondary replication frames on the same node!
             let flush_timer = crate::latency::COMMIT_FLUSH.timer();
-            let flush_result = flush.flush_durable();
+            let flush_result = flush
+                .collect_until(product.writes.traffic.before_commit(join))
+                .flush_durable();
             drop(flush_timer);
             {
                 let mut pool = node.pool.write();
@@ -2758,7 +2779,7 @@ mod tests {
                 let tickets = primary.pin_write_tickets(NodeId(1), &items).unwrap();
                 let items = items.into_iter().map(PrimaryWriteInput::measure).collect();
                 let res = primary
-                    .append_primary_by_sub(NodeId(1), items, &tickets, &BTreeSet::new(), None)
+                    .append_primary_by_sub(NodeId(1), items, &tickets, &BTreeSet::new(), None, None)
                     .unwrap();
                 assert!(res[0].is_ok());
             }
