@@ -57,6 +57,10 @@ fn validate_label(previous: Option<&str>, name: &str, value: &str) -> Result<()>
 
 /// Validates that the labels fit a durable series definition and have unique, sorted names.
 pub fn validate_canonical_labels(labels: &[CanonicalLabel]) -> Result<()> {
+    validated_label_size(labels).map(|_| ())
+}
+
+fn validated_label_size(labels: &[CanonicalLabel]) -> Result<usize> {
     if labels.len() > MAX_SERIES_LABELS {
         return Err(ContractError::InvalidArgument(
             "series exceeds the label count limit",
@@ -68,11 +72,13 @@ pub fn validate_canonical_labels(labels: &[CanonicalLabel]) -> Result<()> {
         ));
     }
     let mut previous = None;
+    let mut packed_bytes = 0;
     for label in labels {
         validate_label(previous, &label.name, &label.value)?;
+        packed_bytes += label.name.len() + label.value.len() + 2;
         previous = Some(label.name.as_str());
     }
-    Ok(())
+    Ok(packed_bytes)
 }
 
 /// Appends deterministic `name 0xFF value 0xFF ...` packed bytes for `labels` to `out`.
@@ -383,7 +389,9 @@ fn fast_uvarint(buf: &[u8], pos: &mut usize) -> Option<usize> {
 // These coordinates live only in memory and disposable page images.
 const ARENA_SLAB_BITS: u32 = 28;
 const ARENA_OFFSET_BITS: u32 = 18;
-const ARENA_LEN_BITS: u32 = 25;
+// Use the spare wide-layout bits for callers of the allocator API. Product
+// requests are smaller. A key that cannot drain would pin all later changes.
+const ARENA_LEN_BITS: u32 = 31;
 const SHORT_LEN_BITS: u32 = 16;
 const _: () = assert!(ARENA_SLAB_BITS + ARENA_OFFSET_BITS + SHORT_LEN_BITS == 62);
 const _: () = assert!(ARENA_SLAB_BITS + ARENA_LEN_BITS <= 62);
@@ -1262,6 +1270,15 @@ struct PackedArena {
 }
 
 impl PackedArena {
+    fn check_key_size(len: usize) -> Result<()> {
+        if len > ARENA_MAX_LEN as usize {
+            return Err(ContractError::InvalidArgument(
+                "packed allocator label key exceeds the arena length limit",
+            ));
+        }
+        Ok(())
+    }
+
     const SLAB_BYTES: usize = 64 << 10;
     // Private to allocator coordinates. The stored length is always the logical
     // packed length, so mismatched lengths can be rejected before a page fault.
@@ -2046,7 +2063,7 @@ impl PrimarySeriesAllocator {
                 expected: self.slot_range,
             });
         }
-        validate_canonical_labels(canonical_labels)?;
+        PackedArena::check_key_size(validated_label_size(canonical_labels)?)?;
         let (fingerprint, hit) = with_packed_canonical_labels(canonical_labels, |packed| {
             let fp = fingerprint_packed_labels(scope_id, packed);
             let hit = self.lookup_packed_entry(fp, scope_id, packed);
@@ -2142,6 +2159,7 @@ impl PrimarySeriesAllocator {
                 expected: allocator.slot_range,
             });
         }
+        PackedArena::check_key_size(packed_labels.len())?;
         let fingerprint = fingerprint_packed_labels(scope_id, packed_labels);
         if let Some(hit) = allocator.lookup_packed_entry(fingerprint, scope_id, packed_labels) {
             if hit.durable {
@@ -2239,7 +2257,7 @@ impl PrimarySeriesAllocator {
     /// Validates a restoration and reports whether it would change the allocator.
     pub fn needs_restore(&self, def: &SeriesDef) -> Result<bool> {
         def.series_id.validate_in_range(self.slot_range)?;
-        validate_canonical_labels(&def.canonical_labels)?;
+        PackedArena::check_key_size(validated_label_size(&def.canonical_labels)?)?;
         if let Some(existing) = self.pending_definition(def.series_id) {
             if existing.scope_id != def.scope_id
                 || !with_packed_canonical_labels(&def.canonical_labels, |packed| {
@@ -2991,6 +3009,7 @@ mod tests {
                     (1, 65_535),
                     (0, 65_536),
                     (0, length),
+                    (0, 32 << 20),
                     (0, ARENA_MAX_LEN),
                 ] {
                     let meta = pack_arena_meta(index, at, bytes, flag).unwrap();
@@ -3005,6 +3024,8 @@ mod tests {
         assert!(pack_arena_meta(0, ARENA_MAX_OFFSET + 1, 0, false).is_none());
         assert!(pack_arena_meta(0, 1, 65_536, true).is_none());
         assert!(pack_arena_meta(0, 0, ARENA_MAX_LEN + 1, false).is_none());
+        assert!(PackedArena::check_key_size(ARENA_MAX_LEN as usize).is_ok());
+        assert!(PackedArena::check_key_size(ARENA_MAX_LEN as usize + 1).is_err());
     }
 
     #[test]
