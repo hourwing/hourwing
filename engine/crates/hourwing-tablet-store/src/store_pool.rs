@@ -5293,6 +5293,85 @@ mod tests {
     }
 
     #[test]
+    fn sealing_both_identity_indexes_survives_a_concurrent_wal_reservation() {
+        let root = tempfile::tempdir().unwrap();
+        let mut pool = PersistentTabletPool::open(
+            CrashFs::new(),
+            "/seal-pending",
+            Arc::new(SimClock::new(0)),
+            TabletPoolConfig::default(),
+        )
+        .unwrap();
+        let [original, _] = seed_commit_batch(&mut pool);
+        pool.advance_committed_batch(&COMMIT_BATCH).unwrap();
+        let tablet = TabletId(1);
+        let state = &pool.tablets[&tablet];
+        let plans = [
+            state.directory.page_plan(1).unwrap(),
+            state.allocator.as_ref().unwrap().page_plan(1).unwrap(),
+        ]
+        .map(|plan| (tablet, identity::Plan::Seal(plan)));
+        let (ready, errors) = identity::prepare(
+            &hourwing_faultfs::RealFs::default(),
+            root.path(),
+            Vec::from(plans),
+        );
+        assert_eq!(errors, 0);
+        assert_eq!(ready.len(), 2);
+
+        let (def, _) = pool
+            .allocate_series(
+                tablet,
+                ScopeId(2),
+                SlotId(0),
+                vec![CanonicalLabel::new("__name__", "after_seal").unwrap()],
+                OriginSeq::ZERO,
+            )
+            .unwrap();
+        let added = def.series_id;
+        let batch = NodeWriteBatch {
+            sub_batches: vec![TabletWriteSubBatch {
+                tablet_id: tablet,
+                epoch: Epoch(1),
+                scope_id: ScopeId(2),
+                sub_batch_id: SubBatchId(2),
+                payload_sha256: [2; 32],
+                series_defs: vec![def],
+                samples: vec![(added, 2000, SampleValue::Float(2.0))],
+            }],
+        };
+        let PreparedWriteBatch::Pending { flush, .. } =
+            pool.prepare_node_write_batch_for_replicate(batch, &[])
+        else {
+            panic!("expected a pending new ID");
+        };
+        pool.install_identity_pages(&ready, errors);
+        let written = pool.identity_seal_bytes();
+        assert!(written.0 > 0);
+        assert_eq!(pool.identity_page_stats(), (0, 0, 0));
+        assert!(!pool.tablets[&tablet].directory.contains_series(added));
+        // The old bases no longer match. Reject both stale pages without
+        // breaking the shared directory or allocator in the queue.
+        pool.install_identity_pages(&ready, errors);
+        assert_eq!(pool.identity_seal_bytes(), written);
+        drop(ready);
+        let pending = pool.pending_or_live_tablet(tablet).unwrap();
+        assert_eq!(pending.directory.paged_identities(), 1);
+        assert_eq!(pending.allocator.as_ref().unwrap().paged_identities(), 1);
+        let next = prepare_existing_row(&mut pool, added, 3);
+        let (first, _) = flush.flush_durable_for_replicate().unwrap();
+        pool.publish_wal_up_to(&first);
+        assert_eq!(pool.identity_page_stats(), (1, 1, 0));
+        pool.publish_wal_up_to(&next.flush_durable().unwrap());
+        assert_eq!(pool.identity_page_stats(), (1, 1, 0));
+        let state = &pool.tablets[&tablet];
+        for id in [original, added] {
+            let visible = state.directory.get(id).unwrap();
+            assert_eq!(state.allocator.as_ref().unwrap().get(id), Some(visible));
+        }
+    }
+
+    #[test]
     fn primary_replication_matches_full_ordinal_counting_for_sorted_and_repeated_ids() {
         let mut pool = PersistentTabletPool::open(
             CrashFs::new(),

@@ -54,6 +54,44 @@ pub(super) enum Prepared {
     Fold(PreparedDirectoryFold),
 }
 
+impl Prepared {
+    fn install(&self, state: &mut DiskTabletState) -> Option<(u64, u64, u64)> {
+        match self {
+            Self::Seal(pages) => pages
+                .install(&mut state.directory, state.allocator.as_mut())
+                .then(|| pages.seal_bytes()),
+            Self::Fold(fold) => fold.install(&mut state.directory),
+        }
+    }
+
+    fn install_pending(
+        &self,
+        live: &DiskTabletState,
+        staged: &mut DiskTabletState,
+        tip: &mut PendingTabletDelta,
+    ) -> Option<(u64, u64, u64)> {
+        let same_allocator = match (&tip.allocator, &staged.allocator) {
+            (Some(queued), Some(seed)) => Arc::ptr_eq(queued, seed),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_allocator || !Arc::ptr_eq(&tip.directory, &staged.directory) {
+            return None;
+        }
+
+        // The pending seed and its last queued delta share two outer Arcs.
+        // Under the pool lock, release the queue's handles so an unpinned
+        // suffix can swap its immutable base without cloning the whole delta.
+        // Always reattach the seed, even when a stale seal is rejected.
+        tip.directory = live.directory.clone();
+        tip.allocator = None;
+        let installed = self.install(staged);
+        tip.directory = staged.directory.clone();
+        tip.allocator = staged.allocator.clone();
+        installed
+    }
+}
+
 pub(super) type Plans = Vec<(TabletId, Plan)>;
 pub(super) type Ready = Vec<(TabletId, Prepared)>;
 
@@ -248,36 +286,18 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         self.identity_page_failures = self.identity_page_failures.saturating_add(errors);
         for (id, item) in ready {
             if let Some(state) = self.tablets.get_mut(id) {
-                let installed = match item {
-                    Prepared::Seal(pages) => pages
-                        .install(&mut state.directory, state.allocator.as_mut())
-                        .then(|| pages.seal_bytes()),
-                    Prepared::Fold(fold) => match self.pending_tablets.get_mut(id) {
-                        None => fold.install(&mut state.directory),
-                        Some((lsn, staged)) => {
-                            // The newest queued delta and the seed for later WAL
-                            // reservations must share one generation. Change only
-                            // their representation. The published state and all
-                            // earlier prefixes stay untouched until their barrier.
-                            let Some(tip) = self
-                                .pending_wal_queue
-                                .iter_mut()
-                                .rev()
-                                .find(|batch| batch.end_lsn == *lsn)
-                                .and_then(|batch| batch.deltas.get_mut(id))
-                            else {
-                                continue;
-                            };
-                            if !Arc::ptr_eq(&tip.directory, &staged.directory) {
-                                continue;
-                            }
-                            let installed = fold.install(&mut staged.directory);
-                            if installed.is_some() {
-                                tip.directory = staged.directory.clone();
-                            }
-                            installed
-                        }
-                    },
+                // The next WAL publication replaces both live indexes. Apply
+                // the new representation to the newest unpublished state so
+                // that no older prefix exposes a later definition.
+                let installed = match self.pending_tablets.get_mut(id) {
+                    None => item.install(state),
+                    Some((lsn, staged)) => self
+                        .pending_wal_queue
+                        .iter_mut()
+                        .rev()
+                        .find(|batch| batch.end_lsn == *lsn)
+                        .and_then(|batch| batch.deltas.get_mut(id))
+                        .and_then(|tip| item.install_pending(state, staged, tip)),
                 };
                 if let Some((written, replaced, reused)) = installed {
                     let stats = &mut self.identity_seals;
