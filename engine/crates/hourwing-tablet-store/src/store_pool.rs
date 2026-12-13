@@ -64,6 +64,8 @@ mod bounds;
 mod catalog;
 mod identity;
 mod online;
+#[cfg(test)]
+mod orphan_tests;
 mod rate_read;
 mod repair;
 mod selected_read;
@@ -803,6 +805,150 @@ impl TabletFenceSnapshot {
     }
 }
 
+/// Identifies a pair of immutable primary indexes. Changes go through
+/// Arc::make_mut or replacement, so a weak handle cannot follow a change
+/// or keep a superseded directory resident while a peer is being queried.
+pub struct PrimaryIdentityVersion {
+    allocator: std::sync::Weak<PrimarySeriesAllocator>,
+    directory: std::sync::Weak<ReplicaSeriesDirectory>,
+}
+
+impl PrimaryIdentityVersion {
+    /// A reservation alone is insufficient. Use the actual definition
+    /// origin that would accompany the samples in a backfill epoch.
+    pub fn lookup(&self, scope: ScopeId, packed: &[u8]) -> Option<(SeriesId, OriginSeq)> {
+        let id = self
+            .allocator
+            .upgrade()?
+            .lookup_reserved_id(scope, packed)?;
+        let origin = self
+            .directory
+            .upgrade()?
+            .known_series_origin(scope, id)
+            .ok()?;
+        Some((id, origin))
+    }
+}
+
+// Only constructed when the selected V2 root has been stabilized and
+// optional scratch pages cannot be created for lack of space.
+struct OrphanCheck {
+    files: BTreeSet<PathBuf>,
+    replay_ids: BTreeSet<(TabletId, SeriesId)>,
+}
+
+impl OrphanCheck {
+    fn prepare<F: Fs>(
+        fs: &F,
+        root: &Path,
+        catalog: &CatalogRoot,
+        manifest_node_lsn: u64,
+        entries: &[hourwing_faultfs::DirEntry],
+        segments: &[(u64, PathBuf)],
+    ) -> Result<Option<Self>> {
+        // Use the scratch writer's actual reserve. An unsupported backend
+        // or an unrelated I/O error is not evidence of space pressure.
+        let space = fs
+            .page_writer(root)
+            .and_then(|writer| writer.map_or(Ok(()), |w| w.preflight(1)));
+        if !matches!(space, Err(e) if e.kind() == std::io::ErrorKind::StorageFull) {
+            return Ok(None);
+        }
+
+        let mut files = BTreeSet::new();
+        for entry in entries {
+            let Some(name) = entry.path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if is_catalog_file_name(name) {
+                files.insert(root.join(name));
+            }
+        }
+
+        // Reconcile all branch, leaf and metadata references, including
+        // exact pack counts. A live pack can be much older than the root.
+        catalog.visit_live_files(fs, root, |path| {
+            if !files.remove(path) {
+                return Err(ContractError::CorruptFormat(
+                    "live catalog pack missing from directory",
+                ));
+            }
+            Ok(())
+        })?;
+        if files.is_empty()
+            || files
+                .iter()
+                .any(|path| !matches!(fs.metadata(path), Ok(m) if !m.is_dir))
+        {
+            return Ok(None);
+        }
+
+        // Before the cut replay restores receipts and staged rows without
+        // consulting the directory. After it, retain every ID involved in
+        // conflict or known-reference checks. Never seed an allocator or
+        // serve a read from this projection.
+        // Bound the extra set independently of the history. Large tails
+        // and torn rotations retain the original recovery/cleanup order.
+        const MAX_KEYS: usize = 128 * 1024;
+        let mut keys = BTreeSet::new();
+        for (_, path) in segments {
+            let SegmentScanOutcome::Valid {
+                records,
+                had_torn_tail: false,
+                ..
+            } = scan_wal_segment(fs, path)?
+            else {
+                return Ok(None);
+            };
+            for record in records {
+                if record.node_lsn <= manifest_node_lsn {
+                    continue;
+                }
+                let (definitions, references): (&[SeriesDef], &[TimedSample]) =
+                    match &record.payload {
+                        WalRecordPayload::PrimaryWrite { series_defs, .. } => (series_defs, &[]),
+                        WalRecordPayload::SecondaryReplicate {
+                            inline_series_defs,
+                            samples,
+                            ..
+                        } => (inline_series_defs, samples),
+                        WalRecordPayload::Fence { .. }
+                        | WalRecordPayload::AdvanceCommitted { .. }
+                        | WalRecordPayload::MarkRetainedSource { .. }
+                        | WalRecordPayload::PromoteLearnerToSecondary { .. }
+                        | WalRecordPayload::PromoteToPrimary { .. }
+                        | WalRecordPayload::AdvanceIncumbentEpoch { .. }
+                        | WalRecordPayload::InstallPortableRetryLedger { .. } => continue,
+                    };
+                for id in definitions
+                    .iter()
+                    .map(|d| d.series_id)
+                    .chain(references.iter().map(|s| s.series_id))
+                {
+                    keys.insert((record.header.tablet_id, id));
+                    if keys.len() > MAX_KEYS {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+        Ok(Some(Self {
+            files,
+            replay_ids: keys,
+        }))
+    }
+
+    fn reclaim<F: Fs>(self, fs: &F, root: &Path) -> Result<()> {
+        for path in self.files {
+            fs.unlink(&path).map_err(|e| {
+                ContractError::StorageIo(format!("unlink orphan {}: {e}", path.display()))
+            })?;
+        }
+        fs.sync_dir(root)
+            .map_err(|e| ContractError::StorageIo(format!("sync_dir catalog cleanup: {e}")))
+    }
+}
+
 /// Multi-tablet persistent storage engine backed by `hourwing-faultfs::Fs` (`HWTBWAL1`, `HWTBMAN1`,
 /// `HWTBL0P1`, `HWPART01`).
 pub struct PersistentTabletPool<F: Fs, C: Clock> {
@@ -866,6 +1012,8 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
     }
 
     /// Opens or recovers a store directory using a shared `Arc<F>` handle.
+    /// As with `open`, the low-level caller must exclude other users of the
+    /// directory, including a running product node.
     pub fn open_shared(
         fs: Arc<F>,
         root: impl Into<PathBuf>,
@@ -901,6 +1049,49 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         })?;
         ensure_root_dir_durable(fs.as_ref(), &root)?;
 
+        // The node owns the parent process lock. Also exclude another
+        // open_product on this pool, including during a V1 -> V2 migration.
+        // Low-level callers keep their existing external exclusion contract.
+        let mut lock = if serving {
+            Some(
+                fs.lock_exclusive(&root.join("tablet-pool.lock"))
+                    .map_err(|e| {
+                        ContractError::StorageIo(format!(
+                            "lock tablet pool {}: {e}",
+                            root.display()
+                        ))
+                    })?,
+            )
+        } else {
+            None
+        };
+        let mut try_reclaim = lock.is_some() && config.label_cache_bytes.is_some();
+        loop {
+            if let Some(pool) = Self::recover_once(
+                fs.clone(),
+                root.clone(),
+                clock.clone(),
+                config,
+                &mut lock,
+                try_reclaim,
+            )? {
+                return Ok(pool);
+            }
+            // A validation pass cannot serve reads or seed allocators. Drop
+            // all its state before the ordinary, complete recovery.
+            try_reclaim = false;
+        }
+    }
+
+    fn recover_once(
+        fs: Arc<F>,
+        root: PathBuf,
+        clock: Arc<C>,
+        config: TabletPoolConfig,
+        product_lock: &mut Option<hourwing_faultfs::LockGuard>,
+        try_reclaim: bool,
+    ) -> Result<Option<Self>> {
+        let serving = product_lock.is_some();
         let reopen_now = clock.now_millis();
         let tier_classifier = ScopeTierClassifier::new(config.tier_config)?;
         let mut recovery = bounds::Recovery::new(fs.as_ref(), &root, &config);
@@ -911,6 +1102,115 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             Some(opened) => (opened.snapshot, opened.catalog.map(Arc::new)),
             None => (NodeManifestSnapshot::empty(), None),
         };
+
+        // Discover and validate one ordered chain before either pass can
+        // allocate a segment body. Only the small torn-tip check reads a file
+        // before the names are known to be contiguous.
+        let dir_entries = fs
+            .read_dir(&root)
+            .map_err(|e| ContractError::StorageIo(format!("read_dir {}: {e}", root.display())))?;
+        let mut wal_files: Vec<(u64, PathBuf)> = Vec::new();
+        for de in &dir_entries {
+            if let Some(name) = de.path.file_name().and_then(|n| n.to_str()) {
+                if let Some(seg_seq) = parse_wal_segment_filename(name) {
+                    if seg_seq == 0 {
+                        return Err(ContractError::CorruptFormat("WAL segment_seq must be >= 1"));
+                    }
+                    wal_files.push((seg_seq, de.path.clone()));
+                }
+            }
+        }
+        wal_files.sort_unstable_by_key(|&(seq, _)| seq);
+
+        let mut manifest_closed_map: BTreeMap<u64, ClosedWalSegmentMeta> = BTreeMap::new();
+        for closed_meta in snapshot.closed_wal_segments {
+            if closed_meta.span.segment_seq == 0
+                || closed_meta.span.segment_seq >= snapshot.active_wal_segment_seq
+            {
+                return Err(ContractError::CorruptFormat(
+                    "invalid closed WAL segment_seq in HWTBMAN1",
+                ));
+            }
+            manifest_closed_map.insert(closed_meta.span.segment_seq, closed_meta);
+        }
+
+        let mut relevant_wals: Vec<(u64, PathBuf)> = wal_files
+            .into_iter()
+            .filter(|&(seq, _)| {
+                seq >= snapshot.active_wal_segment_seq || manifest_closed_map.contains_key(&seq)
+            })
+            .collect();
+
+        // Resolve the physical tip before classifying any segment as closed.
+        // Only an unreferenced, header-sized tail can be a torn rotation.
+        // Delay removing it until the rest of the chain has passed validation.
+        let torn_tip = match relevant_wals.last() {
+            Some((seq, path))
+                if *seq > snapshot.active_wal_segment_seq || snapshot.manifest_seq == 0 =>
+            {
+                let len = fs
+                    .metadata(path)
+                    .map_err(|error| {
+                        ContractError::StorageIo(format!("stat WAL {}: {error}", path.display()))
+                    })?
+                    .len;
+                if len <= hourwing_tablet_contract::format::WAL_SEGMENT_HEADER_LEN as u64
+                    && matches!(
+                        scan_wal_segment(fs.as_ref(), path)?,
+                        SegmentScanOutcome::TornSegmentHeader
+                    )
+                {
+                    relevant_wals.pop()
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        // Validate the manifest and rotation chain using just the ordered names.
+        let missing = |seq: u64| {
+            relevant_wals
+                .binary_search_by_key(&seq, |(id, _)| *id)
+                .is_err()
+        };
+        if manifest_closed_map.keys().any(|&seq| missing(seq)) {
+            return Err(ContractError::CorruptFormat(
+                "closed WAL segment referenced by HWTBMAN1 is missing",
+            ));
+        }
+        if snapshot.manifest_seq > 0 && missing(snapshot.active_wal_segment_seq) {
+            return Err(ContractError::CorruptFormat(
+                "active WAL segment referenced by HWTBMAN1 is missing",
+            ));
+        }
+        let mut expected_chain_seq = snapshot.active_wal_segment_seq;
+        for (seq, _) in relevant_wals
+            .iter()
+            .filter(|(seq, _)| *seq >= snapshot.active_wal_segment_seq)
+        {
+            if *seq != expected_chain_seq {
+                return Err(ContractError::CorruptFormat(
+                    "missing WAL segment in active rotation chain",
+                ));
+            }
+            expected_chain_seq = expected_chain_seq
+                .checked_add(1)
+                .ok_or(ContractError::CorruptFormat("WAL segment_seq overflow"))?;
+        }
+
+        let orphan_check = match catalog_root.as_deref() {
+            Some(catalog) if try_reclaim && torn_tip.is_none() => OrphanCheck::prepare(
+                fs.as_ref(),
+                &root,
+                catalog,
+                snapshot.manifest_node_lsn,
+                &dir_entries,
+                &relevant_wals,
+            )?,
+            _ => None,
+        };
+        drop(dir_entries);
 
         let mut tablets: BTreeMap<TabletId, DiskTabletState> = BTreeMap::new();
         let label_cache = config
@@ -947,6 +1247,14 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             .with_limit(recovery_limit.after(restored));
             if let Some(catalog) = &catalog_root {
                 catalog.visit_tablet_defs(fs.as_ref(), &root, tid, |def| {
+                    // Always decode and validate every leaf, even if the
+                    // WAL never needs to look this particular ID up.
+                    if orphan_check
+                        .as_ref()
+                        .is_some_and(|check| !check.replay_ids.contains(&(tid, def.series_id)))
+                    {
+                        return Ok(());
+                    }
                     rebuild.apply(&mut directory, def)
                 })?;
             } else {
@@ -1095,100 +1403,6 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     recovery_limit.check(identity_page_failures, || restored)?;
                 }
             }
-        }
-
-        // Discover and replay shared WAL segments in ascending segment_seq order.
-        let dir_entries = fs
-            .read_dir(&root)
-            .map_err(|e| ContractError::StorageIo(format!("read_dir {}: {e}", root.display())))?;
-        let mut wal_files: Vec<(u64, PathBuf)> = Vec::new();
-        for de in &dir_entries {
-            if let Some(name) = de.path.file_name().and_then(|n| n.to_str()) {
-                if let Some(seg_seq) = parse_wal_segment_filename(name) {
-                    if seg_seq == 0 {
-                        return Err(ContractError::CorruptFormat("WAL segment_seq must be >= 1"));
-                    }
-                    wal_files.push((seg_seq, de.path.clone()));
-                }
-            }
-        }
-        wal_files.sort_unstable_by_key(|&(seq, _)| seq);
-
-        let mut manifest_closed_map: BTreeMap<u64, ClosedWalSegmentMeta> = BTreeMap::new();
-        for closed_meta in &snapshot.closed_wal_segments {
-            if closed_meta.span.segment_seq == 0
-                || closed_meta.span.segment_seq >= snapshot.active_wal_segment_seq
-            {
-                return Err(ContractError::CorruptFormat(
-                    "invalid closed WAL segment_seq in HWTBMAN1",
-                ));
-            }
-            manifest_closed_map.insert(closed_meta.span.segment_seq, closed_meta.clone());
-        }
-
-        let mut relevant_wals: Vec<(u64, PathBuf)> = wal_files
-            .into_iter()
-            .filter(|&(seq, _)| {
-                seq >= snapshot.active_wal_segment_seq || manifest_closed_map.contains_key(&seq)
-            })
-            .collect();
-
-        // Resolve the physical tip before classifying any segment as closed.
-        // Only an unreferenced, header-sized tail can be a torn rotation.
-        // Delay removing it until the rest of the chain has passed validation.
-        let torn_tip = match relevant_wals.last() {
-            Some((seq, path))
-                if *seq > snapshot.active_wal_segment_seq || snapshot.manifest_seq == 0 =>
-            {
-                let len = fs
-                    .metadata(path)
-                    .map_err(|error| {
-                        ContractError::StorageIo(format!("stat WAL {}: {error}", path.display()))
-                    })?
-                    .len;
-                if len <= hourwing_tablet_contract::format::WAL_SEGMENT_HEADER_LEN as u64
-                    && matches!(
-                        scan_wal_segment(fs.as_ref(), path)?,
-                        SegmentScanOutcome::TornSegmentHeader
-                    )
-                {
-                    relevant_wals.pop()
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-
-        // Validate the manifest and rotation chain using just the ordered names.
-        let missing = |seq: u64| {
-            relevant_wals
-                .binary_search_by_key(&seq, |(id, _)| *id)
-                .is_err()
-        };
-        if manifest_closed_map.keys().any(|&seq| missing(seq)) {
-            return Err(ContractError::CorruptFormat(
-                "closed WAL segment referenced by HWTBMAN1 is missing",
-            ));
-        }
-        if snapshot.manifest_seq > 0 && missing(snapshot.active_wal_segment_seq) {
-            return Err(ContractError::CorruptFormat(
-                "active WAL segment referenced by HWTBMAN1 is missing",
-            ));
-        }
-        let mut expected_chain_seq = snapshot.active_wal_segment_seq;
-        for (seq, _) in relevant_wals
-            .iter()
-            .filter(|(seq, _)| *seq >= snapshot.active_wal_segment_seq)
-        {
-            if *seq != expected_chain_seq {
-                return Err(ContractError::CorruptFormat(
-                    "missing WAL segment in active rotation chain",
-                ));
-            }
-            expected_chain_seq = expected_chain_seq
-                .checked_add(1)
-                .ok_or(ContractError::CorruptFormat("WAL segment_seq overflow"))?;
         }
 
         let mut closed_segments: Vec<ClosedWalSegmentMeta> = Vec::new();
@@ -1428,7 +1642,19 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
 
         // Finish validation before truncation. Replayed receipts can ACK retries without
         // another write, so recovery must fail before publishing them if a barrier fails.
+        if orphan_check.is_some()
+            && (torn_tip.is_some() || pending_wal_sync.iter().any(|(_, cut)| cut.is_some()))
+        {
+            // Never perform a tail repair using a projected directory.
+            return Ok(None);
+        }
         stabilize_recovered_wal(fs.as_ref(), &root, &pending_wal_sync)?;
+        if let Some(check) = orphan_check {
+            // WAL is self-contained relative to the stabilized catalog.
+            // Only canonical, unreachable packs may go before a full rebuild.
+            check.reclaim(fs.as_ref(), &root)?;
+            return Ok(None);
+        }
         if let Some((_, path)) = torn_tip {
             fs.unlink(&path).map_err(|error| {
                 ContractError::StorageIo(format!(
@@ -1527,7 +1753,9 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             config,
             tablets,
             fences,
-            wal: Arc::new(WalIo::new(wal)),
+            // Only the completed recovery takes ownership. The caller keeps
+            // the same lock across validation, reclamation and full replay.
+            wal: Arc::new(WalIo::with_product_lock(wal, product_lock.take())),
             next_reserved_node_lsn,
             published_node_lsn,
             published_active_segment_seq,
@@ -1556,7 +1784,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         // STATUS may be the first request after restart. A default-clear
         // reply would lift the primary's pause before any WAL is staged.
         pool.update_identity_pressure(false);
-        Ok(pool)
+        Ok(Some(pool))
     }
 
     // A checkpoint from before the local receipt suffix only carries the
@@ -2506,6 +2734,39 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             .values()
             .map(|state| state.retry_ledger.local_replications().len() as u64)
             .sum()
+    }
+
+    pub fn primary_identity_version(&self, tablet: TabletId) -> Option<PrimaryIdentityVersion> {
+        let state = self.tablets.get(&tablet)?;
+        Some(PrimaryIdentityVersion {
+            allocator: Arc::downgrade(state.allocator.as_ref()?),
+            directory: Arc::downgrade(&state.directory),
+        })
+    }
+
+    pub fn primary_identity_unchanged(
+        &self,
+        tablet: TabletId,
+        version: &PrimaryIdentityVersion,
+    ) -> bool {
+        self.primary_identity_version(tablet).is_some_and(|now| {
+            version.allocator.ptr_eq(&now.allocator) && version.directory.ptr_eq(&now.directory)
+        })
+    }
+
+    /// A proof is valid only for this exact installed secondary. Never
+    /// answer with a pending WAL view, a donor or an older epoch.
+    pub fn secondary_directory(
+        &self,
+        tablet: TabletId,
+        epoch: Epoch,
+    ) -> Option<Arc<ReplicaSeriesDirectory>> {
+        let state = self.tablets.get(&tablet)?;
+        let fence = &state.fence;
+        (fence.role == TabletRole::Secondary
+            && fence.installed_epoch == epoch
+            && fence.fenced_epoch == epoch)
+            .then(|| state.directory.clone())
     }
 
     /// The series directory of every tablet, for metrics computed outside the pool lock.
@@ -5328,8 +5589,12 @@ impl<F: Fs> SlicePartWriter<F> {
         previous: Option<BackfillCursor>,
         more: bool,
     ) -> Result<StagedSliceParts<'a, F>> {
-        if self.owner.upgrade().is_none()
-            || header.selector.tablet_id != self.tablet_id
+        // Keep the reservation weak while idle, but pin the directory lock
+        // across every create, sync and rollback once the writer starts.
+        let _owner = self.owner.upgrade().ok_or(ContractError::InvalidArgument(
+            "slice part reservation mismatch",
+        ))?;
+        if header.selector.tablet_id != self.tablet_id
             || chunks.iter().filter(|c| !c.samples.is_empty()).count() as u64 != self.reserved
         {
             return Err(ContractError::InvalidArgument(
@@ -5489,12 +5754,30 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         previous: Option<BackfillCursor>,
         more: bool,
     ) -> Result<CoverageMilestone> {
+        self.try_install_backfill_page(header, chunks, staged, previous, more)?
+            .ok_or_else(|| ContractError::StorageIo("backfill paused for identity paging".into()))
+    }
+
+    /// Recheck under exclusive publication access. On pressure, discard
+    /// unpublished files and leave the exact same page pending for retry.
+    pub fn try_install_backfill_page(
+        &mut self,
+        header: &LogicalSliceHeader,
+        chunks: &[LogicalSliceChunk],
+        staged: StagedSliceParts<'_, F>,
+        previous: Option<BackfillCursor>,
+        more: bool,
+    ) -> Result<Option<CoverageMilestone>> {
         if staged.previous != previous || staged.more_pages != more {
             return Err(ContractError::InvalidArgument(
                 "backfill page boundary mismatch",
             ));
         }
+        if self.check_identity_pressure() {
+            return Ok(None);
+        }
         self.install_slice_with_registration(header, chunks, None, Some(staged))
+            .map(Some)
     }
 }
 

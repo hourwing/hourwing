@@ -12,6 +12,7 @@ use hourwing_faultfs::{write_all_at, Action, CrashFs, FaultFs, Op, PathMatch, Re
 use hourwing_tablet_contract::engine::TimedSample;
 use hourwing_tablet_contract::ids::{OriginSeq, SeriesId};
 use hourwing_tablet_contract::{CanonicalLabel, SampleValue};
+use std::collections::BTreeSet;
 
 const TABLET: TabletId = TabletId(1);
 
@@ -197,19 +198,26 @@ fn rejoin_at_higher_cut_preserves_overlapping_covered_and_pending_times() {
 }
 
 fn snapshot(generation: u64) -> NodeManifestSnapshot {
+    snapshot_with_tablets(generation, &[TABLET])
+}
+
+fn snapshot_with_tablets(generation: u64, tablets: &[TabletId]) -> NodeManifestSnapshot {
     let slots = SlotRange::new(0, 127).expect("slots");
     let mut snapshot = NodeManifestSnapshot::empty();
     snapshot.manifest_seq = generation;
     snapshot.manifest_node_lsn = generation * 10;
-    snapshot.tablets.push(TabletManifestEntry {
-        scope_group: ScopeGroupId::SHARED,
-        fence: TabletFenceState::new(TABLET, slots, Epoch(1), TabletRole::Primary).expect("fence"),
-        coverage: CoverageManifest::new_full(ScopeGroupId::SHARED, TABLET, slots, Epoch(1)),
-        series_defs: Vec::new(),
-        retry_ledger_entries: Vec::new(),
-        l0_parts: Vec::new(),
-        l1_parts: Vec::new(),
-    });
+    for &tablet in tablets {
+        snapshot.tablets.push(TabletManifestEntry {
+            scope_group: ScopeGroupId::SHARED,
+            fence: TabletFenceState::new(tablet, slots, Epoch(1), TabletRole::Primary)
+                .expect("fence"),
+            coverage: CoverageManifest::new_full(ScopeGroupId::SHARED, tablet, slots, Epoch(1)),
+            series_defs: Vec::new(),
+            retry_ledger_entries: Vec::new(),
+            l0_parts: Vec::new(),
+            l1_parts: Vec::new(),
+        });
+    }
     snapshot
 }
 
@@ -232,8 +240,17 @@ fn directory() -> (CrashFs, &'static Path) {
 }
 
 fn definitions(fs: &impl Fs, dir: &Path, root: &CatalogRoot) -> Vec<SeriesDef> {
+    tablet_definitions(fs, dir, root, TABLET)
+}
+
+fn tablet_definitions(
+    fs: &impl Fs,
+    dir: &Path,
+    root: &CatalogRoot,
+    tablet: TabletId,
+) -> Vec<SeriesDef> {
     let mut definitions = Vec::new();
-    root.visit_tablet_defs(fs, dir, TABLET, |def| {
+    root.visit_tablet_defs(fs, dir, tablet, |def| {
         definitions.push(def);
         Ok(())
     })
@@ -361,7 +378,722 @@ fn v1_migration_reuses_packs_and_retires_only_unreferenced_packs() {
 }
 
 #[test]
+fn repack_production_threshold_retires_small_packs_and_preserves_history() {
+    let (fs, dir) = directory();
+    let threshold = repack::LIMITS.soft;
+    let generations = threshold as u64 + 16;
+    fs.set_limits(hourwing_faultfs::CrashLimits {
+        max_file_bytes: 1 << 20,
+        max_total_bytes: 256 << 20,
+        max_nodes: 4 * threshold + 256,
+    });
+    let mut prior = None;
+    let mut peak = 0;
+    let mut merged = 0;
+    for generation in 1..=generations {
+        let rows = Box::new(std::iter::once(def(0, generation * 256, 1)));
+        let edit = if generation == 1 {
+            CatalogEdit::Replace(rows)
+        } else {
+            CatalogEdit::Upsert(rows)
+        };
+        let cut = publish_manifest_v2(
+            &fs,
+            dir,
+            &snapshot(generation),
+            prior.as_ref(),
+            [(TABLET, edit)],
+            &[],
+            1,
+        )
+        .unwrap();
+        let count = cut.catalog.packs.len();
+        peak = peak.max(count);
+        if cut.retired_packs.len() > 1 {
+            assert!(peak >= threshold);
+            assert!(count < threshold);
+            merged += 1;
+        }
+        cut.visit_obsolete_catalog_files(&fs, dir, |path| {
+            fs.unlink(path).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        fs.sync_dir(dir).unwrap();
+        prior = Some(cut.catalog);
+    }
+    assert_eq!(peak, threshold);
+    assert!(merged > 0);
+    let recovered = fs.crash_image().recover();
+    let root = read_manifest_generation(&recovered, dir)
+        .unwrap()
+        .unwrap()
+        .catalog
+        .unwrap();
+    let remaining = live(&recovered, dir, &root).len();
+    assert!(remaining < threshold);
+    assert!(definitions(&recovered, dir, &root)
+        .into_iter()
+        .eq((1..=generations).map(|generation| def(0, generation * 256, 1))));
+}
+
+#[test]
+fn repack_bounds_live_packs_while_appending_full_radix_leaves() {
+    let (fs, dir) = directory();
+    // CrashFs charges even unlinked inodes. Size the simulated disk for all
+    // 64 generations independently of the compression ratio.
+    fs.set_limits(hourwing_faultfs::CrashLimits {
+        max_file_bytes: 256 << 10,
+        max_total_bytes: 16 << 20,
+        ..Default::default()
+    });
+    let mut prior = None;
+    let mut partial = false;
+    for generation in 1..=64 {
+        // Every generation fills a NEW 256-ID bucket. No ordinary upsert
+        // retires any of the old leaf references.
+        let start = generation * 256;
+        let rows = Box::new((start..start + 256).map(|id| def(0, id, 1)));
+        let edit = if generation == 1 {
+            CatalogEdit::Replace(rows)
+        } else {
+            CatalogEdit::Upsert(rows)
+        };
+        let published = publish_with_limits(
+            (&fs, dir),
+            &snapshot(generation),
+            prior.as_ref(),
+            [(TABLET, edit)],
+            &[],
+            1,
+            repack::Limits {
+                soft: 6,
+                leaves: 16,
+                ..repack::LIMITS
+            },
+        )
+        .unwrap();
+        let paths = live(&fs, dir, &published.catalog);
+        // Check live pack references, including the small cuts waiting to merge.
+        assert!(paths.len() <= 13, "generation {generation}: {paths:?}");
+        partial |= published.catalog.repack_cursor.is_some();
+        published
+            .visit_obsolete_catalog_files(&fs, dir, |path| {
+                assert!(!paths.contains(path));
+                fs.unlink(path).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        fs.sync_dir(dir).unwrap();
+        prior = Some(published.catalog);
+    }
+    assert!(partial);
+    let recovered = fs.crash_image().recover();
+    let opened = read_manifest_generation(&recovered, dir).unwrap().unwrap();
+    let root = opened.catalog.unwrap();
+    assert_eq!(root.repack_cursor, None);
+    live(&recovered, dir, &root);
+    assert!(definitions(&recovered, dir, &root)
+        .into_iter()
+        .eq((256..65 * 256).map(|id| def(0, id, 1))));
+}
+
+#[test]
+fn repack_merges_dirty_buckets_and_skips_removed_and_replaced_tablets() {
+    let (fs, dir) = directory();
+    let [removed, replaced, idle, changed] = [TABLET, TabletId(2), TabletId(3), TabletId(4)];
+    let tablets = [removed, replaced, idle, changed];
+    let original = [def(0, 256, 5), def(0, 768, 5)];
+    let first = publish_manifest_v2(
+        &fs,
+        dir,
+        &snapshot_with_tablets(1, &tablets),
+        None,
+        tablets.map(|id| (id, CatalogEdit::Replace(Box::new(original.iter().cloned())))),
+        &[],
+        1,
+    )
+    .unwrap();
+    let replacement = [def(1, 1, 1)];
+    // Dirty keys before, within, between and after the forced buckets.
+    let updates = [
+        def(0, 1, 1),
+        def(0, 256, 2),
+        def(0, 257, 3),
+        def(0, 512, 3),
+        def(0, 768, 9),
+        def(1, 1, 4),
+    ];
+    let second = publish_with_limits(
+        (&fs, dir),
+        &snapshot_with_tablets(2, &[replaced, idle, changed]),
+        Some(&first.catalog),
+        [
+            (
+                changed,
+                CatalogEdit::Upsert(Box::new(updates.iter().cloned())),
+            ),
+            (
+                replaced,
+                CatalogEdit::Replace(Box::new(replacement.iter().cloned())),
+            ),
+            (removed, CatalogEdit::Remove),
+        ],
+        &[],
+        1,
+        repack::Limits {
+            soft: 2,
+            leaves: 4,
+            ..repack::LIMITS
+        },
+    )
+    .unwrap();
+    assert_eq!(second.retired_packs.len(), 2);
+    assert_eq!(live(&fs, dir, &second.catalog).len(), 2);
+    assert_eq!(definitions(&fs, dir, &first.catalog), original);
+    let root = read_manifest_generation(&fs, dir)
+        .unwrap()
+        .unwrap()
+        .catalog
+        .unwrap();
+    assert!(!root.roots.contains_key(&removed));
+    assert_eq!(tablet_definitions(&fs, dir, &root, replaced), replacement);
+    assert_eq!(tablet_definitions(&fs, dir, &root, idle), original);
+    let mut expected = updates;
+    expected[4] = original[1].clone();
+    assert_eq!(tablet_definitions(&fs, dir, &root, changed), expected);
+}
+
+#[test]
+fn repack_group_tracks_only_live_keys_across_removal_replacement_and_upsert() {
+    let (fs, dir) = directory();
+    let [idle, changed, replaced, removed] = [TABLET, TabletId(2), TabletId(3), TabletId(4)];
+    let all = [idle, changed, replaced, removed];
+    let limits = repack::Limits {
+        soft: 2,
+        full: 3,
+        ..repack::LIMITS
+    };
+    let original = [def(0, 256, 5), def(0, 512, 5)];
+    let first = publish_manifest_v2(
+        &fs,
+        dir,
+        &snapshot_with_tablets(1, &all),
+        None,
+        all.map(|id| (id, CatalogEdit::Replace(Box::new(original.iter().cloned())))),
+        &[],
+        1,
+    )
+    .unwrap();
+    // Capture a complete group, including a change in an existing bucket.
+    let second = publish_with_limits(
+        (&fs, dir),
+        &snapshot_with_tablets(2, &all),
+        Some(&first.catalog),
+        [(
+            changed,
+            CatalogEdit::Upsert(Box::new(std::iter::once(def(0, 257, 3)))),
+        )],
+        &[],
+        1,
+        limits,
+    )
+    .unwrap();
+    assert!(second.catalog.recent.is_some());
+    let snapshot = |generation| snapshot_with_tablets(generation, &[idle, changed, replaced]);
+    let third = publish_with_limits(
+        (&fs, dir),
+        &snapshot(3),
+        Some(&second.catalog),
+        [(removed, CatalogEdit::Remove)],
+        &[],
+        1,
+        limits,
+    )
+    .unwrap();
+    assert_eq!(third.retired_packs, [second.catalog.metadata.pack]);
+    assert!(third.catalog.recent.is_some());
+    let next = [def(0, 256, 2), def(0, 257, 8), def(0, 768, 4)];
+    let replacement = [def(1, 1, 1)];
+    let fourth = publish_with_limits(
+        (&fs, dir),
+        &snapshot(4),
+        Some(&third.catalog),
+        [
+            (changed, CatalogEdit::Upsert(Box::new(next.iter().cloned()))),
+            (
+                replaced,
+                CatalogEdit::Replace(Box::new(replacement.iter().cloned())),
+            ),
+        ],
+        &[],
+        1,
+        limits,
+    )
+    .unwrap();
+    let root = &fourth.catalog;
+    assert_eq!(fourth.retired_packs.len(), 2);
+    assert_eq!(live(&fs, dir, root).len(), 2);
+    assert_eq!(tablet_definitions(&fs, dir, root, idle), original);
+    assert_eq!(tablet_definitions(&fs, dir, root, replaced), replacement);
+    assert!(!root.roots.contains_key(&removed));
+    assert_eq!(
+        tablet_definitions(&fs, dir, root, changed),
+        [
+            def(0, 256, 2),
+            def(0, 257, 3),
+            def(0, 512, 5),
+            def(0, 768, 4)
+        ]
+    );
+    assert_eq!(
+        tablet_definitions(&fs, dir, &second.catalog, removed),
+        original
+    );
+
+    // Corrupt a forced-only leaf. Knowing its cost must not bypass the CRC.
+    assert!(root.recent.is_some());
+    let pack = root.roots[&idle].pack;
+    let file = fs.open(&dir.join(pack.filename()), Open::RW).unwrap();
+    let body = 53 + 4 + 4;
+    let mut byte = [0; 1];
+    read_exact_at(&file, &mut byte, body).unwrap();
+    byte[0] ^= 1;
+    write_all_at(&file, &byte, body).unwrap();
+    assert!(publish_with_limits(
+        (&fs, dir),
+        &snapshot(5),
+        Some(root),
+        [(
+            changed,
+            CatalogEdit::Upsert(Box::new(std::iter::once(def(0, 1024, 1))))
+        )],
+        &[],
+        1,
+        limits,
+    )
+    .is_err());
+    assert_eq!(
+        read_manifest_generation(&fs, dir)
+            .unwrap()
+            .unwrap()
+            .snapshot,
+        snapshot(4)
+    );
+}
+
+#[test]
+fn repack_oversize_leaf_advances_once_and_metadata_only_preserves_cursor() {
+    let (fs, dir) = directory();
+    let mut original = [def(0, 1, 1), def(0, 2, 1), def(1, 1, 1)];
+    for row in &mut original[..2] {
+        row.canonical_labels
+            .push(CanonicalLabel::new("wide", "w".repeat(files::TARGET_RAW_BYTES)).unwrap());
+    }
+    let first = publish_manifest_v2(
+        &fs,
+        dir,
+        &snapshot(1),
+        None,
+        [(
+            TABLET,
+            CatalogEdit::Replace(Box::new(original.iter().cloned())),
+        )],
+        &[],
+        1,
+    )
+    .unwrap();
+    let initial_pack = first.catalog.roots[&TABLET].pack;
+    let add = |slot| {
+        [(
+            TABLET,
+            CatalogEdit::Upsert(Box::new(std::iter::once(def(slot, 1, 1)))),
+        )]
+    };
+    let tiny = || repack::Limits {
+        soft: 2,
+        bytes: 1,
+        ..repack::LIMITS
+    };
+    let mut root = publish_with_limits(
+        (&fs, dir),
+        &snapshot(2),
+        Some(&first.catalog),
+        add(4),
+        &[],
+        1,
+        tiny(),
+    )
+    .unwrap()
+    .catalog;
+    let last = (TABLET, original[2].series_id.0 >> 8);
+    assert_eq!(root.repack_cursor, Some((last, last)));
+    assert!(root.packs.contains_key(&initial_pack));
+    for generation in 3..=4 {
+        let empty =
+            (generation == 4).then(|| (TABLET, CatalogEdit::Upsert(Box::new(std::iter::empty()))));
+        let cut = publish_with_limits(
+            (&fs, dir),
+            &snapshot(generation),
+            Some(&root),
+            empty,
+            &[],
+            1,
+            repack::Limits { full: 2, ..tiny() },
+        )
+        .unwrap();
+        assert_eq!(cut.retired_packs, [root.metadata.pack]);
+        assert_eq!(cut.catalog.roots, root.roots);
+        assert_eq!(cut.catalog.repack_cursor, root.repack_cursor);
+        root = cut.catalog;
+    }
+    // Move the shared ancestors to another pack. The previous data pack now
+    // contains only slots 0 and 4, outside the cursor and the one-leaf budget.
+    let outside = root.roots[&TABLET].pack;
+    let middle = publish_manifest_v2(&fs, dir, &snapshot(5), Some(&root), add(2), &[], 1)
+        .unwrap()
+        .catalog;
+    let fault = FaultFs::new(
+        fs.clone(),
+        1,
+        vec![Rule::once(
+            Op::Open,
+            PathMatch::Exact(dir.join(outside.filename())),
+            Action::Eio,
+        )],
+    )
+    .unwrap();
+    let next = publish_with_limits(
+        (&fault, dir),
+        &snapshot(6),
+        Some(&middle),
+        add(3),
+        &[],
+        1,
+        tiny(),
+    )
+    .unwrap()
+    .catalog;
+    // The sweep ends at its original last key. Slots 2, 3 and 4 arrived
+    // later and must not keep this sweep running.
+    assert_eq!(next.repack_cursor, None);
+    assert!(!next.packs.contains_key(&initial_pack));
+    assert!(next.packs.contains_key(&outside));
+    live(&fs, dir, &next);
+    assert!(definitions(&fs, dir, &next)
+        .into_iter()
+        .eq(original
+            .into_iter()
+            .chain([def(2, 1, 1), def(3, 1, 1), def(4, 1, 1)])));
+}
+
+#[test]
+fn repack_charges_all_raw_frames_of_compressible_leaves() {
+    for rows in [48_u64, 256] {
+        let (fs, dir) = directory();
+        fs.set_limits(hourwing_faultfs::CrashLimits {
+            max_file_bytes: 256 << 10,
+            max_total_bytes: 2 << 20,
+            ..Default::default()
+        });
+        // Each leaf has multiple frames. Two smaller leaves fit in 2 MiB,
+        // while one full leaf alone is over 4 MiB before compression.
+        let original = (1_u64..=3).flat_map(move |bucket| {
+            (0..rows).map(move |i| {
+                let mut row = def(0, bucket * 256 + i, 1);
+                row.canonical_labels
+                    .push(CanonicalLabel::new("pad", "z".repeat(16 << 10)).unwrap());
+                row
+            })
+        });
+        let first = publish_manifest_v2(
+            &fs,
+            dir,
+            &snapshot(1),
+            None,
+            [(TABLET, CatalogEdit::Replace(Box::new(original)))],
+            &[],
+            1,
+        )
+        .unwrap();
+        let limits = repack::Limits {
+            soft: 2,
+            full: 3,
+            ..repack::LIMITS
+        };
+        let old = first.catalog.roots[&TABLET].pack;
+        assert!(first.catalog.packs[&old].len < limits.bytes);
+        let cut = publish_with_limits(
+            (&fs, dir),
+            &snapshot(2),
+            Some(&first.catalog),
+            [(
+                TABLET,
+                CatalogEdit::Upsert(Box::new(std::iter::once(def(0, 1024, 1)))),
+            )],
+            &[],
+            1,
+            limits,
+        )
+        .unwrap();
+        // The group path cannot keep an oversized leaf as part of a batch.
+        assert_eq!(cut.catalog.recent.is_some(), rows == 48);
+        // Measure actual decoded output, independently of the cost probe.
+        let mut rewritten = Vec::new();
+        let mut raw_bytes = 0u64;
+        catalog::visit_leaf_refs(
+            &mut PackReaders::new(&fs, dir),
+            TABLET,
+            catalog::ROOT_DEPTH,
+            0,
+            cut.catalog.roots[&TABLET],
+            0,
+            &mut |readers, bucket, leaf| {
+                if bucket < 4 && leaf.pack != old {
+                    rewritten.push(bucket);
+                    let key = files::FileKey {
+                        kind: 0,
+                        tablet: TABLET,
+                        key: bucket,
+                    };
+                    let mut input = readers.open(leaf, key)?;
+                    while let Some(raw) = input.frame(MAX_DECOMPRESSED_META_BYTES)? {
+                        raw_bytes += raw.len() as u64;
+                    }
+                }
+                Ok(true)
+            },
+        )
+        .unwrap();
+        if rows == 48 {
+            assert_eq!(rewritten, [1, 2]);
+            assert!((1_500_000..=limits.raw_bytes).contains(&raw_bytes));
+        } else {
+            assert_eq!(rewritten, [1]);
+            assert!(raw_bytes > 4 << 20);
+        }
+        assert_eq!(
+            cut.catalog.repack_cursor,
+            Some(((TABLET, rewritten.len() as u64 + 1), (TABLET, 3)))
+        );
+        assert_eq!(
+            definitions(&fs, dir, &cut.catalog).len(),
+            (3 * rows + 1) as usize
+        );
+        live(&fs, dir, &cut.catalog);
+    }
+}
+
+#[test]
+fn repack_full_scan_step_still_allows_small_packs_to_merge() {
+    let (fs, dir) = directory();
+    let first = publish_manifest_v2(
+        &fs,
+        dir,
+        &snapshot(1),
+        None,
+        [(
+            TABLET,
+            CatalogEdit::Replace(Box::new((1..=130).map(|i| def(0, 256 * i, 1)))),
+        )],
+        &[],
+        1,
+    )
+    .unwrap();
+    let append = |generation| {
+        [(
+            TABLET,
+            CatalogEdit::Upsert(Box::new(std::iter::once(def(
+                0,
+                (129 + generation) * 256,
+                1,
+            )))),
+        )]
+    };
+    let mut root = publish_manifest_v2(
+        &fs,
+        dir,
+        &snapshot(2),
+        Some(&first.catalog),
+        append(2),
+        &[],
+        1,
+    )
+    .unwrap()
+    .catalog;
+    let limits = repack::Limits {
+        soft: 2,
+        ..repack::LIMITS
+    };
+    for generation in 3..=9 {
+        let cut = publish_with_limits(
+            (&fs, dir),
+            &snapshot(generation),
+            Some(&root),
+            append(generation),
+            &[],
+            1,
+            limits,
+        )
+        .unwrap();
+        root = cut.catalog;
+        live(&fs, dir, &root);
+        // 128 old leaves plus one new leaf exceed the hint capacity.
+        // The next four small packs should merge without touching the
+        // cold range. Then the sweep must finish at the old high key.
+        if generation < 9 {
+            assert_eq!(root.repack_cursor, Some(((TABLET, 129), (TABLET, 131))));
+        }
+        if generation == 8 {
+            assert_eq!(cut.retired_packs.len(), 5);
+        }
+    }
+    assert_eq!(root.repack_cursor, None);
+    assert_eq!(root.packs.len(), 4);
+    assert!(definitions(&fs, dir, &root)
+        .into_iter()
+        .eq((1..=138).map(|i| def(0, 256 * i, 1))));
+}
+
+#[test]
+fn repack_groups_new_packs_when_appends_keep_pace_with_the_sweep() {
+    let (fs, dir) = directory();
+    // CrashFs retains unlinked inodes, including replaced MANIFEST files.
+    fs.set_limits(hourwing_faultfs::CrashLimits {
+        max_nodes: 768,
+        max_total_bytes: 8 << 20,
+        ..Default::default()
+    });
+    let mut prior = None;
+    let mut cold = None;
+    let mut merged = 0;
+    // Continue past the 128-leaf group limit. A new small cut must not
+    // lose its eligibility just because its predecessor filled the group.
+    for generation in 1..=192 {
+        let rows = Box::new(std::iter::once(def(0, 256 * generation, 1)));
+        let edit = if generation == 1 {
+            CatalogEdit::Replace(rows)
+        } else {
+            CatalogEdit::Upsert(rows)
+        };
+        // Discover just one cold leaf per step. A group of previously
+        // discovered keys has its own 128-leaf cap and the same byte caps.
+        let cut = publish_with_limits(
+            (&fs, dir),
+            &snapshot(generation),
+            prior.as_ref(),
+            [(TABLET, edit)],
+            &[],
+            1,
+            repack::Limits {
+                soft: 2,
+                full: 5,
+                leaves: 1,
+                ..repack::LIMITS
+            },
+        )
+        .unwrap();
+        // Count actual referenced files, not open handles. A fixed cold
+        // pack surviving the entire run rules out a disguised full rewrite.
+        let paths = live(&fs, dir, &cut.catalog);
+        assert!(paths.len() < 5, "generation {generation}: {paths:?}");
+        if generation == 3 {
+            cold = Some(cut.catalog.roots[&TABLET].pack);
+        }
+        if let Some(pack) = cold {
+            assert!(
+                cut.catalog.packs.contains_key(&pack),
+                "generation {generation}"
+            );
+        }
+        if cut.retired_packs.len() >= 3 {
+            merged += 1;
+        }
+        cut.visit_obsolete_catalog_files(&fs, dir, |path| {
+            assert!(!paths.contains(path));
+            fs.unlink(path).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        fs.sync_dir(dir).unwrap();
+        prior = Some(cut.catalog);
+    }
+    assert!(merged > 20);
+    let recovered = fs.crash_image().recover();
+    let root = read_manifest_generation(&recovered, dir)
+        .unwrap()
+        .unwrap()
+        .catalog
+        .unwrap();
+    assert!(root.recent.is_none());
+    assert!(live(&recovered, dir, &root).len() < 5);
+    assert!(definitions(&recovered, dir, &root)
+        .into_iter()
+        .eq((1..=192).map(|g| def(0, 256 * g, 1))));
+}
+
+#[test]
+fn repack_rebuilds_after_repeated_cursor_loss() {
+    let (fs, dir) = directory();
+    let mut rebuilt = false;
+    for generation in 1..=12 {
+        let prior = read_manifest_generation(&fs, dir)
+            .unwrap()
+            .and_then(|opened| opened.catalog);
+        let rows = Box::new(std::iter::once(def(0, 256 * generation, 1)));
+        let edit = if generation == 1 {
+            CatalogEdit::Replace(rows)
+        } else {
+            CatalogEdit::Upsert(rows)
+        };
+        let cut = publish_with_limits(
+            (&fs, dir),
+            &snapshot(generation),
+            prior.as_ref(),
+            [(TABLET, edit)],
+            &[],
+            1,
+            repack::Limits {
+                soft: 2,
+                full: 5,
+                leaves: 1,
+                ..repack::LIMITS
+            },
+        )
+        .unwrap();
+        if prior.is_some_and(|old| old.packs.len() == 5) {
+            assert_eq!(cut.retired_packs.len(), 5);
+            assert_eq!(cut.catalog.packs.len(), 2);
+            assert_eq!(cut.catalog.repack_cursor, None);
+            rebuilt = true;
+        }
+        assert!(live(&fs, dir, &cut.catalog).len() <= 5);
+        assert!(definitions(&fs, dir, &cut.catalog)
+            .into_iter()
+            .eq((1..=generation).map(|g| def(0, 256 * g, 1))));
+    }
+    assert!(rebuilt);
+}
+
+#[test]
 fn crash_images_select_complete_old_or_new_generation() {
+    for limits in [
+        repack::LIMITS,
+        repack::Limits {
+            soft: 2,
+            ..repack::LIMITS
+        },
+        repack::Limits {
+            soft: 2,
+            full: 2,
+            ..repack::LIMITS
+        },
+    ] {
+        check_crash_images(limits);
+    }
+}
+
+fn check_crash_images(limits: repack::Limits) {
     let (fs, dir) = directory();
     let old = [def(0, 1, 1)];
     let new = [def(1, 1, 2)];
@@ -376,16 +1108,23 @@ fn crash_images_select_complete_old_or_new_generation() {
     )
     .expect("first generation");
     fs.start_recording(128).expect("record publication");
-    publish_manifest_v2(
-        &fs,
-        dir,
+    let published = publish_with_limits(
+        (&fs, dir),
         &snapshot(2),
         Some(&first.catalog),
         [(TABLET, CatalogEdit::Upsert(Box::new(new.iter().cloned())))],
         &[],
         1,
+        limits,
     )
     .expect("second generation");
+    published
+        .visit_obsolete_catalog_files(&fs, dir, |path| {
+            fs.unlink(path).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    fs.sync_dir(dir).unwrap();
     let mut observed = BTreeSet::new();
     for step in fs.steps() {
         for state in step.namespace_images(128).expect("namespace boundaries") {

@@ -414,9 +414,38 @@ async fn multi_tenant_3_channel_isolation_across_32_tablets_on_3_nodes() {
     assert_eq!(code, StatusCode::OK);
     let acme_status: JsonValue = serde_json::from_slice(&body).expect("json");
     assert_eq!(acme_status["data"]["headStats"]["numSeries"], json!(24));
+    assert_eq!(acme_status["data"]["headStats"]["chunkCount"], json!(24));
+    assert_eq!(acme_status["data"]["headStats"]["minTime"], json!(base_ts));
+    assert_eq!(acme_status["data"]["headStats"]["maxTime"], json!(base_ts));
+    assert_eq!(
+        acme_status["data"]["seriesCountByMetricName"],
+        json!([{"name": "http_requests_total", "value": 24}])
+    );
+    assert_eq!(
+        acme_status["data"]["seriesCountByLabelValuePair"]
+            .as_array()
+            .unwrap()
+            .len(),
+        10
+    );
     let status_str = String::from_utf8_lossy(&body);
     assert!(!status_str.contains("globex"));
     assert!(!status_str.contains("secret-b"));
+
+    let (code, _, body) = send_http1(
+        &app,
+        Request::get("/r/acme:pay/api/v1/series/count")
+            .header("host", "hourwing")
+            .header("authorization", "Bearer tok-acme")
+            .body(Full::new(Bytes::new()))
+            .expect("req"),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<JsonValue>(&body).unwrap(),
+        json!({"status": "success", "data": [24]})
+    );
 
     let rr_req = encode_remote_read_snappy("http_requests_total", base_ts - 1000, base_ts + 1000);
     let (code, _, rr_body) = send_http1(

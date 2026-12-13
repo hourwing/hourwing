@@ -5,8 +5,10 @@
 //! `serialize_bytes` from expanding binary sample encodings into JSON integer arrays.
 
 use super::{PeerSeries, PeerView, ProductReadTicket, ReadReply, ReplicateWrite, TicketLease};
-use crate::memory::{QueryMemory, QueryReservation};
-use crate::runtime::{histogram_bytes, label_bytes, reserve_one, InspectionStats};
+use crate::memory::{QueryBusy, QueryMemory, QueryReservation};
+use crate::runtime::{
+    histogram_bytes, label_bytes, reserve_one, ClusterHttpError, InspectionStats, StreamReadBudget,
+};
 use crate::runtime::{RoutedSampleItem, RoutedSamples, RoutedSeriesBatch, RoutedTabletWrite};
 use hourwing_encoding::varint::{put_len_bytes, put_uvarint, put_varint, Reader};
 #[cfg(test)]
@@ -19,6 +21,7 @@ use hourwing_tablet_contract::{
 use hourwing_tablet_store::codec::{
     decode_sample_value, decode_timed_sample, encode_sample_value, encode_timed_sample,
 };
+use parking_lot::Mutex;
 use serde::Deserialize;
 use std::io;
 use std::sync::Arc;
@@ -544,6 +547,65 @@ pub(super) fn decode_replicate_writes(bytes: &[u8]) -> Result<Vec<ReplicateWrite
     Ok(frames)
 }
 
+// The inspection reply contains definitions but no samples. Reserve the
+// whole payload once before encoding; growing after a large label is too late.
+fn inspection_reply_len(reply: &ReadReply) -> io::Result<usize> {
+    use hourwing_encoding::varint::{uvarint_len as u, varint_len as i};
+    let text = |s: &str| u(s.len() as u64) + s.len();
+    let t = &reply.lease.ticket;
+    let mut len = INSPECTION_REPLY_MAGIC.len()
+        + text(&t.generation)
+        + u(t.group.0.into())
+        + u(t.ticket.tablet_id.0)
+        + u(t.ticket.watermark.epoch.0)
+        + u(t.ticket.watermark.committed_seq.0)
+        + u(t.ticket.deadline.0)
+        + 1
+        + t.rate_scope.map_or(0, |(scope, range)| {
+            u(scope.0.into()) + i(range.min_ts) + i(range.max_ts)
+        })
+        + u(reply.lease.remaining_ns)
+        + u(reply.lease.queued_ns)
+        + 1
+        + u(reply.views.len() as u64);
+    for view in &reply.views {
+        let stats = view.stats.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "mixed inspection and sample views",
+            )
+        })?;
+        len += u(stats.chunk_count);
+        if stats.chunk_count > 0 {
+            len += i(stats.min_time) + i(stats.max_time);
+        }
+        len += u(view.scope.0.into())
+            + u(view.watermark.epoch.0)
+            + u(view.watermark.committed_seq.0)
+            + u(view.series.len() as u64);
+        for series in &view.series {
+            if !series.rows.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "inspection contains rows",
+                ));
+            }
+            let d = &series.definition;
+            len += u(d.scope_id.0.into())
+                + u(d.series_id.0)
+                + u(d.first_origin.epoch)
+                + u(d.first_origin.tablet_seq)
+                + u(d.first_origin.ordinal.into())
+                + u(d.canonical_labels.len() as u64)
+                + 1; // zero row count
+            for label in &d.canonical_labels {
+                len += text(&label.name) + text(&label.value);
+            }
+        }
+    }
+    Ok(len)
+}
+
 /// Encodes a `ReadReply` into compact binary format (`HWRD\x01`), avoiding `serde_json`'s
 /// byte-array expansion of binary `TimedSample` rows and repeated JSON field keys.
 pub(super) fn encode_read_reply(
@@ -552,6 +614,11 @@ pub(super) fn encode_read_reply(
 ) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     let inspection = reply.views.first().is_some_and(|view| view.stats.is_some());
+    if inspection {
+        let bytes = inspection_reply_len(reply)?;
+        held.resize(bytes)?;
+        out.reserve_exact(bytes);
+    }
     out.extend_from_slice(if inspection {
         INSPECTION_REPLY_MAGIC
     } else {
@@ -613,10 +680,29 @@ pub(super) fn encode_read_reply(
     Ok(out)
 }
 
+#[derive(Debug)]
+pub(super) enum ReadReplyError {
+    Decode(String),
+    Admission(ClusterHttpError),
+}
+
+impl From<String> for ReadReplyError {
+    fn from(message: String) -> Self {
+        Self::Decode(message)
+    }
+}
+
+impl From<QueryBusy> for ReadReplyError {
+    fn from(error: QueryBusy) -> Self {
+        Self::Admission(error.into())
+    }
+}
+
 pub(super) fn decode_read_reply(
     bytes: &[u8],
     memory: &Arc<QueryMemory>,
-) -> Result<ReadReply, String> {
+    inspection_budget: Option<&Mutex<StreamReadBudget>>,
+) -> Result<ReadReply, ReadReplyError> {
     let inspection = bytes.starts_with(INSPECTION_REPLY_MAGIC);
     let body = bytes
         .strip_prefix(if inspection {
@@ -644,14 +730,14 @@ pub(super) fn decode_read_reply(
                 .map_err(|e| format!("rate_scope max: {e}"))?;
             Some((scope, TimeRange { min_ts, max_ts }))
         }
-        _ => return Err("invalid rate_scope flag".to_owned()),
+        _ => return Err("invalid rate_scope flag".to_owned().into()),
     };
     let remaining_ns = read_u64_varint(&mut reader, "remaining_ns")?;
     let queued_ns = read_u64_varint(&mut reader, "queued_ns")?;
     let has_label_aliases = match read_u8(&mut reader, "has_label_aliases")? {
         0 => false,
         1 => true,
-        _ => return Err("invalid has_label_aliases flag".to_owned()),
+        _ => return Err("invalid has_label_aliases flag".to_owned().into()),
     };
     let view_count = read_count(&mut reader, "view count")?;
     let mut views = Vec::with_capacity(view_count.min(256));
@@ -667,7 +753,7 @@ pub(super) fn decode_read_reply(
                     .varint()
                     .map_err(|e| format!("inspection max: {e}"))?;
                 if stats.min_time > stats.max_time {
-                    return Err("invalid inspection time range".into());
+                    return Err("invalid inspection time range".to_owned().into());
                 }
             }
             Some(stats)
@@ -679,16 +765,44 @@ pub(super) fn decode_read_reply(
         let w_seq = TabletSeq(read_u64_varint(&mut reader, "view committed_seq")?);
         let series_count = read_count(&mut reader, "view series count")?;
         if stats.is_some_and(|s| s.chunk_count > series_count as u64) {
-            return Err("invalid inspection chunk count".into());
+            return Err("invalid inspection chunk count".to_owned().into());
         }
         let mut held = memory.reservation();
-        let initial = series_count.min(4096);
+        let initial = if let Some(budget) = inspection_budget {
+            budget
+                .lock()
+                .charge_series_count(series_count as u64)
+                .map_err(ReadReplyError::Admission)?;
+            0
+        } else {
+            series_count.min(4096)
+        };
         held.add(initial * size_of::<PeerSeries>())?;
         let mut series = Vec::with_capacity(initial);
         for _ in 0..series_count {
-            reserve_one(&mut series, &mut held)?;
+            if let Some(budget) = inspection_budget {
+                // Reader is a copyable slice cursor. Validate and measure
+                // before allocating even the first slot of a large response.
+                let mut probe = reader;
+                let (count, bytes) =
+                    SeriesDef::read_validated_label_size(&mut probe).map_err(|e| e.to_string())?;
+                budget
+                    .lock()
+                    .charge_label_bytes(bytes)
+                    .map_err(ReadReplyError::Admission)?;
+                held.add(count * size_of::<CanonicalLabel>() + bytes)?;
+                if series.len() == series.capacity() {
+                    let extra = series.len().max(1).min(series_count - series.len());
+                    held.add(extra * size_of::<PeerSeries>())?;
+                    series.reserve_exact(extra);
+                }
+            } else {
+                reserve_one(&mut series, &mut held)?;
+            }
             let definition = SeriesDef::decode(&mut reader).map_err(|e| e.to_string())?;
-            held.add(label_bytes(&definition.canonical_labels))?;
+            if inspection_budget.is_none() {
+                held.add(label_bytes(&definition.canonical_labels))?;
+            }
             let row_count = read_count(&mut reader, "series row count")?;
             let initial = row_count.min(4096);
             held.add(initial * size_of::<hourwing_tablet_contract::TimedSample>())?;
@@ -710,7 +824,7 @@ pub(super) fn decode_read_reply(
         });
     }
     if reader.remaining() != 0 {
-        return Err("trailing bytes in binary read reply".to_owned());
+        return Err("trailing bytes in binary read reply".to_owned().into());
     }
     Ok(ReadReply {
         lease: TicketLease {
@@ -1045,17 +1159,17 @@ mod tests {
         let bin = encode_read_reply(&reply, &mut wire).unwrap();
         assert_eq!(memory.used(), bin.capacity());
         let tiny = QueryMemory::new(size_of::<PeerSeries>());
-        assert_eq!(
-            decode_read_reply(&bin, &tiny).err().as_deref(),
-            Some(crate::memory::QUERY_BUSY)
-        );
+        assert!(matches!(
+            decode_read_reply(&bin, &tiny, None),
+            Err(ReadReplyError::Admission(err)) if err.error_type == "query_memory"
+        ));
         assert_eq!(tiny.used(), 0);
-        assert!(decode_read_reply(&bin[..bin.len() - 1], &memory).is_err());
+        assert!(decode_read_reply(&bin[..bin.len() - 1], &memory, None).is_err());
         assert_eq!(memory.used(), bin.capacity());
         let json = serde_json::to_vec(&Ok::<_, String>(&reply)).unwrap();
         assert!(is_binary_read_reply(&bin));
         assert!(bin.len() * 2 < json.len());
-        let decoded = decode_read_reply(&bin, &memory).unwrap();
+        let decoded = decode_read_reply(&bin, &memory, None).unwrap();
         assert!(memory.used() > bin.capacity());
         assert_eq!(decoded.lease.ticket.generation, "gen-42");
         assert_eq!(decoded.lease.ticket.ticket.tablet_id, TabletId(22));
@@ -1069,5 +1183,46 @@ mod tests {
         assert!(memory.used() > 0);
         drop(pinned);
         assert_eq!(memory.used(), 0);
+
+        // A second tablet response shares the coordinator's counters. The
+        // exact-fit first reply is released before decoding the second one.
+        let mut reply = reply;
+        reply.views[0].series[0].rows.clear();
+        reply.views[0].stats = Some(InspectionStats {
+            chunk_count: 1,
+            min_time: -129,
+            max_time: i64::MAX,
+        });
+        let wire_bytes = inspection_reply_len(&reply).unwrap();
+        let short = QueryMemory::new(wire_bytes - 1);
+        assert!(encode_read_reply(&reply, &mut short.reservation()).is_err());
+        assert_eq!(short.used(), 0);
+        let mut wire = memory.reservation();
+        let bin = encode_read_reply(&reply, &mut wire).unwrap();
+        assert_eq!(bin.len(), wire_bytes);
+        assert_eq!(memory.used(), wire_bytes);
+        let used = size_of::<PeerSeries>() + label_bytes(&def.canonical_labels);
+        let exact = QueryMemory::new(used);
+        let budget = Mutex::new(StreamReadBudget {
+            remaining_series: 1,
+            ..StreamReadBudget::new()
+        });
+        let decoded = decode_read_reply(&bin, &exact, Some(&budget)).unwrap();
+        assert_eq!(decoded.views[0].series[0].definition, def);
+        assert_eq!(decoded.views[0].stats.unwrap().min_time, -129);
+        assert_eq!(exact.used(), used);
+        drop(decoded);
+        assert_eq!(exact.used(), 0);
+        assert!(matches!(decode_read_reply(&bin, &exact, Some(&budget)),
+            Err(ReadReplyError::Admission(e)) if e.error_type == "cost_limit"));
+        let labels = Mutex::new(StreamReadBudget {
+            remaining_label_bytes: 1,
+            ..StreamReadBudget::new()
+        });
+        let no_slots = QueryMemory::new(1);
+        assert!(matches!(decode_read_reply(&bin, &no_slots, Some(&labels)),
+            Err(ReadReplyError::Admission(e)) if e.message.contains("labels")));
+        assert_eq!(no_slots.used(), 0);
+        assert_eq!(exact.used(), 0);
     }
 }

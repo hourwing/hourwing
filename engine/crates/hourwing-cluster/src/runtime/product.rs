@@ -399,46 +399,75 @@ impl TicketLease {
 }
 
 #[derive(Serialize, Deserialize)]
-struct PeerView {
+pub(super) struct PeerView {
     scope: ScopeId,
     watermark: ReadWatermark,
     series: Vec<PeerSeries>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    stats: Option<InspectionStats>,
+    pub(super) stats: Option<InspectionStats>,
     // Moves through fanout, ordering and every Arc pin with the view.
     #[serde(skip)]
     _retained: Option<QueryReservation>,
 }
 
 impl PeerView {
-    fn inspect(
+    pub(super) fn labels(&self) -> impl Iterator<Item = &[CanonicalLabel]> {
+        self.series
+            .iter()
+            .map(|series| series.definition.canonical_labels.as_slice())
+    }
+
+    fn pin(self, planned: &PlannedTabletRead, pinned_rows: bool) -> PinnedTabletView {
+        let view = Arc::new(self);
+        PinnedTabletView {
+            planned: planned.clone(),
+            pinned_rows,
+            scope_id: view.scope,
+            peer: Some(Arc::clone(&view)),
+            view,
+        }
+    }
+
+    fn inspect<F: hourwing_faultfs::Fs>(
         memory: &Arc<QueryMemory>,
         scope: ScopeId,
         watermark: ReadWatermark,
-        pin: InspectionRead<RealFs>,
-        mut budget: Option<&mut StreamReadBudget>,
+        pin: InspectionRead<F>,
+        mut admit: impl FnMut(usize) -> Result<(), ClusterHttpError>,
     ) -> Result<Self, ClusterHttpError> {
         let mut held = memory.reservation();
         let mut stats = InspectionStats::empty();
         let mut series = Vec::new();
-        for (definition, range) in pin
-            .read()
-            .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?
-        {
-            if let Some(budget) = budget.as_deref_mut() {
-                budget.charge_series_and_labels(&definition.canonical_labels)?;
-            }
-            if let Some(range) = range {
-                stats.chunk_count += 1;
-                stats.min_time = stats.min_time.min(range.min_ts);
-                stats.max_time = stats.max_time.max(range.max_ts);
-            }
+        pin.try_visit_definitions::<ClusterHttpError>(|count, bytes, decode| {
+            admit(bytes)?;
+            held.add(count * size_of::<CanonicalLabel>() + bytes)?;
             reserve_one(&mut series, &mut held)?;
-            held.add(label_bytes(&definition.canonical_labels))?;
             series.push(PeerSeries {
-                definition,
+                definition: decode(),
                 rows: Vec::new(),
             });
+            Ok(())
+        })?;
+        if pin.includes_time_bounds() {
+            // No time scan before admission. A visible physical ID counts once
+            // across all parts and staging, even if another ID has its labels.
+            let mut scratch = held.temporary();
+            let bytes = series.len().div_ceil(8);
+            scratch.add(bytes)?;
+            let mut seen = vec![0u8; bytes];
+            pin.visit_time_bounds(|id, range| {
+                let Ok(i) = series.binary_search_by_key(&id, |s| s.definition.series_id) else {
+                    return;
+                };
+                let mask = 1 << (i % 8);
+                if seen[i / 8] & mask == 0 {
+                    stats.chunk_count += 1;
+                    seen[i / 8] |= mask;
+                }
+                stats.min_time = stats.min_time.min(range.min_ts);
+                stats.max_time = stats.max_time.max(range.max_ts);
+            })
+            .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
         }
         Ok(Self {
             scope,
@@ -467,14 +496,8 @@ pub(super) fn pin_local_view(
         let pin = pool
             .open_inspection_read(planned.tablet_id, scope_id, watermark, window)
             .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
-        let view = PeerView::inspect(memory, scope_id, watermark, pin, None)?;
-        PinnedTabletView {
-            planned: planned.clone(),
-            pinned_rows: false,
-            scope_id,
-            stats: view.stats,
-            view: Arc::new(view),
-        }
+        let view = PeerView::inspect(memory, scope_id, watermark, pin, |_| Ok(()))?;
+        view.pin(planned, false)
     } else {
         let view = pool
             .open_read_view(planned.tablet_id, scope_id, watermark)
@@ -483,7 +506,7 @@ pub(super) fn pin_local_view(
             planned: planned.clone(),
             pinned_rows: false,
             scope_id,
-            stats: None,
+            peer: None,
             view: Arc::new(view),
         }
     };
@@ -1544,17 +1567,29 @@ impl ClusterRuntime {
                 .push((idx, planned, request));
         }
 
+        // One coordinator limit across tablets, scopes and fanout workers.
+        // Charge only the counters under the lock, never disk I/O or decoding.
+        let inspection_budget = matches!(
+            selection,
+            ReadSelection::Definitions | ReadSelection::TimeBounds
+        )
+        .then(|| Arc::new(Mutex::new(StreamReadBudget::for_selection(selection))));
         let call_peer_read = |rpc: &PeerRpc,
                               memory: &Arc<QueryMemory>,
                               target: NodeId,
-                              request: &ReadRequest|
+                              request: &ReadRequest,
+                              inspection: Option<&Mutex<StreamReadBudget>>|
          -> Result<ReadReply, ClusterHttpError> {
             let raw = rpc
                 .call_query(target.0, peer_rpc::READ, request, memory)
                 .map_err(|e| query_rpc_error("committed read RPC", e))?;
             if wire::is_binary_read_reply(&raw) {
-                wire::decode_read_reply(&raw, memory)
-                    .map_err(|e| query_rpc_error("committed read RPC decode", e))
+                wire::decode_read_reply(&raw, memory, inspection).map_err(|e| match e {
+                    wire::ReadReplyError::Decode(message) => {
+                        query_rpc_error("committed read RPC decode", message)
+                    }
+                    wire::ReadReplyError::Admission(error) => error,
+                })
             } else {
                 let mut reply: ReadReply = peer_rpc::decode_reply(&raw)
                     .map_err(|e| query_rpc_error("committed read RPC", e))?;
@@ -1562,6 +1597,11 @@ impl ClusterRuntime {
                     let mut held = memory.reservation();
                     held.add(vec_bytes(&view.series))?;
                     for series in &view.series {
+                        if let Some(budget) = inspection {
+                            budget
+                                .lock()
+                                .charge_series_and_labels(&series.definition.canonical_labels)?;
+                        }
                         held.add(
                             label_bytes(&series.definition.canonical_labels)
                                 + row_bytes(&series.rows),
@@ -1585,9 +1625,15 @@ impl ClusterRuntime {
             for (idx, planned, request) in items {
                 let sent = Instant::now();
                 let reply: ReadReply = if target.0 == product.rpc.id {
-                    self.receive_read(request)?
+                    self.receive_read_with_budget(request, inspection_budget.as_deref())?
                 } else {
-                    call_peer_read(&product.rpc, &self.query_memory, target, &request)?
+                    call_peer_read(
+                        &product.rpc,
+                        &self.query_memory,
+                        target,
+                        &request,
+                        inspection_budget.as_deref(),
+                    )?
                 };
                 out.push((idx, planned, sent, reply));
             }
@@ -1614,11 +1660,12 @@ impl ClusterRuntime {
                 .map(|(target, items)| {
                     let rpc = product.rpc.clone();
                     let memory = self.query_memory.clone();
+                    let inspection_budget = inspection_budget.clone();
                     move || -> Result<Vec<(usize, PlannedTabletRead, Instant, ReadReply)>, ClusterHttpError> {
                         let mut out = Vec::with_capacity(items.len());
                         for (idx, planned, request) in items {
                             let sent = Instant::now();
-                            let reply = call_peer_read(&rpc, &memory, target, &request)?;
+                            let reply = call_peer_read(&rpc, &memory, target, &request, inspection_budget.as_deref())?;
                             out.push((idx, planned, sent, reply));
                         }
                         Ok(out)
@@ -1659,16 +1706,12 @@ impl ClusterRuntime {
             merge_by_origin |= reply.has_label_aliases;
             for view in reply.views {
                 for series in &view.series {
-                    budget.charge_series_and_labels(&series.definition.canonical_labels)?;
+                    if inspection_budget.is_none() {
+                        budget.charge_series_and_labels(&series.definition.canonical_labels)?;
+                    }
                     budget.charge_samples(&series.rows)?;
                 }
-                views.push(PinnedTabletView {
-                    planned: planned.clone(),
-                    pinned_rows: true,
-                    scope_id: view.scope,
-                    stats: view.stats,
-                    view: Arc::new(view),
-                });
+                views.push(view.pin(&planned, true));
             }
         }
         Ok(PinnedClusterRead {
@@ -1679,6 +1722,14 @@ impl ClusterRuntime {
     }
 
     fn receive_read(&self, request: ReadRequest) -> Result<ReadReply, ClusterHttpError> {
+        self.receive_read_with_budget(request, None)
+    }
+
+    fn receive_read_with_budget(
+        &self,
+        request: ReadRequest,
+        inspection_budget: Option<&Mutex<StreamReadBudget>>,
+    ) -> Result<ReadReply, ClusterHttpError> {
         let (id, node) = self.product_node()?;
         let snapshot = self.refresh_snapshot()?;
         let mut budget = StreamReadBudget::for_selection(&request.selection);
@@ -1801,7 +1852,10 @@ impl ClusterRuntime {
                         scope,
                         ticket.watermark,
                         pin,
-                        Some(&mut budget),
+                        |bytes| match inspection_budget {
+                            Some(shared) => shared.lock().charge_series_and_label_bytes(bytes),
+                            None => budget.charge_series_and_label_bytes(bytes),
+                        },
                     )?);
                     continue;
                 }
@@ -2006,6 +2060,9 @@ impl ClusterRuntime {
     ) -> Result<bytes::Bytes, String> {
         use crate::control_plane::socket::parse;
         let bytes = match method {
+            peer_rpc::KNOWN_SERIES => {
+                peer_rpc::reply(self.replica_knows_series(NodeId(from), body))
+            }
             peer_rpc::REPLICATE => {
                 let frames = if wire::is_binary_replicate(body) {
                     wire::decode_replicate_writes(body)?
@@ -2116,6 +2173,241 @@ fn check_product_storage_health(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod inspection_tests {
+    use super::*;
+    use hourwing_faultfs::{CrashFs, File, Fs, Open};
+    use hourwing_tablet_contract::SimClock;
+    use hourwing_tablet_store::{codec::MAX_SAMPLES_PER_PAGE, compaction::l0_part_filename};
+
+    #[test]
+    fn inspection_deduplicates_aliases_and_repeated_views_within_each_scope() {
+        let watermark = ReadWatermark::new(Epoch(1), TabletSeq(1));
+        let pin = |scope| {
+            let series = [1, 2]
+                .into_iter()
+                .map(|id| PeerSeries {
+                    definition: SeriesDef::new(
+                        scope,
+                        SeriesId::encode(SlotId(1), id).unwrap(),
+                        vec![CanonicalLabel::new("__name__", "same").unwrap()],
+                        OriginSeq::new(Epoch(1), TabletSeq(1), 0),
+                    )
+                    .unwrap(),
+                    rows: Vec::new(),
+                })
+                .collect();
+            PeerView {
+                scope,
+                watermark,
+                series,
+                stats: Some(InspectionStats::empty()),
+                _retained: None,
+            }
+            .pin(
+                &PlannedTabletRead {
+                    scope_group: ScopeGroupId::SHARED,
+                    tablet_id: TabletId(1),
+                    target_node: NodeId(1),
+                    role: SelectedReadRole::PrimaryLease,
+                    watermark,
+                    target_scopes: vec![scope],
+                    effective_time_range: CoverageManifest::ALL_TIME,
+                    historical_fallback: None,
+                },
+                false,
+            )
+        };
+        let first = pin(ScopeId(1));
+        let pinned = PinnedClusterRead {
+            spans_promotion_switch: true,
+            views: vec![first.clone(), first, pin(ScopeId(2))],
+            tickets: Vec::new(),
+        };
+        let bytes = 2 * size_of::<(ScopeId, &[CanonicalLabel])>();
+        let enough = QueryMemory::new(bytes);
+        let mut held = enough.reservation();
+        assert_eq!(
+            pinned.distinct_inspection_series(&mut held).unwrap().len(),
+            2
+        );
+        assert_eq!(enough.used(), bytes);
+        let short = QueryMemory::new(bytes - 1);
+        let err = pinned
+            .distinct_inspection_series(&mut short.reservation())
+            .unwrap_err();
+        assert_eq!(err.error_type, "query_memory");
+        assert_eq!(short.used(), 0);
+    }
+
+    #[test]
+    fn inspection_admits_before_decoding_history_or_reading_partial_pages() {
+        let fs = CrashFs::with_limits(hourwing_faultfs::CrashLimits {
+            max_file_bytes: 2 << 20,
+            max_total_bytes: 8 << 20,
+            ..Default::default()
+        });
+        let root = Path::new("/inspection");
+        let mut pool = PersistentTabletPool::open(
+            fs.clone(),
+            root,
+            Arc::new(SimClock::default()),
+            TabletPoolConfig::default(),
+        )
+        .unwrap();
+        let (tablet, scope, epoch) = (TabletId(1), ScopeId(2), Epoch(1));
+        let group = ScopeGroupId::SHARED;
+        let slots = SlotRange::new(0, 127).unwrap();
+        pool.register_tablet(TabletRegistration::standard(
+            group,
+            tablet,
+            slots,
+            epoch,
+            TabletRole::Primary,
+            CoverageManifest::new_full(group, tablet, slots, epoch),
+        ))
+        .unwrap();
+        const HISTORY: usize = 4096;
+        let defs: Vec<_> = (0..HISTORY)
+            .map(|n| {
+                pool.allocate_series(
+                    tablet,
+                    scope,
+                    SlotId(1),
+                    vec![CanonicalLabel::new("__name__", format!("m{n}")).unwrap()],
+                    OriginSeq::ZERO,
+                )
+                .unwrap()
+                .0
+            })
+            .collect();
+        let id = defs[0].series_id;
+        let boundary = MAX_SAMPLES_PER_PAGE as i64;
+        // The first ID continues across a skipped page. Old singletons fall
+        // outside the narrow window and the final definition has no rows.
+        let mut samples: Vec<_> = (0..=boundary)
+            .map(|ts| (id, ts, SampleValue::Float(1.0)))
+            .collect();
+        samples.extend(
+            defs[1..HISTORY - 1]
+                .iter()
+                .map(|d| (d.series_id, 0, SampleValue::Float(2.0))),
+        );
+        let submit = |pool: &mut PersistentTabletPool<_, _>, seq: u8, series_defs, samples| {
+            let out = pool.submit_node_write_batch(NodeWriteBatch {
+                sub_batches: vec![TabletWriteSubBatch {
+                    tablet_id: tablet,
+                    epoch,
+                    scope_id: scope,
+                    sub_batch_id: SubBatchId(seq.into()),
+                    payload_sha256: [seq; 32],
+                    series_defs,
+                    samples,
+                }],
+            });
+            out.results[0].as_ref().expect("submit inspection fixture");
+        };
+        submit(&mut pool, 1, defs, samples);
+        pool.advance_committed_seq(tablet, epoch, TabletSeq(1))
+            .unwrap();
+        let part = pool.sim_step_checkpoint_l0().unwrap().pop().unwrap();
+        let later = pool
+            .allocate_series(
+                tablet,
+                scope,
+                SlotId(1),
+                vec![CanonicalLabel::new("__name__", "later").unwrap()],
+                OriginSeq::ZERO,
+            )
+            .unwrap()
+            .0;
+        submit(
+            &mut pool,
+            2,
+            vec![later],
+            vec![(id, -1, SampleValue::Float(3.0))],
+        );
+        let wm = ReadWatermark::new(epoch, TabletSeq(2));
+        let all = Some(CoverageManifest::ALL_TIME);
+        let last = Some(TimeRange::inclusive(boundary, boundary).unwrap());
+        let pin = |pool: &PersistentTabletPool<_, _>, scope, window| {
+            pool.open_inspection_read(tablet, scope, wm, window)
+                .unwrap()
+        };
+        let old = pin(&pool, scope, all);
+        pool.advance_committed_seq(tablet, epoch, TabletSeq(2))
+            .unwrap();
+        let memory = QueryMemory::new(8 << 20);
+        let inspect = |pin| PeerView::inspect(&memory, scope, wm, pin, |_| Ok(())).unwrap();
+        let before = inspect(old);
+        assert_eq!(before.series.len(), HISTORY);
+        assert_eq!(before.stats.unwrap().min_time, 0);
+        drop(before);
+        let after = inspect(pin(&pool, scope, all));
+        assert_eq!(after.series.len(), HISTORY + 1);
+        let stats = after.stats.unwrap();
+        assert_eq!(stats.chunk_count, (HISTORY - 1) as u64);
+        assert_eq!((stats.min_time, stats.max_time), (-1, boundary));
+        assert!(after.series.iter().all(|s| s.rows.is_empty()));
+        drop(after);
+        let narrow = inspect(pin(&pool, scope, last));
+        assert_eq!(narrow.series.len(), HISTORY + 1);
+        let stats = narrow.stats.unwrap();
+        assert_eq!(
+            (stats.chunk_count, stats.min_time, stats.max_time),
+            (1, boundary, boundary)
+        );
+        drop(narrow);
+        assert!(pin(&pool, ScopeId(3), all).read().unwrap().is_empty());
+        assert_eq!(memory.used(), 0);
+
+        // An admitted narrow read must see this I/O failure. Rejections must
+        // stop at the first denied ID, without even opening the page reader.
+        fs.open(&root.join(l0_part_filename(part.part_id)), Open::RW)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        for window in [None, last] {
+            let mut budget = StreamReadBudget::new();
+            budget.remaining_series = 2;
+            let mut visits = 0;
+            let err = PeerView::inspect(&memory, scope, wm, pin(&pool, scope, window), |bytes| {
+                visits += 1;
+                budget.charge_series_and_label_bytes(bytes)
+            })
+            .err()
+            .unwrap();
+            assert_eq!(
+                (err.status_code, err.error_type, visits),
+                (422, "cost_limit", 3)
+            );
+            assert_eq!(memory.used(), 0);
+            let tiny = QueryMemory::new(1);
+            let mut calls = 0;
+            let err = PeerView::inspect(&tiny, scope, wm, pin(&pool, scope, window), |_| {
+                calls += 1;
+                Ok(())
+            })
+            .err()
+            .unwrap();
+            assert_eq!(
+                (err.status_code, err.error_type, calls),
+                (503, "query_memory", 1)
+            );
+            assert_eq!(tiny.used(), 0);
+        }
+        let err = PeerView::inspect(&memory, scope, wm, pin(&pool, scope, last), |_| Ok(()))
+            .err()
+            .unwrap();
+        assert_eq!(err.status_code, 503);
+        assert_ne!(err.error_type, "query_memory");
+        assert_eq!(memory.used(), 0);
+        let count = inspect(pin(&pool, scope, None));
+        assert_eq!(count.series.len(), HISTORY + 1);
+        assert_eq!(count.stats.unwrap().chunk_count, 0);
+    }
 }
 
 #[cfg(test)]

@@ -3,16 +3,11 @@
 
 use super::*;
 use crate::codec::PageIndexEntry;
+use hourwing_tablet_contract::CanonicalLabel;
 
 pub struct InspectionRead<F: Fs> {
     view: SelectedReadView<F>,
-    indexes: Option<TimeIndexes>,
-}
-
-struct TimeIndexes {
-    window: TimeRange,
-    l0: Arc<BTreeMap<u64, L0PartMeta>>,
-    l1: Arc<BTreeMap<u64, SingleScopePartMeta>>,
+    window: Option<TimeRange>,
 }
 
 fn covered(
@@ -53,25 +48,12 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             window.as_slice(),
             |range, min, max, wm| window.is_some_and(|w| covered(w, range, min, max, wm)),
         )?;
-        let indexes = window.map(|window| TimeIndexes {
-            window,
-            l0: state.l0_parts.clone(),
-            l1: state.l1_parts.clone(),
-        });
-        Ok(InspectionRead { view, indexes })
+        Ok(InspectionRead { view, window })
     }
 }
 
-type Bounds = BTreeMap<SeriesId, TimeRange>;
-
-fn include(out: &mut Bounds, id: SeriesId, range: TimeRange) {
-    let entry = out.entry(id).or_insert(range);
-    entry.min_ts = entry.min_ts.min(range.min_ts);
-    entry.max_ts = entry.max_ts.max(range.max_ts);
-}
-
 fn indexed_bounds(
-    out: &mut Bounds,
+    include: &mut impl FnMut(SeriesId, TimeRange),
     bounds: impl Iterator<Item = SeriesTimeBounds>,
     pages: &[PageIndexEntry],
     fully_visible: bool,
@@ -79,28 +61,31 @@ fn indexed_bounds(
     watermark: ReadWatermark,
     mut decode: impl FnMut(&PageIndexEntry) -> Result<Vec<TimedSample>>,
 ) -> Result<()> {
-    let mut partial = BTreeSet::new();
-    for bound in bounds {
-        if let Some(overlap) = window.intersect(bound.time_range) {
-            if fully_visible && overlap == bound.time_range {
-                include(out, bound.series_id, overlap);
-            } else {
-                partial.insert(bound.series_id);
+    // The validated page directory covers the sorted bounds in order. Only
+    // the last ID can continue onto the next page (even across skipped pages).
+    // Keep at most one page's partial IDs, never a part-wide set.
+    let mut bounds = bounds.peekable();
+    let mut partial = Vec::new();
+    for page in pages {
+        let continued = partial.last() == Some(&page.first_sid);
+        partial.clear();
+        if continued {
+            partial.push(page.first_sid);
+        }
+        while let Some(bound) = bounds.next_if(|b| b.series_id <= page.last_sid) {
+            if let Some(overlap) = window.intersect(bound.time_range) {
+                if fully_visible && overlap == bound.time_range {
+                    include(bound.series_id, overlap);
+                } else {
+                    partial.push(bound.series_id);
+                }
             }
         }
-    }
-    if partial.is_empty() {
-        return Ok(());
-    }
-    for page in pages {
         let same_epoch = page.min_origin.epoch == page.max_origin.epoch;
-        if !page.overlaps_time(window)
+        if partial.is_empty()
+            || !page.overlaps_time(window)
             || page.min_origin.epoch > watermark.epoch.0
             || (same_epoch && page.min_origin.tablet_seq > watermark.committed_seq.0)
-            || partial
-                .range(page.first_sid..=page.last_sid)
-                .next()
-                .is_none()
         {
             continue;
         }
@@ -113,17 +98,16 @@ fn indexed_bounds(
             && (fully_visible
                 || origin_bounds_fully_visible(page.min_origin, page.max_origin, watermark))
         {
-            include(out, page.first_sid, range);
+            include(page.first_sid, range);
             continue;
         }
         for row in decode(page)? {
             let ts = row.timestamp_ms;
             if row.origin.is_visible_at(watermark)
                 && (window.min_ts..=window.max_ts).contains(&ts)
-                && partial.contains(&row.series_id)
+                && partial.binary_search(&row.series_id).is_ok()
             {
                 include(
-                    out,
                     row.series_id,
                     TimeRange {
                         min_ts: ts,
@@ -133,20 +117,65 @@ fn indexed_bounds(
             }
         }
     }
+    if bounds.next().is_some() {
+        return Err(ContractError::CorruptFormat("uncovered inspection bounds"));
+    }
     Ok(())
 }
 
 impl<F: Fs> InspectionRead<F> {
-    pub fn read(self) -> Result<Vec<(SeriesDef, Option<TimeRange>)>> {
+    /// Visit visible IDs in ascending order. The callback receives the label count,
+    /// name + value bytes and a deferred decoder. It can reject before allocating
+    /// any of this definition, or opening a time index. Errors stop the scan.
+    pub fn try_visit_definitions<E>(
+        &self,
+        mut visit: impl FnMut(usize, usize, &dyn Fn() -> SeriesDef) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let view = &self.view;
+        let directory = &view.directory;
+        for (series_id, first_origin) in
+            directory.visible_series_ids_in_scope(view.scope, view.watermark)
+        {
+            let mut count = 0;
+            let mut bytes = 0;
+            directory.visit_labels(series_id, |name, value| {
+                count += 1;
+                bytes += name.len() + value.len();
+                true
+            });
+            visit(count, bytes, &|| {
+                // Both walks borrow the same immutable pin. In particular, a
+                // pending definition also gets exactly the admitted capacity.
+                let mut canonical_labels = Vec::with_capacity(count);
+                directory.visit_labels(series_id, |name, value| {
+                    canonical_labels.push(CanonicalLabel {
+                        name: name.to_owned(),
+                        value: value.to_owned(),
+                    });
+                    true
+                });
+                SeriesDef {
+                    scope_id: view.scope,
+                    series_id,
+                    canonical_labels,
+                    first_origin,
+                }
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn includes_time_bounds(&self) -> bool {
+        self.window.is_some()
+    }
+
+    /// Stream committed, in-window extrema. Intersect these contributions with
+    /// the visible definition IDs from this pin and count each ID only once.
+    pub fn visit_time_bounds(self, mut include: impl FnMut(SeriesId, TimeRange)) -> Result<()> {
         let view = self.view;
-        let defs = view
-            .directory
-            .visible_series_in_scope(view.scope, view.watermark);
-        let mut out = Bounds::new();
-        if let Some(indexes) = self.indexes {
-            let window = indexes.window;
-            let l0 = indexes
-                .l0
+        if let Some(window) = self.window {
+            let l0 = view
+                .l0_parts
                 .values()
                 .filter_map(|p| p.section_for_scope(view.scope))
                 .filter(|s| {
@@ -159,8 +188,8 @@ impl<F: Fs> InspectionRead<F> {
                     )
                 })
                 .map(|s| &s.series_time_bounds);
-            let l1 = indexes
-                .l1
+            let l1 = view
+                .l1_parts
                 .values()
                 .filter(|p| {
                     p.scope_id == view.scope
@@ -174,7 +203,7 @@ impl<F: Fs> InspectionRead<F> {
                 })
                 .map(|p| &p.series_time_bounds);
             for bound in l0.chain(l1).flat_map(|bounds| bounds.iter()) {
-                include(&mut out, bound.series_id, bound.time_range);
+                include(bound.series_id, bound.time_range);
             }
             let mut scratch = Vec::new();
             for (_, file) in view.l0 {
@@ -189,7 +218,7 @@ impl<F: Fs> InspectionRead<F> {
                     .read_section_index(view.scope)?
                     .ok_or(ContractError::CorruptFormat("missing inspection L0 index"))?;
                 indexed_bounds(
-                    &mut out,
+                    &mut include,
                     index.series_time_bounds.iter().copied(),
                     &index.pages,
                     origin_bounds_fully_visible(
@@ -206,7 +235,7 @@ impl<F: Fs> InspectionRead<F> {
                 let reader = L1PartReader::open(file)?;
                 let meta = reader.meta();
                 indexed_bounds(
-                    &mut out,
+                    &mut include,
                     meta.series_time_bounds.iter(),
                     reader.pages(),
                     meta.is_fully_visible_at(view.watermark),
@@ -222,7 +251,6 @@ impl<F: Fs> InspectionRead<F> {
                     && (window.min_ts..=window.max_ts).contains(&ts)
                 {
                     include(
-                        &mut out,
                         row.series_id,
                         TimeRange {
                             min_ts: ts,
@@ -232,12 +260,22 @@ impl<F: Fs> InspectionRead<F> {
                 }
             }
         }
-        Ok(defs
-            .into_iter()
-            .map(|def| {
-                let range = out.remove(&def.series_id);
-                (def, range)
-            })
-            .collect())
+        Ok(())
+    }
+
+    pub fn read(self) -> Result<Vec<(SeriesDef, Option<TimeRange>)>> {
+        let mut out = Vec::new();
+        self.try_visit_definitions::<ContractError>(|_, _, decode| {
+            out.push((decode(), None));
+            Ok(())
+        })?;
+        self.visit_time_bounds(|id, range| {
+            if let Ok(i) = out.binary_search_by_key(&id, |(def, _)| def.series_id) {
+                let entry = out[i].1.get_or_insert(range);
+                entry.min_ts = entry.min_ts.min(range.min_ts);
+                entry.max_ts = entry.max_ts.max(range.max_ts);
+            }
+        })?;
+        Ok(out)
     }
 }

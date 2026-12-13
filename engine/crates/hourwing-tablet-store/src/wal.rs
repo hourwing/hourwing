@@ -1179,10 +1179,20 @@ pub struct WalIo<F: Fs> {
     coord: Mutex<WalIoCoord>,
     ready_cv: Condvar,
     writer: Mutex<SharedWalWriter<F>>,
+    // A prepared flush can still write at the old offset after its pool
+    // drops. Release the directory only after the last writer is gone.
+    _product_lock: Option<hourwing_faultfs::LockGuard>,
 }
 
 impl<F: Fs> WalIo<F> {
     pub fn new(writer: SharedWalWriter<F>) -> Self {
+        Self::with_product_lock(writer, None)
+    }
+
+    pub(crate) fn with_product_lock(
+        writer: SharedWalWriter<F>,
+        product_lock: Option<hourwing_faultfs::LockGuard>,
+    ) -> Self {
         let last_meta = writer.flush_meta();
         let flushed_lsn = last_meta.flushed_lsn;
         Self {
@@ -1197,6 +1207,7 @@ impl<F: Fs> WalIo<F> {
             }),
             ready_cv: Condvar::new(),
             writer: Mutex::new(writer),
+            _product_lock: product_lock,
         }
     }
 

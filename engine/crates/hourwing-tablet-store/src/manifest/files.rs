@@ -52,7 +52,7 @@ pub(super) type Packs = BTreeMap<PackId, PackState>;
 pub(super) struct FileRef {
     pub pack: PackId,
     pub offset: u64,
-    len: u64,
+    pub len: u64,
 }
 
 impl FileRef {
@@ -183,7 +183,9 @@ pub(super) struct OutputFiles<'a, F: Fs> {
     pub zstd_level: i32,
     ordinal: u64,
     current: Option<OpenPack<F::File>>,
-    pub packs: Packs,
+    packs: Packs,
+    retiring: Option<Packs>,
+    pub recent: Option<super::repack::Batch>,
     before_sync: &'a mut dyn FnMut(),
 }
 
@@ -204,6 +206,8 @@ impl<'a, F: Fs> OutputFiles<'a, F> {
             ordinal: 0,
             current: None,
             packs,
+            retiring: None,
+            recent: None,
             before_sync,
         }
     }
@@ -227,10 +231,24 @@ impl<'a, F: Fs> OutputFiles<'a, F> {
         Ok(())
     }
 
+    // A full rewrite must be able to start even with MAX_PACKS old descriptors.
+    // Keep checking every old reference, independently of the new root's budget.
+    pub fn begin_full_repack(&mut self) {
+        self.retiring = Some(std::mem::take(&mut self.packs));
+    }
+
+    pub fn finish(mut self) -> Result<Packs> {
+        self.seal()?;
+        if self.retiring.is_some_and(|packs| !packs.is_empty()) {
+            return Err(corrupt("full catalog repack left old references"));
+        }
+        Ok(self.packs)
+    }
+
     pub fn retire(&mut self, reference: FileRef) -> Result<()> {
-        reference.validate_pack(&self.packs)?;
-        let entry = self
-            .packs
+        let packs = self.retiring.as_mut().unwrap_or(&mut self.packs);
+        reference.validate_pack(packs)?;
+        let entry = packs
             .get_mut(&reference.pack)
             .ok_or(corrupt("retired catalog pack missing"))?;
         entry.count = entry
@@ -238,7 +256,7 @@ impl<'a, F: Fs> OutputFiles<'a, F> {
             .checked_sub(1)
             .ok_or(corrupt("catalog pack count underflow"))?;
         if entry.count == 0 {
-            self.packs.remove(&reference.pack);
+            packs.remove(&reference.pack);
         }
         Ok(())
     }
@@ -439,7 +457,10 @@ impl<F: File> BlockReader<F> {
         })
     }
 
-    pub fn frame(&mut self, max_raw: usize) -> Result<Option<Vec<u8>>> {
+    // Share the framing checks with the repack cost probe. Only the normal
+    // reader validates the payload, and every selected leaf still goes
+    // through that reader before it can be published.
+    fn frame_header(&self, max_raw: usize) -> Result<Option<(u64, usize, usize)>> {
         if self.offset == self.end {
             return Ok(None);
         }
@@ -465,6 +486,28 @@ impl<F: File> BlockReader<F> {
         if raw_len == 0 || raw_len > max_raw || len > raw_len + (raw_len >> 8) + 1024 {
             return Err(corrupt("catalog frame raw length out of bounds"));
         }
+        Ok(Some((body, len, raw_len)))
+    }
+
+    pub fn leaf_raw_bytes(mut self) -> Result<u64> {
+        let mut total = 0u64;
+        let mut frames = 0;
+        while let Some((body, len, raw_len)) = self.frame_header(MAX_DECOMPRESSED_META_BYTES)? {
+            // Every frame contains at least one definition in a 256-ID leaf.
+            frames += 1;
+            if frames > 256 {
+                return Err(corrupt("too many catalog leaf frames"));
+            }
+            total += raw_len as u64;
+            self.offset = body + len as u64;
+        }
+        Ok(total)
+    }
+
+    pub fn frame(&mut self, max_raw: usize) -> Result<Option<Vec<u8>>> {
+        let Some((body, len, raw_len)) = self.frame_header(max_raw)? else {
+            return Ok(None);
+        };
         let mut frame = vec![0; len];
         self.pack
             .read(&mut frame, body)
