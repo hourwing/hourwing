@@ -62,9 +62,24 @@ pub(super) fn estimate_primary_writes_len(subs: &[RoutedTabletWrite]) -> usize {
         + subs
             .iter()
             .map(|sub| {
+                // Capacity hint only. Probe at most 16 series across a large tablet
+                // instead of walking every cache line twice for single-point writes.
+                // Mixed batches can outgrow the hint. The encoder still checks the
+                // actual bytes against the frame limit after every series.
+                let series = &sub.series;
+                let samples = if series.len() >= 256
+                    && series
+                        .iter()
+                        .step_by(series.len().div_ceil(16))
+                        .all(|s| s.samples.len() == 1)
+                {
+                    series.len()
+                } else {
+                    sub.sample_count()
+                };
                 128 + sub.label_arena.len()
-                    + sub.series.len().saturating_mul(12)
-                    + sub.sample_count().saturating_mul(24)
+                    + series.len().saturating_mul(12)
+                    + samples.saturating_mul(24)
             })
             .sum::<usize>()
 }
@@ -750,6 +765,118 @@ mod tests {
     use hourwing_tablet_contract::{
         Histogram, HistogramCounts, OriginSeq, ResetHint, SampleValue, SeriesId, Span, TimedSample,
     };
+
+    #[test]
+    fn routed_primary_wire_matches_comparison_sort_and_checks_actual_size() {
+        use crate::runtime::{
+            compute_routed_sub_batch_digest, decode_and_route_write, write_test_snapshot,
+            WriteProtocol,
+        };
+        use hourwing_remote::{encode_series, Sample};
+        use hourwing_tablet_contract::{cmp_packed_canonical_labels, protocol_digest};
+
+        let snapshot = write_test_snapshot();
+        let scope = ScopeId::DEFAULT;
+        let group = ScopeGroupId(1);
+        let tablet = TabletId(2);
+        let mut raw = Vec::new();
+        let mut expected = RoutedTabletWrite {
+            scope_group: group,
+            tablet_id: tablet,
+            epoch: Epoch(1),
+            primary_node: NodeId(1),
+            secondary_node: Some(NodeId(2)),
+            scope_id: scope,
+            sub_batch_id: SubBatchId(0),
+            payload_sha256: [0; 32],
+            label_arena: Vec::new(),
+            series: Vec::new(),
+        };
+        // Build the reference in first-seen order, then apply the old comparator.
+        for i in (0..20_000).rev() {
+            let id = format!("{i:076}");
+            let sample = Sample {
+                timestamp: 100 + i,
+                value: i as f64,
+            };
+            encode_series(&mut raw, &[("id", id.as_str())], &[sample]);
+            let start = expected.label_arena.len();
+            expected.label_arena.extend_from_slice(b"id\xff");
+            expected.label_arena.extend_from_slice(id.as_bytes());
+            expected.label_arena.push(0xff);
+            let packed = &expected.label_arena[start..];
+            assert_eq!(packed.len(), 80);
+            let slot = snapshot
+                .route_write_target(scope, packed, sample.timestamp)
+                .unwrap()
+                .slot;
+            expected.series.push(RoutedSeriesBatch {
+                slot,
+                label_start: start as u32,
+                label_len: 80,
+                samples: RoutedSamples::One(RoutedSampleItem {
+                    timestamp_ms: sample.timestamp,
+                    start_timestamp_ms: 0,
+                    value: SampleValue::Float(sample.value),
+                }),
+            });
+        }
+        let arena = &expected.label_arena;
+        expected.series.sort_unstable_by(|a, b| {
+            a.slot.cmp(&b.slot).then_with(|| {
+                cmp_packed_canonical_labels(&arena[a.label_range()], &arena[b.label_range()])
+            })
+        });
+        // Repeat a key after table growth, between the capacity probes. The
+        // original arena offset and sample order must survive the merge.
+        let repeated = &mut expected.series[1];
+        let id = &arena[repeated.label_range()][3..79];
+        let extra = Sample {
+            timestamp: 200_000,
+            value: -0.0,
+        };
+        encode_series(&mut raw, &[("id", id)], &vec![extra; 50_000]);
+        let mut points = repeated.samples.as_slice().to_vec();
+        points.resize(
+            50_001,
+            RoutedSampleItem {
+                timestamp_ms: extra.timestamp,
+                start_timestamp_ms: 0,
+                value: SampleValue::Float(extra.value),
+            },
+        );
+        repeated.samples = RoutedSamples::Many(points);
+        expected.sub_batch_id = SubBatchId::derive(
+            &protocol_digest(b"remote-write-request-body-v1", &raw),
+            group,
+            tablet,
+        );
+        expected.payload_sha256 = compute_routed_sub_batch_digest(
+            scope,
+            group,
+            tablet,
+            arena,
+            &expected.series,
+            &mut Vec::new(),
+        );
+        let subs =
+            decode_and_route_write(WriteProtocol::V1, &raw, &raw, scope, false, &snapshot, None)
+                .unwrap()
+                .tablet_batches;
+        let reference = encode_primary_writes(&[expected], usize::MAX).unwrap();
+        assert_eq!(
+            encode_primary_writes(&subs, reference.len()).unwrap(),
+            reference
+        );
+
+        // A multi-point series between probes can exceed the initial allocation.
+        // The hint must never decide whether a frame fits.
+        let hint = estimate_primary_writes_len(&subs);
+        assert!(reference.len() > hint);
+        let err = encode_primary_writes(&subs, reference.len() - 1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::FileTooLarge);
+        assert_eq!(err.to_string(), "peer request exceeds frame limit");
+    }
 
     #[test]
     fn binary_primary_write_roundtrips_floats_and_histograms_and_shrinks_json() {

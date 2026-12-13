@@ -5090,6 +5090,55 @@ fn visit_write_series<'a>(
     Ok(counts)
 }
 
+/// The snapshot gives each tablet a contiguous slot range. Partition large
+/// batches in place so only series in the same slot need a comparison sort.
+fn sort_routed_series(
+    series: &mut [RoutedSeriesBatch],
+    arena: &[u8],
+    range: SlotRange,
+    buckets: &mut Vec<(usize, usize)>,
+) {
+    let by_labels = |a: &RoutedSeriesBatch, b: &RoutedSeriesBatch| {
+        cmp_packed_canonical_labels(&arena[a.label_range()], &arena[b.label_range()])
+    };
+    let width = usize::from(range.len());
+    if series.len() < 256 || series.len() < width {
+        series.sort_unstable_by(|a, b| a.slot.cmp(&b.slot).then_with(|| by_labels(a, b)));
+        return;
+    }
+
+    let bucket = |s: &RoutedSeriesBatch| usize::from(s.slot.0 - range.start);
+    buckets.clear();
+    buckets.resize(width, (0, 0));
+    for s in series.iter() {
+        buckets[bucket(s)].1 += 1;
+    }
+    // Convert counts to [next unfilled position, exclusive end) per slot.
+    let mut offset = 0;
+    for (next, end) in buckets.iter_mut() {
+        *next = offset;
+        offset += *end;
+        *end = offset;
+    }
+    let mut start = 0;
+    for i in 0..width {
+        let end = buckets[i].1;
+        while buckets[i].0 < end {
+            let pos = buckets[i].0;
+            let dest = bucket(&series[pos]);
+            if dest != i {
+                series.swap(pos, buckets[dest].0);
+            }
+            // Each step puts one item in its final slot, including self-hits.
+            buckets[dest].0 += 1;
+        }
+        if end - start > 1 {
+            series[start..end].sort_unstable_by(by_labels);
+        }
+        start = end;
+    }
+}
+
 fn decode_and_route_write<'a>(
     protocol: WriteProtocol,
     raw: &'a [u8],
@@ -5101,6 +5150,7 @@ fn decode_and_route_write<'a>(
 ) -> Result<DecodedWritePlan, ClusterHttpError> {
     struct TabletAcc {
         epoch: Epoch,
+        slot_range: SlotRange,
         primary_node: NodeId,
         secondary_node: Option<NodeId>,
         // Fast open-addressed dedup table indexing into `series` + `label_arena`.
@@ -5183,6 +5233,7 @@ fn decode_and_route_write<'a>(
                 reserve_budget -= capacity;
                 TabletAcc {
                     epoch: target.tablet.epoch,
+                    slot_range: target.tablet.slot_range,
                     primary_node: target.tablet.primary.node_id,
                     secondary_node: target.tablet.secondary.as_ref().map(|s| s.node_id),
                     by_key: hashbrown::HashTable::with_capacity(capacity),
@@ -5190,35 +5241,38 @@ fn decode_and_route_write<'a>(
                     series: Vec::with_capacity(capacity),
                 }
             });
+        use hashbrown::hash_table::Entry;
         use std::hash::BuildHasher as _;
         let key_hash = dedup_hasher.hash_one((target.slot.0, packed_labels));
-        let found = acc
-            .by_key
-            .find(key_hash, |&(h, idx)| {
+        // Reuse the vacant position on a miss instead of probing again to insert.
+        let entry = acc.by_key.entry(
+            key_hash,
+            |&(h, idx)| {
                 if h != key_hash {
                     return false;
                 }
                 let entry = &acc.series[idx];
                 entry.slot == target.slot && &acc.label_arena[entry.label_range()] == packed_labels
-            })
-            .map(|&(_, idx)| idx);
-        if let Some(idx) = found {
-            acc.series[idx].samples.extend_from(part_samples);
-        } else {
-            let label_start = u32::try_from(acc.label_arena.len())
-                .map_err(|_| ClusterHttpError::bad_data("label arena overflow"))?;
-            let label_len = u32::try_from(packed_labels.len())
-                .map_err(|_| ClusterHttpError::bad_data("packed label length overflow"))?;
-            acc.label_arena.extend_from_slice(packed_labels);
-            let idx = acc.series.len();
-            acc.series.push(RoutedSeriesBatch {
-                slot: target.slot,
-                label_start,
-                label_len,
-                samples: part_samples,
-            });
-            acc.by_key
-                .insert_unique(key_hash, (key_hash, idx), |&(h, _)| h);
+            },
+            |&(h, _)| h,
+        );
+        match entry {
+            Entry::Occupied(found) => acc.series[found.get().1].samples.extend_from(part_samples),
+            Entry::Vacant(vacant) => {
+                let label_start = u32::try_from(acc.label_arena.len())
+                    .map_err(|_| ClusterHttpError::bad_data("label arena overflow"))?;
+                let label_len = u32::try_from(packed_labels.len())
+                    .map_err(|_| ClusterHttpError::bad_data("packed label length overflow"))?;
+                acc.label_arena.extend_from_slice(packed_labels);
+                let idx = acc.series.len();
+                acc.series.push(RoutedSeriesBatch {
+                    slot: target.slot,
+                    label_start,
+                    label_len,
+                    samples: part_samples,
+                });
+                vacant.insert((key_hash, idx));
+            }
         }
         Ok(())
     };
@@ -5315,17 +5369,19 @@ fn decode_and_route_write<'a>(
 
     // Packing is done. Reuse its allocation for all tablet digests in this request.
     let mut digest_buf = scratch_packed;
+    let mut buckets = Vec::new();
     let mut tablet_batches = Vec::with_capacity(by_tablet.len());
     for ((scope_group, tablet_id), mut acc) in by_tablet {
         if acc.series.is_empty() {
             continue;
         }
-        let arena = &acc.label_arena;
-        acc.series.sort_unstable_by(|a, b| {
-            a.slot.cmp(&b.slot).then_with(|| {
-                cmp_packed_canonical_labels(&arena[a.label_range()], &arena[b.label_range()])
-            })
-        });
+        drop(acc.by_key);
+        sort_routed_series(
+            &mut acc.series,
+            &acc.label_arena,
+            acc.slot_range,
+            &mut buckets,
+        );
         let sub_batch_id = SubBatchId::derive(&request_sha256, scope_group, tablet_id);
         let payload_sha256 = compute_routed_sub_batch_digest(
             scope_id,
@@ -5585,6 +5641,58 @@ fn write_test_snapshot() -> RoutingTableSnapshot {
             100,
         )
         .unwrap()
+}
+
+#[cfg(test)]
+#[test]
+fn routed_series_sort_matches_comparison_sort_across_tablet_ranges() {
+    let mut buckets = Vec::new();
+    // Include holes, nonzero range starts, a single hot slot and both sides
+    // of the small-batch cutoff. Reuse the same scratch across tablets.
+    for (count, first, last) in [
+        (255, 32, 63),
+        (256, 32, 63),
+        (513, 3840, 4095),
+        (257, 4095, 4095),
+        (300, 0, 4095),
+    ] {
+        let range = SlotRange::new(first, last).unwrap();
+        let mut arena = Vec::new();
+        let mut series = Vec::new();
+        for i in (0..count).rev() {
+            let label_start = arena.len() as u32;
+            // "1" precedes "10" in canonical order, the reverse of raw byte order.
+            arena.extend_from_slice(b"id\xff");
+            arena.extend_from_slice(i.to_string().as_bytes());
+            arena.push(0xff);
+            series.push(RoutedSeriesBatch {
+                slot: SlotId(first + (i * 37 % 11) * (last - first) / 10),
+                label_start,
+                label_len: arena.len() as u32 - label_start,
+                samples: RoutedSamples::One(RoutedSampleItem {
+                    timestamp_ms: i64::from(i),
+                    start_timestamp_ms: 0,
+                    value: SampleValue::Float(f64::from(i)),
+                }),
+            });
+        }
+        series.sort_unstable_by(|a, b| {
+            a.slot.cmp(&b.slot).then_with(|| {
+                cmp_packed_canonical_labels(&arena[a.label_range()], &arena[b.label_range()])
+            })
+        });
+        let key = |s: &RoutedSeriesBatch| {
+            (
+                s.slot,
+                s.label_range(),
+                s.samples.as_slice()[0].timestamp_ms,
+            )
+        };
+        let expected: Vec<_> = series.iter().map(key).collect();
+        series.reverse();
+        sort_routed_series(&mut series, &arena, range, &mut buckets);
+        assert_eq!(series.iter().map(key).collect::<Vec<_>>(), expected);
+    }
 }
 
 #[cfg(test)]
