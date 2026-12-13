@@ -2554,7 +2554,10 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             .ok_or(ContractError::UnknownTablet(tablet))?;
         let fence = &state.fence;
         fence.check_epoch(epoch)?;
-        if fence.role != TabletRole::Primary || fence.installed_epoch != epoch {
+        if fence.role != TabletRole::Primary
+            || fence.installed_epoch != epoch
+            || fence.fenced_epoch != epoch
+        {
             return Err(ContractError::RoleMismatch {
                 tablet_id: tablet,
                 expected: "Primary",
@@ -2565,6 +2568,13 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             return Ok(Vec::new());
         }
 
+        let first_epoch = fence
+            .lineage
+            .epoch_of(fence.committed_seq.checked_next()?)
+            .filter(|&first| first <= epoch && fence.lineage.durable_seq() == fence.durable_seq)
+            .ok_or(ContractError::CorruptFormat(
+                "invalid pending primary lineage",
+            ))?;
         let wal_guard = self.wal.lock_writer();
         let segments: Vec<u64> = wal_guard
             .closed_segments()
@@ -2596,6 +2606,24 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     continue;
                 }
                 record.verify_frame_sequence()?;
+                // Rejoin can truncate a tail without removing its shared WAL records.
+                // Lineage epochs never decrease: only records before the first live
+                // frame and strictly older than its origin can be superseded. The
+                // installed epoch alone would also discard a valid incumbent tail.
+                let superseded = previous == fence.committed_seq && h.epoch < first_epoch;
+                if let WalRecordPayload::SecondaryReplicate { samples, .. } = &record.payload {
+                    // A secondary's sender epoch bounds its (possibly retagged) origin.
+                    if superseded
+                        && samples.first().is_some_and(|first| {
+                            let origin = first.origin.epoch;
+                            origin != 0
+                                && origin <= h.epoch.0
+                                && samples.iter().all(|row| row.origin.epoch == origin)
+                        })
+                    {
+                        continue;
+                    }
+                }
                 let WalRecordPayload::PrimaryWrite {
                     sub_batch_id,
                     payload_sha256,
@@ -2608,6 +2636,14 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                         "non-primary record in pending WAL prefix",
                     ));
                 };
+                if samples.is_empty() || samples.iter().any(|row| row.origin.epoch != h.epoch.0) {
+                    return Err(ContractError::CorruptFormat(
+                        "missing or mismatched pending primary WAL origin",
+                    ));
+                }
+                if superseded {
+                    continue;
+                }
                 // An entry this primary wrote at an earlier epoch is still owed to the secondary
                 // of the current one; it keeps its original `OriginSeq` (TLA+ re-tag on
                 // `TabletReplaceFailedSecondary`).
@@ -2618,13 +2654,6 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 {
                     return Err(ContractError::CorruptFormat(
                         "noncontiguous pending primary WAL",
-                    ));
-                }
-                // A legacy write can have definitions alone. Retagging it would
-                // discard the only copy of its origin epoch (the WAL header).
-                if samples.is_empty() {
-                    return Err(ContractError::CorruptFormat(
-                        "cannot replicate a pending write without sample origins",
                     ));
                 }
                 let ids: BTreeSet<_> = series_defs
@@ -5538,6 +5567,69 @@ mod tests {
             assert_eq!(result.unwrap().receipt.tablet_seq, TabletSeq(1));
         }
         ids
+    }
+
+    #[test]
+    fn pending_primary_replication_rejects_missing_or_ambiguous_replacements() {
+        let tid = TabletId(1);
+        // Each tuple is (WAL epoch, sequence, sample epoch). The live lineage
+        // requires exactly (2, 2, 2), even though the sender has advanced to 3.
+        for (case, suffix) in [
+            ("only the discarded tail", &[][..]),
+            ("gap", &[(2, 3, 2)]),
+            ("wrong lineage", &[(3, 2, 3)]),
+            ("wrong sample origin", &[(2, 2, 1)]),
+            ("duplicate", &[(2, 2, 2), (2, 2, 2)]),
+            ("old frame after live data", &[(2, 2, 2), (1, 2, 1)]),
+        ] {
+            let mut pool = PersistentTabletPool::open(
+                CrashFs::new(),
+                "/pending-reuse",
+                Arc::new(SimClock::default()),
+                TabletPoolConfig::default(),
+            )
+            .unwrap();
+            let [series_id, _] = seed_commit_batch(&mut pool);
+            pool.advance_committed_seq(tid, Epoch(1), TabletSeq(1))
+                .unwrap();
+            let record = |epoch, seq, origin| {
+                let payload = WalRecordPayload::PrimaryWrite {
+                    recorded_at: MonoMillis(0),
+                    sub_batch_id: SubBatchId(2),
+                    payload_sha256: [2; 32],
+                    series_defs: vec![],
+                    samples: vec![TimedSample {
+                        series_id,
+                        timestamp_ms: 2000,
+                        start_timestamp_ms: 0,
+                        value: SampleValue::Float(2.0),
+                        origin: OriginSeq::new(Epoch(origin), TabletSeq(seq), 0),
+                    }],
+                };
+                (tid, Epoch(epoch), TabletSeq(seq), ScopeId(2), payload)
+            };
+            pool.append_wal_or_poison(&[record(1, 2, 1)]).unwrap();
+            // Model a manifest that retained the old WAL but replaced its tail.
+            pool.advance_incumbent_epoch(tid, Epoch(2)).unwrap();
+            pool.tablets
+                .get_mut(&tid)
+                .unwrap()
+                .fence
+                .record_durable_write(Epoch(2), TabletSeq(2), &[])
+                .unwrap();
+            for &(epoch, seq, origin) in suffix {
+                pool.append_wal_or_poison(&[record(epoch, seq, origin)])
+                    .unwrap();
+            }
+            pool.advance_incumbent_epoch(tid, Epoch(3)).unwrap();
+            assert!(
+                matches!(
+                    pool.pending_primary_replication(tid, Epoch(3)),
+                    Err(ContractError::CorruptFormat(_))
+                ),
+                "{case}"
+            );
+        }
     }
 
     #[test]

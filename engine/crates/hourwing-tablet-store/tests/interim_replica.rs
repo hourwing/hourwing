@@ -1001,6 +1001,97 @@ fn rejoin_keeps_the_shared_prefix_and_drops_an_unacknowledged_tail() {
 }
 
 #[test]
+fn re_promoted_primary_replays_only_the_reused_sequences_across_restart() {
+    let clock = Arc::new(SimClock::default());
+    let fs = CrashFs::new();
+    let mut old = primary(&fs, "/old", &clock);
+    let mut replica = open(&fs, "/replica", &clock);
+    register(&mut replica, TID.0, TabletRole::Secondary);
+    write(&mut old, Epoch(1), 1, 1, 1000, false);
+    let mut frames = old.pending_primary_replication(TID, Epoch(1)).unwrap();
+    old.advance_committed_seq(TID, Epoch(1), TabletSeq(1))
+        .unwrap();
+    let enrollment = old.export_enrollment(TID, Epoch(1)).unwrap();
+    for round in 2..=4 {
+        write(&mut old, Epoch(1), round, 1, round as i64 * 1000, false);
+    }
+    frames.extend(old.pending_primary_replication(TID, Epoch(1)).unwrap());
+    for frame in &mut frames {
+        frame.piggybacked_committed_seq = TabletSeq(1);
+    }
+    let reply = replica.apply_node_replicate_batch(NodeReplicateBatch { frames });
+    assert!(reply.results.iter().all(Result::is_ok), "{reply:?}");
+    let rejoin = Rejoin {
+        epoch: Epoch(3),
+        cut: enrollment.cut,
+        authoritative: enrollment.lineage,
+        max_local_by_slot: enrollment.max_local_by_slot,
+        retry_ledger: enrollment.retry_ledger,
+        source: NodeId(3),
+    };
+
+    // Both kinds of data record can outlive the discarded tail in the shared WAL.
+    for (root, mut pool) in [("/old", old), ("/replica", replica)] {
+        pool.apply_role_changes(&[RoleChange::Retain(TID, Epoch(2))])
+            .unwrap()
+            .pop()
+            .unwrap()
+            .unwrap();
+        assert!(pool.rejoin_secondary(TID, &rejoin).unwrap());
+        assert_eq!(
+            pool.promote_to_primary(TID, Epoch(4)).unwrap(),
+            TabletSeq(1)
+        );
+        // The new tail is shorter, reuses the same series and timestamps, and
+        // crosses an incumbent epoch change. Neither the old 2/3 nor 4 is owed.
+        write(&mut pool, Epoch(4), 20, 1, 2000, false);
+        pool.advance_incumbent_epoch(TID, Epoch(5)).unwrap();
+        write(&mut pool, Epoch(5), 30, 1, 3000, false);
+        let check = |pool: &Pool| {
+            assert!(pool.pending_primary_replication(TID, Epoch(4)).is_err());
+            assert!(pool.pending_primary_replication(TID, Epoch(6)).is_err());
+            let frames = pool.pending_primary_replication(TID, Epoch(5)).unwrap();
+            assert_eq!(frames.len(), 2);
+            for (frame, seq, origin, round) in [(&frames[0], 2, 4, 20u8), (&frames[1], 3, 5, 30u8)]
+            {
+                assert_eq!(frame.epoch, Epoch(5));
+                assert_eq!(frame.tablet_seq, TabletSeq(seq));
+                assert_eq!(frame.sub_batch_id, SubBatchId(u128::from(round)));
+                assert_eq!(frame.payload_sha256, [round; 32]);
+                assert_eq!(frame.samples.len(), 1);
+                assert_eq!(
+                    frame.samples[0].origin,
+                    OriginSeq::new(Epoch(origin), TabletSeq(seq), 0)
+                );
+                assert_eq!(
+                    frame.samples[0].value,
+                    SampleValue::Float(f64::from(round) * 1000.0)
+                );
+            }
+        };
+        check(&pool);
+        drop(pool);
+        let recovered = fs.crash_image().recover();
+        let mut reopened = open(&recovered, root, &clock);
+        check(&reopened);
+        reopened
+            .advance_committed_seq(TID, Epoch(5), TabletSeq(3))
+            .unwrap();
+        drop(reopened);
+        let committed = open(&recovered.crash_image().recover(), root, &clock);
+        assert!(committed
+            .pending_primary_replication(TID, Epoch(5))
+            .unwrap()
+            .is_empty());
+        let visible = rows(&committed, ReadWatermark::new(Epoch(5), TabletSeq(3)));
+        assert_eq!(
+            visible.into_values().collect::<Vec<_>>(),
+            [1000.0, 20000.0, 30000.0].map(|value| format!("{:?}", SampleValue::Float(value)))
+        );
+    }
+}
+
+#[test]
 fn primary_replicates_its_uncommitted_tail_to_the_secondary_of_a_newer_epoch() {
     let clock = Arc::new(SimClock::new(5_000_000));
     let fs = CrashFs::new();
