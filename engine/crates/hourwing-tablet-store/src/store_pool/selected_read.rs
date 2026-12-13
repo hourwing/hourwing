@@ -31,6 +31,8 @@ pub struct SelectedReadView<F: Fs> {
     watermark: ReadWatermark,
     directory: Arc<ReplicaSeriesDirectory>,
     staging: StagingRows,
+    /// Single-window cost hint only. Scans always use the caller's full union.
+    staging_window: Option<TimeRange>,
     /// The pinned catalogs, which describe every pinned part below.
     l0_parts: L0Catalog,
     l1_parts: L1Catalog,
@@ -115,6 +117,10 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             } else {
                 StagingRows::new()
             },
+            staging_window: match windows {
+                [window] => Some(*window),
+                _ => None,
+            },
             l0_parts: Arc::clone(&state.l0_parts),
             l1_parts: Arc::clone(&state.l1_parts),
             l0,
@@ -128,6 +134,16 @@ fn overlaps(windows: &[TimeRange], range: TimeRange) -> bool {
     windows
         .iter()
         .any(|window| window.intersect(range).is_some())
+}
+
+fn staged_in(
+    scope: ScopeId,
+    watermark: ReadWatermark,
+    windows: &[TimeRange],
+) -> impl Fn(ScopeId, OriginSeq, i64) -> bool + '_ {
+    move |owner, origin, ts| {
+        owner == scope && origin.is_visible_at(watermark) && contains(windows, ts)
+    }
 }
 
 fn candidate_ids<'a>(
@@ -211,12 +227,21 @@ impl<F: Fs> SelectedReadView<F> {
                 .get(id)
                 .map_or(usize::MAX, |part| part.series_time_bounds.len())
         });
+        // Inspect chunk headers only on a cold miss, outside the pool lock,
+        // and only if the part counts have not already exhausted the margin.
+        let staged =
+            std::iter::once_with(|| match self.staging_window {
+                Some(window) if self.staging.compact_len() != 0 => self.staging.scan_len(
+                    staged_in(self.scope, self.watermark, std::slice::from_ref(&window)),
+                ),
+                _ => self.staging.len(),
+            });
         window_candidates(
             &self.directory,
             self.scope,
             clauses,
-            self.staging.len(),
-            l0.chain(l1),
+            0,
+            l0.chain(l1).chain(staged),
         )
     }
 
@@ -260,6 +285,7 @@ impl<F: Fs> SelectedReadView<F> {
             watermark,
             directory,
             staging: staged_rows,
+            staging_window: _,
             l0_parts,
             l1_parts,
             l0: l0_files,
@@ -269,16 +295,24 @@ impl<F: Fs> SelectedReadView<F> {
         // Both file lists are pinned in ascending part ID order. Full scans
         // need that order to resolve exact origin ties, including old WAL
         // frames with the same origin in two different checkpoints.
-        let mut cursors = Vec::with_capacity(l1_files.len() + l0_files.len());
+        // Only an explicit empty superset rules out every clause and alias.
+        // Still validate each pinned part against the catalog, in order.
+        let empty = matches!(candidates, Some([]));
+        let mut cursors = Vec::with_capacity(if empty {
+            0
+        } else {
+            l1_files.len() + l0_files.len()
+        });
         for (part_id, file) in l1_files {
             let meta = l1_parts
                 .get(&part_id)
                 .ok_or_else(missing_part)
                 .map_err(&storage_error)?;
-            cursors.push(
-                SeriesCursor::l1(meta, file, &part_pages, watermark, candidates)
-                    .map_err(&storage_error)?,
-            );
+            if let Some(cursor) = SeriesCursor::l1(meta, file, &part_pages, watermark, candidates)
+                .map_err(&storage_error)?
+            {
+                cursors.push(cursor);
+            }
         }
         for (part_id, file) in l0_files {
             let meta = l0_parts
@@ -292,15 +326,19 @@ impl<F: Fs> SelectedReadView<F> {
                 cursors.push(cursor);
             }
         }
+        if empty {
+            return Ok(());
+        }
         let mut by_recency = Vec::new();
 
         // Keep positions in the pinned snapshot in WAL order. Even a full-window
         // scan stores only an index per match. Matcher checks still run once per ID.
         let mut staging: BTreeMap<SeriesId, Vec<staging::RowIndex>> = BTreeMap::new();
-        for row in staged_rows.indexed_iter() {
-            if row.scope != scope
-                || !row.origin.is_visible_at(watermark)
-                || !contains(windows, row.timestamp_ms)
+        let visible = staged_in(scope, watermark, windows);
+        for row in staged_rows.indexed_chunks(&visible) {
+            #[cfg(test)]
+            tests::STAGED_VISITS.set(tests::STAGED_VISITS.get() + 1);
+            if !visible(row.scope, row.origin, row.timestamp_ms)
                 || candidates.is_some_and(|ids| ids.binary_search(&row.series_id).is_err())
             {
                 continue;
@@ -525,7 +563,8 @@ struct SeriesCursor<'a, Fl: File> {
 }
 
 impl<'a, Fl: File> SeriesCursor<'a, Fl> {
-    /// `None` when the part has no rows of `scope`.
+    /// Skip the time-index pin for empty candidates only after validating
+    /// the page index. L0 may also have no section for this scope.
     fn l0(
         meta: &'a L0PartMeta,
         scope: ScopeId,
@@ -538,6 +577,9 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
             return Ok(None);
         };
         let (pages, file) = cache.l0(meta, scope, file)?;
+        if matches!(candidates, Some([])) {
+            return Ok(None);
+        }
         Ok(Some(Self {
             source: Source::L0(meta.part_id),
             file,
@@ -563,9 +605,12 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
         cache: &PartPagesCache,
         watermark: ReadWatermark,
         candidates: Option<&'a [SeriesId]>,
-    ) -> Result<Self> {
+    ) -> Result<Option<Self>> {
         let (pages, file) = cache.l1(meta, file)?;
-        Ok(Self {
+        if matches!(candidates, Some([])) {
+            return Ok(None);
+        }
+        Ok(Some(Self {
             source: Source::L1(meta.part_id),
             file,
             pages,
@@ -579,7 +624,7 @@ impl<'a, Fl: File> SeriesCursor<'a, Fl> {
             candidates,
             page_hint: 0,
             cached_page: None,
-        })
+        }))
     }
 
     /// Apply cheap filters before looking up both membership and time bounds.
@@ -840,6 +885,10 @@ mod tests {
 
     type Visited = Vec<(SeriesId, Vec<TimedSample>)>;
 
+    thread_local! {
+        pub(super) static STAGED_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     #[test]
     fn selected_scan_releases_finished_pages_instead_of_pinning_every_historical_part() {
         let fs = CrashFs::new();
@@ -957,7 +1006,9 @@ mod tests {
         .unwrap();
         let cache = PartPagesCache::new(DEFAULT_PART_PAGES_CACHE_BYTES);
         let open = || fs.open(path, Open::READ).unwrap();
-        let mut full = SeriesCursor::l1(&part, open(), &cache, watermark, None).unwrap();
+        let mut full = SeriesCursor::l1(&part, open(), &cache, watermark, None)
+            .unwrap()
+            .unwrap();
         let mut scratch = ScanScratch::default();
         let window = TimeRange {
             min_ts: 0,
@@ -970,8 +1021,9 @@ mod tests {
         assert!(full.cached_page.is_some());
 
         let candidates = [first];
-        let mut other =
-            SeriesCursor::l1(&part, open(), &cache, watermark, Some(&candidates)).unwrap();
+        let mut other = SeriesCursor::l1(&part, open(), &cache, watermark, Some(&candidates))
+            .unwrap()
+            .unwrap();
         let mut rows = BTreeMap::new();
         other
             .append_series(first, watermark, &[window], &mut rows, &mut scratch)
@@ -1035,6 +1087,7 @@ mod tests {
             watermark,
             directory,
             staging,
+            staging_window: None,
             l0_parts: Arc::new(l0.iter().map(|(_, m)| (m.part_id, (*m).clone())).collect()),
             l1_parts: Arc::new(l1.iter().map(|(_, m)| (m.part_id, (*m).clone())).collect()),
             l0: l0.iter().map(|(path, m)| (m.part_id, pin(path))).collect(),
@@ -1172,6 +1225,162 @@ mod tests {
     }
 
     #[test]
+    fn empty_candidates_skip_rows_but_still_check_both_part_indexes() {
+        let read = |view: SelectedReadView<CrashFs>| {
+            let ids = view
+                .window_label_candidates(&[vec![LabelTerm::Require {
+                    name: b"__name__",
+                    values: ValueSelector::Exact(b"missing"),
+                }]])
+                .expect("restricted even with aliases");
+            assert!(ids.is_empty());
+            view.visit_series_selected(
+                &[TimeRange::inclusive(5, 30).unwrap()],
+                Some(&ids),
+                |_, _| panic!("empty candidate selection"),
+                std::convert::identity,
+                |_, _| panic!("empty candidate visit"),
+            )
+        };
+        STAGED_VISITS.set(0);
+        read(selection_snapshot(None)).unwrap();
+        assert_eq!(STAGED_VISITS.get(), 0);
+        let mut bad_l0 = selection_snapshot(None);
+        Arc::make_mut(&mut bad_l0.l0_parts)
+            .get_mut(&1)
+            .unwrap()
+            .magic[0] ^= 1;
+        let mut bad_l1 = selection_snapshot(None);
+        Arc::make_mut(&mut bad_l1.l1_parts)
+            .get_mut(&2)
+            .unwrap()
+            .sample_count += 1;
+        for view in [bad_l0, bad_l1] {
+            assert!(matches!(read(view), Err(ContractError::CorruptFormat(_))));
+        }
+    }
+
+    #[test]
+    fn compact_chunks_match_a_full_scan_across_scopes_aliases_and_windows() {
+        let fs = CrashFs::new();
+        let scope = ScopeId(1);
+        let other = ScopeId(2);
+        let wm = ReadWatermark::new(Epoch(2), TabletSeq(3));
+        let id = |n| SeriesId::encode(SlotId(0), n).unwrap();
+        let mut directory = ReplicaSeriesDirectory::new(TabletId(1), SlotRange::new(0, 0).unwrap());
+        for n in 1..=64 {
+            let metric = if n <= 2 { "hit" } else { "other" };
+            directory
+                .apply_series_def(
+                    SeriesDef::new(
+                        scope,
+                        id(n),
+                        vec![CanonicalLabel::new("__name__", metric).unwrap()],
+                        OriginSeq::new(Epoch(1), TabletSeq(1), 0),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        let directory = Arc::new(directory);
+        assert!(directory.has_label_aliases());
+        let clause = |value: &'static [u8]| {
+            vec![LabelTerm::Require {
+                name: b"__name__",
+                values: ValueSelector::Exact(value),
+            }]
+        };
+        let ids = directory
+            .label_candidates(scope, &[clause(b"miss"), clause(b"hit")])
+            .unwrap();
+        assert_eq!(ids, [id(1), id(2)]);
+        assert!(directory
+            .label_candidates(scope, &[clause(b"miss"), vec![]])
+            .is_none());
+
+        let mut compact = StagingRows::new();
+        let sample = |n, timestamp_ms, epoch, seq, ordinal| TimedSample {
+            series_id: id(n),
+            timestamp_ms,
+            start_timestamp_ms: 0,
+            value: SampleValue::Float(n as f64),
+            origin: OriginSeq::new(Epoch(epoch), TabletSeq(seq), ordinal),
+        };
+        for (owner, ts, epoch, seq) in [
+            (scope, 10, 1, 1),
+            (other, 10, 1, 1),
+            (scope, 15, 1, 4),
+            (scope, 15, 2, 3),
+            (scope, 25, 1, 1),
+            (scope, 30, 3, 1),
+            (scope, 30, 2, 3),
+        ] {
+            let batch: Vec<_> = (1..=64).map(|n| sample(n, ts, epoch, seq, 0)).collect();
+            compact.extend_batch(owner, &batch);
+        }
+        // A mixed chunk must still check each row. The visible correction wins.
+        compact.push_back((other, sample(1, 30, 2, 3, 2)));
+        compact.push_back((scope, sample(1, 15, 2, 3, 1)));
+        let full: StagingRows = compact
+            .iter()
+            .map(|(&s, row)| (s, row.into_owned()))
+            .collect();
+        let cache = Arc::new(PartPagesCache::new(0));
+        for include_left in [true, false] {
+            // The planner supplies inclusive millisecond bounds to this layer.
+            let windows = [
+                TimeRange::inclusive(if include_left { 10 } else { 11 }, 15).unwrap(),
+                TimeRange::inclusive(14, 20).unwrap(),
+                TimeRange::inclusive(30, 30).unwrap(),
+            ];
+            let read = |rows: &StagingRows, candidates: Option<&[SeriesId]>, latest| {
+                let view = pinned_view(
+                    &fs,
+                    (scope, wm),
+                    directory.clone(),
+                    rows.clone(),
+                    &[],
+                    &[],
+                    &cache,
+                );
+                let mut out = Visited::new();
+                STAGED_VISITS.set(0);
+                view.visit_series_selected(
+                    &windows,
+                    candidates,
+                    |def, selected| {
+                        if def.canonical_labels[0].value == "hit" {
+                            selected.extend_from_slice(&windows);
+                        }
+                        latest
+                    },
+                    std::convert::identity,
+                    |def, samples| {
+                        out.push((def.series_id, samples));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                (out, STAGED_VISITS.get())
+            };
+            for latest in [true, false] {
+                let (expected, visits) = read(&full, None, latest);
+                assert_eq!(visits, 7 * 64 + 2);
+                assert_eq!(expected.len(), 2);
+                assert_eq!(
+                    expected[0].1.contains(&sample(1, 10, 1, 1, 0)),
+                    include_left && !latest
+                );
+                assert!(expected[0].1.contains(&sample(1, 15, 2, 3, 1)));
+                assert_eq!(expected[0].1.last(), Some(&sample(1, 30, 2, 3, 0)));
+                let (actual, visits) = read(&compact, Some(&ids), latest);
+                assert_eq!(actual, expected);
+                assert_eq!(visits, (2 + usize::from(include_left)) * 64 + 2);
+            }
+        }
+    }
+
+    #[test]
     fn indexed_selection_keeps_historical_ids_and_emits_only_in_window_committed_rows() {
         check_selection(false);
     }
@@ -1181,7 +1390,24 @@ mod tests {
         check_selection(true);
     }
 
-    fn check_selection(paged: bool) {
+    fn selection_row(local: u64, timestamp_ms: i64, value: f64, seq: u64) -> TimedSample {
+        TimedSample {
+            series_id: SeriesId::encode(SlotId(0), local).unwrap(),
+            timestamp_ms,
+            start_timestamp_ms: 0,
+            value: SampleValue::Float(value),
+            origin: OriginSeq::new(Epoch(1), TabletSeq(seq), 0),
+        }
+    }
+
+    fn selection_snapshot(cache: Option<Arc<LabelCache>>) -> SelectedReadView<CrashFs> {
+        let [snapshot] = selection_snapshots::<1>(cache);
+        snapshot
+    }
+
+    fn selection_snapshots<const N: usize>(
+        cache: Option<Arc<LabelCache>>,
+    ) -> [SelectedReadView<CrashFs>; N] {
         let fs = CrashFs::new();
         let dir = Path::new("/read");
         fs.mkdir(dir).expect("directory");
@@ -1191,7 +1417,6 @@ mod tests {
         let watermark = ReadWatermark::new(Epoch(1), TabletSeq(4));
         let slots = SlotRange::new(0, 127).expect("slots");
         let id = |local| SeriesId::encode(SlotId(0), local).expect("series ID");
-        let cache = paged.then(|| Arc::new(LabelCache::new(4096)));
         let mut directory = ReplicaSeriesDirectory::with_label_cache(tablet, slots, cache.clone());
         for (series_scope, local, metric) in [
             (scope, 1, "selected"),
@@ -1211,13 +1436,7 @@ mod tests {
                 )
                 .expect("register definition");
         }
-        let row = |local, timestamp_ms, value, seq| TimedSample {
-            series_id: id(local),
-            timestamp_ms,
-            start_timestamp_ms: 0,
-            value: SampleValue::Float(value),
-            origin: OriginSeq::new(Epoch(1), TabletSeq(seq), 0),
-        };
+        let row = selection_row;
         let l0_path = dir.join("l0.part");
         let l1_path = dir.join("l1.part");
         let l0_meta = write_l0_part_file(
@@ -1250,30 +1469,69 @@ mod tests {
         )
         .expect("write L1");
 
-        let snapshot = pinned_view(
-            &fs,
-            (scope, watermark),
-            test_snapshot(directory, cache.as_deref()),
-            StagingRows::from_iter([(scope, row(1, 5, 50.0, 3)), (scope, row(2, 30, 31.0, 5))]),
-            &[(&l0_path, &l0_meta)],
-            &[(&l1_path, &l1_meta)],
-            &Arc::new(PartPagesCache::new(DEFAULT_PART_PAGES_CACHE_BYTES)),
-        );
-        assert!(snapshot.has_label_aliases());
+        let directory = test_snapshot(directory, cache.as_deref());
+        assert!(directory.has_label_aliases());
+        let mut staging = StagingRows::from_iter([(scope, row(1, 5, 50.0, 3))]);
+        if cache.is_some() {
+            // Counting this disjoint chunk would push a cold lookup past the
+            // 16-row margin. The correction after it must keep its row index.
+            staging.extend_batch(scope, &vec![row(1, 31, 1.0, 3); 64]);
+        }
+        staging.push_back((scope, row(2, 30, 31.0, 5)));
+        let pages = Arc::new(PartPagesCache::new(DEFAULT_PART_PAGES_CACHE_BYTES));
+        let snapshots = std::array::from_fn(|_| {
+            let mut view = pinned_view(
+                &fs,
+                (scope, watermark),
+                directory.clone(),
+                staging.clone(),
+                &[(&l0_path, &l0_meta)],
+                &[(&l1_path, &l1_meta)],
+                &pages,
+            );
+            view.staging_window = Some(TimeRange::inclusive(5, 30).unwrap());
+            view
+        });
         fs.unlink(&l0_path).expect("retire L0 after pin");
         fs.unlink(&l1_path).expect("retire L1 after pin");
+        snapshots
+    }
 
+    fn read_selection(
+        snapshot: SelectedReadView<CrashFs>,
+        candidates: Option<&[SeriesId]>,
+    ) -> Visited {
         let windows = [
-            TimeRange {
-                min_ts: 5,
-                max_ts: 5,
-            },
-            TimeRange {
-                min_ts: 30,
-                max_ts: 30,
-            },
+            TimeRange::inclusive(5, 5).unwrap(),
+            TimeRange::inclusive(30, 30).unwrap(),
         ];
         let mut observed = Vec::new();
+        snapshot
+            .visit_series_selected(
+                &windows,
+                candidates,
+                |def, selected| {
+                    if def.canonical_labels[0].value == "selected" {
+                        selected.extend_from_slice(&windows);
+                    }
+                    false
+                },
+                std::convert::identity,
+                |def, rows| {
+                    observed.push((def.series_id, rows));
+                    Ok(())
+                },
+            )
+            .expect("read selected snapshot");
+        observed
+    }
+
+    fn check_selection(paged: bool) {
+        let scope = ScopeId(1);
+        let id = |local| SeriesId::encode(SlotId(0), local).expect("series ID");
+        let row = selection_row;
+        let cache = paged.then(|| Arc::new(LabelCache::new(4096)));
+        let snapshot = selection_snapshot(cache.clone());
         let terms = || {
             vec![vec![LabelTerm::Require {
                 name: b"__name__",
@@ -1290,28 +1548,69 @@ mod tests {
             assert_eq!(snapshot.window_label_candidates(&terms()), warm);
             assert_eq!(cache.stats().hits, 1);
         }
-        snapshot
-            .visit_series(
-                &windows,
-                |def, selected| {
-                    if def.canonical_labels[0].value == "selected" {
-                        selected.extend_from_slice(&windows);
-                    }
-                },
-                |error| error,
-                |def, rows| {
-                    observed.push((def.series_id, rows));
-                    Ok(())
-                },
-            )
-            .expect("read selected snapshot");
         assert_eq!(
-            observed,
+            read_selection(snapshot, None),
             [
                 (id(1), vec![row(1, 5, 50.0, 3)]),
                 (id(2), vec![row(2, 30, 30.0, 2)])
             ]
         );
+    }
+
+    #[test]
+    fn pinned_cold_and_hot_aliases_match_full_scans_after_append() {
+        let cache = Arc::new(LabelCache::new(4096));
+        let [baseline, cold, hot, mut current, mut reference] =
+            selection_snapshots::<5>(Some(cache.clone()));
+        let id = |local| SeriesId::encode(SlotId(0), local).unwrap();
+        let terms = [vec![LabelTerm::Require {
+            name: b"__name__",
+            values: ValueSelector::Exact(b"selected"),
+        }]];
+        let before = read_selection(baseline, None);
+        let cold_ids = cold.window_label_candidates(&terms);
+        assert_eq!(cold_ids, None);
+        assert_eq!(hot.label_candidates(&terms), Some(vec![id(1), id(2)]));
+
+        // Publish a third alias and the staged correction to ID 2 at seq 5.
+        // Only the directory, staging and watermark change. Parts stay pinned.
+        let added = selection_row(5, 30, 55.0, 5);
+        let def = SeriesDef::new(
+            current.scope,
+            added.series_id,
+            vec![CanonicalLabel::new("__name__", "selected").unwrap()],
+            added.origin,
+        )
+        .unwrap();
+        current.directory.apply_shared_definition(&def).unwrap();
+        current.staging.push_back((current.scope, added.clone()));
+        current.watermark = ReadWatermark::new(Epoch(1), TabletSeq(5));
+        reference.directory = current.directory.clone();
+        reference.staging = current.staging.clone();
+        reference.watermark = current.watermark;
+
+        let fresh_cold = reference.window_label_candidates(&terms);
+        assert_eq!(fresh_cold, None);
+        let fresh = current.label_candidates(&terms).unwrap();
+        assert_eq!(fresh, [id(1), id(2), id(5)]);
+        let fresh_hot = current.window_label_candidates(&terms);
+        assert_eq!(fresh_hot, Some(fresh));
+        let hot_ids = hot.window_label_candidates(&terms);
+        assert_eq!(hot_ids, Some(vec![id(1), id(2)]));
+        assert_eq!(cache.stats().hits, 2);
+        assert_eq!(read_selection(cold, cold_ids.as_deref()), before);
+        assert_eq!(read_selection(hot, hot_ids.as_deref()), before);
+
+        let after = read_selection(reference, fresh_cold.as_deref());
+        assert_eq!(
+            after,
+            [
+                (id(1), vec![selection_row(1, 5, 50.0, 3)]),
+                (id(2), vec![selection_row(2, 30, 31.0, 5)]),
+                (id(5), vec![added]),
+            ]
+        );
+        assert_eq!(read_selection(current, fresh_hot.as_deref()), after);
     }
 
     #[test]
