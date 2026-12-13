@@ -136,7 +136,7 @@ impl<'a, F: Fs> Rebuild<'a, F> {
         let tid = state.fence.tablet_id;
         let directory = &mut state.directory;
         let Some(filter) = self.filter else { return };
-        // Sparse IDs and edits to a sealed prefix can force a full rewrite.
+        // Edits to a sealed prefix can force a full rewrite.
         // Defer an expensive cut until enough new input amortizes it. The
         // normal end-of-recovery pass still handles the final suffix.
         let pages = directory
@@ -432,7 +432,7 @@ mod tests {
     }
 
     #[test]
-    fn wal_rebuild_cuts_inside_one_frame_and_defers_sparse_rewrites() {
+    fn wal_rebuild_seals_sparse_appends_and_defers_rewriting_a_corrected_prefix() {
         let root = tempfile::tempdir().unwrap();
         let fs = RealFs::default();
         let mut errors = 0;
@@ -473,17 +473,33 @@ mod tests {
             rebuild.apply_wal(&mut state, &definition(1_000_001, 2), 3),
             Err(ContractError::SeriesDefinitionConflict { .. })
         ));
-        // Simulate pressure from the other tablets. A thousand new sparse
-        // rows do not justify rewriting the previous 32K-row image.
+        // Simulate pressure from other tablets. Fresh sparse IDs can seal
+        // without rewriting the previous 32K-row image.
         rebuild.rows = RESTORE_ROWS - 1024;
         for n in RESTORE_ROWS + 1..=RESTORE_ROWS + 1024 {
             rebuild.apply_wal(&mut state, &sparse(n as u64), 4).unwrap();
         }
         pool.tablets.insert(tid, state);
         rebuild.finish_wal_record(&mut pool.tablets);
+        let state = pool.tablets.get_mut(&tid).unwrap();
+        let prefix = RESTORE_ROWS + 1024;
+        assert_eq!(state.directory.paged_identities(), prefix);
+        assert!(rebuild.wal_growth.is_empty());
+        let mut corrected = first;
+        corrected.first_origin = OriginSeq::new(epoch, TabletSeq(1), 0);
+        rebuild.apply_wal(state, &corrected, 5).unwrap();
+        assert_eq!(state.dirty_defs[&corrected.series_id], 5);
+        // This edit spans the cut. A small append can no longer pay for
+        // rebuilding every run. Both changes must still be readable.
+        rebuild.rows = RESTORE_ROWS - 1024;
+        for n in prefix + 1..=prefix + 1024 {
+            rebuild.apply_wal(state, &sparse(n as u64), 6).unwrap();
+        }
+        rebuild.finish_wal_record(&mut pool.tablets);
         let state = &pool.tablets[&tid];
-        assert_eq!(state.directory.paged_identities(), RESTORE_ROWS);
-        let tail = sparse(RESTORE_ROWS as u64 + 1024);
+        assert_eq!(state.directory.paged_identities(), prefix);
+        assert_eq!(state.directory.get(corrected.series_id), Some(corrected));
+        let tail = sparse(prefix as u64 + 1024);
         assert_eq!(state.directory.get(tail.series_id), Some(tail));
         assert_eq!(errors, 0);
     }

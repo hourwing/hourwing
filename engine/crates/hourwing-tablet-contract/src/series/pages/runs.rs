@@ -47,11 +47,11 @@ impl<'a> Cut<'a> {
         budget: usize,
     ) -> Self {
         let runs = old.as_ref().map_or(&[][..], |index| index.runs.as_slice());
-        // Replacements can cross any previous cut. Always collapse changes,
-        // sparse rows and higher aliases through the original full merge.
+        // Replacements can cross any previous cut. A sparse backfill is
+        // append-only too, unless it actually shadows a sealed ID.
         let append_only = old.as_ref().is_some_and(|index| !index.shadowed)
             && slots.len > sealed(old)
-            && slots.overflow.is_empty()
+            && slots.overflow.shadowed == 0
             && slots.by_slot.iter().all(|column| column.changes.is_empty());
         let mut count = if append_only { runs.len() } else { 0 };
         while count > 0 {

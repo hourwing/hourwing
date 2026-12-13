@@ -312,20 +312,36 @@ impl Column {
 }
 
 const SPARSE: usize = 8 + SLOT;
+
+#[derive(Clone, Debug)]
+struct SparseRun {
+    // Backfills can interleave runs. Skip disjoint ranges without pinning
+    // any old page when appending beyond the previous high water.
+    ids: std::ops::RangeInclusive<SeriesId>,
+    bytes: Slab,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct SparseRows {
-    prefix: Option<Slab>,
+    // One entry per bucket run, including None for a dense-only cut.
+    runs: Vec<Option<SparseRun>>,
     hot: BTreeMap<SeriesId, CompactSeriesSlot>,
+    // Each promoted ID is counted once and remains hot until the full cut.
+    shadowed: usize,
 }
 impl SparseRows {
-    fn prefix(&self) -> &[u8] {
-        self.prefix.as_deref().unwrap_or_default()
-    }
     pub(super) fn is_empty(&self) -> bool {
-        self.hot.is_empty() && self.prefix.is_none()
+        self.hot.is_empty() && self.runs.iter().all(Option::is_none)
     }
     fn sealed_entry(&self, id: SeriesId) -> Option<CompactSeriesSlot> {
-        let data = self.prefix();
+        self.runs
+            .iter()
+            .rev()
+            .flatten()
+            .filter(|run| run.ids.contains(&id))
+            .find_map(|run| Self::search(&run.bytes, id))
+    }
+    fn search(data: &[u8], id: SeriesId) -> Option<CompactSeriesSlot> {
         let mut left = 0;
         let mut right = data.len() / SPARSE;
         while left < right {
@@ -347,6 +363,9 @@ impl SparseRows {
     pub(super) fn get_mut(&mut self, id: &SeriesId) -> Option<&mut CompactSeriesSlot> {
         if !self.hot.contains_key(id) {
             let row = self.sealed_entry(*id)?;
+            // DenseSlotTable::insert also checks get_mut before inserting a
+            // new ID, even under a dense hole. Only promotions overlap runs.
+            self.shadowed += 1;
             self.hot.insert(*id, row);
         }
         self.hot.get_mut(id)
@@ -359,32 +378,48 @@ impl SparseRows {
         self.hot.insert(id, row)
     }
     pub(super) fn iter(&self) -> SparseIter<'_> {
+        self.suffix(0)
+    }
+    fn suffix(&self, kept: usize) -> SparseIter<'_> {
+        debug_assert!(self.shadowed == 0 || kept == 0);
         SparseIter {
             hot: self.hot.iter().peekable(),
-            cold: self.prefix().chunks_exact(SPARSE).peekable(),
+            cold: self.runs[kept..]
+                .iter()
+                .flatten()
+                .map(|run| &*run.bytes)
+                .collect(),
         }
     }
 }
 
 pub(super) struct SparseIter<'a> {
     hot: std::iter::Peekable<std::collections::btree_map::Iter<'a, SeriesId, CompactSeriesSlot>>,
-    cold: std::iter::Peekable<std::slice::ChunksExact<'a, u8>>,
+    // Nonempty, sorted streams. A sealed ID belongs to exactly one run.
+    cold: Vec<&'a [u8]>,
 }
 
 impl Iterator for SparseIter<'_> {
     type Item = (SeriesId, CompactSeriesSlot);
     fn next(&mut self) -> Option<Self::Item> {
         let first = self.hot.peek().map(|(&id, _)| id);
-        if let Some(next) = self.cold.peek() {
-            let id = SeriesId(word(next, 0));
-            if first.is_none_or(|entry| entry > id) {
-                return self
-                    .cold
-                    .next()
-                    .map(|row| (id, CompactSeriesSlot::read_from(&row[8..])));
-            }
-            if first == Some(id) {
-                self.cold.next();
+        let next = self
+            .cold
+            .iter()
+            .enumerate()
+            .map(|(i, bytes)| (SeriesId(word(bytes, 0)), i))
+            .min();
+        if let Some((id, i)) = next {
+            if first.is_none_or(|entry| entry >= id) {
+                let (row, rest) = self.cold[i].split_at(SPARSE);
+                if rest.is_empty() {
+                    self.cold.swap_remove(i);
+                } else {
+                    self.cold[i] = rest;
+                }
+                if first != Some(id) {
+                    return Some((id, CompactSeriesSlot::read_from(&row[8..])));
+                }
             }
         }
         self.hot.next().map(|(&id, &row)| (id, row))
@@ -438,6 +473,7 @@ impl FingerprintFilter {
 
 fn page_buffers(index: &Option<BucketPages>, slots: &DenseSlotTable) -> usize {
     index.as_ref().map_or(0, BucketPages::buffer_bytes)
+        + slots.overflow.runs.capacity() * size_of::<Option<SparseRun>>()
         + slots
             .by_slot
             .iter()
@@ -696,8 +732,12 @@ fn image_size(
     for run in cut.merged {
         size = size.saturating_add(run.data.len());
     }
-    size.saturating_add(slots.overflow.prefix.as_ref().map_or(0, Slab::len))
-        .saturating_add(slots.overflow.hot.len().saturating_mul(SPARSE))
+    for run in slots.overflow.runs[cut.kept.len()..].iter().flatten() {
+        size = size.saturating_add(run.bytes.len());
+    }
+    // Promoted rows replace an equal-width record already counted above.
+    let new_sparse = slots.overflow.hot.len() - slots.overflow.shadowed;
+    size.saturating_add(new_sparse.saturating_mul(SPARSE))
         .saturating_add(hot.saturating_mul(width))
 }
 
@@ -781,7 +821,9 @@ fn build_image<T>(
         columns.push(start..file.position());
     }
     let sparse_start = file.position();
-    for (id, slot) in slots.overflow.iter() {
+    let mut bounds = None;
+    for (id, slot) in slots.overflow.suffix(cut.kept.len()) {
+        bounds.get_or_insert((id, id)).1 = id;
         file.append(&id.0.to_le_bytes())?;
         slot.store_in(&mut file)?;
     }
@@ -819,6 +861,12 @@ fn build_image<T>(
     // Retained runs share immutable mappings. Clone the handles, not
     // their read pins, so old snapshots can release their views independently.
     let slice = |range| Slab::File(pages.clone(), range);
+    let mut sparse = Vec::with_capacity(cut.kept.len() + 1);
+    sparse.extend_from_slice(&slots.overflow.runs[..cut.kept.len()]);
+    sparse.push(bounds.map(|(first, last)| SparseRun {
+        ids: first..=last,
+        bytes: slice(sparse_start..start),
+    }));
     let by_slot = slots
         .by_slot
         .iter()
@@ -859,8 +907,8 @@ fn build_image<T>(
             slot_start: slots.slot_start,
             by_slot,
             overflow: SparseRows {
-                prefix: (sparse_start != start).then(|| slice(sparse_start..start)),
-                hot: BTreeMap::new(),
+                runs: sparse,
+                ..SparseRows::default()
             },
             dense_holes: slots.dense_holes,
             gap_copies: slots.gap_copies,
@@ -993,9 +1041,8 @@ impl DenseSlotTable {
             for column in &mut self.by_slot {
                 column.sections[pos].bytes.unpin();
             }
-            if let Some(prefix) = &mut self.overflow.prefix {
-                debug_assert_eq!(count, 1);
-                prefix.unpin();
+            if let Some(sparse) = &mut self.overflow.runs[pos] {
+                sparse.bytes.unpin();
             }
             run.data.unpin();
             run.offsets.unpin();
@@ -1317,7 +1364,7 @@ mod paging_tests {
                 .iter()
                 .map(|run| &run.bytes)
                 .chain(slots.by_slot.iter().map(|col| &col.sections[0].bytes))
-                .chain(slots.overflow.prefix.iter())
+                .chain(slots.overflow.runs.iter().flatten().map(|run| &run.bytes))
                 .chain([&run.data, &run.offsets])
             {
                 let Slab::File(file, _) = part else {
@@ -1329,7 +1376,7 @@ mod paging_tests {
         check(false);
         // Only the sparse prefix acquires a view. Every other handle, including
         // the bucket data used as the trim probe, must see the same transition.
-        assert!(!slots.overflow.prefix().is_empty());
+        assert!(!slots.overflow.runs[0].as_ref().unwrap().bytes.is_empty());
         check(true);
     }
 
@@ -1503,6 +1550,7 @@ mod paging_tests {
             let pages = plan.prepare(file).unwrap();
             let written = pages.seal_bytes().0 as usize;
             assert!(written <= estimate);
+            assert_eq!(pages.seal_bytes().2 > 0, expected_runs > 1);
             if i == 0 {
                 assert_eq!(written, estimate);
             }
@@ -1512,6 +1560,182 @@ mod paging_tests {
             assert_eq!(slabs.runs.len(), expected_runs);
             assert_eq!(slabs.tail.capacity(), 0);
             assert_eq!(slabs.heap_bytes(), expected_runs * size_of::<SlabRun>());
+        }
+    }
+
+    #[test]
+    fn sparse_backfills_merge_only_the_suffix_until_a_cold_id_changes() {
+        let (mut dir, mut alloc) = indexes();
+        let mut expected = BTreeMap::new();
+        // ID 10 starts sparse. The dense-only second run crosses it, leaving
+        // a hole. Later runs interleave with each other and the first run.
+        let batches = [
+            (
+                std::iter::once(10)
+                    .chain((1000..1118).step_by(2))
+                    .collect::<Vec<_>>(),
+                1,
+            ),
+            ((1..=9).chain(11..=17).collect(), 2),
+            (vec![1001, 1005, 1009, 1013], 3),
+            (vec![1003, 1007], 3),
+        ];
+        for (locals, runs) in batches {
+            for local in locals {
+                let row = label_row(local, false);
+                Arc::make_mut(&mut alloc)
+                    .restore_existing_ref(&row)
+                    .unwrap();
+                Arc::make_mut(&mut dir)
+                    .apply_series_def(row.clone())
+                    .unwrap();
+                expected.insert(row.series_id, row);
+            }
+            let before = dir.definitions_snapshot();
+            seal_indexes(&mut dir, &mut alloc, runs);
+            assert!(before.all_defs().eq(expected.values().cloned()));
+            assert!(dir.all_defs().eq(expected.values().cloned()));
+            assert!(SortedPackedDefsIter::new(
+                &alloc.flat.by_id,
+                &alloc.flat.arena,
+                &alloc.delta_by_id
+            )
+            .eq(expected.values().cloned()));
+        }
+        for (slots, buckets) in [
+            (&dir.store.slots, dir.fast_identities.cold.as_ref().unwrap()),
+            (&alloc.flat.by_id, alloc.flat.cold.as_ref().unwrap()),
+        ] {
+            assert_eq!(slots.dense_holes, 1);
+            let runs = &slots.overflow.runs;
+            assert_eq!(runs.len(), 3);
+            assert_eq!(runs[0].as_ref().unwrap().bytes.len(), 60 * SPARSE);
+            assert!(runs[1].is_none());
+            assert_eq!(runs[2].as_ref().unwrap().bytes.len(), 6 * SPARSE);
+            for (i, sparse) in runs.iter().enumerate() {
+                let range = |part: &Slab| match part {
+                    Slab::File(_, span) => span.clone(),
+                    Slab::Heap(_) => panic!("expected sealed file"),
+                };
+                let start = range(&slots.by_slot[0].sections[i].bytes).end;
+                let end = range(&buckets.runs[i].data).start;
+                assert_eq!(
+                    sparse.as_ref().map(|run| range(&run.bytes)),
+                    (start != end).then_some(start..end)
+                );
+            }
+        }
+        // All three files were read. Releasing one run must also forget
+        // its own sparse view, including the run after the empty section.
+        for _ in 0..3 {
+            assert!(Arc::make_mut(&mut dir)
+                .unpin_identity_pages()
+                .unwrap()
+                .unpin());
+            assert!(Arc::make_mut(&mut alloc)
+                .unpin_identity_pages()
+                .unwrap()
+                .unpin());
+        }
+        for row in expected.values() {
+            assert_eq!(dir.get(row.series_id).as_ref(), Some(row));
+            assert_eq!(alloc.get(row.series_id).as_ref(), Some(row));
+        }
+        // Correct twice under the dense hole and append enough rows that
+        // geometry alone would otherwise keep the old prefix.
+        for (local, seq) in [(10, 5), (10, 1), (1011, 1011), (1015, 1015)] {
+            let mut row = label_row(local, false);
+            row.first_origin = OriginSeq::new(Epoch(2), TabletSeq(seq), 0);
+            Arc::make_mut(&mut alloc)
+                .restore_existing_ref(&row)
+                .unwrap();
+            Arc::make_mut(&mut dir)
+                .apply_series_def(row.clone())
+                .unwrap();
+            expected.insert(row.series_id, row);
+        }
+        assert_eq!(dir.store.slots.overflow.shadowed, 1);
+        assert!(dir.all_defs().eq(expected.values().cloned()));
+        seal_indexes(&mut dir, &mut alloc, 1);
+        assert_eq!(dir.store.slots.overflow.shadowed, 0);
+        assert!(dir.all_defs().eq(expected.values().cloned()));
+        assert!(dir
+            .visible_series_in_scope(ScopeId(1), ReadWatermark::new(Epoch(2), TabletSeq(5)))
+            .iter()
+            .eq(expected
+                .values()
+                .filter(|row| row.first_origin.tablet_seq <= 5)));
+        for row in expected.values() {
+            assert_eq!(alloc.get(row.series_id).as_ref(), Some(row));
+            assert_eq!(
+                alloc
+                    .find_existing(row.scope_id, SlotId(1), &row.canonical_labels)
+                    .unwrap()
+                    .as_ref(),
+                Some(row)
+            );
+        }
+    }
+
+    #[test]
+    fn sparse_runs_stay_bounded_and_a_higher_alias_folds_colliding_keys() {
+        let (mut dir, mut alloc) = indexes();
+        let mut rows = Vec::new();
+        let mut first_file = 0;
+        for (added, count) in [
+            (180, 1),
+            (80, 2),
+            (39, 3),
+            (19, 4),
+            (9, 5),
+            (3, 6),
+            (1, 6),
+            (1, 1),
+        ] {
+            let alias = count == 1 && !rows.is_empty();
+            for _ in 0..added {
+                let mut row = label_row(500_000 + rows.len() as u64, false);
+                if alias {
+                    row.canonical_labels = label_row(500_000, false).canonical_labels;
+                }
+                let packed = encode_canonical_label_bytes(&row.canonical_labels);
+                Arc::make_mut(&mut alloc).upsert_identity_and_def(77, &packed, &row, true);
+                rows.push(row);
+            }
+            let plan = alloc.page_plan(1).unwrap();
+            let estimate = plan.image_bytes();
+            let file = RealFs::default()
+                .page_writer(&std::env::temp_dir())
+                .unwrap()
+                .unwrap();
+            let pages = plan.prepare(file).unwrap();
+            let (written, replaced, kept) = pages.seal_bytes();
+            assert!(written as usize <= estimate);
+            if first_file == 0 {
+                first_file = written;
+            } else if alias {
+                assert_eq!(kept, 0);
+                assert!(replaced > first_file);
+            } else {
+                assert!(kept >= first_file);
+                assert!(estimate < first_file as usize);
+            }
+            assert!(pages.install(&mut dir, Some(&mut alloc)));
+            assert_eq!(alloc.flat.by_id.overflow.runs.len(), count);
+            assert_eq!(alloc.flat.cold.as_ref().unwrap().runs.len(), count);
+            for row in [&rows[0], rows.last().unwrap()] {
+                assert_eq!(alloc.get(row.series_id).as_ref(), Some(row));
+            }
+        }
+        for (i, row) in rows.iter().enumerate() {
+            let packed = encode_canonical_label_bytes(&row.canonical_labels);
+            let hit = alloc
+                .lookup_packed_entry(77, row.scope_id, &packed)
+                .unwrap();
+            let latest = if i == 0 { rows.last().unwrap() } else { row };
+            assert_eq!(hit.series_id, latest.series_id);
+            assert_eq!(hit.first_origin, latest.first_origin);
+            assert_eq!(alloc.get(row.series_id).as_ref(), Some(row));
         }
     }
 
