@@ -89,7 +89,7 @@ fn trim_budget(touched: u64, target: u64) -> usize {
 // per tablet during the maintenance cadence, before processing time.
 const CHECKPOINT_ROWS_PER_TABLET: usize = 256 * 1024;
 const L0_INPUTS_PER_TABLET: usize = 4;
-const L0_SPLITS_BEFORE_L1_MERGE: u8 = 6;
+const L1_FILES_PER_TURN: u8 = 6;
 // Limit an opportunistic rewrite to a small fraction of a checkpoint.
 const SMALL_MERGE_ROWS: u64 = (CHECKPOINT_ROWS_PER_TABLET / 16) as u64;
 // Ephemeral L0 checkpoints are split into durable L1 parts shortly after creation; use standard
@@ -141,13 +141,30 @@ fn regular_merge_turn(config: &TabletPoolConfig, batching: bool) -> MergeTurn {
 }
 
 struct MergeTurns {
-    l0_splits: u8,
+    new_files: u8,
     // Recheck a cost-limited catalog before a split or fold can
     // interleave a new time window with its earlier candidates.
-    revisit: bool,
+    revisit: Option<DeferredMerges>,
     after_scope: Option<ScopeId>,
     // Small merges must not steer regular turns away from large runs.
     after_small_scope: Option<ScopeId>,
+}
+
+// A checkpoint can add a direct L1 even after a successful merge.
+// Freeze the affected L0 prefix and give each scope at most one turn.
+// Bound both the memory and the delay before returning to the L0 queue.
+#[derive(Default)]
+struct DeferredMerges {
+    last_l0: Option<u64>,
+    served: [Option<ScopeId>; L0_INPUTS_PER_TABLET - 1],
+}
+
+impl DeferredMerges {
+    fn advance(mut self, scope: ScopeId, last: u64) -> Option<Self> {
+        *self.served.iter_mut().find(|slot| slot.is_none())? = Some(scope);
+        self.last_l0 = Some(last);
+        Some(self)
+    }
 }
 
 enum CompactionKind {
@@ -826,10 +843,10 @@ impl OnlineMaintenance {
             .merge_turns
             .entry(work.id)
             .or_insert_with(|| MergeTurns {
-                l0_splits: initial_merge_phase(work.id),
+                new_files: initial_merge_phase(work.id),
                 // A restart loses the in-memory cursor. A persisted L0
                 // may still precede a skipped large merge.
-                revisit: costly && !l0.is_empty(),
+                revisit: (costly && !l0.is_empty()).then(DeferredMerges::default),
                 after_scope: None,
                 after_small_scope: None,
             });
@@ -837,18 +854,22 @@ impl OnlineMaintenance {
         // checkpoint is arriving, let L0s batch up and use the spare turns
         // to drain pressured scopes. Full batches and quiet tablets skip extra turns.
         let may_defer = small && l0.len() + 1 < max_batch && version.blocked_at.is_none();
-        let regular = turns.l0_splits >= L0_SPLITS_BEFORE_L1_MERGE
-            || (turns.revisit && (!may_defer || l0.is_empty()));
-        let turn = if may_defer && costly && !turns.revisit {
+        let regular = turns.new_files >= L1_FILES_PER_TURN
+            || (turns.revisit.is_some() && (!may_defer || l0.is_empty()));
+        let turn = if may_defer && costly && turns.revisit.is_none() {
             limit
         } else {
             MergeTurn::Normal
         };
-        if regular || l0.is_empty() {
-            // No two consecutive scheduled visits can skip the same
-            // large pair. Spare turns do not consume this obligation.
-            turns.revisit = turn != MergeTurn::Normal;
-        }
+        let revisit = if regular || l0.is_empty() {
+            // Spare turns do not consume a deferred visit.
+            std::mem::replace(
+                &mut turns.revisit,
+                (turn != MergeTurn::Normal).then(DeferredMerges::default),
+            )
+        } else {
+            None
+        };
         let extra = !regular && l1.len() > config.planner_config.max_parts_per_scope && batching;
         let cursor = if extra {
             &mut turns.after_small_scope
@@ -857,21 +878,54 @@ impl OnlineMaintenance {
         };
         let merge = if regular || extra {
             if regular {
-                turns.l0_splits = 0;
+                turns.new_files = turns.new_files.saturating_sub(L1_FILES_PER_TURN);
             }
-            crate::compaction::plan_l1_merge_from_refs(
-                &l1,
-                classifier,
-                None,
-                config.planner_config,
-                max_part_span_ms,
-                *cursor,
-                if extra {
-                    MergeTurn::Spare(SMALL_MERGE_ROWS)
-                } else {
-                    turn
-                },
-            )?
+            let plan = |parts: &[&SingleScopePartMeta]| {
+                crate::compaction::plan_l1_merge_from_refs(
+                    parts,
+                    classifier,
+                    None,
+                    config.planner_config,
+                    max_part_span_ms,
+                    *cursor,
+                    if extra {
+                        MergeTurn::Spare(SMALL_MERGE_ROWS)
+                    } else {
+                        turn
+                    },
+                )
+            };
+            // Prioritize the affected scopes only. An unrelated tenant
+            // must not consume the last turn before an interleaved split.
+            if let (Some(deferred), Some(last)) = (revisit, l0.last()) {
+                let through = deferred.last_l0.unwrap_or(last.part_id);
+                let touched: BTreeSet<_> = l0
+                    .iter()
+                    .take(max_batch)
+                    .take_while(|part| part.part_id <= through)
+                    .flat_map(|part| part.sections.iter().map(|section| section.scope_id))
+                    .filter(|id| !deferred.served.contains(&Some(*id)))
+                    .collect();
+                let affected: Vec<_> = l1
+                    .iter()
+                    .copied()
+                    .filter(|part| touched.contains(&part.scope_id))
+                    .collect();
+                let task = plan(&affected)?;
+                match &task {
+                    Some(
+                        CompactionTask::PartCountPressureMerge { scope_id, .. }
+                        | CompactionTask::RegularUnionMerge { scope_id, .. },
+                    ) if touched.len() > 1 => {
+                        turns.revisit = deferred.advance(*scope_id, through);
+                        task
+                    }
+                    None if deferred.last_l0.is_none() && affected.len() < l1.len() => plan(&l1)?,
+                    _ => task,
+                }
+            } else {
+                plan(&l1)?
+            }
         } else {
             None
         };
@@ -914,7 +968,7 @@ impl OnlineMaintenance {
                     if l0.len() + 1 == config.planner_config.max_l0_batch
                         && work.can_fold_small_l0(&l0, policy_for)
                     {
-                        turns.l0_splits = turns.l0_splits.saturating_add(1);
+                        turns.new_files = turns.new_files.saturating_add(1);
                         self.clean_catalogs.remove(&work.id);
                         return Ok(Some(CompactionKind::FoldL0));
                     }
@@ -940,12 +994,10 @@ impl OnlineMaintenance {
                     Arc::make_mut(&mut update.l0).remove(&id);
                 }
                 obsolete.extend(paths);
-                // Two windows from one scope consume two merge turns worth
-                // of file production. Distinct scopes retain the old cadence.
-                let paired = parts
-                    .windows(2)
-                    .any(|pair| pair[0].1.scope_id == pair[1].1.scope_id);
-                turns.l0_splits = turns.l0_splits.saturating_add(1 + u8::from(paired));
+                // Count files, including separate scopes and distant time windows.
+                // One large fan-out can advance at most one scheduled turn.
+                let credit = parts.len().min(usize::from(L1_FILES_PER_TURN)) as u8;
+                turns.new_files = turns.new_files.saturating_add(credit);
                 (Vec::new(), parts, CompactionKind::L0Split)
             }
             CompactionTask::OversizedSplit {
@@ -1447,7 +1499,7 @@ impl CompactionExecution {
 /// so one maintenance pass does not start all large merges at once.
 /// Extra small-file merges do not reset this cadence.
 fn initial_merge_phase(tablet: TabletId) -> u8 {
-    (tablet.0 % u64::from(L0_SPLITS_BEFORE_L1_MERGE)) as u8
+    (tablet.0 % u64::from(L1_FILES_PER_TURN)) as u8
 }
 
 #[cfg(test)]
@@ -2390,8 +2442,9 @@ mod tests {
                 let emitted = if v2 { count } else { 1 };
                 assert_eq!(windows.len(), emitted);
                 assert_eq!(
-                    worker.merge_turns[&TABLET].l0_splits as usize,
-                    initial_merge_phase(TABLET) as usize + emitted
+                    worker.merge_turns[&TABLET].new_files as usize,
+                    initial_merge_phase(TABLET) as usize
+                        + recovered.l1_parts(TABLET).unwrap().len()
                 );
                 if v2 {
                     assert!(windows
@@ -2420,7 +2473,7 @@ mod tests {
         let fs = CrashFs::with_limits(hourwing_faultfs::CrashLimits {
             max_file_bytes: 4 << 20,
             max_total_bytes: 32 << 20,
-            ..Default::default()
+            max_nodes: 2048,
         });
         let mut pool = paced_store(fs.clone());
         pool.enable_catalog_v2();
@@ -2438,8 +2491,12 @@ mod tests {
     }
 
     fn paced_row(seq: u64, timestamp_ms: i64) -> TimedSample {
+        tenant_row(1, seq, timestamp_ms)
+    }
+
+    fn tenant_row(tenant: u64, seq: u64, timestamp_ms: i64) -> TimedSample {
         TimedSample {
-            series_id: SeriesId::encode(SlotId(0), 1).unwrap(),
+            series_id: SeriesId::encode(SlotId(0), tenant).unwrap(),
             timestamp_ms,
             start_timestamp_ms: timestamp_ms - 1,
             value: SampleValue::Float(timestamp_ms as f64),
@@ -2453,8 +2510,20 @@ mod tests {
         seq: u64,
         times: impl IntoIterator<Item = i64>,
     ) -> OnlineMaintenanceStep {
-        let scope = ScopeId(3);
-        let row = paced_row(seq, 1);
+        let count = stage_paced(pool, seq, 1, times);
+        let step = worker.step(pool).unwrap();
+        assert_eq!(step.checkpoint_rows, count);
+        step
+    }
+
+    fn stage_paced(
+        pool: &Mutex<PersistentTabletPool<CrashFs, SimClock>>,
+        seq: u64,
+        tenant: u64,
+        times: impl IntoIterator<Item = i64>,
+    ) -> usize {
+        let scope = ScopeId(2 + tenant as u32);
+        let row = tenant_row(tenant, seq, 1);
         let definition = SeriesDef::new(
             scope,
             row.series_id,
@@ -2462,7 +2531,10 @@ mod tests {
             row.origin,
         )
         .unwrap();
-        let samples: Vec<_> = times.into_iter().map(|time| paced_row(seq, time)).collect();
+        let samples: Vec<_> = times
+            .into_iter()
+            .map(|time| tenant_row(tenant, seq, time))
+            .collect();
         let count = samples.len();
         let frame = TabletReplicateFrame {
             tablet_id: TABLET,
@@ -2472,7 +2544,7 @@ mod tests {
             sub_batch_id: SubBatchId(seq.into()),
             payload_sha256: [seq as u8; 32],
             piggybacked_committed_seq: TabletSeq(seq),
-            inline_series_defs: (seq == 1).then_some(definition).into_iter().collect(),
+            inline_series_defs: (seq == tenant).then_some(definition).into_iter().collect(),
             samples,
         };
         let result = pool.lock().apply_node_replicate_batch(NodeReplicateBatch {
@@ -2480,9 +2552,7 @@ mod tests {
         });
         assert_eq!(result.results.len(), 1);
         result.results.into_iter().next().unwrap().unwrap();
-        let step = worker.step(pool).unwrap();
-        assert_eq!(step.checkpoint_rows, count);
-        step
+        count
     }
 
     fn check_paced_cut(
@@ -2490,17 +2560,185 @@ mod tests {
         cut: u64,
         expected: impl Iterator<Item = TimedSample>,
     ) {
+        check_tenant_cut(state, 1, cut, expected);
+    }
+
+    fn check_tenant_cut(
+        state: &PersistentTabletPool<CrashFs, SimClock>,
+        tenant: u64,
+        cut: u64,
+        expected: impl Iterator<Item = TimedSample>,
+    ) {
         let view = state
             .open_read_view(
                 TABLET,
-                ScopeId(3),
+                ScopeId(2 + tenant as u32),
                 ReadWatermark::new(EPOCH, TabletSeq(cut)),
             )
             .unwrap();
         let rows = view
-            .query_series_samples(paced_row(1, 1).series_id, CoverageManifest::ALL_TIME)
+            .query_series_samples(
+                tenant_row(tenant, 1, 1).series_id,
+                CoverageManifest::ALL_TIME,
+            )
             .unwrap();
         assert!(rows.into_iter().eq(expected), "wrong at cut {cut}");
+    }
+
+    #[test]
+    fn paced_shared_splits_do_not_outgrow_the_merge_cadence() {
+        let (fs, pool) = paced_seed();
+        let mut worker = OnlineMaintenance::default();
+        let width = SMALL_MERGE_ROWS as i64 / 8 + 1;
+        let times = |wave: u64| (wave as i64 - 1) * width + 1..=wave as i64 * width;
+        let mut merges = 0;
+        for wave in 1..=240 {
+            for tenant in 1..=2 {
+                stage_paced(&pool, 2 * (wave - 1) + tenant, tenant, times(wave));
+            }
+            let step = worker.step(&pool).unwrap();
+            assert_eq!(step.checkpoint_rows, 2 * width as usize);
+            merges += step.l1_merges;
+            if wave % 20 == 0 {
+                let state = pool.lock();
+                let files = state.l1_parts(TABLET).unwrap();
+                let counts = [3, 4].map(|id| {
+                    files
+                        .iter()
+                        .filter(|part| part.scope_id == ScopeId(id))
+                        .count()
+                });
+                assert!(
+                    counts.iter().all(|&count| count <= 8),
+                    "wave {wave}, {merges} merges, {counts:?} files"
+                );
+                assert!(state.l0_part_ids(TABLET).unwrap().len() <= 2 * L0_INPUTS_PER_TABLET);
+            }
+        }
+        drop(pool);
+        let recovered = paced_store(fs.crash_image().recover());
+        for tenant in 1..=2 {
+            for cut in [1, 8, 99, 200, 480] {
+                let expected = (1..=240)
+                    .filter_map(|wave| {
+                        let seq = 2 * (wave - 1) + tenant;
+                        (seq <= cut).then_some((wave, seq))
+                    })
+                    .flat_map(|(wave, seq)| {
+                        times(wave).map(move |time| tenant_row(tenant, seq, time))
+                    });
+                check_tenant_cut(&recovered, tenant, cut, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn shared_revisit_cannot_keep_an_l0_pending_by_ingesting_direct_l1s() {
+        let (fs, pool) = paced_seed();
+        let mut worker = OnlineMaintenance::default();
+        let gap = 8 * 86_400_000i64;
+        stage_paced(&pool, 1, 1, [gap]);
+        stage_paced(&pool, 2, 2, [gap]);
+        worker.step(&pool).unwrap();
+        assert_eq!(worker.step(&pool).unwrap().l0_splits, 1);
+        for seq in 3..=8 {
+            append_paced(&pool, &mut worker, seq, [(seq as i64 - 1) * gap]);
+            assert_eq!(worker.step(&pool).unwrap().l0_splits, 1);
+        }
+        let width = SMALL_MERGE_ROWS as i64 + 1;
+        let recent = |seq: u64| {
+            let start = 9 * gap + (seq as i64 - 9) * width;
+            start..start + width
+        };
+        for seq in 9..=10 {
+            append_paced(&pool, &mut worker, seq, recent(seq));
+        }
+        assert_eq!(pool.lock().l1_parts(TABLET).unwrap().len(), 10);
+        stage_paced(&pool, 11, 1, [8 * gap]);
+        stage_paced(&pool, 12, 2, [8 * gap]);
+        assert_eq!(worker.step(&pool).unwrap().l1_merges, 0);
+        assert_eq!(pool.lock().l0_part_ids(TABLET).unwrap().len(), 1);
+        let mut splits = 0;
+        for seq in 13..=17 {
+            splits += append_paced(&pool, &mut worker, seq, recent(seq)).l0_splits;
+        }
+        assert_eq!(splits, 1);
+        assert!(pool.lock().l0_part_ids(TABLET).unwrap().is_empty());
+        drop(pool);
+        let restored = paced_store(fs.crash_image().recover());
+        for cut in [10, 12, 17] {
+            let expected = std::iter::once(paced_row(1, gap))
+                .chain((3..=8).map(|seq| paced_row(seq, (seq as i64 - 1) * gap)))
+                .chain(std::iter::once(paced_row(11, 8 * gap)))
+                .chain(
+                    (9..=10)
+                        .chain(13..=17)
+                        .flat_map(|seq| recent(seq).map(move |time| paced_row(seq, time))),
+                )
+                .filter(|row| row.origin.tablet_seq <= cut);
+            check_paced_cut(&restored, cut, expected);
+            check_tenant_cut(
+                &restored,
+                2,
+                cut,
+                [tenant_row(2, 2, gap), tenant_row(2, 12, 8 * gap)]
+                    .into_iter()
+                    .filter(|row| row.origin.tablet_seq <= cut),
+            );
+        }
+    }
+
+    #[test]
+    fn paced_shared_revisit_protects_the_interleaved_scope_first() {
+        let width = SMALL_MERGE_ROWS as i64 + 1;
+        let late = 18_000 + 7 * 86_400_000 - 1;
+        for reboot in [false, true] {
+            let (fs, mut pool) = paced_seed();
+            let mut worker = OnlineMaintenance::default();
+            for tenant in 1..=2 {
+                stage_paced(&pool, tenant, tenant, 1..=width);
+            }
+            worker.step(&pool).unwrap();
+            for tenant in 1..=2 {
+                stage_paced(&pool, 2 + tenant, tenant, 20_001..=20_000 + width);
+            }
+            assert_eq!(worker.step(&pool).unwrap().l0_splits, 1);
+            assert_eq!(worker.step(&pool).unwrap().l0_splits, 1);
+            assert_eq!(pool.lock().l1_parts(TABLET).unwrap().len(), 4);
+            stage_paced(&pool, 5, 2, [18_000, late]);
+            assert_eq!(worker.step(&pool).unwrap().l1_merges, 0);
+            let image = if reboot {
+                drop(pool);
+                let image = fs.crash_image().recover();
+                pool = Mutex::new(paced_store(image.clone()));
+                worker = OnlineMaintenance::default();
+                image
+            } else {
+                fs
+            };
+            let mut merges = 0;
+            for _ in 0..6 {
+                merges += worker.step(&pool).unwrap().l1_merges;
+            }
+            assert_eq!(merges, 2, "reboot={reboot}");
+            assert!(pool.lock().l0_part_ids(TABLET).unwrap().is_empty());
+            drop(pool);
+            let restored = paced_store(image.crash_image().recover());
+            for tenant in 1..=2 {
+                for cut in [2, 4, 5] {
+                    let expected = (1..=width)
+                        .map(|time| tenant_row(tenant, tenant, time))
+                        .chain((tenant == 2).then(|| tenant_row(2, 5, 18_000)))
+                        .chain(
+                            (20_001..=20_000 + width)
+                                .map(|time| tenant_row(tenant, 2 + tenant, time)),
+                        )
+                        .chain((tenant == 2).then(|| tenant_row(2, 5, late)))
+                        .filter(|row| row.origin.tablet_seq <= cut);
+                    check_tenant_cut(&restored, tenant, cut, expected);
+                }
+            }
+        }
     }
 
     #[test]
@@ -2879,10 +3117,10 @@ mod tests {
 
     #[test]
     fn adjacent_tablets_spread_initial_merge_work_without_starving_any_tablet() {
-        let mut phases = [0usize; L0_SPLITS_BEFORE_L1_MERGE as usize];
+        let mut phases = [0usize; L1_FILES_PER_TURN as usize];
         for id in 1..=TABLETS_PER_STEP as u64 {
             let phase = initial_merge_phase(TabletId(id));
-            assert!(phase < L0_SPLITS_BEFORE_L1_MERGE);
+            assert!(phase < L1_FILES_PER_TURN);
             phases[phase as usize] += 1;
         }
         assert!(phases.iter().all(|&count| (1..=2).contains(&count)));

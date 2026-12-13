@@ -3660,11 +3660,11 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     ));
                 }
                 def.first_origin = OriginSeq::new(sub.epoch, next_seq, 0);
-                let previously_registered = dir.contains_series(def.series_id);
-                if catalog::apply_definition(dir, &def)? {
+                let change = dir.apply_shared_definition(&def)?;
+                if change.changed() {
                     dirty_ids.push(def.series_id);
                 }
-                if previously_registered {
+                if !change.inserted() {
                     Self::restore_allocated_definition(alloc, dir, &def)?;
                 } else if let Some(allocator) = alloc {
                     Arc::make_mut(allocator).publish_reserved_definition(&def)?;
@@ -3907,7 +3907,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                         "inline SeriesDef scope_id mismatches frame scope_id",
                     ));
                 }
-                let changed = catalog::apply_definition(dir, &def)?;
+                let changed = dir.apply_shared_definition(&def)?.changed();
                 if changed {
                     dirty_ids.push(def.series_id);
                 }

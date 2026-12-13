@@ -1092,6 +1092,11 @@ impl DenseSlotTable {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static SLOT_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Compact series storage backing [`ReplicaSeriesDirectory`] and [`SeriesDefinitionsSnapshot`].
 #[derive(Clone, Debug)]
 struct CompactSeriesStore {
@@ -1114,6 +1119,8 @@ impl CompactSeriesStore {
 
     #[inline]
     fn get_slot(&self, series_id: SeriesId) -> Option<CompactSeriesSlot> {
+        #[cfg(test)]
+        SLOT_CHECKS.with(|calls| calls.set(calls.get() + 1));
         self.slots.get(series_id)
     }
 
@@ -2407,6 +2414,37 @@ impl PrimarySeriesAllocator {
     }
 }
 
+/// Result of validating an incoming identity against a replica directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DefinitionChange {
+    /// New identity above the local high water for its slot.
+    Appended,
+    /// New identity in a gap at or below the high water.
+    Backfilled,
+    /// Same labels with an earlier first origin.
+    EarlierOrigin,
+    /// An existing definition already covers this origin.
+    Unchanged,
+}
+
+impl DefinitionChange {
+    fn correction(def: &SeriesDef, current: OriginSeq) -> Result<Self> {
+        if ReplicaSeriesDirectory::replaces_origin(def, current)? {
+            Ok(Self::EarlierOrigin)
+        } else {
+            Ok(Self::Unchanged)
+        }
+    }
+
+    pub fn inserted(self) -> bool {
+        matches!(self, Self::Appended | Self::Backfilled)
+    }
+
+    pub fn changed(self) -> bool {
+        self != Self::Unchanged
+    }
+}
+
 /// Secondary / Learner series directory enforcing idempotent `SeriesDef` checks and M1 unknown-series rejection.
 #[derive(Clone, Debug)]
 pub struct ReplicaSeriesDirectory {
@@ -2726,9 +2764,35 @@ impl ReplicaSeriesDirectory {
     /// Keep the caller's definition for its WAL frame. Store only a
     /// packed copy while a reader pins the base directory.
     pub fn apply_series_def_ref(&mut self, def: &SeriesDef) -> Result<()> {
+        let change = self.classify_definition(def)?;
+        self.install_definition(def, change);
+        Ok(())
+    }
+
+    /// Validate against the current view before a copy-on-write mutation.
+    /// A duplicate with an unchanged origin keeps all shared pages and
+    /// overlays pinned by the same Arc.
+    pub fn apply_shared_definition(
+        self: &mut Arc<Self>,
+        def: &SeriesDef,
+    ) -> Result<DefinitionChange> {
+        let change = self.classify_definition(def)?;
+        if change.changed() {
+            Arc::make_mut(self).install_definition(def, change);
+        }
+        Ok(change)
+    }
+
+    fn classify_definition(&self, def: &SeriesDef) -> Result<DefinitionChange> {
         def.series_id.validate_in_range(self.slot_range)?;
         PackedArena::check_key_size(validated_label_size(&def.canonical_labels)?)?;
 
+        let id = def.series_id;
+        // The high water includes unsealed entries. A gap below it can
+        // still be empty, so only a strictly higher ID avoids both probes.
+        if id.local() > self.max_local_by_slot.get(&id.slot()).copied().unwrap_or(0) {
+            return Ok(DefinitionChange::Appended);
+        }
         if !self.delta.is_empty() {
             if let Some(existing) = self.delta.get(&def.series_id) {
                 if existing.scope_id != def.scope_id || !existing.matches(&def.canonical_labels) {
@@ -2737,10 +2801,7 @@ impl ReplicaSeriesDirectory {
                         reason: "duplicate SeriesDef disagrees on scope_id or canonical_labels",
                     });
                 }
-                if Self::replaces_origin(def, existing.first_origin)? {
-                    self.insert_definition(def);
-                }
-                return Ok(());
+                return DefinitionChange::correction(def, existing.first_origin);
             }
         }
         if let Some(slot) = self.store.get_slot(def.series_id) {
@@ -2757,16 +2818,24 @@ impl ReplicaSeriesDirectory {
                     reason: "duplicate SeriesDef disagrees on scope_id or canonical_labels",
                 });
             }
-            if Self::replaces_origin(def, slot.first_origin())? {
-                self.insert_definition(def);
-            }
-            return Ok(());
+            return DefinitionChange::correction(def, slot.first_origin());
         }
 
-        let slot = def.series_id.slot();
-        let local = def.series_id.local();
-        if self.max_local_by_slot.get(&slot).copied().unwrap_or(0) < local {
-            Arc::make_mut(&mut self.max_local_by_slot).insert(slot, local);
+        Ok(DefinitionChange::Backfilled)
+    }
+
+    fn install_definition(&mut self, def: &SeriesDef, change: DefinitionChange) {
+        match change {
+            DefinitionChange::Unchanged => return,
+            DefinitionChange::EarlierOrigin => {
+                self.insert_definition(def);
+                return;
+            }
+            DefinitionChange::Appended => {
+                Arc::make_mut(&mut self.max_local_by_slot)
+                    .insert(def.series_id.slot(), def.series_id.local());
+            }
+            DefinitionChange::Backfilled => {}
         }
         if !self.has_aliases {
             let fingerprint = fingerprint_canonical_labels(def.scope_id, &def.canonical_labels);
@@ -2783,7 +2852,6 @@ impl ReplicaSeriesDirectory {
         self.label_index
             .insert(def.scope_id, def.series_id, &def.canonical_labels);
         self.insert_definition(def);
-        Ok(())
     }
 
     /// Fast O(1) check that `series_id` is durably known under `scope_id` (M1 fail-closed).
@@ -3210,6 +3278,74 @@ mod tests {
             .unwrap()
             .unwrap();
         plan.prepare(writer).unwrap()
+    }
+
+    #[test]
+    fn shared_definition_install_distinguishes_new_high_holes_and_corrections() {
+        let slots = SlotRange::new(1, 8).unwrap();
+        let mut directory = Arc::new(ReplicaSeriesDirectory::new(TabletId(1), slots));
+        for id in 1..=128 {
+            let def = cold_definition(id, 1, &format!("h{id}"));
+            Arc::make_mut(&mut directory).apply_series_def(def).unwrap();
+        }
+        let pages = write_pages(directory.page_plan(1).unwrap());
+        assert!(pages.install(&mut directory, None));
+        let pinned = directory.clone();
+        let high = cold_definition(50_000, 1, "new-high");
+        SLOT_CHECKS.with(|calls| calls.set(0));
+        assert_eq!(
+            directory.apply_shared_definition(&high).unwrap(),
+            DefinitionChange::Appended
+        );
+        assert_eq!(SLOT_CHECKS.with(std::cell::Cell::get), 0);
+        let hole = cold_definition(8_000, 2, "in-gap");
+        assert_eq!(
+            directory.apply_shared_definition(&hole).unwrap(),
+            DefinitionChange::Backfilled
+        );
+        assert_eq!(directory.max_local_by_slot()[&SlotId(3)], 50_000);
+        assert!(!pinned.contains_series(high.series_id));
+        assert!(!pinned.contains_series(hole.series_id));
+        let prior = directory.clone();
+        for def in [&high, &hole, &cold_definition(88, 1, "h88")] {
+            assert_eq!(
+                directory.apply_shared_definition(def).unwrap(),
+                DefinitionChange::Unchanged
+            );
+            for conflict in [
+                cold_definition(def.series_id.local(), def.scope_id.0, "other"),
+                cold_definition(def.series_id.local(), 42, "other"),
+            ] {
+                assert!(matches!(
+                    directory.apply_shared_definition(&conflict),
+                    Err(ContractError::SeriesDefinitionConflict { .. })
+                ));
+            }
+        }
+        assert!(Arc::ptr_eq(&prior, &directory));
+        let mut earlier = hole.clone();
+        earlier.first_origin = OriginSeq::new(Epoch(1), TabletSeq(17), 0);
+        assert_eq!(
+            directory.apply_shared_definition(&earlier).unwrap(),
+            DefinitionChange::EarlierOrigin
+        );
+        assert_eq!(directory.get(hole.series_id), Some(earlier));
+        assert_eq!(prior.get(hole.series_id), Some(hole));
+        let alias = cold_definition(50_001, 1, "new-high");
+        assert_eq!(
+            directory.apply_shared_definition(&alias).unwrap(),
+            DefinitionChange::Appended
+        );
+        assert!(directory.has_label_aliases());
+        assert!(!prior.has_label_aliases());
+        assert_eq!(directory.get(high.series_id), Some(high));
+        assert_eq!(directory.get(alias.series_id), Some(alias));
+        let before = directory.clone();
+        let mut invalid = cold_definition(50_002, 1, "invalid");
+        invalid.canonical_labels.reverse();
+        assert!(directory.apply_shared_definition(&invalid).is_err());
+        assert!(Arc::ptr_eq(&before, &directory));
+        assert_eq!(directory.max_local_by_slot()[&SlotId(3)], 50_001);
     }
 
     #[test]
