@@ -755,6 +755,7 @@ pub(crate) struct SocketControlPlane {
     /// Serializes planning passes on the leader and remembers what it last logged.
     pub(super) planning: Mutex<super::repair::PlannerLog>,
     pub(crate) handoff_ready: tokio::sync::Notify,
+    pub(crate) handoff_pending: tokio::sync::Notify,
     pub(super) coverage_batch: super::repair::CoverageBatch,
     route_key_shared_k: BTreeMap<String, u16>,
     leader_routing_cache: Mutex<Option<CachedLeaderRouting>>,
@@ -827,6 +828,7 @@ impl SocketControlPlane {
             dead_node_delay_ns,
             planning: Mutex::new(Default::default()),
             handoff_ready: tokio::sync::Notify::new(),
+            handoff_pending: tokio::sync::Notify::new(),
             coverage_batch: Default::default(),
             route_key_shared_k,
             leader_routing_cache: Mutex::new(None),

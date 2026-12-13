@@ -113,6 +113,7 @@ pub(crate) struct PlannerLog {
 }
 
 const STUCK_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const HANDOFF_BATCH_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
 impl PlannerLog {
     fn report(&mut self, stuck: Vec<(u64, String)>) {
@@ -592,8 +593,20 @@ impl CpReplicatedCatalog {
                 })
                 .and_then(|lease| lease.revoked_at_mono);
             if let Some(at) = at {
-                if now.0.saturating_sub(at.0) >= 100_000_000 {
+                if std::time::Duration::from_nanos(now.0.saturating_sub(at.0)) >= HANDOFF_BATCH_WAIT
+                {
                     return true;
+                }
+                // The initial remote notice blocks renewal. Until the matching
+                // reply arrives the planner would skip this tablet and split a
+                // single handoff across multiple catalog changes.
+                if vol.wait_for_expiry.contains(&(
+                    TabletId(tablet.tablet_id),
+                    NodeId(tablet.primary),
+                    Epoch(tablet.epoch),
+                )) {
+                    pending = true;
+                    continue;
                 }
                 revoked = true;
             } else {
@@ -1046,11 +1059,14 @@ impl socket::SocketControlPlane {
             let state = self.voter.store.inner.read();
             if !departure.leaving
                 && !departure.revoked.is_empty()
-                && state.catalog.handoffs_ready(&vol, now)
+                && state.catalog.expansion.is_some()
             {
-                // Wake the ordinary planner once the whole batch has relinquished its
-                // leases. It rechecks quorum, epoch, installation and coverage as usual.
-                self.handoff_ready.notify_one();
+                // The planner rechecks quorum, epoch, installation and coverage.
+                if state.catalog.handoffs_ready(&vol, now) {
+                    self.handoff_ready.notify_one();
+                } else {
+                    self.handoff_pending.notify_one();
+                }
             }
             // During election silence this answer only asks the sender to
             // keep waiting. Give live peers time to announce the new term.
@@ -1361,6 +1377,54 @@ mod tests {
             plan_installed(&catalog, live, &[], &vol, 5, &[(2, 2)]).len(),
             1
         );
+    }
+
+    #[test]
+    fn online_handoffs_batch_confirmed_releases_without_skipping_the_lease_wait() {
+        let mut catalog = catalog();
+        catalog.expansion = Some(StorageExpansion {
+            node: 2,
+            primaries: BTreeSet::from([1, 2]),
+            secondaries: BTreeSet::new(),
+        });
+        let live = &[1, 2, 3];
+        let mut vol = LeaderVolatileMemory::new();
+        let holder = NodeId(1);
+        for tablet in [TabletId(1), TabletId(2)] {
+            vol.primary_leases.insert(
+                tablet,
+                PrimaryLeaseEntry {
+                    holder,
+                    epoch: Epoch(1),
+                    last_grant_mono: MonoInstant(1),
+                    revoked_at_mono: None,
+                },
+            );
+            vol.revoke_primary((tablet, holder, Epoch(1)), MonoInstant(2), true);
+        }
+        let mut first = Departure {
+            revoked: vec![(ScopeGroupId::SHARED.0, 1, 1)],
+            ..Departure::default()
+        };
+        let mut second = Departure {
+            revoked: vec![(ScopeGroupId::SHARED.0, 2, 1)],
+            ..Departure::default()
+        };
+        first.confirmation = vol.confirm_or_challenge(holder, &first);
+        second.confirmation = vol.confirm_or_challenge(holder, &second);
+        assert!(first.confirmation.is_some() && second.confirmation.is_some());
+        assert!(vol.confirm_or_challenge(holder, &first).is_none());
+        assert!(!catalog.handoffs_ready(&vol, MonoInstant(3)));
+        assert!(plan(&catalog, live, &[], &vol, 3).is_empty());
+
+        // The batch timeout only releases the already confirmed tablet.
+        let after_timeout = plan(&catalog, live, &[], &vol, 100_000_002);
+        assert_eq!(after_timeout.len(), 1);
+        assert_eq!(after_timeout[0].tablet_id, 1);
+
+        assert!(vol.confirm_or_challenge(holder, &second).is_none());
+        assert!(catalog.handoffs_ready(&vol, MonoInstant(4)));
+        assert_eq!(plan(&catalog, live, &[], &vol, 4).len(), 2);
     }
 
     #[test]

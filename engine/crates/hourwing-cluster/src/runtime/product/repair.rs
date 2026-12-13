@@ -9,7 +9,7 @@
 
 use super::*;
 use crate::control_plane::repair::{
-    Assignment, CoverageReport, Departure, DepartureReply, TabletAssignment,
+    Assignment, CoverageReport, Departure, DepartureReply, TabletAssignment, HANDOFF_BATCH_WAIT,
 };
 use crate::control_plane::socket::{parse, SocketControlPlane};
 use hourwing_encoding::varint::{put_uvarint, Reader};
@@ -690,6 +690,34 @@ async fn run_loop(
 /// How often the control-plane leader plans reconfigurations from heartbeats.
 const PLAN_INTERVAL: Duration = Duration::from_millis(250);
 
+struct PlanSchedule {
+    regular: Instant,
+    batch: Option<Instant>,
+}
+
+impl PlanSchedule {
+    fn new(now: Instant) -> Self {
+        Self {
+            regular: now + PLAN_INTERVAL,
+            batch: None,
+        }
+    }
+
+    fn pending(&mut self, now: Instant) {
+        self.batch.get_or_insert(now + HANDOFF_BATCH_WAIT);
+    }
+
+    fn next(&self) -> Instant {
+        self.batch.map_or(self.regular, |at| at.min(self.regular))
+    }
+
+    fn started(&mut self, now: Instant, ready: bool) {
+        if ready || self.batch.is_some_and(|at| now >= at) {
+            self.batch = None;
+        }
+    }
+}
+
 /// Plans tablet reconfigurations while this node leads the control plane. It runs apart from
 /// the storage loops, so a slow copy on the leader's own storage never delays a failover.
 pub(crate) async fn planning_loop(
@@ -697,19 +725,26 @@ pub(crate) async fn planning_loop(
     mut stopping: tokio::sync::oneshot::Receiver<()>,
 ) {
     let mut errors = ErrorLog::default();
+    let mut schedule = PlanSchedule::new(Instant::now());
     loop {
-        tokio::select! {
+        let ready = tokio::select! {
             biased;
             _ = &mut stopping => return,
-            _ = control.handoff_ready.notified() => {}
-            _ = tokio::time::sleep(PLAN_INTERVAL) => {}
-        }
+            _ = control.handoff_ready.notified() => true,
+            _ = tokio::time::sleep_until(schedule.next().into()) => false,
+            _ = control.handoff_pending.notified() => {
+                schedule.pending(Instant::now());
+                continue;
+            }
+        };
+        schedule.started(Instant::now(), ready);
         let control = control.clone();
         match tokio::task::spawn_blocking(move || control.plan_tablet_repairs()).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => errors.log(None, format!("planning tablet repairs: {e}")),
             Err(e) => errors.log(None, format!("planning tablet repairs: {e}")),
         }
+        schedule.regular = Instant::now() + PLAN_INTERVAL;
     }
 }
 
@@ -918,8 +953,10 @@ impl ClusterRuntime {
         if !handoffs.is_empty() {
             let revoked =
                 self.revoke_matching_leases(|tablet, epoch| handoffs.contains(&(tablet, epoch)));
+            // A replacement leader may issue another challenge in response
+            // to the confirmation. Retry the exchange with a fresh request.
             if !revoked.is_empty()
-                && Self::announce(
+                && !Self::announce(
                     control,
                     me,
                     &Departure {
@@ -928,7 +965,7 @@ impl ClusterRuntime {
                         confirmation: None,
                     },
                 )
-                .is_err()
+                .is_ok_and(|reply| reply.challenge.is_none())
             {
                 pass.retry = true;
             }
@@ -1749,6 +1786,27 @@ impl ClusterRuntime {
 #[cfg(test)]
 mod prefix_tests {
     use super::*;
+
+    #[test]
+    fn partial_handoff_never_defers_regular_planning_or_its_first_deadline() {
+        let start = Instant::now();
+        let mut schedule = PlanSchedule::new(start);
+        let regular = schedule.next();
+        let notice = regular - HANDOFF_BATCH_WAIT / 2;
+        schedule.pending(notice);
+        schedule.pending(regular);
+        assert_eq!(schedule.next(), regular);
+        schedule.started(regular, false);
+        schedule.regular = regular + PLAN_INTERVAL;
+        let fallback = notice + HANDOFF_BATCH_WAIT;
+        assert_eq!(schedule.next(), fallback);
+        schedule.started(fallback, false);
+        assert_eq!(schedule.next(), schedule.regular);
+        schedule.pending(fallback);
+        assert_eq!(schedule.next(), fallback + HANDOFF_BATCH_WAIT);
+        schedule.started(fallback, true);
+        assert_eq!(schedule.next(), schedule.regular);
+    }
 
     fn range(start: u64, end: u64) -> SeqRange {
         SeqRange::new(TabletSeq(start), TabletSeq(end)).unwrap()
