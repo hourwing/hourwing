@@ -29,7 +29,19 @@ In the [local churn probe](../evidence/2026-12-12-memory-tiers.md), 180,000 seri
 
 Each replica packs ID rows, sparse IDs, the label arena and sorted fingerprint buckets. A primary also packs its reverse lookup. A fingerprint narrows the candidates. Scope and the full label bytes decide equality. Updates to previously sealed rows use a sparse overlay. The old page remains readable while a new one is built. Installation checks that the captured base still belongs to the same directory or allocator.
 
-The builder sorts the hot entries and merges an already ordered previous generation. It checks disk space before sorting and before each additional write window. The hot sort buffer is limited to 32 MiB. A larger hot table is scanned in fingerprint ranges. Equal-key runs can stream without a larger buffer. Background work pauses for 30 seconds after a build error. Very large tablets trade extra scans for a bounded sort. Cold-start replay can still create a whole in-memory tablet. The files are anonymous and disposable. WAL, manifests and recovery rules continue to determine identity and durability.
+The builder sorts the new entries and merges only the required suffix of earlier sorted files. Each index retains up to six runs. Disjoint sparse IDs can share the old runs even when the ranges overlap. A correction to a sealed row or a changed alias forces a full merge. The builder checks disk space before sorting and before each additional write window. The hot sort buffer is limited to 32 MiB. A larger hot table is scanned in fingerprint ranges. Equal-key runs can stream without a larger buffer. Background work pauses for 30 seconds after a build error.
+
+An uninterrupted chain of short queries can keep the same generation pinned. Waiting for the last reader to finish can therefore leave a growing list of new definitions on the heap. A maintenance worker folds this list into a copy of the writable tail outside the pool lock, sharing the old immutable files. It checks the original generation before publishing and keeps pending writes behind the WAL barrier. The existing snapshot continues to resolve exactly the old definitions.
+
+On restart the directory and primary reverse lookup can seal during replay. The builder checks progress after 32,768 definitions or 8 MiB of label input. WAL replay shares this allowance among tablets and can make a cut within a large record. A small edit that would rewrite a large cold prefix can wait for a larger cut. These limits schedule work. They do not bound the size of a decoded frame, retained snapshots or a fallback when scratch space is unavailable. The files are anonymous and disposable. WAL, manifests and recovery rules continue to determine identity and durability.
+
+### Three clocks to measure
+
+| Clock | What changes memory use | How to distinguish it from retained history |
+| --- | --- | --- |
+| Sample timestamps | A primary tracks active IDs until two hours after the latest sample, rounded up to the next minute. A mostly empty old minute can still have live IDs. | Preserve those IDs while shrinking the old bucket in stages. Inject late samples and observe a real wall-clock expiry. |
+| Retry window | Successful writes keep receipts to recognize repeated requests. The ledger may grow for an entire retry window at a constant request rate. | Compare populations with identical batch counts. Track receipt count and charge through multiple expiry cycles, including idle tablets. |
+| Checkpoint and memory reclamation | Staging, old read pins, replacement pages and freed allocator buffers can coexist. | Compare the same phase across rounds. Track live buffers, mapped bytes, the header gauge and process RSS independently. Report recovery and export peaks separately. |
 
 ### Page residency and time indexes
 
@@ -41,7 +53,7 @@ The in-memory catalog verifies the full ordered sequence of IDs before sharing t
 
 The label index maps insertion ordinals back to IDs in blocks of 512. A four-byte entry has 12 bits for the slot and 20 for the local number. When either field cannot fit, the current block widens to full 64-bit IDs. Cache admission accounts for both allocations during the copy. Index eviction leaves the durable identity untouched.
 
-Track the size of mapped files, touched pages, resident heap buffers, pending staging rows and actual process RSS separately. The sum of file lengths can grow while RAM use stays within budget. Block descriptors, per-part metadata and long-lived snapshots can still raise the floor. Large scans, concurrent compaction and recovery need separate peak measurements.
+The [memory metrics](../configuration.md#process-memory-targets) separate payloads from time-index headers, which remain resident after the payload is paged. The sum of file lengths can grow while RAM use stays within budget. Block descriptors, per-part metadata and long-lived snapshots can still raise the floor. A large cumulative count of released bytes can include repeated releases of the same file. Check the [paired churn results](../../bench/product-path/churn.md#fixed-cold-ids) for a widening gap in the rolling medians even when the tail stays inside the acceptance band.
 
 ### Remaining work
 
