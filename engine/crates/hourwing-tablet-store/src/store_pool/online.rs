@@ -838,7 +838,11 @@ impl OnlineMaintenance {
         // small split over the existing batch window. Later batches use
         // the full width. Idle, blocked and large inputs never wait longer.
         let fill_limit = if split_windows && work.l1.is_empty() && max_batch > 1 {
-            let offset = work.id.0.saturating_sub(1) % max_batch as u64;
+            // Both adjacent and round-robin tablets need separate turns.
+            // Using the low digit alone aligns every fourth tablet.
+            let width = max_batch as u64;
+            let index = work.id.0.saturating_sub(1);
+            let offset = (index % width + index / width % width) % width;
             max_batch - offset as usize
         } else {
             max_batch
@@ -2596,6 +2600,17 @@ mod tests {
 
     #[test]
     fn adjacent_tablets_spread_their_first_small_checkpoint_splits() {
+        check_split_phases(1);
+    }
+
+    #[test]
+    fn round_robin_placement_keeps_small_checkpoint_splits_spread() {
+        for nodes in 3..=6 {
+            check_split_phases(nodes);
+        }
+    }
+
+    fn check_split_phases(stride: u64) {
         const TABLETS: usize = 2 * TABLETS_PER_STEP;
         let fs = CrashFs::with_limits(hourwing_faultfs::CrashLimits {
             max_file_bytes: 4 << 20,
@@ -2606,7 +2621,7 @@ mod tests {
         pool.enable_catalog_v2();
         let scope = ScopeId(3);
         let group = ScopeGroupId::SHARED;
-        let tablets = || (1..=TABLETS as u64).map(TabletId);
+        let tablets = || (0..TABLETS as u64).map(|index| TabletId(1 + index * stride));
         let series = |tablet: TabletId| SeriesId::encode(SlotId(tablet.0 as u16), 1).unwrap();
         for tablet in tablets() {
             let slots = SlotRange::new(tablet.0 as u16, tablet.0 as u16).unwrap();
@@ -2675,7 +2690,7 @@ mod tests {
         // The default four-file batch should keep its phase beyond the
         // first split, even as the two time windows are merged independently.
         assert_eq!(splits[0], 0);
-        assert_eq!(splits[1..], [TABLETS / 4; 23]);
+        assert_eq!(splits[1..], [TABLETS / 4; 23], "stride {stride}");
         drop(pool);
         let restored = paced_store(fs.crash_image().recover());
         for tablet in tablets() {
