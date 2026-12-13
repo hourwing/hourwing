@@ -406,6 +406,38 @@ fn primary_registration_shares_verified_bytes_and_keeps_each_origin() {
 }
 
 #[test]
+fn draining_an_identity_preserves_independent_by_id_corrections() {
+    let slots = SlotRange::new(1, 1).unwrap();
+    let reserved = OriginSeq::new(Epoch(2), TabletSeq(17), 0);
+    let earlier = OriginSeq::new(Epoch(2), TabletSeq(16), 0);
+    for (origin, durable) in [(reserved, false), (earlier, false), (reserved, true)] {
+        let mut allocator =
+            PrimarySeriesAllocator::from_max_local_ids(TabletId(1), slots, &BTreeMap::new())
+                .unwrap();
+        let pin = Arc::clone(&allocator.flat);
+        let (def, _) = allocator
+            .get_or_allocate(ScopeId(1), SlotId(1), labels("cold"), reserved)
+            .unwrap();
+        // Leave the forward reservation unchanged. Either field alone can
+        // require a second pass over the reverse index.
+        allocator
+            .edits()
+            .by_id
+            .modify(&def.series_id, |row| {
+                row.first_origin = origin;
+                row.durable = durable;
+            })
+            .unwrap();
+        assert!(allocator.pending.by_id.payload_bytes() > 0);
+        drop(pin);
+        allocator.flush_fast_index_if_unique();
+        assert_eq!(allocator.pending.payload_bytes(), 0);
+        let slot = allocator.flat.by_id.get(def.series_id).unwrap();
+        assert_eq!((slot.first_origin(), slot.durable()), (origin, durable));
+    }
+}
+
+#[test]
 fn pending_aliases_share_packed_labels_without_sharing_origins() {
     let slots = SlotRange::new(1, 8).unwrap();
     let mut allocator =

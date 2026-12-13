@@ -468,6 +468,45 @@ fn a_rotated_header_does_not_certify_the_preceding_cached_frame() {
 }
 
 #[test]
+fn a_broken_closed_frame_stops_replay_before_reading_later_bodies_or_removing_a_torn_tip() {
+    let fs = CrashFs::new();
+    let mut pool = open(fs.clone()).unwrap();
+    register(&mut pool, TABLET);
+    for seq in 1..=3 {
+        let mut request = batch(seq);
+        request.frames[0].inline_series_defs[0]
+            .canonical_labels
+            .push(CanonicalLabel::new("pad", "x".repeat(5000)).unwrap());
+        pool.apply_node_replicate_batch(request).results[0]
+            .as_ref()
+            .unwrap();
+    }
+    assert_eq!(pool.active_wal_segment_seq(), 3);
+    drop(pool);
+    let first = fs.open(&wal(1), Open::RW).unwrap();
+    first.set_len(first.metadata().unwrap().len - 1).unwrap();
+    first.sync_all().unwrap();
+    let torn = fs.open(&wal(4), Open::NEW).unwrap();
+    write_all_at(&torn, b"HWTB", 0).unwrap();
+    torn.sync_all().unwrap();
+    fs.sync_dir(Path::new(ROOT)).unwrap();
+    let disk = fs.crash_image().recover();
+    disk.start_recording(128).unwrap();
+    assert!(matches!(
+        open(disk.clone()),
+        Err(ContractError::CorruptFormat(_))
+    ));
+    let steps = disk.steps();
+    assert!(steps
+        .iter()
+        .any(|op| op.op == Op::ReadAt && op.path == wal(1)));
+    assert!(!steps
+        .iter()
+        .any(|op| { op.op == Op::ReadAt && (op.path == wal(2) || op.path == wal(3)) }));
+    assert_eq!(disk.metadata(&wal(4)).unwrap().len, 4);
+}
+
+#[test]
 fn only_segments_with_post_manifest_records_and_the_tip_are_synced() {
     let fs = CrashFs::new();
     let mut pool = open(fs.clone()).unwrap();

@@ -9,6 +9,47 @@ use hourwing_tablet_contract::series::{
 mod rebuild;
 pub(super) use rebuild::Rebuild;
 
+/// Only a failed page build arms this guard. A high count of durable or
+/// mapped IDs is normal and must never close admission by itself.
+#[derive(Default)]
+pub(super) struct Admission {
+    recovered_through: u64,
+    paused: bool,
+}
+
+fn high_watermark(budget: usize) -> usize {
+    budget.max(16 << 20)
+}
+
+/// Opening a node cannot rely on online admission. Allow a transient
+/// failure and extra space for replay, but stop a repeated scratch I/O
+/// failure from turning a large history into an all-heap recovery.
+#[derive(Clone, Copy)]
+pub(super) struct RecoveryLimit(usize);
+
+impl RecoveryLimit {
+    pub(super) fn new(config: &TabletPoolConfig) -> Self {
+        Self(
+            config
+                .label_cache_bytes
+                .map_or(usize::MAX, |bytes| high_watermark(bytes).saturating_mul(2)),
+        )
+    }
+
+    pub(super) fn after(self, other_bytes: usize) -> Self {
+        Self(self.0.saturating_sub(other_bytes))
+    }
+
+    pub(super) fn check(self, failures: u64, used: impl FnOnce() -> usize) -> Result<()> {
+        if failures >= 2 && used() > self.0 {
+            return Err(ContractError::StorageIo(
+                "identity recovery stopped after repeated scratch write failures and excessive unpaged data; check data volume space and I/O before reopening".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn record_failures(counter: &AtomicU64, errors: u64) {
     if errors != 0 {
         let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
@@ -138,7 +179,13 @@ impl DiskTabletState {
         );
         let prepare =
             |plan: IdentityPagePlan| Plan::Seal(plan.with_filter_budget(budget.filter_bytes));
-        let directory = if !recovery && self.directory.needs_overlay_fold(budget.tail_bytes) {
+        // While paused, drain even short tails. Requiring more new identities
+        // to make them eligible would prevent a quiet cluster from resuming.
+        let drain = !recovery && budget.minimum == 0;
+        let directory = if !recovery
+            && (self.directory.needs_overlay_fold(budget.tail_bytes)
+                || drain && self.directory.identity_mutation_bytes().0 != 0)
+        {
             // Readers can keep the old generation shared across every WAL
             // publication. Compact a private copy outside the pool lock.
             Some(Plan::Fold(self.directory.clone(), budget))
@@ -155,7 +202,10 @@ impl DiskTabletState {
             .allocator
             .as_ref()
             .and_then(|primary| {
-                if !recovery && !primary.can_detach_for_paging() {
+                if !recovery
+                    && (!primary.can_detach_for_paging()
+                        || drain && primary.identity_mutation_bytes().0 != 0)
+                {
                     // A continuously staged tablet may never drain its WAL queue.
                     // Only the last staged version can survive the next publication.
                     return Some(Plan::FoldAllocator(primary.clone(), budget));
@@ -293,12 +343,74 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         (stats.written, stats.replaced, stats.reused)
     }
 
+    /// Current logical tail and overlay payload, excluding mapped files,
+    /// reusable capacity and old reader generations. The queued WAL tip
+    /// replaces the live state, so count the larger view of each index.
+    pub fn identity_unpaged_bytes(&self) -> usize {
+        let costs = |state: &DiskTabletState| {
+            (
+                state.directory.unpaged_work_bytes(),
+                state
+                    .allocator
+                    .as_ref()
+                    .map_or(0, |p| p.unpaged_work_bytes()),
+            )
+        };
+        self.tablets.iter().fold(0usize, |total, (id, state)| {
+            let (dir, primary) = costs(state);
+            let (pending_dir, pending_primary) = self
+                .pending_tablets
+                .get(id)
+                .map_or((0, 0), |(_, tip)| costs(tip));
+            total
+                .saturating_add(dir.max(pending_dir))
+                .saturating_add(primary.max(pending_primary))
+        })
+    }
+
+    /// Most recent pressure decision, for diagnostics and peer recovery.
+    pub fn identity_paused(&self) -> bool {
+        self.identity_admission.paused
+    }
+
+    /// Sample once per write group before reserving IDs. A full pass is
+    /// needed only while an I/O failure is outstanding, never per sample.
+    pub fn check_identity_pressure(&mut self) -> bool {
+        if !self.identity_paused() {
+            self.update_identity_pressure(false);
+        }
+        self.identity_paused()
+    }
+
+    pub(super) fn update_identity_pressure(&mut self, sealed: bool) {
+        let failures = self.identity_page_failures.load(Ordering::Relaxed);
+        if failures == self.identity_admission.recovered_through {
+            return;
+        }
+        let Some(budget) = self.config.label_cache_bytes else {
+            return;
+        };
+        let high = high_watermark(budget);
+        let bytes = self.identity_unpaged_bytes();
+        if bytes >= high {
+            self.identity_admission.paused = true;
+        } else if bytes <= high / 2 {
+            self.identity_admission.paused = false;
+            if sealed {
+                self.identity_admission.recovered_through = failures;
+            }
+        }
+    }
+
     pub(super) fn plan_identity_pages(&self, cursor: &mut Option<TabletId>) -> Plans {
         const PASS_BYTES: usize = 16 << 20;
         const PASS_PLANS: usize = 8;
-        let Some(budget) = threshold(&self.config, self.tablets.len()) else {
+        let Some(mut budget) = threshold(&self.config, self.tablets.len()) else {
             return Vec::new();
         };
+        if self.identity_paused() {
+            budget.minimum = 0;
+        }
         let mut plans = Vec::new();
         let previous = *cursor;
         let start = previous.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
@@ -342,6 +454,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             return;
         }
         record_failures(&self.identity_page_failures, errors);
+        let before = self.identity_seals.written;
         for (id, item) in ready {
             if let Some(state) = self.tablets.get_mut(id) {
                 // The next WAL publication replaces both live indexes. Also
@@ -373,6 +486,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 }
             }
         }
+        self.update_identity_pressure(errors == 0 && self.identity_seals.written > before);
     }
 }
 
@@ -794,6 +908,117 @@ mod tests {
         assert_eq!(recent.identity_buffers().1, if fold { 1024 } else { 0 });
         assert_eq!(pool.tablets[&tablet].directory, expected);
         assert!(pool.plan_identity_pages(&mut None).is_empty());
+    }
+
+    #[test]
+    fn failed_seals_pause_growth_and_drain_to_low_water_without_new_writes() {
+        use hourwing_tablet_contract::SimClock;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut pool = PersistentTabletPool::open(
+            RealFs::default(),
+            root.path(),
+            Arc::new(SimClock::default()),
+            TabletPoolConfig {
+                label_cache_bytes: Some(1 << 18),
+                ..TabletPoolConfig::default()
+            },
+        )
+        .unwrap();
+        let epoch = Epoch(1);
+        for number in 1..=4 {
+            let tablet = TabletId(number);
+            let slot = number as u16;
+            let slots = SlotRange::new(slot, slot).unwrap();
+            let mut state = pool
+                .new_registered_state(TabletRegistration::standard(
+                    ScopeGroupId::SHARED,
+                    tablet,
+                    slots,
+                    epoch,
+                    TabletRole::Primary,
+                    CoverageManifest::new_full(ScopeGroupId::SHARED, tablet, slots, epoch),
+                ))
+                .unwrap();
+            let (rows, width) = if number == 1 { (1, 10) } else { (224, 16_000) };
+            for local in 1..=rows {
+                let def = SeriesDef::new(
+                    ScopeId(1),
+                    SeriesId::encode(SlotId(slot), local).unwrap(),
+                    vec![CanonicalLabel::new("id", format!("{local:0width$}")).unwrap()],
+                    OriginSeq::new(epoch, TabletSeq(local), 0),
+                )
+                .unwrap();
+                Arc::make_mut(state.allocator.as_mut().unwrap())
+                    .restore_existing_ref(&def)
+                    .unwrap();
+                Arc::make_mut(&mut state.directory)
+                    .apply_series_def(def)
+                    .unwrap();
+            }
+            pool.tablets.insert(tablet, state);
+        }
+        let bytes = pool.identity_unpaged_bytes();
+        assert!(bytes > 16 << 20);
+        let tablet = TabletId(3);
+        let (tip, _) = pool.tablets[&tablet].stage_for_wal();
+        pool.pending_tablets.insert(tablet, (1, tip));
+        assert_eq!(pool.identity_unpaged_bytes(), bytes);
+        let tip = &mut pool.pending_tablets.get_mut(&tablet).unwrap().1;
+        let extra = SeriesDef::new(
+            ScopeId(1),
+            SeriesId::encode(SlotId(3), 225).unwrap(),
+            vec![CanonicalLabel::new("id", "y".repeat(8_000)).unwrap()],
+            OriginSeq::new(epoch, TabletSeq(225), 0),
+        )
+        .unwrap();
+        Arc::make_mut(&mut tip.directory)
+            .apply_series_def(extra)
+            .unwrap();
+        assert!((bytes + 8_000..bytes + 10_000).contains(&pool.identity_unpaged_bytes()));
+        pool.pending_tablets.remove(&tablet);
+        assert_eq!(pool.identity_unpaged_bytes(), bytes);
+        assert!(!pool.check_identity_pressure());
+        assert!(pool
+            .plan_identity_pages(&mut None)
+            .iter()
+            .all(|(id, _)| *id != TabletId(1)));
+        let mut cursor = None;
+        for _ in 0..3 {
+            let plans = pool
+                .plan_identity_pages(&mut None)
+                .into_iter()
+                .take(1)
+                .collect();
+            let (ready, errors) = prepare(pool.fs.as_ref(), &root.path().join("missing"), plans);
+            assert!(ready.is_empty());
+            assert_eq!(errors, 1);
+            pool.install_identity_pages(&ready, errors);
+            assert!(pool.check_identity_pressure());
+            assert_eq!(pool.identity_unpaged_bytes(), bytes);
+        }
+        for id in 1..=3 {
+            let plans = pool.plan_identity_pages(&mut cursor);
+            let first: Plans = plans
+                .into_iter()
+                .take_while(|(tid, _)| tid.0 == id)
+                .collect();
+            assert_eq!(first.len(), 2);
+            let (ready, errors) = prepare(pool.fs.as_ref(), root.path(), first);
+            assert_eq!(errors, 0);
+            pool.install_identity_pages(&ready, 0);
+            cursor = Some(TabletId(id));
+            if id == 2 {
+                assert!((8 << 20..16 << 20).contains(&pool.identity_unpaged_bytes()));
+            }
+            assert_eq!(pool.check_identity_pressure(), id < 3);
+        }
+        assert_eq!(pool.identity_page_stats().2, 3);
+        assert!(pool.identity_unpaged_bytes() < 8 << 20);
+        assert!(pool
+            .tablets
+            .values()
+            .all(|state| state.directory.all_defs().count() == state.directory.len()));
     }
 
     #[test]

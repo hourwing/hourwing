@@ -497,6 +497,11 @@ impl OnlineMaintenance {
             let config = pool.config;
             let classifier = pool.tier_classifier.clone();
             let next_part_id = pool.next_part_id;
+            // A handoff or a retention cut can remove the backlog even
+            // when no local identities remain eligible for a seal.
+            if pool.identity_paused() {
+                pool.update_identity_pressure(false);
+            }
             let pages = if self
                 .identity_failure
                 .is_some_and(|at| at.elapsed() < Duration::from_secs(30))

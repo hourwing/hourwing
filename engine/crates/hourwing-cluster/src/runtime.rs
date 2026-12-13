@@ -3031,6 +3031,7 @@ impl ClusterRuntime {
             let mut pool = primary_node.pool.write();
             drop(wait);
             let _prepare = crate::latency::PRIMARY_PREPARE.timer();
+            let local_pressure = product_snapshot.is_some() && pool.check_identity_pressure();
             let mut cardinality_guard =
                 cardinality_group
                     .as_mut()
@@ -3048,6 +3049,13 @@ impl ClusterRuntime {
                 };
                 let expected_samples = input.sample_count;
                 let mut sub = input.sub;
+                let paused = local_pressure
+                    || product_snapshot.is_some()
+                        && sub.secondary_node.is_some_and(|peer| {
+                            self.product
+                                .as_ref()
+                                .is_some_and(|product| product.writes.pressure.paused(peer))
+                        });
                 let ticket = &write_tickets[&(primary_nid, sub.tablet_id)];
                 let fence = primary_node.check_primary_ticket(pool, ticket, self.clock.as_ref())?;
                 let committed = fence.committed_seq;
@@ -3073,7 +3081,7 @@ impl ClusterRuntime {
                     (write, Vec::new(), (sub, committed, Vec::new(), Vec::new()))
                 };
                 // A compact RW2 symbol table can expand far beyond one frame.
-                if frame_size != ReplicaFrameSize::Fits && is_retry(pool) {
+                if (paused || frame_size != ReplicaFrameSize::Fits) && is_retry(pool) {
                     return Ok(receipt_only(sub));
                 }
                 if frame_size == ReplicaFrameSize::TooLarge {
@@ -3099,6 +3107,7 @@ impl ClusterRuntime {
                 let mut flat_samples = Vec::with_capacity(expected_samples);
                 let mut flat_starts: Vec<i64> = Vec::new();
                 let mut changes = Vec::new();
+                let mut needs_identity = false;
 
                 let label_arena = std::mem::take(&mut sub.label_arena);
                 {
@@ -3123,6 +3132,20 @@ impl ClusterRuntime {
                             )
                             .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
                         let is_new = newly_allocated || first_origin == OriginSeq::ZERO;
+                        // A reservation can exist without its durable definition.
+                        // Conversely, a known ID can need a label resend.
+                        if paused && !needs_identity && maybe_def.is_some() {
+                            needs_identity = newly_allocated
+                                || match directory.known_series_origin(sub.scope_id, series_id) {
+                                    Ok(_) => false,
+                                    Err(ContractError::UnknownSeriesId { .. }) => true,
+                                    Err(error) => {
+                                        return Err(ClusterHttpError::unavailable(
+                                            error.to_string(),
+                                        ))
+                                    }
+                                };
+                        }
                         let mut latest = i64::MIN;
                         series.samples.for_each_owned(|smp| {
                             if !flat_starts.is_empty() {
@@ -3170,27 +3193,36 @@ impl ClusterRuntime {
                 {
                     known_defs.retain(|def| def.first_origin.tablet_seq > cut.0);
                 }
+                let count_rejected = |mut error: ClusterHttpError| {
+                    if error.status_code == 429 {
+                        let histograms = flat_samples
+                            .iter()
+                            .filter(|(_, _, value)| matches!(value, SampleValue::Histogram(_)))
+                            .count();
+                        error.rejected = WriteCounts {
+                            floats: flat_samples.len() - histograms,
+                            histograms,
+                        };
+                    }
+                    error
+                };
+                if needs_identity {
+                    // Reject the entire tablet sub-batch inside the reservation
+                    // rollback scope, before charging quota or appending its WAL.
+                    return Err(count_rejected(ClusterHttpError::new(
+                        429,
+                        "unavailable",
+                        "new series paused on a replica while identity paging recovers",
+                        true,
+                    )));
+                }
                 if let Some((state, snapshot, group, now)) = &mut cardinality_guard {
                     // With no changes reserve() has zero projected cost and returns
                     // before touching the enforcer. Active-window extensions still count.
                     if !changes.is_empty() {
                         group
                             .reserve(state, snapshot, sub.scope_id, &changes, *now)
-                            .map_err(|mut error| {
-                                if error.status_code == 429 {
-                                    let histograms = flat_samples
-                                        .iter()
-                                        .filter(|(_, _, value)| {
-                                            matches!(value, SampleValue::Histogram(_))
-                                        })
-                                        .count();
-                                    error.rejected = WriteCounts {
-                                        floats: flat_samples.len() - histograms,
-                                        histograms,
-                                    };
-                                }
-                                error
-                            })?;
+                            .map_err(count_rejected)?;
                     }
                 }
                 let write = TabletWriteSubBatch {
