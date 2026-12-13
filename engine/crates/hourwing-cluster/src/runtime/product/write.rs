@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{mpsc, OnceLock, Weak};
 
 mod colocated;
+mod pressure;
 
 const QUEUE_DEPTH: usize = 64;
 #[cfg(test)]
@@ -100,6 +101,7 @@ pub(crate) struct PrimaryWrites {
     replica_calls: AtomicU64,
     commit_groups: AtomicU64,
     traffic: colocated::Traffic,
+    pub(in crate::runtime) pressure: Arc<pressure::ReplicaPressure>,
     shared_flush_hints: AtomicU64,
     foreground: colocated::Foreground,
     maintenance_yield_us: AtomicU64,
@@ -1092,7 +1094,7 @@ impl ClusterRuntime {
                               secondary: Option<NodeId>,
                               batch: Vec<ReplicateWrite>,
                               mut peer_failed: TabletFailures|
-              -> (TabletFailures, DurableMap, u64) {
+              -> (TabletFailures, DurableMap, u64, Option<NodeId>) {
             let mut peer_durable = DurableMap::new();
             let Some(peer) = secondary else {
                 // Only a single-node cluster may count the primary's own fdatasync as durable.
@@ -1109,9 +1111,10 @@ impl ClusterRuntime {
                             .push(frame.seq);
                     }
                 }
-                return (peer_failed, peer_durable, 0);
+                return (peer_failed, peer_durable, 0, None);
             };
             let mut replica_calls = 0u64;
+            let mut paused = None;
             let mut pending = vec![batch.as_slice()];
             while let Some(part) = pending.pop() {
                 let frames: Vec<_> = part
@@ -1170,6 +1173,9 @@ impl ClusterRuntime {
                                 );
                                 continue;
                             }
+                            if ack.identity_paused {
+                                paused = Some(peer);
+                            }
                             peer_durable
                                 .entry(frame.tablet)
                                 .or_insert_with(|| {
@@ -1186,17 +1192,32 @@ impl ClusterRuntime {
                     }
                 }
             }
-            (peer_failed, peer_durable, replica_calls)
+            (peer_failed, peer_durable, replica_calls, paused)
         };
 
         let mut durable = DurableMap::new();
         let mut total_calls = 0u64;
+        let mut collect = |(errors, receipts, calls, paused): (
+            TabletFailures,
+            DurableMap,
+            u64,
+            Option<NodeId>,
+        )| {
+            failed.extend(errors);
+            durable.extend(receipts);
+            total_calls += calls;
+            if let Some(peer) = paused {
+                product.writes.pressure.mark(peer);
+            }
+        };
         if per_peer.len() <= 1 {
             for (secondary, batch, peer_failed) in per_peer {
-                let (pf, pd, calls) = send_peer(product.rpc.clone(), secondary, batch, peer_failed);
-                failed.extend(pf);
-                durable.extend(pd);
-                total_calls += calls;
+                collect(send_peer(
+                    product.rpc.clone(),
+                    secondary,
+                    batch,
+                    peer_failed,
+                ));
             }
         } else {
             let mut iter = per_peer.into_iter();
@@ -1217,15 +1238,8 @@ impl ClusterRuntime {
                     tasks,
                 )
                 .map_err(|_| ClusterHttpError::internal("secondary replicate worker panicked"))?;
-            if let Some((pf, pd, calls)) = first_res {
-                failed.extend(pf);
-                durable.extend(pd);
-                total_calls += calls;
-            }
-            for (pf, pd, calls) in rest_res {
-                failed.extend(pf);
-                durable.extend(pd);
-                total_calls += calls;
+            for result in first_res.into_iter().chain(rest_res) {
+                collect(result);
             }
         }
         if total_calls > 0 {
@@ -2613,6 +2627,151 @@ mod tests {
         assert_eq!(watermarks(&secondary), committed);
         server_a.abort();
         server_b.abort();
+    }
+
+    #[tokio::test]
+    async fn replica_pressure_preserves_dual_receipts_existing_series_and_retry_quota() {
+        let root = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let rpc = PeerRpc::for_test(
+            1,
+            Arc::new(BTreeMap::from([(1, addr), (2, addr), (3, addr)])),
+        );
+        let specs = build_uniform_shared_specs(3, 4).unwrap();
+        let clock = Arc::new(SystemMonoClock::new());
+        let control = Arc::new(
+            LocalControlPlane::new(
+                &[NodeId(1), NodeId(2), NodeId(3)],
+                &specs,
+                &[],
+                LeaseTimingConfig::default(),
+            )
+            .unwrap(),
+        );
+        let primary = open_node(
+            &root.path().join("primary"),
+            rpc.clone(),
+            control.clone(),
+            clock.clone(),
+            &specs,
+            false,
+        );
+        let secondary = open_node(
+            &root.path().join("secondary"),
+            rpc.with_id(2),
+            control,
+            clock,
+            &specs,
+            false,
+        );
+        let server = tokio::spawn(rpc.with_id(2).serve(listener, {
+            let secondary = secondary.clone();
+            move |peer, method, body| {
+                let secondary = secondary.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        if method == peer_rpc::STATUS {
+                            return Ok(peer_rpc::reply(Ok(
+                                json!({"storage":secondary.product_storage_status()}),
+                            ))
+                            .unwrap());
+                        }
+                        let data = secondary.receive_product_rpc(peer, method, &body)?;
+                        if method != peer_rpc::REPLICATE {
+                            return Ok(data);
+                        }
+                        // Inject only the pressure signal after a real durable reply.
+                        assert!(!String::from_utf8_lossy(&data).contains("identity_paused"));
+                        let mut replies =
+                            peer_rpc::decode_reply::<Vec<DurableReplica>>(&data).unwrap();
+                        for ack in &mut replies {
+                            assert_eq!(ack.committed, ack.durable);
+                            ack.identity_paused = true;
+                        }
+                        Ok(peer_rpc::reply(Ok(replies)).unwrap())
+                    })
+                    .await
+                    .unwrap()
+                }
+            }
+        }));
+        tokio::task::spawn_blocking(move || {
+            let writes = &primary.product().unwrap().writes;
+            let send = |batch| primary.product_write(NodeId(1), vec![batch]).unwrap();
+            let verify = |seq| {
+                let cut = (TabletSeq(seq), TabletSeq(seq));
+                assert_eq!(watermarks(&primary), cut);
+                assert_eq!(watermarks(&secondary), cut);
+            };
+            // Neither a rejection nor an uncommitted reservation can consume
+            // the single new-series token available in this fixture.
+            writes.pressure.mark(NodeId(2));
+            let label = |name| CanonicalLabel::new("__name__", name).unwrap();
+            let max_local = || {
+                let mut pool = primary.product_node().unwrap().1.pool.write();
+                let (allocator, _) = pool
+                    .primary_allocator_and_directory_mut(TabletId(1))
+                    .unwrap();
+                allocator.max_local_id(SlotId(0)).unwrap_or(0)
+            };
+            let (leases, rejection) = send(sub(1, 1));
+            assert!(leases.is_empty());
+            let error = rejection.unwrap();
+            assert_eq!((error.status_code, error.rejected.floats), (429, 1));
+            assert!(error.message.contains("identity paging"));
+            assert_eq!(max_local(), 0);
+            verify(0);
+            let probe = writes.pressure.schedule(&rpc).unwrap();
+            tokio::runtime::Handle::current().block_on(probe).unwrap();
+            assert!(!writes.pressure.paused(NodeId(2)));
+            assert!(send(sub(1, 1)).1.is_none());
+            verify(1);
+            assert!(writes.pressure.paused(NodeId(2)));
+            assert!(send(sub(1, 1)).1.is_none());
+            verify(1);
+            assert!(send(sub(2, 2)).1.is_none());
+            verify(2);
+            // The whole sub-batch must be refused, including its warm row.
+            let mut mixed = sub(3, 3);
+            mixed.push_canonical_series(
+                SlotId(0),
+                &[label("fresh")],
+                vec![RoutedSampleItem {
+                    timestamp_ms: 3,
+                    start_timestamp_ms: 0,
+                    value: SampleValue::Float(3.0),
+                }],
+            );
+            let (leases, rejected) = send(mixed);
+            let error = rejected.unwrap();
+            assert!(leases.is_empty());
+            assert_eq!((error.status_code, error.rejected.floats), (429, 2));
+            assert_eq!(max_local(), 1);
+            verify(2);
+            // A previous reservation can have a nonzero origin without
+            // ever reaching the WAL. It is not a known durable identity.
+            primary
+                .product_node()
+                .unwrap()
+                .1
+                .pool
+                .write()
+                .allocate_series(
+                    TabletId(1),
+                    ScopeId::DEFAULT,
+                    SlotId(0),
+                    vec![label("pending")],
+                    OriginSeq::new(Epoch(1), TabletSeq(1), 0),
+                )
+                .unwrap();
+            let (_, rejection) = send(named_sub(4, 4, "pending"));
+            assert!(rejection.unwrap().message.contains("identity paging"));
+            verify(2);
+        })
+        .await
+        .unwrap();
+        server.abort();
     }
 
     #[tokio::test]

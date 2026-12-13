@@ -514,12 +514,20 @@ impl FingerprintFilter {
 }
 
 fn slot_patch_bytes(slots: &DenseSlotTable) -> usize {
-    slots.overflow.hot.len() * size_of::<(SeriesId, CompactSeriesSlot)>()
-        + slots
-            .by_slot
-            .iter()
-            .map(|column| column.changes.len() * size_of::<(usize, CompactSeriesSlot)>())
-            .sum::<usize>()
+    slot_payload_bytes(slots, false)
+}
+
+// One pass over slot headers. Even with no new IDs a sealed column can
+// have corrections, and a sparse row may shadow an older on-disk entry.
+fn slot_payload_bytes(slots: &DenseSlotTable, include_tail: bool) -> usize {
+    let mut bytes = slots.overflow.hot.len() * size_of::<(SeriesId, CompactSeriesSlot)>();
+    for column in &slots.by_slot {
+        bytes += column.changes.len() * size_of::<(usize, CompactSeriesSlot)>();
+        if include_tail {
+            bytes += column.tail.len() * SLOT;
+        }
+    }
+    bytes
 }
 
 fn page_buffers(index: &Option<BucketPages>, slots: &DenseSlotTable) -> usize {
@@ -1302,6 +1310,20 @@ impl ReplicaSeriesDirectory {
     pub fn unpaged_label_bytes(&self) -> usize {
         self.store.arena.slabs.tail_bytes()
     }
+
+    /// Approximate unsealed payload in this generation, not resident memory.
+    /// Count encoded label tails, slots (including gap padding), corrections,
+    /// aliases and pending edits. Charge one inline bucket per pending hash,
+    /// excluding collision spill, tree overhead, dictionaries, spare capacity,
+    /// filters and sealed pages. O(slots), without reading IDs or page files.
+    pub fn unpaged_work_bytes(&self) -> usize {
+        self.unpaged_label_bytes()
+            + slot_payload_bytes(&self.store.slots, true)
+            + self.fast_identities.table.len() * ALIAS
+            + self.delta.payload_bytes()
+            + self.delta_identities.len() * size_of::<(u64, IdentityBucket)>()
+    }
+
     pub fn page_plan(&self, minimum: usize) -> Option<IdentityPagePlan> {
         self.page_plan_with_budget(minimum, None)
     }
@@ -1366,6 +1388,22 @@ impl PrimarySeriesAllocator {
     pub fn paged_identities(&self) -> usize {
         sealed(&self.flat.cold)
     }
+
+    /// Approximate unsealed payload in this generation, not resident memory.
+    /// Includes encoded tails, slot padding and patches, hot identities and
+    /// every overlay. Shared keys count in each map that retains them.
+    /// Excludes tree overhead, spare capacity, filters and sealed pages.
+    /// O(slots + bounded overlays), without reading IDs or page files.
+    pub fn unpaged_work_bytes(&self) -> usize {
+        self.flat.arena.slabs.tail_bytes()
+            + slot_payload_bytes(&self.flat.by_id, true)
+            + self.flat.identity_table.len() * MAX_ENTRY
+            + self
+                .overlays()
+                .map(|part| part.payload_bytes())
+                .sum::<usize>()
+    }
+
     pub fn page_plan(&self, minimum: usize) -> Option<IdentityPagePlan> {
         self.page_plan_with_budget(minimum, None)
     }
@@ -1698,6 +1736,8 @@ mod paging_tests {
 
         let mut slots = DenseSlotTable::new(SlotRange::new(1, 1).unwrap());
         assert_eq!(slot_patch_bytes(&slots), 0);
+        slots.by_slot[0].tail.reserve(64);
+        assert_eq!(slot_payload_bytes(&slots, true), 0);
         slots.overflow.hot.insert(key, CompactSeriesSlot::default());
         slots.by_slot[0]
             .changes
@@ -1706,6 +1746,7 @@ mod paging_tests {
             slot_patch_bytes(&slots),
             size_of::<(SeriesId, CompactSeriesSlot)>() + size_of::<(usize, CompactSeriesSlot)>()
         );
+        assert_eq!(slot_payload_bytes(&slots, true), slot_patch_bytes(&slots));
     }
 
     #[test]
@@ -1880,6 +1921,56 @@ mod paging_tests {
             assert_eq!(slabs.tail_bytes(), 0);
             assert_eq!(slabs.heap_bytes(), expected_runs * size_of::<SlabRun>());
         }
+    }
+
+    #[test]
+    fn unpaged_work_follows_the_current_tail_and_pinned_edits() {
+        let (mut dir, mut alloc) = indexes();
+        assert_eq!(dir.unpaged_work_bytes(), 0);
+        assert_eq!(alloc.unpaged_work_bytes(), 0);
+        let first = label_row(1, false);
+        Arc::make_mut(&mut alloc)
+            .restore_existing_ref(&first)
+            .unwrap();
+        Arc::make_mut(&mut dir).apply_series_def(first).unwrap();
+        let old = (dir.clone(), alloc.clone());
+        let second = label_row(2, false);
+        Arc::make_mut(&mut alloc)
+            .restore_existing_ref(&second)
+            .unwrap();
+        Arc::make_mut(&mut dir).apply_series_def(second).unwrap();
+
+        let staged_dir = dir.delta.payload_bytes() + size_of::<(u64, IdentityBucket)>();
+        let staged_alloc = alloc.pending.payload_bytes();
+        assert!(dir.delta.payload_bytes() > 0 && staged_alloc > 0);
+        assert_eq!(
+            dir.unpaged_work_bytes(),
+            old.0.unpaged_work_bytes() + staged_dir
+        );
+        assert_eq!(
+            alloc.unpaged_work_bytes(),
+            old.1.unpaged_work_bytes() + staged_alloc
+        );
+
+        // Sealing the pinned base leaves only the second row in the overlays.
+        seal_indexes(&mut dir, &mut alloc, 1);
+        assert_eq!(dir.unpaged_work_bytes(), staged_dir);
+        assert_eq!(alloc.unpaged_work_bytes(), staged_alloc);
+        Arc::make_mut(&mut dir).flush_fast_index_if_unique();
+        Arc::make_mut(&mut alloc).flush_fast_index_if_unique();
+        assert_eq!(
+            dir.unpaged_work_bytes(),
+            dir.unpaged_label_bytes() + SLOT + ALIAS
+        );
+        assert_eq!(
+            alloc.unpaged_work_bytes(),
+            alloc.flat.arena.slabs.tail_bytes() + SLOT + MAX_ENTRY
+        );
+
+        seal_indexes(&mut dir, &mut alloc, 1);
+        assert_eq!(dir.unpaged_work_bytes(), 0);
+        assert_eq!(alloc.unpaged_work_bytes(), 0);
+        assert!(old.0.unpaged_work_bytes() > 0 && old.1.unpaged_work_bytes() > 0);
     }
 
     #[test]
@@ -2572,6 +2663,9 @@ mod paging_tests {
                 .unwrap();
             assert!(pages.install(&mut dir, Some(&mut alloc)));
         }
+        // Measuring the sealed indexes must leave the filtered pages untouched.
+        assert_eq!(dir.unpaged_work_bytes(), 0);
+        assert_eq!(alloc.unpaged_work_bytes(), 0);
         check_cold_trim(
             Arc::get_mut(&mut dir).unwrap(),
             Arc::get_mut(&mut alloc).unwrap(),

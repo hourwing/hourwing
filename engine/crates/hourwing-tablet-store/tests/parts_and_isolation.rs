@@ -39,6 +39,7 @@ struct ReadSpanRecord {
 struct MeteredFs<F> {
     inner: F,
     reads: Arc<Mutex<Vec<ReadSpanRecord>>>,
+    fail_pages: bool,
 }
 
 struct MeteredFile<Fl> {
@@ -52,6 +53,7 @@ impl<F: Fs> MeteredFs<F> {
         Self {
             inner,
             reads: Arc::new(Mutex::new(Vec::new())),
+            fail_pages: false,
         }
     }
 
@@ -81,6 +83,13 @@ impl<F: Fs> MeteredFs<F> {
 
 impl<F: Fs> Fs for MeteredFs<F> {
     type File = MeteredFile<F::File>;
+
+    fn page_writer(&self, path: &Path) -> io::Result<Option<hourwing_faultfs::PageWriter>> {
+        if self.fail_pages {
+            return Err(io::Error::other("simulated scratch write failure"));
+        }
+        self.inner.page_writer(path)
+    }
 
     fn open(&self, path: &Path, flags: Open) -> io::Result<Self::File> {
         let norm = hourwing_faultfs::normalize(path)?;
@@ -461,6 +470,96 @@ fn l1_part_visibility_fast_path_straddling_filter_and_crc_verification() {
         corrupt_reader.query_series(sid1, wm_full, tr),
         Err(ContractError::CorruptFormat(_))
     ));
+}
+
+#[test]
+fn a_recovered_replica_reports_pressure_before_the_next_write() {
+    use hourwing_faultfs::RealFs;
+    use hourwing_tablet_contract::{NodeReplicateBatch, SeriesDef, TabletReplicateFrame};
+
+    let root = tempfile::tempdir().unwrap();
+    let open = |fail_pages| {
+        let mut fs = MeteredFs::new(RealFs::default());
+        fs.fail_pages = fail_pages;
+        PersistentTabletPool::open(
+            fs,
+            root.path(),
+            Arc::new(SimClock::default()),
+            TabletPoolConfig {
+                label_cache_bytes: Some(1 << 18),
+                ..TabletPoolConfig::default()
+            },
+        )
+    };
+    let (tablet, epoch, scope) = (TabletId(1), Epoch(1), ScopeId(1));
+    let slots = SlotRange::new(1, 1).unwrap();
+    let append = |pool: &mut PersistentTabletPool<MeteredFs<RealFs>, SimClock>, seq| {
+        let origin = OriginSeq::new(epoch, TabletSeq(seq), 0);
+        let first = 1 + (seq - 1) * 288;
+        let defs: Vec<_> = (first..first + 288)
+            .map(|local| {
+                SeriesDef::new(
+                    scope,
+                    SeriesId::encode(SlotId(1), local).unwrap(),
+                    vec![CanonicalLabel::new("id", format!("{local:016000}")).unwrap()],
+                    origin,
+                )
+                .unwrap()
+            })
+            .collect();
+        let first_id = defs[0].series_id;
+        let outcome = pool.apply_node_replicate_batch(NodeReplicateBatch {
+            frames: vec![TabletReplicateFrame {
+                tablet_id: tablet,
+                epoch,
+                tablet_seq: TabletSeq(seq),
+                scope_id: scope,
+                sub_batch_id: SubBatchId(u128::from(seq)),
+                payload_sha256: [seq as u8; 32],
+                piggybacked_committed_seq: TabletSeq(seq),
+                inline_series_defs: defs,
+                samples: vec![TimedSample {
+                    series_id: first_id,
+                    timestamp_ms: seq as i64,
+                    start_timestamp_ms: 0,
+                    value: SampleValue::Float(seq as f64),
+                    origin,
+                }],
+            }],
+        });
+        outcome.results[0].as_ref().unwrap();
+    };
+    let mut pool = open(false).unwrap();
+    let group = ScopeGroupId::SHARED;
+    pool.register_tablet(TabletRegistration::standard(
+        group,
+        tablet,
+        slots,
+        epoch,
+        TabletRole::Secondary,
+        CoverageManifest::new_full(group, tablet, slots, epoch),
+    ))
+    .unwrap();
+    for seq in 1..=4 {
+        append(&mut pool, seq);
+    }
+    drop(pool);
+    let pool = open(true).unwrap();
+    assert!(pool.identity_page_stats().2 >= 2);
+    assert!(pool.identity_unpaged_bytes() > 16 << 20);
+    assert!(pool.identity_paused());
+    assert_eq!(
+        pool.tablet_fence_state(tablet).unwrap().committed_seq,
+        TabletSeq(4)
+    );
+    drop(pool);
+    let pool = open(false).unwrap();
+    assert!(!pool.identity_paused());
+    assert!(pool.identity_page_stats().0 >= 1000);
+    assert_eq!(
+        pool.tablet_fence_state(tablet).unwrap().durable_seq,
+        TabletSeq(4)
+    );
 }
 
 #[test]

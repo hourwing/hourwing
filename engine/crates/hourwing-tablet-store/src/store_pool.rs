@@ -838,6 +838,7 @@ pub struct PersistentTabletPool<F: Fs, C: Clock> {
     label_cache: Option<Arc<LabelCache>>,
     // Off-lock promotion builders report even if their seed is later discarded.
     identity_page_failures: Arc<AtomicU64>,
+    identity_admission: identity::Admission,
     identity_seals: identity::SealStats,
     bounds_stats: SeriesTimeBoundsStats,
 }
@@ -1481,7 +1482,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         let published_closed_segments = wal.closed_segments().to_vec();
 
         let fences = Arc::new(TabletFenceSnapshot::from_tablets(&tablets));
-        Ok(Self {
+        let mut pool = Self {
             fs,
             root,
             clock,
@@ -1510,9 +1511,14 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             part_pages: Arc::new(PartPagesCache::new(config.page_cache_bytes)),
             label_cache,
             identity_page_failures: Arc::new(AtomicU64::new(identity_page_failures)),
+            identity_admission: identity::Admission::default(),
             identity_seals: identity::SealStats::default(),
             bounds_stats,
-        })
+        };
+        // STATUS may be the first request after restart. A default-clear
+        // reply would lift the primary's pause before any WAL is staged.
+        pool.update_identity_pressure(false);
+        Ok(pool)
     }
 
     // A checkpoint from before the local receipt suffix only carries the

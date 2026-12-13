@@ -324,6 +324,10 @@ struct DurableReplica {
     epoch: Epoch,
     durable: TabletSeq,
     committed: TabletSeq,
+    // A hint for later allocations. The current WAL prefix is always
+    // replicated, made durable and checked independently of this flag.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    identity_paused: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -799,6 +803,8 @@ impl ClusterRuntime {
         if node.exclusive_waiting.load(Ordering::Acquire) > 0 {
             return;
         }
+        // Refresh outside all storage locks, including while no writes arrive.
+        drop(product.writes.pressure.schedule(&product.rpc));
         let started = Instant::now();
         if let Some(mut cardinality) = product.cardinality.try_lock() {
             cardinality.expire();
@@ -908,6 +914,7 @@ impl ClusterRuntime {
                 pages,
                 cache,
                 (directory_paged, allocator_paged, page_failures),
+                (identity_paused, unpaged_bytes),
                 (heap_buffers, overlay, dirty),
                 (overlay_payload, slot_patches),
                 (seal_written, seal_replaced, seal_reused),
@@ -929,6 +936,7 @@ impl ClusterRuntime {
                     pool.part_pages_stats(),
                     pool.label_cache_stats(),
                     pool.identity_page_stats(),
+                    (pool.identity_paused(), pool.identity_unpaged_bytes() as u64),
                     pool.identity_buffer_stats(),
                     pool.identity_mutation_bytes(),
                     pool.identity_seal_bytes(),
@@ -974,6 +982,12 @@ impl ClusterRuntime {
                     allocator_paged,
                 ),
                 ("hourwing_identity_heap_buffer_bytes", "gauge", heap_buffers),
+                ("hourwing_identity_unpaged_bytes", "gauge", unpaged_bytes),
+                (
+                    "hourwing_identity_admission_paused",
+                    "gauge",
+                    u64::from(identity_paused),
+                ),
                 ("hourwing_identity_overlay_series", "gauge", overlay),
                 (
                     "hourwing_identity_overlay_payload_bytes",
@@ -1219,7 +1233,7 @@ impl ClusterRuntime {
         let (Ok(product), Ok((id, node))) = (self.product(), self.product_node()) else {
             return json!(null);
         };
-        let (fences, poisoned, active_wal, closed_wals, inspection_us) = {
+        let (fences, poisoned, identity_paused, active_wal, closed_wals, inspection_us) = {
             let pool = node.pool.read();
             let started = Instant::now();
             let fences: Vec<_> = pool
@@ -1238,6 +1252,7 @@ impl ClusterRuntime {
             (
                 fences,
                 pool.is_poisoned(),
+                pool.identity_paused(),
                 pool.active_wal_segment_seq(),
                 pool.closed_wal_segments().len(),
                 started.elapsed().as_micros(),
@@ -1261,6 +1276,7 @@ impl ClusterRuntime {
         let m = self.metrics_snapshot();
         json!({
             "node": id.0,
+            "identity_paused": identity_paused,
             "role": self.node_role.as_str(),
             "pid": std::process::id(),
             "uptime_seconds": self.uptime_seconds(),
@@ -1376,7 +1392,7 @@ impl ClusterRuntime {
         let gate_wait = crate::latency::WAL_GATE.timer();
         let _wal = node.wal_gate.read();
         drop(gate_wait);
-        let (prepared, reservation) = {
+        let (prepared, reservation, identity_paused) = {
             let wait = crate::latency::REPLICA_LOCK_WAIT.timer();
             let mut pool = node.pool.write();
             drop(wait);
@@ -1399,6 +1415,7 @@ impl ClusterRuntime {
                         epoch: item.epoch,
                         durable: TabletSeq::ZERO,
                         committed: TabletSeq::ZERO,
+                        identity_paused: false,
                     },
                 ));
                 if placement_valid {
@@ -1423,7 +1440,7 @@ impl ClusterRuntime {
                 .product
                 .as_ref()
                 .and_then(|product| product.writes.reserve_replica(from, &prepared));
-            (prepared, reservation)
+            (prepared, reservation, pool.check_identity_pressure())
         };
         let outcome = match prepared {
             PreparedReplicateBatch::Immediate(outcome) => outcome,
@@ -1466,6 +1483,7 @@ impl ClusterRuntime {
                     if let Some(Ok(ack)) = results.next() {
                         receipt.durable = ack.durable_seq;
                         receipt.committed = ack.visible_committed_seq;
+                        receipt.identity_paused = identity_paused;
                     }
                 }
                 receipt
