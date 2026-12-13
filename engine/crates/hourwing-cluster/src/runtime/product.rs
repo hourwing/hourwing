@@ -288,6 +288,12 @@ pub(super) struct ProductReadTicket {
     rate_scope: Option<(ScopeId, TimeRange)>,
 }
 
+impl ProductReadTicket {
+    pub(super) fn tablet_key(&self) -> (ScopeGroupId, TabletId) {
+        (self.group, self.ticket.tablet_id)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct ReadReply {
     lease: TicketLease,

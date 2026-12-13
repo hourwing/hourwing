@@ -585,14 +585,7 @@ impl ClusterHttpApp {
                 }
                 let mut response = plain_reply(status_from_u16(err.status_code), err.message);
                 if protocol == WriteProtocol::V2 && err.status_code == 429 {
-                    add_v2_written_headers(
-                        &mut response,
-                        WriteSummary {
-                            floats: err.written.floats,
-                            histograms: err.written.histograms,
-                            exemplars: 0,
-                        },
-                    );
+                    add_v2_written_headers(&mut response, err.written);
                 }
                 response
             }

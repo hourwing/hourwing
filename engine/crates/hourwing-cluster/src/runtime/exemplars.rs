@@ -124,6 +124,7 @@ impl SeriesExemplars {
 
 /// The exemplars of one series of a write and the replicas of its tablet.
 pub(super) struct RoutedExemplars {
+    tablet: (ScopeGroupId, TabletId),
     nodes: [Option<NodeId>; 2],
     series: SeriesExemplars,
 }
@@ -183,6 +184,7 @@ impl Collected {
         // Canonicalization has already checked that the labels are UTF-8.
         let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
         self.routed.push(RoutedExemplars {
+            tablet: (target.scope_group, target.tablet.tablet_id),
             nodes: [
                 Some(target.tablet.primary.node_id),
                 target.tablet.secondary.as_ref().map(|s| s.node_id),
@@ -202,6 +204,7 @@ impl Collected {
 #[derive(Default)]
 pub(crate) struct Stats {
     accepted: AtomicU64,
+    rejected_tablet: AtomicU64,
     invalid: AtomicU64,
     out_of_order: AtomicU64,
     evicted: AtomicU64,
@@ -526,19 +529,40 @@ impl Exemplars {
         Stats::add(&self.stats.invalid, count);
     }
 
+    pub(super) fn retain_accepted(
+        &self,
+        collected: &mut Collected,
+        accepted: &BTreeSet<(ScopeGroupId, TabletId)>,
+    ) {
+        let mut rejected = 0;
+        collected.routed.retain(|routed| {
+            let keep = accepted.contains(&routed.tablet);
+            if !keep {
+                rejected += routed.series.exemplars.len();
+            }
+            keep
+        });
+        Stats::add(&self.stats.rejected_tablet, rejected);
+    }
+
     /// Hands the exemplars of an acknowledged write to the replicas of their series and returns
     /// how many it accepted.
     pub(super) fn submit(&self, scope: ScopeId, routed: Vec<RoutedExemplars>) -> usize {
-        let accepted = routed.iter().map(|r| r.series.exemplars.len()).sum();
-        Stats::add(&self.stats.accepted, accepted);
+        if routed.is_empty() {
+            return 0;
+        }
         let Some(sender) = &self.sender else {
             // One process serves every node: keep one copy.
+            let accepted = routed.iter().map(|r| r.series.exemplars.len()).sum();
+            Stats::add(&self.stats.accepted, accepted);
             self.store
                 .insert(scope, routed.into_iter().map(|r| r.series).collect());
             return accepted;
         };
         let mut by_node: BTreeMap<u64, Vec<SeriesExemplars>> = BTreeMap::new();
+        let mut by_pair = BTreeMap::<_, usize>::new();
         for r in routed {
+            *by_pair.entry(r.nodes).or_default() += r.series.exemplars.len();
             let [primary, secondary] = r.nodes;
             match (primary, secondary.filter(|s| Some(*s) != primary)) {
                 (Some(first), Some(second)) => {
@@ -551,9 +575,11 @@ impl Exemplars {
                 (None, None) => {}
             }
         }
+        let mut admitted = BTreeSet::new();
         for (node, series) in by_node {
             if node == sender.local {
                 self.store.insert(scope, series);
+                admitted.insert(node);
                 continue;
             }
             let bytes = series.iter().map(SeriesExemplars::bytes).sum::<usize>();
@@ -569,11 +595,26 @@ impl Exemplars {
                         count,
                     })
                     .is_ok();
-            if !queued {
+            if queued {
+                admitted.insert(node);
+            } else {
                 sender.pending.fetch_sub(bytes, Ordering::Relaxed);
                 Stats::add(&self.stats.queue_full, count);
             }
         }
+        // A logical exemplar counts once if at least one replica received it
+        // locally or was admitted to the bounded send queue.
+        let accepted = by_pair
+            .into_iter()
+            .filter(|(nodes, _)| {
+                nodes
+                    .iter()
+                    .flatten()
+                    .any(|node| admitted.contains(&node.0))
+            })
+            .map(|(_, count)| count)
+            .sum();
+        Stats::add(&self.stats.accepted, accepted);
         accepted
     }
 
@@ -595,6 +636,7 @@ impl Exemplars {
         let _ = writeln!(out, "# TYPE hourwing_exemplars_dropped_total counter");
         for (reason, counter) in [
             ("invalid", &self.stats.invalid),
+            ("rejected_tablet", &self.stats.rejected_tablet),
             ("out_of_order", &self.stats.out_of_order),
             ("queue_full", &self.stats.queue_full),
             ("send_failed", &self.stats.send_failed),
@@ -906,6 +948,45 @@ mod tests {
             .series;
         series.sort_by(|a, b| a.labels.cmp(&b.labels));
         series
+    }
+
+    #[test]
+    fn one_admission_per_exemplar_even_when_replica_queues_disagree() {
+        let scope = ScopeId(7);
+        let routed = |tablet, primary, secondary| RoutedExemplars {
+            tablet: (ScopeGroupId(1), TabletId(tablet)),
+            nodes: [Some(NodeId(primary)), Some(NodeId(secondary))],
+            series: series("a", vec![exemplar("1", 1.0, 10)]),
+        };
+        for (local, slots, expected) in [(9, 0, 0), (9, 1, 1), (9, 2, 1), (1, 0, 1)] {
+            let mut receiver = Exemplars::new(1 << 20, None);
+            let (queue, jobs) = mpsc::sync_channel(slots);
+            receiver.sender = Some(Sender {
+                local,
+                queue,
+                pending: Arc::default(),
+                limit: 1 << 18,
+            });
+            let mut collected = Collected {
+                routed: vec![routed(1, 1, 2), routed(2, 1, 2)],
+                ..Default::default()
+            };
+            receiver.retain_accepted(
+                &mut collected,
+                &BTreeSet::from([(ScopeGroupId(1), TabletId(1))]),
+            );
+            assert_eq!(receiver.stats.rejected_tablet.load(Ordering::Relaxed), 1);
+            assert_eq!(receiver.submit(scope, collected.routed), expected);
+            assert_eq!(
+                receiver.stats.accepted.load(Ordering::Relaxed),
+                expected as u64
+            );
+            assert_eq!(jobs.try_iter().count(), slots);
+            assert_eq!(
+                select_all(&receiver.store, scope).len(),
+                usize::from(local == 1)
+            );
+        }
     }
 
     #[test]

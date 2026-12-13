@@ -156,7 +156,7 @@ pub struct ClusterHttpError {
     pub message: String,
     pub is_client_rejection: bool,
     rejected: WriteCounts,
-    pub(crate) written: WriteCounts,
+    pub(crate) written: WriteSummary,
 }
 
 impl ClusterHttpError {
@@ -172,7 +172,7 @@ impl ClusterHttpError {
             message: message.into(),
             is_client_rejection,
             rejected: WriteCounts::default(),
-            written: WriteCounts::default(),
+            written: WriteSummary::default(),
         }
     }
 
@@ -2741,7 +2741,7 @@ impl ClusterRuntime {
             };
             let mut metadata_updates = MetadataUpdates::default();
             let decode_timer = crate::latency::DECODE.timer();
-            let mut decoded = decode_and_route_write(
+            let decoded = decode_and_route_write(
                 protocol,
                 decompressed_pb,
                 request_body,
@@ -2772,15 +2772,7 @@ impl ClusterRuntime {
                     })?;
                 charged = true;
             }
-            let exemplars = std::mem::take(&mut decoded.exemplars);
-            let (floats, histograms) =
-                self.dispatch_authorized_write(&auth, decoded, &metadata_updates)?;
-            self.exemplars.note_dropped(exemplars.dropped);
-            Ok(WriteSummary {
-                floats,
-                histograms,
-                exemplars: self.exemplars.submit(auth.scope_id, exemplars.routed),
-            })
+            self.dispatch_authorized_write(&auth, decoded, &metadata_updates)
         })
     }
 
@@ -2789,7 +2781,7 @@ impl ClusterRuntime {
         auth: &AuthorizedWriteContext,
         decoded: DecodedWritePlan,
         metadata_updates: &MetadataUpdates,
-    ) -> Result<(usize, usize), ClusterHttpError> {
+    ) -> Result<WriteSummary, ClusterHttpError> {
         // Group routed tablet sub-batches by primary NodeId (D12 node-coalesced WAL group commit).
         let mut by_primary: BTreeMap<NodeId, Vec<RoutedTabletWrite>> = BTreeMap::new();
         for sub in decoded.tablet_batches {
@@ -2862,9 +2854,24 @@ impl ClusterRuntime {
                             "invalid quota rejection counts",
                         ));
                     }
-                    error.written = WriteCounts {
+                    let mut exemplars = decoded.exemplars;
+                    if !exemplars.routed.is_empty() {
+                        let accepted = final_tickets
+                            .iter()
+                            .filter_map(|ticket| match ticket {
+                                PinnedReadTicket::Product(_, ticket, _) => {
+                                    Some(ticket.tablet_key())
+                                }
+                                PinnedReadTicket::Local(..) => None,
+                            })
+                            .collect();
+                        self.exemplars.retain_accepted(&mut exemplars, &accepted);
+                    }
+                    self.exemplars.note_dropped(exemplars.dropped);
+                    error.written = WriteSummary {
                         floats: decoded.floats - rejected.floats,
                         histograms: decoded.histograms - rejected.histograms,
+                        exemplars: self.exemplars.submit(auth.scope_id, exemplars.routed),
                     };
                     self.metrics.samples_ingested.fetch_add(
                         (error.written.floats + error.written.histograms) as u64,
@@ -2890,7 +2897,13 @@ impl ClusterRuntime {
             (decoded.floats + decoded.histograms) as u64,
             Ordering::Relaxed,
         );
-        Ok((decoded.floats, decoded.histograms))
+        let exemplars = decoded.exemplars;
+        self.exemplars.note_dropped(exemplars.dropped);
+        Ok(WriteSummary {
+            floats: decoded.floats,
+            histograms: decoded.histograms,
+            exemplars: self.exemplars.submit(auth.scope_id, exemplars.routed),
+        })
     }
 
     fn pin_write_tickets(

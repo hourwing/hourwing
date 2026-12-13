@@ -13,6 +13,8 @@ fn quota_write(ingress: &Node, timestamp: i64) -> (usize, usize) {
         "job".into(),
     ];
     symbols.extend((0..64).map(|index| format!("line-{index}")));
+    let trace_key = symbols.len() as u8;
+    symbols.push("trace_id".into());
     for symbol in symbols {
         raw.extend([0x22, symbol.len() as u8]);
         raw.extend(symbol.as_bytes());
@@ -49,9 +51,18 @@ fn quota_write(ingress: &Node, timestamp: i64) -> (usize, usize) {
             encode_sample(timestamp, &histogram, &mut sample);
             (3, 26)
         };
+        let mut exemplar = vec![0x0a, 2, trace_key, 5 + index, 0x11];
+        exemplar.extend(f64::from(index + 1).to_le_bytes());
+        exemplar.push(0x18);
+        let mut remaining = timestamp as u64;
+        while remaining >= 128 {
+            exemplar.push(remaining as u8 | 128);
+            remaining >>= 7;
+        }
+        exemplar.push(remaining as u8);
         raw.extend([
             0x2a,
-            8 + sample.len() as u8,
+            10 + sample.len() as u8 + exemplar.len() as u8,
             10,
             4,
             1,
@@ -62,6 +73,8 @@ fn quota_write(ingress: &Node, timestamp: i64) -> (usize, usize) {
             sample.len() as u8,
         ]);
         raw.extend(sample);
+        raw.extend([0x22, exemplar.len() as u8]);
+        raw.extend(exemplar);
     }
     let body = snappy_compress(&raw);
     let mut connection =
@@ -84,10 +97,13 @@ fn quota_write(ingress: &Node, timestamp: i64) -> (usize, usize) {
             })
             .unwrap()
     };
-    (
-        header("x-prometheus-remote-write-samples-written"),
-        header("x-prometheus-remote-write-histograms-written"),
-    )
+    let written = header("x-prometheus-remote-write-samples-written");
+    let histograms = header("x-prometheus-remote-write-histograms-written");
+    assert_eq!(
+        header("x-prometheus-remote-write-exemplars-written"),
+        written + histograms
+    );
+    (written, histograms)
 }
 
 #[test]
@@ -130,6 +146,28 @@ fn cold_routes_and_partial_quota_receipts_agree_across_ingresses() {
         (written, histograms)
     );
     for node in &nodes {
+        for (metric, count) in [("temperature", written), ("request_duration", histograms)] {
+            let path = format!(
+                "/r/limited/api/v1/query_exemplars?query={metric}&start={}&end={}",
+                seconds - 1,
+                seconds + 1
+            );
+            eventually("only acknowledged tablets have exemplars", || {
+                let (status, body) = node.http("GET", &path, &[]).ok()?;
+                let reply: Value = serde_json::from_slice(&body).ok()?;
+                let series = reply["data"].as_array()?;
+                (status == 200
+                    && series.len() == count
+                    && series.iter().all(|row| {
+                        row["exemplars"]
+                            .as_array()
+                            .is_some_and(|points| points.len() == 1)
+                            && row["seriesLabels"]["job"]
+                                == row["exemplars"][0]["labels"]["trace_id"]
+                    }))
+                .then_some(())
+            });
+        }
         assert_eq!(
             values(node, "/r/limited", "count(temperature)", seconds),
             [written.to_string()]

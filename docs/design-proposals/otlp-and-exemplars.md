@@ -44,7 +44,7 @@ What this means for users, also stated in the [compatibility policy](../compatib
 
 - A restarted node starts with no exemplars. The other replica still answers, so exemplars survive one node restarting at a time; both replicas restarting loses them, as a Prometheus restart does.
 - An exemplar can be missing when the buffer was full, the sender's queue was full or a replica was unreachable. `hourwing_exemplars_dropped_total{reason}` counts each case, and `hourwing_exemplars_evicted_total` counts exemplars pushed out by newer ones.
-- `x-prometheus-remote-write-exemplars-written` reports how many exemplars a Remote Write 2.0 request handed to the buffers.
+- `x-prometheus-remote-write-exemplars-written` counts each exemplar once if the ingress handed it to a local buffer or admitted it to at least one send queue. A partial 429 includes only exemplars from tablets whose successful writes passed lease verification. Rejected tablets are counted under `rejected_tablet`. A later delivery failure can still drop an admitted exemplar.
 
 ### 2.3 Compatibility
 
