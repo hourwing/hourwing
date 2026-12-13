@@ -60,6 +60,21 @@ Compare RSS growth per round and the storage counters under both workloads.
 The control holds cold cardinality fixed while history per cold ID grows.
 Differences can also reflect changes in data placement and compaction.
 
+```sh
+python3 -B bench/product-path/history_pair.py mixed-fixed.json mixed.json --block 8
+```
+
+This checks that both receipts use the same executable, load and limits.
+Also keep the host, allocator environment and competing work identical.
+The command checks four audits per run and reconstructs the aggregate RSS at
+each cold-wave end. Each block shows the two medians and their difference
+(rotating minus fixed). A widening gap warrants investigation even if each run
+passes. A flat gap cannot clear a failed deadline or the absolute RSS gate.
+The command exits with 0 for two passing runs, 1 for a completed pair with a
+failed gate and 2 for incomplete, inconsistent or mismatched inputs.
+For a longer comparison, use 144 rounds on **both** sides and `--block 24`.
+At five seconds per round each run crosses the ten-minute retry window.
+
 ### Concurrent dashboards
 
 To test reads in a separate experiment, add `--dashboard-qps 2` to the

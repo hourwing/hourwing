@@ -1,0 +1,64 @@
+"""Paired churn evidence must preserve the individual acceptance gates."""
+
+import unittest
+
+import churn
+import history_pair
+
+
+def report(reuse, offset=0):
+    args = ["hourwing", "--out", "unused", "--series", "90000", "--cold-per-period",
+            "10000", "--rounds", "9", "--period", "5", "--batch", "10000"]
+    if reuse:
+        args.append("--reuse-cold-ids")
+    run = churn.new_report(churn.parse_args(args))
+    run.update(completed=True, passed=True, within_deadlines=True, binary_sha256="a" * 64,
+               acknowledged_points=run["planned_points"])
+    for name in history_pair.AUDITS:
+        points = run["planned_points"] - (0 if name.startswith("late_") else 100000)
+        run["stages"][name] = dict(verified_points=points, completed=True, pairs=64,
+                                   active=[30000] * 3, page_failures_total=[0] * 3)
+    for index in range(9):
+        run["waves"].append(dict(kind="hot", rss_mib=[999] * 3))
+        run["waves"].append(dict(kind="cold", rss_mib=[100, 100, 100 + index + offset]))
+    run["memory"] = churn.memory_summary(run["waves"], run["plateau_mib"], reuse)
+    return run
+
+
+class PairedHistory(unittest.TestCase):
+    def test_equal_load_and_odd_tail_match_compact_receipts(self):
+        fixed, fresh = report(True), report(False, 15)
+        result = history_pair.compare(fixed, fresh, 4)
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["fixed_span_mib"], 3)
+        self.assertEqual([v["difference_mib"] for v in result["median_blocks"]], [15] * 3)
+        self.assertEqual(result["median_blocks"][-1]["last"], 9)
+        fresh["round_end_nodes_mib"] = [v["rss_mib"] for v in fresh.pop("waves") if v["kind"] == "cold"]
+        fresh["audits"] = fresh.pop("stages")
+        self.assertEqual(history_pair.compare(fixed, fresh, 4), result)
+
+    def test_rejects_different_conditions_incomplete_or_inconsistent_evidence(self):
+        fixed = report(True)
+        for field, value in (("period", 15), ("binary_sha256", "b" * 64), ("reuse_cold_ids", True),
+                             ("waves", []), ("completed", False), ("dashboard_qps", 2),
+                             ("acknowledged_points", 100), ("unique_ids", 0)):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                history_pair.compare(fixed, {**report(False), field: value}, 4)
+        fresh = report(False)
+        fresh["stages"]["late_restarted"]["pairs"] = 63
+        with self.assertRaisesRegex(ValueError, "late_restarted"):
+            history_pair.compare(fixed, fresh, 4)
+        fresh = report(False)
+        fresh["waves"][-1]["rss_mib"][1] = 102
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            history_pair.compare(fixed, fresh, 4)
+
+    def test_flat_difference_does_not_rescue_a_failed_run(self):
+        fixed, fresh = report(True), report(False)
+        fixed["plateau_mib"] = fresh["plateau_mib"] = 1
+        self.assertFalse(history_pair.compare(fixed, fresh, 3)["passed"])
+        fixed, fresh = report(True), report(False)
+        fixed.update(passed=False, within_deadlines=False, failure_reasons=["write deadline missed"])
+        result = history_pair.compare(fixed, fresh, 3)
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["fixed_failures"], ["write deadline missed"])
