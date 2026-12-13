@@ -4,7 +4,8 @@
 //! The index maps `(scope, label name, label value)` to the series carrying that label. Series
 //! are numbered in insertion order, so series created together, such as the series of one scrape
 //! target, share compressed bitmap containers. A value carried by a single series costs its
-//! bytes and about 14 more; a value's second series moves its postings into a Roaring bitmap.
+//! bytes and about 14 more. Two to four ordinals share an inline slot. The fifth
+//! promotes that slot to a Roaring bitmap.
 //!
 //! Every clone of a directory shares the eager index. It can therefore hold series
 //! that one clone never published, or the labels a discarded staged write gave to a series ID.
@@ -28,7 +29,7 @@ use std::sync::{Arc, Mutex, RwLock, TryLockError};
 
 /// Queued inserts beyond this count wait for the readers instead of growing the queue.
 const MAX_QUEUED: usize = 1 << 16;
-/// A posting holds one ordinal or, with this bit set, the position of its bitmap.
+/// A posting holds one ordinal or, with this bit set, a repeated posting's slot.
 const MANY: u32 = 1 << 31;
 /// Candidate sets below this size are not narrowed further by testing every value of a label.
 const PREDICATE_FLOOR: u64 = 64;
@@ -280,7 +281,7 @@ struct IndexState {
     /// Insertion ordinal to series ID.
     series: SeriesIds,
     scopes: HashMap<ScopeId, ScopeIndex>,
-    bitmaps: Vec<BitmapPosting>,
+    repeated: Vec<RepeatedPosting>,
     /// Allocations inside scopes and bitmaps. Updated only for touched columns.
     nested_bytes: u64,
     /// A fresh distinct value can make an exact column eligible for compaction.
@@ -397,6 +398,45 @@ fn fingerprint(hasher: &impl BuildHasher, value: &[u8]) -> u32 {
     hasher.hash_one(value) as u32
 }
 
+/// Keep the same slot across promotion, including when a dictionary is compacted.
+/// MANY cannot be an ordinal, so unused positions need no separate length field.
+enum RepeatedPosting {
+    Inline([u32; 4]),
+    Bitmap(BitmapPosting),
+}
+
+fn inline_ordinals(ids: &[u32; 4]) -> &[u32] {
+    let len = 2 + usize::from(ids[2] != MANY) + usize::from(ids[3] != MANY);
+    &ids[..len]
+}
+
+impl RepeatedPosting {
+    /// Return only the growth outside the slot vector. Ordinals are nondecreasing.
+    fn insert(&mut self, ordinal: u32) -> u64 {
+        let ids = match self {
+            Self::Bitmap(bitmap) => return bitmap.insert(ordinal),
+            Self::Inline(ids) => ids,
+        };
+        let len = inline_ordinals(ids).len();
+        if ids[len - 1] == ordinal {
+            return 0;
+        }
+        if len < ids.len() {
+            ids[len] = ordinal;
+            return 0;
+        }
+        // Replay in order so even ordinals in different containers are charged.
+        let mut bitmap = BitmapPosting::default();
+        let mut bytes = 0;
+        for &id in ids.iter() {
+            bytes += bitmap.insert(id);
+        }
+        bytes += bitmap.insert(ordinal);
+        *self = Self::Bitmap(bitmap);
+        bytes
+    }
+}
+
 /// Ordinals arrive in increasing order. Only the last 16-bit Roaring
 /// container can grow, so accounting never has to walk earlier containers.
 #[derive(Default)]
@@ -451,7 +491,7 @@ impl LabelValues {
         value: &[u8],
         last: Option<u32>,
         ordinal: u32,
-        bitmaps: &mut Vec<BitmapPosting>,
+        repeated: &mut Vec<RepeatedPosting>,
         nested_bytes: &mut u64,
     ) -> Option<(u32, bool)> {
         let (hint, raw) = match self {
@@ -475,13 +515,10 @@ impl LabelValues {
         };
         if *raw & MANY != 0 {
             // RoaringBitmap::push scans a bitmap container for its maximum on every call.
-            *nested_bytes += bitmaps[(*raw & !MANY) as usize].insert(ordinal);
-        } else {
-            let at = u32::try_from(bitmaps.len()).ok().filter(|&at| at < MANY)?;
-            let mut bitmap = BitmapPosting::default();
-            *nested_bytes += bitmap.insert(*raw);
-            *nested_bytes += bitmap.insert(ordinal);
-            bitmaps.push(bitmap);
+            *nested_bytes += repeated[(*raw & !MANY) as usize].insert(ordinal);
+        } else if *raw != ordinal {
+            let at = u32::try_from(repeated.len()).ok().filter(|&at| at < MANY)?;
+            repeated.push(RepeatedPosting::Inline([*raw, ordinal, MANY, MANY]));
             *raw = MANY | at;
         }
         Some((hint, false))
@@ -499,7 +536,7 @@ impl LabelValues {
 
         let before = dict.heap_bytes();
         // Reuse the offsets as scratch. Release the old hash table and string
-        // buffer before reserving the new table. Bitmap ordinals stay valid.
+        // buffer before reserving the new table. Posting slots stay valid.
         let Dictionary {
             bytes,
             mut ends,
@@ -540,6 +577,7 @@ impl LabelValues {
 #[derive(Clone, Copy)]
 enum Posting<'a> {
     One(u32),
+    Few(&'a [u32; 4]),
     Many(&'a RoaringBitmap),
 }
 
@@ -547,6 +585,7 @@ impl Posting<'_> {
     fn len(self) -> u64 {
         match self {
             Self::One(_) => 1,
+            Self::Few(ids) => inline_ordinals(ids).len() as u64,
             Self::Many(bitmap) => bitmap.len(),
         }
     }
@@ -555,6 +594,11 @@ impl Posting<'_> {
         match self {
             Self::One(ordinal) => {
                 out.insert(ordinal);
+            }
+            Self::Few(ids) => {
+                for &ordinal in inline_ordinals(ids) {
+                    out.insert(ordinal);
+                }
             }
             Self::Many(bitmap) => *out |= bitmap,
         }
@@ -565,6 +609,11 @@ impl Posting<'_> {
             Self::One(ordinal) => {
                 out.remove(ordinal);
             }
+            Self::Few(ids) => {
+                for &ordinal in inline_ordinals(ids) {
+                    out.remove(ordinal);
+                }
+            }
             Self::Many(bitmap) => *out -= bitmap,
         }
     }
@@ -573,7 +622,7 @@ impl Posting<'_> {
 impl IndexState {
     fn heap_bytes(&self) -> usize {
         self.series.heap_bytes()
-            + self.bitmaps.capacity() * size_of::<BitmapPosting>()
+            + self.repeated.capacity() * size_of::<RepeatedPosting>()
             + self.scopes.allocation_size()
             + self.nested_bytes as usize
     }
@@ -711,7 +760,7 @@ impl IndexState {
         self.series.push(series);
         let Self {
             scopes,
-            bitmaps,
+            repeated,
             nested_bytes,
             may_compact,
             hasher,
@@ -759,7 +808,7 @@ impl IndexState {
                 value,
                 cached.map(|(_, v)| v),
                 ordinal,
-                bitmaps,
+                repeated,
                 nested_bytes,
             ) else {
                 *overflowed = true;
@@ -785,7 +834,10 @@ impl IndexState {
         if raw & MANY == 0 {
             Posting::One(raw)
         } else {
-            Posting::Many(&self.bitmaps[(raw & !MANY) as usize].bits)
+            match &self.repeated[(raw & !MANY) as usize] {
+                RepeatedPosting::Inline(ids) => Posting::Few(ids),
+                RepeatedPosting::Bitmap(bitmap) => Posting::Many(&bitmap.bits),
+            }
         }
     }
 
@@ -1396,7 +1448,7 @@ mod tests {
                 assert_eq!(state.scopes.len(), n as usize);
             }
             // Independent census of the allocations in this singleton workload.
-            assert!(state.bitmaps.is_empty());
+            assert!(state.repeated.is_empty());
             let mut bytes = series_allocations(&state.series) + state.scopes.allocation_size();
             for scope in state.scopes.values() {
                 bytes += scope.buffer_bytes() as usize;
@@ -1429,11 +1481,14 @@ mod tests {
         pinned.insert(scope, id(2, 1), &row);
         let retained = cache.measured_bytes();
         let index = LabelIndex::with_cache(Some(cache.clone()));
-        index.insert(scope, id(1, 1), &row);
-        // Leave room for the payload estimate, but not the first bitmap.
+        for n in 1..=4 {
+            index.insert(scope, id(1, n), &row);
+        }
+        assert!(index.state.write().unwrap().settle(true));
+        // Leave room for the payload and ID growth, but not the first bitmap.
         let other = budget * 3 / 4 - cache.stats().eager_bytes - 160;
         assert!(cache.resize(0, other));
-        index.insert(scope, id(1, 2), &row);
+        index.insert(scope, id(1, 5), &row);
         assert_eq!(cache.stats().demotions, 1);
         assert!(cache.resize(other, 0));
         assert_eq!(cache.measured_bytes(), retained);
@@ -1466,6 +1521,97 @@ mod tests {
         assert_eq!(cache.stats().demotions, 1);
         assert_eq!(cache.stats().eager_bytes, 0);
         assert_eq!(cache.measured_bytes(), 0);
+    }
+
+    #[test]
+    fn short_postings_charge_only_slot_capacity_until_promotion() {
+        const VALUES_PER_ROUND: usize = 1025;
+
+        // A low-cardinality column must not pay for a second array after promotion.
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(size_of::<RepeatedPosting>(), size_of::<BitmapPosting>());
+
+        let cache = Arc::new(LabelCache::new(4 << 20));
+        let index = LabelIndex::with_cache(Some(cache.clone()));
+        let scope = ScopeId(1);
+        for round in 0..5 {
+            for key in 0..VALUES_PER_ROUND {
+                let n = (round * VALUES_PER_ROUND + key + 1) as u64;
+                index.insert(scope, id(1, n), &labels(&[("pod", &key.to_string())]));
+            }
+            let state = index.state.read().unwrap();
+            let slots = &state.repeated;
+            assert_eq!(slots.len(), if round == 0 { 0 } else { VALUES_PER_ROUND });
+            for slot in slots {
+                assert_eq!(matches!(slot, RepeatedPosting::Bitmap(_)), round == 4);
+            }
+            let column = &state.scopes[&scope];
+            let (name, values) = &column.names[0];
+            assert_eq!(state.count(values, b"17"), (round + 1) as u64);
+            // Five ordinals in one container: four headers and eight u16 slots.
+            let bitmap_bytes = if round == 4 {
+                VALUES_PER_ROUND * (4 * 40 + 8 * 2)
+            } else {
+                0
+            };
+            let expected = series_allocations(&state.series)
+                + state.scopes.allocation_size()
+                + column.buffer_bytes() as usize
+                + name.len()
+                + values.heap_bytes() as usize
+                + slots.capacity() * size_of::<RepeatedPosting>()
+                + bitmap_bytes;
+            assert_eq!(state.heap_bytes(), expected);
+            assert_eq!(cache.measured_bytes(), expected);
+        }
+        drop(index);
+        assert_eq!(cache.measured_bytes(), 0);
+        assert_eq!(cache.stats().eager_bytes, 0);
+    }
+
+    #[test]
+    fn short_postings_intersect_and_exclude_through_promotion() {
+        let scope = ScopeId(1);
+        for count in 2..=5 {
+            let index = LabelIndex::new();
+            for n in 1..=2 * count {
+                let group = if n <= count { "a" } else { "b" };
+                let zone = if n % 2 == 0 { "east" } else { "west" };
+                let row = labels(&[("group", group), ("zone", zone)]);
+                index.insert(scope, id(1, n), &row);
+            }
+            let east = (1..=count).filter(|n| n % 2 == 0).map(|n| id(1, n));
+            let west = (1..=count).filter(|n| n % 2 != 0).map(|n| id(1, n));
+            let both = vec![exact("group", "a"), exact("zone", "east")];
+            let except = vec![
+                exact("group", "a"),
+                LabelTerm::Exclude {
+                    name: b"zone",
+                    value: b"east",
+                },
+            ];
+            assert_eq!(index.candidates(scope, &[both]), Some(east.collect()));
+            assert_eq!(index.candidates(scope, &[except]), Some(west.collect()));
+        }
+    }
+
+    #[test]
+    fn promotion_replays_sparse_ordinals_and_ignores_duplicates() {
+        let ids = [0, 1 << 16, 2 << 16, 3 << 16, MANY - 1];
+        let mut posting = RepeatedPosting::Inline([ids[0], ids[1], MANY, MANY]);
+        for &ordinal in &ids[1..4] {
+            assert_eq!(posting.insert(ordinal), 0);
+            assert_eq!(posting.insert(ordinal), 0);
+        }
+        assert!(matches!(posting, RepeatedPosting::Inline(_)));
+        let mut reference = BitmapPosting::default();
+        let bytes: u64 = ids.into_iter().map(|id| reference.insert(id)).sum();
+        assert_eq!(posting.insert(ids[4]), bytes);
+        assert_eq!(posting.insert(ids[4]), 0);
+        let RepeatedPosting::Bitmap(bitmap) = posting else {
+            panic!("fifth ordinal did not promote");
+        };
+        assert_eq!(bitmap.bits, reference.bits);
     }
 
     #[test]
@@ -1699,7 +1845,7 @@ mod tests {
         let scope = ScopeId(1);
         index.insert(scope, id(1, 513), &task(513));
         // Model two different original values whose fingerprints collide.
-        // Preserve both postings, then promote one to a bitmap on another insert.
+        // Preserve both postings while one grows inline and then promotes.
         let value = "task-0000000000000001";
         {
             let mut state = index.state.write().unwrap();
@@ -1722,8 +1868,15 @@ mod tests {
         drop(held);
         assert!(read().contains(&id(1, 514)));
         index.insert(ScopeId(2), id(2, 1), &task(1));
-        let found = read();
+        let inline = read();
         for n in [1, 2, 514] {
+            assert!(inline.contains(&id(1, n)));
+        }
+        for n in 515..=517 {
+            index.insert(scope, id(1, n), &task(1));
+        }
+        let found = read();
+        for n in [1, 2, 514, 515, 516, 517] {
             assert!(found.contains(&id(1, n)));
         }
         assert!(!found.contains(&id(2, 1)));
