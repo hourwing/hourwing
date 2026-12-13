@@ -644,11 +644,13 @@ impl OnlineMaintenance {
         };
         drop(retired);
         drop(manifest);
-        if let Some(publication) = &publication {
-            catalog::remove_obsolete_catalog_files(publication, fs.as_ref(), &root)?;
-        }
-        remove_obsolete_files(fs.as_ref(), &root, &old_parts)?;
-        stats.wal_segments_unlinked = remove_obsolete_files(fs.as_ref(), &root, &old_wals)?;
+        stats.wal_segments_unlinked = remove_obsolete_files(
+            fs.as_ref(),
+            &root,
+            publication.as_ref(),
+            &old_parts,
+            &old_wals,
+        )?;
         guard.completed = true;
         Ok(stats)
     }

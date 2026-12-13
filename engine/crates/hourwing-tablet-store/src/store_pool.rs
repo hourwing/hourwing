@@ -2227,13 +2227,14 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         self.manifest_seq = next_manifest_seq;
         self.next_part_id = staged_next_part_id;
         if let Some(publication) = publication {
-            let cleanup =
-                catalog::remove_obsolete_catalog_files(&publication, self.fs.as_ref(), &self.root)
-                    .and_then(|()| {
-                        remove_obsolete_files(self.fs.as_ref(), &self.root, &all_obsolete)
-                            .map(|_| ())
-                    });
-            cleanup.inspect_err(|_| self.set_poisoned())?;
+            remove_obsolete_files(
+                self.fs.as_ref(),
+                &self.root,
+                Some(&publication),
+                &all_obsolete,
+                &[],
+            )
+            .inspect_err(|_| self.set_poisoned())?;
         }
         Ok(())
     }

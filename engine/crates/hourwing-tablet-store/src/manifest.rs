@@ -1455,7 +1455,7 @@ pub fn publish_manifest_ordered<F: Fs>(
 ) -> Result<()> {
     let encoded = snapshot.encode(zstd_level)?;
     publish_encoded_manifest(fs, dir, &encoded, new_outputs)?;
-    remove_obsolete_files(fs, dir, obsolete_files)?;
+    remove_obsolete_files(fs, dir, None, obsolete_files, &[])?;
     Ok(())
 }
 
@@ -1492,12 +1492,21 @@ fn publish_encoded_manifest_with_synced_files<F: Fs>(
         .map_err(|e| ContractError::StorageIo(format!("atomic_replace MANIFEST: {e}")))
 }
 
-/// Removes files after the new manifest is durable and readers can open the new catalog.
-pub(crate) fn remove_obsolete_files<F: Fs>(fs: &F, dir: &Path, paths: &[PathBuf]) -> Result<usize> {
-    let mut removed = 0;
-    for old in paths {
+/// The root and all outputs are already durable and visible to new readers.
+/// No removal depends on another removal, so one directory barrier covers the
+/// three groups. An interrupted pass can leave only unreachable files. Return
+/// just the count of WAL segments actually unlinked for the maintenance metric.
+pub(crate) fn remove_obsolete_files<F: Fs>(
+    fs: &F,
+    dir: &Path,
+    publication: Option<&CatalogPublication>,
+    parts: &[PathBuf],
+    wals: &[PathBuf],
+) -> Result<usize> {
+    let mut removed = 0usize;
+    let unlink = |old: &Path, count: &mut usize| {
         match fs.unlink(old) {
-            Ok(()) => removed += 1,
+            Ok(()) => *count += 1,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
                 return Err(ContractError::StorageIo(format!(
@@ -1506,13 +1515,24 @@ pub(crate) fn remove_obsolete_files<F: Fs>(fs: &F, dir: &Path, paths: &[PathBuf]
                 )))
             }
         }
+        Ok(())
+    };
+    if let Some(publication) = publication {
+        publication.visit_obsolete_catalog_files(fs, dir, |path| unlink(path, &mut removed))?;
     }
-    if !paths.is_empty() {
+    for path in parts {
+        unlink(path, &mut removed)?;
+    }
+    let mut wal_count = 0;
+    for path in wals {
+        unlink(path, &mut wal_count)?;
+    }
+    if removed != 0 || !parts.is_empty() || !wals.is_empty() {
         fs.sync_dir(dir).map_err(|e| {
             ContractError::StorageIo(format!("sync_dir after cleanup {}: {e}", dir.display()))
         })?;
     }
-    Ok(removed)
+    Ok(wal_count)
 }
 
 #[cfg(test)]
@@ -1520,6 +1540,65 @@ mod tests {
     use super::*;
     use hourwing_tablet_contract::retry_ledger::RetryLedgerConfig;
     use hourwing_tablet_contract::LedgerLookup;
+
+    #[test]
+    fn retired_parts_and_wals_share_one_barrier_and_count_only_real_wal_deletions() {
+        use hourwing_faultfs::{Action, CrashFs, FaultFs, File, Op, Open, PathMatch, Rule};
+        let root = Path::new("/");
+        let part = root.join("old-part");
+        let wal = root.join("old-wal");
+        let live = root.join("live");
+        let fs = CrashFs::new();
+        for path in [&part, &wal, &live] {
+            fs.open(path, Open::NEW).unwrap().sync_all().unwrap();
+        }
+        fs.sync_dir(root).unwrap();
+        let mut rule = Rule::once(
+            Op::SyncDir,
+            PathMatch::Exact(root.into()),
+            Action::SyncFailure,
+        );
+        rule.nth = Some(2);
+        let observed = FaultFs::new(fs.clone(), 1, vec![rule]).unwrap();
+        let parts = [part.clone()];
+        let wals = [wal.clone(), root.join("already-retired")];
+        assert_eq!(
+            remove_obsolete_files(&observed, root, None, &[], &[]).unwrap(),
+            0
+        );
+        assert_eq!(
+            remove_obsolete_files(&observed, root, None, &parts, &wals).unwrap(),
+            1
+        );
+        assert!(observed.sync_dir(root).is_err());
+        assert_eq!(observed.faults().len(), 1);
+        let recovered = fs.crash_image().recover();
+        assert!(recovered.metadata(&live).is_ok());
+        for path in [&part, &wal] {
+            assert_eq!(
+                recovered.metadata(path).unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+        }
+    }
+
+    #[test]
+    fn retirement_directory_sync_failure_is_not_consumed() {
+        use hourwing_faultfs::{Action, CrashFs, FaultFs, Op, Open, PathMatch, Rule};
+        let fs = CrashFs::new();
+        let root = Path::new("/");
+        let path = root.join("wal");
+        fs.open(&path, Open::NEW).unwrap();
+        let rule = Rule::once(
+            Op::SyncDir,
+            PathMatch::Exact(root.into()),
+            Action::SyncFailure,
+        );
+        let faulty = FaultFs::new(fs, 1, vec![rule]).unwrap();
+        let result = remove_obsolete_files(&faulty, root, None, &[], &[path]);
+        assert!(matches!(result, Err(ContractError::StorageIo(_))));
+        assert_eq!(faulty.faults().len(), 1);
+    }
 
     // Write the four interval lists independently, including legacy hint lists
     // too long to construct with today's bounded in-memory representation.

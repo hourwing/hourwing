@@ -5,7 +5,6 @@
 use super::*;
 use crate::manifest::{publish_manifest_v2, CatalogEdit, CatalogPublication, CatalogRoot};
 use hourwing_tablet_contract::SeriesDefinitionsSnapshot;
-use std::io::ErrorKind;
 
 type DirtyDefinitions = Arc<BTreeMap<SeriesId, u64>>;
 
@@ -153,33 +152,6 @@ impl CatalogCut {
             }
         }
     }
-}
-
-pub(super) fn remove_obsolete_catalog_files<F: Fs>(
-    publication: &CatalogPublication,
-    fs: &F,
-    root: &Path,
-) -> Result<()> {
-    let mut removed = false;
-    publication.visit_obsolete_catalog_files(fs, root, |path| {
-        match fs.unlink(path) {
-            Ok(()) => removed = true,
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(ContractError::StorageIo(format!(
-                    "unlink obsolete catalog file {}: {e}",
-                    path.display(),
-                )));
-            }
-        }
-        Ok(())
-    })?;
-    if removed {
-        fs.sync_dir(root).map_err(|e| {
-            ContractError::StorageIo(format!("sync_dir after catalog cleanup: {e}"))
-        })?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
