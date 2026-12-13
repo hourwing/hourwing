@@ -329,6 +329,7 @@ mod tests {
         minimum: 1024,
         filter_bytes: 256 << 10,
         tail_bytes: 128 << 10,
+        index_share: 256 << 10,
     });
 
     fn replay_interleaved_wal<F: Fs + Clone>(

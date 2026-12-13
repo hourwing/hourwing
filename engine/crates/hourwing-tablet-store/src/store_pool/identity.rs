@@ -63,9 +63,17 @@ pub(super) struct PageBudget {
     minimum: usize,
     filter_bytes: usize,
     tail_bytes: usize,
+    index_share: usize,
 }
 
 impl PageBudget {
+    fn for_tail(mut self, drain_at: Option<usize>, bytes: impl FnOnce() -> usize) -> Self {
+        if drain_at.is_some_and(|limit| bytes() >= limit) {
+            self.minimum = 0;
+        }
+        self
+    }
+
     fn fold_charge(self, input_bytes: usize) -> usize {
         self.tail_bytes
             .saturating_mul(4)
@@ -99,6 +107,7 @@ pub(super) fn threshold(config: &TabletPoolConfig, tablets: usize) -> Option<Pag
             filter_bytes: (share / 4).min(256 << 10),
             // A scheduling hint per index, not a new cache allocation.
             tail_bytes: share / 4,
+            index_share: (high_watermark(bytes) / tablets.max(1) / 2).max(1),
         }
     })
 }
@@ -170,6 +179,7 @@ impl DiskTabletState {
         budget: PageBudget,
         early_cut: Option<(usize, usize)>,
         pending: Option<&Self>,
+        drain_at: Option<usize>,
     ) -> impl Iterator<Item = Plan> {
         let recovery = early_cut.is_none();
         // Bound wide tails left over from the last recovery chunk. The
@@ -179,22 +189,21 @@ impl DiskTabletState {
         );
         let prepare =
             |plan: IdentityPagePlan| Plan::Seal(plan.with_filter_budget(budget.filter_bytes));
-        // While paused, drain even short tails. Requiring more new identities
-        // to make them eligible would prevent a quiet cluster from resuming.
-        let drain = !recovery && budget.minimum == 0;
+        // One large tail must not force a rewrite of the other index.
+        let directory_budget = budget.for_tail(drain_at, || self.directory.unpaged_work_bytes());
         let directory = if !recovery
             && (self.directory.needs_overlay_fold(budget.tail_bytes)
-                || drain && self.directory.identity_mutation_bytes().0 != 0)
+                || directory_budget.minimum == 0 && self.directory.identity_mutation_bytes().0 != 0)
         {
             // Readers can keep the old generation shared across every WAL
             // publication. Compact a private copy outside the pool lock.
-            Some(Plan::Fold(self.directory.clone(), budget))
+            Some(Plan::Fold(self.directory.clone(), directory_budget))
         } else {
             // A fresh read can pin the outer directory on every pass even
             // when every WAL publication drained its overlay. A seal only
             // swaps the immutable bases and can detach that reader at install.
             self.directory
-                .page_plan_with_budget(budget.minimum, early_cut)
+                .page_plan_with_budget(directory_budget.minimum, early_cut)
                 .map(prepare)
         };
         let allocator = pending
@@ -202,9 +211,10 @@ impl DiskTabletState {
             .allocator
             .as_ref()
             .and_then(|primary| {
+                let budget = budget.for_tail(drain_at, || primary.unpaged_work_bytes());
                 if !recovery
                     && (!primary.can_detach_for_paging()
-                        || drain && primary.identity_mutation_bytes().0 != 0)
+                        || budget.minimum == 0 && primary.identity_mutation_bytes().0 != 0)
                 {
                     // A continuously staged tablet may never drain its WAL queue.
                     // Only the last staged version can survive the next publication.
@@ -226,7 +236,9 @@ impl DiskTabletState {
     ) {
         let Some(budget) = threshold else { return };
         let plans = self
-            .plans(budget, None, None)
+            // Recovery can visit thousands of tablets before online
+            // maintenance starts. Leave at most one share per index.
+            .plans(budget, None, None, Some(budget.index_share))
             .map(|plan| (self.fence.tablet_id, plan))
             .collect();
         let (ready, errors) = prepare(fs, root, plans);
@@ -408,9 +420,20 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         let Some(mut budget) = threshold(&self.config, self.tablets.len()) else {
             return Vec::new();
         };
-        if self.identity_paused() {
+        // At high fan-out every index can sit below its row gate while
+        // their sum exceeds the node budget. Drain the larger tails even
+        // on an idle cluster. Use half a fair share for each of at most
+        // two indexes per tablet, retaining the ordinary per-pass limits.
+        let drain_at = if self.identity_paused() {
             budget.minimum = 0;
-        }
+            None
+        } else {
+            self.config
+                .label_cache_bytes
+                .map(high_watermark)
+                .filter(|high| self.identity_unpaged_bytes() >= *high)
+                .map(|_| (budget.index_share / 2).max(1))
+        };
         let mut plans = Vec::new();
         let previous = *cursor;
         let start = previous.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
@@ -426,7 +449,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         {
             let pending = self.pending_tablets.get(&id).map(|(_, staged)| staged);
             let prior = plans.len();
-            for plan in state.plans(budget, Some(budget.early_cut(id)), pending) {
+            for plan in state.plans(budget, Some(budget.early_cut(id)), pending, drain_at) {
                 planned_bytes = planned_bytes.saturating_add(match &plan {
                     Plan::Seal(plan) => plan.image_bytes(),
                     Plan::Fold(source, budget) => budget.fold_charge(source.fold_input_bytes()),
@@ -572,6 +595,7 @@ mod tests {
             minimum: 1,
             filter_bytes: 0,
             tail_bytes: 0,
+            index_share: usize::MAX,
         };
         let online = Some(budget.early_cut(id));
         let root = tempfile::tempdir().unwrap();
@@ -600,7 +624,7 @@ mod tests {
             let writer = state.allocator.clone().unwrap();
             assert_eq!(reader.identity_buffers().1, 0);
             let plans = state
-                .plans(budget, online, None)
+                .plans(budget, online, None, None)
                 .map(|plan| (id, plan))
                 .collect();
             let (ready, errors) = prepare(&RealFs::default(), root.path(), plans);
@@ -620,8 +644,8 @@ mod tests {
             assert_eq!(state.directory, reader);
             assert_eq!(Arc::strong_count(&reader), 1);
         }
-        assert_eq!(state.plans(budget, None, None).count(), 0);
-        assert_eq!(state.plans(budget, online, None).count(), 0);
+        assert_eq!(state.plans(budget, None, None, None).count(), 0);
+        assert_eq!(state.plans(budget, online, None, None).count(), 0);
     }
 
     #[test]
@@ -910,14 +934,16 @@ mod tests {
         assert!(pool.plan_identity_pages(&mut None).is_empty());
     }
 
-    #[test]
-    fn failed_seals_pause_growth_and_drain_to_low_water_without_new_writes() {
+    fn pool_with_unsealed_labels(
+        root: &Path,
+        tablets: u64,
+        rows: u64,
+    ) -> PersistentTabletPool<RealFs, hourwing_tablet_contract::SimClock> {
         use hourwing_tablet_contract::SimClock;
 
-        let root = tempfile::tempdir().unwrap();
         let mut pool = PersistentTabletPool::open(
             RealFs::default(),
-            root.path(),
+            root,
             Arc::new(SimClock::default()),
             TabletPoolConfig {
                 label_cache_bytes: Some(1 << 18),
@@ -926,7 +952,7 @@ mod tests {
         )
         .unwrap();
         let epoch = Epoch(1);
-        for number in 1..=4 {
+        for number in 1..=tablets {
             let tablet = TabletId(number);
             let slot = number as u16;
             let slots = SlotRange::new(slot, slot).unwrap();
@@ -940,7 +966,7 @@ mod tests {
                     CoverageManifest::new_full(ScopeGroupId::SHARED, tablet, slots, epoch),
                 ))
                 .unwrap();
-            let (rows, width) = if number == 1 { (1, 10) } else { (224, 16_000) };
+            let (rows, width) = if number == 1 { (1, 10) } else { (rows, 16_000) };
             for local in 1..=rows {
                 let def = SeriesDef::new(
                     ScopeId(1),
@@ -958,6 +984,64 @@ mod tests {
             }
             pool.tablets.insert(tablet, state);
         }
+        pool
+    }
+
+    #[test]
+    fn recovery_seals_short_tails_before_admitting_the_rest_of_the_tablets() {
+        let root = tempfile::tempdir().unwrap();
+        let mut pool = pool_with_unsealed_labels(root.path(), 3, 32);
+        let budget = threshold(&pool.config, 64);
+        let mut failures = 0;
+        for state in pool.tablets.values_mut() {
+            state.page_recovered(pool.fs.as_ref(), root.path(), budget, &mut failures);
+        }
+        assert_eq!(failures, 0);
+        assert_eq!(pool.identity_page_stats(), (64, 64, 0));
+        assert!(pool.identity_unpaged_bytes() < 4096);
+        for state in pool.tablets.values() {
+            let primary = state.allocator.as_ref().unwrap();
+            for definition in state.directory.all_defs() {
+                assert_eq!(primary.get(definition.series_id), Some(definition));
+            }
+        }
+    }
+
+    #[test]
+    fn many_short_tails_share_a_node_budget_without_pausing_healthy_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let mut pool = pool_with_unsealed_labels(root.path(), 25, 32);
+        let original = pool.tablets[&TabletId(2)].directory.clone();
+        let high = high_watermark(pool.config.label_cache_bytes.unwrap());
+        assert!(pool.identity_unpaged_bytes() > high);
+        let mut cursor = None;
+        let mut passes = 0;
+        while pool.identity_unpaged_bytes() >= high {
+            assert!(!pool.check_identity_pressure());
+            let plans = pool.plan_identity_pages(&mut cursor);
+            assert!((1..=8).contains(&plans.len()));
+            assert!(plans.iter().all(|(id, _)| *id != TabletId(1)));
+            let (ready, errors) = prepare(pool.fs.as_ref(), root.path(), plans);
+            assert_eq!(errors, 0);
+            pool.install_identity_pages(&ready, errors);
+            passes += 1;
+            assert!(passes <= 12);
+        }
+        assert!(passes >= 2);
+        assert!(pool.plan_identity_pages(&mut cursor).is_empty());
+        assert!(!pool.identity_paused());
+        let first = &pool.tablets[&TabletId(2)];
+        assert_eq!(first.directory.paged_identities(), 32);
+        assert_eq!(first.allocator.as_ref().unwrap().paged_identities(), 32);
+        assert_eq!(first.directory, original);
+        assert_eq!(original.paged_identities(), 0);
+    }
+
+    #[test]
+    fn failed_seals_pause_growth_and_drain_to_low_water_without_new_writes() {
+        let root = tempfile::tempdir().unwrap();
+        let mut pool = pool_with_unsealed_labels(root.path(), 4, 224);
+        let epoch = Epoch(1);
         let bytes = pool.identity_unpaged_bytes();
         assert!(bytes > 16 << 20);
         let tablet = TabletId(3);
