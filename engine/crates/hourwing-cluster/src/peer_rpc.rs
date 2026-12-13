@@ -477,6 +477,7 @@ impl PeerRpc {
         Frame::new(method, body)
     }
 
+    #[cfg(test)]
     pub(crate) fn encode_raw(&self, method: u8, payload: &[u8]) -> io::Result<Frame> {
         self.encode_raw_with(method, payload.len(), |body, limit| {
             if payload.len() > limit {

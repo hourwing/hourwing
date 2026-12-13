@@ -529,6 +529,7 @@ fn advancing_slice_checkpoints_the_previous_wal_only_prefix_in_the_same_manifest
         frames[0].piggybacked_committed_seq = TabletSeq::ZERO;
         let ack = target.apply_node_replicate_batch(NodeReplicateBatch { frames });
         assert!(matches!(ack.results.as_slice(), [Ok(_)]), "{ack:?}");
+        assert_eq!(target.replica_replay_count(), 1);
         assert_eq!(
             target.tablet_fence_state(T).unwrap().committed_seq,
             TabletSeq::ZERO
@@ -537,6 +538,7 @@ fn advancing_slice_checkpoints_the_previous_wal_only_prefix_in_the_same_manifest
         src.advance_committed_seq(T, E, TabletSeq(2)).unwrap();
         let (header, chunks) = export(&src, 2, 2, ALL, None);
         assert!(target.install_logical_slice(&header, &chunks).is_err());
+        assert_eq!(target.replica_replay_count(), 1);
         target.advance_committed_seq(T, E, TabletSeq(1)).unwrap();
         assert_eq!(
             target.tablet_fence_state(T).unwrap().checkpoint_cut_seq,
@@ -563,6 +565,7 @@ fn advancing_slice_checkpoints_the_previous_wal_only_prefix_in_the_same_manifest
         );
         drop(target);
         let target = open(&fs.crash_image().recover(), "/target");
+        assert_eq!(target.replica_replay_count(), 0);
         assert_eq!(times(&target, A), [100]);
         assert_eq!(times(&target, B), [200]);
         assert!(target.tablet_coverage(T).unwrap().is_fully_caught_up());

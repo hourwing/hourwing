@@ -2847,7 +2847,6 @@ impl ClusterRuntime {
             }
             if let Some(mut error) = first_err {
                 if error.status_code == 429 {
-                    verify_write(&final_tickets)?;
                     let rejected = error.rejected;
                     if rejected.floats > decoded.floats
                         || rejected.histograms > decoded.histograms
@@ -2857,28 +2856,16 @@ impl ClusterRuntime {
                             "invalid quota rejection counts",
                         ));
                     }
-                    let mut exemplars = decoded.exemplars;
-                    if !exemplars.is_empty() {
-                        let accepted = final_tickets
-                            .iter()
-                            .filter_map(|ticket| match ticket {
-                                PinnedReadTicket::Product(_, ticket, _) => {
-                                    Some(ticket.tablet_key())
-                                }
-                                PinnedReadTicket::Local(..) => None,
-                            })
-                            .collect();
-                        self.exemplars.retain_accepted(&mut exemplars, &accepted);
-                    }
-                    error.written = WriteSummary {
-                        floats: decoded.floats - rejected.floats,
-                        histograms: decoded.histograms - rejected.histograms,
-                        exemplars: self.exemplars.submit(auth.scope_id, exemplars),
-                    };
-                    self.metrics.samples_ingested.fetch_add(
-                        (error.written.floats + error.written.histograms) as u64,
-                        Ordering::Relaxed,
-                    );
+                    error.written = self.confirm_write(
+                        auth.scope_id,
+                        WriteCounts {
+                            floats: decoded.floats - rejected.floats,
+                            histograms: decoded.histograms - rejected.histograms,
+                        },
+                        decoded.exemplars,
+                        Some(&final_tickets),
+                        || verify_write(&final_tickets),
+                    )?;
                 }
                 return Err(self.after_storage_failure(error));
             }
@@ -2890,20 +2877,56 @@ impl ClusterRuntime {
             self.replicate_metadata(auth.scope_id, metadata_updates)?;
         }
 
-        if let Some((primary_durable, write_tickets)) = local_completion {
-            self.verify_local_write_completion(&primary_durable, &write_tickets)?;
-        } else {
-            verify_write(&final_tickets)?;
+        self.confirm_write(
+            auth.scope_id,
+            WriteCounts {
+                floats: decoded.floats,
+                histograms: decoded.histograms,
+            },
+            decoded.exemplars,
+            None,
+            || match &local_completion {
+                Some((durable, tickets)) => self.verify_local_write_completion(durable, tickets),
+                None => verify_write(&final_tickets),
+            },
+        )
+    }
+
+    fn confirm_write(
+        &self,
+        scope: ScopeId,
+        counts: WriteCounts,
+        mut exemplars: exemplars::Collected,
+        partial_tickets: Option<&[PinnedReadTicket]>,
+        verify: impl Fn() -> Result<(), ClusterHttpError>,
+    ) -> Result<WriteSummary, ClusterHttpError> {
+        // Never publish exemplars for an unverified receipt. Filtering, copying
+        // and evicting them can outlast a ticket even with nonblocking admission.
+        verify()?;
+        let had_exemplars = !exemplars.is_empty();
+        if let Some(tickets) = partial_tickets.filter(|_| had_exemplars) {
+            let accepted = tickets
+                .iter()
+                .filter_map(|ticket| match ticket {
+                    PinnedReadTicket::Product(_, ticket, _) => Some(ticket.tablet_key()),
+                    PinnedReadTicket::Local(..) => None,
+                })
+                .collect();
+            self.exemplars.retain_accepted(&mut exemplars, &accepted);
         }
+        let admitted = self.exemplars.submit(scope, exemplars);
+        if had_exemplars {
+            verify()?;
+        }
+        self.exemplars.note_accepted(admitted);
         self.metrics.samples_ingested.fetch_add(
-            (decoded.floats + decoded.histograms) as u64,
+            (counts.floats + counts.histograms) as u64,
             Ordering::Relaxed,
         );
-        let exemplars = decoded.exemplars;
         Ok(WriteSummary {
-            floats: decoded.floats,
-            histograms: decoded.histograms,
-            exemplars: self.exemplars.submit(auth.scope_id, exemplars),
+            floats: counts.floats,
+            histograms: counts.histograms,
+            exemplars: admitted,
         })
     }
 
@@ -3017,7 +3040,11 @@ impl ClusterRuntime {
                     });
             let mut prepare = |pool: &mut PersistentTabletPool<RealFs, SystemMonoClock>,
                                input: PrimaryWriteInput| {
-                let check_frame_size = self.product.is_some() && input.needs_frame_check();
+                let frame_size = if self.product.is_some() && !self.single_replica() {
+                    input.replica_frame
+                } else {
+                    ReplicaFrameSize::Fits
+                };
                 let expected_samples = input.sample_count;
                 let mut sub = input.sub;
                 let ticket = &write_tickets[&(primary_nid, sub.tablet_id)];
@@ -3028,12 +3055,37 @@ impl ClusterRuntime {
                         "primary has an uncommitted WAL tail; refusing to advance sequence",
                     ));
                 }
+                let is_retry = |pool: &mut PersistentTabletPool<RealFs, SystemMonoClock>| {
+                    pool.is_durable_retry(
+                        sub.tablet_id,
+                        sub.scope_id,
+                        sub.sub_batch_id,
+                        &sub.payload_sha256,
+                        sub.epoch,
+                    )
+                };
+                let oversized = || {
+                    ClusterHttpError::unavailable(
+                        "single secondary frame: recovery labels exceed frame limit",
+                    )
+                };
+                // A compact RW2 symbol table can expand far beyond one frame.
+                // Reject before allocating the series, unless this may be a retry.
+                if frame_size == ReplicaFrameSize::TooLarge && !is_retry(pool) {
+                    return Err(oversized());
+                }
                 let omit_def_if_committed_le = if self.product.is_none() {
                     Some(TabletSeq(u64::MAX))
                 } else if caught_up_tablets.contains(&sub.tablet_id) {
                     Some(committed)
                 } else {
                     None
+                };
+                // Recovery after a lost reply or a change of secondary includes every
+                // referenced definition, even if today's secondary already knows it.
+                let resolve_limit = match frame_size {
+                    ReplicaFrameSize::Measure(_) => None,
+                    _ => omit_def_if_committed_le,
                 };
                 let mut new_defs = Vec::new();
                 let mut known_defs = Vec::new();
@@ -3059,7 +3111,7 @@ impl ClusterRuntime {
                                 series.slot,
                                 packed_labels,
                                 OriginSeq::ZERO,
-                                omit_def_if_committed_le,
+                                resolve_limit,
                                 directory,
                             )
                             .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
@@ -3093,22 +3145,29 @@ impl ClusterRuntime {
                     }
                 }
 
-                let durable_retry = (check_frame_size || !changes.is_empty())
-                    && pool.is_durable_retry(
-                        sub.tablet_id,
-                        sub.scope_id,
-                        sub.sub_batch_id,
-                        &sub.payload_sha256,
-                        sub.epoch,
-                    );
-                if check_frame_size && !durable_retry {
-                    self.check_large_primary_frame(
-                        &sub,
-                        &new_defs,
-                        &known_defs,
-                        &flat_samples,
-                        &flat_starts,
-                    )?;
+                // Check again after resolution in case an old receipt expired.
+                let durable_retry =
+                    (frame_size != ReplicaFrameSize::Fits || !changes.is_empty()) && is_retry(pool);
+                if !durable_retry {
+                    match frame_size {
+                        ReplicaFrameSize::Fits => {}
+                        ReplicaFrameSize::TooLarge => return Err(oversized()),
+                        ReplicaFrameSize::Measure(limit) => {
+                            self.check_large_primary_frame(
+                                &sub,
+                                &new_defs,
+                                &known_defs,
+                                &flat_samples,
+                                &flat_starts,
+                                limit,
+                            )?;
+                        }
+                    }
+                }
+                if let (ReplicaFrameSize::Measure(_), Some(cut)) =
+                    (frame_size, omit_def_if_committed_le)
+                {
+                    known_defs.retain(|def| def.first_origin.tablet_seq > cut.0);
                 }
                 if let Some((state, snapshot, group, now)) = &mut cardinality_guard {
                     // With no changes reserve() has zero projected cost and returns
@@ -4812,6 +4871,14 @@ struct PrimaryWriteInput {
     sub: RoutedTabletWrite,
     sample_count: usize,
     estimated_bytes: usize,
+    replica_frame: ReplicaFrameSize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplicaFrameSize {
+    Fits,
+    Measure(usize),
+    TooLarge,
 }
 
 struct PrimaryDurableSub {

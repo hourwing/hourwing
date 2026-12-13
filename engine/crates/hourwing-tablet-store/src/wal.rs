@@ -169,6 +169,27 @@ pub struct DecodedWalRecord {
     pub payload: WalRecordPayload,
 }
 
+impl DecodedWalRecord {
+    pub(crate) fn verify_frame_sequence(&self) -> Result<()> {
+        let samples = match &self.payload {
+            WalRecordPayload::PrimaryWrite { samples, .. }
+            | WalRecordPayload::SecondaryReplicate { samples, .. } => samples,
+            _ => return Ok(()),
+        };
+        // Retagged replication can legitimately carry an earlier epoch.
+        // A different sequence cannot be preserved through a checkpoint.
+        if samples
+            .iter()
+            .any(|row| row.origin.tablet_seq != self.header.tablet_seq.0)
+        {
+            return Err(ContractError::CorruptFormat(
+                "sample sequence disagrees with WAL frame",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl WalRecordPayload {
     pub fn encode_with_lsn(
         &self,

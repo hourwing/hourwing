@@ -334,18 +334,43 @@ impl NodeManifestSnapshot {
     }
 }
 
-/// Captures a dual-clock [`PersistedRetryLedgerEntry`] list from `ledger` at `now`.
+// A live client receipt always has age < TTL, even for TTL = u64::MAX.
+// Mark local replica evidence with both clocks saturated so that even an
+// ordinary expired entry with a saturated age is never revived. Both
+// manifest versions encode it as an ordinary varint and older readers
+// discard the entry as expired. No local proof enters a portable export.
+const LOCAL_REPLICA_AGE: u64 = u64::MAX;
+
+fn is_local_replication(entry: &PersistedRetryLedgerEntry) -> bool {
+    entry.age_ms == LOCAL_REPLICA_AGE && entry.recorded_at == MonoMillis(u64::MAX)
+}
+
+/// Captures a dual-clock [`PersistedRetryLedgerEntry`] list and the bounded
+/// local replica suffix from `ledger` at `now`.
 pub fn snapshot_retry_ledger(
     ledger: &RetryLedger,
     now: MonoMillis,
 ) -> Vec<PersistedRetryLedgerEntry> {
-    ledger.collect_unexpired_with_age(now, |entry, age_ms| PersistedRetryLedgerEntry {
-        key: entry.key,
-        payload_sha256: entry.payload_sha256,
-        receipt: entry.receipt,
-        recorded_at: entry.recorded_at,
-        age_ms,
-    })
+    let mut records =
+        ledger.collect_for_checkpoint(now, |entry, age_ms| PersistedRetryLedgerEntry {
+            key: entry.key,
+            payload_sha256: entry.payload_sha256,
+            receipt: entry.receipt,
+            recorded_at: entry.recorded_at,
+            age_ms,
+        });
+    records.extend(
+        ledger
+            .local_replications()
+            .map(|entry| PersistedRetryLedgerEntry {
+                key: entry.key,
+                payload_sha256: entry.payload_sha256,
+                receipt: entry.receipt,
+                recorded_at: MonoMillis(u64::MAX),
+                age_ms: LOCAL_REPLICA_AGE,
+            }),
+    );
+    records
 }
 
 /// Restores [`PersistedRetryLedgerEntry`]s into `ledger` cleanly whether the monotonic clock
@@ -359,7 +384,27 @@ pub fn restore_retry_ledger(
     // A just-booted destination may have imported an entry older than its local uptime.
     // Its saturated recorded_at cannot reconstruct that age, even on a same-clock reopen.
     let elapsed = reopen_now.0.saturating_sub(saved_at_millis);
-    let portable: Vec<_> = entries
+    let first_local = entries
+        .iter()
+        .position(is_local_replication)
+        .unwrap_or(entries.len());
+    let (clients, local) = entries.split_at(first_local);
+    if local.len() > hourwing_tablet_contract::retry_ledger::REPLICA_REPLAY_WINDOW
+        || !local.iter().all(is_local_replication)
+    {
+        return Err(ContractError::CorruptFormat(
+            "invalid local replication receipt suffix",
+        ));
+    }
+    for entry in local {
+        ledger.remember_replication(hourwing_tablet_contract::retry_ledger::RetryLedgerEntry {
+            key: entry.key,
+            payload_sha256: entry.payload_sha256,
+            receipt: entry.receipt,
+            recorded_at: entry.recorded_at,
+        })?;
+    }
+    let portable: Vec<_> = clients
         .iter()
         .map(|e| ExportedRetryLedgerEntry {
             key: e.key,
@@ -1540,6 +1585,44 @@ mod tests {
     use super::*;
     use hourwing_tablet_contract::retry_ledger::RetryLedgerConfig;
     use hourwing_tablet_contract::LedgerLookup;
+
+    #[test]
+    fn checkpoint_recognizes_only_an_ordered_local_proof_suffix() {
+        use hourwing_tablet_contract::retry_ledger::REPLICA_REPLAY_WINDOW;
+        let retired = PersistedRetryLedgerEntry {
+            key: RetryLedgerKey::new(ScopeId(2), SubBatchId(1)),
+            payload_sha256: [1; 32],
+            receipt: SubBatchReceipt {
+                epoch: Epoch(1),
+                tablet_seq: TabletSeq(1),
+            },
+            recorded_at: MonoMillis(0),
+            age_ms: u64::MAX,
+        };
+        let local = PersistedRetryLedgerEntry {
+            recorded_at: MonoMillis(u64::MAX),
+            ..retired
+        };
+        let restore = |records: &[PersistedRetryLedgerEntry]| {
+            let mut ledger = RetryLedger::new(RetryLedgerConfig::default()).unwrap();
+            restore_retry_ledger(&mut ledger, records, 200, MonoMillis(300))?;
+            Ok::<_, ContractError>(ledger)
+        };
+        let ledger = restore(&[retired, local]).unwrap();
+        assert!(ledger.is_empty());
+        assert_eq!(ledger.local_replications().len(), 1);
+        assert_eq!(snapshot_retry_ledger(&ledger, MonoMillis(400)), vec![local]);
+        assert!(restore(&[local, retired]).is_err());
+        assert!(restore(&[local, local]).is_err());
+        let overflow: Vec<_> = (1..=REPLICA_REPLAY_WINDOW + 1)
+            .map(|seq| {
+                let mut item = local;
+                item.receipt.tablet_seq = TabletSeq(seq as u64);
+                item
+            })
+            .collect();
+        assert!(restore(&overflow).is_err());
+    }
 
     #[test]
     fn retired_parts_and_wals_share_one_barrier_and_count_only_real_wal_deletions() {

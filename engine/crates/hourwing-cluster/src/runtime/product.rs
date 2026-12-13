@@ -544,9 +544,13 @@ impl ClusterRuntime {
             return Err(format!("missing tablet manifest in {}", dir.display()));
         }
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let mut pool =
-            PersistentTabletPool::open(RealFs::default(), &dir, clock.clone(), config.pool_config)
-                .map_err(|e| format!("open {}: {e}", dir.display()))?;
+        let mut pool = PersistentTabletPool::open_product(
+            RealFs::default(),
+            &dir,
+            clock.clone(),
+            config.pool_config,
+        )
+        .map_err(|e| format!("open {}: {e}", dir.display()))?;
         pool.enable_catalog_v2();
         for spec in specs {
             let role = if spec.primary == node_id {
@@ -841,6 +845,7 @@ impl ClusterRuntime {
                 late_wal_batches,
                 compact_rows,
                 (l0_parts, l1_parts, receipts, ledger_charge),
+                replica_receipts,
             ) = {
                 let pool = node.pool.read();
                 let compact = pool.compact_staging_rows();
@@ -860,6 +865,7 @@ impl ClusterRuntime {
                     pool.late_wal_batches(),
                     compact,
                     pool.part_and_retry_counts(),
+                    pool.replica_replay_count(),
                 )
             };
             for (name, kind, value) in [
@@ -871,6 +877,11 @@ impl ClusterRuntime {
                 ("hourwing_storage_l0_parts", "gauge", l0_parts),
                 ("hourwing_storage_l1_parts", "gauge", l1_parts),
                 ("hourwing_storage_retry_ledger_entries", "gauge", receipts),
+                (
+                    "hourwing_storage_replica_replay_entries",
+                    "gauge",
+                    replica_receipts,
+                ),
                 (
                     "hourwing_storage_retry_ledger_charge_bytes",
                     "gauge",
@@ -1327,7 +1338,7 @@ impl ClusterRuntime {
                     });
                 }
             }
-            pool.prepare_node_replicate_batch(NodeReplicateBatch { frames })
+            pool.prepare_verified_primary_batch(NodeReplicateBatch { frames })
         };
         let outcome = match prepared {
             PreparedReplicateBatch::Immediate(outcome) => outcome,

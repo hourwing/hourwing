@@ -50,7 +50,7 @@ use hourwing_tablet_contract::parts::{
 };
 use hourwing_tablet_contract::retry_ledger::{
     ExportedRetryLedgerEntry, LedgerLookup, MonoMillis, RetryLedger, RetryLedgerConfig,
-    RetryLedgerKey, SubBatchReceipt,
+    RetryLedgerEntry, RetryLedgerKey, SubBatchReceipt,
 };
 use hourwing_tablet_contract::series::{
     CanonicalLabel, PrimarySeriesAllocator, ReplicaSeriesDirectory, SeriesDef,
@@ -846,6 +846,28 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         clock: Arc<C>,
         config: TabletPoolConfig,
     ) -> Result<Self> {
+        Self::recover_shared(fs, root, clock, config, false)
+    }
+
+    /// Serving nodes may donate data to other replicas. They must reject
+    /// ambiguous WAL provenance before replay or tail repair. Low-level
+    /// readers can still inspect legacy records using `open`.
+    pub fn open_product(
+        fs: F,
+        root: impl Into<PathBuf>,
+        clock: Arc<C>,
+        config: TabletPoolConfig,
+    ) -> Result<Self> {
+        Self::recover_shared(Arc::new(fs), root, clock, config, true)
+    }
+
+    fn recover_shared(
+        fs: Arc<F>,
+        root: impl Into<PathBuf>,
+        clock: Arc<C>,
+        config: TabletPoolConfig,
+        serving: bool,
+    ) -> Result<Self> {
         config.validate()?;
         let root_raw = root.into();
         let root = normalize(&root_raw).map_err(|e| {
@@ -910,6 +932,16 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 snapshot.saved_at_millis,
                 reopen_now,
             )?;
+            for proof in retry_ledger.local_replications() {
+                let receipt = proof.receipt;
+                if receipt.tablet_seq > entry.fence.durable_seq
+                    || entry.fence.lineage.epoch_of(receipt.tablet_seq) != Some(receipt.epoch)
+                {
+                    return Err(ContractError::CorruptFormat(
+                        "local replication receipt is outside the durable lineage",
+                    ));
+                }
+            }
 
             let mut uncommitted_seq_bounds: BTreeMap<TabletSeq, TimeRange> = BTreeMap::new();
             let may_contain_uncommitted = |min: OriginSeq, max: OriginSeq| {
@@ -1108,6 +1140,11 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                         return Err(ContractError::CorruptFormat(
                             "WAL segment_seq mismatches filename",
                         ));
+                    }
+                    if serving {
+                        for record in &records {
+                            record.verify_frame_sequence()?;
+                        }
                     }
                     scanned_valid_wals.push((
                         *seg_seq,
@@ -1583,18 +1620,18 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     } else {
                         reopen_now
                     };
-                    Arc::make_mut(&mut state.retry_ledger).install_entries(
-                        &[hourwing_tablet_contract::retry_ledger::RetryLedgerEntry {
-                            key: RetryLedgerKey::new(rec.header.scope_id, *sub_batch_id),
-                            payload_sha256: *payload_sha256,
-                            receipt: SubBatchReceipt {
-                                epoch: origin_epoch,
-                                tablet_seq: seq,
-                            },
-                            recorded_at: eff_recorded,
-                        }],
-                        reopen_now,
-                    )?;
+                    let entry = RetryLedgerEntry {
+                        key: RetryLedgerKey::new(rec.header.scope_id, *sub_batch_id),
+                        payload_sha256: *payload_sha256,
+                        receipt: SubBatchReceipt {
+                            epoch: origin_epoch,
+                            tablet_seq: seq,
+                        },
+                        recorded_at: eff_recorded,
+                    };
+                    let ledger = Arc::make_mut(&mut state.retry_ledger);
+                    ledger.install_entries(&[entry], reopen_now)?;
+                    ledger.remember_replication(entry)?;
                     state.append_staging_samples(rec.header.scope_id, seq, samples)?;
                 }
                 let prev_committed = state.fence.committed_seq;
@@ -2334,6 +2371,15 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             })
     }
 
+    /// Local secondary evidence is bounded by one write group per tablet.
+    /// It is excluded from TTL-governed client receipt counts.
+    pub fn replica_replay_count(&self) -> u64 {
+        self.tablets
+            .values()
+            .map(|state| state.retry_ledger.local_replications().len() as u64)
+            .sum()
+    }
+
     /// The series directory of every tablet, for metrics computed outside the pool lock.
     pub fn series_directories(&self) -> Vec<Arc<ReplicaSeriesDirectory>> {
         self.tablets
@@ -2473,6 +2519,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 if h.tablet_id != tablet || h.tablet_seq <= fence.committed_seq {
                     continue;
                 }
+                record.verify_frame_sequence()?;
                 let WalRecordPayload::PrimaryWrite {
                     sub_batch_id,
                     payload_sha256,
@@ -3585,6 +3632,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         node_lsn: u64,
         frame: TabletReplicateFrame,
         dirty_out: &mut Vec<StagedDefinitions>,
+        primary_replay: bool,
     ) -> Result<StagedSecondaryOutcome> {
         state.fence.check_epoch(frame.epoch)?;
         if !matches!(
@@ -3625,11 +3673,29 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             Ok(())
         };
         let ledger_key = RetryLedgerKey::new(frame.scope_id, frame.sub_batch_id);
-        if let LedgerLookup::DuplicateHit(receipt) = Arc::make_mut(&mut state.retry_ledger).check(
-            ledger_key,
-            &frame.payload_sha256,
-            now_ms,
-        )? {
+        let prior = if primary_replay
+            && frame.piggybacked_committed_seq == frame.tablet_seq
+            && frame.tablet_seq <= durable.fence.committed_seq
+            && frame.tablet_seq <= durable.fence.durable_seq
+            && durable.fence.role == TabletRole::Secondary
+        {
+            durable.retry_ledger.replication_receipt(
+                frame.tablet_seq,
+                ledger_key,
+                &frame.payload_sha256,
+            )?
+        } else {
+            None
+        };
+        let lookup = match prior {
+            Some(receipt) => LedgerLookup::DuplicateHit(receipt),
+            None => Arc::make_mut(&mut state.retry_ledger).check(
+                ledger_key,
+                &frame.payload_sha256,
+                now_ms,
+            )?,
+        };
+        if let LedgerLookup::DuplicateHit(receipt) = lookup {
             if receipt.tablet_seq != frame.tablet_seq {
                 return Err(ContractError::NonContiguousTabletSeq {
                     tablet_id: frame.tablet_id,
@@ -3734,15 +3800,18 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             frame.tablet_seq,
             &slot_updates,
         )?;
-        Arc::make_mut(&mut state.retry_ledger).record(
-            ledger_key,
-            frame.payload_sha256,
-            SubBatchReceipt {
-                epoch: origin_epoch,
-                tablet_seq: frame.tablet_seq,
-            },
-            now_ms,
-        )?;
+        let receipt = SubBatchReceipt {
+            epoch: origin_epoch,
+            tablet_seq: frame.tablet_seq,
+        };
+        let ledger = Arc::make_mut(&mut state.retry_ledger);
+        ledger.record(ledger_key, frame.payload_sha256, receipt, now_ms)?;
+        ledger.remember_replication(RetryLedgerEntry {
+            key: ledger_key,
+            payload_sha256: frame.payload_sha256,
+            receipt,
+            recorded_at: now_ms,
+        })?;
         state.append_staging_samples(frame.scope_id, frame.tablet_seq, &frame.samples)?;
 
         let prev_committed = state.fence.committed_seq;
@@ -3919,6 +3988,24 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         &mut self,
         batch: NodeReplicateBatch,
     ) -> PreparedReplicateBatch<F> {
+        self.prepare_replication(batch, false)
+    }
+
+    /// The product RPC has authenticated the sender and checked the
+    /// current primary/secondary placement of every frame. A lost reply
+    /// must not strand the primary's durable prefix after client TTL.
+    pub fn prepare_verified_primary_batch(
+        &mut self,
+        batch: NodeReplicateBatch,
+    ) -> PreparedReplicateBatch<F> {
+        self.prepare_replication(batch, true)
+    }
+
+    fn prepare_replication(
+        &mut self,
+        batch: NodeReplicateBatch,
+        primary_replay: bool,
+    ) -> PreparedReplicateBatch<F> {
         if let Err(poison_err) = self.check_not_poisoned() {
             return PreparedReplicateBatch::Immediate(NodeReplicateOutcome {
                 results: (0..batch.frames.len())
@@ -3958,7 +4045,13 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     });
                     let dirty_out = staged_dirty.entry(tid).or_default();
                     match Self::stage_secondary_frame(
-                        now_ms, state, live, node_lsn, frame, dirty_out,
+                        now_ms,
+                        state,
+                        live,
+                        node_lsn,
+                        frame,
+                        dirty_out,
+                        primary_replay,
                     ) {
                         Ok((ack, wal_opt, data_wrote)) => {
                             let needed_wal = wal_opt.is_some()
@@ -4791,6 +4884,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             state.fence.committed_seq = state.fence.committed_seq.max(end);
             state.fence.checkpoint_cut_seq = state.fence.checkpoint_cut_seq.max(end);
             state.fence.lineage = LineageHistory::starting_after(end);
+            Arc::make_mut(&mut state.retry_ledger).clear_local_replications();
             staged_tracker.upsert_tablet_cut(tid, state.fence.checkpoint_cut_seq)?;
         }
         state.uncommitted_seq_bounds.retain(|&seq, _| seq > end);

@@ -307,6 +307,7 @@ pub(crate) struct Stats {
     memory_limit: AtomicU64,
     out_of_order: AtomicU64,
     evicted: AtomicU64,
+    store_busy: AtomicU64,
     queue_full: AtomicU64,
     send_failed: AtomicU64,
 }
@@ -344,8 +345,14 @@ impl ExemplarStore {
         }
     }
 
-    pub(crate) fn insert(&self, scope: ScopeId, series: Vec<SeriesExemplars>) {
-        let mut guard = self.buffer.write();
+    /// Whether this copy reached the buffer. Never wait for a query or another
+    /// writer on the sample acknowledgement path.
+    pub(crate) fn insert(&self, scope: ScopeId, series: Vec<SeriesExemplars>) -> bool {
+        let Some(mut guard) = self.buffer.try_write() else {
+            let count = series.iter().map(|s| s.exemplars.len()).sum();
+            Stats::add(&self.stats.store_busy, count);
+            return false;
+        };
         let Buffer {
             scopes,
             order,
@@ -393,6 +400,7 @@ impl ExemplarStore {
         Stats::add(&self.stats.out_of_order, out_of_order);
         let evicted = self.evict(&mut guard);
         Stats::add(&self.stats.evicted, evicted);
+        true
     }
 
     fn evict(&self, buffer: &mut Buffer) -> usize {
@@ -887,8 +895,14 @@ impl Exemplars {
         Stats::add(&self.stats.rejected_tablet, rejected);
     }
 
-    /// Hands the exemplars of an acknowledged write to the replicas of their series and returns
-    /// how many it accepted.
+    /// Count only after the coordinator's last lease check.
+    pub(super) fn note_accepted(&self, count: usize) {
+        if count != 0 {
+            Stats::add(&self.stats.accepted, count);
+        }
+    }
+
+    /// Hand off exemplars of a verified write without waiting for a buffer or queue.
     pub(super) fn submit(&self, scope: ScopeId, collected: Collected) -> usize {
         let Collected {
             routed,
@@ -909,10 +923,12 @@ impl Exemplars {
         let Some(sender) = &self.sender else {
             // One process serves every node: keep one copy.
             let accepted = routed.iter().map(|r| r.series.exemplars.len()).sum();
-            Stats::add(&self.stats.accepted, accepted);
-            self.store
-                .insert(scope, routed.into_iter().map(|r| r.series).collect());
-            return accepted;
+            let series = routed.into_iter().map(|r| r.series).collect();
+            return if self.store.insert(scope, series) {
+                accepted
+            } else {
+                0
+            };
         };
         let mut by_node: BTreeMap<u64, Vec<SeriesExemplars>> = BTreeMap::new();
         let mut by_pair = BTreeMap::<_, usize>::new();
@@ -933,8 +949,9 @@ impl Exemplars {
         let mut admitted = BTreeSet::new();
         for (node, series) in by_node {
             if node == sender.local {
-                self.store.insert(scope, series);
-                admitted.insert(node);
+                if self.store.insert(scope, series) {
+                    admitted.insert(node);
+                }
                 continue;
             }
             let bytes = series
@@ -960,7 +977,7 @@ impl Exemplars {
         }
         // A logical exemplar counts once if at least one replica received it
         // locally or was admitted to the bounded send queue.
-        let accepted = by_pair
+        by_pair
             .into_iter()
             .filter(|(nodes, _)| {
                 nodes
@@ -969,9 +986,7 @@ impl Exemplars {
                     .any(|node| admitted.contains(&node.0))
             })
             .map(|(_, count)| count)
-            .sum();
-        Stats::add(&self.stats.accepted, accepted);
-        accepted
+            .sum()
     }
 
     pub(super) fn append_metrics(&self, out: &mut String) {
@@ -992,6 +1007,7 @@ impl Exemplars {
             ("memory_limit", &self.stats.memory_limit),
             ("rejected_tablet", &self.stats.rejected_tablet),
             ("out_of_order", &self.stats.out_of_order),
+            ("store_busy", &self.stats.store_busy),
             ("queue_full", &self.stats.queue_full),
             ("send_failed", &self.stats.send_failed),
         ] {
@@ -1534,7 +1550,9 @@ mod tests {
                 &BTreeSet::from([(ScopeGroupId(1), TabletId(1))]),
             );
             assert_eq!(receiver.stats.rejected_tablet.load(Ordering::Relaxed), 1);
-            assert_eq!(receiver.submit(scope, collected), expected);
+            let admitted = receiver.submit(scope, collected);
+            assert_eq!(admitted, expected);
+            receiver.note_accepted(admitted);
             assert_eq!(
                 receiver.stats.accepted.load(Ordering::Relaxed),
                 expected as u64
@@ -1546,6 +1564,81 @@ mod tests {
                 usize::from(local == 1)
             );
         }
+    }
+
+    #[test]
+    fn busy_local_buffer_drops_only_its_copy_without_waiting_for_a_reader() {
+        let raw = three_exemplars(WriteProtocol::V2);
+        for (remote_slots, expected) in [(None, 0), (Some(0), 0), (Some(1), 3)] {
+            let mut receiver = Exemplars::new(1 << 20, None);
+            let jobs = remote_slots.map(|slots| {
+                let (queue, jobs) = mpsc::sync_channel(slots);
+                receiver.sender = Some(Sender { local: 1, queue });
+                jobs
+            });
+            let plan = decode_exemplars(WriteProtocol::V2, &raw, &receiver).unwrap();
+            let (done, answer) = mpsc::channel();
+            std::thread::scope(|threads| {
+                let reader = receiver.store.buffer.read();
+                threads.spawn(|| {
+                    done.send(receiver.submit(ScopeId::DEFAULT, plan.exemplars))
+                        .unwrap();
+                });
+                let result = answer.recv_timeout(Duration::from_secs(2));
+                drop(reader);
+                assert_eq!(result.unwrap(), expected);
+            });
+            assert_eq!(receiver.stats.store_busy.load(Ordering::Relaxed), 3);
+            assert_eq!(
+                receiver.stats.queue_full.load(Ordering::Relaxed),
+                if remote_slots == Some(0) { 3 } else { 0 }
+            );
+            assert!(receiver.store.buffer.read().order.is_empty());
+            drop(jobs);
+            assert_eq!(receiver.pending.used.load(Ordering::Relaxed), 0);
+            let mut metrics = String::new();
+            receiver.append_metrics(&mut metrics);
+            let metric = "hourwing_exemplars_dropped_total{reason=\"store_busy\"} 3\n";
+            assert!(metrics.contains(metric));
+        }
+    }
+
+    #[test]
+    fn local_write_rechecks_the_original_lease_after_exemplar_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ClusterRuntimeConfig::new(dir.path());
+        config.node_count = 2;
+        config.tablet_count = 1;
+        let runtime = ClusterRuntime::open(config).unwrap();
+        let raw = three_exemplars(WriteProtocol::V2);
+        let plan = decode_exemplars(WriteProtocol::V2, &raw, &runtime.exemplars).unwrap();
+        let (durable, tickets) = runtime
+            .execute_local_write(BTreeMap::from([(NodeId(1), plan.tablet_batches)]))
+            .unwrap();
+        let counts = WriteCounts {
+            floats: plan.floats,
+            histograms: plan.histograms,
+        };
+        let checks = std::cell::Cell::new(0);
+        let result = runtime.confirm_write(ScopeId::DEFAULT, counts, plan.exemplars, None, || {
+            checks.set(checks.get() + 1);
+            if checks.get() == 2 {
+                assert!(!runtime.exemplars.store.buffer.read().order.is_empty());
+                let deadline = tickets.values().next().unwrap().deadline;
+                runtime
+                    .clock
+                    .floor_ns
+                    .fetch_max(deadline.0, Ordering::SeqCst);
+            }
+            runtime.verify_local_write_completion(&durable, &tickets)
+        });
+        assert_eq!(checks.get(), 2);
+        let error = result.unwrap_err();
+        assert_eq!(error.status_code, 503);
+        assert_eq!(error.written, WriteSummary::default());
+        assert_eq!(runtime.metrics_snapshot().samples_ingested, 0);
+        assert_eq!(runtime.exemplars.stats.accepted.load(Ordering::Relaxed), 0);
+        assert_eq!(runtime.exemplars.pending.used.load(Ordering::Relaxed), 0);
     }
 
     #[test]

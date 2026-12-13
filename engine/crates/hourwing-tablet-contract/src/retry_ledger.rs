@@ -4,7 +4,7 @@
 
 use crate::error::{ContractError, PayloadDigestMismatchError, Result};
 use crate::ids::{Epoch, ScopeId, SubBatchId, TabletSeq};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -16,6 +16,11 @@ pub const DEFAULT_RETRY_LEDGER_MAX_ENTRIES: usize = 65_536;
 pub const DEFAULT_RETRY_LEDGER_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// Deterministic accounted byte footprint of one [`RetryLedgerEntry`] (`80` bytes).
 pub const RETRY_LEDGER_ENTRY_BYTES: usize = 80;
+
+/// A primary can owe at most one write group on a tablet. Retain that
+/// much local evidence independently of client TTL or quota eviction.
+/// Never export these receipts as client idempotency entries.
+pub const REPLICA_REPLAY_WINDOW: usize = 32;
 
 /// Monotonic clock instant in nanoseconds (never derived from `std::time::SystemTime` or uninjected `Instant::now`).
 #[derive(
@@ -238,6 +243,7 @@ pub struct RetryLedger {
     removed_base: BTreeMap<IndexKey, (MonoMillis, u64)>,
     base_min_cursor: Option<ExpiryKey>,
     live_len: usize,
+    local_replications: VecDeque<RetryLedgerEntry>,
 }
 
 impl RetryLedger {
@@ -252,6 +258,7 @@ impl RetryLedger {
             removed_base: BTreeMap::new(),
             base_min_cursor: None,
             live_len: 0,
+            local_replications: VecDeque::new(),
         })
     }
 
@@ -273,6 +280,75 @@ impl RetryLedger {
     #[inline]
     pub fn used_bytes(&self) -> usize {
         self.live_len * RETRY_LEDGER_ENTRY_BYTES
+    }
+
+    /// Node-local checkpoint evidence. Portable imports do not populate
+    /// this queue. Rejoining a truncated lineage discards its tail.
+    pub fn local_replications(&self) -> impl ExactSizeIterator<Item = &RetryLedgerEntry> {
+        self.local_replications.iter()
+    }
+
+    /// Discard evidence when a logical import replaces the entire local
+    /// lineage. The imported client retry history has a separate lifetime.
+    pub fn clear_local_replications(&mut self) {
+        self.local_replications.clear();
+    }
+
+    /// Add only after validating a local SecondaryReplicate WAL record or
+    /// restoring its corresponding local manifest. A prior lineage may never
+    /// authorize an acknowledgement at a reused sequence.
+    pub fn remember_replication(&mut self, entry: RetryLedgerEntry) -> Result<()> {
+        if entry.receipt.tablet_seq == TabletSeq::ZERO
+            || !entry.receipt.epoch.is_nonzero()
+            || self
+                .local_replications
+                .back()
+                .is_some_and(|prior| prior.receipt.tablet_seq >= entry.receipt.tablet_seq)
+        {
+            return Err(ContractError::CorruptFormat(
+                "unordered local replication receipts",
+            ));
+        }
+        if self.local_replications.len() == REPLICA_REPLAY_WINDOW {
+            self.local_replications.pop_front();
+        }
+        self.local_replications.push_back(entry);
+        Ok(())
+    }
+
+    /// For an authenticated replay of an already committed local frame,
+    /// the sequence and key must both match. The caller still verifies
+    /// epoch, local lineage, sample origins and definitions.
+    pub fn replication_receipt(
+        &self,
+        seq: TabletSeq,
+        key: RetryLedgerKey,
+        digest: &[u8; 32],
+    ) -> Result<Option<SubBatchReceipt>> {
+        let Some(entry) = self
+            .local_replications
+            .iter()
+            .rev()
+            .find(|item| item.receipt.tablet_seq == seq)
+        else {
+            return Ok(None);
+        };
+        if entry.key != key {
+            return Err(ContractError::CorruptFormat(
+                "replicated sequence has another batch key",
+            ));
+        }
+        if &entry.payload_sha256 != digest {
+            return Err(ContractError::PayloadDigestMismatch(Box::new(
+                PayloadDigestMismatchError {
+                    scope_id: key.scope_id,
+                    sub_batch_id: key.sub_batch_id,
+                    expected_sha256: entry.payload_sha256,
+                    actual_sha256: *digest,
+                },
+            )));
+        }
+        Ok(Some(entry.receipt))
     }
 
     /// Merges any staged overlay mutations back into `base` in place once no other clone shares `base`.
@@ -699,12 +775,31 @@ impl RetryLedger {
     pub fn collect_unexpired_with_age<T>(
         &self,
         source_now: MonoMillis,
+        map: impl FnMut(&RetryLedgerEntry, u64) -> T,
+    ) -> Vec<T> {
+        self.collect_with_reserve(source_now, 0, map)
+    }
+
+    /// Reserve the space needed for the local proof suffix in the same
+    /// allocation as the live client entries. Exports use no extra space.
+    pub fn collect_for_checkpoint<T>(
+        &self,
+        now: MonoMillis,
+        map: impl FnMut(&RetryLedgerEntry, u64) -> T,
+    ) -> Vec<T> {
+        self.collect_with_reserve(now, self.local_replications.len(), map)
+    }
+
+    fn collect_with_reserve<T>(
+        &self,
+        source_now: MonoMillis,
+        extra: usize,
         mut map: impl FnMut(&RetryLedgerEntry, u64) -> T,
     ) -> Vec<T> {
         let mut out = Vec::new();
         self.visit_unexpired(source_now, |entry, age, count| {
             if out.is_empty() {
-                out.reserve_exact(count);
+                out.reserve_exact(count.saturating_add(extra));
             }
             out.push(map(entry, age));
         });
@@ -759,6 +854,43 @@ mod tests {
 
     fn digest(tag: u8) -> [u8; 32] {
         [tag; 32]
+    }
+
+    #[test]
+    fn local_replication_history_is_bounded_and_never_extends_client_ttl() {
+        let mut ledger = RetryLedger::new(RetryLedgerConfig::default()).unwrap();
+        let key = RetryLedgerKey::new(ScopeId(2), SubBatchId(43));
+        let mut entry = RetryLedgerEntry {
+            key,
+            receipt: SubBatchReceipt {
+                epoch: Epoch(4),
+                tablet_seq: TabletSeq::ZERO,
+            },
+            payload_sha256: digest(3),
+            recorded_at: MonoMillis(2),
+        };
+        for sequence in 1..=REPLICA_REPLAY_WINDOW as u64 + 1 {
+            entry.receipt.tablet_seq = TabletSeq(sequence);
+            ledger.remember_replication(entry).unwrap();
+        }
+        assert!(ledger.remember_replication(entry).is_err());
+        assert_eq!(ledger.local_replications().len(), REPLICA_REPLAY_WINDOW);
+        assert!(ledger
+            .replication_receipt(TabletSeq(1), key, &digest(3))
+            .unwrap()
+            .is_none());
+        assert!(ledger
+            .replication_receipt(TabletSeq(2), key, &digest(3))
+            .unwrap()
+            .is_some());
+        assert!(ledger
+            .replication_receipt(TabletSeq(2), key, &digest(4))
+            .is_err());
+        assert!(ledger.export_portable_entries(MonoMillis(10)).is_empty());
+        assert_eq!(
+            ledger.check(key, &digest(3), MonoMillis(10)).unwrap(),
+            LedgerLookup::Fresh
+        );
     }
 
     #[test]

@@ -13,6 +13,12 @@ const GROUP_BYTES: usize = 8 << 20;
 const GROUP_REQUESTS: usize = 32;
 const COLD_GROUP_BYTES: usize = 2 << 20;
 const COLD_GROUP_REQUESTS: usize = 8;
+// Before another group may advance a tablet, the primary must recover
+// its pending WAL. Keep the entire group replayable on the secondary.
+const _: () = assert!(
+    GROUP_REQUESTS <= hourwing_tablet_contract::retry_ledger::REPLICA_REPLAY_WINDOW
+        && COLD_GROUP_REQUESTS <= GROUP_REQUESTS
+);
 const COLLECT_FOR: Duration = Duration::from_micros(800);
 const READY_BATCH_BYTES: usize = 1 << 20;
 const PRIMARY_WORKERS: usize = 4;
@@ -189,26 +195,40 @@ impl PrimaryWriteInput {
     // Count samples during the existing queue pricing pass, before the pool and
     // cardinality locks. The queue charge can be capped, the per-tablet cost cannot.
     pub(in crate::runtime) fn measure(sub: RoutedTabletWrite) -> Self {
-        let mut estimated_bytes = 512usize
-            .saturating_add(sub.label_arena.len())
-            .saturating_add(sub.series.len().saturating_mul(64));
-        let mut sample_count = 0;
-        for series in &sub.series {
-            sample_count += series.samples.len();
-            for sample in series.samples.iter() {
-                estimated_bytes = estimated_bytes
-                    .saturating_add(64usize.saturating_mul(sample_weight(&sample.value)));
-            }
-        }
-        Self {
-            sub,
-            sample_count,
-            estimated_bytes,
-        }
+        Self::measure_with_limit(sub, PeerRpc::max_body_len(peer_rpc::REPLICATE))
     }
 
-    pub(in crate::runtime) fn needs_frame_check(&self) -> bool {
-        self.estimated_bytes > GROUP_BYTES
+    fn measure_with_limit(sub: RoutedTabletWrite, limit: usize) -> Self {
+        let mut base = 512usize.saturating_add(sub.series.len().saturating_mul(64));
+        let mut packed = 0usize;
+        let mut sample_count = 0;
+        for series in &sub.series {
+            packed = packed.saturating_add(series.label_len as usize);
+            sample_count += series.samples.len();
+            for sample in series.samples.iter() {
+                base = base.saturating_add(64usize.saturating_mul(sample_weight(&sample.value)));
+            }
+        }
+        // One HWRP frame fits in 512 bytes of headers plus 64 bytes per
+        // definition (excluding labels) and per float row, even with maximum
+        // varints. Histogram weight covers its header and >= 32 bytes per
+        // pair of elements (each span, bucket or custom bound needs <= 10).
+        // A label's one-byte separator becomes a varint, costing at most
+        // one extra byte per 128 bytes of text. Count every referenced span.
+        let upper = base.saturating_add(packed).saturating_add(packed / 128);
+        let replica_frame = if upper <= limit {
+            ReplicaFrameSize::Fits
+        } else if packed > limit {
+            ReplicaFrameSize::TooLarge
+        } else {
+            ReplicaFrameSize::Measure(limit)
+        };
+        Self {
+            estimated_bytes: base.saturating_add(sub.label_arena.len()),
+            sample_count,
+            replica_frame,
+            sub,
+        }
     }
 }
 
@@ -285,6 +305,11 @@ impl PrimaryWrites {
             return Err(reply_unavailable());
         }
         let tablets = collect_sorted_tablets(&subs);
+        if tablets.len() != subs.len() {
+            return Err(ClusterHttpError::bad_data(
+                "duplicate tablet in primary request",
+            ));
+        }
         let mut state = queue.state.lock();
         if state.closed {
             return Err(ClusterHttpError::unavailable(
@@ -647,6 +672,7 @@ impl ClusterRuntime {
         known: &[SeriesDef],
         rows: &[(SeriesId, i64, SampleValue)],
         starts: &[i64],
+        limit: usize,
     ) -> Result<(), ClusterHttpError> {
         if sub.secondary_node.is_none() && self.single_replica() {
             return Ok(()); // No frame leaves a single node.
@@ -684,7 +710,8 @@ impl ClusterRuntime {
         let frame = ReplicateWrite {
             group: sub.scope_group,
             tablet: sub.tablet_id,
-            epoch: sub.epoch,
+            // Recovery may target a later epoch. The row origins are preserved.
+            epoch: Epoch(u64::MAX),
             scope: sub.scope_id,
             seq,
             id: sub.sub_batch_id,
@@ -692,17 +719,9 @@ impl ClusterRuntime {
             definitions,
             rows,
         };
-        let payload =
-            wire::encode_replicate_writes(&[&frame], PeerRpc::max_body_len(peer_rpc::REPLICATE))
-                .map_err(|error| {
-                    ClusterHttpError::unavailable(format!("single secondary frame: {error}"))
-                })?;
-        self.product()?
-            .rpc
-            .encode_raw(peer_rpc::REPLICATE, &payload)
-            .map_err(|error| {
-                ClusterHttpError::unavailable(format!("single secondary frame: {error}"))
-            })?;
+        wire::encode_replicate_writes(&[&frame], limit).map_err(|error| {
+            ClusterHttpError::unavailable(format!("single secondary frame: {error}"))
+        })?;
         Ok(())
     }
 
@@ -1246,11 +1265,24 @@ mod tests {
         specs: &[InitialTabletSpec],
         enrolled: bool,
     ) -> Arc<ClusterRuntime> {
+        open_node_with_count(root, rpc, control, clock, specs, enrolled, 3)
+    }
+
+    fn open_node_with_count(
+        root: &Path,
+        rpc: PeerRpc,
+        control: Arc<LocalControlPlane>,
+        clock: Arc<SystemMonoClock>,
+        specs: &[InitialTabletSpec],
+        enrolled: bool,
+        node_count: usize,
+    ) -> Arc<ClusterRuntime> {
         std::fs::create_dir_all(root).unwrap();
         let lock = RealFs::default()
             .lock_exclusive(&root.join("test.lock"))
             .unwrap();
         let mut config = ClusterRuntimeConfig::new(root);
+        config.node_count = node_count;
         config.tablet_count = specs.len() as u16;
         config.quota_limits.new_series_burst = 1;
         config.quota_limits.max_new_series_per_hour = 0;
@@ -1520,12 +1552,16 @@ mod tests {
         batch.label_arena.pop();
         let exact = PrimaryWriteInput::measure(batch);
         assert_eq!(exact.estimated_bytes, GROUP_BYTES);
-        assert!(!exact.needs_frame_check());
-        let inputs = [exact, PrimaryWriteInput::measure(sub(2, 2))];
+        assert_eq!(exact.replica_frame, ReplicaFrameSize::Fits);
+        let mut other = sub(2, 2);
+        other.tablet_id = TabletId(2);
+        let inputs = [exact, PrimaryWriteInput::measure(other)];
         assert!(request_cost(&inputs) > GROUP_BYTES);
-        assert!(inputs.iter().all(|input| !input.needs_frame_check()));
+        assert!(inputs
+            .iter()
+            .all(|i| i.replica_frame == ReplicaFrameSize::Fits));
 
-        let [exact, _] = inputs;
+        let [exact, other] = inputs;
         let mut over = exact.sub;
         over.label_arena.push(0);
         let queue = Arc::new(WriteQueue::new(128));
@@ -1534,15 +1570,84 @@ mod tests {
         let (reply, _answer) = tokio::sync::oneshot::channel();
         writes
             .enqueue(
-                vec![over, sub(3, 3)],
+                vec![over, other.sub],
                 WriteResponder::Peer(reply),
                 Instant::now() + QUEUE_WAIT,
             )
             .unwrap();
         let queued = queue.state.lock().pending.pop_front().unwrap();
         assert_eq!(queued.credit.amount, 128);
-        assert!(queued.subs[0].needs_frame_check());
-        assert!(!queued.subs[1].needs_frame_check());
+        assert_eq!(queued.subs[0].estimated_bytes, GROUP_BYTES + 1);
+        // Crossing the coalescing threshold alone does not require serialization.
+        assert_eq!(queued.subs[0].replica_frame, ReplicaFrameSize::Fits);
+        assert_eq!(queued.subs[1].replica_frame, ReplicaFrameSize::Fits);
+    }
+
+    #[test]
+    fn only_explicit_single_node_writes_can_skip_the_replica_frame() {
+        for count in [1, 3] {
+            let dir = tempfile::tempdir().unwrap();
+            let specs = build_uniform_shared_specs(count, 1).unwrap();
+            let nodes: Vec<_> = (1..=count).map(|id| NodeId(id as u64)).collect();
+            let control =
+                LocalControlPlane::new(&nodes, &specs, &[], LeaseTimingConfig::default()).unwrap();
+            let addr: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+            let primary = open_node_with_count(
+                dir.path(),
+                PeerRpc::for_test(1, Arc::new(BTreeMap::from([(1, addr)]))),
+                Arc::new(control),
+                Arc::new(SystemMonoClock::new()),
+                &specs,
+                false,
+                count,
+            );
+            let mut batch = sub(1, 1);
+            batch.secondary_node = None;
+            let input = PrimaryWriteInput::measure_with_limit(batch, 1);
+            assert_eq!(input.replica_frame, ReplicaFrameSize::TooLarge);
+            let replies = primary.run_primary_group(vec![vec![input]]).unwrap().0;
+            if count == 1 {
+                assert!(matches!(
+                    replies.as_slice(),
+                    [Ok(PrimaryReply::Accepted(_))]
+                ));
+                assert_eq!(watermarks(&primary), (TabletSeq(1), TabletSeq(1)));
+            } else {
+                assert!(matches!(replies.as_slice(), [Err(e)] if e.status_code == 503));
+                assert_eq!(watermarks(&primary), (TabletSeq::ZERO, TabletSeq::ZERO));
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_frame_bounds_include_expanded_rw2_labels_and_length_varints() {
+        let mut raw = b"\x22\x00\x22\x08__name__\x22\x01m\x22\x03job\x22\x80\x08".to_vec();
+        raw.extend([b'z'; 1024]);
+        raw.extend(b"\x22\x02id\x22\x01a\x22\x01b");
+        for id in [6, 7] {
+            raw.extend([0x2a, 12, 0x0a, 6, 1, 2, 5, id, 3, 4, 0x12, 2, 0x10, 100]);
+        }
+        let mut plan = decode_and_route_write(
+            WriteProtocol::V2,
+            &raw,
+            &raw,
+            ScopeId::DEFAULT,
+            false,
+            &write_test_snapshot(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(plan.tablet_batches.len(), 1);
+        let batch = plan.tablet_batches.pop().unwrap();
+        let packed = batch.label_arena.len();
+        assert!(raw.len() < 1500 && packed > 2048);
+        let mut input = PrimaryWriteInput::measure_with_limit(batch, 1500);
+        assert_eq!(input.replica_frame, ReplicaFrameSize::TooLarge);
+        let upper = input.estimated_bytes + packed / 128;
+        input = PrimaryWriteInput::measure_with_limit(input.sub, upper - 1);
+        assert_eq!(input.replica_frame, ReplicaFrameSize::Measure(upper - 1));
+        input = PrimaryWriteInput::measure_with_limit(input.sub, upper);
+        assert_eq!(input.replica_frame, ReplicaFrameSize::Fits);
     }
 
     #[test]
@@ -1567,6 +1672,25 @@ mod tests {
         drop(queue.state.lock().pending.pop_front().unwrap());
         assert_eq!(writes.bytes.load(Ordering::Relaxed), 0);
         submit().unwrap();
+    }
+
+    #[test]
+    fn one_primary_request_cannot_overrun_the_per_tablet_replay_window() {
+        let queue = Arc::new(WriteQueue::new(QUEUE_BYTES));
+        let writes = PrimaryWrites::default();
+        assert!(writes.queue.set(Arc::clone(&queue)).is_ok());
+        let (reply, _answer) = tokio::sync::oneshot::channel();
+        let inputs = (0..=GROUP_REQUESTS).map(|_| sub(1, 1)).collect();
+        let err = writes
+            .enqueue(
+                inputs,
+                WriteResponder::Peer(reply),
+                Instant::now() + QUEUE_WAIT,
+            )
+            .unwrap_err();
+        assert_eq!(err.message, "duplicate tablet in primary request");
+        assert!(queue.state.lock().pending.is_empty());
+        assert_eq!(writes.bytes.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -2291,10 +2415,47 @@ mod tests {
         .await
         .unwrap();
 
-        // Warm write on the same caught-up tablet: must omit known_defs (0 definitions).
+        // A warm frame with just the row fits in 116 bytes, but replay must
+        // carry its definition too. Use small limits to exercise both guards
+        // without allocating a production-sized frame or writing a WAL tail.
         tokio::task::spawn_blocking({
             let primary = primary.clone();
-            move || primary.product_write(NodeId(1), vec![sub(2, 2)]).unwrap()
+            move || {
+                let write = |id, limit| {
+                    let input = PrimaryWriteInput::measure_with_limit(sub(id, id), limit);
+                    primary
+                        .run_primary_group(vec![vec![input]])
+                        .unwrap()
+                        .0
+                        .pop()
+                        .unwrap()
+                };
+                for limit in [1, 116] {
+                    let error = write(2, limit).err().unwrap();
+                    assert_eq!(error.status_code, 503);
+                    assert!(error.message.contains("single secondary frame"));
+                    assert_eq!(watermarks(&primary), (TabletSeq(1), TabletSeq(1)));
+                    // An exact durable retry adds no new sequence or frame.
+                    assert!(matches!(write(1, limit), Ok(PrimaryReply::Accepted(_))));
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(*replicate_def_counts.lock(), vec![(true, 1)]);
+
+        // A fitting warm write must still omit known_defs after full preflight.
+        tokio::task::spawn_blocking({
+            let primary = primary.clone();
+            move || {
+                let input = PrimaryWriteInput::measure_with_limit(sub(2, 2), 256);
+                assert_eq!(input.replica_frame, ReplicaFrameSize::Measure(256));
+                let replies = primary.run_primary_group(vec![vec![input]]).unwrap().0;
+                assert!(matches!(
+                    replies.as_slice(),
+                    [Ok(PrimaryReply::Accepted(_))]
+                ));
+            }
         })
         .await
         .unwrap();
@@ -2445,10 +2606,13 @@ mod tests {
 
         // Tablets 1 and 4 share a primary. Only the existing series on 1 can
         // commit. A remote coordinator must still verify it before reporting 429.
+        let mixed_checks = Arc::new(AtomicUsize::new(0));
         let server_a = tokio::spawn(primary_rpc.serve(listener_a, {
             let primary = primary.clone();
-            move |_, method, body| {
+            let mixed_checks = mixed_checks.clone();
+            move |peer, method, body| {
                 let primary = primary.clone();
+                let mixed_checks = mixed_checks.clone();
                 async move {
                     if method == peer_rpc::PRIMARY_WRITE {
                         let response = primary.receive_primary_rpc(body).await?;
@@ -2460,10 +2624,17 @@ mod tests {
                         assert_eq!(reply["leases"].as_array().unwrap().len(), 1);
                         return Ok(response);
                     }
+                    if method == peer_rpc::EXEMPLAR_WRITE {
+                        return primary.receive_product_rpc(peer, method, &body);
+                    }
                     assert_eq!(method, peer_rpc::VERIFY_BATCH);
                     let batch: Vec<ProductReadTicket> = serde_json::from_slice(&body).unwrap();
                     assert_eq!(batch.len(), 1);
                     assert_eq!(batch[0].ticket.tablet_id, TabletId(1));
+                    if mixed_checks.fetch_add(1, Ordering::Relaxed) == 1 {
+                        // Only the first check of the exemplar-bearing retry succeeds.
+                        return primary.receive_product_rpc(peer, method, &body);
+                    }
                     Err("simulated mixed write lease loss".into())
                 }
             }
@@ -2479,7 +2650,7 @@ mod tests {
             assert_eq!(quota.unwrap().status_code, 429);
             assert_eq!(tickets.len(), 1);
             primary.verify_tickets_before_return(&tickets).unwrap();
-            let dispatch = |runtime: &ClusterRuntime| {
+            let dispatch = |runtime: &ClusterRuntime, with_exemplar: bool| {
                 let auth = AuthorizedWriteContext {
                     principal_id: None,
                     scope_id: ScopeId::DEFAULT,
@@ -2488,21 +2659,55 @@ mod tests {
                     passthrough_scope_org_id: None,
                     is_platform_admin: false,
                 };
-                let plan = DecodedWritePlan {
+                let mut plan = DecodedWritePlan {
                     floats: 2,
                     histograms: 0,
                     tablet_batches: mixed(),
                     exemplars: Default::default(),
                 };
+                if with_exemplar {
+                    // The exemplar belongs to the accepted series on shared tablet 1.
+                    let raw = b"\x0a\x1d\x0a\x13\x0a\x08__name__\x12\x07grouped\
+                                \x12\x02\x10\x07\x1a\x02\x18\x07";
+                    plan.exemplars = decode_and_route_write(
+                        WriteProtocol::V1,
+                        raw,
+                        raw,
+                        ScopeId::DEFAULT,
+                        false,
+                        &write_test_snapshot(),
+                        Some(WriteExtras {
+                            metadata: &mut |_| {},
+                            exemplars: &runtime.exemplars,
+                        }),
+                    )
+                    .unwrap()
+                    .exemplars;
+                }
                 runtime
                     .dispatch_authorized_write(&auth, plan, &MetadataUpdates::default())
                     .unwrap_err()
             };
-            let local = dispatch(&primary);
+            let local = dispatch(&primary, true);
             assert_eq!((local.status_code, local.written.floats), (429, 1));
-            let remote = dispatch(&secondary);
+            assert_eq!(local.written.exemplars, 1);
+            assert_eq!(primary.metrics_snapshot().samples_ingested, 1);
+            let remote = dispatch(&secondary, false);
             assert_eq!((remote.status_code, remote.written.floats), (503, 0));
             assert!(remote.message.contains("simulated mixed write lease loss"));
+            assert_eq!(mixed_checks.load(Ordering::Relaxed), 1);
+            let retry = dispatch(&secondary, true);
+            assert_eq!(retry.status_code, 503);
+            assert!(retry.message.contains("simulated mixed write lease loss"));
+            assert_eq!(mixed_checks.load(Ordering::Relaxed), 3);
+            assert_eq!(retry.written, WriteSummary::default());
+            assert_eq!(secondary.metrics_snapshot().samples_ingested, 0);
+            for (runtime, accepted) in [(&primary, 1), (&secondary, 0)] {
+                let mut metrics = String::new();
+                runtime.append_exemplar_metrics(&mut metrics);
+                let expected = format!("hourwing_exemplars_accepted_total {accepted}");
+                assert!(metrics.lines().any(|line| line == expected));
+            }
         })
         .await
         .unwrap();

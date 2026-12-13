@@ -1126,6 +1126,78 @@ fn cross_epoch_retries_survive_group_commit_and_restart() {
 }
 
 #[test]
+fn lost_group_reply_can_be_recovered_after_ttl_without_reviving_client_ids() {
+    use hourwing_tablet_store::PreparedReplicateBatch;
+    for checkpoint in [None, Some(false), Some(true)] {
+        let clock = Arc::new(SimClock::default());
+        let (mut source, frames) = retagged_tail(&clock);
+        let fs = CrashFs::new();
+        let mut target = replacement(&fs, &clock);
+        let accepted = target.apply_node_replicate_batch(NodeReplicateBatch {
+            frames: frames.clone(),
+        });
+        assert!(accepted.results.iter().all(Result::is_ok));
+        assert_eq!(accepted.wal_sync_ops, 1);
+        // The secondary was durable, but the primary never got its reply.
+        assert_eq!(
+            source.tablet_fence_state(TID).unwrap().committed_seq,
+            TabletSeq::ZERO
+        );
+        clock.advance_ms(DEFAULT_RETRY_LEDGER_TTL_MS + 1);
+        if let Some(v2) = checkpoint {
+            if v2 {
+                target.enable_catalog_v2();
+            }
+            let shared = Mutex::new(target);
+            let step = OnlineMaintenance::default()
+                .step_at_wall_ms(&shared, 2000)
+                .unwrap();
+            assert_eq!(step.checkpoint_rows, 4);
+            drop(shared);
+        } else {
+            drop(target);
+        }
+        let mut target = open(&fs.crash_image().recover(), "/secondary", &clock);
+        assert!(target.export_portable_retry_ledger(TID).unwrap().is_empty());
+        let syncs = target.total_wal_syncs();
+        let pending = source.pending_primary_replication(TID, Epoch(2)).unwrap();
+        assert_eq!(pending.len(), 2);
+        let verify = |target: &mut Pool, frames| {
+            let PreparedReplicateBatch::Immediate(reply) =
+                target.prepare_verified_primary_batch(NodeReplicateBatch { frames })
+            else {
+                panic!("an already committed response must require no new WAL write")
+            };
+            assert_eq!(reply.wal_sync_ops, 0);
+            reply.results
+        };
+        let mut invalid = vec![pending[0].clone(); 6];
+        invalid[0].sub_batch_id = SubBatchId(91);
+        invalid[1].payload_sha256[0] ^= 0xff;
+        invalid[2].epoch = Epoch(1);
+        invalid[3].samples[0].origin.epoch = 2;
+        invalid[4].inline_series_defs[0].canonical_labels[0]
+            .value
+            .push('x');
+        invalid[5].piggybacked_committed_seq = TabletSeq::ZERO;
+        assert!(verify(&mut target, invalid).iter().all(Result::is_err));
+        let receipts = verify(&mut target, pending);
+        assert!(receipts.iter().all(Result::is_ok), "{receipts:?}");
+        assert_eq!(receipts[1].as_ref().unwrap().durable_seq, TabletSeq(2));
+        assert!(target.export_portable_retry_ledger(TID).unwrap().is_empty());
+        let expired = target.apply_node_replicate_batch(NodeReplicateBatch { frames });
+        assert!(expired.results.iter().all(Result::is_err));
+        assert_eq!(target.total_wal_syncs(), syncs);
+        source
+            .advance_committed_seq(TID, Epoch(2), TabletSeq(2))
+            .unwrap();
+        let watermark = ReadWatermark::new(Epoch(2), TabletSeq(2));
+        assert_eq!(rows(&target, watermark), rows(&source, watermark));
+        assert_eq!(rows(&target, watermark).len(), 4);
+    }
+}
+
+#[test]
 fn forged_retries_cannot_commit_a_retagged_frame_in_the_same_batch() {
     let clock = Arc::new(SimClock::default());
     let (_, tail) = retagged_tail(&clock);

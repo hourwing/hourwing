@@ -704,6 +704,24 @@ fn committed_coverage_after_reopen_preserves_legacy_row_origin_fallback() {
         file.sync_all().unwrap();
         drop(file);
 
+        let check_product_open = || {
+            let result = PersistentTabletPool::open_product(fs.clone(), dir, clock.clone(), config);
+            if legacy {
+                assert!(matches!(
+                    result,
+                    Err(ContractError::CorruptFormat(
+                        "sample sequence disagrees with WAL frame"
+                    ))
+                ));
+                let file = fs.open(&wal_path, Open::READ).unwrap();
+                let mut bytes = vec![0; encoded.len()];
+                read_exact_at(&file, &mut bytes, WAL_SEGMENT_HEADER_LEN as u64).unwrap();
+                assert_eq!(bytes, encoded, "a bad sequence is not a torn tail");
+            } else {
+                drop(result.unwrap());
+            }
+        };
+        check_product_open();
         let mut pool = open();
         // Publish the two durable writes without draining their uncommitted staging rows.
         let other = TabletId(2);
@@ -719,6 +737,7 @@ fn committed_coverage_after_reopen_preserves_legacy_row_origin_fallback() {
         .unwrap();
         drop(pool);
 
+        check_product_open();
         let mut pool = open();
         assert_eq!(pool.maintenance_backlog().0, 2);
         assert!(pool

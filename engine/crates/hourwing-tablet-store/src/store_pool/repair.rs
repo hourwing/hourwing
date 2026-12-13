@@ -661,6 +661,11 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             .collect();
         ledger.install_portable_entries(&kept_receipts, now)?;
         ledger.install_portable_entries(&rejoin.retry_ledger, now)?;
+        for receipt in state.retry_ledger.local_replications() {
+            if receipt.receipt.tablet_seq <= keep {
+                ledger.remember_replication(*receipt)?;
+            }
+        }
         state.retry_ledger = Arc::new(ledger);
 
         let mut coverage = state.coverage.rejoin(
