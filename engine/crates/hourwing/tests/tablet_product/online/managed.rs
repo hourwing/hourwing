@@ -59,14 +59,17 @@ impl Drop for Task {
 }
 
 fn contiguous() -> Vec<TcpListener> {
-    eventually("six consecutive free peer ports", || {
-        let first = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base = first.local_addr().unwrap().port();
-        let mut sockets = vec![first];
-        for offset in 1..6 {
-            sockets.push(TcpListener::bind(("127.0.0.1", base.checked_add(offset)?)).ok()?);
-        }
-        Some(sockets)
+    // The last two listeners start after many outbound connections. Using
+    // ephemeral ports here can leave a future listen address in TIME_WAIT.
+    // Probe a complete block below the default Linux and Darwin ephemeral
+    // ranges, with a distinct starting block for concurrent test processes.
+    let mut block = (std::process::id() % 2000) as u16;
+    eventually("eight consecutive free supervisor ports", || {
+        let base = 11000 + 8 * block;
+        block = (block + 1) % 2000;
+        (base..base + 8)
+            .map(|port| TcpListener::bind(("127.0.0.1", port)).ok())
+            .collect()
     })
 }
 
@@ -122,9 +125,7 @@ fn start_join_and_restart_preserve_series_and_follow_voters() {
         root.join("hourwing-test-server"),
     )
     .unwrap();
-    let mut sockets = contiguous();
-    sockets.push(TcpListener::bind("127.0.0.1:0").unwrap());
-    sockets.push(TcpListener::bind("127.0.0.1:0").unwrap());
+    let sockets = contiguous();
     let external = sockets[6].local_addr().unwrap();
     let nodes: Vec<_> = (1..=6)
         .map(|id| Node {

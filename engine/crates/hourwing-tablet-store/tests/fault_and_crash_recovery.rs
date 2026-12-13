@@ -676,15 +676,20 @@ fn online_checkpoint_and_compaction_recover_at_each_directory_barrier() {
 
 #[test]
 fn online_manifest_preserves_concurrent_writes_and_pinned_reads() {
-    exercise_concurrent_online_publication(false);
+    exercise_concurrent_online_publication(false, false);
 }
 
 #[test]
 fn v2_catalog_replays_definitions_appended_after_capture_and_publishes_them() {
-    exercise_concurrent_online_publication(true);
+    exercise_concurrent_online_publication(true, false);
 }
 
-fn exercise_concurrent_online_publication(segmented: bool) {
+#[test]
+fn v2_catalog_replays_concurrent_definitions_with_a_partially_full_l0_batch() {
+    exercise_concurrent_online_publication(true, true);
+}
+
+fn exercise_concurrent_online_publication(segmented: bool, batch_small: bool) {
     use hourwing_faultfs::{DirEntry, Metadata, Open};
     use hourwing_tablet_store::OnlineMaintenance;
     use parking_lot::Mutex;
@@ -740,6 +745,12 @@ fn exercise_concurrent_online_publication(segmented: bool) {
 
     let (clock, _, fs, baseline) = seed_baseline_cluster();
     drop(baseline);
+    let mut config = TabletPoolConfig::default();
+    if segmented && !batch_small {
+        // Cover simultaneous L0 unlink and publication even when a new
+        // checkpoint arrives on the same turn.
+        config.planner_config.max_l0_batch = 1;
+    }
     let disk = Mutex::new(
         PersistentTabletPool::open(
             PauseManifest {
@@ -748,7 +759,7 @@ fn exercise_concurrent_online_publication(segmented: bool) {
             },
             "/v4",
             clock.clone(),
-            TabletPoolConfig::default(),
+            config,
         )
         .unwrap(),
     );
@@ -830,7 +841,7 @@ fn exercise_concurrent_online_publication(segmented: bool) {
         assert!(step.manifest_published);
         assert_eq!(step.checkpoint_parts, 1);
         assert_eq!(step.checkpoint_rows, 257);
-        assert_eq!(step.compactions, 1);
+        assert_eq!(step.compactions, usize::from(!batch_small));
         (committed, durable)
     });
     {
@@ -871,7 +882,10 @@ fn exercise_concurrent_online_publication(segmented: bool) {
     let pinned_rows = pinned
         .query_series_samples(series, TimeRange::inclusive(0, 3_000).unwrap())
         .unwrap();
-    assert!(!pinned_rows.is_empty(), "the old L0 reader survives unlink");
+    assert!(
+        !pinned_rows.is_empty(),
+        "the old L0 reader survives publication"
+    );
     drop(pinned);
     drop(disk);
 
