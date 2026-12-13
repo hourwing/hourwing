@@ -28,6 +28,8 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 
 ## Benchmarks & Machine-Readable Evidence
 
+- [Paged series membership and label IDs](evidence/2026-12-13-index-residency.md) and [receipts](evidence/2026-12-13-index-residency.json). Includes all four churn results, an interrupted run and a full two-million-series repeat.
+
 - [Longer history and low-rate maintenance](evidence/2026-12-13-maintenance.md) and [receipts](evidence/2026-12-13-maintenance.json). Includes on-disk file counts, a 48-round memory miss and a two-million-series deadline miss.
 - [Cold history under a 256 MiB node target](evidence/2026-12-13-history-budget.md) and [receipts](evidence/2026-12-13-history-budget.json). Includes two finite churn checks and a failed five-second deadline check at two million active series.
 
