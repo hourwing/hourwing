@@ -957,6 +957,12 @@ impl ClusterRuntime {
                     ("budget_bytes", "gauge", cache.budget as u64),
                     ("eager_charge_bytes", "gauge", cache.eager_bytes as u64),
                     ("hot_charge_bytes", "gauge", cache.hot_bytes as u64),
+                    (
+                        "metric_filter_bytes",
+                        "gauge",
+                        cache.metric_filter_bytes as u64,
+                    ),
+                    ("metric_rejects_total", "counter", cache.metric_rejects),
                     ("hits_total", "counter", cache.hits),
                     ("misses_total", "counter", cache.misses),
                     ("evictions_total", "counter", cache.evictions),

@@ -2612,6 +2612,9 @@ impl ReplicaSeriesDirectory {
         } else {
             self.posting_version = Arc::default();
         }
+        if let Some(cache) = &self.label_index.cache {
+            cache.record_metric(def.scope_id, &def.canonical_labels);
+        }
         self.label_index
             .insert(def.scope_id, def.series_id, &def.canonical_labels);
         self.insert_definition(def);
@@ -3211,6 +3214,63 @@ mod tests {
         }
         drop(dir);
         assert_eq!(cache.stats().hot_bytes, 0);
+    }
+
+    #[test]
+    fn demoted_index_rejects_unknown_metrics_without_scanning_history() {
+        let cache = Arc::new(LabelCache::new(8192));
+        let mut directory = ReplicaSeriesDirectory::with_label_cache(
+            TabletId(1),
+            SlotRange::new(0, 127).unwrap(),
+            Some(cache.clone()),
+        );
+        let scope = ScopeId(2);
+        for local in 1..=128 {
+            directory
+                .apply_series_def(cold_definition(local, scope.0, "common"))
+                .unwrap();
+        }
+        assert_eq!(cache.stats().demotions, 1);
+        let before = cache.stats();
+        let mut scans = 0;
+        let mut skipped = None;
+        for index in 0..64 {
+            let metric = format!("missing_{index}");
+            let candidates = directory.label_candidates_with_scan_check(
+                scope,
+                &[vec![
+                    exact_label(b"__name__", metric.as_bytes()),
+                    exact_label(b"host", b"common"),
+                ]],
+                || {
+                    scans += 1;
+                    false
+                },
+            );
+            if candidates == Some(Vec::new()) {
+                skipped = Some(metric);
+            }
+        }
+        let after = cache.stats();
+        assert_eq!(after.metric_rejects + scans, 64);
+        assert_eq!(after.metric_filter_bytes, before.metric_filter_bytes);
+        assert_eq!(after.hot_bytes, 0);
+        let metric = skipped.expect("some negative lookups should skip the fallback");
+        let query = || vec![exact_label(b"__name__", metric.as_bytes())];
+        assert!(directory
+            .label_candidates(
+                scope,
+                &[query(), vec![exact_label(b"__name__", b"cpu_total")],]
+            )
+            .is_none());
+        let mut added = cold_definition(129, scope.0, "unique");
+        added.canonical_labels = sample_labels(&metric, "unique");
+        directory.apply_series_def(added.clone()).unwrap();
+        assert_eq!(
+            directory.label_candidates(scope, &[query()]),
+            Some(vec![added.series_id])
+        );
+        assert_eq!(cache.stats().metric_rejects, after.metric_rejects);
     }
 
     #[test]

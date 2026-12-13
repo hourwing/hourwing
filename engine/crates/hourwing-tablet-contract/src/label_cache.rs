@@ -4,7 +4,9 @@
 
 use crate::ids::{ScopeId, SeriesId};
 use crate::label_index::{LabelTerm, ValueSelector};
+use crate::series::CanonicalLabel;
 use std::collections::BTreeMap;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -18,6 +20,11 @@ pub struct LabelCache {
     next_version: AtomicU64,
     demotions: AtomicU64,
     scans: AtomicU64,
+    // Shared across tablets. Never evict bits while a directory can refer
+    // to this cache. A full filter simply falls back to exact lookup.
+    metric_words: Box<[AtomicU64]>,
+    metric_hasher: RandomState,
+    metric_rejects: AtomicU64,
     hot: Mutex<HotPostings>,
 }
 
@@ -26,6 +33,8 @@ pub struct LabelCacheStats {
     pub budget: usize,
     pub eager_bytes: usize,
     pub hot_bytes: usize,
+    pub metric_filter_bytes: usize,
+    pub metric_rejects: u64,
     pub hits: u64,
     pub misses: u64,
     pub evictions: u64,
@@ -146,6 +155,11 @@ impl LabelCache {
             next_version: AtomicU64::new(1),
             demotions: AtomicU64::new(0),
             scans: AtomicU64::new(0),
+            metric_words: (0..(budget / 256).min(64 << 10) / size_of::<AtomicU64>())
+                .map(|_| AtomicU64::new(0))
+                .collect(),
+            metric_hasher: RandomState::new(),
+            metric_rejects: AtomicU64::new(0),
             hot: Mutex::default(),
         }
     }
@@ -156,6 +170,8 @@ impl LabelCache {
             budget: self.budget,
             eager_bytes: self.eager_bytes.load(Ordering::Relaxed),
             hot_bytes: hot.bytes,
+            metric_filter_bytes: std::mem::size_of_val(&*self.metric_words),
+            metric_rejects: self.metric_rejects.load(Ordering::Relaxed),
             hits: hot.hits,
             misses: hot.misses,
             evictions: hot.evictions,
@@ -215,6 +231,51 @@ impl LabelCache {
         self.demotions.fetch_add(1, Ordering::Relaxed);
     }
 
+    fn metric_word(&self, scope: ScopeId, value: &[u8]) -> (&AtomicU64, u64) {
+        let hash = self.metric_hasher.hash_one((scope, value));
+        let index = (hash >> 32) as usize % self.metric_words.len();
+        let mask = 1u64 << (hash & 63) | 1u64 << ((hash >> 6) & 63) | 1u64 << ((hash >> 12) & 63);
+        (&self.metric_words[index], mask)
+    }
+
+    /// Record before a new definition can be published, including after an
+    /// index demotion. Bits set by an aborted branch only cause extra probes.
+    pub(crate) fn record_metric(&self, scope: ScopeId, labels: &[CanonicalLabel]) {
+        if self.metric_words.is_empty() {
+            return;
+        }
+        let Some(metric) = labels.iter().find(|label| label.name == "__name__") else {
+            return;
+        };
+        let (word, bits) = self.metric_word(scope, metric.value.as_bytes());
+        if word.load(Ordering::Relaxed) & bits != bits {
+            word.fetch_or(bits, Ordering::Relaxed);
+        }
+    }
+
+    fn rejects_metric(&self, scope: ScopeId, clauses: &[Vec<LabelTerm<'_>>]) -> bool {
+        if self.metric_words.is_empty() || clauses.is_empty() {
+            return false;
+        }
+        let absent = |value: &[u8]| {
+            let (word, bits) = self.metric_word(scope, value);
+            !value.is_empty() && word.load(Ordering::Relaxed) & bits != bits
+        };
+        // A disjunction needs independent negative evidence for every branch.
+        clauses.iter().all(|terms| {
+            terms.iter().any(|term| match term {
+                LabelTerm::Require { name, values } if *name == b"__name__" => match values {
+                    ValueSelector::Exact(value) => absent(value),
+                    ValueSelector::AnyOf(choices) => {
+                        !choices.is_empty() && choices.iter().all(|v| absent(v))
+                    }
+                    ValueSelector::Matching(_) => false,
+                },
+                _ => false,
+            })
+        })
+    }
+
     pub(crate) fn candidates(
         self: &Arc<Self>,
         version: &OnceLock<PostingVersion>,
@@ -222,6 +283,10 @@ impl LabelCache {
         clauses: &[Vec<LabelTerm<'_>>],
         collect: impl FnOnce(&[u8], &[u8], usize) -> Option<Vec<SeriesId>>,
     ) -> Option<Vec<SeriesId>> {
+        if self.rejects_metric(scope, clauses) {
+            self.metric_rejects.fetch_add(1, Ordering::Relaxed);
+            return Some(Vec::new());
+        }
         let result = self.hot_candidates(version, scope, clauses, collect);
         if result.is_none() {
             self.scans.fetch_add(1, Ordering::Relaxed);
@@ -248,7 +313,7 @@ impl LabelCache {
                 _ => None,
             })
             .min_by_key(|(name, _)| *name == b"__name__")?;
-        let budget = self.budget / 4;
+        let budget = self.budget / 4 - std::mem::size_of_val(&*self.metric_words);
         if name.len() + value.len() + 256 > budget {
             return None;
         }
@@ -280,6 +345,33 @@ impl LabelCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metric_filter_is_bounded_and_cannot_reject_on_collisions_or_empty_terms() {
+        let scope = ScopeId(3);
+        let choices = [b"absent".to_vec(), b"pressure".to_vec()];
+        let query = [vec![LabelTerm::Require {
+            name: b"__name__",
+            values: ValueSelector::AnyOf(&choices),
+        }]];
+        let tiny = LabelCache::new(16);
+        assert_eq!(tiny.stats().metric_filter_bytes, 0);
+        assert!(!tiny.rejects_metric(scope, &query));
+        let cache = LabelCache::new(usize::MAX);
+        assert_eq!(cache.stats().metric_filter_bytes, 64 << 10);
+        assert!(cache.rejects_metric(scope, &query));
+        assert!(!cache.rejects_metric(scope, &[]));
+        assert!(!cache.rejects_metric(scope, &[Vec::new()]));
+        cache.record_metric(
+            scope,
+            &[CanonicalLabel::new("__name__", "pressure").unwrap()],
+        );
+        assert!(!cache.rejects_metric(scope, &query));
+        for word in &cache.metric_words {
+            word.store(u64::MAX, Ordering::Relaxed);
+        }
+        assert!(!cache.rejects_metric(ScopeId(42), &query));
+    }
 
     #[test]
     fn version_retirement_is_bounded_and_never_waits_for_a_cache_reader() {
