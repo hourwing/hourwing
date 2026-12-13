@@ -1143,6 +1143,25 @@ impl CompactSeriesStore {
         self.slots.get(series_id)
     }
 
+    #[inline]
+    fn matches_identity(
+        &self,
+        delta: &DeltaDefinitionsMap,
+        id: SeriesId,
+        scope: ScopeId,
+        labels: &[CanonicalLabel],
+    ) -> bool {
+        if let Some(existing) = delta.get(&id) {
+            return existing.scope_id == scope && existing.matches(labels);
+        }
+        self.get_slot(id).is_some_and(|slot| {
+            slot.scope_id == scope
+                && self
+                    .arena
+                    .eq_labels(slot.slab_idx(), slot.offset(), slot.len(), labels)
+        })
+    }
+
     fn decode_def(&self, series_id: SeriesId, slot: CompactSeriesSlot) -> SeriesDef {
         SeriesDef {
             scope_id: slot.scope_id,
@@ -1799,23 +1818,17 @@ impl FlatAliasIndex {
         store: &CompactSeriesStore,
         delta: &DeltaDefinitionsMap,
         fingerprint: u64,
-        scope_id: ScopeId,
-        labels: &[CanonicalLabel],
+        def: &SeriesDef,
+        pending: Option<&IdentityBucket>,
     ) -> bool {
         let matches = |&existing_id: &SeriesId| {
-            if let Some(d) = delta.get(&existing_id) {
-                return d.scope_id == scope_id && d.matches(labels);
-            }
-            store.get_slot(existing_id).is_some_and(|slot| {
-                slot.scope_id == scope_id
-                    && store
-                        .arena
-                        .eq_labels(slot.slab_idx(), slot.offset(), slot.len(), labels)
-            })
+            store.matches_identity(delta, existing_id, def.scope_id, &def.canonical_labels)
         };
-        self.table
-            .find(fingerprint, |(fp, id)| *fp == fingerprint && matches(id))
-            .is_some()
+        pending.is_some_and(|bucket| bucket.ids().iter().any(matches))
+            || self
+                .table
+                .find(fingerprint, |(fp, id)| *fp == fingerprint && matches(id))
+                .is_some()
             || self
                 .cold
                 .as_ref()
@@ -2674,71 +2687,62 @@ impl ReplicaSeriesDirectory {
         }
     }
 
-    #[inline]
+    #[cfg(test)]
     fn has_matching_identity(
         &self,
-        existing_id: SeriesId,
-        scope_id: ScopeId,
+        id: SeriesId,
+        scope: ScopeId,
         labels: &[CanonicalLabel],
     ) -> bool {
-        if !self.delta.is_empty() {
-            if let Some(existing) = self.delta.get(&existing_id) {
-                return existing.scope_id == scope_id && existing.matches(labels);
-            }
-        }
-        self.store.get_slot(existing_id).is_some_and(|slot| {
-            slot.scope_id == scope_id
-                && self
-                    .store
-                    .arena
-                    .eq_labels(slot.slab_idx(), slot.offset(), slot.len(), labels)
-        })
+        self.store.matches_identity(&self.delta, id, scope, labels)
     }
 
     fn record_identity_with_fingerprint(&mut self, fingerprint: u64, def: &SeriesDef) {
+        use std::collections::btree_map::Entry;
+
         if self.has_aliases {
             return;
         }
-        let in_delta = !self.delta_identities.is_empty()
-            && self
-                .delta_identities
-                .get(&fingerprint)
-                .is_some_and(|bucket| {
-                    bucket.ids().iter().any(|&id| {
-                        self.has_matching_identity(id, def.scope_id, &def.canonical_labels)
-                    })
-                });
-        if in_delta
-            || self.fast_identities.contains_matching_identity(
-                &self.store,
-                &self.delta,
-                fingerprint,
-                def.scope_id,
-                &def.canonical_labels,
-            )
-        {
+        // Reuse the tree position after the full-key and sealed-page checks.
+        // An unshared directory with no edits never needs a tree entry.
+        let entry = if self.delta_identities.is_empty() {
+            None
+        } else {
+            Some(self.delta_identities.entry(fingerprint))
+        };
+        let pending = match &entry {
+            Some(Entry::Occupied(bucket)) => Some(bucket.get()),
+            _ => None,
+        };
+        if self.fast_identities.contains_matching_identity(
+            &self.store,
+            &self.delta,
+            fingerprint,
+            def,
+            pending,
+        ) {
             self.has_aliases = true;
             return;
         }
-        if !self.delta_identities.is_empty() {
-            if let Some(table) = Arc::get_mut(&mut self.fast_identities) {
-                let delta = std::mem::take(&mut self.delta_identities);
-                for (fp, bucket) in delta {
+        if let Some(table) = Arc::get_mut(&mut self.fast_identities) {
+            if entry.is_some() {
+                for (fp, bucket) in std::mem::take(&mut self.delta_identities) {
                     for &sid in bucket.ids() {
                         table.insert(fp, sid);
                     }
                 }
             }
-        }
-        if let Some(table) = Arc::get_mut(&mut self.fast_identities) {
             table.insert(fingerprint, def.series_id);
         } else {
-            match self.delta_identities.get_mut(&fingerprint) {
+            match entry {
+                Some(Entry::Occupied(mut slot)) => slot.get_mut().insert_id(def.series_id),
+                Some(Entry::Vacant(slot)) => {
+                    slot.insert(IdentityBucket::One(def.series_id));
+                }
                 None => {
                     self.delta_identities
                         .insert(fingerprint, IdentityBucket::One(def.series_id));
                 }
-                Some(bucket) => bucket.insert_id(def.series_id),
             }
         }
     }
@@ -4126,6 +4130,58 @@ mod tests {
             .is_ok());
         assert!(dir.verify_known_series(ScopeId(2), sparse_id).is_err());
         assert_eq!(dir.get(sparse_id), Some(sparse_def));
+    }
+
+    #[test]
+    fn pinned_alias_buckets_survive_collisions_release_and_paging() {
+        let mut dir = Arc::new(ReplicaSeriesDirectory::new(
+            TabletId(1),
+            SlotRange::new(3, 3).unwrap(),
+        ));
+        // Only the fingerprint is synthetic. Install the real packed labels.
+        let insert = |dir: &mut Arc<ReplicaSeriesDirectory>, fp, def: &SeriesDef| {
+            let change = dir.classify_definition(def).unwrap();
+            let key = (fp, PendingDefinition::pack(def).packed);
+            Arc::make_mut(dir).install_definition(def, change, Some(key));
+        };
+        let pinned = dir.clone();
+        let first = cold_definition(1, 2, "a");
+        let other = cold_definition(2, 2, "b");
+        let collision = 42;
+        insert(&mut dir, collision, &first);
+        insert(&mut dir, 99, &cold_definition(3, 2, "c"));
+        insert(&mut dir, collision, &other);
+        assert!(!dir.has_label_aliases());
+        assert_eq!(dir.delta_identities.len(), 2);
+        assert_eq!(
+            dir.delta_identities[&collision].ids(),
+            &[first.series_id, other.series_id]
+        );
+        assert!(pinned.is_empty());
+        let mut branch = dir.clone();
+        insert(&mut branch, collision, &cold_definition(4, 2, "b"));
+        assert!(branch.has_label_aliases());
+        drop(branch);
+        drop(pinned);
+
+        // The next write must drain both buckets and still distinguish scopes.
+        insert(&mut dir, collision, &cold_definition(4, 3, "a"));
+        assert!(!dir.has_label_aliases());
+        assert!(dir.delta_identities.is_empty());
+        assert_eq!(dir.fast_identities.table.len(), 4);
+        assert!(write_pages(dir.page_plan(1).unwrap()).install(&mut dir, None));
+        assert_eq!(dir.paged_identities(), 4);
+
+        // A nonmatching pending bucket must not hide an alias in a sealed run.
+        let sealed = dir.clone();
+        let later = cold_definition(5, 2, "d");
+        insert(&mut dir, collision, &later);
+        assert!(!dir.has_label_aliases());
+        insert(&mut dir, collision, &cold_definition(6, 2, "b"));
+        assert!(dir.has_label_aliases());
+        assert!(!sealed.has_label_aliases());
+        assert_eq!(sealed.get(other.series_id), Some(other));
+        assert!(!sealed.contains_series(later.series_id));
     }
 
     #[test]
