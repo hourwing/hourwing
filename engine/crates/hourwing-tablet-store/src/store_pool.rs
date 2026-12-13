@@ -1043,15 +1043,24 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             );
             expected_wal_seq.insert(tid, entry.fence.checkpoint_cut_seq.0.saturating_add(1));
             let slot_range = entry.fence.slot_range;
-            let mut directory =
-                ReplicaSeriesDirectory::with_label_cache(tid, slot_range, label_cache.clone());
+            let mut directory = Arc::new(ReplicaSeriesDirectory::with_label_cache(
+                tid,
+                slot_range,
+                label_cache.clone(),
+            ));
+            let mut rebuild = identity::Rebuild::new(
+                fs.as_ref(),
+                &root,
+                identity_threshold,
+                &mut identity_page_failures,
+            );
             if let Some(catalog) = &catalog_root {
                 catalog.visit_tablet_defs(fs.as_ref(), &root, tid, |def| {
-                    directory.apply_series_def(def)
+                    rebuild.apply(&mut directory, def)
                 })?;
             } else {
                 for def in entry.series_defs {
-                    directory.apply_series_def(def)?;
+                    rebuild.apply(&mut directory, def)?;
                 }
             }
 
@@ -1160,7 +1169,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     fence: entry.fence,
                     coverage: Arc::new(entry.coverage),
                     allocator: None,
-                    directory: Arc::new(directory),
+                    directory,
                     dirty_defs: Arc::new(BTreeMap::new()),
                     track_dirty_defs: catalog_root.is_some(),
                     retry_ledger: Arc::new(retry_ledger),
@@ -1505,15 +1514,19 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         for (&tid, state) in &mut tablets {
             wal_tracker.upsert_tablet_cut(tid, state.fence.checkpoint_cut_seq)?;
             if state.fence.role == TabletRole::Primary {
-                let mut alloc = PrimarySeriesAllocator::from_max_local_ids(
+                let mut alloc = Arc::new(PrimarySeriesAllocator::from_max_local_ids(
                     tid,
                     state.fence.slot_range,
                     &state.fence.max_local_by_slot,
-                )?;
-                for def in state.directory.all_defs() {
-                    alloc.restore_existing(def)?;
-                }
-                state.allocator = Some(Arc::new(alloc));
+                )?);
+                identity::Rebuild::new(
+                    fs.as_ref(),
+                    &root,
+                    identity_threshold,
+                    &mut identity_page_failures,
+                )
+                .seed(&mut state.directory, &mut alloc)?;
+                state.allocator = Some(alloc);
             } else {
                 state.allocator = None;
             }

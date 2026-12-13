@@ -4,6 +4,9 @@
 use super::*;
 use hourwing_tablet_contract::series::{IdentityPagePlan, PreparedIdentityPages};
 
+mod rebuild;
+pub(super) use rebuild::Rebuild;
+
 #[derive(Clone, Copy)]
 pub(super) struct PageBudget {
     minimum: usize,
@@ -97,6 +100,14 @@ impl DiskTabletState {
         *failures = failures.saturating_add(errors);
         for (_, pages) in ready {
             pages.install(&mut self.directory, self.allocator.as_mut());
+        }
+        // Restoring definitions, validating parts and seeding the allocator
+        // can fault the whole directory back in. No online readers exist yet.
+        if let Some(directory) = Arc::get_mut(&mut self.directory) {
+            rebuild::retire(|| directory.unpin_identity_pages());
+        }
+        if let Some(allocator) = self.allocator.as_mut().and_then(Arc::get_mut) {
+            rebuild::retire(|| allocator.unpin_identity_pages());
         }
     }
 }
