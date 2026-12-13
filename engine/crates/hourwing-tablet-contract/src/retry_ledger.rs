@@ -167,21 +167,59 @@ pub struct ExportedRetryLedgerEntry {
     pub age_ms: u64,
 }
 
+// Avoid u128 alignment padding in the two resident indexes. Big-endian
+// bytes preserve the public key's numeric order, including expiry ties.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct IndexKey {
+    scope: ScopeId,
+    batch: [u8; 16],
+}
+
+impl From<RetryLedgerKey> for IndexKey {
+    fn from(key: RetryLedgerKey) -> Self {
+        Self {
+            scope: key.scope_id,
+            batch: key.sub_batch_id.0.to_be_bytes(),
+        }
+    }
+}
+
+impl From<IndexKey> for RetryLedgerKey {
+    fn from(key: IndexKey) -> Self {
+        Self::new(key.scope, SubBatchId(u128::from_be_bytes(key.batch)))
+    }
+}
+
+type ExpiryKey = (MonoMillis, u64, IndexKey);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct IndexedEntry {
     /// Exact local monotonic expiration timestamp `recorded_at + ttl_ms` (or `target_now + (ttl_ms - age_ms)`).
     /// Ordering by `expires_at` preserves exact chronological age even when `target_now < age_ms` on a freshly booted peer!
     expires_at: MonoMillis,
     insert_seq: u64,
-    entry: RetryLedgerEntry,
+    payload_sha256: [u8; 32],
+    receipt: SubBatchReceipt,
+    recorded_at: MonoMillis,
+}
+
+impl IndexedEntry {
+    fn with_key(&self, key: IndexKey) -> RetryLedgerEntry {
+        RetryLedgerEntry {
+            key: key.into(),
+            payload_sha256: self.payload_sha256,
+            receipt: self.receipt,
+            recorded_at: self.recorded_at,
+        }
+    }
 }
 
 /// Bounded chronological + TTL idempotency ledger for one tablet replica.
 ///
 #[derive(Clone, Debug, Default)]
 struct RetryLedgerBase {
-    chronological: BTreeSet<(MonoMillis, u64, RetryLedgerKey)>,
-    by_key: BTreeMap<RetryLedgerKey, IndexedEntry>,
+    chronological: BTreeSet<ExpiryKey>,
+    by_key: BTreeMap<IndexKey, IndexedEntry>,
 }
 
 /// Orders entries by `(expires_at, insert_seq, key)` so
@@ -195,10 +233,10 @@ pub struct RetryLedger {
     config: RetryLedgerConfig,
     next_insert_seq: u64,
     base: Arc<RetryLedgerBase>,
-    added_chronological: BTreeSet<(MonoMillis, u64, RetryLedgerKey)>,
-    added_by_key: BTreeMap<RetryLedgerKey, IndexedEntry>,
-    removed_base: BTreeMap<RetryLedgerKey, (MonoMillis, u64)>,
-    base_min_cursor: Option<(MonoMillis, u64, RetryLedgerKey)>,
+    added_chronological: BTreeSet<ExpiryKey>,
+    added_by_key: BTreeMap<IndexKey, IndexedEntry>,
+    removed_base: BTreeMap<IndexKey, (MonoMillis, u64)>,
+    base_min_cursor: Option<ExpiryKey>,
     live_len: usize,
 }
 
@@ -264,7 +302,7 @@ impl RetryLedger {
     }
 
     #[inline]
-    fn get_live(&self, key: &RetryLedgerKey) -> Option<&IndexedEntry> {
+    fn get_live(&self, key: &IndexKey) -> Option<&IndexedEntry> {
         if let Some(entry) = self.added_by_key.get(key) {
             return Some(entry);
         }
@@ -274,7 +312,7 @@ impl RetryLedger {
         self.base.by_key.get(key)
     }
 
-    fn peek_base_min(&self) -> Option<(MonoMillis, u64, RetryLedgerKey)> {
+    fn peek_base_min(&self) -> Option<ExpiryKey> {
         let mut iter = match self.base_min_cursor {
             Some(cursor) => self
                 .base
@@ -298,7 +336,7 @@ impl RetryLedger {
         None
     }
 
-    fn peek_min_live(&self) -> Option<(MonoMillis, u64, RetryLedgerKey)> {
+    fn peek_min_live(&self) -> Option<ExpiryKey> {
         let base_min = self.peek_base_min();
         let added_min = self.added_chronological.first().copied();
         match (base_min, added_min) {
@@ -309,7 +347,7 @@ impl RetryLedger {
         }
     }
 
-    fn pop_min_live(&mut self) -> Option<(MonoMillis, u64, RetryLedgerKey)> {
+    fn pop_min_live(&mut self) -> Option<ExpiryKey> {
         self.flush_if_unique();
         if self.added_by_key.is_empty() && self.removed_base.is_empty() {
             if let Some(base) = Arc::get_mut(&mut self.base) {
@@ -358,7 +396,7 @@ impl RetryLedger {
         None
     }
 
-    fn remove_live_key(&mut self, key: RetryLedgerKey, exp: MonoMillis, seq: u64) {
+    fn remove_live_key(&mut self, key: IndexKey, exp: MonoMillis, seq: u64) {
         self.flush_if_unique();
         if self.added_by_key.is_empty() && self.removed_base.is_empty() {
             if let Some(base) = Arc::get_mut(&mut self.base) {
@@ -456,21 +494,22 @@ impl RetryLedger {
         now: MonoMillis,
     ) -> Result<LedgerLookup> {
         self.evict_expired(now);
-        let Some(indexed) = self.get_live(&key).copied() else {
+        let compact = IndexKey::from(key);
+        let Some(indexed) = self.get_live(&compact) else {
             return Ok(LedgerLookup::Fresh);
         };
         if now >= indexed.expires_at {
-            self.remove_live_key(key, indexed.expires_at, indexed.insert_seq);
+            self.remove_live_key(compact, indexed.expires_at, indexed.insert_seq);
             return Ok(LedgerLookup::Fresh);
         }
-        if &indexed.entry.payload_sha256 == payload_sha256 {
-            Ok(LedgerLookup::DuplicateHit(indexed.entry.receipt))
+        if &indexed.payload_sha256 == payload_sha256 {
+            Ok(LedgerLookup::DuplicateHit(indexed.receipt))
         } else {
             Err(ContractError::PayloadDigestMismatch(Box::new(
                 PayloadDigestMismatchError {
                     scope_id: key.scope_id,
                     sub_batch_id: key.sub_batch_id,
-                    expected_sha256: indexed.entry.payload_sha256,
+                    expected_sha256: indexed.payload_sha256,
                     actual_sha256: *payload_sha256,
                 },
             )))
@@ -491,13 +530,14 @@ impl RetryLedger {
             return Ok(());
         }
 
-        if let Some(existing) = self.get_live(&key) {
-            if existing.entry.payload_sha256 != payload_sha256 {
+        let compact = IndexKey::from(key);
+        if let Some(existing) = self.get_live(&compact) {
+            if existing.payload_sha256 != payload_sha256 {
                 return Err(ContractError::PayloadDigestMismatch(Box::new(
                     PayloadDigestMismatchError {
                         scope_id: key.scope_id,
                         sub_batch_id: key.sub_batch_id,
-                        expected_sha256: existing.entry.payload_sha256,
+                        expected_sha256: existing.payload_sha256,
                         actual_sha256: payload_sha256,
                     },
                 )));
@@ -515,16 +555,13 @@ impl RetryLedger {
 
         let seq = self.next_insert_seq;
         self.next_insert_seq = self.next_insert_seq.saturating_add(1);
-        let entry = RetryLedgerEntry {
-            key,
-            payload_sha256,
-            receipt,
-            recorded_at,
-        };
+        let key = compact;
         let indexed = IndexedEntry {
             expires_at,
             insert_seq: seq,
-            entry,
+            payload_sha256,
+            receipt,
+            recorded_at,
         };
         self.flush_if_unique();
         if self.added_by_key.is_empty() && self.removed_base.is_empty() {
@@ -553,75 +590,55 @@ impl RetryLedger {
         self.insert_with_expiry(key, payload_sha256, receipt, now, expires_at, now)
     }
 
-    fn for_each_live_in_order(&self, mut f: impl FnMut(&IndexedEntry)) {
-        let mut base_iter = match self.base_min_cursor {
+    fn for_each_live_in_order(&self, mut visit: impl FnMut(IndexKey, &IndexedEntry)) {
+        // Keep the matching receipt in the merge cursor. A snapshot needs
+        // one tree lookup per live key and no second copy of the key per value.
+        let mut base = match self.base_min_cursor {
             Some(cursor) => self
                 .base
                 .chronological
                 .range((Bound::Excluded(cursor), Bound::Unbounded)),
             None => self.base.chronological.range(..),
         }
-        .copied()
-        .filter(|&(_, seq, key)| {
-            if let Some(&(_, rem_seq)) = self.removed_base.get(&key) {
-                if rem_seq == seq {
-                    return false;
-                }
-            }
-            self.base
-                .by_key
+        .filter_map(|&item| {
+            let (_, seq, key) = item;
+            if self
+                .removed_base
                 .get(&key)
-                .is_some_and(|e| e.insert_seq == seq)
+                .is_some_and(|&(_, removed)| removed == seq)
+            {
+                return None;
+            }
+            let value = self.base.by_key.get(&key)?;
+            (value.insert_seq == seq).then_some((item, value))
         })
         .peekable();
-
-        let mut added_iter = self
+        let mut added = self
             .added_chronological
             .iter()
-            .copied()
-            .filter(|&(_, seq, key)| {
-                self.added_by_key
-                    .get(&key)
-                    .is_some_and(|e| e.insert_seq == seq)
+            .filter_map(|&item| {
+                let (_, seq, key) = item;
+                let value = self.added_by_key.get(&key)?;
+                (value.insert_seq == seq).then_some((item, value))
             })
             .peekable();
 
         loop {
-            match (base_iter.peek().copied(), added_iter.peek().copied()) {
-                (Some(b), Some(a)) => {
-                    if b <= a {
-                        base_iter.next();
-                        if let Some(indexed) = self.base.by_key.get(&b.2) {
-                            f(indexed);
-                        }
-                    } else {
-                        added_iter.next();
-                        if let Some(indexed) = self.added_by_key.get(&a.2) {
-                            f(indexed);
-                        }
-                    }
-                }
-                (Some(b), None) => {
-                    base_iter.next();
-                    if let Some(indexed) = self.base.by_key.get(&b.2) {
-                        f(indexed);
-                    }
-                }
-                (None, Some(a)) => {
-                    added_iter.next();
-                    if let Some(indexed) = self.added_by_key.get(&a.2) {
-                        f(indexed);
-                    }
-                }
+            let next = match (base.peek(), added.peek()) {
+                (Some((first, _)), Some((second, _))) if first > second => added.next(),
+                (Some(_), _) => base.next(),
+                (None, Some(_)) => added.next(),
                 (None, None) => break,
-            }
+            };
+            let ((_, _, key), value) = next.expect("peeked ledger entry");
+            visit(key, value);
         }
     }
 
     /// Exports active local entries in chronological order (for local single-node inspection/recovery).
     pub fn export_entries(&self) -> Vec<RetryLedgerEntry> {
         let mut out = Vec::with_capacity(self.live_len);
-        self.for_each_live_in_order(|indexed| out.push(indexed.entry));
+        self.for_each_live_in_order(|key, indexed| out.push(indexed.with_key(key)));
         out
     }
 
@@ -664,7 +681,7 @@ impl RetryLedger {
         mut visit: impl FnMut(&RetryLedgerEntry, u64, usize),
     ) {
         let mut count = self.live_len;
-        self.for_each_live_in_order(|indexed| {
+        self.for_each_live_in_order(|key, indexed| {
             if source_now >= indexed.expires_at {
                 count -= 1;
                 return;
@@ -672,7 +689,7 @@ impl RetryLedger {
             let remaining_ms = indexed.expires_at.0 - source_now.0;
             let age_ms = self.config.ttl_ms.saturating_sub(remaining_ms);
             if age_ms < self.config.ttl_ms {
-                visit(&indexed.entry, age_ms, count);
+                visit(&indexed.with_key(key), age_ms, count);
             }
         });
     }
@@ -742,6 +759,70 @@ mod tests {
 
     fn digest(tag: u8) -> [u8; 32] {
         [tag; 32]
+    }
+
+    #[test]
+    fn compact_receipts_preserve_full_keys_and_order_when_ties_span_a_snapshot() {
+        use std::mem::size_of;
+        assert_eq!(size_of::<IndexKey>(), 20);
+        assert!(size_of::<IndexedEntry>() <= 72);
+        assert!(size_of::<ExpiryKey>() <= 40);
+
+        let mut ledger = RetryLedger::new(RetryLedgerConfig::default()).unwrap();
+        ledger.next_insert_seq = u64::MAX;
+        let mut expected = Vec::new();
+        let mut pin = None;
+        for (index, (scope, batch)) in [
+            (u32::MAX, 0),
+            (1, 256),
+            (1, u128::MAX),
+            (0, u128::MAX),
+            (1, 255),
+            (1, 1 << 64),
+            (1, u128::from(u64::MAX)),
+            (1, 0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let key = RetryLedgerKey::new(ScopeId(scope), SubBatchId(batch));
+            let receipt = SubBatchReceipt {
+                epoch: Epoch(3),
+                tablet_seq: TabletSeq(index as u64 + 1),
+            };
+            let payload_sha256 = digest(index as u8);
+            let recorded_at = MonoMillis(7);
+            if index == 3 {
+                pin = Some(ledger.clone());
+            }
+            ledger
+                .record(key, payload_sha256, receipt, recorded_at)
+                .unwrap();
+            expected.push(RetryLedgerEntry {
+                key,
+                payload_sha256,
+                receipt,
+                recorded_at,
+            });
+        }
+        expected.sort_by_key(|entry| entry.key);
+        assert_eq!(ledger.export_entries(), expected);
+        assert_eq!(
+            ledger.used_bytes(),
+            expected.len() * RETRY_LEDGER_ENTRY_BYTES
+        );
+        assert_eq!(pin.as_ref().unwrap().len(), 3);
+        drop(pin);
+        ledger.flush_if_unique();
+        assert_eq!(ledger.export_entries(), expected);
+        for entry in expected {
+            assert_eq!(
+                ledger
+                    .check(entry.key, &entry.payload_sha256, MonoMillis(8))
+                    .unwrap(),
+                LedgerLookup::DuplicateHit(entry.receipt)
+            );
+        }
     }
 
     #[test]
