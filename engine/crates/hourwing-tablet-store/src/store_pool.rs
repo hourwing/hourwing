@@ -3616,11 +3616,16 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         let verify_dir: &ReplicaSeriesDirectory =
             candidate_dir.as_deref().unwrap_or(&state.directory);
         let mut timed_samples = Vec::with_capacity(sub.samples.len());
-        let mut ordinals = SubBatchOrdinals::with_capacity(sub.samples.len());
+        // Strictly increasing IDs guarantee every (series, timestamp) occurs once.
+        let mut ordinals = sub
+            .samples
+            .windows(2)
+            .any(|p| p[0].0 >= p[1].0)
+            .then(|| SubBatchOrdinals::with_capacity(sub.samples.len()));
         for (row, (sid, ts, val)) in sub.samples.into_iter().enumerate() {
             verify_dir.verify_known_series(sub.scope_id, sid)?;
             crate::codec::check_stored_value(&val)?;
-            let ordinal = ordinals.assign(sid, ts);
+            let ordinal = ordinals.as_mut().map_or(0, |counts| counts.assign(sid, ts));
             let start_timestamp_ms = starts.get(row).copied().unwrap_or(0);
             timed_samples.push(TimedSample {
                 series_id: sid,
@@ -5429,6 +5434,71 @@ mod tests {
             assert_eq!(result.unwrap().receipt.tablet_seq, TabletSeq(1));
         }
         ids
+    }
+
+    #[test]
+    fn primary_replication_matches_full_ordinal_counting_for_sorted_and_repeated_ids() {
+        let mut pool = PersistentTabletPool::open(
+            CrashFs::new(),
+            "/ordinals",
+            Arc::new(SimClock::new(0)),
+            TabletPoolConfig::default(),
+        )
+        .unwrap();
+        let [a, _] = seed_commit_batch(&mut pool);
+        let (def, _) = pool
+            .allocate_series(
+                TabletId(1),
+                ScopeId(2),
+                SlotId(0),
+                vec![CanonicalLabel::new("__name__", "second").unwrap()],
+                OriginSeq::ZERO,
+            )
+            .unwrap();
+        let b = def.series_id;
+        assert!(a < b);
+        let mut defs = vec![def];
+        let cases: &[&[(SeriesId, i64)]] = &[
+            &[(a, 10), (b, 10)],
+            &[(a, 20), (b, 10)],
+            &[(b, 10), (a, 10)],
+            &[(a, 10), (a, 10), (a, 20), (a, 10)],
+            &[(a, 10), (b, 10), (a, 10), (b, 20), (b, 10)],
+        ];
+        for (index, &points) in cases.iter().enumerate() {
+            let seq = index as u64 + 2;
+            let batch = NodeWriteBatch {
+                sub_batches: vec![TabletWriteSubBatch {
+                    tablet_id: TabletId(1),
+                    epoch: Epoch(1),
+                    scope_id: ScopeId(2),
+                    sub_batch_id: SubBatchId(u128::from(seq)),
+                    payload_sha256: [seq as u8; 32],
+                    series_defs: std::mem::take(&mut defs),
+                    samples: points
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &(sid, ts))| (sid, ts, SampleValue::Float(i as f64)))
+                        .collect(),
+                }],
+            };
+            let (outcome, payloads) = pool.submit_node_write_batch_for_replicate(batch, &[]);
+            assert_eq!(
+                outcome.results[0].as_ref().unwrap().receipt.tablet_seq,
+                TabletSeq(seq)
+            );
+            let rows = &payloads[0].as_ref().unwrap().1;
+            let mut reference = SubBatchOrdinals::with_capacity(points.len());
+            assert_eq!(rows.len(), points.len());
+            for (i, (&(sid, ts), row)) in points.iter().zip(rows).enumerate() {
+                assert_eq!((row.series_id, row.timestamp_ms), (sid, ts));
+                assert_eq!(row.value, SampleValue::Float(i as f64));
+                assert_eq!(
+                    row.origin,
+                    OriginSeq::new(Epoch(1), TabletSeq(seq), reference.assign(sid, ts))
+                );
+            }
+        }
     }
 
     fn prepare_existing_row(

@@ -146,20 +146,17 @@ pub fn decode_packed_canonical_labels(packed: &[u8]) -> Result<Vec<CanonicalLabe
 /// Compares two `name 0xFF value 0xFF ...` packed label byte slices in the exact same
 /// lexicographical order as `Vec<CanonicalLabel>::cmp`.
 #[inline]
-pub fn cmp_packed_canonical_labels(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
-    let mut ia = a.split(|&x| x == 0xff);
-    let mut ib = b.split(|&x| x == 0xff);
-    loop {
-        match (ia.next(), ib.next()) {
-            (Some(sa), Some(sb)) => match sa.cmp(sb) {
-                std::cmp::Ordering::Equal => continue,
-                non_eq => return non_eq,
-            },
-            (None, None) => return std::cmp::Ordering::Equal,
-            (None, Some(_)) => return std::cmp::Ordering::Less,
-            (Some(_), None) => return std::cmp::Ordering::Greater,
+pub fn cmp_packed_canonical_labels(mut a: &[u8], mut b: &[u8]) -> std::cmp::Ordering {
+    while let (Some(x), Some(y)) = (a.first_chunk::<8>(), b.first_chunk::<8>()) {
+        if x != y {
+            break;
         }
+        a = &a[8..];
+        b = &b[8..];
     }
+    // End of input sorts before a separator, which sorts before every field byte.
+    let rank = |&byte: &u8| byte.wrapping_add(1);
+    a.iter().map(rank).cmp(b.iter().map(rank))
 }
 
 /// Process-local fast 64-bit fingerprint of `(scope, packed_canonical_labels)`.
@@ -3821,6 +3818,53 @@ mod tests {
             alloc.restore_existing(bad_conflict),
             Err(ContractError::SeriesDefinitionConflict { series_id, .. }) if series_id == sid_old
         ));
+    }
+
+    #[test]
+    fn packed_byte_order_matches_split_fields_for_arbitrary_bytes() {
+        fn reference(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+            a.split(|&x| x == 0xff).cmp(b.split(|&x| x == 0xff))
+        }
+
+        let mut a = [0xff; 16];
+        let mut b = a;
+        for x in 0..=u8::MAX {
+            a[11] = x;
+            for y in 0..=u8::MAX {
+                b[11] = y;
+                assert_eq!(cmp_packed_canonical_labels(&a, &b), reference(&a, &b));
+            }
+        }
+
+        // Exercise every alignment, including missing and repeated separators.
+        let mut inputs = Vec::new();
+        for n in 0..=24 {
+            for suffix in [
+                b"".as_slice(),
+                b"\xff",
+                b"\xff\xff",
+                b"\0",
+                b"\xfe",
+                b"a\xffb",
+            ] {
+                let mut bytes = vec![b'a'; n];
+                bytes.extend_from_slice(suffix);
+                inputs.push(bytes);
+            }
+        }
+        for a in &inputs {
+            for b in &inputs {
+                assert_eq!(
+                    cmp_packed_canonical_labels(a, b),
+                    reference(a, b),
+                    "{a:?} vs {b:?}"
+                );
+            }
+        }
+        let mut expected = inputs.clone();
+        expected.sort_unstable_by(|a, b| reference(a, b));
+        inputs.sort_unstable_by(|a, b| cmp_packed_canonical_labels(a, b));
+        assert_eq!(inputs, expected);
     }
 
     #[test]
