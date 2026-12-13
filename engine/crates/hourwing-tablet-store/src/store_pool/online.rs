@@ -684,9 +684,8 @@ impl OnlineMaintenance {
         // checkpoint is arriving, let L0s batch up and use the spare turns
         // to drain pressured scopes. Full batches and quiet tablets skip extra turns.
         let regular = turns.l0_splits >= L0_SPLITS_BEFORE_L1_MERGE;
-        let extra = !regular
-            && l1.len() > config.planner_config.max_parts_per_scope
-            && work.can_batch_small_l0(&l0, config.planner_config.max_l0_batch);
+        let batching = work.can_batch_small_l0(&l0, config.planner_config.max_l0_batch);
+        let extra = !regular && l1.len() > config.planner_config.max_parts_per_scope && batching;
         let cursor = if extra {
             &mut turns.after_small_scope
         } else {
@@ -735,6 +734,12 @@ impl OnlineMaintenance {
 
         let (old_l1, new_parts, kind) = match task {
             CompactionTask::SplitL0ToL1 { l0_part_ids } => {
+                // Publish the incoming checkpoint as usual. Merge small L0s
+                // together on the next full or idle turn. Do not mark this
+                // catalog clean: a writer can stop immediately after this cut.
+                if split_windows && batching && l0.len() == work.l0.len() {
+                    return Ok(None);
+                }
                 let paths: Vec<_> = l0_part_ids
                     .iter()
                     .map(|&id| root.join(l0_part_filename(id)))
@@ -1583,9 +1588,28 @@ mod tests {
             };
             let result = pool.lock().apply_node_replicate_batch(batch);
             assert!(result.results.iter().all(|ack| ack.is_ok()));
-            merges += worker.step(&pool).unwrap().l1_merges;
+            let step = worker.step(&pool).unwrap();
+            merges += step.l1_merges;
+            assert_eq!(step.checkpoint_rows, 2);
+            if number <= 9 {
+                assert_eq!(step.l0_splits, 0);
+                assert_eq!(
+                    pool.lock().l0_part_ids(TABLET).unwrap().len(),
+                    (number - 5) as usize
+                );
+            } else if number == 10 {
+                assert_eq!(step.l0_splits, 1);
+                assert_eq!(pool.lock().l0_part_ids(TABLET).unwrap().len(), 1);
+            }
         }
         assert!(merges > 0);
+        assert!(!pool.lock().l0_part_ids(TABLET).unwrap().is_empty());
+        for _ in 0..=L0_INPUTS_PER_TABLET {
+            if worker.step(&pool).unwrap().l0_splits > 0 {
+                break;
+            }
+        }
+        assert!(pool.lock().l0_part_ids(TABLET).unwrap().is_empty());
         drop(pool);
         let recovered = open_pool(fs.crash_image().recover());
         let parts = recovered.l1_parts(TABLET).unwrap();
