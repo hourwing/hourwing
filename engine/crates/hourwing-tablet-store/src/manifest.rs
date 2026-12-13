@@ -76,7 +76,7 @@ pub struct TabletManifestEntry {
 
 impl TabletManifestEntry {
     /// V2 writes only part membership. Keep the original ownership fields for
-    /// validation, but never clone a section, bitmap or per-series time index.
+    /// validation without retaining the source indexes.
     /// Only the V2 publisher may consume this projection. On recovery the part
     /// readers reconstruct the full metadata from the immutable files.
     pub(crate) fn for_catalog<'a>(
@@ -87,6 +87,8 @@ impl TabletManifestEntry {
         l0: impl Iterator<Item = &'a L0PartMeta>,
         l1: impl Iterator<Item = &'a SingleScopePartMeta>,
     ) -> Self {
+        // Share one empty bitmap per tablet, allocated only on the first L1 part.
+        let mut empty: Option<SeriesIdBitmap> = None;
         Self {
             scope_group,
             fence: fence.clone(),
@@ -101,7 +103,7 @@ impl TabletManifestEntry {
                 .collect(),
             l1_parts: l1
                 .map(|part| SingleScopePartMeta {
-                    series_bitmap: Default::default(),
+                    series_bitmap: empty.get_or_insert_default().clone(),
                     series_time_bounds: Default::default(),
                     ..*part
                 })

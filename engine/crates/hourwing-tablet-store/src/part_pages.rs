@@ -348,10 +348,14 @@ impl PartPagesCache {
 
     /// Drops the pages of parts that are no longer live. Reads holding them keep their copies.
     pub fn retain_parts(&self, live: impl Fn(u64) -> bool) {
+        self.retain_tablet_parts(|_, part| live(part));
+    }
+
+    pub(crate) fn retain_tablet_parts(&self, live: impl Fn(TabletId, u64) -> bool) {
         let mut state = self.state.lock();
         let CacheState { entries, bytes, .. } = &mut *state;
         entries.retain(|&(part_id, _), (pages, _)| {
-            let keep = live(part_id);
+            let keep = live(pages.stamp.tablet_id, part_id);
             if !keep {
                 *bytes -= pages.heap_bytes();
             }

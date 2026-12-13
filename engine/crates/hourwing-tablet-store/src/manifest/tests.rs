@@ -531,6 +531,26 @@ fn project_parts(snapshot: &mut NodeManifestSnapshot) {
 }
 
 #[test]
+fn projected_l1_parts_share_only_the_empty_bitmap() {
+    let (_, _, mut snapshot, _) = mixed_parts();
+    let mut other = snapshot.tablets[0].l1_parts[0].clone();
+    other.part_id = 3;
+    other.scope_id = ScopeId(2);
+    snapshot.next_part_id = 4;
+    snapshot.tablets[0].l1_parts.push(other);
+    project_parts(&mut snapshot);
+
+    let parts = &mut snapshot.tablets[0].l1_parts;
+    let stamp =
+        |part: &SingleScopePartMeta| part.series_bitmap.index_stamp(&part.series_time_bounds);
+    assert_eq!(stamp(&parts[0]), stamp(&parts[1]));
+    assert_eq!((parts[1].part_id, parts[1].scope_id), (3, ScopeId(2)));
+    assert!(parts[0].series_bitmap.is_empty());
+    parts[0].series_bitmap.insert(SeriesId(1));
+    assert!(parts[1].series_bitmap.is_empty());
+}
+
+#[test]
 fn projected_part_references_produce_identical_root_and_pack_bytes() {
     let publish = |project: bool| {
         let (fs, dir, mut snapshot, _) = mixed_parts();

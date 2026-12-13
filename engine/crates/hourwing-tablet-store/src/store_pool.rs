@@ -2460,13 +2460,12 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
 
     /// Drops cached page indexes of parts that no tablet references.
     fn sweep_part_pages(&self) {
-        let live: BTreeSet<u64> = self
-            .tablets
-            .values()
-            .flat_map(|state| state.l0_parts.keys().chain(state.l1_parts.keys()))
-            .copied()
-            .collect();
-        self.part_pages.retain_parts(|id| live.contains(&id));
+        // Probe the owning catalog only for cached parts under the pool lock.
+        self.part_pages.retain_tablet_parts(|tablet, id| {
+            self.tablets.get(&tablet).is_some_and(|state| {
+                state.l0_parts.contains_key(&id) || state.l1_parts.contains_key(&id)
+            })
+        });
     }
 
     #[inline]
@@ -5772,6 +5771,58 @@ mod tests {
             reopen(&stale),
             Err(ContractError::CorruptFormat("V1 L1 metadata mismatch"))
         ));
+    }
+
+    #[test]
+    fn catalog_sweep_keeps_live_parts_and_pinned_retired_pages() {
+        let fs = CrashFs::new();
+        let dir = Path::new("/catalog-sweep");
+        let mut pool = PersistentTabletPool::open(
+            fs.clone(),
+            dir,
+            Arc::new(SimClock::new(0)),
+            TabletPoolConfig::default(),
+        )
+        .unwrap();
+        let [first, _] = seed_commit_batch(&mut pool);
+        pool.advance_committed_batch(&COMMIT_BATCH).unwrap();
+        pool.enable_catalog_v2();
+        let l0 = pool.sim_step_checkpoint_l0().unwrap();
+        let cache = pool.part_pages.clone();
+        let open = |name: String| fs.open(&dir.join(name), Open::READ).unwrap();
+        let pin = |part: &L0PartMeta| {
+            cache
+                .l0(part, ScopeId(2), open(l0_part_filename(part.part_id)))
+                .unwrap()
+        };
+        let (old, file) = pin(&l0[0]);
+        let live = pin(&l0[1]).0;
+        let l1 = pool
+            .compact_l0_batch_to_l1(TabletId(1), &[l0[0].part_id])
+            .unwrap();
+        let pin_l1 = || {
+            cache
+                .l1(&l1[0], open(l1_part_filename(l1[0].part_id)))
+                .unwrap()
+                .0
+        };
+        let merged = pin_l1();
+        assert_eq!(cache.stats().entries, 3);
+        pool.sweep_part_pages();
+        assert_eq!(cache.stats().entries, 2);
+        assert!(Arc::ptr_eq(&live, &pin(&l0[1]).0));
+        assert!(Arc::ptr_eq(&merged, &pin_l1()));
+
+        let mut rows = Vec::new();
+        old.read_rows(
+            &file,
+            &old.pages()[0],
+            &mut Default::default(),
+            |_| true,
+            &mut rows,
+        )
+        .unwrap();
+        assert_eq!(rows[0].series_id, first);
     }
 
     #[test]
