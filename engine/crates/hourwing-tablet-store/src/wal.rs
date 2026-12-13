@@ -194,6 +194,19 @@ impl WalRecordPayload {
         body: &mut Vec<u8>,
     ) -> Result<TabletWalHeader> {
         body.clear();
+        self.append_body_with_lsn(node_lsn, tablet_id, epoch, tablet_seq, scope_id, body)
+    }
+
+    fn append_body_with_lsn(
+        &self,
+        node_lsn: u64,
+        tablet_id: TabletId,
+        epoch: Epoch,
+        tablet_seq: TabletSeq,
+        scope_id: ScopeId,
+        body: &mut Vec<u8>,
+    ) -> Result<TabletWalHeader> {
+        let body_start = body.len();
         body.extend_from_slice(&node_lsn.to_le_bytes());
 
         let (kind, flags, ordinal_count) = match self {
@@ -326,7 +339,7 @@ impl WalRecordPayload {
             }
         };
 
-        let header = TabletWalHeader::for_payload(
+        TabletWalHeader::for_payload(
             tablet_id,
             epoch,
             tablet_seq,
@@ -334,9 +347,8 @@ impl WalRecordPayload {
             kind,
             flags,
             ordinal_count,
-            body,
-        )?;
-        Ok(header)
+            &body[body_start..],
+        )
     }
 
     pub fn decode_with_lsn(
@@ -1029,14 +1041,24 @@ pub fn encode_wal_batch(
         })
         .sum();
     let mut encoded_batch = Vec::with_capacity(approx_bytes);
-    let mut scratch_body = Vec::with_capacity(4096);
     let mut lsn_cursor = start_lsn;
     let mut seq_updates: Vec<(TabletId, TabletSeq)> = Vec::with_capacity(records.len());
 
     for (tid, ep, seq, scope, payload) in records {
-        let hdr =
-            payload.encode_with_lsn_into(lsn_cursor, *tid, *ep, *seq, *scope, &mut scratch_body)?;
-        hdr.encode_frame(&scratch_body, &mut encoded_batch)?;
+        // The header already covers the exact bytes appended here. Backfill only
+        // its slot, dropping the entire local batch on any encoding error.
+        let frame_start = encoded_batch.len();
+        let body_start = frame_start + TABLET_WAL_HEADER_LEN;
+        encoded_batch.resize(body_start, 0);
+        let hdr = payload.append_body_with_lsn(
+            lsn_cursor,
+            *tid,
+            *ep,
+            *seq,
+            *scope,
+            &mut encoded_batch,
+        )?;
+        encoded_batch[frame_start..body_start].copy_from_slice(&hdr.encode()?);
         if seq.0 > 0 {
             seq_updates.push((*tid, *seq));
         }
@@ -1457,6 +1479,61 @@ impl<F: Fs> WalIo<F> {
 }
 
 #[cfg(test)]
+mod encoding_tests {
+    use super::*;
+    use hourwing_tablet_contract::ids::{OriginSeq, SeriesId};
+    use hourwing_tablet_contract::series::CanonicalLabel;
+    use hourwing_tablet_contract::SampleValue;
+
+    #[test]
+    fn wal_batch_matches_checked_frames_byte_for_byte() {
+        let scope = ScopeId::DEFAULT;
+        let epoch = Epoch(3);
+        let seq = TabletSeq(150);
+        let origin = OriginSeq::new(epoch, seq, 0);
+        let labels = vec![CanonicalLabel::new("__name__", "requests_total").unwrap()];
+        let def = SeriesDef::new(scope, SeriesId(200), labels, origin).unwrap();
+        let sample = TimedSample {
+            series_id: def.series_id,
+            timestamp_ms: 1_700_000_000_000,
+            start_timestamp_ms: 0,
+            value: SampleValue::Float(42.5),
+            origin,
+        };
+        let primary = WalRecordPayload::PrimaryWrite {
+            recorded_at: MonoMillis(5000),
+            sub_batch_id: SubBatchId(1),
+            payload_sha256: [1; 32],
+            series_defs: vec![def.clone()],
+            samples: vec![sample.clone()],
+        };
+        let secondary = WalRecordPayload::SecondaryReplicate {
+            recorded_at: MonoMillis(5001),
+            sub_batch_id: SubBatchId(2),
+            payload_sha256: [2; 32],
+            piggybacked_committed_seq: TabletSeq(149),
+            inline_series_defs: vec![def],
+            samples: vec![sample],
+        };
+        let fence = WalRecordPayload::Fence { min_epoch: epoch };
+        let records = [
+            (TabletId(1), epoch, seq, scope, primary),
+            (TabletId(2), epoch, seq, scope, secondary),
+            (TabletId(1), epoch, TabletSeq::ZERO, scope, fence),
+        ];
+        let mut expected = Vec::new();
+        for (lsn, (id, ep, sq, sc, payload)) in (127..).zip(&records) {
+            let (header, body) = payload.encode_with_lsn(lsn, *id, *ep, *sq, *sc).unwrap();
+            header.encode_frame(&body, &mut expected).unwrap();
+        }
+        let (bytes, end, updates) = encode_wal_batch(127, &records).unwrap();
+        assert_eq!(bytes, expected);
+        assert_eq!(end, 129);
+        assert_eq!(updates, [(TabletId(1), seq), (TabletId(2), seq)]);
+    }
+}
+
+#[cfg(test)]
 mod wait_tests {
     use super::*;
     use hourwing_faultfs::{latency::BOUNDS_US, Action, CrashFs, FaultFs, Op, PathMatch, Rule};
@@ -1475,6 +1552,31 @@ mod wait_tests {
             )
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn wal_batch_invalid_second_frame_never_writes_the_prefix() {
+        let fs = CrashFs::new();
+        let wal = open_wal(&fs);
+        let mut writer = wal.lock_writer();
+        let epoch = Epoch(1);
+        let fence = WalRecordPayload::Fence { min_epoch: epoch };
+        let scope = ScopeId::DEFAULT;
+        let seq = TabletSeq::ZERO;
+        let records = [
+            (TabletId(1), epoch, seq, scope, fence.clone()),
+            (TabletId(2), Epoch(0), seq, scope, fence),
+        ];
+        fs.start_recording(8).unwrap();
+        assert_eq!(
+            writer.append_batch_durable(&fs, &records),
+            Err(ContractError::CorruptFormat("epoch in WAL header is 0"))
+        );
+        assert_eq!(fs.steps().len(), 1); // Only the initial checkpoint.
+        assert_eq!(writer.next_node_lsn(), 1);
+        assert_eq!(writer.total_syncs(), 0);
+        writer.append_batch_durable(&fs, &records[..1]).unwrap();
+        assert_eq!(writer.last_durable_node_lsn(), 1);
     }
 
     fn batch(start: u64, end: u64) -> EncodedWalBatch {
