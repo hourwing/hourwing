@@ -384,8 +384,10 @@ mod tests {
         use hourwing_tablet_contract::SimClock;
 
         let dir = tempfile::tempdir().unwrap();
-        let mut config = TabletPoolConfig::default();
-        config.label_cache_bytes = Some(1 << 18);
+        let config = TabletPoolConfig {
+            label_cache_bytes: Some(1 << 18),
+            ..TabletPoolConfig::default()
+        };
         let mut pool = PersistentTabletPool::open(
             RealFs::default(),
             dir.path(),

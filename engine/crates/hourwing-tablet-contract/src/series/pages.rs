@@ -1862,8 +1862,9 @@ mod paging_tests {
             .page_plan_with_budget(4, Some((9, usize::MAX)))
             .is_some());
 
-        // Freshly re-cut allocator. Even a very wide suffix needs a full
-        // minimum batch. Recovery keeps the ordinary eight-row cutoff.
+        // With a budget, three 384 KiB labels clear the 1 MiB floor.
+        // A larger target still needs the fourth. Without a budget the
+        // ordinary eight-row cutoff remains unchanged.
         for local in 30..=33 {
             let mut def = row(local);
             def.canonical_labels[0]
@@ -1876,6 +1877,12 @@ mod paging_tests {
             assert_eq!(
                 alloc
                     .page_plan_with_budget(4, Some((6, 192 << 10)))
+                    .is_some(),
+                local >= 32
+            );
+            assert_eq!(
+                alloc
+                    .page_plan_with_budget(4, Some((6, 320 << 10)))
                     .is_some(),
                 local == 33
             );
