@@ -310,18 +310,13 @@ impl PrimaryWrites {
         queue: &Arc<WriteQueue>,
         cold_mode: &AtomicBool,
     ) -> Option<(Vec<QueuedWrite>, ActiveTabletsGuard)> {
-        let is_cold = cold_mode.load(Ordering::Relaxed);
-        let max_requests = if is_cold {
-            COLD_GROUP_REQUESTS
-        } else {
-            GROUP_REQUESTS
-        };
-        let max_bytes = if is_cold {
-            COLD_GROUP_BYTES
-        } else {
-            GROUP_BYTES
-        };
+        Self::claim_group(queue, || cold_mode.load(Ordering::Relaxed))
+    }
 
+    fn claim_group(
+        queue: &Arc<WriteQueue>,
+        cold_mode: impl FnOnce() -> bool,
+    ) -> Option<(Vec<QueuedWrite>, ActiveTabletsGuard)> {
         let mut expired = Vec::new();
         let (mut requests, mut claimed, mut amount) = {
             let mut state = queue.state.lock();
@@ -361,16 +356,24 @@ impl PrimaryWrites {
                         break (vec![first], claimed, amount);
                     }
                 }
-                if state.closed {
+                if !expired.is_empty() {
                     drop(state);
-                    for item in expired {
+                    for item in expired.drain(..) {
                         item.reply.send(Err(ClusterHttpError::unavailable(
                             "primary write expired in the queue",
                         )));
                     }
+                    state = queue.state.lock();
+                    continue;
+                }
+                if state.closed {
                     return None;
                 }
-                queue.idle_ready.wait(&mut state);
+                if let Some(deadline) = state.pending.iter().map(|item| item.start_by).min() {
+                    queue.idle_ready.wait_until(&mut state, deadline);
+                } else {
+                    queue.idle_ready.wait(&mut state);
+                }
             }
         };
 
@@ -384,6 +387,14 @@ impl PrimaryWrites {
         let mut guard = ActiveTabletsGuard {
             queue: Arc::clone(queue),
             tablets: claimed.clone(),
+        };
+
+        // A worker can sleep through an entire change in allocation pressure.
+        // Use the mode at the time it claims work for this group.
+        let (max_requests, max_bytes) = if cold_mode() {
+            (COLD_GROUP_REQUESTS, COLD_GROUP_BYTES)
+        } else {
+            (GROUP_REQUESTS, GROUP_BYTES)
         };
 
         // Time spent behind a conflicting writer already counts toward collection.
@@ -1567,6 +1578,90 @@ mod tests {
         assert_eq!(err.message, "primary write queue memory limit");
         drop(credit);
         queue.state.lock().pending.clear();
+        assert_eq!(writes.bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn group_limits_follow_the_mode_when_the_first_request_is_claimed() {
+        for (cold, expected) in [(true, 1), (false, 2)] {
+            let queue = Arc::new(WriteQueue::new(QUEUE_BYTES));
+            let writes = PrimaryWrites::default();
+            assert!(writes.queue.set(Arc::clone(&queue)).is_ok());
+            let mut receivers = Vec::new();
+            for id in [1, 2] {
+                let (reply, rx) = tokio::sync::oneshot::channel();
+                let mut input = sub(id, id);
+                input.tablet_id = TabletId(1);
+                writes
+                    .enqueue(
+                        vec![input],
+                        WriteResponder::Peer(reply),
+                        Instant::now() + QUEUE_WAIT,
+                    )
+                    .unwrap();
+                receivers.push(rx);
+            }
+            {
+                let mut state = queue.state.lock();
+                for item in &mut state.pending {
+                    item.queued_at -= COLLECT_FOR;
+                    item.credit.amount = COLD_GROUP_BYTES / 2 + 1;
+                }
+                writes.bytes.store(COLD_GROUP_BYTES + 2, Ordering::Relaxed);
+            }
+            let (group, guard) = PrimaryWrites::claim_group(&queue, || {
+                let state = queue.state.try_lock().expect("claim lock released");
+                assert!(state.active_tablets.contains(&TabletId(1)));
+                assert_eq!(state.pending.len(), 1);
+                cold
+            })
+            .unwrap();
+            assert_eq!(group.len(), expected);
+            assert_eq!(queue.state.lock().pending.len(), 2 - expected);
+            drop(guard);
+            drop(group);
+            queue.state.lock().pending.clear();
+            assert_eq!(writes.bytes.load(Ordering::Relaxed), 0);
+            drop(receivers);
+        }
+    }
+
+    #[test]
+    fn blocked_request_expires_without_another_arrival_or_tablet_release() {
+        let queue = Arc::new(WriteQueue::new(QUEUE_BYTES));
+        let writes = PrimaryWrites::default();
+        assert!(writes.queue.set(Arc::clone(&queue)).is_ok());
+        let (reply, mut rx) = tokio::sync::oneshot::channel();
+        let mut input = sub(1, 1);
+        input.tablet_id = TabletId(1);
+        writes
+            .enqueue(
+                vec![input],
+                WriteResponder::Peer(reply),
+                Instant::now() + QUEUE_WAIT,
+            )
+            .unwrap();
+        {
+            let mut state = queue.state.lock();
+            state.active_tablets.insert(TabletId(1));
+            state.pending[0].start_by = Instant::now() + Duration::from_millis(30);
+        }
+        let worker = Arc::clone(&queue);
+        let handle = std::thread::spawn(move || {
+            assert!(PrimaryWrites::take_group(&worker, &AtomicBool::new(false)).is_none());
+        });
+        let until = Instant::now() + Duration::from_secs(3);
+        let result = loop {
+            match rx.try_recv() {
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) if Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                result => break result,
+            }
+        };
+        queue.close();
+        handle.join().unwrap();
+        assert!(matches!(result, Ok(Err(_))));
         assert_eq!(writes.bytes.load(Ordering::Relaxed), 0);
     }
 
