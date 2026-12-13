@@ -923,10 +923,6 @@ pub(crate) fn build_encoded_sample_section_slice(
     // Build with exclusive ownership and share only the completed bitmap.
     let mut series_bitmap = RoaringTreemap::new();
     let mut series_time_bounds = Vec::new();
-    let mut min_ts = samples[0].timestamp_ms;
-    let mut max_ts = samples[0].timestamp_ms;
-    let mut min_origin = samples[0].origin;
-    let mut max_origin = samples[0].origin;
 
     // Samples are sorted by `(series_id, timestamp_ms, origin)`, so each contiguous `series_id`
     // run yields exact `[min_ts, max_ts]` bounds in O(1) without a `BTreeMap`.
@@ -939,18 +935,11 @@ pub(crate) fn build_encoded_sample_section_slice(
         }
         let sid = samples[run_start].series_id;
         let run_min_ts = samples[run_start].timestamp_ms;
-        min_origin = min_origin.min(samples[run_start].origin);
-        max_origin = max_origin.max(samples[run_start].origin);
         let mut run_end = run_start + 1;
         while run_end < samples.len() && samples[run_end].series_id == sid {
-            let origin = samples[run_end].origin;
-            min_origin = min_origin.min(origin);
-            max_origin = max_origin.max(origin);
             run_end += 1;
         }
         let run_max_ts = samples[run_end - 1].timestamp_ms;
-        min_ts = min_ts.min(run_min_ts);
-        max_ts = max_ts.max(run_max_ts);
         series_bitmap.insert(sid.0);
         series_time_bounds.push(SeriesTimeBounds {
             series_id: sid,
@@ -1011,10 +1000,17 @@ pub(crate) fn build_encoded_sample_section_slice(
         page_entries.push(entry);
     }
 
-    if section_start != 0 {
-        for entry in &mut page_entries {
-            entry.rel_offset -= section_start;
-        }
+    // The encoder already visited every sample. Even a single series
+    // can span pages and epoch changes can reverse sequence order.
+    let first = &page_entries[0];
+    let (mut min_ts, mut max_ts) = (first.min_ts, first.max_ts);
+    let (mut min_origin, mut max_origin) = (first.min_origin, first.max_origin);
+    for entry in &mut page_entries {
+        entry.rel_offset -= section_start;
+        min_ts = min_ts.min(entry.min_ts);
+        max_ts = max_ts.max(entry.max_ts);
+        min_origin = min_origin.min(entry.min_origin);
+        max_origin = max_origin.max(entry.max_origin);
     }
     Ok(EncodedSampleSection {
         page_bytes,
@@ -1705,6 +1701,48 @@ mod tests {
                 "single-series pages out of time order"
             ))
         ));
+    }
+
+    #[test]
+    fn section_bounds_cover_interior_extrema_across_epochs_and_series() {
+        let page = MAX_SAMPLES_PER_PAGE;
+        let mut rows: Vec<_> = (0..(2 * page + 200))
+            .map(|index| {
+                let first = index < page + 200;
+                TimedSample {
+                    series_id: SeriesId::encode(SlotId(1), if first { 1 } else { 2 }).unwrap(),
+                    timestamp_ms: index as i64 - if first { 0 } else { 5_000 },
+                    start_timestamp_ms: 0,
+                    origin: OriginSeq::new(Epoch(2), TabletSeq(20), 0),
+                    value: SampleValue::Float(2.0),
+                }
+            })
+            .collect();
+        rows[page + 42].value = custom_histogram_rows(4, 1).pop().unwrap().value;
+        rows[page + 42].origin = OriginSeq::new(Epoch(1), TabletSeq(3000), 7);
+        rows[page + 400].origin = OriginSeq::new(Epoch(3), TabletSeq(1), 2);
+        let low = rows.iter().map(|sample| sample.origin).min().unwrap();
+        let high = rows.iter().map(|sample| sample.origin).max().unwrap();
+        let min_ts = rows.iter().map(|sample| sample.timestamp_ms).min().unwrap();
+        let max_ts = rows.iter().map(|sample| sample.timestamp_ms).max().unwrap();
+        for prefix in [0, 37] {
+            let section =
+                build_encoded_sample_section_slice(&mut rows, 1, vec![31; prefix]).unwrap();
+            let pages = &section.page_entries;
+            assert_eq!(pages.len(), 3);
+            assert_eq!(pages[0].rel_offset, 0);
+            assert_eq!(pages[1].rel_offset, u64::from(pages[0].byte_len));
+            assert_eq!(pages[1].first_sid, pages[0].last_sid);
+            assert_eq!(pages[1].last_sid, pages[2].first_sid);
+            assert_eq!((pages[1].min_ts, pages[1].max_ts), (min_ts, max_ts));
+            assert_eq!((pages[1].min_origin, pages[1].max_origin), (low, high));
+            assert_eq!(
+                section.time_range,
+                TimeRange::inclusive(min_ts, max_ts).unwrap()
+            );
+            assert_eq!((section.min_origin, section.max_origin), (low, high));
+            assert_eq!(section.page_bytes[..prefix], vec![31; prefix]);
+        }
     }
 
     #[test]
