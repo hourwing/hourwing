@@ -1253,6 +1253,19 @@ impl ReplicaSeriesDirectory {
     }
 }
 impl PrimarySeriesAllocator {
+    /// Copying the outer allocator shares the flat index, but copies the
+    /// per-slot high watermarks and pending maps. Charge both the entries
+    /// and collision vectors before detaching a WAL snapshot under lock.
+    pub fn can_detach_for_paging(&self) -> bool {
+        self.delta.len() < 512
+            && self.delta_by_id.len() < 512
+            && self
+                .delta
+                .payload_bytes()
+                .saturating_add(self.delta_by_id.payload_bytes())
+                <= 128 << 10
+    }
+
     pub fn unpin_identity_pages(&mut self) -> Option<PageFile> {
         if let Some(flat) = Arc::get_mut(&mut self.flat) {
             if let Some(index) = flat.cold.as_mut() {
@@ -1386,13 +1399,22 @@ impl PreparedIdentityPages {
                 true
             }
             (Base::Allocator(old), Base::Allocator(new)) => {
-                let Some(live) = allocator.and_then(Arc::get_mut) else {
+                let Some(live) = allocator else {
                     return false;
                 };
                 if !Arc::ptr_eq(old, &live.flat) {
                     return false;
                 }
-                live.flat = new.clone();
+                // Keep all reservations and slot maxima from this handle,
+                // even if a writer extended it after the plan was captured.
+                let target = if live.can_detach_for_paging() {
+                    Arc::make_mut(live)
+                } else if let Some(unique) = Arc::get_mut(live) {
+                    unique
+                } else {
+                    return false;
+                };
+                target.flat = new.clone();
                 true
             }
             _ => false,

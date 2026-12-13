@@ -385,6 +385,45 @@ fn pending_aliases_share_packed_labels_without_sharing_origins() {
 }
 
 #[test]
+fn allocator_seal_preserves_pending_reservations_without_a_large_locked_clone() {
+    let slots = SlotRange::new(1, 1).unwrap();
+    let mut directory = Arc::new(ReplicaSeriesDirectory::new(TabletId(1), slots));
+    let mut allocator = Arc::new(
+        PrimarySeriesAllocator::from_max_local_ids(TabletId(1), slots, &BTreeMap::new()).unwrap(),
+    );
+    let row = |local, host: &str| SeriesDef {
+        series_id: SeriesId::encode(SlotId(1), local).unwrap(),
+        scope_id: ScopeId(1),
+        canonical_labels: labels(host),
+        first_origin: OriginSeq::new(Epoch(1), TabletSeq(local), 0),
+    };
+    let original = row(1, "hot");
+    Arc::make_mut(&mut allocator)
+        .restore_existing_ref(&original)
+        .unwrap();
+    let pages = allocator.page_plan(1).unwrap().prepare(writer()).unwrap();
+    let wide = row(2, &"w".repeat(80 << 10));
+    Arc::make_mut(&mut allocator)
+        .restore_existing_ref(&wide)
+        .unwrap();
+    let reader = allocator.clone();
+    assert!(!allocator.can_detach_for_paging());
+    assert!(!pages.install(&mut directory, Some(&mut allocator)));
+    assert!(Arc::ptr_eq(&reader, &allocator));
+    drop(reader);
+    assert!(pages.install(&mut directory, Some(&mut allocator)));
+    assert_eq!(allocator.paged_identities(), 1);
+    assert_eq!(allocator.get(wide.series_id).as_ref(), Some(&wide));
+    assert_eq!(allocator.max_local_id(SlotId(1)).unwrap(), 2);
+    assert!(!pages.install(&mut directory, Some(&mut allocator)));
+    drop(pages);
+    Arc::make_mut(&mut allocator).flush_fast_index_if_unique();
+    assert!(allocator.can_detach_for_paging());
+    assert_eq!(allocator.get(wide.series_id), Some(wide));
+    assert_eq!(allocator.get(original.series_id), Some(original));
+}
+
+#[test]
 fn colliding_keys_survive_paging_alias_promotion_and_repacking() {
     let slots = SlotRange::new(1, 8).unwrap();
     let mut directory = Arc::new(ReplicaSeriesDirectory::new(TabletId(1), slots));

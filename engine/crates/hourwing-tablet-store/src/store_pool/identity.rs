@@ -141,6 +141,7 @@ impl DiskTabletState {
                 .as_ref()
                 .filter(|allocator| {
                     recovery
+                        || allocator.can_detach_for_paging()
                         || (Arc::strong_count(allocator) == 1 && Arc::weak_count(allocator) == 0)
                 })
                 .and_then(|allocator| allocator.page_plan_with_budget(budget.minimum, early_cut))
@@ -424,7 +425,6 @@ mod tests {
         };
         let online = Some(budget.early_cut(id));
         let root = tempfile::tempdir().unwrap();
-        let allocator = state.allocator.clone().unwrap();
         for round in 0..4 {
             let start = 2 * round + 2;
             for local in start..start + 2 {
@@ -435,6 +435,10 @@ mod tests {
                     OriginSeq::new(epoch, TabletSeq(local), 0),
                 )
                 .unwrap();
+                Arc::get_mut(state.allocator.as_mut().unwrap())
+                    .unwrap()
+                    .restore_existing_ref(&row)
+                    .unwrap();
                 Arc::get_mut(&mut state.directory)
                     .unwrap()
                     .apply_series_def(row)
@@ -443,22 +447,28 @@ mod tests {
             // Each reader arrives after the overlay drained and leaves
             // before the next batch. No pass can rely on a unique directory.
             let reader = state.directory.clone();
+            let writer = state.allocator.clone().unwrap();
             assert_eq!(reader.identity_buffers().1, 0);
             let plans = state.plans(budget, online).map(|plan| (id, plan)).collect();
             let (ready, errors) = prepare(&RealFs::default(), root.path(), plans);
             assert_eq!(errors, 0);
-            assert_eq!(ready.len(), 1);
-            assert!(ready[0].1.install(&mut state).is_some());
+            assert_eq!(ready.len(), 2);
+            for (_, item) in &ready {
+                assert!(item.install(&mut state).is_some());
+            }
             drop(ready);
+            let primary = state.allocator.as_ref().unwrap();
+            assert_eq!(primary.paged_identities(), reader.len());
+            assert!(writer.paged_identities() < reader.len());
+            assert_eq!(primary, &writer);
+            assert_eq!(Arc::strong_count(&writer), 1);
             assert_eq!(state.directory.paged_identities(), reader.len());
             assert!(reader.paged_identities() < reader.len());
             assert_eq!(state.directory, reader);
             assert_eq!(Arc::strong_count(&reader), 1);
         }
-        assert_eq!(state.plans(budget, None).count(), 1);
+        assert_eq!(state.plans(budget, None).count(), 0);
         assert_eq!(state.plans(budget, online).count(), 0);
-        drop(allocator);
-        assert_eq!(state.plans(budget, online).count(), 1);
     }
 
     #[test]
@@ -508,17 +518,21 @@ mod tests {
                 OriginSeq::new(epoch, TabletSeq(local), 0),
             )
             .unwrap();
+            Arc::make_mut(state.allocator.as_mut().unwrap())
+                .restore_existing_ref(&def)
+                .unwrap();
             Arc::make_mut(&mut state.directory)
                 .apply_series_def(def)
                 .unwrap();
         }
         let recent = state.directory.clone();
+        let primary = state.allocator.clone().unwrap();
         pool.tablets.insert(tablet, state);
         let plans = pool.plan_identity_pages(&mut None);
-        assert_eq!(plans.len(), 1);
+        assert_eq!(plans.len(), 2);
         let (ready, errors) = prepare(pool.fs.as_ref(), dir.path(), plans);
         assert_eq!(errors, 0);
-        assert_eq!(ready.len(), 1);
+        assert_eq!(ready.len(), 2);
         let mut expected = recent.clone();
         let stage = |pool: &mut PersistentTabletPool<RealFs, SimClock>,
                      lsn: u64,
@@ -531,6 +545,9 @@ mod tests {
                 OriginSeq::new(epoch, TabletSeq(1024 + lsn), 0),
             )
             .unwrap();
+            Arc::make_mut(next.allocator.as_mut().unwrap())
+                .restore_existing_ref(&def)
+                .unwrap();
             Arc::make_mut(&mut next.directory)
                 .apply_series_def(def.clone())
                 .unwrap();
@@ -544,12 +561,38 @@ mod tests {
         };
         stage(&mut pool, 1, &mut expected);
         stage(&mut pool, 2, &mut expected);
+        let pending_primary = pool
+            .pending_or_live_tablet(tablet)
+            .unwrap()
+            .allocator
+            .clone()
+            .unwrap();
         let pinned_tip = pool
             .pending_or_live_tablet(tablet)
             .unwrap()
             .directory
             .clone();
         pool.install_identity_pages(&ready, errors);
+        let live_primary = pool.tablets[&tablet].allocator.as_ref().unwrap();
+        let queued_primary = pool
+            .pending_or_live_tablet(tablet)
+            .unwrap()
+            .allocator
+            .as_ref()
+            .unwrap();
+        assert_eq!(primary.paged_identities(), 0);
+        assert_eq!(live_primary, &primary);
+        assert_eq!(live_primary.paged_identities(), 1024);
+        assert_eq!(queued_primary, &pending_primary);
+        assert_eq!(pending_primary.paged_identities(), 0);
+        assert_eq!(queued_primary.paged_identities(), 1024);
+        assert!(Arc::ptr_eq(
+            queued_primary,
+            pool.pending_wal_queue.back().unwrap().deltas[&tablet]
+                .allocator
+                .as_ref()
+                .unwrap()
+        ));
         let live = &pool.tablets[&tablet].directory;
         assert_eq!(Arc::ptr_eq(&recent, live), fold);
         assert_eq!(live, &recent);
@@ -577,11 +620,18 @@ mod tests {
                 total_syncs: lsn,
             });
             let live = &pool.tablets[&tablet].directory;
+            let allocator = pool.tablets[&tablet].allocator.as_ref().unwrap();
+            assert_eq!(allocator.max_local_id(SlotId(1)).unwrap(), 1024 + lsn);
+            assert_eq!(
+                allocator.paged_identities(),
+                if lsn == 1 { 0 } else { 1024 }
+            );
             assert_eq!(live.len() as u64, 1024 + lsn);
             assert_eq!(live.paged_identities(), if lsn == 1 { 0 } else { 1024 });
             for suffix in 1..=3 {
                 let id = SeriesId::encode(SlotId(1), 1024 + suffix).unwrap();
                 assert_eq!(live.contains_series(id), suffix <= lsn);
+                assert_eq!(allocator.get(id), live.get(id));
             }
         }
         assert!(reader.is_none_or(|reader| reader.is_empty()));
