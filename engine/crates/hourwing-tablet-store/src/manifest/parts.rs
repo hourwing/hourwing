@@ -3,7 +3,7 @@
 use super::*;
 use crate::compaction::{l0_part_filename, l1_part_filename};
 use crate::l0_part::encode_l0_part_bytes;
-use crate::l1_part::{encode_l1_part_bytes, L1PartBuildParams};
+use crate::l1_part::{encode_l1_rows, L1PartBuildParams, L1Rows};
 use hourwing_faultfs::{write_all_at, Metadata};
 use hourwing_tablet_contract::TimedSample;
 
@@ -38,17 +38,17 @@ impl<'a, F: Fs> SyncedParts<'a, F> {
         Ok(meta)
     }
 
-    pub(crate) fn write_l1(
+    pub(crate) fn write_l1<'r>(
         &mut self,
         path: &Path,
         params: L1PartBuildParams,
-        samples: Vec<TimedSample>,
+        samples: impl Into<L1Rows<'r>>,
     ) -> Result<SingleScopePartMeta> {
         let expected = self.root.join(l1_part_filename(params.part_id));
         if path != expected {
             return Err(ContractError::InvalidArgument("unexpected L1 output path"));
         }
-        let (bytes, meta) = encode_l1_part_bytes(params, samples)?;
+        let (bytes, meta) = encode_l1_rows(params, samples.into())?;
         self.write(expected, &bytes, "L1")?;
         Ok(meta)
     }

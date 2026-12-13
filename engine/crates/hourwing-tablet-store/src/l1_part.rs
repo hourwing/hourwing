@@ -16,7 +16,7 @@
 //! ```
 
 use crate::codec::{
-    append_framed_block, build_encoded_sample_section, decode_origin_seq, decode_page_index,
+    append_framed_block, build_encoded_sample_section_slice, decode_origin_seq, decode_page_index,
     decode_part_series_index, decode_samples_page, decompress_framed_block, encode_origin_seq,
     encode_series_bitmap, encode_series_time_bounds_iter, part_metadata_buffer, sample_buffer,
     upsert_lww, PageIndexEntry, SamplePageScratch,
@@ -67,6 +67,30 @@ pub fn encode_l1_part_bytes(
     params: L1PartBuildParams,
     samples: Vec<TimedSample>,
 ) -> Result<(Vec<u8>, SingleScopePartMeta)> {
+    encode_l1_rows(params, L1Rows::Owned(samples))
+}
+
+/// Keep the ordinary encoder's early release of the input vector. Only a
+/// split scope needs to lend a window while retaining the other rows.
+pub(crate) enum L1Rows<'a> {
+    Owned(Vec<TimedSample>),
+    Window(&'a mut [TimedSample]),
+}
+
+impl From<Vec<TimedSample>> for L1Rows<'_> {
+    fn from(rows: Vec<TimedSample>) -> Self {
+        Self::Owned(rows)
+    }
+}
+
+pub(crate) fn encode_l1_rows(
+    params: L1PartBuildParams,
+    mut rows: L1Rows<'_>,
+) -> Result<(Vec<u8>, SingleScopePartMeta)> {
+    let samples: &mut [TimedSample] = match &mut rows {
+        L1Rows::Owned(v) => v,
+        L1Rows::Window(slice) => slice,
+    };
     if params.level == 0 {
         return Err(ContractError::CrossScopePartViolation(
             "HWPART01 L1+ part requires level >= 1",
@@ -85,7 +109,7 @@ pub fn encode_l1_part_bytes(
         ));
     }
     if fanout_pow2 > 0 {
-        for s in &samples {
+        for s in samples.iter() {
             if hash_shard_for_series(s.series_id, fanout_pow2) != shard_idx {
                 return Err(ContractError::InvalidArgument(
                     "sample SeriesId does not belong to target hash_shard",
@@ -94,7 +118,8 @@ pub fn encode_l1_part_bytes(
         }
     }
 
-    let encoded = build_encoded_sample_section(samples, params.zstd_level)?;
+    let encoded = build_encoded_sample_section_slice(samples, params.zstd_level, Vec::new())?;
+    drop(rows);
     let mut meta = SingleScopePartMeta {
         part_id: params.part_id,
         level: params.level,
@@ -176,7 +201,16 @@ pub fn write_l1_part_file<F: Fs>(
     params: L1PartBuildParams,
     samples: Vec<TimedSample>,
 ) -> Result<SingleScopePartMeta> {
-    let (bytes, meta) = encode_l1_part_bytes(params, samples)?;
+    write_l1_rows(fs, path, params, L1Rows::Owned(samples))
+}
+
+pub(crate) fn write_l1_rows<F: Fs>(
+    fs: &F,
+    path: &Path,
+    params: L1PartBuildParams,
+    rows: L1Rows<'_>,
+) -> Result<SingleScopePartMeta> {
+    let (bytes, meta) = encode_l1_rows(params, rows)?;
     let file = fs
         .open(path, Open::NEW)
         .map_err(|e| ContractError::StorageIo(format!("open L1 part {}: {e}", path.display())))?;
@@ -571,6 +605,7 @@ impl<Fl: File> L1PartReader<Fl> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codec::build_encoded_sample_section;
     use hourwing_tablet_contract::ids::{Epoch, OriginSeq, SlotId, TabletSeq};
     use hourwing_tablet_contract::SampleValue;
 

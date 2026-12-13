@@ -5,7 +5,10 @@
 
 use crate::codec::{sample_buffer, SamplePageScratch};
 use crate::l0_part::L0PartReader;
-use crate::l1_part::{hash_shard_for_series, write_l1_part_file, L1PartBuildParams, L1PartReader};
+use crate::l1_part::{
+    hash_shard_for_series, write_l1_part_file, write_l1_rows, L1PartBuildParams, L1PartReader,
+    L1Rows,
+};
 use hourwing_faultfs::{Fs, Open};
 use hourwing_tablet_contract::engine::TimedSample;
 use hourwing_tablet_contract::error::{ContractError, Result};
@@ -320,6 +323,14 @@ pub fn dedup_samples_lww(
 /// row, including the value and start timestamp. The result is still sorted
 /// by (series, timestamp, origin) for the part encoder.
 fn compact_versions(mut samples: Vec<TimedSample>) -> Vec<TimedSample> {
+    compact_versions_in_windows(&mut samples, None);
+    samples
+}
+
+/// Sort once, grouping the newest window last, and return its start after
+/// deduplication. All versions of a point share the same window. The usual
+/// single-window path keeps the original sort key and skips the boundary search.
+fn compact_versions_in_windows(samples: &mut Vec<TimedSample>, recent_start: Option<i64>) -> usize {
     let version = |s: &TimedSample| {
         (
             s.series_id,
@@ -328,32 +339,16 @@ fn compact_versions(mut samples: Vec<TimedSample>) -> Vec<TimedSample> {
             s.origin.tablet_seq,
         )
     };
-    samples.sort_unstable_by_key(|s| (version(s), std::cmp::Reverse(s.origin.ordinal)));
-    samples.dedup_by_key(|s| version(s));
-    samples
-}
-
-/// Split one already sorted scope at the start of its newest legal merge window.
-/// Keeping both sides sorted also keeps all versions of a point together.
-/// Limit transient memory to the smaller side, with a hard row cap. If the
-/// allocation fails the original unsplit output is still valid.
-fn separate_time_windows(
-    rows: &mut Vec<TimedSample>,
-    recent_start: i64,
-) -> Option<Vec<TimedSample>> {
-    const MAX_EXTRA_ROWS: usize = 65_536;
-    let older = |row: &TimedSample| row.timestamp_ms < recent_start;
-    let older_count = rows.iter().filter(|row| older(row)).count();
-    let recent_count = rows.len() - older_count;
-    let extra = older_count.min(recent_count);
-    if extra == 0 || extra > MAX_EXTRA_ROWS {
-        return None;
+    let key = |s: &TimedSample| (version(s), std::cmp::Reverse(s.origin.ordinal));
+    if let Some(start) = recent_start {
+        samples.sort_unstable_by_key(|s| (s.timestamp_ms >= start, key(s)));
+    } else {
+        samples.sort_unstable_by_key(key);
     }
-    let mut other = Vec::new();
-    other.try_reserve_exact(extra).ok()?;
-    let move_older = older_count <= recent_count;
-    other.extend(rows.extract_if(.., |row| older(row) == move_older));
-    Some(other)
+    samples.dedup_by_key(|s| version(s));
+    recent_start.map_or(samples.len(), |start| {
+        samples.partition_point(|s| s.timestamp_ms < start)
+    })
 }
 
 /// Splits and merges 1..N `HWTBL0P1` L0 multi-scope files of the same `TabletId` into isolated
@@ -379,7 +374,7 @@ pub fn split_l0_parts_to_l1<F: Fs>(
         next_part_id,
         |_| None,
         zstd_level,
-        |path, params, samples| write_l1_part_file(fs, path, params, samples),
+        |path, params, samples| write_l1_rows(fs, path, params, samples),
     )
 }
 
@@ -392,11 +387,7 @@ pub(crate) fn split_l0_parts_to_l1_with_writer<F: Fs>(
     next_part_id: &mut u64,
     merge_span: impl Fn(ScopeId) -> Option<i64>,
     zstd_level: i32,
-    mut write_part: impl FnMut(
-        &Path,
-        L1PartBuildParams,
-        Vec<TimedSample>,
-    ) -> Result<SingleScopePartMeta>,
+    mut write_part: impl FnMut(&Path, L1PartBuildParams, L1Rows<'_>) -> Result<SingleScopePartMeta>,
 ) -> Result<Vec<(PathBuf, SingleScopePartMeta)>> {
     if !tablet_id.is_valid() || l0_paths.is_empty() {
         return Err(ContractError::InvalidArgument(
@@ -435,13 +426,12 @@ pub(crate) fn split_l0_parts_to_l1_with_writer<F: Fs>(
             reader.read_all_scope_samples_into(scope_id, &mut combined, &mut scratch)?;
         }
         drop(scratch);
-        let mut merged = compact_versions(combined);
-        if merged.is_empty() {
+        if combined.is_empty() {
             continue;
         }
         // A mixed hot/backfill part wider than T_max cannot participate in
         // any ordinary merge. Use section summaries to skip the common path.
-        let extra = merge_span(scope_id).and_then(|span| {
+        let recent_start = merge_span(scope_id).and_then(|span| {
             let ranges = readers.iter().filter_map(|reader| {
                 reader
                     .summary_for_scope(scope_id)
@@ -449,12 +439,22 @@ pub(crate) fn split_l0_parts_to_l1_with_writer<F: Fs>(
             });
             let latest = ranges.clone().map(|range| range.max_ts).max()?;
             let recent_start = latest.saturating_sub(span.max(1) - 1);
-            if ranges.map(|range| range.min_ts).min()? >= recent_start {
-                return None;
-            }
-            separate_time_windows(&mut merged, recent_start)
+            (ranges.map(|range| range.min_ts).min()? < recent_start).then_some(recent_start)
         });
-        for rows in std::iter::once(merged).chain(extra) {
+        let split = compact_versions_in_windows(&mut combined, recent_start);
+        let (first, second) = if split == 0 || split == combined.len() {
+            (L1Rows::Owned(combined), None)
+        } else {
+            // Preserve part ID order: larger window first, recent first on ties.
+            let (older, recent) = combined.split_at_mut(split);
+            let (first, second) = if older.len() > recent.len() {
+                (older, recent)
+            } else {
+                (recent, older)
+            };
+            (L1Rows::Window(first), Some(L1Rows::Window(second)))
+        };
+        for rows in std::iter::once(first).chain(second) {
             let part_id = *next_part_id;
             *next_part_id = next_part_id
                 .checked_add(1)
@@ -1435,26 +1435,139 @@ mod tests {
             row(2, 10, 5),
             row(3, 1, 6),
         ];
-        let recent = separate_time_windows(&mut input, 10).unwrap();
+        let base = input.as_ptr();
+        let split = compact_versions_in_windows(&mut input, Some(10));
+        assert_eq!(input.as_ptr(), base);
+        let (older, recent) = input.split_at(split);
         assert_eq!(recent, [row(1, 10, 3), row(2, 10, 5)]);
         assert_eq!(
-            input,
+            older,
             [row(1, 9, 1), row(1, 9, 2), row(2, 1, 4), row(3, 1, 6)]
         );
-        let older = separate_time_windows(&mut input, 2).unwrap();
+        input.truncate(split);
+        let split = compact_versions_in_windows(&mut input, Some(2));
+        let (older, recent) = input.split_at(split);
         assert_eq!(older, [row(2, 1, 4), row(3, 1, 6)]);
-        assert_eq!(input, [row(1, 9, 1), row(1, 9, 2)]);
-        assert!(separate_time_windows(&mut input, i64::MIN).is_none());
-        assert!(separate_time_windows(&mut input, i64::MAX).is_none());
+        assert_eq!(recent, [row(1, 9, 1), row(1, 9, 2)]);
+        assert_eq!(compact_versions_in_windows(&mut input, Some(i64::MIN)), 0);
+        assert_eq!(compact_versions_in_windows(&mut input, Some(i64::MAX)), 4);
 
         let mut large: Vec<_> = (1..=65_537)
             .flat_map(|id| [row(id, 1, 1), row(id, 2, 2)])
             .collect();
-        assert!(separate_time_windows(&mut large, 2).is_none());
+        let base = large.as_ptr();
+        let split = compact_versions_in_windows(&mut large, Some(2));
+        assert_eq!(large.as_ptr(), base);
         assert_eq!(large.len(), 131_074);
+        assert_eq!(split, 65_537);
+        for (idx, (older, recent)) in large[..split].iter().zip(&large[split..]).enumerate() {
+            let id = idx as u64 + 1;
+            assert_eq!(*older, row(id, 1, 1));
+            assert_eq!(*recent, row(id, 2, 2));
+        }
         large.pop();
-        assert_eq!(separate_time_windows(&mut large, 2).unwrap().len(), 65_536);
-        assert!(large.iter().all(|sample| sample.timestamp_ms == 1));
+        let split = compact_versions_in_windows(&mut large, Some(2));
+        assert_eq!(large.as_ptr(), base);
+        assert_eq!(large.len() - split, 65_536);
+        assert!(large[..split].iter().all(|sample| sample.timestamp_ms == 1));
+        assert!(large[split..].iter().all(|sample| sample.timestamp_ms == 2));
+
+        large.truncate(split);
+        large.push(row(1, i64::MAX, 3));
+        assert_eq!(
+            compact_versions_in_windows(&mut large, Some(i64::MAX)),
+            split
+        );
+        assert_eq!(large[split], row(1, i64::MAX, 3));
+        large.clear();
+        assert_eq!(compact_versions_in_windows(&mut large, Some(0)), 0);
+
+        let mut edges = vec![row(1, 0, 1), row(2, i64::MIN, 2), row(1, i64::MAX, 3)];
+        assert_eq!(
+            compact_versions_in_windows(&mut edges, Some(i64::MIN + 1)),
+            1
+        );
+        assert_eq!(
+            edges,
+            [row(2, i64::MIN, 2), row(1, 0, 1), row(1, i64::MAX, 3)]
+        );
+        assert_eq!(compact_versions_in_windows(&mut edges, None), 3);
+        assert_eq!(
+            edges,
+            [row(1, 0, 1), row(1, i64::MAX, 3), row(2, i64::MIN, 2)]
+        );
+    }
+
+    #[test]
+    fn large_window_split_round_trips_both_sides_and_historical_cuts() {
+        use crate::l0_part::write_l0_part_file;
+        use hourwing_faultfs::CrashFs;
+        use hourwing_tablet_contract::SampleValue;
+
+        const WIDTH: i64 = 65_537;
+        let fs = CrashFs::new();
+        let dir = Path::new("/");
+        let tablet = TabletId(1);
+        let scope = ScopeId(2);
+        let sid = SeriesId::encode(SlotId(1), 1).unwrap();
+        let row = |timestamp_ms, seq, ordinal| TimedSample {
+            series_id: sid,
+            timestamp_ms,
+            start_timestamp_ms: i64::from(ordinal),
+            value: SampleValue::Float(seq as f64 + f64::from(ordinal)),
+            origin: OriginSeq::new(Epoch(1), TabletSeq(seq), ordinal),
+        };
+        // Each side is still over the old copy limit after ordinal dedup.
+        let inputs = [dir.join(l0_part_filename(1)), dir.join(l0_part_filename(2))];
+        let base = (1..=2 * WIDTH).map(|ts| row(ts, 1, 0)).collect();
+        let updates = [WIDTH, WIDTH + 1]
+            .into_iter()
+            .flat_map(|ts| [row(ts, 1, 2), row(ts, 2, 0)])
+            .collect();
+        for (id, path, rows) in [(1, &inputs[0], base), (2, &inputs[1], updates)] {
+            write_l0_part_file(&fs, path, id, tablet, BTreeMap::from([(scope, rows)]), 1).unwrap();
+        }
+
+        let mut next = 3;
+        let parts = split_l0_parts_to_l1_with_writer(
+            &fs,
+            dir,
+            tablet,
+            &inputs,
+            &mut next,
+            |_| Some(WIDTH),
+            1,
+            |path, params, rows| {
+                assert!(matches!(&rows, L1Rows::Window(_)));
+                write_l1_rows(&fs, path, params, rows)
+            },
+        )
+        .unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(next, 5);
+        for ((path, meta), (start, end, point)) in parts
+            .iter()
+            .zip([(WIDTH + 1, 2 * WIDTH, WIDTH + 1), (1, WIDTH, WIDTH)])
+        {
+            assert_eq!(meta.time_window, TimeRange::inclusive(start, end).unwrap());
+            assert_eq!(meta.sample_count, WIDTH as u64 + 1);
+            let reader = L1PartReader::open(fs.open(path, Open::READ).unwrap()).unwrap();
+            let all = reader.read_all_samples().unwrap();
+            let expected = (start..=end).flat_map(|ts| {
+                let updated = ts == point;
+                std::iter::once(row(ts, 1, if updated { 2 } else { 0 }))
+                    .chain(updated.then(|| row(ts, 2, 0)))
+            });
+            assert!(all.into_iter().eq(expected));
+            let range = TimeRange::inclusive(point, point).unwrap();
+            for (seq, ordinal) in [(1, 2), (2, 0)] {
+                let cut = ReadWatermark::new(Epoch(1), TabletSeq(seq));
+                assert_eq!(
+                    reader.query_series(sid, cut, range).unwrap(),
+                    [row(point, seq, ordinal)]
+                );
+            }
+        }
     }
 
     #[test]

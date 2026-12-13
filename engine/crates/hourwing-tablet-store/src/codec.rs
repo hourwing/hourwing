@@ -854,6 +854,14 @@ fn check_page_count(count: usize) -> Result<()> {
 pub(crate) fn build_encoded_sample_section_in(
     mut samples: Vec<TimedSample>,
     zstd_level: i32,
+    page_bytes: Vec<u8>,
+) -> Result<EncodedSampleSection> {
+    build_encoded_sample_section_slice(&mut samples, zstd_level, page_bytes)
+}
+
+pub(crate) fn build_encoded_sample_section_slice(
+    samples: &mut [TimedSample],
+    zstd_level: i32,
     mut page_bytes: Vec<u8>,
 ) -> Result<EncodedSampleSection> {
     if samples.is_empty() {
