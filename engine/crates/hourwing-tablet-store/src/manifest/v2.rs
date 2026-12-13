@@ -4,7 +4,6 @@
 //! sidecar, by-ID tree roots, and live immutable packs in one ordered publication.
 
 use super::*;
-use std::collections::BTreeSet;
 
 #[path = "catalog.rs"]
 mod catalog;
@@ -12,6 +11,8 @@ mod catalog;
 mod files;
 #[path = "metadata.rs"]
 mod metadata;
+#[path = "repack.rs"]
+mod repack;
 
 pub(crate) use catalog::CatalogEdit;
 pub(crate) use files::is_catalog_file_name;
@@ -40,6 +41,9 @@ pub(crate) struct CatalogRoot {
     roots: BTreeMap<TabletId, FileRef>,
     slots: BTreeMap<TabletId, SlotRange>,
     packs: Packs,
+    // Disposable scheduling hints. Neither is encoded in HWTBMAN2.
+    repack_cursor: repack::Cursor,
+    recent: Option<repack::Batch>,
 }
 
 impl CatalogRoot {
@@ -276,6 +280,8 @@ fn decode_root(bytes: &[u8]) -> Result<CatalogRoot> {
         roots,
         slots: BTreeMap::new(),
         packs,
+        repack_cursor: None,
+        recent: None,
     })
 }
 
@@ -317,6 +323,26 @@ pub(crate) fn publish_manifest_v2<'a, 'p, F: Fs + 'p>(
     new_part_outputs: impl Into<PartOutputs<'p, F>>,
     zstd_level: i32,
 ) -> Result<CatalogPublication> {
+    publish_with_limits(
+        (fs, dir),
+        snapshot,
+        prior,
+        updates,
+        new_part_outputs,
+        zstd_level,
+        repack::LIMITS,
+    )
+}
+
+fn publish_with_limits<'a, 'p, F: Fs + 'p>(
+    (fs, dir): (&F, &Path),
+    snapshot: &NodeManifestSnapshot,
+    prior: Option<&CatalogRoot>,
+    updates: impl IntoIterator<Item = (TabletId, CatalogEdit<'a>)>,
+    new_part_outputs: impl Into<PartOutputs<'p, F>>,
+    zstd_level: i32,
+    limits: repack::Limits,
+) -> Result<CatalogPublication> {
     let slots = metadata::tablet_slots(snapshot)?;
     let generation = snapshot.manifest_seq;
     let node_lsn = snapshot.manifest_node_lsn;
@@ -327,22 +353,49 @@ pub(crate) fn publish_manifest_v2<'a, 'p, F: Fs + 'p>(
             "V2 generation or WAL cut is stale",
         ));
     }
+    let mut edits = repack::Edits::new();
+    for (tablet, edit) in updates {
+        if edits
+            .insert(tablet, (edit, repack::Rewrite::default()))
+            .is_some()
+        {
+            return Err(ContractError::InvalidArgument("duplicate V2 catalog edit"));
+        }
+    }
+    for (&tablet, &range) in &slots {
+        if prior.and_then(|root| root.slots.get(&tablet).copied()) != Some(range)
+            && !matches!(edits.get(&tablet), Some((CatalogEdit::Replace(_), _)))
+        {
+            return Err(ContractError::InvalidArgument(
+                "V2 new tablet requires explicit replacement",
+            ));
+        }
+    }
+    if prior.is_some_and(|root| {
+        root.slots.keys().any(|id| {
+            !slots.contains_key(id) && !matches!(edits.get(id), Some((CatalogEdit::Remove, _)))
+        })
+    }) {
+        return Err(ContractError::InvalidArgument(
+            "V2 deleted tablet requires explicit removal",
+        ));
+    }
+
     let mut roots = prior.map(|root| root.roots.clone()).unwrap_or_default();
     let packs = prior.map(|root| root.packs.clone()).unwrap_or_default();
     let mut parts = new_part_outputs.into();
     let mut before_seal = || parts.yield_before_sync();
     let mut files = OutputFiles::new(fs, dir, generation, zstd_level, packs, &mut before_seal);
+    let repack_cursor = repack::prepare(&mut files, prior, &mut edits, limits)?;
+    // Allow one fresh group after an oversized sweep, never after an
+    // oversized group. This bounds the number of cuts between sweep steps.
+    let collect_next = files.recent.is_some()
+        && prior.is_some_and(|root| root.recent.is_none() && root.packs.len() + 1 < limits.full);
     if let Some(root) = prior {
         files.retire(root.metadata)?;
     }
 
-    let mut seen = BTreeSet::new();
-    let mut replacements = BTreeSet::new();
-    let mut removals = BTreeSet::new();
-    for (tablet, edit) in updates {
-        if !seen.insert(tablet) {
-            return Err(ContractError::InvalidArgument("duplicate V2 catalog edit"));
-        }
+    for (tablet, (edit, rewrite)) in edits {
         let old = roots.get(&tablet).copied();
         let slot_range = slots.get(&tablet).copied();
         let updated = match edit {
@@ -355,15 +408,14 @@ pub(crate) fn publish_manifest_v2<'a, 'p, F: Fs + 'p>(
                     ));
                 }
                 let range = slot_range.ok_or(corrupt("V2 upsert missing slots"))?;
-                catalog::edit(&mut files, tablet, range, old, definitions)?
+                catalog::edit(&mut files, tablet, range, old, definitions, rewrite)?
             }
             CatalogEdit::Replace(definitions) => {
                 let range = slot_range.ok_or(ContractError::InvalidArgument(
                     "V2 replace requires current tablet",
                 ))?;
-                replacements.insert(tablet);
                 retire_tree(fs, dir, &mut files, tablet, old)?;
-                catalog::edit(&mut files, tablet, range, None, definitions)?
+                catalog::edit(&mut files, tablet, range, None, definitions, rewrite)?
             }
             CatalogEdit::Remove => {
                 if slot_range.is_some()
@@ -373,7 +425,6 @@ pub(crate) fn publish_manifest_v2<'a, 'p, F: Fs + 'p>(
                         "V2 remove requires deleted tablet",
                     ));
                 }
-                removals.insert(tablet);
                 retire_tree(fs, dir, &mut files, tablet, old)?;
                 None
             }
@@ -384,35 +435,23 @@ pub(crate) fn publish_manifest_v2<'a, 'p, F: Fs + 'p>(
             roots.remove(&tablet);
         }
     }
-    for (&tablet, &range) in &slots {
-        if prior.and_then(|root| root.slots.get(&tablet).copied()) != Some(range)
-            && !replacements.contains(&tablet)
-        {
-            return Err(ContractError::InvalidArgument(
-                "V2 new tablet requires explicit replacement",
-            ));
-        }
-    }
-    if prior.is_some_and(|root| {
-        root.slots
-            .keys()
-            .any(|id| !slots.contains_key(id) && !removals.contains(id))
-    }) {
-        return Err(ContractError::InvalidArgument(
-            "V2 deleted tablet requires explicit removal",
-        ));
-    }
-
     files.seal()?;
     let metadata = metadata::write(&mut files, snapshot)?;
-    files.seal()?;
+    let recent = files
+        .recent
+        .take()
+        .and_then(|batch| batch.finish(generation, limits))
+        .or_else(|| collect_next.then(repack::Batch::default));
+    let packs = files.finish()?;
     let catalog = CatalogRoot {
         generation,
         node_lsn,
         metadata,
         roots,
         slots,
-        packs: files.packs,
+        packs,
+        repack_cursor,
+        recent,
     };
     let encoded = encode_root(&catalog)?;
     // Use the same pre-rename directory sync for the already synced packs and

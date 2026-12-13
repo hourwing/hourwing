@@ -2,12 +2,13 @@
 
 //! Copy-on-write radix tree over the high 56 bits of SeriesId. A leaf covers a
 //! fixed range of 256 IDs and can contain several independently checked frames.
-//! The writer takes sorted dirty definitions and visits only their paths.
+//! The writer merges sorted dirty definitions with selected live leaf paths.
 
 use super::super::*;
 use super::files::{
     corrupt, BlockReader, FileKey, FileRef, OutputFiles, PackReaders, TARGET_RAW_BYTES,
 };
+use super::repack::{Batch, Rewrite};
 use hourwing_tablet_contract::ids::SeriesId;
 use hourwing_tablet_contract::series::validate_canonical_labels;
 
@@ -57,6 +58,70 @@ fn read_branch<F: Fs>(
         previous = Some(digit);
     }
     Ok(children)
+}
+
+pub(super) fn last_bucket<F: Fs>(
+    readers: &mut PackReaders<'_, F>,
+    tablet: TabletId,
+    mut reference: FileRef,
+) -> Result<u64> {
+    let mut prefix = 0;
+    for depth in (1..=ROOT_DEPTH).rev() {
+        let children = read_branch(readers, reference, tablet, depth, prefix)?;
+        let (&digit, &last) = children
+            .last_key_value()
+            .ok_or(corrupt("empty catalog branch"))?;
+        prefix = (prefix << 8) | u64::from(digit);
+        reference = last;
+    }
+    Ok(prefix)
+}
+
+/// Seek to the first live bucket at or after `start`. A false return stops the
+/// entire walk. The caller can probe frame lengths with the same reader cache.
+pub(super) fn visit_leaf_refs<F: Fs>(
+    readers: &mut PackReaders<'_, F>,
+    tablet: TabletId,
+    depth: u8,
+    prefix: u64,
+    reference: FileRef,
+    start: u64,
+    visit: &mut impl FnMut(&mut PackReaders<'_, F>, u64, FileRef) -> Result<bool>,
+) -> Result<bool> {
+    if depth == 0 {
+        return visit(readers, prefix, reference);
+    }
+    let first = if start >> (8 * depth) == prefix {
+        (start >> (8 * (depth - 1))) as u8
+    } else {
+        0
+    };
+    let children = read_branch(readers, reference, tablet, depth, prefix)?;
+    for (&digit, &child) in children.range(first..) {
+        if !visit_leaf_refs(
+            readers,
+            tablet,
+            depth - 1,
+            (prefix << 8) | u64::from(digit),
+            child,
+            start,
+            visit,
+        )? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub(super) fn leaf_raw_bytes<F: Fs>(
+    readers: &mut PackReaders<'_, F>,
+    tablet: TabletId,
+    bucket: u64,
+    reference: FileRef,
+) -> Result<u64> {
+    readers
+        .open(reference, key(tablet, 0, bucket))?
+        .leaf_raw_bytes()
 }
 
 struct LeafReader<F> {
@@ -127,14 +192,16 @@ struct SortedDefinitions<'a> {
     iter: CatalogDefinitions<'a>,
     next: Option<SeriesDef>,
     slots: SlotRange,
+    rewrite: Rewrite,
 }
 
 impl<'a> SortedDefinitions<'a> {
-    fn new(iter: CatalogDefinitions<'a>, slots: SlotRange) -> Result<Self> {
+    fn new(iter: CatalogDefinitions<'a>, slots: SlotRange, rewrite: Rewrite) -> Result<Self> {
         let mut defs = Self {
             iter,
             next: None,
             slots,
+            rewrite,
         };
         defs.advance()?;
         Ok(defs)
@@ -161,12 +228,12 @@ impl<'a> SortedDefinitions<'a> {
     }
 
     fn next_bucket(&self) -> Option<u64> {
-        self.next.as_ref().map(|def| def.series_id.0 >> LEAF_BITS)
-    }
-
-    fn has_prefix(&self, depth: u8, prefix: u64) -> bool {
-        self.next_bucket()
-            .is_some_and(|bucket| bucket >> (8 * u32::from(depth)) == prefix)
+        let dirty = self.next.as_ref().map(|def| def.series_id.0 >> LEAF_BITS);
+        let forced = self.rewrite.buckets.front().copied();
+        match (dirty, forced) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            _ => dirty.or(forced),
+        }
     }
 }
 
@@ -223,6 +290,7 @@ fn write_leaf<F: Fs>(
     }
     let mut output = files.create(leaf_key)?;
     let mut raw = Vec::new();
+    let mut flushed = 0u64;
     let mut append = |row: Row<'_>| -> Result<()> {
         let size = match row {
             Row::Checked(bytes) => bytes.len(),
@@ -230,6 +298,7 @@ fn write_leaf<F: Fs>(
         };
         if !raw.is_empty() && raw.len() + size > TARGET_RAW_BYTES {
             output.frame(&raw)?;
+            flushed += raw.len() as u64;
             raw = Vec::new();
         }
         match row {
@@ -279,7 +348,14 @@ fn write_leaf<F: Fs>(
     if !raw.is_empty() {
         output.frame(&raw)?;
     }
-    output.finish()
+    let leaf = output.finish()?;
+    Batch::record(
+        &mut files.recent,
+        (tablet, bucket),
+        leaf,
+        flushed + raw.len() as u64,
+    );
+    Ok(leaf)
 }
 
 fn put_subtree<F: Fs>(
@@ -295,16 +371,21 @@ fn put_subtree<F: Fs>(
         files.retire(reference)?;
     }
     if depth == 0 {
+        // A dirty bucket can also be a repack candidate. Consume both heads
+        // in one leaf merge, with just one retirement of the old reference.
+        if dirty.rewrite.buckets.front() == Some(&prefix) {
+            dirty.rewrite.buckets.pop_front();
+        }
         return write_leaf(files, readers, tablet, prefix, previous, dirty);
     }
     let mut children = match previous {
         Some(reference) => read_branch(readers, reference, tablet, depth, prefix)?,
         None => BTreeMap::new(),
     };
-    while dirty.has_prefix(depth, prefix) {
-        let bucket = dirty
-            .next_bucket()
-            .ok_or(corrupt("catalog edit lost its bucket"))?;
+    while let Some(bucket) = dirty
+        .next_bucket()
+        .filter(|bucket| *bucket >> (8 * depth) == prefix)
+    {
         let child_prefix = bucket >> (8 * u32::from(depth - 1));
         let digit = child_prefix as u8;
         let child = put_subtree(
@@ -317,6 +398,23 @@ fn put_subtree<F: Fs>(
             dirty,
         )?;
         children.insert(digit, child);
+    }
+    if dirty.rewrite.all {
+        // All dirty keys under this prefix have already been merged. Stream
+        // the remaining old children without materializing a list of leaves.
+        for (&digit, child) in &mut children {
+            if child.pack.generation != files.generation {
+                *child = put_subtree(
+                    files,
+                    readers,
+                    tablet,
+                    depth - 1,
+                    (prefix << 8) | u64::from(digit),
+                    Some(*child),
+                    dirty,
+                )?;
+            }
+        }
     }
     let mut raw = Vec::with_capacity(4 + 33 * children.len());
     raw.extend_from_slice(&(children.len() as u32).to_le_bytes());
@@ -335,9 +433,10 @@ pub(super) fn edit<F: Fs>(
     slots: SlotRange,
     prior: Option<FileRef>,
     changes: CatalogDefinitions<'_>,
+    rewrite: Rewrite,
 ) -> Result<Option<FileRef>> {
-    let mut dirty = SortedDefinitions::new(changes, slots)?;
-    if dirty.next.is_none() {
+    let mut dirty = SortedDefinitions::new(changes, slots, rewrite)?;
+    if dirty.next_bucket().is_none() && !dirty.rewrite.all {
         return Ok(prior);
     }
     let mut readers = PackReaders::new(files.fs, files.dir);
