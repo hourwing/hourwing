@@ -402,12 +402,21 @@ impl<F: Fs> RateReadView<F> {
             let (pages, file) = self.part_pages.l0(meta, self.scope, file)?;
             parts.push(PartScan::new(Part { file, pages }));
         }
-        let candidates = self.directory.label_candidates(
+        // Without a posting, rate decodes only pages overlapping the range.
+        let counts = parts
+            .iter()
+            .flat_map(|part| part.part.pages())
+            .filter(|page| page.overlaps_time(self.range))
+            .map(|page| page.sample_count as usize);
+        let candidates = selected_read::window_candidates(
+            &self.directory,
             self.scope,
             &[vec![LabelTerm::Require {
                 name: b"__name__",
                 values: ValueSelector::Exact(metric.as_bytes()),
             }]],
+            self.staging.len(),
+            counts,
         );
         let filter = RateFilter {
             directory: self.directory,
@@ -564,6 +573,15 @@ mod tests {
 
     #[test]
     fn merges_visible_float_pages_and_staging_in_origin_order() {
+        check_rate_merge(false);
+    }
+
+    #[test]
+    fn narrow_rate_skips_cold_posting_and_filters_pages_and_staging() {
+        check_rate_merge(true);
+    }
+
+    fn check_rate_merge(paged: bool) {
         let fs = CrashFs::new();
         let dir = Path::new("/rate");
         fs.mkdir(dir).unwrap();
@@ -580,7 +598,12 @@ mod tests {
             origin: OriginSeq::new(Epoch(1), TabletSeq(seq), 0),
             value: SampleValue::Float(value),
         };
-        let mut directory = ReplicaSeriesDirectory::new(tablet, SlotRange::new(0, 127).unwrap());
+        let cache = paged.then(|| Arc::new(LabelCache::new(4096)));
+        let mut directory = ReplicaSeriesDirectory::with_label_cache(
+            tablet,
+            SlotRange::new(0, 127).unwrap(),
+            cache.clone(),
+        );
         for (n, scope, metric) in [
             (1, scope, "requests_total"),
             (2, scope, "requests_total"),
@@ -643,7 +666,7 @@ mod tests {
         .unwrap();
         let section = l0.sections.iter().find(|s| s.scope_id == scope).unwrap();
         let rate = RateReadView::<CrashFs> {
-            directory: Arc::new(directory),
+            directory: selected_read::test_snapshot(directory, cache.as_deref()),
             staging: StagingRows::from_iter([
                 (scope, row(1, 2000, 3, 90.0)),
                 (scope, row(1, 3000, 6, 300.0)),
@@ -668,6 +691,11 @@ mod tests {
         let mut scan = rate
             .prepare("requests_total".to_owned(), true, &|| false)
             .unwrap();
+        if let Some(cache) = cache {
+            assert!(scan.filter.candidates.is_none());
+            assert_eq!(cache.stats().misses, 1);
+            assert_eq!(cache.stats().hot_bytes, 0);
+        }
         let mut points = Vec::new();
         assert_eq!(
             scan.next_series(&mut points, &|| false).unwrap(),

@@ -2764,6 +2764,17 @@ impl ReplicaSeriesDirectory {
         scope_id: ScopeId,
         clauses: &[Vec<LabelTerm<'_>>],
     ) -> Option<Vec<SeriesId>> {
+        self.label_candidates_with_scan_check(scope_id, clauses, || true)
+    }
+
+    /// Always use a resident candidate set. On a cache miss, a caller
+    /// with a cheaper exact fallback may decline to scan all definitions.
+    pub fn label_candidates_with_scan_check(
+        &self,
+        scope_id: ScopeId,
+        clauses: &[Vec<LabelTerm<'_>>],
+        allow_scan: impl FnOnce() -> bool,
+    ) -> Option<Vec<SeriesId>> {
         if let Some(ids) = self.label_index.candidates(scope_id, clauses) {
             return Some(ids);
         }
@@ -2771,7 +2782,13 @@ impl ReplicaSeriesDirectory {
             &self.posting_version,
             scope_id,
             clauses,
-            |name, value, max| self.exact_posting(scope_id, name, value, max),
+            |name, value, max| {
+                if allow_scan() {
+                    self.exact_posting(scope_id, name, value, max)
+                } else {
+                    None
+                }
+            },
         )
     }
 

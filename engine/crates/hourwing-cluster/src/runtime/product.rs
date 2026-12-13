@@ -1436,6 +1436,7 @@ impl ClusterRuntime {
         );
         let stats_window =
             matches!(request.selection, ReadSelection::TimeBounds).then_some(request.range);
+        let discovery = request.selection.is_discovery();
         let selection = request.selection.compile(request.range)?;
         const IN_FLIGHT_COMMIT_WAIT: Duration = Duration::from_millis(250);
         enum ReadPinOutcome<T> {
@@ -1571,7 +1572,11 @@ impl ClusterRuntime {
                     let selection = selection.as_ref().ok_or_else(|| {
                         ClusterHttpError::internal("selected read missing its matchers")
                     })?;
-                    let candidates = disk.label_candidates(&selection.label_terms());
+                    let candidates = if discovery {
+                        disk.label_candidates(&selection.label_terms())
+                    } else {
+                        disk.window_label_candidates(&selection.label_terms())
+                    };
                     disk.visit_series_selected(
                         selection.windows(),
                         candidates.as_deref(),

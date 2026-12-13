@@ -153,6 +153,26 @@ fn missing_part() -> ContractError {
     ContractError::CorruptFormat("pinned part missing from its catalog")
 }
 
+/// Keep eager and hot hits. Only skip a cold posting build when the time path
+/// has at least a 4x margin for merging IDs or decoding pages. Counts are hints.
+pub(super) fn window_candidates(
+    directory: &ReplicaSeriesDirectory,
+    scope: ScopeId,
+    clauses: &[Vec<LabelTerm<'_>>],
+    staged: usize,
+    mut counts: impl Iterator<Item = usize>,
+) -> Option<Vec<SeriesId>> {
+    directory.label_candidates_with_scan_check(scope, clauses, || {
+        let sealed = directory.paged_identities();
+        let limit = sealed / 4;
+        sealed == 0
+            || staged > limit
+            || counts
+                .try_fold(limit - staged, usize::checked_sub)
+                .is_none()
+    })
+}
+
 impl<F: Fs> SelectedReadView<F> {
     pub fn has_label_aliases(&self) -> bool {
         self.directory.has_label_aliases()
@@ -162,6 +182,28 @@ impl<F: Fs> SelectedReadView<F> {
     /// matching series. `None` when a clause cannot be restricted.
     pub fn label_candidates(&self, clauses: &[Vec<LabelTerm<'_>>]) -> Option<Vec<SeriesId>> {
         self.directory.label_candidates(self.scope, clauses)
+    }
+
+    /// Count only pinned sections. Lengths need no time-index or identity page reads.
+    pub fn window_label_candidates(&self, clauses: &[Vec<LabelTerm<'_>>]) -> Option<Vec<SeriesId>> {
+        let l0 = self.l0.iter().map(|(id, _)| {
+            self.l0_parts
+                .get(id)
+                .and_then(|part| part.section_for_scope(self.scope))
+                .map_or(usize::MAX, |section| section.series_time_bounds.len())
+        });
+        let l1 = self.l1.iter().map(|(id, _)| {
+            self.l1_parts
+                .get(id)
+                .map_or(usize::MAX, |part| part.series_time_bounds.len())
+        });
+        window_candidates(
+            &self.directory,
+            self.scope,
+            clauses,
+            self.staging.len(),
+            l0.chain(l1),
+        )
     }
 
     /// `select` supplies the sorted, disjoint windows for this definition.
@@ -700,6 +742,37 @@ fn contains(windows: &[TimeRange], timestamp: i64) -> bool {
 }
 
 #[cfg(test)]
+pub(super) fn test_snapshot(
+    mut directory: ReplicaSeriesDirectory,
+    cache: Option<&LabelCache>,
+) -> Arc<ReplicaSeriesDirectory> {
+    let Some(cache) = cache else { return Arc::new(directory) };
+    for n in 1..=60 {
+        let def = SeriesDef::new(
+            ScopeId(1),
+            SeriesId::encode(SlotId(1), n).unwrap(),
+            vec![
+                CanonicalLabel::new("__name__", "historical").unwrap(),
+                CanonicalLabel::new("id", format!("{n:064}")).unwrap(),
+            ],
+            OriginSeq::new(Epoch(1), TabletSeq(1), 0),
+        )
+        .unwrap();
+        directory.apply_series_def(def).unwrap();
+    }
+    assert_eq!(cache.stats().demotions, 1);
+    let mut directory = Arc::new(directory);
+    let writer = hourwing_faultfs::RealFs::default()
+        .page_writer(&std::env::temp_dir())
+        .unwrap()
+        .unwrap();
+    let pages = directory.page_plan(1).unwrap().prepare(writer).unwrap();
+    assert!(pages.install(&mut directory, None));
+    assert_eq!(directory.paged_identities(), 64);
+    directory
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use hourwing_faultfs::CrashFs;
@@ -862,6 +935,15 @@ mod tests {
 
     #[test]
     fn indexed_selection_keeps_historical_ids_and_emits_only_in_window_committed_rows() {
+        check_selection(false);
+    }
+
+    #[test]
+    fn narrow_selection_skips_cold_builds_and_reuses_hot_postings() {
+        check_selection(true);
+    }
+
+    fn check_selection(paged: bool) {
         let fs = CrashFs::new();
         let dir = Path::new("/read");
         fs.mkdir(dir).expect("directory");
@@ -871,7 +953,8 @@ mod tests {
         let watermark = ReadWatermark::new(Epoch(1), TabletSeq(4));
         let slots = SlotRange::new(0, 127).expect("slots");
         let id = |local| SeriesId::encode(SlotId(0), local).expect("series ID");
-        let mut directory = ReplicaSeriesDirectory::new(tablet, slots);
+        let cache = paged.then(|| Arc::new(LabelCache::new(4096)));
+        let mut directory = ReplicaSeriesDirectory::with_label_cache(tablet, slots, cache.clone());
         for (series_scope, local, metric) in [
             (scope, 1, "selected"),
             (scope, 2, "selected"),
@@ -932,7 +1015,7 @@ mod tests {
         let snapshot = pinned_view(
             &fs,
             (scope, watermark),
-            Arc::new(directory),
+            test_snapshot(directory, cache.as_deref()),
             StagingRows::from_iter([(scope, row(1, 5, 50.0, 3)), (scope, row(2, 30, 31.0, 5))]),
             &[(&l0_path, &l0_meta)],
             &[(&l1_path, &l1_meta)],
@@ -953,6 +1036,22 @@ mod tests {
             },
         ];
         let mut observed = Vec::new();
+        let terms = || {
+            vec![vec![LabelTerm::Require {
+                name: b"__name__",
+                values: ValueSelector::Exact(b"selected"),
+            }]]
+        };
+        if let Some(cache) = cache {
+            assert_eq!(snapshot.window_label_candidates(&terms()), None);
+            assert_eq!(cache.stats().misses, 1);
+            assert_eq!(cache.stats().hot_bytes, 0);
+            // One row beyond the margin retains the ordinary posting build.
+            let warm = window_candidates(&snapshot.directory, scope, &terms(), 2, [15].into_iter());
+            assert_eq!(warm, Some(vec![id(1), id(2)]));
+            assert_eq!(snapshot.window_label_candidates(&terms()), warm);
+            assert_eq!(cache.stats().hits, 1);
+        }
         snapshot
             .visit_series(
                 &windows,
