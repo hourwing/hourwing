@@ -2844,7 +2844,10 @@ impl OpenRaftVoterHandle {
 
         let term = metrics.current_term;
         if vol.observed_leader_term != term {
-            vol.begin_leader_term(term, now_mono, &self.presence);
+            // A request may predate the election. Only sample the observation time
+            // after taking the lock and reading the leader term.
+            let observed_at = self.clock.now();
+            vol.begin_leader_term(term, observed_at, &self.presence);
 
             // Every lease of an older term ends within one check-quorum window plus one lease of
             // the newest contact among a majority of voters. Without reports from a majority,
@@ -2852,8 +2855,7 @@ impl OpenRaftVoterHandle {
             let newest = self
                 .contacts
                 .newest_contact(term, self.voter_id.0, &self.all_voters)
-                .unwrap_or(now_mono)
-                .min(now_mono);
+                .unwrap_or(observed_at);
             vol.epoch_gate = ControlPlaneEpochGate::after_last_contact(
                 newest,
                 self.quorum_lease_window_ns,
@@ -2865,7 +2867,7 @@ impl OpenRaftVoterHandle {
                     .heartbeat_seen_mono
                     .iter()
                     .map(|(node, seen)| {
-                        let ago = now_mono.0.saturating_sub(seen.0) as f64 / 1e9;
+                        let ago = observed_at.0.saturating_sub(seen.0) as f64 / 1e9;
                         format!("{} {ago:.1} s ago", node.0)
                     })
                     .collect::<Vec<_>>();
@@ -2877,16 +2879,16 @@ impl OpenRaftVoterHandle {
                 tracing::info!(
                     term,
                     epoch_change_wait_s =
-                        (vol.silence_remaining_ns(now_mono) as f64 / 1e8).round() / 10.0,
+                        (vol.silence_remaining_ns(observed_at) as f64 / 1e8).round() / 10.0,
                     storage_last_heard = %heard,
                     "leading the control plane"
                 );
             }
         }
 
-        vol.quorum_ack_sent_mono.insert(self.voter_id.0, now_mono);
         match &self.quorum_source {
             QuorumSource::Simulation { stores, hub } => {
+                let sent = self.clock.now();
                 for &peer_id in &self.all_voters {
                     if peer_id == self.voter_id.0 {
                         continue;
@@ -2902,7 +2904,7 @@ impl OpenRaftVoterHandle {
                             .and_then(|s| s.inner.read().vote)
                             .is_none_or(|v| v.leader_id.term <= term);
                         if peer_term_ok {
-                            vol.quorum_ack_sent_mono.insert(peer_id, now_mono);
+                            vol.quorum_ack_sent_mono.insert(peer_id, sent);
                         }
                     }
                 }
@@ -2912,6 +2914,10 @@ impl OpenRaftVoterHandle {
             }
         }
 
+        // Age ACKs after collecting them. A delayed request cannot revive an
+        // expired majority, even when the leader term has not changed.
+        let checked_at = self.clock.now().max(now_mono);
+        vol.quorum_ack_sent_mono.insert(self.voter_id.0, checked_at);
         let quorum_needed = (self.all_voters.len() / 2) + 1;
         let lease_budget_ns = self.quorum_lease_budget_ns();
         let valid_contacts = self
@@ -2920,7 +2926,7 @@ impl OpenRaftVoterHandle {
             .filter(|&&vid| {
                 vol.quorum_ack_sent_mono
                     .get(&vid)
-                    .is_some_and(|&ack_at| now_mono.0.saturating_sub(ack_at.0) <= lease_budget_ns)
+                    .is_some_and(|&ack_at| checked_at.0.saturating_sub(ack_at.0) <= lease_budget_ns)
             })
             .count();
 
@@ -4437,5 +4443,102 @@ impl ControlPlaneService for OpenRaftControlPlane {
     fn committed_raft_mutation_count(&self) -> u64 {
         self.active_leader()
             .map_or(0, |l| l.committed_raft_mutation_count())
+    }
+}
+
+#[cfg(test)]
+mod quorum_contact_tests {
+    use super::*;
+
+    #[test]
+    fn delayed_heartbeat_cannot_backdate_reported_contact() {
+        check_delayed_heartbeat(true);
+    }
+
+    #[test]
+    fn delayed_heartbeat_cannot_backdate_election_without_reports() {
+        check_delayed_heartbeat(false);
+    }
+
+    fn check_delayed_heartbeat(with_reports: bool) {
+        let clock = Arc::new(SimClock::new(1_000_000_000));
+        let nodes = [NodeId(1), NodeId(2), NodeId(3)];
+        let specs = crate::runtime::build_uniform_shared_specs(3, 1).unwrap();
+        let cluster =
+            OpenRaftCluster::bootstrap_with_sim_clock(clock.clone(), &nodes, 1, &specs).unwrap();
+        let old = cluster.wait_for_leader(Duration::from_secs(4)).unwrap();
+        let old_term = old.current_term();
+        let timing = old.lease_timing;
+        let received = clock.now();
+        let no_reports = Arc::new(election::ContactLog::new(clock.clone(), timing));
+
+        // The request stalls before taking the lock. The old leader contacts both
+        // followers much later, shortly before they elect a successor.
+        let window = timing.contact_silence_duration_ns(old.quorum_lease_window_ns);
+        let last = clock.advance_ns(window + 1);
+        assert!(old.refresh_quorum_contact(last).0);
+        let elected = clock.advance_ms(100);
+        cluster.network_hub().isolate_node(old.voter_id().0);
+        let mut leader = cluster.wait_for_leader(Duration::from_secs(4)).unwrap();
+        assert!(leader.current_term() > old_term);
+
+        // wait_for_leader primes volatile state. Replay this first observation
+        // on a private handle with the same Raft vote, clock and applied prefix.
+        leader.volatile = Arc::new(Mutex::new(LeaderVolatileMemory::new()));
+        let expected = if with_reports {
+            window - timing.drift_deflated_ns(elected.0 - last.0)
+        } else {
+            leader.contacts = no_reports;
+            window
+        };
+        let grant = leader
+            .process_heartbeat_in_memory(NodeId(1), received, received, &[])
+            .unwrap();
+        assert!(grant.leader_quorum_valid);
+        let failover = || {
+            leader.failover_tablet_unplanned(
+                ScopeGroupId::SHARED,
+                TabletId(1),
+                NodeId(2),
+                Some(NodeId(3)),
+                TabletSeq::ZERO,
+                None,
+                None,
+                None,
+                clock.now(),
+            )
+        };
+        let result = failover();
+        assert!(
+            matches!(result, Err(ControlPlaneError::SilenceWindowActive { remaining_ns }) if remaining_ns == expected),
+            "expected {expected} ns of silence, got {result:?}"
+        );
+        {
+            let vol = leader.volatile.lock();
+            assert_eq!(vol.elected_at, elected);
+            assert_eq!(vol.primary_leases[&TabletId(1)].last_grant_mono, received);
+        }
+        clock.advance_ns(expected - 1);
+        assert_eq!(leader.silence_window_remaining_ns(clock.now()), 1);
+        clock.advance_ns(1);
+        assert_eq!(failover().unwrap().0, Epoch(2));
+        cluster.shutdown().unwrap();
+    }
+
+    #[test]
+    fn delayed_refresh_cannot_reuse_expired_quorum_acks() {
+        let clock = Arc::new(SimClock::new(1_000_000_000));
+        let cluster =
+            OpenRaftCluster::bootstrap_with_sim_clock(clock.clone(), &[], 1, &[]).unwrap();
+        let mut leader = cluster.wait_for_leader(Duration::from_secs(4)).unwrap();
+        let received = clock.now();
+        assert!(leader.refresh_quorum_contact(received).0);
+        // Keep the cached ACKs but supply no new ones, without racing a real election.
+        leader.quorum_source = QuorumSource::Socket(socket::QuorumContacts::default());
+        clock.advance_ns(leader.quorum_lease_budget_ns());
+        assert!(leader.refresh_quorum_contact(received).0);
+        clock.advance_ns(1);
+        assert!(!leader.refresh_quorum_contact(received).0);
+        cluster.shutdown().unwrap();
     }
 }
