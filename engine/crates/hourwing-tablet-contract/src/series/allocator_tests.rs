@@ -80,13 +80,7 @@ fn frozen_width_boundaries_preserve_every_field() {
                 origin_seq: seq,
                 origin_ordinal: ordinal,
                 scope_id: ScopeId(scope),
-                arena_meta: pack_arena_meta(
-                    ARENA_MAX_SLAB,
-                    ARENA_MAX_OFFSET,
-                    ARENA_MAX_LEN,
-                    durable,
-                )
-                .unwrap(),
+                arena_meta: pack_arena_meta(ARENA_MAX_SLAB, 0, ARENA_MAX_LEN, durable).unwrap(),
             };
             let start = file.position();
             entry.store_in(&mut file).unwrap();

@@ -486,6 +486,15 @@ impl FingerprintFilter {
     }
 }
 
+fn slot_patch_bytes(slots: &DenseSlotTable) -> usize {
+    slots.overflow.hot.len() * size_of::<(SeriesId, CompactSeriesSlot)>()
+        + slots
+            .by_slot
+            .iter()
+            .map(|column| column.changes.len() * size_of::<(usize, CompactSeriesSlot)>())
+            .sum::<usize>()
+}
+
 fn page_buffers(index: &Option<BucketPages>, slots: &DenseSlotTable) -> usize {
     index.as_ref().map_or(0, BucketPages::buffer_bytes)
         + slots.overflow.runs.capacity() * size_of::<Option<SparseRun>>()
@@ -1079,14 +1088,14 @@ fn sealed(index: &Option<BucketPages>) -> usize {
 }
 
 // Below the staggered row gate, count only newly encoded label payload.
-// A full rewrite must retire at least 1 MiB, four pressure targets and
-// 1/32 of the previous image. Hash growth or one mostly empty slab cannot
-// trigger this path. Do bounded work even for very large tails.
+// Defer small rewrites as the old image grows, but never let the cold
+// size set an unbounded threshold for the next resident suffix.
+// Hash growth or one mostly empty slab cannot trigger this path.
 fn wide_tail(tail: &[Slab], limit: usize, image_bytes: usize) -> bool {
-    let required = limit
-        .saturating_mul(4)
-        .max(1 << 20)
-        .max(image_bytes.div_ceil(32));
+    let floor = limit.saturating_mul(4).max(1 << 20);
+    let required = image_bytes
+        .div_ceil(32)
+        .clamp(floor, floor.saturating_mul(2));
     // Both arenas start another heap slab only when appending its first
     // record to the previous slab would exceed SLAB_BYTES. That first
     // record is stored in full. Each disjoint pair gives a lower bound.
@@ -1179,6 +1188,15 @@ impl ReplicaSeriesDirectory {
         None
     }
 
+    /// Live label payload and slot corrections not counted in `identity_buffers`.
+    /// Excludes B-tree nodes and older versions held by readers.
+    pub fn identity_mutation_bytes(&self) -> (usize, usize) {
+        (
+            self.delta.payload_bytes(),
+            slot_patch_bytes(&self.store.slots),
+        )
+    }
+
     /// Capacity of current heap-backed payload buffers and the staged row count.
     /// B-tree overhead, readers of older generations and mapped pages are separate.
     pub fn identity_buffers(&self) -> (usize, usize) {
@@ -1229,6 +1247,14 @@ impl PrimarySeriesAllocator {
             }
         }
         None
+    }
+
+    /// Current packed and structured overlay payloads and slot corrections.
+    pub fn identity_mutation_bytes(&self) -> (usize, usize) {
+        (
+            self.delta_by_id.payload_bytes() + self.delta.payload_bytes(),
+            slot_patch_bytes(&self.flat.by_id),
+        )
     }
 
     /// Capacity of heap-backed label, slot and hash-table payloads plus overlay row count.
@@ -1446,6 +1472,38 @@ mod paging_tests {
     }
 
     #[test]
+    fn overlay_payload_is_charged_on_insert_replacement_and_drain() {
+        let mut entries = DeltaDefinitionsMap::default();
+        let definition = label_row(1, false);
+        let label = &definition.canonical_labels[0];
+        let initial = size_of::<CanonicalLabel>() + label.name.len() + label.value.len();
+        let key = definition.series_id;
+        entries.insert(key, Arc::new(definition));
+        assert_eq!(entries.payload_bytes(), initial);
+        let mut frozen = entries.clone();
+        entries.insert(key, Arc::new(label_row(1, true)));
+        assert_eq!(entries.payload_bytes(), initial + (64 << 10) + 1);
+        assert_eq!(frozen.payload_bytes(), initial);
+        frozen.remove(&key);
+        frozen.remove(&key);
+        assert_eq!(frozen.payload_bytes(), 0);
+        let drained = std::mem::take(&mut entries);
+        assert_eq!(entries.payload_bytes(), 0);
+        assert_eq!(drained.payload_bytes(), initial + (64 << 10) + 1);
+
+        let mut slots = DenseSlotTable::new(SlotRange::new(1, 1).unwrap());
+        assert_eq!(slot_patch_bytes(&slots), 0);
+        slots.overflow.hot.insert(key, CompactSeriesSlot::default());
+        slots.by_slot[0]
+            .changes
+            .insert(0, CompactSeriesSlot::default());
+        assert_eq!(
+            slot_patch_bytes(&slots),
+            size_of::<(SeriesId, CompactSeriesSlot)>() + size_of::<(usize, CompactSeriesSlot)>()
+        );
+    }
+
+    #[test]
     fn rotating_readers_cannot_pin_the_next_overlay_forever() {
         let root = std::env::temp_dir();
         let fs = RealFs::default();
@@ -1527,6 +1585,8 @@ mod paging_tests {
                 .unwrap();
         }
         assert!(dir.needs_overlay_fold(128 << 10));
+        let charged = dir.identity_mutation_bytes().0;
+        assert!(charged >= 128 << 10);
         let fold = PreparedDirectoryFold::prepare(dir.clone(), 1024, (2048, 128 << 10), 0, || {
             panic!("tiny fold should not cut a new image")
         })
@@ -1537,11 +1597,13 @@ mod paging_tests {
             .apply_series_def(earlier.clone())
             .unwrap();
         assert!(fold.install(&mut dir).is_none());
+        assert_eq!(dir.identity_mutation_bytes().0, charged);
         assert_eq!(dir.get(earlier.series_id), Some(earlier.clone()));
         let fresh =
             PreparedDirectoryFold::prepare(dir.clone(), 1024, (2048, 128 << 10), 0, || Ok(None))
                 .unwrap();
         assert_eq!(fresh.install(&mut dir), Some((0, 0, 0)));
+        assert_eq!(dir.identity_mutation_bytes().0, 0);
         assert_eq!(dir.get(earlier.series_id), Some(earlier));
         assert_eq!(dir.identity_buffers().1, 0);
         assert!(reader.is_empty());
@@ -1798,6 +1860,63 @@ mod paging_tests {
     }
 
     #[test]
+    fn wide_rows_do_not_wait_for_a_fixed_fraction_of_a_large_cold_index() {
+        let (mut dir, mut alloc) = indexes();
+        let wide = |id| {
+            let mut row = label_row(id, false);
+            row.canonical_labels = (0..8)
+                .map(|position| {
+                    let value = format!("{id:04}{}", "x".repeat(8188));
+                    CanonicalLabel::new(format!("key{position}"), value).unwrap()
+                })
+                .collect();
+            row
+        };
+        let append =
+            |dir: &mut Arc<ReplicaSeriesDirectory>, alloc: &mut Arc<PrimarySeriesAllocator>, id| {
+                let row = wide(id);
+                Arc::make_mut(alloc).restore_existing_ref(&row).unwrap();
+                Arc::make_mut(dir).apply_series_def(row).unwrap();
+            };
+        // 68 MiB per cold index. The old 1/32 rule would require more
+        // than two MiB of new labels to make either index eligible.
+        let prefix = 1088;
+        for id in 1..=prefix {
+            append(&mut dir, &mut alloc, id);
+        }
+        seal_indexes(&mut dir, &mut alloc, 1);
+        let early = Some((6144, 192 << 10));
+        for id in prefix + 1..prefix + 32 {
+            append(&mut dir, &mut alloc, id);
+        }
+        assert!(dir.page_plan_with_budget(4096, early).is_none());
+        assert!(alloc.page_plan_with_budget(4096, early).is_none());
+        append(&mut dir, &mut alloc, prefix + 32);
+        for plan in [
+            dir.page_plan_with_budget(4096, early),
+            alloc.page_plan_with_budget(4096, early),
+        ] {
+            let writer = RealFs::default()
+                .page_writer(&std::env::temp_dir())
+                .unwrap()
+                .unwrap();
+            let pages = plan.unwrap().prepare(writer).unwrap();
+            let (written, replaced, kept) = pages.seal_bytes();
+            assert!(kept >= 68 << 20 && written < 3 << 20 && replaced == 0);
+            assert!(pages.install(&mut dir, Some(&mut alloc)));
+        }
+        assert_eq!(
+            (dir.identity_buffers().1, alloc.identity_buffers().1),
+            (0, 0)
+        );
+        for id in [1, prefix, prefix + 1, prefix + 32] {
+            let row = wide(id);
+            assert_eq!(dir.get(row.series_id).as_ref(), Some(&row));
+            assert_eq!(alloc.get(row.series_id).as_ref(), Some(&row));
+        }
+    }
+
+    #[test]
     fn cold_slab_growth_keeps_heap_and_trim_work_constant() {
         let (mut dir, mut alloc) = indexes();
         let mut baseline = None;
@@ -1976,8 +2095,14 @@ mod paging_tests {
         let tail = vec![Slab::Heap(vec![0; 64 << 10]); 64];
         assert!(!wide_tail(&tail[..15], target, 0));
         assert!(wide_tail(&tail[..16], target, 0));
-        assert!(wide_tail(&tail, target, 128 << 20));
-        assert!(!wide_tail(&tail, target, (128 << 20) + 1));
+        assert!(wide_tail(&tail[..24], target, 48 << 20));
+        assert!(!wide_tail(&tail[..24], target, (48 << 20) + 1));
+        // The smallest node still retires 2 MiB of new payload, even if
+        // its historical image has grown beyond the local memory target.
+        for image in [128 << 20, 256 << 20, usize::MAX] {
+            assert!(!wide_tail(&tail[..31], target, image));
+            assert!(wide_tail(&tail[..32], target, image));
+        }
         assert!(!wide_tail(&tail, (1 << 20) + 1, 0));
         assert!(!wide_tail(&tail, usize::MAX, 0));
         assert!(!wide_tail(
@@ -1995,6 +2120,7 @@ mod paging_tests {
             .flat_map(|full| [full, Slab::Heap(vec![0])])
             .collect();
         let lower_bound = 65 * (64 << 10) + 64;
+        let target = 640 << 10;
         assert!(wide_tail(&long, target, 32 * lower_bound));
         assert!(!wide_tail(&long, target, 32 * lower_bound + 1));
     }

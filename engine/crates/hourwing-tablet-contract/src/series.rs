@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::hash::BuildHasher;
 use std::sync::{Arc, LazyLock};
 
+mod overlay_map;
 mod pages;
 use pages::{BucketPages, Column, LabelSlabs, Slab};
 pub use pages::{IdentityPagePlan, PreparedDirectoryFold, PreparedIdentityPages};
@@ -350,17 +351,22 @@ fn fast_uvarint(buf: &[u8], pos: &mut usize) -> Option<usize> {
 }
 
 /// Bit-packed arena reference bounds shared by `CompactSeriesSlot` and `FlatIdentityEntry`.
-// A record that exceeds a 64 KiB slab always starts at zero. Reserve an
-// offset bit for shared keys and leave room for a full slab's end. Length
-// must cover 512 pairs of 16 KiB names and values plus framing.
+// Wide records own their slab and start at zero. Their length reuses
+// the offset field, leaving 28 bits for a slab number in both layouts.
+// The normal layout also carries a shared-key bit and permits an empty
+// append at the end of a full slab. The wide layout fits 512 pairs of
+// 16 KiB names and values plus framing.
 // These coordinates live only in memory and disposable page images.
-const ARENA_SLAB_BITS: u32 = 20;
+const ARENA_SLAB_BITS: u32 = 28;
 const ARENA_OFFSET_BITS: u32 = 18;
 const ARENA_LEN_BITS: u32 = 25;
-const _: () = assert!(ARENA_SLAB_BITS + ARENA_OFFSET_BITS + ARENA_LEN_BITS == 63);
+const SHORT_LEN_BITS: u32 = 16;
+const _: () = assert!(ARENA_SLAB_BITS + ARENA_OFFSET_BITS + SHORT_LEN_BITS == 62);
+const _: () = assert!(ARENA_SLAB_BITS + ARENA_LEN_BITS <= 62);
 const ARENA_MAX_SLAB: u32 = (1 << ARENA_SLAB_BITS) - 1;
 const ARENA_MAX_OFFSET: u32 = (1 << ARENA_OFFSET_BITS) - 1;
 const ARENA_MAX_LEN: u32 = (1 << ARENA_LEN_BITS) - 1;
+const ARENA_WIDE_BIT: u64 = 1u64 << 62;
 const ARENA_FLAG_BIT: u64 = 1u64 << 63;
 
 #[inline]
@@ -368,9 +374,15 @@ fn pack_arena_meta(slab_idx: u32, offset: u32, len: u32, flag: bool) -> Option<u
     if slab_idx > ARENA_MAX_SLAB || offset > ARENA_MAX_OFFSET || len > ARENA_MAX_LEN {
         return None;
     }
-    let mut meta = u64::from(slab_idx)
-        | (u64::from(offset) << ARENA_SLAB_BITS)
-        | (u64::from(len) << (ARENA_SLAB_BITS + ARENA_OFFSET_BITS));
+    let mut meta = u64::from(slab_idx);
+    if len < 1 << SHORT_LEN_BITS {
+        meta |= u64::from(offset) << ARENA_SLAB_BITS;
+        meta |= u64::from(len) << (ARENA_SLAB_BITS + ARENA_OFFSET_BITS);
+    } else if offset == 0 {
+        meta |= ARENA_WIDE_BIT | (u64::from(len) << ARENA_SLAB_BITS);
+    } else {
+        return None;
+    }
     if flag {
         meta |= ARENA_FLAG_BIT;
     }
@@ -384,12 +396,20 @@ const fn unpack_slab_idx(meta: u64) -> u32 {
 
 #[inline]
 const fn unpack_offset(meta: u64) -> u32 {
-    ((meta >> ARENA_SLAB_BITS) & ARENA_MAX_OFFSET as u64) as u32
+    if meta & ARENA_WIDE_BIT != 0 {
+        0
+    } else {
+        ((meta >> ARENA_SLAB_BITS) & ARENA_MAX_OFFSET as u64) as u32
+    }
 }
 
 #[inline]
 const fn unpack_len(meta: u64) -> u32 {
-    ((meta >> (ARENA_SLAB_BITS + ARENA_OFFSET_BITS)) & ARENA_MAX_LEN as u64) as u32
+    if meta & ARENA_WIDE_BIT != 0 {
+        (meta >> ARENA_SLAB_BITS) as u32 & ARENA_MAX_LEN
+    } else {
+        (meta >> (ARENA_SLAB_BITS + ARENA_OFFSET_BITS)) as u16 as u32
+    }
 }
 
 /// Dictionary-compressed slab arena storing canonical series label sets with zero per-string
@@ -753,11 +773,7 @@ impl CompactLabelArena {
 
 /// Compact 32-byte per-series descriptor stored densely per slot.
 ///
-/// `arena_meta` packs:
-/// - bits `0..20`: `slab_idx`
-/// - bits `20..38`: `offset`
-/// - bits `38..63`: `len`
-/// - bit `63`: `PRESENT_BIT` (1 = occupied)
+/// The high bit marks occupancy. See `pack_arena_meta` for both encodings.
 #[derive(Clone, Copy, Debug, Default)]
 struct CompactSeriesSlot {
     origin_epoch: u64,
@@ -1399,6 +1415,8 @@ impl Iterator for SortedPackedDefsIter<'_> {
 }
 
 const _: () = assert!(PackedArena::SLAB_BYTES < PackedArena::SHARED as usize);
+const _: () = assert!(PackedArena::SLAB_BYTES <= 1 << SHORT_LEN_BITS);
+const _: () = assert!(CompactLabelArena::SLAB_BYTES <= 1 << SHORT_LEN_BITS);
 const _: () = assert!(CompactLabelArena::SLAB_BYTES <= ARENA_MAX_OFFSET as usize);
 const _: () = assert!(PackedArena::WINDOW <= u16::MAX as usize);
 
@@ -1587,8 +1605,8 @@ struct DeltaIdentityEntry {
     packed: Arc<[u8]>,
 }
 
-type DeltaIdentityMap = BTreeMap<u64, Vec<DeltaIdentityEntry>>;
-type DeltaDefinitionsMap = BTreeMap<SeriesId, Arc<SeriesDef>>;
+type DeltaIdentityMap = overlay_map::OverlayMap<u64, Vec<DeltaIdentityEntry>>;
+type DeltaDefinitionsMap = overlay_map::OverlayMap<SeriesId, Arc<SeriesDef>>;
 
 /// Compact fingerprint and ID index tracking registered `(scope, canonical_labels)` identities
 /// to detect M2 label aliases (`ReplicaSeriesDirectory::has_label_aliases`) without the memory
@@ -1696,8 +1714,8 @@ impl PrimarySeriesAllocator {
             slot_range,
             max_local_by_offset,
             flat: Arc::new(FlatAllocatorStore::new(slot_range)),
-            delta: DeltaIdentityMap::new(),
-            delta_by_id: DeltaDefinitionsMap::new(),
+            delta: DeltaIdentityMap::default(),
+            delta_by_id: DeltaDefinitionsMap::default(),
         })
     }
 
@@ -2304,7 +2322,7 @@ impl ReplicaSeriesDirectory {
             tablet_id,
             slot_range,
             store: Arc::new(CompactSeriesStore::new(slot_range)),
-            delta: DeltaDefinitionsMap::new(),
+            delta: DeltaDefinitionsMap::default(),
             fast_identities: Arc::new(FlatAliasIndex::default()),
             delta_identities: BTreeMap::new(),
             has_aliases: false,
@@ -2834,7 +2852,7 @@ impl ReplicaSeriesDirectory {
                 ids.push(id);
             }
         }
-        for (&id, def) in &self.delta {
+        for (&id, def) in self.delta.iter() {
             if def.scope_id == scope
                 && def
                     .canonical_labels
@@ -2912,12 +2930,26 @@ mod tests {
         let length = MAX_SERIES_LABELS as u32 * (2 * 16_384 + 2);
         let offset = PackedArena::SHARED | (PackedArena::SLAB_BYTES as u32 - 1);
         for flag in [false, true] {
-            let meta = pack_arena_meta(ARENA_MAX_SLAB, offset, length, flag).unwrap();
-            assert_eq!(unpack_slab_idx(meta), ARENA_MAX_SLAB);
-            assert_eq!(unpack_offset(meta), offset);
-            assert_eq!(unpack_len(meta), length);
-            assert_eq!(meta & ARENA_FLAG_BIT != 0, flag);
+            for index in [0, (1 << 20) - 1, 1 << 20, 100_000_000, ARENA_MAX_SLAB] {
+                for (at, bytes) in [
+                    (offset, 1),
+                    (ARENA_MAX_OFFSET, 0),
+                    (1, 65_535),
+                    (0, 65_536),
+                    (0, length),
+                    (0, ARENA_MAX_LEN),
+                ] {
+                    let meta = pack_arena_meta(index, at, bytes, flag).unwrap();
+                    assert_eq!(unpack_slab_idx(meta), index);
+                    assert_eq!(unpack_offset(meta), at);
+                    assert_eq!(unpack_len(meta), bytes);
+                    assert_eq!(meta & ARENA_FLAG_BIT != 0, flag);
+                }
+            }
         }
+        assert!(pack_arena_meta(ARENA_MAX_SLAB + 1, 0, 0, false).is_none());
+        assert!(pack_arena_meta(0, ARENA_MAX_OFFSET + 1, 0, false).is_none());
+        assert!(pack_arena_meta(0, 1, 65_536, true).is_none());
         assert!(pack_arena_meta(0, 0, ARENA_MAX_LEN + 1, false).is_none());
     }
 

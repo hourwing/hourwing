@@ -10,24 +10,9 @@ pub struct PreparedDirectoryFold {
 }
 
 impl ReplicaSeriesDirectory {
-    /// Bound the probe under the pool lock. Ordinary uncontended WAL publication
-    /// has already drained the overlay and exits immediately.
+    /// O(1) even when a pinned reader has forced wide rows into the overlay.
     pub fn needs_overlay_fold(&self, bytes: usize) -> bool {
-        if self.delta.len() >= 512 {
-            return true;
-        }
-        let mut remaining = bytes.clamp(128 << 10, 512 << 10);
-        for def in self.delta.values() {
-            for label in &def.canonical_labels {
-                remaining = remaining.saturating_sub(
-                    size_of::<CanonicalLabel>() + label.name.len() + label.value.len(),
-                );
-                if remaining == 0 {
-                    return true;
-                }
-            }
-        }
-        false
+        self.delta.len() >= 512 || self.delta.payload_bytes() >= bytes.clamp(128 << 10, 512 << 10)
     }
 }
 

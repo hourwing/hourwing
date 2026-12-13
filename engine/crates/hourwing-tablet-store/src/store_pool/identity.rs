@@ -232,6 +232,23 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         }
         (buffers, overlay, dirty)
     }
+    /// Heap payload not represented in the arena and hash capacity counters.
+    pub fn identity_mutation_bytes(&self) -> (u64, u64) {
+        let mut overlays = 0;
+        let mut patches = 0;
+        for state in self.tablets.values() {
+            let (labels, slots) = state.directory.identity_mutation_bytes();
+            overlays += labels as u64;
+            patches += slots as u64;
+            if let Some(primary) = &state.allocator {
+                let (labels, slots) = primary.identity_mutation_bytes();
+                overlays += labels as u64;
+                patches += slots as u64;
+            }
+        }
+        (overlays, patches)
+    }
+
     /// Paged row counts cover installed indexes. Scratch failures also
     /// include off-lock promotion attempts, even when their seed goes stale.
     pub fn identity_page_stats(&self) -> (u64, u64, u64) {
