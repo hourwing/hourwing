@@ -244,6 +244,10 @@ An append-only seal keeps up to six sorted files for each identity index. The ne
 
 Track the rates of `hourwing_identity_seal_written_bytes_total`, `hourwing_identity_seal_replaced_bytes_total` and `hourwing_identity_seal_reused_bytes_total`. They count logical file sizes at each successful online installation. Written counts the new file, replaced counts previous inputs folded into it and reused counts untouched files shared with the next generation. Reuse can count the same file on successive seals. Recovery and discarded preparations are excluded. Use disk and RSS telemetry for actual I/O and residency.
 
+Long label sets can trigger a seal before the normal row threshold. The new payload must clear three limits at once, 1 MiB, four times the per-tablet byte threshold, and 1/32 of the previous image size. The byte check is conservative and can defer a cut.
+
+When overlapping readers hold an older directory, new definitions can accumulate in an overlay. Starting at 512 entries or a smaller batch with enough label bytes, maintenance copies the writable tail outside the pool lock. It reuses immutable files and checks the directory generation before installing the result. A queued write keeps the new representation in its pending state until the corresponding WAL barrier. Older readers keep their original view. Check `hourwing_identity_overlay_series` during sustained dashboard refreshes and after writes settle.
+
 **Reading the cold index metrics**
 
 - Compare `hourwing_storage_compact_staging_rows` with `hourwing_tablet_maintenance_pending_durable_staging_rows`. A batch of at least 64 floats with the same timestamp, start timestamp and origin can share a header in memory. Each such row holds a series ID and the original floating-point bits. Both gauges count rows across primary and secondary tablets. The on-disk format, checkpoint limits and admission charges stay the same.
@@ -522,7 +526,7 @@ When `require_route_key` is `true`, every client request must present `Authoriza
 
 Each storage primary enforces cardinality limits per exact RouteKey (`scopes`) and per namespace (`tenants`):
 
-- `max_active_series` — maximum concurrent active series (an identity remains active until 2 hours after its latest sample timestamp, rounded up to the next minute).
+- `max_active_series` — maximum concurrent active series (an identity remains active until 2 hours after its latest sample timestamp, rounded up to the next minute). When most IDs move to a newer minute, the previous bucket shrinks in stages. Its remaining IDs keep their original expiry and quota charge.
 - `max_new_series_per_hour` — sustained token-bucket refill rate for newly created series.
 - `new_series_burst` — maximum burst of newly created series.
 

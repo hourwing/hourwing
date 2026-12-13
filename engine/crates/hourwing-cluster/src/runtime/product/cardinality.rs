@@ -219,6 +219,17 @@ impl PrimaryCardinality {
                     bucket.remove(&id);
                     if bucket.is_empty() {
                         shard.expiry.remove(&previous);
+                    } else if bucket.len().is_power_of_two()
+                        && bucket.allocation_size()
+                            > bucket
+                                .len()
+                                .saturating_mul(8 * std::mem::size_of::<SeriesId>())
+                                .max(128)
+                    {
+                        // A single stopped series can keep a minute alive for
+                        // two hours. Sample geometric crossings, using allocated
+                        // bytes because tombstones reduce reported capacity.
+                        bucket.shrink_to(bucket.len().saturating_mul(2));
                     }
                 }
             }
@@ -460,6 +471,59 @@ mod tests {
         assert!(state.tablets.is_empty());
         assert_eq!(state.active_series_total(), 0);
         assert!(state.active_series_by_scope().is_empty());
+    }
+
+    #[test]
+    fn a_single_cooling_id_per_minute_does_not_retain_two_hours_of_peak_sets() {
+        let mut card = PrimaryCardinality::new(QuotaLimits::default(), Default::default(), None);
+        card.expire();
+        let start = card.wall_ms + ACTIVE_WINDOW_MS;
+        let tablet = TabletId(1);
+        let initial = 4096_u64;
+        let scope = |id| ScopeId(2 + (id % 2) as u32);
+        let mut initial_bytes = 0;
+        let minutes = ACTIVE_WINDOW_MS / EXPIRY_BUCKET_MS;
+        for minute in 0..=minutes {
+            let expiry = start + minute * EXPIRY_BUCKET_MS;
+            // One additional ID stops reporting every minute. All identities
+            // are still active. The other IDs move to the newest bucket.
+            for id in (minute as u64 + 1)..=initial {
+                card.mark_active((tablet, SeriesId(id)), scope(id), expiry);
+            }
+            let sets = &card.tablets[&tablet].expiry;
+            let bytes: usize = sets.values().map(FastHashSet::allocation_size).sum();
+            if minute == 0 {
+                initial_bytes = bytes;
+            }
+            assert_eq!(sets.len(), minute as usize + 1);
+            assert!(
+                bytes < initial_bytes * 2,
+                "minute {minute}: {bytes} vs {initial_bytes}"
+            );
+            assert_eq!(card.active_series_total(), initial);
+        }
+        assert_eq!(
+            card.active_series_by_scope(),
+            BTreeMap::from([(2, 2048), (3, 2048)])
+        );
+        let first = (tablet, SeriesId(1));
+        let last = start + minutes * EXPIRY_BUCKET_MS;
+        card.mark_active(first, scope(1), last);
+        card.mark_active(first, scope(1), start);
+        assert_eq!(card.active_entry(first), Some(&(scope(1), last)));
+        card.wall_ms = last - 1;
+        card.expire();
+        assert_eq!(card.active_series_total(), initial - minutes as u64 + 1);
+        assert_eq!(
+            card.active_series_by_scope(),
+            BTreeMap::from([(2, 1988), (3, 1989)])
+        );
+        assert_eq!(card.tablets[&tablet].expiry.len(), 1);
+        card.wall_ms = last;
+        card.expire();
+        assert_eq!(card.active_series_total(), 0);
+        assert!(card.tablets.is_empty());
+        assert!(card.active_series_by_scope().is_empty());
     }
 
     #[test]
