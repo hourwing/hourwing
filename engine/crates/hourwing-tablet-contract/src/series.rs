@@ -2253,6 +2253,9 @@ pub struct ReplicaSeriesDirectory {
     fast_identities: Arc<FlatAliasIndex>,
     delta_identities: BTreeMap<u64, IdentityBucket>,
     has_aliases: bool,
+    /// Conservative first-origin ceiling. Replacing an origin with an older
+    /// one can leave it high. A lower cut still checks the visible definitions.
+    definition_seq_ceiling: u64,
     max_local_by_slot: Arc<BTreeMap<SlotId, u64>>,
     /// Shared by every clone, so it may hold series a clone never published.
     label_index: Arc<LabelIndex>,
@@ -2298,6 +2301,7 @@ impl ReplicaSeriesDirectory {
             fast_identities: Arc::new(FlatAliasIndex::default()),
             delta_identities: BTreeMap::new(),
             has_aliases: false,
+            definition_seq_ceiling: 0,
             max_local_by_slot: Arc::new(BTreeMap::new()),
             label_index: Arc::new(LabelIndex::with_cache(cache)),
             posting_version: std::sync::OnceLock::new(),
@@ -2526,6 +2530,7 @@ impl ReplicaSeriesDirectory {
     }
 
     fn insert_definition(&mut self, def: SeriesDef) {
+        self.definition_seq_ceiling = self.definition_seq_ceiling.max(def.first_origin.tablet_seq);
         if !self.delta.is_empty() {
             if let Some(store) = Arc::get_mut(&mut self.store) {
                 let delta = std::mem::take(&mut self.delta);
@@ -2723,6 +2728,10 @@ impl ReplicaSeriesDirectory {
     /// Check a returning replica's retained prefix directly on identity metadata.
     /// Staged definitions shadow both dense and overflow slots just as in all_defs.
     pub fn has_definition_after(&self, cut: TabletSeq) -> bool {
+        // A clean handoff need not fault the cold directory into memory.
+        if cut.0 >= self.definition_seq_ceiling {
+            return false;
+        }
         self.delta
             .values()
             .any(|def| def.first_origin.tablet_seq > cut.0)
@@ -3354,6 +3363,42 @@ mod tests {
             .all_defs()
             .map(|def| def.series_id.local())
             .eq(1..=257));
+    }
+
+    #[test]
+    fn clean_handoff_skips_cold_pages_but_a_lower_cut_checks_corrections() {
+        let slots = SlotRange::new(1, 8).unwrap();
+        let mut directory = Arc::new(ReplicaSeriesDirectory::new(TabletId(1), slots));
+        for id in 1..=32 {
+            Arc::make_mut(&mut directory)
+                .apply_series_def(cold_definition(id, 2, &format!("h{id}")))
+                .unwrap();
+        }
+        let image = write_pages(directory.page_plan(1).unwrap());
+        assert!(image.install(&mut directory, None));
+        drop(image);
+        let live = Arc::get_mut(&mut directory).unwrap();
+        assert!(!live.has_definition_after(TabletSeq(32)));
+        assert!(live.unpin_identity_pages().is_none());
+        assert!(live.has_definition_after(TabletSeq(31)));
+        assert!(live.unpin_identity_pages().is_some());
+
+        let pinned = directory.clone();
+        let mut corrected = cold_definition(32, 2, "h32");
+        corrected.first_origin = OriginSeq::new(Epoch(1), TabletSeq(10), 1);
+        Arc::make_mut(&mut directory)
+            .apply_series_def(corrected)
+            .unwrap();
+        assert!(pinned.has_definition_after(TabletSeq(31)));
+        assert!(!directory.has_definition_after(TabletSeq(31)));
+        let mut late = cold_definition(1 << 31, 2, "sparse");
+        late.first_origin = OriginSeq::new(Epoch(2), TabletSeq(99), 0);
+        Arc::make_mut(&mut directory)
+            .apply_series_def(late)
+            .unwrap();
+        assert!(directory.has_definition_after(TabletSeq(98)));
+        assert!(!directory.has_definition_after(TabletSeq(99)));
+        assert!(!pinned.has_definition_after(TabletSeq(98)));
     }
 
     #[test]
