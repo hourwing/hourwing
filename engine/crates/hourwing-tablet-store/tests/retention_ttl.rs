@@ -2,10 +2,10 @@
 
 use hourwing_faultfs::RealFs;
 use hourwing_tablet_contract::{
-    CanonicalLabel, CommittedReadView, CoverageManifest, Epoch, NodeReplicateBatch, OriginSeq,
-    ReadWatermark, SampleValue, ScopeGroupId, ScopeId, SeriesDef, SeriesId, SimClock, SlotId,
-    SlotRange, SubBatchId, TabletId, TabletRegistration, TabletReplicateFrame, TabletRole,
-    TabletSeq, TabletStorageEngine, TimeRange, TimedSample,
+    CanonicalLabel, CommittedReadView, CoverageManifest, Epoch, LabelTerm, NodeReplicateBatch,
+    OriginSeq, ReadWatermark, SampleValue, ScopeGroupId, ScopeId, SeriesDef, SeriesId, SimClock,
+    SlotId, SlotRange, SubBatchId, TabletId, TabletRegistration, TabletReplicateFrame, TabletRole,
+    TabletSeq, TabletStorageEngine, TimeRange, TimedSample, ValueSelector,
 };
 use hourwing_tablet_store::{
     parse_retention_duration_ms, OnlineMaintenance, PersistentTabletPool, TabletPoolConfig,
@@ -303,16 +303,16 @@ fn expires_fully_committed_old_l0_parts_directly_without_splitting() {
 #[test]
 fn repeated_expiry_pages_unique_ids_and_reuses_old_labels_after_restart() {
     const ROWS: u64 = 2048;
-    const ROUNDS: u64 = 10;
+    const ROUNDS: u64 = 24;
     const LABEL_BYTES: usize = 512 << 10;
     let root = tempfile::tempdir().unwrap();
-    let open = || {
+    let open = |label_bytes| {
         let mut pool = PersistentTabletPool::open(
             RealFs::default(),
             root.path(),
             Arc::new(SimClock::default()),
             TabletPoolConfig {
-                label_cache_bytes: Some(LABEL_BYTES),
+                label_cache_bytes: Some(label_bytes),
                 retention_period_ms: Some(60_000),
                 ..TabletPoolConfig::default()
             },
@@ -321,7 +321,7 @@ fn repeated_expiry_pages_unique_ids_and_reuses_old_labels_after_restart() {
         pool.enable_catalog_v2();
         pool
     };
-    let mut pool = open();
+    let mut pool = open(LABEL_BYTES);
     let slots = SlotRange::new(0, 127).unwrap();
     pool.register_tablet(TabletRegistration::standard(
         ScopeGroupId::SHARED,
@@ -360,10 +360,16 @@ fn repeated_expiry_pages_unique_ids_and_reuses_old_labels_after_restart() {
         assert_eq!((overlay, dirty), (0, 0));
         assert_eq!(pool.identity_mutation_bytes(), (0, 0), "round {round}");
         let cache = pool.label_cache_stats().unwrap();
-        assert!(cache.eager_bytes + cache.hot_bytes + cache.metric_filter_bytes <= LABEL_BYTES);
+        assert!(
+            cache.eager_bytes
+                + cache.hot_bytes
+                + cache.metric_filter_bytes
+                + cache.label_filter_bytes
+                <= LABEL_BYTES
+        );
     }
     drop(shared);
-    let mut pool = open();
+    let mut pool = open(1 << 20);
     assert_eq!(pool.identity_page_stats(), (ROUNDS * ROWS, 0, 0));
     assert_eq!(pool.identity_mutation_bytes(), (0, 0));
     let now = base + (ROUNDS + 1) as i64 * 120_000;
@@ -375,7 +381,25 @@ fn repeated_expiry_pages_unique_ids_and_reuses_old_labels_after_restart() {
     });
     assert!(ack.results[0].is_ok(), "{ack:?}");
     drop(pool);
-    assert_eq!(query_all(&open(), seq, 1, base, now), [row]);
+    let reopened = open(1 << 20);
+    let original_id = row.series_id;
+    assert_eq!(query_all(&reopened, seq, 1, base, now), [row]);
+    let window = TimeRange::inclusive(base, now).unwrap();
+    let view = reopened
+        .open_selected_read_view(TABLET, SCOPE, ReadWatermark::new(EPOCH, seq), &[window])
+        .unwrap();
+    let stats = reopened.label_cache_stats().unwrap();
+    assert_eq!(stats.label_filter_bytes, 1 << 15);
+    assert!(stats.demotions > 0, "{stats:?}");
+    let filter = [vec![LabelTerm::Require {
+        name: b"id",
+        values: ValueSelector::Exact(b"s1"),
+    }]];
+    assert_eq!(view.label_candidates(&filter), Some(vec![original_id]));
+    assert_eq!(
+        reopened.label_cache_stats().unwrap().label_rejects,
+        stats.label_rejects
+    );
 }
 
 #[test]

@@ -111,6 +111,15 @@ impl Chunk {
         }
     }
 
+    // Only a verified shared header can rule out every row without
+    // inspecting the samples. Mixed chunks still need per-row checks.
+    fn scan_len(&self, keep: &impl Fn(ScopeId, OriginSeq, i64) -> bool) -> usize {
+        match self {
+            Self::Floats(h, _) if !keep(h.scope, h.origin, h.timestamp_ms) => 0,
+            _ => self.len(),
+        }
+    }
+
     #[inline]
     fn row(&self, offset: usize) -> (&ScopeId, Cow<'_, TimedSample>) {
         match self {
@@ -297,13 +306,27 @@ impl StagingRows {
     }
 
     pub(super) fn indexed_iter(&self) -> impl Iterator<Item = IndexedRow> + '_ {
-        self.chunks.iter().enumerate().flat_map(|(number, chunk)| {
+        self.indexed_chunks(|_, _, _| true)
+    }
+
+    pub(super) fn scan_len(&self, keep: impl Fn(ScopeId, OriginSeq, i64) -> bool) -> usize {
+        self.chunks.iter().map(|chunk| chunk.scan_len(&keep)).sum()
+    }
+
+    /// Keep original chunk numbers even across skipped chunks: sample_at
+    /// addresses the pinned snapshot, not the filtered stream.
+    pub(super) fn indexed_chunks<'a>(
+        &'a self,
+        keep: impl Fn(ScopeId, OriginSeq, i64) -> bool + 'a,
+    ) -> impl Iterator<Item = IndexedRow> + 'a {
+        let chunks = self.chunks.iter().enumerate();
+        chunks.flat_map(move |(number, chunk)| {
             // Reserve a full chunk's range even for short chunks so lookup
             // needs neither a prefix table nor a scan through earlier chunks.
             let base = (number as u64)
                 .checked_mul(STAGING_CHUNK_CAP as u64)
                 .expect("staging chunk index overflow");
-            (0..chunk.len()).map(move |offset| {
+            (0..chunk.scan_len(&keep)).map(move |offset| {
                 let index = RowIndex(base + offset as u64);
                 match chunk.as_ref() {
                     Chunk::Full(rows) => {

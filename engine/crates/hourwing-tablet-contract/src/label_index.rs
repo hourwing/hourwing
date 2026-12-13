@@ -1183,6 +1183,65 @@ impl LabelIndex {
         drop(discarded);
     }
 
+    /// Count all matching postings (including compact fingerprint collisions)
+    /// before expanding any ordinals. An oversized eager result must not trigger
+    /// a second, directory-wide lookup.
+    pub(crate) fn bounded_metric_candidates(
+        &self,
+        scope: ScopeId,
+        metric: &[u8],
+        max_ids: usize,
+        on_demoted: impl FnOnce() -> Option<Vec<SeriesId>>,
+    ) -> Option<Vec<SeriesId>> {
+        let state = self.state.read().ok()?;
+        if state.overflowed {
+            drop(state);
+            return on_demoted();
+        }
+        let values = state
+            .scopes
+            .get(&scope)
+            .and_then(|index| index.values(&state.hasher, b"__name__"));
+        let count = usize::try_from(values.map_or(0, |values| state.count(values, metric))).ok()?;
+        let room = max_ids.checked_sub(count)?;
+
+        // Keep the state lock through the queue snapshot, as in candidates().
+        // Charge duplicates too, before sorting and deduplicating in place.
+        let queued = self.queued.lock().ok()?;
+        let pending = queued.iter().filter(|entry| entry.scope == scope);
+        let pending_count = pending.clone().take(room.saturating_add(1)).count();
+        if pending_count > room {
+            return None;
+        }
+        let total = count + pending_count;
+        let mut ids = Vec::with_capacity(total);
+        if pending_count != 0 {
+            ids.extend(pending.map(|entry| entry.series));
+        }
+        drop(queued);
+        if let Some(values) = values {
+            let mut add = |ordinal: u32| {
+                if let Some(id) = state.series.get(ordinal as usize) {
+                    ids.push(id);
+                }
+            };
+            state.for_each_posting(values, metric, |posting| match posting {
+                Posting::One(ordinal) => add(ordinal),
+                Posting::Few(ordinals) => {
+                    inline_ordinals(ordinals).iter().copied().for_each(&mut add)
+                }
+                Posting::Many(bits) => bits.iter().for_each(&mut add),
+            });
+        }
+        drop(state);
+        if ids.len() != total {
+            return None;
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        Some(ids)
+    }
+
     /// Returns the ascending, deduplicated candidates in `scope` for the disjunction of
     /// `clauses`, or `None` when any clause cannot be safely restricted.
     pub fn candidates(
@@ -1556,12 +1615,72 @@ mod tests {
             index.candidates(ScopeId(1), &up()),
             Some(vec![first, queued])
         );
+        let bounded = |scope, max| {
+            index.bounded_metric_candidates(scope, b"up", max, || panic!("eager index"))
+        };
+        assert_eq!(bounded(ScopeId(1), 1), None);
+        let ids = bounded(ScopeId(1), 2).unwrap();
+        assert_eq!(ids, [first, queued]);
+        assert!(ids.capacity() <= 2);
+        assert_eq!(bounded(ScopeId(2), 0), Some(vec![]));
         index.insert(ScopeId(1), id(1, 3), &labels(&[("__name__", "up")]));
         assert!(index.queued.lock().expect("queue").is_empty());
+        assert_eq!(bounded(ScopeId(1), 2), Some(vec![first, id(1, 3)]));
         assert_eq!(
             index.candidates(ScopeId(1), &up()),
             Some(vec![first, id(1, 3)])
         );
+    }
+
+    #[test]
+    fn bounded_metric_accepts_the_last_bitmap_id_but_never_a_prefix() {
+        let index = LabelIndex::new();
+        let scope = ScopeId(3);
+        let metric = labels(&[("__name__", "up")]);
+        let read = || index.bounded_metric_candidates(scope, b"up", 8192, || panic!("eager index"));
+        for n in (1..=8192).rev() {
+            index.insert(scope, id(1, n), &metric);
+        }
+        let full = read().unwrap();
+        assert_eq!(full.capacity(), 8192);
+        assert!(full.into_iter().eq((1..=8192).map(|n| id(1, n))));
+        index.insert(scope, id(1, 8193), &metric);
+        assert_eq!(read(), None);
+    }
+
+    #[test]
+    fn bounded_metric_counts_all_compact_collisions_before_expanding_a_bitmap() {
+        let index = LabelIndex::new();
+        let scope = ScopeId(1);
+        for n in 1..=6 {
+            let metric = if n == 1 { "other" } else { "up" };
+            index.insert(scope, id(1, n), &labels(&[("__name__", metric)]));
+        }
+        let read =
+            |max| index.bounded_metric_candidates(scope, b"up", max, || panic!("eager index"));
+        assert_eq!(read(4), None);
+        let ids = read(5).unwrap();
+        assert_eq!(ids, (2..=6).map(|n| id(1, n)).collect::<Vec<_>>());
+        assert!(ids.capacity() <= 5);
+        {
+            // Force both original postings to have the same fingerprint.
+            let mut state = index.state.write().unwrap();
+            let IndexState { scopes, hasher, .. } = &mut *state;
+            let values = &mut scopes.get_mut(&scope).unwrap().names[0].1;
+            let LabelValues::Exact(dict) = values else {
+                panic!("exact dictionary")
+            };
+            let key = fingerprint(hasher, b"up");
+            let mut table = HashTable::new();
+            for &raw in &dict.postings {
+                table.insert_unique(hasher.hash_one(key), (key, raw), |row| {
+                    hasher.hash_one(row.0)
+                });
+            }
+            *values = LabelValues::Compact(table);
+        }
+        assert_eq!(read(5), None);
+        assert_eq!(read(6), Some((1..=6).map(|n| id(1, n)).collect::<Vec<_>>()));
     }
 
     #[test]

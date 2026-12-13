@@ -276,7 +276,9 @@ fn packed_keys_share_nearby_literals_and_compare_every_byte() {
         assert_eq!(offset & PackedArena::SHARED != 0, raw != 0);
         raw += packed.len();
         assert!(arena.matches(slab, offset, len, &packed));
-        assert!(arena.eq_labels(slab, offset, len, &labels));
+        assert!(arena.match_labels(slab, offset, len, &labels, |bytes| {
+            assert_eq!(bytes, packed.as_slice());
+        }));
         assert!(!arena.matches(slab, offset, len, &packed[..packed.len() - 1]));
         for i in 0..packed.len() {
             let mut changed = packed.clone();
@@ -301,6 +303,93 @@ fn packed_keys_share_nearby_literals_and_compare_every_byte() {
     assert_eq!(offset, 0);
     for (slab, offset, len, labels) in saved {
         assert_eq!(arena.decode_labels(slab, offset, len), labels);
+    }
+}
+
+#[test]
+fn wal_registration_reuses_the_verified_flat_key_across_retries() {
+    let slots = SlotRange::new(1, 1).unwrap();
+    for (padding, seal) in [(0, false), (400, true)] {
+        let mut directory = Arc::new(ReplicaSeriesDirectory::new(TabletId(1), slots));
+        let mut primary = Arc::new(
+            PrimarySeriesAllocator::from_max_local_ids(TabletId(1), slots, &BTreeMap::new())
+                .unwrap(),
+        );
+        let mut reserve = |suffix: &str| {
+            let host = format!("{}{suffix}", "机".repeat(padding));
+            let packed = encode_canonical_label_bytes(&labels(&host));
+            let (_, _, def, fresh) = PrimarySeriesAllocator::resolve_or_allocate_packed_shared(
+                &mut primary,
+                ScopeId(1),
+                SlotId(1),
+                &packed,
+                OriginSeq::ZERO,
+                None,
+                &directory,
+            )
+            .unwrap();
+            assert!(fresh);
+            def.unwrap()
+        };
+        // The common prefix ends inside the final UTF-8 character. The long
+        // pair crosses the stack packing threshold but fits the sharing window.
+        let literal = reserve("甲");
+        let shared = reserve("申");
+        if seal {
+            let pages = primary.page_plan(1).unwrap().prepare(writer()).unwrap();
+            assert!(pages.install(&mut directory, Some(&mut primary)));
+            assert_eq!(primary.paged_identities(), 2);
+        }
+        let slot = primary.flat.by_id.get(shared.series_id).unwrap();
+        assert_ne!(slot.offset() & PackedArena::SHARED, 0);
+        let reserved = primary.clone();
+        let original = directory.clone();
+        for conflict in [
+            SeriesDef {
+                scope_id: ScopeId(2),
+                ..shared.clone()
+            },
+            SeriesDef {
+                canonical_labels: literal.canonical_labels.clone(),
+                ..shared.clone()
+            },
+        ] {
+            assert!(matches!(
+                directory.apply_wal_definition(&conflict, Some(&mut primary)),
+                Err(ContractError::SeriesDefinitionConflict { .. })
+            ));
+            assert!(Arc::ptr_eq(&primary, &reserved));
+            assert!(Arc::ptr_eq(&directory, &original));
+        }
+
+        // Discard the first candidate as on a failed WAL append. A new candidate
+        // for the same ID must use its own origin and leave the reservation intact.
+        for (row, seq, packs) in [(&shared, 7, 1), (&shared, 9, 1), (&literal, 10, 0)] {
+            let mut staged = reserved.clone();
+            let mut next = original.clone();
+            let mut def = row.clone();
+            def.first_origin = OriginSeq::new(Epoch(2), TabletSeq(seq), 0);
+            LABEL_PACKS.set(0);
+            assert_eq!(
+                next.apply_wal_definition(&def, Some(&mut staged)).unwrap(),
+                DefinitionChange::Appended
+            );
+            assert_eq!(LABEL_PACKS.get(), packs);
+            let id = def.series_id;
+            let key = &next.delta[&id].packed;
+            assert_eq!(
+                key.as_ref(),
+                encode_canonical_label_bytes(&def.canonical_labels)
+            );
+            assert!(Arc::ptr_eq(
+                key,
+                &staged.pending_definition(id).unwrap().packed
+            ));
+            assert_eq!(next.get(id).as_ref(), Some(&def));
+            assert_eq!(staged.get(id), Some(def));
+            assert_eq!(reserved.get(id).as_ref(), Some(row));
+            assert!(original.get(id).is_none());
+        }
     }
 }
 
@@ -339,12 +428,14 @@ fn primary_registration_shares_verified_bytes_and_keeps_each_origin() {
     ));
     assert!(Arc::ptr_eq(&old_directory, &directory));
     assert!(Arc::ptr_eq(&reserved, &primary));
+    LABEL_PACKS.set(0);
     assert_eq!(
         directory
             .apply_wal_definition(&fresh, Some(&mut primary))
             .unwrap(),
         DefinitionChange::Appended
     );
+    assert_eq!(LABEL_PACKS.get(), 0);
     assert!(Arc::ptr_eq(key, &directory.delta[&id].packed));
     assert!(Arc::ptr_eq(
         key,

@@ -20,6 +20,7 @@ use hourwing_tablet_contract::{
 };
 use hourwing_tablet_store::codec::{
     decode_sample_value, decode_timed_sample, encode_sample_value, encode_timed_sample,
+    encode_timed_samples,
 };
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -475,10 +476,12 @@ pub(super) fn encode_replicate_writes_into(
             check_limit(out, start, limit)?;
         }
         put_uvarint(out, frame.rows.len() as u64);
-        for row in &frame.rows {
-            encode_timed_sample(out, row);
-            check_limit(out, start, limit)?;
-        }
+        encode_timed_samples(
+            out,
+            &frame.rows,
+            |_| Ok(()),
+            |body| check_limit(body, start, limit),
+        )?;
         check_limit(out, start, limit)?;
     }
     check_limit(out, start, limit)?;
@@ -1092,14 +1095,46 @@ mod tests {
             id: SubBatchId(99),
             digest: [0x55; 32],
             definitions: vec![def.clone()],
-            rows: vec![sample.clone()],
+            rows: vec![
+                sample.clone(),
+                TimedSample {
+                    series_id: SeriesId::encode(SlotId(5), 43).unwrap(),
+                    value: SampleValue::Float(-0.0),
+                    ..sample
+                },
+                TimedSample {
+                    timestamp_ms: -1,
+                    start_timestamp_ms: -2,
+                    ..sample
+                },
+            ],
         };
         let bin = encode_replicate_writes(&[&frame], 1 << 20).unwrap();
         assert!(is_binary_replicate(&bin));
+        let mut legacy_rows = Vec::new();
+        for row in &frame.rows {
+            encode_timed_sample(&mut legacy_rows, row);
+        }
+        assert!(bin.ends_with(&legacy_rows));
         let decoded = decode_replicate_writes(&bin).unwrap();
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].definitions, vec![def]);
-        assert_eq!(decoded[0].rows, vec![sample]);
+        assert_eq!(decoded[0].rows, frame.rows);
+        let mut out = vec![0xab];
+        encode_replicate_writes_into(&[&frame], &mut out, bin.len()).unwrap();
+        assert_eq!(&out[1..], bin.as_slice());
+        // A hit that exceeds the limit must stop before the following row.
+        let mut last = Vec::new();
+        encode_timed_sample(&mut last, &frame.rows[2]);
+        let after_hit = bin.len() - last.len();
+        out.truncate(1);
+        assert_eq!(
+            encode_replicate_writes_into(&[&frame], &mut out, after_hit - 1)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::FileTooLarge
+        );
+        assert_eq!(&out[1..], &bin[..after_hit]);
         assert_eq!(
             encode_replicate_writes(&[&frame], bin.len() - 1)
                 .unwrap_err()

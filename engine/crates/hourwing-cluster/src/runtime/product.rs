@@ -1088,6 +1088,17 @@ impl ClusterRuntime {
                         cache.metric_filter_bytes as u64,
                     ),
                     ("metric_rejects_total", "counter", cache.metric_rejects),
+                    (
+                        "label_filter_bytes",
+                        "gauge",
+                        cache.label_filter_bytes as u64,
+                    ),
+                    ("label_rejects_total", "counter", cache.label_rejects),
+                    (
+                        "posting_definitions_inspected_total",
+                        "counter",
+                        cache.inspected_definitions,
+                    ),
                     ("hits_total", "counter", cache.hits),
                     ("misses_total", "counter", cache.misses),
                     ("evictions_total", "counter", cache.evictions),
@@ -1119,6 +1130,8 @@ impl ClusterRuntime {
                 ("budget_bytes", "gauge", pages.budget as u64),
                 ("hits_total", "counter", pages.hits),
                 ("misses_total", "counter", pages.misses),
+                ("lookup_bytes", "gauge", pages.lookup_bytes as u64),
+                ("lookup_misses_total", "counter", pages.lookup_misses),
             ] {
                 let _ = writeln!(out, "# TYPE hourwing_part_pages_cache_{name} {kind}");
                 let _ = writeln!(out, "hourwing_part_pages_cache_{name} {value}");

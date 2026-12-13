@@ -507,13 +507,85 @@ pub fn decode_sample_value(r: &mut Reader<'_>) -> Result<SampleValue> {
     }
 }
 
-/// Encodes one standalone [`TimedSample`] (used in WAL frames).
-pub fn encode_timed_sample(out: &mut Vec<u8>, sample: &TimedSample) {
-    put_uvarint(out, sample.series_id.0);
+#[inline]
+fn encode_time_and_origin(out: &mut Vec<u8>, sample: &TimedSample) {
     put_varint(out, sample.timestamp_ms);
     put_varint(out, sample.start_timestamp_ms);
     encode_origin_seq(out, sample.origin);
+}
+
+/// Encodes one standalone [`TimedSample`].
+pub fn encode_timed_sample(out: &mut Vec<u8>, sample: &TimedSample) {
+    put_uvarint(out, sample.series_id.0);
+    encode_time_and_origin(out, sample);
     encode_sample_value(out, &sample.value);
+}
+
+type SampleTiming = (i64, i64, OriginSeq);
+
+fn timing(sample: &TimedSample) -> SampleTiming {
+    (
+        sample.timestamp_ms,
+        sample.start_timestamp_ms,
+        sample.origin,
+    )
+}
+
+/// Append a frame without changing its standalone sample encoding. The first
+/// two timestamps and origins select the loop. Every cache hit inside that
+/// loop must still match all five fields.
+#[inline]
+pub fn encode_timed_samples<E>(
+    out: &mut Vec<u8>,
+    samples: &[TimedSample],
+    validate: impl Fn(&SampleValue) -> std::result::Result<(), E>,
+    check_size: impl Fn(&[u8]) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
+    if matches!(samples, [first, second, ..] if timing(first) == timing(second)) {
+        let mut encoder = TimedSampleEncoder::new(out);
+        for sample in samples {
+            validate(&sample.value)?;
+            check_size(encoder.append(sample))?;
+        }
+    } else {
+        for sample in samples {
+            validate(&sample.value)?;
+            encode_timed_sample(out, sample);
+            check_size(out)?;
+        }
+    }
+    Ok(())
+}
+
+/// Appends standalone samples to one WAL or replication frame. A scrape often
+/// repeats the five varints between the series ID and the value across many IDs.
+struct TimedSampleEncoder<'a> {
+    out: &'a mut Vec<u8>,
+    cached: Option<(SampleTiming, std::ops::Range<usize>)>,
+}
+
+impl<'a> TimedSampleEncoder<'a> {
+    fn new(out: &'a mut Vec<u8>) -> Self {
+        Self { out, cached: None }
+    }
+
+    /// Returns the entire output so callers can enforce their per-row byte limit.
+    #[inline]
+    fn append(&mut self, sample: &TimedSample) -> &[u8] {
+        put_uvarint(self.out, sample.series_id.0);
+        let key = timing(sample);
+        match &self.cached {
+            // The exclusive borrow keeps these offsets valid even if the Vec grows.
+            Some((prior, bytes)) if *prior == key => self.out.extend_from_within(bytes.clone()),
+            _ => {
+                let start = self.out.len();
+                encode_time_and_origin(self.out, sample);
+                self.cached = Some((key, start..self.out.len()));
+            }
+        }
+        encode_sample_value(self.out, &sample.value);
+        self.out
+    }
 }
 
 /// Decodes one standalone [`TimedSample`].
@@ -1924,6 +1996,191 @@ mod tests {
                 value: value.clone(),
             })
             .collect()
+    }
+
+    #[test]
+    fn frame_choice_preserves_validation_and_checks_each_complete_sample() {
+        let mut rows = custom_histogram_rows(2, 4);
+        rows[1].value = SampleValue::Float(2.0);
+        rows[3].timestamp_ms = rows[2].timestamp_ms;
+        for first_pair_equal in [false, true] {
+            if first_pair_equal {
+                rows[1].timestamp_ms = rows[0].timestamp_ms;
+            }
+            let mut expected = Vec::new();
+            encode_timed_sample(&mut expected, &rows[0]);
+            let mut out = Vec::new();
+            assert_eq!(
+                encode_timed_samples(
+                    &mut out,
+                    &rows,
+                    |value| if matches!(value, SampleValue::Float(_)) {
+                        Err("value")
+                    } else {
+                        Ok(())
+                    },
+                    |_| Ok(())
+                ),
+                Err("value")
+            );
+            assert_eq!(out, expected);
+            let limit = expected.len();
+            encode_timed_sample(&mut expected, &rows[1]);
+            out.clear();
+            assert_eq!(
+                encode_timed_samples(
+                    &mut out,
+                    &rows,
+                    |_| Ok(()),
+                    |bytes| if bytes.len() > limit {
+                        Err("size")
+                    } else {
+                        Ok(())
+                    }
+                ),
+                Err("size")
+            );
+            assert_eq!(out, expected);
+            for sample in &rows[2..] {
+                encode_timed_sample(&mut expected, sample);
+            }
+            out.clear();
+            encode_timed_samples(&mut out, &rows, check_stored_value, |_| Ok(())).unwrap();
+            assert_eq!(out, expected);
+        }
+    }
+
+    #[test]
+    fn timed_sample_runs_match_51b7ba45_bytes() {
+        let row = |id, timestamp_ms, start_timestamp_ms, epoch, seq, ordinal, value| TimedSample {
+            series_id: SeriesId(id),
+            timestamp_ms,
+            start_timestamp_ms,
+            origin: OriginSeq::new(Epoch(epoch), TabletSeq(seq), ordinal),
+            value: SampleValue::Float(value),
+        };
+        let stale = f64::from_bits(0x7ff0_0000_0000_0002);
+        // Hit the cache, change one timing field at a time, then repeat the last row.
+        let rows = [
+            row(1, 100, 7, 2, 127, 0, 1.0),
+            row(128, 100, 7, 2, 127, 0, stale),
+            row(128, 100, 7, 2, 127, 1, -0.0),
+            row(128, 100, 7, 3, 127, 1, 2.0),
+            row(128, 100, 7, 3, 128, 1, -1.0),
+            row(128, 100, -2, 3, 128, 1, 0.0),
+            row(128, -1, -2, 3, 128, 1, stale),
+            row(128, -1, -2, 3, 128, 1, stale),
+        ];
+        // Hand-encoded 51b7ba45 rows: ID, zigzag time/start, epoch, seq, ordinal,
+        // float tag (0x00), then eight little-endian IEEE 754 bytes.
+        let expected: &[u8] = &[
+            1, 0xc8, 1, 14, 2, 127, 0, 0x00, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f, // 1.0
+            0x80, 1, 0xc8, 1, 14, 2, 127, 0, 0x00, 2, 0, 0, 0, 0, 0, 0xf0, 0x7f, // stale
+            0x80, 1, 0xc8, 1, 14, 2, 127, 1, 0x00, 0, 0, 0, 0, 0, 0, 0, 0x80, // -0.0
+            0x80, 1, 0xc8, 1, 14, 3, 127, 1, 0x00, 0, 0, 0, 0, 0, 0, 0, 0x40, // 2.0
+            0x80, 1, 0xc8, 1, 14, 3, 0x80, 1, 1, 0x00, 0, 0, 0, 0, 0, 0, 0xf0, 0xbf, // -1.0
+            0x80, 1, 0xc8, 1, 3, 3, 0x80, 1, 1, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, // 0.0
+            0x80, 1, 1, 3, 3, 0x80, 1, 1, 0x00, 2, 0, 0, 0, 0, 0, 0xf0, 0x7f, // stale
+            0x80, 1, 1, 3, 3, 0x80, 1, 1, 0x00, 2, 0, 0, 0, 0, 0, 0xf0, 0x7f, // repeat
+        ];
+        let mut actual = Vec::new();
+        encode_timed_samples(&mut actual, &rows, check_stored_value, |_| Ok(())).unwrap();
+        assert_eq!(actual.as_slice(), expected);
+    }
+
+    #[test]
+    fn timed_sample_runs_match_standalone_bytes_across_header_changes() {
+        let histogram = custom_histogram_rows(3, 1).pop().unwrap().value;
+        let mut actual = vec![0xab];
+        let mut expected = actual.clone();
+        let mut encoder = TimedSampleEncoder::new(&mut actual);
+        // Change one field at a time, including backwards time and a new ordinal.
+        for (timestamp_ms, start_timestamp_ms, epoch, seq, ordinal) in [
+            (1_700_000_000_000, 0, 1, 127, 0),
+            (-1, 0, 1, 127, 0),
+            (-1, -2, 1, 127, 0),
+            (-1, -2, 128, 127, 0),
+            (-1, -2, 128, 128, 0),
+            (-1, -2, 128, 128, 1),
+            (i64::MAX, i64::MIN, u64::MAX, u64::MAX, u32::MAX),
+        ] {
+            // All three rows should reuse the range following the first one-byte ID.
+            let timing_start = expected.len() + 1;
+            for (id, value) in [
+                (1, SampleValue::Float(-0.0)),
+                ((1 << 48) | 7, histogram.clone()),
+                (
+                    128,
+                    SampleValue::Float(f64::from_bits(0x7ff8_1234_5678_9abc)),
+                ),
+            ] {
+                let row = TimedSample {
+                    series_id: SeriesId(id),
+                    timestamp_ms,
+                    start_timestamp_ms,
+                    origin: OriginSeq::new(Epoch(epoch), TabletSeq(seq), ordinal),
+                    value,
+                };
+                put_uvarint(&mut expected, id);
+                put_varint(&mut expected, timestamp_ms);
+                put_varint(&mut expected, start_timestamp_ms);
+                encode_origin_seq(&mut expected, row.origin);
+                encode_sample_value(&mut expected, &row.value);
+                assert_eq!(encoder.append(&row), expected.as_slice());
+                assert_eq!(encoder.cached.as_ref().unwrap().1.start, timing_start);
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_wal_headers_preserve_payload_and_histogram_limits() {
+        use crate::wal::WalRecordPayload;
+        use hourwing_tablet_contract::format::MAX_WAL_FRAME_PAYLOAD_BYTES;
+        use hourwing_tablet_contract::ids::{ScopeId, SubBatchId, TabletId};
+        use hourwing_tablet_contract::retry_ledger::MonoMillis;
+
+        let encode = |samples, body: &mut Vec<u8>| {
+            WalRecordPayload::PrimaryWrite {
+                recorded_at: MonoMillis(1 << 28),
+                sub_batch_id: SubBatchId(1),
+                payload_sha256: [0; 32],
+                series_defs: vec![],
+                samples,
+            }
+            .encode_with_lsn_into(
+                1,
+                TabletId(1),
+                Epoch(1),
+                TabletSeq(1),
+                ScopeId::DEFAULT,
+                body,
+            )
+        };
+        // Five-byte recorded_at gives 64 bytes before the rows. Each row has
+        // six one-byte varints and 29 histogram bytes outside its f64 bounds.
+        let limit = MAX_WAL_FRAME_PAYLOAD_BYTES as usize;
+        let mut body = Vec::with_capacity(limit + 1);
+        let mut rows = vec![custom_histogram_rows(65_536, 1).pop().unwrap(); 31];
+        rows.extend(custom_histogram_rows(65_536 - (64 + 32 * 35) / 8, 1));
+        let header = encode(rows.clone(), &mut body).unwrap();
+        assert_eq!(body.len(), limit);
+        assert_eq!(header.payload_crc32c, crc32c::crc32c(&body));
+        rows[31].series_id = SeriesId(128); // One more byte on a cache hit.
+        assert_eq!(
+            encode(rows, &mut body),
+            Err(ContractError::CorruptFormat(
+                "WAL frame payload_len exceeds MAX_WAL_FRAME_PAYLOAD_BYTES"
+            ))
+        );
+        assert_eq!(body.len(), limit + 1);
+        let mut invalid = custom_histogram_rows(1, 1);
+        invalid.extend(custom_histogram_rows(65_537, 1));
+        assert_eq!(
+            encode(invalid, &mut body),
+            Err(ContractError::InvalidArgument(
+                "histogram vector exceeds page decoder limit"
+            ))
+        );
     }
 
     #[test]
