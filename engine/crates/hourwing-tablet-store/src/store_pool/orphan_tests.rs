@@ -51,22 +51,19 @@ fn sample(id: u64, seq: u64) -> TimedSample {
     }
 }
 
-fn seed(v2: bool) -> CrashFs {
-    let fs = CrashFs::new();
-    let mut pool = PersistentTabletPool::open(fs.clone(), ROOT, clock(), config()).unwrap();
-    if v2 {
-        pool.enable_catalog_v2();
-    }
+fn secondary() -> TabletRegistration {
     let slots = SlotRange::new(1, 1).unwrap();
-    pool.register_tablet(TabletRegistration::standard(
+    TabletRegistration::standard(
         ScopeGroupId::SHARED,
         TABLET,
         slots,
         Epoch(1),
         TabletRole::Secondary,
         CoverageManifest::new_full(ScopeGroupId::SHARED, TABLET, slots, Epoch(1)),
-    ))
-    .unwrap();
+    )
+}
+
+fn first_batch(count: u64) -> NodeReplicateBatch {
     let frame = TabletReplicateFrame {
         tablet_id: TABLET,
         epoch: Epoch(1),
@@ -75,15 +72,22 @@ fn seed(v2: bool) -> CrashFs {
         sub_batch_id: SubBatchId(1),
         payload_sha256: [1; 32],
         piggybacked_committed_seq: TabletSeq(1),
-        inline_series_defs: (1..=COUNT).map(def).collect(),
+        inline_series_defs: (1..=count).map(def).collect(),
         samples: vec![sample(1, 1)],
     };
-    assert!(pool
-        .apply_node_replicate_batch(NodeReplicateBatch {
-            frames: vec![frame]
-        })
-        .results[0]
-        .is_ok());
+    NodeReplicateBatch {
+        frames: vec![frame],
+    }
+}
+
+fn seed(v2: bool) -> CrashFs {
+    let fs = CrashFs::new();
+    let mut pool = PersistentTabletPool::open(fs.clone(), ROOT, clock(), config()).unwrap();
+    if v2 {
+        pool.enable_catalog_v2();
+    }
+    pool.register_tablet(secondary()).unwrap();
+    assert!(pool.apply_node_replicate_batch(first_batch(COUNT)).results[0].is_ok());
     pool.publish_manifest_with_files(pool.tablets.clone(), None, pool.next_part_id, &[], &[], &[])
         .unwrap();
     drop(pool);
@@ -215,7 +219,19 @@ fn low_level_v1_and_healthy_opens_keep_late_cleanup() {
         (true, true, Some(io::ErrorKind::Other)),
     ] {
         let fs = seed(v2);
-        let mut disk = Disk::new(&fs, vec![]);
+        // CrashFs returns the entire segment in one read. No projection
+        // should scan it a second time on the ordinary path.
+        let mut disk = Disk::new(
+            &fs,
+            vec![Rule {
+                nth: Some(2),
+                ..Rule::once(
+                    Op::ReadAt,
+                    PathMatch::Exact(path(&wal_segment_filename(1))),
+                    Action::Eio,
+                )
+            }],
+        );
         disk.scratch_error = error;
         let pool = if product {
             disk.recover()
@@ -224,8 +240,46 @@ fn low_level_v1_and_healthy_opens_keep_late_cleanup() {
         }
         .unwrap();
         assert_eq!(pool.tablets[&TABLET].directory.len(), COUNT as usize);
+        assert!(disk.fs.faults().is_empty());
         assert!(!disk.reopened.load(Ordering::Relaxed));
         assert!(fs.metadata(&path(ORPHAN)).is_err());
+    }
+}
+
+#[test]
+fn a_rotation_gap_is_rejected_before_opening_the_disconnected_segment() {
+    let fs = seed(true);
+    let third = path(&wal_segment_filename(3));
+    // Longer than the only header that recovery may inspect for a torn
+    // rotation. Fail the open itself instead of allocating a huge test WAL.
+    let file = fs.open(&third, Open::NEW).unwrap();
+    write_all_at(&file, &[0; WAL_SEGMENT_HEADER_LEN + 1], 0).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    fs.sync_dir(Path::new(ROOT)).unwrap();
+    let image = fs.crash_image();
+    for pressure in [true, false] {
+        let fs = image.recover();
+        let mut disk = Disk::new(
+            &fs,
+            vec![Rule::once(
+                Op::Open,
+                PathMatch::Exact(third.clone()),
+                Action::Eio,
+            )],
+        );
+        if !pressure {
+            disk.scratch_error = None;
+        }
+        assert!(matches!(
+            disk.recover(),
+            Err(ContractError::CorruptFormat(
+                "missing WAL segment in active rotation chain"
+            ))
+        ));
+        assert!(disk.fs.faults().is_empty());
+        assert_eq!(fs.crash_image().files(), image.files());
+        assert!(fs.metadata(&path(ORPHAN)).is_ok());
     }
 }
 
@@ -409,6 +463,39 @@ fn rename_without_directory_sync_reclaims_relative_to_the_stabilized_root() {
         );
         let pool = PersistentTabletPool::open_product(durable, ROOT, clock(), config()).unwrap();
         assert_eq!(pool.tablets[&TABLET].directory.len(), COUNT as usize);
+    }
+}
+
+#[test]
+fn detached_flush_keeps_the_product_lock_until_synced_or_abandoned() {
+    for sync in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let open =
+            || PersistentTabletPool::open_product(RealFs::default(), dir.path(), clock(), config());
+        let mut pool = open().unwrap();
+        pool.enable_catalog_v2();
+        pool.register_tablet(secondary()).unwrap();
+        let PreparedReplicateBatch::Pending { flush, .. } =
+            pool.prepare_node_replicate_batch(first_batch(1))
+        else {
+            panic!("expected a pending replica WAL frame");
+        };
+        drop(pool);
+        // Otherwise the new opener could acknowledge a different frame at
+        // the same LSN and offset before the old flush overwrites it.
+        assert!(matches!(open(), Err(ContractError::StorageIo(message))
+            if message.starts_with("lock tablet pool ")));
+        if sync {
+            flush.flush_durable().unwrap();
+        } else {
+            drop(flush);
+        }
+        let reopened = open().unwrap();
+        let state = &reopened.tablets[&TABLET];
+        let expected = if sync { TabletSeq(1) } else { TabletSeq::ZERO };
+        assert_eq!(state.fence.durable_seq, expected);
+        assert_eq!(state.fence.committed_seq, expected);
+        assert_eq!(state.directory.get(def(1).series_id), sync.then(|| def(1)));
     }
 }
 
