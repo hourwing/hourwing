@@ -26,6 +26,14 @@ impl Payload for Vec<DeltaIdentityEntry> {
     }
 }
 
+impl OverlayMap<u64, Vec<DeltaIdentityEntry>> {
+    /// A full-key miss can still share a fingerprint with other labels.
+    pub(super) fn append_new(&mut self, key: u64, value: DeltaIdentityEntry) {
+        self.bytes += size_of::<DeltaIdentityEntry>() + value.packed.len();
+        self.values.entry(key).or_default().push(value);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct OverlayMap<K, V> {
     values: BTreeMap<K, V>,

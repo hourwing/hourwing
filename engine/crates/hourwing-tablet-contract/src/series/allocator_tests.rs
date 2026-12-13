@@ -1021,6 +1021,94 @@ fn run_row(local: u64) -> SeriesDef {
 }
 
 #[test]
+fn a_reverse_identity_without_its_id_definition_cannot_allocate_a_replacement() {
+    let slots = SlotRange::new(1, 1).unwrap();
+    let mut primary =
+        PrimarySeriesAllocator::from_max_local_ids(TabletId(1), slots, &BTreeMap::new()).unwrap();
+    let row = run_row(1);
+    let packed = encode_canonical_label_bytes(&row.canonical_labels);
+    let key = fingerprint_packed_labels(row.scope_id, &packed);
+    primary.upsert_identity(
+        key,
+        row.scope_id,
+        &packed,
+        row.series_id,
+        row.first_origin,
+        true,
+    );
+    let result = primary.get_or_allocate(
+        row.scope_id,
+        SlotId(1),
+        row.canonical_labels,
+        OriginSeq::ZERO,
+    );
+    assert!(
+        matches!(result,Err(ContractError::UnknownSeriesId {series_id,..}) if series_id==row.series_id)
+    );
+    assert_eq!(primary.max_local_id(SlotId(1)).unwrap(), 0);
+}
+
+#[test]
+fn each_new_id_checks_the_sealed_runs_once_even_with_a_pinned_base() {
+    let slots = SlotRange::new(1, 1).unwrap();
+    let directory = ReplicaSeriesDirectory::new(TabletId(1), slots);
+    for pinned in [false, true] {
+        let mut primary = Arc::new(
+            PrimarySeriesAllocator::from_max_local_ids(TabletId(1), slots, &BTreeMap::new())
+                .unwrap(),
+        );
+        Arc::make_mut(&mut primary)
+            .restore_existing_ref(&run_row(1))
+            .unwrap();
+        let cut =
+            PreparedAllocatorFold::prepare(primary.clone(), 1, (1, 0), 4096, || Ok(Some(writer())))
+                .unwrap();
+        assert!(cut.install(&mut primary).is_some());
+        drop(cut);
+        let prior = pinned.then(|| primary.clone());
+        for local in 2..=500 {
+            let def = run_row(local);
+            let packed = encode_canonical_label_bytes(&def.canonical_labels);
+            let before = paging_tests::BUCKET_VISITS.get();
+            let (id, _, definition, new) =
+                PrimarySeriesAllocator::resolve_or_allocate_packed_shared(
+                    &mut primary,
+                    def.scope_id,
+                    SlotId(1),
+                    &packed,
+                    OriginSeq::ZERO,
+                    None,
+                    &directory,
+                )
+                .unwrap();
+            assert!(new);
+            assert_eq!(id, def.series_id);
+            assert_eq!(definition.unwrap().canonical_labels, def.canonical_labels);
+            assert_eq!(
+                paging_tests::BUCKET_VISITS.get() - before,
+                1,
+                "pinned: {pinned}"
+            );
+        }
+        if let Some(snapshot) = prior {
+            assert_eq!(snapshot.get(run_row(1).series_id), Some(run_row(1)));
+            assert!(snapshot.get(run_row(2).series_id).is_none());
+        }
+        Arc::make_mut(&mut primary).flush_fast_index_if_unique();
+        assert_eq!(primary.identity_buffers().1, 0);
+        for local in 2..=500 {
+            let def = run_row(local);
+            let hit = primary
+                .find_existing(def.scope_id, SlotId(1), &def.canonical_labels)
+                .unwrap()
+                .unwrap();
+            assert_eq!(hit.series_id, def.series_id);
+            assert_eq!(hit.first_origin, OriginSeq::ZERO);
+        }
+    }
+}
+
+#[test]
 fn mapped_buckets_skip_absent_keys_even_with_no_heap_filter() {
     let slots = SlotRange::new(1, 1).unwrap();
     let mut directory = Arc::new(ReplicaSeriesDirectory::new(TabletId(1), slots));

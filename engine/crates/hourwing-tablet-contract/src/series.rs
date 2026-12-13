@@ -1611,6 +1611,34 @@ impl FlatAllocatorStore {
             }
             return true;
         }
+        self.insert_missing(
+            fingerprint,
+            scope_id,
+            packed,
+            IdentityHit {
+                series_id,
+                first_origin,
+                durable,
+            },
+            update_by_id,
+        )
+    }
+
+    /// Called only after an exact lookup against this generation found
+    /// no matching scope and packed labels. Collisions remain separate.
+    fn insert_missing(
+        &mut self,
+        fingerprint: u64,
+        scope_id: ScopeId,
+        packed: &[u8],
+        value: IdentityHit,
+        update_by_id: bool,
+    ) -> bool {
+        let IdentityHit {
+            series_id,
+            first_origin,
+            durable,
+        } = value;
         let coords = if let Some(existing_slot) = self.by_id.get(series_id) {
             if existing_slot.scope_id == scope_id
                 && self.arena.matches(
@@ -1937,13 +1965,7 @@ impl PrimarySeriesAllocator {
                 entry.durable = next_durable;
             }
         }
-        if updated.is_none() {
-            self.edits().identities.insert(fingerprint, vec![entry]);
-        } else {
-            self.edits()
-                .identities
-                .modify(&fingerprint, |entries| entries.push(entry));
-        }
+        self.edits().identities.append_new(fingerprint, entry);
         labels
     }
 
@@ -2078,7 +2100,15 @@ impl PrimarySeriesAllocator {
             let hit = self.lookup_packed_entry(fp, scope_id, packed);
             (fp, hit)
         });
-        let definition = hit.and_then(|h| self.get(h.series_id));
+        let definition = hit
+            .map(|h| {
+                self.get(h.series_id).ok_or(ContractError::UnknownSeriesId {
+                    tablet_id: self.tablet_id,
+                    scope_id,
+                    series_id: h.series_id,
+                })
+            })
+            .transpose()?;
         Ok((fingerprint, definition))
     }
 
@@ -2259,7 +2289,36 @@ impl PrimarySeriesAllocator {
             first_origin: origin,
         };
         self.max_local_by_offset[idx] = next_local;
-        self.upsert_identity_and_def(fingerprint, packed, &def, false);
+        // Both allocation entry points already checked all overlays and
+        // sealed runs under this exclusive borrow. Draining cannot introduce
+        // new keys, so avoid faulting the same cold buckets a second time.
+        self.flush_fast_index_if_unique();
+        let reserved = IdentityHit {
+            series_id,
+            first_origin: origin,
+            durable: false,
+        };
+        let inserted = self
+            .writable_flat()
+            .is_some_and(|flat| flat.insert_missing(fingerprint, scope_id, packed, reserved, true));
+        if !inserted {
+            let edits = self.edits();
+            let labels = Arc::<[u8]>::from(packed);
+            edits.identities.append_new(
+                fingerprint,
+                DeltaIdentityEntry {
+                    scope_id,
+                    series_id,
+                    first_origin: origin,
+                    durable: false,
+                    packed: labels.clone(),
+                },
+            );
+            edits.by_id.insert(
+                series_id,
+                PendingDefinition::from_validated(&def, labels, false),
+            );
+        }
         Ok((def, true))
     }
 

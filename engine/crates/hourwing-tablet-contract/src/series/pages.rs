@@ -572,6 +572,8 @@ impl BucketOffsets {
 impl Run {
     #[inline]
     fn bucket(&self, fingerprint: u64) -> &[u8] {
+        #[cfg(test)]
+        paging_tests::BUCKET_VISITS.set(paging_tests::BUCKET_VISITS.get() + 1);
         if !self.absent_filter.may_contain(fingerprint) {
             return &[];
         }
@@ -1482,6 +1484,7 @@ mod paging_tests {
     use hourwing_faultfs::{Fs, RealFs};
 
     thread_local! {
+        pub(super) static BUCKET_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         pub(super) static UNPIN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
