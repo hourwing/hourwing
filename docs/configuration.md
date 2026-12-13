@@ -250,6 +250,7 @@ When overlapping readers hold an older directory, new definitions can accumulate
 
 **Reading the cold index metrics**
 
+- `hourwing_series_bounds_header_bytes` counts the index and block headers that stay on the heap as packed time ranges move to files. A singleton can have zero payload and still require headers. The gauge covers the current catalog and excludes reference counts, allocator overhead and pinned old snapshots.
 - Compare `hourwing_storage_compact_staging_rows` with `hourwing_tablet_maintenance_pending_durable_staging_rows`. A batch of at least 64 floats with the same timestamp, start timestamp and origin can share a header in memory. Each such row holds a series ID and the original floating-point bits. Both gauges count rows across primary and secondary tablets. The on-disk format, checkpoint limits and admission charges stay the same.
 - Track `hourwing_storage_l0_parts` and `hourwing_storage_l1_parts` for the current manifest's file counts. A fixed series population can still produce many small files. `hourwing_storage_retry_ledger_entries` counts retained retry receipts, including expired entries awaiting eviction. `hourwing_storage_retry_ledger_charge_bytes` reports the logical 80-byte charge per entry. It excludes allocator and tree overhead. All four values are per storage node, counting primary and secondary copies.
 

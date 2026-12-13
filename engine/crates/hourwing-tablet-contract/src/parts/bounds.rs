@@ -219,6 +219,14 @@ impl SeriesTimeIndex {
         self.blocks().len()
     }
 
+    /// Heap-resident block and index headers, even after payload paging.
+    /// Excludes Arc control words, allocation overhead and reader-owned views.
+    pub fn header_bytes(&self) -> usize {
+        self.data.as_ref().map_or(0, |data| {
+            size_of::<IndexData>() + size_of_val(&*data.blocks)
+        })
+    }
+
     /// Packed payload still owned by this block, excluding snapshots and headers.
     pub fn block_heap_bytes(&self, block: usize) -> usize {
         match &*self.blocks()[block]
@@ -402,6 +410,21 @@ mod tests {
     }
 
     #[test]
+    fn constant_bounds_only_charge_headers_and_empty_indexes_charge_nothing() {
+        let empty = SeriesTimeIndex::default();
+        assert_eq!(empty.header_bytes(), 0);
+        let singleton = SeriesTimeIndex::from(vec![SeriesTimeBounds {
+            series_id: SeriesId(1),
+            time_range: TimeRange::inclusive(2, 3).unwrap(),
+        }]);
+        assert_eq!(singleton.heap_bytes(), 0);
+        assert_eq!(
+            singleton.header_bytes(),
+            size_of::<IndexData>() + size_of::<Block>()
+        );
+    }
+
+    #[test]
     fn independent_stamp_survives_paging_without_pinning_the_scratch_file() {
         let mut ids = SeriesIdBitmap::new();
         let rows = [SeriesId(1), SeriesId(2)].map(|series_id| {
@@ -450,6 +473,8 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let index = SeriesTimeIndex::from(rows);
+        let headers = index.header_bytes();
+        assert_eq!(headers, size_of::<IndexData>() + 2 * size_of::<Block>());
         ids.share_index(&index).unwrap();
         let mut batch = SeriesTimeBatch::default();
         for block in 0..index.block_count() {
@@ -462,6 +487,8 @@ mod tests {
         assert_eq!(batch.seal_with_counts(writer).unwrap().0, 2);
 
         let before = PAGE_READS.get();
+        assert_eq!(index.header_bytes(), headers);
+        assert_eq!(index.heap_bytes(), 0);
         let view = index.view();
         for raw in [1, first_max + 1, last - 3, last + 1] {
             assert!(!ids.contains(SeriesId(raw)));

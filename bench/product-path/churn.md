@@ -184,7 +184,10 @@ physical copies.
   because no new cold IDs arrive after the first period. Per-round slopes
   and the same RSS plateau check apply to both runs.
 - Each cold wave records `memory_counters` from the three nodes after the
-  timed ACK and RSS sample. Compare heap buffers, mapped and touched file
+  timed ACK and RSS sample. Track time-index headers separately from the
+  payload with `hourwing_series_bounds_header_bytes` when available. A
+  one-row index can retain a header after its payload falls to zero.
+  Compare heap buffers, mapped and touched file
   lengths, released bytes, postings charges, packed time ranges and pending
   staging rows and compactions across rounds. Seal counters describe new
   scratch bytes, replaced older runs and reused prefixes. They count

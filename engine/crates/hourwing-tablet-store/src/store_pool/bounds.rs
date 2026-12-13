@@ -17,6 +17,8 @@ const PROBES_PER_STEP: usize = 4 * BLOCKS_PER_STEP;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SeriesTimeBoundsStats {
     pub indexes: u64,
+    /// Block and index headers remain on the heap when their payload is paged.
+    pub header_bytes: u64,
     pub packed_bytes: u64,
     /// Packed bytes backed by heap storage, excluding headers and detached read pins.
     pub heap_bytes: u64,
@@ -81,6 +83,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             let l1 = state.l1_parts.values().map(|part| &part.series_time_bounds);
             for index in l0.chain(l1) {
                 stats.indexes += 1;
+                stats.header_bytes += index.header_bytes() as u64;
                 stats.packed_bytes += index.packed_bytes() as u64;
                 stats.heap_bytes += index.heap_bytes() as u64;
             }

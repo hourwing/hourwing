@@ -934,6 +934,7 @@ impl ClusterRuntime {
             }
             for (name, kind, value) in [
                 ("indexes", "gauge", bounds.indexes),
+                ("header_bytes", "gauge", bounds.header_bytes),
                 ("packed_bytes", "gauge", bounds.packed_bytes),
                 ("heap_bytes", "gauge", bounds.heap_bytes),
                 (
