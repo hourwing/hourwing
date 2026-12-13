@@ -8,6 +8,20 @@ use hourwing_tablet_contract::series::{IdentityPagePlan, PreparedIdentityPages};
 pub(super) struct PageBudget {
     minimum: usize,
     filter_bytes: usize,
+    tail_bytes: usize,
+}
+
+impl PageBudget {
+    // The full image is rewritten on each cut. Even under byte pressure, wait
+    // for 24/32..31/32 of the largest normal batch (2 * minimum). Stagger the
+    // row gate too, since hash tables and slabs often grow in identical steps.
+    fn early_cut(self, tablet: TabletId) -> (usize, usize) {
+        let phase = (tablet.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 61) as usize;
+        let weight = 24 + phase;
+        let rows = self.minimum * weight / 16;
+        let bytes = (self.tail_bytes / 32 * weight).max(128 << 10);
+        (rows, bytes)
+    }
 }
 
 pub(super) fn threshold(config: &TabletPoolConfig, tablets: usize) -> Option<PageBudget> {
@@ -19,6 +33,8 @@ pub(super) fn threshold(config: &TabletPoolConfig, tablets: usize) -> Option<Pag
         PageBudget {
             minimum: (share / 512).clamp(1024, 65536),
             filter_bytes: (share / 16).min(256 << 10),
+            // A scheduling hint per index, not a new cache allocation.
+            tail_bytes: share / 4,
         }
     })
 }
@@ -27,16 +43,22 @@ pub(super) type Plans = Vec<(TabletId, IdentityPagePlan)>;
 pub(super) type Ready = Vec<(TabletId, PreparedIdentityPages)>;
 
 impl DiskTabletState {
-    fn plans(&self, budget: PageBudget) -> impl Iterator<Item = IdentityPagePlan> {
+    fn plans(
+        &self,
+        budget: PageBudget,
+        early_cut: Option<(usize, usize)>,
+    ) -> impl Iterator<Item = IdentityPagePlan> {
         let min = budget.minimum;
+        // Publication needs a unique outer Arc. Avoid speculative rewrites
+        // while a reader holds it; install still checks uniqueness and base.
+        let directory_cut = early_cut.filter(|_| Arc::strong_count(&self.directory) == 1);
         self.directory
-            .page_plan(min)
+            .page_plan_with_budget(min, directory_cut)
             .into_iter()
-            .chain(
-                self.allocator
-                    .as_ref()
-                    .and_then(|allocator| allocator.page_plan(min)),
-            )
+            .chain(self.allocator.as_ref().and_then(|allocator| {
+                let cut = early_cut.filter(|_| Arc::strong_count(allocator) == 1);
+                allocator.page_plan_with_budget(min, cut)
+            }))
             .map(move |plan| plan.with_filter_budget(budget.filter_bytes))
     }
 
@@ -47,9 +69,9 @@ impl DiskTabletState {
         threshold: Option<PageBudget>,
         failures: &mut u64,
     ) {
-        let Some(min) = threshold else { return };
+        let Some(budget) = threshold else { return };
         let plans = self
-            .plans(min)
+            .plans(budget, None)
             .map(|plan| (self.fence.tablet_id, plan))
             .collect();
         let (ready, errors) = prepare(fs, root, plans);
@@ -61,20 +83,13 @@ impl DiskTabletState {
 }
 
 impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
-    /// Sweep at most one maintenance batch per turn. Read pins and in-flight
-    /// work can temporarily exceed the target. Never invalidate a live view.
+    /// Detach only uniquely owned views. Retire the images after releasing the pool lock.
     pub(super) fn trim_identity_pages(
         &mut self,
         after: &mut Option<TabletId>,
+        limit: usize,
     ) -> Vec<hourwing_faultfs::PageFile> {
         let mut candidates = Vec::new();
-        let Some(bytes) = self.config.label_cache_bytes else {
-            return candidates;
-        };
-        let target = (bytes / 4) as u64;
-        if hourwing_faultfs::PageFile::touched_bytes() <= target {
-            return candidates;
-        }
         let start = after.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
         let ids: Vec<_> = self
             .tablets
@@ -84,7 +99,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     .iter()
                     .take_while(|(id, _)| after.is_some_and(|last| **id <= last)),
             )
-            .take(8)
+            .take(limit)
             .map(|(&id, _)| id)
             .collect();
         for id in ids {
@@ -135,7 +150,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
     }
 
     pub(super) fn plan_identity_pages(&self, cursor: &mut Option<TabletId>) -> Plans {
-        let Some(min) = threshold(&self.config, self.tablets.len()) else {
+        let Some(budget) = threshold(&self.config, self.tablets.len()) else {
             return Vec::new();
         };
         let mut plans = Vec::new();
@@ -152,7 +167,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             )
         {
             *cursor = Some(id);
-            for plan in state.plans(min) {
+            for plan in state.plans(budget, Some(budget.early_cut(id))) {
                 planned_bytes = planned_bytes.saturating_add(plan.image_bytes());
                 plans.push((id, plan));
             }
@@ -196,6 +211,42 @@ pub(super) fn prepare<F: Fs>(fs: &F, root: &Path, plans: Plans) -> (Ready, u64) 
 mod tests {
     use super::*;
     use hourwing_faultfs::RealFs;
+
+    #[test]
+    fn online_cut_is_staggered_without_changing_batch_or_filter_budgets() {
+        let mut config = TabletPoolConfig::default();
+        assert!(threshold(&config, 32).is_none());
+        config.label_cache_bytes = Some(32 << 20);
+        let budget = threshold(&config, 32).unwrap();
+        assert_eq!((budget.minimum, budget.filter_bytes), (2048, 64 << 10));
+        let mut cuts = std::collections::BTreeSet::new();
+        for tablet in (1..=64).map(TabletId) {
+            let (rows, bytes) = budget.early_cut(tablet);
+            assert!((3072..4096).contains(&rows));
+            assert!((192 << 10..256 << 10).contains(&bytes));
+            assert_eq!(budget.early_cut(tablet), (rows, bytes));
+            cuts.insert((rows, bytes));
+        }
+        assert_eq!(cuts.len(), 8);
+    }
+
+    #[test]
+    fn tiny_shares_still_require_a_substantial_new_tail() {
+        for bytes in [0, 1, 4096, 64 << 10] {
+            let config = TabletPoolConfig {
+                label_cache_bytes: Some(bytes),
+                ..TabletPoolConfig::default()
+            };
+            let budget = threshold(&config, 64).unwrap();
+            assert_eq!(budget.minimum, 1024);
+            for tablet in [TabletId(0), TabletId(1), TabletId(u64::MAX)] {
+                let (rows, target) = budget.early_cut(tablet);
+                assert!((1536..2048).contains(&rows));
+                assert_eq!(target, 128 << 10);
+            }
+        }
+    }
+
     #[test]
     fn failed_scratch_preparation_keeps_indexes_readable_and_counts_independent_failures() {
         let tablet = TabletId(1);

@@ -52,6 +52,14 @@ pub(crate) fn genesis_voters(peers: usize) -> &'static [u64] {
     }
 }
 
+const PAGE_TRIM_INTERVAL: Duration = Duration::from_millis(80);
+
+// A checkpoint already occupied this worker for part or all of the interval.
+// Coalesce missed ticks into one check. A trim-only turn always waits again.
+fn next_trim_delay(checkpoint_elapsed: Option<Duration>) -> Duration {
+    PAGE_TRIM_INTERVAL.saturating_sub(checkpoint_elapsed.unwrap_or_default())
+}
+
 /// Keep the three-node disk layout. Larger clusters rotate backups across two
 /// successors to share failover load while bounding replication fanout per primary.
 fn product_specs(nodes: usize, tablets: u16) -> Result<Vec<InitialTabletSpec>, String> {
@@ -515,12 +523,14 @@ impl ProductNode {
         let maintenance = tokio::spawn(async move {
             let mut worker = OnlineMaintenance::default();
             let mut checkpoint = tokio::time::Instant::now() + Duration::from_secs(1);
+            let mut checkpoint_elapsed = None;
             loop {
+                let trim_delay = next_trim_delay(checkpoint_elapsed.take());
                 let run_checkpoint = tokio::select! {
                     biased;
                     _ = &mut stopped => return Ok::<(), String>(()),
                     _ = tokio::time::sleep_until(checkpoint) => true,
-                    _ = tokio::time::sleep(Duration::from_millis(80)) => false,
+                    _ = tokio::time::sleep(trim_delay) => false,
                 };
                 if !run_checkpoint && !runtime.product_page_pressure() {
                     continue;
@@ -547,8 +557,10 @@ impl ProductNode {
                     }
                 };
                 if run_checkpoint {
-                    checkpoint = tokio::time::Instant::now()
-                        + runtime.product_maintenance_delay(started.elapsed());
+                    let elapsed = started.elapsed();
+                    checkpoint_elapsed = Some(elapsed);
+                    checkpoint =
+                        tokio::time::Instant::now() + runtime.product_maintenance_delay(elapsed);
                 }
             }
         });
@@ -853,6 +865,18 @@ fn load_and_validate_manifest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_time_counts_towards_only_the_next_trim() {
+        let mut elapsed = Some(Duration::from_secs(3));
+        assert_eq!(next_trim_delay(elapsed.take()), Duration::ZERO);
+        assert_eq!(next_trim_delay(elapsed.take()), PAGE_TRIM_INTERVAL);
+        assert_eq!(
+            next_trim_delay(Some(Duration::from_millis(30))),
+            Duration::from_millis(50)
+        );
+        assert_eq!(next_trim_delay(Some(PAGE_TRIM_INTERVAL)), Duration::ZERO);
+    }
 
     #[test]
     fn storage_membership_requires_consecutive_nodes_and_enough_tablets() {

@@ -70,6 +70,18 @@ impl<F: Fs, C: Clock, L: SharedPoolLock<F, C>> SharedPoolLock<F, C> for Arc<L> {
 }
 
 const TABLETS_PER_STEP: usize = 8;
+const TRIM_TABLETS_PER_LOCK: usize = 8;
+const MAX_TRIM_BATCHES: usize = 4;
+
+// One batch per full target of touched pages, at most four. Some images
+// belong to live readers or time indexes, so never loop until pressure clears.
+fn trim_budget(touched: u64, target: u64) -> usize {
+    if touched <= target {
+        return 0;
+    }
+    (touched / target.max(1)).min(MAX_TRIM_BATCHES as u64) as usize * TRIM_TABLETS_PER_LOCK
+}
+
 // A four-tablet shared scope at 10M rows per 15 seconds can exceed 64 Ki rows
 // per tablet during the maintenance cadence, before processing time.
 const CHECKPOINT_ROWS_PER_TABLET: usize = 256 * 1024;
@@ -212,20 +224,46 @@ impl OnlineMaintenance {
     /// Release clean read views in small batches between checkpoints. A busy
     /// pool, pinned snapshot or failed remap can always wait for another pass.
     pub fn trim_clean_pages<F: Fs, C: Clock, L: SharedPoolLock<F, C>>(&mut self, shared_pool: &L) {
-        let Some(mut pool) = shared_pool.try_lock_exclusive() else {
-            return;
-        };
-        if pool.online_maintenance || pool.is_poisoned() {
-            return;
-        }
-        let target = pool.config.label_cache_bytes.unwrap_or_default() / 4;
-        let candidates = pool.trim_identity_pages(&mut self.trim_cursor);
-        drop(pool);
-        for mut image in candidates {
-            if hourwing_faultfs::PageFile::touched_bytes() <= (target - target / 4) as u64 {
-                break;
+        self.trim_clean_pages_while(shared_pool, || true);
+    }
+
+    /// Check for higher-priority work outside the lock before each small batch.
+    pub fn trim_clean_pages_while<F: Fs, C: Clock, L: SharedPoolLock<F, C>>(
+        &mut self,
+        shared_pool: &L,
+        mut allowed: impl FnMut() -> bool,
+    ) {
+        use hourwing_faultfs::PageFile;
+
+        let mut remaining = MAX_TRIM_BATCHES * TRIM_TABLETS_PER_LOCK;
+        while remaining > 0 && allowed() {
+            let Some(mut pool) = shared_pool.try_lock_exclusive() else {
+                return;
+            };
+            if pool.online_maintenance || pool.is_poisoned() {
+                return;
             }
-            image.unpin();
+            let Some(bytes) = pool.config.label_cache_bytes else {
+                return;
+            };
+            let target = (bytes / 4) as u64;
+            // Never expand a turn or revisit a small, unchanged pool.
+            remaining = remaining
+                .min(pool.tablets.len())
+                .min(trim_budget(PageFile::touched_bytes(), target));
+            if remaining == 0 {
+                return;
+            }
+            let take = remaining.min(TRIM_TABLETS_PER_LOCK);
+            let candidates = pool.trim_identity_pages(&mut self.trim_cursor, take);
+            drop(pool);
+            remaining -= take;
+            for mut image in candidates {
+                if PageFile::touched_bytes() <= target - target / 4 {
+                    return;
+                }
+                image.unpin();
+            }
         }
     }
 
@@ -1085,6 +1123,122 @@ mod tests {
             TabletPoolConfig::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn trim_scales_only_above_target_and_has_a_hard_cap() {
+        for (touched, limit) in [
+            (100, 0),
+            (101, 8),
+            (199, 8),
+            (200, 16),
+            (300, 24),
+            (400, 32),
+        ] {
+            assert_eq!(trim_budget(touched, 100), limit);
+        }
+        assert_eq!(trim_budget(0, 0), 0);
+        assert_eq!(trim_budget(u64::MAX, 0), 32);
+    }
+
+    #[test]
+    fn pressure_trim_yields_between_batches_and_preserves_pinned_generations() {
+        use hourwing_faultfs::RealFs;
+
+        let mut pool = open_pool(CrashFs::new());
+        pool.config.label_cache_bytes = Some(4);
+        let slots = SlotRange::new(0, 63).unwrap();
+        for id in (1..=43).map(TabletId) {
+            let state = pool
+                .new_registered_state(TabletRegistration::standard(
+                    ScopeGroupId::SHARED,
+                    id,
+                    slots,
+                    EPOCH,
+                    TabletRole::Secondary,
+                    CoverageManifest::new_full(ScopeGroupId::SHARED, id, slots, EPOCH),
+                ))
+                .unwrap();
+            pool.tablets.insert(id, state);
+        }
+
+        // A real read pin keeps pressure above four times the one-byte target,
+        // independent of concurrent tests using the process-wide counters.
+        let def = SeriesDef::new(
+            ScopeId(2),
+            SeriesId::encode(SlotId(1), 1).unwrap(),
+            vec![CanonicalLabel::new("__name__", "pinned").unwrap()],
+            OriginSeq::new(EPOCH, TabletSeq(1), 0),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let fs = RealFs::default();
+        for id in [TABLET, TabletId(9)] {
+            let state = pool.tablets.get_mut(&id).unwrap();
+            Arc::make_mut(&mut state.directory)
+                .apply_series_def(def.clone())
+                .unwrap();
+            let writer = fs.page_writer(dir.path()).unwrap().unwrap();
+            let pages = state
+                .directory
+                .page_plan(1)
+                .unwrap()
+                .prepare(writer)
+                .unwrap();
+            assert!(pages.install(&mut state.directory, None));
+            assert_eq!(state.directory.get(def.series_id), Some(def.clone()));
+        }
+        let pinned = pool.tablets[&TABLET].directory.definitions_snapshot();
+        assert!(pool.trim_identity_pages(&mut None, 1).is_empty());
+        let pool = RwLock::new(pool);
+        let mut worker = OnlineMaintenance::default();
+        let mut batches = 0;
+        worker.trim_clean_pages_while(&pool, || {
+            assert!(pool.try_write().is_some());
+            batches += 1;
+            true
+        });
+        assert_eq!(batches, 4);
+        assert_eq!(worker.trim_cursor, Some(TabletId(32)));
+        assert_eq!(pinned.get(def.series_id), Some(def.clone()));
+        assert_eq!(
+            pool.read().tablets[&TabletId(9)]
+                .directory
+                .get(def.series_id),
+            Some(def.clone())
+        );
+
+        // An exclusive waiter after the first batch stops the burst. Retry
+        // from the saved position, wrapping across the end of the map.
+        let mut permit = true;
+        worker.trim_clean_pages_while(&pool, || std::mem::take(&mut permit));
+        assert_eq!(worker.trim_cursor, Some(TabletId(40)));
+        worker.trim_clean_pages(&pool);
+        assert_eq!(worker.trim_cursor, Some(TabletId(29)));
+
+        let mut locked = pool.write();
+        worker.trim_clean_pages(&pool);
+        assert_eq!(worker.trim_cursor, Some(TabletId(29)));
+        locked.online_maintenance = true;
+        drop(locked);
+        worker.trim_clean_pages(&pool);
+        assert_eq!(worker.trim_cursor, Some(TabletId(29)));
+        {
+            let mut locked = pool.write();
+            locked.online_maintenance = false;
+            locked.tablets.retain(|id, _| id.0 <= 10);
+        }
+        worker.trim_clean_pages(&pool);
+        assert_eq!(worker.trim_cursor, Some(TabletId(10)));
+        worker.trim_cursor = None;
+        pool.write().config.label_cache_bytes = None;
+        worker.trim_clean_pages(&pool);
+        assert_eq!(worker.trim_cursor, None);
+        pool.write().config.label_cache_bytes = Some(4);
+        pool.write().set_poisoned();
+        worker.trim_clean_pages(&pool);
+        assert_eq!(worker.trim_cursor, None);
+        assert_eq!(pinned.get(def.series_id), Some(def));
     }
 
     fn seed_scopes(v2: bool) -> CrashFs {

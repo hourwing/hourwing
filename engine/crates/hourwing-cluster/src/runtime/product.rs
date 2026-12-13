@@ -595,9 +595,9 @@ impl ClusterRuntime {
 
     pub(crate) fn product_trim_pages(&self, worker: &mut OnlineMaintenance) {
         if let Ok((_, node)) = self.product_node() {
-            if node.exclusive_waiting.load(Ordering::Acquire) == 0 {
-                worker.trim_clean_pages(&node.pool);
-            }
+            worker.trim_clean_pages_while(&node.pool, || {
+                node.exclusive_waiting.load(Ordering::Acquire) == 0
+            });
         }
     }
 

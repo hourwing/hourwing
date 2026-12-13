@@ -244,6 +244,9 @@ pub(super) struct BucketPages {
     offsets: Slab,
     shift: u32,
     sealed: usize,
+    // The file-backed slab prefix is immutable until the next image.
+    sealed_slabs: usize,
+    sealed_slab_bytes: usize,
 }
 
 /// A bounded Bloom filter over every row in the immutable bucket stream.
@@ -497,13 +500,21 @@ fn image_size(
     width: usize,
 ) -> usize {
     let mut size = (buckets_for(slots.len) + 1) * 8;
-    for slab in slabs {
+    // Planning runs under the pool lock. Skip historical slab descriptors
+    // and never acquire a mapped view just to measure a sparse prefix.
+    let tail = if let Some(cold) = index {
+        size = size.saturating_add(cold.sealed_slab_bytes);
+        &slabs[cold.sealed_slabs..]
+    } else {
+        slabs
+    };
+    for slab in tail {
         size = size.saturating_add(slab.len())
     }
     for column in &slots.by_slot {
         size = size.saturating_add(column.len().saturating_mul(SLOT));
     }
-    size.saturating_add(slots.overflow.prefix().len())
+    size.saturating_add(slots.overflow.prefix.as_ref().map_or(0, Slab::len))
         .saturating_add(slots.overflow.hot.len().saturating_mul(SPARSE))
         .saturating_add(hot.saturating_mul(width))
         .saturating_add(index.as_ref().map_or(0, |cold| cold.data.len()))
@@ -575,11 +586,13 @@ fn build_image<T>(
     write_record: impl Fn(&T, &mut PageWriter) -> io::Result<()>,
 ) -> io::Result<Image> {
     let mut slab_ranges = scratch(slabs.len())?;
+    let slab_start = file.position();
     for slab in slabs {
         let start = file.position();
         file.append(slab)?;
         slab_ranges.push(start..file.position());
     }
+    let sealed_slab_bytes = file.position() - slab_start;
     let mut columns = scratch(slots.by_slot.len())?;
     for column in &slots.by_slot {
         let start = file.position();
@@ -660,6 +673,8 @@ fn build_image<T>(
             offsets: slice(end..length),
             shift,
             sealed: slots.len,
+            sealed_slabs: slabs.len(),
+            sealed_slab_bytes,
         },
     })
 }
@@ -789,18 +804,49 @@ impl DenseSlotTable {
 fn sealed(index: &Option<BucketPages>) -> usize {
     index.as_ref().map_or(0, |data| data.sealed)
 }
-fn eligible(slots: &DenseSlotTable, index: &Option<BucketPages>, minimum: usize) -> bool {
+fn eligible(
+    slots: &DenseSlotTable,
+    index: &Option<BucketPages>,
+    minimum: usize,
+    early_cut: Option<(usize, usize)>,
+    slabs: &[Slab],
+    table_bytes: usize,
+) -> bool {
     let old = sealed(index);
+    let added = slots.len.saturating_sub(old);
     // Geometric compaction avoids rewriting a large cold base after every batch.
-    slots.len.saturating_sub(old) >= minimum.max(1).max((old / 3).min(minimum.saturating_mul(2)))
-        || (old > 0
-            && slots
-                .by_slot
-                .iter()
-                .map(|column| column.changes.len())
-                .sum::<usize>()
-                .saturating_add(slots.overflow.hot.len())
-                >= minimum.max(1))
+    if added >= minimum.max(1).max((old / 3).min(minimum.saturating_mul(2))) {
+        return true;
+    }
+    if old == 0 {
+        return false;
+    }
+    let minimum = minimum.max(1);
+    let target = early_cut.filter(|&(rows, _)| added >= rows.max(minimum));
+    let mut changes = slots.overflow.hot.len();
+    let mut bytes = table_bytes;
+    for column in &slots.by_slot {
+        changes = changes.saturating_add(column.changes.len());
+        if target.is_some() {
+            bytes = bytes.saturating_add(column.tail.capacity() * size_of::<CompactSeriesSlot>());
+        }
+    }
+    if changes >= minimum {
+        return true;
+    }
+    let Some((_, limit)) = target else {
+        return false;
+    };
+    // Only count buffers retired by a cut. Dictionaries, filters, overlays
+    // and mapped prefixes must never cause another rewrite. Bound the work
+    // for very large budgets; an underestimate retains the normal row cut.
+    for slab in slabs.iter().rev().take(128) {
+        if bytes >= limit || matches!(slab, Slab::File(..)) {
+            break;
+        }
+        bytes = bytes.saturating_add(slab.capacity());
+    }
+    bytes >= limit
 }
 impl ReplicaSeriesDirectory {
     /// Retire the clean working set only when no reader or builder shares it.
@@ -831,7 +877,23 @@ impl ReplicaSeriesDirectory {
         sealed(&self.fast_identities.cold)
     }
     pub fn page_plan(&self, minimum: usize) -> Option<IdentityPagePlan> {
-        eligible(&self.store.slots, &self.fast_identities.cold, minimum).then(|| {
+        self.page_plan_with_budget(minimum, None)
+    }
+    /// Allow an earlier re-cut only after both (new rows, reclaimable bytes).
+    pub fn page_plan_with_budget(
+        &self,
+        minimum: usize,
+        early_cut: Option<(usize, usize)>,
+    ) -> Option<IdentityPagePlan> {
+        eligible(
+            &self.store.slots,
+            &self.fast_identities.cold,
+            minimum,
+            early_cut,
+            &self.store.arena.slabs,
+            self.fast_identities.table.allocation_size(),
+        )
+        .then(|| {
             IdentityPagePlan(
                 Base::Directory(DirectoryBase {
                     store: self.store.clone(),
@@ -864,8 +926,23 @@ impl PrimarySeriesAllocator {
         sealed(&self.flat.cold)
     }
     pub fn page_plan(&self, minimum: usize) -> Option<IdentityPagePlan> {
-        eligible(&self.flat.by_id, &self.flat.cold, minimum)
-            .then(|| IdentityPagePlan(Base::Allocator(self.flat.clone()), 0))
+        self.page_plan_with_budget(minimum, None)
+    }
+    /// Allow an earlier re-cut only after both (new rows, reclaimable bytes).
+    pub fn page_plan_with_budget(
+        &self,
+        minimum: usize,
+        early_cut: Option<(usize, usize)>,
+    ) -> Option<IdentityPagePlan> {
+        eligible(
+            &self.flat.by_id,
+            &self.flat.cold,
+            minimum,
+            early_cut,
+            &self.flat.arena.slabs,
+            self.flat.identity_table.allocation_size(),
+        )
+        .then(|| IdentityPagePlan(Base::Allocator(self.flat.clone()), 0))
     }
 }
 impl IdentityPagePlan {
@@ -948,6 +1025,102 @@ mod allocator_tests;
 #[cfg(test)]
 mod paging_tests {
     use super::*;
+    use hourwing_faultfs::{Fs, RealFs};
+
+    #[test]
+    fn early_cut_requires_new_rows_and_reclaimable_bytes_in_both_indexes() {
+        let slots = SlotRange::new(1, 1).unwrap();
+        let mut dir = Arc::new(ReplicaSeriesDirectory::new(TabletId(1), slots));
+        let mut alloc = Arc::new(
+            PrimarySeriesAllocator::from_max_local_ids(TabletId(1), slots, &BTreeMap::new())
+                .unwrap(),
+        );
+        let writer = || {
+            RealFs::default()
+                .page_writer(&std::env::temp_dir())
+                .unwrap()
+                .unwrap()
+        };
+        let row = |local| SeriesDef {
+            series_id: SeriesId::encode(SlotId(1), local).unwrap(),
+            scope_id: ScopeId(1),
+            canonical_labels: vec![CanonicalLabel::new("id", local.to_string()).unwrap()],
+            first_origin: OriginSeq::ZERO,
+        };
+        // Include a sparse prefix in the image size estimate on the second cut.
+        for local in (1..=23).chain([500_000]) {
+            let def = row(local);
+            Arc::make_mut(&mut alloc)
+                .restore_existing_ref(&def)
+                .unwrap();
+            Arc::make_mut(&mut dir).apply_series_def(def).unwrap();
+        }
+        for plan in [dir.page_plan(4), alloc.page_plan(4)] {
+            let pages = plan
+                .unwrap()
+                .with_filter_budget(4096)
+                .prepare(writer())
+                .unwrap();
+            assert!(pages.install(&mut dir, Some(&mut alloc)));
+        }
+        // No pressure from the mapped base, dictionaries or filter, even at zero.
+        for _ in 0..2 {
+            assert!(dir.page_plan_with_budget(4, Some((0, 0))).is_none());
+            assert!(alloc.page_plan_with_budget(4, Some((0, 0))).is_none());
+        }
+        for local in 24..=29 {
+            let def = row(local);
+            Arc::make_mut(&mut alloc)
+                .restore_existing_ref(&def)
+                .unwrap();
+            Arc::make_mut(&mut dir).apply_series_def(def).unwrap();
+        }
+        // Six additions are below the ordinary eight-row threshold.
+        let slabs = &dir.store.arena.slabs;
+        let bytes = dir.store.slots.buffer_bytes()
+            + dir.fast_identities.table.allocation_size()
+            + slabs.iter().map(Slab::capacity).sum::<usize>();
+        assert!(dir.page_plan(4).is_none());
+        assert!(alloc.page_plan(4).is_none());
+        assert!(dir.page_plan_with_budget(4, Some((7, 1))).is_none());
+        assert!(dir.page_plan_with_budget(4, Some((6, bytes + 1))).is_none());
+        assert!(alloc
+            .page_plan_with_budget(4, Some((6, usize::MAX)))
+            .is_none());
+        let plan = dir.page_plan_with_budget(4, Some((6, bytes))).unwrap();
+        let estimate = plan.image_bytes();
+        let pages = plan.prepare(writer()).unwrap();
+        // A write racing the cut remains visible through the existing delta.
+        Arc::make_mut(&mut dir).apply_series_def(row(30)).unwrap();
+        assert!(pages.install(&mut dir, None));
+        drop(pages);
+        let cold = dir.fast_identities.cold.as_ref().unwrap();
+        let Slab::File(_, offsets) = &cold.offsets else {
+            unreachable!()
+        };
+        assert_eq!(estimate, offsets.end);
+        assert_eq!(dir.get(row(30).series_id), Some(row(30)));
+        Arc::make_mut(&mut dir).flush_fast_index_if_unique();
+        assert!(dir.page_plan_with_budget(4, Some((6, 1))).is_none());
+        let plan = alloc.page_plan_with_budget(4, Some((6, 1))).unwrap();
+        let pages = plan.prepare(writer()).unwrap();
+        assert!(pages.install(&mut dir, Some(&mut alloc)));
+        drop(pages);
+        for local in [1, 29, 500_000] {
+            let def = row(local);
+            assert_eq!(dir.get(def.series_id), Some(def.clone()));
+            assert_eq!(alloc.get(def.series_id), Some(def));
+        }
+        for local in 31..=37 {
+            Arc::make_mut(&mut dir)
+                .apply_series_def(row(local))
+                .unwrap();
+        }
+        assert!(dir
+            .page_plan_with_budget(4, Some((9, usize::MAX)))
+            .is_some());
+    }
+
     #[test]
     fn rejection_filter_has_no_false_negatives_at_any_capacity() {
         let hashes = (0..20_000u64).map(|id| id.wrapping_mul(0x9e3779b97f4a7c15));
