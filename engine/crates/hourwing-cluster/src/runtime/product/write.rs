@@ -101,6 +101,8 @@ pub(crate) struct PrimaryWrites {
     commit_groups: AtomicU64,
     traffic: colocated::Traffic,
     shared_flush_hints: AtomicU64,
+    foreground: colocated::Foreground,
+    maintenance_yield_us: AtomicU64,
     /// Shrinks group batch limits while new series definitions are being cold-allocated.
     cold_mode: Arc<AtomicBool>,
 }
@@ -593,6 +595,14 @@ impl PrimaryWrites {
         self.traffic.replica(from, started);
     }
 
+    pub(super) fn yield_to_wal(&self, remaining: &mut Duration) {
+        let waited = self.foreground.yield_to_wal(remaining);
+        if !waited.is_zero() {
+            self.maintenance_yield_us
+                .fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+        }
+    }
+
     pub(super) fn status(&self) -> serde_json::Value {
         json!({
             "groups": self.groups.load(Ordering::Relaxed),
@@ -608,6 +618,10 @@ impl PrimaryWrites {
         for (name, value) in [
             ("groups_total", self.groups.load(Ordering::Relaxed)),
             ("wal_groups_total", self.wal_groups.load(Ordering::Relaxed)),
+            (
+                "maintenance_yield_microseconds_total",
+                self.maintenance_yield_us.load(Ordering::Relaxed),
+            ),
             (
                 "shared_flush_hints_total",
                 self.shared_flush_hints.load(Ordering::Relaxed),
@@ -911,9 +925,10 @@ impl ClusterRuntime {
         }
 
         let join = writes.traffic.begin(&product.rpc, &flattened);
-        if join != colocated::Collect::Off {
+        let _priority = (join != colocated::Collect::Off).then(|| {
             writes.shared_flush_hints.fetch_add(1, Ordering::Relaxed);
-        }
+            writes.foreground.enter()
+        });
         let mut results = self.append_primary_by_sub(
             id,
             flattened,

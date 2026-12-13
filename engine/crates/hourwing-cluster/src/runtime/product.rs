@@ -162,6 +162,18 @@ pub(crate) struct MaintenanceBacklog {
 }
 
 impl MaintenanceBacklog {
+    fn yield_budget(&self, target: usize) -> Duration {
+        // WAL reclamation and staging drainage take priority on a busy
+        // node. Never let an unbounded stream of writers starve a cut.
+        if self.closed_wals.load(Ordering::Relaxed) >= 24
+            || self.staging_weight.load(Ordering::Relaxed) >= (target / 16) as u64
+        {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(240)
+        }
+    }
+
     /// A pass can take a significant fraction of the normal one-second
     /// interval. Under staging pressure, count that work towards the next
     /// interval, but always yield time for foreground WAL and replica work.
@@ -768,7 +780,11 @@ impl ClusterRuntime {
         ) {
             return;
         }
-        let result = worker.step(&node.pool);
+        let mut budget = product
+            .maintenance_backlog
+            .yield_budget(self.config.memory.target);
+        let result =
+            worker.step_with_pacing(&node.pool, || product.writes.yield_to_wal(&mut budget));
         // Keep a non-blocking snapshot for self-monitoring between external scrapes.
         if let Some(pool) = node.pool.try_read() {
             product
@@ -2026,10 +2042,13 @@ mod maintenance_tests {
         let backlog = MaintenanceBacklog::default();
         let target = 256 * 1024 * 1024;
         let elapsed = Duration::from_millis(400);
+        assert_eq!(backlog.yield_budget(target), Duration::from_millis(240));
         assert_eq!(backlog.delay(target, elapsed), Duration::from_secs(1));
         backlog.update((1, 24), 1);
+        assert!(backlog.yield_budget(target).is_zero());
         assert_eq!(backlog.delay(target, elapsed), Duration::from_millis(600));
         backlog.update((u64::MAX, 0), 0);
+        assert!(backlog.yield_budget(target).is_zero());
         assert_eq!(
             backlog.delay(target, Duration::from_secs(4)),
             Duration::from_millis(250)

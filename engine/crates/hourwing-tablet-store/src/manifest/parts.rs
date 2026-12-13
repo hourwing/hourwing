@@ -15,6 +15,7 @@ pub(crate) struct SyncedParts<'a, F: Fs> {
     fs: &'a F,
     root: &'a Path,
     files: Vec<(PathBuf, Metadata)>,
+    before_sync: Option<&'a mut dyn FnMut()>,
 }
 
 impl<'a, F: Fs> SyncedParts<'a, F> {
@@ -23,6 +24,18 @@ impl<'a, F: Fs> SyncedParts<'a, F> {
             fs,
             root,
             files: Vec::new(),
+            before_sync: None,
+        }
+    }
+
+    pub(crate) fn with_pacing(mut self, before_sync: &'a mut dyn FnMut()) -> Self {
+        self.before_sync = Some(before_sync);
+        self
+    }
+
+    pub(crate) fn yield_before_sync(&mut self) {
+        if let Some(pace) = &mut self.before_sync {
+            pace();
         }
     }
 
@@ -60,6 +73,7 @@ impl<'a, F: Fs> SyncedParts<'a, F> {
         write_all_at(&file, bytes, 0).map_err(|e| {
             ContractError::StorageIo(format!("write {level} part {}: {e}", path.display()))
         })?;
+        self.yield_before_sync();
         file.sync_all().map_err(|e| {
             ContractError::StorageIo(format!("sync {level} part {}: {e}", path.display()))
         })?;

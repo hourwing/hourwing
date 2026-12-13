@@ -355,22 +355,32 @@ impl OnlineMaintenance {
         &mut self,
         shared_pool: &L,
     ) -> Result<OnlineMaintenanceStep> {
+        self.step_with_pacing(shared_pool, || {})
+    }
+
+    /// A serving node may yield briefly to foreground WAL traffic before
+    /// each immutable part barrier and before starting manifest publication.
+    /// The callback runs only outside pool, writer and filesystem locks.
+    pub fn step_with_pacing<F: Fs, C: Clock, L: SharedPoolLock<F, C>>(
+        &mut self,
+        shared_pool: &L,
+        mut before_sync: impl FnMut(),
+    ) -> Result<OnlineMaintenanceStep> {
         let now_unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()
             .and_then(|d| i64::try_from(d.as_millis()).ok())
             .unwrap_or(0);
-        self.step_at_wall_ms(shared_pool, now_unix_ms)
+        self.step_with_l0_limit(shared_pool, now_unix_ms, MAX_L0_SECTIONS, &mut before_sync)
     }
 
-    /// Deterministic wall-clock variant of [`Self::step`] used by production (via `SystemTime`)
-    /// and retention TTL tests without relying on sleeps.
+    /// Deterministic wall-clock variant of [`Self::step`] for retention tests.
     pub fn step_at_wall_ms<F: Fs, C: Clock, L: SharedPoolLock<F, C>>(
         &mut self,
         shared_pool: &L,
         now_unix_ms: i64,
     ) -> Result<OnlineMaintenanceStep> {
-        self.step_with_l0_limit(shared_pool, now_unix_ms, MAX_L0_SECTIONS)
+        self.step_with_l0_limit(shared_pool, now_unix_ms, MAX_L0_SECTIONS, &mut || {})
     }
 
     fn step_with_l0_limit<F: Fs, C: Clock, L: SharedPoolLock<F, C>>(
@@ -378,6 +388,7 @@ impl OnlineMaintenance {
         shared_pool: &L,
         now_unix_ms: i64,
         section_limit: usize,
+        before_sync: &mut dyn FnMut(),
     ) -> Result<OnlineMaintenanceStep> {
         let mut stats = OnlineMaintenanceStep::default();
         let split_windows;
@@ -501,7 +512,7 @@ impl OnlineMaintenance {
             .retention_period_ms
             .map(|ret_ms| i64::try_from((ret_ms / 4).max(1)).unwrap_or(i64::MAX));
         let mut updates = Vec::new();
-        let mut outputs = SyncedParts::new(fs.as_ref(), &root);
+        let mut outputs = SyncedParts::new(fs.as_ref(), &root).with_pacing(before_sync);
         let mut old_parts = Vec::new();
         for mut work in work {
             let orig_l0 = work.l0.clone();
@@ -699,6 +710,7 @@ impl OnlineMaintenance {
             return Ok(stats);
         }
 
+        outputs.yield_before_sync();
         let publish_started = Instant::now();
         let publication = manifest.publish(fs.as_ref(), &root, outputs, config.zstd_level)?;
         let next_catalog = publication
@@ -2136,10 +2148,15 @@ mod tests {
         let rule = Rule::once(Op::SyncAll, PathMatch::Exact(path), Action::SyncFailure);
         let faulty = FaultFs::new(fs.clone(), 1, vec![rule]).unwrap();
         let failed = Mutex::new(open_pool(faulty.clone()));
+        let mut yields = 0;
         assert!(matches!(
-            OnlineMaintenance::default().step(&failed),
+            OnlineMaintenance::default().step_with_pacing(&failed, || {
+                assert!(failed.try_lock().is_some());
+                yields += 1;
+            }),
             Err(ContractError::StorageIo(_))
         ));
+        assert_eq!(yields, 1);
         assert_eq!(faulty.faults().len(), 1);
         drop(failed);
         let fs = fs.crash_image().recover();
@@ -2148,7 +2165,18 @@ mod tests {
         assert!(recovered.l1_parts(TABLET).unwrap().is_empty());
         verify(&recovered);
         let pool = Mutex::new(recovered);
-        let step = OnlineMaintenance::default().step(&pool).unwrap();
+        let mut yields = 0;
+        let step = OnlineMaintenance::default()
+            .step_with_pacing(&pool, || {
+                let guard = pool
+                    .try_lock()
+                    .expect("a foreground writer must be able to enter");
+                assert_eq!(guard.manifest_seq(), before);
+                assert!(guard.l1_parts(TABLET).unwrap().is_empty());
+                yields += 1;
+            })
+            .unwrap();
+        assert_eq!(yields, 2);
         assert_eq!(
             (step.checkpoint_parts, step.checkpoint_rows),
             (1, count as usize + 1)
@@ -2435,7 +2463,7 @@ mod tests {
             let pool = Mutex::new(open_pool(fs.clone()));
             let before = pool.lock().manifest_seq();
             let step = OnlineMaintenance::default()
-                .step_with_l0_limit(&pool, 0, 2)
+                .step_with_l0_limit(&pool, 0, 2, &mut || {})
                 .unwrap();
             assert_eq!(step.checkpoint_parts, 3);
             assert_eq!(step.checkpoint_rows, SCOPES.len());
@@ -2499,7 +2527,7 @@ mod tests {
                 let pool = Mutex::new(open_pool(faulty.clone()));
                 let before = pool.lock().manifest_seq();
                 assert!(matches!(
-                    OnlineMaintenance::default().step_with_l0_limit(&pool, 0, 2),
+                    OnlineMaintenance::default().step_with_l0_limit(&pool, 0, 2, &mut || {}),
                     Err(ContractError::StorageIo(_))
                 ));
                 assert_eq!(faulty.faults().len(), 1);

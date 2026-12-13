@@ -3,7 +3,7 @@
 //! The prediction changes scheduling only. No ticket or durability decision
 //! depends on the observations here.
 
-use super::{Duration, Instant, Mutex, NodeId, PeerRpc, PrimaryWriteInput};
+use super::{Condvar, Duration, Instant, Mutex, NodeId, PeerRpc, PrimaryWriteInput};
 use crate::peer_addr::PeerAddr;
 
 const ACTIVE: Duration = Duration::from_millis(250);
@@ -11,6 +11,57 @@ const BULK_ROWS: usize = 1024;
 const SLOW_BARRIER: Duration = Duration::from_millis(1);
 const APPEND_LIMIT: Duration = Duration::from_millis(26);
 const ADVANCE_LIMIT: Duration = Duration::from_millis(14);
+const SYNC_YIELD_LIMIT: Duration = Duration::from_millis(40);
+
+/// Only qualifying groups are counted. Maintenance never owns a resource
+/// needed by the group while waiting for this counter to reach zero.
+#[derive(Default)]
+pub(super) struct Foreground {
+    active: Mutex<usize>,
+    idle: Condvar,
+}
+
+pub(super) struct Writing<'a>(&'a Foreground);
+
+impl Drop for Writing<'_> {
+    fn drop(&mut self) {
+        let mut active = self.0.active.lock();
+        *active -= 1;
+        if *active == 0 {
+            self.0.idle.notify_all();
+        }
+    }
+}
+
+impl Foreground {
+    pub(super) fn enter(&self) -> Writing<'_> {
+        *self.active.lock() += 1;
+        Writing(self)
+    }
+
+    pub(super) fn yield_to_wal(&self, remaining: &mut Duration) -> Duration {
+        if remaining.is_zero() {
+            return Duration::ZERO;
+        }
+        let mut active = self.active.lock();
+        if *active == 0 {
+            return Duration::ZERO;
+        }
+        let start = Instant::now();
+        let allowance = (*remaining).min(SYNC_YIELD_LIMIT);
+        let deadline = start + allowance;
+        let mut charged = Duration::ZERO;
+        while *active != 0 {
+            if self.idle.wait_until(&mut active, deadline).timed_out() {
+                charged = allowance;
+                break;
+            }
+        }
+        let waited = start.elapsed();
+        *remaining = remaining.saturating_sub(waited.max(charged));
+        waited
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Traffic(Mutex<Recent>);
@@ -108,6 +159,24 @@ impl Collect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn maintenance_never_renews_its_budget_across_busy_groups() {
+        let foreground = Foreground::default();
+        let allowance = Duration::from_millis(1);
+        let mut left = allowance;
+        assert_eq!(foreground.yield_to_wal(&mut left), Duration::ZERO);
+        assert_eq!(left, allowance);
+        let one = foreground.enter();
+        let two = foreground.enter();
+        drop(one);
+        assert_eq!(*foreground.active.lock(), 1);
+        foreground.yield_to_wal(&mut left);
+        assert_eq!(left, Duration::ZERO);
+        assert_eq!(foreground.yield_to_wal(&mut left), Duration::ZERO);
+        drop(two);
+        assert_eq!(*foreground.active.lock(), 0);
+    }
 
     #[test]
     fn one_edge_of_a_local_replication_cycle_always_starts_immediately() {
