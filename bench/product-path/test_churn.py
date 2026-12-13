@@ -163,6 +163,108 @@ class ChurnTests(unittest.TestCase):
                          [0, 1, 1, 2, 9])
         self.assertTrue(report["within_deadlines"])
 
+    def test_dashboard_opt_in(self):
+        cold = ["--cold-per-period", "2"]
+        for extra in ([], cold):
+            self.assertEqual(churn.new_report(options(*extra)),
+                             churn.new_report(options(*extra, "--dashboard-qps", "0")))
+            self.assertNotIn("dashboard_qps", churn.new_report(options(*extra)))
+        for extra in ([], cold + ["--period", "4"], cold + ["--rounds", "2"],
+                      cold + ["--dashboard-qps", "-1"], cold + ["--dashboard-qps", "21"]):
+            with self.subTest(extra=extra), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options("--dashboard-qps", "1", *extra)
+
+    def test_dashboard_queued_reads_keep_their_wave_and_drain_after_error(self):
+        clock = Clock()
+        epoch = int(clock.now)
+        guard = SimpleNamespace(cluster=Mock(http={1: 11, 2: 12, 3: 13}), pause=clock.pause, sample=lambda: [1])
+        writers = Mock()
+        writers.submit.side_effect = lambda fn, port, ids, *rest: Mock(result=lambda: len(ids))
+        # Defer every read until collection. Later writes must not change the
+        # query timestamp, expected value or origin of the latency measurement.
+        readers = Mock()
+        readers.submit.side_effect = lambda fn, *args: SimpleNamespace(result=lambda: fn(*args))
+        cold = (3, epoch - 4 * churn.GAP, 16)
+        hot1, rate1 = (1, epoch - 15, 27), (None, epoch - 15, 0.27)
+        hot2, rate2 = (2, epoch - 10, 54), (None, epoch - 10, 0.53)
+        targets = [hot1, rate1, cold, hot1, rate1, cold, hot2, rate2, cold, hot2]
+        for extra in ([], ["--reuse-cold-ids"]):
+            args = options("--series", "3", "--cold-per-period", "2", "--rounds", "4",
+                           "--dashboard-qps", "1", *extra)
+            report = churn.new_report(args)
+            clock.now = epoch
+            replies, paths = [], []
+            for index, stamp, value in targets:
+                expr = f"sum(rate({churn.METRIC}[5m]))" if index is None else f'{churn.METRIC}{{id="{index}"}}'
+                paths.append({"query": [expr], "time": [str(stamp)]})
+                row = dict(metric={} if index is None else churn.labels(index, 1), value=[stamp, str(value)])
+                replies.append((200, json.dumps(dict(status="success", data=dict(resultType="vector", result=[row])))))
+            if extra:
+                replies[0] = (503, b"busy")
+            metrics = dict.fromkeys(capacity.REQUIRED_METRICS, 0)
+            metrics["hourwing_memory_target_bytes"] = args.node_target_mib * capacity.MIB
+            with (patch.object(churn, "time", clock), contextlib.redirect_stdout(io.StringIO()),
+                  patch.object(churn, "ThreadPoolExecutor", return_value=contextlib.nullcontext(readers)) as pool,
+                  patch.object(churn.latency, "metrics", return_value=metrics),
+                  patch.object(churn.latency, "get", side_effect=replies) as get):
+                churn.timed_churn(args, report, guard, writers)
+            pool.assert_called_once_with(4)
+            self.assertEqual(clock.now, epoch + 20)
+            self.assertTrue(report["within_deadlines"])
+            urls = [urlsplit(call.args[1]) for call in get.call_args_list]
+            self.assertEqual([url.path for url in urls], [churn.mixed.API + "/query"] * 10)
+            self.assertEqual([parse_qs(url.query) for url in urls], paths)
+            dashboard = report["dashboard"]
+            self.assertEqual((dashboard["count"], dashboard["planned"]), (10, 10))
+            self.assertEqual(dashboard["panels"], {
+                "hot": dict(count=4, p50_ms=4000, p99_ms=10000),
+                "rate": dict(count=3, p50_ms=6000, p99_ms=9000),
+                "cold": dict(count=3, p50_ms=5000, p99_ms=8000)})
+            self.assertEqual(len(dashboard["errors"]), len(extra))
+            if extra:
+                self.assertIn("HTTP 503", dashboard["errors"][0])
+            report["completed"] = True
+            capacity.finish_report(report)
+            self.assertEqual(report["passed"], not extra)
+
+    def test_dashboard_drains_previous_reads_but_never_queries_a_partial_wave(self):
+        args = options("--series", "3", "--cold-per-period", "2", "--rounds", "4", "--dashboard-qps", "1")
+        report = churn.new_report(args)
+        clock = Clock()
+        guard = SimpleNamespace(cluster=Mock(http={1: 11}), pause=clock.pause, sample=lambda: [1])
+        writers, readers = Mock(), Mock()
+        writers.submit.return_value.result.side_effect = [3, 2, 3, 2, 2]
+        readers.submit.side_effect = lambda fn, *args: SimpleNamespace(result=lambda: fn(*args))
+        with (patch.object(churn, "time", clock), contextlib.redirect_stdout(io.StringIO()),
+              patch.object(churn, "ThreadPoolExecutor", return_value=contextlib.nullcontext(readers)),
+              patch.object(churn.latency, "metrics", return_value=dict.fromkeys(capacity.REQUIRED_METRICS, 0)),
+              patch.object(churn.latency, "get", side_effect=TimeoutError) as get,
+              self.assertRaisesRegex(RuntimeError, "incomplete wave")):
+            churn.timed_churn(args, report, guard, writers)
+        self.assertEqual(get.call_count, 5)
+        self.assertEqual(report["dashboard"]["planned"], 10)
+        self.assertEqual(len(report["dashboard"]["errors"]), 5)
+
+    def test_dashboard_rate_when_first_sample_leaves_window(self):
+        # Three IDs starting at 0, 1, 2 with a counter increment of 30 per scrape.
+        waves = [dict(seconds=1000), dict(seconds=1, value_base=15), dict(value_base=30), {}]
+        report = dict(series=3, groups=1, waves=waves)
+        for step in range(2, 62):
+            waves.extend([dict(seconds=1000 + step * 5, value_base=step * 30), {}])
+            rate = churn.dashboard_panels(report)[1][-1]
+            self.assertEqual(rate, (3 * step * 30 + 3) / 300 if step < 60 else 18)
+
+    def test_dashboard_rejects_missing_duplicate_and_wrong_points_without_retry(self):
+        row = dict(metric=churn.labels(0, 1), value=[100, "42"])
+        for rows in ([], [row, row], [dict(row, metric=churn.labels(1, 1))],
+                     [dict(row, value=[99, "42"])], [dict(row, value=[100, "41"])],
+                     [dict(row, value=[100, "NaN"])], [dict(row, value=[100])]):
+            body = json.dumps(dict(status="success", data=dict(resultType="vector", result=rows)))
+            with self.subTest(rows=rows), patch.object(churn.latency, "get", return_value=(200, body)) as get:
+                _, _, error = churn.dashboard_read(Mock(), 11, 0, "hot", "metric", 100, row["metric"], 42)
+                self.assertTrue(error)
+                get.assert_called_once()
+
     def test_alternating_sets(self):
         default = churn.new_report(options())
         self.assertFalse(default["reuse_cold_ids"])

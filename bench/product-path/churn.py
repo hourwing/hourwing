@@ -274,7 +274,88 @@ def write_wave(args, report, guard, writers, wave, due=None, span=None, deadline
     print(entry, flush=True)
 
 
+def dashboard_panels(report):
+    # Called before the next hot write. Freeze the targets even if reads queue.
+    waves = report["waves"]
+    hot, cold = waves[-2], waves[1]
+    n, groups = report["series"], report["groups"]
+    index = (len(waves) // 2 - 1) % n
+    # Hot counters start at id and increase by twice the fresh ID space
+    # every 5s (also in reuse mode). Until 5m, extrapolation stops at zero
+    # for every id since id < half a step's increase. Then the window is full.
+    if hot["seconds"] - waves[0]["seconds"] < 300:
+        rate = (n * hot["value_base"] + n * (n - 1) // 2) / 300
+    else:
+        rate = n * waves[2]["value_base"] / mixed.STEP
+    return (
+        ("hot", f'{METRIC}{{id="{index}"}}', hot["seconds"], labels(index, groups),
+         hot["value_base"] + index),
+        ("rate", f"sum(rate({METRIC}[5m]))", hot["seconds"], {}, rate),
+        ("cold", f'{METRIC}{{id="{n}"}}', cold["seconds"], labels(n, groups), cold["value_base"] + n),
+    )
+
+
+def dashboard_read(guard, port, due, kind, expr, stamp, metric, expected):
+    error = None
+    try:
+        guard.pause(due - time.monotonic())
+        path = mixed.API + "/query?" + urlencode({"query": expr, "time": stamp})
+        code, body = latency.get(port, path, timeout=30)
+        if code != 200:
+            raise RuntimeError(f"HTTP {code}: {body[:160]!r}")
+        reply = json.loads(body)
+        data = reply["data"]
+        rows = data["result"]
+        if (reply["status"] != "success" or data["resultType"] != "vector"
+                or not isinstance(rows, list) or len(rows) != 1 or rows[0]["metric"] != metric):
+            raise ValueError(f"unexpected vector: {body[:200]!r}")
+        pair = rows[0]["value"]
+        if (not isinstance(pair, list) or len(pair) != 2 or type(pair[0]) not in (int, float)
+                or pair[0] != stamp or not isinstance(pair[1], str)
+                or not math.isclose(float(pair[1]), expected, rel_tol=1e-9 if kind == "rate" else 0)):
+            raise ValueError(f"expected [{stamp}, {expected}], got {str(pair)[:160]}")
+    except Exception as exc:
+        error = f"{kind} at {stamp} on {port}: {type(exc).__name__}: {exc}"
+    return kind, (time.monotonic() - due) * 1000, error
+
+
 def timed_churn(args, report, guard, writers):
+    if not args.dashboard_qps:
+        return write_periods(args, report, guard, writers)
+
+    ports = list(guard.cluster.http.values())
+    ticks = mixed.STEP * args.dashboard_qps
+    planned = (args.rounds - 2) * ticks
+    pending = []
+
+    def schedule(start):
+        panels = dashboard_panels(report)
+        for tick in range(ticks):
+            panel = panels[len(pending) % len(panels)]
+            port = ports[(tick + len(report["waves"]) // 2) % len(ports)]
+            due = start + tick / args.dashboard_qps
+            pending.append(readers.submit(dashboard_read, guard, port, due, *panel))
+
+    with ThreadPoolExecutor(4) as readers:
+        try:
+            return write_periods(args, report, guard, writers, schedule)
+        finally:
+            # Drain even after a write failure. Query errors fail the receipt
+            # without cutting short the scheduled writes or the four audits.
+            times, errors = defaultdict(list), []
+            for query in pending:
+                kind, ms, error = query.result()
+                times[kind].append(ms)
+                if error:
+                    errors.append(error)
+            report["dashboard"] = dict(planned=planned, count=len(pending), errors=errors,
+                                       panels={kind: dict(count=len(ms), **mixed.percentiles(ms))
+                                               for kind, ms in times.items()})
+            if errors or len(pending) != planned:
+                report["failure_reasons"].append("failed or missing dashboard queries")
+
+
+def write_periods(args, report, guard, writers, schedule=None):
     anchor = int(time.time())
     epoch = time.monotonic()
     cold = args.cold_per_period
@@ -288,8 +369,12 @@ def timed_churn(args, report, guard, writers):
             due, end = (start, split) if wave.kind == "hot" else (split, deadline)
         else:
             due, end = start, deadline
+        if schedule and wave.kind == "hot" and number >= 4:
+            schedule(start)
         guard.pause(due - time.monotonic())
         write_wave(args, report, guard, writers, wave, due, end - due, deadline)
+        if schedule and report["waves"][-1]["acknowledged"] != wave.count:
+            raise RuntimeError("incomplete wave before dashboard read")
     guard.pause(epoch + periods * args.period - time.monotonic())
     report["ack_samples_s"] = round(report["acknowledged_points"] / (time.monotonic() - epoch), 2)
     report["within_deadlines"] = not any(w["missed_deadline"] for w in report["waves"])
@@ -433,6 +518,8 @@ def parse_args(argv=None):
                         help="include this many historical samples in each hot scrape instead of alternating")
     parser.add_argument("--reuse-cold-ids", action="store_true",
                         help="reuse one fixed cold cohort across periods (requires --cold-per-period)")
+    parser.add_argument("--dashboard-qps", type=int, default=0,
+                        help="total hot/rate/cold queries per second after two warmup rounds (0..20, default off)")
     parser.add_argument("--rounds", type=int, default=8, help="pairs of hot and cold waves")
     parser.add_argument("--period", type=float, default=5,
                         help="seconds per wave, shared by both waves with --cold-per-period")
@@ -450,6 +537,9 @@ def parse_args(argv=None):
         parser.error("cold-per-period must be between one and the hot set size")
     if args.reuse_cold_ids and args.cold_per_period is None:
         parser.error("--reuse-cold-ids requires --cold-per-period")
+    if args.dashboard_qps and (not 1 <= args.dashboard_qps <= 20 or not args.cold_per_period
+                               or args.period != mixed.STEP or args.rounds < 3):
+        parser.error("--dashboard-qps needs 1..20, --cold-per-period, --period 5 and at least 3 rounds")
     periods = 1 if args.cold_per_period else 2
     if (args.series < 1 or not 1 <= args.rounds <= 256 or not math.isfinite(args.period)
             or args.period <= 0 or periods * args.period * args.rounds + args.rounds * mixed.STEP >= WINDOW):
@@ -498,6 +588,8 @@ def new_report(args):
         raise ValueError("sample values would exceed exact float64 integers")
     groups = export_groups(args, points, fresh_total, probe)
     settings = {k: v for k, v in vars(args).items() if k not in ("binary", "out")}
+    if not args.dashboard_qps:
+        settings.pop("dashboard_qps")
     return dict(**settings, probe_ids=probe, unique_ids=total, planned_points=points,
                 groups=groups, tenant_cap_per_primary=max(2_000_000, fresh_total),
                 acknowledged_points=0, stages={}, waves=[], memory=None, **capacity.result_fields())

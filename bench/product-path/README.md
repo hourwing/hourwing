@@ -120,6 +120,29 @@ Each entry in `--targets 512 256:4 256:0` starts a fresh cluster. The first numb
 
 Use `--rotate-archive --targets 256:4` to give each historical batch fresh IDs while the active set stays fixed. The historical panel checks one ID from the preceding wave, and both export passes audit every individual point. This accelerates directory growth. It does not simulate waiting for a full retention window.
 
+## Fixed hot set and changing history
+
+Run the same command twice on an idle host using a different output name and
+add `--reuse-cold-ids` on the second run. Both runs write the same number of
+samples on the same schedule. Only the first introduces 10,000 historical
+identities per period. A round lasts five seconds of wall time. Historical
+timestamps advance three hours each round.
+
+```sh
+python3 -B bench/product-path/churn.py "$HOURWING_BINARY" \
+  --series 90000 --cold-per-period 10000 --batch 10000 --rounds 144 \
+  --period 5 --node-target-mib 256 --out fresh.json
+```
+
+In a **separate** run add `--dashboard-qps 2` and choose a fresh output path.
+After two warmup periods, four reader threads rotate among a hot series, a
+five-minute counter rate summed over the hot set, and the first cold series
+at its oldest timestamp. Each request uses the preceding acknowledged wave
+or an older one. Results include queueing from the scheduled tick. Missing
+reads, a non-200 response or a wrong value, timestamp or label set fail the
+run. The default workload has no extra queries. The four raw-history checks,
+memory guards and write deadlines apply in either mode.
+
 ## Online scale probe
 
 Run the product on one idle host with enough free space for two copies and temporary backfill parts. The probe bootstraps three processes with 64 tablets, starts a tenant at shared width 32, then adds exactly one new process per step. It keeps all original processes and their disks, issues certificates from the same CA, and publishes `join_peers` to the live configuration. Use `--work DIR` to retain the disposable test cluster, including test keys. Keep that directory private.
