@@ -3600,6 +3600,27 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         Ok(())
     }
 
+    fn verify_sample_id(
+        directory: &ReplicaSeriesDirectory,
+        scope: ScopeId,
+        series: SeriesId,
+        installed: &mut &[SeriesDef],
+    ) -> Result<()> {
+        // Only pass definitions already validated and installed in this
+        // candidate directory. A retry supplies none. Existing IDs can
+        // precede new ones, so only consume a definition on an exact match.
+        if installed
+            .first()
+            .is_some_and(|def| def.scope_id == scope && def.series_id == series)
+        {
+            *installed = &installed[1..];
+            return Ok(());
+        }
+        #[cfg(test)]
+        tests::SAMPLE_DIRECTORY_LOOKUPS.set(tests::SAMPLE_DIRECTORY_LOOKUPS.get() + 1);
+        directory.verify_known_series(scope, series)
+    }
+
     fn stage_primary_sub_batch(
         now_ms: MonoMillis,
         state: &mut DiskTabletState,
@@ -3660,14 +3681,9 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     ));
                 }
                 def.first_origin = OriginSeq::new(sub.epoch, next_seq, 0);
-                let change = dir.apply_shared_definition(&def)?;
+                let change = dir.apply_wal_definition(&def, alloc.as_mut())?;
                 if change.changed() {
                     dirty_ids.push(def.series_id);
-                }
-                if !change.inserted() {
-                    Self::restore_allocated_definition(alloc, dir, &def)?;
-                } else if let Some(allocator) = alloc {
-                    Arc::make_mut(allocator).publish_reserved_definition(&def)?;
                 }
                 slot_updates.push((def.series_id.slot(), def.series_id.local()));
                 updated_defs.push(def);
@@ -3683,8 +3699,9 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             .windows(2)
             .any(|p| p[0].0 >= p[1].0)
             .then(|| SubBatchOrdinals::with_capacity(sub.samples.len()));
+        let mut installed = updated_defs.as_slice();
         for (row, (sid, ts, val)) in sub.samples.into_iter().enumerate() {
-            verify_dir.verify_known_series(sub.scope_id, sid)?;
+            Self::verify_sample_id(verify_dir, sub.scope_id, sid, &mut installed)?;
             crate::codec::check_stored_value(&val)?;
             let ordinal = ordinals.as_mut().map_or(0, |counts| counts.assign(sid, ts));
             let start_timestamp_ms = starts.get(row).copied().unwrap_or(0);
@@ -3775,9 +3792,16 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 "sample OriginSeq.epoch must satisfy 1 <= origin.epoch <= frame.epoch",
             ));
         }
-        let verify_samples = |directory: &ReplicaSeriesDirectory| -> Result<()> {
+        let verify_samples = |directory: &ReplicaSeriesDirectory,
+                              mut installed: &[SeriesDef]|
+         -> Result<()> {
             for sample in &frame.samples {
-                directory.verify_known_series(frame.scope_id, sample.series_id)?;
+                Self::verify_sample_id(
+                    directory,
+                    frame.scope_id,
+                    sample.series_id,
+                    &mut installed,
+                )?;
                 crate::codec::check_stored_value(&sample.value)?;
                 if sample.origin.epoch != origin_epoch.0
                     || sample.origin.tablet_seq != frame.tablet_seq.0
@@ -3852,7 +3876,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     "replication retry disagrees with receipt or local lineage",
                 ));
             }
-            verify_samples(&state.directory)?;
+            verify_samples(&state.directory, &[])?;
             if frame.inline_series_defs.iter().any(|def| {
                 def.scope_id != frame.scope_id
                     || !state.directory.has_exact_definition_at_or_earlier(def)
@@ -3931,7 +3955,10 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             }
         }
 
-        verify_samples(candidate_dir.as_deref().unwrap_or(&state.directory))?;
+        verify_samples(
+            candidate_dir.as_deref().unwrap_or(&state.directory),
+            &wal_defs,
+        )?;
         // The fence also checks that a new sequence cannot regress in epoch.
         state.fence.record_durable_write_with_origin_epoch(
             frame.epoch,
@@ -5443,6 +5470,7 @@ mod tests {
     // counter local to this thread so concurrent tests cannot perturb it.
     thread_local! {
         static STAGING_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static SAMPLE_DIRECTORY_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     impl Clone for StagingRows {
@@ -5729,6 +5757,187 @@ mod tests {
             let visible = state.directory.get(id).unwrap();
             assert_eq!(state.allocator.as_ref().unwrap().get(id), Some(visible));
         }
+    }
+
+    #[test]
+    fn freshly_installed_samples_reuse_only_matching_validated_ids() {
+        let tablet = TabletId(1);
+        let scope = ScopeId(2);
+        let epoch = Epoch(1);
+        let slots = SlotRange::new(0, 63).unwrap();
+        let new_pool = |role| {
+            let mut pool = PersistentTabletPool::open(
+                CrashFs::new(),
+                "/witness",
+                Arc::new(SimClock::default()),
+                TabletPoolConfig::default(),
+            )
+            .unwrap();
+            pool.register_tablet(TabletRegistration::standard(
+                ScopeGroupId::SHARED,
+                tablet,
+                slots,
+                epoch,
+                role,
+                CoverageManifest::new_full(ScopeGroupId::SHARED, tablet, slots, epoch),
+            ))
+            .unwrap();
+            pool
+        };
+        let mut primary = new_pool(TabletRole::Primary);
+        let mut secondary = new_pool(TabletRole::Secondary);
+        let definitions: Vec<_> = (0..128)
+            .map(|number| {
+                primary
+                    .allocate_series(
+                        tablet,
+                        scope,
+                        SlotId(0),
+                        vec![CanonicalLabel::new("__name__", format!("sensor_{number}")).unwrap()],
+                        OriginSeq::ZERO,
+                    )
+                    .unwrap()
+                    .0
+            })
+            .collect();
+        let first = definitions[0].series_id;
+        let missing = SeriesId::encode(SlotId(0), 129).unwrap();
+        let base = TabletWriteSubBatch {
+            tablet_id: tablet,
+            epoch,
+            scope_id: scope,
+            sub_batch_id: SubBatchId(1),
+            payload_sha256: [1; 32],
+            samples: definitions
+                .iter()
+                .map(|def| (def.series_id, 101, SampleValue::Float(1.0)))
+                .collect(),
+            series_defs: definitions,
+        };
+        let submit = |sub| NodeWriteBatch {
+            sub_batches: vec![sub],
+        };
+        let deliver = |frame| NodeReplicateBatch {
+            frames: vec![frame],
+        };
+        let mut invalid = base.clone();
+        invalid.samples[127].0 = missing;
+        assert!(matches!(
+            primary.submit_node_write_batch(submit(invalid)).results[0],
+            Err(ContractError::UnknownSeriesId { .. })
+        ));
+        SAMPLE_DIRECTORY_LOOKUPS.set(0);
+        let (accepted, mut payloads) =
+            primary.submit_node_write_batch_for_replicate(submit(base), &[]);
+        assert_eq!(
+            accepted.results[0].as_ref().unwrap().receipt.tablet_seq,
+            TabletSeq(1)
+        );
+        let (inline_series_defs, samples) = payloads.pop().unwrap().unwrap();
+        let frame = TabletReplicateFrame {
+            tablet_id: tablet,
+            epoch,
+            scope_id: scope,
+            tablet_seq: TabletSeq(1),
+            sub_batch_id: SubBatchId(1),
+            payload_sha256: [1; 32],
+            inline_series_defs,
+            samples,
+            piggybacked_committed_seq: TabletSeq(1),
+        };
+        let mut wrong_origin = frame.clone();
+        wrong_origin.samples[127].origin = OriginSeq::new(epoch, TabletSeq(2), 0);
+        assert!(matches!(
+            secondary
+                .apply_node_replicate_batch(deliver(wrong_origin))
+                .results[0],
+            Err(ContractError::CorruptFormat(_))
+        ));
+        secondary
+            .apply_node_replicate_batch(deliver(frame.clone()))
+            .results
+            .pop()
+            .unwrap()
+            .unwrap();
+        assert_eq!(SAMPLE_DIRECTORY_LOOKUPS.get(), 0);
+
+        // A retry has not staged its supplied definitions. Even an exact
+        // positional match must first exist in the durable directory.
+        let mut forged = frame;
+        forged.inline_series_defs[0].series_id = missing;
+        forged.samples[0].series_id = missing;
+        assert!(matches!(
+            secondary
+                .apply_node_replicate_batch(deliver(forged))
+                .results[0],
+            Err(ContractError::UnknownSeriesId { .. })
+        ));
+
+        let fresh = SeriesDef::new(
+            scope,
+            missing,
+            vec![CanonicalLabel::new("__name__", "sensor_latest").unwrap()],
+            OriginSeq::ZERO,
+        )
+        .unwrap();
+        let mixed = TabletWriteSubBatch {
+            tablet_id: tablet,
+            epoch,
+            scope_id: scope,
+            sub_batch_id: SubBatchId(2),
+            payload_sha256: [2; 32],
+            samples: vec![
+                (first, 102, SampleValue::Float(2.0)),
+                (missing, 102, SampleValue::Float(3.0)),
+                (first, 102, SampleValue::Float(4.0)),
+            ],
+            series_defs: vec![fresh],
+        };
+        let mut crossed = mixed.clone();
+        crossed.scope_id = ScopeId(3);
+        crossed.series_defs[0].scope_id = crossed.scope_id;
+        assert!(matches!(
+            primary.submit_node_write_batch(submit(crossed)).results[0],
+            Err(ContractError::SeriesDefinitionConflict { .. })
+        ));
+        SAMPLE_DIRECTORY_LOOKUPS.set(0);
+        let (accepted, mut payloads) =
+            primary.submit_node_write_batch_for_replicate(submit(mixed), &[]);
+        assert_eq!(SAMPLE_DIRECTORY_LOOKUPS.get(), 2);
+        assert_eq!(
+            accepted.results[0].as_ref().unwrap().receipt.tablet_seq,
+            TabletSeq(2)
+        );
+        let (defs, rows) = payloads.pop().unwrap().unwrap();
+        assert_eq!(rows[2].origin.ordinal, 1);
+        let next = TabletReplicateFrame {
+            tablet_id: tablet,
+            epoch,
+            scope_id: scope,
+            tablet_seq: TabletSeq(2),
+            sub_batch_id: SubBatchId(2),
+            payload_sha256: [2; 32],
+            inline_series_defs: defs,
+            samples: rows,
+            piggybacked_committed_seq: TabletSeq(2),
+        };
+        let mut crossed = next.clone();
+        crossed.scope_id = ScopeId(3);
+        crossed.inline_series_defs[0].scope_id = crossed.scope_id;
+        assert!(matches!(
+            secondary
+                .apply_node_replicate_batch(deliver(crossed))
+                .results[0],
+            Err(ContractError::SeriesDefinitionConflict { .. })
+        ));
+        SAMPLE_DIRECTORY_LOOKUPS.set(0);
+        secondary
+            .apply_node_replicate_batch(deliver(next))
+            .results
+            .pop()
+            .unwrap()
+            .unwrap();
+        assert_eq!(SAMPLE_DIRECTORY_LOOKUPS.get(), 2);
     }
 
     #[test]
