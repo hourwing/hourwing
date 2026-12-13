@@ -12,9 +12,9 @@ pub(super) struct PageBudget {
 }
 
 impl PageBudget {
-    // The full image is rewritten on each cut. Even under byte pressure, wait
-    // for 24/32..31/32 of the largest normal batch (2 * minimum). Stagger the
-    // row gate too, since hash tables and slabs often grow in identical steps.
+    // Stagger the usual early cut: tables and slabs grow in identical steps.
+    // A wide label tail can cut sooner after a full minimum batch, subject
+    // to a separate payload and rewrite-cost check in the index.
     fn early_cut(self, tablet: TabletId) -> (usize, usize) {
         let phase = (tablet.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 61) as usize;
         let weight = 24 + phase;
@@ -48,17 +48,29 @@ impl DiskTabletState {
         budget: PageBudget,
         early_cut: Option<(usize, usize)>,
     ) -> impl Iterator<Item = IdentityPagePlan> {
-        let min = budget.minimum;
-        // Publication needs a unique outer Arc. Avoid speculative rewrites
-        // while a reader holds it; install still checks uniqueness and base.
-        let directory_cut = early_cut.filter(|_| Arc::strong_count(&self.directory) == 1);
-        self.directory
-            .page_plan_with_budget(min, directory_cut)
+        // Recovery supplies no early cut. Online, even an ordinary row cut
+        // cannot be installed while another owner holds the outer Arc.
+        // This is a hint only: install still checks uniqueness and generation.
+        fn available<T>(owner: &Arc<T>) -> bool {
+            Arc::strong_count(owner) == 1 && Arc::weak_count(owner) == 0
+        }
+        let recovery = early_cut.is_none();
+        let directory = if recovery || available(&self.directory) {
+            self.directory
+                .page_plan_with_budget(budget.minimum, early_cut)
+        } else {
+            None
+        };
+        directory
             .into_iter()
-            .chain(self.allocator.as_ref().and_then(|allocator| {
-                let cut = early_cut.filter(|_| Arc::strong_count(allocator) == 1);
-                allocator.page_plan_with_budget(min, cut)
-            }))
+            .chain(
+                self.allocator
+                    .as_ref()
+                    .filter(|allocator| recovery || available(allocator))
+                    .and_then(|allocator| {
+                        allocator.page_plan_with_budget(budget.minimum, early_cut)
+                    }),
+            )
             .map(move |plan| plan.with_filter_budget(budget.filter_bytes))
     }
 
@@ -211,6 +223,63 @@ pub(super) fn prepare<F: Fs>(fs: &F, root: &Path, plans: Plans) -> (Ready, u64) 
 mod tests {
     use super::*;
     use hourwing_faultfs::RealFs;
+
+    #[test]
+    fn online_plans_skip_only_the_shared_index_even_at_the_normal_cut() {
+        use hourwing_faultfs::CrashFs;
+        use hourwing_tablet_contract::SimClock;
+
+        let pool = PersistentTabletPool::open(
+            CrashFs::new(),
+            "/identity-plans",
+            Arc::new(SimClock::default()),
+            TabletPoolConfig::default(),
+        )
+        .unwrap();
+        let id = TabletId(5);
+        let slots = SlotRange::new(1, 1).unwrap();
+        let epoch = Epoch(1);
+        let mut state = pool
+            .new_registered_state(TabletRegistration::standard(
+                ScopeGroupId::SHARED,
+                id,
+                slots,
+                epoch,
+                TabletRole::Primary,
+                CoverageManifest::new_full(ScopeGroupId::SHARED, id, slots, epoch),
+            ))
+            .unwrap();
+        let def = SeriesDef::new(
+            ScopeId(1),
+            SeriesId::encode(SlotId(1), 1).unwrap(),
+            vec![CanonicalLabel::new("__name__", "up").unwrap()],
+            OriginSeq::new(epoch, TabletSeq(1), 0),
+        )
+        .unwrap();
+        Arc::make_mut(state.allocator.as_mut().unwrap())
+            .restore_existing_ref(&def)
+            .unwrap();
+        Arc::make_mut(&mut state.directory)
+            .apply_series_def(def)
+            .unwrap();
+        let budget = PageBudget {
+            minimum: 1,
+            filter_bytes: 0,
+            tail_bytes: 0,
+        };
+        let online = Some(budget.early_cut(id));
+        let reader = state.directory.clone();
+        assert_eq!(state.plans(budget, online).count(), 1);
+        let allocator = state.allocator.clone().unwrap();
+        for _ in 0..2 {
+            assert_eq!(state.plans(budget, online).count(), 0);
+        }
+        assert_eq!(state.plans(budget, None).count(), 2);
+        drop(reader);
+        assert_eq!(state.plans(budget, online).count(), 1);
+        drop(allocator);
+        assert_eq!(state.plans(budget, online).count(), 2);
+    }
 
     #[test]
     fn online_cut_is_staggered_without_changing_batch_or_filter_budgets() {

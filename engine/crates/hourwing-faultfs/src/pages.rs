@@ -67,6 +67,17 @@ impl PageFile {
         TOUCHED_BYTES.load(Ordering::Relaxed)
     }
 
+    /// Nonblocking hint for a maintenance pass. All clones see the same
+    /// mapping, even if this handle has no view. Defer on contention.
+    /// Only `unpin` can decide whether the last reader has released its pin.
+    pub fn try_is_touched(&self) -> Option<bool> {
+        self.mapping
+            .state
+            .try_lock()
+            .ok()
+            .map(|state| state.touched)
+    }
+
     /// Logical image lengths successfully retired, including untouched
     /// subranges. Use independent RSS measurements for actual residency.
     pub fn released_bytes() -> u64 {
@@ -366,9 +377,16 @@ mod tests {
         assert_eq!(PageFile::mapped_bytes(), baseline);
         let first = old.seal().unwrap();
         let mut pin = first.clone();
+        assert_eq!(pin.try_is_touched(), Some(false));
+        {
+            let _busy = first.mapping.state.lock().unwrap();
+            assert_eq!(pin.try_is_touched(), None);
+        }
         let borrowed = first.as_ref();
+        assert_eq!(pin.try_is_touched(), Some(true));
         assert_eq!(pin.as_ref(), borrowed);
         assert!(!pin.unpin());
+        assert_eq!(pin.try_is_touched(), Some(true));
         assert_eq!(borrowed, b"old data");
         assert_eq!(PageFile::mapped_bytes(), baseline + 8);
         let mut new = writer(&RealFs::default(), root.path());
@@ -380,8 +398,10 @@ mod tests {
         assert_eq!(root.path().read_dir().unwrap().count(), 0);
         drop(root);
         assert!(!pin.retire(|_, _| false));
+        assert_eq!(pin.try_is_touched(), Some(true));
         assert_eq!(pin.as_ref(), b"old data");
         assert!(pin.unpin());
+        assert_eq!(pin.try_is_touched(), Some(false));
         assert!(!pin.unpin());
         let not_yet_read = pin.clone();
         std::thread::scope(|scope| {

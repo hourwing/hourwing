@@ -27,6 +27,8 @@ impl Deref for Slab {
 }
 impl Slab {
     fn unpin(&mut self) {
+        #[cfg(test)]
+        paging_tests::UNPIN_VISITS.set(paging_tests::UNPIN_VISITS.get() + 1);
         if let Self::File(file, _) = self {
             file.forget_view();
         }
@@ -645,6 +647,9 @@ fn build_image<T>(
     write_words(&mut file, &offsets)?;
     let length = file.position();
     let pages = file.seal()?;
+    // One seal supplies every file-backed range, including empty bucket
+    // data. Install swaps the arena, slots and buckets together. Appends
+    // add only heap storage, so any range can report whole-image pressure.
     let slice = |range| Slab::File(pages.clone(), range);
     let by_slot = columns
         .into_iter()
@@ -774,7 +779,16 @@ pub struct PreparedIdentityPages {
 
 impl DenseSlotTable {
     fn unpin(&mut self, slabs: &mut [Slab], index: &mut BucketPages) -> Option<PageFile> {
-        for slab in slabs {
+        // See build_image. Never wait on a remap or walk a cold generation
+        // under the pool lock. A later pass can retry a busy mapping.
+        let Slab::File(file, _) = &index.data else {
+            return None;
+        };
+        if !file.try_is_touched()? {
+            return None;
+        }
+        let candidate = file.clone();
+        for slab in &mut slabs[..index.sealed_slabs] {
             slab.unpin();
         }
         for column in &mut self.by_slot {
@@ -787,10 +801,7 @@ impl DenseSlotTable {
         }
         index.data.unpin();
         index.offsets.unpin();
-        match &index.data {
-            Slab::Heap(_) => None,
-            Slab::File(file, _) => Some(file.clone()),
-        }
+        Some(candidate)
     }
 
     fn buffer_bytes(&self) -> usize {
@@ -804,6 +815,31 @@ impl DenseSlotTable {
 fn sealed(index: &Option<BucketPages>) -> usize {
     index.as_ref().map_or(0, |data| data.sealed)
 }
+
+// Below the staggered row gate, count only newly encoded label payload.
+// A full rewrite must retire at least 1 MiB, four pressure targets and
+// 1/32 of the previous image. Hash growth or one mostly empty slab cannot
+// trigger this path. Do bounded work even for very large tails.
+fn wide_tail(tail: &[Slab], limit: usize, image_bytes: usize) -> bool {
+    let required = limit
+        .saturating_mul(4)
+        .max(1 << 20)
+        .max(image_bytes.div_ceil(32));
+    // Both arenas start another heap slab only when appending its first
+    // record to the previous slab would exceed SLAB_BYTES. That first
+    // record is stored in full. Each disjoint pair gives a lower bound.
+    let skipped = tail.len().saturating_sub(128);
+    let pair_bytes = CompactLabelArena::SLAB_BYTES.min(PackedArena::SLAB_BYTES);
+    let mut payload = (skipped / 2).saturating_mul(pair_bytes);
+    for slab in &tail[skipped..] {
+        payload = payload.saturating_add(slab.len());
+        if payload >= required {
+            return true;
+        }
+    }
+    false
+}
+
 fn eligible(
     slots: &DenseSlotTable,
     index: &Option<BucketPages>,
@@ -822,21 +858,31 @@ fn eligible(
         return false;
     }
     let minimum = minimum.max(1);
-    let target = early_cut.filter(|&(rows, _)| added >= rows.max(minimum));
+    let target = early_cut.filter(|_| added >= minimum);
+    let count_buffers = target.is_some_and(|(rows, _)| added >= rows);
     let mut changes = slots.overflow.hot.len();
     let mut bytes = table_bytes;
     for column in &slots.by_slot {
         changes = changes.saturating_add(column.changes.len());
-        if target.is_some() {
+        if count_buffers {
             bytes = bytes.saturating_add(column.tail.capacity() * size_of::<CompactSeriesSlot>());
         }
     }
     if changes >= minimum {
         return true;
     }
-    let Some((_, limit)) = target else {
+    let Some((rows, limit)) = target else {
         return false;
     };
+    if added < rows {
+        // The offsets are the final range written by build_image. Reading
+        // the range end does not acquire a view of the old mapping.
+        let Some(cold) = index else { return false };
+        let Slab::File(_, offsets) = &cold.offsets else {
+            return false;
+        };
+        return wide_tail(&slabs[cold.sealed_slabs..], limit, offsets.end);
+    }
     // Only count buffers retired by a cut. Dictionaries, filters, overlays
     // and mapped prefixes must never cause another rewrite. Bound the work
     // for very large budgets; an underestimate retains the normal row cut.
@@ -1027,6 +1073,89 @@ mod paging_tests {
     use super::*;
     use hourwing_faultfs::{Fs, RealFs};
 
+    thread_local! {
+        pub(super) static UNPIN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn check_image(slabs: &[Slab], slots: &DenseSlotTable, index: &BucketPages) {
+        assert_eq!(slabs.len(), index.sealed_slabs);
+        let check = |expected| {
+            for part in slabs
+                .iter()
+                .chain(slots.by_slot.iter().filter_map(|col| col.prefix.as_ref()))
+                .chain(slots.overflow.prefix.iter())
+                .chain([&index.data, &index.offsets])
+            {
+                let Slab::File(file, _) = part else {
+                    panic!("unsealed range")
+                };
+                assert_eq!(file.try_is_touched(), Some(expected));
+            }
+        };
+        check(false);
+        // Only the sparse prefix acquires a view. Every other handle, including
+        // the bucket data used as the trim probe, must see the same transition.
+        assert!(!slots.overflow.prefix().is_empty());
+        check(true);
+    }
+
+    fn check_cold_trim(dir: &mut ReplicaSeriesDirectory, alloc: &mut PrimarySeriesAllocator) {
+        let before = UNPIN_VISITS.get();
+        for _ in 0..2 {
+            assert!(dir.unpin_identity_pages().is_none());
+            assert!(alloc.unpin_identity_pages().is_none());
+        }
+        assert_eq!(UNPIN_VISITS.get(), before);
+        check_image(
+            &dir.store.arena.slabs,
+            &dir.store.slots,
+            dir.fast_identities.cold.as_ref().unwrap(),
+        );
+        check_image(
+            &alloc.flat.arena.slabs,
+            &alloc.flat.by_id,
+            alloc.flat.cold.as_ref().unwrap(),
+        );
+        let reader = dir.definitions_snapshot();
+        assert!(dir.unpin_identity_pages().is_none());
+        assert_eq!(UNPIN_VISITS.get(), before);
+        drop(reader);
+        assert!(dir.unpin_identity_pages().is_some());
+        assert!(alloc.unpin_identity_pages().is_some());
+        assert!(UNPIN_VISITS.get() > before);
+    }
+
+    #[test]
+    fn wide_tail_requires_payload_and_limits_rewrite_amplification() {
+        let target = 192 << 10;
+        // 2048 labels of 2 KiB span 4 MiB. Use synthetic lengths for the
+        // previous image so the test never writes or allocates that image.
+        let tail = vec![Slab::Heap(vec![0; 64 << 10]); 64];
+        assert!(!wide_tail(&tail[..15], target, 0));
+        assert!(wide_tail(&tail[..16], target, 0));
+        assert!(wide_tail(&tail, target, 128 << 20));
+        assert!(!wide_tail(&tail, target, (128 << 20) + 1));
+        assert!(!wide_tail(&tail, (1 << 20) + 1, 0));
+        assert!(!wide_tail(&tail, usize::MAX, 0));
+        assert!(!wide_tail(
+            &[Slab::Heap(Vec::with_capacity(1 << 20))],
+            target,
+            0
+        ));
+
+        // 65 disjoint pairs of (full slab, one byte). Only the last 128
+        // lengths are inspected. The skipped pair contributes its floor,
+        // deliberately omitting the extra byte at the boundary.
+        let long: Vec<_> = tail
+            .into_iter()
+            .chain([Slab::Heap(vec![0; 64 << 10])])
+            .flat_map(|full| [full, Slab::Heap(vec![0])])
+            .collect();
+        let lower_bound = 65 * (64 << 10) + 64;
+        assert!(wide_tail(&long, target, 32 * lower_bound));
+        assert!(!wide_tail(&long, target, 32 * lower_bound + 1));
+    }
+
     #[test]
     fn early_cut_requires_new_rows_and_reclaimable_bytes_in_both_indexes() {
         let slots = SlotRange::new(1, 1).unwrap();
@@ -1063,6 +1192,10 @@ mod paging_tests {
                 .unwrap();
             assert!(pages.install(&mut dir, Some(&mut alloc)));
         }
+        check_cold_trim(
+            Arc::get_mut(&mut dir).unwrap(),
+            Arc::get_mut(&mut alloc).unwrap(),
+        );
         // No pressure from the mapped base, dictionaries or filter, even at zero.
         for _ in 0..2 {
             assert!(dir.page_plan_with_budget(4, Some((0, 0))).is_none());
@@ -1119,6 +1252,25 @@ mod paging_tests {
         assert!(dir
             .page_plan_with_budget(4, Some((9, usize::MAX)))
             .is_some());
+
+        // Freshly re-cut allocator. Even a very wide suffix needs a full
+        // minimum batch. Recovery keeps the ordinary eight-row cutoff.
+        for local in 30..=33 {
+            let mut def = row(local);
+            def.canonical_labels[0]
+                .value
+                .push_str(&"x".repeat(384 << 10));
+            Arc::make_mut(&mut alloc)
+                .restore_existing_ref(&def)
+                .unwrap();
+            assert!(alloc.page_plan(4).is_none());
+            assert_eq!(
+                alloc
+                    .page_plan_with_budget(4, Some((6, 192 << 10)))
+                    .is_some(),
+                local == 33
+            );
+        }
     }
 
     #[test]
