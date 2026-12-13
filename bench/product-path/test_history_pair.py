@@ -1,6 +1,7 @@
 """Paired churn evidence must preserve the individual acceptance gates."""
 
 import unittest
+from copy import deepcopy
 
 import churn
 import history_pair
@@ -30,7 +31,57 @@ def report(reuse, offset=0):
     return run
 
 
+def timed_report(reuse):
+    run = report(reuse)
+    hot, cold, rounds = run["series"], run["cold_per_period"], run["rounds"]
+    fresh = hot + cold * rounds + run["probe_ids"]
+    anchor = 2_000_000
+    cohorts = list(churn.churn_waves(hot, rounds, anchor, cold, reuse))
+    cohorts += [churn.Wave("expiry", run["unique_ids"] - run["probe_ids"],
+                           run["probe_ids"], 10 - churn.WINDOW)]
+    cohorts += list(churn.late_waves(hot, anchor - rounds * churn.GAP, cold))
+    for index, cohort in enumerate(cohorts):
+        if index == len(run["waves"]):
+            run["waves"].append({})
+        wave = run["waves"][index]
+        offset = fresh - run["unique_ids"] if cohort.kind == "expiry" else 0
+        if cohort.kind == "cold" and reuse:
+            offset = index // 2 * cold
+        wave.update(cohort._asdict(), value_base=index * fresh + offset, acknowledged=cohort.count)
+        if index < rounds * 2:
+            wave.update(elapsed_s=4.1 if cohort.kind == "hot" else 0.25, start_lag_ms=0,
+                        lag_ms=0, missed_deadline=False)
+    return run
+
+
 class PairedHistory(unittest.TestCase):
+    def test_schedule_recomputes_cold_budget_and_counts_late_periods_once(self):
+        fixed, fresh = timed_report(True), timed_report(False)
+        result = history_pair.compare(fixed, fresh, 3, check_schedule=True)
+        self.assertEqual(result["schedule"]["fixed"]["cold_budget_ms"], 500)
+        self.assertEqual(result["schedule"]["rotating"]["cold_p99_ms"], 250)
+        fresh["waves"][0].update(elapsed_s=5.25, lag_ms=250, missed_deadline=True)
+        fresh["waves"][1].update(start_lag_ms=750, lag_ms=500, missed_deadline=True)
+        fresh.update(within_deadlines=False, passed=False, failure_reasons=["write deadline missed"])
+        result = history_pair.compare(fixed, fresh, 3, check_schedule=True)
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["schedule"]["rotating"]["late_periods"], 1)
+        self.assertEqual(result["schedule"]["rotating"]["max_lag_ms"], 500)
+
+    def test_schedule_rejects_mismatched_acks_ids_values_and_deadline_flags(self):
+        fixed, fresh = timed_report(True), timed_report(False)
+        for index, key in [(0, "count"), (3, "first"), (5, "value_base"), (-1, "seconds"),
+                           (-2, "acknowledged"), (-3, "first"), (0, "lag_ms"),
+                           (0, "missed_deadline"), (3, "start_lag_ms"), (3, "elapsed_s")]:
+            changed = deepcopy(fixed)
+            wave = changed["waves"][index]
+            wave[key] += 1000
+            with self.subTest(index=index, key=key), self.assertRaises(ValueError):
+                history_pair.compare(changed, fresh, 3, check_schedule=True)
+        fresh["waves"][1].update(elapsed_s=0.6, lag_ms=100, missed_deadline=True)
+        with self.assertRaisesRegex(ValueError, "deadline"):
+            history_pair.compare(fixed, fresh, 3, check_schedule=True)
+
     def test_equal_load_and_odd_tail_match_compact_receipts(self):
         fixed, fresh = report(True), report(False, 15)
         result = history_pair.compare(fixed, fresh, 4)

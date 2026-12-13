@@ -86,6 +86,15 @@ Use `--require-both-phases` for acceptance. The pair can pass only if
 hot measurements then make the input invalid. Omit this flag to inspect
 older compact receipts with the original end-of-period criteria.
 
+With both original JSON files, add `--check-schedule` to recalculate the
+expected ID range, sample timestamps, values and ACK count for every wave,
+including expiry and late writes. The check compares elapsed time plus
+dispatch delay against the shared deadline and rejects inconsistent flags.
+With 90,000 hot and 10,000 cold IDs every five seconds, the cold wave has
+500 ms. The report gives its nearest-rank P99 elapsed time, the number of
+late periods and the worst lag. A period counts once even when both waves
+finish late. This check runs offline and needs the per-wave records.
+
 The command exits with 0 for a passing pair, 1 for a completed pair with a
 failed gate and 2 for incomplete, inconsistent or mismatched inputs.
 For a longer comparison, use 144 rounds on **both** sides and `--block 24`.
