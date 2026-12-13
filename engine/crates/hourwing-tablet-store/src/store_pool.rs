@@ -50,7 +50,7 @@ use hourwing_tablet_contract::parts::{
 };
 use hourwing_tablet_contract::retry_ledger::{
     ExportedRetryLedgerEntry, LedgerLookup, MonoMillis, RetryLedger, RetryLedgerConfig,
-    RetryLedgerEntry, RetryLedgerKey, SubBatchReceipt,
+    RetryLedgerEntry, RetryLedgerKey, SubBatchReceipt, REPLICA_REPLAY_WINDOW,
 };
 use hourwing_tablet_contract::series::{
     CanonicalLabel, PrimarySeriesAllocator, ReplicaSeriesDirectory, SeriesDef,
@@ -1507,6 +1507,69 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         })
     }
 
+    // A checkpoint from before the local receipt suffix only carries the
+    // client ledger. Recover evidence solely from a retained local WAL of
+    // this enrollment. Rejoining, importing a new lineage, or losing the
+    // WAL cannot turn a portable client key into a disk acknowledgement.
+    fn restore_retained_replica_proof(
+        state: &mut DiskTabletState,
+        rec: &DecodedWalRecord,
+    ) -> Result<()> {
+        let WalRecordPayload::SecondaryReplicate {
+            recorded_at,
+            sub_batch_id,
+            payload_sha256,
+            piggybacked_committed_seq,
+            samples,
+            ..
+        } = &rec.payload
+        else {
+            return Ok(());
+        };
+        let seq = rec.header.tablet_seq;
+        let fence = &state.fence;
+        if fence.role != TabletRole::Secondary
+            || rec.header.epoch != fence.installed_epoch
+            || rec.header.epoch != fence.fenced_epoch
+            || *piggybacked_committed_seq != seq
+            || seq > fence.committed_seq
+            || seq > fence.durable_seq
+            || seq.0
+                <= fence
+                    .durable_seq
+                    .0
+                    .saturating_sub(REPLICA_REPLAY_WINDOW as u64)
+            || state
+                .retry_ledger
+                .local_replications()
+                .last()
+                .is_some_and(|proof| proof.receipt.tablet_seq >= seq)
+        {
+            return Ok(());
+        }
+        let Some(epoch) = fence.lineage.epoch_of(seq) else {
+            return Ok(());
+        };
+        if !epoch.is_nonzero()
+            || epoch > rec.header.epoch
+            || samples.is_empty()
+            || samples
+                .iter()
+                .any(|s| s.origin.epoch != epoch.0 || s.origin.tablet_seq != seq.0)
+        {
+            return Ok(());
+        }
+        Arc::make_mut(&mut state.retry_ledger).remember_replication(RetryLedgerEntry {
+            key: RetryLedgerKey::new(rec.header.scope_id, *sub_batch_id),
+            payload_sha256: *payload_sha256,
+            receipt: SubBatchReceipt {
+                epoch,
+                tablet_seq: seq,
+            },
+            recorded_at: *recorded_at,
+        })
+    }
+
     fn replay_wal_record(
         tablets: &mut BTreeMap<TabletId, DiskTabletState>,
         rec: &DecodedWalRecord,
@@ -1520,7 +1583,8 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         };
 
         if rec.node_lsn <= manifest_node_lsn {
-            // Metadata already incorporated into HWTBMAN1; restore uncheckpointed staging samples only.
+            Self::restore_retained_replica_proof(state, rec)?;
+            // Manifest already includes all other metadata. Restore only uncheckpointed samples.
             match &rec.payload {
                 WalRecordPayload::PrimaryWrite { samples, .. }
                 | WalRecordPayload::SecondaryReplicate { samples, .. } => {
@@ -6892,6 +6956,108 @@ mod tests {
         assert_eq!(pool.published_node_lsn, published);
         assert_eq!(pool.tablets[&TabletId(1)].fence.durable_seq, TabletSeq(1));
         assert_eq!(pool.inflight_wal_flushes, 0);
+    }
+
+    #[test]
+    fn a_retained_local_wal_can_supply_missing_replica_evidence_but_never_client_ttl() {
+        use hourwing_tablet_contract::DEFAULT_RETRY_LEDGER_TTL_MS;
+        for (v2, changed_epoch, retained) in [
+            (false, false, true),
+            (true, false, true),
+            (true, true, true),
+            (true, false, false),
+        ] {
+            let fs = CrashFs::new();
+            let clock = Arc::new(SimClock::default());
+            let config = TabletPoolConfig::default();
+            let tid = TabletId(1);
+            let mut source =
+                PersistentTabletPool::open(fs.clone(), "/sender", clock.clone(), config).unwrap();
+            seed_commit_batch(&mut source);
+            let original = source
+                .pending_primary_replication(tid, Epoch(1))
+                .unwrap()
+                .pop()
+                .unwrap();
+            let mut pool =
+                PersistentTabletPool::open(fs.clone(), "/receiver", clock.clone(), config).unwrap();
+            if v2 {
+                pool.enable_catalog_v2();
+            }
+            let slots = SlotRange::new(0, 63).unwrap();
+            pool.register_tablet(TabletRegistration::standard(
+                ScopeGroupId::SHARED,
+                tid,
+                slots,
+                Epoch(1),
+                TabletRole::Secondary,
+                CoverageManifest::new_full(ScopeGroupId::SHARED, tid, slots, Epoch(1)),
+            ))
+            .unwrap();
+            let first = pool.apply_node_replicate_batch(NodeReplicateBatch {
+                frames: vec![original.clone()],
+            });
+            assert!(first.results[0].is_ok());
+            if changed_epoch {
+                pool.advance_incumbent_epoch(tid, Epoch(2)).unwrap();
+            }
+            clock.advance_ms(DEFAULT_RETRY_LEDGER_TTL_MS + 1);
+            // Reproduce a checkpoint written before the separate local suffix existed.
+            for receiver in pool.tablets.values_mut() {
+                Arc::make_mut(&mut receiver.retry_ledger).clear_local_replications();
+            }
+            if retained {
+                // A metadata publication covers the WAL header but leaves the data in the WAL.
+                pool.publish_manifest_with_files(
+                    pool.tablets.clone(),
+                    None,
+                    pool.next_part_id,
+                    &[],
+                    &[],
+                    &[],
+                )
+                .unwrap();
+            } else {
+                assert_eq!(pool.sim_step_seal_head(Some(tid)).unwrap(), 1);
+                assert_eq!(pool.sim_step_checkpoint_l0().unwrap().len(), 1);
+            }
+            assert_eq!(pool.replica_replay_count(), 0);
+            drop(pool);
+            let mut reopened = PersistentTabletPool::open(
+                fs.crash_image().recover(),
+                "/receiver",
+                clock.clone(),
+                config,
+            )
+            .unwrap();
+            let has_proof = !changed_epoch && retained;
+            assert_eq!(reopened.replica_replay_count(), u64::from(has_proof));
+            assert!(reopened
+                .export_portable_retry_ledger(tid)
+                .unwrap()
+                .is_empty());
+            assert_eq!(reopened.maintenance_backlog().0, u64::from(retained));
+            let mut original = original;
+            if changed_epoch {
+                original.epoch = Epoch(2);
+            }
+            let mut wrong = original.clone();
+            wrong.payload_sha256[0] ^= 1;
+            let PreparedReplicateBatch::Immediate(checked) = reopened
+                .prepare_verified_primary_batch(NodeReplicateBatch {
+                    frames: vec![wrong, original],
+                })
+            else {
+                panic!("duplicate confirmation cannot need a new WAL mutation");
+            };
+            assert_eq!(checked.wal_sync_ops, 0);
+            assert!(checked.results[0].is_err());
+            assert_eq!(checked.results[1].is_ok(), has_proof);
+            assert!(reopened
+                .export_portable_retry_ledger(tid)
+                .unwrap()
+                .is_empty());
+        }
     }
 
     #[test]
