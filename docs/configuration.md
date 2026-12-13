@@ -219,6 +219,7 @@ Each independent process calculates its own target. For three processes sharing 
 | Accounted query bytes | 1/4 | Shared by local query coordination and storage readers. Reject an over-budget operation with HTTP 503 and `errorType=query_memory`. |
 | HTTP PromQL | Slots derived from the same 1/4 | Run 1–32 queries. Waiting counts against the query deadline. |
 | HTTP reads and peer reads | 1/8 in 64 MiB slots per lane | Each lane has 1–16 slots. Keep separate replication and control capacity. |
+| [Exemplars](#8-otlp-metrics--exemplars) | 1/128, between 1 and 64 MiB | Three quarters hold exemplars, one quarter those waiting for a replica. Evict the oldest exemplar; drop new ones when the send queue is full. |
 
 The byte pool tracks decoded series, selected merge and evaluation buffers, peer payloads and pending HTTP bodies. A buffer remains charged while a response owns it. Read slots still enforce separate concurrency limits. On a memory rejection, lower concurrency or narrow the selector and time range. Monitor `hourwing_memory_query_limit_bytes`, `hourwing_memory_query_retained_bytes`, `hourwing_memory_query_peak_bytes` and `hourwing_memory_query_rejections_total`. Some library scratch space, allocator overhead and transient allocations before measurement remain outside this pool.
 
@@ -556,3 +557,36 @@ On Linux and macOS the `hourwing` binary uses `jemalloc` by default. Allocation 
 cd engine
 cargo build --release --locked --no-default-features -p hourwing --bin hourwing
 ```
+
+---
+
+## 8. OTLP Metrics & Exemplars
+
+**OTLP metrics.** OpenTelemetry SDKs and the Collector's `otlphttp` exporter (`otlp_http` from Collector 0.167, which still accepts the old name) write to `/api/v1/otlp/v1/metrics`, the path Prometheus uses; with the Collector, set the exporter's `metrics_endpoint` to it, because the exporter otherwise appends `/v1/metrics` to its `endpoint`. A tenant writes to `/r/<tenant>/api/v1/otlp/v1/metrics`, with the same tokens as remote write. Requests are protobuf (`Content-Type: application/x-protobuf`) or JSON (`application/json`), uncompressed or with `Content-Encoding: gzip`, `deflate` or `zstd`, up to 32 MiB as sent and 64 MiB decoded.
+
+```yaml
+exporters:
+  otlphttp/hourwing:
+    metrics_endpoint: http://hourwing:9201/api/v1/otlp/v1/metrics
+    compression: gzip
+```
+
+Metrics get the names Prometheus 3 gives them by default: `http.server.duration` in `ms` becomes `http_server_duration_milliseconds`, a monotonic cumulative sum gains `_total`, `job` is `service.namespace/service.name` and `instance` is `service.instance.id`, and the other resource attributes go to `target_info`. Explicit-bucket histograms become `_bucket`, `_count` and `_sum` series, exponential histograms become native histograms. The [design](design-proposals/otlp-and-exemplars.md) lists every rule. Delta temporality is not accepted: convert it in the Collector, for example with the `deltatocumulative` processor.
+
+A request succeeds with HTTP 200 once all of its samples are on two disks. Data points that cannot be converted are rejected without failing the rest: the response's `partial_success` counts them in `rejected_data_points` and names the first problem in `error_message`, and the Collector logs it. Any other error returns a `google.rpc.Status` in the request's format with the status codes of remote write (400, 413, 415, 429, 503). After a 503 the client retries the whole request; points already written are rewritten with the same values.
+
+**Exemplars.** Remote Write 1.0, Remote Write 2.0 and OTLP exemplars are accepted, and `GET` or `POST /api/v1/query_exemplars?query=…&start=…&end=…` returns them as Prometheus does, so Grafana can link a metric to its trace. As in Prometheus, they are best effort and kept in memory only:
+
+- Both replicas of a series keep its exemplars, so they survive one storage node restarting at a time, but not both replicas of a series restarting.
+- Each storage node keeps exemplars within 1/128 of its memory target (1–64 MiB) and evicts the oldest first. An exemplar older than the newest of its series, a duplicate of it, an exemplar whose labels exceed 128 characters or repeat a name is dropped.
+- Exemplars travel to the replicas after the samples are acknowledged and never delay or fail a write. During a rolling upgrade, nodes of earlier builds keep none.
+- A query response names in `warnings` any storage node that did not answer or returned only part of its exemplars.
+
+| Metric | Meaning |
+| --- | --- |
+| `hourwing_exemplars_stored`, `hourwing_exemplars_series`, `hourwing_exemplars_tenants` | Exemplars, series and tenants this node holds |
+| `hourwing_exemplars_stored_bytes`, `hourwing_exemplars_limit_bytes`, `hourwing_exemplars_limit` | Estimated bytes held and the byte and count limits |
+| `hourwing_exemplars_pending_bytes` | Exemplars this ingress is still sending to replicas |
+| `hourwing_exemplars_accepted_total` | Exemplars of acknowledged writes handed to the replicas |
+| `hourwing_exemplars_dropped_total{reason}` | `invalid` labels, `out_of_order`, `queue_full` on the ingress, `send_failed` to a replica |
+| `hourwing_exemplars_evicted_total` | Exemplars evicted by newer ones |

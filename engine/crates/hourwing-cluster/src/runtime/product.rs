@@ -1757,6 +1757,8 @@ impl ClusterRuntime {
                 let (scope, updates) = parse(body)?;
                 peer_rpc::reply(self.apply_local_metadata(scope, &updates))
             }
+            peer_rpc::EXEMPLAR_WRITE => peer_rpc::reply(self.receive_exemplars(parse(body)?)),
+            peer_rpc::EXEMPLAR_READ => return self.reply_exemplars(parse(body)?),
             peer_rpc::READ_PARTIAL_RATE => {
                 return self
                     .reply_rate_partial(parse(body)?)

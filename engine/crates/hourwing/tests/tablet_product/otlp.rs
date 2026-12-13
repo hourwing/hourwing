@@ -1,0 +1,311 @@
+// SPDX-License-Identifier: Apache-2.0
+//! OTLP metrics and exemplars through three storage processes.
+
+use super::*;
+
+fn varint(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        out.push(value as u8 | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn field(out: &mut Vec<u8>, number: u64, body: &[u8]) {
+    varint(out, number << 3 | 2);
+    varint(out, body.len() as u64);
+    out.extend_from_slice(body);
+}
+
+/// An HTTP request with its own content headers. Returns the status, the content type and the
+/// body.
+fn send(
+    node: &Node,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> std::io::Result<(u16, String, Vec<u8>)> {
+    let mut stream = TcpStream::connect_timeout(&node.external, Duration::from_millis(300))?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let extra: String = headers
+        .iter()
+        .map(|(k, v)| format!("{k}: {v}\r\n"))
+        .collect();
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{extra}Content-Length: {}\r\n\r\n",
+        body.len()
+    )?;
+    stream.write_all(body)?;
+    let mut out = Vec::new();
+    stream.read_to_end(&mut out)?;
+    let end = out
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("headers");
+    let head = String::from_utf8_lossy(&out[..end]).into_owned();
+    let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let content_type = head
+        .lines()
+        .find_map(|l| {
+            let (name, value) = l.split_once(':')?;
+            name.eq_ignore_ascii_case("content-type")
+                .then(|| value.trim().to_owned())
+        })
+        .unwrap_or_default();
+    Ok((status, content_type, out[end + 4..].to_vec()))
+}
+
+/// Retries a request while the cluster answers 503, as after a takeover.
+fn until_served(
+    label: &str,
+    mut request: impl FnMut() -> std::io::Result<(u16, String, Vec<u8>)>,
+) -> (u16, String, Vec<u8>) {
+    let deadline = Instant::now() + Duration::from_secs(35);
+    loop {
+        let reply = request().expect(label);
+        if reply.0 != 503 {
+            return reply;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{label}: still HTTP 503: {}",
+            String::from_utf8_lossy(&reply.2)
+        );
+        thread::sleep(Duration::from_millis(125));
+    }
+}
+
+fn exemplars(node: &Node, route: &str, query: &str) -> Value {
+    let query = form_urlencoded::Serializer::new(String::new())
+        .append_pair("query", query)
+        .append_pair("start", &(TIME_MS / 1000 - 60).to_string())
+        .append_pair("end", &(TIME_MS / 1000 + 60).to_string())
+        .finish();
+    let path = format!("{route}/api/v1/query_exemplars?{query}");
+    let label = format!("exemplar query on node {}", node.id);
+    let (status, _, body) = until_served(&label, || send(node, "GET", &path, &[], &[]));
+    assert_eq!(status, 200, "{label}: {}", String::from_utf8_lossy(&body));
+    let reply: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(reply["status"], "success", "{reply}");
+    reply
+}
+
+/// A Remote Write 1.0 series `exemplar_probe{id}` with one sample and one exemplar.
+fn write_with_exemplar(node: &Node, route: &str, id: &str, trace: &str) {
+    let label = |name: &str, value: &str| {
+        let mut out = Vec::new();
+        field(&mut out, 1, name.as_bytes());
+        field(&mut out, 2, value.as_bytes());
+        out
+    };
+    let mut sample = vec![0x09];
+    sample.extend(7.0f64.to_le_bytes());
+    sample.push(0x10);
+    varint(&mut sample, TIME_MS as u64);
+    let mut exemplar = Vec::new();
+    field(&mut exemplar, 1, &label("trace_id", trace));
+    exemplar.push(0x11);
+    exemplar.extend(0.25f64.to_le_bytes());
+    exemplar.push(0x18);
+    varint(&mut exemplar, TIME_MS as u64);
+    let mut series = Vec::new();
+    field(&mut series, 1, &label("__name__", "exemplar_probe"));
+    field(&mut series, 1, &label("id", id));
+    field(&mut series, 2, &sample);
+    field(&mut series, 3, &exemplar);
+    let mut request = Vec::new();
+    field(&mut request, 1, &series);
+    let body = snappy_compress(&request);
+    let path = format!("{route}/api/v1/write");
+    let tag = format!("write exemplar_probe{{id={id}}} through node {}", node.id);
+    let (status, body) = after_takeover(&tag, || node.http("POST", &path, &body));
+    assert_eq!(status, 204, "{tag}: {}", String::from_utf8_lossy(&body));
+}
+
+/// `ExportMetricsServiceRequest` with one gauge `temperature` in `Cel`, value 21.5.
+fn otlp_protobuf_gauge() -> Vec<u8> {
+    let mut point = vec![0x19];
+    point.extend((TIME_MS as u64 * 1_000_000).to_le_bytes());
+    point.push(0x21);
+    point.extend(21.5f64.to_le_bytes());
+    let mut gauge = Vec::new();
+    field(&mut gauge, 1, &point);
+    let mut metric = Vec::new();
+    field(&mut metric, 1, b"temperature");
+    field(&mut metric, 3, b"Cel");
+    field(&mut metric, 5, &gauge);
+    let mut scope = Vec::new();
+    field(&mut scope, 2, &metric);
+    let mut any = Vec::new();
+    field(&mut any, 1, b"sensors");
+    let mut service = Vec::new();
+    field(&mut service, 1, b"service.name");
+    field(&mut service, 2, &any);
+    let mut resource = Vec::new();
+    field(&mut resource, 1, &service);
+    let mut resource_metrics = Vec::new();
+    field(&mut resource_metrics, 1, &resource);
+    field(&mut resource_metrics, 2, &scope);
+    let mut request = Vec::new();
+    field(&mut request, 1, &resource_metrics);
+    request
+}
+
+fn otlp_json() -> String {
+    let t = TIME_MS as u64 * 1_000_000;
+    let trace = "0af7651916cd43dd8448eb211c80319c";
+    let span = "b7ad6b7169203331";
+    let resource = r#"{"attributes":[
+        {"key":"service.name","value":{"stringValue":"checkout"}},
+        {"key":"service.instance.id","value":{"stringValue":"pod-1"}},
+        {"key":"region","value":{"stringValue":"eu"}}]}"#;
+    format!(
+        r#"{{"resourceMetrics":[{{"resource":{resource},"scopeMetrics":[{{"scope":{{"name":"shop"}},"metrics":[
+        {{"name":"orders","unit":"{{order}}","sum":{{"aggregationTemporality":2,"isMonotonic":true,"dataPoints":[
+            {{"attributes":[{{"key":"id","value":{{"stringValue":"o"}}}}],"timeUnixNano":"{t}","asInt":"5",
+              "exemplars":[{{"timeUnixNano":"{t}","asDouble":5,"traceId":"{trace}","spanId":"{span}"}}]}}]}}}},
+        {{"name":"latency","unit":"s","histogram":{{"aggregationTemporality":"AGGREGATION_TEMPORALITY_CUMULATIVE","dataPoints":[
+            {{"timeUnixNano":"{t}","count":"3","sum":1.5,"bucketCounts":["1","2"],"explicitBounds":[0.5]}}]}}}},
+        {{"name":"deltas","sum":{{"aggregationTemporality":1,"isMonotonic":true,"dataPoints":[
+            {{"timeUnixNano":"{t}","asInt":"1"}}]}}}}]}}]}}]}}"#
+    )
+}
+
+/// OTLP over HTTP in JSON and protobuf lands in the same series as remote write, with
+/// Prometheus' names; exemplars from OTLP and remote write are kept by both replicas of their
+/// series, stay within their tenant and survive the crash of one replica.
+#[test]
+fn tablet_product_otlp_and_exemplars_survive_a_replica_crash() {
+    let temp = tempfile::tempdir().unwrap();
+    let (mut nodes, _, _) = start_nodes(temp.path(), json!({"cluster": "otlp"}));
+    wait_for_ready_ingresses(&nodes);
+    wait_for_query_readiness(&nodes[1], "", "orders_total", &[]);
+    let path = "/api/v1/otlp/v1/metrics";
+
+    let json = otlp_json();
+    let (status, content_type, body) = until_served("OTLP JSON", || {
+        send(
+            &nodes[0],
+            "POST",
+            path,
+            &[("Content-Type", "application/json")],
+            json.as_bytes(),
+        )
+    });
+    assert_eq!((status, content_type.as_str()), (200, "application/json"));
+    let reply: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        reply["partialSuccess"]["rejectedDataPoints"], "1",
+        "{reply}"
+    );
+    assert!(reply["partialSuccess"]["errorMessage"]
+        .as_str()
+        .unwrap()
+        .contains("delta temporality"));
+
+    let gauge = otlp_protobuf_gauge();
+    let (status, content_type, body) = until_served("OTLP protobuf", || {
+        send(
+            &nodes[2],
+            "POST",
+            path,
+            &[("Content-Type", "application/x-protobuf")],
+            &gauge,
+        )
+    });
+    assert_eq!(
+        (status, content_type.as_str(), body.len()),
+        (200, "application/x-protobuf", 0)
+    );
+    let (status, _, body) = send(
+        &nodes[2],
+        "POST",
+        path,
+        &[
+            ("Content-Type", "application/x-protobuf"),
+            ("Content-Encoding", "br"),
+        ],
+        &gauge,
+    )
+    .unwrap();
+    // google.rpc.Status { code: INVALID_ARGUMENT }
+    assert_eq!((status, &body[..2]), (415, &[0x08, 3][..]));
+
+    let seconds = TIME_MS / 1000;
+    wait_for_query_readiness(&nodes[1], "", "orders_total", &["5"]);
+    for (expression, expected) in [
+        (
+            r#"orders_total{job="checkout",instance="pod-1",id="o"}"#,
+            "5",
+        ),
+        (r#"latency_seconds_bucket{le="0.5"}"#, "1"),
+        (r#"latency_seconds_bucket{le="+Inf"}"#, "3"),
+        ("latency_seconds_sum", "1.5"),
+        (r#"target_info{job="checkout",region="eu"}"#, "1"),
+        (r#"temperature_celsius{job="sensors"}"#, "21.5"),
+    ] {
+        assert_eq!(
+            values(&nodes[1], "", expression, seconds),
+            [expected],
+            "{expression}"
+        );
+    }
+    assert!(values(&nodes[1], "", "deltas_total", seconds).is_empty());
+
+    let otlp_exemplar = eventually("the OTLP exemplar", || {
+        let reply = exemplars(&nodes[2], "", "orders_total");
+        let series = reply["data"].as_array()?.first()?.clone();
+        Some(series)
+    });
+    assert_eq!(
+        otlp_exemplar["seriesLabels"],
+        json!({"__name__": "orders_total", "id": "o", "instance": "pod-1", "job": "checkout"})
+    );
+    assert_eq!(
+        otlp_exemplar["exemplars"],
+        json!([{
+            "labels": {"span_id": "b7ad6b7169203331", "trace_id": "0af7651916cd43dd8448eb211c80319c"},
+            "value": "5",
+            "timestamp": seconds,
+        }])
+    );
+
+    // A Remote Write exemplar in another tenant does not show in the default one.
+    register(&nodes[0], "/r/other");
+    write_with_exemplar(&nodes[0], "/r/other", "x", "tenant-other");
+    write_with_exemplar(&nodes[0], "", "x", "tenant-default");
+    let traces = |node: &Node, route: &str| -> Vec<String> {
+        exemplars(node, route, "exemplar_probe")["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|s| s["exemplars"].as_array().unwrap().clone())
+            .map(|e| e["labels"]["trace_id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    eventually("remote write exemplars in both tenants", || {
+        (traces(&nodes[1], "") == ["tenant-default"]
+            && traces(&nodes[1], "/r/other") == ["tenant-other"])
+        .then_some(())
+    });
+
+    // Without the series' primary, an ingress without a copy still finds the secondary's.
+    let (primary, secondary) = pair(tablet(ScopeId::DEFAULT, "exemplar_probe", "x"));
+    let third = 6 - primary - secondary;
+    nodes[primary as usize - 1].kill();
+    let reply = eventually("the secondary's exemplar after the primary crashed", || {
+        let reply = exemplars(&nodes[third as usize - 1], "", "exemplar_probe");
+        reply.get("warnings").is_some().then_some(reply)
+    });
+    assert_eq!(
+        reply["data"][0]["exemplars"][0]["labels"]["trace_id"], "tenant-default",
+        "{reply}"
+    );
+    let warning = reply["warnings"][0].as_str().unwrap();
+    assert!(
+        warning.contains(&format!("storage node {primary}")),
+        "{warning}"
+    );
+}

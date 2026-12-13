@@ -31,6 +31,8 @@ hourwing-tablet-store = { path = "../hourwing-tablet-store" }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
+# gzip and deflate request bodies (OTLP/HTTP); pure Rust, no C build.
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 openraft = { workspace = true }
 openraft-rt-tokio = { workspace = true }
 parking_lot = { workspace = true }

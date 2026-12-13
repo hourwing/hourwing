@@ -1918,3 +1918,6 @@ mod names;
 
 #[path = "tablet_product/single.rs"]
 mod single;
+
+#[path = "tablet_product/otlp.rs"]
+mod otlp;

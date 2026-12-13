@@ -1,4 +1,5 @@
-//! Prometheus remote write 1.0 and 2.0 and sampled remote read without code generation.
+//! Prometheus remote write 1.0 and 2.0, sampled remote read and OTLP metrics without code
+//! generation.
 //!
 //! ```text
 //! WriteRequest { repeated TimeSeries timeseries = 1; repeated MetricMetadata metadata = 3; }
@@ -6,6 +7,7 @@
 //!                repeated Exemplar exemplars = 3; repeated Histogram histograms = 4; }
 //! Label        { string name = 1; string value = 2; }
 //! Sample       { double value = 1; int64 timestamp = 2; }
+//! Exemplar     { repeated Label labels = 1; double value = 2; int64 timestamp = 3; }
 //! ```
 //! Decoding is zero-copy: labels are slices of the input buffer. Unknown fields are skipped.
 
@@ -13,6 +15,7 @@ use std::fmt;
 
 pub mod histogram;
 mod metadata;
+pub mod otlp;
 pub mod read;
 pub mod v2;
 
@@ -42,6 +45,14 @@ pub struct Label<'a> {
     pub value: &'a [u8],
 }
 
+/// One exemplar of a series. Its labels are `SeriesBuf::exemplar_labels[labels]`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Exemplar {
+    pub labels: std::ops::Range<usize>,
+    pub value: f64,
+    pub timestamp: i64,
+}
+
 /// Reusable buffers for one series while decoding.
 #[derive(Default)]
 pub struct SeriesBuf<'a> {
@@ -51,17 +62,25 @@ pub struct SeriesBuf<'a> {
     /// Remote Write 2.0 only. Entries align with samples or histograms, with
     /// zero denoting an unset start timestamp. Empty for Remote Write 1.0.
     pub start_timestamps: Vec<i64>,
-    /// Number of exemplar entries that were skipped.
-    pub exemplars: usize,
+    /// Exemplars in the order received.
+    pub exemplars: Vec<Exemplar>,
+    /// The labels of all exemplars, in the order received.
+    pub exemplar_labels: Vec<Label<'a>>,
 }
 
-impl SeriesBuf<'_> {
+impl<'a> SeriesBuf<'a> {
     fn clear(&mut self) {
         self.labels.clear();
         self.samples.clear();
         self.histograms.clear();
         self.start_timestamps.clear();
-        self.exemplars = 0;
+        self.exemplars.clear();
+        self.exemplar_labels.clear();
+    }
+
+    /// The labels of one of this series' exemplars.
+    pub fn labels_of(&self, exemplar: &Exemplar) -> &[Label<'a>] {
+        &self.exemplar_labels[exemplar.labels.clone()]
     }
 }
 
@@ -208,6 +227,39 @@ fn parse_sample(b: &[u8]) -> Result<Sample, ProtoError> {
     parse_sample_fields::<false>(b).map(|(sample, _)| sample)
 }
 
+fn parse_exemplar<'a>(
+    b: &'a [u8],
+    out: &mut SeriesBuf<'a>,
+    limits: Limits,
+) -> Result<(), ProtoError> {
+    if out.exemplars.len() >= limits.max_samples {
+        return Err(ProtoError("too many exemplars in one series"));
+    }
+    let start = out.exemplar_labels.len();
+    let mut c = Cur { b, p: 0 };
+    let (mut value, mut timestamp) = (0.0, 0);
+    while !c.eof() {
+        match c.key()? {
+            (1, 2) => {
+                if out.exemplar_labels.len() - start >= limits.max_labels {
+                    return Err(ProtoError("too many labels in one exemplar"));
+                }
+                out.exemplar_labels.push(parse_label(c.len_delim()?)?);
+            }
+            (2, 1) => value = f64::from_le_bytes(c.bytes(8)?.try_into().unwrap()),
+            (3, 0) => timestamp = c.varint()? as i64,
+            (1..=3, _) => return Err(ProtoError("wrong wire type for Exemplar field")),
+            (_, w) => c.skip(w)?,
+        }
+    }
+    out.exemplars.push(Exemplar {
+        labels: start..out.exemplar_labels.len(),
+        value,
+        timestamp,
+    });
+    Ok(())
+}
+
 fn parse_sample_fields<const V2: bool>(b: &[u8]) -> Result<(Sample, i64), ProtoError> {
     let mut c = Cur { b, p: 0 };
     let mut s = Sample {
@@ -251,10 +303,7 @@ fn parse_series<'a>(
                 }
                 out.samples.push(parse_sample(c.len_delim()?)?)
             }
-            (3, 2) => {
-                c.len_delim()?;
-                out.exemplars += 1;
-            }
+            (3, 2) => parse_exemplar(c.len_delim()?, out, limits)?,
             (4, 2) => {
                 if out.samples.len() + out.histograms.len() >= limits.max_samples {
                     return Err(ProtoError("too many samples in one request"));
@@ -555,7 +604,7 @@ mod tests {
         let mut sc = SeriesBuf::default();
         let (mut ex, mut n) = (0, 0);
         for_each_series(b, &mut sc, |s| {
-            ex += s.exemplars;
+            ex += s.exemplars.len();
             n += 1;
             Ok(())
         })?;
@@ -620,8 +669,10 @@ mod tests {
         // Remote write 2.0 top-level fields.
         assert!(parse(&[0x2a, 0x00]).is_err());
         assert!(parse(&[0x22, 0x00]).is_err());
-        // Exemplars are counted, not silently dropped.
+        // An empty exemplar decodes to the protobuf defaults.
         assert_eq!(parse(&one_series(&[0x1a, 0x00])).unwrap(), (1, 1));
+        // A malformed exemplar fails the request.
+        assert!(parse(&one_series(&[0x1a, 0x02, 0x10, 0x01])).is_err());
         // Metadata (field 3) is ignored.
         assert_eq!(parse(&[0x1a, 0x00]).unwrap(), (0, 0));
         // Max u64 timestamp varint still parses.
@@ -645,7 +696,7 @@ mod tests {
             &mut SeriesBuf::default(),
             |s| {
                 assert!(s.start_timestamps.is_empty());
-                staged.push((s.samples.len(), s.histograms.len(), s.exemplars));
+                staged.push((s.samples.len(), s.histograms.len(), s.exemplars.len()));
                 if let [(timestamp, _)] = s.histograms.as_slice() {
                     assert_eq!(*timestamp, 7);
                 }
@@ -663,7 +714,7 @@ mod tests {
             &raw,
             &mut SeriesBuf::default(),
             |s, _| {
-                staged.push((s.samples.len(), s.histograms.len(), s.exemplars));
+                staged.push((s.samples.len(), s.histograms.len(), s.exemplars.len()));
                 Ok(())
             },
             None,

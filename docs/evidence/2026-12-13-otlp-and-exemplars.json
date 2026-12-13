@@ -1,0 +1,2959 @@
+{
+ "code": "working tree on top of 445a0ba, uncommitted when measured",
+ "binary_sha256_prefix": "10ca82e5",
+ "environment": "Apple silicon macOS laptop, loopback only, other workloads running",
+ "differential_runs": [
+  {
+   "versions": {
+    "hourwing": "hourwing 0.1.0 (peer protocol 1, cluster versions 1)",
+    "prometheus": "prometheus, version 3.17.0 (branch: HEAD, revision: 09044a3c117f4690a75518ae0ef591a9c7181939)",
+    "collector": "otelcol version 0.167.0"
+   },
+   "cases": [
+    {
+     "case": "counter_with_units_and_target_info",
+     "timestamp": 1797130276,
+     "statuses": {
+      "identity": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{}"
+       ]
+      },
+      "gzip": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{}"
+       ]
+      }
+     },
+     "observed": {
+      "prometheus": {
+       "series": {
+        "{\"__name__\": \"http_server_request_count_total\", \"http_request_method\": \"GET\", \"http_response_status_code\": \"200\", \"instance\": \"pod-7\", \"job\": \"shop/checkout\"}": [
+         "42.0"
+        ],
+        "{\"__name__\": \"process_cpu_time_seconds_total\", \"instance\": \"pod-7\", \"job\": \"shop/checkout\"}": [
+         "1.25"
+        ],
+        "{\"__name__\": \"target_info\", \"cloud_region\": \"eu-west-1\", \"host_name\": \"node-a\", \"instance\": \"pod-7\", \"job\": \"shop/checkout\", \"replicas\": \"3\"}": [
+         "1.0"
+        ],
+        "{\"__name__\": \"system_cpu_utilization_ratio\", \"cpu\": \"0\", \"job\": \"api\", \"state\": \"user\"}": [],
+        "{\"__name__\": \"network_io_rate_bytes_per_second\", \"job\": \"api\"}": [],
+        "{\"__name__\": \"queue_length\", \"job\": \"api\"}": [],
+        "{\"__name__\": \"temperature_celsius\", \"job\": \"api\", \"room\": \"a\"}": [],
+        "{\"__name__\": \"temperature_celsius\", \"job\": \"api\", \"room\": \"b\"}": []
+       },
+       "exemplars": [
+        {
+         "exemplars": [
+          {
+           "labels": {
+            "span_id": "eee19b7ec3c1b174",
+            "trace_id": "5b8efff798038103d269b633813fc60c"
+           },
+           "timestamp": 1797130276,
+           "value": "1.0"
+          }
+         ],
+         "series": {
+          "__name__": "http_server_request_count_total",
+          "http_request_method": "GET",
+          "http_response_status_code": "200",
+          "instance": "pod-7",
+          "job": "shop/checkout"
+         }
+        }
+       ]
+      },
+      "hourwing": {
+       "series": {
+        "{\"__name__\": \"http_server_request_count_total\", \"http_request_method\": \"GET\", \"http_response_status_code\": \"200\", \"instance\": \"pod-7\", \"job\": \"shop/checkout\"}": [
+         "42.0"
+        ],
+        "{\"__name__\": \"network_io_rate_bytes_per_second\", \"job\": \"api\"}": [],
+        "{\"__name__\": \"process_cpu_time_seconds_total\", \"instance\": \"pod-7\", \"job\": \"shop/checkout\"}": [
+         "1.25"
+        ],
+        "{\"__name__\": \"queue_length\", \"job\": \"api\"}": [],
+        "{\"__name__\": \"system_cpu_utilization_ratio\", \"cpu\": \"0\", \"job\": \"api\", \"state\": \"user\"}": [],
+        "{\"__name__\": \"target_info\", \"cloud_region\": \"eu-west-1\", \"host_name\": \"node-a\", \"instance\": \"pod-7\", \"job\": \"shop/checkout\", \"replicas\": \"3\"}": [
+         "1.0"
+        ],
+        "{\"__name__\": \"temperature_celsius\", \"job\": \"api\", \"room\": \"a\"}": [],
+        "{\"__name__\": \"temperature_celsius\", \"job\": \"api\", \"room\": \"b\"}": []
+       },
+       "exemplars": [
+        {
+         "exemplars": [
+          {
+           "labels": {
+            "span_id": "eee19b7ec3c1b174",
+            "trace_id": "5b8efff798038103d269b633813fc60c"
+           },
+           "timestamp": 1797130276,
+           "value": "1.0"
+          }
+         ],
+         "series": {
+          "__name__": "http_server_request_count_total",
+          "http_request_method": "GET",
+          "http_response_status_code": "200",
+          "instance": "pod-7",
+          "job": "shop/checkout"
+         }
+        }
+       ]
+      }
+     },
+     "differences": [],
+     "partial_success": null
+    },
+    {
+     "case": "gauges_ratio_bytes_and_per_unit",
+     "timestamp": 1797130277,
+     "statuses": {
+      "identity": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{}"
+       ]
+      },
+      "gzip": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{}"
+       ]
+      }
+     },
+     "observed": {
+      "prometheus": {
+       "series": {
+        "{\"__name__\": \"http_server_request_count_total\", \"http_request_method\": \"GET\", \"http_response_status_code\": \"200\", \"instance\": \"pod-7\", \"job\": \"shop/checkout\"}": [],
+        "{\"__name__\": \"process_cpu_time_seconds_total\", \"instance\": \"pod-7\", \"job\": \"shop/checkout\"}": [],
+        "{\"__name__\": \"target_info\", \"cloud_region\": \"eu-west-1\", \"host_name\": \"node-a\", \"instance\": \"pod-7\", \"job\": \"shop/checkout\", \"replicas\": \"3\"}": [],
+        "{\"__name__\": \"system_cpu_utilization_ratio\", \"cpu\": \"0\", \"job\": \"api\", \"state\": \"user\"}": [
+         "0.375"
+        ],
+        "{\"__name__\": \"network_io_rate_bytes_per_second\", \"job\": \"api\"}": [
+         "1024.5"
+        ],
+        "{\"__name__\": \"queue_length\", \"job\": \"api\"}": [
+         "-3.0"
+        ],
+        "{\"__name__\": \"temperature_celsius\", \"job\": \"api\", \"room\": \"a\"}": [
+         "21.5"
+        ],
+        "{\"__name__\": \"temperature_celsius\", \"job\": \"api\", \"room\": \"b\"}": [
+         "19.0"
+        ],
+        "{\"__name__\": \"labels_test\", \"__reserved__\": \"r\", \"a_b\": \"dot;underscore\", \"flag\": \"true\", \"job\": \"names\", \"k_\": \"unicode\", \"key_0day\": \"d\", \"key_private\": \"p\", \"ratio\": \"0.5\"}": []
+       },
+       "exemplars": []
+      },
+      "hourwing": {
+       "series": {
+        "{\"__name__\": \"http_server_request_count_total\", \"http_request_method\": \"GET\", \"http_response_status_code\": \"200\", \"instance\": \"pod-7\", \"job\": \"shop/checkout\"}": [],
+        "{\"__name__\": \"labels_test\", \"__reserved__\": \"r\", \"a_b\": \"dot;underscore\", \"flag\": \"true\", \"job\": \"names\", \"k_\": \"unicode\", \"key_0day\": \"d\", \"key_private\": \"p\", \"ratio\": \"0.5\"}": [],
+        "{\"__name__\": \"network_io_rate_bytes_per_second\", \"job\": \"api\"}": [
+         "1024.5"
+        ],
+        "{\"__name__\": \"process_cpu_time_seconds_total\", \"instance\": \"pod-7\", \"job\": \"shop/checkout\"}": [],
+        "{\"__name__\": \"queue_length\", \"job\": \"api\"}": [
+         "-3.0"
+        ],
+        "{\"__name__\": \"system_cpu_utilization_ratio\", \"cpu\": \"0\", \"job\": \"api\", \"state\": \"user\"}": [
+         "0.375"
+        ],
+        "{\"__name__\": \"target_info\", \"cloud_region\": \"eu-west-1\", \"host_name\": \"node-a\", \"instance\": \"pod-7\", \"job\": \"shop/checkout\", \"replicas\": \"3\"}": [],
+        "{\"__name__\": \"temperature_celsius\", \"job\": \"api\", \"room\": \"a\"}": [
+         "21.5"
+        ],
+        "{\"__name__\": \"temperature_celsius\", \"job\": \"api\", \"room\": \"b\"}": [
+         "19.0"
+        ]
+       },
+       "exemplars": []
+      }
+     },
+     "differences": [],
+     "partial_success": null
+    },
+    {
+     "case": "attribute_names_collide_and_sanitize",
+     "timestamp": 1797130278,
+     "statuses": {
+      "identity": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{}"
+       ]
+      },
+      "gzip": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{}"
+       ]
+      }
+     },
+     "observed": {
+      "prometheus": {
+       "series": {
+        "{\"__name__\": \"system_cpu_utilization_ratio\", \"cpu\": \"0\", \"job\": \"api\", \"state\": \"user\"}": [],
+        "{\"__name__\": \"network_io_rate_bytes_per_second\", \"job\": \"api\"}": [],
+        "{\"__name__\": \"queue_length\", \"job\": \"api\"}": [],
+        "{\"__name__\": \"temperature_celsius\", \"job\": \"api\", \"room\": \"a\"}": [],
+        "{\"__name__\": \"temperature_celsius\", \"job\": \"api\", \"room\": \"b\"}": [],
+        "{\"__name__\": \"labels_test\", \"__reserved__\": \"r\", \"a_b\": \"dot;underscore\", \"flag\": \"true\", \"job\": \"names\", \"k_\": \"unicode\", \"key_0day\": \"d\", \"key_private\": \"p\", \"ratio\": \"0.5\"}": [
+         "1.0"
+        ],
+        "{\"__name__\": \"http_server_duration_milliseconds_sum\", \"job\": \"hist\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_count\", \"job\": \"hist\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"5\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"25\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"100\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"+Inf\", \"route\": \"/api\"}": []
+       },
+       "exemplars": []
+      },
+      "hourwing": {
+       "series": {
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"+Inf\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"100\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"25\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"5\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_count\", \"job\": \"hist\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_sum\", \"job\": \"hist\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"labels_test\", \"__reserved__\": \"r\", \"a_b\": \"dot;underscore\", \"flag\": \"true\", \"job\": \"names\", \"k_\": \"unicode\", \"key_0day\": \"d\", \"key_private\": \"p\", \"ratio\": \"0.5\"}": [
+         "1.0"
+        ],
+        "{\"__name__\": \"network_io_rate_bytes_per_second\", \"job\": \"api\"}": [],
+        "{\"__name__\": \"queue_length\", \"job\": \"api\"}": [],
+        "{\"__name__\": \"system_cpu_utilization_ratio\", \"cpu\": \"0\", \"job\": \"api\", \"state\": \"user\"}": [],
+        "{\"__name__\": \"temperature_celsius\", \"job\": \"api\", \"room\": \"a\"}": [],
+        "{\"__name__\": \"temperature_celsius\", \"job\": \"api\", \"room\": \"b\"}": []
+       },
+       "exemplars": []
+      }
+     },
+     "differences": [],
+     "partial_success": null
+    },
+    {
+     "case": "explicit_histogram_with_exemplars",
+     "timestamp": 1797130279,
+     "statuses": {
+      "identity": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{}"
+       ]
+      },
+      "gzip": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{}"
+       ]
+      }
+     },
+     "observed": {
+      "prometheus": {
+       "series": {
+        "{\"__name__\": \"labels_test\", \"__reserved__\": \"r\", \"a_b\": \"dot;underscore\", \"flag\": \"true\", \"job\": \"names\", \"k_\": \"unicode\", \"key_0day\": \"d\", \"key_private\": \"p\", \"ratio\": \"0.5\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_sum\", \"job\": \"hist\", \"route\": \"/api\"}": [
+         "123.5"
+        ],
+        "{\"__name__\": \"http_server_duration_milliseconds_count\", \"job\": \"hist\", \"route\": \"/api\"}": [
+         "10.0"
+        ],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"5\", \"route\": \"/api\"}": [
+         "2.0"
+        ],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"25\", \"route\": \"/api\"}": [
+         "5.0"
+        ],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"100\", \"route\": \"/api\"}": [
+         "9.0"
+        ],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"+Inf\", \"route\": \"/api\"}": [
+         "10.0"
+        ],
+        "{\"__name__\": \"rpc_latency_seconds\", \"fine\": \"no\", \"job\": \"exp\"}": [],
+        "{\"__name__\": \"rpc_latency_seconds\", \"fine\": \"yes\", \"job\": \"exp\"}": []
+       },
+       "exemplars": [
+        {
+         "exemplars": [
+          {
+           "labels": {
+            "span_id": "b7ad6b7169203331",
+            "trace_id": "0af7651916cd43dd8448eb211c80319c"
+           },
+           "timestamp": 1797130279,
+           "value": "60.0"
+          }
+         ],
+         "series": {
+          "__name__": "http_server_duration_milliseconds_bucket",
+          "job": "hist",
+          "le": "100",
+          "route": "/api"
+         }
+        },
+        {
+         "exemplars": [
+          {
+           "labels": {
+            "span_id": "eee19b7ec3c1b174",
+            "trace_id": "5b8efff798038103d269b633813fc60c",
+            "user": "u1"
+           },
+           "timestamp": 1797130279,
+           "value": "3.0"
+          }
+         ],
+         "series": {
+          "__name__": "http_server_duration_milliseconds_bucket",
+          "job": "hist",
+          "le": "5",
+          "route": "/api"
+         }
+        },
+        {
+         "exemplars": [
+          {
+           "labels": {
+            "trace_id": "5b8efff798038103d269b633813fc60c"
+           },
+           "timestamp": 1797130279,
+           "value": "500.0"
+          }
+         ],
+         "series": {
+          "__name__": "http_server_duration_milliseconds_bucket",
+          "job": "hist",
+          "le": "+Inf",
+          "route": "/api"
+         }
+        }
+       ]
+      },
+      "hourwing": {
+       "series": {
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"+Inf\", \"route\": \"/api\"}": [
+         "10.0"
+        ],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"100\", \"route\": \"/api\"}": [
+         "9.0"
+        ],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"25\", \"route\": \"/api\"}": [
+         "5.0"
+        ],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"5\", \"route\": \"/api\"}": [
+         "2.0"
+        ],
+        "{\"__name__\": \"http_server_duration_milliseconds_count\", \"job\": \"hist\", \"route\": \"/api\"}": [
+         "10.0"
+        ],
+        "{\"__name__\": \"http_server_duration_milliseconds_sum\", \"job\": \"hist\", \"route\": \"/api\"}": [
+         "123.5"
+        ],
+        "{\"__name__\": \"labels_test\", \"__reserved__\": \"r\", \"a_b\": \"dot;underscore\", \"flag\": \"true\", \"job\": \"names\", \"k_\": \"unicode\", \"key_0day\": \"d\", \"key_private\": \"p\", \"ratio\": \"0.5\"}": [],
+        "{\"__name__\": \"rpc_latency_seconds\", \"fine\": \"no\", \"job\": \"exp\"}": [],
+        "{\"__name__\": \"rpc_latency_seconds\", \"fine\": \"yes\", \"job\": \"exp\"}": []
+       },
+       "exemplars": [
+        {
+         "exemplars": [
+          {
+           "labels": {
+            "span_id": "b7ad6b7169203331",
+            "trace_id": "0af7651916cd43dd8448eb211c80319c"
+           },
+           "timestamp": 1797130279,
+           "value": "60.0"
+          }
+         ],
+         "series": {
+          "__name__": "http_server_duration_milliseconds_bucket",
+          "job": "hist",
+          "le": "100",
+          "route": "/api"
+         }
+        },
+        {
+         "exemplars": [
+          {
+           "labels": {
+            "span_id": "eee19b7ec3c1b174",
+            "trace_id": "5b8efff798038103d269b633813fc60c",
+            "user": "u1"
+           },
+           "timestamp": 1797130279,
+           "value": "3.0"
+          }
+         ],
+         "series": {
+          "__name__": "http_server_duration_milliseconds_bucket",
+          "job": "hist",
+          "le": "5",
+          "route": "/api"
+         }
+        },
+        {
+         "exemplars": [
+          {
+           "labels": {
+            "trace_id": "5b8efff798038103d269b633813fc60c"
+           },
+           "timestamp": 1797130279,
+           "value": "500.0"
+          }
+         ],
+         "series": {
+          "__name__": "http_server_duration_milliseconds_bucket",
+          "job": "hist",
+          "le": "+Inf",
+          "route": "/api"
+         }
+        }
+       ]
+      }
+     },
+     "differences": [],
+     "partial_success": null
+    },
+    {
+     "case": "exponential_histograms",
+     "timestamp": 1797130280,
+     "statuses": {
+      "identity": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{}"
+       ]
+      },
+      "gzip": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{}"
+       ]
+      }
+     },
+     "observed": {
+      "prometheus": {
+       "series": {
+        "{\"__name__\": \"http_server_duration_milliseconds_sum\", \"job\": \"hist\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_count\", \"job\": \"hist\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"5\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"25\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"100\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"+Inf\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"rpc_latency_seconds\", \"fine\": \"no\", \"job\": \"exp\"}": [
+         {
+          "count": "9.0",
+          "sum": "4.5",
+          "buckets": [
+           [
+            1,
+            "-1.2968395546510096",
+            "-1.189207115002721",
+            "1.0"
+           ],
+           [
+            1,
+            "-1.189207115002721",
+            "-1.0905077326652577",
+            "1.0"
+           ],
+           [
+            3,
+            "-0",
+            "0",
+            "1.0"
+           ],
+           [
+            0,
+            "0.8408964152537144",
+            "0.9170040432046711",
+            "1.0"
+           ],
+           [
+            0,
+            "1",
+            "1.0905077326652577",
+            "2.0"
+           ],
+           [
+            0,
+            "1.0905077326652577",
+            "1.189207115002721",
+            "3.0"
+           ]
+          ]
+         }
+        ],
+        "{\"__name__\": \"rpc_latency_seconds\", \"fine\": \"yes\", \"job\": \"exp\"}": [
+         {
+          "count": "6.0",
+          "sum": "2.0",
+          "buckets": [
+           [
+            0,
+            "1",
+            "1.0027112750502025",
+            "3.0"
+           ],
+           [
+            0,
+            "1.0027112750502025",
+            "1.0054299011128027",
+            "3.0"
+           ]
+          ]
+         }
+        ],
+        "{\"__name__\": \"gc_pause_milliseconds_sum\", \"job\": \"sum\"}": [],
+        "{\"__name__\": \"gc_pause_milliseconds_count\", \"job\": \"sum\"}": [],
+        "{\"__name__\": \"gc_pause_milliseconds\", \"job\": \"sum\", \"quantile\": \"0.5\"}": [],
+        "{\"__name__\": \"gc_pause_milliseconds\", \"job\": \"sum\", \"quantile\": \"0.99\"}": []
+       },
+       "exemplars": []
+      },
+      "hourwing": {
+       "series": {
+        "{\"__name__\": \"gc_pause_milliseconds\", \"job\": \"sum\", \"quantile\": \"0.5\"}": [],
+        "{\"__name__\": \"gc_pause_milliseconds\", \"job\": \"sum\", \"quantile\": \"0.99\"}": [],
+        "{\"__name__\": \"gc_pause_milliseconds_count\", \"job\": \"sum\"}": [],
+        "{\"__name__\": \"gc_pause_milliseconds_sum\", \"job\": \"sum\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"+Inf\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"100\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"25\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"5\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_count\", \"job\": \"hist\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_sum\", \"job\": \"hist\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"rpc_latency_seconds\", \"fine\": \"no\", \"job\": \"exp\"}": [
+         {
+          "count": "9.0",
+          "sum": "4.5",
+          "buckets": [
+           [
+            1,
+            "-1.2968395546510096",
+            "-1.189207115002721",
+            "1.0"
+           ],
+           [
+            1,
+            "-1.189207115002721",
+            "-1.0905077326652577",
+            "1.0"
+           ],
+           [
+            3,
+            "-0",
+            "0",
+            "1.0"
+           ],
+           [
+            0,
+            "0.8408964152537144",
+            "0.9170040432046711",
+            "1.0"
+           ],
+           [
+            0,
+            "1",
+            "1.0905077326652577",
+            "2.0"
+           ],
+           [
+            0,
+            "1.0905077326652577",
+            "1.189207115002721",
+            "3.0"
+           ]
+          ]
+         }
+        ],
+        "{\"__name__\": \"rpc_latency_seconds\", \"fine\": \"yes\", \"job\": \"exp\"}": [
+         {
+          "count": "6.0",
+          "sum": "2.0",
+          "buckets": [
+           [
+            0,
+            "1",
+            "1.0027112750502025",
+            "3.0"
+           ],
+           [
+            0,
+            "1.0027112750502025",
+            "1.0054299011128027",
+            "3.0"
+           ]
+          ]
+         }
+        ]
+       },
+       "exemplars": []
+      }
+     },
+     "differences": [],
+     "partial_success": null
+    },
+    {
+     "case": "summary",
+     "timestamp": 1797130281,
+     "statuses": {
+      "identity": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{}"
+       ]
+      },
+      "gzip": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{}"
+       ]
+      }
+     },
+     "observed": {
+      "prometheus": {
+       "series": {
+        "{\"__name__\": \"rpc_latency_seconds\", \"fine\": \"no\", \"job\": \"exp\"}": [],
+        "{\"__name__\": \"rpc_latency_seconds\", \"fine\": \"yes\", \"job\": \"exp\"}": [],
+        "{\"__name__\": \"gc_pause_milliseconds_sum\", \"job\": \"sum\"}": [
+         "12.5"
+        ],
+        "{\"__name__\": \"gc_pause_milliseconds_count\", \"job\": \"sum\"}": [
+         "4.0"
+        ],
+        "{\"__name__\": \"gc_pause_milliseconds\", \"job\": \"sum\", \"quantile\": \"0.5\"}": [
+         "2.0"
+        ],
+        "{\"__name__\": \"gc_pause_milliseconds\", \"job\": \"sum\", \"quantile\": \"0.99\"}": [
+         "9.5"
+        ],
+        "{\"__name__\": \"up_down\", \"job\": \"stale\"}": []
+       },
+       "exemplars": []
+      },
+      "hourwing": {
+       "series": {
+        "{\"__name__\": \"gc_pause_milliseconds\", \"job\": \"sum\", \"quantile\": \"0.5\"}": [
+         "2.0"
+        ],
+        "{\"__name__\": \"gc_pause_milliseconds\", \"job\": \"sum\", \"quantile\": \"0.99\"}": [
+         "9.5"
+        ],
+        "{\"__name__\": \"gc_pause_milliseconds_count\", \"job\": \"sum\"}": [
+         "4.0"
+        ],
+        "{\"__name__\": \"gc_pause_milliseconds_sum\", \"job\": \"sum\"}": [
+         "12.5"
+        ],
+        "{\"__name__\": \"rpc_latency_seconds\", \"fine\": \"no\", \"job\": \"exp\"}": [],
+        "{\"__name__\": \"rpc_latency_seconds\", \"fine\": \"yes\", \"job\": \"exp\"}": [],
+        "{\"__name__\": \"up_down\", \"job\": \"stale\"}": []
+       },
+       "exemplars": []
+      }
+     },
+     "differences": [],
+     "partial_success": null
+    },
+    {
+     "case": "no_recorded_value",
+     "timestamp": 1797130282,
+     "statuses": {
+      "identity": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{}"
+       ]
+      },
+      "gzip": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{}"
+       ]
+      }
+     },
+     "observed": {
+      "prometheus": {
+       "series": {
+        "{\"__name__\": \"gc_pause_milliseconds_sum\", \"job\": \"sum\"}": [],
+        "{\"__name__\": \"gc_pause_milliseconds_count\", \"job\": \"sum\"}": [],
+        "{\"__name__\": \"gc_pause_milliseconds\", \"job\": \"sum\", \"quantile\": \"0.5\"}": [],
+        "{\"__name__\": \"gc_pause_milliseconds\", \"job\": \"sum\", \"quantile\": \"0.99\"}": [],
+        "{\"__name__\": \"up_down\", \"job\": \"stale\"}": []
+       },
+       "exemplars": []
+      },
+      "hourwing": {
+       "series": {
+        "{\"__name__\": \"gc_pause_milliseconds\", \"job\": \"sum\", \"quantile\": \"0.5\"}": [],
+        "{\"__name__\": \"gc_pause_milliseconds\", \"job\": \"sum\", \"quantile\": \"0.99\"}": [],
+        "{\"__name__\": \"gc_pause_milliseconds_count\", \"job\": \"sum\"}": [],
+        "{\"__name__\": \"gc_pause_milliseconds_sum\", \"job\": \"sum\"}": [],
+        "{\"__name__\": \"up_down\", \"job\": \"stale\"}": []
+       },
+       "exemplars": []
+      }
+     },
+     "differences": [],
+     "partial_success": null
+    },
+    {
+     "case": "delta_sum",
+     "timestamp": 1797130283,
+     "statuses": {
+      "identity": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{\"partialSuccess\":{\"rejectedDataPoints\":\"1\",\"errorMessage\":\"metric \\\"delta.requests\\\" has delta temporality, which is not supported: convert it to cumulative, for example with the deltatocumulative processor\"}}"
+       ]
+      },
+      "gzip": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{\"partialSuccess\":{\"rejectedDataPoints\":\"1\",\"errorMessage\":\"metric \\\"delta.requests\\\" has delta temporality, which is not supported: convert it to cumulative, for example with the deltatocumulative processor\"}}"
+       ]
+      }
+     },
+     "observed": {
+      "prometheus": {
+       "series": {
+        "{\"__name__\": \"up_down\", \"job\": \"stale\"}": [],
+        "{\"__name__\": \"mixed_ok\", \"job\": \"mixed\"}": []
+       },
+       "exemplars": []
+      },
+      "hourwing": {
+       "series": {
+        "{\"__name__\": \"mixed_ok\", \"job\": \"mixed\"}": [],
+        "{\"__name__\": \"up_down\", \"job\": \"stale\"}": []
+       },
+       "exemplars": []
+      }
+     },
+     "differences": [],
+     "partial_success": "{\"partialSuccess\":{\"rejectedDataPoints\":\"1\",\"errorMessage\":\"metric \\\"delta.requests\\\" has delta temporality, which is not supported: convert it to cumulative, for example with the deltatocumulative processor\"}}"
+    },
+    {
+     "case": "delta_next_to_cumulative",
+     "timestamp": 1797130284,
+     "statuses": {
+      "identity": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{\"partialSuccess\":{\"rejectedDataPoints\":\"1\",\"errorMessage\":\"metric \\\"mixed.delta\\\" has delta temporality, which is not supported: convert it to cumulative, for example with the deltatocumulative processor\"}}"
+       ]
+      },
+      "gzip": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{\"partialSuccess\":{\"rejectedDataPoints\":\"1\",\"errorMessage\":\"metric \\\"mixed.delta\\\" has delta temporality, which is not supported: convert it to cumulative, for example with the deltatocumulative processor\"}}"
+       ]
+      }
+     },
+     "observed": {
+      "prometheus": {
+       "series": {
+        "{\"__name__\": \"mixed_ok\", \"job\": \"mixed\"}": [
+         "7.0"
+        ],
+        "{\"__name__\": \"rw_exemplar_probe\", \"job\": \"rw\"}": []
+       },
+       "exemplars": []
+      },
+      "hourwing": {
+       "series": {
+        "{\"__name__\": \"mixed_ok\", \"job\": \"mixed\"}": [
+         "7.0"
+        ],
+        "{\"__name__\": \"rw_exemplar_probe\", \"job\": \"rw\"}": []
+       },
+       "exemplars": []
+      }
+     },
+     "differences": [],
+     "partial_success": "{\"partialSuccess\":{\"rejectedDataPoints\":\"1\",\"errorMessage\":\"metric \\\"mixed.delta\\\" has delta temporality, which is not supported: convert it to cumulative, for example with the deltatocumulative processor\"}}"
+    }
+   ],
+   "remote_write": {
+    "prometheus": 204,
+    "hourwing": 204,
+    "observed": {
+     "prometheus": {
+      "series": {
+       "{\"__name__\": \"mixed_ok\", \"job\": \"mixed\"}": [],
+       "{\"__name__\": \"rw_exemplar_probe\", \"job\": \"rw\"}": [
+        "2.5"
+       ]
+      },
+      "exemplars": [
+       {
+        "exemplars": [
+         {
+          "labels": {
+           "trace_id": "5b8efff798038103d269b633813fc60c"
+          },
+          "timestamp": 1797130285,
+          "value": "2.5"
+         }
+        ],
+        "series": {
+         "__name__": "rw_exemplar_probe",
+         "job": "rw"
+        }
+       }
+      ]
+     },
+     "hourwing": {
+      "series": {
+       "{\"__name__\": \"mixed_ok\", \"job\": \"mixed\"}": [],
+       "{\"__name__\": \"rw_exemplar_probe\", \"job\": \"rw\"}": [
+        "2.5"
+       ]
+      },
+      "exemplars": [
+       {
+        "exemplars": [
+         {
+          "labels": {
+           "trace_id": "5b8efff798038103d269b633813fc60c"
+          },
+          "timestamp": 1797130285,
+          "value": "2.5"
+         }
+        ],
+        "series": {
+         "__name__": "rw_exemplar_probe",
+         "job": "rw"
+        }
+       }
+      ]
+     }
+    },
+    "differences": []
+   },
+   "metadata": {
+    "prometheus": {},
+    "hourwing": {
+     "gc_pause_milliseconds": [
+      [
+       "summary",
+       "milliseconds"
+      ]
+     ],
+     "http_server_duration_milliseconds": [
+      [
+       "histogram",
+       "milliseconds"
+      ]
+     ],
+     "http_server_request_count_total": [
+      [
+       "counter",
+       ""
+      ]
+     ],
+     "labels_test": [
+      [
+       "gauge",
+       ""
+      ]
+     ],
+     "mixed_ok": [
+      [
+       "gauge",
+       ""
+      ]
+     ],
+     "network_io_rate_bytes_per_second": [
+      [
+       "gauge",
+       "bytes_per_second"
+      ]
+     ],
+     "process_cpu_time_seconds_total": [
+      [
+       "counter",
+       "seconds"
+      ]
+     ],
+     "queue_length": [
+      [
+       "gauge",
+       ""
+      ]
+     ],
+     "rpc_latency_seconds": [
+      [
+       "histogram",
+       "seconds"
+      ]
+     ],
+     "system_cpu_utilization_ratio": [
+      [
+       "gauge",
+       ""
+      ]
+     ],
+     "target_info": [
+      [
+       "gauge",
+       ""
+      ]
+     ],
+     "temperature_celsius": [
+      [
+       "gauge",
+       "celsius"
+      ]
+     ],
+     "up_down": [
+      [
+       "gauge",
+       ""
+      ]
+     ]
+    },
+    "expected": {
+     "http_server_request_count_total": [
+      [
+       "counter",
+       ""
+      ]
+     ],
+     "process_cpu_time_seconds_total": [
+      [
+       "counter",
+       "seconds"
+      ]
+     ],
+     "system_cpu_utilization_ratio": [
+      [
+       "gauge",
+       ""
+      ]
+     ],
+     "network_io_rate_bytes_per_second": [
+      [
+       "gauge",
+       "bytes_per_second"
+      ]
+     ],
+     "queue_length": [
+      [
+       "gauge",
+       ""
+      ]
+     ],
+     "temperature_celsius": [
+      [
+       "gauge",
+       "celsius"
+      ]
+     ],
+     "labels_test": [
+      [
+       "gauge",
+       ""
+      ]
+     ],
+     "http_server_duration_milliseconds": [
+      [
+       "histogram",
+       "milliseconds"
+      ]
+     ],
+     "rpc_latency_seconds": [
+      [
+       "histogram",
+       "seconds"
+      ]
+     ],
+     "gc_pause_milliseconds": [
+      [
+       "summary",
+       "milliseconds"
+      ]
+     ],
+     "up_down": [
+      [
+       "gauge",
+       ""
+      ]
+     ],
+     "mixed_ok": [
+      [
+       "gauge",
+       ""
+      ]
+     ],
+     "target_info": [
+      [
+       "gauge",
+       ""
+      ]
+     ]
+    }
+   },
+   "collector": {
+    "seconds": 30.0,
+    "series": {
+     "prometheus": 1158,
+     "hourwing": 1158
+    },
+    "series_by_job": {
+     "prometheus": {
+      "hostmetrics": 335,
+      "prometheus-self": 823
+     },
+     "hourwing": {
+      "hostmetrics": 335,
+      "prometheus-self": 823
+     }
+    },
+    "samples": {
+     "prometheus": 15741,
+     "hourwing": 15741
+    },
+    "metric_names": [
+     "go_gc_cleanups_executed_cleanups_total",
+     "go_gc_cleanups_queued_cleanups_total",
+     "go_gc_cycles_automatic_gc_cycles_total",
+     "go_gc_cycles_forced_gc_cycles_total",
+     "go_gc_cycles_gc_cycles_total",
+     "go_gc_duration_seconds",
+     "go_gc_duration_seconds_count",
+     "go_gc_duration_seconds_sum",
+     "go_gc_finalizers_executed_finalizers_total",
+     "go_gc_finalizers_queued_finalizers_total",
+     "go_gc_gogc_percent",
+     "go_gc_gomemlimit_bytes",
+     "go_gc_heap_allocs_by_size_bytes_bucket",
+     "go_gc_heap_allocs_by_size_bytes_count",
+     "go_gc_heap_allocs_by_size_bytes_sum",
+     "go_gc_heap_allocs_bytes_total",
+     "go_gc_heap_allocs_objects_total",
+     "go_gc_heap_frees_by_size_bytes_bucket",
+     "go_gc_heap_frees_by_size_bytes_count",
+     "go_gc_heap_frees_by_size_bytes_sum",
+     "go_gc_heap_frees_bytes_total",
+     "go_gc_heap_frees_objects_total",
+     "go_gc_heap_goal_bytes",
+     "go_gc_heap_live_bytes",
+     "go_gc_heap_objects_objects",
+     "go_gc_heap_tiny_allocs_objects_total",
+     "go_gc_limiter_last_enabled_gc_cycle",
+     "go_gc_pauses_seconds_bucket",
+     "go_gc_pauses_seconds_count",
+     "go_gc_pauses_seconds_sum",
+     "go_gc_scan_globals_bytes",
+     "go_gc_scan_heap_bytes",
+     "go_gc_scan_stack_bytes",
+     "go_gc_scan_total_bytes",
+     "go_gc_stack_starting_size_bytes",
+     "go_goroutines",
+     "go_info",
+     "go_memstats_alloc_bytes",
+     "go_memstats_alloc_bytes_total",
+     "go_memstats_buck_hash_sys_bytes",
+     "go_memstats_frees_total",
+     "go_memstats_gc_sys_bytes",
+     "go_memstats_heap_alloc_bytes",
+     "go_memstats_heap_idle_bytes",
+     "go_memstats_heap_inuse_bytes",
+     "go_memstats_heap_objects",
+     "go_memstats_heap_released_bytes",
+     "go_memstats_heap_sys_bytes",
+     "go_memstats_last_gc_time_seconds",
+     "go_memstats_mallocs_total",
+     "go_memstats_mcache_inuse_bytes",
+     "go_memstats_mcache_sys_bytes",
+     "go_memstats_mspan_inuse_bytes",
+     "go_memstats_mspan_sys_bytes",
+     "go_memstats_next_gc_bytes",
+     "go_memstats_other_sys_bytes",
+     "go_memstats_stack_inuse_bytes",
+     "go_memstats_stack_sys_bytes",
+     "go_memstats_sys_bytes",
+     "go_sched_gomaxprocs_threads",
+     "go_sched_goroutines_created_goroutines_total",
+     "go_sched_goroutines_goroutines",
+     "go_sched_goroutines_not_in_go_goroutines",
+     "go_sched_goroutines_runnable_goroutines",
+     "go_sched_goroutines_running_goroutines",
+     "go_sched_goroutines_waiting_goroutines",
+     "go_sched_latencies_seconds_bucket",
+     "go_sched_latencies_seconds_count",
+     "go_sched_latencies_seconds_sum",
+     "go_sched_pauses_stopping_gc_seconds_bucket",
+     "go_sched_pauses_stopping_gc_seconds_count",
+     "go_sched_pauses_stopping_gc_seconds_sum",
+     "go_sched_pauses_stopping_other_seconds_bucket",
+     "go_sched_pauses_stopping_other_seconds_count",
+     "go_sched_pauses_stopping_other_seconds_sum",
+     "go_sched_pauses_total_gc_seconds_bucket",
+     "go_sched_pauses_total_gc_seconds_count",
+     "go_sched_pauses_total_gc_seconds_sum",
+     "go_sched_pauses_total_other_seconds_bucket",
+     "go_sched_pauses_total_other_seconds_count",
+     "go_sched_pauses_total_other_seconds_sum",
+     "go_sched_threads_total_threads",
+     "go_sync_mutex_wait_seconds_total",
+     "go_threads",
+     "net_conntrack_dialer_conn_attempted_total",
+     "net_conntrack_dialer_conn_closed_total",
+     "net_conntrack_dialer_conn_established_total",
+     "net_conntrack_dialer_conn_failed_total",
+     "net_conntrack_listener_conn_accepted_total",
+     "net_conntrack_listener_conn_closed_total",
+     "process_cpu_seconds_total",
+     "process_max_fds",
+     "process_open_fds",
+     "process_start_time_seconds",
+     "process_virtual_memory_max_bytes",
+     "prometheus_api_notification_active_subscribers",
+     "prometheus_api_notification_updates_dropped_total",
+     "prometheus_api_notification_updates_sent_total",
+     "prometheus_api_otlp_appended_samples_without_metadata_total",
+     "prometheus_api_otlp_out_of_order_exemplars_total",
+     "prometheus_api_otlp_translation_warnings_total",
+     "prometheus_api_remote_write_invalid_labels_samples_total",
+     "prometheus_api_remote_write_without_metadata_appended_samples_total",
+     "prometheus_build_info",
+     "prometheus_config_last_reload_success_timestamp_seconds",
+     "prometheus_config_last_reload_successful",
+     "prometheus_engine_queries",
+     "prometheus_engine_queries_concurrent_max",
+     "prometheus_engine_query_duration_histogram_seconds_bucket",
+     "prometheus_engine_query_duration_histogram_seconds_count",
+     "prometheus_engine_query_duration_histogram_seconds_sum",
+     "prometheus_engine_query_duration_seconds",
+     "prometheus_engine_query_duration_seconds_count",
+     "prometheus_engine_query_duration_seconds_sum",
+     "prometheus_engine_query_log_enabled",
+     "prometheus_engine_query_log_failures_total",
+     "prometheus_engine_query_samples_read_total",
+     "prometheus_engine_query_samples_total",
+     "prometheus_http_request_duration_seconds_bucket",
+     "prometheus_http_request_duration_seconds_count",
+     "prometheus_http_request_duration_seconds_sum",
+     "prometheus_http_requests_total",
+     "prometheus_http_response_size_bytes_bucket",
+     "prometheus_http_response_size_bytes_count",
+     "prometheus_http_response_size_bytes_sum",
+     "prometheus_notifications_alertmanagers_discovered",
+     "prometheus_notifications_queue_capacity",
+     "prometheus_ready",
+     "prometheus_remote_read_handler_gate_wait_duration_seconds_bucket",
+     "prometheus_remote_read_handler_gate_wait_duration_seconds_count",
+     "prometheus_remote_read_handler_gate_wait_duration_seconds_sum",
+     "prometheus_remote_read_handler_queries",
+     "prometheus_remote_storage_exemplars_in_total",
+     "prometheus_remote_storage_highest_timestamp_in_seconds",
+     "prometheus_remote_storage_histograms_in_total",
+     "prometheus_remote_storage_samples_in_total",
+     "prometheus_remote_storage_string_interner_zero_reference_releases_total",
+     "prometheus_rule_evaluation_duration_histogram_seconds_bucket",
+     "prometheus_rule_evaluation_duration_histogram_seconds_count",
+     "prometheus_rule_evaluation_duration_histogram_seconds_sum",
+     "prometheus_rule_evaluation_duration_seconds",
+     "prometheus_rule_evaluation_duration_seconds_count",
+     "prometheus_rule_evaluation_duration_seconds_sum",
+     "prometheus_rule_group_duration_histogram_seconds_bucket",
+     "prometheus_rule_group_duration_histogram_seconds_count",
+     "prometheus_rule_group_duration_histogram_seconds_sum",
+     "prometheus_rule_group_duration_seconds",
+     "prometheus_rule_group_duration_seconds_count",
+     "prometheus_rule_group_duration_seconds_sum",
+     "prometheus_sd_azure_cache_hit_total",
+     "prometheus_sd_azure_failures_total",
+     "prometheus_sd_consul_rpc_duration_seconds",
+     "prometheus_sd_consul_rpc_duration_seconds_count",
+     "prometheus_sd_consul_rpc_duration_seconds_sum",
+     "prometheus_sd_consul_rpc_failures_total",
+     "prometheus_sd_dns_lookup_failures_total",
+     "prometheus_sd_dns_lookups_total",
+     "prometheus_sd_failed_configs",
+     "prometheus_sd_file_read_errors_total",
+     "prometheus_sd_file_scan_duration_seconds",
+     "prometheus_sd_file_scan_duration_seconds_count",
+     "prometheus_sd_file_scan_duration_seconds_sum",
+     "prometheus_sd_file_watcher_errors_total",
+     "prometheus_sd_http_failures_total",
+     "prometheus_sd_kubernetes_events_total",
+     "prometheus_sd_kubernetes_failures_total",
+     "prometheus_sd_kuma_fetch_duration_seconds",
+     "prometheus_sd_kuma_fetch_duration_seconds_count",
+     "prometheus_sd_kuma_fetch_duration_seconds_sum",
+     "prometheus_sd_kuma_fetch_failures_total",
+     "prometheus_sd_kuma_fetch_skipped_updates_total",
+     "prometheus_sd_linode_failures_total",
+     "prometheus_sd_nomad_failures_total",
+     "prometheus_sd_received_updates_total",
+     "prometheus_sd_updates_delayed_total",
+     "prometheus_sd_updates_total",
+     "prometheus_target_scrape_duration_seconds_bucket",
+     "prometheus_target_scrape_duration_seconds_count",
+     "prometheus_target_scrape_duration_seconds_sum",
+     "prometheus_target_scrape_pool_exceeded_label_limits_total",
+     "prometheus_target_scrape_pool_exceeded_target_limit_total",
+     "prometheus_target_scrape_pool_reloads_failed_total",
+     "prometheus_target_scrape_pool_reloads_total",
+     "prometheus_target_scrape_pools_failed_total",
+     "prometheus_target_scrape_pools_total",
+     "prometheus_target_scrapes_cache_flush_forced_total",
+     "prometheus_target_scrapes_exceeded_body_size_limit_total",
+     "prometheus_target_scrapes_exceeded_native_histogram_bucket_limit_total",
+     "prometheus_target_scrapes_exceeded_sample_limit_total",
+     "prometheus_target_scrapes_exemplar_out_of_order_total",
+     "prometheus_target_scrapes_sample_duplicate_timestamp_total",
+     "prometheus_target_scrapes_sample_out_of_bounds_total",
+     "prometheus_target_scrapes_sample_out_of_order_total",
+     "prometheus_template_text_expansion_failures_total",
+     "prometheus_template_text_expansions_total",
+     "prometheus_treecache_watcher_goroutines",
+     "prometheus_treecache_zookeeper_failures_total",
+     "prometheus_tsdb_blocks_loaded",
+     "prometheus_tsdb_checkpoint_creations_failed_total",
+     "prometheus_tsdb_checkpoint_creations_total",
+     "prometheus_tsdb_checkpoint_deletions_failed_total",
+     "prometheus_tsdb_checkpoint_deletions_total",
+     "prometheus_tsdb_clean_start",
+     "prometheus_tsdb_compaction_chunk_range_seconds_bucket",
+     "prometheus_tsdb_compaction_chunk_range_seconds_count",
+     "prometheus_tsdb_compaction_chunk_range_seconds_sum",
+     "prometheus_tsdb_compaction_chunk_samples_bucket",
+     "prometheus_tsdb_compaction_chunk_samples_count",
+     "prometheus_tsdb_compaction_chunk_samples_sum",
+     "prometheus_tsdb_compaction_chunk_size_bytes_bucket",
+     "prometheus_tsdb_compaction_chunk_size_bytes_count",
+     "prometheus_tsdb_compaction_chunk_size_bytes_sum",
+     "prometheus_tsdb_compaction_duration_seconds_bucket",
+     "prometheus_tsdb_compaction_duration_seconds_count",
+     "prometheus_tsdb_compaction_duration_seconds_sum",
+     "prometheus_tsdb_compaction_populating_block",
+     "prometheus_tsdb_compactions_failed_total",
+     "prometheus_tsdb_compactions_skipped_total",
+     "prometheus_tsdb_compactions_total",
+     "prometheus_tsdb_compactions_triggered_total",
+     "prometheus_tsdb_data_replay_duration_seconds",
+     "prometheus_tsdb_duplicate_samples_total",
+     "prometheus_tsdb_exemplar_exemplars_appended_total",
+     "prometheus_tsdb_exemplar_exemplars_in_storage",
+     "prometheus_tsdb_exemplar_last_exemplars_timestamp_seconds",
+     "prometheus_tsdb_exemplar_max_exemplars",
+     "prometheus_tsdb_exemplar_out_of_order_exemplars_total",
+     "prometheus_tsdb_exemplar_series_with_exemplars_in_storage",
+     "prometheus_tsdb_head_active_appenders",
+     "prometheus_tsdb_head_appenders_created_total",
+     "prometheus_tsdb_head_chunk_reads_of_removed_series_total",
+     "prometheus_tsdb_head_chunks",
+     "prometheus_tsdb_head_chunks_created_total",
+     "prometheus_tsdb_head_chunks_removed_total",
+     "prometheus_tsdb_head_chunks_storage_size_bytes",
+     "prometheus_tsdb_head_gc_duration_seconds_count",
+     "prometheus_tsdb_head_gc_duration_seconds_sum",
+     "prometheus_tsdb_head_max_time",
+     "prometheus_tsdb_head_max_time_seconds",
+     "prometheus_tsdb_head_min_time",
+     "prometheus_tsdb_head_min_time_seconds",
+     "prometheus_tsdb_head_native_histogram_buckets",
+     "prometheus_tsdb_head_native_histogram_series",
+     "prometheus_tsdb_head_out_of_order_samples_appended_total",
+     "prometheus_tsdb_head_samples_appended_total",
+     "prometheus_tsdb_head_series",
+     "prometheus_tsdb_head_series_created_total",
+     "prometheus_tsdb_head_series_not_found_total",
+     "prometheus_tsdb_head_series_pending_commit_underflow_total",
+     "prometheus_tsdb_head_series_removed_total",
+     "prometheus_tsdb_head_stale_series",
+     "prometheus_tsdb_head_truncations_failed_total",
+     "prometheus_tsdb_head_truncations_total",
+     "prometheus_tsdb_isolation_high_watermark",
+     "prometheus_tsdb_isolation_low_watermark",
+     "prometheus_tsdb_lowest_timestamp",
+     "prometheus_tsdb_lowest_timestamp_seconds",
+     "prometheus_tsdb_mmap_chunk_corruptions_total",
+     "prometheus_tsdb_mmap_chunks_total",
+     "prometheus_tsdb_out_of_bound_samples_total",
+     "prometheus_tsdb_out_of_order_samples_total",
+     "prometheus_tsdb_out_of_order_wbl_completed_pages_total",
+     "prometheus_tsdb_out_of_order_wbl_fsync_duration_seconds",
+     "prometheus_tsdb_out_of_order_wbl_fsync_duration_seconds_count",
+     "prometheus_tsdb_out_of_order_wbl_fsync_duration_seconds_sum",
+     "prometheus_tsdb_out_of_order_wbl_page_flushes_total",
+     "prometheus_tsdb_out_of_order_wbl_record_part_writes_total",
+     "prometheus_tsdb_out_of_order_wbl_record_parts_bytes_written_total",
+     "prometheus_tsdb_out_of_order_wbl_segment_current",
+     "prometheus_tsdb_out_of_order_wbl_storage_size_bytes",
+     "prometheus_tsdb_out_of_order_wbl_truncations_failed_total",
+     "prometheus_tsdb_out_of_order_wbl_truncations_total",
+     "prometheus_tsdb_out_of_order_wbl_writes_failed_total",
+     "prometheus_tsdb_reloads_failures_total",
+     "prometheus_tsdb_reloads_total",
+     "prometheus_tsdb_retention_limit_bytes",
+     "prometheus_tsdb_retention_limit_percentage",
+     "prometheus_tsdb_retention_limit_seconds",
+     "prometheus_tsdb_sample_ooo_delta_bucket",
+     "prometheus_tsdb_sample_ooo_delta_count",
+     "prometheus_tsdb_sample_ooo_delta_sum",
+     "prometheus_tsdb_selected_series_compaction_duration_seconds_bucket",
+     "prometheus_tsdb_selected_series_compaction_duration_seconds_count",
+     "prometheus_tsdb_selected_series_compaction_duration_seconds_sum",
+     "prometheus_tsdb_selected_series_compactions_failed_total",
+     "prometheus_tsdb_selected_series_compactions_triggered_total",
+     "prometheus_tsdb_size_retentions_total",
+     "prometheus_tsdb_snapshot_replay_error_total",
+     "prometheus_tsdb_stale_series_compaction_duration_seconds_bucket",
+     "prometheus_tsdb_stale_series_compaction_duration_seconds_count",
+     "prometheus_tsdb_stale_series_compaction_duration_seconds_sum",
+     "prometheus_tsdb_stale_series_compactions_failed_total",
+     "prometheus_tsdb_stale_series_compactions_triggered_total",
+     "prometheus_tsdb_storage_blocks_bytes",
+     "prometheus_tsdb_symbol_table_size_bytes",
+     "prometheus_tsdb_time_retentions_total",
+     "prometheus_tsdb_tombstone_cleanup_seconds_bucket",
+     "prometheus_tsdb_tombstone_cleanup_seconds_count",
+     "prometheus_tsdb_tombstone_cleanup_seconds_sum",
+     "prometheus_tsdb_too_old_samples_total",
+     "prometheus_tsdb_vertical_compactions_total",
+     "prometheus_tsdb_wal_completed_pages_total",
+     "prometheus_tsdb_wal_corruptions_total",
+     "prometheus_tsdb_wal_fsync_duration_seconds",
+     "prometheus_tsdb_wal_fsync_duration_seconds_count",
+     "prometheus_tsdb_wal_fsync_duration_seconds_sum",
+     "prometheus_tsdb_wal_page_flushes_total",
+     "prometheus_tsdb_wal_record_bytes_saved_total",
+     "prometheus_tsdb_wal_record_part_writes_total",
+     "prometheus_tsdb_wal_record_parts_bytes_written_total",
+     "prometheus_tsdb_wal_segment_current",
+     "prometheus_tsdb_wal_storage_size_bytes",
+     "prometheus_tsdb_wal_truncate_duration_seconds_count",
+     "prometheus_tsdb_wal_truncate_duration_seconds_sum",
+     "prometheus_tsdb_wal_truncations_failed_total",
+     "prometheus_tsdb_wal_truncations_total",
+     "prometheus_tsdb_wal_writes_failed_total",
+     "prometheus_web_federation_errors_total",
+     "prometheus_web_federation_warnings_total",
+     "promhttp_metric_handler_requests_in_flight",
+     "promhttp_metric_handler_requests_total",
+     "scrape_duration_seconds",
+     "scrape_samples_post_metric_relabeling",
+     "scrape_samples_scraped",
+     "scrape_series_added",
+     "system_cpu_load_average_15m",
+     "system_cpu_load_average_1m",
+     "system_cpu_load_average_5m",
+     "system_filesystem_inodes_usage",
+     "system_filesystem_usage_bytes",
+     "system_memory_usage_bytes",
+     "system_network_connections",
+     "system_network_dropped_total",
+     "system_network_errors_total",
+     "system_network_io_bytes_total",
+     "system_network_packets_total",
+     "system_paging_faults_total",
+     "system_paging_operations_total",
+     "system_paging_usage_bytes",
+     "target_info",
+     "up"
+    ],
+    "hourwing_exporter_errors": [],
+    "prometheus_exporter_errors": [],
+    "other_collector_errors": [],
+    "differences": [],
+    "difference_count": 0
+   },
+   "failures": []
+  },
+  {
+   "versions": {
+    "hourwing": "hourwing 0.1.0 (peer protocol 1, cluster versions 1)",
+    "prometheus": "prometheus, version 3.17.0 (branch: HEAD, revision: 09044a3c117f4690a75518ae0ef591a9c7181939)",
+    "collector": "otelcol version 0.167.0"
+   },
+   "cases": [
+    {
+     "case": "counter_with_units_and_target_info",
+     "timestamp": 1797130321,
+     "statuses": {
+      "identity": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{}"
+       ]
+      },
+      "gzip": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{}"
+       ]
+      }
+     },
+     "observed": {
+      "prometheus": {
+       "series": {
+        "{\"__name__\": \"http_server_request_count_total\", \"http_request_method\": \"GET\", \"http_response_status_code\": \"200\", \"instance\": \"pod-7\", \"job\": \"shop/checkout\"}": [
+         "42.0"
+        ],
+        "{\"__name__\": \"process_cpu_time_seconds_total\", \"instance\": \"pod-7\", \"job\": \"shop/checkout\"}": [
+         "1.25"
+        ],
+        "{\"__name__\": \"target_info\", \"cloud_region\": \"eu-west-1\", \"host_name\": \"node-a\", \"instance\": \"pod-7\", \"job\": \"shop/checkout\", \"replicas\": \"3\"}": [
+         "1.0"
+        ],
+        "{\"__name__\": \"system_cpu_utilization_ratio\", \"cpu\": \"0\", \"job\": \"api\", \"state\": \"user\"}": [],
+        "{\"__name__\": \"network_io_rate_bytes_per_second\", \"job\": \"api\"}": [],
+        "{\"__name__\": \"queue_length\", \"job\": \"api\"}": [],
+        "{\"__name__\": \"temperature_celsius\", \"job\": \"api\", \"room\": \"a\"}": [],
+        "{\"__name__\": \"temperature_celsius\", \"job\": \"api\", \"room\": \"b\"}": []
+       },
+       "exemplars": [
+        {
+         "exemplars": [
+          {
+           "labels": {
+            "span_id": "eee19b7ec3c1b174",
+            "trace_id": "5b8efff798038103d269b633813fc60c"
+           },
+           "timestamp": 1797130321,
+           "value": "1.0"
+          }
+         ],
+         "series": {
+          "__name__": "http_server_request_count_total",
+          "http_request_method": "GET",
+          "http_response_status_code": "200",
+          "instance": "pod-7",
+          "job": "shop/checkout"
+         }
+        }
+       ]
+      },
+      "hourwing": {
+       "series": {
+        "{\"__name__\": \"http_server_request_count_total\", \"http_request_method\": \"GET\", \"http_response_status_code\": \"200\", \"instance\": \"pod-7\", \"job\": \"shop/checkout\"}": [
+         "42.0"
+        ],
+        "{\"__name__\": \"network_io_rate_bytes_per_second\", \"job\": \"api\"}": [],
+        "{\"__name__\": \"process_cpu_time_seconds_total\", \"instance\": \"pod-7\", \"job\": \"shop/checkout\"}": [
+         "1.25"
+        ],
+        "{\"__name__\": \"queue_length\", \"job\": \"api\"}": [],
+        "{\"__name__\": \"system_cpu_utilization_ratio\", \"cpu\": \"0\", \"job\": \"api\", \"state\": \"user\"}": [],
+        "{\"__name__\": \"target_info\", \"cloud_region\": \"eu-west-1\", \"host_name\": \"node-a\", \"instance\": \"pod-7\", \"job\": \"shop/checkout\", \"replicas\": \"3\"}": [
+         "1.0"
+        ],
+        "{\"__name__\": \"temperature_celsius\", \"job\": \"api\", \"room\": \"a\"}": [],
+        "{\"__name__\": \"temperature_celsius\", \"job\": \"api\", \"room\": \"b\"}": []
+       },
+       "exemplars": [
+        {
+         "exemplars": [
+          {
+           "labels": {
+            "span_id": "eee19b7ec3c1b174",
+            "trace_id": "5b8efff798038103d269b633813fc60c"
+           },
+           "timestamp": 1797130321,
+           "value": "1.0"
+          }
+         ],
+         "series": {
+          "__name__": "http_server_request_count_total",
+          "http_request_method": "GET",
+          "http_response_status_code": "200",
+          "instance": "pod-7",
+          "job": "shop/checkout"
+         }
+        }
+       ]
+      }
+     },
+     "differences": [],
+     "partial_success": null
+    },
+    {
+     "case": "gauges_ratio_bytes_and_per_unit",
+     "timestamp": 1797130322,
+     "statuses": {
+      "identity": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{}"
+       ]
+      },
+      "gzip": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{}"
+       ]
+      }
+     },
+     "observed": {
+      "prometheus": {
+       "series": {
+        "{\"__name__\": \"http_server_request_count_total\", \"http_request_method\": \"GET\", \"http_response_status_code\": \"200\", \"instance\": \"pod-7\", \"job\": \"shop/checkout\"}": [],
+        "{\"__name__\": \"process_cpu_time_seconds_total\", \"instance\": \"pod-7\", \"job\": \"shop/checkout\"}": [],
+        "{\"__name__\": \"target_info\", \"cloud_region\": \"eu-west-1\", \"host_name\": \"node-a\", \"instance\": \"pod-7\", \"job\": \"shop/checkout\", \"replicas\": \"3\"}": [],
+        "{\"__name__\": \"system_cpu_utilization_ratio\", \"cpu\": \"0\", \"job\": \"api\", \"state\": \"user\"}": [
+         "0.375"
+        ],
+        "{\"__name__\": \"network_io_rate_bytes_per_second\", \"job\": \"api\"}": [
+         "1024.5"
+        ],
+        "{\"__name__\": \"queue_length\", \"job\": \"api\"}": [
+         "-3.0"
+        ],
+        "{\"__name__\": \"temperature_celsius\", \"job\": \"api\", \"room\": \"a\"}": [
+         "21.5"
+        ],
+        "{\"__name__\": \"temperature_celsius\", \"job\": \"api\", \"room\": \"b\"}": [
+         "19.0"
+        ],
+        "{\"__name__\": \"labels_test\", \"__reserved__\": \"r\", \"a_b\": \"dot;underscore\", \"flag\": \"true\", \"job\": \"names\", \"k_\": \"unicode\", \"key_0day\": \"d\", \"key_private\": \"p\", \"ratio\": \"0.5\"}": []
+       },
+       "exemplars": []
+      },
+      "hourwing": {
+       "series": {
+        "{\"__name__\": \"http_server_request_count_total\", \"http_request_method\": \"GET\", \"http_response_status_code\": \"200\", \"instance\": \"pod-7\", \"job\": \"shop/checkout\"}": [],
+        "{\"__name__\": \"labels_test\", \"__reserved__\": \"r\", \"a_b\": \"dot;underscore\", \"flag\": \"true\", \"job\": \"names\", \"k_\": \"unicode\", \"key_0day\": \"d\", \"key_private\": \"p\", \"ratio\": \"0.5\"}": [],
+        "{\"__name__\": \"network_io_rate_bytes_per_second\", \"job\": \"api\"}": [
+         "1024.5"
+        ],
+        "{\"__name__\": \"process_cpu_time_seconds_total\", \"instance\": \"pod-7\", \"job\": \"shop/checkout\"}": [],
+        "{\"__name__\": \"queue_length\", \"job\": \"api\"}": [
+         "-3.0"
+        ],
+        "{\"__name__\": \"system_cpu_utilization_ratio\", \"cpu\": \"0\", \"job\": \"api\", \"state\": \"user\"}": [
+         "0.375"
+        ],
+        "{\"__name__\": \"target_info\", \"cloud_region\": \"eu-west-1\", \"host_name\": \"node-a\", \"instance\": \"pod-7\", \"job\": \"shop/checkout\", \"replicas\": \"3\"}": [],
+        "{\"__name__\": \"temperature_celsius\", \"job\": \"api\", \"room\": \"a\"}": [
+         "21.5"
+        ],
+        "{\"__name__\": \"temperature_celsius\", \"job\": \"api\", \"room\": \"b\"}": [
+         "19.0"
+        ]
+       },
+       "exemplars": []
+      }
+     },
+     "differences": [],
+     "partial_success": null
+    },
+    {
+     "case": "attribute_names_collide_and_sanitize",
+     "timestamp": 1797130323,
+     "statuses": {
+      "identity": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{}"
+       ]
+      },
+      "gzip": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{}"
+       ]
+      }
+     },
+     "observed": {
+      "prometheus": {
+       "series": {
+        "{\"__name__\": \"system_cpu_utilization_ratio\", \"cpu\": \"0\", \"job\": \"api\", \"state\": \"user\"}": [],
+        "{\"__name__\": \"network_io_rate_bytes_per_second\", \"job\": \"api\"}": [],
+        "{\"__name__\": \"queue_length\", \"job\": \"api\"}": [],
+        "{\"__name__\": \"temperature_celsius\", \"job\": \"api\", \"room\": \"a\"}": [],
+        "{\"__name__\": \"temperature_celsius\", \"job\": \"api\", \"room\": \"b\"}": [],
+        "{\"__name__\": \"labels_test\", \"__reserved__\": \"r\", \"a_b\": \"dot;underscore\", \"flag\": \"true\", \"job\": \"names\", \"k_\": \"unicode\", \"key_0day\": \"d\", \"key_private\": \"p\", \"ratio\": \"0.5\"}": [
+         "1.0"
+        ],
+        "{\"__name__\": \"http_server_duration_milliseconds_sum\", \"job\": \"hist\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_count\", \"job\": \"hist\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"5\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"25\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"100\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"+Inf\", \"route\": \"/api\"}": []
+       },
+       "exemplars": []
+      },
+      "hourwing": {
+       "series": {
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"+Inf\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"100\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"25\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"5\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_count\", \"job\": \"hist\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_sum\", \"job\": \"hist\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"labels_test\", \"__reserved__\": \"r\", \"a_b\": \"dot;underscore\", \"flag\": \"true\", \"job\": \"names\", \"k_\": \"unicode\", \"key_0day\": \"d\", \"key_private\": \"p\", \"ratio\": \"0.5\"}": [
+         "1.0"
+        ],
+        "{\"__name__\": \"network_io_rate_bytes_per_second\", \"job\": \"api\"}": [],
+        "{\"__name__\": \"queue_length\", \"job\": \"api\"}": [],
+        "{\"__name__\": \"system_cpu_utilization_ratio\", \"cpu\": \"0\", \"job\": \"api\", \"state\": \"user\"}": [],
+        "{\"__name__\": \"temperature_celsius\", \"job\": \"api\", \"room\": \"a\"}": [],
+        "{\"__name__\": \"temperature_celsius\", \"job\": \"api\", \"room\": \"b\"}": []
+       },
+       "exemplars": []
+      }
+     },
+     "differences": [],
+     "partial_success": null
+    },
+    {
+     "case": "explicit_histogram_with_exemplars",
+     "timestamp": 1797130324,
+     "statuses": {
+      "identity": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{}"
+       ]
+      },
+      "gzip": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{}"
+       ]
+      }
+     },
+     "observed": {
+      "prometheus": {
+       "series": {
+        "{\"__name__\": \"labels_test\", \"__reserved__\": \"r\", \"a_b\": \"dot;underscore\", \"flag\": \"true\", \"job\": \"names\", \"k_\": \"unicode\", \"key_0day\": \"d\", \"key_private\": \"p\", \"ratio\": \"0.5\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_sum\", \"job\": \"hist\", \"route\": \"/api\"}": [
+         "123.5"
+        ],
+        "{\"__name__\": \"http_server_duration_milliseconds_count\", \"job\": \"hist\", \"route\": \"/api\"}": [
+         "10.0"
+        ],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"5\", \"route\": \"/api\"}": [
+         "2.0"
+        ],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"25\", \"route\": \"/api\"}": [
+         "5.0"
+        ],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"100\", \"route\": \"/api\"}": [
+         "9.0"
+        ],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"+Inf\", \"route\": \"/api\"}": [
+         "10.0"
+        ],
+        "{\"__name__\": \"rpc_latency_seconds\", \"fine\": \"no\", \"job\": \"exp\"}": [],
+        "{\"__name__\": \"rpc_latency_seconds\", \"fine\": \"yes\", \"job\": \"exp\"}": []
+       },
+       "exemplars": [
+        {
+         "exemplars": [
+          {
+           "labels": {
+            "span_id": "b7ad6b7169203331",
+            "trace_id": "0af7651916cd43dd8448eb211c80319c"
+           },
+           "timestamp": 1797130324,
+           "value": "60.0"
+          }
+         ],
+         "series": {
+          "__name__": "http_server_duration_milliseconds_bucket",
+          "job": "hist",
+          "le": "100",
+          "route": "/api"
+         }
+        },
+        {
+         "exemplars": [
+          {
+           "labels": {
+            "span_id": "eee19b7ec3c1b174",
+            "trace_id": "5b8efff798038103d269b633813fc60c",
+            "user": "u1"
+           },
+           "timestamp": 1797130324,
+           "value": "3.0"
+          }
+         ],
+         "series": {
+          "__name__": "http_server_duration_milliseconds_bucket",
+          "job": "hist",
+          "le": "5",
+          "route": "/api"
+         }
+        },
+        {
+         "exemplars": [
+          {
+           "labels": {
+            "trace_id": "5b8efff798038103d269b633813fc60c"
+           },
+           "timestamp": 1797130324,
+           "value": "500.0"
+          }
+         ],
+         "series": {
+          "__name__": "http_server_duration_milliseconds_bucket",
+          "job": "hist",
+          "le": "+Inf",
+          "route": "/api"
+         }
+        }
+       ]
+      },
+      "hourwing": {
+       "series": {
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"+Inf\", \"route\": \"/api\"}": [
+         "10.0"
+        ],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"100\", \"route\": \"/api\"}": [
+         "9.0"
+        ],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"25\", \"route\": \"/api\"}": [
+         "5.0"
+        ],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"5\", \"route\": \"/api\"}": [
+         "2.0"
+        ],
+        "{\"__name__\": \"http_server_duration_milliseconds_count\", \"job\": \"hist\", \"route\": \"/api\"}": [
+         "10.0"
+        ],
+        "{\"__name__\": \"http_server_duration_milliseconds_sum\", \"job\": \"hist\", \"route\": \"/api\"}": [
+         "123.5"
+        ],
+        "{\"__name__\": \"labels_test\", \"__reserved__\": \"r\", \"a_b\": \"dot;underscore\", \"flag\": \"true\", \"job\": \"names\", \"k_\": \"unicode\", \"key_0day\": \"d\", \"key_private\": \"p\", \"ratio\": \"0.5\"}": [],
+        "{\"__name__\": \"rpc_latency_seconds\", \"fine\": \"no\", \"job\": \"exp\"}": [],
+        "{\"__name__\": \"rpc_latency_seconds\", \"fine\": \"yes\", \"job\": \"exp\"}": []
+       },
+       "exemplars": [
+        {
+         "exemplars": [
+          {
+           "labels": {
+            "span_id": "b7ad6b7169203331",
+            "trace_id": "0af7651916cd43dd8448eb211c80319c"
+           },
+           "timestamp": 1797130324,
+           "value": "60.0"
+          }
+         ],
+         "series": {
+          "__name__": "http_server_duration_milliseconds_bucket",
+          "job": "hist",
+          "le": "100",
+          "route": "/api"
+         }
+        },
+        {
+         "exemplars": [
+          {
+           "labels": {
+            "span_id": "eee19b7ec3c1b174",
+            "trace_id": "5b8efff798038103d269b633813fc60c",
+            "user": "u1"
+           },
+           "timestamp": 1797130324,
+           "value": "3.0"
+          }
+         ],
+         "series": {
+          "__name__": "http_server_duration_milliseconds_bucket",
+          "job": "hist",
+          "le": "5",
+          "route": "/api"
+         }
+        },
+        {
+         "exemplars": [
+          {
+           "labels": {
+            "trace_id": "5b8efff798038103d269b633813fc60c"
+           },
+           "timestamp": 1797130324,
+           "value": "500.0"
+          }
+         ],
+         "series": {
+          "__name__": "http_server_duration_milliseconds_bucket",
+          "job": "hist",
+          "le": "+Inf",
+          "route": "/api"
+         }
+        }
+       ]
+      }
+     },
+     "differences": [],
+     "partial_success": null
+    },
+    {
+     "case": "exponential_histograms",
+     "timestamp": 1797130325,
+     "statuses": {
+      "identity": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{}"
+       ]
+      },
+      "gzip": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{}"
+       ]
+      }
+     },
+     "observed": {
+      "prometheus": {
+       "series": {
+        "{\"__name__\": \"http_server_duration_milliseconds_sum\", \"job\": \"hist\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_count\", \"job\": \"hist\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"5\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"25\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"100\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"+Inf\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"rpc_latency_seconds\", \"fine\": \"no\", \"job\": \"exp\"}": [
+         {
+          "count": "9.0",
+          "sum": "4.5",
+          "buckets": [
+           [
+            1,
+            "-1.2968395546510096",
+            "-1.189207115002721",
+            "1.0"
+           ],
+           [
+            1,
+            "-1.189207115002721",
+            "-1.0905077326652577",
+            "1.0"
+           ],
+           [
+            3,
+            "-0",
+            "0",
+            "1.0"
+           ],
+           [
+            0,
+            "0.8408964152537144",
+            "0.9170040432046711",
+            "1.0"
+           ],
+           [
+            0,
+            "1",
+            "1.0905077326652577",
+            "2.0"
+           ],
+           [
+            0,
+            "1.0905077326652577",
+            "1.189207115002721",
+            "3.0"
+           ]
+          ]
+         }
+        ],
+        "{\"__name__\": \"rpc_latency_seconds\", \"fine\": \"yes\", \"job\": \"exp\"}": [
+         {
+          "count": "6.0",
+          "sum": "2.0",
+          "buckets": [
+           [
+            0,
+            "1",
+            "1.0027112750502025",
+            "3.0"
+           ],
+           [
+            0,
+            "1.0027112750502025",
+            "1.0054299011128027",
+            "3.0"
+           ]
+          ]
+         }
+        ],
+        "{\"__name__\": \"gc_pause_milliseconds_sum\", \"job\": \"sum\"}": [],
+        "{\"__name__\": \"gc_pause_milliseconds_count\", \"job\": \"sum\"}": [],
+        "{\"__name__\": \"gc_pause_milliseconds\", \"job\": \"sum\", \"quantile\": \"0.5\"}": [],
+        "{\"__name__\": \"gc_pause_milliseconds\", \"job\": \"sum\", \"quantile\": \"0.99\"}": []
+       },
+       "exemplars": []
+      },
+      "hourwing": {
+       "series": {
+        "{\"__name__\": \"gc_pause_milliseconds\", \"job\": \"sum\", \"quantile\": \"0.5\"}": [],
+        "{\"__name__\": \"gc_pause_milliseconds\", \"job\": \"sum\", \"quantile\": \"0.99\"}": [],
+        "{\"__name__\": \"gc_pause_milliseconds_count\", \"job\": \"sum\"}": [],
+        "{\"__name__\": \"gc_pause_milliseconds_sum\", \"job\": \"sum\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"+Inf\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"100\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"25\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_bucket\", \"job\": \"hist\", \"le\": \"5\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_count\", \"job\": \"hist\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"http_server_duration_milliseconds_sum\", \"job\": \"hist\", \"route\": \"/api\"}": [],
+        "{\"__name__\": \"rpc_latency_seconds\", \"fine\": \"no\", \"job\": \"exp\"}": [
+         {
+          "count": "9.0",
+          "sum": "4.5",
+          "buckets": [
+           [
+            1,
+            "-1.2968395546510096",
+            "-1.189207115002721",
+            "1.0"
+           ],
+           [
+            1,
+            "-1.189207115002721",
+            "-1.0905077326652577",
+            "1.0"
+           ],
+           [
+            3,
+            "-0",
+            "0",
+            "1.0"
+           ],
+           [
+            0,
+            "0.8408964152537144",
+            "0.9170040432046711",
+            "1.0"
+           ],
+           [
+            0,
+            "1",
+            "1.0905077326652577",
+            "2.0"
+           ],
+           [
+            0,
+            "1.0905077326652577",
+            "1.189207115002721",
+            "3.0"
+           ]
+          ]
+         }
+        ],
+        "{\"__name__\": \"rpc_latency_seconds\", \"fine\": \"yes\", \"job\": \"exp\"}": [
+         {
+          "count": "6.0",
+          "sum": "2.0",
+          "buckets": [
+           [
+            0,
+            "1",
+            "1.0027112750502025",
+            "3.0"
+           ],
+           [
+            0,
+            "1.0027112750502025",
+            "1.0054299011128027",
+            "3.0"
+           ]
+          ]
+         }
+        ]
+       },
+       "exemplars": []
+      }
+     },
+     "differences": [],
+     "partial_success": null
+    },
+    {
+     "case": "summary",
+     "timestamp": 1797130326,
+     "statuses": {
+      "identity": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{}"
+       ]
+      },
+      "gzip": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{}"
+       ]
+      }
+     },
+     "observed": {
+      "prometheus": {
+       "series": {
+        "{\"__name__\": \"rpc_latency_seconds\", \"fine\": \"no\", \"job\": \"exp\"}": [],
+        "{\"__name__\": \"rpc_latency_seconds\", \"fine\": \"yes\", \"job\": \"exp\"}": [],
+        "{\"__name__\": \"gc_pause_milliseconds_sum\", \"job\": \"sum\"}": [
+         "12.5"
+        ],
+        "{\"__name__\": \"gc_pause_milliseconds_count\", \"job\": \"sum\"}": [
+         "4.0"
+        ],
+        "{\"__name__\": \"gc_pause_milliseconds\", \"job\": \"sum\", \"quantile\": \"0.5\"}": [
+         "2.0"
+        ],
+        "{\"__name__\": \"gc_pause_milliseconds\", \"job\": \"sum\", \"quantile\": \"0.99\"}": [
+         "9.5"
+        ],
+        "{\"__name__\": \"up_down\", \"job\": \"stale\"}": []
+       },
+       "exemplars": []
+      },
+      "hourwing": {
+       "series": {
+        "{\"__name__\": \"gc_pause_milliseconds\", \"job\": \"sum\", \"quantile\": \"0.5\"}": [
+         "2.0"
+        ],
+        "{\"__name__\": \"gc_pause_milliseconds\", \"job\": \"sum\", \"quantile\": \"0.99\"}": [
+         "9.5"
+        ],
+        "{\"__name__\": \"gc_pause_milliseconds_count\", \"job\": \"sum\"}": [
+         "4.0"
+        ],
+        "{\"__name__\": \"gc_pause_milliseconds_sum\", \"job\": \"sum\"}": [
+         "12.5"
+        ],
+        "{\"__name__\": \"rpc_latency_seconds\", \"fine\": \"no\", \"job\": \"exp\"}": [],
+        "{\"__name__\": \"rpc_latency_seconds\", \"fine\": \"yes\", \"job\": \"exp\"}": [],
+        "{\"__name__\": \"up_down\", \"job\": \"stale\"}": []
+       },
+       "exemplars": []
+      }
+     },
+     "differences": [],
+     "partial_success": null
+    },
+    {
+     "case": "no_recorded_value",
+     "timestamp": 1797130327,
+     "statuses": {
+      "identity": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{}"
+       ]
+      },
+      "gzip": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{}"
+       ]
+      }
+     },
+     "observed": {
+      "prometheus": {
+       "series": {
+        "{\"__name__\": \"gc_pause_milliseconds_sum\", \"job\": \"sum\"}": [],
+        "{\"__name__\": \"gc_pause_milliseconds_count\", \"job\": \"sum\"}": [],
+        "{\"__name__\": \"gc_pause_milliseconds\", \"job\": \"sum\", \"quantile\": \"0.5\"}": [],
+        "{\"__name__\": \"gc_pause_milliseconds\", \"job\": \"sum\", \"quantile\": \"0.99\"}": [],
+        "{\"__name__\": \"up_down\", \"job\": \"stale\"}": []
+       },
+       "exemplars": []
+      },
+      "hourwing": {
+       "series": {
+        "{\"__name__\": \"gc_pause_milliseconds\", \"job\": \"sum\", \"quantile\": \"0.5\"}": [],
+        "{\"__name__\": \"gc_pause_milliseconds\", \"job\": \"sum\", \"quantile\": \"0.99\"}": [],
+        "{\"__name__\": \"gc_pause_milliseconds_count\", \"job\": \"sum\"}": [],
+        "{\"__name__\": \"gc_pause_milliseconds_sum\", \"job\": \"sum\"}": [],
+        "{\"__name__\": \"up_down\", \"job\": \"stale\"}": []
+       },
+       "exemplars": []
+      }
+     },
+     "differences": [],
+     "partial_success": null
+    },
+    {
+     "case": "delta_sum",
+     "timestamp": 1797130328,
+     "statuses": {
+      "identity": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{\"partialSuccess\":{\"rejectedDataPoints\":\"1\",\"errorMessage\":\"metric \\\"delta.requests\\\" has delta temporality, which is not supported: convert it to cumulative, for example with the deltatocumulative processor\"}}"
+       ]
+      },
+      "gzip": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{\"partialSuccess\":{\"rejectedDataPoints\":\"1\",\"errorMessage\":\"metric \\\"delta.requests\\\" has delta temporality, which is not supported: convert it to cumulative, for example with the deltatocumulative processor\"}}"
+       ]
+      }
+     },
+     "observed": {
+      "prometheus": {
+       "series": {
+        "{\"__name__\": \"up_down\", \"job\": \"stale\"}": [],
+        "{\"__name__\": \"mixed_ok\", \"job\": \"mixed\"}": []
+       },
+       "exemplars": []
+      },
+      "hourwing": {
+       "series": {
+        "{\"__name__\": \"mixed_ok\", \"job\": \"mixed\"}": [],
+        "{\"__name__\": \"up_down\", \"job\": \"stale\"}": []
+       },
+       "exemplars": []
+      }
+     },
+     "differences": [],
+     "partial_success": "{\"partialSuccess\":{\"rejectedDataPoints\":\"1\",\"errorMessage\":\"metric \\\"delta.requests\\\" has delta temporality, which is not supported: convert it to cumulative, for example with the deltatocumulative processor\"}}"
+    },
+    {
+     "case": "delta_next_to_cumulative",
+     "timestamp": 1797130329,
+     "statuses": {
+      "identity": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{\"partialSuccess\":{\"rejectedDataPoints\":\"1\",\"errorMessage\":\"metric \\\"mixed.delta\\\" has delta temporality, which is not supported: convert it to cumulative, for example with the deltatocumulative processor\"}}"
+       ]
+      },
+      "gzip": {
+       "prometheus": [
+        200,
+        ""
+       ],
+       "hourwing": [
+        200,
+        "{\"partialSuccess\":{\"rejectedDataPoints\":\"1\",\"errorMessage\":\"metric \\\"mixed.delta\\\" has delta temporality, which is not supported: convert it to cumulative, for example with the deltatocumulative processor\"}}"
+       ]
+      }
+     },
+     "observed": {
+      "prometheus": {
+       "series": {
+        "{\"__name__\": \"mixed_ok\", \"job\": \"mixed\"}": [
+         "7.0"
+        ],
+        "{\"__name__\": \"rw_exemplar_probe\", \"job\": \"rw\"}": []
+       },
+       "exemplars": []
+      },
+      "hourwing": {
+       "series": {
+        "{\"__name__\": \"mixed_ok\", \"job\": \"mixed\"}": [
+         "7.0"
+        ],
+        "{\"__name__\": \"rw_exemplar_probe\", \"job\": \"rw\"}": []
+       },
+       "exemplars": []
+      }
+     },
+     "differences": [],
+     "partial_success": "{\"partialSuccess\":{\"rejectedDataPoints\":\"1\",\"errorMessage\":\"metric \\\"mixed.delta\\\" has delta temporality, which is not supported: convert it to cumulative, for example with the deltatocumulative processor\"}}"
+    }
+   ],
+   "remote_write": {
+    "prometheus": 204,
+    "hourwing": 204,
+    "observed": {
+     "prometheus": {
+      "series": {
+       "{\"__name__\": \"mixed_ok\", \"job\": \"mixed\"}": [],
+       "{\"__name__\": \"rw_exemplar_probe\", \"job\": \"rw\"}": [
+        "2.5"
+       ]
+      },
+      "exemplars": [
+       {
+        "exemplars": [
+         {
+          "labels": {
+           "trace_id": "5b8efff798038103d269b633813fc60c"
+          },
+          "timestamp": 1797130330,
+          "value": "2.5"
+         }
+        ],
+        "series": {
+         "__name__": "rw_exemplar_probe",
+         "job": "rw"
+        }
+       }
+      ]
+     },
+     "hourwing": {
+      "series": {
+       "{\"__name__\": \"mixed_ok\", \"job\": \"mixed\"}": [],
+       "{\"__name__\": \"rw_exemplar_probe\", \"job\": \"rw\"}": [
+        "2.5"
+       ]
+      },
+      "exemplars": [
+       {
+        "exemplars": [
+         {
+          "labels": {
+           "trace_id": "5b8efff798038103d269b633813fc60c"
+          },
+          "timestamp": 1797130330,
+          "value": "2.5"
+         }
+        ],
+        "series": {
+         "__name__": "rw_exemplar_probe",
+         "job": "rw"
+        }
+       }
+      ]
+     }
+    },
+    "differences": []
+   },
+   "metadata": {
+    "prometheus": {},
+    "hourwing": {
+     "gc_pause_milliseconds": [
+      [
+       "summary",
+       "milliseconds"
+      ]
+     ],
+     "http_server_duration_milliseconds": [
+      [
+       "histogram",
+       "milliseconds"
+      ]
+     ],
+     "http_server_request_count_total": [
+      [
+       "counter",
+       ""
+      ]
+     ],
+     "labels_test": [
+      [
+       "gauge",
+       ""
+      ]
+     ],
+     "mixed_ok": [
+      [
+       "gauge",
+       ""
+      ]
+     ],
+     "network_io_rate_bytes_per_second": [
+      [
+       "gauge",
+       "bytes_per_second"
+      ]
+     ],
+     "process_cpu_time_seconds_total": [
+      [
+       "counter",
+       "seconds"
+      ]
+     ],
+     "queue_length": [
+      [
+       "gauge",
+       ""
+      ]
+     ],
+     "rpc_latency_seconds": [
+      [
+       "histogram",
+       "seconds"
+      ]
+     ],
+     "system_cpu_utilization_ratio": [
+      [
+       "gauge",
+       ""
+      ]
+     ],
+     "target_info": [
+      [
+       "gauge",
+       ""
+      ]
+     ],
+     "temperature_celsius": [
+      [
+       "gauge",
+       "celsius"
+      ]
+     ],
+     "up_down": [
+      [
+       "gauge",
+       ""
+      ]
+     ]
+    },
+    "expected": {
+     "http_server_request_count_total": [
+      [
+       "counter",
+       ""
+      ]
+     ],
+     "process_cpu_time_seconds_total": [
+      [
+       "counter",
+       "seconds"
+      ]
+     ],
+     "system_cpu_utilization_ratio": [
+      [
+       "gauge",
+       ""
+      ]
+     ],
+     "network_io_rate_bytes_per_second": [
+      [
+       "gauge",
+       "bytes_per_second"
+      ]
+     ],
+     "queue_length": [
+      [
+       "gauge",
+       ""
+      ]
+     ],
+     "temperature_celsius": [
+      [
+       "gauge",
+       "celsius"
+      ]
+     ],
+     "labels_test": [
+      [
+       "gauge",
+       ""
+      ]
+     ],
+     "http_server_duration_milliseconds": [
+      [
+       "histogram",
+       "milliseconds"
+      ]
+     ],
+     "rpc_latency_seconds": [
+      [
+       "histogram",
+       "seconds"
+      ]
+     ],
+     "gc_pause_milliseconds": [
+      [
+       "summary",
+       "milliseconds"
+      ]
+     ],
+     "up_down": [
+      [
+       "gauge",
+       ""
+      ]
+     ],
+     "mixed_ok": [
+      [
+       "gauge",
+       ""
+      ]
+     ],
+     "target_info": [
+      [
+       "gauge",
+       ""
+      ]
+     ]
+    }
+   },
+   "collector": {
+    "seconds": 30.0,
+    "series": {
+     "prometheus": 1158,
+     "hourwing": 1158
+    },
+    "series_by_job": {
+     "prometheus": {
+      "hostmetrics": 335,
+      "prometheus-self": 823
+     },
+     "hourwing": {
+      "hostmetrics": 335,
+      "prometheus-self": 823
+     }
+    },
+    "samples": {
+     "prometheus": 14916,
+     "hourwing": 14916
+    },
+    "metric_names": [
+     "go_gc_cleanups_executed_cleanups_total",
+     "go_gc_cleanups_queued_cleanups_total",
+     "go_gc_cycles_automatic_gc_cycles_total",
+     "go_gc_cycles_forced_gc_cycles_total",
+     "go_gc_cycles_gc_cycles_total",
+     "go_gc_duration_seconds",
+     "go_gc_duration_seconds_count",
+     "go_gc_duration_seconds_sum",
+     "go_gc_finalizers_executed_finalizers_total",
+     "go_gc_finalizers_queued_finalizers_total",
+     "go_gc_gogc_percent",
+     "go_gc_gomemlimit_bytes",
+     "go_gc_heap_allocs_by_size_bytes_bucket",
+     "go_gc_heap_allocs_by_size_bytes_count",
+     "go_gc_heap_allocs_by_size_bytes_sum",
+     "go_gc_heap_allocs_bytes_total",
+     "go_gc_heap_allocs_objects_total",
+     "go_gc_heap_frees_by_size_bytes_bucket",
+     "go_gc_heap_frees_by_size_bytes_count",
+     "go_gc_heap_frees_by_size_bytes_sum",
+     "go_gc_heap_frees_bytes_total",
+     "go_gc_heap_frees_objects_total",
+     "go_gc_heap_goal_bytes",
+     "go_gc_heap_live_bytes",
+     "go_gc_heap_objects_objects",
+     "go_gc_heap_tiny_allocs_objects_total",
+     "go_gc_limiter_last_enabled_gc_cycle",
+     "go_gc_pauses_seconds_bucket",
+     "go_gc_pauses_seconds_count",
+     "go_gc_pauses_seconds_sum",
+     "go_gc_scan_globals_bytes",
+     "go_gc_scan_heap_bytes",
+     "go_gc_scan_stack_bytes",
+     "go_gc_scan_total_bytes",
+     "go_gc_stack_starting_size_bytes",
+     "go_goroutines",
+     "go_info",
+     "go_memstats_alloc_bytes",
+     "go_memstats_alloc_bytes_total",
+     "go_memstats_buck_hash_sys_bytes",
+     "go_memstats_frees_total",
+     "go_memstats_gc_sys_bytes",
+     "go_memstats_heap_alloc_bytes",
+     "go_memstats_heap_idle_bytes",
+     "go_memstats_heap_inuse_bytes",
+     "go_memstats_heap_objects",
+     "go_memstats_heap_released_bytes",
+     "go_memstats_heap_sys_bytes",
+     "go_memstats_last_gc_time_seconds",
+     "go_memstats_mallocs_total",
+     "go_memstats_mcache_inuse_bytes",
+     "go_memstats_mcache_sys_bytes",
+     "go_memstats_mspan_inuse_bytes",
+     "go_memstats_mspan_sys_bytes",
+     "go_memstats_next_gc_bytes",
+     "go_memstats_other_sys_bytes",
+     "go_memstats_stack_inuse_bytes",
+     "go_memstats_stack_sys_bytes",
+     "go_memstats_sys_bytes",
+     "go_sched_gomaxprocs_threads",
+     "go_sched_goroutines_created_goroutines_total",
+     "go_sched_goroutines_goroutines",
+     "go_sched_goroutines_not_in_go_goroutines",
+     "go_sched_goroutines_runnable_goroutines",
+     "go_sched_goroutines_running_goroutines",
+     "go_sched_goroutines_waiting_goroutines",
+     "go_sched_latencies_seconds_bucket",
+     "go_sched_latencies_seconds_count",
+     "go_sched_latencies_seconds_sum",
+     "go_sched_pauses_stopping_gc_seconds_bucket",
+     "go_sched_pauses_stopping_gc_seconds_count",
+     "go_sched_pauses_stopping_gc_seconds_sum",
+     "go_sched_pauses_stopping_other_seconds_bucket",
+     "go_sched_pauses_stopping_other_seconds_count",
+     "go_sched_pauses_stopping_other_seconds_sum",
+     "go_sched_pauses_total_gc_seconds_bucket",
+     "go_sched_pauses_total_gc_seconds_count",
+     "go_sched_pauses_total_gc_seconds_sum",
+     "go_sched_pauses_total_other_seconds_bucket",
+     "go_sched_pauses_total_other_seconds_count",
+     "go_sched_pauses_total_other_seconds_sum",
+     "go_sched_threads_total_threads",
+     "go_sync_mutex_wait_seconds_total",
+     "go_threads",
+     "net_conntrack_dialer_conn_attempted_total",
+     "net_conntrack_dialer_conn_closed_total",
+     "net_conntrack_dialer_conn_established_total",
+     "net_conntrack_dialer_conn_failed_total",
+     "net_conntrack_listener_conn_accepted_total",
+     "net_conntrack_listener_conn_closed_total",
+     "process_cpu_seconds_total",
+     "process_max_fds",
+     "process_open_fds",
+     "process_start_time_seconds",
+     "process_virtual_memory_max_bytes",
+     "prometheus_api_notification_active_subscribers",
+     "prometheus_api_notification_updates_dropped_total",
+     "prometheus_api_notification_updates_sent_total",
+     "prometheus_api_otlp_appended_samples_without_metadata_total",
+     "prometheus_api_otlp_out_of_order_exemplars_total",
+     "prometheus_api_otlp_translation_warnings_total",
+     "prometheus_api_remote_write_invalid_labels_samples_total",
+     "prometheus_api_remote_write_without_metadata_appended_samples_total",
+     "prometheus_build_info",
+     "prometheus_config_last_reload_success_timestamp_seconds",
+     "prometheus_config_last_reload_successful",
+     "prometheus_engine_queries",
+     "prometheus_engine_queries_concurrent_max",
+     "prometheus_engine_query_duration_histogram_seconds_bucket",
+     "prometheus_engine_query_duration_histogram_seconds_count",
+     "prometheus_engine_query_duration_histogram_seconds_sum",
+     "prometheus_engine_query_duration_seconds",
+     "prometheus_engine_query_duration_seconds_count",
+     "prometheus_engine_query_duration_seconds_sum",
+     "prometheus_engine_query_log_enabled",
+     "prometheus_engine_query_log_failures_total",
+     "prometheus_engine_query_samples_read_total",
+     "prometheus_engine_query_samples_total",
+     "prometheus_http_request_duration_seconds_bucket",
+     "prometheus_http_request_duration_seconds_count",
+     "prometheus_http_request_duration_seconds_sum",
+     "prometheus_http_requests_total",
+     "prometheus_http_response_size_bytes_bucket",
+     "prometheus_http_response_size_bytes_count",
+     "prometheus_http_response_size_bytes_sum",
+     "prometheus_notifications_alertmanagers_discovered",
+     "prometheus_notifications_queue_capacity",
+     "prometheus_ready",
+     "prometheus_remote_read_handler_gate_wait_duration_seconds_bucket",
+     "prometheus_remote_read_handler_gate_wait_duration_seconds_count",
+     "prometheus_remote_read_handler_gate_wait_duration_seconds_sum",
+     "prometheus_remote_read_handler_queries",
+     "prometheus_remote_storage_exemplars_in_total",
+     "prometheus_remote_storage_highest_timestamp_in_seconds",
+     "prometheus_remote_storage_histograms_in_total",
+     "prometheus_remote_storage_samples_in_total",
+     "prometheus_remote_storage_string_interner_zero_reference_releases_total",
+     "prometheus_rule_evaluation_duration_histogram_seconds_bucket",
+     "prometheus_rule_evaluation_duration_histogram_seconds_count",
+     "prometheus_rule_evaluation_duration_histogram_seconds_sum",
+     "prometheus_rule_evaluation_duration_seconds",
+     "prometheus_rule_evaluation_duration_seconds_count",
+     "prometheus_rule_evaluation_duration_seconds_sum",
+     "prometheus_rule_group_duration_histogram_seconds_bucket",
+     "prometheus_rule_group_duration_histogram_seconds_count",
+     "prometheus_rule_group_duration_histogram_seconds_sum",
+     "prometheus_rule_group_duration_seconds",
+     "prometheus_rule_group_duration_seconds_count",
+     "prometheus_rule_group_duration_seconds_sum",
+     "prometheus_sd_azure_cache_hit_total",
+     "prometheus_sd_azure_failures_total",
+     "prometheus_sd_consul_rpc_duration_seconds",
+     "prometheus_sd_consul_rpc_duration_seconds_count",
+     "prometheus_sd_consul_rpc_duration_seconds_sum",
+     "prometheus_sd_consul_rpc_failures_total",
+     "prometheus_sd_dns_lookup_failures_total",
+     "prometheus_sd_dns_lookups_total",
+     "prometheus_sd_failed_configs",
+     "prometheus_sd_file_read_errors_total",
+     "prometheus_sd_file_scan_duration_seconds",
+     "prometheus_sd_file_scan_duration_seconds_count",
+     "prometheus_sd_file_scan_duration_seconds_sum",
+     "prometheus_sd_file_watcher_errors_total",
+     "prometheus_sd_http_failures_total",
+     "prometheus_sd_kubernetes_events_total",
+     "prometheus_sd_kubernetes_failures_total",
+     "prometheus_sd_kuma_fetch_duration_seconds",
+     "prometheus_sd_kuma_fetch_duration_seconds_count",
+     "prometheus_sd_kuma_fetch_duration_seconds_sum",
+     "prometheus_sd_kuma_fetch_failures_total",
+     "prometheus_sd_kuma_fetch_skipped_updates_total",
+     "prometheus_sd_linode_failures_total",
+     "prometheus_sd_nomad_failures_total",
+     "prometheus_sd_received_updates_total",
+     "prometheus_sd_updates_delayed_total",
+     "prometheus_sd_updates_total",
+     "prometheus_target_scrape_duration_seconds_bucket",
+     "prometheus_target_scrape_duration_seconds_count",
+     "prometheus_target_scrape_duration_seconds_sum",
+     "prometheus_target_scrape_pool_exceeded_label_limits_total",
+     "prometheus_target_scrape_pool_exceeded_target_limit_total",
+     "prometheus_target_scrape_pool_reloads_failed_total",
+     "prometheus_target_scrape_pool_reloads_total",
+     "prometheus_target_scrape_pools_failed_total",
+     "prometheus_target_scrape_pools_total",
+     "prometheus_target_scrapes_cache_flush_forced_total",
+     "prometheus_target_scrapes_exceeded_body_size_limit_total",
+     "prometheus_target_scrapes_exceeded_native_histogram_bucket_limit_total",
+     "prometheus_target_scrapes_exceeded_sample_limit_total",
+     "prometheus_target_scrapes_exemplar_out_of_order_total",
+     "prometheus_target_scrapes_sample_duplicate_timestamp_total",
+     "prometheus_target_scrapes_sample_out_of_bounds_total",
+     "prometheus_target_scrapes_sample_out_of_order_total",
+     "prometheus_template_text_expansion_failures_total",
+     "prometheus_template_text_expansions_total",
+     "prometheus_treecache_watcher_goroutines",
+     "prometheus_treecache_zookeeper_failures_total",
+     "prometheus_tsdb_blocks_loaded",
+     "prometheus_tsdb_checkpoint_creations_failed_total",
+     "prometheus_tsdb_checkpoint_creations_total",
+     "prometheus_tsdb_checkpoint_deletions_failed_total",
+     "prometheus_tsdb_checkpoint_deletions_total",
+     "prometheus_tsdb_clean_start",
+     "prometheus_tsdb_compaction_chunk_range_seconds_bucket",
+     "prometheus_tsdb_compaction_chunk_range_seconds_count",
+     "prometheus_tsdb_compaction_chunk_range_seconds_sum",
+     "prometheus_tsdb_compaction_chunk_samples_bucket",
+     "prometheus_tsdb_compaction_chunk_samples_count",
+     "prometheus_tsdb_compaction_chunk_samples_sum",
+     "prometheus_tsdb_compaction_chunk_size_bytes_bucket",
+     "prometheus_tsdb_compaction_chunk_size_bytes_count",
+     "prometheus_tsdb_compaction_chunk_size_bytes_sum",
+     "prometheus_tsdb_compaction_duration_seconds_bucket",
+     "prometheus_tsdb_compaction_duration_seconds_count",
+     "prometheus_tsdb_compaction_duration_seconds_sum",
+     "prometheus_tsdb_compaction_populating_block",
+     "prometheus_tsdb_compactions_failed_total",
+     "prometheus_tsdb_compactions_skipped_total",
+     "prometheus_tsdb_compactions_total",
+     "prometheus_tsdb_compactions_triggered_total",
+     "prometheus_tsdb_data_replay_duration_seconds",
+     "prometheus_tsdb_duplicate_samples_total",
+     "prometheus_tsdb_exemplar_exemplars_appended_total",
+     "prometheus_tsdb_exemplar_exemplars_in_storage",
+     "prometheus_tsdb_exemplar_last_exemplars_timestamp_seconds",
+     "prometheus_tsdb_exemplar_max_exemplars",
+     "prometheus_tsdb_exemplar_out_of_order_exemplars_total",
+     "prometheus_tsdb_exemplar_series_with_exemplars_in_storage",
+     "prometheus_tsdb_head_active_appenders",
+     "prometheus_tsdb_head_appenders_created_total",
+     "prometheus_tsdb_head_chunk_reads_of_removed_series_total",
+     "prometheus_tsdb_head_chunks",
+     "prometheus_tsdb_head_chunks_created_total",
+     "prometheus_tsdb_head_chunks_removed_total",
+     "prometheus_tsdb_head_chunks_storage_size_bytes",
+     "prometheus_tsdb_head_gc_duration_seconds_count",
+     "prometheus_tsdb_head_gc_duration_seconds_sum",
+     "prometheus_tsdb_head_max_time",
+     "prometheus_tsdb_head_max_time_seconds",
+     "prometheus_tsdb_head_min_time",
+     "prometheus_tsdb_head_min_time_seconds",
+     "prometheus_tsdb_head_native_histogram_buckets",
+     "prometheus_tsdb_head_native_histogram_series",
+     "prometheus_tsdb_head_out_of_order_samples_appended_total",
+     "prometheus_tsdb_head_samples_appended_total",
+     "prometheus_tsdb_head_series",
+     "prometheus_tsdb_head_series_created_total",
+     "prometheus_tsdb_head_series_not_found_total",
+     "prometheus_tsdb_head_series_pending_commit_underflow_total",
+     "prometheus_tsdb_head_series_removed_total",
+     "prometheus_tsdb_head_stale_series",
+     "prometheus_tsdb_head_truncations_failed_total",
+     "prometheus_tsdb_head_truncations_total",
+     "prometheus_tsdb_isolation_high_watermark",
+     "prometheus_tsdb_isolation_low_watermark",
+     "prometheus_tsdb_lowest_timestamp",
+     "prometheus_tsdb_lowest_timestamp_seconds",
+     "prometheus_tsdb_mmap_chunk_corruptions_total",
+     "prometheus_tsdb_mmap_chunks_total",
+     "prometheus_tsdb_out_of_bound_samples_total",
+     "prometheus_tsdb_out_of_order_samples_total",
+     "prometheus_tsdb_out_of_order_wbl_completed_pages_total",
+     "prometheus_tsdb_out_of_order_wbl_fsync_duration_seconds",
+     "prometheus_tsdb_out_of_order_wbl_fsync_duration_seconds_count",
+     "prometheus_tsdb_out_of_order_wbl_fsync_duration_seconds_sum",
+     "prometheus_tsdb_out_of_order_wbl_page_flushes_total",
+     "prometheus_tsdb_out_of_order_wbl_record_part_writes_total",
+     "prometheus_tsdb_out_of_order_wbl_record_parts_bytes_written_total",
+     "prometheus_tsdb_out_of_order_wbl_segment_current",
+     "prometheus_tsdb_out_of_order_wbl_storage_size_bytes",
+     "prometheus_tsdb_out_of_order_wbl_truncations_failed_total",
+     "prometheus_tsdb_out_of_order_wbl_truncations_total",
+     "prometheus_tsdb_out_of_order_wbl_writes_failed_total",
+     "prometheus_tsdb_reloads_failures_total",
+     "prometheus_tsdb_reloads_total",
+     "prometheus_tsdb_retention_limit_bytes",
+     "prometheus_tsdb_retention_limit_percentage",
+     "prometheus_tsdb_retention_limit_seconds",
+     "prometheus_tsdb_sample_ooo_delta_bucket",
+     "prometheus_tsdb_sample_ooo_delta_count",
+     "prometheus_tsdb_sample_ooo_delta_sum",
+     "prometheus_tsdb_selected_series_compaction_duration_seconds_bucket",
+     "prometheus_tsdb_selected_series_compaction_duration_seconds_count",
+     "prometheus_tsdb_selected_series_compaction_duration_seconds_sum",
+     "prometheus_tsdb_selected_series_compactions_failed_total",
+     "prometheus_tsdb_selected_series_compactions_triggered_total",
+     "prometheus_tsdb_size_retentions_total",
+     "prometheus_tsdb_snapshot_replay_error_total",
+     "prometheus_tsdb_stale_series_compaction_duration_seconds_bucket",
+     "prometheus_tsdb_stale_series_compaction_duration_seconds_count",
+     "prometheus_tsdb_stale_series_compaction_duration_seconds_sum",
+     "prometheus_tsdb_stale_series_compactions_failed_total",
+     "prometheus_tsdb_stale_series_compactions_triggered_total",
+     "prometheus_tsdb_storage_blocks_bytes",
+     "prometheus_tsdb_symbol_table_size_bytes",
+     "prometheus_tsdb_time_retentions_total",
+     "prometheus_tsdb_tombstone_cleanup_seconds_bucket",
+     "prometheus_tsdb_tombstone_cleanup_seconds_count",
+     "prometheus_tsdb_tombstone_cleanup_seconds_sum",
+     "prometheus_tsdb_too_old_samples_total",
+     "prometheus_tsdb_vertical_compactions_total",
+     "prometheus_tsdb_wal_completed_pages_total",
+     "prometheus_tsdb_wal_corruptions_total",
+     "prometheus_tsdb_wal_fsync_duration_seconds",
+     "prometheus_tsdb_wal_fsync_duration_seconds_count",
+     "prometheus_tsdb_wal_fsync_duration_seconds_sum",
+     "prometheus_tsdb_wal_page_flushes_total",
+     "prometheus_tsdb_wal_record_bytes_saved_total",
+     "prometheus_tsdb_wal_record_part_writes_total",
+     "prometheus_tsdb_wal_record_parts_bytes_written_total",
+     "prometheus_tsdb_wal_segment_current",
+     "prometheus_tsdb_wal_storage_size_bytes",
+     "prometheus_tsdb_wal_truncate_duration_seconds_count",
+     "prometheus_tsdb_wal_truncate_duration_seconds_sum",
+     "prometheus_tsdb_wal_truncations_failed_total",
+     "prometheus_tsdb_wal_truncations_total",
+     "prometheus_tsdb_wal_writes_failed_total",
+     "prometheus_web_federation_errors_total",
+     "prometheus_web_federation_warnings_total",
+     "promhttp_metric_handler_requests_in_flight",
+     "promhttp_metric_handler_requests_total",
+     "scrape_duration_seconds",
+     "scrape_samples_post_metric_relabeling",
+     "scrape_samples_scraped",
+     "scrape_series_added",
+     "system_cpu_load_average_15m",
+     "system_cpu_load_average_1m",
+     "system_cpu_load_average_5m",
+     "system_filesystem_inodes_usage",
+     "system_filesystem_usage_bytes",
+     "system_memory_usage_bytes",
+     "system_network_connections",
+     "system_network_dropped_total",
+     "system_network_errors_total",
+     "system_network_io_bytes_total",
+     "system_network_packets_total",
+     "system_paging_faults_total",
+     "system_paging_operations_total",
+     "system_paging_usage_bytes",
+     "target_info",
+     "up"
+    ],
+    "hourwing_exporter_errors": [],
+    "prometheus_exporter_errors": [],
+    "other_collector_errors": [],
+    "differences": [],
+    "difference_count": 0
+   },
+   "failures": []
+  }
+ ],
+ "collector_run_without_netstat": {
+  "note": "first Collector run, before the probe put /usr/sbin on the Collector PATH: the host_metrics network scraper failed on every scrape, the other scrapers and the prometheus receiver ran",
+  "series_by_job": {
+   "prometheus": {
+    "hostmetrics": 91,
+    "prometheus-self": 823
+   },
+   "hourwing": {
+    "hostmetrics": 91,
+    "prometheus-self": 823
+   }
+  },
+  "samples": {
+   "prometheus": 11228,
+   "hourwing": 11228
+  },
+  "difference_count": 0
+ },
+ "fuzz": {
+  "target": "otlp",
+  "build": "stable Rust 1.88 with cargo-fuzz sanitizer-coverage flags, no AddressSanitizer",
+  "findings": [
+   {
+    "seconds_to_find": 3,
+    "input": "OTLP/JSON exemplar with an empty filtered attribute key",
+    "failure": "converted exemplar label without a name (target assertion)",
+    "fix": "attributes without a key are dropped"
+   },
+   {
+    "seconds_to_find": 19,
+    "input": "OTLP/JSON exponential histogram with scale 67",
+    "failure": "attempt to shift right with overflow in buckets_layout",
+    "fix": "shifts of 32 bits or more fill with the sign bit, as in Go"
+   }
+  ],
+  "final_run": {
+   "seconds": 61,
+   "executions": 7633377,
+   "coverage_edges": 6014,
+   "features": 18312,
+   "corpus_inputs": 3865,
+   "findings": 0
+  }
+ },
+ "workspace_tests": {
+  "passed": 910,
+  "failed": 0,
+  "ignored": 1
+ },
+ "g6": {
+  "gate": "M1-G6",
+  "criterion": "G6-3",
+  "profile": "v2",
+  "seeds": 1000,
+  "steps_per_seed": 20,
+  "invariant_violations": 0,
+  "harness_errors": 0,
+  "acked_samples": 9280,
+  "attempted_samples": 9579,
+  "elapsed_seconds": 321.3,
+  "passed": true
+ }
+}

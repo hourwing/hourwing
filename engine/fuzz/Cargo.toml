@@ -1,6 +1,7 @@
-# Fuzz targets for inputs that come from clients: Remote Write 1.0 and 2.0 bodies, remote read
-# requests and PromQL. Run with cargo-fuzz on a nightly toolchain (see README.md). Not a member
-# of the engine workspace, so stable builds and `cargo test --workspace` never compile it.
+# Fuzz targets for inputs that come from clients: Remote Write 1.0 and 2.0 bodies, OTLP metrics,
+# remote read requests and PromQL. Run with cargo-fuzz on a nightly toolchain (see README.md).
+# Not a member of the engine workspace, so stable builds and `cargo test --workspace` never
+# compile it.
 [package]
 name = "hourwing-fuzz"
 version = "0.0.0"
@@ -39,6 +40,13 @@ bench = false
 [[bin]]
 name = "promql"
 path = "fuzz_targets/promql.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "otlp"
+path = "fuzz_targets/otlp.rs"
 test = false
 doc = false
 bench = false

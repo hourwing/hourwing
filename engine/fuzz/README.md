@@ -5,6 +5,7 @@ Coverage-guided fuzzing ([libFuzzer](https://llvm.org/docs/LibFuzzer.html) throu
 | Target | Input | Checks besides panics, hangs and memory |
 | --- | --- | --- |
 | `remote_write` | A Remote Write 1.0 or 2.0 body, raw and as a Snappy block | A decoded series decodes to the same labels and sample bits after re-encoding. An accepted native histogram encodes to the length `sample_len` predicts, decodes to the same bits and answers bucket and quantile queries |
+| `otlp` | An OTLP metrics request, as protobuf and as JSON | Every Remote Write chunk the conversion writes decodes again, each series has a metric name and each exemplar label a name, and rejected points never outnumber the points |
 | `remote_read` | A remote read request, raw and as a Snappy block | Matchers borrow from the request |
 | `promql` | PromQL text, durations, numbers and matcher regular expressions | |
 

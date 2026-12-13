@@ -53,6 +53,8 @@ Each peer connection negotiates its protocol version: the client offers the rang
 
 The peer protocol is internal. Only Hourwing processes may use it, and its frames may change between releases within these rules.
 
+A release may add peer RPC methods within one protocol version when their caller copes with a peer that answers `unknown peer RPC method`. The exemplar methods (`EXEMPLAR_WRITE`, `EXEMPLAR_READ`) are such methods: until every storage node runs a release with them, exemplars sent to older nodes are dropped and counted, and exemplar queries name the older nodes in their warnings. Samples are never affected.
+
 ## Cluster Version (Raft Commands and Disk Formats)
 
 The control plane records a cluster version in its replicated log. It decides which Raft commands and which on-disk formats any node may write.
@@ -79,6 +81,7 @@ A release refuses data it cannot read with an error that names the format and th
 | Endpoints | Stability |
 | --- | --- |
 | Prometheus-compatible: `/api/v1/write`, `/api/v1/push`, `/api/v1/query`, `/api/v1/query_range`, `/api/v1/series`, `/api/v1/labels`, `/api/v1/label/<name>/values`, `/api/v1/metadata`, `/api/v1/read`, `/api/v1/export`, `/api/v1/status/tsdb` | Follow the Prometheus HTTP API and Remote Write specifications. A change of behaviour is a breaking change and comes only in a minor release, after one release with a deprecation warning in the changelog |
+| OpenTelemetry and exemplars: `/api/v1/otlp/v1/metrics`, `/api/v1/query_exemplars` | OTLP/HTTP metrics, converted with the names Prometheus 3 uses by default, and Prometheus' exemplar API. Same rules as the Prometheus-compatible endpoints. Exemplars are best effort and held in memory, as in Prometheus: they survive one replica restarting, not both |
 | Health and telemetry: `/-/healthy`, `/-/ready`, `/metrics` | Status codes are stable. Metrics may be added in any release; a metric is renamed or removed only in a minor release |
 | Operator: `/api/v1/status/cluster`, `/api/v1/series/count`, `/api/v1/notifications` | Fields may be added in any release; a field is renamed or removed only in a minor release |
 | Internal: `/internal/*` | No promise; for tests and operations tooling |
