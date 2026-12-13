@@ -1471,7 +1471,10 @@ mod paging_tests {
                 })
                 .unwrap();
             let in_progress = dir.clone();
-            let version = *dir.posting_version.get_or_init(|| next_id);
+            let cache = Arc::new(crate::label_cache::LabelCache::new(1 << 16));
+            let version = in_progress
+                .posting_version
+                .get_or_init(|| cache.new_version());
             if round % 2 == 1 {
                 Arc::make_mut(&mut dir)
                     .apply_series_def(label_row(next_id, false))
@@ -1481,10 +1484,13 @@ mod paging_tests {
             let held_at_install = dir.clone();
             assert!(fold.install(&mut dir).is_some());
             if round % 2 == 0 {
-                assert_eq!(dir.posting_version.get(), Some(&version));
+                assert!(std::ptr::eq(dir.posting_version.get().unwrap(), version));
             } else {
                 assert!(dir.posting_version.get().is_none());
-                assert_eq!(in_progress.posting_version.get(), Some(&version));
+                assert!(std::ptr::eq(
+                    in_progress.posting_version.get().unwrap(),
+                    version
+                ));
             }
             assert!(dir.identity_buffers().1 <= 1);
             // The geometric seal may wait for one more batch, never a
@@ -1751,6 +1757,43 @@ mod paging_tests {
             assert_eq!(hit.series_id, latest.series_id);
             assert_eq!(hit.first_origin, latest.first_origin);
             assert_eq!(alloc.get(row.series_id).as_ref(), Some(row));
+        }
+    }
+
+    #[test]
+    fn multi_megabyte_identities_leave_both_overlays_and_survive_paging() {
+        let (mut dir, mut alloc) = indexes();
+        let make = |local| {
+            let mut row = label_row(local, false);
+            row.canonical_labels = (0..128)
+                .map(|index| {
+                    CanonicalLabel::new(format!("label_{index:03}"), format!("{local:0>16384}"))
+                        .unwrap()
+                })
+                .collect();
+            assert!(encode_canonical_label_bytes(&row.canonical_labels).len() > 2 << 20);
+            row
+        };
+        for local in 1..=2 {
+            let row = make(local);
+            Arc::make_mut(&mut alloc)
+                .restore_existing_ref(&row)
+                .unwrap();
+            Arc::make_mut(&mut dir).apply_series_def(row).unwrap();
+        }
+        assert_eq!(dir.identity_buffers().1, 0);
+        assert_eq!(alloc.identity_buffers().1, 0);
+        seal_indexes(&mut dir, &mut alloc, 1);
+        assert_eq!(dir.paged_identities(), 2);
+        assert_eq!(alloc.paged_identities(), 2);
+        for local in 1..=2 {
+            let row = make(local);
+            assert_eq!(dir.get(row.series_id).as_ref(), Some(&row));
+            assert_eq!(alloc.get(row.series_id).as_ref(), Some(&row));
+            let restored = alloc
+                .find_existing(row.scope_id, row.series_id.slot(), &row.canonical_labels)
+                .unwrap();
+            assert_eq!(restored.as_ref(), Some(&row));
         }
     }
 

@@ -51,7 +51,9 @@ pub(crate) struct PostingVersion {
 
 impl Drop for PostingVersion {
     fn drop(&mut self) {
-        let Some(cache) = self.cache.upgrade() else { return };
+        let Some(cache) = self.cache.upgrade() else {
+            return;
+        };
         // Never wait for a reader or sweep an entire cache on the write path.
         // Contended and oversized retirements are covered by the normal LRU.
         if let Ok(mut hot) = cache.hot.try_lock() {
@@ -276,6 +278,13 @@ impl LabelCache {
         })
     }
 
+    pub(crate) fn new_version(self: &Arc<Self>) -> PostingVersion {
+        PostingVersion {
+            id: self.next_version.fetch_add(1, Ordering::Relaxed),
+            cache: Arc::downgrade(self),
+        }
+    }
+
     pub(crate) fn candidates(
         self: &Arc<Self>,
         version: &OnceLock<PostingVersion>,
@@ -318,12 +327,7 @@ impl LabelCache {
             return None;
         }
         let key = Key {
-            version: version
-                .get_or_init(|| PostingVersion {
-                    id: self.next_version.fetch_add(1, Ordering::Relaxed),
-                    cache: Arc::downgrade(self),
-                })
-                .id,
+            version: version.get_or_init(|| self.new_version()).id,
             scope,
             name: name.into(),
             value: value.into(),

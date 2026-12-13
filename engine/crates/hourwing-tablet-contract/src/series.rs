@@ -350,9 +350,14 @@ fn fast_uvarint(buf: &[u8], pos: &mut usize) -> Option<usize> {
 }
 
 /// Bit-packed arena reference bounds shared by `CompactSeriesSlot` and `FlatIdentityEntry`.
+// A record that exceeds a 64 KiB slab always starts at zero. Reserve an
+// offset bit for shared keys and leave room for a full slab's end. Length
+// must cover 512 pairs of 16 KiB names and values plus framing.
+// These coordinates live only in memory and disposable page images.
 const ARENA_SLAB_BITS: u32 = 20;
-const ARENA_OFFSET_BITS: u32 = 22;
-const ARENA_LEN_BITS: u32 = 21;
+const ARENA_OFFSET_BITS: u32 = 18;
+const ARENA_LEN_BITS: u32 = 25;
+const _: () = assert!(ARENA_SLAB_BITS + ARENA_OFFSET_BITS + ARENA_LEN_BITS == 63);
 const ARENA_MAX_SLAB: u32 = (1 << ARENA_SLAB_BITS) - 1;
 const ARENA_MAX_OFFSET: u32 = (1 << ARENA_OFFSET_BITS) - 1;
 const ARENA_MAX_LEN: u32 = (1 << ARENA_LEN_BITS) - 1;
@@ -520,7 +525,7 @@ impl CompactLabelArena {
     fn push_scratch_into_slab(&mut self) -> Option<(u32, u32, u32)> {
         let len = self.scratch.len();
         if len > ARENA_MAX_LEN as usize {
-            self.scratch.clear();
+            self.scratch = Vec::new();
             return None;
         }
         let last_idx = self.slabs.len().saturating_sub(1);
@@ -540,7 +545,7 @@ impl CompactLabelArena {
         }
         let slab_idx = self.slabs.len();
         if slab_idx > ARENA_MAX_SLAB as usize {
-            self.scratch.clear();
+            self.scratch = Vec::new();
             return None;
         }
         let mut slab = Vec::with_capacity(len.max(Self::SLAB_BYTES));
@@ -750,8 +755,8 @@ impl CompactLabelArena {
 ///
 /// `arena_meta` packs:
 /// - bits `0..20`: `slab_idx`
-/// - bits `20..42`: `offset`
-/// - bits `42..63`: `len`
+/// - bits `20..38`: `offset`
+/// - bits `38..63`: `len`
 /// - bit `63`: `PRESENT_BIT` (1 = occupied)
 #[derive(Clone, Copy, Debug, Default)]
 struct CompactSeriesSlot {
@@ -1393,7 +1398,8 @@ impl Iterator for SortedPackedDefsIter<'_> {
     }
 }
 
-const _: () = assert!(PackedArena::SLAB_BYTES <= PackedArena::SHARED as usize);
+const _: () = assert!(PackedArena::SLAB_BYTES < PackedArena::SHARED as usize);
+const _: () = assert!(CompactLabelArena::SLAB_BYTES <= ARENA_MAX_OFFSET as usize);
 const _: () = assert!(PackedArena::WINDOW <= u16::MAX as usize);
 
 /// The identity hash table and dense `by_id` index share one [`PackedArena`].
@@ -2812,7 +2818,10 @@ impl ReplicaSeriesDirectory {
         let dense = DenseSlotsIter::new(slots);
         let sparse = slots.overflow.iter();
         for (id, slot) in dense.chain(sparse) {
+            // An earlier origin can shadow a frozen ID. Count it only in
+            // the overlay below, before enforcing the posting size limit.
             if slot.scope_id == scope
+                && !self.delta.contains_key(&id)
                 && self
                     .store
                     .arena
@@ -2897,6 +2906,20 @@ impl SeriesDefinitionsSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arena_covers_full_width_pairs_and_disjoint_flag_bits() {
+        let length = MAX_SERIES_LABELS as u32 * (2 * 16_384 + 2);
+        let offset = PackedArena::SHARED | (PackedArena::SLAB_BYTES as u32 - 1);
+        for flag in [false, true] {
+            let meta = pack_arena_meta(ARENA_MAX_SLAB, offset, length, flag).unwrap();
+            assert_eq!(unpack_slab_idx(meta), ARENA_MAX_SLAB);
+            assert_eq!(unpack_offset(meta), offset);
+            assert_eq!(unpack_len(meta), length);
+            assert_eq!(meta & ARENA_FLAG_BIT != 0, flag);
+        }
+        assert!(pack_arena_meta(0, 0, ARENA_MAX_LEN + 1, false).is_none());
+    }
 
     #[test]
     fn packed_and_structured_definitions_obey_the_wal_label_limit() {
@@ -3226,8 +3249,15 @@ mod tests {
         );
         let scope = ScopeId(2);
         for local in 1..=128 {
+            // Distinct host labels force demotion even when repeated
+            // values fit in the packed postings representation.
+            let host = if local == 1 {
+                "common".to_owned()
+            } else {
+                format!("host-{local:064}")
+            };
             directory
-                .apply_series_def(cold_definition(local, scope.0, "common"))
+                .apply_series_def(cold_definition(local, scope.0, &host))
                 .unwrap();
         }
         assert_eq!(cache.stats().demotions, 1);
@@ -3271,6 +3301,37 @@ mod tests {
             Some(vec![added.series_id])
         );
         assert_eq!(cache.stats().metric_rejects, after.metric_rejects);
+    }
+
+    #[test]
+    fn cold_posting_counts_shadowed_dense_and_sparse_ids_once_at_the_limit() {
+        // The hot quarter holds the key "host=x" and exactly two IDs.
+        let cache = Arc::new(LabelCache::new(4 * (256 + 5 + 2 * size_of::<SeriesId>())));
+        let mut dir = ReplicaSeriesDirectory::with_label_cache(
+            TabletId(1),
+            SlotRange::new(0, 127).unwrap(),
+            Some(cache.clone()),
+        );
+        let rows = [cold_definition(1, 1, "x"), cold_definition(1 << 31, 1, "x")];
+        for def in &rows {
+            dir.apply_series_def(def.clone()).unwrap();
+        }
+        let pinned = dir.clone();
+        for def in &rows {
+            let mut earlier = def.clone();
+            earlier.first_origin = OriginSeq::ZERO;
+            dir.apply_series_def(earlier).unwrap();
+        }
+        assert_eq!(dir.delta.len(), 2);
+        let terms = [vec![exact_label(b"host", b"x")]];
+        let read = |dir: &ReplicaSeriesDirectory| dir.label_candidates(ScopeId(1), &terms);
+        let expected = Some(vec![rows[0].series_id, rows[1].series_id]);
+        assert_eq!(read(&dir), expected);
+        assert_eq!(read(&pinned), expected);
+        assert_eq!(cache.stats().hits, 1);
+        dir.apply_series_def(cold_definition(2, 1, "x")).unwrap();
+        assert_eq!(read(&dir), None);
+        assert_eq!(read(&pinned), expected);
     }
 
     #[test]

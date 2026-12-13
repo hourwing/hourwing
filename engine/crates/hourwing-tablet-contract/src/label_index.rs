@@ -25,6 +25,7 @@ use roaring::RoaringBitmap;
 use std::fmt;
 use std::hash::BuildHasher;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, TryLockError};
 
 /// Queued inserts beyond this count wait for the readers instead of growing the queue.
@@ -91,6 +92,8 @@ impl std::ops::AddAssign for LabelIndexStats {
 pub struct LabelIndex {
     state: RwLock<IndexState>,
     queued: Mutex<Vec<QueuedSeries>>,
+    // Permanent once set. Readers still use the state lock for publication.
+    demoted: AtomicBool,
     pub(crate) cache: Option<Arc<LabelCache>>,
 }
 
@@ -289,7 +292,7 @@ struct IndexState {
     hasher: foldhash::fast::RandomState,
     postings: u64,
     entries: u64,
-    /// An ordinal or offset outgrew its `u32`. Lookups no longer restrict.
+    /// An ordinal, offset or allocation exceeded its limit. Lookups no longer restrict.
     overflowed: bool,
 }
 
@@ -405,12 +408,44 @@ enum RepeatedPosting {
     Bitmap(BitmapPosting),
 }
 
+#[derive(Default)]
+struct BitmapGrowth {
+    allocated: u64,
+    pending_bytes: usize,
+    promotions: Vec<usize>,
+    // Once the slot vector is full, keep only the first ordinal of each
+    // new pair until the whole row is admitted. Slot numbers stay stable.
+    new_slots: Vec<u32>,
+}
+
 fn inline_ordinals(ids: &[u32; 4]) -> &[u32] {
     let len = 2 + usize::from(ids[2] != MANY) + usize::from(ids[3] != MANY);
     &ids[..len]
 }
 
 impl RepeatedPosting {
+    fn promotion_cost(&self, ordinal: u32) -> Option<usize> {
+        let ids = match self {
+            Self::Inline(ids) => ids,
+            Self::Bitmap(bitmap) => {
+                // Copy only the three counters. The same accounting code
+                // predicts a new container or an array capacity jump.
+                let mut estimate = bitmap.capacity;
+                let bytes = estimate.account_insert(ordinal) as usize;
+                return (bytes != 0).then_some(bytes);
+            }
+        };
+        if ids[3] == MANY || ids[3] == ordinal {
+            return None;
+        }
+        let mut estimate = BitmapCapacity::default();
+        let mut bytes = 0;
+        for id in ids.iter().copied().chain([ordinal]) {
+            bytes += estimate.account_insert(id) as usize;
+        }
+        Some(bytes)
+    }
+
     /// Return only the growth outside the slot vector. Ordinals are nondecreasing.
     fn insert(&mut self, ordinal: u32) -> u64 {
         let ids = match self {
@@ -442,6 +477,11 @@ impl RepeatedPosting {
 #[derive(Default)]
 struct BitmapPosting {
     bits: RoaringBitmap,
+    capacity: BitmapCapacity,
+}
+
+#[derive(Clone, Copy, Default)]
+struct BitmapCapacity {
     containers: u16,
     last_key: u16,
     last_len: u16,
@@ -452,6 +492,13 @@ impl BitmapPosting {
         if !self.bits.insert(ordinal) {
             return 0;
         }
+        self.capacity.account_insert(ordinal)
+    }
+}
+
+impl BitmapCapacity {
+    // Also used to size a promotion before allocating any Roaring containers.
+    fn account_insert(&mut self, ordinal: u32) -> u64 {
         let key = (ordinal >> 16) as u16;
         if self.last_len == 0 || self.last_key != key {
             self.last_key = key;
@@ -492,7 +539,7 @@ impl LabelValues {
         last: Option<u32>,
         ordinal: u32,
         repeated: &mut Vec<RepeatedPosting>,
-        nested_bytes: &mut u64,
+        growth: &mut BitmapGrowth,
     ) -> Option<(u32, bool)> {
         let (hint, raw) = match self {
             Self::Exact(dict) => {
@@ -514,11 +561,27 @@ impl LabelValues {
             }
         };
         if *raw & MANY != 0 {
-            // RoaringBitmap::push scans a bitmap container for its maximum on every call.
-            *nested_bytes += repeated[(*raw & !MANY) as usize].insert(ordinal);
+            let at = (*raw & !MANY) as usize;
+            let Some(posting) = repeated.get_mut(at) else {
+                // The same pair occurred twice in this row. Its pending
+                // slot already includes this ordinal.
+                growth.new_slots.get(at - repeated.len())?;
+                return Some((hint, false));
+            };
+            if let Some(cost) = posting.promotion_cost(ordinal) {
+                growth.pending_bytes = growth.pending_bytes.saturating_add(cost);
+                growth.promotions.push(at);
+            } else {
+                growth.allocated += posting.insert(ordinal);
+            }
         } else if *raw != ordinal {
-            let at = u32::try_from(repeated.len()).ok().filter(|&at| at < MANY)?;
-            repeated.push(RepeatedPosting::Inline([*raw, ordinal, MANY, MANY]));
+            let next = repeated.len().checked_add(growth.new_slots.len())?;
+            let at = u32::try_from(next).ok().filter(|&at| at < MANY)?;
+            if repeated.len() == repeated.capacity() {
+                growth.new_slots.push(*raw);
+            } else {
+                repeated.push(RepeatedPosting::Inline([*raw, ordinal, MANY, MANY]));
+            }
             *raw = MANY | at;
         }
         Some((hint, false))
@@ -683,6 +746,19 @@ impl IndexState {
             .then_some(())
     }
 
+    // Slot numbers survive dictionary compaction. Reserve slot and bitmap
+    // growth together, crediting any space already held for this insert.
+    fn reserve_promotions(&mut self, cost: usize) -> Option<()> {
+        let required = self.heap_bytes().saturating_add(cost);
+        let Some(charge) = &mut self.charge else {
+            return Some(());
+        };
+        if required <= charge.bytes || charge.resize(required, charge.measured) {
+            return Some(());
+        }
+        self.compact_to_fit(cost)
+    }
+
     /// A scope's first row or a capacity jump can cost more than the payload.
     /// Settle it under the write lock even if this is the tablet's last insert.
     fn settle(&mut self, reconcile: bool) -> bool {
@@ -771,6 +847,7 @@ impl IndexState {
         } = self;
         let index = scopes.entry(scope).or_default();
         let before = index.buffer_bytes();
+        let mut growth = BitmapGrowth::default();
         let mut position = 0;
         for (name, value) in labels {
             let cached = index
@@ -809,7 +886,7 @@ impl IndexState {
                 cached.map(|(_, v)| v),
                 ordinal,
                 repeated,
-                nested_bytes,
+                &mut growth,
             ) else {
                 *overflowed = true;
                 return;
@@ -827,7 +904,37 @@ impl IndexState {
             position += 1;
         }
         index.last.truncate(position);
-        *nested_bytes += index.buffer_bytes() - before;
+        *nested_bytes += index.buffer_bytes() - before + growth.allocated;
+        // A second occurrence can double a large slot vector. Match Vec's
+        // geometric growth, requesting the billed capacity explicitly.
+        let extra_slots = if growth.new_slots.is_empty() {
+            0
+        } else {
+            debug_assert_eq!(repeated.len(), repeated.capacity());
+            let needed = repeated.len() + growth.new_slots.len();
+            let extra = needed.next_power_of_two().max(4) - repeated.capacity();
+            growth.pending_bytes = growth
+                .pending_bytes
+                .saturating_add(extra.saturating_mul(size_of::<RepeatedPosting>()));
+            extra
+        };
+        if growth.pending_bytes != 0 && self.reserve_promotions(growth.pending_bytes).is_none() {
+            self.overflowed = true;
+            return;
+        }
+        if extra_slots != 0 {
+            if self.repeated.try_reserve_exact(extra_slots).is_err() {
+                self.overflowed = true;
+                return;
+            }
+            for first in growth.new_slots {
+                self.repeated
+                    .push(RepeatedPosting::Inline([first, ordinal, MANY, MANY]));
+            }
+        }
+        for at in growth.promotions {
+            self.nested_bytes += self.repeated[at].insert(ordinal);
+        }
     }
 
     fn posting(&self, raw: u32) -> Posting<'_> {
@@ -990,6 +1097,7 @@ impl LabelIndex {
                 ..IndexState::default()
             }),
             queued: Mutex::default(),
+            demoted: AtomicBool::new(false),
             cache,
         }
     }
@@ -1000,12 +1108,19 @@ impl LabelIndex {
 
     /// Indexes a series. Inserting the same series again only adds a duplicate candidate.
     pub fn insert(&self, scope: ScopeId, series: SeriesId, labels: &[CanonicalLabel]) {
+        if self.demoted.load(Ordering::Relaxed) {
+            return;
+        }
         let mut state = match self.state.try_write() {
             Ok(state) => state,
             Err(TryLockError::WouldBlock) => {
                 let Ok(mut queued) = self.queued.lock() else {
                     return;
                 };
+                // A writer may have retired the queue since try_write.
+                if self.demoted.load(Ordering::Relaxed) {
+                    return;
+                }
                 let slots = if queued.len() == queued.capacity() {
                     queued.capacity().max(4)
                 } else {
@@ -1045,7 +1160,27 @@ impl LabelIndex {
                 }
             }
         }
-        state.insert_series(scope, series, labels);
+        self.insert_after_drain(&mut state, scope, series, labels);
+    }
+
+    fn insert_after_drain(
+        &self,
+        state: &mut IndexState,
+        scope: ScopeId,
+        series: SeriesId,
+        labels: &[CanonicalLabel],
+    ) {
+        if state.insert_series(scope, series, labels) {
+            return;
+        }
+        // Also covers a failed queued insert. Keep the state -> queue lock
+        // order. The mutex orders the relaxed recheck against this store:
+        // an earlier enqueue is drained here, a later one sees retirement.
+        self.demoted.store(true, Ordering::Relaxed);
+        let mut queued = self.queued.lock().unwrap_or_else(|err| err.into_inner());
+        let discarded = std::mem::take(&mut *queued);
+        drop(queued);
+        drop(discarded);
     }
 
     /// Returns the ascending, deduplicated candidates in `scope` for the disjunction of
@@ -1502,6 +1637,179 @@ mod tests {
     }
 
     #[test]
+    fn multi_label_promotions_reserve_the_whole_row_before_allocating() {
+        let budget = 1 << 20;
+        let scope = ScopeId(1);
+        let row: Vec<_> = (0..512)
+            .map(|n| CanonicalLabel::new(format!("k{n:03}"), "v").unwrap())
+            .collect();
+        // Each new bitmap holds five ordinals in a single container.
+        let bitmap_bytes = row.len() * (4 * 40 + 8 * 2);
+        for fits in [false, true] {
+            let cache = Arc::new(LabelCache::new(budget));
+            let index = LabelIndex::with_cache(Some(cache.clone()));
+            for n in 1..=4 {
+                index.insert(scope, id(1, n), &row);
+            }
+            let mut state = index.state.write().unwrap();
+            assert!(state.settle(true));
+            assert_eq!(state.repeated.len(), row.len());
+            let next = id(1, 5);
+            let id_cost = state.series.append_cost(next).0;
+            let room = if fits {
+                bitmap_bytes + id_cost
+            } else {
+                40 << 10
+            };
+            let other = budget * 3 / 4 - cache.stats().eager_bytes - room;
+            assert!(cache.resize(0, other));
+            // Inspect the write-locked state before settle or demotion can
+            // hide an allocation made without a reservation.
+            assert!(state.reserve(40 << 10).is_some());
+            state.insert(scope, next, pairs(&row));
+            assert_eq!(state.overflowed, !fits);
+            assert!(state
+                .repeated
+                .iter()
+                .all(|slot| matches!(slot, RepeatedPosting::Bitmap(_)) == fits));
+            if fits {
+                assert_eq!(cache.stats().eager_bytes, other + state.heap_bytes());
+                assert!(state.settle(true));
+                assert_eq!(cache.measured_bytes(), other + state.heap_bytes());
+            }
+            drop(state);
+            drop(index);
+            assert!(cache.resize(other, 0));
+            assert_eq!(cache.stats().eager_bytes, 0);
+            assert_eq!(cache.measured_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn existing_bitmap_arrays_grow_only_after_the_whole_row_fits() {
+        let budget = 1 << 20;
+        let scope = ScopeId(1);
+        let row = labels(&[("a", "v"), ("b", "v")]);
+        for fits in [false, true] {
+            let cache = Arc::new(LabelCache::new(budget));
+            let index = LabelIndex::with_cache(Some(cache.clone()));
+            for n in 1..=2048 {
+                index.insert(scope, id(1, n), &row);
+            }
+            let mut state = index.state.write().unwrap();
+            assert!(state.settle(true));
+            let next = id(1, 2049);
+            let id_cost = state.series.append_cost(next).0;
+            // Both arrays need another 2048 u16s. Leave exactly enough
+            // space or one byte less, including the next ID block.
+            let growth = row.len() * 2048 * size_of::<u16>();
+            let room = id_cost + growth - usize::from(!fits);
+            let other = budget * 3 / 4 - cache.stats().eager_bytes - room;
+            assert!(cache.resize(0, other));
+            assert!(state.reserve(256 + id_cost).is_some());
+            state.insert(scope, next, pairs(&row));
+            assert_eq!(state.overflowed, !fits);
+            assert_eq!(state.repeated.len(), row.len());
+            for posting in &state.repeated {
+                let RepeatedPosting::Bitmap(bitmap) = posting else {
+                    panic!("expected an existing bitmap");
+                };
+                assert_eq!(bitmap.bits.len(), if fits { 2049 } else { 2048 });
+            }
+            if fits {
+                assert_eq!(cache.stats().eager_bytes, other + state.heap_bytes());
+                assert!(state.settle(true));
+                assert_eq!(cache.measured_bytes(), other + state.heap_bytes());
+            }
+            assert!(cache.resize(other, 0));
+        }
+    }
+
+    #[test]
+    fn bitmap_preflight_includes_new_container_headers() {
+        let mut posting = RepeatedPosting::Inline([0, 1 << 16, 2 << 16, 3 << 16]);
+        posting.insert((3 << 16) + 1);
+        // The fifth container doubles the header array and starts a u16 array.
+        let next = 4 << 16;
+        let cost = 4 * 40 + 4 * size_of::<u16>();
+        assert_eq!(posting.promotion_cost(next), Some(cost));
+        assert_eq!(posting.insert(next), cost as u64);
+        assert_eq!(posting.promotion_cost(next + 1), None);
+    }
+
+    #[test]
+    fn second_occurrences_reserve_the_slot_vector_before_doubling() {
+        let budget = 64 << 10;
+        let scope = ScopeId(1);
+        let row: Vec<_> = (0..10)
+            .map(|n| CanonicalLabel::new(format!("k{n}"), "v").unwrap())
+            .collect();
+        for fits in [false, true] {
+            let cache = Arc::new(LabelCache::new(budget));
+            let index = LabelIndex::with_cache(Some(cache.clone()));
+            index.insert(scope, id(1, 1), &row);
+            index.insert(scope, id(1, 2), &row[..8]);
+            let mut state = index.state.write().unwrap();
+            assert!(state.settle(true));
+            assert_eq!(state.repeated.capacity(), 8);
+            let room = 8 * size_of::<RepeatedPosting>() - usize::from(!fits);
+            let other = budget * 3 / 4 - cache.stats().eager_bytes - room;
+            assert!(cache.resize(0, other));
+            assert!(state.reserve(64).is_some());
+            state.insert(scope, id(1, 3), pairs(&row[8..]));
+            assert_eq!(state.overflowed, !fits);
+            assert_eq!(state.repeated.capacity(), if fits { 16 } else { 8 });
+            assert_eq!(state.repeated.len(), if fits { 10 } else { 8 });
+            if fits {
+                assert_eq!(cache.stats().eager_bytes, other + state.heap_bytes());
+                assert!(state.settle(true));
+                drop(state);
+                for name in ["k8", "k9"] {
+                    assert_eq!(
+                        index.candidates(scope, &[vec![exact(name, "v")]]),
+                        Some(vec![id(1, 1), id(1, 3)])
+                    );
+                }
+            }
+            assert!(cache.resize(other, 0));
+        }
+    }
+
+    #[test]
+    fn demotion_retires_writes_queued_after_the_drain() {
+        let budget = 8192;
+        let cache = Arc::new(LabelCache::new(budget));
+        let index = LabelIndex::with_cache(Some(cache.clone()));
+        let scope = ScopeId(1);
+        let row = labels(&[("job", "m")]);
+        for n in 1..=4 {
+            index.insert(scope, id(1, n), &row);
+        }
+        // Pause writer 5 after its empty drain. Writer 6 must queue while
+        // the state lock is held, before writer 5 fails its promotion.
+        let mut state = index.state.write().unwrap();
+        assert!(state.settle(true));
+        index.insert(scope, id(1, 6), &row);
+        assert_eq!(index.queued.lock().unwrap().len(), 1);
+        let other = budget * 3 / 4 - cache.stats().eager_bytes - 160;
+        assert!(cache.resize(0, other));
+        index.insert_after_drain(&mut state, scope, id(1, 5), &row);
+        assert!(state.overflowed);
+        assert_eq!(cache.stats().demotions, 1);
+        assert_eq!(cache.stats().eager_bytes, other);
+        assert_eq!(cache.measured_bytes(), other);
+        assert!(cache.resize(other, 0));
+        // Even with the budget restored, a retired queue may never reopen.
+        index.insert(scope, id(1, 7), &row);
+        assert_eq!(index.queued.lock().unwrap().capacity(), 0);
+        assert_eq!(cache.stats().eager_bytes, 0);
+        assert_eq!(cache.measured_bytes(), 0);
+        drop(state);
+        let terms = [vec![exact("job", "m")]];
+        assert!(index.candidates(scope, &terms).is_none());
+    }
+
+    #[test]
     fn queued_new_columns_cannot_publish_a_partial_index() {
         let cache = Arc::new(LabelCache::new(4096));
         let index = LabelIndex::with_cache(Some(cache.clone()));
@@ -1606,6 +1914,8 @@ mod tests {
         assert!(matches!(posting, RepeatedPosting::Inline(_)));
         let mut reference = BitmapPosting::default();
         let bytes: u64 = ids.into_iter().map(|id| reference.insert(id)).sum();
+        assert_eq!(posting.promotion_cost(ids[3]), None);
+        assert_eq!(posting.promotion_cost(ids[4]), Some(bytes as usize));
         assert_eq!(posting.insert(ids[4]), bytes);
         assert_eq!(posting.insert(ids[4]), 0);
         let RepeatedPosting::Bitmap(bitmap) = posting else {
