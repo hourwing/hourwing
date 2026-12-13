@@ -66,10 +66,11 @@ impl PreparedDirectoryFold {
         if !Arc::ptr_eq(&old.store, &current.store)
             || !Arc::ptr_eq(&old.fast_identities, &current.fast_identities)
             || !old.delta.iter().all(|(id, def)| {
-                current
-                    .delta
-                    .get(id)
-                    .is_some_and(|value| Arc::ptr_eq(value, def))
+                current.delta.get(id).is_some_and(|value| {
+                    value.scope_id == def.scope_id
+                        && value.first_origin == def.first_origin
+                        && Arc::ptr_eq(&value.packed, &def.packed)
+                })
             })
             || !old
                 .delta_identities

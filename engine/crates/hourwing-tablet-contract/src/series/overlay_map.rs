@@ -3,22 +3,12 @@
 //! a metrics scrape or a maintenance admission check must not walk label
 //! strings under the pool lock.
 
-use super::{CanonicalLabel, DeltaIdentityEntry, PendingDefinition, SeriesDef};
+use super::{DeltaIdentityEntry, PendingDefinition};
 use std::collections::BTreeMap;
 use std::ops::Deref;
-use std::sync::Arc;
 
 pub(super) trait Payload {
     fn payload_bytes(&self) -> usize;
-}
-
-impl Payload for Arc<SeriesDef> {
-    fn payload_bytes(&self) -> usize {
-        self.canonical_labels
-            .iter()
-            .map(|label| size_of::<CanonicalLabel>() + label.name.len() + label.value.len())
-            .sum()
-    }
 }
 
 impl Payload for PendingDefinition {

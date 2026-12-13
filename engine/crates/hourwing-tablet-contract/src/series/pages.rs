@@ -1491,16 +1491,105 @@ mod paging_tests {
     }
 
     #[test]
+    fn pinned_directory_keeps_one_packed_label_set_per_id_and_preserves_visibility() {
+        let (mut directory, _) = indexes();
+        let before = directory.definitions_snapshot();
+        let mut packed_bytes = 0;
+        let rows = (1..=1024)
+            .map(|local| {
+                let mut row = label_row(local, false);
+                row.canonical_labels
+                    .insert(0, CanonicalLabel::new("__name__", "latency").unwrap());
+                for index in 0..13 {
+                    row.canonical_labels
+                        .push(CanonicalLabel::new(format!("key_{index:02}"), "東京🌱").unwrap());
+                }
+                row
+            })
+            .collect::<Vec<_>>();
+        for row in &rows {
+            packed_bytes += encode_canonical_label_bytes(&row.canonical_labels).len();
+            Arc::make_mut(&mut directory)
+                .apply_series_def(row.clone())
+                .unwrap();
+        }
+        let bytes = directory.identity_mutation_bytes().0;
+        assert_eq!(directory.identity_buffers().1, rows.len());
+        assert_eq!(
+            bytes,
+            packed_bytes + size_of::<PendingDefinition>() * rows.len()
+        );
+        assert!(
+            bytes <= packed_bytes + 64 * rows.len(),
+            "pending {bytes}, packed {packed_bytes}"
+        );
+        assert!(before.all_defs().next().is_none());
+        let row = &rows[6];
+        let watermark = ReadWatermark::new(Epoch(2), TabletSeq(7));
+        assert!(directory.matches_metric_visible(
+            row.series_id,
+            row.scope_id,
+            watermark,
+            "latency"
+        ));
+        assert!(!directory.matches_metric_visible(
+            rows[7].series_id,
+            row.scope_id,
+            watermark,
+            "latency"
+        ));
+        assert_eq!(
+            directory.visible_series_in_scope(row.scope_id, watermark),
+            rows[..7]
+        );
+        let mut names = Vec::new();
+        assert!(directory.visit_labels(row.series_id, |name, value| {
+            names.push((name, value));
+            names.len() < 3
+        }));
+        assert_eq!(names[2], ("key_00", "東京🌱"));
+        assert_eq!(names.len(), 3);
+        assert!(directory.has_exact_definition_at_or_earlier(row));
+        let mut conflict = row.clone();
+        conflict.canonical_labels[14].value.push('!');
+        assert!(!directory.has_exact_definition_at_or_earlier(&conflict));
+        assert!(Arc::make_mut(&mut directory)
+            .apply_series_def(conflict)
+            .is_err());
+        assert!(!directory.has_label_aliases());
+        let mut alias = row.clone();
+        alias.series_id = SeriesId::encode(SlotId(1), 1025).unwrap();
+        Arc::make_mut(&mut directory)
+            .apply_series_def(alias.clone())
+            .unwrap();
+        assert!(directory.has_label_aliases());
+        drop(before);
+        let prepared =
+            PreparedDirectoryFold::prepare(directory.clone(), 1, (8, 128 << 10), 4096, || {
+                RealFs::default().page_writer(&std::env::temp_dir())
+            })
+            .unwrap();
+        let reader = directory.definitions_snapshot();
+        assert!(prepared.install(&mut directory).is_some());
+        assert_eq!(directory.identity_mutation_bytes().0, 0);
+        for expected in rows.into_iter().chain([alias]) {
+            assert_eq!(reader.get(expected.series_id).as_ref(), Some(&expected));
+            assert_eq!(directory.get(expected.series_id).as_ref(), Some(&expected));
+        }
+        assert!(reader.all_defs().eq(directory.all_defs()));
+    }
+
+    #[test]
     fn overlay_payload_is_charged_on_insert_replacement_and_drain() {
         let mut entries = DeltaDefinitionsMap::default();
         let definition = label_row(1, false);
         let label = &definition.canonical_labels[0];
-        let initial = size_of::<CanonicalLabel>() + label.name.len() + label.value.len();
+        let initial = size_of::<PendingDefinition>() + label.name.len() + label.value.len() + 2;
         let key = definition.series_id;
-        entries.insert(key, Arc::new(definition));
+        entries.insert(key, PendingDefinition::pack(&definition));
         assert_eq!(entries.payload_bytes(), initial);
         let mut frozen = entries.clone();
-        entries.insert(key, Arc::new(label_row(1, true)));
+        entries.insert(key, PendingDefinition::pack(&label_row(1, true)));
         assert_eq!(entries.payload_bytes(), initial + (64 << 10) + 1);
         assert_eq!(frozen.payload_bytes(), initial);
         frozen.remove(&key);
