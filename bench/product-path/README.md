@@ -222,6 +222,13 @@ python3 -B bench/product-path/capacity.py "$binary" --series 200000 --out capaci
   result collection. The analyzer preserves the original pass or fail verdict.
   At two million series and 20,000 samples per request, the final batch
   has 50 ms from its scheduled dispatch to the end of the period.
+  To check a capacity ladder, pass multiple receipts in increasing load order.
+  For example, use `python3 -B bench/product-path/capacity_deadlines.py 1m.json 1.2m.json 1.4m.json`.
+  The analyzer checks for a common binary, schedule and resource limits,
+  validates both audits and recomputes write percentiles from every batch.
+  `measured_through_series` stops at the last tested load before the first
+  failure. A faster run at a higher load cannot erase a missed deadline.
+  This describes the supplied observations. Untested loads have no verdict.
 
 For the next steps, set `--series` to 1000000, 3000000, 5000000 and 10000000,
 using a separate output file each time. Stop increasing the load if memory pressure
