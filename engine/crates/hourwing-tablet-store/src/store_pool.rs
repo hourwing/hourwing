@@ -1642,9 +1642,8 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                         },
                         recorded_at: eff_recorded,
                     };
-                    let ledger = Arc::make_mut(&mut state.retry_ledger);
-                    ledger.install_entries(&[entry], reopen_now)?;
-                    ledger.remember_replication(entry)?;
+                    Arc::make_mut(&mut state.retry_ledger)
+                        .install_replication(entry, reopen_now)?;
                     state.append_staging_samples(rec.header.scope_id, seq, samples)?;
                 }
                 let prev_committed = state.fence.committed_seq;
@@ -3708,6 +3707,28 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 now_ms,
             )?,
         };
+        // The primary owns client TTL. A delayed first delivery can leave
+        // this replica with a younger receipt for the very same digest.
+        // Only a verified next write after a committed old position may
+        // supersede it. It must pass all normal frame checks and WAL sync.
+        let lookup = match lookup {
+            LedgerLookup::DuplicateHit(receipt)
+                if primary_replay
+                    && durable.fence.role == TabletRole::Secondary
+                    && frame.piggybacked_committed_seq == frame.tablet_seq
+                    && frame.tablet_seq > state.fence.durable_seq
+                    && receipt.tablet_seq != TabletSeq::ZERO
+                    && receipt.tablet_seq <= durable.fence.committed_seq
+                    && receipt.epoch.is_nonzero()
+                    && receipt.epoch <= origin_epoch
+                    && (receipt.tablet_seq <= durable.fence.lineage.base_seq()
+                        || durable.fence.lineage.epoch_of(receipt.tablet_seq)
+                            == Some(receipt.epoch)) =>
+            {
+                LedgerLookup::Fresh
+            }
+            other => other,
+        };
         if let LedgerLookup::DuplicateHit(receipt) = lookup {
             if receipt.tablet_seq != frame.tablet_seq {
                 return Err(ContractError::NonContiguousTabletSeq {
@@ -3817,14 +3838,15 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             epoch: origin_epoch,
             tablet_seq: frame.tablet_seq,
         };
-        let ledger = Arc::make_mut(&mut state.retry_ledger);
-        ledger.record(ledger_key, frame.payload_sha256, receipt, now_ms)?;
-        ledger.remember_replication(RetryLedgerEntry {
-            key: ledger_key,
-            payload_sha256: frame.payload_sha256,
-            receipt,
-            recorded_at: now_ms,
-        })?;
+        Arc::make_mut(&mut state.retry_ledger).install_replication(
+            RetryLedgerEntry {
+                key: ledger_key,
+                payload_sha256: frame.payload_sha256,
+                receipt,
+                recorded_at: now_ms,
+            },
+            now_ms,
+        )?;
         state.append_staging_samples(frame.scope_id, frame.tablet_seq, &frame.samples)?;
 
         let prev_committed = state.fence.committed_seq;

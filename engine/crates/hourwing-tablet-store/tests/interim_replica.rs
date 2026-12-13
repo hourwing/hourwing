@@ -1126,6 +1126,96 @@ fn cross_epoch_retries_survive_group_commit_and_restart() {
 }
 
 #[test]
+fn delayed_first_delivery_does_not_strand_a_fresh_primary_sequence_after_ttl() {
+    use hourwing_tablet_store::PreparedReplicateBatch;
+
+    let verified = |target: &mut Pool, frame: TabletReplicateFrame| {
+        let batch = NodeReplicateBatch {
+            frames: vec![frame],
+        };
+        let result = match target.prepare_verified_primary_batch(batch) {
+            PreparedReplicateBatch::Immediate(ready) => ready,
+            PreparedReplicateBatch::Pending {
+                flush,
+                tentative_results,
+                wal_sync_ops,
+            } => {
+                let durable = flush.flush_durable();
+                target.finish_prepared_replicate_batch(tentative_results, wal_sync_ops, durable)
+            }
+        };
+        result.results.into_iter().next().unwrap()
+    };
+    let clock = Arc::new(SimClock::default());
+    let mut source = primary(&CrashFs::new(), "/primary", &clock);
+    source.advance_incumbent_epoch(TID, Epoch(2)).unwrap();
+    let fs = CrashFs::new();
+    let mut replica = replacement(&fs, &clock);
+    write(&mut source, Epoch(2), 1, 2, 1000, false);
+    // No bytes reached the replica until the primary's client entry had expired.
+    clock.advance_ms(DEFAULT_RETRY_LEDGER_TTL_MS + 1);
+    let pending = |node: &Pool| {
+        node.pending_primary_replication(TID, Epoch(2))
+            .unwrap()
+            .pop()
+            .unwrap()
+    };
+    let recovered = pending(&source);
+    assert_eq!(
+        verified(&mut replica, recovered.clone())
+            .unwrap()
+            .durable_seq,
+        TabletSeq(1)
+    );
+    source
+        .advance_committed_seq(TID, Epoch(2), TabletSeq(1))
+        .unwrap();
+    write(&mut source, Epoch(2), 1, 2, 1000, false);
+    let fresh = pending(&source);
+    assert_eq!(fresh.tablet_seq, TabletSeq(2));
+    let syncs = replica.total_wal_syncs();
+    let mut invalid = fresh.clone();
+    invalid.payload_sha256[0] ^= 0xff;
+    assert!(verified(&mut replica, invalid).is_err());
+    let mut invalid = fresh.clone();
+    invalid.piggybacked_committed_seq = TabletSeq(1);
+    assert!(verified(&mut replica, invalid).is_err());
+    let mut invalid = fresh.clone();
+    invalid.tablet_seq = TabletSeq(3);
+    assert!(verified(&mut replica, invalid).is_err());
+    assert!(replica
+        .apply_node_replicate_batch(NodeReplicateBatch {
+            frames: vec![fresh.clone()]
+        })
+        .results[0]
+        .is_err());
+    assert_eq!(replica.total_wal_syncs(), syncs);
+    let accepted = verified(&mut replica, fresh.clone()).unwrap();
+    assert_eq!(accepted.visible_committed_seq, TabletSeq(2));
+    assert_eq!(replica.total_wal_syncs(), syncs + 1);
+    drop(replica);
+    let mut replica = open(&fs.crash_image().recover(), "/secondary", &clock);
+    let exported = replica.export_portable_retry_ledger(TID).unwrap();
+    assert_eq!(exported.len(), 1);
+    assert_eq!(exported[0].receipt.tablet_seq, TabletSeq(2));
+    let syncs = replica.total_wal_syncs();
+    assert!(verified(&mut replica, recovered).is_ok());
+    assert!(verified(&mut replica, fresh).is_ok());
+    assert_eq!(replica.total_wal_syncs(), syncs);
+    source
+        .advance_committed_seq(TID, Epoch(2), TabletSeq(2))
+        .unwrap();
+    write(&mut source, Epoch(2), 2, 2, 2000, false);
+    let accepted = verified(&mut replica, pending(&source)).unwrap();
+    assert_eq!(accepted.visible_committed_seq, TabletSeq(3));
+    source
+        .advance_committed_seq(TID, Epoch(2), TabletSeq(3))
+        .unwrap();
+    let watermark = ReadWatermark::new(Epoch(2), TabletSeq(3));
+    assert_eq!(rows(&source, watermark), rows(&replica, watermark));
+}
+
+#[test]
 fn lost_group_reply_can_be_recovered_after_ttl_without_reviving_client_ids() {
     use hourwing_tablet_store::PreparedReplicateBatch;
     for checkpoint in [None, Some(false), Some(true)] {

@@ -294,10 +294,37 @@ impl RetryLedger {
         self.local_replications.clear();
     }
 
+    /// Record the next validated, locally replicated WAL position. A primary
+    /// can reuse an expired client key before this replica's later delivery
+    /// time expires. In that case the client index must follow the new
+    /// position both on append and on WAL recovery. Retain both local proofs.
+    /// Portable imports and duplicate lookups never use this path.
+    pub fn install_replication(&mut self, entry: RetryLedgerEntry, now: MonoMillis) -> Result<()> {
+        self.check_replication_order(&entry)?;
+        let key = IndexKey::from(entry.key);
+        if let Some(prior) = self.get_live(&key) {
+            if prior.payload_sha256 == entry.payload_sha256
+                && prior.receipt.tablet_seq < entry.receipt.tablet_seq
+                && prior.receipt.epoch <= entry.receipt.epoch
+            {
+                self.remove_live_key(key, prior.expires_at, prior.insert_seq);
+            }
+        }
+        self.install_entries(&[entry], now)?;
+        self.push_replication(entry);
+        Ok(())
+    }
+
     /// Add only after validating a local SecondaryReplicate WAL record or
     /// restoring its corresponding local manifest. A prior lineage may never
     /// authorize an acknowledgement at a reused sequence.
     pub fn remember_replication(&mut self, entry: RetryLedgerEntry) -> Result<()> {
+        self.check_replication_order(&entry)?;
+        self.push_replication(entry);
+        Ok(())
+    }
+
+    fn check_replication_order(&self, entry: &RetryLedgerEntry) -> Result<()> {
         if entry.receipt.tablet_seq == TabletSeq::ZERO
             || !entry.receipt.epoch.is_nonzero()
             || self
@@ -309,11 +336,14 @@ impl RetryLedger {
                 "unordered local replication receipts",
             ));
         }
+        Ok(())
+    }
+
+    fn push_replication(&mut self, entry: RetryLedgerEntry) {
         if self.local_replications.len() == REPLICA_REPLAY_WINDOW {
             self.local_replications.pop_front();
         }
         self.local_replications.push_back(entry);
-        Ok(())
     }
 
     /// For an authenticated replay of an already committed local frame,
