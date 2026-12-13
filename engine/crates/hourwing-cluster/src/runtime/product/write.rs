@@ -14,6 +14,7 @@ const GROUP_REQUESTS: usize = 32;
 const COLD_GROUP_BYTES: usize = 2 << 20;
 const COLD_GROUP_REQUESTS: usize = 8;
 const COLLECT_FOR: Duration = Duration::from_micros(800);
+const READY_BATCH_BYTES: usize = 1 << 20;
 const PRIMARY_WORKERS: usize = 4;
 pub(super) const QUEUE_WAIT: Duration = Duration::from_secs(8);
 
@@ -124,6 +125,9 @@ struct QueuedWrite {
 
 impl QueuedWrite {
     fn collect_until(&self) -> Instant {
+        if self.credit.amount >= READY_BATCH_BYTES {
+            return self.queued_at;
+        }
         (self.queued_at + COLLECT_FOR).min(self.start_by)
     }
 
@@ -313,6 +317,7 @@ impl PrimaryWrites {
     /// - Requests already queued or arriving within `COLLECT_FOR` of enqueue coalesce into one
     ///   group (even across disjoint tablets) so simultaneous multi-tenant arrivals share a
     ///   single WAL `fsync`, commit `fsync`, and parallel per-peer `REPLICATE` fanout.
+    ///   A large first request only collects siblings already in the queue.
     /// - Requests arriving while an earlier group is already mid-flight immediately wake an idle
     ///   worker if their tablets are disjoint from `active_tablets`, avoiding head-of-line queue
     ///   wait behind another tenant's in-flight write.
@@ -1740,6 +1745,10 @@ mod tests {
             disjoint.start_by = disjoint.queued_at + COLLECT_FOR / 2;
             assert_eq!(disjoint.collect_until(), disjoint.start_by);
             disjoint.start_by = original;
+            let charge = disjoint.credit.amount;
+            disjoint.credit.amount = READY_BATCH_BYTES;
+            assert_eq!(disjoint.collect_until(), disjoint.queued_at);
+            disjoint.credit.amount = charge;
         }
         let (group2, guard2) = PrimaryWrites::take_group(&queue, &writes.cold_mode).unwrap();
         assert_eq!(group2.len(), 1);

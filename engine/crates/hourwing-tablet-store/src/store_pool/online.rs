@@ -159,6 +159,11 @@ fn fits_single_l1(
         return false;
     }
     let policy = classifier.policy_for_scope(scope);
+    // Use row count as a conservative upper bound on distinct series.
+    // Avoid a second, unbudgeted set just to choose a checkpoint path.
+    if rows.len() as u64 > policy.s_max.min(policy.samples_max) {
+        return false;
+    }
     let max_span = max_part_span_ms
         .unwrap_or(i64::MAX)
         .min(policy.t_max_ms)
@@ -172,7 +177,7 @@ fn fits_single_l1(
         earliest = earliest.min(row.timestamp_ms);
         latest = latest.max(row.timestamp_ms);
     }
-    latest.saturating_sub(earliest) < max_span && rows.len() as u64 <= policy.samples_max
+    latest.saturating_sub(earliest) < max_span
 }
 
 /// Move whole scopes into successive parts without copying sample buffers.
@@ -1556,6 +1561,12 @@ mod tests {
         assert!(!fits(&by_scope, last));
         by_scope.get_mut(&ScopeId(1)).unwrap().push(sample.clone());
         assert!(fits(&by_scope, last));
+        let small = ScopeTierClassifier::new(crate::compaction::ScopeTierConfig {
+            small_to_medium_series: SMALL_MERGE_ROWS / 2,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!fits_single_l1(&by_scope, last, &small, None));
         assert!(!fits(&by_scope, first));
         by_scope.get_mut(&ScopeId(1)).unwrap()[0].timestamp_ms = 1000;
         assert!(!fits(&by_scope, last));
