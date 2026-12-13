@@ -164,6 +164,10 @@ class ChurnTests(unittest.TestCase):
         self.assertTrue(report["within_deadlines"])
 
     def test_alternating_sets(self):
+        default = churn.new_report(options())
+        self.assertFalse(default["reuse_cold_ids"])
+        self.assertEqual((default["planned_points"], default["unique_ids"], default["groups"]),
+                         (1_801_000, 901_000, 91))
         waves = list(churn.churn_waves(7, 3, 100_000))
         self.assertEqual([w.kind for w in waves], ["hot", "cold"] * 3)
         self.assertEqual([w.first for w in waves], [0, 7, 0, 14, 0, 21])
@@ -172,8 +176,7 @@ class ChurnTests(unittest.TestCase):
             self.assertGreater(100_000 - cold.seconds, churn.WINDOW + churn.BUCKET)
         self.assertGreater(waves[3].seconds - waves[1].seconds, churn.WINDOW)
 
-    def test_round_trip_with_partial_batches_and_two_restarts(self):
-        args = options("--series", "5", "--batch", "3", "--rounds", "2", "--writers", "1")
+    def offline_round_trip(self, args, mutate=None, missing_replica=False):
         report = churn.new_report(args)
         report["groups"] = 3
         clock = Clock()
@@ -197,25 +200,40 @@ class ChurnTests(unittest.TestCase):
             for key, points in storage.items():
                 if dict(key)["instance"] == group:
                     timestamps, values = zip(*sorted(points))
-                    rows.append(json.dumps(dict(metric=dict(key), timestamps=timestamps, values=values)))
+                    row = dict(metric=dict(key), timestamps=list(timestamps), values=list(values))
+                    if mutate:
+                        mutate(row, report)
+                    rows.append(json.dumps(row))
             return 200, "\n".join(rows).encode()
 
         def metrics(port):
             active = sum(max(t for t, _ in points) / 1000 + 7200 > clock.time()
                          for points in storage.values())
+            entries = len(storage) if port < 3 else 0
+            if missing_replica and port == 2:
+                entries -= 1
             return {**dict.fromkeys(capacity.REQUIRED_METRICS, 0),
+                    "hourwing_memory_target_bytes": args.node_target_mib * capacity.MIB,
                     "hourwing_active_series": active if port == 1 else 0,
-                    "hourwing_series_directory_entries": len(storage) if port < 3 else 0,
+                    "hourwing_series_directory_entries": entries,
                     "hourwing_tablet_maintenance_failed": 0}
 
         with (patch.object(churn, "time", clock), patch.object(churn, "Guard", return_value=guard),
-              patch.object(churn, "wait_ready"), patch.object(churn.online, "verify_replicas", return_value=64),
+              patch.object(churn, "wait_ready"),
+              patch.object(churn.online, "verify_replicas", return_value=64) as verify,
               patch.object(churn.mixed.wire, "write_payload", list),
               patch.object(churn.latency, "post", post), patch.object(churn.latency, "get", get),
               patch.object(churn.latency, "metrics", metrics), contextlib.redirect_stdout(io.StringIO())):
             churn.run(args, cluster, report)
+        self.assertEqual(verify.call_count, 4)
         self.assertEqual([call.args[0] for call in cluster.launch.call_args_list], [True, False, False])
         self.assertEqual(cluster.stop.call_count, 3)
+        self.assertNotIn("invalid_metrics", report)
+        return report, storage, sizes
+
+    def test_round_trip_with_partial_batches_and_two_restarts(self):
+        args = options("--series", "5", "--batch", "3", "--rounds", "2", "--writers", "1")
+        report, storage, sizes = self.offline_round_trip(args)
         self.assertEqual(sizes, [3, 2] * 7)
         self.assertEqual(len(storage), 20)
         self.assertEqual(report["acknowledged_points"], report["planned_points"])
@@ -229,6 +247,123 @@ class ChurnTests(unittest.TestCase):
         for index in (0, 5):
             points = storage[tuple(churn.labels(index, 3).items())]
             self.assertLess(points[-1][0], points[0][0])
+
+    def test_reuse_matches_fresh_schedule_values_and_four_audits(self):
+        flags = ("--series", "7", "--cold-per-period", "3", "--rounds", "8",
+                 "--period", "5", "--batch", "2", "--writers", "1")
+        fresh, original, sizes = self.offline_round_trip(options(*flags))
+        fixed, storage, fixed_sizes = self.offline_round_trip(options(*flags, "--reuse-cold-ids"))
+        self.assertFalse(fresh["reuse_cold_ids"])
+        self.assertTrue(fixed["reuse_cold_ids"])
+        self.assertEqual((len(original), len(storage)), (34, 13))
+        self.assertEqual(fixed["unique_ids"], 13)
+        self.assertEqual(fixed_sizes, sizes)
+        self.assertEqual(fixed["ack_samples_s"], 2)
+        self.assertTrue(fixed["within_deadlines"])
+        self.assertTrue(fixed["memory"]["plateau"])
+        self.assertIn("tail_slope_mib_per_10k_cold_ids", fresh["memory"])
+        self.assertNotIn("tail_slope_mib_per_10k_cold_ids", fixed["memory"])
+        self.assertIn("tail_slope_mib_per_round", fixed["memory"])
+
+        def timeline(report):
+            return [(w["kind"], w["count"], w["seconds"], w["value_base"] + w["first"],
+                     w["elapsed_s"], w.get("lag_ms"), w.get("start_lag_ms")) for w in report["waves"]]
+
+        self.assertEqual(timeline(fixed), timeline(fresh))
+        self.assertEqual([w["first"] for w in fixed["waves"]], [0, 7] * 8 + [10, 0, 7])
+        self.assertEqual([w["first"] for w in fresh["waves"] if w["kind"] == "cold"],
+                         list(range(7, 31, 3)))
+        self.assertEqual(fixed["planned_points"], 93)
+        self.assertEqual(fixed["acknowledged_points"], 93)
+        for name, count in (("live", 83), ("restarted", 83), ("late_live", 93), ("late_restarted", 93)):
+            audit = fixed["stages"][name]
+            self.assertEqual(audit["verified_points"], count)
+            self.assertEqual(audit["pairs"], 64)
+            self.assertEqual(audit["directory"], [13, 13, 0])
+            self.assertEqual(audit["active"], [7, 0, 0])
+        expiry = fixed["stages"]["expiry"]
+        self.assertEqual([sum(expiry[k]) for k in ("baseline", "before", "after")], [7, 10, 7])
+        cold_times = [int(Clock.now) - i * churn.GAP for i in range(8, 0, -1)]
+        for key, points in storage.items():
+            index = int(dict(key)["id"])
+            times = [stamp // 1000 for stamp, _ in points]
+            if 7 <= index < 10:
+                self.assertEqual(times, cold_times + [cold_times[0] - 1])
+            elif index >= 10:
+                self.assertEqual(times, [expiry["expires_unix_s"] - churn.WINDOW])
+
+    def test_reuse_rejects_missing_or_repeated_middle_point_and_cross_group_rows(self):
+        args = options("--series", "7", "--cold-per-period", "3", "--reuse-cold-ids",
+                       "--rounds", "4", "--writers", "1")
+        for stage, fault in (("live", "missing"), ("restarted", "duplicate"),
+                             ("late_live", "wrong_group"), ("late_restarted", "missing")):
+            def corrupt(row, report, stage=stage, fault=fault):
+                if stage not in report["stages"] or row["metric"]["id"] != "7":
+                    return
+                if fault == "wrong_group":
+                    row["metric"] = churn.labels(8, report["groups"])
+                else:
+                    for column in ("timestamps", "values"):
+                        if fault == "missing":
+                            row[column].pop(2)
+                        else:
+                            row[column][2] = row[column][1]
+
+            reason = "unexpected labels" if fault == "wrong_group" else "wrong raw history for ID 7"
+            with self.subTest(stage=stage), self.assertRaisesRegex(RuntimeError, reason):
+                self.offline_round_trip(args, mutate=corrupt)
+        with self.assertRaisesRegex(RuntimeError, "cardinality or maintenance failure in live"):
+            self.offline_round_trip(args, missing_replica=True)
+
+    def test_reuse_rejects_overlapping_cohorts_and_colliding_expected_timestamps(self):
+        args = options("--series", "3", "--cold-per-period", "3", "--reuse-cold-ids",
+                       "--rounds", "2", "--writers", "1")
+        report, _, _ = self.offline_round_trip(args)
+        waves = report["waves"]
+        with patch.object(churn.latency, "get") as export:
+            for wave, wrong_first in ((1, 0), (4, 3), (5, 3), (6, 6)):
+                with (self.subTest(wave=wave), patch.dict(waves[wave], first=wrong_first),
+                      self.assertRaisesRegex(RuntimeError, "unexpected ID block")):
+                    churn.verify_history([1], report)
+            with (patch.dict(waves[3], seconds=waves[1]["seconds"]),
+                  self.assertRaisesRegex(RuntimeError, "duplicate sample timestamp")):
+                churn.verify_history([1], report)
+            export.assert_not_called()
+
+    def test_export_group_bound_includes_late_and_expired_points_in_both_runs(self):
+        # 40,000 points average 20,000 across two groups. Repeated IDs
+        # concentrate 20,005 in group zero of the fixed-ID run.
+        for extra in ([], ["--reuse-cold-ids"]):
+            args = options("--series", "4010", "--cold-per-period", "391", "--rounds", "8", *extra)
+            report = churn.new_report(args)
+            self.assertEqual(report["planned_points"], 40_000)
+            self.assertEqual(report["groups"], 3)
+            waves = list(churn.churn_waves(4010, 8, 0, 391, args.reuse_cold_ids))
+            waves.append(churn.Wave("expiry", report["unique_ids"] - 391, 391, 0))
+            waves.extend(churn.late_waves(4010, -8 * churn.GAP, 391))
+            counts = [0] * report["groups"]
+            for wave in waves:
+                for index in range(wave.first, wave.first + wave.count):
+                    counts[index % len(counts)] += 1
+            self.assertEqual(sum(counts), 40_000)
+            self.assertLessEqual(max(counts), 20_000)
+
+    def test_reuse_keeps_the_fresh_run_quota_and_safety_limits(self):
+        flags = ("--series", "1000000", "--cold-per-period", "1000000", "--rounds", "8")
+        fresh = churn.new_report(options(*flags))
+        fixed = churn.new_report(options(*flags, "--reuse-cold-ids"))
+        self.assertEqual(fixed["unique_ids"], 2_001_000)
+        self.assertEqual(fixed["tenant_cap_per_primary"], 9_001_000)
+        for field in ("groups", "planned_points", "tenant_cap_per_primary", "node_target_mib",
+                      "rss_mib", "reserve_disk_mib", "swap_growth_mib", "plateau_mib"):
+            self.assertEqual(fixed[field], fresh[field])
+        with self.assertRaisesRegex(ValueError, "float64"):
+            churn.new_report(options("--series", "1000000000000", "--cold-per-period", "1000000000000",
+                                     "--rounds", "256", "--reuse-cold-ids"))
+        for extra in ([], ["--cold-per-period", "0"], ["--cold-per-period", "11"],
+                      ["--cold-per-period", "1", "--rss-mib", "0"]):
+            with self.subTest(extra=extra), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options("--series", "10", "--reuse-cold-ids", *extra)
 
     def test_raw_export_rejects_corruption(self):
         row = dict(metric=churn.labels(1, 2), timestamps=[1000, 2000], values=[11, 1])
@@ -301,7 +436,11 @@ class ChurnTests(unittest.TestCase):
         self.assertLess(report["waves"][0]["lag_ms"], 0.01)
 
     def test_guard_failure_terminates_local_nodes(self):
-        args = options("--rss-mib", "2")
+        for extra in ([], ["--cold-per-period", "10", "--reuse-cold-ids"]):
+            with self.subTest(extra=extra):
+                self.check_guard_failure(options("--rss-mib", "2", *extra))
+
+    def check_guard_failure(self, args):
         cluster = Mock(procs={})
         with (patch.object(churn.capacity, "swap_mib", return_value=0),
               patch.object(churn.capacity, "sys", platform="test"),

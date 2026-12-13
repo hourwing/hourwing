@@ -23,6 +23,7 @@ WINDOW = 2 * 3600
 GAP = 3 * 3600
 BUCKET = 60
 METRIC = capacity.metric(0)
+EXPORT_POINTS = 20_000
 
 
 class Wave(NamedTuple):
@@ -32,12 +33,13 @@ class Wave(NamedTuple):
     seconds: int
 
 
-def churn_waves(series, rounds, anchor, cold=None):
+def churn_waves(series, rounds, anchor, cold=None, reuse_cold_ids=False):
     cold = cold or series
     for generation in range(rounds):
         age = rounds - generation
         yield Wave("hot", 0, series, anchor - age * mixed.STEP)
-        yield Wave("cold", series + generation * cold, cold, anchor - age * GAP)
+        first = series if reuse_cold_ids else series + generation * cold
+        yield Wave("cold", first, cold, anchor - age * GAP)
 
 
 def late_waves(series, oldest, cold=None):
@@ -73,8 +75,8 @@ def verify_group(body, group, groups, series, total, histories, cold=None):
         if (not 0 <= index < total or index % groups != group or index in seen
                 or row["metric"] != labels(index, groups)):
             raise RuntimeError(f"unexpected labels or duplicate ID {index} in group {group}")
-        history = histories[history_block(index, series, cold)]
-        if (row["timestamps"] != [stamp for stamp, _ in history]
+        history = histories.get(history_block(index, series, cold))
+        if (not history or row["timestamps"] != [stamp for stamp, _ in history]
                 or row["values"] != [base + index for _, base in history]
                 or any(type(value) not in (float, int) for value in row["values"])):
             raise RuntimeError(f"wrong raw history for ID {index}: {line[:240]!r}")
@@ -92,10 +94,23 @@ def verify_history(ports, report):
     series, total, groups = report["series"], report["unique_ids"], report["groups"]
     cold = report.get("cold_per_period")
     histories = defaultdict(list)
+    blocks = None
+    if report.get("reuse_cold_ids"):
+        # The cold and expiry blocks must stay disjoint even when both fit
+        # in one request or have identical sizes.
+        blocks = {"hot": (0, series), "cold": (series, cold),
+                  "expiry": (series + cold, report["probe_ids"])}
     for wave in report["waves"]:
-        histories[history_block(wave["first"], series, cold)].append((wave["seconds"] * 1000, wave["value_base"]))
+        if blocks is not None:
+            block = blocks[wave["kind"].removeprefix("late_")]
+            if (wave["first"], wave["count"]) != block:
+                raise RuntimeError(f"unexpected ID block for {wave['kind']}")
+        key = history_block(wave["first"], series, cold)
+        histories[key].append((wave["seconds"] * 1000, wave["value_base"]))
     for history in histories.values():
         history.sort()
+        if any(a[0] == b[0] for a, b in zip(history, history[1:])):
+            raise RuntimeError("duplicate sample timestamp in expected history")
     checked = 0
     for group in range(groups):
         match = f'{METRIC}{{instance="{group}"}}'
@@ -109,9 +124,10 @@ def verify_history(ports, report):
     return checked
 
 
-def memory_summary(waves, band):
+def memory_summary(waves, band, reuse_cold_ids=False):
     cold = [wave for wave in waves if wave["kind"] == "cold"]
-    result = capacity.rss_trend([w["rss_mib"] for w in cold], cold[0].get("count", 0))
+    new_ids = None if reuse_cold_ids else cold[0].get("count", 0)
+    result = capacity.rss_trend([w["rss_mib"] for w in cold], new_ids)
     # The existing gate is the aggregate cold-end tail span alone.
     result["plateau"] = result["tail_span_mib"] <= band if result["tail_rounds"] >= 4 else None
     return result
@@ -190,7 +206,16 @@ class Guard(capacity.Guard):
 
 def write_wave(args, report, guard, writers, wave, due=None, span=None, deadline=None):
     ports = list(guard.cluster.http.values())
-    base = len(report["waves"]) * report["unique_ids"]
+    number = len(report["waves"])
+    base = number * report["unique_ids"]
+    if args.reuse_cold_ids:
+        # Match the fresh-ID run's values, including the probe and late writes.
+        skipped = (args.rounds - 1) * args.cold_per_period
+        base += number * skipped
+        if wave.kind == "cold":
+            base += (number // 2) * args.cold_per_period
+        elif wave.kind == "expiry":
+            base += skipped
     entry = dict(wave._asdict(), value_base=base, acknowledged=0)
     report["waves"].append(entry)
     pending = deque()
@@ -251,7 +276,8 @@ def timed_churn(args, report, guard, writers):
     epoch = time.monotonic()
     cold = args.cold_per_period
     periods = args.rounds if cold else 2 * args.rounds
-    for number, wave in enumerate(churn_waves(args.series, args.rounds, anchor, cold)):
+    waves = churn_waves(args.series, args.rounds, anchor, cold, args.reuse_cold_ids)
+    for number, wave in enumerate(waves):
         start = epoch + (number // 2 if cold else number) * args.period
         deadline = start + args.period
         if cold:
@@ -264,7 +290,7 @@ def timed_churn(args, report, guard, writers):
     guard.pause(epoch + periods * args.period - time.monotonic())
     report["ack_samples_s"] = round(report["acknowledged_points"] / (time.monotonic() - epoch), 2)
     report["within_deadlines"] = not any(w["missed_deadline"] for w in report["waves"])
-    report["memory"] = memory_summary(report["waves"], args.plateau_mib)
+    report["memory"] = memory_summary(report["waves"], args.plateau_mib, args.reuse_cold_ids)
     return anchor - args.rounds * GAP
 
 
@@ -396,11 +422,14 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--series", type=int, default=100_000, help="IDs per hot or cold wave")
+    parser.add_argument("--series", type=int, default=100_000, help="hot IDs and default cold wave size")
     parser.add_argument("--cold-per-period", type=int,
-                        help="include this many new historical IDs in each hot scrape instead of alternating")
+                        help="include this many historical samples in each hot scrape instead of alternating")
+    parser.add_argument("--reuse-cold-ids", action="store_true",
+                        help="reuse one fixed cold cohort across periods (requires --cold-per-period)")
     parser.add_argument("--rounds", type=int, default=8, help="pairs of hot and cold waves")
-    parser.add_argument("--period", type=float, default=5, help="seconds per wave")
+    parser.add_argument("--period", type=float, default=5,
+                        help="seconds per wave, shared by both waves with --cold-per-period")
     parser.add_argument("--batch", type=int, default=10_000)
     parser.add_argument("--writers", type=int, default=2)
     parser.add_argument("--plateau-mib", type=float, default=64, help="aggregate tail RSS span limit")
@@ -413,6 +442,8 @@ def parse_args(argv=None):
         parser.error("batch must be 1..20000 and writers 1..8")
     if args.cold_per_period is not None and not 1 <= args.cold_per_period <= args.series:
         parser.error("cold-per-period must be between one and the hot set size")
+    if args.reuse_cold_ids and args.cold_per_period is None:
+        parser.error("--reuse-cold-ids requires --cold-per-period")
     periods = 1 if args.cold_per_period else 2
     if (args.series < 1 or not 1 <= args.rounds <= 256 or not math.isfinite(args.period)
             or args.period <= 0 or periods * args.period * args.rounds + args.rounds * mixed.STEP >= WINDOW):
@@ -423,16 +454,46 @@ def parse_args(argv=None):
     return args
 
 
+def export_groups(args, points, fresh_total, probe):
+    # The final ledger is a sum of ID prefixes. Every ID has one point,
+    # hot and first-cold IDs get a late point, and the repeated IDs have
+    # rounds - 1 more points. Group zero is largest for every prefix.
+    pair = args.series + (args.cold_per_period or args.series)
+
+    def largest_group(groups):
+        def size(ids):
+            return len(range(0, ids, groups))
+
+        largest = size(fresh_total) + size(pair) + (args.rounds - 1) * size(args.series)
+        if args.cold_per_period:
+            # Use the same instance labels in the paired runs.
+            largest = max(largest, size(pair + probe) + args.rounds * size(pair))
+        return largest
+
+    low, high = (points + EXPORT_POINTS - 1) // EXPORT_POINTS, fresh_total
+    if largest_group(low) <= EXPORT_POINTS:
+        return low
+    while low < high:
+        groups = (low + high) // 2
+        if largest_group(groups) > EXPORT_POINTS:
+            low = groups + 1
+        else:
+            high = groups
+    return low
+
+
 def new_report(args):
     cold = args.cold_per_period or args.series
     probe = min(1000, args.series, cold)
-    total = args.series + args.rounds * cold + probe
+    fresh_total = args.series + args.rounds * cold + probe
+    total = args.series + cold + probe if args.reuse_cold_ids else fresh_total
     points = (args.rounds + 1) * (args.series + cold) + probe
-    if total * (2 * args.rounds + 3) > 2**53:
+    if fresh_total * (2 * args.rounds + 3) > 2**53:
         raise ValueError("sample values would exceed exact float64 integers")
+    groups = export_groups(args, points, fresh_total, probe)
     settings = {k: v for k, v in vars(args).items() if k not in ("binary", "out")}
     return dict(**settings, probe_ids=probe, unique_ids=total, planned_points=points,
-                groups=math.ceil(points / 20_000), tenant_cap_per_primary=max(2_000_000, total),
+                groups=groups, tenant_cap_per_primary=max(2_000_000, fresh_total),
                 acknowledged_points=0, stages={}, waves=[], memory=None, **capacity.result_fields())
 
 

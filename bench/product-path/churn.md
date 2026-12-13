@@ -28,6 +28,40 @@ python3 -B bench/product-path/churn.py "$BINARY" --out mixed.json \
   --batch 10000 --node-target-mib 256
 ```
 
+### Fixed cold IDs
+
+For a paired control run, keep the binary and workload settings above,
+choose a separate receipt and add `--reuse-cold-ids`. This switch is off
+by default and requires `--cold-per-period`.
+
+```sh
+python3 -B bench/product-path/churn.py "$BINARY" --out mixed-fixed.json \
+  --series 90000 --cold-per-period 10000 --rounds 24 --period 5 \
+  --batch 10000 --node-target-mib 256 --reuse-cold-ids
+```
+
+Both runs use the same batch sizes, numeric values and timed sample offsets
+relative to each run's start. Each period writes 90,000 hot samples and
+10,000 historical samples against one five-second deadline. The control
+writes the same 10,000 cold IDs each time, advancing the historical
+timestamp by three hours. The expiry probe uses separate IDs. The first
+two audits check 2,401,000 points each. The two audits after late writes
+check 2,501,000 each.
+
+| Receipt field or check | Fresh cold IDs | Fixed cold IDs |
+| --- | ---: | ---: |
+| `reuse_cold_ids` | false | true |
+| Distinct cold IDs | 240,000 | 10,000 |
+| `unique_ids` including the probe | 331,000 | 101,000 |
+| Directory entries across both replicas | 662,000 | 202,000 |
+| Points per cold ID after late writes | 2 in the first block, 1 elsewhere | 25 |
+
+Compare RSS growth per round and the storage counters under both workloads.
+The control holds cold cardinality fixed while history per cold ID grows.
+Differences can also reflect changes in data placement and compaction.
+
+### Alternating waves
+
 The default alternating workload writes 1,801,000 samples across 901,000 distinct IDs.
 Allow at least 80 seconds for the timed portion and another 20 to 80 seconds
 for the expiry boundary. Startup, exports and restarts take additional time.
@@ -47,9 +81,11 @@ python3 -B -m unittest discover -s bench/product-path -p test_churn.py -v
 
 ## What the run checks
 
-1. A round has two timed waves of `--series` IDs each. The hot wave refreshes
-   the same IDs from zero on every round, with sample timestamps five seconds
-   apart. Each cold wave gets a new, disjoint block of IDs. Cold timestamps
+1. A round has two timed waves. The hot wave refreshes `--series` IDs from
+   zero on every round, with sample timestamps 15 seconds apart. The cold
+   wave writes `--cold-per-period` IDs when specified and `--series` otherwise.
+   Each cold wave gets a new, disjoint block by default. With
+   `--reuse-cold-ids`, all cold waves start at ID `--series`. Cold timestamps
    advance by three hours per round and end three hours before the run's
    anchor. These samples enter as historical data. The expected active count
    after churn is exactly one hot cohort.
@@ -74,8 +110,12 @@ count and no reported maintenance failure. The script reads raw
 ID, ordered millisecond timestamp and numeric value. It rejects repeated
 or missing histories and extra or missing samples. Each value equals the
 wave's `value_base` plus the ID. The ledger uses one history per ID block
-and checks one export partition at a time. These checks cover visible raw
-data, including expired IDs. The export API merges physical copies.
+and checks one export partition at a time. Each partition holds at most
+20,000 planned points, counting every historical timestamp, late write and
+probe point. The driver sizes partitions for the largest group under both
+paired layouts so the same ID keeps the same `instance` label. These checks
+cover visible raw data, including expired IDs. The export API merges
+physical copies.
 
 ## Read the receipt
 
@@ -85,8 +125,10 @@ data, including expired IDs. The export API merges physical copies.
   progress where possible. On an interrupted wave, counts cover only ACKs
   collected by the driver.
 - `within_deadlines` covers every hot and cold wave, including the first.
-  Each gets one `--period` in seconds. Batches are paced from one monotonic
-  start time. An overrun consumes the next wave's time. The final ACK
+  Alternating waves each get one `--period` in seconds. With
+  `--cold-per-period`, both waves share a period split in proportion to
+  their sample counts. Batches are paced from one monotonic start time.
+  An overrun consumes the next wave's time. The final ACK
   determines the deadline result before any rounding. `ack_samples_s`
   includes scheduled idle time and overruns. Probe and late writes are
   outside this calculation. There are no write retries.
@@ -104,7 +146,9 @@ data, including expired IDs. The export API merges physical copies.
   Otherwise it is true when the tail's maximum minus minimum is at most
   `--plateau-mib` (default 64). This is a finite observation. Inspect the
   slope and repeat with more rounds if memory keeps rising inside the band.
-  Historical IDs continue to accumulate even with a constant active set.
+  In the fixed-ID control the receipt omits slopes per 10,000 new cold IDs
+  because no new cold IDs arrive after the first period. Per-round slopes
+  and the same RSS plateau check apply to both runs.
 - Each cold wave records `memory_counters` from the three nodes after the
   timed ACK and RSS sample. Compare heap buffers, mapped and touched file
   lengths, released bytes, postings charges, packed time ranges and pending
@@ -142,5 +186,5 @@ again at wave and audit boundaries. Guard failures stop the run.
 The guard also requires normal macOS memory pressure or at least 1 GiB
 of Linux `MemAvailable`. Sampling can miss short spikes. The RSS limit
 excludes Python and other host processes. Only the test tenant and scope
-receive explicit cardinality quotas, sized for at least two million IDs or
-the planned distinct count, whichever is larger.
+receive explicit cardinality quotas. Both runs use the larger of two million
+IDs and the planned distinct count of the fresh-ID run.
