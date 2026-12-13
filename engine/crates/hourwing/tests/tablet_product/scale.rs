@@ -252,6 +252,18 @@ fn cold_time_index_reads_survive_restart_and_late_writes_without_label_cache() {
             .sum::<usize>(),
         6
     );
+    let mut total_receipts = 0;
+    for node in &nodes {
+        let entries = metric_count(node, "hourwing_storage_retry_ledger_entries");
+        total_receipts += entries;
+        assert_eq!(
+            metric_count(node, "hourwing_storage_retry_ledger_charge_bytes"),
+            entries * hourwing_tablet_contract::retry_ledger::RETRY_LEDGER_ENTRY_BYTES
+        );
+        metric_count(node, "hourwing_storage_l0_parts");
+        metric_count(node, "hourwing_storage_l1_parts");
+    }
+    assert!(total_receipts > 0);
     assert!(nodes
         .iter()
         .any(|node| metric_count(node, "hourwing_label_cache_scans_total") > 0));

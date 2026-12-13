@@ -2460,6 +2460,21 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         (rows, self.published_closed_segments.len() as u64)
     }
 
+    /// Counts referenced parts and retained retry receipts, with the ledger's
+    /// logical charge. No part, receipt or mapped label payload is visited.
+    pub fn part_and_retry_counts(&self) -> (u64, u64, u64, u64) {
+        self.tablets
+            .values()
+            .fold((0, 0, 0, 0), |(l0, l1, entries, bytes), tablet| {
+                (
+                    l0 + tablet.l0_parts.len() as u64,
+                    l1 + tablet.l1_parts.len() as u64,
+                    entries + tablet.retry_ledger.len() as u64,
+                    bytes + tablet.retry_ledger.used_bytes() as u64,
+                )
+            })
+    }
+
     /// The series directory of every tablet, for metrics computed outside the pool lock.
     pub fn series_directories(&self) -> Vec<Arc<ReplicaSeriesDirectory>> {
         self.tablets

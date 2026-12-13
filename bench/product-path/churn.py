@@ -261,6 +261,8 @@ def write_wave(args, report, guard, writers, wave, due=None, span=None, deadline
                          "hourwing_identity_overlay_series", "hourwing_identity_dirty_definitions",
                          "hourwing_series_bounds_packed_bytes", "hourwing_series_bounds_heap_bytes",
                          "hourwing_series_bounds_paged_bytes_total", "hourwing_series_bounds_failures_total",
+                         "hourwing_storage_l0_parts", "hourwing_storage_l1_parts",
+                         "hourwing_storage_retry_ledger_entries", "hourwing_storage_retry_ledger_charge_bytes",
                          "hourwing_tablet_maintenance_l0_splits_total",
                          "hourwing_tablet_maintenance_l1_merges_total",
                          "hourwing_tablet_maintenance_checkpoint_rows_total",
