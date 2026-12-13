@@ -23,6 +23,7 @@ pub(in crate::store_pool) struct Rebuild<'a, F> {
     root: &'a Path,
     filter: Option<usize>,
     failures: &'a mut u64,
+    retry_at_boundary: bool,
     rows: usize,
     bytes: usize,
     wal_growth: BTreeMap<TabletId, usize>,
@@ -41,6 +42,7 @@ impl<'a, F: Fs> Rebuild<'a, F> {
             root,
             filter: budget.map(|budget| budget.filter_bytes),
             failures,
+            retry_at_boundary: false,
             rows: 0,
             bytes: 0,
             wal_growth: BTreeMap::new(),
@@ -60,6 +62,7 @@ impl<'a, F: Fs> Rebuild<'a, F> {
         }
         self.rows = 0;
         self.bytes = 0;
+        self.retry_at_boundary = false;
         true
     }
 
@@ -69,19 +72,28 @@ impl<'a, F: Fs> Rebuild<'a, F> {
     }
 
     fn prepare(&mut self, plan: IdentityPagePlan) -> Option<PreparedIdentityPages> {
+        if self.retry_at_boundary {
+            return None;
+        }
         let ready = self
             .fs
             .page_writer(self.root)
             .and_then(|writer| writer.map(|file| plan.prepare(file)).transpose());
         match ready {
             Ok(Some(pages)) => Some(pages),
-            result => {
-                if result.is_err() {
-                    *self.failures = self.failures.saturating_add(1);
-                }
-                // Do not retry the same unavailable path once per input
-                // chunk. The normal end-of-tablet cut can still retry.
+            Ok(None) => {
+                // This filesystem does not implement temporary pages.
                 self.filter = None;
+                None
+            }
+            Err(_) => {
+                *self.failures = self.failures.saturating_add(1);
+                // A transient I/O error must not keep the rest of a large
+                // replay on the heap. Back off for one shared input window,
+                // even when every WAL row exceeds the unpaged threshold.
+                self.retry_at_boundary = true;
+                self.rows = 0;
+                self.bytes = 0;
                 None
             }
         }
@@ -142,6 +154,9 @@ impl<'a, F: Fs> Rebuild<'a, F> {
     }
 
     fn cut_wal(&mut self, state: &mut DiskTabletState, growth: usize, hard_rows: usize) {
+        if self.retry_at_boundary {
+            return;
+        }
         let tid = state.fence.tablet_id;
         let directory = &mut state.directory;
         let Some(filter) = self.filter else { return };
@@ -611,7 +626,8 @@ mod tests {
                 rebuild.root = &missing;
             }
         }
-        assert!(rebuild.filter.is_none());
+        assert!(rebuild.retry_at_boundary);
+        assert!(rebuild.filter.is_some());
         assert_eq!(errors, 1);
         for state in tablets.values() {
             assert!(state.dirty_defs.is_empty());
@@ -786,6 +802,75 @@ mod tests {
         assert_eq!(resolve(&mut allocator, &definition(1, 1)), (alias, false));
         let next = definition(2 * cut + 2, 0);
         assert_eq!(resolve(&mut allocator, &next), (next, true));
+    }
+
+    #[test]
+    fn replay_retries_a_failed_cut_after_bounded_input_without_a_per_row_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("missing");
+        let fs = RealFs::default();
+        for (wal, recover_at_promotion) in [(true, false), (false, false), (true, true)] {
+            let mut errors = 0;
+            let mut replay = Rebuild::new(&fs, &missing, BUDGET, &mut errors);
+            let mut state = wal_replica(TabletId(1));
+            state.track_dirty_defs = false;
+            let wide = |n| {
+                let mut def = definition(n * 37, n);
+                def.canonical_labels
+                    .push(CanonicalLabel::new("wide", "x".repeat(16384)).unwrap());
+                def
+            };
+            let append = |replay: &mut Rebuild<'_, RealFs>, state: &mut DiskTabletState, n| {
+                if wal {
+                    replay.apply_wal(state, &wide(n), n).unwrap();
+                } else {
+                    replay.apply(&mut state.directory, wide(n)).unwrap();
+                }
+            };
+            for n in 1..=768 {
+                append(&mut replay, &mut state, n);
+            }
+            // The wide WAL tail remains above the cut threshold for 256
+            // consecutive rows. The missing path is still tried only once.
+            assert_eq!(*replay.failures, 1);
+            assert_eq!(state.directory.paged_identities(), 0);
+            assert!(state.directory.all_defs().eq((1..=768).map(wide)));
+            if recover_at_promotion {
+                for n in 769..=1280 {
+                    append(&mut replay, &mut state, n);
+                }
+                assert_eq!(*replay.failures, 2);
+                assert!(replay.retry_at_boundary);
+                replay.root = root.path();
+                let mut allocator = Arc::new(
+                    PrimarySeriesAllocator::from_max_local_ids(
+                        TabletId(1),
+                        SlotRange::new(1, 1).unwrap(),
+                        &BTreeMap::new(),
+                    )
+                    .unwrap(),
+                );
+                replay
+                    .seed(&mut state.directory, &mut allocator, BUDGET)
+                    .unwrap();
+                assert!(!replay.retry_at_boundary);
+                assert_eq!(*replay.failures, 2);
+                assert!(allocator.paged_identities() >= 1000);
+                for n in 1..=1280 {
+                    let def = wide(n);
+                    assert_eq!(allocator.get(def.series_id), Some(def));
+                }
+                continue;
+            }
+            replay.root = root.path();
+            for n in 769..=1024 {
+                append(&mut replay, &mut state, n);
+            }
+            assert!(state.directory.paged_identities() >= 1000);
+            assert!(state.directory.unpaged_label_bytes() < (1 << 20));
+            assert_eq!(*replay.failures, 1);
+            assert!(state.directory.all_defs().eq((1..=1024).map(wide)));
+        }
     }
 
     #[test]
