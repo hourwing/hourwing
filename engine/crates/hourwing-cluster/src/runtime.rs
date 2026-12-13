@@ -3049,13 +3049,14 @@ impl ClusterRuntime {
                 };
                 let expected_samples = input.sample_count;
                 let mut sub = input.sub;
-                let paused = local_pressure
-                    || product_snapshot.is_some()
-                        && sub.secondary_node.is_some_and(|peer| {
-                            self.product
-                                .as_ref()
-                                .is_some_and(|product| product.writes.pressure.paused(peer))
-                        });
+                let peer_paused = product_snapshot.is_some()
+                    && sub.secondary_node.is_some_and(|peer| {
+                        self.product
+                            .as_ref()
+                            .is_some_and(|product| product.writes.pressure.paused(peer))
+                    });
+                let paused = local_pressure || peer_paused;
+                let require_proof = peer_paused && !caught_up_tablets.contains(&sub.tablet_id);
                 let ticket = &write_tickets[&(primary_nid, sub.tablet_id)];
                 let fence = primary_node.check_primary_ticket(pool, ticket, self.clock.as_ref())?;
                 let committed = fence.committed_seq;
@@ -3107,7 +3108,12 @@ impl ClusterRuntime {
                 let mut flat_samples = Vec::with_capacity(expected_samples);
                 let mut flat_starts: Vec<i64> = Vec::new();
                 let mut changes = Vec::new();
-                let mut needs_identity = false;
+                // The RPC checked every requested label against these exact
+                // indexes. Replacing either invalidates the entire proof.
+                let mut needs_identity = require_proof
+                    && !input.verified_replica.is_some_and(|version| {
+                        pool.primary_identity_unchanged(sub.tablet_id, &version)
+                    });
 
                 let label_arena = std::mem::take(&mut sub.label_arena);
                 {
@@ -3212,7 +3218,7 @@ impl ClusterRuntime {
                     return Err(count_rejected(ClusterHttpError::new(
                         429,
                         "unavailable",
-                        "new series paused on a replica while identity paging recovers",
+                        "new or unverified series paused on a replica while identity paging recovers",
                         true,
                     )));
                 }
@@ -4901,6 +4907,7 @@ struct PrimaryWriteInput {
     sample_count: usize,
     estimated_bytes: usize,
     replica_frame: ReplicaFrameSize,
+    verified_replica: Option<hourwing_tablet_store::store_pool::PrimaryIdentityVersion>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

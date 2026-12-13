@@ -48,6 +48,10 @@ fn can_resume(peer: u64, reply: Option<Value>) -> bool {
 }
 
 impl ReplicaPressure {
+    pub(super) fn any_paused(&self) -> bool {
+        self.flags.iter().any(|flag| flag.load(Relaxed) != 0)
+    }
+
     fn flag(&self, peer: NodeId) -> Option<&AtomicU8> {
         // Genesis and joined storage nodes are numbered consecutively from 1.
         self.flags

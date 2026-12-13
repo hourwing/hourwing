@@ -2215,6 +2215,13 @@ impl PrimarySeriesAllocator {
         Ok((on_allocated(def), fresh))
     }
 
+    /// Resolve an exact packed key without allocating. A hit can be a pending
+    /// reservation. The caller must still check the durable directory.
+    pub fn lookup_reserved_id(&self, scope: ScopeId, packed: &[u8]) -> Option<SeriesId> {
+        self.lookup_packed_entry(fingerprint_packed_labels(scope, packed), scope, packed)
+            .map(|hit| hit.series_id)
+    }
+
     /// Fast write-path lookup/allocation using packed canonical label bytes (`name \xFF value \xFF ...`).
     ///
     /// On a durable warm hit whose origin is already covered by `omit_def_if_committed_le`,
@@ -2937,6 +2944,13 @@ impl ReplicaSeriesDirectory {
     #[inline]
     pub fn verify_known_series(&self, scope_id: ScopeId, series_id: SeriesId) -> Result<()> {
         self.known_series_origin(scope_id, series_id).map(|_| ())
+    }
+
+    /// A resend that introduces an earlier origin would create a directory
+    /// correction, even if both peers already have this physical ID.
+    pub fn covers_series_origin(&self, scope: ScopeId, id: SeriesId, proposed: OriginSeq) -> bool {
+        self.known_series_origin(scope, id)
+            .is_ok_and(|stored| Self::no_later(stored, proposed))
     }
 
     /// Return the first visible version without decoding a paged label set.

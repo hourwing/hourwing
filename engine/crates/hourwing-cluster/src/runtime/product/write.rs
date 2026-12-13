@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{mpsc, OnceLock, Weak};
 
 mod colocated;
+mod membership;
 mod pressure;
 
 const QUEUE_DEPTH: usize = 64;
@@ -235,6 +236,7 @@ impl PrimaryWriteInput {
             estimated_bytes: base.saturating_add(sub.label_arena.len()),
             sample_count,
             replica_frame,
+            verified_replica: None,
             sub,
         }
     }
@@ -952,6 +954,12 @@ impl ClusterRuntime {
             }));
         }
 
+        writes.pressure.verify_partial_replicas(
+            &product.rpc,
+            node,
+            &caught_up_tablets,
+            &mut flattened,
+        );
         let bulk = writes.foreground.begin_bulk(&flattened);
         let join = bulk.as_ref().map_or(colocated::Collect::Off, |group| {
             writes.traffic.begin(&product.rpc, group)
@@ -2660,15 +2668,21 @@ mod tests {
         let secondary = open_node(
             &root.path().join("secondary"),
             rpc.with_id(2),
-            control,
+            control.clone(),
             clock,
             &specs,
             false,
         );
+        let proof_mode = Arc::new(AtomicUsize::new(0));
+        let checks = Arc::new(AtomicUsize::new(0));
         let server = tokio::spawn(rpc.with_id(2).serve(listener, {
             let secondary = secondary.clone();
+            let proof_mode = proof_mode.clone();
+            let checks = checks.clone();
             move |peer, method, body| {
                 let secondary = secondary.clone();
+                let proof_mode = proof_mode.clone();
+                let checks = checks.clone();
                 async move {
                     tokio::task::spawn_blocking(move || {
                         if method == peer_rpc::STATUS {
@@ -2676,6 +2690,20 @@ mod tests {
                                 json!({"storage":secondary.product_storage_status()}),
                             ))
                             .unwrap());
+                        }
+                        if method == peer_rpc::KNOWN_SERIES {
+                            checks.fetch_add(1, Ordering::Relaxed);
+                            match proof_mode.load(Ordering::Relaxed) {
+                                1 => return Ok(peer_rpc::reply(Ok(vec![false])).unwrap()),
+                                2 => return Ok(peer_rpc::reply(Ok(vec![true, true])).unwrap()),
+                                3 => {
+                                    return Ok(peer_rpc::reply::<Vec<bool>>(Err(
+                                        "unavailable".into()
+                                    ))
+                                    .unwrap())
+                                }
+                                _ => {}
+                            }
                         }
                         let data = secondary.receive_product_rpc(peer, method, &body)?;
                         if method != peer_rpc::REPLICATE {
@@ -2768,6 +2796,89 @@ mod tests {
             let (_, rejection) = send(named_sub(4, 4, "pending"));
             assert!(rejection.unwrap().message.contains("identity paging"));
             verify(2);
+            assert_eq!(checks.load(Ordering::Relaxed), 0);
+
+            // A paused, incomplete secondary is the only case that requires
+            // proof. Do not assume a historical ID also lives on that peer.
+            let tablet = TabletId(1);
+            let group = ScopeGroupId::SHARED;
+            let epoch = Epoch(1);
+            let cut = TabletSeq(2);
+            let coverage = CoverageManifest::new_enrolling_with_backfill(
+                group,
+                tablet,
+                specs[0].slot_range,
+                epoch,
+                cut,
+                None,
+                NodeId(1),
+            )
+            .unwrap();
+            control.sync_replica_state(group, tablet, NodeId(2), epoch, cut, coverage);
+            let series_id = SeriesId::encode(SlotId(0), 1).unwrap();
+            let existing = secondary
+                .product_node()
+                .unwrap()
+                .1
+                .pool
+                .read()
+                .secondary_directory(tablet, epoch)
+                .unwrap()
+                .known_series_origin(ScopeId::DEFAULT, series_id)
+                .unwrap();
+            assert_ne!(existing, OriginSeq::ZERO);
+            let key = (series_id, existing);
+            let request = |sender, scope, epoch, key| {
+                let item = json!({
+                    "group": group, "tablet": tablet, "epoch": epoch,
+                    "scope": scope, "ids": [key],
+                });
+                let body = serde_json::to_vec(&[item]).unwrap();
+                secondary.replica_knows_series(sender, &body).unwrap()
+            };
+            assert_eq!(request(NodeId(1), ScopeId::DEFAULT, epoch, key), [true]);
+            assert_eq!(request(NodeId(3), ScopeId::DEFAULT, epoch, key), [false]);
+            assert_eq!(request(NodeId(1), ScopeId(2), epoch, key), [false]);
+            assert_eq!(request(NodeId(1), ScopeId::DEFAULT, Epoch(2), key), [false]);
+            assert_eq!(
+                request(
+                    NodeId(1),
+                    ScopeId::DEFAULT,
+                    epoch,
+                    (SeriesId::encode(SlotId(0), 2).unwrap(), existing)
+                ),
+                [false]
+            );
+            assert_eq!(
+                request(
+                    NodeId(1),
+                    ScopeId::DEFAULT,
+                    epoch,
+                    (series_id, OriginSeq::ZERO)
+                ),
+                [false]
+            );
+            for mode in 1..=3 {
+                proof_mode.store(mode, Ordering::Relaxed);
+                let (leases, rejection) = send(sub(5, 5));
+                assert!(leases.is_empty());
+                let error = rejection.unwrap();
+                assert_eq!((error.status_code, error.rejected.floats), (429, 1));
+                assert_eq!(checks.load(Ordering::Relaxed), mode);
+                verify(2);
+            }
+            assert!(send(sub(1, 1)).1.is_none());
+            verify(2);
+            assert_eq!(checks.load(Ordering::Relaxed), 3);
+            proof_mode.store(0, Ordering::Relaxed);
+            assert!(send(sub(5, 5)).1.is_none());
+            verify(3);
+            membership::check_proof_frames(
+                primary.product_node().unwrap().1,
+                |id| sub(id, id),
+                || named_sub(6, 6, "unknown"),
+            );
+            verify(3);
         })
         .await
         .unwrap();

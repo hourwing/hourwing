@@ -85,6 +85,8 @@ pub(crate) const EXEMPLAR_WRITE: u8 = 30;
 /// A coordinator asks a storage node for its exemplars. A node that does not know the method
 /// is reported in the response's warnings.
 pub(crate) const EXEMPLAR_READ: u8 = 31;
+/// Optional storage-only membership check for a paused backfilling peer.
+pub(crate) const KNOWN_SERIES: u8 = 32;
 
 /// Sender ID of stateless gateways (`--role=gateway`). Gateways prove the shared gateway
 /// certificate and may call only client-coordinator and status RPCs (never Raft or replication).
@@ -117,6 +119,9 @@ const MAX_RATE_RPC_BODY: usize = 8 << 20;
 const TIMEOUT: Duration = Duration::from_secs(4);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const DATA_TIMEOUT: Duration = Duration::from_secs(10);
+// Optional membership checks only help during the primary's short preflight.
+const KNOWN_SERIES_TIMEOUT: Duration = Duration::from_millis(250);
+const KNOWN_SERIES_SLOTS: usize = 2;
 const KEEPALIVE: Keepalive = Keepalive {
     interval: Duration::from_secs(1),
     timeout: Duration::from_secs(8),
@@ -208,7 +213,7 @@ fn is_known_method(method: u8) -> bool {
         method,
         VOTE..=VERIFY_BATCH
             | TRANSFER_LEADER..=EXPANSION_PROBE
-            | METADATA_WRITE..=EXEMPLAR_READ
+            | METADATA_WRITE..=KNOWN_SERIES
     )
 }
 
@@ -1509,6 +1514,7 @@ struct Server {
     decoders: Arc<Semaphore>,
     replicas: Arc<Semaphore>,
     backfills: Arc<Semaphore>,
+    known_series: Arc<Semaphore>,
     reads: Arc<Semaphore>,
     read_waiters: Arc<Semaphore>,
     raft_bytes: Arc<Semaphore>,
@@ -1628,6 +1634,7 @@ impl Server {
             decoders: semaphore(limits.decoders),
             replicas: semaphore(limits.replicas),
             backfills: semaphore(2),
+            known_series: semaphore(KNOWN_SERIES_SLOTS),
             reads: semaphore(limits.reads),
             read_waiters: semaphore(limits.read_waiters),
             raft_bytes: semaphore(limits.raft_bytes),
@@ -1850,6 +1857,7 @@ impl Server {
             PRIMARY_WRITE => Gate::Permit(try_permit(&self.primary)?),
             BACKFILL => Gate::Permit(try_permit(&self.backfills)?),
             REPLICATE => Gate::Permit(try_permit(&self.replicas)?),
+            KNOWN_SERIES => Gate::Permit(try_permit(&self.known_series)?),
             READ | READ_PARTIAL_RATE => match Arc::clone(&self.reads).try_acquire_owned() {
                 Ok(permit) => Gate::Permit(permit),
                 // A few reads may wait for a read slot; any more are busy.
@@ -1888,6 +1896,8 @@ impl StreamTask {
         let (conn, stream, method) = (Arc::clone(&self.conn), self.stream, self.method);
         let outcome = if method == PRIMARY_WRITE {
             self.primary().await
+        } else if method == KNOWN_SERIES {
+            self.known_series().await
         } else if is_control_method(method) {
             self.control().await
         } else {
@@ -1927,6 +1937,52 @@ impl StreamTask {
             Some((server.handle)(sender, method, body).await)
         };
         deadline_outcome(tokio::time::timeout_at(accepted + limit, work).await)
+    }
+
+    // Share the data byte budget but use only the two dedicated execution
+    // slots. A stalled directory must leave room for replication and reads.
+    async fn known_series(self) -> Option<Reply> {
+        let Self {
+            server,
+            sender,
+            accepted,
+            gate,
+            credit,
+            body,
+            mut cancelled,
+            ..
+        } = self;
+        let deadline = accepted + KNOWN_SERIES_TIMEOUT;
+        let work = async move {
+            let bytes = body.await.ok()?;
+            if tokio::time::Instant::now() >= deadline {
+                return Some(Err("peer RPC deadline exceeded".into()));
+            }
+            // A timeout drops the join handle, leaving the permit with any
+            // blocking work already in progress, just as for replication.
+            let task = tokio::spawn(async move {
+                let _gate = gate;
+                // Also count time queued for this task before dispatch.
+                if tokio::time::Instant::now() >= deadline
+                    || !matches!(
+                        cancelled.try_recv(),
+                        Err(oneshot::error::TryRecvError::Empty)
+                    )
+                {
+                    return Err("peer RPC deadline exceeded".into());
+                }
+                let body = PeerBody {
+                    bytes,
+                    _held: [credit, None],
+                };
+                (server.handle)(sender, KNOWN_SERIES, body).await
+            });
+            Some(
+                task.await
+                    .unwrap_or_else(|_| Err("peer RPC handler failed".into())),
+            )
+        };
+        deadline_outcome(tokio::time::timeout_at(deadline, work).await)
     }
 
     async fn data(self) -> Option<Reply> {
@@ -2056,6 +2112,7 @@ impl Write for BoundedFrame<'_> {
 
 fn body_limit(method: u8) -> usize {
     match method {
+        KNOWN_SERIES => 4 << 20,
         // Each lists at most every tablet of the cluster.
         ENROLL | BACKFILL | DEPART | COVERAGE => 1 << 20,
         READ_PARTIAL_RATE => MAX_RATE_RPC_BODY,
@@ -2067,6 +2124,7 @@ fn body_limit(method: u8) -> usize {
 
 pub(crate) fn reply_limit(method: u8) -> usize {
     match method {
+        KNOWN_SERIES => 4096,
         READ_PARTIAL_RATE => MAX_RATE_RPC_BODY,
         _ => MAX_BODY,
     }
@@ -2377,6 +2435,131 @@ mod tests {
         }
         assert_eq!(client.links_opened(), 2);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn timed_out_membership_checks_keep_their_own_slots_until_the_handler_exits() {
+        let (started, mut entered) = mpsc::unbounded_channel();
+        let handler: Handler = Arc::new(move |_, method, _body| {
+            let started = started.clone();
+            Box::pin(async move {
+                if method == KNOWN_SERIES {
+                    tokio::task::spawn_blocking(move || {
+                        let (release, wait) = oneshot::channel::<()>();
+                        started.send(release).unwrap();
+                        let _ = wait.blocking_recv();
+                    })
+                    .await
+                    .unwrap();
+                }
+                Ok(reply(Ok(method)).unwrap().into())
+            })
+        });
+        let server = Arc::new(Server::new(
+            handler,
+            PeerDirectory::default(),
+            Limits {
+                data: 2,
+                ..TEST_LIMITS
+            },
+        ));
+        let (out, mut replies) = mpsc::unbounded_channel();
+        let conn = Arc::new(Conn {
+            out,
+            running: Mutex::default(),
+        });
+        let send = |stream, method| {
+            let incoming = server
+                .admit(&conn, stream, 1, method, 1, tokio::time::Instant::now())
+                .unwrap();
+            if let Some(deliver) = incoming.deliver {
+                deliver.send(vec![0]).unwrap();
+            }
+        };
+        async fn next(rx: &mut mpsc::UnboundedReceiver<Out>) -> io::Result<u8> {
+            let Some(Out::Message { body, .. }) = timeout(TIMEOUT, rx.recv()).await.unwrap() else {
+                panic!("expected a peer reply");
+            };
+            decode_reply(&body)
+        }
+
+        send(1, KNOWN_SERIES);
+        send(2, KNOWN_SERIES);
+        let first = timeout(TIMEOUT, entered.recv()).await.unwrap().unwrap();
+        let second = timeout(TIMEOUT, entered.recv()).await.unwrap().unwrap();
+        for _ in 0..2 {
+            let error = next(&mut replies).await.unwrap_err();
+            assert!(error.to_string().contains("deadline"), "{error}");
+        }
+        // Both handlers are still blocked after the server answered. A third
+        // probe gets no queue entry, and both regular data slots remain free.
+        send(3, KNOWN_SERIES);
+        assert_eq!(next(&mut replies).await.unwrap_err().to_string(), BUSY);
+        assert_eq!(server.data.available_permits(), 2);
+        for (stream, method) in [(4, REPLICATE), (5, READ)] {
+            send(stream, method);
+            assert_eq!(next(&mut replies).await.unwrap(), method);
+        }
+        first.send(()).unwrap();
+        second.send(()).unwrap();
+        drop(
+            timeout(TIMEOUT, server.known_series.acquire_many(2))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        send(6, KNOWN_SERIES);
+        timeout(TIMEOUT, entered.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .send(())
+            .unwrap();
+        assert_eq!(next(&mut replies).await.unwrap(), KNOWN_SERIES);
+    }
+
+    #[tokio::test]
+    async fn expired_or_cancelled_membership_is_discarded_before_dispatch() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let observed = calls.clone();
+        let handler: Handler = Arc::new(move |_, _, _| {
+            observed.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Ok(Bytes::from_static(b"unexpected")) })
+        });
+        let server = Arc::new(Server::new(handler, PeerDirectory::default(), TEST_LIMITS));
+        let (out, mut replies) = mpsc::unbounded_channel();
+        let conn = Arc::new(Conn {
+            out,
+            running: Mutex::default(),
+        });
+        // Queue both complete bodies before the single-thread runtime can
+        // poll either stream. One expired in the queue and one was cancelled.
+        let now = tokio::time::Instant::now();
+        for (stream, accepted) in [(1, now - KNOWN_SERIES_TIMEOUT), (2, now)] {
+            let incoming = server
+                .admit(&conn, stream, 1, KNOWN_SERIES, 1, accepted)
+                .unwrap();
+            incoming.deliver.unwrap().send(vec![0]).unwrap();
+        }
+        conn.running.lock().remove(&2);
+        let Some(Out::Message {
+            stream: 1, body, ..
+        }) = timeout(TIMEOUT, replies.recv()).await.unwrap()
+        else {
+            panic!("expected an expired membership reply");
+        };
+        assert!(decode_reply::<u8>(&body)
+            .unwrap_err()
+            .to_string()
+            .contains("deadline"));
+        drop(
+            timeout(TIMEOUT, server.known_series.acquire_many(2))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert!(replies.try_recv().is_err());
     }
 
     #[tokio::test]
@@ -2707,6 +2890,7 @@ mod tests {
             SNAPSHOT,
             HEARTBEAT,
             REPLICATE,
+            KNOWN_SERIES,
             TRANSFER_LEADER,
             ENROLL,
             BACKFILL,

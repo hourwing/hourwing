@@ -803,6 +803,31 @@ impl TabletFenceSnapshot {
     }
 }
 
+/// Identifies a pair of immutable primary indexes. Changes go through
+/// Arc::make_mut or replacement, so a weak handle cannot follow a change
+/// or keep a superseded directory resident while a peer is being queried.
+pub struct PrimaryIdentityVersion {
+    allocator: std::sync::Weak<PrimarySeriesAllocator>,
+    directory: std::sync::Weak<ReplicaSeriesDirectory>,
+}
+
+impl PrimaryIdentityVersion {
+    /// A reservation alone is insufficient. Use the actual definition
+    /// origin that would accompany the samples in a backfill epoch.
+    pub fn lookup(&self, scope: ScopeId, packed: &[u8]) -> Option<(SeriesId, OriginSeq)> {
+        let id = self
+            .allocator
+            .upgrade()?
+            .lookup_reserved_id(scope, packed)?;
+        let origin = self
+            .directory
+            .upgrade()?
+            .known_series_origin(scope, id)
+            .ok()?;
+        Some((id, origin))
+    }
+}
+
 /// Multi-tablet persistent storage engine backed by `hourwing-faultfs::Fs` (`HWTBWAL1`, `HWTBMAN1`,
 /// `HWTBL0P1`, `HWPART01`).
 pub struct PersistentTabletPool<F: Fs, C: Clock> {
@@ -2506,6 +2531,39 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             .values()
             .map(|state| state.retry_ledger.local_replications().len() as u64)
             .sum()
+    }
+
+    pub fn primary_identity_version(&self, tablet: TabletId) -> Option<PrimaryIdentityVersion> {
+        let state = self.tablets.get(&tablet)?;
+        Some(PrimaryIdentityVersion {
+            allocator: Arc::downgrade(state.allocator.as_ref()?),
+            directory: Arc::downgrade(&state.directory),
+        })
+    }
+
+    pub fn primary_identity_unchanged(
+        &self,
+        tablet: TabletId,
+        version: &PrimaryIdentityVersion,
+    ) -> bool {
+        self.primary_identity_version(tablet).is_some_and(|now| {
+            version.allocator.ptr_eq(&now.allocator) && version.directory.ptr_eq(&now.directory)
+        })
+    }
+
+    /// A proof is valid only for this exact installed secondary. Never
+    /// answer with a pending WAL view, a donor or an older epoch.
+    pub fn secondary_directory(
+        &self,
+        tablet: TabletId,
+        epoch: Epoch,
+    ) -> Option<Arc<ReplicaSeriesDirectory>> {
+        let state = self.tablets.get(&tablet)?;
+        let fence = &state.fence;
+        (fence.role == TabletRole::Secondary
+            && fence.installed_epoch == epoch
+            && fence.fenced_epoch == epoch)
+            .then(|| state.directory.clone())
     }
 
     /// The series directory of every tablet, for metrics computed outside the pool lock.
@@ -5489,12 +5547,30 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         previous: Option<BackfillCursor>,
         more: bool,
     ) -> Result<CoverageMilestone> {
+        self.try_install_backfill_page(header, chunks, staged, previous, more)?
+            .ok_or_else(|| ContractError::StorageIo("backfill paused for identity paging".into()))
+    }
+
+    /// Recheck under exclusive publication access. On pressure, discard
+    /// unpublished files and leave the exact same page pending for retry.
+    pub fn try_install_backfill_page(
+        &mut self,
+        header: &LogicalSliceHeader,
+        chunks: &[LogicalSliceChunk],
+        staged: StagedSliceParts<'_, F>,
+        previous: Option<BackfillCursor>,
+        more: bool,
+    ) -> Result<Option<CoverageMilestone>> {
         if staged.previous != previous || staged.more_pages != more {
             return Err(ContractError::InvalidArgument(
                 "backfill page boundary mismatch",
             ));
         }
+        if self.check_identity_pressure() {
+            return Ok(None);
+        }
         self.install_slice_with_registration(header, chunks, None, Some(staged))
+            .map(Some)
     }
 }
 

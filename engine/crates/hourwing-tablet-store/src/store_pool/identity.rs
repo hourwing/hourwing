@@ -684,6 +684,117 @@ mod tests {
     }
 
     #[test]
+    fn stalled_seal_discards_an_inflight_backfill_page_without_advancing_coverage() {
+        use hourwing_faultfs::CrashFs;
+        use hourwing_tablet_contract::{NodeId, SampleValue, SimClock};
+        let fs = CrashFs::new();
+        let mut pool = PersistentTabletPool::open(
+            fs.clone(),
+            "/pause-page",
+            Arc::new(SimClock::default()),
+            TabletPoolConfig::default(),
+        )
+        .unwrap();
+        pool.enable_catalog_v2();
+        let group = ScopeGroupId::SHARED;
+        let tablet = TabletId(1);
+        let epoch = Epoch(1);
+        let slot = SlotId(1);
+        let slots = SlotRange::new(1, 1).unwrap();
+        let id = SeriesId::encode(slot, 1).unwrap();
+        let cut = TabletSeq(1);
+        let maxima = BTreeMap::from([(slot, id.local())]);
+        let coverage = CoverageManifest::new_enrolling_with_backfill(
+            group,
+            tablet,
+            slots,
+            epoch,
+            cut,
+            Some(CoverageManifest::ALL_TIME),
+            NodeId(1),
+        )
+        .unwrap();
+        pool.register_tablet(TabletRegistration::backfilling_secondary(
+            group,
+            tablet,
+            slots,
+            epoch,
+            cut,
+            maxima.clone(),
+            coverage.clone(),
+        ))
+        .unwrap();
+        let origin = OriginSeq::new(epoch, cut, 0);
+        let scope = ScopeId::DEFAULT;
+        let chunks = vec![LogicalSliceChunk {
+            scope_id: scope,
+            series_defs: vec![SeriesDef::new(
+                scope,
+                id,
+                vec![CanonicalLabel::new("__name__", "pressure").unwrap()],
+                origin,
+            )
+            .unwrap()],
+            samples: vec![TimedSample {
+                series_id: id,
+                timestamp_ms: 1,
+                start_timestamp_ms: 0,
+                value: SampleValue::Float(1.0),
+                origin,
+            }],
+        }];
+        let selector = LogicalSliceSelector {
+            scope_group: group,
+            tablet_id: tablet,
+            slot_range: slots,
+            scope_filter: None,
+            seq_range: SeqRange::new(cut, cut).unwrap(),
+            time_range: CoverageManifest::ALL_TIME,
+        };
+        let header = LogicalSliceHeader {
+            content_sha256: compute_logical_slice_digest(&selector, &chunks),
+            selector,
+            source_epoch: epoch,
+            max_local_by_slot: maxima,
+            retry_ledger_entries: Vec::new(),
+            chunk_count: 1,
+        };
+        let stage = |pool: &mut PersistentTabletPool<CrashFs, SimClock>| {
+            pool.slice_part_writer(tablet, epoch, &chunks)
+                .unwrap()
+                .write(&header, &chunks)
+                .unwrap()
+        };
+        let unpublished = stage(&mut pool);
+        let path = unpublished.parts[0].path.clone();
+        assert!(fs.metadata(&path).is_ok());
+        pool.identity_admission.paused = true;
+        assert!(pool
+            .try_install_backfill_page(&header, &chunks, unpublished, None, false)
+            .unwrap()
+            .is_none());
+        assert!(fs.metadata(&path).is_err());
+        assert_eq!(pool.tablet_coverage(tablet).unwrap(), &coverage);
+        assert!(pool
+            .secondary_directory(tablet, epoch)
+            .unwrap()
+            .verify_known_series(scope, id)
+            .is_err());
+        assert!(!pool.is_poisoned());
+        pool.identity_admission.paused = false;
+        let retry = stage(&mut pool);
+        let done = pool
+            .try_install_backfill_page(&header, &chunks, retry, None, false)
+            .unwrap()
+            .unwrap();
+        assert!(done.fully_caught_up);
+        pool.secondary_directory(tablet, epoch)
+            .unwrap()
+            .verify_known_series(scope, id)
+            .unwrap();
+    }
+
+    #[test]
     fn online_seals_progress_with_a_fresh_reader_at_every_cut() {
         use hourwing_faultfs::CrashFs;
         use hourwing_tablet_contract::SimClock;

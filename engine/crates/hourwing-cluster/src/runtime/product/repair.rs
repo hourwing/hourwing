@@ -1401,6 +1401,9 @@ impl ClusterRuntime {
             if !member || !a.backfill || a.verified {
                 continue;
             }
+            if node.pool.read().identity_paused() {
+                return Outcome::Retry;
+            }
             let installed = node.fences.get(a.tablet).is_some_and(|f| {
                 f.installed_epoch == a.epoch
                     && f.fenced_epoch == a.epoch
@@ -1415,11 +1418,10 @@ impl ClusterRuntime {
                 continue;
             }
             match self.backfill(node, &a, budget) {
-                Ok(more) => {
+                Ok(Outcome::Retry) => return Outcome::Retry,
+                Ok(progress) => {
                     errors.clear(a.tablet);
-                    if more {
-                        outcome = Outcome::More;
-                    }
+                    outcome = outcome.max(progress);
                 }
                 Err(e) => {
                     errors.log(Some(a.tablet), format!("epoch {}: {e}", a.epoch.0));
@@ -1431,14 +1433,13 @@ impl ClusterRuntime {
     }
 
     /// Copies one slice of the history this member lacks. Each slice installs atomically and
-    /// durably shrinks the pending range, so a restart resumes where it stopped. Returns whether
-    /// more remains.
+    /// durably shrinks the pending range, so a restart resumes where it stopped.
     fn backfill(
         &self,
         node: &StorageNode,
         a: &TabletAssignment,
         budget: &mut CopyBudget,
-    ) -> Result<bool, String> {
+    ) -> Result<Outcome, String> {
         let product = self.product().map_err(|e| e.message)?;
         let Some((seqs, window, cursor, context)) = ({
             let pool = node.pool.read();
@@ -1469,7 +1470,7 @@ impl ClusterRuntime {
                 _ => None,
             }
         }) else {
-            return Ok(false);
+            return Ok(Outcome::Idle);
         };
         let request = BackfillRequest {
             group: a.group,
@@ -1490,9 +1491,9 @@ impl ClusterRuntime {
                 self.copy_slice(product, node, source, a, &request, &context)
             };
             match copied {
-                Ok(bytes) => {
+                Ok((bytes, progress)) => {
                     budget.spend(bytes);
-                    return Ok(true);
+                    return Ok(progress);
                 }
                 Err((stage, error)) => {
                     budget.source_failed(source, stage, Instant::now());
@@ -1521,7 +1522,7 @@ impl ClusterRuntime {
         a: &TabletAssignment,
         request: &BackfillRequest,
         context: &CopyContext,
-    ) -> Result<usize, (&'static str, String)> {
+    ) -> Result<(usize, Outcome), (&'static str, String)> {
         let reply = product
             .rpc
             .call_reply_bytes(source.0, peer_rpc::BACKFILL, request)
@@ -1584,8 +1585,15 @@ impl ClusterRuntime {
             return Err(("epoch", "epoch changed during backfill".into()));
         }
         let _publish = crate::latency::PAGE_INSTALL.timer();
-        pool.install_backfill_page(&header, &chunks, staged, request.cursor, page.is_some())
-            .map_err(|error| ("publish", error.to_string()))?;
+        if pool
+            .try_install_backfill_page(&header, &chunks, staged, request.cursor, page.is_some())
+            .map_err(|error| ("publish", error.to_string()))?
+            .is_none()
+        {
+            // The page arrived before local admission closed. Charge the bytes
+            // without advancing coverage or penalizing the healthy source.
+            return Ok((reply.len(), Outcome::Retry));
+        }
         stats.prefix.lock().installed(measured);
         drop(pool);
         RepairStats::bump(&stats.backfill_slices, 1);
@@ -1597,7 +1605,7 @@ impl ClusterRuntime {
         stats
             .last_backfill_success_ms
             .store(unix_millis(), Ordering::Relaxed);
-        Ok(reply.len())
+        Ok((reply.len(), Outcome::More))
     }
 
     /// The pool write lock with no WAL group or maintenance step in flight, for role and catalog

@@ -2060,6 +2060,9 @@ impl ClusterRuntime {
     ) -> Result<bytes::Bytes, String> {
         use crate::control_plane::socket::parse;
         let bytes = match method {
+            peer_rpc::KNOWN_SERIES => {
+                peer_rpc::reply(self.replica_knows_series(NodeId(from), body))
+            }
             peer_rpc::REPLICATE => {
                 let frames = if wire::is_binary_replicate(body) {
                     wire::decode_replicate_writes(body)?
