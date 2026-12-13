@@ -61,7 +61,7 @@ The control holds cold cardinality fixed while history per cold ID grows.
 Differences can also reflect changes in data placement and compaction.
 
 ```sh
-python3 -B bench/product-path/history_pair.py mixed-fixed.json mixed.json --block 8
+python3 -B bench/product-path/history_pair.py mixed-fixed.json mixed.json --block 8 --require-both-phases
 ```
 
 This checks that both receipts use the same executable, load and limits.
@@ -79,9 +79,14 @@ path can already have been reclaimed by the time the cold wave ends.
 `both_phases_within_band` requires all four tail spans to fit the same band.
 Both fields are null for two older compact receipts without hot samples.
 The comparison rejects a pair with only one set of hot samples. These extra
-diagnostics leave the original end-of-period acceptance gate unchanged.
+diagnostics leave each underlying run's acceptance gate unchanged.
 
-The command exits with 0 for two passing runs, 1 for a completed pair with a
+Use `--require-both-phases` for acceptance. The pair can pass only if
+`run_gates_passed` and `both_phases_within_band` are both true. Missing
+hot measurements then make the input invalid. Omit this flag to inspect
+older compact receipts with the original end-of-period criteria.
+
+The command exits with 0 for a passing pair, 1 for a completed pair with a
 failed gate and 2 for incomplete, inconsistent or mismatched inputs.
 For a longer comparison, use 144 rounds on **both** sides and `--block 24`.
 At five seconds per round each run crosses the ten-minute retry window.

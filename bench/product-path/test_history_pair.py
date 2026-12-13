@@ -59,6 +59,20 @@ class PairedHistory(unittest.TestCase):
         self.assertEqual(result["hot_phase"]["rotating_span_mib"], 96)
         self.assertEqual(result["hot_phase"]["tail_difference"]["slope_mib_per_round"], 32)
         self.assertEqual(result["hot_phase"]["median_blocks"][-1]["difference_mib"], 224)
+        strict = history_pair.compare(fixed, fresh, 3, require_both_phases=True)
+        self.assertTrue(strict["run_gates_passed"])
+        self.assertFalse(strict["passed"])
+        self.assertFalse(strict["both_phases_within_band"])
+
+    def test_strict_pair_checks_the_exact_boundary_and_preserves_a_missed_write(self):
+        fixed, fresh = report(True), report(False)
+        fixed["waves"][-2]["rss_mib"][0] += fixed["plateau_mib"]
+        self.assertTrue(history_pair.compare(fixed, fresh, 3, require_both_phases=True)["passed"])
+        fresh.update(within_deadlines=False, passed=False, failure_reasons=["write deadline missed"])
+        strict = history_pair.compare(fixed, fresh, 3, require_both_phases=True)
+        self.assertTrue(strict["both_phases_within_band"])
+        self.assertFalse(strict["run_gates_passed"])
+        self.assertFalse(strict["passed"])
 
     def test_hot_samples_must_be_ordered_complete_and_present_on_both_sides(self):
         fixed, fresh = report(True), report(False)
@@ -77,6 +91,8 @@ class PairedHistory(unittest.TestCase):
         result = history_pair.compare(fixed, fresh, 4)
         self.assertIsNone(result["hot_phase"])
         self.assertIsNone(result["both_phases_within_band"])
+        with self.assertRaisesRegex(ValueError, "hot-phase"):
+            history_pair.compare(fixed, fresh, 4, require_both_phases=True)
 
     def test_minimum_uses_simultaneous_nodes_and_does_not_hide_a_higher_floor(self):
         fixed, fresh = report(True), report(False)

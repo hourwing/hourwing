@@ -100,7 +100,7 @@ def phase_summary(fixed, rotating, block, cold):
                 tail_difference=tail_difference(stable, fresh, cold), median_blocks=blocks)
 
 
-def compare(fixed, rotating, block):
+def compare(fixed, rotating, block, *, require_both_phases=False):
     for name in SAME:
         if fixed[name] != rotating[name]:
             raise ValueError(f"different {name}")
@@ -113,15 +113,19 @@ def compare(fixed, rotating, block):
     cold = rotating["cold_per_period"]
     if (stable_hot is None) != (fresh_hot is None):
         raise ValueError("different hot-phase sampling")
+    if require_both_phases and stable_hot is None:
+        raise ValueError("both receipts need hot-phase RSS observations")
     hot_phase = both_phases_within_band = None
     if stable_hot is not None:
         hot_phase = phase_summary(stable_hot, fresh_hot, block, cold)
         spans = [stable[1], fresh[1], stable_hot[1], fresh_hot[1]]
         both_phases_within_band = max(spans) <= fixed["plateau_mib"]
     # The diagnostic does not redefine the probe's round-end memory and deadline gates.
-    passed = all(r["passed"] and not r["failure_reasons"] and r["within_deadlines"]
-                 and r["memory"]["tail_span_mib"] <= r["plateau_mib"] for r in (fixed, rotating))
-    return dict(passed=passed, hot_phase=hot_phase, both_phases_within_band=both_phases_within_band,
+    run_gates = all(r["passed"] and not r["failure_reasons"] and r["within_deadlines"]
+                    and r["memory"]["tail_span_mib"] <= r["plateau_mib"] for r in (fixed, rotating))
+    passed = run_gates and (not require_both_phases or both_phases_within_band)
+    return dict(passed=passed, run_gates_passed=run_gates, require_both_phases=require_both_phases,
+                hot_phase=hot_phase, both_phases_within_band=both_phases_within_band,
                 fixed_failures=fixed["failure_reasons"], rotating_failures=rotating["failure_reasons"],
                 **phase_summary(stable, fresh, block, cold))
 
@@ -131,9 +135,12 @@ def main():
     parser.add_argument("fixed", type=Path)
     parser.add_argument("rotating", type=Path)
     parser.add_argument("--block", type=int, default=8, help="rounds per minimum and median")
+    parser.add_argument("--require-both-phases", action="store_true",
+                        help="also require both hot-write RSS spans to fit the same band")
     args = parser.parse_args()
     try:
-        result = compare(json.loads(args.fixed.read_text()), json.loads(args.rotating.read_text()), args.block)
+        result = compare(json.loads(args.fixed.read_text()), json.loads(args.rotating.read_text()),
+                         args.block, require_both_phases=args.require_both_phases)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, indent=2))
