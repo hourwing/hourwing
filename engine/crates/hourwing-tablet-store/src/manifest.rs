@@ -27,8 +27,7 @@ use hourwing_tablet_contract::parts::{
     L0PartMeta, L0ScopeSection, SeriesIdBitmap, SeriesTimeIndex, SingleScopePartMeta,
 };
 use hourwing_tablet_contract::retry_ledger::{
-    ExportedRetryLedgerEntry, MonoMillis, RetryLedger, RetryLedgerEntry, RetryLedgerKey,
-    SubBatchReceipt,
+    ExportedRetryLedgerEntry, MonoMillis, RetryLedger, RetryLedgerKey, SubBatchReceipt,
 };
 use hourwing_tablet_contract::series::SeriesDef;
 use std::collections::BTreeMap;
@@ -338,25 +337,16 @@ pub fn snapshot_retry_ledger(
     ledger: &RetryLedger,
     now: MonoMillis,
 ) -> Vec<PersistedRetryLedgerEntry> {
-    let raw_entries: Vec<RetryLedgerEntry> = ledger.export_entries();
-    let portable = ledger.export_portable_entries(now);
-    let mut age_by_key: BTreeMap<RetryLedgerKey, u64> = BTreeMap::new();
-    for p in portable {
-        age_by_key.insert(p.key, p.age_ms);
-    }
-
-    let mut out = Vec::with_capacity(raw_entries.len());
-    for e in raw_entries {
-        if let Some(&age_ms) = age_by_key.get(&e.key) {
-            out.push(PersistedRetryLedgerEntry {
-                key: e.key,
-                payload_sha256: e.payload_sha256,
-                receipt: e.receipt,
-                recorded_at: e.recorded_at,
-                age_ms,
-            });
-        }
-    }
+    let mut out = Vec::with_capacity(ledger.len());
+    ledger.for_each_unexpired_with_age(now, |entry, age_ms| {
+        out.push(PersistedRetryLedgerEntry {
+            key: entry.key,
+            payload_sha256: entry.payload_sha256,
+            receipt: entry.receipt,
+            recorded_at: entry.recorded_at,
+            age_ms,
+        });
+    });
     out
 }
 
@@ -1469,6 +1459,161 @@ pub(crate) fn remove_obsolete_files<F: Fs>(fs: &F, dir: &Path, paths: &[PathBuf]
 mod tests {
     use super::*;
     use hourwing_tablet_contract::retry_ledger::RetryLedgerConfig;
+    use hourwing_tablet_contract::LedgerLookup;
+
+    // The original two-export join is the reference for order and field selection.
+    fn legacy_retry_snapshot(
+        ledger: &RetryLedger,
+        now: MonoMillis,
+    ) -> Vec<PersistedRetryLedgerEntry> {
+        let raw = ledger.export_entries();
+        let ages: BTreeMap<_, _> = ledger
+            .export_portable_entries(now)
+            .into_iter()
+            .map(|e| (e.key, e.age_ms))
+            .collect();
+        raw.into_iter()
+            .filter_map(|e| {
+                Some(PersistedRetryLedgerEntry {
+                    key: e.key,
+                    payload_sha256: e.payload_sha256,
+                    receipt: e.receipt,
+                    recorded_at: e.recorded_at,
+                    age_ms: *ages.get(&e.key)?,
+                })
+            })
+            .collect()
+    }
+
+    fn retry_snapshot_bytes(
+        entries: Vec<PersistedRetryLedgerEntry>,
+        now: MonoMillis,
+    ) -> (Vec<u8>, BTreeMap<PathBuf, Vec<u8>>) {
+        let id = TabletId(1);
+        let group = ScopeGroupId::SHARED;
+        let slots = SlotRange::new(0, 127).unwrap();
+        let mut fence = TabletFenceState::new(id, slots, Epoch(1), TabletRole::Primary).unwrap();
+        fence
+            .record_durable_write(Epoch(1), TabletSeq(1), &[])
+            .unwrap();
+        fence.advance_committed_seq(TabletSeq(1));
+        let mut coverage = CoverageManifest::new_full(group, id, slots, Epoch(1));
+        coverage
+            .record_committed_write(SeqRange::new(TabletSeq(1), TabletSeq(1)).unwrap(), None)
+            .unwrap();
+        let mut snapshot = NodeManifestSnapshot::empty();
+        snapshot.manifest_seq = 1;
+        snapshot.manifest_node_lsn = 1;
+        snapshot.saved_at_millis = now.0;
+        snapshot.tablets.push(TabletManifestEntry {
+            scope_group: group,
+            fence,
+            coverage,
+            series_defs: Vec::new(),
+            retry_ledger_entries: entries,
+            l0_parts: Vec::new(),
+            l1_parts: Vec::new(),
+        });
+        let v1 = snapshot.encode(1).unwrap();
+        assert_eq!(NodeManifestSnapshot::decode(&v1).unwrap(), snapshot);
+        let fs = hourwing_faultfs::CrashFs::new();
+        let dir = Path::new("/pool");
+        fs.mkdir(dir).unwrap();
+        fs.sync_dir(Path::new("/")).unwrap();
+        publish_manifest_v2(
+            &fs,
+            dir,
+            &snapshot,
+            None,
+            [(id, CatalogEdit::Replace(Box::new(std::iter::empty())))],
+            &[],
+            1,
+        )
+        .unwrap();
+        let image = fs.crash_image();
+        let reopened = read_manifest_generation(&image.recover(), dir)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reopened.snapshot, snapshot);
+        (v1, image.files())
+    }
+
+    #[test]
+    fn retry_snapshot_matches_legacy_bytes_and_restores_imported_age() {
+        let config = RetryLedgerConfig {
+            ttl_ms: 100,
+            max_entries: 3,
+            ..RetryLedgerConfig::default()
+        };
+        let key = |scope| RetryLedgerKey::new(ScopeId(scope), SubBatchId(42));
+        let receipt = SubBatchReceipt {
+            epoch: Epoch(1),
+            tablet_seq: TabletSeq(1),
+        };
+        let mut base = RetryLedger::new(config).unwrap();
+        for scope in [3, 2, 4] {
+            base.record(key(scope), [1; 32], receipt, MonoMillis(5))
+                .unwrap();
+        }
+        // Evict scope 3 from the shared base, then reinsert it with a different
+        // digest and an age greater than uptime. Scopes 4 and 1 tie on expiry.
+        let mut staged = base.clone();
+        staged
+            .record(key(1), [1; 32], receipt, MonoMillis(5))
+            .unwrap();
+        let imported = ExportedRetryLedgerEntry {
+            key: key(3),
+            payload_sha256: [7; 32],
+            receipt,
+            age_ms: 90,
+        };
+        staged
+            .install_portable_entries(&[imported], MonoMillis(5))
+            .unwrap();
+        for at in [0, 5, 9, 14, 15, 104, 105] {
+            let now = MonoMillis(at);
+            let expected = legacy_retry_snapshot(&staged, now);
+            let actual = snapshot_retry_ledger(&staged, now);
+            assert_eq!(actual, expected);
+            // Independent of both exporters: scope 3 was already 90 ms old at t=5.
+            let local_age = at.saturating_sub(5);
+            let clocks = [
+                (key(3), 0_u64, 85 + at),
+                (key(4), 5, local_age),
+                (key(1), 5, local_age),
+            ];
+            assert!(actual
+                .iter()
+                .map(|e| (e.key, e.recorded_at.0, e.age_ms))
+                .eq(clocks
+                    .into_iter()
+                    .filter(|&(_, _, age)| age < config.ttl_ms)));
+            assert_eq!(
+                retry_snapshot_bytes(actual, now),
+                retry_snapshot_bytes(expected, now)
+            );
+        }
+        let saved = snapshot_retry_ledger(&staged, MonoMillis(9));
+        assert_eq!(base.export_entries()[0].payload_sha256, [1; 32]);
+        // Same clock and reboot both preserve the remaining TTL at the cut.
+        for (reopen, expires) in [(12, 15), (1, 7)] {
+            let mut dst = RetryLedger::new(config).unwrap();
+            restore_retry_ledger(&mut dst, &saved, 9, MonoMillis(reopen)).unwrap();
+            let before = MonoMillis(expires - 1);
+            assert_eq!(
+                dst.check(key(3), &[7; 32], before).unwrap(),
+                LedgerLookup::DuplicateHit(receipt)
+            );
+            assert!(matches!(
+                dst.check(key(3), &[1; 32], before),
+                Err(ContractError::PayloadDigestMismatch(_))
+            ));
+            assert_eq!(
+                dst.check(key(3), &[1; 32], MonoMillis(expires)).unwrap(),
+                LedgerLookup::Fresh
+            );
+        }
+    }
 
     #[test]
     fn v1_index_bytes_match_for_hot_and_shared_dense_and_sparse_ids() {

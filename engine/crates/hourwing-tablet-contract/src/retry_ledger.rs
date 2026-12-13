@@ -597,9 +597,14 @@ impl RetryLedger {
         Ok(())
     }
 
-    /// Exports active entries with clock-independent relative `age_ms` for cross-node snapshots (DEF-4).
-    pub fn export_portable_entries(&self, source_now: MonoMillis) -> Vec<ExportedRetryLedgerEntry> {
-        let mut out = Vec::with_capacity(self.live_len);
+    /// Visits unexpired local entries and their portable age in eviction order.
+    /// An imported entry can be older than local uptime, so only its expiry
+    /// preserves the remaining TTL when `recorded_at` has saturated to zero.
+    pub fn for_each_unexpired_with_age(
+        &self,
+        source_now: MonoMillis,
+        mut visit: impl FnMut(&RetryLedgerEntry, u64),
+    ) {
         self.for_each_live_in_order(|indexed| {
             if source_now >= indexed.expires_at {
                 return;
@@ -607,13 +612,21 @@ impl RetryLedger {
             let remaining_ms = indexed.expires_at.0 - source_now.0;
             let age_ms = self.config.ttl_ms.saturating_sub(remaining_ms);
             if age_ms < self.config.ttl_ms {
-                out.push(ExportedRetryLedgerEntry {
-                    key: indexed.entry.key,
-                    payload_sha256: indexed.entry.payload_sha256,
-                    receipt: indexed.entry.receipt,
-                    age_ms,
-                });
+                visit(&indexed.entry, age_ms);
             }
+        });
+    }
+
+    /// Exports active entries with clock-independent relative `age_ms` for cross-node snapshots (DEF-4).
+    pub fn export_portable_entries(&self, source_now: MonoMillis) -> Vec<ExportedRetryLedgerEntry> {
+        let mut out = Vec::with_capacity(self.live_len);
+        self.for_each_unexpired_with_age(source_now, |entry, age_ms| {
+            out.push(ExportedRetryLedgerEntry {
+                key: entry.key,
+                payload_sha256: entry.payload_sha256,
+                receipt: entry.receipt,
+                age_ms,
+            });
         });
         out
     }
@@ -656,6 +669,38 @@ mod tests {
 
     fn digest(tag: u8) -> [u8; 32] {
         [tag; 32]
+    }
+
+    #[test]
+    fn retry_snapshot_preserves_saturated_expiry_and_local_timestamp() {
+        let mut ledger = RetryLedger::new(RetryLedgerConfig {
+            ttl_ms: 100,
+            ..RetryLedgerConfig::default()
+        })
+        .unwrap();
+        let key = RetryLedgerKey::new(ScopeId(1), SubBatchId(2));
+        let receipt = SubBatchReceipt {
+            epoch: Epoch(1),
+            tablet_seq: TabletSeq(3),
+        };
+        let recorded = MonoMillis(u64::MAX - 4);
+        ledger.record(key, digest(7), receipt, recorded).unwrap();
+        // The saturated expiry leaves only four milliseconds at insertion.
+        for (at, age) in [
+            (0, Some(0_u64)),
+            (recorded.0, Some(96)),
+            (u64::MAX - 1, Some(99)),
+            (u64::MAX, None),
+        ] {
+            let mut seen = Vec::new();
+            ledger.for_each_unexpired_with_age(MonoMillis(at), |entry, age_ms| {
+                seen.push((entry.recorded_at, age_ms));
+            });
+            assert_eq!(seen.as_slice(), age.map(|ms| (recorded, ms)).as_slice());
+            let portable = ledger.export_portable_entries(MonoMillis(at));
+            assert!(portable.iter().map(|entry| entry.age_ms).eq(age));
+        }
+        assert_eq!(ledger.len(), 1);
     }
 
     #[test]
