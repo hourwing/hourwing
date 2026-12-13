@@ -16,8 +16,8 @@ pub(super) struct PageBudget {
 
 impl PageBudget {
     // Stagger the usual early cut: tables and slabs grow in identical steps.
-    // A wide label tail can cut sooner after a full minimum batch, subject
-    // to a separate payload and rewrite-cost check in the index.
+    // A wide label tail can cut before the row minimum, subject to a
+    // separate payload and rewrite-cost check in the index.
     fn early_cut(self, tablet: TabletId) -> (usize, usize) {
         let phase = (tablet.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 61) as usize;
         let weight = 24 + phase;
@@ -58,13 +58,17 @@ impl DiskTabletState {
         budget: PageBudget,
         early_cut: Option<(usize, usize)>,
     ) -> impl Iterator<Item = IdentityPagePlan> {
-        // Recovery supplies no early cut. Online, even an ordinary row cut
-        // cannot be installed while another owner holds the outer Arc.
+        // Online cuts cannot install while another owner holds the outer Arc.
         // This is a hint only: install still checks uniqueness and generation.
         fn available<T>(owner: &Arc<T>) -> bool {
             Arc::strong_count(owner) == 1 && Arc::weak_count(owner) == 0
         }
         let recovery = early_cut.is_none();
+        // Bound wide tails left over from the last recovery chunk. The
+        // normal staggered table-capacity heuristic is online-only.
+        let early_cut = Some(
+            early_cut.unwrap_or_else(|| (usize::MAX, budget.early_cut(self.fence.tablet_id).1)),
+        );
         let directory = if recovery || available(&self.directory) {
             self.directory
                 .page_plan_with_budget(budget.minimum, early_cut)

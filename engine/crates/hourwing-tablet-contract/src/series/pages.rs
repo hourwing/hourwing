@@ -1052,10 +1052,24 @@ fn eligible(
     if added >= minimum.max(1).max((old / 3).min(minimum.saturating_mul(2))) {
         return true;
     }
+    let minimum = minimum.max(1);
+    // Long labels can fill the byte allowance with far fewer rows than the
+    // ordinary cut, even before the first seal. Check live payload only.
+    if added > 0
+        && added < minimum
+        && early_cut.is_some_and(|(_, limit)| {
+            wide_tail(
+                tail,
+                limit,
+                index.as_ref().map_or(0, BucketPages::file_bytes),
+            )
+        })
+    {
+        return true;
+    }
     if old == 0 {
         return false;
     }
-    let minimum = minimum.max(1);
     let target = early_cut.filter(|_| added >= minimum);
     let count_buffers = target.is_some_and(|(rows, _)| added >= rows);
     let mut changes = slots.overflow.hot.len();
@@ -1597,6 +1611,54 @@ mod paging_tests {
         let lower_bound = 65 * (64 << 10) + 64;
         assert!(wide_tail(&long, target, 32 * lower_bound));
         assert!(!wide_tail(&long, target, 32 * lower_bound + 1));
+    }
+
+    #[test]
+    fn wide_payload_seals_before_the_first_and_subsequent_row_floors() {
+        let slots = SlotRange::new(1, 1).unwrap();
+        let mut dir = Arc::new(ReplicaSeriesDirectory::new(TabletId(1), slots));
+        let mut alloc = Arc::new(
+            PrimarySeriesAllocator::from_max_local_ids(TabletId(1), slots, &BTreeMap::new())
+                .unwrap(),
+        );
+        let fs = RealFs::default();
+        let def = |local| SeriesDef {
+            series_id: SeriesId::encode(SlotId(1), local).unwrap(),
+            scope_id: ScopeId(1),
+            canonical_labels: vec![CanonicalLabel::new("path", format!("{local:08192}")).unwrap()],
+            first_origin: OriginSeq::ZERO,
+        };
+        let budget = Some((1536, 128 << 10));
+        for generation in 0..2 {
+            for i in 1..=132 {
+                let row = def(132 * generation + i);
+                Arc::make_mut(&mut alloc)
+                    .restore_existing_ref(&row)
+                    .unwrap();
+                Arc::make_mut(&mut dir).apply_series_def(row).unwrap();
+                if i == 96 {
+                    assert!(dir.page_plan_with_budget(1024, budget).is_none());
+                    assert!(alloc.page_plan_with_budget(1024, budget).is_none());
+                }
+            }
+            assert!(dir.page_plan(1024).is_none());
+            assert!(alloc.page_plan(1024).is_none());
+            for plan in [
+                dir.page_plan_with_budget(1024, budget),
+                alloc.page_plan_with_budget(1024, budget),
+            ] {
+                let writer = fs.page_writer(&std::env::temp_dir()).unwrap().unwrap();
+                let pages = plan.unwrap().prepare(writer).unwrap();
+                assert!(pages.install(&mut dir, Some(&mut alloc)));
+            }
+            assert!(dir.page_plan_with_budget(1024, budget).is_none());
+            assert!(alloc.page_plan_with_budget(1024, budget).is_none());
+            for local in [1, 132 * (generation + 1)] {
+                let row = def(local);
+                assert_eq!(dir.get(row.series_id).as_ref(), Some(&row));
+                assert_eq!(alloc.get(row.series_id).as_ref(), Some(&row));
+            }
+        }
     }
 
     #[test]
