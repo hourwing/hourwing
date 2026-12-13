@@ -119,7 +119,7 @@ impl HotPostings {
         }
     }
 
-    fn get(&mut self, key: &Key) -> Option<Arc<[SeriesId]>> {
+    fn get(&mut self, key: &Key) -> Option<&Arc<[SeriesId]>> {
         let Some((tick, ids)) = self.entries.get_mut(key) else {
             self.misses += 1;
             return None;
@@ -129,7 +129,7 @@ impl HotPostings {
         self.tick += 1;
         *tick = self.tick;
         self.order.insert(*tick, owned);
-        Some(ids.clone())
+        Some(ids)
     }
 
     fn put(&mut self, key: Key, ids: Arc<[SeriesId]>, budget: usize) {
@@ -396,13 +396,14 @@ impl LabelCache {
         version: &OnceLock<PostingVersion>,
         scope: ScopeId,
         clauses: &[Vec<LabelTerm<'_>>],
+        limit: usize,
         collect: impl FnOnce(&[u8], &[u8], usize) -> Option<Vec<SeriesId>>,
     ) -> Option<Vec<SeriesId>> {
         if self.rejects_metric(scope, clauses) {
             self.metric_rejects.fetch_add(1, Ordering::Relaxed);
             return Some(Vec::new());
         }
-        let result = self.hot_candidates(version, scope, clauses, collect);
+        let result = self.hot_candidates(version, scope, clauses, limit, collect);
         if result.is_none() {
             self.scans.fetch_add(1, Ordering::Relaxed);
         }
@@ -414,6 +415,7 @@ impl LabelCache {
         version: &OnceLock<PostingVersion>,
         scope: ScopeId,
         clauses: &[Vec<LabelTerm<'_>>],
+        limit: usize,
         collect: impl FnOnce(&[u8], &[u8], usize) -> Option<Vec<SeriesId>>,
     ) -> Option<Vec<SeriesId>> {
         // One positive conjunct is a safe superset. Never restrict an OR by just one branch.
@@ -440,14 +442,20 @@ impl LabelCache {
             name: name.into(),
             value: value.into(),
         };
-        let cached = self.hot.lock().ok()?.get(&key);
+        let cached = {
+            let mut hot = self.hot.lock().ok()?;
+            match hot.get(&key) {
+                Some(ids) if ids.len() > limit => return None,
+                ids => ids.cloned(),
+            }
+        };
         if let Some(ids) = cached {
             return Some(ids.to_vec());
         }
         // Do not hold a shared lock during a scan. Stop collecting oversized postings
         // and let the caller merge its time indexes and uncheckpointed rows instead.
         let max_ids = (budget - key.charge(&[])) / size_of::<SeriesId>();
-        let ids = collect(name, value, max_ids)?;
+        let ids = collect(name, value, max_ids.min(limit))?;
         let posting = Arc::from(ids.as_slice());
         self.hot.lock().ok()?.put(key, posting, budget);
         Some(ids)
@@ -535,7 +543,9 @@ mod tests {
                     values: ValueSelector::Exact(&bytes),
                 }]];
                 assert_eq!(
-                    cache.candidates(version, ScopeId(1), &terms, |_, _, _| Some(Vec::new())),
+                    cache.candidates(version, ScopeId(1), &terms, usize::MAX, |_, _, _| Some(
+                        Vec::new()
+                    )),
                     Some(Vec::new()),
                 );
             }

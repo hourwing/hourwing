@@ -3136,6 +3136,30 @@ impl ReplicaSeriesDirectory {
         self.has_aliases
     }
 
+    /// Sorted, deduplicated candidates for an exact `__name__` lookup, with
+    /// capacity at most `max_ids` (up to 8192). A shared index may include
+    /// unpublished IDs. Recheck each ID against this snapshot and watermark.
+    /// `None` requires an unfiltered scan, including on a paged cache miss.
+    pub fn bounded_metric_candidates(
+        &self,
+        scope: ScopeId,
+        metric: &str,
+        max_ids: usize,
+    ) -> Option<Vec<SeriesId>> {
+        let max_ids = max_ids.min(8192);
+        self.label_index
+            .bounded_metric_candidates(scope, metric.as_bytes(), max_ids, || {
+                let terms = [vec![LabelTerm::Require {
+                    name: b"__name__",
+                    values: crate::label_index::ValueSelector::Exact(metric.as_bytes()),
+                }]];
+                self.cached_candidates(scope, &terms, Some(max_ids), || {
+                    self.paged_identities() == 0
+                })
+            })
+            .filter(|ids| ids.capacity() <= max_ids)
+    }
+
     /// Ascending candidate IDs in `scope` for the disjunction of `clauses`: a superset of the
     /// series whose labels satisfy them. `None` when a clause cannot be restricted.
     pub fn label_candidates(
@@ -3157,6 +3181,16 @@ impl ReplicaSeriesDirectory {
         if let Some(ids) = self.label_index.candidates(scope_id, clauses) {
             return Some(ids);
         }
+        self.cached_candidates(scope_id, clauses, None, allow_scan)
+    }
+
+    fn cached_candidates(
+        &self,
+        scope_id: ScopeId,
+        clauses: &[Vec<LabelTerm<'_>>],
+        limit: Option<usize>,
+        allow_scan: impl FnOnce() -> bool,
+    ) -> Option<Vec<SeriesId>> {
         let cache = self.label_index.cache.as_ref()?;
         if cache.rejects_labels(self.tablet_id, scope_id, clauses) {
             return Some(Vec::new());
@@ -3165,10 +3199,18 @@ impl ReplicaSeriesDirectory {
             &self.posting_version,
             scope_id,
             clauses,
+            limit.unwrap_or(usize::MAX),
             |name, value, max| {
                 if allow_scan() {
                     let mut inspected = 0;
-                    let ids = self.exact_posting(scope_id, name, value, max, &mut inspected);
+                    let ids = self.exact_posting(
+                        scope_id,
+                        name,
+                        value,
+                        max,
+                        limit.is_some(),
+                        &mut inspected,
+                    );
                     cache.record_inspected(inspected);
                     ids
                 } else {
@@ -3184,10 +3226,23 @@ impl ReplicaSeriesDirectory {
         name: &[u8],
         value: &[u8],
         max: usize,
+        bounded: bool,
         inspected: &mut u64,
     ) -> Option<Vec<SeriesId>> {
         let name = std::str::from_utf8(name).ok()?;
         let mut ids = Vec::new();
+        // Reserve the bounded scan's buffer once, only on its first match.
+        // General lookups may have a very large cache allowance and grow lazily.
+        let mut add = |id| {
+            if ids.len() == max {
+                return None;
+            }
+            if bounded && ids.is_empty() {
+                ids.try_reserve_exact(max).ok()?;
+            }
+            ids.push(id);
+            Some(())
+        };
         let slots = &self.store.slots;
         let dense = DenseSlotsIter::new(slots);
         let sparse = slots.overflow.iter();
@@ -3203,10 +3258,7 @@ impl ReplicaSeriesDirectory {
                     .label_value(slot.slab_idx(), slot.offset(), slot.len(), name)
                     .is_some_and(|found| found.as_bytes() == value)
             {
-                if ids.len() == max {
-                    return None;
-                }
-                ids.push(id);
+                add(id)?;
             }
         }
         for (&id, def) in self.delta.iter() {
@@ -3216,10 +3268,7 @@ impl ReplicaSeriesDirectory {
                     .pairs()
                     .any(|(key, text)| key == name && text.as_bytes() == value)
             {
-                if ids.len() == max {
-                    return None;
-                }
-                ids.push(id);
+                add(id)?;
             }
         }
         if !self.delta.is_empty() || !slots.overflow.is_empty() {
@@ -3697,6 +3746,105 @@ mod tests {
         assert!(allocator
             .lookup_packed_entry(collision, ScopeId(2), b"unrelated")
             .is_none());
+    }
+
+    #[test]
+    fn bounded_metric_eager_empty_and_shared_snapshot_candidates() {
+        let mut dir = ReplicaSeriesDirectory::new(TabletId(1), SlotRange::new(0, 127).unwrap());
+        let scope = ScopeId(1);
+        let first = cold_definition(2, 1, "old");
+        let second = cold_definition(1, 1, "new");
+        dir.apply_series_def(first.clone()).unwrap();
+        for metric in ["", "unknown"] {
+            let empty = dir.bounded_metric_candidates(scope, metric, 0).unwrap();
+            assert!(empty.is_empty());
+            assert_eq!(empty.capacity(), 0);
+        }
+        assert_eq!(dir.bounded_metric_candidates(scope, "cpu_total", 0), None);
+        let one = dir
+            .bounded_metric_candidates(scope, "cpu_total", 1)
+            .unwrap();
+        assert_eq!(one, [first.series_id]);
+        assert_eq!(one.capacity(), 1);
+
+        let old = dir.clone();
+        dir.apply_series_def(second.clone()).unwrap();
+        assert_eq!(old.bounded_metric_candidates(scope, "cpu_total", 1), None);
+        let ids = old
+            .bounded_metric_candidates(scope, "cpu_total", 2)
+            .unwrap();
+        assert_eq!(ids, [second.series_id, first.series_id]);
+        let cut = ReadWatermark::new(Epoch(1), TabletSeq(2));
+        assert!(!old.matches_metric_visible(second.series_id, scope, cut, "cpu_total"));
+        assert!(dir.matches_metric_visible(second.series_id, scope, cut, "cpu_total"));
+    }
+
+    #[test]
+    fn bounded_metric_cold_limit_never_caches_a_prefix_and_paged_misses_do_not_scan() {
+        let budget = 16 << 10;
+        let cache = Arc::new(LabelCache::new(budget));
+        assert!(cache.resize(0, budget * 3 / 4));
+        let mut dir = ReplicaSeriesDirectory::with_label_cache(
+            TabletId(1),
+            SlotRange::new(0, 127).unwrap(),
+            Some(cache.clone()),
+        );
+        let scope = ScopeId(1);
+        let read = |dir: &ReplicaSeriesDirectory, limit| {
+            dir.bounded_metric_candidates(scope, "cpu_total", limit)
+        };
+        let mut expected = Vec::new();
+        for n in 1..=5 {
+            let row = cold_definition(n, 1, &format!("host-{n}"));
+            expected.push(row.series_id);
+            dir.apply_series_def(row).unwrap();
+        }
+        let other = cold_definition(6, 2, "other");
+        dir.apply_series_def(other.clone()).unwrap();
+        assert_eq!(cache.stats().demotions, 1);
+        assert!(cache.resize(budget * 3 / 4, 0));
+        assert_eq!(read(&dir, 3), None);
+        let refused = cache.stats();
+        assert_eq!((refused.inspected_definitions, refused.hot_bytes), (4, 0));
+        assert_eq!((refused.misses, refused.scans), (1, 1));
+        let full = read(&dir, 5).unwrap();
+        assert_eq!(full, expected);
+        assert!(full.capacity() <= 5);
+
+        let mut old = Arc::new(dir.clone());
+        assert!(write_pages(old.page_plan(1).unwrap()).install(&mut old, None));
+        assert!(old.paged_identities() > 0);
+        let warm = cache.stats();
+        assert_eq!(read(&old, 4), None);
+        let hit = read(&old, 5).unwrap();
+        assert_eq!(hit, expected);
+        assert!(hit.capacity() <= 5);
+        assert_eq!(
+            old.bounded_metric_candidates(ScopeId(2), "cpu_total", 1),
+            None
+        );
+        let after = cache.stats();
+        assert_eq!(after.hits - warm.hits, 2);
+        assert_eq!(after.misses - warm.misses, 1);
+        assert_eq!(after.inspected_definitions, warm.inspected_definitions);
+        assert_eq!(after.hot_bytes, warm.hot_bytes);
+
+        let added = cold_definition(7, 1, "new");
+        dir.apply_series_def(added.clone()).unwrap();
+        assert_eq!(read(&dir, 5), None);
+        assert_eq!(read(&old, 5), Some(expected.clone()));
+        expected.push(added.series_id);
+        assert_eq!(read(&dir, 6), Some(expected));
+        let terms = [vec![exact_label(b"__name__", b"cpu_total")]];
+        assert_eq!(
+            old.label_candidates(ScopeId(2), &terms),
+            Some(vec![other.series_id])
+        );
+        let one = old
+            .bounded_metric_candidates(ScopeId(2), "cpu_total", 1)
+            .unwrap();
+        assert_eq!(one, [other.series_id]);
+        assert_eq!(one.capacity(), 1);
     }
 
     #[test]
