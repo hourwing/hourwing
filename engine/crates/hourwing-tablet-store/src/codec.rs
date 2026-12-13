@@ -239,73 +239,78 @@ pub fn decode_origin_seq(r: &mut Reader<'_>) -> Result<OriginSeq> {
 }
 
 /// Encodes a [`SampleValue`] bit-losslessly (preserving `-0.0`, `NaN` payloads, and all histogram fields).
+#[inline]
 pub fn encode_sample_value(out: &mut Vec<u8>, value: &SampleValue) {
     match value {
         SampleValue::Float(v) => {
-            out.push(0u8);
-            out.extend_from_slice(&v.to_bits().to_le_bytes());
+            // Append the tag and the original IEEE 754 bits with one capacity check.
+            let mut bytes = [0u8; 9];
+            bytes[1..].copy_from_slice(&v.to_bits().to_le_bytes());
+            out.extend_from_slice(&bytes);
         }
-        SampleValue::Histogram(h) => {
+        SampleValue::Histogram(h) => encode_histogram(out, h),
+    }
+}
+
+fn encode_histogram(out: &mut Vec<u8>, h: &Histogram) {
+    out.push(1u8);
+    put_varint(out, i64::from(h.schema));
+    out.extend_from_slice(&h.zero_threshold.to_bits().to_le_bytes());
+    out.extend_from_slice(&h.sum.to_bits().to_le_bytes());
+    out.push(h.reset_hint as u8);
+
+    put_uvarint(out, h.positive_spans.len() as u64);
+    for sp in &h.positive_spans {
+        put_varint(out, i64::from(sp.offset));
+        put_uvarint(out, u64::from(sp.length));
+    }
+
+    put_uvarint(out, h.negative_spans.len() as u64);
+    for sp in &h.negative_spans {
+        put_varint(out, i64::from(sp.offset));
+        put_uvarint(out, u64::from(sp.length));
+    }
+
+    put_uvarint(out, h.custom_values.len() as u64);
+    for &cv in &h.custom_values {
+        out.extend_from_slice(&cv.to_bits().to_le_bytes());
+    }
+
+    match &h.counts {
+        HistogramCounts::Integer {
+            count,
+            zero_count,
+            positive_deltas,
+            negative_deltas,
+        } => {
+            out.push(0u8);
+            put_uvarint(out, *count);
+            put_uvarint(out, *zero_count);
+            put_uvarint(out, positive_deltas.len() as u64);
+            for &d in positive_deltas {
+                put_varint(out, d);
+            }
+            put_uvarint(out, negative_deltas.len() as u64);
+            for &d in negative_deltas {
+                put_varint(out, d);
+            }
+        }
+        HistogramCounts::Float {
+            count,
+            zero_count,
+            positive_counts,
+            negative_counts,
+        } => {
             out.push(1u8);
-            put_varint(out, i64::from(h.schema));
-            out.extend_from_slice(&h.zero_threshold.to_bits().to_le_bytes());
-            out.extend_from_slice(&h.sum.to_bits().to_le_bytes());
-            out.push(h.reset_hint as u8);
-
-            put_uvarint(out, h.positive_spans.len() as u64);
-            for sp in &h.positive_spans {
-                put_varint(out, i64::from(sp.offset));
-                put_uvarint(out, u64::from(sp.length));
+            out.extend_from_slice(&count.to_bits().to_le_bytes());
+            out.extend_from_slice(&zero_count.to_bits().to_le_bytes());
+            put_uvarint(out, positive_counts.len() as u64);
+            for &c in positive_counts {
+                out.extend_from_slice(&c.to_bits().to_le_bytes());
             }
-
-            put_uvarint(out, h.negative_spans.len() as u64);
-            for sp in &h.negative_spans {
-                put_varint(out, i64::from(sp.offset));
-                put_uvarint(out, u64::from(sp.length));
-            }
-
-            put_uvarint(out, h.custom_values.len() as u64);
-            for &cv in &h.custom_values {
-                out.extend_from_slice(&cv.to_bits().to_le_bytes());
-            }
-
-            match &h.counts {
-                HistogramCounts::Integer {
-                    count,
-                    zero_count,
-                    positive_deltas,
-                    negative_deltas,
-                } => {
-                    out.push(0u8);
-                    put_uvarint(out, *count);
-                    put_uvarint(out, *zero_count);
-                    put_uvarint(out, positive_deltas.len() as u64);
-                    for &d in positive_deltas {
-                        put_varint(out, d);
-                    }
-                    put_uvarint(out, negative_deltas.len() as u64);
-                    for &d in negative_deltas {
-                        put_varint(out, d);
-                    }
-                }
-                HistogramCounts::Float {
-                    count,
-                    zero_count,
-                    positive_counts,
-                    negative_counts,
-                } => {
-                    out.push(1u8);
-                    out.extend_from_slice(&count.to_bits().to_le_bytes());
-                    out.extend_from_slice(&zero_count.to_bits().to_le_bytes());
-                    put_uvarint(out, positive_counts.len() as u64);
-                    for &c in positive_counts {
-                        out.extend_from_slice(&c.to_bits().to_le_bytes());
-                    }
-                    put_uvarint(out, negative_counts.len() as u64);
-                    for &c in negative_counts {
-                        out.extend_from_slice(&c.to_bits().to_le_bytes());
-                    }
-                }
+            put_uvarint(out, negative_counts.len() as u64);
+            for &c in negative_counts {
+                out.extend_from_slice(&c.to_bits().to_le_bytes());
             }
         }
     }
@@ -1804,6 +1809,34 @@ mod tests {
                 value: value.clone(),
             })
             .collect()
+    }
+
+    #[test]
+    fn sample_value_matches_legacy_bytes() {
+        let mut actual = vec![0xab];
+        let mut expected = actual.clone();
+        for v in [0.0, -0.0, 123.456, f64::from_bits(0x7ff8_1234_5678_9abc)] {
+            let start = actual.len();
+            encode_sample_value(&mut actual, &SampleValue::Float(v));
+            expected.push(0);
+            expected.extend_from_slice(&v.to_bits().to_le_bytes());
+            assert_eq!(actual, expected);
+
+            let truncated = &actual[start..actual.len() - 1];
+            assert!(matches!(
+                decode_sample_value(&mut Reader::new(truncated)),
+                Err(ContractError::CorruptFormat("truncated f64 bits"))
+            ));
+        }
+
+        let rows = custom_histogram_rows(1, 1);
+        encode_sample_value(&mut actual, &rows[0].value);
+        expected.extend([1, 105]); // Histogram tag and zigzag(-53).
+        expected.extend([0; 19]); // Threshold, sum, reset hint and empty spans.
+        expected.push(1); // One custom bound.
+        expected.extend(0.0f64.to_le_bytes());
+        expected.extend([0; 5]); // Empty integer counts.
+        assert_eq!(actual, expected);
     }
 
     #[test]
