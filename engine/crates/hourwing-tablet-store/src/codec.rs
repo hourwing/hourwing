@@ -2051,6 +2051,44 @@ mod tests {
     }
 
     #[test]
+    fn timed_sample_runs_match_51b7ba45_bytes() {
+        let row = |id, timestamp_ms, start_timestamp_ms, epoch, seq, ordinal, value| TimedSample {
+            series_id: SeriesId(id),
+            timestamp_ms,
+            start_timestamp_ms,
+            origin: OriginSeq::new(Epoch(epoch), TabletSeq(seq), ordinal),
+            value: SampleValue::Float(value),
+        };
+        let stale = f64::from_bits(0x7ff0_0000_0000_0002);
+        // Hit the cache, change one timing field at a time, then repeat the last row.
+        let rows = [
+            row(1, 100, 7, 2, 127, 0, 1.0),
+            row(128, 100, 7, 2, 127, 0, stale),
+            row(128, 100, 7, 2, 127, 1, -0.0),
+            row(128, 100, 7, 3, 127, 1, 2.0),
+            row(128, 100, 7, 3, 128, 1, -1.0),
+            row(128, 100, -2, 3, 128, 1, 0.0),
+            row(128, -1, -2, 3, 128, 1, stale),
+            row(128, -1, -2, 3, 128, 1, stale),
+        ];
+        // Hand-encoded 51b7ba45 rows: ID, zigzag time/start, epoch, seq, ordinal,
+        // float tag (0x00), then eight little-endian IEEE 754 bytes.
+        let expected: &[u8] = &[
+            1, 0xc8, 1, 14, 2, 127, 0, 0x00, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f, // 1.0
+            0x80, 1, 0xc8, 1, 14, 2, 127, 0, 0x00, 2, 0, 0, 0, 0, 0, 0xf0, 0x7f, // stale
+            0x80, 1, 0xc8, 1, 14, 2, 127, 1, 0x00, 0, 0, 0, 0, 0, 0, 0, 0x80, // -0.0
+            0x80, 1, 0xc8, 1, 14, 3, 127, 1, 0x00, 0, 0, 0, 0, 0, 0, 0, 0x40, // 2.0
+            0x80, 1, 0xc8, 1, 14, 3, 0x80, 1, 1, 0x00, 0, 0, 0, 0, 0, 0, 0xf0, 0xbf, // -1.0
+            0x80, 1, 0xc8, 1, 3, 3, 0x80, 1, 1, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, // 0.0
+            0x80, 1, 1, 3, 3, 0x80, 1, 1, 0x00, 2, 0, 0, 0, 0, 0, 0xf0, 0x7f, // stale
+            0x80, 1, 1, 3, 3, 0x80, 1, 1, 0x00, 2, 0, 0, 0, 0, 0, 0xf0, 0x7f, // repeat
+        ];
+        let mut actual = Vec::new();
+        encode_timed_samples(&mut actual, &rows, check_stored_value, |_| Ok(())).unwrap();
+        assert_eq!(actual.as_slice(), expected);
+    }
+
+    #[test]
     fn timed_sample_runs_match_standalone_bytes_across_header_changes() {
         let histogram = custom_histogram_rows(3, 1).pop().unwrap().value;
         let mut actual = vec![0xab];

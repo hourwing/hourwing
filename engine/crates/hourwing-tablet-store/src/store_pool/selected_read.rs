@@ -1614,6 +1614,63 @@ mod tests {
     }
 
     #[test]
+    fn lru_eviction_preserves_all_aliases_in_a_pinned_snapshot() {
+        let cache = Arc::new(LabelCache::new(4096));
+        let [baseline, old, mut current] = selection_snapshots::<3>(Some(cache.clone()));
+        let id = |local| SeriesId::encode(SlotId(0), local).unwrap();
+        let terms = |metric: &'static [u8]| {
+            [vec![LabelTerm::Require {
+                name: b"__name__",
+                values: ValueSelector::Exact(metric),
+            }]]
+        };
+        let selected = terms(b"selected");
+        let other = terms(b"other");
+        let expected = read_selection(baseline, None);
+        assert_eq!(
+            expected,
+            [
+                (id(1), vec![selection_row(1, 5, 50.0, 3)]),
+                (id(2), vec![selection_row(2, 30, 30.0, 2)]),
+            ]
+        );
+        assert_eq!(old.label_candidates(&other), Some(vec![id(3)]));
+        assert_eq!(old.label_candidates(&selected), Some(vec![id(1), id(2)]));
+        assert_eq!(
+            old.window_label_candidates(&selected),
+            Some(vec![id(1), id(2)])
+        );
+
+        let added = selection_row(5, 30, 55.0, 5);
+        let alias = SeriesDef {
+            series_id: added.series_id,
+            first_origin: added.origin,
+            ..old.directory.get(id(1)).unwrap()
+        };
+        current.directory.apply_shared_definition(&alias).unwrap();
+        current.staging.push_back((current.scope, added));
+        current.watermark = ReadWatermark::new(Epoch(1), TabletSeq(5));
+        let fresh = Some(vec![id(1), id(2), id(5)]);
+        assert_eq!(current.label_candidates(&selected), fresh);
+
+        // Three postings fit, four do not. Touch the first insertion so LRU
+        // must evict old "selected" instead. Both versions remain pinned.
+        assert_eq!(old.window_label_candidates(&other), Some(vec![id(3)]));
+        let before = cache.stats();
+        assert_eq!((before.hits, before.evictions), (2, 0));
+        assert_eq!(current.label_candidates(&other), Some(vec![id(3)]));
+        assert_eq!(cache.stats().evictions, before.evictions + 1);
+        assert_eq!(current.window_label_candidates(&selected), fresh);
+        let evicted = cache.stats();
+        let ids = old.window_label_candidates(&selected);
+        assert_eq!(ids, None);
+        let after = cache.stats();
+        assert_eq!(after.misses, evicted.misses + 1);
+        assert_eq!(after.inspected_definitions, evicted.inspected_definitions);
+        assert_eq!(read_selection(old, ids.as_deref()), expected);
+    }
+
+    #[test]
     fn mixed_epoch_l0_page_checks_each_sequence_even_when_the_max_origin_is_visible() {
         let fs = CrashFs::new();
         let path = Path::new("/mixed-l0.part");
