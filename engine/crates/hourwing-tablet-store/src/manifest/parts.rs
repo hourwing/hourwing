@@ -46,6 +46,7 @@ impl<'a, F: Fs> SyncedParts<'a, F> {
         scopes: BTreeMap<ScopeId, Vec<TimedSample>>,
         zstd_level: i32,
     ) -> Result<L0PartMeta> {
+        self.yield_before_sync();
         let (bytes, meta) = encode_l0_part_bytes(part_id, tablet_id, scopes, zstd_level)?;
         self.write(self.root.join(l0_part_filename(part_id)), &bytes, "L0")?;
         Ok(meta)
@@ -61,6 +62,7 @@ impl<'a, F: Fs> SyncedParts<'a, F> {
         if path != expected {
             return Err(ContractError::InvalidArgument("unexpected L1 output path"));
         }
+        self.yield_before_sync();
         let (bytes, meta) = encode_l1_rows(params, samples.into())?;
         self.write(expected, &bytes, "L1")?;
         Ok(meta)

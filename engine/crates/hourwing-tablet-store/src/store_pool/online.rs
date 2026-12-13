@@ -359,7 +359,8 @@ impl OnlineMaintenance {
     }
 
     /// A serving node may yield briefly to foreground WAL traffic before
-    /// each immutable part, catalog pack and manifest publication barrier.
+    /// preparing index pages, encoding parts, and syncing each immutable
+    /// part, catalog pack and manifest publication barrier.
     /// The callback shares one wait budget across the pass. The atomic
     /// replacement itself runs without a pause between rename and sync.
     /// The callback runs only outside pool, writer and filesystem locks.
@@ -493,6 +494,9 @@ impl OnlineMaintenance {
                 scan,
             )
         };
+        if !pages.is_empty() {
+            before_sync();
+        }
         let (ready, errors) = identity::prepare(fs.as_ref(), &root, pages);
         if errors > 0 {
             self.identity_failure = Some(Instant::now());
@@ -2157,7 +2161,7 @@ mod tests {
             }),
             Err(ContractError::StorageIo(_))
         ));
-        assert_eq!(yields, 1);
+        assert_eq!(yields, 2);
         assert_eq!(faulty.faults().len(), 1);
         drop(failed);
         let fs = fs.crash_image().recover();
@@ -2185,9 +2189,9 @@ mod tests {
                 }
             })
             .unwrap();
-        // One L1 part, one directory pack, one metadata pack, then the
+        // Encode and sync L1, one directory pack, one metadata pack, then the
         // pre-publication directory sync and the atomic root replacement.
-        assert_eq!(yields, 5);
+        assert_eq!(yields, 6);
         assert_eq!(
             (step.checkpoint_parts, step.checkpoint_rows),
             (1, count as usize + 1)

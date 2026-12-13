@@ -34,6 +34,16 @@ impl Drop for Writing<'_> {
 }
 
 impl Foreground {
+    /// Even a fast device can share a CPU with catalog and part encoders.
+    /// This only lets background work spend its existing bounded yield
+    /// budget. Waiting to *combine* writes has stricter requirements below.
+    pub(super) fn begin_bulk(&self, inputs: &[PrimaryWriteInput]) -> Option<Writing<'_>> {
+        (inputs.len() >= 2
+            && inputs[0].sub.secondary_node.is_some()
+            && inputs.iter().map(|item| item.sample_count).sum::<usize>() >= BULK_ROWS)
+            .then(|| self.enter())
+    }
+
     pub(super) fn enter(&self) -> Writing<'_> {
         *self.active.lock() += 1;
         Writing(self)
@@ -121,11 +131,8 @@ impl Traffic {
         self.0.lock().observe(from, started, started.elapsed());
     }
 
-    pub(super) fn begin(&self, rpc: &PeerRpc, inputs: &[PrimaryWriteInput]) -> Collect {
-        if inputs.len() < 2
-            || inputs[0].sub.secondary_node.is_none()
-            || inputs.iter().map(|item| item.sample_count).sum::<usize>() < BULK_ROWS
-            || !rpc.peers.values().all(loopback)
+    pub(super) fn begin(&self, rpc: &PeerRpc, _group: &Writing<'_>) -> Collect {
+        if !rpc.peers.values().all(loopback)
             || rpc.has_joins()
             || rpc.moving_tablets()
             || rpc.recent_reconfiguration()
