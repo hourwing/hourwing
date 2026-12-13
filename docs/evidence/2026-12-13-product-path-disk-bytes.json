@@ -1,0 +1,6000 @@
+{
+ "host": "fixed Linux host: 4 vCPU, 16 GiB, Ubuntu 24.04, kernel 6.8, ext4 on a cloud disk; an unrelated demonstration cluster ran on the same host",
+ "runs": [
+  {
+   "name": "second",
+   "code": "445a0ba",
+   "binary": "release build of 445a0ba on the host with Rust 1.88.0",
+   "binary_sha256_prefix": "18f1a6ee",
+   "open_file_limit": 1048576,
+   "result": {
+    "settings": {
+     "duration_s": 14400.0,
+     "interval": "15s",
+     "count_window_s": 900.0,
+     "tablets": 32,
+     "replication_factor": 2,
+     "memory_mib": 1024
+    },
+    "versions": {
+     "hourwing": "hourwing 0.1.0 (peer protocol 1, cluster versions 1)",
+     "vmstorage": "vmstorage-20261204-141124-tags-v1.158.0-cluster-0-g508475fa59",
+     "vminsert": "vminsert-20261204-141124-tags-v1.158.0-cluster-0-g508475fa59",
+     "vmselect": "vmselect-20261204-141124-tags-v1.158.0-cluster-0-g508475fa59",
+     "vmagent": "vmagent-20261204-140338-tags-v1.158.0-0-g6d5ff24883",
+     "node_exporter": "node_exporter, version 1.13.1 (branch: HEAD, revision: 0192dd896337e6eeb5935024cd5d8aec431caf3a)"
+    },
+    "timeline": [
+     {
+      "t_s": 300.3,
+      "hourwing": {
+       "total": {
+        "allocated": 12566528,
+        "apparent": 11111087,
+        "files": 548
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 10264576,
+         "apparent": 9950608,
+         "files": 153
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 1798144,
+         "apparent": 705587,
+         "files": 377
+        },
+        "wal": {
+         "allocated": 282624,
+         "apparent": 263834,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 3989504,
+        "apparent": 2835500,
+        "files": 430
+       },
+       "categories": {
+        "data": {
+         "allocated": 2146304,
+         "apparent": 1613574,
+         "files": 243
+        },
+        "index": {
+         "allocated": 1830912,
+         "apparent": 1221902,
+         "files": 178
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 251971.0
+     },
+     {
+      "t_s": 600.8,
+      "hourwing": {
+       "total": {
+        "allocated": 13885440,
+        "apparent": 12444912,
+        "files": 609
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11476992,
+         "apparent": 11060864,
+         "files": 198
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 1925120,
+         "apparent": 946189,
+         "files": 393
+        },
+        "wal": {
+         "allocated": 262144,
+         "apparent": 246801,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 4132864,
+        "apparent": 2838677,
+        "files": 440
+       },
+       "categories": {
+        "data": {
+         "allocated": 2002944,
+         "apparent": 1599012,
+         "files": 183
+        },
+        "index": {
+         "allocated": 2117632,
+         "apparent": 1239641,
+         "files": 248
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 507235.0
+     },
+     {
+      "t_s": 901.3,
+      "hourwing": {
+       "total": {
+        "allocated": 14336000,
+        "apparent": 12803030,
+        "files": 633
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11649024,
+         "apparent": 11169562,
+         "files": 229
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 2174976,
+         "apparent": 1167475,
+         "files": 386
+        },
+        "wal": {
+         "allocated": 290816,
+         "apparent": 274935,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 4841472,
+        "apparent": 3459948,
+        "files": 480
+       },
+       "categories": {
+        "data": {
+         "allocated": 2772992,
+         "apparent": 2219864,
+         "files": 238
+        },
+        "index": {
+         "allocated": 2056192,
+         "apparent": 1240060,
+         "files": 233
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 761546.0
+     },
+     {
+      "t_s": 1201.8,
+      "hourwing": {
+       "total": {
+        "allocated": 14741504,
+        "apparent": 13138153,
+        "files": 655
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11718656,
+         "apparent": 11219820,
+         "files": 239
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 2396160,
+         "apparent": 1340456,
+         "files": 398
+        },
+        "wal": {
+         "allocated": 405504,
+         "apparent": 386819,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 4104192,
+        "apparent": 3070098,
+        "files": 345
+       },
+       "categories": {
+        "data": {
+         "allocated": 2158592,
+         "apparent": 1833662,
+         "files": 133
+        },
+        "index": {
+         "allocated": 1933312,
+         "apparent": 1236412,
+         "files": 203
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 1017494.0
+     },
+     {
+      "t_s": 1502.4,
+      "hourwing": {
+       "total": {
+        "allocated": 15011840,
+        "apparent": 13393412,
+        "files": 668
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11788288,
+         "apparent": 11267289,
+         "files": 247
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 2592768,
+         "apparent": 1544689,
+         "files": 403
+        },
+        "wal": {
+         "allocated": 409600,
+         "apparent": 390376,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 4435968,
+        "apparent": 3358896,
+        "files": 360
+       },
+       "categories": {
+        "data": {
+         "allocated": 2469888,
+         "apparent": 2120788,
+         "files": 143
+        },
+        "index": {
+         "allocated": 1953792,
+         "apparent": 1238084,
+         "files": 208
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 1277208.0
+     },
+     {
+      "t_s": 1802.9,
+      "hourwing": {
+       "total": {
+        "allocated": 15392768,
+        "apparent": 13678260,
+        "files": 701
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11890688,
+         "apparent": 11333827,
+         "files": 263
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 2863104,
+         "apparent": 1756689,
+         "files": 420
+        },
+        "wal": {
+         "allocated": 417792,
+         "apparent": 396686,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 5591040,
+        "apparent": 4277697,
+        "files": 420
+       },
+       "categories": {
+        "data": {
+         "allocated": 3440640,
+         "apparent": 3031228,
+         "files": 158
+        },
+        "index": {
+         "allocated": 2138112,
+         "apparent": 1246445,
+         "files": 253
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 1533403.0
+     },
+     {
+      "t_s": 2103.5,
+      "hourwing": {
+       "total": {
+        "allocated": 15704064,
+        "apparent": 13990062,
+        "files": 723
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11948032,
+         "apparent": 11377634,
+         "files": 268
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 3084288,
+         "apparent": 1991517,
+         "files": 437
+        },
+        "wal": {
+         "allocated": 450560,
+         "apparent": 429853,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 5513216,
+        "apparent": 4165336,
+        "files": 470
+       },
+       "categories": {
+        "data": {
+         "allocated": 3424256,
+         "apparent": 2919825,
+         "files": 223
+        },
+        "index": {
+         "allocated": 2076672,
+         "apparent": 1245487,
+         "files": 238
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 1789399.0
+     },
+     {
+      "t_s": 2404.1,
+      "hourwing": {
+       "total": {
+        "allocated": 15880192,
+        "apparent": 14229903,
+        "files": 700
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12017664,
+         "apparent": 11438063,
+         "files": 272
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 3194880,
+         "apparent": 2172322,
+         "files": 410
+        },
+        "wal": {
+         "allocated": 446464,
+         "apparent": 428460,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 5615616,
+        "apparent": 4144594,
+        "files": 495
+       },
+       "categories": {
+        "data": {
+         "allocated": 3403776,
+         "apparent": 2893949,
+         "files": 218
+        },
+        "index": {
+         "allocated": 2199552,
+         "apparent": 1250621,
+         "files": 268
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 2045888.0
+     },
+     {
+      "t_s": 2704.6,
+      "hourwing": {
+       "total": {
+        "allocated": 16138240,
+        "apparent": 14479640,
+        "files": 710
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12075008,
+         "apparent": 11493690,
+         "files": 274
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 3387392,
+         "apparent": 2357012,
+         "files": 418
+        },
+        "wal": {
+         "allocated": 454656,
+         "apparent": 437880,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 5754880,
+        "apparent": 4236996,
+        "files": 520
+       },
+       "categories": {
+        "data": {
+         "allocated": 3543040,
+         "apparent": 2986351,
+         "files": 243
+        },
+        "index": {
+         "allocated": 2199552,
+         "apparent": 1250621,
+         "files": 268
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 2302050.0
+     },
+     {
+      "t_s": 3005.2,
+      "hourwing": {
+       "total": {
+        "allocated": 16658432,
+        "apparent": 14905400,
+        "files": 738
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12120064,
+         "apparent": 11534509,
+         "files": 276
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 3686400,
+         "apparent": 2571160,
+         "files": 444
+        },
+        "wal": {
+         "allocated": 630784,
+         "apparent": 608673,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 4792320,
+        "apparent": 3562295,
+        "files": 435
+       },
+       "categories": {
+        "data": {
+         "allocated": 2785280,
+         "apparent": 2318452,
+         "files": 208
+        },
+        "index": {
+         "allocated": 1994752,
+         "apparent": 1243819,
+         "files": 218
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 2558392.0
+     },
+     {
+      "t_s": 3305.8,
+      "hourwing": {
+       "total": {
+        "allocated": 16814080,
+        "apparent": 14987053,
+        "files": 764
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12156928,
+         "apparent": 11563234,
+         "files": 278
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 3948544,
+         "apparent": 2766388,
+         "files": 468
+        },
+        "wal": {
+         "allocated": 487424,
+         "apparent": 466373,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 5160960,
+        "apparent": 3868453,
+        "files": 455
+       },
+       "categories": {
+        "data": {
+         "allocated": 3112960,
+         "apparent": 2622982,
+         "files": 218
+        },
+        "index": {
+         "allocated": 2035712,
+         "apparent": 1245447,
+         "files": 228
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 2814672.0
+     },
+     {
+      "t_s": 3606.4,
+      "hourwing": {
+       "total": {
+        "allocated": 16941056,
+        "apparent": 15142592,
+        "files": 749
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12197888,
+         "apparent": 11598514,
+         "files": 280
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 4063232,
+         "apparent": 2912702,
+         "files": 451
+        },
+        "wal": {
+         "allocated": 458752,
+         "apparent": 440318,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 5681152,
+        "apparent": 4356796,
+        "files": 450
+       },
+       "categories": {
+        "data": {
+         "allocated": 3592192,
+         "apparent": 3109579,
+         "files": 203
+        },
+        "index": {
+         "allocated": 2076672,
+         "apparent": 1247193,
+         "files": 238
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 3070958.0
+     },
+     {
+      "t_s": 3906.9,
+      "hourwing": {
+       "total": {
+        "allocated": 17207296,
+        "apparent": 15373907,
+        "files": 763
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12242944,
+         "apparent": 11640785,
+         "files": 282
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 4284416,
+         "apparent": 3101688,
+         "files": 463
+        },
+        "wal": {
+         "allocated": 458752,
+         "apparent": 440376,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 5730304,
+        "apparent": 4364374,
+        "files": 470
+       },
+       "categories": {
+        "data": {
+         "allocated": 3600384,
+         "apparent": 3115405,
+         "files": 213
+        },
+        "index": {
+         "allocated": 2117632,
+         "apparent": 1248945,
+         "files": 248
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 3327304.0
+     },
+     {
+      "t_s": 4207.5,
+      "hourwing": {
+       "total": {
+        "allocated": 17498112,
+        "apparent": 15633216,
+        "files": 773
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12296192,
+         "apparent": 11681793,
+         "files": 284
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 4497408,
+         "apparent": 3293720,
+         "files": 471
+        },
+        "wal": {
+         "allocated": 483328,
+         "apparent": 466645,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 6602752,
+        "apparent": 5002424,
+        "files": 565
+       },
+       "categories": {
+        "data": {
+         "allocated": 4431872,
+         "apparent": 3751827,
+         "files": 298
+        },
+        "index": {
+         "allocated": 2158592,
+         "apparent": 1250573,
+         "files": 258
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 3584395.0
+     },
+     {
+      "t_s": 4508.1,
+      "hourwing": {
+       "total": {
+        "allocated": 17948672,
+        "apparent": 15922457,
+        "files": 812
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12341248,
+         "apparent": 11722375,
+         "files": 286
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 4857856,
+         "apparent": 3499953,
+         "files": 508
+        },
+        "wal": {
+         "allocated": 528384,
+         "apparent": 509071,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 6565888,
+        "apparent": 5046499,
+        "files": 515
+       },
+       "categories": {
+        "data": {
+         "allocated": 4354048,
+         "apparent": 3794266,
+         "files": 238
+        },
+        "index": {
+         "allocated": 2199552,
+         "apparent": 1252209,
+         "files": 268
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 3841518.0
+     },
+     {
+      "t_s": 4808.8,
+      "hourwing": {
+       "total": {
+        "allocated": 17752064,
+        "apparent": 15790785,
+        "files": 796
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12365824,
+         "apparent": 11747693,
+         "files": 286
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 4960256,
+         "apparent": 3658348,
+         "files": 492
+        },
+        "wal": {
+         "allocated": 204800,
+         "apparent": 193686,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 7168000,
+        "apparent": 5550503,
+        "files": 565
+       },
+       "categories": {
+        "data": {
+         "allocated": 4956160,
+         "apparent": 4298270,
+         "files": 288
+        },
+        "index": {
+         "allocated": 2199552,
+         "apparent": 1252209,
+         "files": 268
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 4097958.0
+     },
+     {
+      "t_s": 5109.3,
+      "hourwing": {
+       "total": {
+        "allocated": 17694720,
+        "apparent": 15803119,
+        "files": 772
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12410880,
+         "apparent": 11784544,
+         "files": 290
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 5009408,
+         "apparent": 3777927,
+         "files": 464
+        },
+        "wal": {
+         "allocated": 53248,
+         "apparent": 49590,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 7954432,
+        "apparent": 6169953,
+        "files": 605
+       },
+       "categories": {
+        "data": {
+         "allocated": 5660672,
+         "apparent": 4914260,
+         "files": 308
+        },
+        "index": {
+         "allocated": 2281472,
+         "apparent": 1255669,
+         "files": 288
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 4354446.0
+     },
+     {
+      "t_s": 5410.0,
+      "hourwing": {
+       "total": {
+        "allocated": 18444288,
+        "apparent": 16508119,
+        "files": 782
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12455936,
+         "apparent": 11824886,
+         "files": 292
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 5230592,
+         "apparent": 3969406,
+         "files": 472
+        },
+        "wal": {
+         "allocated": 536576,
+         "apparent": 522769,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 7135232,
+        "apparent": 5709963,
+        "files": 475
+       },
+       "categories": {
+        "data": {
+         "allocated": 4964352,
+         "apparent": 4458280,
+         "files": 208
+        },
+        "index": {
+         "allocated": 2158592,
+         "apparent": 1251659,
+         "files": 258
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 4610968.0
+     },
+     {
+      "t_s": 5710.5,
+      "hourwing": {
+       "total": {
+        "allocated": 18128896,
+        "apparent": 16213233,
+        "files": 790
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12492800,
+         "apparent": 11861986,
+         "files": 292
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 5402624,
+         "apparent": 4154724,
+         "files": 480
+        },
+        "wal": {
+         "allocated": 12288,
+         "apparent": 5465,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 7938048,
+        "apparent": 6381545,
+        "files": 520
+       },
+       "categories": {
+        "data": {
+         "allocated": 5746688,
+         "apparent": 5129044,
+         "files": 248
+        },
+        "index": {
+         "allocated": 2179072,
+         "apparent": 1252477,
+         "files": 263
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 4867656.0
+     },
+     {
+      "t_s": 6011.2,
+      "hourwing": {
+       "total": {
+        "allocated": 18247680,
+        "apparent": 16439967,
+        "files": 752
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12537856,
+         "apparent": 11897405,
+         "files": 294
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 5439488,
+         "apparent": 4306370,
+         "files": 440
+        },
+        "wal": {
+         "allocated": 49152,
+         "apparent": 45134,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 8269824,
+        "apparent": 6672540,
+        "files": 535
+       },
+       "categories": {
+        "data": {
+         "allocated": 6037504,
+         "apparent": 5418293,
+         "files": 253
+        },
+        "index": {
+         "allocated": 2220032,
+         "apparent": 1254223,
+         "files": 273
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 5124224.0
+     },
+     {
+      "t_s": 6311.8,
+      "hourwing": {
+       "total": {
+        "allocated": 18477056,
+        "apparent": 16623072,
+        "files": 762
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12570624,
+         "apparent": 11930478,
+         "files": 294
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 5668864,
+         "apparent": 4489812,
+         "files": 450
+        },
+        "wal": {
+         "allocated": 16384,
+         "apparent": 11724,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 8785920,
+        "apparent": 7111101,
+        "files": 570
+       },
+       "categories": {
+        "data": {
+         "allocated": 6553600,
+         "apparent": 5856854,
+         "files": 288
+        },
+        "index": {
+         "allocated": 2220032,
+         "apparent": 1254223,
+         "files": 273
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 5381424.0
+     },
+     {
+      "t_s": 6612.5,
+      "hourwing": {
+       "total": {
+        "allocated": 18800640,
+        "apparent": 16919123,
+        "files": 775
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12599296,
+         "apparent": 11960590,
+         "files": 294
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 5873664,
+         "apparent": 4681225,
+         "files": 463
+        },
+        "wal": {
+         "allocated": 106496,
+         "apparent": 86250,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 8192000,
+        "apparent": 6596736,
+        "files": 535
+       },
+       "categories": {
+        "data": {
+         "allocated": 5959680,
+         "apparent": 5342489,
+         "files": 253
+        },
+        "index": {
+         "allocated": 2220032,
+         "apparent": 1254223,
+         "files": 273
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 5639374.0
+     },
+     {
+      "t_s": 6913.0,
+      "hourwing": {
+       "total": {
+        "allocated": 19079168,
+        "apparent": 17216950,
+        "files": 776
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12640256,
+         "apparent": 11998417,
+         "files": 296
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 6053888,
+         "apparent": 4879700,
+         "files": 462
+        },
+        "wal": {
+         "allocated": 163840,
+         "apparent": 147775,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 8454144,
+        "apparent": 6698677,
+        "files": 615
+       },
+       "categories": {
+        "data": {
+         "allocated": 6180864,
+         "apparent": 5442714,
+         "files": 323
+        },
+        "index": {
+         "allocated": 2260992,
+         "apparent": 1255939,
+         "files": 283
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 5896594.0
+     },
+     {
+      "t_s": 7213.7,
+      "hourwing": {
+       "total": {
+        "allocated": 19349504,
+        "apparent": 17461576,
+        "files": 784
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12693504,
+         "apparent": 12044705,
+         "files": 298
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 6238208,
+         "apparent": 5045862,
+         "files": 468
+        },
+        "wal": {
+         "allocated": 196608,
+         "apparent": 179951,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 7962624,
+        "apparent": 6484497,
+        "files": 510
+       },
+       "categories": {
+        "data": {
+         "allocated": 5791744,
+         "apparent": 5231817,
+         "files": 243
+        },
+        "index": {
+         "allocated": 2158592,
+         "apparent": 1252656,
+         "files": 258
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 6154700.0
+     },
+     {
+      "t_s": 7514.3,
+      "hourwing": {
+       "total": {
+        "allocated": 19378176,
+        "apparent": 17599781,
+        "files": 741
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12734464,
+         "apparent": 12080606,
+         "files": 300
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 6238208,
+         "apparent": 5162455,
+         "files": 423
+        },
+        "wal": {
+         "allocated": 184320,
+         "apparent": 165662,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 9113600,
+        "apparent": 7484180,
+        "files": 595
+       },
+       "categories": {
+        "data": {
+         "allocated": 7045120,
+         "apparent": 6234798,
+         "files": 353
+        },
+        "index": {
+         "allocated": 2056192,
+         "apparent": 1249358,
+         "files": 233
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 6411460.0
+     },
+     {
+      "t_s": 7814.9,
+      "hourwing": {
+       "total": {
+        "allocated": 19542016,
+        "apparent": 17832823,
+        "files": 742
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12771328,
+         "apparent": 12112516,
+         "files": 302
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 6365184,
+         "apparent": 5363587,
+         "files": 422
+        },
+        "wal": {
+         "allocated": 184320,
+         "apparent": 165662,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 8286208,
+        "apparent": 6882864,
+        "files": 480
+       },
+       "categories": {
+        "data": {
+         "allocated": 6176768,
+         "apparent": 5631730,
+         "files": 228
+        },
+        "index": {
+         "allocated": 2097152,
+         "apparent": 1251110,
+         "files": 243
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 6668228.0
+     },
+     {
+      "t_s": 8115.4,
+      "hourwing": {
+       "total": {
+        "allocated": 20041728,
+        "apparent": 18199756,
+        "files": 778
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12820480,
+         "apparent": 12155676,
+         "files": 306
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 6701056,
+         "apparent": 5574097,
+         "files": 454
+        },
+        "wal": {
+         "allocated": 299008,
+         "apparent": 278925,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 8634368,
+        "apparent": 7088049,
+        "files": 525
+       },
+       "categories": {
+        "data": {
+         "allocated": 6443008,
+         "apparent": 5833414,
+         "files": 253
+        },
+        "index": {
+         "allocated": 2179072,
+         "apparent": 1254611,
+         "files": 263
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 6926528.0
+     },
+     {
+      "t_s": 8416.0,
+      "hourwing": {
+       "total": {
+        "allocated": 20099072,
+        "apparent": 18327258,
+        "files": 747
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12865536,
+         "apparent": 12193596,
+         "files": 308
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 6725632,
+         "apparent": 5678246,
+         "files": 421
+        },
+        "wal": {
+         "allocated": 286720,
+         "apparent": 264358,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 8728576,
+        "apparent": 7249035,
+        "files": 475
+       },
+       "categories": {
+        "data": {
+         "allocated": 6496256,
+         "apparent": 5992679,
+         "files": 193
+        },
+        "index": {
+         "allocated": 2220032,
+         "apparent": 1256332,
+         "files": 273
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 7183408.0
+     },
+     {
+      "t_s": 8716.6,
+      "hourwing": {
+       "total": {
+        "allocated": 20713472,
+        "apparent": 18886816,
+        "files": 775
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12898304,
+         "apparent": 12227635,
+         "files": 308
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 7028736,
+         "apparent": 5919849,
+         "files": 449
+        },
+        "wal": {
+         "allocated": 565248,
+         "apparent": 548274,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 9584640,
+        "apparent": 7925413,
+        "files": 545
+       },
+       "categories": {
+        "data": {
+         "allocated": 7352320,
+         "apparent": 6669057,
+         "files": 263
+        },
+        "index": {
+         "allocated": 2220032,
+         "apparent": 1256332,
+         "files": 273
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 7440288.0
+     },
+     {
+      "t_s": 9017.2,
+      "hourwing": {
+       "total": {
+        "allocated": 20860928,
+        "apparent": 18964950,
+        "files": 787
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12959744,
+         "apparent": 12270094,
+         "files": 314
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 7262208,
+         "apparent": 6102068,
+         "files": 455
+        },
+        "wal": {
+         "allocated": 417792,
+         "apparent": 401730,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 9207808,
+        "apparent": 7697087,
+        "files": 490
+       },
+       "categories": {
+        "data": {
+         "allocated": 6995968,
+         "apparent": 6440686,
+         "files": 213
+        },
+        "index": {
+         "allocated": 2199552,
+         "apparent": 1256377,
+         "files": 268
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 7702090.0
+     },
+     {
+      "t_s": 9317.8,
+      "hourwing": {
+       "total": {
+        "allocated": 21090304,
+        "apparent": 19190736,
+        "files": 799
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12996608,
+         "apparent": 12304347,
+         "files": 314
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 7454720,
+         "apparent": 6293601,
+         "files": 467
+        },
+        "wal": {
+         "allocated": 417792,
+         "apparent": 401730,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 8888320,
+        "apparent": 7354610,
+        "files": 515
+       },
+       "categories": {
+        "data": {
+         "allocated": 6676480,
+         "apparent": 6098209,
+         "files": 238
+        },
+        "index": {
+         "allocated": 2199552,
+         "apparent": 1256377,
+         "files": 268
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 7959090.0
+     },
+     {
+      "t_s": 9618.4,
+      "hourwing": {
+       "total": {
+        "allocated": 21397504,
+        "apparent": 19471944,
+        "files": 827
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 13058048,
+         "apparent": 12348832,
+         "files": 322
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 7692288,
+         "apparent": 6523064,
+         "files": 487
+        },
+        "wal": {
+         "allocated": 425984,
+         "apparent": 408990,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 9699328,
+        "apparent": 8013270,
+        "files": 585
+       },
+       "categories": {
+        "data": {
+         "allocated": 7467008,
+         "apparent": 6755517,
+         "files": 303
+        },
+        "index": {
+         "allocated": 2220032,
+         "apparent": 1257729,
+         "files": 273
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 8216535.0
+     },
+     {
+      "t_s": 9919.0,
+      "hourwing": {
+       "total": {
+        "allocated": 21618688,
+        "apparent": 19738525,
+        "files": 817
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 13103104,
+         "apparent": 12389224,
+         "files": 324
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 7815168,
+         "apparent": 6695942,
+         "files": 475
+        },
+        "wal": {
+         "allocated": 479232,
+         "apparent": 462301,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 9273344,
+        "apparent": 7588672,
+        "files": 580
+       },
+       "categories": {
+        "data": {
+         "allocated": 7000064,
+         "apparent": 6329235,
+         "files": 288
+        },
+        "index": {
+         "allocated": 2260992,
+         "apparent": 1259413,
+         "files": 283
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 8474106.0
+     },
+     {
+      "t_s": 10219.6,
+      "hourwing": {
+       "total": {
+        "allocated": 21884928,
+        "apparent": 19931376,
+        "files": 835
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 13164544,
+         "apparent": 12435474,
+         "files": 330
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 8052736,
+         "apparent": 6874710,
+         "files": 487
+        },
+        "wal": {
+         "allocated": 446464,
+         "apparent": 430134,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 10018816,
+        "apparent": 8280672,
+        "files": 590
+       },
+       "categories": {
+        "data": {
+         "allocated": 7786496,
+         "apparent": 7021561,
+         "files": 308
+        },
+        "index": {
+         "allocated": 2220032,
+         "apparent": 1259087,
+         "files": 273
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 8731358.0
+     },
+     {
+      "t_s": 10520.3,
+      "hourwing": {
+       "total": {
+        "allocated": 22204416,
+        "apparent": 20152506,
+        "files": 853
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 13201408,
+         "apparent": 12468137,
+         "files": 330
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 8314880,
+         "apparent": 7042495,
+         "files": 505
+        },
+        "wal": {
+         "allocated": 466944,
+         "apparent": 450816,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 10313728,
+        "apparent": 8569396,
+        "files": 595
+       },
+       "categories": {
+        "data": {
+         "allocated": 8081408,
+         "apparent": 7310285,
+         "files": 313
+        },
+        "index": {
+         "allocated": 2220032,
+         "apparent": 1259087,
+         "files": 273
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 8988806.0
+     },
+     {
+      "t_s": 10821.0,
+      "hourwing": {
+       "total": {
+        "allocated": 22388736,
+        "apparent": 20360903,
+        "files": 848
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 13254656,
+         "apparent": 12512019,
+         "files": 334
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 8445952,
+         "apparent": 7213120,
+         "files": 496
+        },
+        "wal": {
+         "allocated": 466944,
+         "apparent": 444706,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 10076160,
+        "apparent": 8587945,
+        "files": 515
+       },
+       "categories": {
+        "data": {
+         "allocated": 8024064,
+         "apparent": 7338384,
+         "files": 278
+        },
+        "index": {
+         "allocated": 2039808,
+         "apparent": 1249537,
+         "files": 228
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 9246146.0
+     },
+     {
+      "t_s": 11121.6,
+      "hourwing": {
+       "total": {
+        "allocated": 22470656,
+        "apparent": 20523787,
+        "files": 828
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 13299712,
+         "apparent": 12548800,
+         "files": 338
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 8495104,
+         "apparent": 7348163,
+         "files": 472
+        },
+        "wal": {
+         "allocated": 454656,
+         "apparent": 435766,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 11464704,
+        "apparent": 9670738,
+        "files": 630
+       },
+       "categories": {
+        "data": {
+         "allocated": 9330688,
+         "apparent": 8417717,
+         "files": 373
+        },
+        "index": {
+         "allocated": 2121728,
+         "apparent": 1252997,
+         "files": 248
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 9503596.0
+     },
+     {
+      "t_s": 11422.3,
+      "hourwing": {
+       "total": {
+        "allocated": 23302144,
+        "apparent": 21188095,
+        "files": 864
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 13766656,
+         "apparent": 13005151,
+         "files": 343
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 8818688,
+         "apparent": 7517407,
+         "files": 502
+        },
+        "wal": {
+         "allocated": 495616,
+         "apparent": 474479,
+         "files": 4
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 10825728,
+        "apparent": 9272476,
+        "files": 550
+       },
+       "categories": {
+        "data": {
+         "allocated": 8830976,
+         "apparent": 8026850,
+         "files": 328
+        },
+        "index": {
+         "allocated": 1982464,
+         "apparent": 1245602,
+         "files": 213
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 9761124.0
+     },
+     {
+      "t_s": 11722.9,
+      "hourwing": {
+       "total": {
+        "allocated": 23031808,
+        "apparent": 20958111,
+        "files": 858
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 13381632,
+         "apparent": 12619199,
+         "files": 342
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 8925184,
+         "apparent": 7657550,
+         "files": 498
+        },
+        "wal": {
+         "allocated": 503808,
+         "apparent": 490304,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 9908224,
+        "apparent": 8444572,
+        "files": 515
+       },
+       "categories": {
+        "data": {
+         "allocated": 7913472,
+         "apparent": 7198946,
+         "files": 293
+        },
+        "index": {
+         "allocated": 1982464,
+         "apparent": 1245602,
+         "files": 213
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 10020084.0
+     },
+     {
+      "t_s": 12023.6,
+      "hourwing": {
+       "total": {
+        "allocated": 23265280,
+        "apparent": 21172243,
+        "files": 851
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 13418496,
+         "apparent": 12657597,
+         "files": 342
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 9109504,
+         "apparent": 7822930,
+         "files": 491
+        },
+        "wal": {
+         "allocated": 516096,
+         "apparent": 500658,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 9695232,
+        "apparent": 8350064,
+        "files": 465
+       },
+       "categories": {
+        "data": {
+         "allocated": 7700480,
+         "apparent": 7104438,
+         "files": 243
+        },
+        "index": {
+         "allocated": 1982464,
+         "apparent": 1245602,
+         "files": 213
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 10277644.0
+     },
+     {
+      "t_s": 12324.3,
+      "hourwing": {
+       "total": {
+        "allocated": 23441408,
+        "apparent": 21337562,
+        "files": 851
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 13459456,
+         "apparent": 12696543,
+         "files": 342
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 9244672,
+         "apparent": 7955529,
+         "files": 491
+        },
+        "wal": {
+         "allocated": 516096,
+         "apparent": 494432,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 10407936,
+        "apparent": 8967299,
+        "files": 515
+       },
+       "categories": {
+        "data": {
+         "allocated": 8413184,
+         "apparent": 7721673,
+         "files": 293
+        },
+        "index": {
+         "allocated": 1982464,
+         "apparent": 1245602,
+         "files": 213
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 10535204.0
+     },
+     {
+      "t_s": 12625.1,
+      "hourwing": {
+       "total": {
+        "allocated": 23482368,
+        "apparent": 21399795,
+        "files": 848
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 13488128,
+         "apparent": 12724276,
+         "files": 342
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 9383936,
+         "apparent": 8107494,
+         "files": 488
+        },
+        "wal": {
+         "allocated": 389120,
+         "apparent": 376967,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 11141120,
+        "apparent": 9612988,
+        "files": 550
+       },
+       "categories": {
+        "data": {
+         "allocated": 9146368,
+         "apparent": 8367362,
+         "files": 328
+        },
+        "index": {
+         "allocated": 1982464,
+         "apparent": 1245602,
+         "files": 213
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 10792764.0
+     },
+     {
+      "t_s": 12925.7,
+      "hourwing": {
+       "total": {
+        "allocated": 23199744,
+        "apparent": 21241385,
+        "files": 822
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 13516800,
+         "apparent": 12757435,
+         "files": 342
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 9449472,
+         "apparent": 8292796,
+         "files": 462
+        },
+        "wal": {
+         "allocated": 12288,
+         "apparent": 96,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 10653696,
+        "apparent": 9271001,
+        "files": 485
+       },
+       "categories": {
+        "data": {
+         "allocated": 8658944,
+         "apparent": 8025375,
+         "files": 263
+        },
+        "index": {
+         "allocated": 1982464,
+         "apparent": 1245602,
+         "files": 213
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 11050324.0
+     },
+     {
+      "t_s": 13226.4,
+      "hourwing": {
+       "total": {
+        "allocated": 23388160,
+        "apparent": 21449404,
+        "files": 815
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 13557760,
+         "apparent": 12795505,
+         "files": 342
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 9592832,
+         "apparent": 8451117,
+         "files": 455
+        },
+        "wal": {
+         "allocated": 16384,
+         "apparent": 11724,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 9121792,
+        "apparent": 7807044,
+        "files": 460
+       },
+       "categories": {
+        "data": {
+         "allocated": 7127040,
+         "apparent": 6561418,
+         "files": 238
+        },
+        "index": {
+         "allocated": 1982464,
+         "apparent": 1245602,
+         "files": 213
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 11308612.0
+     },
+     {
+      "t_s": 13527.1,
+      "hourwing": {
+       "total": {
+        "allocated": 23814144,
+        "apparent": 21839736,
+        "files": 814
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 13598720,
+         "apparent": 12831959,
+         "files": 344
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 9740288,
+         "apparent": 8576943,
+         "files": 452
+        },
+        "wal": {
+         "allocated": 253952,
+         "apparent": 239776,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 9351168,
+        "apparent": 8074627,
+        "files": 430
+       },
+       "categories": {
+        "data": {
+         "allocated": 7315456,
+         "apparent": 6827249,
+         "files": 198
+        },
+        "index": {
+         "allocated": 2023424,
+         "apparent": 1247354,
+         "files": 223
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 11567159.0
+     },
+     {
+      "t_s": 13827.7,
+      "hourwing": {
+       "total": {
+        "allocated": 23900160,
+        "apparent": 21919733,
+        "files": 831
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 13660160,
+         "apparent": 12879190,
+         "files": 350
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 9957376,
+         "apparent": 8793995,
+         "files": 463
+        },
+        "wal": {
+         "allocated": 61440,
+         "apparent": 55490,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 9969664,
+        "apparent": 8541025,
+        "files": 505
+       },
+       "categories": {
+        "data": {
+         "allocated": 7954432,
+         "apparent": 7293629,
+         "files": 278
+        },
+        "index": {
+         "allocated": 2002944,
+         "apparent": 1247372,
+         "files": 218
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 11824458.0
+     },
+     {
+      "t_s": 14128.4,
+      "hourwing": {
+       "total": {
+        "allocated": 24109056,
+        "apparent": 22186802,
+        "files": 821
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 13692928,
+         "apparent": 12912146,
+         "files": 350
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 10063872,
+         "apparent": 8966319,
+         "files": 453
+        },
+        "wal": {
+         "allocated": 131072,
+         "apparent": 117279,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 9547776,
+        "apparent": 8233319,
+        "files": 460
+       },
+       "categories": {
+        "data": {
+         "allocated": 7532544,
+         "apparent": 6985923,
+         "files": 233
+        },
+        "index": {
+         "allocated": 2002944,
+         "apparent": 1247372,
+         "files": 218
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 12083575.0
+     },
+     {
+      "t_s": 14400.0,
+      "hourwing": {
+       "total": {
+        "allocated": 24567808,
+        "apparent": 22522651,
+        "files": 849
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 13721600,
+         "apparent": 12941665,
+         "files": 350
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 10379264,
+         "apparent": 9163731,
+         "files": 481
+        },
+        "wal": {
+         "allocated": 245760,
+         "apparent": 226197,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 9879552,
+        "apparent": 8494167,
+        "files": 490
+       },
+       "categories": {
+        "data": {
+         "allocated": 7864320,
+         "apparent": 7246771,
+         "files": 263
+        },
+        "index": {
+         "allocated": 2002944,
+         "apparent": 1247372,
+         "files": 218
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 12317798.0
+     }
+    ],
+    "vmagent": {
+     "rows_sent": 12317798.0,
+     "requests": 44216.0,
+     "retries": 0.0,
+     "dropped": 0.0,
+     "exit": 0
+    },
+    "counts": {
+     "hourwing_samples": 6159264.0,
+     "vm_samples": 6159264.0,
+     "hourwing_series": 6443,
+     "vm_series": 6443,
+     "series_only_in_hourwing": 0,
+     "series_only_in_vm": 0,
+     "equal": true,
+     "vm_samples_whole_run": 6159264.0,
+     "series_by_job": {
+      "extra": 260,
+      "hourwing": 1165,
+      "node": 600,
+      "victoriametrics": 3270,
+      "vmagent": 1148
+     }
+    },
+    "hourwing_settle": {
+     "compactions": [
+      105730.0,
+      106204.0,
+      105670.0
+     ],
+     "pending_staging_rows": 0.0
+    },
+    "measured": {
+     "settled": {
+      "hourwing": {
+       "total": {
+        "allocated": 23572480,
+        "apparent": 22152753,
+        "files": 670
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 13697024,
+         "apparent": 12916918,
+         "files": 350
+        },
+        "control_plane": {
+         "allocated": 61440,
+         "apparent": 61107,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 129951,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 9641984,
+         "apparent": 9044681,
+         "files": 302
+        },
+        "wal": {
+         "allocated": 12288,
+         "apparent": 96,
+         "files": 3
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 9650176,
+        "apparent": 8334644,
+        "files": 450
+       },
+       "categories": {
+        "data": {
+         "allocated": 7634944,
+         "apparent": 7087248,
+         "files": 223
+        },
+        "index": {
+         "allocated": 2002944,
+         "apparent": 1247372,
+         "files": 218
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      }
+     },
+     "vm_after_force_merge": {
+      "total": {
+       "allocated": 9650176,
+       "apparent": 8334644,
+       "files": 450
+      },
+      "categories": {
+       "data": {
+        "allocated": 7634944,
+        "apparent": 7087248,
+        "files": 223
+       },
+       "index": {
+        "allocated": 2002944,
+        "apparent": 1247372,
+        "files": 218
+       },
+       "other": {
+        "allocated": 12288,
+        "apparent": 24,
+        "files": 9
+       }
+      }
+     },
+     "bytes_per_sample": {
+      "hourwing": {
+       "total": 3.8272,
+       "per_copy": 1.9136,
+       "categories": {
+        "catalog": 2.2238,
+        "control_plane": 0.01,
+        "other": 0.0259,
+        "parts": 1.5654,
+        "wal": 0.002
+       }
+      },
+      "victoriametrics": {
+       "total": 1.5668,
+       "per_copy": 0.7834,
+       "categories": {
+        "data": 1.2396,
+        "index": 0.3252,
+        "other": 0.002
+       }
+      },
+      "victoriametrics_after_force_merge": {
+       "total": 1.5668,
+       "per_copy": 0.7834,
+       "categories": {
+        "data": 1.2396,
+        "index": 0.3252,
+        "other": 0.002
+       }
+      }
+     }
+    },
+    "exits": {
+     "vmstorage-1": 0,
+     "vmstorage-2": 0,
+     "vmstorage-3": 0,
+     "vminsert": 0,
+     "vmselect": 0,
+     "node_exporter": -15
+    },
+    "timeline_note": "one entry every five minutes and the last; the probe recorded one a minute"
+   }
+  },
+  {
+   "name": "first",
+   "code": "a02073d",
+   "binary": "x86_64-unknown-linux-gnu archive of the release dry run v0.1.0-dryrun7",
+   "binary_sha256_prefix": "e71a7a11",
+   "open_file_limit": 1024,
+   "result": {
+    "settings": {
+     "duration_s": 14400.0,
+     "interval": "15s",
+     "count_window_s": 900.0,
+     "tablets": 32,
+     "replication_factor": 2,
+     "memory_mib": 1024
+    },
+    "versions": {
+     "hourwing": "hourwing 0.1.0 (peer protocol 1, cluster versions 1)",
+     "vmstorage": "vmstorage-20261204-141124-tags-v1.158.0-cluster-0-g508475fa59",
+     "vminsert": "vminsert-20261204-141124-tags-v1.158.0-cluster-0-g508475fa59",
+     "vmselect": "vmselect-20261204-141124-tags-v1.158.0-cluster-0-g508475fa59",
+     "vmagent": "vmagent-20261204-140338-tags-v1.158.0-0-g6d5ff24883",
+     "node_exporter": "node_exporter, version 1.13.1 (branch: HEAD, revision: 0192dd896337e6eeb5935024cd5d8aec431caf3a)"
+    },
+    "timeline": [
+     {
+      "t_s": 300.5,
+      "hourwing": {
+       "total": {
+        "allocated": 17874944,
+        "apparent": 11932191,
+        "files": 1908
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 10223616,
+         "apparent": 9910942,
+         "files": 151
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 7237632,
+         "apparent": 1683822,
+         "files": 1733
+        },
+        "wal": {
+         "allocated": 180224,
+         "apparent": 148562,
+         "files": 9
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 4034560,
+        "apparent": 2853228,
+        "files": 445
+       },
+       "categories": {
+        "data": {
+         "allocated": 2224128,
+         "apparent": 1636155,
+         "files": 268
+        },
+        "index": {
+         "allocated": 1798144,
+         "apparent": 1217049,
+         "files": 168
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 245476.0
+     },
+     {
+      "t_s": 601.8,
+      "hourwing": {
+       "total": {
+        "allocated": 27176960,
+        "apparent": 14992210,
+        "files": 3887
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11460608,
+         "apparent": 11041954,
+         "files": 195
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 15269888,
+         "apparent": 3576613,
+         "files": 3669
+        },
+        "wal": {
+         "allocated": 212992,
+         "apparent": 184778,
+         "files": 8
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 4026368,
+        "apparent": 2656945,
+        "files": 445
+       },
+       "categories": {
+        "data": {
+         "allocated": 1785856,
+         "apparent": 1418255,
+         "files": 163
+        },
+        "index": {
+         "allocated": 2228224,
+         "apparent": 1238666,
+         "files": 273
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 492164.0
+     },
+     {
+      "t_s": 903.8,
+      "hourwing": {
+       "total": {
+        "allocated": 35311616,
+        "apparent": 16955238,
+        "files": 5860
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11591680,
+         "apparent": 11124077,
+         "files": 216
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 23339008,
+         "apparent": 5521265,
+         "files": 5619
+        },
+        "wal": {
+         "allocated": 147456,
+         "apparent": 121031,
+         "files": 10
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 5025792,
+        "apparent": 3583263,
+        "files": 500
+       },
+       "categories": {
+        "data": {
+         "allocated": 2965504,
+         "apparent": 2350549,
+         "files": 263
+        },
+        "index": {
+         "allocated": 2048000,
+         "apparent": 1232690,
+         "files": 228
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 738592.0
+     },
+     {
+      "t_s": 1206.6,
+      "hourwing": {
+       "total": {
+        "allocated": 44302336,
+        "apparent": 19093831,
+        "files": 8040
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11702272,
+         "apparent": 11193494,
+         "files": 232
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 32284672,
+         "apparent": 7644313,
+         "files": 7785
+        },
+        "wal": {
+         "allocated": 81920,
+         "apparent": 67159,
+         "files": 8
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 5279744,
+        "apparent": 3730162,
+        "files": 545
+       },
+       "categories": {
+        "data": {
+         "allocated": 3178496,
+         "apparent": 2493919,
+         "files": 298
+        },
+        "index": {
+         "allocated": 2088960,
+         "apparent": 1236219,
+         "files": 238
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 986240.0
+     },
+     {
+      "t_s": 1510.2,
+      "hourwing": {
+       "total": {
+        "allocated": 53329920,
+        "apparent": 21321211,
+        "files": 10209
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11804672,
+         "apparent": 11266340,
+         "files": 246
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 41193472,
+         "apparent": 9780330,
+         "files": 9943
+        },
+        "wal": {
+         "allocated": 98304,
+         "apparent": 85676,
+         "files": 5
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 4849664,
+        "apparent": 3496496,
+        "files": 465
+       },
+       "categories": {
+        "data": {
+         "allocated": 2748416,
+         "apparent": 2258667,
+         "files": 218
+        },
+        "index": {
+         "allocated": 2088960,
+         "apparent": 1237805,
+         "files": 238
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 1234944.0
+     },
+     {
+      "t_s": 1814.7,
+      "hourwing": {
+       "total": {
+        "allocated": 62046208,
+        "apparent": 22933669,
+        "files": 12484
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11087872,
+         "apparent": 10531646,
+         "files": 253
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 50556928,
+         "apparent": 12069520,
+         "files": 12207
+        },
+        "wal": {
+         "allocated": 167936,
+         "apparent": 143638,
+         "files": 9
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 6361088,
+        "apparent": 4757146,
+        "files": 540
+       },
+       "categories": {
+        "data": {
+         "allocated": 4096000,
+         "apparent": 3512416,
+         "files": 253
+        },
+        "index": {
+         "allocated": 2252800,
+         "apparent": 1244706,
+         "files": 278
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 1486558.0
+     },
+     {
+      "t_s": 2120.0,
+      "hourwing": {
+       "total": {
+        "allocated": 71118848,
+        "apparent": 25165811,
+        "files": 14679
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11190272,
+         "apparent": 10611593,
+         "files": 261
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 59604992,
+         "apparent": 14289205,
+         "files": 14396
+        },
+        "wal": {
+         "allocated": 90112,
+         "apparent": 76148,
+         "files": 7
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 6283264,
+        "apparent": 4737691,
+        "files": 570
+       },
+       "categories": {
+        "data": {
+         "allocated": 4284416,
+         "apparent": 3501622,
+         "files": 348
+        },
+        "index": {
+         "allocated": 1986560,
+         "apparent": 1236045,
+         "files": 213
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 1738096.0
+     },
+     {
+      "t_s": 2426.3,
+      "hourwing": {
+       "total": {
+        "allocated": 79978496,
+        "apparent": 27317050,
+        "files": 16818
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11255808,
+         "apparent": 10639044,
+         "files": 279
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 68370432,
+         "apparent": 16388298,
+         "files": 16518
+        },
+        "wal": {
+         "allocated": 118784,
+         "apparent": 100843,
+         "files": 6
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 5599232,
+        "apparent": 4270803,
+        "files": 480
+       },
+       "categories": {
+        "data": {
+         "allocated": 3641344,
+         "apparent": 3035568,
+         "files": 268
+        },
+        "index": {
+         "allocated": 1945600,
+         "apparent": 1235211,
+         "files": 203
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 1988978.0
+     },
+     {
+      "t_s": 2732.9,
+      "hourwing": {
+       "total": {
+        "allocated": 89137152,
+        "apparent": 29701874,
+        "files": 19006
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11333632,
+         "apparent": 10692418,
+         "files": 289
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 77344768,
+         "apparent": 18628932,
+         "files": 18692
+        },
+        "wal": {
+         "allocated": 225280,
+         "apparent": 191659,
+         "files": 10
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 7004160,
+        "apparent": 5526375,
+        "files": 550
+       },
+       "categories": {
+        "data": {
+         "allocated": 5124096,
+         "apparent": 4296135,
+         "files": 358
+        },
+        "index": {
+         "allocated": 1867776,
+         "apparent": 1230216,
+         "files": 183
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 2243008.0
+     },
+     {
+      "t_s": 3040.1,
+      "hourwing": {
+       "total": {
+        "allocated": 99274752,
+        "apparent": 32738206,
+        "files": 21268
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12271616,
+         "apparent": 11603475,
+         "files": 300
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 86667264,
+         "apparent": 20859110,
+         "files": 20947
+        },
+        "wal": {
+         "allocated": 102400,
+         "apparent": 86756,
+         "files": 6
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 5574656,
+        "apparent": 4178137,
+        "files": 470
+       },
+       "categories": {
+        "data": {
+         "allocated": 3448832,
+         "apparent": 2937839,
+         "files": 218
+        },
+        "index": {
+         "allocated": 2113536,
+         "apparent": 1240274,
+         "files": 243
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 2494598.0
+     },
+     {
+      "t_s": 3348.7,
+      "hourwing": {
+       "total": {
+        "allocated": 107847680,
+        "apparent": 34251166,
+        "files": 23539
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11493376,
+         "apparent": 10821150,
+         "files": 301
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 96038912,
+         "apparent": 23173167,
+         "files": 23215
+        },
+        "wal": {
+         "allocated": 81920,
+         "apparent": 67984,
+         "files": 8
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 5873664,
+        "apparent": 4548511,
+        "files": 500
+       },
+       "categories": {
+        "data": {
+         "allocated": 3993600,
+         "apparent": 3316354,
+         "files": 308
+        },
+        "index": {
+         "allocated": 1867776,
+         "apparent": 1232133,
+         "files": 183
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 2752134.0
+     },
+     {
+      "t_s": 3658.4,
+      "hourwing": {
+       "total": {
+        "allocated": 118534144,
+        "apparent": 37509033,
+        "files": 25904
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12439552,
+         "apparent": 11721098,
+         "files": 316
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 105738240,
+         "apparent": 25498405,
+         "files": 25565
+        },
+        "wal": {
+         "allocated": 122880,
+         "apparent": 100665,
+         "files": 8
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 6459392,
+        "apparent": 5033363,
+        "files": 490
+       },
+       "categories": {
+        "data": {
+         "allocated": 4415488,
+         "apparent": 3793112,
+         "files": 258
+        },
+        "index": {
+         "allocated": 2031616,
+         "apparent": 1240227,
+         "files": 223
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 3006846.0
+     },
+     {
+      "t_s": 3968.9,
+      "hourwing": {
+       "total": {
+        "allocated": 127500288,
+        "apparent": 39003409,
+        "files": 28298
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11595776,
+         "apparent": 10859645,
+         "files": 323
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 115601408,
+         "apparent": 27901279,
+         "files": 27955
+        },
+        "wal": {
+         "allocated": 69632,
+         "apparent": 53620,
+         "files": 5
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 6402048,
+        "apparent": 4900801,
+        "files": 525
+       },
+       "categories": {
+        "data": {
+         "allocated": 4337664,
+         "apparent": 3658906,
+         "files": 288
+        },
+        "index": {
+         "allocated": 2052096,
+         "apparent": 1241871,
+         "files": 228
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 3262820.0
+     },
+     {
+      "t_s": 4280.8,
+      "hourwing": {
+       "total": {
+        "allocated": 137068544,
+        "apparent": 41447799,
+        "files": 30596
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11636736,
+         "apparent": 10895311,
+         "files": 325
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 125083648,
+         "apparent": 30275464,
+         "files": 30247
+        },
+        "wal": {
+         "allocated": 114688,
+         "apparent": 88159,
+         "files": 9
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 7192576,
+        "apparent": 5723597,
+        "files": 540
+       },
+       "categories": {
+        "data": {
+         "allocated": 5189632,
+         "apparent": 4405840,
+         "files": 333
+        },
+        "index": {
+         "allocated": 1990656,
+         "apparent": 1317733,
+         "files": 198
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 3520930.0
+     },
+     {
+      "t_s": 4593.5,
+      "hourwing": {
+       "total": {
+        "allocated": 147546112,
+        "apparent": 44087024,
+        "files": 33113
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11739136,
+         "apparent": 10984616,
+         "files": 330
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 135438336,
+         "apparent": 32797873,
+         "files": 32760
+        },
+        "wal": {
+         "allocated": 135168,
+         "apparent": 115670,
+         "files": 8
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 8376320,
+        "apparent": 6292130,
+        "files": 735
+       },
+       "categories": {
+        "data": {
+         "allocated": 5738496,
+         "apparent": 4795429,
+         "files": 398
+        },
+        "index": {
+         "allocated": 2625536,
+         "apparent": 1496677,
+         "files": 328
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 3781510.0
+     },
+     {
+      "t_s": 4906.0,
+      "hourwing": {
+       "total": {
+        "allocated": 156827648,
+        "apparent": 46435927,
+        "files": 35333
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11771904,
+         "apparent": 11017698,
+         "files": 332
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 144568320,
+         "apparent": 35016556,
+         "files": 34977
+        },
+        "wal": {
+         "allocated": 253952,
+         "apparent": 212808,
+         "files": 9
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 7888896,
+        "apparent": 6577083,
+        "files": 489
+       },
+       "categories": {
+        "data": {
+         "allocated": 5787648,
+         "apparent": 5000546,
+         "files": 327
+        },
+        "index": {
+         "allocated": 2088960,
+         "apparent": 1576513,
+         "files": 153
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 4040308.0
+     },
+     {
+      "t_s": 5220.3,
+      "hourwing": {
+       "total": {
+        "allocated": 167309312,
+        "apparent": 49015365,
+        "files": 37857
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11825152,
+         "apparent": 11055219,
+         "files": 336
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 155004928,
+         "apparent": 37558505,
+         "files": 37498
+        },
+        "wal": {
+         "allocated": 245760,
+         "apparent": 212776,
+         "files": 8
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 8687616,
+        "apparent": 6769462,
+        "files": 650
+       },
+       "categories": {
+        "data": {
+         "allocated": 5791744,
+         "apparent": 5016383,
+         "files": 318
+        },
+        "index": {
+         "allocated": 2883584,
+         "apparent": 1753055,
+         "files": 323
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 4301024.0
+     },
+     {
+      "t_s": 5536.0,
+      "hourwing": {
+       "total": {
+        "allocated": 177168384,
+        "apparent": 51409043,
+        "files": 40257
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11812864,
+         "apparent": 11035362,
+         "files": 340
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 164896768,
+         "apparent": 39990736,
+         "files": 39894
+        },
+        "wal": {
+         "allocated": 225280,
+         "apparent": 194080,
+         "files": 8
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 8163328,
+        "apparent": 6375017,
+        "files": 570
+       },
+       "categories": {
+        "data": {
+         "allocated": 4997120,
+         "apparent": 4455526,
+         "files": 203
+        },
+        "index": {
+         "allocated": 3153920,
+         "apparent": 1919467,
+         "files": 358
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 4562040.0
+     },
+     {
+      "t_s": 5852.9,
+      "hourwing": {
+       "total": {
+        "allocated": 187056128,
+        "apparent": 53878060,
+        "files": 42665
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11878400,
+         "apparent": 11080763,
+         "files": 348
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 174780416,
+         "apparent": 42463312,
+         "files": 42295
+        },
+        "wal": {
+         "allocated": 163840,
+         "apparent": 145120,
+         "files": 7
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 7827456,
+        "apparent": 6079795,
+        "files": 610
+       },
+       "categories": {
+        "data": {
+         "allocated": 4722688,
+         "apparent": 4057625,
+         "files": 293
+        },
+        "index": {
+         "allocated": 3092480,
+         "apparent": 2022146,
+         "files": 308
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 4824972.0
+     },
+     {
+      "t_s": 6169.8,
+      "hourwing": {
+       "total": {
+        "allocated": 196927488,
+        "apparent": 56351364,
+        "files": 45049
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11968512,
+         "apparent": 11168400,
+         "files": 350
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 184635392,
+         "apparent": 44915318,
+         "files": 44678
+        },
+        "wal": {
+         "allocated": 90112,
+         "apparent": 78781,
+         "files": 6
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 7766016,
+        "apparent": 6253617,
+        "files": 550
+       },
+       "categories": {
+        "data": {
+         "allocated": 4685824,
+         "apparent": 4077522,
+         "files": 273
+        },
+        "index": {
+         "allocated": 3067904,
+         "apparent": 2176071,
+         "files": 268
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 5086048.0
+     },
+     {
+      "t_s": 6489.0,
+      "hourwing": {
+       "total": {
+        "allocated": 207216640,
+        "apparent": 58853338,
+        "files": 47548
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11956224,
+         "apparent": 11152187,
+         "files": 353
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 194924544,
+         "apparent": 47424468,
+         "files": 47175
+        },
+        "wal": {
+         "allocated": 102400,
+         "apparent": 87818,
+         "files": 5
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 9453568,
+        "apparent": 7697515,
+        "files": 610
+       },
+       "categories": {
+        "data": {
+         "allocated": 6094848,
+         "apparent": 5372038,
+         "files": 303
+        },
+        "index": {
+         "allocated": 3346432,
+         "apparent": 2325453,
+         "files": 298
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 5351542.0
+     },
+     {
+      "t_s": 6809.3,
+      "hourwing": {
+       "total": {
+        "allocated": 217743360,
+        "apparent": 61608297,
+        "files": 50048
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12050432,
+         "apparent": 11239796,
+         "files": 355
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 205221888,
+         "apparent": 49987723,
+         "files": 49669
+        },
+        "wal": {
+         "allocated": 237568,
+         "apparent": 191913,
+         "files": 9
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 9461760,
+        "apparent": 7731305,
+        "files": 615
+       },
+       "categories": {
+        "data": {
+         "allocated": 6021120,
+         "apparent": 5273822,
+         "files": 318
+        },
+        "index": {
+         "allocated": 3428352,
+         "apparent": 2457459,
+         "files": 288
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 5618936.0
+     },
+     {
+      "t_s": 7129.7,
+      "hourwing": {
+       "total": {
+        "allocated": 229015552,
+        "apparent": 65079672,
+        "files": 52560
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 13107200,
+         "apparent": 12286968,
+         "files": 360
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 215568384,
+         "apparent": 52519345,
+         "files": 52176
+        },
+        "wal": {
+         "allocated": 106496,
+         "apparent": 84494,
+         "files": 9
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 10199040,
+        "apparent": 8163583,
+        "files": 705
+       },
+       "categories": {
+        "data": {
+         "allocated": 6361088,
+         "apparent": 5563587,
+         "files": 343
+        },
+        "index": {
+         "allocated": 3825664,
+         "apparent": 2599972,
+         "files": 353
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 5882318.0
+     },
+     {
+      "t_s": 7451.2,
+      "hourwing": {
+       "total": {
+        "allocated": 238280704,
+        "apparent": 66690301,
+        "files": 55041
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12136448,
+         "apparent": 11310659,
+         "files": 361
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 225787904,
+         "apparent": 55094542,
+         "files": 54659
+        },
+        "wal": {
+         "allocated": 122880,
+         "apparent": 96235,
+         "files": 6
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 11448320,
+        "apparent": 9134809,
+        "files": 800
+       },
+       "categories": {
+        "data": {
+         "allocated": 7270400,
+         "apparent": 6359053,
+         "files": 388
+        },
+        "index": {
+         "allocated": 4165632,
+         "apparent": 2775732,
+         "files": 403
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 6153418.0
+     },
+     {
+      "t_s": 7774.7,
+      "hourwing": {
+       "total": {
+        "allocated": 246415360,
+        "apparent": 67142814,
+        "files": 57526
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 10031104,
+         "apparent": 9204201,
+         "files": 361
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 236040192,
+         "apparent": 57656418,
+         "files": 57143
+        },
+        "wal": {
+         "allocated": 110592,
+         "apparent": 93330,
+         "files": 7
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 11456512,
+        "apparent": 9402514,
+        "files": 735
+       },
+       "categories": {
+        "data": {
+         "allocated": 7413760,
+         "apparent": 6515072,
+         "files": 388
+        },
+        "index": {
+         "allocated": 4030464,
+         "apparent": 2887418,
+         "files": 338
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 6417578.0
+     },
+     {
+      "t_s": 8097.4,
+      "hourwing": {
+       "total": {
+        "allocated": 258748416,
+        "apparent": 71791435,
+        "files": 59977
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12169216,
+         "apparent": 11325733,
+         "files": 367
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 246145024,
+         "apparent": 60102819,
+         "files": 59586
+        },
+        "wal": {
+         "allocated": 200704,
+         "apparent": 174018,
+         "files": 9
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 11038720,
+        "apparent": 8947044,
+        "files": 735
+       },
+       "categories": {
+        "data": {
+         "allocated": 6914048,
+         "apparent": 6056237,
+         "files": 368
+        },
+        "index": {
+         "allocated": 4112384,
+         "apparent": 2890783,
+         "files": 358
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 6689454.0
+     },
+     {
+      "t_s": 8423.1,
+      "hourwing": {
+       "total": {
+        "allocated": 269070336,
+        "apparent": 74320956,
+        "files": 62501
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12201984,
+         "apparent": 11358438,
+         "files": 369
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 256548864,
+         "apparent": 62707170,
+         "files": 62110
+        },
+        "wal": {
+         "allocated": 86016,
+         "apparent": 66483,
+         "files": 7
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 11112448,
+        "apparent": 9075450,
+        "files": 685
+       },
+       "categories": {
+        "data": {
+         "allocated": 6946816,
+         "apparent": 6182891,
+         "files": 308
+        },
+        "index": {
+         "allocated": 4153344,
+         "apparent": 2892535,
+         "files": 368
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 6957328.0
+     },
+     {
+      "t_s": 8749.7,
+      "hourwing": {
+       "total": {
+        "allocated": 279347200,
+        "apparent": 76993293,
+        "files": 64962
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12320768,
+         "apparent": 11462432,
+         "files": 375
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 266657792,
+         "apparent": 65232134,
+         "files": 64564
+        },
+        "wal": {
+         "allocated": 135168,
+         "apparent": 109862,
+         "files": 8
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 10678272,
+        "apparent": 8471890,
+        "files": 755
+       },
+       "categories": {
+        "data": {
+         "allocated": 6389760,
+         "apparent": 5574338,
+         "files": 348
+        },
+        "index": {
+         "allocated": 4276224,
+         "apparent": 2897528,
+         "files": 398
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 7227182.0
+     },
+     {
+      "t_s": 9077.2,
+      "hourwing": {
+       "total": {
+        "allocated": 288460800,
+        "apparent": 78431678,
+        "files": 67436
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11198464,
+         "apparent": 10331830,
+         "files": 378
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 276873216,
+         "apparent": 67780198,
+         "files": 67035
+        },
+        "wal": {
+         "allocated": 155648,
+         "apparent": 130785,
+         "files": 8
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 10887168,
+        "apparent": 8672333,
+        "files": 740
+       },
+       "categories": {
+        "data": {
+         "allocated": 6516736,
+         "apparent": 5771309,
+         "files": 313
+        },
+        "index": {
+         "allocated": 4358144,
+         "apparent": 2901000,
+         "files": 418
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 7501390.0
+     },
+     {
+      "t_s": 9405.6,
+      "hourwing": {
+       "total": {
+        "allocated": 298835968,
+        "apparent": 81122732,
+        "files": 69920
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11300864,
+         "apparent": 10418653,
+         "files": 384
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 287092736,
+         "apparent": 70337490,
+         "files": 69513
+        },
+        "wal": {
+         "allocated": 208896,
+         "apparent": 177724,
+         "files": 8
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 11096064,
+        "apparent": 8908277,
+        "files": 755
+       },
+       "categories": {
+        "data": {
+         "allocated": 6787072,
+         "apparent": 6008617,
+         "files": 343
+        },
+        "index": {
+         "allocated": 4296704,
+         "apparent": 2899636,
+         "files": 403
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 7775664.0
+     },
+     {
+      "t_s": 9735.0,
+      "hourwing": {
+       "total": {
+        "allocated": 309628928,
+        "apparent": 84674702,
+        "files": 72252
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12460032,
+         "apparent": 11568406,
+         "files": 387
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 296718336,
+         "apparent": 72728562,
+         "files": 71841
+        },
+        "wal": {
+         "allocated": 217088,
+         "apparent": 188869,
+         "files": 9
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 11812864,
+        "apparent": 9557928,
+        "files": 745
+       },
+       "categories": {
+        "data": {
+         "allocated": 7462912,
+         "apparent": 6656516,
+         "files": 323
+        },
+        "index": {
+         "allocated": 4337664,
+         "apparent": 2901388,
+         "files": 413
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 8050078.0
+     },
+     {
+      "t_s": 10066.4,
+      "hourwing": {
+       "total": {
+        "allocated": 319594496,
+        "apparent": 87233462,
+        "files": 74659
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12521472,
+         "apparent": 11616368,
+         "files": 393
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 306622464,
+         "apparent": 75244438,
+         "files": 74242
+        },
+        "wal": {
+         "allocated": 217088,
+         "apparent": 183791,
+         "files": 9
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 11612160,
+        "apparent": 9574761,
+        "files": 715
+       },
+       "categories": {
+        "data": {
+         "allocated": 7487488,
+         "apparent": 6679590,
+         "files": 348
+        },
+        "index": {
+         "allocated": 4112384,
+         "apparent": 2895147,
+         "files": 358
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 8324580.0
+     },
+     {
+      "t_s": 10397.7,
+      "hourwing": {
+       "total": {
+        "allocated": 330031104,
+        "apparent": 90609309,
+        "files": 76921
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 13733888,
+         "apparent": 12818670,
+         "files": 398
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 315981824,
+         "apparent": 77534500,
+         "files": 76501
+        },
+        "wal": {
+         "allocated": 81920,
+         "apparent": 67274,
+         "files": 7
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 11984896,
+        "apparent": 9954078,
+        "files": 675
+       },
+       "categories": {
+        "data": {
+         "allocated": 7778304,
+         "apparent": 7055535,
+         "files": 288
+        },
+        "index": {
+         "allocated": 4194304,
+         "apparent": 2898519,
+         "files": 378
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 8599146.0
+     },
+     {
+      "t_s": 10730.3,
+      "hourwing": {
+       "total": {
+        "allocated": 337854464,
+        "apparent": 90899647,
+        "files": 79362
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11423744,
+         "apparent": 10505721,
+         "files": 398
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 326021120,
+         "apparent": 80055688,
+         "files": 78942
+        },
+        "wal": {
+         "allocated": 176128,
+         "apparent": 149373,
+         "files": 7
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 11165696,
+        "apparent": 9128766,
+        "files": 685
+       },
+       "categories": {
+        "data": {
+         "allocated": 6918144,
+         "apparent": 6228507,
+         "files": 288
+        },
+        "index": {
+         "allocated": 4235264,
+         "apparent": 2900235,
+         "files": 388
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 8877528.0
+     },
+     {
+      "t_s": 11064.4,
+      "hourwing": {
+       "total": {
+        "allocated": 349949952,
+        "apparent": 95738079,
+        "files": 81704
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 13840384,
+         "apparent": 12913792,
+         "files": 402
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 335736832,
+         "apparent": 82509413,
+         "files": 81281
+        },
+        "wal": {
+         "allocated": 139264,
+         "apparent": 126009,
+         "files": 6
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 11603968,
+        "apparent": 9565968,
+        "files": 670
+       },
+       "categories": {
+        "data": {
+         "allocated": 7315456,
+         "apparent": 6663940,
+         "files": 263
+        },
+        "index": {
+         "allocated": 4276224,
+         "apparent": 2902004,
+         "files": 398
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 9158630.0
+     },
+     {
+      "t_s": 11399.8,
+      "hourwing": {
+       "total": {
+        "allocated": 358572032,
+        "apparent": 97084401,
+        "files": 84066
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 12701696,
+         "apparent": 11761323,
+         "files": 407
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 345423872,
+         "apparent": 84953296,
+         "files": 83636
+        },
+        "wal": {
+         "allocated": 212992,
+         "apparent": 180917,
+         "files": 8
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 13045760,
+        "apparent": 10643829,
+        "files": 800
+       },
+       "categories": {
+        "data": {
+         "allocated": 8634368,
+         "apparent": 7736649,
+         "files": 363
+        },
+        "index": {
+         "allocated": 4399104,
+         "apparent": 2907156,
+         "files": 428
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 9435860.0
+     },
+     {
+      "t_s": 11736.2,
+      "hourwing": {
+       "total": {
+        "allocated": 367009792,
+        "apparent": 98182399,
+        "files": 86436
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11464704,
+         "apparent": 10514404,
+         "files": 412
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 355188736,
+         "apparent": 87376329,
+         "files": 86002
+        },
+        "wal": {
+         "allocated": 122880,
+         "apparent": 102801,
+         "files": 7
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 12668928,
+        "apparent": 10591699,
+        "files": 685
+       },
+       "categories": {
+        "data": {
+         "allocated": 8421376,
+         "apparent": 7689584,
+         "files": 288
+        },
+        "index": {
+         "allocated": 4235264,
+         "apparent": 2902091,
+         "files": 388
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 9715114.0
+     },
+     {
+      "t_s": 12073.7,
+      "hourwing": {
+       "total": {
+        "allocated": 377020416,
+        "apparent": 100805270,
+        "files": 88827
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11546624,
+         "apparent": 10596658,
+         "files": 412
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 365006848,
+         "apparent": 89818554,
+         "files": 88392
+        },
+        "wal": {
+         "allocated": 233472,
+         "apparent": 201193,
+         "files": 8
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 12492800,
+        "apparent": 10394297,
+        "files": 710
+       },
+       "categories": {
+        "data": {
+         "allocated": 8245248,
+         "apparent": 7492182,
+         "files": 313
+        },
+        "index": {
+         "allocated": 4235264,
+         "apparent": 2902091,
+         "files": 388
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 9998318.0
+     },
+     {
+      "t_s": 12412.5,
+      "hourwing": {
+       "total": {
+        "allocated": 386502656,
+        "apparent": 103093869,
+        "files": 91151
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11497472,
+         "apparent": 10543071,
+         "files": 414
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 374730752,
+         "apparent": 92330371,
+         "files": 90718
+        },
+        "wal": {
+         "allocated": 40960,
+         "apparent": 31562,
+         "files": 4
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 12840960,
+        "apparent": 10737760,
+        "files": 705
+       },
+       "categories": {
+        "data": {
+         "allocated": 8552448,
+         "apparent": 7833893,
+         "files": 298
+        },
+        "index": {
+         "allocated": 4276224,
+         "apparent": 2903843,
+         "files": 398
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 10279740.0
+     },
+     {
+      "t_s": 12753.0,
+      "hourwing": {
+       "total": {
+        "allocated": 394854400,
+        "apparent": 104328980,
+        "files": 93451
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 10244096,
+         "apparent": 9290583,
+         "files": 413
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 384237568,
+         "apparent": 94729160,
+         "files": 93015
+        },
+        "wal": {
+         "allocated": 139264,
+         "apparent": 120372,
+         "files": 8
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 12607488,
+        "apparent": 10446958,
+        "files": 740
+       },
+       "categories": {
+        "data": {
+         "allocated": 8318976,
+         "apparent": 7543091,
+         "files": 333
+        },
+        "index": {
+         "allocated": 4276224,
+         "apparent": 2903843,
+         "files": 398
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 10563366.0
+     },
+     {
+      "t_s": 13092.9,
+      "hourwing": {
+       "total": {
+        "allocated": 404463616,
+        "apparent": 106788850,
+        "files": 95762
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 10252288,
+         "apparent": 9293856,
+         "files": 415
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 393797632,
+         "apparent": 97143013,
+         "files": 95325
+        },
+        "wal": {
+         "allocated": 180224,
+         "apparent": 163116,
+         "files": 7
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 12713984,
+        "apparent": 10414442,
+        "files": 825
+       },
+       "categories": {
+        "data": {
+         "allocated": 8527872,
+         "apparent": 7513899,
+         "files": 443
+        },
+        "index": {
+         "allocated": 4173824,
+         "apparent": 2900519,
+         "files": 373
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 10848462.0
+     },
+     {
+      "t_s": 13434.2,
+      "hourwing": {
+       "total": {
+        "allocated": 415477760,
+        "apparent": 110544442,
+        "files": 98113
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11632640,
+         "apparent": 10667539,
+         "files": 418
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 403460096,
+         "apparent": 99553889,
+         "files": 97674
+        },
+        "wal": {
+         "allocated": 151552,
+         "apparent": 134149,
+         "files": 6
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 12611584,
+        "apparent": 10449083,
+        "files": 750
+       },
+       "categories": {
+        "data": {
+         "allocated": 8384512,
+         "apparent": 7546794,
+         "files": 358
+        },
+        "index": {
+         "allocated": 4214784,
+         "apparent": 2902265,
+         "files": 383
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 11134024.0
+     },
+     {
+      "t_s": 13777.4,
+      "hourwing": {
+       "total": {
+        "allocated": 425005056,
+        "apparent": 112995362,
+        "files": 100406
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 11653120,
+         "apparent": 10687691,
+         "files": 418
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 412987392,
+         "apparent": 102003916,
+         "files": 99966
+        },
+        "wal": {
+         "allocated": 131072,
+         "apparent": 114890,
+         "files": 7
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 12566528,
+        "apparent": 10637987,
+        "files": 640
+       },
+       "categories": {
+        "data": {
+         "allocated": 8339456,
+         "apparent": 7735698,
+         "files": 248
+        },
+        "index": {
+         "allocated": 4214784,
+         "apparent": 2902265,
+         "files": 383
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 11420282.0
+     },
+     {
+      "t_s": 14122.4,
+      "hourwing": {
+       "total": {
+        "allocated": 436187136,
+        "apparent": 116831488,
+        "files": 102772
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 13025280,
+         "apparent": 12052097,
+         "files": 421
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 422785024,
+         "apparent": 104471879,
+         "files": 102329
+        },
+        "wal": {
+         "allocated": 143360,
+         "apparent": 118647,
+         "files": 7
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 13869056,
+        "apparent": 11596772,
+        "files": 770
+       },
+       "categories": {
+        "data": {
+         "allocated": 9601024,
+         "apparent": 8692731,
+         "files": 368
+        },
+        "index": {
+         "allocated": 4255744,
+         "apparent": 2904017,
+         "files": 393
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 11706644.0
+     },
+     {
+      "t_s": 14397.3,
+      "hourwing": {
+       "total": {
+        "allocated": 445046784,
+        "apparent": 120166084,
+        "files": 104581
+       },
+       "categories": {
+        "catalog": {
+         "allocated": 14393344,
+         "apparent": 13420908,
+         "files": 422
+        },
+        "control_plane": {
+         "allocated": 73728,
+         "apparent": 62349,
+         "files": 3
+        },
+        "other": {
+         "allocated": 159744,
+         "apparent": 126516,
+         "files": 12
+        },
+        "parts": {
+         "allocated": 430223360,
+         "apparent": 106386162,
+         "files": 104137
+        },
+        "wal": {
+         "allocated": 196608,
+         "apparent": 170149,
+         "files": 7
+        }
+       }
+      },
+      "victoriametrics": {
+       "total": {
+        "allocated": 13336576,
+        "apparent": 11263696,
+        "files": 685
+       },
+       "categories": {
+        "data": {
+         "allocated": 9068544,
+         "apparent": 8359655,
+         "files": 283
+        },
+        "index": {
+         "allocated": 4255744,
+         "apparent": 2904017,
+         "files": 393
+        },
+        "other": {
+         "allocated": 12288,
+         "apparent": 24,
+         "files": 9
+        }
+       }
+      },
+      "rows_sent": 11936550.0
+     }
+    ],
+    "vmagent": {
+     "rows_sent": 11936550.0,
+     "requests": 44139.0,
+     "retries": 0.0,
+     "dropped": 0.0,
+     "exit": 0
+    },
+    "error": "RuntimeError: series '{__name__=~\".+\"}' returned 503: b'{\"error\":\"storage I/O error: open selected read part: Too many open files (os error 24)\",\"errorType\":\"unavailable\",\"status\":\"error\"}'",
+    "exits": {
+     "vmstorage-1": 0,
+     "vmstorage-2": 0,
+     "vmstorage-3": 0,
+     "vminsert": 0,
+     "vmselect": 0,
+     "node_exporter": -15
+    },
+    "timeline_note": "one entry every five minutes and the last; the probe recorded one a minute"
+   }
+  }
+ ]
+}
