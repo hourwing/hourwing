@@ -83,7 +83,15 @@ pub(super) fn from_wire(
     value: f64,
     timestamp: i64,
 ) -> Option<Exemplar> {
-    let mut out = Labels::with_capacity(labels.len());
+    if labels.len() > MAX_LABEL_RUNES {
+        return None;
+    }
+    let mut out = Labels::with_capacity(
+        labels
+            .iter()
+            .filter(|label| !label.value.is_empty())
+            .count(),
+    );
     let mut runes = 0;
     for label in labels {
         let name = std::str::from_utf8(label.name).ok()?;
@@ -129,24 +137,85 @@ pub(super) struct RoutedExemplars {
     series: SeriesExemplars,
 }
 
-/// Collects the valid exemplars of a write request while it is decoded.
-pub(super) struct Collected {
-    pub(super) routed: Vec<RoutedExemplars>,
-    pub(super) dropped: usize,
-    budget: usize,
+/// Concurrent decoders and the sender share this allowance. A repeated RW2
+/// symbol can expand into an owned label for every series and both replicas.
+struct Pending {
+    used: AtomicUsize,
+    limit: usize,
 }
 
-impl Default for Collected {
-    fn default() -> Self {
+struct Reservation {
+    pending: Arc<Pending>,
+    bytes: usize,
+}
+
+impl Reservation {
+    fn reserve(&mut self, bytes: usize) -> bool {
+        let pending = &self.pending;
+        if pending
+            .used
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(bytes)
+                    .filter(|total| *total <= pending.limit)
+            })
+            .is_err()
+        {
+            return false;
+        }
+        self.bytes += bytes;
+        true
+    }
+
+    fn transfer(&mut self, bytes: usize) -> Self {
+        self.bytes -= bytes;
         Self {
-            routed: Vec::new(),
-            dropped: 0,
-            budget: MAX_PER_REQUEST,
+            pending: Arc::clone(&self.pending),
+            bytes,
         }
     }
 }
 
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if self.bytes != 0 {
+            self.pending.used.fetch_sub(self.bytes, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Collects the valid exemplars of a write request while it is decoded.
+pub(super) struct Collected {
+    routed: Vec<RoutedExemplars>,
+    dropped: usize,
+    limited: usize,
+    budget: usize,
+    held: Reservation,
+}
+
+impl Default for Collected {
+    fn default() -> Self {
+        Self::new(Arc::new(Pending {
+            used: AtomicUsize::new(0),
+            limit: MAX_SEND_BODY,
+        }))
+    }
+}
+
 impl Collected {
+    pub(super) fn is_empty(&self) -> bool {
+        self.routed.is_empty()
+    }
+
+    fn new(pending: Arc<Pending>) -> Self {
+        Self {
+            routed: Vec::new(),
+            dropped: 0,
+            limited: 0,
+            budget: MAX_PER_REQUEST,
+            held: Reservation { pending, bytes: 0 },
+        }
+    }
+
     /// Adds the exemplars of a series whose labels are canonical and packed in `packed`.
     pub(super) fn add(
         &mut self,
@@ -165,6 +234,13 @@ impl Collected {
             self.dropped += series.exemplars.len();
             return;
         };
+        let copies = 1 + usize::from(target.tablet.secondary.is_some());
+        let mut header = SERIES_OVERHEAD
+            + series
+                .labels
+                .iter()
+                .map(|label| LABEL_OVERHEAD + label.name.len() + label.value.len())
+                .sum::<usize>();
         let mut exemplars = Vec::new();
         for e in &series.exemplars {
             let valid = (self.budget > 0)
@@ -172,6 +248,11 @@ impl Collected {
                 .flatten();
             match valid {
                 Some(exemplar) => {
+                    if !self.held.reserve((header + exemplar.bytes()) * copies) {
+                        self.limited += 1;
+                        continue;
+                    }
+                    header = 0;
                     self.budget -= 1;
                     exemplars.push(exemplar);
                 }
@@ -206,6 +287,7 @@ pub(crate) struct Stats {
     accepted: AtomicU64,
     rejected_tablet: AtomicU64,
     invalid: AtomicU64,
+    memory_limit: AtomicU64,
     out_of_order: AtomicU64,
     evicted: AtomicU64,
     queue_full: AtomicU64,
@@ -477,15 +559,13 @@ struct Job {
     node: u64,
     scope: ScopeId,
     series: Vec<SeriesExemplars>,
-    bytes: usize,
+    held: Reservation,
     count: usize,
 }
 
 struct Sender {
     local: u64,
     queue: mpsc::SyncSender<Job>,
-    pending: Arc<AtomicUsize>,
-    limit: usize,
 }
 
 /// The node's exemplar buffer and, in a cluster, the thread that hands the exemplars of
@@ -493,6 +573,7 @@ struct Sender {
 pub(crate) struct Exemplars {
     pub(crate) store: ExemplarStore,
     sender: Option<Sender>,
+    pending: Arc<Pending>,
     stats: Arc<Stats>,
 }
 
@@ -502,31 +583,29 @@ impl Exemplars {
         let stats = Arc::new(Stats::default());
         let sender = rpc.map(|rpc| {
             let (queue, jobs) = mpsc::sync_channel(QUEUE_JOBS);
-            let pending = Arc::new(AtomicUsize::new(0));
             let local = rpc.id;
-            let (thread_pending, thread_stats) = (Arc::clone(&pending), Arc::clone(&stats));
+            let thread_stats = Arc::clone(&stats);
             let spawned = std::thread::Builder::new()
                 .name("hw-exemplars".into())
-                .spawn(move || send_loop(&rpc, &jobs, &thread_pending, &thread_stats));
+                .spawn(move || send_loop(&rpc, &jobs, &thread_stats));
             if let Err(error) = spawned {
                 tracing::warn!(%error, "exemplar sender did not start; exemplars stay local");
             }
-            Sender {
-                local,
-                queue,
-                pending,
-                limit: budget / 4,
-            }
+            Sender { local, queue }
         });
         Self {
             store: ExemplarStore::new(budget - budget / 4, Arc::clone(&stats)),
+            pending: Arc::new(Pending {
+                used: AtomicUsize::new(0),
+                limit: budget / 4,
+            }),
             sender,
             stats,
         }
     }
 
-    pub(super) fn note_dropped(&self, count: usize) {
-        Stats::add(&self.stats.invalid, count);
+    pub(super) fn collect(&self) -> Collected {
+        Collected::new(Arc::clone(&self.pending))
     }
 
     pub(super) fn retain_accepted(
@@ -547,7 +626,20 @@ impl Exemplars {
 
     /// Hands the exemplars of an acknowledged write to the replicas of their series and returns
     /// how many it accepted.
-    pub(super) fn submit(&self, scope: ScopeId, routed: Vec<RoutedExemplars>) -> usize {
+    pub(super) fn submit(&self, scope: ScopeId, collected: Collected) -> usize {
+        let Collected {
+            routed,
+            mut held,
+            dropped,
+            limited,
+            ..
+        } = collected;
+        if dropped > 0 {
+            Stats::add(&self.stats.invalid, dropped);
+        }
+        if limited > 0 {
+            Stats::add(&self.stats.memory_limit, limited);
+        }
         if routed.is_empty() {
             return 0;
         }
@@ -582,23 +674,24 @@ impl Exemplars {
                 admitted.insert(node);
                 continue;
             }
-            let bytes = series.iter().map(SeriesExemplars::bytes).sum::<usize>();
+            let bytes = series
+                .iter()
+                .map(|item| SERIES_OVERHEAD + item.bytes())
+                .sum::<usize>();
             let count = series.iter().map(|s| s.exemplars.len()).sum::<usize>();
-            let queued = sender.pending.fetch_add(bytes, Ordering::Relaxed) + bytes <= sender.limit
-                && sender
-                    .queue
-                    .try_send(Job {
-                        node,
-                        scope,
-                        series,
-                        bytes,
-                        count,
-                    })
-                    .is_ok();
+            let queued = sender
+                .queue
+                .try_send(Job {
+                    node,
+                    scope,
+                    series,
+                    held: held.transfer(bytes),
+                    count,
+                })
+                .is_ok();
             if queued {
                 admitted.insert(node);
             } else {
-                sender.pending.fetch_sub(bytes, Ordering::Relaxed);
                 Stats::add(&self.stats.queue_full, count);
             }
         }
@@ -620,10 +713,7 @@ impl Exemplars {
 
     pub(super) fn append_metrics(&self, out: &mut String) {
         self.store.append_metrics(out);
-        let pending = self
-            .sender
-            .as_ref()
-            .map_or(0, |s| s.pending.load(Ordering::Relaxed));
+        let pending = self.pending.used.load(Ordering::Relaxed);
         let _ = writeln!(
             out,
             "# TYPE hourwing_exemplars_pending_bytes gauge\nhourwing_exemplars_pending_bytes {pending}"
@@ -636,6 +726,7 @@ impl Exemplars {
         let _ = writeln!(out, "# TYPE hourwing_exemplars_dropped_total counter");
         for (reason, counter) in [
             ("invalid", &self.stats.invalid),
+            ("memory_limit", &self.stats.memory_limit),
             ("rejected_tablet", &self.stats.rejected_tablet),
             ("out_of_order", &self.stats.out_of_order),
             ("queue_full", &self.stats.queue_full),
@@ -657,7 +748,7 @@ impl Exemplars {
 
 /// Sends waiting batches to their nodes, one request per node at a time, so that a slow node
 /// delays only its own exemplars by at most the send timeout per round.
-fn send_loop(rpc: &PeerRpc, jobs: &mpsc::Receiver<Job>, pending: &AtomicUsize, stats: &Stats) {
+fn send_loop(rpc: &PeerRpc, jobs: &mpsc::Receiver<Job>, stats: &Stats) {
     while let Ok(first) = jobs.recv() {
         let mut round: BTreeMap<u64, Vec<Job>> = BTreeMap::new();
         round.entry(first.node).or_default().push(first);
@@ -670,8 +761,8 @@ fn send_loop(rpc: &PeerRpc, jobs: &mpsc::Receiver<Job>, pending: &AtomicUsize, s
         std::thread::scope(|scope| {
             for (node, list) in round {
                 scope.spawn(move || {
-                    let mut body: Vec<(ScopeId, Vec<SeriesExemplars>)> = Vec::new();
-                    let (mut bytes, mut count, mut body_bytes) = (0, 0, 0);
+                    let mut body: Vec<(ScopeId, &[SeriesExemplars])> = Vec::new();
+                    let (mut count, mut body_bytes) = (0, 0);
                     let flush = |body: &mut Vec<_>, count: &mut usize| {
                         if body.is_empty() {
                             return;
@@ -688,18 +779,16 @@ fn send_loop(rpc: &PeerRpc, jobs: &mpsc::Receiver<Job>, pending: &AtomicUsize, s
                         body.clear();
                         *count = 0;
                     };
-                    for job in list {
-                        if body_bytes + job.bytes > MAX_SEND_BODY {
+                    for job in &list {
+                        if body_bytes + job.held.bytes > MAX_SEND_BODY {
                             flush(&mut body, &mut count);
                             body_bytes = 0;
                         }
-                        body_bytes += job.bytes;
-                        bytes += job.bytes;
+                        body_bytes += job.held.bytes;
                         count += job.count;
-                        body.push((job.scope, job.series));
+                        body.push((job.scope, &job.series));
                     }
                     flush(&mut body, &mut count);
-                    pending.fetch_sub(bytes, Ordering::Relaxed);
                 });
             }
         });
@@ -951,6 +1040,65 @@ mod tests {
     }
 
     #[test]
+    fn expanded_rw2_symbols_share_a_budget_across_decoders_and_queued_replicas() {
+        let scope = ScopeId::DEFAULT;
+        let snapshot = write_test_snapshot();
+        let mut receiver = Exemplars::new(1 << 20, None);
+        let (queue, jobs) = mpsc::sync_channel(2);
+        receiver.sender = Some(Sender { local: 9, queue });
+        let mut raw = b"\x22\x00\x22\x08__name__\x22\x01m\x22\x03job\x22\x80\x08".to_vec();
+        raw.extend([b'z'; 1024]);
+        for _ in 0..512 {
+            // Each record references the same 1 KiB symbol and has one float and one exemplar.
+            raw.extend([
+                0x2a, 14, 0x0a, 4, 1, 2, 3, 4, 0x12, 2, 0x10, 7, 0x22, 2, 0x18, 7,
+            ]);
+        }
+        let decode = |data: &[u8]| {
+            decode_and_route_write(
+                WriteProtocol::V2,
+                data,
+                data,
+                scope,
+                false,
+                &snapshot,
+                Some(WriteExtras {
+                    metadata: &mut |_| {},
+                    exemplars: &receiver,
+                }),
+            )
+        };
+        let plan = decode(&raw).unwrap();
+        assert_eq!(plan.floats, 512);
+        let accepted = plan.exemplars.routed.len();
+        assert!(accepted > 0 && accepted < 512);
+        assert_eq!(plan.exemplars.limited, 512 - accepted);
+        let pending = || receiver.pending.used.load(Ordering::Relaxed);
+        let reserved = pending();
+        assert!(reserved <= receiver.pending.limit);
+        let other = decode(&raw).unwrap();
+        assert_eq!((other.floats, other.exemplars.limited), (512, 512));
+        assert_eq!(pending(), reserved);
+        assert_eq!(receiver.submit(scope, plan.exemplars), accepted);
+        assert_eq!(pending(), reserved);
+        assert_eq!(
+            receiver.stats.memory_limit.load(Ordering::Relaxed),
+            (512 - accepted) as u64
+        );
+        drop(jobs.try_recv().unwrap());
+        assert_eq!(pending(), reserved / 2);
+        drop(jobs);
+        assert_eq!(pending(), 0);
+        let retry = decode(&raw).unwrap();
+        assert_eq!(retry.exemplars.routed.len(), accepted);
+        assert_eq!(receiver.submit(scope, retry.exemplars), 0);
+        assert_eq!(pending(), 0);
+        raw.push(0);
+        assert!(decode(&raw).is_err());
+        assert_eq!(pending(), 0);
+    }
+
+    #[test]
     fn one_admission_per_exemplar_even_when_replica_queues_disagree() {
         let scope = ScopeId(7);
         let routed = |tablet, primary, secondary| RoutedExemplars {
@@ -961,27 +1109,29 @@ mod tests {
         for (local, slots, expected) in [(9, 0, 0), (9, 1, 1), (9, 2, 1), (1, 0, 1)] {
             let mut receiver = Exemplars::new(1 << 20, None);
             let (queue, jobs) = mpsc::sync_channel(slots);
-            receiver.sender = Some(Sender {
-                local,
-                queue,
-                pending: Arc::default(),
-                limit: 1 << 18,
-            });
+            receiver.sender = Some(Sender { local, queue });
             let mut collected = Collected {
                 routed: vec![routed(1, 1, 2), routed(2, 1, 2)],
-                ..Default::default()
+                ..receiver.collect()
             };
+            let bytes = collected
+                .routed
+                .iter()
+                .map(|item| 2 * (SERIES_OVERHEAD + item.series.bytes()))
+                .sum();
+            assert!(collected.held.reserve(bytes));
             receiver.retain_accepted(
                 &mut collected,
                 &BTreeSet::from([(ScopeGroupId(1), TabletId(1))]),
             );
             assert_eq!(receiver.stats.rejected_tablet.load(Ordering::Relaxed), 1);
-            assert_eq!(receiver.submit(scope, collected.routed), expected);
+            assert_eq!(receiver.submit(scope, collected), expected);
             assert_eq!(
                 receiver.stats.accepted.load(Ordering::Relaxed),
                 expected as u64
             );
             assert_eq!(jobs.try_iter().count(), slots);
+            assert_eq!(receiver.pending.used.load(Ordering::Relaxed), 0);
             assert_eq!(
                 select_all(&receiver.store, scope).len(),
                 usize::from(local == 1)

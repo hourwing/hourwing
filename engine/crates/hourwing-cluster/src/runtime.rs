@@ -2748,7 +2748,10 @@ impl ClusterRuntime {
                 auth.scope_id,
                 auth.is_platform_admin,
                 &snapshot,
-                Some(&mut |rec| metadata_updates.push(rec)),
+                Some(WriteExtras {
+                    metadata: &mut |rec| metadata_updates.push(rec),
+                    exemplars: &self.exemplars,
+                }),
             )?;
             drop(decode_timer);
 
@@ -2855,7 +2858,7 @@ impl ClusterRuntime {
                         ));
                     }
                     let mut exemplars = decoded.exemplars;
-                    if !exemplars.routed.is_empty() {
+                    if !exemplars.is_empty() {
                         let accepted = final_tickets
                             .iter()
                             .filter_map(|ticket| match ticket {
@@ -2867,11 +2870,10 @@ impl ClusterRuntime {
                             .collect();
                         self.exemplars.retain_accepted(&mut exemplars, &accepted);
                     }
-                    self.exemplars.note_dropped(exemplars.dropped);
                     error.written = WriteSummary {
                         floats: decoded.floats - rejected.floats,
                         histograms: decoded.histograms - rejected.histograms,
-                        exemplars: self.exemplars.submit(auth.scope_id, exemplars.routed),
+                        exemplars: self.exemplars.submit(auth.scope_id, exemplars),
                     };
                     self.metrics.samples_ingested.fetch_add(
                         (error.written.floats + error.written.histograms) as u64,
@@ -2898,11 +2900,10 @@ impl ClusterRuntime {
             Ordering::Relaxed,
         );
         let exemplars = decoded.exemplars;
-        self.exemplars.note_dropped(exemplars.dropped);
         Ok(WriteSummary {
             floats: decoded.floats,
             histograms: decoded.histograms,
-            exemplars: self.exemplars.submit(auth.scope_id, exemplars.routed),
+            exemplars: self.exemplars.submit(auth.scope_id, exemplars),
         })
     }
 
@@ -5142,6 +5143,11 @@ fn sort_routed_series(
     }
 }
 
+struct WriteExtras<'a, 'b> {
+    metadata: &'b mut dyn FnMut(MetricMetadata<'a>),
+    exemplars: &'b exemplars::Exemplars,
+}
+
 fn decode_and_route_write<'a>(
     protocol: WriteProtocol,
     raw: &'a [u8],
@@ -5149,7 +5155,7 @@ fn decode_and_route_write<'a>(
     scope_id: ScopeId,
     is_platform_admin: bool,
     snapshot: &RoutingTableSnapshot,
-    metadata: Option<&mut dyn FnMut(MetricMetadata<'a>)>,
+    extras: Option<WriteExtras<'a, '_>>,
 ) -> Result<DecodedWritePlan, ClusterHttpError> {
     struct TabletAcc {
         epoch: Epoch,
@@ -5281,7 +5287,10 @@ fn decode_and_route_write<'a>(
     };
 
     let mut scratch_packed = Vec::with_capacity(512);
-    let mut exemplars = exemplars::Collected::default();
+    let (metadata, mut exemplars) = match extras {
+        Some(extra) => (Some(extra.metadata), extra.exemplars.collect()),
+        None => (None, exemplars::Collected::default()),
+    };
     let mut route_series = |s: &mut SeriesBuf<'a>| -> Result<(), ClusterHttpError> {
         canonicalize_into_packed(&mut s.labels, &mut scratch_packed)
             .map_err(ClusterHttpError::bad_data)?;
