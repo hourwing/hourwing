@@ -983,8 +983,16 @@ pub fn plan_next_compaction(
         policy_override,
         planner_cfg,
         None,
-        None,
+        MergeRequest {
+            after_scope: None,
+            turn: MergeTurn::Normal,
+        },
     )
+}
+
+pub(crate) struct MergeRequest {
+    pub(crate) after_scope: Option<ScopeId>,
+    pub(crate) turn: MergeTurn,
 }
 
 pub(crate) fn plan_compaction_from_refs(
@@ -994,7 +1002,7 @@ pub(crate) fn plan_compaction_from_refs(
     policy_override: Option<CompactionPolicy>,
     planner_cfg: CompactionPlannerConfig,
     max_part_span_ms: Option<i64>,
-    after_scope: Option<ScopeId>,
+    request: MergeRequest,
 ) -> Result<Option<CompactionTask>> {
     let policy_for = |scope_id: ScopeId| -> CompactionPolicy {
         let mut policy = policy_override.unwrap_or_else(|| classifier.policy_for_scope(scope_id));
@@ -1035,8 +1043,8 @@ pub(crate) fn plan_compaction_from_refs(
         policy_override,
         planner_cfg,
         max_part_span_ms,
-        after_scope,
-        None,
+        request.after_scope,
+        request.turn,
     )
 }
 
@@ -1130,6 +1138,26 @@ impl MergeProbe {
     }
 }
 
+/// Only online turns with an arriving small checkpoint use a reduced
+/// rewrite budget. A skipped pair remains in the manifest until a later
+/// visit. Offline planning, idle drains and full L0 batches use the
+/// ordinary policy.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MergeTurn {
+    Normal,
+    Writing(u64),
+    Spare(u64),
+}
+
+impl MergeTurn {
+    fn rows(self) -> Option<u64> {
+        match self {
+            Self::Normal => None,
+            Self::Writing(limit) | Self::Spare(limit) => Some(limit),
+        }
+    }
+}
+
 pub(crate) fn plan_l1_merge_from_refs(
     l1_parts: &[&SingleScopePartMeta],
     classifier: &ScopeTierClassifier,
@@ -1137,16 +1165,18 @@ pub(crate) fn plan_l1_merge_from_refs(
     planner_cfg: CompactionPlannerConfig,
     max_part_span_ms: Option<i64>,
     after_scope: Option<ScopeId>,
-    // Extra turns may only combine balanced, small runs in pressured scopes.
-    extra_turn_rows: Option<u64>,
+    turn: MergeTurn,
 ) -> Result<Option<CompactionTask>> {
+    // Spare turns only combine balanced runs in pressured scopes.
+    let spare = matches!(turn, MergeTurn::Spare(_));
+    let row_limit = turn.rows();
     // Group L1+ parts by `(scope_id, hash_shard)` sorted by `(min_ts, max_ts, part_id)`.
     let mut by_scope: BTreeMap<ScopeId, Vec<&SingleScopePartMeta>> = BTreeMap::new();
     for p in l1_parts {
         by_scope.entry(p.scope_id).or_default().push(*p);
     }
     for parts in by_scope.values_mut() {
-        if extra_turn_rows.is_some() && parts.len() <= planner_cfg.max_parts_per_scope {
+        if spare && parts.len() <= planner_cfg.max_parts_per_scope {
             continue;
         }
         parts.sort_by_key(|p| {
@@ -1168,7 +1198,7 @@ pub(crate) fn plan_l1_merge_from_refs(
             return Ok(None);
         }
         let mut policy = policy_override.unwrap_or_else(|| classifier.policy_for_scope(scope_id));
-        if let Some(limit) = extra_turn_rows {
+        if let Some(limit) = row_limit {
             policy.samples_max = policy.samples_max.min(limit);
         }
         if let Some(cap) = max_part_span_ms {
@@ -1191,7 +1221,7 @@ pub(crate) fn plan_l1_merge_from_refs(
             |start: usize, end: usize| parts[start..end].iter().map(|part| part.part_id).collect();
         for start in 0..=parts.len() - min_w {
             let first = parts[start];
-            if extra_turn_rows.is_some_and(|limit| first.sample_count > limit) {
+            if row_limit.is_some_and(|limit| first.sample_count > limit) {
                 continue;
             }
             let mut window = MergeProbe::new(first)?;
@@ -1200,7 +1230,7 @@ pub(crate) fn plan_l1_merge_from_refs(
             let upper = start.saturating_add(max_w).min(parts.len());
             for (offset, &part) in parts[start + 1..upper].iter().enumerate() {
                 if part.hash_shard != first.hash_shard
-                    || extra_turn_rows.is_some_and(|limit| part.sample_count > limit)
+                    || row_limit.is_some_and(|limit| part.sample_count > limit)
                 {
                     break;
                 }
@@ -1218,7 +1248,7 @@ pub(crate) fn plan_l1_merge_from_refs(
                 if largest <= rest.saturating_mul(2) {
                     balanced = Some(end);
                 } else if pressure
-                    && extra_turn_rows.is_none()
+                    && !spare
                     && fallback.is_none_or(|(cost, _, _)| total_samples < cost)
                 {
                     fallback = Some((total_samples, start, end));
@@ -1248,7 +1278,7 @@ pub(crate) fn plan_l1_merge_from_refs(
         }
     }
 
-    if extra_turn_rows.is_some() {
+    if spare {
         return Ok(None);
     }
 
@@ -1458,7 +1488,7 @@ mod tests {
                 cfg,
                 None,
                 None,
-                None,
+                MergeTurn::Normal,
             );
             assert_eq!(plan, Err(expected));
         }
@@ -1486,14 +1516,14 @@ mod tests {
             }
         }
         let refs: Vec<_> = parts.iter().collect();
-        let pick = |after, budget| match plan_l1_merge_from_refs(
+        let pick = |after, budget: Option<u64>| match plan_l1_merge_from_refs(
             &refs,
             &classifier,
             None,
             cfg,
             None,
             Some(ScopeId(after)),
-            budget,
+            budget.map_or(MergeTurn::Normal, MergeTurn::Spare),
         )
         .unwrap()
         .unwrap()
@@ -1507,11 +1537,63 @@ mod tests {
         assert_eq!(pick(2, None), 4);
         assert_eq!(pick(4, None), 6);
         // Two balanced parts at the threshold can wait for a normal turn.
-        assert!(
-            plan_l1_merge_from_refs(&refs[..2], &classifier, None, cfg, None, None, Some(8))
+        assert!(plan_l1_merge_from_refs(
+            &refs[..2],
+            &classifier,
+            None,
+            cfg,
+            None,
+            None,
+            MergeTurn::Spare(8)
+        )
+        .unwrap()
+        .is_none());
+    }
+
+    #[test]
+    fn an_active_turn_caps_all_inputs_and_a_quiet_turn_catches_up() {
+        let classifier = ScopeTierClassifier::new(ScopeTierConfig::default()).unwrap();
+        let cfg = CompactionPlannerConfig {
+            max_merge_width: 2,
+            max_parts_per_scope: 2,
+            ..Default::default()
+        };
+        let scope = ScopeId(7);
+        let parts: Vec<_> = [7, 6, 3, 5]
+            .into_iter()
+            .enumerate()
+            .map(|(index, rows)| {
+                let mut part = synth_l1(index as u64 + 1, scope, 1, index as i64, index as i64);
+                part.sample_count = rows;
+                part
+            })
+            .collect();
+        let refs: Vec<_> = parts.iter().collect();
+        let pick = |start, end, turn| {
+            plan_l1_merge_from_refs(&refs[start..end], &classifier, None, cfg, None, None, turn)
                 .unwrap()
-                .is_none()
-        );
+        };
+        // Each input fits individually. Only the newest pair fits together.
+        // Even pressure fallback must respect the total row cap.
+        let writing = MergeTurn::Writing(8);
+        assert!(pick(0, 3, writing).is_none());
+        assert!(matches!(
+            pick(0, 4, writing),
+            Some(CompactionTask::PartCountPressureMerge { candidate_part_ids, .. })
+                if candidate_part_ids == [3, 4]
+        ));
+        // A scheduled turn still handles scopes at the file count threshold.
+        assert!(pick(2, 4, MergeTurn::Spare(8)).is_none());
+        assert!(matches!(
+            pick(2, 4, writing),
+            Some(CompactionTask::RegularUnionMerge { candidate_part_ids, .. })
+                if candidate_part_ids == [3, 4]
+        ));
+        assert!(matches!(
+            pick(0, 4, MergeTurn::Normal),
+            Some(CompactionTask::PartCountPressureMerge { candidate_part_ids, .. })
+                if candidate_part_ids == [1, 2]
+        ));
     }
 
     #[test]
@@ -1526,7 +1608,8 @@ mod tests {
         let mut newest = synth_l1(3, scope, 5, 400, 500);
         newest.sample_count = 30;
         let plan = |parts: &[&SingleScopePartMeta], cfg| {
-            plan_l1_merge_from_refs(parts, &classifier, None, cfg, None, None, None).unwrap()
+            plan_l1_merge_from_refs(parts, &classifier, None, cfg, None, None, MergeTurn::Normal)
+                .unwrap()
         };
         assert!(plan(&[&oldest, &middle], cfg).is_none());
         assert!(matches!(
@@ -2105,6 +2188,18 @@ mod tests {
         let compacted = compact_versions(input);
         assert_eq!(compacted, expected);
         assert_eq!(compact_versions(compacted), expected);
+    }
+
+    #[test]
+    fn merging_two_ordered_parts_keeps_every_field_of_the_last_exact_tie() {
+        let left: Vec<_> = (1..=256).map(|id| window_row(id, 100, 7, 2)).collect();
+        let mut right = left.clone();
+        for row in &mut right {
+            row.start_timestamp_ms = 42;
+            row.value = hourwing_tablet_contract::SampleValue::Float(29.0);
+        }
+        let input = left.into_iter().chain(right.iter().cloned()).collect();
+        assert_eq!(compact_versions(input), right);
     }
 
     #[test]

@@ -656,6 +656,91 @@ fn saturated_cuts_make_progress_and_reject_other_branches_with_the_same_first_ma
 }
 
 #[test]
+fn a_packed_miss_survives_an_older_cut_and_a_newer_alias_in_the_overflow() {
+    let slots = SlotRange::new(1, 1).unwrap();
+    let mut primary = Arc::new(
+        PrimarySeriesAllocator::from_max_local_ids(TabletId(1), slots, &BTreeMap::new()).unwrap(),
+    );
+    let directory = ReplicaSeriesDirectory::new(TabletId(1), slots);
+    let limit = PrimarySeriesAllocator::CUT_MAPS as u64;
+    let mut readers = Vec::new();
+    // Leave ID 1 for a delayed backfill. Hold every previous WAL tip.
+    for local in 2..=limit + 1 {
+        let mut def = run_row(local);
+        def.canonical_labels = labels(&format!("{local}{}", "x".repeat(66 << 10)));
+        readers.push(primary.clone());
+        Arc::make_mut(&mut primary)
+            .restore_existing_ref(&def)
+            .unwrap();
+    }
+    let prepare = |snapshot| {
+        PreparedAllocatorFold::prepare(snapshot, 1, (1, 0), 4096, || Ok(Some(writer()))).unwrap()
+    };
+    let cut = prepare(primary.clone());
+    let reserved = run_row(limit + 2);
+    let key = encode_canonical_label_bytes(&reserved.canonical_labels);
+    let lookup = |state: &mut Arc<PrimarySeriesAllocator>| {
+        PrimarySeriesAllocator::resolve_or_allocate_packed_shared(
+            state,
+            reserved.scope_id,
+            SlotId(1),
+            &key,
+            reserved.first_origin,
+            Some(TabletSeq(limit + 8)),
+            &directory,
+        )
+        .unwrap()
+    };
+    let id = reserved.series_id;
+    assert_eq!(
+        lookup(&mut primary),
+        (id, reserved.first_origin, Some(reserved.clone()), true)
+    );
+    let mut saved = primary.clone();
+    let alias = |local| SeriesDef {
+        canonical_labels: reserved.canonical_labels.clone(),
+        ..run_row(local)
+    };
+    let first = alias(1);
+    let latest = alias(limit + 3);
+    for def in [&first, &latest, &reserved, &run_row(limit + 4)] {
+        readers.push(primary.clone());
+        Arc::make_mut(&mut primary)
+            .restore_existing_ref(def)
+            .unwrap();
+    }
+    assert_eq!(primary.frozen.len(), PrimarySeriesAllocator::CUT_MAPS + 1);
+    assert!(cut.install(&mut primary).is_some());
+    assert_eq!(primary.frozen.len(), 1);
+    assert!(prepare(primary.clone()).install(&mut primary).is_some());
+    for def in [&first, &reserved, &latest] {
+        assert_eq!(primary.get(def.series_id).as_ref(), Some(def));
+        assert!(!primary.needs_restore(def).unwrap());
+    }
+    assert_eq!(
+        lookup(&mut primary),
+        (latest.series_id, latest.first_origin, None, false)
+    );
+    let fp = fingerprint_packed_labels(reserved.scope_id, &key);
+    let index = primary.flat.cold.as_ref().unwrap();
+    assert!(primary.flat.identity_table.is_empty());
+    assert_eq!(
+        index
+            .runs
+            .iter()
+            .flat_map(|run| frozen_rows(run.bucket(fp)))
+            .filter(|row| word(row, 0) == fp)
+            .count(),
+        1
+    );
+    assert_eq!(
+        lookup(&mut saved),
+        (id, reserved.first_origin, Some(reserved), false)
+    );
+    assert!(saved.get(latest.series_id).is_none());
+}
+
+#[test]
 fn overflow_keeps_collisions_and_each_alias_across_reservations_and_promotions() {
     let slots = SlotRange::new(1, 1).unwrap();
     let mut primary = Arc::new(

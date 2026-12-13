@@ -45,7 +45,10 @@ pub(super) fn threshold(config: &TabletPoolConfig, tablets: usize) -> Option<Pag
         let share = bytes / tablets.max(1);
         PageBudget {
             minimum: (share / 512).clamp(1024, 65536),
-            filter_bytes: (share / 16).min(256 << 10),
+            // At most two indexes per tablet. Keep both filters within
+            // half a share, including every retained generation. A full
+            // filter faults in old bucket pages on almost every new ID.
+            filter_bytes: (share / 4).min(256 << 10),
             // A scheduling hint per index, not a new cache allocation.
             tail_bytes: share / 4,
         }
@@ -780,12 +783,12 @@ mod tests {
     }
 
     #[test]
-    fn online_cut_is_staggered_without_changing_batch_or_filter_budgets() {
+    fn online_cut_is_staggered_without_changing_the_tail_limits() {
         let mut config = TabletPoolConfig::default();
         assert!(threshold(&config, 32).is_none());
         config.label_cache_bytes = Some(32 << 20);
         let budget = threshold(&config, 32).unwrap();
-        assert_eq!((budget.minimum, budget.filter_bytes), (2048, 64 << 10));
+        assert_eq!((budget.minimum, budget.filter_bytes), (2048, 256 << 10));
         let mut cuts = std::collections::BTreeSet::new();
         for tablet in (1..=64).map(TabletId) {
             let (rows, bytes) = budget.early_cut(tablet);
@@ -795,6 +798,29 @@ mod tests {
             cuts.insert((rows, bytes));
         }
         assert_eq!(cuts.len(), 8);
+    }
+
+    #[test]
+    fn two_indexes_share_a_fixed_filter_ceiling_across_the_pool() {
+        for bytes in [0, 7, 1024, 32 << 20, 1 << 30] {
+            let config = TabletPoolConfig {
+                label_cache_bytes: Some(bytes),
+                ..TabletPoolConfig::default()
+            };
+            for tablets in [0, 1, 2, 43, 64, 4096] {
+                let budget = threshold(&config, tablets).unwrap();
+                assert!(budget.filter_bytes <= 256 << 10);
+                assert!(budget.filter_bytes * 2 * tablets.max(1) <= bytes / 2);
+                if bytes == 32 << 20 && tablets == 43 {
+                    // A fresh large suffix gets at least three quarters
+                    // of the available space. Keep 12 bits per entry
+                    // even after preserving a small recurring prefix.
+                    let prefix = 4096 * 2;
+                    let suffix = budget.filter_bytes - prefix;
+                    assert!((suffix - suffix / 4) * 8 >= 12 * 85_000);
+                }
+            }
+        }
     }
 
     #[test]

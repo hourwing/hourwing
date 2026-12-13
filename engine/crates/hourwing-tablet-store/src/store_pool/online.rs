@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::compaction::{execute_l1_compaction_with_writer, split_l0_parts_to_l1_with_writer};
+use crate::compaction::{
+    execute_l1_compaction_with_writer, split_l0_parts_to_l1_with_writer, MergeTurn,
+};
 use crate::l0_part::MAX_L0_SECTIONS;
 use crate::manifest::{
     encode_tablet_fields, publish_encoded_manifest, CatalogPublication, PartOutputs, SyncedParts,
@@ -126,8 +128,23 @@ pub struct OnlineMaintenance {
     merge_turns: BTreeMap<TabletId, MergeTurns>,
 }
 
+// Prefer compacting smaller tails while each visit is still producing
+// a fresh L0. The allowance is for input rows. Histograms and encoders
+// can use additional memory. A full, blocked or idle batch retains the
+// ordinary planner.
+fn regular_merge_turn(config: &TabletPoolConfig, batching: bool) -> MergeTurn {
+    let Some(bytes) = config.label_cache_bytes.filter(|_| batching) else {
+        return MergeTurn::Normal;
+    };
+    let rows = (bytes / 8 / std::mem::size_of::<TimedSample>()) as u64;
+    MergeTurn::Writing(rows.clamp(SMALL_MERGE_ROWS, CHECKPOINT_ROWS_PER_TABLET as u64))
+}
+
 struct MergeTurns {
     l0_splits: u8,
+    // Recheck a cost-limited catalog before a split or fold can
+    // interleave a new time window with its earlier candidates.
+    revisit: bool,
     after_scope: Option<ScopeId>,
     // Small merges must not steer regular turns away from large runs.
     after_small_scope: Option<ScopeId>,
@@ -799,19 +816,39 @@ impl OnlineMaintenance {
             .collect();
         version.blocked_at =
             (l0.len() < work.l0.len() || l1.len() < work.l1.len()).then_some(work.watermark);
+        let max_batch = config.planner_config.max_l0_batch;
+        let small = work.can_batch_small_l0(&l0, max_batch);
+        let batching = !l0.is_empty() && small;
+        let limit = regular_merge_turn(config, split_windows && l1.len() >= 2);
+        let costly = matches!(limit, MergeTurn::Writing(rows)
+            if l1.iter().fold(0u64, |sum, part| sum.saturating_add(part.sample_count)) > rows);
         let turns = self
             .merge_turns
             .entry(work.id)
             .or_insert_with(|| MergeTurns {
                 l0_splits: initial_merge_phase(work.id),
+                // A restart loses the in-memory cursor. A persisted L0
+                // may still precede a skipped large merge.
+                revisit: costly && !l0.is_empty(),
                 after_scope: None,
                 after_small_scope: None,
             });
         // Keep the staggered cadence for large rewrites. While another small
         // checkpoint is arriving, let L0s batch up and use the spare turns
         // to drain pressured scopes. Full batches and quiet tablets skip extra turns.
-        let regular = turns.l0_splits >= L0_SPLITS_BEFORE_L1_MERGE;
-        let batching = work.can_batch_small_l0(&l0, config.planner_config.max_l0_batch);
+        let may_defer = small && l0.len() + 1 < max_batch && version.blocked_at.is_none();
+        let regular = turns.l0_splits >= L0_SPLITS_BEFORE_L1_MERGE
+            || (turns.revisit && (!may_defer || l0.is_empty()));
+        let turn = if may_defer && costly && !turns.revisit {
+            limit
+        } else {
+            MergeTurn::Normal
+        };
+        if regular || l0.is_empty() {
+            // No two consecutive scheduled visits can skip the same
+            // large pair. Spare turns do not consume this obligation.
+            turns.revisit = turn != MergeTurn::Normal;
+        }
         let extra = !regular && l1.len() > config.planner_config.max_parts_per_scope && batching;
         let cursor = if extra {
             &mut turns.after_small_scope
@@ -829,7 +866,11 @@ impl OnlineMaintenance {
                 config.planner_config,
                 max_part_span_ms,
                 *cursor,
-                extra.then_some(SMALL_MERGE_ROWS),
+                if extra {
+                    MergeTurn::Spare(SMALL_MERGE_ROWS)
+                } else {
+                    turn
+                },
             )?
         } else {
             None
@@ -843,11 +884,17 @@ impl OnlineMaintenance {
                 None,
                 config.planner_config,
                 max_part_span_ms,
-                *cursor,
+                crate::compaction::MergeRequest {
+                    after_scope: *cursor,
+                    turn,
+                },
             )?,
         };
         let Some(task) = task else {
-            self.clean_catalogs.insert(work.id, version);
+            // A skip on cost must not hide work from the next idle pass.
+            if turn == MergeTurn::Normal {
+                self.clean_catalogs.insert(work.id, version);
+            }
             return Ok(None);
         };
 
@@ -874,6 +921,7 @@ impl OnlineMaintenance {
                     // Do not mark this catalog clean: a writer can stop after this cut.
                     return Ok(None);
                 }
+                outputs.yield_before_sync();
                 let paths: Vec<_> = l0_part_ids
                     .iter()
                     .map(|&id| root.join(l0_part_filename(id)))
@@ -942,6 +990,9 @@ impl OnlineMaintenance {
                         }
                         (series / count.max(1)).max(1)
                     });
+                // Yield before decoding and sorting the inputs too. The
+                // encoder and fsync share this step's existing wait budget.
+                outputs.yield_before_sync();
                 let inputs = l1_candidates(root, &work.l1, &candidate_part_ids)?;
                 let parts = execute_l1_compaction_with_writer(
                     fs,
@@ -1024,10 +1075,12 @@ impl Work {
     }
 
     fn can_batch_small_l0(&self, l0: &[&L0PartMeta], max_batch: usize) -> bool {
-        !l0.is_empty()
-            && l0.len() < max_batch
+        l0.len() < max_batch
             && self.watermark.committed_seq > self.cut
-            && !self.staging.is_empty()
+            && self.replay_frames.is_none()
+            && self.staging.indexed_iter().next().is_some_and(|row| {
+                row.origin.tablet_seq > self.cut.0 && row.origin.is_visible_at(self.watermark)
+            })
             && self.staging.len() as u64 <= SMALL_MERGE_ROWS
             && l0
                 .iter()
@@ -2355,6 +2408,171 @@ mod tests {
         }
     }
 
+    fn paced_store(fs: CrashFs) -> PersistentTabletPool<CrashFs, SimClock> {
+        let config = TabletPoolConfig {
+            label_cache_bytes: Some(1 << 20),
+            ..TabletPoolConfig::default()
+        };
+        PersistentTabletPool::open(fs, ROOT, Arc::new(SimClock::default()), config).unwrap()
+    }
+
+    fn paced_seed() -> (CrashFs, Mutex<PersistentTabletPool<CrashFs, SimClock>>) {
+        let fs = CrashFs::with_limits(hourwing_faultfs::CrashLimits {
+            max_file_bytes: 4 << 20,
+            max_total_bytes: 32 << 20,
+            ..Default::default()
+        });
+        let mut pool = paced_store(fs.clone());
+        pool.enable_catalog_v2();
+        let slots = SlotRange::new(0, 63).unwrap();
+        pool.register_tablet(TabletRegistration::standard(
+            ScopeGroupId::SHARED,
+            TABLET,
+            slots,
+            EPOCH,
+            TabletRole::Secondary,
+            CoverageManifest::new_full(ScopeGroupId::SHARED, TABLET, slots, EPOCH),
+        ))
+        .unwrap();
+        (fs, Mutex::new(pool))
+    }
+
+    fn paced_row(seq: u64, timestamp_ms: i64) -> TimedSample {
+        TimedSample {
+            series_id: SeriesId::encode(SlotId(0), 1).unwrap(),
+            timestamp_ms,
+            start_timestamp_ms: timestamp_ms - 1,
+            value: SampleValue::Float(timestamp_ms as f64),
+            origin: OriginSeq::new(EPOCH, TabletSeq(seq), 0),
+        }
+    }
+
+    fn append_paced(
+        pool: &Mutex<PersistentTabletPool<CrashFs, SimClock>>,
+        worker: &mut OnlineMaintenance,
+        seq: u64,
+        times: impl IntoIterator<Item = i64>,
+    ) -> OnlineMaintenanceStep {
+        let scope = ScopeId(3);
+        let row = paced_row(seq, 1);
+        let definition = SeriesDef::new(
+            scope,
+            row.series_id,
+            vec![CanonicalLabel::new("__name__", "paced").unwrap()],
+            row.origin,
+        )
+        .unwrap();
+        let samples: Vec<_> = times.into_iter().map(|time| paced_row(seq, time)).collect();
+        let count = samples.len();
+        let frame = TabletReplicateFrame {
+            tablet_id: TABLET,
+            epoch: EPOCH,
+            tablet_seq: TabletSeq(seq),
+            scope_id: scope,
+            sub_batch_id: SubBatchId(seq.into()),
+            payload_sha256: [seq as u8; 32],
+            piggybacked_committed_seq: TabletSeq(seq),
+            inline_series_defs: (seq == 1).then_some(definition).into_iter().collect(),
+            samples,
+        };
+        let result = pool.lock().apply_node_replicate_batch(NodeReplicateBatch {
+            frames: vec![frame],
+        });
+        assert_eq!(result.results.len(), 1);
+        result.results.into_iter().next().unwrap().unwrap();
+        let step = worker.step(pool).unwrap();
+        assert_eq!(step.checkpoint_rows, count);
+        step
+    }
+
+    fn check_paced_cut(
+        state: &PersistentTabletPool<CrashFs, SimClock>,
+        cut: u64,
+        expected: impl Iterator<Item = TimedSample>,
+    ) {
+        let view = state
+            .open_read_view(
+                TABLET,
+                ScopeId(3),
+                ReadWatermark::new(EPOCH, TabletSeq(cut)),
+            )
+            .unwrap();
+        let rows = view
+            .query_series_samples(paced_row(1, 1).series_id, CoverageManifest::ALL_TIME)
+            .unwrap();
+        assert!(rows.into_iter().eq(expected), "wrong at cut {cut}");
+    }
+
+    #[test]
+    fn paced_merges_keep_draining_during_unbroken_small_checkpoints() {
+        let (fs, pool) = paced_seed();
+        let mut worker = OnlineMaintenance::default();
+        let width = SMALL_MERGE_ROWS as i64 / 4;
+        let times = |seq: u64| (seq as i64 - 1) * width + 1..=seq as i64 * width;
+        let mut merges = 0;
+        for seq in 1..=36 {
+            merges += append_paced(&pool, &mut worker, seq, times(seq)).l1_merges;
+        }
+        let count = pool.lock().l1_parts(TABLET).unwrap().len();
+        assert!(
+            merges > 0 && count <= 8,
+            "{merges} merges, {count} L1 files"
+        );
+        drop(pool);
+        let recovered = paced_store(fs.crash_image().recover());
+        for cut in [1, 4, 8, 17, 36] {
+            let expected =
+                (1..=cut).flat_map(|seq| times(seq).map(move |time| paced_row(seq, time)));
+            check_paced_cut(&recovered, cut, expected);
+        }
+    }
+
+    #[test]
+    fn paced_idle_revisits_a_deferred_pair_before_an_interleaved_checkpoint() {
+        let width = SMALL_MERGE_ROWS as i64 + 1;
+        let late = 18_000 + 7 * 86_400_000 - 1;
+        for reboot in [false, true] {
+            let (fs, mut pool) = paced_seed();
+            let mut worker = OnlineMaintenance::default();
+            append_paced(&pool, &mut worker, 1, 1..=width);
+            append_paced(&pool, &mut worker, 2, 20_001..=20_000 + width);
+            let step = append_paced(&pool, &mut worker, 3, [18_000, late]);
+            assert_eq!(step.l1_merges, 0);
+            assert_eq!(pool.lock().l1_parts(TABLET).unwrap().len(), 2);
+            assert_eq!(pool.lock().l0_part_ids(TABLET).unwrap().len(), 1);
+            let verify = |state: &PersistentTabletPool<CrashFs, SimClock>| {
+                for cut in 1..=3 {
+                    let expected = (1..=width)
+                        .map(|time| paced_row(1, time))
+                        .chain([paced_row(3, 18_000)])
+                        .chain((20_001..=20_000 + width).map(|time| paced_row(2, time)))
+                        .chain([paced_row(3, late)])
+                        .filter(|row| row.origin.tablet_seq <= cut);
+                    check_paced_cut(state, cut, expected);
+                }
+            };
+            verify(&pool.lock());
+            let image = if reboot {
+                drop(pool);
+                let recovered = fs.crash_image().recover();
+                pool = Mutex::new(paced_store(recovered.clone()));
+                worker = OnlineMaintenance::default();
+                verify(&pool.lock());
+                recovered
+            } else {
+                fs
+            };
+            let mut merged = 0;
+            for _ in 0..4 {
+                merged += worker.step(&pool).unwrap().l1_merges;
+            }
+            assert_eq!(merged, 1, "reboot={reboot}");
+            assert!(pool.lock().l0_part_ids(TABLET).unwrap().is_empty());
+            drop(pool);
+            verify(&paced_store(image.crash_image().recover()));
+        }
+    }
+
     #[test]
     fn sustained_backfill_merges_both_windows_and_keeps_historical_reads_after_restart() {
         let fs = seed_scopes(true);
@@ -2634,12 +2852,29 @@ mod tests {
         part.sections[0].scope_id = scope;
         work.replay_frames = Some(ReplayFrames::default());
         assert!(!folds(&work, &part));
+        assert!(!work.can_batch_small_l0(&[&part], 2));
         work.replay_frames = None;
         work.durable = TabletSeq(2);
         assert!(!folds(&work, &part));
         work.durable = TabletSeq(1);
         work.cut = work.watermark.committed_seq;
         assert!(!work.can_batch_small_l0(&[&part], 2));
+    }
+
+    #[test]
+    fn active_merge_limits_follow_the_node_budget_and_end_with_batching() {
+        let mut config = TabletPoolConfig::default();
+        assert_eq!(regular_merge_turn(&config, true), MergeTurn::Normal);
+        let unit = 8 * std::mem::size_of::<TimedSample>();
+        for (bytes, rows) in [
+            (0, SMALL_MERGE_ROWS),
+            (unit * 65_536, 65_536),
+            (usize::MAX, CHECKPOINT_ROWS_PER_TABLET as u64),
+        ] {
+            config.label_cache_bytes = Some(bytes);
+            assert_eq!(regular_merge_turn(&config, true), MergeTurn::Writing(rows));
+            assert_eq!(regular_merge_turn(&config, false), MergeTurn::Normal);
+        }
     }
 
     #[test]

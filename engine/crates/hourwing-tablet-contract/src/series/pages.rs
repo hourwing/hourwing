@@ -45,6 +45,11 @@ impl Slab {
         }
     }
 
+    // Inspect the saved range without pinning a mapping via Deref.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     pub(super) fn capacity(&self) -> usize {
         match self {
             Self::Heap(data) => data.capacity(),
@@ -574,7 +579,7 @@ impl Run {
     fn bucket(&self, fingerprint: u64) -> &[u8] {
         #[cfg(test)]
         paging_tests::BUCKET_VISITS.set(paging_tests::BUCKET_VISITS.get() + 1);
-        if !self.absent_filter.may_contain(fingerprint) {
+        if self.data.is_empty() || !self.absent_filter.may_contain(fingerprint) {
             return &[];
         }
         let pos = ((fingerprint >> self.shift) as usize) * 8;
@@ -934,7 +939,14 @@ fn build_image<T>(
     let shift = 64 - buckets.trailing_zeros();
     let mut offsets = BucketOffsets::new(buckets)?;
     let mut cold = cold.peekable();
-    let mut absent_filter = FingerprintFilter::new(rows, cut.filter_budget);
+    // After finding a label alias the directory still records every ID,
+    // but later runs can have no reverse entries at all.
+    let indexed = if hot.len() == 0 && cold.peek().is_none() {
+        0
+    } else {
+        rows
+    };
+    let mut absent_filter = FingerprintFilter::new(indexed, cut.filter_budget);
     let mut emit = |row: T| -> io::Result<()> {
         let fingerprint = key(&row);
         absent_filter.insert(fingerprint);
@@ -1512,7 +1524,10 @@ mod paging_tests {
         check(false);
         // Only the sparse prefix acquires a view. Every other handle, including
         // the bucket data used as the trim probe, must see the same transition.
-        assert!(!slots.overflow.runs[0].as_ref().unwrap().bytes.is_empty());
+        let sparse = slots.overflow.runs[0].as_ref().unwrap();
+        assert!(!sparse.bytes.is_empty());
+        check(false);
+        assert_eq!(word(&sparse.bytes, 0), sparse.ids.start().0);
         check(true);
     }
 
@@ -1858,6 +1873,108 @@ mod paging_tests {
             assert_eq!(slabs.tail.capacity(), 0);
             assert_eq!(slabs.tail_bytes(), 0);
             assert_eq!(slabs.heap_bytes(), expected_runs * size_of::<SlabRun>());
+        }
+    }
+
+    #[test]
+    fn empty_alias_runs_keep_ids_without_allocating_rejection_filters() {
+        let (mut directory, mut allocator) = indexes();
+        let mut expected = Vec::new();
+        let mut seal = |state: &mut Arc<ReplicaSeriesDirectory>| {
+            let plan = state.page_plan(1).unwrap().with_filter_budget(4096);
+            let file = RealFs::default()
+                .page_writer(&std::env::temp_dir())
+                .unwrap()
+                .unwrap();
+            let built = plan.prepare(file).unwrap();
+            assert!(built.install(state, Some(&mut allocator)));
+        };
+        for local in 1..=128 {
+            let def = label_row(local, false);
+            Arc::make_mut(&mut directory)
+                .apply_series_def_ref(&def)
+                .unwrap();
+            expected.push(def);
+        }
+        let before = directory.definitions_snapshot();
+        seal(&mut directory);
+        for local in 129..=160 {
+            let mut def = label_row(local, false);
+            if local == 129 {
+                def.canonical_labels = expected[0].canonical_labels.clone();
+            }
+            Arc::make_mut(&mut directory)
+                .apply_series_def_ref(&def)
+                .unwrap();
+            assert!(directory.has_label_aliases());
+            expected.push(def);
+            if local == 152 || local == 160 {
+                seal(&mut directory);
+                let runs = &directory.fast_identities.cold.as_ref().unwrap().runs;
+                assert!(runs.len() >= 2);
+                assert!(runs[0].filter_bytes() > 0);
+                for suffix in &runs[1..] {
+                    assert_eq!(suffix.data.len(), 0);
+                    assert_eq!(suffix.filter_bytes(), 0);
+                    assert!(suffix.bucket(17).is_empty());
+                }
+                assert!(directory.all_defs().eq(expected.iter().cloned()));
+                assert!(before.all_defs().eq(expected[..128].iter().cloned()));
+            }
+        }
+    }
+
+    #[test]
+    fn both_identity_indexes_obey_a_smaller_filter_budget_on_the_next_seal() {
+        let (mut directory, mut allocator) = indexes();
+        let mut end = 0;
+        for (added, budget, expected_runs) in [
+            (256, 2048, 1),
+            (64, 2048, 2),
+            (16, 2048, 3),
+            (8, 64, 1),
+            (8, 0, 1),
+            (8, 7, 2),
+        ] {
+            for local in end + 1..=end + added {
+                let def = label_row(local, false);
+                Arc::make_mut(&mut allocator)
+                    .restore_existing_ref(&def)
+                    .unwrap();
+                Arc::make_mut(&mut directory).apply_series_def(def).unwrap();
+            }
+            end += added;
+            let old = directory.definitions_snapshot();
+            for plan in [directory.page_plan(1), allocator.page_plan(1)] {
+                let file = RealFs::default()
+                    .page_writer(&std::env::temp_dir())
+                    .unwrap()
+                    .unwrap();
+                let plan = plan.unwrap().with_filter_budget(budget);
+                let estimate = plan.image_bytes();
+                let sealed = plan.prepare(file).unwrap();
+                assert!(sealed.seal_bytes().0 <= estimate as u64);
+                assert!(sealed.install(&mut directory, Some(&mut allocator)));
+            }
+            for index in [&directory.fast_identities.cold, &allocator.flat.cold] {
+                let runs = &index.as_ref().unwrap().runs;
+                assert_eq!(runs.len(), expected_runs);
+                let bytes: usize = runs.iter().map(Run::filter_bytes).sum();
+                assert!(bytes <= budget);
+                assert_eq!(bytes == 0, budget < 8);
+            }
+            for local in 1..=end {
+                let def = label_row(local, false);
+                assert_eq!(old.get(def.series_id).as_ref(), Some(&def));
+                assert!(directory.has_exact_definition_at_or_earlier(&def));
+                assert_eq!(
+                    allocator
+                        .find_existing(def.scope_id, SlotId(1), &def.canonical_labels)
+                        .unwrap()
+                        .as_ref(),
+                    Some(&def)
+                );
+            }
         }
     }
 
