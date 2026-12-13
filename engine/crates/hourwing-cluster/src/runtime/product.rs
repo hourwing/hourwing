@@ -1376,7 +1376,7 @@ impl ClusterRuntime {
         let gate_wait = crate::latency::WAL_GATE.timer();
         let _wal = node.wal_gate.read();
         drop(gate_wait);
-        let prepared = {
+        let (prepared, reservation) = {
             let wait = crate::latency::REPLICA_LOCK_WAIT.timer();
             let mut pool = node.pool.write();
             drop(wait);
@@ -1416,7 +1416,14 @@ impl ClusterRuntime {
                     });
                 }
             }
-            pool.prepare_verified_primary_batch(NodeReplicateBatch { frames })
+            let prepared = pool.prepare_verified_primary_batch(NodeReplicateBatch { frames });
+            // Record the WAL reservation before another group can acquire the pool.
+            // Only a successful flush below can train the next prediction.
+            let reservation = self
+                .product
+                .as_ref()
+                .and_then(|product| product.writes.reserve_replica(from, &prepared));
+            (prepared, reservation)
         };
         let outcome = match prepared {
             PreparedReplicateBatch::Immediate(outcome) => outcome,
@@ -1436,9 +1443,9 @@ impl ClusterRuntime {
                     flush.flush_durable()
                 };
                 drop(flush_timer);
-                if flush_result.is_ok() && receipts.len() > 1 {
-                    if let Some(product) = &self.product {
-                        product.writes.note_replica_flush(from, started);
+                if flush_result.is_ok() {
+                    if let (Some(product), Some(replica)) = (&self.product, reservation) {
+                        product.writes.note_replica_flush(replica, started);
                     }
                 }
                 let mut pool = node.pool.write();
