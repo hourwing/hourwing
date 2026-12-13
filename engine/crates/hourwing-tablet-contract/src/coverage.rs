@@ -139,7 +139,21 @@ fn insert_coalesced_time_range(ranges: &mut Vec<TimeRange>, tr: TimeRange) {
 }
 
 fn subtract_time_range(set: &mut Vec<TimeRange>, cut: TimeRange) {
-    if set.is_empty() {
+    let Some(last) = set.last_mut() else {
+        return;
+    };
+    if cut.min_ts > last.max_ts {
+        return;
+    }
+    // In ascending order each interior window splits only the remaining tail.
+    // Strict containment also makes both endpoint adjustments overflow-free.
+    if last.min_ts < cut.min_ts && cut.max_ts < last.max_ts {
+        let max_ts = last.max_ts;
+        last.max_ts = cut.min_ts - 1;
+        set.push(TimeRange {
+            min_ts: cut.max_ts + 1,
+            max_ts,
+        });
         return;
     }
     let mut next = Vec::with_capacity(set.len() + 1);
@@ -217,7 +231,21 @@ fn insert_coalesced_seq_range(ranges: &mut Vec<SeqRange>, sr: SeqRange) {
 }
 
 fn subtract_seq_range(set: &mut Vec<SeqRange>, cut: SeqRange) {
-    if set.is_empty() {
+    let Some(last) = set.last_mut() else {
+        return;
+    };
+    // Sorted replay can trim the prefix once, then splits the tail until
+    // foreground writes start beyond the historical cut.
+    if cut.start > last.end_inclusive {
+        return;
+    }
+    if last.start < cut.start && cut.end_inclusive < last.end_inclusive {
+        let end_inclusive = last.end_inclusive;
+        last.end_inclusive = TabletSeq(cut.start.0 - 1);
+        set.push(SeqRange {
+            start: TabletSeq(cut.end_inclusive.0 + 1),
+            end_inclusive,
+        });
         return;
     }
     let mut next = Vec::with_capacity(set.len() + 1);
@@ -515,6 +543,19 @@ impl CoverageManifest {
         seq_range: Option<SeqRange>,
         time_range: TimeRange,
     ) -> Result<CoverageMilestone> {
+        self.apply_backfill_slice(seq_range, time_range);
+        Ok(self.milestone())
+    }
+
+    /// Installs a verified time window just like `install_backfill_slice(None, window)`,
+    /// without copying the entire pending set into a milestone during replay.
+    pub fn install_backfill_window(&mut self, window: TimeRange) -> Result<()> {
+        TimeRange::inclusive(window.min_ts, window.max_ts)?;
+        self.apply_backfill_slice(None, window);
+        Ok(())
+    }
+
+    fn apply_backfill_slice(&mut self, seq_range: Option<SeqRange>, time_range: TimeRange) {
         self.cursor = None;
         subtract_time_range(&mut self.pending_time_ranges, time_range);
         self.record_committed_time_range(time_range);
@@ -538,8 +579,6 @@ impl CoverageManifest {
         if self.is_fully_caught_up() {
             self.backfill_source = BackfillSourceState::NoneNeeded;
         }
-
-        Ok(self.milestone())
     }
 
     fn milestone(&self) -> CoverageMilestone {
@@ -802,6 +841,84 @@ impl CoverageManifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordered_tail_splits_and_out_of_order_cuts_preserve_exact_membership() {
+        let mut times = vec![CoverageManifest::ALL_TIME];
+        let mut seqs = vec![SeqRange::new(TabletSeq::FIRST, TabletSeq(u64::MAX)).unwrap()];
+        let mut remaining = [true; 16];
+        // Split the tail twice, revisit the head, span several gaps, then
+        // trim the suffix and remove an already completed range.
+        for (lo, hi) in [(3, 4), (8, 9), (1, 1), (2, 6), (11, 15), (13, 14), (0, 10)] {
+            remaining[lo..=hi].fill(false);
+            let timestamp = |i: usize| {
+                if i == 15 {
+                    i64::MAX
+                } else {
+                    i64::MIN + i as i64
+                }
+            };
+            let sequence = |i: usize| {
+                if i == 15 {
+                    TabletSeq(u64::MAX)
+                } else {
+                    TabletSeq(1 + i as u64)
+                }
+            };
+            subtract_time_range(
+                &mut times,
+                TimeRange::inclusive(timestamp(lo), timestamp(hi)).unwrap(),
+            );
+            subtract_seq_range(
+                &mut seqs,
+                SeqRange::new(sequence(lo), sequence(hi)).unwrap(),
+            );
+            for (i, &missing) in remaining.iter().enumerate() {
+                assert_eq!(
+                    times
+                        .iter()
+                        .any(|r| (r.min_ts..=r.max_ts).contains(&timestamp(i))),
+                    missing
+                );
+                assert_eq!(
+                    seqs.iter()
+                        .any(|r| (r.start..=r.end_inclusive).contains(&sequence(i))),
+                    missing
+                );
+            }
+        }
+        assert!(times.is_empty() && seqs.is_empty());
+    }
+
+    #[test]
+    fn replay_window_rejects_inverted_bounds_before_mutating_history() {
+        let mut cm = CoverageManifest::new_enrolling_with_backfill(
+            ScopeGroupId::SHARED,
+            TabletId(1),
+            SlotRange::new(0, 127).unwrap(),
+            Epoch(1),
+            TabletSeq(3),
+            Some(CoverageManifest::ALL_TIME),
+            NodeId(2),
+        )
+        .unwrap();
+        let original = cm.clone();
+        assert!(cm
+            .install_backfill_window(TimeRange {
+                min_ts: 1,
+                max_ts: -1
+            })
+            .is_err());
+        assert_eq!(cm, original);
+        cm.install_backfill_window(CoverageManifest::ALL_TIME)
+            .unwrap();
+        assert!(cm.is_fully_caught_up());
+        assert_eq!(cm.backfill_source(), BackfillSourceState::NoneNeeded);
+        assert_eq!(
+            cm.covered_seqs(),
+            &[SeqRange::new(TabletSeq::FIRST, TabletSeq(3)).unwrap()]
+        );
+    }
 
     #[test]
     fn foreground_time_hints_are_bounded_even_while_history_is_missing() {

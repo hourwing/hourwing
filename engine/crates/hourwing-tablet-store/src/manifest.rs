@@ -875,6 +875,17 @@ pub fn decode_coverage_manifest(r: &mut Reader<'_>) -> Result<CoverageManifest> 
         return Ok(cm);
     }
 
+    // The final equality check already requires canonical covered sequences.
+    // Reject out-of-order cuts before replay so even corrupt input cannot
+    // repeatedly split the front of a growing pending set.
+    if covered_seqs
+        .windows(2)
+        .any(|pair| pair[1].start.0 <= pair[0].end_inclusive.0.saturating_add(1))
+    {
+        return Err(ContractError::CorruptFormat(
+            "noncanonical covered sequences",
+        ));
+    }
     let max_pending_seq =
         pending_seq_ranges
             .last()
@@ -947,18 +958,21 @@ pub fn decode_coverage_manifest(r: &mut Reader<'_>) -> Result<CoverageManifest> 
                     .min_ts
                     .checked_sub(1)
                     .ok_or(ContractError::CorruptFormat("pending time hole underflow"))?;
-                if hole_lo <= hole_hi {
-                    let hole = TimeRange::inclusive(hole_lo, hole_hi)?;
-                    while current.is_none_or(|hint| hint.max_ts < hole.min_ts) {
-                        current = Some(hints.next().ok_or(ContractError::CorruptFormat(
-                            "completed window missing from covered times",
-                        ))??);
-                    }
-                    if !current.is_some_and(|hint| hint.contains_range(hole)) {
-                        return Err(ContractError::CorruptFormat("incomplete covered window"));
-                    }
-                    cm.install_backfill_slice(None, hole)?;
+                if hole_lo > hole_hi {
+                    return Err(ContractError::CorruptFormat("noncanonical pending times"));
                 }
+                let hole = TimeRange::inclusive(hole_lo, hole_hi)?;
+                while current.is_none_or(|hint| hint.max_ts < hole.min_ts) {
+                    current = Some(hints.next().ok_or(ContractError::CorruptFormat(
+                        "completed window missing from covered times",
+                    ))??);
+                }
+                if !current.is_some_and(|hint| hint.contains_range(hole)) {
+                    return Err(ContractError::CorruptFormat("incomplete covered window"));
+                }
+                // Each verified hole splits the final pending interval. Do not
+                // materialize a milestone for every intermediate prefix.
+                cm.install_backfill_window(hole)?;
             }
         }
     }
@@ -1506,6 +1520,165 @@ mod tests {
     use super::*;
     use hourwing_tablet_contract::retry_ledger::RetryLedgerConfig;
     use hourwing_tablet_contract::LedgerLookup;
+
+    // Write the four interval lists independently, including legacy hint lists
+    // too long to construct with today's bounded in-memory representation.
+    fn history_bytes(
+        covered: &[SeqRange],
+        hints: &[TimeRange],
+        pending: &[SeqRange],
+        times: &[TimeRange],
+    ) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        put_uvarint(&mut bytes, u64::from(ScopeGroupId::SHARED.0));
+        put_uvarint(&mut bytes, 1);
+        bytes.extend_from_slice(&0_u16.to_le_bytes());
+        bytes.extend_from_slice(&127_u16.to_le_bytes());
+        put_uvarint(&mut bytes, 2);
+        let committed = covered
+            .iter()
+            .chain(pending)
+            .map(|s| s.end_inclusive.0)
+            .max()
+            .unwrap();
+        put_uvarint(&mut bytes, committed);
+        encode_seq_ranges(&mut bytes, covered);
+        encode_time_ranges(&mut bytes, hints);
+        encode_seq_ranges(&mut bytes, pending);
+        encode_time_ranges(&mut bytes, times);
+        bytes.extend_from_slice(&[0, 2, 3]); // no cursor, temporarily offline peer 3
+        bytes
+    }
+
+    #[test]
+    fn fragmented_history_preserves_both_axes_across_hint_compaction_and_reopen() {
+        let n = 16_384;
+        let seq = |i| SeqRange::single(TabletSeq(i)).unwrap();
+        let point = |t| TimeRange::inclusive(t, t).unwrap();
+        let covered: Vec<_> = (1..=n + 1).map(|i| seq(2 * i)).collect();
+        let pending: Vec<_> = (0..=n).map(|i| seq(2 * i + 1)).collect();
+        let hints: Vec<_> = (1..=n).map(|i| point(2 * i as i64)).collect();
+        let mut times: Vec<_> = (0..=n).map(|i| point(2 * i as i64 + 1)).collect();
+        times[0].min_ts = i64::MIN;
+        times.last_mut().unwrap().max_ts = i64::MAX;
+        let bytes = history_bytes(&covered, &hints, &pending, &times);
+        let mut reader = Reader::new(&bytes);
+        let restored = decode_coverage_manifest(&mut reader).unwrap();
+        assert!(reader.is_empty());
+        assert_eq!(restored.covered_seqs(), covered);
+        assert_eq!(restored.pending_seq_ranges(), pending);
+        assert_eq!(restored.pending_time_ranges(), times);
+        assert_eq!(
+            restored.covered_time_ranges(),
+            &[TimeRange::inclusive(2, 2 * n as i64).unwrap()]
+        );
+        assert_eq!(
+            restored.backfill_source(),
+            BackfillSourceState::PeerTemporarilyOffline {
+                source_node: NodeId(3)
+            }
+        );
+        assert!(!restored.is_fully_caught_up());
+        // A bounded hint straddles the pending time. Neither axis alone
+        // authorizes exporting a slice.
+        assert!(restored.ensure_slice_exportable(seq(2), point(2)).is_ok());
+        for (sr, tr) in [(seq(1), point(2)), (seq(2), point(3))] {
+            assert!(matches!(
+                restored.ensure_slice_exportable(sr, tr),
+                Err(ContractError::CoverageGap(_))
+            ));
+        }
+        let mut compact = Vec::new();
+        encode_coverage_manifest(&mut compact, &restored);
+        assert_eq!(
+            decode_coverage_manifest(&mut Reader::new(&compact)).unwrap(),
+            restored
+        );
+    }
+
+    #[test]
+    fn fragmented_sequence_replay_preserves_cursor_and_unknown_time_bounds() {
+        for bounds in [None, Some(CoverageManifest::ALL_TIME)] {
+            let mut cm = CoverageManifest::new_enrolling_with_backfill(
+                ScopeGroupId::SHARED,
+                TabletId(1),
+                SlotRange::new(0, 127).unwrap(),
+                Epoch(2),
+                TabletSeq(9),
+                bounds,
+                NodeId(3),
+            )
+            .unwrap();
+            for i in [1, 6, 3, 10] {
+                cm.record_committed_write(SeqRange::single(TabletSeq(i)).unwrap(), None)
+                    .unwrap();
+            }
+            let middle = TimeRange::inclusive(-3, 3).unwrap();
+            cm.install_backfill_slice(None, middle).unwrap();
+            cm.record_backfill_page(BackfillCursor {
+                window: TimeRange::inclusive(i64::MIN, -4).unwrap(),
+                after: (
+                    ScopeId(1),
+                    SeriesId::encode(SlotId(7), 1).unwrap(),
+                    -5,
+                    2,
+                    2,
+                ),
+            })
+            .unwrap();
+            let mut bytes = Vec::new();
+            encode_coverage_manifest(&mut bytes, &cm);
+            let restored = decode_coverage_manifest(&mut Reader::new(&bytes)).unwrap();
+            assert_eq!(restored, cm);
+            assert_eq!(
+                matches!(
+                    restored.evaluate_query(TabletSeq(10), middle),
+                    CoverageCheck::Complete
+                ),
+                bounds.is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn fragmented_history_rejects_forged_completions_and_noncanonical_lists() {
+        let seq = |i| SeqRange::single(TabletSeq(i)).unwrap();
+        let time = |lo, hi| TimeRange::inclusive(lo, hi).unwrap();
+        let covered = [seq(2), seq(4)];
+        let pending = [seq(1), seq(3), seq(5)];
+        let times = [time(0, 1), time(3, 3), time(5, 5), time(7, 7)];
+        let mut hints: Vec<_> = (1..=32).map(|i| time(2 * i, 2 * i)).collect();
+        let decode = |c: &[SeqRange], h: &[TimeRange], p: &[SeqRange], t: &[TimeRange]| {
+            decode_coverage_manifest(&mut Reader::new(&history_bytes(c, h, p, t)))
+        };
+        assert!(decode(&covered, &hints, &pending, &times).is_ok());
+        // Dropping the middle hint leaves the compact bounds unchanged.
+        hints.remove(1);
+        assert!(matches!(
+            decode(&covered, &hints, &pending, &times),
+            Err(ContractError::CorruptFormat("incomplete covered window"))
+        ));
+        hints.insert(1, time(4, 4));
+        // Even hints after the last completed window must be validated.
+        hints.swap(30, 31);
+        assert!(decode(&covered, &hints, &pending, &times).is_err());
+        let broad = [CoverageManifest::ALL_TIME];
+        for bad in [
+            [time(0, 1), time(2, 3)],
+            [time(0, 2), time(1, 3)],
+            [time(3, 3), time(0, 0)],
+            [CoverageManifest::ALL_TIME, time(i64::MAX, i64::MAX)],
+        ] {
+            assert!(decode(&covered, &broad, &pending, &bad).is_err());
+        }
+        assert!(decode(&[seq(4), seq(2)], &broad, &pending, &times).is_err());
+        assert!(decode(&covered, &broad, &[seq(1), seq(5)], &times).is_err());
+        assert!(decode(&covered, &broad, &[seq(1), seq(2), seq(5)], &times).is_err());
+        let mut unknown = history_bytes(&covered, &broad, &pending, &times);
+        let flag = unknown.len() - 3;
+        unknown[flag] = 1;
+        assert!(decode_coverage_manifest(&mut Reader::new(&unknown)).is_err());
+    }
 
     // The original two-export join is the reference for order and field selection.
     fn legacy_retry_snapshot(
