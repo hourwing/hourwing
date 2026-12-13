@@ -1021,6 +1021,56 @@ fn run_row(local: u64) -> SeriesDef {
 }
 
 #[test]
+fn mapped_buckets_skip_absent_keys_even_with_no_heap_filter() {
+    let slots = SlotRange::new(1, 1).unwrap();
+    let mut directory = Arc::new(ReplicaSeriesDirectory::new(TabletId(1), slots));
+    let mut allocator = Arc::new(
+        PrimarySeriesAllocator::from_max_local_ids(TabletId(1), slots, &BTreeMap::new()).unwrap(),
+    );
+    for local in 1..=8192 {
+        let def = run_row(local);
+        Arc::make_mut(&mut allocator)
+            .restore_existing_ref(&def)
+            .unwrap();
+        Arc::make_mut(&mut directory).apply_series_def(def).unwrap();
+    }
+    for plan in [directory.page_plan(1), allocator.page_plan(1)] {
+        let plan = plan.unwrap().with_filter_budget(0);
+        let estimate = plan.image_bytes();
+        let pages = plan.prepare(writer()).unwrap();
+        assert!(pages.install(&mut directory, Some(&mut allocator)));
+        assert!(pages.seal_bytes().0 as usize <= estimate);
+    }
+    for index in [&allocator.flat.cold, &directory.fast_identities.cold] {
+        let run = index.as_ref().unwrap().sealed();
+        assert_eq!(run.filter_bytes(), 0);
+        let probes = (0..20_000u64).map(|n| xxhash_rust::xxh3::xxh3_64(&n.to_le_bytes()));
+        let opened = probes
+            .filter(|&probe| !run.bucket(probe).is_empty())
+            .count();
+        assert!(opened < 5000, "read {opened} of 20000 unrelated buckets");
+    }
+    for local in 1..=8192 {
+        let def = run_row(local);
+        let bytes = encode_canonical_label_bytes(&def.canonical_labels);
+        let key = fingerprint_packed_labels(def.scope_id, &bytes);
+        let hit = allocator
+            .lookup_packed_entry(key, def.scope_id, &bytes)
+            .unwrap();
+        assert_eq!(hit.series_id, def.series_id);
+        assert_eq!(hit.first_origin, def.first_origin);
+        assert!(hit.durable);
+        assert!(directory.has_matching_identity(
+            def.series_id,
+            def.scope_id,
+            &def.canonical_labels
+        ));
+        let alias = directory.fast_identities.cold.as_ref().unwrap();
+        assert!(alias.alias_matches(key, |id| *id == def.series_id));
+    }
+}
+
+#[test]
 fn append_only_cuts_share_old_files_bound_filters_and_merge_sorted_runs() {
     const BUDGET: usize = 4096;
     let slots = SlotRange::new(1, 4).unwrap();

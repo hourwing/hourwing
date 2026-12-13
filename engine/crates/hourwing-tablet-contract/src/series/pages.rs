@@ -524,6 +524,51 @@ fn page_buffers(index: &Option<BucketPages>, slots: &DenseSlotTable) -> usize {
             .sum::<usize>()
 }
 
+// Each scratch bucket already has a 64-bit offset. When its record
+// stream fits in 32 bits, use the high half to rule out most misses before
+// faulting in the records. No extra heap entries, file bytes or I/O on seal.
+// Bucket selection uses at most the high 20 bits of the fingerprint.
+#[inline]
+fn bucket_mask(fingerprint: u64) -> u64 {
+    let mask = (1u32 << (fingerprint & 31))
+        | (1u32 << ((fingerprint >> 16) & 31))
+        | (1u32 << ((fingerprint >> 32) & 31));
+    u64::from(mask) << 32
+}
+
+struct BucketOffsets {
+    words: Vec<u64>,
+    narrow: bool,
+}
+
+impl BucketOffsets {
+    fn new(buckets: usize) -> io::Result<Self> {
+        Ok(Self {
+            words: scratch(buckets + 1)?,
+            narrow: true,
+        })
+    }
+
+    fn advance(&mut self, bucket: usize, offset: u64) {
+        // Include the sentinel in the decision. The last row may be the
+        // only one to cross the 4 GiB boundary. Widen at most once per file.
+        if self.narrow && offset > u64::from(u32::MAX) {
+            for value in &mut self.words {
+                *value &= u64::from(u32::MAX);
+            }
+            self.narrow = false;
+        }
+        self.words.resize(bucket + 1, offset);
+    }
+
+    fn record(&mut self, bucket: usize, offset: u64, fingerprint: u64) {
+        self.advance(bucket, offset);
+        if self.narrow {
+            self.words[bucket] |= bucket_mask(fingerprint);
+        }
+    }
+}
+
 impl Run {
     #[inline]
     fn bucket(&self, fingerprint: u64) -> &[u8] {
@@ -531,8 +576,21 @@ impl Run {
             return &[];
         }
         let pos = ((fingerprint >> self.shift) as usize) * 8;
-        let start = word(&self.offsets, pos) as usize;
-        let end = word(&self.offsets, pos + 8) as usize;
+        let first = word(&self.offsets, pos);
+        let narrow = self.data.len() <= u32::MAX as usize;
+        if narrow {
+            let required = bucket_mask(fingerprint);
+            if first & required != required {
+                return &[];
+            }
+        }
+        let offset_mask = if narrow {
+            u64::from(u32::MAX)
+        } else {
+            u64::MAX
+        };
+        let start = (first & offset_mask) as usize;
+        let end = (word(&self.offsets, pos + 8) & offset_mask) as usize;
         &self.data[start..end]
     }
 }
@@ -872,14 +930,14 @@ fn build_image<T>(
     let rows = cut.rows(slots.len);
     let buckets = buckets_for(rows);
     let shift = 64 - buckets.trailing_zeros();
-    let mut offsets = scratch::<u64>(buckets + 1)?;
+    let mut offsets = BucketOffsets::new(buckets)?;
     let mut cold = cold.peekable();
     let mut absent_filter = FingerprintFilter::new(rows, cut.filter_budget);
     let mut emit = |row: T| -> io::Result<()> {
         let fingerprint = key(&row);
         absent_filter.insert(fingerprint);
         let bucket = (fingerprint >> shift) as usize;
-        offsets.resize(bucket + 1, (file.position() - start) as u64);
+        offsets.record(bucket, (file.position() - start) as u64, fingerprint);
         write_record(&row, &mut file)
     };
     visit_ordered(hot, SORT_LIMIT / std::mem::size_of::<T>(), &key, |row| {
@@ -895,8 +953,8 @@ fn build_image<T>(
     })?;
     cold.try_for_each(emit)?;
     let end = file.position();
-    offsets.resize(buckets + 1, (end - start) as u64);
-    write_words(&mut file, &offsets)?;
+    offsets.advance(buckets, (end - start) as u64);
+    write_words(&mut file, &offsets.words)?;
     let length = file.position();
     let pages = file.seal()?;
     // Retained runs share immutable mappings. Clone the handles, not
@@ -2469,6 +2527,42 @@ mod paging_tests {
                 local == 33
             );
         }
+    }
+
+    #[test]
+    fn bucket_masks_cover_repeated_keys_empty_buckets_and_the_wide_trailer() {
+        let last = u64::from(u32::MAX);
+        for end in [last, last + 1, last + 17] {
+            let mut offsets = BucketOffsets::new(4).unwrap();
+            offsets.record(1, 0, 1);
+            offsets.record(1, 48, 2);
+            offsets.record(1, 96, 1);
+            offsets.record(3, last - 16, u64::MAX);
+            offsets.advance(4, end);
+            if end == last {
+                assert_eq!(
+                    offsets.words,
+                    [
+                        0,
+                        bucket_mask(1) | bucket_mask(2),
+                        last - 16,
+                        (last - 16) | bucket_mask(u64::MAX),
+                        end
+                    ]
+                );
+            } else {
+                assert_eq!(offsets.words, [0, 0, last - 16, last - 16, end]);
+            }
+        }
+        let mut offsets = BucketOffsets::new(4).unwrap();
+        offsets.record(0, 0, u64::MAX);
+        offsets.record(0, last + 1, 0);
+        offsets.record(2, last + 49, 23);
+        offsets.advance(4, last + 97);
+        assert_eq!(
+            offsets.words,
+            [0, last + 49, last + 49, last + 97, last + 97]
+        );
     }
 
     #[test]
