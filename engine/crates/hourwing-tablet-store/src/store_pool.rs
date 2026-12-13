@@ -520,6 +520,18 @@ impl<F: Fs> PreparedWalFlush<F> {
         }
     }
 
+    /// Number of newly staged secondary samples. Retries waiting for an
+    /// earlier flush and commit-only advances have no data records.
+    pub fn replica_sample_count(&self) -> usize {
+        self.records
+            .iter()
+            .map(|(_, _, _, _, payload)| match payload {
+                WalRecordPayload::SecondaryReplicate { samples, .. } => samples.len(),
+                _ => 0,
+            })
+            .sum()
+    }
+
     /// Allow another ready batch to share the next barrier on an idle WAL.
     /// Encoding consumes the same time budget. A waiter never delays an
     /// existing flusher or an already assembled prefix.
@@ -7203,6 +7215,7 @@ mod tests {
             panic!("expected a new frame alongside both retries");
         };
         assert_eq!(wal_sync_ops, 1);
+        assert_eq!(flush.replica_sample_count(), 1);
         assert!(tentative_results.iter().all(|item| item.0.is_ok()));
         let synced = flush.flush_durable().unwrap();
         assert_eq!(synced.flushed_lsn, published + 1);

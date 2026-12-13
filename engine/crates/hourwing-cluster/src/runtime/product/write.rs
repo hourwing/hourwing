@@ -595,6 +595,15 @@ impl PrimaryWrites {
         self.traffic.replica(from, started);
     }
 
+    pub(super) fn replica_flush<T>(&self, rows: usize, flush: impl FnOnce() -> T) -> T {
+        self.foreground.replica_flush(rows, flush)
+    }
+
+    pub(super) fn hot_flushes(&self) -> Option<u64> {
+        (!self.cold_mode.load(Ordering::Relaxed))
+            .then(|| self.shared_flush_hints.load(Ordering::Relaxed))
+    }
+
     pub(super) fn yield_to_wal(&self, remaining: &mut Duration) {
         let waited = self.foreground.yield_to_wal(remaining);
         if !waited.is_zero() {

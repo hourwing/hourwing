@@ -49,6 +49,11 @@ impl Foreground {
         Writing(self)
     }
 
+    pub(super) fn replica_flush<T>(&self, samples: usize, flush: impl FnOnce() -> T) -> T {
+        let _active = (samples >= BULK_ROWS).then(|| self.enter());
+        flush()
+    }
+
     pub(super) fn yield_to_wal(&self, remaining: &mut Duration) -> Duration {
         if remaining.is_zero() {
             return Duration::ZERO;
@@ -182,6 +187,31 @@ mod tests {
         assert_eq!(left, Duration::ZERO);
         assert_eq!(foreground.yield_to_wal(&mut left), Duration::ZERO);
         drop(two);
+        assert_eq!(*foreground.active.lock(), 0);
+    }
+
+    #[test]
+    fn bulk_replication_shares_priority_and_releases_it_on_failure() {
+        let foreground = Foreground::default();
+        for small in [0, 1, BULK_ROWS - 1] {
+            foreground.replica_flush(small, || assert_eq!(*foreground.active.lock(), 0));
+        }
+        let primary = foreground.enter();
+        let mut left = Duration::from_millis(1);
+        let failed: Result<(), &str> = foreground.replica_flush(BULK_ROWS, || {
+            assert_eq!(*foreground.active.lock(), 2);
+            drop(primary);
+            assert_eq!(*foreground.active.lock(), 1);
+            foreground.yield_to_wal(&mut left);
+            assert_eq!(left, Duration::ZERO);
+            Err("sync failed")
+        });
+        assert_eq!(failed, Err("sync failed"));
+        assert_eq!(*foreground.active.lock(), 0);
+        foreground.replica_flush(2 * BULK_ROWS, || {
+            assert_eq!(*foreground.active.lock(), 1);
+            assert_eq!(foreground.yield_to_wal(&mut left), Duration::ZERO);
+        });
         assert_eq!(*foreground.active.lock(), 0);
     }
 
