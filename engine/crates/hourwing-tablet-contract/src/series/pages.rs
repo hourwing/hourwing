@@ -658,12 +658,15 @@ fn build_image<T>(
     key: impl Fn(&T) -> u64,
     write_record: impl Fn(&T, &mut PageWriter) -> io::Result<()>,
 ) -> io::Result<Image> {
-    let mut slab_ranges = scratch(slabs.len() - cut.slabs())?;
+    // These handles become the live arena. They are not transient sort
+    // records. Reserve before writing, including the immutable prefix.
+    let mut arena = Vec::new();
+    arena
+        .try_reserve_exact(slabs.len())
+        .map_err(io::Error::other)?;
     let slab_start = file.position();
     for slab in &slabs[cut.slabs()..] {
-        let start = file.position();
         file.append(slab)?;
-        slab_ranges.push(start..file.position());
     }
     let sealed_slab_bytes = cut
         .slab_bytes()
@@ -730,9 +733,13 @@ fn build_image<T>(
             }
         })
         .collect();
-    let mut arena = scratch(slabs.len())?;
     arena.extend_from_slice(&slabs[..cut.slabs()]);
-    arena.extend(slab_ranges.into_iter().map(slice));
+    let mut offset = slab_start;
+    for slab in &slabs[cut.slabs()..] {
+        let end = offset + slab.len();
+        arena.push(slice(offset..end));
+        offset = end;
+    }
     let mut runs = Vec::with_capacity(cut.kept.len() + 1);
     runs.extend_from_slice(cut.kept);
     runs.push(Run {
@@ -821,13 +828,14 @@ impl FlatAllocatorStore {
     fn page(&self, file: PageWriter, filter_budget: usize) -> io::Result<Self> {
         let hot = self.identity_table.iter().copied();
         let cut = Cut::plan(&self.by_id, &self.cold, filter_budget);
+        let shadowed = self.cold.as_ref().is_some_and(|index| index.shadowed);
         let cold = runs::ordered(
             cut.merged
                 .iter()
                 .map(|run| frozen_rows(&run.data).map(FlatIdentityEntry::read_from)),
             |row| row.fingerprint,
         )
-        .filter(|row| !self.hot_shadows(row));
+        .filter(|row| !shadowed || !self.hot_shadows(row));
         let image = build_image(
             file,
             cut,

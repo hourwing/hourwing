@@ -478,7 +478,20 @@ fn append_only_cuts_share_old_files_bound_filters_and_merge_sorted_runs() {
             assert_eq!(old.get(def.series_id).as_ref(), Some(&def));
             assert_eq!(allocator.get(def.series_id).as_ref(), Some(&def));
         }
+        let shared = (expected > 1).then(|| {
+            let mut pages = Arc::get_mut(&mut directory)
+                .unwrap()
+                .unpin_identity_pages()
+                .unwrap();
+            assert!(!pages.unpin(), "old reader still owns the first run");
+            let first = run_row(1);
+            assert_eq!(old.get(first.series_id).as_ref(), Some(&first));
+            pages
+        });
         drop(old);
+        if let Some(mut pages) = shared {
+            assert!(pages.unpin(), "dropped reader left a run pinned");
+        }
         // There are three empty columns per run. IDs in the populated
         // column must still resolve at every previous split point.
         for local in 1..=total {
@@ -503,12 +516,12 @@ fn append_only_cuts_share_old_files_bound_filters_and_merge_sorted_runs() {
                 .unwrap()
                 .unpin_identity_pages()
                 .unwrap();
-            pages.unpin();
+            assert!(pages.unpin());
             let mut pages = Arc::get_mut(&mut allocator)
                 .unwrap()
                 .unpin_identity_pages()
                 .unwrap();
-            pages.unpin();
+            assert!(pages.unpin());
         }
     }
 }
