@@ -494,6 +494,10 @@ impl PrimaryWrites {
         // `ClusterRuntime` cannot drop and call `PrimaryWrites::drop` to close the queue.
         while let Some((requests, _active_guard)) = Self::take_group(&queue, &cold_mode) {
             let Some(runtime_ref) = runtime.upgrade() else {
+                let now = Instant::now();
+                for request in requests {
+                    request.record_wait(now);
+                }
                 return;
             };
             let mut work = Vec::with_capacity(requests.len());
@@ -2438,7 +2442,14 @@ mod tests {
                 let primary = primary.clone();
                 async move {
                     if method == peer_rpc::PRIMARY_WRITE {
-                        return primary.receive_primary_rpc(body).await;
+                        let response = primary.receive_primary_rpc(body).await?;
+                        let envelope: serde_json::Value =
+                            serde_json::from_slice(&response).unwrap();
+                        let reply = &envelope["Ok"];
+                        assert!(reply["partial_quota"].is_string());
+                        assert!(reply.get("quota").is_none());
+                        assert_eq!(reply["leases"].as_array().unwrap().len(), 1);
+                        return Ok(response);
                     }
                     assert_eq!(method, peer_rpc::VERIFY_BATCH);
                     let batch: Vec<ProductReadTicket> = serde_json::from_slice(&body).unwrap();

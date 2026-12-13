@@ -38,17 +38,43 @@ pub(crate) struct ProductRuntime {
     pub _dir_lock: Option<Arc<hourwing_faultfs::LockGuard>>,
 }
 
-// Keep the existing success and generic error wire shapes for mixed versions.
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(untagged)]
 enum PrimaryReply {
     Accepted(Vec<TicketLease>),
     Quota {
+        #[serde(alias = "partial_quota")]
         quota: String,
         rejected: WriteCounts,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[serde(default)]
         leases: Vec<TicketLease>,
     },
+}
+
+// An old coordinator silently ignores extra fields in a quota reply.
+// Reserve its original shape for full rejections. An old reader must
+// reject partial success rather than acknowledge unverified leases.
+impl Serialize for PrimaryReply {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match self {
+            Self::Accepted(leases) => leases.serialize(serializer),
+            Self::Quota {
+                quota,
+                rejected,
+                leases,
+            } => {
+                let partial = !leases.is_empty();
+                let mut map = serializer.serialize_map(Some(2 + usize::from(partial)))?;
+                map.serialize_entry(if partial { "partial_quota" } else { "quota" }, quota)?;
+                map.serialize_entry("rejected", rejected)?;
+                if partial {
+                    map.serialize_entry("leases", leases)?;
+                }
+                map.end()
+            }
+        }
+    }
 }
 
 pub(super) type ProductWriteResult =
