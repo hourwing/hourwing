@@ -218,6 +218,7 @@ impl ClusterHttpError {
                 previous.rejected.floats += error.rejected.floats;
                 previous.rejected.histograms += error.rejected.histograms;
             }
+            Some(previous) if previous.status_code == 429 => *previous = error,
             Some(previous) if previous.status_code >= 500 || error.status_code < 500 => {}
             _ => *first = Some(error),
         }
@@ -2803,12 +2804,21 @@ impl ClusterRuntime {
         };
         if let Some(product) = &self.product {
             let mut first_err = None;
+            let mut collect = |result: product::ProductWriteResult| {
+                let error = match result {
+                    Ok((tickets, quota)) => {
+                        final_tickets.extend(tickets);
+                        quota
+                    }
+                    Err(error) => Some(error),
+                };
+                if let Some(error) = error {
+                    ClusterHttpError::remember_write_error(&mut first_err, error);
+                }
+            };
             if by_primary.len() <= 1 {
                 for (primary, subs) in by_primary {
-                    match self.product_write(primary, subs) {
-                        Ok(tickets) => final_tickets.extend(tickets),
-                        Err(error) => first_err = Some(error),
-                    }
+                    collect(self.product_write(primary, subs));
                 }
             } else {
                 let local_id = NodeId(product.rpc.id);
@@ -2837,10 +2847,7 @@ impl ClusterRuntime {
                     )
                     .map_err(|_| ClusterHttpError::internal("primary write worker panicked"))?;
                 for res in inline_res.into_iter().chain(remote_res) {
-                    match res {
-                        Ok(tickets) => final_tickets.extend(tickets),
-                        Err(err) => ClusterHttpError::remember_write_error(&mut first_err, err),
-                    }
+                    collect(res);
                 }
             }
             if let Some(mut error) = first_err {

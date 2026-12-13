@@ -17,7 +17,7 @@ const COLLECT_FOR: Duration = Duration::from_micros(800);
 const PRIMARY_WORKERS: usize = 4;
 pub(super) const QUEUE_WAIT: Duration = Duration::from_secs(8);
 
-type WriteReply = Result<Vec<TicketLease>, ClusterHttpError>;
+type WriteReply = Result<PrimaryReply, ClusterHttpError>;
 /// Frames by secondary. `None` holds single-node tablets, which `run_primary_group` admits only
 /// in single-node mode: the primary's own `fdatasync` made them durable.
 type ReplicaBatches = BTreeMap<Option<NodeId>, BTreeMap<(TabletId, TabletSeq), ReplicateWrite>>;
@@ -520,7 +520,11 @@ impl PrimaryWrites {
                     for ((reply, _credit, queued_at), mut result) in
                         responders.into_iter().zip(results)
                     {
-                        if let Ok(leases) = &mut result {
+                        if let Ok(response) = &mut result {
+                            let leases = match response {
+                                PrimaryReply::Accepted(leases)
+                                | PrimaryReply::Quota { leases, .. } => leases,
+                            };
                             // Include both queue wait and group execution elapsed before
                             // `ticket_lease` sampled `remaining_ns`, without ever exceeding
                             // actual primary-side elapsed time.
@@ -938,7 +942,15 @@ impl ClusterRuntime {
                         Err(error) => ClusterHttpError::remember_write_error(&mut first_err, error),
                     }
                 }
-                first_err.map_or(Ok(leases), Err)
+                match first_err {
+                    None => Ok(PrimaryReply::Accepted(leases)),
+                    Some(error) if error.status_code == 429 => Ok(PrimaryReply::Quota {
+                        quota: error.message,
+                        rejected: error.rejected,
+                        leases,
+                    }),
+                    Some(error) => Err(error),
+                }
             }));
         }
         Ok((replies, lease_anchor, had_new_series))
@@ -1737,6 +1749,37 @@ mod tests {
     }
 
     #[test]
+    fn legacy_quota_without_tickets_must_reject_every_sample_on_that_primary() {
+        let wire = json!({"quota": "limit", "rejected": {"floats": 1, "histograms": 0}});
+        let reply: PrimaryReply = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&reply).unwrap(), wire);
+        reply.check_receipts(&[sub(1, 1)]).unwrap();
+        assert!(PrimaryReply::Accepted(Vec::new())
+            .check_receipts(&[sub(1, 1)])
+            .is_err());
+        let other = RoutedTabletWrite {
+            tablet_id: TabletId(4),
+            ..sub(2, 2)
+        };
+        let error = reply.check_receipts(&[sub(1, 1), other]).unwrap_err();
+        assert_eq!(error.status_code, 503);
+    }
+
+    #[test]
+    fn quota_never_masks_other_write_failures() {
+        for status in [400, 503] {
+            for order in [[429, status], [status, 429]] {
+                let mut first = None;
+                for code in order {
+                    let error = ClusterHttpError::new(code, "test", "test", code < 500);
+                    ClusterHttpError::remember_write_error(&mut first, error);
+                }
+                assert_eq!(first.unwrap().status_code, status);
+            }
+        }
+    }
+
+    #[test]
     fn write_lease_discounts_only_actual_queue_time_with_old_wire_default() {
         let lease = TicketLease {
             ticket: ProductReadTicket {
@@ -1910,8 +1953,11 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(outcomes.iter().all(Result::is_err));
-        assert_eq!(outcomes[4].as_ref().err().unwrap().status_code, 429);
+        assert!(outcomes[..4].iter().all(Result::is_err));
+        assert!(matches!(
+            &outcomes[4],
+            Ok(PrimaryReply::Quota { leases, .. }) if leases.is_empty()
+        ));
         let status = primary.product().unwrap().writes.status();
         assert_eq!(status["multi_job_groups"], 1);
         assert_eq!(status["primary_wal_groups"], 1);
@@ -1922,12 +1968,13 @@ mod tests {
         drop(primary);
 
         let primary = open_node(&dir_a, primary_rpc.clone(), control, clock, &specs, true);
-        let tickets = tokio::task::spawn_blocking({
+        let (tickets, quota) = tokio::task::spawn_blocking({
             let primary = primary.clone();
             move || primary.product_write(NodeId(1), vec![sub(2, 2)]).unwrap()
         })
         .await
         .unwrap();
+        assert!(quota.is_none());
         assert_eq!(tickets.len(), 1);
         let committed = (TabletSeq(2), TabletSeq(2));
         assert_eq!(watermarks(&primary), committed);
@@ -2092,7 +2139,9 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
-        assert!(delayed[0].queued_ns >= 750_000_000);
+        assert!(
+            matches!(delayed, PrimaryReply::Accepted(leases) if leases[0].queued_ns >= 750_000_000)
+        );
         let committed = (TabletSeq(9), TabletSeq(9));
         assert_eq!(watermarks(&primary), committed);
         assert_eq!(watermarks(&secondary), committed);
@@ -2100,7 +2149,9 @@ mod tests {
             let primary = primary.clone();
             let secondary = secondary.clone();
             move || {
-                let mut tickets = primary.product_write(NodeId(1), vec![sub(8, 8)]).unwrap();
+                let (mut tickets, quota) =
+                    primary.product_write(NodeId(1), vec![sub(8, 8)]).unwrap();
+                assert!(quota.is_none());
                 let other = RoutedTabletWrite {
                     tablet_id: TabletId(2),
                     primary_node: NodeId(2),
@@ -2358,20 +2409,76 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(
-            outcomes.iter().map(Result::is_ok).collect::<Vec<_>>(),
-            [true, true, false, true]
-        );
-        let rejected = outcomes[2].as_ref().err().unwrap();
-        assert_eq!(rejected.status_code, 429);
-        assert_eq!(
-            (rejected.rejected.floats, rejected.rejected.histograms),
-            (1, 0)
-        );
+        assert!(matches!(
+            outcomes.as_slice(),
+            [
+                Ok(PrimaryReply::Accepted(_)),
+                Ok(PrimaryReply::Accepted(_)),
+                Ok(PrimaryReply::Quota { rejected, leases, .. }),
+                Ok(PrimaryReply::Accepted(_)),
+            ] if leases.is_empty() && (rejected.floats, rejected.histograms) == (1, 0)
+        ));
         assert_eq!(product.cardinality.lock().active_series_total(), 1);
         assert_eq!(watermarks(&primary), (TabletSeq(5), TabletSeq(5)));
         assert_eq!(watermarks(&secondary), (TabletSeq(5), TabletSeq(5)));
 
+        // Tablets 1 and 4 share a primary. Only the existing series on 1 can
+        // commit. A remote coordinator must still verify it before reporting 429.
+        let server_a = tokio::spawn(primary_rpc.serve(listener_a, {
+            let primary = primary.clone();
+            move |_, method, body| {
+                let primary = primary.clone();
+                async move {
+                    if method == peer_rpc::PRIMARY_WRITE {
+                        return primary.receive_primary_rpc(body).await;
+                    }
+                    assert_eq!(method, peer_rpc::VERIFY_BATCH);
+                    let batch: Vec<ProductReadTicket> = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(batch.len(), 1);
+                    assert_eq!(batch[0].ticket.tablet_id, TabletId(1));
+                    Err("simulated mixed write lease loss".into())
+                }
+            }
+        }));
+        tokio::task::spawn_blocking(move || {
+            let mixed = || {
+                let mut cold = named_sub(8, 8, "other");
+                cold.tablet_id = specs[3].tablet_id;
+                cold.series[0].slot = SlotId(specs[3].slot_range.start);
+                vec![sub(7, 7), cold]
+            };
+            let (tickets, quota) = primary.product_write(NodeId(1), mixed()).unwrap();
+            assert_eq!(quota.unwrap().status_code, 429);
+            assert_eq!(tickets.len(), 1);
+            primary.verify_tickets_before_return(&tickets).unwrap();
+            let dispatch = |runtime: &ClusterRuntime| {
+                let auth = AuthorizedWriteContext {
+                    principal_id: None,
+                    scope_id: ScopeId::DEFAULT,
+                    route_key: None,
+                    tenant_namespace: None,
+                    passthrough_scope_org_id: None,
+                    is_platform_admin: false,
+                };
+                let plan = DecodedWritePlan {
+                    floats: 2,
+                    histograms: 0,
+                    tablet_batches: mixed(),
+                    exemplars: Default::default(),
+                };
+                runtime
+                    .dispatch_authorized_write(&auth, plan, &MetadataUpdates::default())
+                    .unwrap_err()
+            };
+            let local = dispatch(&primary);
+            assert_eq!((local.status_code, local.written.floats), (429, 1));
+            let remote = dispatch(&secondary);
+            assert_eq!((remote.status_code, remote.written.floats), (503, 0));
+            assert!(remote.message.contains("simulated mixed write lease loss"));
+        })
+        .await
+        .unwrap();
+        server_a.abort();
         server_b.abort();
     }
 

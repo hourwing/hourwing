@@ -46,7 +46,85 @@ enum PrimaryReply {
     Quota {
         quota: String,
         rejected: WriteCounts,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        leases: Vec<TicketLease>,
     },
+}
+
+pub(super) type ProductWriteResult =
+    Result<(Vec<PinnedReadTicket>, Option<ClusterHttpError>), ClusterHttpError>;
+
+impl PrimaryReply {
+    // Each primary preserves request order, omitting only rejected tablets.
+    // An old peer without leases can therefore only report a full rejection.
+    fn check_receipts(&self, subs: &[RoutedTabletWrite]) -> Result<(), ClusterHttpError> {
+        let invalid = || ClusterHttpError::unavailable("invalid primary write receipts");
+        let (leases, rejected) = match self {
+            Self::Accepted(leases) => (leases, WriteCounts::default()),
+            Self::Quota {
+                rejected, leases, ..
+            } => {
+                if rejected.floats == 0 && rejected.histograms == 0 {
+                    return Err(invalid());
+                }
+                (leases, *rejected)
+            }
+        };
+        let mut accepted = leases.iter().peekable();
+        let mut missing = WriteCounts::default();
+        for sub in subs {
+            let receipt = accepted.next_if(|lease| {
+                let ticket = &lease.ticket;
+                ticket.group == sub.scope_group
+                    && ticket.ticket.tablet_id == sub.tablet_id
+                    && ticket.ticket.watermark.epoch == sub.epoch
+            });
+            if receipt.is_some() {
+                continue;
+            }
+            if matches!(self, Self::Accepted(_)) {
+                return Err(invalid());
+            }
+            for sample in sub.series.iter().flat_map(|s| s.samples.iter()) {
+                if matches!(sample.value, SampleValue::Histogram(_)) {
+                    missing.histograms += 1;
+                } else {
+                    missing.floats += 1;
+                }
+            }
+        }
+        if accepted.next().is_some()
+            || missing.floats != rejected.floats
+            || missing.histograms != rejected.histograms
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
+    fn at_coordinator(
+        self,
+        primary: NodeId,
+        sent: Instant,
+    ) -> (Vec<PinnedReadTicket>, Option<ClusterHttpError>) {
+        let (leases, error) = match self {
+            Self::Accepted(leases) => (leases, None),
+            Self::Quota {
+                quota,
+                rejected,
+                leases,
+            } => {
+                let mut error = ClusterHttpError::new(429, "unavailable", quota, true);
+                error.rejected = rejected;
+                (leases, Some(error))
+            }
+        };
+        let tickets = leases
+            .into_iter()
+            .map(|lease| lease.at_coordinator(primary, sent))
+            .collect();
+        (tickets, error)
+    }
 }
 
 #[derive(Default)]
@@ -1061,7 +1139,7 @@ impl ClusterRuntime {
         rpc: &PeerRpc,
         nid: NodeId,
         subs: &[RoutedTabletWrite],
-    ) -> Result<Vec<PinnedReadTicket>, ClusterHttpError> {
+    ) -> ProductWriteResult {
         let sent = Instant::now();
         let frame = rpc
             .encode_raw_with(
@@ -1070,46 +1148,25 @@ impl ClusterRuntime {
                 |out, limit| wire::encode_primary_writes_into(subs, out, limit),
             )
             .map_err(|e| ClusterHttpError::unavailable(format!("primary RPC: {e}")))?;
-        let leases = match rpc
+        let reply = rpc
             .call_frame::<PrimaryReply>(nid.0, frame)
-            .map_err(|e| ClusterHttpError::unavailable(format!("primary RPC: {e}")))?
-        {
-            PrimaryReply::Accepted(leases) => leases,
-            PrimaryReply::Quota { quota, rejected } => {
-                let mut error = ClusterHttpError::new(429, "unavailable", quota, true);
-                error.rejected = rejected;
-                return Err(error);
-            }
-        };
-        Ok(leases
-            .into_iter()
-            .map(|lease| lease.at_coordinator(nid, sent))
-            .collect())
+            .map_err(|e| ClusterHttpError::unavailable(format!("primary RPC: {e}")))?;
+        reply.check_receipts(subs)?;
+        Ok(reply.at_coordinator(nid, sent))
     }
 
     pub(super) fn product_write(
         &self,
         nid: NodeId,
         subs: Vec<RoutedTabletWrite>,
-    ) -> Result<Vec<PinnedReadTicket>, ClusterHttpError> {
+    ) -> ProductWriteResult {
         let product = self.product()?;
         if nid.0 == product.rpc.id {
             let sent = Instant::now();
-            let leases = self.receive_primary_write(subs)?;
-            Ok(leases
-                .into_iter()
-                .map(|lease| lease.at_coordinator(nid, sent))
-                .collect())
+            Ok(product.writes.submit(subs)?.at_coordinator(nid, sent))
         } else {
             Self::send_remote_product_write(&product.rpc, nid, &subs)
         }
-    }
-
-    fn receive_primary_write(
-        &self,
-        subs: Vec<RoutedTabletWrite>,
-    ) -> Result<Vec<TicketLease>, ClusterHttpError> {
-        self.product()?.writes.submit(subs)
     }
 
     fn ticket_lease(
@@ -1824,17 +1881,10 @@ impl ClusterRuntime {
             })
             .await
             .map_err(|error| error.to_string())??;
-            match answer
+            answer
                 .await
                 .map_err(|_| write::reply_unavailable().message)?
-            {
-                Ok(leases) => Ok(PrimaryReply::Accepted(leases)),
-                Err(error) if error.status_code == 429 => Ok(PrimaryReply::Quota {
-                    quota: error.message,
-                    rejected: error.rejected,
-                }),
-                Err(error) => Err(error.message),
-            }
+                .map_err(|error| error.message)
         })
         .await
         .unwrap_or_else(|_| Err(write::reply_unavailable().message));
