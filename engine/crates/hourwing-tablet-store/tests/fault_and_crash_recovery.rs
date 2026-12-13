@@ -676,20 +676,33 @@ fn online_checkpoint_and_compaction_recover_at_each_directory_barrier() {
 
 #[test]
 fn online_manifest_preserves_concurrent_writes_and_pinned_reads() {
-    exercise_concurrent_online_publication(false, false);
+    exercise_concurrent_online_publication(PublicationCase::Inline);
 }
 
 #[test]
 fn v2_catalog_replays_definitions_appended_after_capture_and_publishes_them() {
-    exercise_concurrent_online_publication(true, false);
+    exercise_concurrent_online_publication(PublicationCase::Segmented);
 }
 
 #[test]
 fn v2_catalog_replays_concurrent_definitions_with_a_partially_full_l0_batch() {
-    exercise_concurrent_online_publication(true, true);
+    exercise_concurrent_online_publication(PublicationCase::PartialBatch);
 }
 
-fn exercise_concurrent_online_publication(segmented: bool, batch_small: bool) {
+#[test]
+fn v2_last_l0_slot_folds_the_checkpoint_and_preserves_concurrent_writes() {
+    exercise_concurrent_online_publication(PublicationCase::LastSlot);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PublicationCase {
+    Inline,
+    Segmented,
+    PartialBatch,
+    LastSlot,
+}
+
+fn exercise_concurrent_online_publication(case: PublicationCase) {
     use hourwing_faultfs::{DirEntry, Metadata, Open};
     use hourwing_tablet_store::OnlineMaintenance;
     use parking_lot::Mutex;
@@ -746,7 +759,8 @@ fn exercise_concurrent_online_publication(segmented: bool, batch_small: bool) {
     let (clock, _, fs, baseline) = seed_baseline_cluster();
     drop(baseline);
     let mut config = TabletPoolConfig::default();
-    if segmented && !batch_small {
+    let segmented = case != PublicationCase::Inline;
+    if case == PublicationCase::Segmented {
         // Cover simultaneous L0 unlink and publication even when a new
         // checkpoint arrives on the same turn.
         config.planner_config.max_l0_batch = 1;
@@ -814,7 +828,27 @@ fn exercise_concurrent_online_publication(segmented: bool, batch_small: bool) {
         }
         seq
     };
+    let mut history = Vec::new();
+    let pinned_batch = if case == PublicationCase::LastSlot {
+        // Drain the two-scope seed, then overwrite one historical point
+        // in three small checkpoints. The fourth must never reach disk as L0.
+        assert_eq!(worker.step(&disk).unwrap().l0_splits, 1);
+        for value in 48..=50 {
+            history.push((write(value, true), value));
+            assert_eq!(worker.step(&disk).unwrap().compactions, 0);
+        }
+        assert_eq!(disk.lock().l0_part_ids(tid).unwrap().len(), 3);
+        Some(disk.lock().open_read_view(tid, scope, watermark).unwrap())
+    } else {
+        None
+    };
     let covered = write(51, true);
+    let before_fold = pinned_batch.as_ref().map(|_| {
+        history.push((covered, 51));
+        let image = fs.crash_image().recover();
+        fs.start_recording(128).unwrap();
+        image
+    });
     let staged_range = TimeRange::inclusive(8_000, 8_256).unwrap();
     let pinned_staging = disk
         .lock()
@@ -841,7 +875,13 @@ fn exercise_concurrent_online_publication(segmented: bool, batch_small: bool) {
         assert!(step.manifest_published);
         assert_eq!(step.checkpoint_parts, 1);
         assert_eq!(step.checkpoint_rows, 257);
-        assert_eq!(step.compactions, usize::from(!batch_small));
+        assert_eq!(
+            step.compactions,
+            usize::from(case != PublicationCase::PartialBatch)
+        );
+        if case == PublicationCase::LastSlot {
+            assert_eq!(step.l0_splits, 1);
+        }
         (committed, durable)
     });
     {
@@ -887,8 +927,70 @@ fn exercise_concurrent_online_publication(segmented: bool, batch_small: bool) {
         "the old L0 reader survives publication"
     );
     drop(pinned);
+    if let (Some(old), Some(before)) = (pinned_batch, before_fold) {
+        assert!(disk.lock().l0_part_ids(tid).unwrap().is_empty());
+        assert_eq!(
+            old.query_series_samples(series, range).unwrap()[0].value,
+            SampleValue::Float(50.0)
+        );
+        let steps = fs.steps();
+        let mut syncs = steps
+            .iter()
+            .filter(|s| s.op == Op::SyncAll && s.path.extension().is_some_and(|ext| ext == "part"));
+        let output = &syncs.next().expect("one synced L1").path;
+        assert!(syncs.next().is_none());
+        assert!(output
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("l1-"));
+        assert!(steps
+            .iter()
+            .filter(|s| s.op == Op::WriteAt && s.path.extension().is_some_and(|ext| ext == "part"))
+            .all(|s| &s.path == output));
+
+        // Repeat the same turn from its pre-publication image, failing the
+        // new L1's first sync. The old three L0s and WAL must still suffice.
+        let rule = Rule::once(
+            Op::SyncAll,
+            PathMatch::Exact(output.clone()),
+            Action::SyncFailure,
+        );
+        let faulty = FaultFs::new(before.clone(), 1, vec![rule]).unwrap();
+        let failed = Mutex::new(
+            PersistentTabletPool::open(faulty.clone(), "/v4", clock.clone(), config).unwrap(),
+        );
+        assert!(matches!(
+            OnlineMaintenance::default().step(&failed),
+            Err(ContractError::StorageIo(_))
+        ));
+        assert_eq!(faulty.faults().len(), 1);
+        drop(failed);
+        let replay = PersistentTabletPool::open(
+            before.crash_image().recover(),
+            "/v4",
+            clock.clone(),
+            config,
+        )
+        .unwrap();
+        assert_eq!(replay.l0_part_ids(tid).unwrap().len(), 3);
+        assert_eq!(
+            replay.tablet_fence_state(tid).unwrap().checkpoint_cut_seq,
+            history[2].0
+        );
+        let replayed = replay.open_read_view(tid, scope, watermark).unwrap();
+        assert_eq!(
+            replayed.query_series_samples(series, range).unwrap()[0].value,
+            SampleValue::Float(51.0)
+        );
+    }
     drop(disk);
 
+    let fs = if case == PublicationCase::LastSlot {
+        fs.crash_image().recover()
+    } else {
+        fs
+    };
     let mut recovered = PersistentTabletPool::open(
         fs.clone(),
         "/v4",
@@ -900,6 +1002,15 @@ fn exercise_concurrent_online_publication(segmented: bool, batch_small: bool) {
     assert_eq!(fence.checkpoint_cut_seq, covered);
     assert_eq!(fence.committed_seq, committed);
     assert_eq!(fence.durable_seq, durable);
+    for (seq, value) in history {
+        let old = recovered
+            .open_read_view(tid, scope, ReadWatermark::new(epoch, seq))
+            .unwrap();
+        assert_eq!(
+            old.query_series_samples(series, range).unwrap()[0].value,
+            SampleValue::Float(f64::from(value))
+        );
+    }
     let view = recovered.open_read_view(tid, scope, watermark).unwrap();
     assert_eq!(
         view.query_series_samples(series, range).unwrap()[0].value,

@@ -135,6 +135,7 @@ struct MergeTurns {
 
 enum CompactionKind {
     L0Split,
+    FoldL0,
     L1Merge,
     L1Split,
 }
@@ -510,7 +511,8 @@ impl OnlineMaintenance {
                     work.l1 = update.l1.clone();
                 }
             }
-            // Plan from the existing catalog. A checkpoint built this cycle is eligible next time.
+            // Plan from the existing catalog before considering the incoming checkpoint.
+            let mut fold_l0 = false;
             if let Some(kind) = self.compact(
                 fs.as_ref(),
                 &root,
@@ -526,22 +528,43 @@ impl OnlineMaintenance {
             )? {
                 stats.compactions += 1;
                 match kind {
-                    CompactionKind::L0Split => stats.l0_splits += 1,
+                    CompactionKind::L0Split | CompactionKind::FoldL0 => {
+                        stats.l0_splits += 1;
+                        fold_l0 = matches!(kind, CompactionKind::FoldL0);
+                    }
                     CompactionKind::L1Merge => stats.l1_merges += 1,
                     CompactionKind::L1Split => {}
                 }
             }
             let (cut, count, mut by_scope) = work.checkpoint_prefix();
             let checkpointed = cut > work.cut;
+            if fold_l0 && (!checkpointed || count != work.staging.len() || by_scope.len() != 1) {
+                return Err(ContractError::CorruptFormat(
+                    "fold requires the complete single-scope checkpoint",
+                ));
+            }
             if checkpointed {
                 update.cut = cut;
                 update.staged_rows = count;
-                if split_windows
-                    && fits_single_l1(&by_scope, work.watermark, &classifier, max_part_span_ms)
+                if fold_l0
+                    || (split_windows
+                        && fits_single_l1(&by_scope, work.watermark, &classifier, max_part_span_ms))
                 {
-                    // Preserve every version just as an L0 checkpoint would.
                     // The same part, directory and manifest barriers guard this cut.
-                    let (scope_id, rows) = by_scope.pop_first().expect("single-scope checkpoint");
+                    let (scope_id, mut rows) =
+                        by_scope.pop_first().expect("single-scope checkpoint");
+                    if fold_l0 {
+                        rows = crate::compaction::fold_l0_checkpoint(
+                            fs.as_ref(),
+                            &root,
+                            work.id,
+                            &work.l0,
+                            scope_id,
+                            rows,
+                        )?;
+                        old_parts.extend(work.l0.keys().map(|&id| root.join(l0_part_filename(id))));
+                        update.l0 = Arc::default();
+                    }
                     let part_id = take_part_id(&mut next_part_id)?;
                     let meta = outputs.write_l1(
                         &root.join(l1_part_filename(part_id)),
@@ -765,10 +788,17 @@ impl OnlineMaintenance {
 
         let (old_l1, new_parts, kind) = match task {
             CompactionTask::SplitL0ToL1 { l0_part_ids } => {
-                // Publish the incoming checkpoint as usual. Merge small L0s
-                // together on the next full or idle turn. Do not mark this
-                // catalog clean: a writer can stop immediately after this cut.
+                // Only fill the last slot after the ordinary planner has
+                // declined higher-priority work. Count a fold as one split.
                 if split_windows && batching && l0.len() == work.l0.len() {
+                    if l0.len() + 1 == config.planner_config.max_l0_batch
+                        && work.can_fold_small_l0(&l0, policy_for)
+                    {
+                        turns.l0_splits = turns.l0_splits.saturating_add(1);
+                        self.clean_catalogs.remove(&work.id);
+                        return Ok(Some(CompactionKind::FoldL0));
+                    }
+                    // Do not mark this catalog clean: a writer can stop after this cut.
                     return Ok(None);
                 }
                 let paths: Vec<_> = l0_part_ids
@@ -875,6 +905,51 @@ impl OnlineMaintenance {
 }
 
 impl Work {
+    // Require the complete captured queue to be an ordinary committed
+    // checkpoint. Concurrent appends are outside this snapshot and its cut.
+    fn can_fold_small_l0(
+        &self,
+        l0: &[&L0PartMeta],
+        policy_for: impl FnOnce(ScopeId) -> CompactionPolicy,
+    ) -> bool {
+        if self.replay_frames.is_some() || self.durable != self.watermark.committed_seq {
+            return false;
+        }
+        let Some(first) = l0.first().and_then(|part| part.sections.first()) else {
+            return false;
+        };
+        let scope = first.scope_id;
+        let policy = policy_for(scope);
+        let mut rows = self.staging.len() as u64;
+        let mut earliest = i64::MAX;
+        let mut latest = i64::MIN;
+        for part in l0 {
+            let [section] = part.sections.as_slice() else {
+                return false;
+            };
+            if section.scope_id != scope || !section.is_fully_visible_at(self.watermark) {
+                return false;
+            }
+            rows = rows.saturating_add(section.sample_count);
+            earliest = earliest.min(section.section_time_range.min_ts);
+            latest = latest.max(section.section_time_range.max_ts);
+        }
+        if rows > SMALL_MERGE_ROWS.min(policy.samples_max).min(policy.s_max) {
+            return false;
+        }
+        for row in self.staging.indexed_iter() {
+            if row.scope != scope
+                || row.origin.tablet_seq <= self.cut.0
+                || !row.origin.is_visible_at(self.watermark)
+            {
+                return false;
+            }
+            earliest = earliest.min(row.timestamp_ms);
+            latest = latest.max(row.timestamp_ms);
+        }
+        latest.saturating_sub(earliest) < policy.t_max_ms.max(1)
+    }
+
     fn can_batch_small_l0(&self, l0: &[&L0PartMeta], max_batch: usize) -> bool {
         !l0.is_empty()
             && l0.len() < max_batch
@@ -2097,6 +2172,37 @@ mod tests {
         part.sections[0].sample_count = SMALL_MERGE_ROWS + 1;
         assert!(!work.can_batch_small_l0(&[&part], 2));
         part.sections[0].sample_count = 1;
+
+        // Batching can still defer a split when folding would be unsafe.
+        let mut policy = ScopeTierConfig::default().default_policy_for_tier(ScopeTier::Small);
+        policy.t_max_ms = 1000;
+        let folds = |work: &Work, part: &L0PartMeta| {
+            work.can_fold_small_l0(&[part, part, part], |_| policy)
+        };
+        part.sections[0].sample_count = (SMALL_MERGE_ROWS - 1) / 3;
+        assert!(folds(&work, &part));
+        part.sections[0].sample_count += 1;
+        assert!(work.can_batch_small_l0(&[&part, &part, &part], 4));
+        assert!(!folds(&work, &part));
+        part.sections[0].sample_count = 1;
+        assert!(!work.can_fold_small_l0(&[&part], |_| CompactionPolicy { s_max: 1, ..policy }));
+        part.sections[0].section_time_range = TimeRange::inclusive(-999, -999).unwrap();
+        assert!(!folds(&work, &part));
+        part.sections[0].section_time_range = TimeRange::inclusive(-998, -998).unwrap();
+        assert!(folds(&work, &part));
+        part.sections[0].section_time_range = TimeRange::inclusive(1, 1).unwrap();
+        part.sections[0].max_origin.tablet_seq = 2;
+        assert!(!folds(&work, &part));
+        part.sections[0].max_origin.tablet_seq = 1;
+        part.sections[0].scope_id = ScopeId(3);
+        assert!(!folds(&work, &part));
+        part.sections[0].scope_id = scope;
+        work.replay_frames = Some(ReplayFrames::default());
+        assert!(!folds(&work, &part));
+        work.replay_frames = None;
+        work.durable = TabletSeq(2);
+        assert!(!folds(&work, &part));
+        work.durable = TabletSeq(1);
         work.cut = work.watermark.committed_seq;
         assert!(!work.can_batch_small_l0(&[&part], 2));
     }

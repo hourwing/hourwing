@@ -321,6 +321,44 @@ fn compact_versions(mut samples: Vec<TimedSample>) -> Vec<TimedSample> {
     samples
 }
 
+/// A checked single-window batch, in the same input order as a split with
+/// one more L0. The in-memory rows must come last even on exact origin ties.
+pub(crate) fn fold_l0_checkpoint<F: Fs>(
+    fs: &F,
+    dir: &Path,
+    tablet: TabletId,
+    parts: &BTreeMap<u64, L0PartMeta>,
+    scope: ScopeId,
+    checkpoint: Vec<TimedSample>,
+) -> Result<Vec<TimedSample>> {
+    let counts = parts
+        .values()
+        .flat_map(|p| p.sections.iter().map(|s| s.sample_count));
+    let mut rows = sample_buffer(counts.chain([checkpoint.len() as u64]))?;
+    let mut scratch = SamplePageScratch::default();
+    for (&id, part) in parts {
+        let path = dir.join(l0_part_filename(id));
+        let reader = open_l0_input(fs, &path, tablet)?;
+        // A missing scope would otherwise be a successful empty read. Never
+        // retire an input whose directory disagrees with the planned batch.
+        match (part.sections.as_slice(), reader.section_summaries()) {
+            ([planned], [actual])
+                if reader.part_id() == id
+                    && actual.scope_id == scope
+                    && planned.scope_id == scope
+                    && actual.sample_count == planned.sample_count
+                    && actual.section_time_range == planned.section_time_range
+                    && actual.min_origin == planned.min_origin
+                    && actual.max_origin == planned.max_origin => {}
+            _ => return Err(ContractError::CorruptFormat("L0 checkpoint input changed")),
+        }
+        reader.read_all_scope_samples_into(scope, &mut rows, &mut scratch)?;
+    }
+    drop(scratch);
+    rows.extend(checkpoint);
+    Ok(compact_versions(rows))
+}
+
 /// Sort once, grouping the newest window last, and return its start after
 /// deduplication. All versions of a point share the same window. The usual
 /// single-window path keeps the original sort key and skips the boundary search.
@@ -448,6 +486,19 @@ pub fn split_l0_parts_to_l1<F: Fs>(
     )
 }
 
+fn open_l0_input<F: Fs>(fs: &F, path: &Path, tablet_id: TabletId) -> Result<L0PartReader<F::File>> {
+    let file = fs
+        .open(path, Open::READ)
+        .map_err(|e| ContractError::StorageIo(format!("open L0 input {}: {e}", path.display())))?;
+    let reader = L0PartReader::open(file)?;
+    if reader.tablet_id() != tablet_id {
+        return Err(ContractError::CrossScopePartViolation(
+            "cannot split L0 parts belonging to different tablets",
+        ));
+    }
+    Ok(reader)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn split_l0_parts_to_l1_with_writer<F: Fs>(
     fs: &F,
@@ -469,15 +520,7 @@ pub(crate) fn split_l0_parts_to_l1_with_writer<F: Fs>(
     let mut scopes = BTreeSet::new();
 
     for path in l0_paths {
-        let file = fs.open(path, Open::READ).map_err(|e| {
-            ContractError::StorageIo(format!("open L0 input {}: {e}", path.display()))
-        })?;
-        let reader = L0PartReader::open(file)?;
-        if reader.tablet_id() != tablet_id {
-            return Err(ContractError::CrossScopePartViolation(
-                "cannot split L0 parts belonging to different tablets",
-            ));
-        }
+        let reader = open_l0_input(fs, path, tablet_id)?;
         for sec in reader.section_summaries() {
             scopes.insert(sec.scope_id);
         }
@@ -1831,15 +1874,41 @@ mod tests {
             origin: OriginSeq::new(Epoch(epoch), TabletSeq(seq), ordinal),
         };
         let mut inputs = Vec::new();
+        let mut catalog = BTreeMap::new();
         for (id, rows) in [
             (1, vec![row(1, 1, 1, 0, 10), row(1, 1, 2, 0, 20)]),
             (2, vec![row(1, 1, 1, 1, 11), row(1, 2, 2, 0, 30)]),
         ] {
             let path = dir.join(l0_part_filename(id));
-            write_l0_part_file(&fs, &path, id, tablet, BTreeMap::from([(scope, rows)]), -3)
-                .unwrap();
+            let meta =
+                write_l0_part_file(&fs, &path, id, tablet, BTreeMap::from([(scope, rows)]), -3)
+                    .unwrap();
+            catalog.insert(id, meta);
             inputs.push(path);
         }
+        // The last exact tie wins across disk and memory, including its
+        // start time. A lower ordinal arriving later cannot replace it.
+        let folded = fold_l0_checkpoint(
+            &fs,
+            dir,
+            tablet,
+            &catalog,
+            scope,
+            vec![
+                row(1, 1, 1, 1, 12),
+                row(1, 1, 1, 1, 13),
+                row(1, 1, 1, 0, 14),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            folded,
+            [
+                row(1, 1, 1, 1, 13),
+                row(1, 1, 2, 0, 20),
+                row(1, 2, 2, 0, 30),
+            ]
+        );
         let read = |path: &Path| {
             L1PartReader::open(fs.open(path, Open::READ).unwrap())
                 .unwrap()
