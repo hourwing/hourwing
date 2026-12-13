@@ -1601,6 +1601,11 @@ fn tablet_product_three_processes() {
             "hourwing_primary_write_replica_calls_total ",
             "hourwing_primary_write_commit_groups_total ",
             "hourwing_primary_write_queue_bytes ",
+            "hourwing_primary_write_shared_flush_hints_total ",
+            "hourwing_primary_write_maintenance_yield_microseconds_total ",
+            "hourwing_identity_overlay_payload_bytes ",
+            "hourwing_identity_slot_patch_bytes ",
+            "hourwing_storage_replica_replay_entries ",
         ] {
             let value = scrape
                 .lines()
