@@ -3792,27 +3792,26 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 "sample OriginSeq.epoch must satisfy 1 <= origin.epoch <= frame.epoch",
             ));
         }
-        let verify_samples = |directory: &ReplicaSeriesDirectory,
-                              mut installed: &[SeriesDef]|
-         -> Result<()> {
-            for sample in &frame.samples {
-                Self::verify_sample_id(
-                    directory,
-                    frame.scope_id,
-                    sample.series_id,
-                    &mut installed,
-                )?;
-                crate::codec::check_stored_value(&sample.value)?;
-                if sample.origin.epoch != origin_epoch.0
-                    || sample.origin.tablet_seq != frame.tablet_seq.0
-                {
-                    return Err(ContractError::CorruptFormat(
+        let verify_samples =
+            |directory: &ReplicaSeriesDirectory, mut installed: &[SeriesDef]| -> Result<()> {
+                for sample in &frame.samples {
+                    Self::verify_sample_id(
+                        directory,
+                        frame.scope_id,
+                        sample.series_id,
+                        &mut installed,
+                    )?;
+                    crate::codec::check_stored_value(&sample.value)?;
+                    if sample.origin.epoch != origin_epoch.0
+                        || sample.origin.tablet_seq != frame.tablet_seq.0
+                    {
+                        return Err(ContractError::CorruptFormat(
                         "sample OriginSeq mismatches replication frame (origin_epoch, tablet_seq)",
                     ));
+                    }
                 }
-            }
-            Ok(())
-        };
+                Ok(())
+            };
         let ledger_key = RetryLedgerKey::new(frame.scope_id, frame.sub_batch_id);
         let prior = if primary_replay
             && frame.piggybacked_committed_seq == frame.tablet_seq
