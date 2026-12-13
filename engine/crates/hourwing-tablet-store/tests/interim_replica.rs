@@ -1216,6 +1216,137 @@ fn cross_epoch_retries_survive_group_commit_and_restart() {
     assert_eq!(target.total_wal_syncs(), syncs);
 }
 
+fn assert_reused_write_is_still_a_retry(pool: &mut Pool, epoch: Epoch) {
+    let receipts = pool.export_portable_retry_ledger(TID).unwrap();
+    let current = receipts
+        .iter()
+        .find(|item| item.key.sub_batch_id == SubBatchId(1))
+        .unwrap();
+    assert_eq!(current.receipt.tablet_seq, TabletSeq(2));
+    let watermark = ReadWatermark::new(epoch, TabletSeq(3));
+    let before = rows(pool, watermark);
+    assert_eq!(before.len(), 1);
+    assert_eq!(before.values().next().unwrap(), "Float(2000.0)");
+    let syncs = pool.total_wal_syncs();
+    write(pool, epoch, 1, 1, 1000, false);
+    assert_eq!(pool.total_wal_syncs(), syncs);
+    assert_eq!(
+        pool.tablet_fence_state(TID).unwrap().durable_seq,
+        TabletSeq(3)
+    );
+    assert_eq!(rows(pool, watermark), before);
+}
+
+#[test]
+fn primary_wal_replay_prefers_the_new_client_generation_after_a_clock_reset() {
+    let fs = CrashFs::new();
+    let clock = Arc::new(SimClock::default());
+    let mut pool = primary(&fs, "/primary", &clock);
+    write(&mut pool, Epoch(1), 1, 1, 1000, true);
+    clock.advance_ms(DEFAULT_RETRY_LEDGER_TTL_MS - 10_000);
+    let pool = Mutex::new(pool);
+    assert!(
+        OnlineMaintenance::default()
+            .step(&pool)
+            .unwrap()
+            .manifest_published
+    );
+    let mut pool = pool.into_inner();
+    clock.advance_ms(11_000);
+    write(&mut pool, Epoch(1), 1, 1, 1000, true);
+    write(&mut pool, Epoch(1), 2, 1, 1000, true);
+    assert_eq!(
+        pool.tablet_fence_state(TID).unwrap().committed_seq,
+        TabletSeq(3)
+    );
+    drop(pool);
+
+    let reset = Arc::new(SimClock::default());
+    let mut recovered = open(&fs.crash_image().recover(), "/primary", &reset);
+    assert_eq!(recovered.replica_replay_count(), 0);
+    let receipts = recovered.export_portable_retry_ledger(TID).unwrap();
+    assert_eq!(
+        receipts
+            .iter()
+            .find(|item| item.key.sub_batch_id == SubBatchId(1))
+            .unwrap()
+            .receipt
+            .tablet_seq,
+        TabletSeq(2)
+    );
+    reset.advance_ms(11_000);
+    assert_reused_write_is_still_a_retry(&mut recovered, Epoch(1));
+}
+
+#[test]
+fn rejoining_secondary_and_history_copy_keep_the_newest_client_generation() {
+    for include_at_enrollment in [true, false] {
+        let clock = Arc::new(SimClock::default());
+        let fs = CrashFs::new();
+        let mut source = primary(&CrashFs::new(), "/source", &clock);
+        let mut returning = open(&fs, "/return", &clock);
+        register(&mut returning, 1, TabletRole::Secondary);
+        write(&mut source, Epoch(1), 1, 1, 1000, false);
+        let frames = source.pending_primary_replication(TID, Epoch(1)).unwrap();
+        clock.advance_ms(100_000);
+        let replay = returning.apply_node_replicate_batch(NodeReplicateBatch { frames });
+        assert!(replay.results[0].is_ok());
+        source
+            .advance_committed_seq(TID, Epoch(1), TabletSeq(1))
+            .unwrap();
+        source.advance_incumbent_epoch(TID, Epoch(2)).unwrap();
+        clock.advance_ms(DEFAULT_RETRY_LEDGER_TTL_MS - 99_000);
+        write(&mut source, Epoch(2), 1, 1, 1000, true);
+        write(&mut source, Epoch(2), 2, 1, 1000, true);
+        clock.advance_ms(9_000);
+        let enrollment = source.export_enrollment(TID, Epoch(2)).unwrap();
+        let rejoin = Rejoin {
+            epoch: Epoch(2),
+            cut: enrollment.cut,
+            authoritative: enrollment.lineage,
+            max_local_by_slot: enrollment.max_local_by_slot,
+            retry_ledger: if include_at_enrollment {
+                enrollment.retry_ledger
+            } else {
+                Vec::new()
+            },
+            source: NodeId(1),
+        };
+        assert!(returning.rejoin_secondary(TID, &rejoin).unwrap());
+        let inspect = |target: &Pool| {
+            target
+                .export_portable_retry_ledger(TID)
+                .unwrap()
+                .into_iter()
+                .find(|item| item.key.sub_batch_id == SubBatchId(1))
+                .unwrap()
+        };
+        assert_eq!(
+            inspect(&returning).receipt.tablet_seq,
+            TabletSeq(if include_at_enrollment { 2 } else { 1 })
+        );
+        assert!(copy_one_slice(&source, &mut returning, Epoch(2), 16));
+        assert!(returning
+            .tablet_coverage(TID)
+            .unwrap()
+            .pending_seq_ranges()
+            .is_empty());
+        let receipt = inspect(&returning);
+        assert_eq!(receipt.receipt.tablet_seq, TabletSeq(2));
+        assert_eq!(receipt.receipt.epoch, Epoch(2));
+        assert_eq!(receipt.age_ms, 9_000);
+        assert_eq!(returning.replica_replay_count(), 1);
+        drop(returning);
+        let mut returning = open(&fs.crash_image().recover(), "/return", &clock);
+        clock.advance_ms(91_000);
+        assert_eq!(
+            returning.promote_to_primary(TID, Epoch(3)).unwrap(),
+            TabletSeq(3)
+        );
+        assert_reused_write_is_still_a_retry(&mut returning, Epoch(3));
+    }
+}
+
 #[test]
 fn delayed_first_delivery_does_not_strand_a_fresh_primary_sequence_after_ttl() {
     use hourwing_tablet_store::PreparedReplicateBatch;

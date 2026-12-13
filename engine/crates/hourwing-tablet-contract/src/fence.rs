@@ -156,10 +156,13 @@ impl LineageHistory {
 
     /// Looks up the originating `Epoch` for `seq` (`base_seq < seq <= durable_seq`).
     pub fn epoch_of(&self, seq: TabletSeq) -> Option<Epoch> {
-        self.spans
-            .iter()
-            .find(|s| s.start_seq <= seq && seq <= s.end_seq)
-            .map(|s| s.epoch)
+        // Imports can validate thousands of receipts against the same
+        // contiguous history. Avoid a full scan for each one.
+        if seq <= self.base_seq {
+            return None;
+        }
+        let index = self.spans.partition_point(|span| span.end_seq < seq);
+        self.spans.get(index).map(|span| span.epoch)
     }
 }
 
@@ -847,6 +850,27 @@ mod tests {
             )
             .expect("alloc");
         assert_eq!(def.series_id.local(), 9);
+    }
+
+    #[test]
+    fn lineage_lookup_matches_all_boundaries_with_a_compacted_prefix() {
+        let start = TabletSeq(17);
+        let mut history = LineageHistory::starting_after(start);
+        assert_eq!(history.epoch_of(start), None);
+        assert_eq!(history.epoch_of(TabletSeq(18)), None);
+        for seq in 18..=1024 {
+            history.record_seq(Epoch(seq / 3), TabletSeq(seq)).unwrap();
+        }
+        for seq in 0..=1025 {
+            assert_eq!(
+                history.epoch_of(TabletSeq(seq)),
+                (18..=1024).contains(&seq).then_some(Epoch(seq / 3))
+            );
+        }
+        let last = TabletSeq(u64::MAX);
+        let mut history = LineageHistory::starting_after(TabletSeq(u64::MAX - 1));
+        history.record_seq(Epoch(2), last).unwrap();
+        assert_eq!(history.epoch_of(last), Some(Epoch(2)));
     }
 
     #[test]

@@ -3,7 +3,8 @@
 //! and clock-skew-safe relative `age_ms` snapshot export/import (Contract Item 5, D6, M6, DEF-4).
 
 use crate::error::{ContractError, PayloadDigestMismatchError, Result};
-use crate::ids::{Epoch, ScopeId, SubBatchId, TabletSeq};
+use crate::fence::LineageHistory;
+use crate::ids::{Epoch, ReadWatermark, ScopeId, SubBatchId, TabletSeq};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound;
 use std::sync::Arc;
@@ -301,18 +302,36 @@ impl RetryLedger {
     /// Portable imports and duplicate lookups never use this path.
     pub fn install_replication(&mut self, entry: RetryLedgerEntry, now: MonoMillis) -> Result<()> {
         self.check_replication_order(&entry)?;
-        let key = IndexKey::from(entry.key);
+        self.install_wal_write(entry, now)?;
+        self.push_replication(entry);
+        Ok(())
+    }
+
+    /// Called only after checking the local data record against the durable
+    /// sequence. A restarted clock can make a previous client generation
+    /// from a checkpoint appear live during WAL recovery.
+    pub fn install_wal_write(&mut self, entry: RetryLedgerEntry, now: MonoMillis) -> Result<()> {
+        self.retire_earlier_generation(entry.key, entry.payload_sha256, entry.receipt);
+        self.install_entries(&[entry], now)
+    }
+
+    // Replaying the same position must not refresh its TTL. A conflicting
+    // digest must still be checked by the ordinary insert path.
+    fn retire_earlier_generation(
+        &mut self,
+        key: RetryLedgerKey,
+        digest: [u8; 32],
+        receipt: SubBatchReceipt,
+    ) {
+        let key = IndexKey::from(key);
         if let Some(prior) = self.get_live(&key) {
-            if prior.payload_sha256 == entry.payload_sha256
-                && prior.receipt.tablet_seq < entry.receipt.tablet_seq
-                && prior.receipt.epoch <= entry.receipt.epoch
+            if prior.payload_sha256 == digest
+                && prior.receipt.tablet_seq < receipt.tablet_seq
+                && prior.receipt.epoch <= receipt.epoch
             {
                 self.remove_live_key(key, prior.expires_at, prior.insert_seq);
             }
         }
-        self.install_entries(&[entry], now)?;
-        self.push_replication(entry);
-        Ok(())
     }
 
     /// Add only after validating a local SecondaryReplicate WAL record or
@@ -852,10 +871,50 @@ impl RetryLedger {
         entries: &[ExportedRetryLedgerEntry],
         target_now: MonoMillis,
     ) -> Result<()> {
+        self.merge_portable_entries(entries, target_now, false)
+    }
+
+    /// Only the primary's enrollment or an authenticated history slice may
+    /// advance a client receipt to a later position in the committed prefix.
+    /// Never create local replication proof when importing history.
+    pub fn install_committed_entries(
+        &mut self,
+        entries: &[ExportedRetryLedgerEntry],
+        target_now: MonoMillis,
+        cut: ReadWatermark,
+        lineage: &LineageHistory,
+    ) -> Result<()> {
+        for item in entries {
+            let SubBatchReceipt { epoch, tablet_seq } = item.receipt;
+            if !epoch.is_nonzero()
+                || tablet_seq == TabletSeq::ZERO
+                || epoch > cut.epoch
+                || tablet_seq > cut.committed_seq
+                || lineage
+                    .epoch_of(tablet_seq)
+                    .is_some_and(|known| known != epoch)
+            {
+                return Err(ContractError::InvalidArgument(
+                    "receipt outside committed history",
+                ));
+            }
+        }
+        self.merge_portable_entries(entries, target_now, true)
+    }
+
+    fn merge_portable_entries(
+        &mut self,
+        entries: &[ExportedRetryLedgerEntry],
+        target_now: MonoMillis,
+        committed: bool,
+    ) -> Result<()> {
         self.evict_expired(target_now);
         for item in entries {
             if item.age_ms >= self.config.ttl_ms {
                 continue;
+            }
+            if committed {
+                self.retire_earlier_generation(item.key, item.payload_sha256, item.receipt);
             }
             let remaining_ms = self.config.ttl_ms - item.age_ms;
             let expires_at = MonoMillis(target_now.0.saturating_add(remaining_ms));
@@ -884,6 +943,91 @@ mod tests {
 
     fn digest(tag: u8) -> [u8; 32] {
         [tag; 32]
+    }
+
+    #[test]
+    fn only_a_verified_newer_position_can_replace_a_live_client_receipt() {
+        let mut lineage = LineageHistory::new();
+        lineage.record_seq(Epoch(1), TabletSeq(1)).unwrap();
+        lineage.record_seq(Epoch(2), TabletSeq(2)).unwrap();
+        lineage.record_seq(Epoch(2), TabletSeq(3)).unwrap();
+        let cut = ReadWatermark::new(Epoch(2), TabletSeq(2));
+        let mut ledger = RetryLedger::new(RetryLedgerConfig::default()).unwrap();
+        let key = RetryLedgerKey::new(ScopeId(2), SubBatchId(43));
+        let old = ExportedRetryLedgerEntry {
+            key,
+            receipt: SubBatchReceipt {
+                epoch: Epoch(1),
+                tablet_seq: TabletSeq(1),
+            },
+            payload_sha256: digest(10),
+            age_ms: DEFAULT_RETRY_LEDGER_TTL_MS - 500,
+        };
+        let next = ExportedRetryLedgerEntry {
+            receipt: SubBatchReceipt {
+                epoch: Epoch(2),
+                tablet_seq: TabletSeq(2),
+            },
+            age_ms: 10_000,
+            ..old
+        };
+        let now = MonoMillis(10);
+        ledger.install_portable_entries(&[old, next], now).unwrap();
+        assert_eq!(ledger.export_portable_entries(now), vec![old]);
+        for (epoch, seq) in [(0, 2), (1, 2), (2, 0), (2, 3), (3, 2)] {
+            let invalid = ExportedRetryLedgerEntry {
+                receipt: SubBatchReceipt {
+                    epoch: Epoch(epoch),
+                    tablet_seq: TabletSeq(seq),
+                },
+                ..next
+            };
+            assert!(ledger
+                .install_committed_entries(&[next, invalid], now, cut, &lineage)
+                .is_err());
+            assert_eq!(ledger.export_portable_entries(now), vec![old]);
+        }
+        let changed = ExportedRetryLedgerEntry {
+            payload_sha256: digest(11),
+            ..next
+        };
+        assert!(matches!(
+            ledger.install_committed_entries(&[changed], now, cut, &lineage),
+            Err(ContractError::PayloadDigestMismatch(_))
+        ));
+        let expired = ExportedRetryLedgerEntry {
+            age_ms: DEFAULT_RETRY_LEDGER_TTL_MS,
+            ..next
+        };
+        ledger
+            .install_committed_entries(&[expired], now, cut, &lineage)
+            .unwrap();
+        assert_eq!(ledger.export_portable_entries(now), vec![old]);
+        ledger
+            .install_committed_entries(&[next], now, cut, &lineage)
+            .unwrap();
+        assert_eq!(ledger.export_portable_entries(now), vec![next]);
+        let later = MonoMillis(now.0 + 1_000);
+        let repeated = ExportedRetryLedgerEntry { age_ms: 0, ..next };
+        ledger
+            .install_committed_entries(&[old, repeated], later, cut, &lineage)
+            .unwrap();
+        assert_eq!(
+            ledger.export_portable_entries(later),
+            vec![ExportedRetryLedgerEntry {
+                age_ms: 11_000,
+                ..next
+            }]
+        );
+        assert_eq!(ledger.local_replications().len(), 0);
+        assert_eq!(
+            ledger.check(
+                key,
+                &digest(10),
+                MonoMillis(now.0 + DEFAULT_RETRY_LEDGER_TTL_MS - 10_000)
+            ),
+            Ok(LedgerLookup::Fresh)
+        );
     }
 
     #[test]

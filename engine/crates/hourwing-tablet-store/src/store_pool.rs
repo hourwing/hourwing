@@ -1634,13 +1634,13 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 } else {
                     reopen_now
                 };
-                Arc::make_mut(&mut state.retry_ledger).install_entries(
-                    &[hourwing_tablet_contract::retry_ledger::RetryLedgerEntry {
+                Arc::make_mut(&mut state.retry_ledger).install_wal_write(
+                    RetryLedgerEntry {
                         key: RetryLedgerKey::new(rec.header.scope_id, *sub_batch_id),
                         payload_sha256: *payload_sha256,
                         receipt,
                         recorded_at: eff_recorded,
-                    }],
+                    },
                     reopen_now,
                 )?;
                 state.append_staging_samples(rec.header.scope_id, seq, samples)?;
@@ -4895,8 +4895,12 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             let e = state.fence.max_local_by_slot.entry(slot).or_insert(0);
             *e = (*e).max(max_local);
         }
-        Arc::make_mut(&mut state.retry_ledger)
-            .install_portable_entries(&header.retry_ledger_entries, now_ms)?;
+        Arc::make_mut(&mut state.retry_ledger).install_committed_entries(
+            &header.retry_ledger_entries,
+            now_ms,
+            ReadWatermark::new(header.source_epoch, end),
+            &state.fence.lineage,
+        )?;
 
         // Validate all defs and samples BEFORE writing part files.
         if let Some(parts) = &staged {

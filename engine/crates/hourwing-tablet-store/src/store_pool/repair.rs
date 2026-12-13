@@ -660,7 +660,12 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             .filter(|e| e.receipt.tablet_seq <= keep)
             .collect();
         ledger.install_portable_entries(&kept_receipts, now)?;
-        ledger.install_portable_entries(&rejoin.retry_ledger, now)?;
+        ledger.install_committed_entries(
+            &rejoin.retry_ledger,
+            now,
+            ReadWatermark::new(rejoin.epoch, rejoin.cut),
+            &lineage,
+        )?;
         for receipt in state.retry_ledger.local_replications() {
             if receipt.receipt.tablet_seq <= keep {
                 ledger.remember_replication(*receipt)?;

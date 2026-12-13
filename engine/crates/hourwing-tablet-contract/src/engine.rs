@@ -1652,8 +1652,7 @@ impl<C: Clock> TabletStorageEngine for MemTabletEngine<C> {
             .export_portable_entries(source_now)
             .into_iter()
             .filter(|e| {
-                e.receipt.epoch <= effective_wm.epoch
-                    && e.receipt.tablet_seq <= effective_wm.committed_seq
+                e.receipt.epoch <= slice_wm.epoch && e.receipt.tablet_seq <= slice_wm.committed_seq
             })
             .collect();
 
@@ -1730,9 +1729,12 @@ impl<C: Clock> TabletStorageEngine for MemTabletEngine<C> {
             let e = state.fence.max_local_by_slot.entry(slot).or_insert(0);
             *e = (*e).max(max_local);
         }
-        state
-            .retry_ledger
-            .install_portable_entries(&header.retry_ledger_entries, now_ms)?;
+        state.retry_ledger.install_committed_entries(
+            &header.retry_ledger_entries,
+            now_ms,
+            ReadWatermark::new(header.source_epoch, end),
+            &state.fence.lineage,
+        )?;
 
         for chunk in chunks {
             for def in &chunk.series_defs {
