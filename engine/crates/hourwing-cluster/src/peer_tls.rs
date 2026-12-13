@@ -213,14 +213,15 @@ pub fn create_peer_certificates(out: &Path) -> Result<Vec<PathBuf>, String> {
     create_peer_certificates_for_nodes(out, VOTERS.len())
 }
 
-/// Issue identities for a fresh, fixed-size storage cluster using the same CA on repeat calls.
+/// Issue identities for a fresh, fixed-size storage cluster using the same CA on repeat calls:
+/// one node in single-node mode, or three to six.
 pub fn create_peer_certificates_for_nodes(
     out: &Path,
     count: usize,
 ) -> Result<Vec<PathBuf>, String> {
-    if !(VOTERS.len()..=MAX_STORAGE_NODES).contains(&count) {
+    if count != 1 && !(VOTERS.len()..=MAX_STORAGE_NODES).contains(&count) {
         return Err(format!(
-            "storage node count must be in 3..={MAX_STORAGE_NODES}"
+            "storage node count must be 1 (single-node mode) or in 3..={MAX_STORAGE_NODES}"
         ));
     }
     let nodes: Vec<_> = (1..=count as u64).collect();
@@ -434,6 +435,15 @@ mod tests {
         assert!(create_peer_certificates_for_nodes(&out, 2).is_err());
         assert!(create_peer_certificates_for_nodes(&out, 7).is_err());
         assert!(!out.exists());
+        let single = temp.path().join("single");
+        assert_eq!(
+            create_peer_certificates_for_nodes(&single, 1)
+                .unwrap()
+                .len(),
+            2
+        );
+        PeerTls::load(&single.join("node-1"), PeerIdentity::Node(1), &[1]).unwrap();
+        assert!(!single.join("node-2").exists());
         create_peer_certificates_for_nodes(&out, 4).unwrap();
         let fourth = out.join("node-4");
         assert!(!out.join("node-5").exists());

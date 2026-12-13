@@ -1640,6 +1640,13 @@ impl ClusterRuntime {
         self.config.tablet_count
     }
 
+    /// Single-node mode keeps one replica of every tablet: one local `fdatasync` acknowledges a
+    /// write, and losing that disk loses acknowledged writes.
+    #[inline]
+    pub const fn single_replica(&self) -> bool {
+        self.config.node_count == 1
+    }
+
     #[inline]
     pub fn cluster_dir(&self) -> &Path {
         &self.config.cluster_dir
@@ -1990,7 +1997,7 @@ impl ClusterRuntime {
             let mut raft_leader: Option<u64> = None;
             let mut raft_term: Option<u64> = None;
             let mut cluster_version = json!(null);
-            let mut raft_members = crate::product::VOTERS.to_vec();
+            let mut raft_members = crate::product::genesis_voters(self.config.node_count).to_vec();
             let mut raft_learners = Vec::<u64>::new();
             let mut expansion = json!(null);
             let mut storage_nodes = json!([]);
@@ -2193,11 +2200,18 @@ impl ClusterRuntime {
             )
         };
 
+        let durability = match (self.product.is_some(), self.single_replica()) {
+            (true, true) => "one replica: a write is acknowledged after one local fdatasync, and losing this disk loses acknowledged writes",
+            (true, false) => "two replicas: a write is acknowledged after fdatasync on two storage nodes",
+            (false, _) => "development cluster: every node shares one process and one data directory",
+        };
         json!({
             "status": "success",
             "data": {
                 "cluster": cluster_name,
                 "mode": mode,
+                "replication_factor": if self.single_replica() { 1 } else { 2 },
+                "durability": durability,
                 "allocator": crate::ALLOCATOR_NAME,
                 "self": self_info,
                 "summary": summary_json,

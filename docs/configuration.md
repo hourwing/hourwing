@@ -1,6 +1,6 @@
 # Hourwing Configuration Reference
 
-This reference covers the managed cluster (`start` and `join`), individually configured servers (`--tablet-config`), stateless gateways (`--role gateway`), the single-process development cluster (`--tablet-cluster-dir` alone), and Docker containers.
+This reference covers the managed cluster (`start` and `join`), single-node mode (`start --single-node`), individually configured servers (`--tablet-config`), stateless gateways (`--role gateway`), the single-process development cluster (`--tablet-cluster-dir` alone), and Docker containers.
 
 ---
 
@@ -75,6 +75,31 @@ Use the same build on both machines. In this example the first machine has priva
 
 The `--cluster` argument names a local private **directory**. There is no public join endpoint. The regression uses separate processes, certificates and data directories on loopback. Independent-machine throughput and resilience remain [M1-G8 work](../ROADMAP.md#current-milestone-m1--distributed-tablet-core-10m-series-and-scale-out).
 
+### Single-node mode
+
+For evaluation and small installations that accept a single copy of the data, run one storage process that keeps the only replica of every tablet:
+
+```bash
+hourwing start --single-node --dir ./hourwing-data
+```
+
+**A write is acknowledged after one local `fdatasync`, and losing this disk loses acknowledged writes.** The process serves the HTTP API itself; there is no gateway. Startup logs a warning, `hourwing status` prints `RF=1 | WARNING`, and `/api/v1/status/cluster` reports `"replication_factor": 1` and a `durability` sentence (clusters report `2`). The first start decides the mode for the life of the directory.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--dir` | `./hourwing-data` | New directory or an empty private directory with mode `0700`. Keep its entire contents private: it holds the CA signing key. Back it up as one unit. |
+| `--listen` | `127.0.0.1:9201` | Client HTTP address. A non-loopback address requires `--allow-anonymous`. |
+| `--peer` | `127.0.0.1:9301` | Mutual-TLS RPC address of the node's own control plane. Private or loopback. **Fixed on first start.** |
+| `--tablet-count` | `8` | Power of two in 2..=4096. **Fixed on first start.** One process gains little from more tablets. |
+| `--retention-period` | unlimited | Saved on first start. A later value overrides it for that run. |
+| `--memory-percent`, `--memory-budget-mib` | 60%, no additional cap | The [process target](#process-memory-targets) of this one process. |
+| `--threads`, `--allow-anonymous`, `--log-format`, `--log-level` | As in the [flag reference](#complete-cli-flag-reference) | |
+
+Stop the process with Ctrl-C or `SIGTERM`. It exits at once because no other node can take its tablets, and writes fail until it is back. Restart with the same command. A second process on the directory is refused. The directory holds `host.lock`, `initialized.json` and `state/`, which contains the one-peer `cluster.json`, the `tls/` identities and the data directory `node-1/`.
+
+- **A lost disk stays lost.** Once node 1 has enrolled, a missing `state/node-1` or enrollment marker stops startup with `lost its data`. Hourwing never starts an empty replacement, which would silently drop every acknowledged write. Restore the whole directory from a backup or start a new one.
+- **No path to or from a cluster.** `hourwing start` without `--single-node` and `hourwing join` refuse a single-node directory before changing anything. A one-peer manifest rejects `join_peers`. A cluster never drops to one replica: only a first start with one peer selects this mode. There is no in-place conversion in either direction.
+
 ### Distributed Storage / All-in-One Node
 
 ```bash
@@ -108,7 +133,7 @@ hourwing \
 hourwing cert --out DIR [--nodes N]
 ```
 
-The default is three storage nodes. For a new six-node cluster, run `hourwing cert --out DIR --nodes 6`. This creates `DIR/ca.pem` and `DIR/ca.key` (a private ECDSA P-256 CA valid for 10 years) and directories `node-1` through `node-N` and `gateway`. Each contains `ca.pem`, `cert.pem` and `key.pem` (5-year certificates, keys written `0600`). Node certificates name `node-N.hourwing` and work as server and client. The shared gateway certificate names `gateway.hourwing` and works only as a client. Existing files are never overwritten. Repeating the command with the same node count reissues any missing identity directory from the same CA. Issuing a certificate does not change membership.
+The default is three storage nodes. For a new six-node cluster, run `hourwing cert --out DIR --nodes 6`. This creates `DIR/ca.pem` and `DIR/ca.key` (a private ECDSA P-256 CA valid for 10 years) and directories `node-1` through `node-N` and `gateway`. Each contains `ca.pem`, `cert.pem` and `key.pem` (5-year certificates, keys written `0600`). Node certificates name `node-N.hourwing` and work as server and client. The shared gateway certificate names `gateway.hourwing` and works only as a client. Existing files are never overwritten. Repeating the command with the same node count reissues any missing identity directory from the same CA. Issuing a certificate does not change membership. `--nodes 1` issues the identities for a manually configured [single-node](#single-node-mode) manifest.
 
 All peer RPC (Raft, replication, primary writes, reads, status) uses TLS 1.3 with mandatory client certificates from this CA. A client checks that the server is `node-<target>`, and a server takes the caller's identity from its certificate, so a request cannot name another sender. Gateways may only call client and status methods. At startup a process refuses a certificate that does not chain to its `ca.pem` or does not name exactly its own identity.
 
@@ -118,7 +143,7 @@ All peer RPC (Raft, replication, primary writes, reads, status) uses TLS 1.3 wit
 hourwing --tablet-cluster-dir /tmp/hourwing-dev --listen 127.0.0.1:9201 --threads 4
 ```
 
-Runs three in-process storage nodes (`--tablet-nodes`, default `3`) and `--tablet-count` tablets (default `8`) under one directory. Use it for local development and PromQL conformance replays; it is not a production topology. The removed single-node engine's `--data-dir` flag is rejected with an explanatory error.
+Runs three in-process storage nodes (`--tablet-nodes`, default `3`) and `--tablet-count` tablets (default `8`) under one directory. Use it for local development and PromQL conformance replays; it is not a production topology. The removed single-node engine's `--data-dir` flag is rejected with an error that points to [single-node mode](#single-node-mode).
 
 ### Operator Inspection CLI
 
@@ -397,8 +422,8 @@ Hourwing persists topology identity in `tablet-identity.json` on first boot to p
 | --- | :---: | --- | :---: | --- |
 | `cluster` | Yes | String | **Immutable** | Non-empty cluster name recorded in disk identity and status APIs. |
 | `tablets` | Yes | Integer (`u16`) | **Immutable** | Power of two in `2..=4096` (e.g. `16`, `32`, `64`). `32` is recommended for 3-node clusters. |
-| `peers` | Yes | Map from ID to `IP:PORT` or `HOST:PORT` | **Immutable** | Three to six consecutive IDs starting at 1 with distinct addresses (`port != 0`): private or loopback IPv4/IPv6 sockets, or DNS host names. A name is resolved for every new connection and only its private or loopback addresses are used, so a node keeps its identity when its IP changes. Above three nodes, provide at least as many tablets as nodes. |
-| `join_peers` | No | Map from ID to `IP:PORT` or `HOST:PORT` | **Append only, live** | Consecutive IDs after `peers`, distinct addresses under the same rules. Six total storage nodes maximum. See [online storage expansion](#online-storage-expansion). |
+| `peers` | Yes | Map from ID to `IP:PORT` or `HOST:PORT` | **Immutable** | Three to six consecutive IDs starting at 1 with distinct addresses (`port != 0`): private or loopback IPv4/IPv6 sockets, or DNS host names. A name is resolved for every new connection and only its private or loopback addresses are used, so a node keeps its identity when its IP changes. Above three nodes, provide at least as many tablets as nodes. ID `1` alone selects [single-node mode](#single-node-mode) with one replica. |
+| `join_peers` | No | Map from ID to `IP:PORT` or `HOST:PORT` | **Append only, live** | Consecutive IDs after `peers`, distinct addresses under the same rules. Six total storage nodes maximum. Rejected with a single peer. See [online storage expansion](#online-storage-expansion). |
 | `route_key_shared_k` | No | Map `RouteKey -> u16` | **Immutable** | Number of shared macro-segments (`1..=32`) assigned to a newly created user RouteKey. Default is `4`. Set to `32` to stripe that route across the entire slot space. |
 | `retention_period` | No | Duration string | **Mutable** | Human-readable TTL (`ms`, `s`, `m`, `h`, `d`, `w`; e.g. `"7d"`, `"30d"`, `"15m"`). Omitting disables TTL expiration. Overridden by `--retention-period`. |
 | `self_monitoring` | No | Boolean | **Mutable** | Default `false`. When `true`, nodes periodically emit runtime & storage metrics into `hourwing-internal`. Overridden by `--self-monitoring`. |
@@ -486,6 +511,7 @@ Exceeding a cardinality limit returns HTTP `429 Too Many Requests`. Tablets comm
 
 - **Synchronous RF=2 Write ACK**: Every Remote Write returns HTTP `204 No Content` only after both the tablet primary and secondary durably append and `fdatasync` their shared group-commit WAL.
 - **Under-Replicated Fail-Closed Behavior**: If a tablet lacks a second durable replica (for example, two nodes are down or a replacement replica is unreachable), writes touching that tablet fail closed (HTTP `503`) rather than silently downgrading to RF=1.
+- **Single-Node Mode** is the only one-replica configuration. It is chosen by a one-peer genesis manifest and never entered by a cluster. Its writes are acknowledged after one local `fdatasync`, and a lost disk loses acknowledged writes.
 - **Replica Repair**: When a storage node stops sending heartbeats for 8 seconds, or announces a planned shutdown, the control-plane leader gives each tablet with a replica on it an interim replica on another live node. The interim replica holds no history but accepts new writes at once, so every acknowledgement still lands on two disks; the absent node keeps its data as a read-only donor. A node that returns within `dead_node_delay` copies only the writes it missed and takes its tablets back. After `dead_node_delay` the interim replica copies the history in bounded, resumable slices at up to 32 MiB/s per node and becomes a full replica. Reads of older data never use an interim replica; while the only full replica is unavailable they fail closed with a coverage error.
 - **Backfill progress** is saved with each page. A reply is limited to 96 MiB even when all samples have the same timestamp. The limit applies to the encoded reply, not the process's memory. The cluster status API reports `primary_caught_up`, `secondary_caught_up` and `secondary_backfill_started` per tablet. Matching committed sequence numbers alone do not prove historical coverage.
 - **Repair diagnostics** in `nodes[].repair` include rows, bytes and pages copied since process start, the last successful page time (`last_backfill_success_ms`, Unix milliseconds, zero before the first success), and the most recent failed attempt (`last_backfill_failure`). The failure records the tablet and the failed stage per source. An empty source map means no donor was available. A later success does not erase this history. Use the per-tablet coverage flags for current readiness and node logs for full error details.

@@ -614,6 +614,10 @@ impl CpReplicatedCatalog {
         now: MonoInstant,
         timing: LeaseTimingConfig,
     ) -> (Vec<CpFailover>, Vec<(u64, String)>) {
+        // Single-node mode: the only storage node holds the only replica of every tablet.
+        if self.storage_nodes.len() < 2 {
+            return (Vec::new(), Vec::new());
+        }
         let absent = |n: u64| missing.contains(&n) || departing.contains(&n);
         let mut planned = Vec::new();
         let mut stuck = Vec::new();
@@ -1609,6 +1613,35 @@ mod tests {
         assert!(t.retained_donors[&2].holds_history());
         // The interim pair is stable while the donor stays away.
         assert!(plan(&catalog, &[1, 3], &[], &vol, 2).is_empty());
+    }
+
+    #[test]
+    fn single_node_tablets_keep_their_only_replica_without_stuck_reports() {
+        let mut catalog = CpReplicatedCatalog::default();
+        for spec in crate::runtime::build_uniform_shared_specs(1, 4).unwrap() {
+            catalog
+                .insert_tablet_spec(&SerTabletSpec::from(&spec))
+                .unwrap();
+        }
+        assert_eq!(
+            catalog.storage_nodes.keys().copied().collect::<Vec<_>>(),
+            [1]
+        );
+        let mut vol = LeaderVolatileMemory::new();
+        for t in catalog.tablets.values() {
+            assert_eq!((t.primary, t.secondary), (1, None));
+            vol.installed
+                .insert((TabletId(t.tablet_id), NodeId(1)), Epoch(t.epoch));
+        }
+        let (changes, stuck) = catalog.plan_reconfigurations(
+            &BTreeSet::from([1]),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &vol,
+            MonoInstant(1),
+            LeaseTimingConfig::default(),
+        );
+        assert!(changes.is_empty() && stuck.is_empty(), "{stuck:?}");
     }
 
     #[test]

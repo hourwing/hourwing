@@ -37,6 +37,16 @@ hourwing join --cluster ./hourwing-data --node 4
 
 迁移本地集群前，先停掉所有进程，再按[离线备份与恢复指南](docs/offline-backup.md)操作。备份里含有私钥，请妥善保管。
 
+### 单进程、一份数据
+
+做评估或小规模部署、能接受数据只存一份时，可以只跑一个进程：
+
+```bash
+hourwing start --single-node --dir ./hourwing-single
+```
+
+每个分片只有这一份副本，写入在本机 `fdatasync` 一次后就确认，所以**这块盘坏了，已确认的写入也会丢**。`hourwing status` 会打出警告。这个目录永远不能加入集群，也不能变成集群。详见[单节点模式](docs/configuration.md#single-node-mode)。
+
 ### 用 Docker Compose 启动本地控制台
 
 > 如果想保留正在运行的 Hourwing 集群，同时从头试跑一套，请使用[独立的 Docker 环境](deploy/docker-compose/README.md#try-a-second-copy)。
@@ -71,7 +81,7 @@ hourwing join --cluster ./hourwing-data --node 4
 
 - 如果某个分片找不到第二个能落盘的副本，写入这个分片会收到 `HTTP 503`。在[首页示意图](https://hourwing.com/?lang=zh)上切换副本状态，就能看到确认条件的变化，不会影响真实集群。
 - [有界模型检查](specs/tla/README.md)覆盖特定故障场景。到目前为止，所有故障实测（包括下表里的时间）都来自同一台主机上的三个进程（[故障切换探针](bench/product-path/failover-probe.py)），说明不了整台机器、一块磁盘或机器之间的网络出故障时会怎样。
-- Hourwing 目前是**开发预览版**。[兼容策略](docs/compatibility.md)说明了节点如何协商协议版本、通过 Raft 维护集群版本。节点重启回来后，现在会[把副本迁回去](docs/evidence/2026-12-13-planned-return.md)；每次发版都要先通过从上一版开始的[滚动升级门槛](docs/evidence/2026-12-13-rolling-upgrade.md)：在一台主机上逐台重启，每台停 1 秒或 10 秒，都没有拒绝任何写入。两个正式版本之间的升级，要等 `v0.1` 发布后才能实测。在一台 Linux 主机上做的[断电、网络分区和慢盘测试](docs/evidence/2026-12-13-single-host-failure-gate.md)没有丢失任何已确认的写入；共享 WAL 微基准（[`M1-G3`](docs/evidence/2026-12-13-m1-g3-product-engine.md)）发现，一个请求写 16 或 32 个 tablet，吞吐比只写一个 tablet 低 9% 到 45%。之前在 [Kubernetes 上逐台重启](docs/evidence/2026-12-12-helm-elasticity-on-kind.md)后大部分主副本集中到一个节点，那是副本迁回功能合入之前测的，之后还没有在 Kubernetes 上复测。按[路线图](ROADMAP.md)，`v0.1` 之后会优先控制内存用量，并验证持续负载下的恢复。发布 `v1.0` 前，还要在独立主机上完成千万序列测试（G7）和三台扩至六台的在线扩容测试（G8）。
+- Hourwing 目前是**开发预览版**。[兼容策略](docs/compatibility.md)说明了节点如何协商协议版本、通过 Raft 维护集群版本。节点重启回来后，现在会[把副本迁回去](docs/evidence/2026-12-13-planned-return.md)；每次发版都要先通过从上一版开始的[滚动升级门槛](docs/evidence/2026-12-13-rolling-upgrade.md)：在一台主机上逐台重启，每台停 1 秒或 10 秒，都没有拒绝任何写入。两个正式版本之间的升级，要等 `v0.1` 发布后才能实测。在一台 Linux 主机上做的[断电、网络分区和慢盘测试](docs/evidence/2026-12-13-single-host-failure-gate.md)没有丢失任何已确认的写入；共享 WAL 微基准（[`M1-G3`](docs/evidence/2026-12-13-m1-g3-product-engine.md)）发现，一个请求写 16 或 32 个 tablet，吞吐比只写一个 tablet 低 9% 到 45%。之前在 [Kubernetes 上逐台重启](docs/evidence/2026-12-12-helm-elasticity-on-kind.md)后大部分主副本集中到一个节点，那是副本迁回功能合入之前测的，之后还没有在 Kubernetes 上复测。评估和小规模部署可以用[单节点模式](docs/configuration.md#single-node-mode)：一个进程，数据只存一份。按[路线图](ROADMAP.md)，`v0.1` 之后会优先控制内存用量，并验证持续负载下的恢复。发布 `v1.0` 前，还要在独立主机上完成千万序列测试（G7）和三台扩至六台的在线扩容测试（G8）。
 
 #### 故障时客户端会看到什么
 

@@ -18,7 +18,9 @@ const PRIMARY_WORKERS: usize = 4;
 pub(super) const QUEUE_WAIT: Duration = Duration::from_secs(8);
 
 type WriteReply = Result<Vec<TicketLease>, ClusterHttpError>;
-type ReplicaBatches = BTreeMap<NodeId, BTreeMap<(TabletId, TabletSeq), ReplicateWrite>>;
+/// Frames by secondary. `None` holds single-node tablets, which `run_primary_group` admits only
+/// in single-node mode: the primary's own `fdatasync` made them durable.
+type ReplicaBatches = BTreeMap<Option<NodeId>, BTreeMap<(TabletId, TabletSeq), ReplicateWrite>>;
 type TabletFailures = BTreeMap<TabletId, ClusterHttpError>;
 
 struct WriteQueueState {
@@ -575,13 +577,18 @@ fn check_route(
     fence: &TabletFenceState,
     group: ScopeGroupId,
     epoch: Epoch,
-    secondary: NodeId,
+    secondary: Option<NodeId>,
+    single: bool,
 ) -> Result<(), ClusterHttpError> {
-    if fence.installed_epoch != epoch
-        || active_primary(snap, group, id, fence)
-            .and_then(|route| route.secondary.as_ref())
-            .is_none_or(|replica| replica.node_id != secondary || !replica.healthy)
-    {
+    let placed = active_primary(snap, group, id, fence).is_some_and(|route| {
+        match (route.secondary.as_ref(), secondary) {
+            (Some(replica), Some(secondary)) => replica.node_id == secondary && replica.healthy,
+            // Only single-node mode places a tablet on one disk.
+            (None, None) => single,
+            _ => false,
+        }
+    });
+    if fence.installed_epoch != epoch || !placed {
         return Err(ClusterHttpError::unavailable(
             "RF=2 write placement unavailable",
         ));
@@ -593,7 +600,7 @@ fn storage_error(error: ContractError) -> ClusterHttpError {
     ClusterHttpError::unavailable(error.to_string())
 }
 
-fn remember_frame(batches: &mut ReplicaBatches, secondary: NodeId, frame: ReplicateWrite) {
+fn remember_frame(batches: &mut ReplicaBatches, secondary: Option<NodeId>, frame: ReplicateWrite) {
     // An exact retry may have found a receipt staged by another request in this
     // group. Only its first frame is forwarded, in per-tablet sequence order.
     batches
@@ -612,6 +619,9 @@ impl ClusterRuntime {
         rows: &[(SeriesId, i64, SampleValue)],
         starts: &[i64],
     ) -> Result<(), ClusterHttpError> {
+        if sub.secondary_node.is_none() && self.single_replica() {
+            return Ok(()); // No frame leaves a single node.
+        }
         sub.secondary_node
             .ok_or_else(|| ClusterHttpError::unavailable("RF=2 secondary required"))?;
         // Use the longest possible sequence encoding: the exact sequence is
@@ -673,6 +683,7 @@ impl ClusterRuntime {
     ) -> Result<(Vec<WriteReply>, Instant, bool), ClusterHttpError> {
         let (id, node) = self.product_node()?;
         let product = self.product()?;
+        let single = self.single_replica();
         let writes = &product.writes;
         writes.groups.fetch_add(1, Ordering::Relaxed);
         writes
@@ -715,21 +726,31 @@ impl ClusterRuntime {
                 let mut planned = Vec::with_capacity(subs.len());
                 let result: Result<(), ClusterHttpError> = subs.iter().try_for_each(|input| {
                     let sub = &input.sub;
-                    let secondary = sub
-                        .secondary_node
-                        .filter(|_| sub.primary_node == id)
-                        .ok_or_else(|| ClusterHttpError::unavailable("RF=2 secondary required"))?;
+                    if sub.primary_node != id || (sub.secondary_node.is_none() && !single) {
+                        return Err(ClusterHttpError::unavailable("RF=2 secondary required"));
+                    }
+                    let secondary = sub.secondary_node;
                     let fence = pool
                         .tablet_fence_state(sub.tablet_id)
                         .map_err(storage_error)?;
-                    check_route(id, &snapshot, fence, sub.scope_group, sub.epoch, secondary)?;
-                    let secondary_caught_up = active_primary(&snapshot, sub.scope_group, id, fence)
-                        .and_then(|route| route.secondary.as_ref())
-                        .is_some_and(|replica| {
-                            replica.node_id == secondary
-                                && replica.healthy
-                                && replica.coverage.is_fully_caught_up()
-                        });
+                    check_route(
+                        id,
+                        &snapshot,
+                        fence,
+                        sub.scope_group,
+                        sub.epoch,
+                        secondary,
+                        single,
+                    )?;
+                    // No secondary can miss a series definition in single-node mode.
+                    let secondary_caught_up = secondary.is_none()
+                        || active_primary(&snapshot, sub.scope_group, id, fence)
+                            .and_then(|route| route.secondary.as_ref())
+                            .is_some_and(|replica| {
+                                Some(replica.node_id) == secondary
+                                    && replica.healthy
+                                    && replica.coverage.is_fully_caught_up()
+                            });
                     let ticket = leases
                         .get(&sub.tablet_id)
                         .ok_or_else(|| ClusterHttpError::unavailable("primary lease missing"))?
@@ -846,12 +867,9 @@ impl ClusterRuntime {
             if !item.inline_defs.is_empty() {
                 had_new_series = true;
             }
-            let secondary = item
-                .secondary_node
-                .ok_or_else(|| ClusterHttpError::internal("durable item missing secondary"))?;
             remember_frame(
                 &mut replication,
-                secondary,
+                item.secondary_node,
                 ReplicateWrite {
                     group: item.scope_group,
                     tablet: item.tablet_id,
@@ -883,9 +901,6 @@ impl ClusterRuntime {
                 let mut leases = Vec::with_capacity(size);
                 for result in results.by_ref().take(size).map(|result| {
                     let item = result?;
-                    let secondary = item.secondary_node.ok_or_else(|| {
-                        ClusterHttpError::internal("durable item missing secondary")
-                    })?;
                     let ticket = tickets[&(id, item.tablet_id)];
                     let fence = node.check_primary_ticket(&pool, &ticket, self.clock.as_ref())?;
                     check_route(
@@ -894,7 +909,8 @@ impl ClusterRuntime {
                         fence,
                         item.scope_group,
                         item.epoch,
-                        secondary,
+                        item.secondary_node,
+                        single,
                     )?;
                     if fence.committed_seq < item.tablet_seq {
                         return Err(failed.get(&item.tablet_id).cloned().unwrap_or_else(|| {
@@ -930,7 +946,7 @@ impl ClusterRuntime {
             return Ok((failed, None));
         }
         let product = self.product()?;
-        type DurableMap = BTreeMap<TabletId, (ScopeGroupId, Epoch, NodeId, Vec<TabletSeq>)>;
+        type DurableMap = BTreeMap<TabletId, (ScopeGroupId, Epoch, Option<NodeId>, Vec<TabletSeq>)>;
         let mut per_peer = Vec::with_capacity(batches.len());
         {
             let pool = node.pool.read();
@@ -952,12 +968,30 @@ impl ClusterRuntime {
             }
         }
 
-        let send_peer = |rpc: PeerRpc,
-                         secondary: NodeId,
-                         batch: Vec<ReplicateWrite>,
-                         mut peer_failed: TabletFailures|
-         -> (TabletFailures, DurableMap, u64) {
+        let single = self.single_replica();
+        let send_peer = move |rpc: PeerRpc,
+                              secondary: Option<NodeId>,
+                              batch: Vec<ReplicateWrite>,
+                              mut peer_failed: TabletFailures|
+              -> (TabletFailures, DurableMap, u64) {
             let mut peer_durable = DurableMap::new();
+            let Some(peer) = secondary else {
+                // Only a single-node cluster may count the primary's own fdatasync as durable.
+                for frame in batch {
+                    if !single {
+                        peer_failed.entry(frame.tablet).or_insert_with(|| {
+                            ClusterHttpError::unavailable("RF=2 secondary required")
+                        });
+                    } else if !peer_failed.contains_key(&frame.tablet) {
+                        peer_durable
+                            .entry(frame.tablet)
+                            .or_insert_with(|| (frame.group, frame.epoch, None, Vec::new()))
+                            .3
+                            .push(frame.seq);
+                    }
+                }
+                return (peer_failed, peer_durable, 0);
+            };
             let mut replica_calls = 0u64;
             let mut pending = vec![batch.as_slice()];
             while let Some(part) = pending.pop() {
@@ -986,7 +1020,7 @@ impl ClusterRuntime {
                 let receipts = encoded.and_then(|frame| {
                     replica_calls += 1;
                     let _rpc = crate::latency::REPLICA_RPC.timer();
-                    rpc.call_frame::<Vec<DurableReplica>>(secondary.0, frame)
+                    rpc.call_frame::<Vec<DurableReplica>>(peer.0, frame)
                 });
                 let receipts = match receipts {
                     Ok(receipts) if receipts.len() == frames.len() => Ok(receipts),
@@ -1100,7 +1134,7 @@ impl ClusterRuntime {
                         &tickets[&(id, tablet)],
                         self.clock.as_ref(),
                     )?;
-                    check_route(id, &snapshot, fence, group, epoch, secondary)?;
+                    check_route(id, &snapshot, fence, group, epoch, secondary, single)?;
                     let mut prefix = fence.committed_seq;
                     for seq in seqs {
                         if seq <= prefix {

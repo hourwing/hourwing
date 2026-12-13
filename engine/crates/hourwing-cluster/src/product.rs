@@ -42,6 +42,16 @@ use expansion::PeerExpansion;
 pub(crate) const VOTERS: [u64; 3] = [1, 2, 3];
 pub(crate) const MAX_STORAGE_NODES: usize = 6;
 
+/// Raft voters of a cluster whose manifest lists `peers` genesis nodes. In single-node mode node 1
+/// is the only voter and keeps the only replica of every tablet.
+pub(crate) fn genesis_voters(peers: usize) -> &'static [u64] {
+    if peers == 1 {
+        &VOTERS[..1]
+    } else {
+        &VOTERS
+    }
+}
+
 /// Keep the three-node disk layout. Larger clusters rotate backups across two
 /// successors to share failover load while bounding replication fanout per primary.
 fn product_specs(nodes: usize, tablets: u16) -> Result<Vec<InitialTabletSpec>, String> {
@@ -195,6 +205,9 @@ impl ProductNode {
             self_monitoring,
             dead_node_delay_ns,
         } = load_and_validate_manifest(manifest, Some(node), &options)?;
+        if manifest.peers.len() == 1 {
+            tracing::warn!("single-node mode keeps one replica of every tablet: a write is acknowledged after one local fdatasync, losing this disk loses acknowledged writes, and this node can never join or become a cluster");
+        }
         let peer_ids: Vec<u64> = manifest
             .peers
             .keys()
@@ -803,12 +816,15 @@ fn load_and_validate_manifest(
             .map_err(|e| format!("invalid route_key_shared_k value for {key}: {e}"))?;
     }
     let join_peers = std::mem::take(&mut manifest.join_peers);
+    if manifest.peers.len() == 1 && !join_peers.is_empty() {
+        return Err("a single-node manifest cannot list join_peers: single-node mode keeps one replica, and its data directory cannot grow into a cluster".into());
+    }
     expansion::validate_additions(&manifest, &join_peers)?;
     let peers = &manifest.peers;
     let node_ok =
         required_node.is_none_or(|n| peers.contains_key(&n) || join_peers.contains_key(&n));
     if manifest.cluster.trim().is_empty()
-        || !(VOTERS.len()..=MAX_STORAGE_NODES).contains(&peers.len())
+        || !(peers.len() == 1 || (VOTERS.len()..=MAX_STORAGE_NODES).contains(&peers.len()))
         || peers.keys().copied().ne(1..=peers.len() as u64)
         || !node_ok
         || peers.values().collect::<BTreeSet<_>>().len() != peers.len()
@@ -818,7 +834,7 @@ fn load_and_validate_manifest(
         || !manifest.tablets.is_power_of_two()
         || manifest.tablets > 4096
     {
-        return Err(format!("tablet manifest requires a name, 3..={MAX_STORAGE_NODES} consecutive nodes starting at 1 with distinct private/loopback sockets or host names, and a power-of-two tablet count in 2..=4096 (at least one primary per node above 3 nodes)"));
+        return Err(format!("tablet manifest requires a name, one node (single-node mode) or 3..={MAX_STORAGE_NODES} consecutive nodes starting at 1 with distinct private/loopback sockets or host names, and a power-of-two tablet count in 2..=4096 (at least one primary per node above 3 nodes)"));
     }
     Ok(ParsedManifest {
         manifest,
@@ -858,6 +874,32 @@ mod tests {
         assert!(!valid(&[1, 2, 4, 5], 32, None));
         assert!(!valid(&[1, 2], 32, None));
         assert!(!valid(&[1, 2, 3, 4, 5, 6, 7], 32, None));
+        assert!(valid(&[1], 8, Some(1)));
+        assert!(!valid(&[1], 8, Some(2)));
+        assert!(!valid(&[2], 8, None));
+    }
+
+    #[test]
+    fn single_node_mode_has_one_voter_one_replica_and_cannot_grow() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("cluster.json");
+        let manifest = serde_json::json!({
+            "cluster":"solo", "tablets":8, "peers":{"1":"127.0.0.1:9001"},
+            "join_peers":{"2":"127.0.0.1:9002"}
+        });
+        std::fs::write(&path, manifest.to_string()).unwrap();
+        let error = load_and_validate_manifest(&path, Some(1), &ProductOpenOptions::default())
+            .err()
+            .unwrap();
+        assert!(error.contains("single-node"), "{error}");
+        assert_eq!(genesis_voters(1), [1]);
+        assert_eq!(genesis_voters(3), VOTERS);
+        assert_eq!(genesis_voters(6), VOTERS);
+        let specs = product_specs(1, 8).unwrap();
+        assert_eq!(specs.len(), 8);
+        assert!(specs
+            .iter()
+            .all(|spec| spec.primary == NodeId(1) && spec.secondary.is_none()));
     }
 
     #[test]

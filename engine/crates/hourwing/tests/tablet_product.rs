@@ -1915,3 +1915,6 @@ mod upgrade;
 
 #[path = "tablet_product/names.rs"]
 mod names;
+
+#[path = "tablet_product/single.rs"]
+mod single;

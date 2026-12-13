@@ -6,7 +6,7 @@ Hourwing is developed in milestone phases governed by verifiable engineering gat
 
 Every phase keeps three properties:
 
-1. **Acknowledged means durable**: in a cluster, a write is acknowledged only after both of its replicas have run `fdatasync` on it. The planned single-node mode keeps one copy, acknowledges after one local `fdatasync` and states that boundary.
+1. **Acknowledged means durable**: in a cluster, a write is acknowledged only after both of its replicas have run `fdatasync` on it. [Single-node mode](docs/configuration.md#single-node-mode) keeps one copy, acknowledges after one local `fdatasync` and states that boundary.
 2. **Complete or explicit**: a query returns the complete answer for its window or an explicit error, never a silently partial result.
 3. **Provable**: both properties are backed by TLA+ models, deterministic simulation and reproducible public evidence.
 
@@ -105,10 +105,10 @@ Series hash to tablets, label indexes live inside tablets, and the control plane
 
 ### Release, Ecosystem & Security (Parallel)
 
-These run alongside the gates. Only the compatibility policy is required for `v1.0`; single-node mode and OTLP are larger than the other items and can ship after `v1.0`.
+These run alongside the gates. Only the compatibility policy is required for `v1.0`; OTLP is larger than the other items and can ship after `v1.0`.
 
 - [x] **Helm Chart**: Package the storage and gateway roles for Kubernetes. The [chart](deploy/helm/hourwing/README.md) names peers by pod DNS names and adds storage nodes online. A [kind run on one host](docs/evidence/2026-12-12-helm-elasticity-on-kind.md) deleted, killed and froze storage pods, grew the cluster from three to six nodes and restarted every pod without losing an acknowledged write. Each release publishes the chart.
-- [ ] **Single-Node Mode**: Run one storage process with a single replica on the same engine (local `fdatasync` before acknowledgement) for small installations and evaluation, without restoring the removed engine. Its documentation and `/api/v1/status/cluster` state that losing the disk loses acknowledged writes.
+- [x] **Single-Node Mode** ([report](docs/evidence/2026-12-13-single-node-mode.md)): `hourwing start --single-node` runs one storage process with a single replica on the same engine (local `fdatasync` before acknowledgement) for small installations and evaluation, without restoring the removed engine. The startup log, `hourwing status`, `/api/v1/status/cluster` and the [documentation](docs/configuration.md#single-node-mode) state that losing the disk loses acknowledged writes. The directory never joins a cluster, and a cluster never drops to one replica.
 - [ ] **OTLP Metrics & Exemplars**: Accept OTLP metrics over HTTP and map resource attributes to `target_info`, so OpenTelemetry Collector pipelines, including `spanmetrics` and `servicegraph` output, connect directly. Store exemplars outside `SeriesID` and serve `/api/v1/query_exemplars`, so Grafana can jump from a metric to its trace.
 - [ ] **Alerting & Compatibility Guide**: Document rule evaluation with vmalert or Grafana-managed alerts. The API, wire and on-disk [compatibility policy](docs/compatibility.md) that `v1.0` requires is published and binds releases from `v0.1` on.
 - [x] **Structured Logging & Fuzzing**: Servers log `tracing` events from Hourwing and the embedded OpenRaft to stderr as text or JSON lines (`--log-format`, `--log-level`, [Logs](docs/configuration.md#logs)), so elections, vote changes, leadership handoffs, departures and placement changes now appear with their fields ([report](docs/evidence/2026-12-13-structured-logs-and-fuzzing.md)). [Fuzz targets](engine/fuzz/README.md) cover Remote Write 1.0 and 2.0 bodies with Snappy, including re-encoding and native histogram checks, remote read requests and PromQL; a workflow runs each for five minutes twice a week and keeps the corpus.

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::peer_rpc::{self, PeerRpc};
-use crate::product::VOTERS;
+use crate::product::{genesis_voters, VOTERS};
 use crate::version::cluster_versions;
 use hourwing_faultfs::{write_all_at, File as _, Fs, Open, RealFs};
 use openraft::error::Fatal;
@@ -800,6 +800,8 @@ impl SocketControlPlane {
         };
         let (log, sm) = (store.clone(), store.clone());
         let id = rpc.id;
+        // The genesis peers fix the voters: three, or node 1 alone in single-node mode.
+        let voters = genesis_voters(rpc.peers.len()).to_vec();
         let raft = executor
             .run_sync(async move { Raft::new(id, config, net, log, sm).await })
             .map_err(|e| e.to_string())?
@@ -807,7 +809,7 @@ impl SocketControlPlane {
         Ok(Arc::new(Self {
             voter: OpenRaftVoterHandle {
                 voter_id: NodeId(id),
-                all_voters: VOTERS.to_vec(),
+                all_voters: voters,
                 raft,
                 store,
                 quorum_source: QuorumSource::Socket(contacts),
@@ -855,7 +857,8 @@ impl SocketControlPlane {
                 })
                 .collect::<BTreeMap<_, _>>();
             // Extra storage nodes follow the catalog but cannot vote or extend a quorum lease.
-            let membership = openraft::Membership::new(vec![VOTERS.into_iter().collect()], members)
+            let voters = self.voter.all_voters.iter().copied().collect();
+            let membership = openraft::Membership::new(vec![voters], members)
                 .map_err(|e| format!("initial Raft membership: {e}"))?;
             self.voter
                 .raft
@@ -888,7 +891,7 @@ impl SocketControlPlane {
         method: u8,
         body: &[u8],
     ) -> Result<Vec<u8>, String> {
-        if !VOTERS.contains(&from) {
+        if !self.voter.all_voters.contains(&from) {
             return Err("Raft sender must be a control-plane voter".into());
         }
         let raft = &self.voter.raft;
@@ -964,7 +967,7 @@ impl SocketControlPlane {
             .replication
             .as_ref()?
             .iter()
-            .filter(|(&id, _)| id != me && VOTERS.contains(&id))
+            .filter(|(&id, _)| id != me && self.voter.all_voters.contains(&id))
             .max_by_key(|(&id, matched)| (matched.map(|log| log.index), std::cmp::Reverse(id)))
             .map(|(&id, _)| id)?;
         raft.trigger().transfer_leader(target).await.ok()?;
@@ -1010,7 +1013,9 @@ impl SocketControlPlane {
         );
         self.storage_presence(NodeId(self.rpc.id), presence.clone());
         let presence = &presence;
-        let calls = VOTERS
+        let calls = self
+            .voter
+            .all_voters
             .iter()
             .filter(|&&id| id != self.rpc.id)
             .map(|&id| async move {

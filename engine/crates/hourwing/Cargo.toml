@@ -19,6 +19,7 @@ jemalloc = ["hourwing-cluster/jemalloc"]
 
 [dependencies]
 hourwing-cluster = { path = "../hourwing-cluster", default-features = false }
+hourwing-faultfs = { path = "../hourwing-faultfs" }
 tokio = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
