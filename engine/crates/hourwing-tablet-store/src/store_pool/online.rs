@@ -1446,7 +1446,11 @@ mod tests {
 
     #[test]
     fn aligned_checkpoint_preserves_versions_and_replays_wal_after_a_failed_barrier() {
-        let fs = CrashFs::new();
+        let fs = CrashFs::with_limits(hourwing_faultfs::CrashLimits {
+            max_file_bytes: 2 << 20,
+            max_total_bytes: 8 << 20,
+            ..Default::default()
+        });
         let mut pool = open_pool(fs.clone());
         pool.enable_catalog_v2();
         let slots = SlotRange::new(0, 63).unwrap();
@@ -1499,7 +1503,9 @@ mod tests {
                 frame(last, vec![row(last, 0)], Vec::new()),
             ],
         });
-        assert!(receipts.results.iter().all(|ack| ack.is_ok()));
+        for ack in receipts.results {
+            ack.unwrap();
+        }
         let before = pool.manifest_seq();
         let path = Path::new(ROOT).join(l1_part_filename(pool.next_part_id));
         drop(pool);
