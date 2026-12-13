@@ -3,7 +3,7 @@
 
 use crate::error::{ContractError, Result};
 use crate::format::PROTOCOL_DOMAIN;
-use sha2::{Digest, Sha256};
+use ring::digest::{Context, SHA256};
 use xxhash_rust::xxh3::{xxh3_128, xxh3_64_with_seed};
 
 /// Number of logical slots per scope group (D4).
@@ -207,15 +207,15 @@ impl SubBatchId {
         scope_group: ScopeGroupId,
         tablet_id: TabletId,
     ) -> Self {
-        let mut hasher = Sha256::new();
+        let mut hasher = Context::new(&SHA256);
         hasher.update(PROTOCOL_DOMAIN);
         hasher.update(b":sub-batch-id:");
         hasher.update(request_sha256);
-        hasher.update(scope_group.0.to_le_bytes());
-        hasher.update(tablet_id.0.to_le_bytes());
-        let digest = hasher.finalize();
+        hasher.update(&scope_group.0.to_le_bytes());
+        hasher.update(&tablet_id.0.to_le_bytes());
+        let digest = hasher.finish();
         let mut raw = [0u8; 16];
-        raw.copy_from_slice(&digest[..16]);
+        raw.copy_from_slice(&digest.as_ref()[..16]);
         Self(u128::from_le_bytes(raw))
     }
 

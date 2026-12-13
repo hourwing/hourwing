@@ -4,7 +4,7 @@
 use crate::error::{ContractError, Result};
 use crate::ids::{Epoch, ScopeId, TabletId, TabletSeq};
 use hourwing_faultfs::{read_exact_at, write_all_at, File};
-use sha2::{Digest, Sha256};
+use ring::digest::{Context, SHA256};
 
 /// Shared Node Tablet WAL segment header magic (D11 / D12).
 pub const WAL_MAGIC: &[u8; 8] = b"HWTBWAL1";
@@ -335,15 +335,15 @@ pub fn protocol_digest(tag: &[u8], payload: &[u8]) -> [u8; 32] {
 
 /// Incremental form of [`protocol_digest`]: feeding the payload in pieces yields the
 /// same digest as one call over their concatenation, without materializing it.
-pub struct ProtocolDigest(Sha256);
+pub struct ProtocolDigest(Context);
 
 impl ProtocolDigest {
     pub fn new(tag: &[u8]) -> Self {
-        let mut hasher = Sha256::new();
+        let mut hasher = Context::new(&SHA256);
         hasher.update(PROTOCOL_DOMAIN);
-        hasher.update([0u8]);
+        hasher.update(&[0u8]);
         hasher.update(tag);
-        hasher.update([0u8]);
+        hasher.update(&[0u8]);
         Self(hasher)
     }
 
@@ -352,13 +352,71 @@ impl ProtocolDigest {
     }
 
     pub fn finalize(self) -> [u8; 32] {
-        self.0.finalize().into()
+        let mut bytes = [0; 32];
+        bytes.copy_from_slice(self.0.finish().as_ref());
+        bytes
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protocol_and_retry_ids_match_the_reference_across_block_boundaries() {
+        use crate::ids::{ScopeGroupId, SubBatchId, TabletId};
+        use sha2::{Digest, Sha256};
+
+        let payload: Vec<_> = (0..=255u8).cycle().take(2 << 20).collect();
+        let group = ScopeGroupId(0xfedc_ba98);
+        let tablet = TabletId(0x7654_3210_89ab_cdef);
+        for tag in [
+            b"remote-write-request-body-v1".as_slice(),
+            b"remote-write-request-body-v2",
+            b"backfill-page-v2",
+            b"",
+        ] {
+            for len in [
+                0,
+                1,
+                55,
+                56,
+                63,
+                64,
+                65,
+                127,
+                128,
+                129,
+                16_384,
+                payload.len(),
+            ] {
+                let data = &payload[..len];
+                let expected: [u8; 32] = Sha256::new()
+                    .chain_update(b"hourwing-tablet-pacifica-v1\0")
+                    .chain_update(tag)
+                    .chain_update([0])
+                    .chain_update(data)
+                    .finalize()
+                    .into();
+                assert_eq!(protocol_digest(tag, data), expected);
+                let mut streaming = ProtocolDigest::new(tag);
+                for chunk in data.chunks(97) {
+                    streaming.update(chunk);
+                }
+                assert_eq!(streaming.finalize(), expected);
+                let sub_batch = Sha256::new()
+                    .chain_update(b"hourwing-tablet-pacifica-v1:sub-batch-id:")
+                    .chain_update(expected)
+                    .chain_update(group.0.to_le_bytes())
+                    .chain_update(tablet.0.to_le_bytes())
+                    .finalize();
+                assert_eq!(
+                    SubBatchId::derive(&expected, group, tablet).0.to_le_bytes(),
+                    sub_batch[..16],
+                );
+            }
+        }
+    }
 
     #[test]
     fn magic_constants_follow_d11_hw_naming() {

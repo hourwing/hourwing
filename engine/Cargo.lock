@@ -654,6 +654,7 @@ dependencies = [
  "hourwing-faultfs",
  "hourwing-remote",
  "proptest",
+ "ring",
  "roaring",
  "serde",
  "sha2",
