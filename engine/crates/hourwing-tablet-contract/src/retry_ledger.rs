@@ -395,6 +395,56 @@ impl RetryLedger {
         evicted
     }
 
+    /// Idle maintenance only. Each turn removes at most `limit` index pairs,
+    /// including deletions staged while a snapshot held the base. Never flush
+    /// an entire overlay or create new tombstones under the pool lock.
+    pub fn trim_expired_if_unique(&mut self, now: MonoMillis, limit: usize) {
+        if self.is_empty() && self.removed_base.is_empty() {
+            return;
+        }
+        let Some(base) = Arc::get_mut(&mut self.base) else {
+            return;
+        };
+        for _ in 0..limit {
+            // A deleted base key may already have a replacement in the overlay.
+            // Its deletion was counted in live_len when originally staged.
+            if let Some((key, (exp, seq))) = self.removed_base.pop_first() {
+                base.chronological.remove(&(exp, seq, key));
+                base.by_key.remove(&key);
+                if self.removed_base.is_empty() {
+                    self.removed_base = BTreeMap::new();
+                    self.base_min_cursor = None;
+                }
+                if base.by_key.is_empty() {
+                    *base = RetryLedgerBase::default();
+                }
+                continue;
+            }
+
+            let oldest = (base.chronological.first(), self.added_chronological.first());
+            let (order, entries) = match oldest {
+                (Some(b), Some(a)) if b <= a => (&mut base.chronological, &mut base.by_key),
+                (_, Some(_)) => (&mut self.added_chronological, &mut self.added_by_key),
+                (Some(_), None) => (&mut base.chronological, &mut base.by_key),
+                (None, None) => break,
+            };
+            let Some(&(expires_at, _, key)) = order.first() else {
+                break;
+            };
+            if expires_at > now {
+                break;
+            }
+            order.pop_first();
+            entries.remove(&key);
+            self.live_len -= 1;
+            // B-trees can retain an empty root. Drop it only on transition to empty.
+            if entries.is_empty() {
+                *order = BTreeSet::new();
+                *entries = BTreeMap::new();
+            }
+        }
+    }
+
     /// Checks whether `key` is already committed within the active window at `now`.
     ///
     /// Evicts all expired entries BEFORE comparing `payload_sha256` so an expired entry re-sent
@@ -605,30 +655,53 @@ impl RetryLedger {
         source_now: MonoMillis,
         mut visit: impl FnMut(&RetryLedgerEntry, u64),
     ) {
+        self.visit_unexpired(source_now, |entry, age, _| visit(entry, age));
+    }
+
+    fn visit_unexpired(
+        &self,
+        source_now: MonoMillis,
+        mut visit: impl FnMut(&RetryLedgerEntry, u64, usize),
+    ) {
+        let mut count = self.live_len;
         self.for_each_live_in_order(|indexed| {
             if source_now >= indexed.expires_at {
+                count -= 1;
                 return;
             }
             let remaining_ms = indexed.expires_at.0 - source_now.0;
             let age_ms = self.config.ttl_ms.saturating_sub(remaining_ms);
             if age_ms < self.config.ttl_ms {
-                visit(&indexed.entry, age_ms);
+                visit(&indexed.entry, age_ms, count);
             }
         });
     }
 
-    /// Exports active entries with clock-independent relative `age_ms` for cross-node snapshots (DEF-4).
-    pub fn export_portable_entries(&self, source_now: MonoMillis) -> Vec<ExportedRetryLedgerEntry> {
-        let mut out = Vec::with_capacity(self.live_len);
-        self.for_each_unexpired_with_age(source_now, |entry, age_ms| {
-            out.push(ExportedRetryLedgerEntry {
-                key: entry.key,
-                payload_sha256: entry.payload_sha256,
-                receipt: entry.receipt,
-                age_ms,
-            });
+    /// Expired entries form a prefix, so the first survivor gives the exact
+    /// allocation size without a second traversal. An expired ledger allocates nothing.
+    pub fn collect_unexpired_with_age<T>(
+        &self,
+        source_now: MonoMillis,
+        mut map: impl FnMut(&RetryLedgerEntry, u64) -> T,
+    ) -> Vec<T> {
+        let mut out = Vec::new();
+        self.visit_unexpired(source_now, |entry, age, count| {
+            if out.is_empty() {
+                out.reserve_exact(count);
+            }
+            out.push(map(entry, age));
         });
         out
+    }
+
+    /// Exports active entries with clock-independent relative `age_ms` for cross-node snapshots (DEF-4).
+    pub fn export_portable_entries(&self, source_now: MonoMillis) -> Vec<ExportedRetryLedgerEntry> {
+        self.collect_unexpired_with_age(source_now, |entry, age_ms| ExportedRetryLedgerEntry {
+            key: entry.key,
+            payload_sha256: entry.payload_sha256,
+            receipt: entry.receipt,
+            age_ms,
+        })
     }
 
     /// Installs cross-node portable entries onto a target node with arbitrary local `target_now` (DEF-4).
@@ -701,6 +774,50 @@ mod tests {
             assert!(portable.iter().map(|entry| entry.age_ms).eq(age));
         }
         assert_eq!(ledger.len(), 1);
+    }
+
+    #[test]
+    fn idle_retry_trim_budgets_tombstones_and_preserves_reused_keys() {
+        let mut ledger = RetryLedger::new(RetryLedgerConfig {
+            ttl_ms: 10,
+            ..RetryLedgerConfig::default()
+        })
+        .unwrap();
+        let key = |n: u64| RetryLedgerKey::new(ScopeId(1), SubBatchId(n.into()));
+        let receipt = SubBatchReceipt {
+            epoch: Epoch(1),
+            tablet_seq: TabletSeq(7),
+        };
+        for n in 1..=3 {
+            ledger
+                .record(key(n), digest(1), receipt, MonoMillis(n))
+                .unwrap();
+        }
+        let pin = ledger.clone();
+        ledger
+            .record(key(1), digest(2), receipt, MonoMillis(11))
+            .unwrap();
+        let now = MonoMillis(13);
+        ledger.trim_expired_if_unique(now, 8);
+        assert!(Arc::ptr_eq(&pin.base, &ledger.base));
+        assert_eq!(ledger.len(), 3);
+        drop(pin);
+
+        // The first turn retires the old key(1), without folding its replacement.
+        for remaining in [3, 2, 1] {
+            ledger.trim_expired_if_unique(now, 1);
+            assert_eq!(ledger.len(), remaining);
+            assert_eq!(ledger.base.by_key.len(), remaining - 1);
+            assert_eq!(ledger.added_by_key.len(), 1);
+        }
+        assert_eq!(
+            ledger.check(key(1), &digest(2), MonoMillis(20)),
+            Ok(LedgerLookup::DuplicateHit(receipt))
+        );
+        ledger.trim_expired_if_unique(MonoMillis(21), 1);
+        assert!(ledger.is_empty());
+        assert!(ledger.added_chronological.is_empty());
+        assert!(ledger.removed_base.is_empty());
     }
 
     #[test]

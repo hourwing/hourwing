@@ -339,17 +339,13 @@ pub fn snapshot_retry_ledger(
     ledger: &RetryLedger,
     now: MonoMillis,
 ) -> Vec<PersistedRetryLedgerEntry> {
-    let mut out = Vec::with_capacity(ledger.len());
-    ledger.for_each_unexpired_with_age(now, |entry, age_ms| {
-        out.push(PersistedRetryLedgerEntry {
-            key: entry.key,
-            payload_sha256: entry.payload_sha256,
-            receipt: entry.receipt,
-            recorded_at: entry.recorded_at,
-            age_ms,
-        });
-    });
-    out
+    ledger.collect_unexpired_with_age(now, |entry, age_ms| PersistedRetryLedgerEntry {
+        key: entry.key,
+        payload_sha256: entry.payload_sha256,
+        receipt: entry.receipt,
+        recorded_at: entry.recorded_at,
+        age_ms,
+    })
 }
 
 /// Restores [`PersistedRetryLedgerEntry`]s into `ledger` cleanly whether the monotonic clock
@@ -1625,6 +1621,7 @@ mod tests {
             let expected = legacy_retry_snapshot(&staged, now);
             let actual = snapshot_retry_ledger(&staged, now);
             assert_eq!(actual, expected);
+            assert_eq!(actual.capacity(), actual.len());
             // Independent of both exporters: scope 3 was already 90 ms old at t=5.
             let local_age = at.saturating_sub(5);
             let clocks = [

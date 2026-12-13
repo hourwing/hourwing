@@ -70,6 +70,7 @@ impl<F: Fs, C: Clock, L: SharedPoolLock<F, C>> SharedPoolLock<F, C> for Arc<L> {
 }
 
 const TABLETS_PER_STEP: usize = 8;
+const RETRY_TRIM_PER_TABLET: usize = 32;
 const TRIM_TABLETS_PER_LOCK: usize = 8;
 const MAX_TRIM_BATCHES: usize = 4;
 
@@ -373,6 +374,23 @@ impl OnlineMaintenance {
                     l1: state.l1_parts.clone(),
                 })
                 .collect();
+            // Reuse the bounded round-robin visit even when no checkpoint is due.
+            // Leave unpublished WAL stages and uncommitted RF tails alone.
+            let now = pool.clock.now_millis();
+            for tablet in &work {
+                if tablet.durable != tablet.watermark.committed_seq
+                    || pool.pending_tablets.contains_key(&tablet.id)
+                {
+                    continue;
+                }
+                if let Some(ledger) = pool
+                    .tablets
+                    .get_mut(&tablet.id)
+                    .and_then(|state| Arc::get_mut(&mut state.retry_ledger))
+                {
+                    ledger.trim_expired_if_unique(now, RETRY_TRIM_PER_TABLET);
+                }
+            }
             let fs = pool.fs.clone();
             let root = pool.root.clone();
             let config = pool.config;
@@ -1380,6 +1398,45 @@ mod tests {
             assert_eq!(rows[0].value, SampleValue::Float(n as f64));
             assert_eq!(rows[0].origin, OriginSeq::new(EPOCH, TabletSeq(n), 0));
         }
+    }
+
+    #[test]
+    fn idle_retry_trim_waits_for_snapshots_and_pending_writes() {
+        let pool = Mutex::new(open_pool(seed_scopes(false)));
+        let mut worker = OnlineMaintenance::default();
+        worker.step(&pool).unwrap();
+        worker.step(&pool).unwrap();
+        let pin = pool.lock().tablets[&TABLET].retry_ledger.clone();
+        assert_eq!(pin.len(), SCOPES.len());
+        pool.lock().clock.advance_ms(pin.config().ttl_ms);
+        assert!(!worker.step(&pool).unwrap().manifest_published);
+        assert!(Arc::ptr_eq(
+            &pin,
+            &pool.lock().tablets[&TABLET].retry_ledger
+        ));
+        drop(pin);
+        {
+            let mut locked = pool.lock();
+            let (mut staged, _) = locked.tablets[&TABLET].stage_for_wal();
+            staged.retry_ledger = Arc::new(RetryLedger::new(locked.config.ledger_config).unwrap());
+            locked.pending_tablets.insert(TABLET, (1, staged));
+        }
+        worker.step(&pool).unwrap();
+        {
+            let mut locked = pool.lock();
+            assert_eq!(locked.tablets[&TABLET].retry_ledger.len(), SCOPES.len());
+            locked.pending_tablets.remove(&TABLET);
+            locked.tablets.get_mut(&TABLET).unwrap().fence.durable_seq.0 += 1;
+        }
+        worker.step(&pool).unwrap();
+        {
+            let mut locked = pool.lock();
+            let state = locked.tablets.get_mut(&TABLET).unwrap();
+            assert_eq!(state.retry_ledger.len(), SCOPES.len());
+            state.fence.durable_seq = state.fence.committed_seq;
+        }
+        assert!(!worker.step(&pool).unwrap().manifest_published);
+        assert!(pool.lock().tablets[&TABLET].retry_ledger.is_empty());
     }
 
     #[test]
