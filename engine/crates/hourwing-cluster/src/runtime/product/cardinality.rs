@@ -91,6 +91,7 @@ pub(crate) struct PrimaryCardinality {
     /// per-scope and per-tenant quotas remain strictly enforced while WAL flushes run in parallel.
     in_flight_by_scope: FastHashMap<ScopeId, Projected>,
     wall_ms: i64,
+    generation: u64,
 }
 
 impl PrimaryCardinality {
@@ -110,6 +111,7 @@ impl PrimaryCardinality {
             active_by_scope: FastHashMap::new(),
             in_flight_by_scope: FastHashMap::new(),
             wall_ms: 0,
+            generation: 0,
         }
     }
 
@@ -138,13 +140,18 @@ impl PrimaryCardinality {
     // A returning old primary may have recovered these identities from its disk.
     // Fencing or installing it as a secondary transfers accounting to the new primary.
     pub(super) fn forget_tablets(&mut self, tablets: &FastHashSet<TabletId>) {
+        let mut changed = false;
         for id in tablets {
             if let Some(tablet) = self.tablets.remove(id) {
+                changed = true;
                 self.total -= tablet.identities.len() as u64;
                 for (scope, count) in tablet.scopes {
                     subtract(&mut self.active_by_scope, scope, count);
                 }
             }
+        }
+        if changed {
+            self.generation = self.generation.wrapping_add(1);
         }
     }
 
@@ -171,16 +178,49 @@ impl PrimaryCardinality {
             .collect()
     }
 
-    pub(in crate::runtime) fn expire(&mut self) {
+    #[inline]
+    fn current_wall_ms(&self) -> i64 {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
-        self.wall_ms = self
-            .wall_ms
-            .max(i64::try_from(now.as_millis()).unwrap_or(i64::MAX));
+        self.wall_ms
+            .max(i64::try_from(now.as_millis()).unwrap_or(i64::MAX))
+    }
+
+    /// Returns `Some((generation, wall_ms))` when no tracked series has expired at the current wall
+    /// clock, allowing read-only concurrent callers to pre-check steady-state active series off
+    /// `pool.write()` with a single clock read per group.
+    #[inline]
+    pub(in crate::runtime) fn unexpired_generation_and_wall(&self) -> Option<(u64, i64)> {
+        let now = self.current_wall_ms();
+        (self.next_expiry > now).then_some((self.generation, now))
+    }
+
+    /// Returns `true` when `expected_gen` is still current and no tracked series has expired since.
+    #[inline]
+    pub(in crate::runtime) fn is_clean_at(&self, expected_gen: u64) -> bool {
+        self.generation == expected_gen && self.next_expiry > self.current_wall_ms()
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn for_tablet_at(
+        &self,
+        tablet: TabletId,
+        wall_ms: i64,
+    ) -> TabletCardinality<'_> {
+        TabletCardinality {
+            tablet,
+            active: self.tablets.get(&tablet),
+            wall_ms,
+        }
+    }
+
+    pub(in crate::runtime) fn expire(&mut self) {
+        self.wall_ms = self.current_wall_ms();
         if self.next_expiry > self.wall_ms {
             return;
         }
+        let mut evicted = false;
         self.next_expiry = i64::MAX;
         self.tablets.retain(|_, tablet| {
             while let Some((&expiry, _)) = tablet.expiry.first_key_value() {
@@ -191,6 +231,7 @@ impl PrimaryCardinality {
                 let (_, ids) = tablet.expiry.pop_first().expect("front bucket");
                 for id in ids {
                     if let Some((scope, _)) = tablet.identities.remove(&id) {
+                        evicted = true;
                         subtract(&mut tablet.scopes, scope, 1);
                         subtract(&mut self.active_by_scope, scope, 1);
                         self.total -= 1;
@@ -203,6 +244,9 @@ impl PrimaryCardinality {
             }
             len > 0
         });
+        if evicted {
+            self.generation = self.generation.wrapping_add(1);
+        }
     }
 
     fn mark_active(&mut self, (tablet, id): Identity, scope: ScopeId, expiry: i64) {
@@ -242,6 +286,7 @@ impl PrimaryCardinality {
         }
         self.next_expiry = self.next_expiry.min(expiry);
         shard.expiry.entry(expiry).or_default().insert(id);
+        self.generation = self.generation.wrapping_add(1);
     }
 
     pub(in crate::runtime) fn for_tablet(&self, tablet: TabletId) -> TabletCardinality<'_> {
@@ -261,6 +306,33 @@ pub(in crate::runtime) struct TabletCardinality<'a> {
 }
 
 impl TabletCardinality<'_> {
+    /// O(1) fast check when every series registered in the tablet's directory is already tracked
+    /// as active until at least `expiry_of(max_ts)` (or when `expiry_of(max_ts) <= wall_ms`),
+    /// guaranteeing `change(id, false, ts)` is `None` for every known directory series with
+    /// `ts <= max_ts` without probing the per-series HashMap.
+    #[inline]
+    pub(in crate::runtime) fn all_directory_series_covered(
+        &self,
+        directory_len: usize,
+        max_ts: i64,
+    ) -> bool {
+        if max_ts == i64::MIN {
+            return true;
+        }
+        let expiry = expiry_of(max_ts);
+        if expiry <= self.wall_ms {
+            return true;
+        }
+        let Some(shard) = self.active else {
+            return false;
+        };
+        shard.identities.len() == directory_len
+            && shard
+                .expiry
+                .first_key_value()
+                .is_some_and(|(&min_expiry, _)| expiry <= min_expiry)
+    }
+
     pub(in crate::runtime) fn change(
         &self,
         id: SeriesId,
@@ -286,12 +358,14 @@ impl TabletCardinality<'_> {
 // This conservatively keeps an identity for up to one extra minute. Future samples
 // count on admission; backfill older than the window uses only the new-series bucket.
 // The unit is a storage identity (tablet and SeriesID), including any physical aliases.
+#[inline]
 fn expiry_of(ts: i64) -> i64 {
     let end = ts.saturating_add(ACTIVE_WINDOW_MS);
-    if end.rem_euclid(EXPIRY_BUCKET_MS) == 0 {
+    let rem = end.rem_euclid(EXPIRY_BUCKET_MS);
+    if rem == 0 {
         end
     } else {
-        end.saturating_add(EXPIRY_BUCKET_MS - end.rem_euclid(EXPIRY_BUCKET_MS))
+        end.saturating_add(EXPIRY_BUCKET_MS - rem)
     }
 }
 
@@ -318,6 +392,11 @@ pub(in crate::runtime) struct CardinalityGroup {
 }
 
 impl CardinalityGroup {
+    #[inline]
+    pub(in crate::runtime) fn is_empty(&self) -> bool {
+        self.by_scope.is_empty() && self.new.is_empty() && self.active.is_empty()
+    }
+
     pub(in crate::runtime) fn reserve(
         &mut self,
         state: &mut PrimaryCardinality,
@@ -653,5 +732,32 @@ mod tests {
         assert_eq!(card.active_series_total(), 1);
         assert_eq!(card.active_series_by_scope(), BTreeMap::from([(8, 1)]));
         assert_eq!(card.tablet_loads(), BTreeMap::from([(1, 1)]));
+    }
+
+    #[test]
+    fn all_directory_series_covered_matches_per_series_check() {
+        let mut card = PrimaryCardinality::new(QuotaLimits::default(), Default::default(), None);
+        card.wall_ms = 10_000_000;
+        let tid = TabletId(1);
+        let base_ts = card.wall_ms - 5_000;
+        let exp = expiry_of(base_ts);
+        card.mark_active((tid, SeriesId(1)), ScopeId(2), exp);
+        card.mark_active((tid, SeriesId(2)), ScopeId(2), exp + EXPIRY_BUCKET_MS);
+        let view = card.for_tablet_at(tid, card.wall_ms);
+        // All 2 directory series are active with min_expiry == exp.
+        assert!(view.all_directory_series_covered(2, base_ts));
+        assert!(view.change(SeriesId(1), false, base_ts).is_none());
+        assert!(view.change(SeriesId(2), false, base_ts).is_none());
+        // Advancing past min_expiry requires per-series check.
+        assert!(!view.all_directory_series_covered(2, base_ts + EXPIRY_BUCKET_MS));
+        assert!(view
+            .change(SeriesId(1), false, base_ts + EXPIRY_BUCKET_MS)
+            .is_some());
+        // Extra unregistered-as-active series in directory prevents fast-skip.
+        assert!(!view.all_directory_series_covered(3, base_ts));
+        // Backfill strictly older than active window is always covered in O(1).
+        let old_ts = card.wall_ms - ACTIVE_WINDOW_MS - EXPIRY_BUCKET_MS;
+        assert!(view.all_directory_series_covered(99, old_ts));
+        assert!(view.change(SeriesId(99), false, old_ts).is_none());
     }
 }

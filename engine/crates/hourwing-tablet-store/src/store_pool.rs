@@ -24,9 +24,10 @@ use crate::manifest::{
 };
 use crate::part_pages::{PartPagesCache, PartPagesCacheStats, DEFAULT_PART_PAGES_CACHE_BYTES};
 use crate::wal::{
-    encode_wal_batch, parse_wal_segment_filename, scan_wal_segment, stabilize_recovered_wal,
-    wal_segment_filename, ClosedWalSegmentMeta, DecodedWalRecord, SegmentScanOutcome,
-    SharedWalWriter, WalFlushMeta, WalIo, WalRecordPayload,
+    append_compact_primary_floats_frame_into, append_compact_secondary_floats_frame_into,
+    append_wal_frame_into, parse_wal_segment_filename, scan_wal_segment, stabilize_recovered_wal,
+    wal_segment_filename, ClosedWalSegmentMeta, DecodedWalRecord, EncodedWalBatch,
+    SegmentScanOutcome, SharedWalWriter, WalFlushMeta, WalIo, WalRecordPayload,
 };
 use hourwing_faultfs::protocol::ensure_dir_durable;
 use hourwing_faultfs::{normalize, File, Fs, Open};
@@ -48,7 +49,7 @@ use hourwing_tablet_contract::fence::{
 use hourwing_tablet_contract::format::WAL_SEGMENT_HEADER_LEN;
 use hourwing_tablet_contract::ids::{
     Epoch, OriginSeq, ReadWatermark, ScopeGroupId, ScopeId, SeriesId, SlotId, SlotRange,
-    SubBatchOrdinals, TabletId, TabletSeq,
+    SubBatchId, SubBatchOrdinals, TabletId, TabletSeq,
 };
 use hourwing_tablet_contract::label_cache::{LabelCache, LabelCacheStats};
 use hourwing_tablet_contract::lease::Clock;
@@ -65,7 +66,7 @@ use hourwing_tablet_contract::series::{
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 mod bounds;
 mod catalog;
@@ -89,8 +90,103 @@ pub use repair::{
 pub use selected_read::{ExemplarReadView, InspectionRead, SelectedReadView};
 use staging::StagingRows;
 
+/// Borrowed view of compact homogeneous float samples sharing `(timestamp_ms, start_timestamp_ms, origin)`.
+pub type CompactFloatParts<'a> = (i64, i64, OriginSeq, &'a [(SeriesId, f64)]);
+
+/// Zero-copy handle to homogeneous staged float samples sharing `(timestamp_ms, start_timestamp_ms, origin)`.
+#[derive(Clone, Debug)]
+pub struct CompactFloatSamples {
+    chunk: Arc<staging::Chunk>,
+}
+
+impl CompactFloatSamples {
+    #[inline]
+    fn from_floats_chunk(chunk: Arc<staging::Chunk>) -> Self {
+        debug_assert!(chunk.as_floats().is_some());
+        Self { chunk }
+    }
+
+    pub fn from_floats(
+        scope: ScopeId,
+        timestamp_ms: i64,
+        start_timestamp_ms: i64,
+        origin: OriginSeq,
+        rows: Vec<(SeriesId, f64)>,
+    ) -> Self {
+        let header = staging::FloatHeader::new(scope, timestamp_ms, start_timestamp_ms, origin);
+        Self {
+            chunk: Arc::new(staging::Chunk::Floats(header, rows)),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.chunk.as_floats().map_or(0, |(_, rows)| rows.len())
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn parts(&self) -> Option<CompactFloatParts<'_>> {
+        self.chunk
+            .as_floats()
+            .map(|(h, rows)| (h.timestamp_ms(), h.start_timestamp_ms(), h.origin(), rows))
+    }
+
+    pub fn to_timed_samples(&self) -> Vec<TimedSample> {
+        self.chunk.to_timed_samples()
+    }
+}
+
+/// Timed samples moved out of a primary WAL write for secondary replication.
+/// Homogeneous float batches carry a zero-copy shared reference to the staged compact chunk.
+#[derive(Clone, Debug)]
+pub enum ReplicateSamples {
+    Full(Vec<TimedSample>),
+    CompactFloats(CompactFloatSamples),
+}
+
+impl Default for ReplicateSamples {
+    #[inline]
+    fn default() -> Self {
+        Self::Full(Vec::new())
+    }
+}
+
+impl ReplicateSamples {
+    #[inline]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Full(v) => v.len(),
+            Self::CompactFloats(c) => c.len(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn into_timed_samples(self) -> Vec<TimedSample> {
+        match self {
+            Self::Full(v) => v,
+            Self::CompactFloats(c) => c.to_timed_samples(),
+        }
+    }
+
+    pub fn to_timed_samples(&self) -> Vec<TimedSample> {
+        match self {
+            Self::Full(v) => v.clone(),
+            Self::CompactFloats(c) => c.to_timed_samples(),
+        }
+    }
+}
+
 /// Series definitions, timed samples, and timed exemplars moved out of a primary WAL write for secondary replication.
-pub type ReplicateSubBatchPayload = (Vec<SeriesDef>, Vec<TimedSample>, Vec<TimedExemplar>);
+pub type ReplicateSubBatchPayload = (Vec<SeriesDef>, ReplicateSamples, Vec<TimedExemplar>);
 
 /// Configuration for [`PersistentTabletPool`].
 #[derive(Clone, Copy, Debug)]
@@ -192,8 +288,159 @@ pub fn parse_retention_duration_ms(spec: &str) -> std::result::Result<u64, Strin
     Ok(ms)
 }
 
-type StagedWalItem = (Epoch, TabletSeq, ScopeId, WalRecordPayload);
-type StagedSecondaryOutcome = (TabletReplicateAck, Option<StagedWalItem>, bool);
+enum PreparedWalRecord {
+    Full(TabletId, Epoch, TabletSeq, ScopeId, WalRecordPayload),
+    CompactPrimaryFloats {
+        tablet_id: TabletId,
+        epoch: Epoch,
+        tablet_seq: TabletSeq,
+        scope_id: ScopeId,
+        recorded_at: MonoMillis,
+        sub_batch_id: SubBatchId,
+        payload_sha256: [u8; 32],
+        chunk: Arc<staging::Chunk>,
+    },
+    CompactSecondaryFloats {
+        tablet_id: TabletId,
+        epoch: Epoch,
+        tablet_seq: TabletSeq,
+        scope_id: ScopeId,
+        recorded_at: MonoMillis,
+        sub_batch_id: SubBatchId,
+        payload_sha256: [u8; 32],
+        piggybacked_committed_seq: TabletSeq,
+        chunk: Arc<staging::Chunk>,
+    },
+}
+
+fn encode_prepared_wal_batch(
+    start_lsn: u64,
+    records: &[PreparedWalRecord],
+) -> Result<EncodedWalBatch> {
+    if records.is_empty() {
+        return Ok((Vec::new(), start_lsn.saturating_sub(1), Vec::new()));
+    }
+    let approx_bytes: usize = records
+        .iter()
+        .map(|rec| match rec {
+            PreparedWalRecord::Full(_, _, _, _, payload) => match payload {
+                WalRecordPayload::PrimaryWrite {
+                    series_defs,
+                    samples,
+                    exemplars,
+                    ..
+                } => 128 + series_defs.len() * 256 + samples.len() * 36 + exemplars.len() * 96,
+                WalRecordPayload::SecondaryReplicate {
+                    inline_series_defs,
+                    samples,
+                    exemplars,
+                    ..
+                } => {
+                    128 + inline_series_defs.len() * 256 + samples.len() * 36 + exemplars.len() * 96
+                }
+                _ => 96,
+            },
+            PreparedWalRecord::CompactPrimaryFloats { chunk, .. }
+            | PreparedWalRecord::CompactSecondaryFloats { chunk, .. } => {
+                160 + chunk.as_floats().map_or(0, |(_, rows)| rows.len() * 14)
+            }
+        })
+        .sum();
+    let mut encoded_batch = Vec::with_capacity(approx_bytes);
+    let mut lsn_cursor = start_lsn;
+    let mut seq_updates: Vec<(TabletId, TabletSeq)> = Vec::with_capacity(records.len());
+
+    for rec in records {
+        match rec {
+            PreparedWalRecord::Full(tid, ep, seq, scope, payload) => {
+                append_wal_frame_into(
+                    &mut encoded_batch,
+                    lsn_cursor,
+                    *tid,
+                    *ep,
+                    *seq,
+                    *scope,
+                    payload,
+                )?;
+                if seq.0 > 0 {
+                    seq_updates.push((*tid, *seq));
+                }
+            }
+            PreparedWalRecord::CompactPrimaryFloats {
+                tablet_id,
+                epoch,
+                tablet_seq,
+                scope_id,
+                recorded_at,
+                sub_batch_id,
+                payload_sha256,
+                chunk,
+            } => {
+                let (header, rows) = chunk.as_floats().ok_or(ContractError::InvalidArgument(
+                    "expected float staging chunk",
+                ))?;
+                append_compact_primary_floats_frame_into(
+                    &mut encoded_batch,
+                    lsn_cursor,
+                    *tablet_id,
+                    *epoch,
+                    *tablet_seq,
+                    *scope_id,
+                    *recorded_at,
+                    *sub_batch_id,
+                    payload_sha256,
+                    header.timestamp_ms(),
+                    header.start_timestamp_ms(),
+                    header.origin(),
+                    rows,
+                )?;
+                if tablet_seq.0 > 0 {
+                    seq_updates.push((*tablet_id, *tablet_seq));
+                }
+            }
+            PreparedWalRecord::CompactSecondaryFloats {
+                tablet_id,
+                epoch,
+                tablet_seq,
+                scope_id,
+                recorded_at,
+                sub_batch_id,
+                payload_sha256,
+                piggybacked_committed_seq,
+                chunk,
+            } => {
+                let (header, rows) = chunk.as_floats().ok_or(ContractError::InvalidArgument(
+                    "expected float staging chunk",
+                ))?;
+                append_compact_secondary_floats_frame_into(
+                    &mut encoded_batch,
+                    lsn_cursor,
+                    *tablet_id,
+                    *epoch,
+                    *tablet_seq,
+                    *scope_id,
+                    *recorded_at,
+                    *sub_batch_id,
+                    payload_sha256,
+                    *piggybacked_committed_seq,
+                    header.timestamp_ms(),
+                    header.start_timestamp_ms(),
+                    header.origin(),
+                    rows,
+                )?;
+                if tablet_seq.0 > 0 {
+                    seq_updates.push((*tablet_id, *tablet_seq));
+                }
+            }
+        }
+        lsn_cursor = lsn_cursor
+            .checked_add(1)
+            .ok_or(ContractError::InvalidArgument("node_lsn overflow"))?;
+    }
+    Ok((encoded_batch, lsn_cursor.saturating_sub(1), seq_updates))
+}
+
+type StagedSecondaryOutcome = (TabletReplicateAck, Option<PreparedWalRecord>, bool);
 
 /// Only legacy frames with a mismatched origin need an explicit WAL position.
 /// Ranges refer to the original replay buffer, even after a prefix is retired.
@@ -201,6 +448,267 @@ type StagedSecondaryOutcome = (TabletReplicateAck, Option<StagedWalItem>, bool);
 struct ReplayFrames {
     spans: Arc<Vec<(std::ops::Range<usize>, TabletSeq)>>,
     retired: usize,
+}
+
+#[derive(Clone, Debug)]
+enum PendingRetryOp {
+    PrimaryRecord {
+        key: RetryLedgerKey,
+        payload_sha256: [u8; 32],
+        receipt: SubBatchReceipt,
+        now: MonoMillis,
+    },
+    SecondaryInstall {
+        entry: Box<RetryLedgerEntry>,
+        now: MonoMillis,
+    },
+}
+
+impl PendingRetryOp {
+    fn key(&self) -> RetryLedgerKey {
+        match self {
+            Self::PrimaryRecord { key, .. } => *key,
+            Self::SecondaryInstall { entry, .. } => entry.key,
+        }
+    }
+
+    fn digest(&self) -> &[u8; 32] {
+        match self {
+            Self::PrimaryRecord { payload_sha256, .. } => payload_sha256,
+            Self::SecondaryInstall { entry, .. } => &entry.payload_sha256,
+        }
+    }
+
+    fn receipt(&self) -> SubBatchReceipt {
+        match self {
+            Self::PrimaryRecord { receipt, .. } => *receipt,
+            Self::SecondaryInstall { entry, .. } => entry.receipt,
+        }
+    }
+
+    fn recorded_at(&self) -> MonoMillis {
+        match self {
+            Self::PrimaryRecord { now, .. } => *now,
+            Self::SecondaryInstall { entry, .. } => entry.recorded_at,
+        }
+    }
+}
+
+/// Inline storage for 0 or 1 item with heap fallback for multiple items,
+/// avoiding per-tablet heap allocations on the single-sub-batch-per-tablet hot path.
+#[derive(Clone, Debug)]
+struct TinyList<T> {
+    first: Option<T>,
+    rest: Vec<T>,
+}
+
+impl<T> Default for TinyList<T> {
+    fn default() -> Self {
+        Self {
+            first: None,
+            rest: Vec::new(),
+        }
+    }
+}
+
+impl<T> TinyList<T> {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.first.is_none()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        usize::from(self.first.is_some()) + self.rest.len()
+    }
+
+    #[inline]
+    fn push(&mut self, item: T) {
+        if self.first.is_none() {
+            self.first = Some(item);
+        } else {
+            self.rest.push(item);
+        }
+    }
+
+    #[inline]
+    fn into_iter(self) -> impl Iterator<Item = T> {
+        self.first.into_iter().chain(self.rest)
+    }
+
+    #[inline]
+    fn iter(&self) -> impl Iterator<Item = &T> {
+        self.first.iter().chain(self.rest.iter())
+    }
+}
+
+/// Inline 1-element FIFO queue with `VecDeque` overflow so single-in-flight batches allocate nothing.
+#[derive(Clone, Debug)]
+struct TinyQueue<T> {
+    first: Option<T>,
+    rest: VecDeque<T>,
+}
+
+impl<T> Default for TinyQueue<T> {
+    fn default() -> Self {
+        Self {
+            first: None,
+            rest: VecDeque::new(),
+        }
+    }
+}
+
+impl<T> TinyQueue<T> {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.first.is_none()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        usize::from(self.first.is_some()) + self.rest.len()
+    }
+
+    #[inline]
+    fn push_back(&mut self, item: T) {
+        if self.first.is_none() {
+            self.first = Some(item);
+        } else {
+            self.rest.push_back(item);
+        }
+    }
+
+    #[inline]
+    fn pop_front(&mut self) -> Option<T> {
+        let out = self.first.take()?;
+        self.first = self.rest.pop_front();
+        Some(out)
+    }
+
+    #[inline]
+    fn iter(&self) -> impl DoubleEndedIterator<Item = &T> {
+        self.first.iter().chain(self.rest.iter())
+    }
+
+    #[inline]
+    fn iter_mut(&mut self) -> impl DoubleEndedIterator<Item = &mut T> {
+        self.first.iter_mut().chain(self.rest.iter_mut())
+    }
+
+    #[inline]
+    fn into_iter(self) -> impl Iterator<Item = T> {
+        self.first.into_iter().chain(self.rest)
+    }
+
+    fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
+        if let Some(first) = self.first.as_ref() {
+            if !keep(first) {
+                self.first = None;
+            }
+        }
+        if !self.rest.is_empty() {
+            self.rest.retain(keep);
+        }
+        if self.first.is_none() {
+            self.first = self.rest.pop_front();
+        }
+    }
+}
+
+/// Sorted per-`tablet_seq` uncommitted timestamp bounds backed by a `VecDeque` for O(1) monotonic
+/// foreground appends and commit pops with zero B-tree node allocations.
+#[derive(Clone, Debug, Default)]
+pub(super) struct UncommittedSeqBounds {
+    entries: VecDeque<(TabletSeq, TimeRange)>,
+}
+
+impl UncommittedSeqBounds {
+    #[inline]
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[inline]
+    pub(super) fn insert_or_merge(&mut self, seq: TabletSeq, tr: TimeRange) {
+        match self.entries.back_mut() {
+            None => self.entries.push_back((seq, tr)),
+            Some((last_seq, cur)) if *last_seq == seq => {
+                cur.min_ts = cur.min_ts.min(tr.min_ts);
+                cur.max_ts = cur.max_ts.max(tr.max_ts);
+            }
+            Some((last_seq, _)) if *last_seq < seq => {
+                self.entries.push_back((seq, tr));
+            }
+            Some(_) => match self.entries.binary_search_by_key(&seq, |(s, _)| *s) {
+                Ok(idx) => {
+                    let cur = &mut self.entries[idx].1;
+                    cur.min_ts = cur.min_ts.min(tr.min_ts);
+                    cur.max_ts = cur.max_ts.max(tr.max_ts);
+                }
+                Err(idx) => {
+                    self.entries.insert(idx, (seq, tr));
+                }
+            },
+        }
+    }
+
+    #[inline]
+    pub(super) fn pop_front_le(&mut self, committed_seq: TabletSeq) {
+        while self
+            .entries
+            .front()
+            .is_some_and(|(seq, _)| *seq <= committed_seq)
+        {
+            self.entries.pop_front();
+        }
+    }
+
+    pub(super) fn retain_gt(&mut self, end: TabletSeq) {
+        self.pop_front_le(end);
+    }
+
+    pub(super) fn range_after_le(
+        &self,
+        prev_committed: TabletSeq,
+        through: TabletSeq,
+    ) -> impl Iterator<Item = (TabletSeq, TimeRange)> + '_ {
+        let start = self
+            .entries
+            .partition_point(|(seq, _)| *seq <= prev_committed);
+        self.entries
+            .range(start..)
+            .copied()
+            .take_while(move |(seq, _)| *seq <= through)
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (TabletSeq, TimeRange)> + '_ {
+        self.entries.iter().copied()
+    }
+
+    #[cfg(test)]
+    pub(super) fn remove(&mut self, seq: TabletSeq) {
+        if let Ok(idx) = self.entries.binary_search_by_key(&seq, |(s, _)| *s) {
+            self.entries.remove(idx);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn replace_or_insert(&mut self, seq: TabletSeq, tr: TimeRange) {
+        match self.entries.binary_search_by_key(&seq, |(s, _)| *s) {
+            Ok(idx) => self.entries[idx].1 = tr,
+            Err(idx) => self.entries.insert(idx, (seq, tr)),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -215,13 +723,13 @@ struct DiskTabletState {
     dirty_defs: Arc<BTreeMap<SeriesId, u64>>,
     track_dirty_defs: bool,
     retry_ledger: Arc<RetryLedger>,
-    /// All uncheckpointed rows on live tablets. See `stage_for_wal` for private WAL stages.
+    /// All uncheckpointed rows on live tablets.
     staging_samples: StagingRows,
     /// Uncheckpointed exemplars on live tablets (empty shared Arc on non-exemplar writes).
     staging_exemplars: Arc<Vec<(ScopeId, TimedExemplar)>>,
     sealed_staging_count: usize,
     /// Cached per-`tablet_seq` `[min_ts, max_ts]` for uncommitted writes (`tablet_seq > committed_seq`).
-    uncommitted_seq_bounds: BTreeMap<TabletSeq, TimeRange>,
+    uncommitted_seq_bounds: UncommittedSeqBounds,
     /// Live `HWTBL0P1` L0 multi-scope parts indexed by `part_id`.
     l0_parts: Arc<BTreeMap<u64, L0PartMeta>>,
     /// Live `HWPART01` L1+ single-scope parts indexed by `part_id`.
@@ -231,47 +739,562 @@ struct DiskTabletState {
     replay_frames: Option<ReplayFrames>,
 }
 
+/// Rarely-mutated per-tablet staging fields boxed off the steady-state sample write path.
+#[derive(Clone, Debug, Default)]
+struct PendingSlowState {
+    fence_override: Option<TabletFenceState>,
+    coverage: Option<Arc<CoverageManifest>>,
+    allocator: Option<Option<Arc<PrimarySeriesAllocator>>>,
+    directory: Option<Arc<ReplicaSeriesDirectory>>,
+    retry_ledger: Option<Arc<RetryLedger>>,
+    staging_exemplars: Vec<(ScopeId, TimedExemplar)>,
+    sealed_staging_count: usize,
+    staging_has_mismatched_seq: bool,
+    replay_frames: Option<ReplayFrames>,
+}
+
+/// Compact per-tablet staging state held in `pending_tablets` while WAL writes are in flight.
+/// Unchanged `Arc` and cold fields stay `None` so normal sample writes perform zero `Arc` clones,
+/// zero `TabletFenceState` clones, and zero heap allocations for cold fields.
+#[derive(Clone, Debug)]
+pub(super) struct PendingTabletState {
+    durable_seq: TabletSeq,
+    committed_seq: TabletSeq,
+    primary_seq_epoch: Option<Epoch>,
+    pending_retry_ops: TinyQueue<PendingRetryOp>,
+    pending_uncommitted_bounds: TinyQueue<(TabletSeq, TimeRange)>,
+    batch_added_bounds: TinyList<(TabletSeq, TimeRange)>,
+    staging_samples: StagingRows,
+    slow: Option<Box<PendingSlowState>>,
+}
+
+impl PendingTabletState {
+    #[inline]
+    fn slow_mut(&mut self) -> &mut PendingSlowState {
+        self.slow
+            .get_or_insert_with(|| Box::new(PendingSlowState::default()))
+    }
+
+    #[inline]
+    fn directory_override(&self) -> Option<&Arc<ReplicaSeriesDirectory>> {
+        self.slow.as_deref().and_then(|s| s.directory.as_ref())
+    }
+
+    #[inline]
+    fn allocator_override(&self) -> Option<&Option<Arc<PrimarySeriesAllocator>>> {
+        self.slow.as_deref().and_then(|s| s.allocator.as_ref())
+    }
+
+    #[inline]
+    fn directory_override_mut(&mut self) -> Option<&mut Arc<ReplicaSeriesDirectory>> {
+        self.slow.as_deref_mut().and_then(|s| s.directory.as_mut())
+    }
+
+    #[inline]
+    fn allocator_override_mut(&mut self) -> Option<&mut Option<Arc<PrimarySeriesAllocator>>> {
+        self.slow.as_deref_mut().and_then(|s| s.allocator.as_mut())
+    }
+
+    #[inline]
+    fn staging_has_mismatched_seq(&self) -> bool {
+        self.slow
+            .as_deref()
+            .is_some_and(|s| s.staging_has_mismatched_seq)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn has_directory_override(&self) -> bool {
+        self.slow.as_deref().is_some_and(|s| s.directory.is_some())
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn has_coverage_override(&self) -> bool {
+        self.slow.as_deref().is_some_and(|s| s.coverage.is_some())
+    }
+
+    #[inline]
+    fn fence_ref<'a>(&'a self, live: &'a DiskTabletState) -> &'a TabletFenceState {
+        self.slow
+            .as_deref()
+            .and_then(|s| s.fence_override.as_ref())
+            .unwrap_or(&live.fence)
+    }
+
+    fn fence_mut(&mut self, live: &DiskTabletState) -> Result<&mut TabletFenceState> {
+        let target_durable = self.durable_seq;
+        let fast_epoch = self.primary_seq_epoch.take();
+        let slow = self.slow_mut();
+        if slow.fence_override.is_none() {
+            let mut fence = live.fence.clone_without_slot_maxima();
+            if target_durable > fence.durable_seq {
+                let epoch = fast_epoch.ok_or(ContractError::InvalidArgument(
+                    "missing staged primary epoch for pending fence materialization",
+                ))?;
+                while fence.durable_seq < target_durable {
+                    let next = fence.durable_seq.checked_next()?;
+                    fence.record_durable_write(epoch, next, &[])?;
+                }
+            }
+            slow.fence_override = Some(fence);
+        }
+        Ok(slow
+            .fence_override
+            .as_mut()
+            .expect("materialized pending fence"))
+    }
+
+    #[inline]
+    fn advance_primary_durable_seq_fast(
+        &mut self,
+        live: &DiskTabletState,
+        epoch: Epoch,
+        next_seq: TabletSeq,
+    ) -> Result<()> {
+        if self
+            .slow
+            .as_deref()
+            .is_some_and(|s| s.fence_override.is_some())
+            || self.primary_seq_epoch.is_some_and(|prev| prev != epoch)
+        {
+            self.fence_mut(live)?
+                .record_durable_write(epoch, next_seq, &[])?;
+            self.durable_seq = next_seq;
+            return Ok(());
+        }
+        live.fence.check_epoch(epoch)?;
+        if live.fence.role != TabletRole::Primary {
+            return Err(ContractError::RoleMismatch {
+                tablet_id: live.fence.tablet_id,
+                expected: "Primary",
+                actual: live.fence.role.as_str(),
+            });
+        }
+        if epoch != live.fence.installed_epoch {
+            return Err(ContractError::StaleEpoch {
+                tablet_id: live.fence.tablet_id,
+                request_epoch: epoch,
+                fenced_epoch: live.fence.fenced_epoch,
+            });
+        }
+        if !epoch.is_nonzero()
+            || live
+                .fence
+                .lineage
+                .spans()
+                .last()
+                .is_some_and(|last| epoch < last.epoch)
+        {
+            return Err(ContractError::CorruptFormat(
+                "origin_epoch cannot regress below last lineage span epoch",
+            ));
+        }
+        let expected = self.durable_seq.checked_next()?;
+        if next_seq != expected {
+            return Err(ContractError::NonContiguousTabletSeq {
+                tablet_id: live.fence.tablet_id,
+                expected_next: expected,
+                actual: next_seq,
+            });
+        }
+        self.durable_seq = next_seq;
+        self.primary_seq_epoch = Some(epoch);
+        Ok(())
+    }
+
+    #[inline]
+    fn directory<'a>(&'a self, live: &'a DiskTabletState) -> &'a ReplicaSeriesDirectory {
+        self.slow
+            .as_deref()
+            .and_then(|s| s.directory.as_deref())
+            .unwrap_or(&live.directory)
+    }
+
+    #[inline]
+    fn directory_arc(&self, live: &DiskTabletState) -> Arc<ReplicaSeriesDirectory> {
+        Arc::clone(
+            self.slow
+                .as_deref()
+                .and_then(|s| s.directory.as_ref())
+                .unwrap_or(&live.directory),
+        )
+    }
+
+    #[inline]
+    fn allocator_opt(&self, live: &DiskTabletState) -> Option<Arc<PrimarySeriesAllocator>> {
+        self.slow
+            .as_deref()
+            .and_then(|s| s.allocator.as_ref())
+            .unwrap_or(&live.allocator)
+            .clone()
+    }
+
+    fn materialize_retry_ledger(&mut self, live: &DiskTabletState) -> Result<()> {
+        if self
+            .slow
+            .as_deref()
+            .is_some_and(|s| s.retry_ledger.is_some())
+        {
+            return Ok(());
+        }
+        let mut ledger = Arc::clone(&live.retry_ledger);
+        let ops = std::mem::take(&mut self.pending_retry_ops);
+        if !ops.is_empty() {
+            let target = Arc::make_mut(&mut ledger);
+            for op in ops.into_iter() {
+                match op {
+                    PendingRetryOp::PrimaryRecord {
+                        key,
+                        payload_sha256,
+                        receipt,
+                        now,
+                    } => target.record(key, payload_sha256, receipt, now)?,
+                    PendingRetryOp::SecondaryInstall { entry, now } => {
+                        target.install_replication(*entry, now)?;
+                    }
+                }
+            }
+        }
+        self.slow_mut().retry_ledger = Some(ledger);
+        Ok(())
+    }
+
+    fn check_staged_retry(
+        &mut self,
+        live: &DiskTabletState,
+        key: RetryLedgerKey,
+        payload_sha256: &[u8; 32],
+        now: MonoMillis,
+    ) -> Result<LedgerLookup> {
+        if let Some(ledger) = self
+            .slow
+            .as_deref_mut()
+            .and_then(|s| s.retry_ledger.as_mut())
+        {
+            return Arc::make_mut(ledger).check(key, payload_sha256, now);
+        }
+        if !live
+            .retry_ledger
+            .has_headroom_for(self.pending_retry_ops.len().saturating_add(1))
+        {
+            self.materialize_retry_ledger(live)?;
+            let ledger = self
+                .slow_mut()
+                .retry_ledger
+                .as_mut()
+                .expect("materialized retry ledger");
+            return Arc::make_mut(ledger).check(key, payload_sha256, now);
+        }
+        if !self.pending_retry_ops.is_empty() {
+            let ttl_ms = live.retry_ledger.config().ttl_ms;
+            if let Some(op) = self
+                .pending_retry_ops
+                .iter()
+                .rev()
+                .find(|op| op.key() == key)
+            {
+                let expires_at = MonoMillis(op.recorded_at().0.saturating_add(ttl_ms));
+                if now >= expires_at {
+                    return Ok(LedgerLookup::Fresh);
+                }
+                return if op.digest() == payload_sha256 {
+                    Ok(LedgerLookup::DuplicateHit(op.receipt()))
+                } else {
+                    Err(ContractError::PayloadDigestMismatch(Box::new(
+                        hourwing_tablet_contract::PayloadDigestMismatchError {
+                            scope_id: key.scope_id,
+                            sub_batch_id: key.sub_batch_id,
+                            expected_sha256: *op.digest(),
+                            actual_sha256: *payload_sha256,
+                        },
+                    )))
+                };
+            }
+        }
+        live.retry_ledger.check_readonly(key, payload_sha256, now)
+    }
+
+    fn record_staged_primary_retry(
+        &mut self,
+        live: &DiskTabletState,
+        key: RetryLedgerKey,
+        payload_sha256: [u8; 32],
+        receipt: SubBatchReceipt,
+        now: MonoMillis,
+    ) -> Result<()> {
+        if let Some(ledger) = self
+            .slow
+            .as_deref_mut()
+            .and_then(|s| s.retry_ledger.as_mut())
+        {
+            return Arc::make_mut(ledger).record(key, payload_sha256, receipt, now);
+        }
+        if !live
+            .retry_ledger
+            .has_headroom_for(self.pending_retry_ops.len().saturating_add(1))
+        {
+            self.materialize_retry_ledger(live)?;
+            let ledger = self
+                .slow_mut()
+                .retry_ledger
+                .as_mut()
+                .expect("materialized retry ledger");
+            return Arc::make_mut(ledger).record(key, payload_sha256, receipt, now);
+        }
+        self.pending_retry_ops
+            .push_back(PendingRetryOp::PrimaryRecord {
+                key,
+                payload_sha256,
+                receipt,
+                now,
+            });
+        Ok(())
+    }
+
+    fn record_staged_secondary_retry(
+        &mut self,
+        live: &DiskTabletState,
+        entry: RetryLedgerEntry,
+        now: MonoMillis,
+    ) -> Result<()> {
+        if let Some(ledger) = self
+            .slow
+            .as_deref_mut()
+            .and_then(|s| s.retry_ledger.as_mut())
+        {
+            return Arc::make_mut(ledger).install_replication(entry, now);
+        }
+        if entry.receipt.tablet_seq == TabletSeq::ZERO || !entry.receipt.epoch.is_nonzero() {
+            return Err(ContractError::CorruptFormat(
+                "unordered local replication receipts",
+            ));
+        }
+        let last_seq = self
+            .pending_retry_ops
+            .iter()
+            .rev()
+            .find_map(|op| match op {
+                PendingRetryOp::SecondaryInstall { entry, .. } => Some(entry.receipt.tablet_seq),
+                PendingRetryOp::PrimaryRecord { .. } => None,
+            })
+            .or_else(|| {
+                live.retry_ledger
+                    .local_replications()
+                    .last()
+                    .map(|e| e.receipt.tablet_seq)
+            });
+        if last_seq.is_some_and(|prior| prior >= entry.receipt.tablet_seq) {
+            return Err(ContractError::CorruptFormat(
+                "unordered local replication receipts",
+            ));
+        }
+        if !live
+            .retry_ledger
+            .has_headroom_for(self.pending_retry_ops.len().saturating_add(1))
+        {
+            self.materialize_retry_ledger(live)?;
+            let ledger = self
+                .slow_mut()
+                .retry_ledger
+                .as_mut()
+                .expect("materialized retry ledger");
+            return Arc::make_mut(ledger).install_replication(entry, now);
+        }
+        self.pending_retry_ops
+            .push_back(PendingRetryOp::SecondaryInstall {
+                entry: Box::new(entry),
+                now,
+            });
+        Ok(())
+    }
+
+    #[inline]
+    fn record_uncommitted_bounds(&mut self, seq: TabletSeq, tr: TimeRange) {
+        let mut merged = false;
+        if let Some((_, cur)) = self
+            .pending_uncommitted_bounds
+            .iter_mut()
+            .rev()
+            .find(|(s, _)| *s == seq)
+        {
+            cur.min_ts = cur.min_ts.min(tr.min_ts);
+            cur.max_ts = cur.max_ts.max(tr.max_ts);
+            merged = true;
+        }
+        if !merged {
+            self.pending_uncommitted_bounds.push_back((seq, tr));
+        }
+        if let Some((_, cur)) = self
+            .batch_added_bounds
+            .first
+            .iter_mut()
+            .chain(self.batch_added_bounds.rest.iter_mut())
+            .rev()
+            .find(|(s, _)| *s == seq)
+        {
+            cur.min_ts = cur.min_ts.min(tr.min_ts);
+            cur.max_ts = cur.max_ts.max(tr.max_ts);
+        } else {
+            self.batch_added_bounds.push((seq, tr));
+        }
+    }
+
+    fn append_staging_float_rows(
+        &mut self,
+        seq: TabletSeq,
+        header: staging::FloatHeader,
+        rows: Vec<staging::FloatRow>,
+        lo: i64,
+        hi: i64,
+    ) -> Result<Option<Arc<staging::Chunk>>> {
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        if seq > self.committed_seq {
+            self.record_uncommitted_bounds(seq, TimeRange::inclusive(lo, hi)?);
+        }
+        Ok(self.staging_samples.push_float_rows(header, rows))
+    }
+
+    fn append_staging_full_rows(
+        &mut self,
+        scope: ScopeId,
+        seq: TabletSeq,
+        samples: &[TimedSample],
+        lo: i64,
+        hi: i64,
+    ) -> Result<()> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        if seq > self.committed_seq {
+            self.record_uncommitted_bounds(seq, TimeRange::inclusive(lo, hi)?);
+        }
+        self.staging_samples.push_full_rows(scope, samples);
+        Ok(())
+    }
+
+    fn append_staging_exemplars(
+        &mut self,
+        scope: ScopeId,
+        seq: TabletSeq,
+        exemplars: &[TimedExemplar],
+    ) -> Result<()> {
+        if exemplars.is_empty() {
+            return Ok(());
+        }
+        let mut lo = i64::MAX;
+        let mut hi = i64::MIN;
+        for ex in exemplars {
+            lo = lo.min(ex.timestamp_ms);
+            hi = hi.max(ex.timestamp_ms);
+        }
+        if seq > self.committed_seq {
+            self.record_uncommitted_bounds(seq, TimeRange::inclusive(lo, hi)?);
+        }
+        let dst = &mut self.slow_mut().staging_exemplars;
+        dst.reserve(exemplars.len());
+        for ex in exemplars {
+            dst.push((scope, ex.clone()));
+        }
+        Ok(())
+    }
+
+    fn sync_committed_coverage_with_live(
+        &mut self,
+        live: &DiskTabletState,
+        prev_committed: TabletSeq,
+        new_committed: TabletSeq,
+    ) -> Result<()> {
+        if new_committed <= prev_committed {
+            return Ok(());
+        }
+        let mut min_ts = i64::MAX;
+        let mut max_ts = i64::MIN;
+
+        for (_, tr) in live
+            .uncommitted_seq_bounds
+            .range_after_le(prev_committed, new_committed)
+        {
+            min_ts = min_ts.min(tr.min_ts);
+            max_ts = max_ts.max(tr.max_ts);
+        }
+        for &(seq, tr) in self.pending_uncommitted_bounds.iter() {
+            if seq > prev_committed && seq <= new_committed {
+                min_ts = min_ts.min(tr.min_ts);
+                max_ts = max_ts.max(tr.max_ts);
+            }
+        }
+        self.pending_uncommitted_bounds
+            .retain(|(seq, _)| *seq > new_committed);
+
+        // Preserve legacy replay behavior when frame-indexed bounds alone do not cover row origins.
+        if self.staging_has_mismatched_seq() {
+            for (_, s) in self.staging_samples.iter() {
+                if s.origin.tablet_seq > prev_committed.0 && s.origin.tablet_seq <= new_committed.0
+                {
+                    min_ts = min_ts.min(s.timestamp_ms);
+                    max_ts = max_ts.max(s.timestamp_ms);
+                }
+            }
+            if let Some(slow) = self.slow.as_deref() {
+                for (_, ex) in &slow.staging_exemplars {
+                    if ex.origin.tablet_seq > prev_committed.0
+                        && ex.origin.tablet_seq <= new_committed.0
+                    {
+                        min_ts = min_ts.min(ex.timestamp_ms);
+                        max_ts = max_ts.max(ex.timestamp_ms);
+                    }
+                }
+            }
+        }
+
+        let sample_tr = if min_ts <= max_ts {
+            Some(TimeRange::inclusive(min_ts, max_ts)?)
+        } else {
+            None
+        };
+        let cov = self
+            .slow_mut()
+            .coverage
+            .get_or_insert_with(|| Arc::clone(&live.coverage));
+        Arc::make_mut(cov).record_committed_write(
+            SeqRange::new(TabletSeq(prev_committed.0 + 1), new_committed)?,
+            sample_tr,
+        )
+    }
+}
+
 impl DiskTabletState {
     /// The normal WAL path uses frame-indexed bounds for coverage. Primaries
     /// assign the frame sequence and replicas verify it before appending, so
     /// only legacy replay can require scanning the complete staging prefix.
     /// Return the number of old rows actually present in this private stage.
-    fn stage_for_wal(&self) -> (Self, usize) {
-        // Part catalogs and the dirty-definition journal belong to the live
-        // tablet. A chain of pending writes can outlive many checkpoints.
-        // Reusing empty maps keeps it from pinning the first generation.
-        static EMPTY_L0: LazyLock<Arc<BTreeMap<u64, L0PartMeta>>> = LazyLock::new(Arc::default);
-        static EMPTY_L1: LazyLock<Arc<BTreeMap<u64, SingleScopePartMeta>>> =
-            LazyLock::new(Arc::default);
-        static EMPTY_JOURNAL: LazyLock<Arc<BTreeMap<SeriesId, u64>>> = LazyLock::new(Arc::default);
-        static EMPTY_EXEMPLARS: LazyLock<Arc<Vec<(ScopeId, TimedExemplar)>>> =
-            LazyLock::new(Arc::default);
-        let (staging_samples, sealed_staging_count) = if self.staging_has_mismatched_seq {
-            (self.staging_samples.clone(), self.sealed_staging_count)
+    fn stage_for_wal(&self) -> (PendingTabletState, usize) {
+        let (staging_samples, slow) = if self.staging_has_mismatched_seq {
+            (
+                self.staging_samples.clone(),
+                Some(Box::new(PendingSlowState {
+                    sealed_staging_count: self.sealed_staging_count,
+                    staging_has_mismatched_seq: true,
+                    replay_frames: self.replay_frames.clone(),
+                    ..PendingSlowState::default()
+                })),
+            )
         } else {
-            (StagingRows::new(), 0)
+            (StagingRows::new(), None)
         };
         let base = staging_samples.len();
-        // Construct directly: cloning then clearing would still walk every
-        // chunk and increment/decrement its reference count under the lock.
-        let staged = Self {
-            rate_window: Default::default(),
-            scope_group: self.scope_group,
-            fence: self.fence.clone(),
-            coverage: Arc::clone(&self.coverage),
-            allocator: self.allocator.clone(),
-            directory: Arc::clone(&self.directory),
-            dirty_defs: Arc::clone(&EMPTY_JOURNAL),
-            track_dirty_defs: self.track_dirty_defs,
-            retry_ledger: Arc::clone(&self.retry_ledger),
+        let staged = PendingTabletState {
+            durable_seq: self.fence.durable_seq,
+            committed_seq: self.fence.committed_seq,
+            primary_seq_epoch: None,
+            pending_retry_ops: TinyQueue::default(),
+            pending_uncommitted_bounds: TinyQueue::default(),
+            batch_added_bounds: TinyList::default(),
             staging_samples,
-            staging_exemplars: Arc::clone(&EMPTY_EXEMPLARS),
-            sealed_staging_count,
-            uncommitted_seq_bounds: self.uncommitted_seq_bounds.clone(),
-            l0_parts: Arc::clone(&EMPTY_L0),
-            l1_parts: Arc::clone(&EMPTY_L1),
-            staging_has_mismatched_seq: self.staging_has_mismatched_seq,
-            replay_frames: self.replay_frames.clone(),
+            slow,
         };
         (staged, base)
     }
@@ -366,16 +1389,9 @@ impl DiskTabletState {
         rows
     }
 
+    #[inline]
     fn record_uncommitted_bounds(&mut self, seq: TabletSeq, tr: TimeRange) {
-        match self.uncommitted_seq_bounds.get_mut(&seq) {
-            Some(cur) => {
-                cur.min_ts = cur.min_ts.min(tr.min_ts);
-                cur.max_ts = cur.max_ts.max(tr.max_ts);
-            }
-            None => {
-                self.uncommitted_seq_bounds.insert(seq, tr);
-            }
-        }
+        self.uncommitted_seq_bounds.insert_or_merge(seq, tr);
     }
 
     fn sync_committed_coverage(
@@ -388,19 +1404,14 @@ impl DiskTabletState {
         }
         let mut min_ts = i64::MAX;
         let mut max_ts = i64::MIN;
-
-        let finalized: Vec<TabletSeq> = self
+        for (_, tr) in self
             .uncommitted_seq_bounds
-            .range(TabletSeq(prev_committed.0 + 1)..=new_committed)
-            .map(|(&seq, &tr)| {
-                min_ts = min_ts.min(tr.min_ts);
-                max_ts = max_ts.max(tr.max_ts);
-                seq
-            })
-            .collect();
-        for seq in finalized {
-            self.uncommitted_seq_bounds.remove(&seq);
+            .range_after_le(prev_committed, new_committed)
+        {
+            min_ts = min_ts.min(tr.min_ts);
+            max_ts = max_ts.max(tr.max_ts);
         }
+        self.uncommitted_seq_bounds.pop_front_le(new_committed);
 
         // Preserve legacy replay behavior when frame-indexed bounds alone do not cover row origins.
         if self.staging_has_mismatched_seq {
@@ -567,23 +1578,160 @@ struct StagedDefinitions {
 
 /// Delta captured during `prepare_*` and merged into `PersistentTabletPool::tablets` by
 /// `publish_wal_up_to` after `sync_data`, preserving maintenance-owned `checkpoint_cut_seq`,
-/// `l0_parts`, `l1_parts`, and prefix-trimmed `staging_samples` / `dirty_defs`.
-struct PendingTabletDelta {
-    fence: TabletFenceState,
-    coverage: Arc<CoverageManifest>,
-    allocator: Option<Arc<PrimarySeriesAllocator>>,
-    directory: Arc<ReplicaSeriesDirectory>,
-    retry_ledger: Arc<RetryLedger>,
-    uncommitted_seq_bounds: BTreeMap<TabletSeq, TimeRange>,
-    appended_staging: StagingRows,
+enum PendingFenceUpdate {
+    /// Fence metadata unchanged (e.g., tests staging directory/allocator mutations directly).
+    Unchanged,
+    /// Steady-state primary sample write with no new definitions or role/epoch/commit changes.
+    PrimaryDurableSeq {
+        epoch: Epoch,
+        durable_seq: TabletSeq,
+    },
+    /// Full fence replacement (definitions, secondary commit advance, or control transition).
+    Full(Box<TabletFenceState>),
+}
+
+#[derive(Default)]
+struct PendingSlowDelta {
+    coverage: Option<Arc<CoverageManifest>>,
+    allocator: Option<Option<Arc<PrimarySeriesAllocator>>>,
+    directory: Option<Arc<ReplicaSeriesDirectory>>,
+    retry_ledger_override: Option<Arc<RetryLedger>>,
     appended_exemplars: Vec<(ScopeId, TimedExemplar)>,
     added_dirty_defs: Vec<StagedDefinitions>,
 }
 
+/// `l0_parts`, `l1_parts`, and prefix-trimmed `staging_samples` / `dirty_defs`.
+struct PendingTabletDelta {
+    fence: PendingFenceUpdate,
+    added_retry_ops: TinyList<PendingRetryOp>,
+    added_uncommitted_bounds: TinyList<(TabletSeq, TimeRange)>,
+    appended_staging: StagingRows,
+    slow: Option<Box<PendingSlowDelta>>,
+}
+
+impl PendingTabletDelta {
+    #[inline]
+    fn slow_mut(&mut self) -> &mut PendingSlowDelta {
+        self.slow
+            .get_or_insert_with(|| Box::new(PendingSlowDelta::default()))
+    }
+
+    #[inline]
+    fn directory_override(&self) -> Option<&Arc<ReplicaSeriesDirectory>> {
+        self.slow.as_deref().and_then(|s| s.directory.as_ref())
+    }
+
+    #[inline]
+    fn allocator_override(&self) -> Option<&Option<Arc<PrimarySeriesAllocator>>> {
+        self.slow.as_deref().and_then(|s| s.allocator.as_ref())
+    }
+}
+
+#[derive(Default)]
+struct PendingDeltas(Vec<(TabletId, PendingTabletDelta)>);
+
+impl PendingDeltas {
+    fn get_mut(&mut self, tid: &TabletId) -> Option<&mut PendingTabletDelta> {
+        self.0.iter_mut().find(|(t, _)| t == tid).map(|(_, d)| d)
+    }
+}
+
+impl std::ops::Index<&TabletId> for PendingDeltas {
+    type Output = PendingTabletDelta;
+
+    fn index(&self, tid: &TabletId) -> &Self::Output {
+        self.0
+            .iter()
+            .find(|(t, _)| t == tid)
+            .map(|(_, d)| d)
+            .expect("tablet id missing from pending WAL deltas")
+    }
+}
+
 struct PendingWalBatch {
     end_lsn: u64,
-    deltas: BTreeMap<TabletId, PendingTabletDelta>,
+    deltas: PendingDeltas,
     count_as_sync: bool,
+}
+
+struct StagedTabletEntry {
+    tablet_id: TabletId,
+    state: PendingTabletState,
+    base_staging_len: usize,
+    base_retry_len: usize,
+    from_pending_lsn: Option<u64>,
+    mutated: bool,
+    dirty_defs: Vec<StagedDefinitions>,
+}
+
+struct StagedTablets {
+    entries: Vec<StagedTabletEntry>,
+    max_tid: Option<TabletId>,
+}
+
+impl StagedTablets {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(cap),
+            max_tid: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn single(tablet_id: TabletId, state: PendingTabletState, base_staging_len: usize) -> Self {
+        let base_retry_len = state.pending_retry_ops.len();
+        Self {
+            entries: vec![StagedTabletEntry {
+                tablet_id,
+                state,
+                base_staging_len,
+                base_retry_len,
+                from_pending_lsn: None,
+                mutated: true,
+                dirty_defs: Vec::new(),
+            }],
+            max_tid: Some(tablet_id),
+        }
+    }
+
+    #[inline]
+    fn get_or_take_pending(
+        &mut self,
+        tid: TabletId,
+        pending_tablets: &mut hashbrown::HashMap<TabletId, (u64, PendingTabletState)>,
+        live: &DiskTabletState,
+    ) -> &mut StagedTabletEntry {
+        if self.max_tid.is_some_and(|max| tid <= max) {
+            if let Some(pos) = self.entries.iter().position(|e| e.tablet_id == tid) {
+                return &mut self.entries[pos];
+            }
+        }
+        let (state, base_staging_len, from_pending_lsn) = if !pending_tablets.is_empty() {
+            if let Some((prev_lsn, prev_state)) = pending_tablets.remove(&tid) {
+                let base_staging_len = prev_state.staging_samples.len();
+                (prev_state, base_staging_len, Some(prev_lsn))
+            } else {
+                let (state, base_staging_len) = live.stage_for_wal();
+                (state, base_staging_len, None)
+            }
+        } else {
+            let (state, base_staging_len) = live.stage_for_wal();
+            (state, base_staging_len, None)
+        };
+        let base_retry_len = state.pending_retry_ops.len();
+        self.max_tid = Some(self.max_tid.map_or(tid, |max| max.max(tid)));
+        self.entries.push(StagedTabletEntry {
+            tablet_id: tid,
+            state,
+            base_staging_len,
+            base_retry_len,
+            from_pending_lsn,
+            mutated: false,
+            dirty_defs: Vec::new(),
+        });
+        let last = self.entries.len() - 1;
+        &mut self.entries[last]
+    }
 }
 
 /// Encoded/staged WAL batch ready to be encoded and synced on `WalIo` completely outside
@@ -595,7 +1743,7 @@ pub struct PreparedWalFlush<F: Fs> {
     collect_until: Option<std::time::Instant>,
     start_lsn: u64,
     end_lsn: u64,
-    records: Vec<(TabletId, Epoch, TabletSeq, ScopeId, WalRecordPayload)>,
+    records: Vec<PreparedWalRecord>,
     completed: bool,
 }
 
@@ -605,7 +1753,7 @@ impl<F: Fs> PreparedWalFlush<F> {
         wal_io: Arc<WalIo<F>>,
         start_lsn: u64,
         end_lsn: u64,
-        records: Vec<(TabletId, Epoch, TabletSeq, ScopeId, WalRecordPayload)>,
+        records: Vec<PreparedWalRecord>,
     ) -> Self {
         Self {
             fs,
@@ -635,8 +1783,17 @@ impl<F: Fs> PreparedWalFlush<F> {
     pub fn replica_sample_count(&self) -> usize {
         self.records
             .iter()
-            .map(|(_, _, _, _, payload)| match payload {
-                WalRecordPayload::SecondaryReplicate { samples, .. } => samples.len(),
+            .map(|rec| match rec {
+                PreparedWalRecord::Full(
+                    _,
+                    _,
+                    _,
+                    _,
+                    WalRecordPayload::SecondaryReplicate { samples, .. },
+                ) => samples.len(),
+                PreparedWalRecord::CompactSecondaryFloats { chunk, .. } => {
+                    chunk.as_floats().map_or(0, |(_, rows)| rows.len())
+                }
                 _ => 0,
             })
             .sum()
@@ -657,7 +1814,7 @@ impl<F: Fs> PreparedWalFlush<F> {
             return self.wal_io.wait_flushed(self.end_lsn);
         }
         let (bytes, encoded_end_lsn, seq_updates) =
-            match encode_wal_batch(self.start_lsn, &self.records) {
+            match encode_prepared_wal_batch(self.start_lsn, &self.records) {
                 Ok(v) => v,
                 Err(err) => {
                     self.wal_io.poison(err.clone());
@@ -675,7 +1832,8 @@ impl<F: Fs> PreparedWalFlush<F> {
         )
     }
 
-    /// Encodes frames, moves replication payloads out without cloning, and syncs durably via `WalIo`.
+    /// Encodes frames, syncs them durably via `WalIo`, and moves/materializes replication payloads
+    /// outside the pool lock so callers can forward them to secondaries without blocking staging.
     pub fn flush_durable_for_replicate(
         mut self,
     ) -> Result<(WalFlushMeta, Vec<Option<ReplicateSubBatchPayload>>)> {
@@ -685,7 +1843,7 @@ impl<F: Fs> PreparedWalFlush<F> {
             return Ok((meta, Vec::new()));
         }
         let (bytes, encoded_end_lsn, seq_updates) =
-            match encode_wal_batch(self.start_lsn, &self.records) {
+            match encode_prepared_wal_batch(self.start_lsn, &self.records) {
                 Ok(v) => v,
                 Err(err) => {
                     self.wal_io.poison(err.clone());
@@ -693,18 +1851,6 @@ impl<F: Fs> PreparedWalFlush<F> {
                 }
             };
         debug_assert_eq!(encoded_end_lsn, self.end_lsn);
-        let extracted: Vec<Option<ReplicateSubBatchPayload>> = std::mem::take(&mut self.records)
-            .into_iter()
-            .map(|(_, _, _, _, payload)| match payload {
-                WalRecordPayload::PrimaryWrite {
-                    series_defs,
-                    samples,
-                    exemplars,
-                    ..
-                } => Some((series_defs, samples, exemplars)),
-                _ => None,
-            })
-            .collect();
         let meta = self.wal_io.flush_ready(
             self.fs.as_ref(),
             self.start_lsn,
@@ -713,6 +1859,29 @@ impl<F: Fs> PreparedWalFlush<F> {
             seq_updates,
             self.collect_until,
         )?;
+        let extracted: Vec<Option<ReplicateSubBatchPayload>> = std::mem::take(&mut self.records)
+            .into_iter()
+            .map(|rec| match rec {
+                PreparedWalRecord::Full(
+                    _,
+                    _,
+                    _,
+                    _,
+                    WalRecordPayload::PrimaryWrite {
+                        series_defs,
+                        samples,
+                        exemplars,
+                        ..
+                    },
+                ) => Some((series_defs, ReplicateSamples::Full(samples), exemplars)),
+                PreparedWalRecord::CompactPrimaryFloats { chunk, .. } => Some((
+                    Vec::new(),
+                    ReplicateSamples::CompactFloats(CompactFloatSamples::from_floats_chunk(chunk)),
+                    Vec::new(),
+                )),
+                _ => None,
+            })
+            .collect();
         Ok((meta, extracted))
     }
 }
@@ -1082,7 +2251,7 @@ pub struct PersistentTabletPool<F: Fs, C: Clock> {
     pending_wal_queue: VecDeque<PendingWalBatch>,
     // Seeds subsequent WAL stages only. Except for legacy mismatches, pending
     // rows belong solely to pending_wal_queue until ordered publication.
-    pending_tablets: BTreeMap<TabletId, (u64, DiskTabletState)>,
+    pending_tablets: hashbrown::HashMap<TabletId, (u64, PendingTabletState)>,
     wal_tracker: NodeWalCheckpointTracker,
     tier_classifier: ScopeTierClassifier,
     manifest_seq: u64,
@@ -1395,7 +2564,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 }
             }
 
-            let mut uncommitted_seq_bounds: BTreeMap<TabletSeq, TimeRange> = BTreeMap::new();
+            let mut uncommitted_seq_bounds = UncommittedSeqBounds::new();
             let may_contain_uncommitted = |min: OriginSeq, max: OriginSeq| {
                 entry.fence.durable_seq > entry.fence.committed_seq
                     && (min.epoch != max.epoch || max.tablet_seq > entry.fence.committed_seq.0)
@@ -1433,13 +2602,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                                 let seq = TabletSeq(s.origin.tablet_seq);
                                 if seq > entry.fence.committed_seq {
                                     let tr = TimeRange::inclusive(s.timestamp_ms, s.timestamp_ms)?;
-                                    uncommitted_seq_bounds
-                                        .entry(seq)
-                                        .and_modify(|cur| {
-                                            cur.min_ts = cur.min_ts.min(tr.min_ts);
-                                            cur.max_ts = cur.max_ts.max(tr.max_ts);
-                                        })
-                                        .or_insert(tr);
+                                    uncommitted_seq_bounds.insert_or_merge(seq, tr);
                                 }
                             }
                             if sec.exemplar_count > 0 {
@@ -1448,13 +2611,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                                     if seq > entry.fence.committed_seq {
                                         let tr =
                                             TimeRange::inclusive(ex.timestamp_ms, ex.timestamp_ms)?;
-                                        uncommitted_seq_bounds
-                                            .entry(seq)
-                                            .and_modify(|cur| {
-                                                cur.min_ts = cur.min_ts.min(tr.min_ts);
-                                                cur.max_ts = cur.max_ts.max(tr.max_ts);
-                                            })
-                                            .or_insert(tr);
+                                        uncommitted_seq_bounds.insert_or_merge(seq, tr);
                                     }
                                     Ok(())
                                 })?;
@@ -1488,13 +2645,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                         let seq = TabletSeq(s.origin.tablet_seq);
                         if seq > entry.fence.committed_seq {
                             let tr = TimeRange::inclusive(s.timestamp_ms, s.timestamp_ms)?;
-                            uncommitted_seq_bounds
-                                .entry(seq)
-                                .and_modify(|cur| {
-                                    cur.min_ts = cur.min_ts.min(tr.min_ts);
-                                    cur.max_ts = cur.max_ts.max(tr.max_ts);
-                                })
-                                .or_insert(tr);
+                            uncommitted_seq_bounds.insert_or_merge(seq, tr);
                         }
                     }
                     if l1_meta.exemplar_count > 0 {
@@ -1502,13 +2653,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                             let seq = TabletSeq(ex.origin.tablet_seq);
                             if seq > entry.fence.committed_seq {
                                 let tr = TimeRange::inclusive(ex.timestamp_ms, ex.timestamp_ms)?;
-                                uncommitted_seq_bounds
-                                    .entry(seq)
-                                    .and_modify(|cur| {
-                                        cur.min_ts = cur.min_ts.min(tr.min_ts);
-                                        cur.max_ts = cur.max_ts.max(tr.max_ts);
-                                    })
-                                    .or_insert(tr);
+                                uncommitted_seq_bounds.insert_or_merge(seq, tr);
                             }
                             Ok(())
                         })?;
@@ -1920,7 +3065,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             reclaimed_closed_segments: BTreeSet::new(),
             inflight_wal_flushes: 0,
             pending_wal_queue: VecDeque::new(),
-            pending_tablets: BTreeMap::new(),
+            pending_tablets: hashbrown::HashMap::new(),
             wal_tracker,
             tier_classifier,
             manifest_seq: snapshot.manifest_seq,
@@ -2382,7 +3527,23 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             self.reclaimed_closed_segments.clear();
             return;
         }
-        let mut touched = BTreeSet::new();
+        if self.pending_wal_queue.is_empty()
+            && meta.flushed_lsn <= self.published_node_lsn
+            && meta.active_segment_seq <= self.published_active_segment_seq
+        {
+            if self.inflight_wal_flushes == 0 && !self.reclaimed_closed_segments.is_empty() {
+                self.reclaimed_closed_segments.clear();
+            }
+            if !self.pending_tablets.is_empty() {
+                self.pending_tablets.clear();
+            }
+            return;
+        }
+        let will_empty_queue = self
+            .pending_wal_queue
+            .back()
+            .is_none_or(|batch| batch.end_lsn <= meta.flushed_lsn);
+        let mut flush_indexes_tids: Vec<TabletId> = Vec::new();
         while self
             .pending_wal_queue
             .front()
@@ -2394,38 +3555,156 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             if batch.count_as_sync {
                 self.total_wal_syncs += 1;
             }
-            for (tid, delta) in batch.deltas {
+            for (tid, delta) in batch.deltas.0 {
                 if let Some(live) = self.tablets.get_mut(&tid) {
-                    let saved_cut = live.fence.checkpoint_cut_seq;
-                    live.rate_window.publish(
-                        &live.fence,
-                        &delta.fence,
-                        &live.uncommitted_seq_bounds,
-                    );
-                    live.fence = delta.fence;
-                    if saved_cut > live.fence.checkpoint_cut_seq {
-                        live.fence.checkpoint_cut_seq = saved_cut;
+                    let prev_committed = live.fence.committed_seq;
+                    match delta.fence {
+                        PendingFenceUpdate::Unchanged => {}
+                        PendingFenceUpdate::PrimaryDurableSeq { epoch, durable_seq } => {
+                            while live.fence.durable_seq < durable_seq {
+                                if let Ok(next) = live.fence.durable_seq.checked_next() {
+                                    let _ = live.fence.record_durable_write(epoch, next, &[]);
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        PendingFenceUpdate::Full(mut delta_fence) => {
+                            let saved_cut = live.fence.checkpoint_cut_seq;
+                            let fence_visible_changed = live.fence.committed_seq
+                                != delta_fence.committed_seq
+                                || live.fence.role != delta_fence.role
+                                || live.fence.installed_epoch != delta_fence.installed_epoch
+                                || live.fence.fenced_epoch != delta_fence.fenced_epoch
+                                || live.fence.donor_clamp != delta_fence.donor_clamp;
+                            live.rate_window.publish(
+                                &live.fence,
+                                &delta_fence,
+                                &live.uncommitted_seq_bounds,
+                            );
+                            let mut saved_maxima =
+                                std::mem::take(&mut live.fence.max_local_by_slot);
+                            if !delta_fence.max_local_by_slot.is_empty() {
+                                for (slot, max_local) in
+                                    std::mem::take(&mut delta_fence.max_local_by_slot)
+                                {
+                                    let cur = saved_maxima.entry(slot).or_insert(0);
+                                    if max_local > *cur {
+                                        *cur = max_local;
+                                    }
+                                }
+                            }
+                            live.fence = *delta_fence;
+                            live.fence.max_local_by_slot = saved_maxima;
+                            if saved_cut > live.fence.checkpoint_cut_seq {
+                                live.fence.checkpoint_cut_seq = saved_cut;
+                            }
+                            if fence_visible_changed {
+                                self.fences.sync_tablet(live.scope_group, &live.fence);
+                            }
+                        }
                     }
-                    live.coverage = delta.coverage;
-                    live.allocator = delta.allocator;
-                    live.directory = delta.directory;
-                    live.retry_ledger = delta.retry_ledger;
-                    live.uncommitted_seq_bounds = delta.uncommitted_seq_bounds;
+
+                    let published_retry_ops = delta.added_retry_ops.len();
+                    let mut ledger_overridden = false;
+                    let mut dir_or_alloc_changed = false;
+                    if let Some(slow) = delta.slow {
+                        dir_or_alloc_changed = slow.directory.is_some() || slow.allocator.is_some();
+                        if let Some(cov) = slow.coverage {
+                            live.coverage = cov;
+                        }
+                        if let Some(alloc) = slow.allocator {
+                            live.allocator = alloc;
+                        }
+                        if let Some(dir) = slow.directory {
+                            live.directory = dir;
+                        }
+                        if let Some(override_ledger) = slow.retry_ledger_override {
+                            live.retry_ledger = override_ledger;
+                            ledger_overridden = true;
+                        }
+                        if !slow.appended_exemplars.is_empty() {
+                            Arc::make_mut(&mut live.staging_exemplars)
+                                .extend(slow.appended_exemplars);
+                        }
+                        // Use the current catalog mode and journal. A cut may have been
+                        // acknowledged or V2 enabled while these records were in flight.
+                        for change in slow.added_dirty_defs {
+                            live.mark_dirty_definitions(change.ids, change.node_lsn);
+                        }
+                    }
+                    if !ledger_overridden && !delta.added_retry_ops.is_empty() {
+                        let ledger = Arc::make_mut(&mut live.retry_ledger);
+                        for op in delta.added_retry_ops.into_iter() {
+                            match op {
+                                PendingRetryOp::PrimaryRecord {
+                                    key,
+                                    payload_sha256,
+                                    receipt,
+                                    now,
+                                } => {
+                                    let _ = ledger.record(key, payload_sha256, receipt, now);
+                                }
+                                PendingRetryOp::SecondaryInstall { entry, now } => {
+                                    let _ = ledger.install_replication(*entry, now);
+                                }
+                            }
+                        }
+                    }
+                    let new_committed = live.fence.committed_seq;
+                    let mut published_bound_seqs = TinyList::default();
+                    for (seq, tr) in delta.added_uncommitted_bounds.into_iter() {
+                        if !will_empty_queue {
+                            published_bound_seqs.push(seq);
+                        }
+                        if seq > new_committed {
+                            live.record_uncommitted_bounds(seq, tr);
+                        }
+                    }
+                    if new_committed > prev_committed && !live.uncommitted_seq_bounds.is_empty() {
+                        live.uncommitted_seq_bounds.pop_front_le(new_committed);
+                    }
+                    if !will_empty_queue {
+                        if let hashbrown::hash_map::Entry::Occupied(mut occ) =
+                            self.pending_tablets.entry(tid)
+                        {
+                            if occ.get().0 <= meta.flushed_lsn {
+                                occ.remove();
+                            } else {
+                                let pending = &mut occ.get_mut().1;
+                                let has_override = pending
+                                    .slow
+                                    .as_deref()
+                                    .is_some_and(|s| s.retry_ledger.is_some());
+                                if !has_override && published_retry_ops > 0 {
+                                    for _ in
+                                        0..published_retry_ops.min(pending.pending_retry_ops.len())
+                                    {
+                                        pending.pending_retry_ops.pop_front();
+                                    }
+                                }
+                                if !pending.pending_uncommitted_bounds.is_empty()
+                                    && (!published_bound_seqs.is_empty()
+                                        || new_committed > prev_committed)
+                                {
+                                    pending.pending_uncommitted_bounds.retain(|(seq, _)| {
+                                        *seq > new_committed
+                                            && !published_bound_seqs.iter().any(|s| s == seq)
+                                    });
+                                }
+                            }
+                        }
+                    }
                     // Only recovery can introduce mismatched frames. Never
                     // restore a replay prefix retired while this WAL was pending.
                     if !delta.appended_staging.is_empty() {
                         live.staging_samples.append(delta.appended_staging);
                     }
-                    if !delta.appended_exemplars.is_empty() {
-                        Arc::make_mut(&mut live.staging_exemplars).extend(delta.appended_exemplars);
+                    if (dir_or_alloc_changed || ledger_overridden)
+                        && !flush_indexes_tids.contains(&tid)
+                    {
+                        flush_indexes_tids.push(tid);
                     }
-                    // Use the current catalog mode and journal. A cut may have been
-                    // acknowledged or V2 enabled while these records were in flight.
-                    for change in delta.added_dirty_defs {
-                        live.mark_dirty_definitions(change.ids, change.node_lsn);
-                    }
-                    self.fences.sync_tablet(live.scope_group, &live.fence);
-                    touched.insert(tid);
                 }
             }
         }
@@ -2433,10 +3712,14 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         if self.inflight_wal_flushes == 0 && self.pending_wal_queue.is_empty() {
             self.reclaimed_closed_segments.clear();
         }
-        let published = self.published_node_lsn;
-        self.pending_tablets
-            .retain(|_, (last_lsn, _)| *last_lsn > published);
-        for tid in touched {
+        if self.pending_wal_queue.is_empty() {
+            self.pending_tablets.clear();
+        } else if !self.pending_tablets.is_empty() {
+            let published = self.published_node_lsn;
+            self.pending_tablets
+                .retain(|_, (last_lsn, _)| *last_lsn > published);
+        }
+        for tid in flush_indexes_tids {
             if !self.pending_tablets.contains_key(&tid) {
                 if let Some(live) = self.tablets.get_mut(&tid) {
                     live.flush_fast_indexes();
@@ -2454,19 +3737,50 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         self.reclaimed_closed_segments.clear();
     }
 
-    #[inline]
-    fn pending_or_live_tablet(&self, tid: TabletId) -> Option<&DiskTabletState> {
-        self.pending_tablets
-            .get(&tid)
-            .map(|(_, state)| state)
-            .or_else(|| self.tablets.get(&tid))
+    #[cfg(test)]
+    fn stage_for_wal_from_pending_or_live(&self, tid: TabletId) -> (PendingTabletState, usize) {
+        if let Some((_, pending)) = self.pending_tablets.get(&tid) {
+            let mut next = pending.clone();
+            next.batch_added_bounds = TinyList::default();
+            let base = if next.staging_has_mismatched_seq() {
+                next.staging_samples.len()
+            } else {
+                next.staging_samples = StagingRows::new();
+                0
+            };
+            if let Some(slow) = next.slow.as_deref_mut() {
+                slow.staging_exemplars.clear();
+            }
+            (next, base)
+        } else {
+            self.tablets[&tid].stage_for_wal()
+        }
     }
 
-    fn finish_immediate_batch(
-        &mut self,
-        staged_tablets: BTreeMap<TabletId, (DiskTabletState, usize)>,
-    ) {
-        for (tid, (mut staged, _)) in staged_tablets {
+    fn restore_pending_tablets(&mut self, staged_tablets: StagedTablets) {
+        for entry in staged_tablets.entries {
+            if let Some(prev_lsn) = entry.from_pending_lsn {
+                self.pending_tablets
+                    .insert(entry.tablet_id, (prev_lsn, entry.state));
+            }
+        }
+    }
+
+    fn finish_immediate_batch(&mut self, staged_tablets: StagedTablets) {
+        for entry in staged_tablets.entries {
+            let tid = entry.tablet_id;
+            let mut staged = entry.state;
+            if let Some(prev_lsn) = entry.from_pending_lsn {
+                self.pending_tablets.insert(tid, (prev_lsn, staged));
+                continue;
+            }
+            let Some(mut ledger) = staged
+                .slow
+                .as_deref_mut()
+                .and_then(|s| s.retry_ledger.take())
+            else {
+                continue;
+            };
             if self.pending_tablets.contains_key(&tid) {
                 continue;
             }
@@ -2474,9 +3788,9 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             // cannot publish rows, definitions or a fence without a WAL record.
             // Never install a suffix-only state as a live tablet.
             if let Some(live) = self.tablets.get_mut(&tid) {
-                std::mem::swap(&mut live.retry_ledger, &mut staged.retry_ledger);
+                std::mem::swap(&mut live.retry_ledger, &mut ledger);
+                drop(ledger);
                 drop(staged);
-                self.fences.sync_tablet(live.scope_group, &live.fence);
                 live.flush_fast_indexes();
             }
         }
@@ -2485,13 +3799,21 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
     fn record_pending_batch(
         &mut self,
         end_lsn: u64,
-        staged_tablets: BTreeMap<TabletId, (DiskTabletState, usize)>,
-        mut staged_dirty: BTreeMap<TabletId, Vec<StagedDefinitions>>,
+        staged_tablets: StagedTablets,
         count_as_sync: bool,
     ) {
-        let mut deltas = BTreeMap::new();
-        for (tid, (mut staged, base_staging_len)) in staged_tablets {
-            let appended_staging = if !staged.staging_has_mismatched_seq {
+        let mut deltas = Vec::with_capacity(staged_tablets.entries.len());
+        for entry in staged_tablets.entries {
+            let tid = entry.tablet_id;
+            let mut staged = entry.state;
+            if !entry.mutated {
+                if let Some(prev_lsn) = entry.from_pending_lsn {
+                    self.pending_tablets.insert(tid, (prev_lsn, staged));
+                }
+                continue;
+            }
+            let base_staging_len = entry.base_staging_len;
+            let appended_staging = if !staged.staging_has_mismatched_seq() {
                 debug_assert_eq!(base_staging_len, 0);
                 std::mem::take(&mut staged.staging_samples)
             } else if staged.staging_samples.len() > base_staging_len {
@@ -2502,33 +3824,93 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             } else {
                 StagingRows::new()
             };
-            let appended_exemplars = if staged.staging_exemplars.is_empty() {
-                Vec::new()
+            let added_uncommitted_bounds = std::mem::take(&mut staged.batch_added_bounds);
+            let has_slow_fence = staged
+                .slow
+                .as_deref()
+                .is_some_and(|s| s.fence_override.is_some());
+            let delta_fence = if has_slow_fence {
+                let slow = staged.slow.as_deref_mut().expect("slow fence");
+                let fence = slow.fence_override.as_mut().expect("fence override");
+                let slot_delta = std::mem::take(&mut fence.max_local_by_slot);
+                let mut copy = fence.clone_without_slot_maxima();
+                copy.max_local_by_slot = slot_delta;
+                PendingFenceUpdate::Full(Box::new(copy))
+            } else if let Some(epoch) = staged.primary_seq_epoch {
+                PendingFenceUpdate::PrimaryDurableSeq {
+                    epoch,
+                    durable_seq: staged.durable_seq,
+                }
             } else {
-                std::mem::take(Arc::make_mut(&mut staged.staging_exemplars))
+                PendingFenceUpdate::Unchanged
             };
-            let added_dirty_defs = staged_dirty.remove(&tid).unwrap_or_default();
-            debug_assert!(staged.dirty_defs.is_empty());
-            debug_assert!(staged.l0_parts.is_empty() && staged.l1_parts.is_empty());
-            deltas.insert(
+
+            let has_retry_override = staged
+                .slow
+                .as_deref()
+                .is_some_and(|s| s.retry_ledger.is_some());
+            let added_retry_ops = if has_retry_override {
+                TinyList::default()
+            } else {
+                let mut ops = TinyList::default();
+                if staged.pending_retry_ops.len() > entry.base_retry_len {
+                    for op in staged.pending_retry_ops.iter().skip(entry.base_retry_len) {
+                        ops.push(op.clone());
+                    }
+                }
+                ops
+            };
+            let added_dirty_defs = entry.dirty_defs;
+            let slow_delta = if staged.slow.is_some() || !added_dirty_defs.is_empty() {
+                let (coverage, allocator, directory, retry_ledger_override, appended_exemplars) =
+                    if let Some(slow) = staged.slow.as_deref_mut() {
+                        (
+                            slow.coverage.clone(),
+                            slow.allocator.clone(),
+                            slow.directory.clone(),
+                            slow.retry_ledger.clone(),
+                            std::mem::take(&mut slow.staging_exemplars),
+                        )
+                    } else {
+                        (None, None, None, None, Vec::new())
+                    };
+                if coverage.is_some()
+                    || allocator.is_some()
+                    || directory.is_some()
+                    || retry_ledger_override.is_some()
+                    || !appended_exemplars.is_empty()
+                    || !added_dirty_defs.is_empty()
+                {
+                    Some(Box::new(PendingSlowDelta {
+                        coverage,
+                        allocator,
+                        directory,
+                        retry_ledger_override,
+                        appended_exemplars,
+                        added_dirty_defs,
+                    }))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            deltas.push((
                 tid,
                 PendingTabletDelta {
-                    fence: staged.fence.clone(),
-                    coverage: Arc::clone(&staged.coverage),
-                    allocator: staged.allocator.clone(),
-                    directory: Arc::clone(&staged.directory),
-                    retry_ledger: Arc::clone(&staged.retry_ledger),
-                    uncommitted_seq_bounds: staged.uncommitted_seq_bounds.clone(),
+                    fence: delta_fence,
+                    added_retry_ops,
+                    added_uncommitted_bounds,
                     appended_staging,
-                    appended_exemplars,
-                    added_dirty_defs,
+                    slow: slow_delta,
                 },
-            );
+            ));
             self.pending_tablets.insert(tid, (end_lsn, staged));
         }
         self.pending_wal_queue.push_back(PendingWalBatch {
             end_lsn,
-            deltas,
+            deltas: PendingDeltas(deltas),
             count_as_sync,
         });
         self.next_reserved_node_lsn = end_lsn.saturating_add(1);
@@ -2709,38 +4091,48 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         advances: &[(TabletId, Epoch, TabletSeq)],
     ) -> Result<PreparedCommitAdvance<F>> {
         self.check_not_poisoned()?;
-        let mut staged_tablets: BTreeMap<TabletId, (DiskTabletState, usize)> = BTreeMap::new();
-        let mut records = Vec::new();
-        for &(tablet_id, epoch, committed_seq) in advances {
-            let entry = match staged_tablets.entry(tablet_id) {
-                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
-                std::collections::btree_map::Entry::Vacant(v) => {
-                    let base = self
-                        .pending_or_live_tablet(tablet_id)
-                        .ok_or(ContractError::UnknownTablet(tablet_id))?;
-                    v.insert(base.stage_for_wal())
+        let mut staged_tablets = StagedTablets::with_capacity(advances.len());
+        let mut records = Vec::with_capacity(advances.len());
+        let step_result: Result<()> = (|| {
+            for &(tablet_id, epoch, committed_seq) in advances {
+                let live = self
+                    .tablets
+                    .get(&tablet_id)
+                    .ok_or(ContractError::UnknownTablet(tablet_id))?;
+                let entry =
+                    staged_tablets.get_or_take_pending(tablet_id, &mut self.pending_tablets, live);
+                let staged = &mut entry.state;
+                let previous = staged.committed_seq;
+                let next = {
+                    let fence = staged.fence_mut(live)?;
+                    fence.check_epoch(epoch)?;
+                    fence.advance_committed_seq(committed_seq)
+                };
+                if next == previous {
+                    continue;
                 }
-            };
-            let staged = &mut entry.0;
-            staged.fence.check_epoch(epoch)?;
-            let previous = staged.fence.committed_seq;
-            let next = staged.fence.advance_committed_seq(committed_seq);
-            if next == previous {
-                continue;
+                staged.committed_seq = next;
+                staged.sync_committed_coverage_with_live(live, previous, next)?;
+                entry.mutated = true;
+                records.push(PreparedWalRecord::Full(
+                    tablet_id,
+                    epoch,
+                    TabletSeq::ZERO,
+                    ScopeId::DEFAULT,
+                    WalRecordPayload::AdvanceCommitted {
+                        committed_seq: next,
+                    },
+                ));
             }
-            staged.sync_committed_coverage(previous, next)?;
-            records.push((
-                tablet_id,
-                epoch,
-                TabletSeq::ZERO,
-                ScopeId::DEFAULT,
-                WalRecordPayload::AdvanceCommitted {
-                    committed_seq: next,
-                },
-            ));
+            Ok(())
+        })();
+        if let Err(err) = step_result {
+            self.restore_pending_tablets(staged_tablets);
+            return Err(err);
         }
 
         if records.is_empty() {
+            self.restore_pending_tablets(staged_tablets);
             // A duplicate may see an earlier reservation's commitment before
             // that WAL write reaches disk. A real append would order us after
             // the reservation. Without an append, wait for the same barrier.
@@ -2749,7 +4141,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 .filter_map(|&(tablet, _, requested)| {
                     let (lsn, pending) = self.pending_tablets.get(&tablet)?;
                     let published = self.tablets.get(&tablet)?.fence.committed_seq;
-                    (requested.min(pending.fence.committed_seq) > published).then_some(*lsn)
+                    (requested.min(pending.committed_seq) > published).then_some(*lsn)
                 })
                 .max();
             if let Some(lsn) = wait_for {
@@ -2766,7 +4158,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         let end_lsn = start_lsn
             .checked_add(records.len() as u64 - 1)
             .ok_or(ContractError::InvalidArgument("node_lsn overflow"))?;
-        self.record_pending_batch(end_lsn, staged_tablets, BTreeMap::new(), false);
+        self.record_pending_batch(end_lsn, staged_tablets, false);
         self.inflight_wal_flushes += 1;
         Ok(PreparedCommitAdvance::Pending(PreparedWalFlush::new(
             Arc::clone(&self.fs),
@@ -3029,7 +4421,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         {
             return false;
         }
-        let Ok(LedgerLookup::DuplicateHit(receipt)) = Arc::make_mut(&mut state.retry_ledger).check(
+        let Ok(LedgerLookup::DuplicateHit(receipt)) = state.retry_ledger.check_readonly(
             RetryLedgerKey::new(scope, id),
             digest,
             now,
@@ -3435,6 +4827,33 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         Ok((series_id, first_origin, def, fresh))
     }
 
+    /// Borrows the active primary's allocator and directory read-only for parallel pre-resolution.
+    pub fn primary_allocator_and_directory(
+        &self,
+        tablet_id: TabletId,
+    ) -> Result<(&PrimarySeriesAllocator, &ReplicaSeriesDirectory)> {
+        let state = self
+            .tablets
+            .get(&tablet_id)
+            .ok_or(ContractError::UnknownTablet(tablet_id))?;
+        if state.fence.role != TabletRole::Primary {
+            return Err(ContractError::RoleMismatch {
+                tablet_id,
+                expected: TabletRole::Primary.as_str(),
+                actual: state.fence.role.as_str(),
+            });
+        }
+        let alloc = state
+            .allocator
+            .as_deref()
+            .ok_or(ContractError::RoleMismatch {
+                tablet_id,
+                expected: TabletRole::Primary.as_str(),
+                actual: state.fence.role.as_str(),
+            })?;
+        Ok((alloc, &state.directory))
+    }
+
     /// Borrows the active primary's allocator and directory once for a whole sub-batch,
     /// avoiding repeated tablet map lookups per series.
     pub fn primary_allocator_and_directory_mut(
@@ -3522,11 +4941,10 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         }
 
         let now_ms = self.clock.now_millis();
-        let mut staged_tablets: BTreeMap<TabletId, (DiskTabletState, usize)> = BTreeMap::new();
-        let mut staged_dirty: BTreeMap<TabletId, Vec<StagedDefinitions>> = BTreeMap::new();
+        let mut staged_tablets = StagedTablets::with_capacity(sub_count);
         let mut tentative_results: Vec<(Result<TabletWriteDurableAck>, bool, Option<usize>)> =
             Vec::with_capacity(sub_count);
-        let mut wal_records = Vec::new();
+        let mut wal_records = Vec::with_capacity(sub_count);
         let mut max_wait_lsn = 0u64;
         let start_lsn = self.next_reserved_node_lsn;
 
@@ -3548,26 +4966,22 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             let node_lsn = start_lsn.saturating_add(wal_records.len() as u64);
             match self.tablets.get(&tid) {
                 Some(live) => {
-                    let pending_lsn = self
-                        .pending_tablets
-                        .get(&tid)
-                        .map(|(lsn, _)| *lsn)
-                        .unwrap_or(0);
-                    let (state, _) = staged_tablets.entry(tid).or_insert_with(|| {
-                        let base = self
-                            .pending_tablets
-                            .get(&tid)
-                            .map(|(_, s)| s)
-                            .unwrap_or(live);
-                        base.stage_for_wal()
-                    });
-                    let dirty_out = staged_dirty.entry(tid).or_default();
+                    let entry =
+                        staged_tablets.get_or_take_pending(tid, &mut self.pending_tablets, live);
+                    let pending_lsn = entry.from_pending_lsn.unwrap_or(0);
                     match Self::stage_primary_sub_batch(
-                        now_ms, state, node_lsn, sub, starts, dirty_out,
+                        now_ms,
+                        &mut entry.state,
+                        live,
+                        node_lsn,
+                        sub,
+                        starts,
+                        &mut entry.dirty_defs,
                     ) {
-                        Ok((ack, Some((ep, seq, scope, payload)))) => {
+                        Ok((ack, Some(wal_rec))) => {
+                            entry.mutated = true;
                             let wal_idx = wal_records.len();
-                            wal_records.push((tid, ep, seq, scope, payload));
+                            wal_records.push(wal_rec);
                             tentative_results.push((Ok(ack), true, Some(wal_idx)));
                         }
                         Ok((ack, None)) => {
@@ -3590,6 +5004,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
 
         if wal_records.is_empty() {
             if max_wait_lsn > 0 {
+                self.restore_pending_tablets(staged_tablets);
                 self.inflight_wal_flushes += 1;
                 return PreparedWriteBatch::Pending {
                     flush: PreparedWalFlush::wait_only(
@@ -3612,7 +5027,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         }
 
         let end_lsn = start_lsn.saturating_add(wal_records.len() as u64 - 1);
-        self.record_pending_batch(end_lsn, staged_tablets, staged_dirty, true);
+        self.record_pending_batch(end_lsn, staged_tablets, true);
         self.inflight_wal_flushes += 1;
         PreparedWriteBatch::Pending {
             flush: PreparedWalFlush::new(
@@ -4137,28 +5552,32 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
 
     fn stage_primary_sub_batch(
         now_ms: MonoMillis,
-        state: &mut DiskTabletState,
+        state: &mut PendingTabletState,
+        live: &DiskTabletState,
         node_lsn: u64,
         sub: TabletWriteSubBatch,
         starts: &[i64],
         dirty_out: &mut Vec<StagedDefinitions>,
-    ) -> Result<(TabletWriteDurableAck, Option<StagedWalItem>)> {
+    ) -> Result<(TabletWriteDurableAck, Option<PreparedWalRecord>)> {
         if !starts.is_empty() && starts.len() != sub.samples.len() {
             return Err(ContractError::InvalidArgument(
                 "sub-batch start_timestamps length does not match samples length",
             ));
         }
-        state.fence.check_epoch(sub.epoch)?;
-        if state.fence.role != TabletRole::Primary || sub.epoch != state.fence.installed_epoch {
-            return Err(ContractError::RoleMismatch {
-                tablet_id: sub.tablet_id,
-                expected: "Primary",
-                actual: state.fence.role.as_str(),
-            });
+        {
+            let fence = state.fence_ref(live);
+            fence.check_epoch(sub.epoch)?;
+            if fence.role != TabletRole::Primary || sub.epoch != fence.installed_epoch {
+                return Err(ContractError::RoleMismatch {
+                    tablet_id: sub.tablet_id,
+                    expected: "Primary",
+                    actual: fence.role.as_str(),
+                });
+            }
         }
         let ledger_key = RetryLedgerKey::new(sub.scope_id, sub.sub_batch_id);
         if let LedgerLookup::DuplicateHit(receipt) =
-            Arc::make_mut(&mut state.retry_ledger).check(ledger_key, &sub.payload_sha256, now_ms)?
+            state.check_staged_retry(live, ledger_key, &sub.payload_sha256, now_ms)?
         {
             return Ok((
                 TabletWriteDurableAck {
@@ -4180,15 +5599,175 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 "a new primary write requires at least one sample or exemplar",
             ));
         }
-        let next_seq = state.fence.durable_seq.checked_next()?;
+        let next_seq = state.durable_seq.checked_next()?;
+
+        // Fast path: steady-state homogeneous float write with no new definitions, exemplars,
+        // or start timestamps avoids allocating a transient `Vec<TimedSample>` under the pool lock.
+        let sample_count = sub.samples.len();
+        if sub.series_defs.is_empty()
+            && sub.exemplars.is_empty()
+            && starts.is_empty()
+            && (staging::MIN_FLOAT_BATCH..=staging::STAGING_CHUNK_CAP).contains(&sample_count)
+        {
+            let verify_dir = state.directory(live);
+            let first_ts = sub.samples[0].1;
+            let mut floats = Vec::with_capacity(sample_count);
+            let mut prev_sid: Option<SeriesId> = None;
+            let mut homogeneous = true;
+            let mut iter = sub.samples.into_iter();
+            let mut fallback_first: Option<(SeriesId, i64, hourwing_tablet_contract::SampleValue)> =
+                None;
+            for (sid, ts, val) in iter.by_ref() {
+                #[cfg(test)]
+                tests::SAMPLE_DIRECTORY_LOOKUPS.set(tests::SAMPLE_DIRECTORY_LOOKUPS.get() + 1);
+                verify_dir.verify_known_series(sub.scope_id, sid)?;
+                crate::codec::check_stored_value(&val)?;
+                if ts == first_ts && prev_sid.is_none_or(|prev| prev < sid) {
+                    if let hourwing_tablet_contract::SampleValue::Float(v) = val {
+                        prev_sid = Some(sid);
+                        floats.push((sid, v));
+                        continue;
+                    }
+                }
+                homogeneous = false;
+                fallback_first = Some((sid, ts, val));
+                break;
+            }
+            if homogeneous {
+                state.advance_primary_durable_seq_fast(live, sub.epoch, next_seq)?;
+                let receipt = SubBatchReceipt {
+                    epoch: sub.epoch,
+                    tablet_seq: next_seq,
+                };
+                state.record_staged_primary_retry(
+                    live,
+                    ledger_key,
+                    sub.payload_sha256,
+                    receipt,
+                    now_ms,
+                )?;
+                let header = staging::FloatHeader::new(
+                    sub.scope_id,
+                    first_ts,
+                    0,
+                    OriginSeq::new(sub.epoch, next_seq, 0),
+                );
+                let chunk = state
+                    .append_staging_float_rows(next_seq, header, floats, first_ts, first_ts)?
+                    .expect("compact primary floats fit in one staging chunk");
+                return Ok((
+                    TabletWriteDurableAck {
+                        tablet_id: sub.tablet_id,
+                        receipt,
+                        deduplicated_from_ledger: false,
+                    },
+                    Some(PreparedWalRecord::CompactPrimaryFloats {
+                        tablet_id: sub.tablet_id,
+                        epoch: sub.epoch,
+                        tablet_seq: next_seq,
+                        scope_id: sub.scope_id,
+                        recorded_at: now_ms,
+                        sub_batch_id: sub.sub_batch_id,
+                        payload_sha256: sub.payload_sha256,
+                        chunk,
+                    }),
+                ));
+            }
+            // Fallback: reconstruct full `TimedSample`s from already-validated prefix + remaining items.
+            let mut timed_samples: Vec<TimedSample> = Vec::with_capacity(sample_count);
+            let mut lo = i64::MAX;
+            let mut hi = i64::MIN;
+            for (sid, v) in floats {
+                lo = lo.min(first_ts);
+                hi = hi.max(first_ts);
+                timed_samples.push(TimedSample {
+                    series_id: sid,
+                    timestamp_ms: first_ts,
+                    start_timestamp_ms: 0,
+                    value: hourwing_tablet_contract::SampleValue::Float(v),
+                    origin: OriginSeq::new(sub.epoch, next_seq, 0),
+                });
+            }
+            let mut ordinals: Option<SubBatchOrdinals> = None;
+            let mut is_first_fallback = true;
+            for (sid, ts, val) in fallback_first.into_iter().chain(iter) {
+                if is_first_fallback {
+                    is_first_fallback = false;
+                } else {
+                    #[cfg(test)]
+                    tests::SAMPLE_DIRECTORY_LOOKUPS.set(tests::SAMPLE_DIRECTORY_LOOKUPS.get() + 1);
+                    verify_dir.verify_known_series(sub.scope_id, sid)?;
+                    crate::codec::check_stored_value(&val)?;
+                }
+                let ordinal = if let Some(counts) = ordinals.as_mut() {
+                    counts.assign(sid, ts)
+                } else if prev_sid.is_some_and(|prev| prev >= sid) {
+                    let mut counts = SubBatchOrdinals::with_capacity(sample_count);
+                    for prior in &timed_samples {
+                        counts.assign(prior.series_id, prior.timestamp_ms);
+                    }
+                    let ord = counts.assign(sid, ts);
+                    ordinals = Some(counts);
+                    ord
+                } else {
+                    prev_sid = Some(sid);
+                    0
+                };
+                lo = lo.min(ts);
+                hi = hi.max(ts);
+                timed_samples.push(TimedSample {
+                    series_id: sid,
+                    timestamp_ms: ts,
+                    start_timestamp_ms: 0,
+                    value: val,
+                    origin: OriginSeq::new(sub.epoch, next_seq, ordinal),
+                });
+            }
+            state.advance_primary_durable_seq_fast(live, sub.epoch, next_seq)?;
+            let receipt = SubBatchReceipt {
+                epoch: sub.epoch,
+                tablet_seq: next_seq,
+            };
+            state.record_staged_primary_retry(
+                live,
+                ledger_key,
+                sub.payload_sha256,
+                receipt,
+                now_ms,
+            )?;
+            state.append_staging_full_rows(sub.scope_id, next_seq, &timed_samples, lo, hi)?;
+            let wal_payload = WalRecordPayload::PrimaryWrite {
+                recorded_at: now_ms,
+                sub_batch_id: sub.sub_batch_id,
+                payload_sha256: sub.payload_sha256,
+                series_defs: Vec::new(),
+                samples: timed_samples,
+                exemplars: Vec::new(),
+            };
+            return Ok((
+                TabletWriteDurableAck {
+                    tablet_id: sub.tablet_id,
+                    receipt,
+                    deduplicated_from_ledger: false,
+                },
+                Some(PreparedWalRecord::Full(
+                    sub.tablet_id,
+                    sub.epoch,
+                    next_seq,
+                    sub.scope_id,
+                    wal_payload,
+                )),
+            ));
+        }
+
         let mut candidate_dir: Option<Arc<ReplicaSeriesDirectory>> = None;
         let mut candidate_alloc: Option<Option<Arc<PrimarySeriesAllocator>>> = None;
         let mut slot_updates = Vec::with_capacity(sub.series_defs.len());
         let mut updated_defs = Vec::with_capacity(sub.series_defs.len());
         let mut dirty_ids = Vec::new();
         if !sub.series_defs.is_empty() {
-            let dir = candidate_dir.insert(state.directory.clone());
-            let alloc = candidate_alloc.insert(state.allocator.clone());
+            let dir = candidate_dir.insert(state.directory_arc(live));
+            let alloc = candidate_alloc.insert(state.allocator_opt(live));
             for mut def in sub.series_defs {
                 if def.scope_id != sub.scope_id {
                     return Err(ContractError::CrossScopePartViolation(
@@ -4205,21 +5784,54 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             }
         }
 
-        let verify_dir: &ReplicaSeriesDirectory =
-            candidate_dir.as_deref().unwrap_or(&state.directory);
-        let mut timed_samples = Vec::with_capacity(sub.samples.len());
+        let verify_dir: &ReplicaSeriesDirectory = candidate_dir
+            .as_deref()
+            .unwrap_or_else(|| state.directory(live));
+        let mut timed_samples: Vec<TimedSample> = Vec::with_capacity(sample_count);
         // Strictly increasing IDs guarantee every (series, timestamp) occurs once.
-        let mut ordinals = sub
-            .samples
-            .windows(2)
-            .any(|p| p[0].0 >= p[1].0)
-            .then(|| SubBatchOrdinals::with_capacity(sub.samples.len()));
+        // Detect order inline in the single pass and fall back lazily only if needed.
+        let mut ordinals: Option<SubBatchOrdinals> = None;
+        let mut prev_sid: Option<SeriesId> = None;
         let mut installed = updated_defs.as_slice();
+        let first_ts = sub.samples.first().map_or(0, |s| s.1);
+        let first_start = starts.first().copied().unwrap_or(0);
+        let try_compact = sample_count >= staging::MIN_FLOAT_BATCH;
+        let mut compact_floats: Option<Vec<staging::FloatRow>> =
+            try_compact.then(|| Vec::with_capacity(sample_count));
+        let mut lo = i64::MAX;
+        let mut hi = i64::MIN;
         for (row, (sid, ts, val)) in sub.samples.into_iter().enumerate() {
             Self::verify_sample_id(verify_dir, sub.scope_id, sid, &mut installed)?;
             crate::codec::check_stored_value(&val)?;
-            let ordinal = ordinals.as_mut().map_or(0, |counts| counts.assign(sid, ts));
+            let ordinal = if let Some(counts) = ordinals.as_mut() {
+                counts.assign(sid, ts)
+            } else if prev_sid.is_some_and(|prev| prev >= sid) {
+                compact_floats = None;
+                let mut counts = SubBatchOrdinals::with_capacity(sample_count);
+                for prior in &timed_samples {
+                    counts.assign(prior.series_id, prior.timestamp_ms);
+                }
+                let ord = counts.assign(sid, ts);
+                ordinals = Some(counts);
+                ord
+            } else {
+                prev_sid = Some(sid);
+                0
+            };
             let start_timestamp_ms = starts.get(row).copied().unwrap_or(0);
+            lo = lo.min(ts);
+            hi = hi.max(ts);
+            if let Some(floats) = compact_floats.as_mut() {
+                if ts == first_ts && start_timestamp_ms == first_start {
+                    if let hourwing_tablet_contract::SampleValue::Float(v) = val {
+                        floats.push((sid, v));
+                    } else {
+                        compact_floats = None;
+                    }
+                } else {
+                    compact_floats = None;
+                }
+            }
             timed_samples.push(TimedSample {
                 series_id: sid,
                 timestamp_ms: ts,
@@ -4244,26 +5856,38 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             });
         }
 
-        state
-            .fence
-            .record_durable_write(sub.epoch, next_seq, &slot_updates)?;
+        if slot_updates.is_empty() {
+            state.advance_primary_durable_seq_fast(live, sub.epoch, next_seq)?;
+        } else {
+            state
+                .fence_mut(live)?
+                .record_durable_write(sub.epoch, next_seq, &slot_updates)?;
+            state.durable_seq = next_seq;
+        }
         let receipt = SubBatchReceipt {
             epoch: sub.epoch,
             tablet_seq: next_seq,
         };
-        Arc::make_mut(&mut state.retry_ledger).record(
-            ledger_key,
-            sub.payload_sha256,
-            receipt,
-            now_ms,
-        )?;
-        state.append_staging_samples(sub.scope_id, next_seq, &timed_samples)?;
+        state.record_staged_primary_retry(live, ledger_key, sub.payload_sha256, receipt, now_ms)?;
+        if !timed_samples.is_empty() {
+            if let Some(floats) = compact_floats {
+                let header = staging::FloatHeader::new(
+                    sub.scope_id,
+                    first_ts,
+                    first_start,
+                    OriginSeq::new(sub.epoch, next_seq, 0),
+                );
+                let _ = state.append_staging_float_rows(next_seq, header, floats, lo, hi)?;
+            } else {
+                state.append_staging_full_rows(sub.scope_id, next_seq, &timed_samples, lo, hi)?;
+            }
+        }
         state.append_staging_exemplars(sub.scope_id, next_seq, &timed_exemplars)?;
         if let Some(dir) = candidate_dir {
-            state.directory = dir;
+            state.slow_mut().directory = Some(dir);
         }
         if let Some(alloc) = candidate_alloc {
-            state.allocator = alloc;
+            state.slow_mut().allocator = Some(alloc);
         }
         if !dirty_ids.is_empty() {
             dirty_out.push(StagedDefinitions {
@@ -4287,30 +5911,37 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 receipt,
                 deduplicated_from_ledger: false,
             },
-            Some((sub.epoch, next_seq, sub.scope_id, wal_payload)),
+            Some(PreparedWalRecord::Full(
+                sub.tablet_id,
+                sub.epoch,
+                next_seq,
+                sub.scope_id,
+                wal_payload,
+            )),
         ))
     }
 
     fn stage_secondary_frame(
         now_ms: MonoMillis,
-        state: &mut DiskTabletState,
+        state: &mut PendingTabletState,
         durable: &DiskTabletState,
         node_lsn: u64,
         frame: TabletReplicateFrame,
         dirty_out: &mut Vec<StagedDefinitions>,
         primary_replay: bool,
     ) -> Result<StagedSecondaryOutcome> {
-        state.fence.check_epoch(frame.epoch)?;
-        if !matches!(
-            state.fence.role,
-            TabletRole::Secondary | TabletRole::Learner
-        ) || frame.epoch != state.fence.installed_epoch
         {
-            return Err(ContractError::RoleMismatch {
-                tablet_id: frame.tablet_id,
-                expected: "Secondary|Learner",
-                actual: state.fence.role.as_str(),
-            });
+            let fence = state.fence_ref(durable);
+            fence.check_epoch(frame.epoch)?;
+            if !matches!(fence.role, TabletRole::Secondary | TabletRole::Learner)
+                || frame.epoch != fence.installed_epoch
+            {
+                return Err(ContractError::RoleMismatch {
+                    tablet_id: frame.tablet_id,
+                    expected: "Secondary|Learner",
+                    actual: fence.role.as_str(),
+                });
+            }
         }
 
         // The frame epoch fences the sender. A replacement secondary can
@@ -4329,9 +5960,21 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 "sample OriginSeq.epoch must satisfy 1 <= origin.epoch <= frame.epoch",
             ));
         }
+        type VerifiedSecondaryStaging = (
+            i64,
+            i64,
+            Option<(staging::FloatHeader, Vec<staging::FloatRow>)>,
+        );
         let verify_samples = |directory: &ReplicaSeriesDirectory,
-                              mut installed: &[SeriesDef]|
-         -> Result<()> {
+                              mut installed: &[SeriesDef],
+                              collect_staging: bool|
+         -> Result<VerifiedSecondaryStaging> {
+            let mut lo = i64::MAX;
+            let mut hi = i64::MIN;
+            let first = frame.samples.first();
+            let mut compact = (collect_staging && frame.samples.len() >= staging::MIN_FLOAT_BATCH)
+                .then(|| first.map(|f| (f, Vec::with_capacity(frame.samples.len()))))
+                .flatten();
             for sample in &frame.samples {
                 Self::verify_sample_id(
                     directory,
@@ -4347,6 +5990,24 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                         "sample OriginSeq mismatches replication frame (origin_epoch, tablet_seq)",
                     ));
                 }
+                if collect_staging {
+                    lo = lo.min(sample.timestamp_ms);
+                    hi = hi.max(sample.timestamp_ms);
+                    if let Some((f, rows)) = compact.as_mut() {
+                        if sample.timestamp_ms == f.timestamp_ms
+                            && sample.start_timestamp_ms == f.start_timestamp_ms
+                            && sample.origin == f.origin
+                        {
+                            if let hourwing_tablet_contract::SampleValue::Float(v) = sample.value {
+                                rows.push((sample.series_id, v));
+                            } else {
+                                compact = None;
+                            }
+                        } else {
+                            compact = None;
+                        }
+                    }
+                }
             }
             for ex in &frame.exemplars {
                 directory.verify_known_series(frame.scope_id, ex.series_id)?;
@@ -4357,7 +6018,18 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                         ));
                 }
             }
-            Ok(())
+            let compact = compact.map(|(f, rows)| {
+                (
+                    staging::FloatHeader::new(
+                        frame.scope_id,
+                        f.timestamp_ms,
+                        f.start_timestamp_ms,
+                        f.origin,
+                    ),
+                    rows,
+                )
+            });
+            Ok((lo, hi, compact))
         };
         let ledger_key = RetryLedgerKey::new(frame.scope_id, frame.sub_batch_id);
         let prior = if primary_replay
@@ -4376,11 +6048,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         };
         let lookup = match prior {
             Some(receipt) => LedgerLookup::DuplicateHit(receipt),
-            None => Arc::make_mut(&mut state.retry_ledger).check(
-                ledger_key,
-                &frame.payload_sha256,
-                now_ms,
-            )?,
+            None => state.check_staged_retry(durable, ledger_key, &frame.payload_sha256, now_ms)?,
         };
         // The primary owns client TTL. A delayed first delivery can leave
         // this replica with a younger receipt for the very same digest.
@@ -4391,7 +6059,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 if primary_replay
                     && durable.fence.role == TabletRole::Secondary
                     && frame.piggybacked_committed_seq == frame.tablet_seq
-                    && frame.tablet_seq > state.fence.durable_seq
+                    && frame.tablet_seq > state.durable_seq
                     && receipt.tablet_seq != TabletSeq::ZERO
                     && receipt.tablet_seq <= durable.fence.committed_seq
                     && receipt.epoch.is_nonzero()
@@ -4414,29 +6082,37 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             }
             // A portable ledger entry alone cannot prove local replication.
             // Check this sequence, even if later writes have a newer epoch.
-            if receipt.tablet_seq > state.fence.durable_seq
+            if receipt.tablet_seq > state.durable_seq
                 || receipt.epoch != origin_epoch
-                || state.fence.lineage.epoch_of(frame.tablet_seq) != Some(origin_epoch)
+                || state.fence_ref(durable).lineage.epoch_of(frame.tablet_seq) != Some(origin_epoch)
             {
                 return Err(ContractError::CorruptFormat(
                     "replication retry disagrees with receipt or local lineage",
                 ));
             }
-            verify_samples(&state.directory, &[])?;
+            let active_dir = state.directory(durable);
+            verify_samples(active_dir, &[], false)?;
             if frame.inline_series_defs.iter().any(|def| {
                 def.scope_id != frame.scope_id
-                    || !state.directory.has_exact_definition_at_or_earlier(def)
+                    || !active_dir.has_exact_definition_at_or_earlier(def)
             }) {
                 return Err(ContractError::CorruptFormat(
                     "replication retry disagrees with local definitions",
                 ));
             }
-            let prev_committed = state.fence.committed_seq;
-            let vis = state
-                .fence
-                .advance_committed_seq(frame.piggybacked_committed_seq);
-            state.sync_committed_coverage(prev_committed, vis)?;
-            let wal_opt = (vis > prev_committed).then_some((
+            let prev_committed = state.committed_seq;
+            let vis = if frame.piggybacked_committed_seq > prev_committed {
+                let v = state
+                    .fence_mut(durable)?
+                    .advance_committed_seq(frame.piggybacked_committed_seq);
+                state.committed_seq = v;
+                v
+            } else {
+                prev_committed
+            };
+            state.sync_committed_coverage_with_live(durable, prev_committed, vis)?;
+            let wal_opt = (vis > prev_committed).then_some(PreparedWalRecord::Full(
+                frame.tablet_id,
                 frame.epoch,
                 TabletSeq::ZERO,
                 ScopeId::DEFAULT,
@@ -4446,7 +6122,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 TabletReplicateAck {
                     tablet_id: frame.tablet_id,
                     epoch: frame.epoch,
-                    durable_seq: state.fence.durable_seq,
+                    durable_seq: state.durable_seq,
                     visible_committed_seq: vis,
                 },
                 wal_opt,
@@ -4454,7 +6130,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             ));
         }
 
-        let expected = state.fence.durable_seq.checked_next()?;
+        let expected = state.durable_seq.checked_next()?;
         if frame.tablet_seq != expected {
             return Err(ContractError::NonContiguousTabletSeq {
                 tablet_id: frame.tablet_id,
@@ -4471,7 +6147,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         let mut dirty_ids = Vec::new();
         let mut wal_defs = Vec::new();
         if !frame.inline_series_defs.is_empty() {
-            let dir = candidate_dir.insert(state.directory.clone());
+            let dir = candidate_dir.insert(state.directory_arc(durable));
             for def in frame.inline_series_defs {
                 if def.scope_id != frame.scope_id {
                     return Err(ContractError::CrossScopePartViolation(
@@ -4502,22 +6178,32 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             }
         }
 
-        verify_samples(
-            candidate_dir.as_deref().unwrap_or(&state.directory),
+        let (lo, hi, compact_staging) = verify_samples(
+            candidate_dir
+                .as_deref()
+                .unwrap_or_else(|| state.directory(durable)),
             &wal_defs,
+            true,
         )?;
+        let prev_committed = state.committed_seq;
         // The fence also checks that a new sequence cannot regress in epoch.
-        state.fence.record_durable_write_with_origin_epoch(
-            frame.epoch,
-            origin_epoch,
-            frame.tablet_seq,
-            &slot_updates,
-        )?;
+        let vis = {
+            let fence = state.fence_mut(durable)?;
+            fence.record_durable_write_with_origin_epoch(
+                frame.epoch,
+                origin_epoch,
+                frame.tablet_seq,
+                &slot_updates,
+            )?;
+            fence.advance_committed_seq(frame.piggybacked_committed_seq)
+        };
+        state.durable_seq = frame.tablet_seq;
         let receipt = SubBatchReceipt {
             epoch: origin_epoch,
             tablet_seq: frame.tablet_seq,
         };
-        Arc::make_mut(&mut state.retry_ledger).install_replication(
+        state.record_staged_secondary_retry(
+            durable,
             RetryLedgerEntry {
                 key: ledger_key,
                 payload_sha256: frame.payload_sha256,
@@ -4526,16 +6212,28 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             },
             now_ms,
         )?;
-        state.append_staging_samples(frame.scope_id, frame.tablet_seq, &frame.samples)?;
+        let compact_chunk = if !frame.samples.is_empty() {
+            if let Some((header, floats)) = compact_staging {
+                state.append_staging_float_rows(frame.tablet_seq, header, floats, lo, hi)?
+            } else {
+                state.append_staging_full_rows(
+                    frame.scope_id,
+                    frame.tablet_seq,
+                    &frame.samples,
+                    lo,
+                    hi,
+                )?;
+                None
+            }
+        } else {
+            None
+        };
         state.append_staging_exemplars(frame.scope_id, frame.tablet_seq, &frame.exemplars)?;
 
-        let prev_committed = state.fence.committed_seq;
-        let vis = state
-            .fence
-            .advance_committed_seq(frame.piggybacked_committed_seq);
-        state.sync_committed_coverage(prev_committed, vis)?;
+        state.committed_seq = vis;
+        state.sync_committed_coverage_with_live(durable, prev_committed, vis)?;
         if let Some(dir) = candidate_dir {
-            state.directory = dir;
+            state.slow_mut().directory = Some(dir);
         }
         if !dirty_ids.is_empty() {
             dirty_out.push(StagedDefinitions {
@@ -4544,24 +6242,45 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             });
         }
 
-        let wal_payload = WalRecordPayload::SecondaryReplicate {
-            recorded_at: now_ms,
-            sub_batch_id: frame.sub_batch_id,
-            payload_sha256: frame.payload_sha256,
-            piggybacked_committed_seq: frame.piggybacked_committed_seq,
-            inline_series_defs: wal_defs,
-            samples: frame.samples,
-            exemplars: frame.exemplars,
+        let wal_rec = match compact_chunk {
+            Some(chunk) if wal_defs.is_empty() && frame.exemplars.is_empty() => {
+                PreparedWalRecord::CompactSecondaryFloats {
+                    tablet_id: frame.tablet_id,
+                    epoch: frame.epoch,
+                    tablet_seq: frame.tablet_seq,
+                    scope_id: frame.scope_id,
+                    recorded_at: now_ms,
+                    sub_batch_id: frame.sub_batch_id,
+                    payload_sha256: frame.payload_sha256,
+                    piggybacked_committed_seq: frame.piggybacked_committed_seq,
+                    chunk,
+                }
+            }
+            _ => PreparedWalRecord::Full(
+                frame.tablet_id,
+                frame.epoch,
+                frame.tablet_seq,
+                frame.scope_id,
+                WalRecordPayload::SecondaryReplicate {
+                    recorded_at: now_ms,
+                    sub_batch_id: frame.sub_batch_id,
+                    payload_sha256: frame.payload_sha256,
+                    piggybacked_committed_seq: frame.piggybacked_committed_seq,
+                    inline_series_defs: wal_defs,
+                    samples: frame.samples,
+                    exemplars: frame.exemplars,
+                },
+            ),
         };
 
         Ok((
             TabletReplicateAck {
                 tablet_id: frame.tablet_id,
                 epoch: frame.epoch,
-                durable_seq: state.fence.durable_seq,
+                durable_seq: state.durable_seq,
                 visible_committed_seq: vis,
             },
-            Some((frame.epoch, frame.tablet_seq, frame.scope_id, wal_payload)),
+            Some(wal_rec),
             true,
         ))
     }
@@ -4735,11 +6454,10 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         }
 
         let now_ms = self.clock.now_millis();
-        let mut staged_tablets: BTreeMap<TabletId, (DiskTabletState, usize)> = BTreeMap::new();
-        let mut staged_dirty: BTreeMap<TabletId, Vec<StagedDefinitions>> = BTreeMap::new();
+        let mut staged_tablets = StagedTablets::with_capacity(batch.frames.len());
         let mut tentative_results: Vec<(Result<TabletReplicateAck>, bool)> =
             Vec::with_capacity(batch.frames.len());
-        let mut wal_records = Vec::new();
+        let mut wal_records = Vec::with_capacity(batch.frames.len());
         let mut any_data_written = false;
         let mut max_wait_lsn = 0u64;
         let start_lsn = self.next_reserved_node_lsn;
@@ -4749,35 +6467,25 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             let node_lsn = start_lsn.saturating_add(wal_records.len() as u64);
             match self.tablets.get(&tid) {
                 Some(live) => {
-                    let pending_lsn = self
-                        .pending_tablets
-                        .get(&tid)
-                        .map(|(lsn, _)| *lsn)
-                        .unwrap_or(0);
-                    let (state, _) = staged_tablets.entry(tid).or_insert_with(|| {
-                        let base = self
-                            .pending_tablets
-                            .get(&tid)
-                            .map(|(_, s)| s)
-                            .unwrap_or(live);
-                        base.stage_for_wal()
-                    });
-                    let dirty_out = staged_dirty.entry(tid).or_default();
+                    let entry =
+                        staged_tablets.get_or_take_pending(tid, &mut self.pending_tablets, live);
+                    let pending_lsn = entry.from_pending_lsn.unwrap_or(0);
                     match Self::stage_secondary_frame(
                         now_ms,
-                        state,
+                        &mut entry.state,
                         live,
                         node_lsn,
                         frame,
-                        dirty_out,
+                        &mut entry.dirty_defs,
                         primary_replay,
                     ) {
                         Ok((ack, wal_opt, data_wrote)) => {
                             let needed_wal = wal_opt.is_some()
                                 || ack.durable_seq > live.fence.durable_seq
                                 || ack.visible_committed_seq > live.fence.committed_seq;
-                            if let Some((ep, seq, scope, payload)) = wal_opt {
-                                wal_records.push((tid, ep, seq, scope, payload));
+                            if let Some(wal_rec) = wal_opt {
+                                entry.mutated = true;
+                                wal_records.push(wal_rec);
                             } else if needed_wal {
                                 max_wait_lsn = max_wait_lsn.max(pending_lsn);
                             }
@@ -4795,6 +6503,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
 
         if wal_records.is_empty() {
             if max_wait_lsn > 0 {
+                self.restore_pending_tablets(staged_tablets);
                 self.inflight_wal_flushes += 1;
                 return PreparedReplicateBatch::Pending {
                     flush: PreparedWalFlush::wait_only(
@@ -4814,7 +6523,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         }
 
         let end_lsn = start_lsn.saturating_add(wal_records.len() as u64 - 1);
-        self.record_pending_batch(end_lsn, staged_tablets, staged_dirty, any_data_written);
+        self.record_pending_batch(end_lsn, staged_tablets, any_data_written);
         self.inflight_wal_flushes += 1;
         PreparedReplicateBatch::Pending {
             flush: PreparedWalFlush::new(
@@ -4947,7 +6656,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             staging_samples: StagingRows::new(),
             staging_exemplars: Arc::default(),
             sealed_staging_count: 0,
-            uncommitted_seq_bounds: BTreeMap::new(),
+            uncommitted_seq_bounds: UncommittedSeqBounds::new(),
             l0_parts: Arc::default(),
             l1_parts: Arc::default(),
             staging_has_mismatched_seq: false,
@@ -5635,7 +7344,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             Arc::make_mut(&mut state.retry_ledger).clear_local_replications();
             staged_tracker.upsert_tablet_cut(tid, state.fence.checkpoint_cut_seq)?;
         }
-        state.uncommitted_seq_bounds.retain(|&seq, _| seq > end);
+        state.uncommitted_seq_bounds.retain_gt(end);
 
         let coverage = Arc::make_mut(&mut state.coverage);
         let milestone = if more_pages {
@@ -6421,9 +8130,20 @@ mod tests {
         pool.install_identity_pages(&ready, errors);
         assert_eq!(pool.identity_seal_bytes(), written);
         drop(ready);
-        let pending = pool.pending_or_live_tablet(tablet).unwrap();
-        assert_eq!(pending.directory.paged_identities(), 1);
-        assert_eq!(pending.allocator.as_ref().unwrap().paged_identities(), 1);
+        let pending = &pool.pending_tablets[&tablet].1;
+        assert_eq!(
+            pending.directory(&pool.tablets[&tablet]).paged_identities(),
+            1
+        );
+        assert_eq!(
+            pending
+                .allocator_override()
+                .unwrap_or(&pool.tablets[&tablet].allocator)
+                .as_ref()
+                .unwrap()
+                .paged_identities(),
+            1
+        );
         let next = prepare_existing_row(&mut pool, added, 3);
         let (first, _) = flush.flush_durable_for_replicate().unwrap();
         pool.publish_wal_up_to(&first);
@@ -6521,7 +8241,7 @@ mod tests {
             sub_batch_id: SubBatchId(1),
             payload_sha256: [1; 32],
             inline_series_defs,
-            samples,
+            samples: samples.into_timed_samples(),
             piggybacked_committed_seq: TabletSeq(1),
             exemplars,
         };
@@ -6590,6 +8310,7 @@ mod tests {
             TabletSeq(2)
         );
         let (defs, rows, exemplars) = payloads.pop().unwrap().unwrap();
+        let rows = rows.into_timed_samples();
         assert_eq!(rows[2].origin.ordinal, 1);
         let next = TabletReplicateFrame {
             tablet_id: tablet,
@@ -6674,10 +8395,10 @@ mod tests {
                 outcome.results[0].as_ref().unwrap().receipt.tablet_seq,
                 TabletSeq(seq)
             );
-            let rows = &payloads[0].as_ref().unwrap().1;
+            let rows = payloads[0].as_ref().unwrap().1.to_timed_samples();
             let mut reference = SubBatchOrdinals::with_capacity(points.len());
             assert_eq!(rows.len(), points.len());
-            for (i, (&(sid, ts), row)) in points.iter().zip(rows).enumerate() {
+            for (i, (&(sid, ts), row)) in points.iter().zip(&rows).enumerate() {
                 assert_eq!((row.series_id, row.timestamp_ms), (sid, ts));
                 assert_eq!(row.value, SampleValue::Float(i as f64));
                 assert_eq!(
@@ -6930,7 +8651,7 @@ mod tests {
             let mut seed = initial.clone();
             seed.staging_has_mismatched_seq = legacy;
             let (staged, base) = seed.stage_for_wal();
-            assert!(staged.dirty_defs.is_empty());
+            assert!(!staged.has_directory_override());
             assert_eq!(base, usize::from(legacy));
         }
 
@@ -6956,8 +8677,11 @@ mod tests {
         assert!(!pool.tablets[&tablet].l1_parts.is_empty());
         let third = prepare_existing_row(&mut pool, series, 3);
         let staged = &pool.pending_tablets[&tablet].1;
-        assert!(staged.l0_parts.is_empty() && staged.l1_parts.is_empty());
-        assert!(pool.tablets[&tablet].stage_for_wal().0.l1_parts.is_empty());
+        assert!(!staged.has_directory_override() && !staged.has_coverage_override());
+        assert!(!pool.tablets[&tablet]
+            .stage_for_wal()
+            .0
+            .has_directory_override());
         assert_eq!(
             select(pool.open_read_view(tablet, ScopeId(2), watermark).unwrap()),
             [1000]
@@ -7227,7 +8951,15 @@ mod tests {
         let pending = &pool.pending_tablets[&tablet].1;
         assert_eq!(pool.tablets[&tablet].fence.checkpoint_cut_seq, TabletSeq(2));
         assert_eq!(pending.staging_samples.len(), 2);
-        assert_eq!(pending.replay_frames.as_ref().unwrap().retired, 2);
+        assert_eq!(
+            pending
+                .slow
+                .as_deref()
+                .and_then(|s| s.replay_frames.as_ref())
+                .unwrap()
+                .retired,
+            2
+        );
         let PreparedCommitAdvance::Pending(commit) = pool
             .prepare_advance_committed_batch(&[(tablet, epoch, TabletSeq(4))])
             .unwrap()
@@ -7243,8 +8975,12 @@ mod tests {
         let pending = &pool.pending_tablets[&tablet].1;
         assert_eq!(pool.tablets[&tablet].fence.checkpoint_cut_seq, TabletSeq(4));
         assert!(pending.staging_samples.is_empty());
-        assert!(pending.replay_frames.is_none());
-        assert!(!pending.staging_has_mismatched_seq);
+        assert!(pending
+            .slow
+            .as_deref()
+            .and_then(|s| s.replay_frames.as_ref())
+            .is_none());
+        assert!(!pending.staging_has_mismatched_seq());
         let sixth = prepare_existing_row(&mut pool, series, 6);
         assert!(pool.pending_tablets[&tablet].1.staging_samples.is_empty());
         pool.publish_wal_up_to(&fifth.flush_durable().unwrap());
@@ -7746,7 +9482,6 @@ mod tests {
         };
         assert_eq!(pool.next_reserved_node_lsn, next + 2);
         let pending = &pool.pending_tablets[&tid].1;
-        assert!(pending.dirty_defs.is_empty());
         assert!(pending.staging_samples.is_empty());
         assert_eq!(
             pool.pending_wal_queue[0].deltas[&tid]
@@ -7754,8 +9489,12 @@ mod tests {
                 .len(),
             2
         );
-        assert!(pending.directory.contains_series(id(3)));
-        assert!(!pending.directory.contains_series(id(9)));
+        assert!(pending
+            .directory(&pool.tablets[&tid])
+            .contains_series(id(3)));
+        assert!(!pending
+            .directory(&pool.tablets[&tid])
+            .contains_series(id(9)));
         assert_eq!(Arc::strong_count(&pool.tablets[&tid].dirty_defs), 1);
         let synced = flush.flush_durable_for_replicate();
         assert_eq!(pool.tablets[&tid].dirty_defs.len(), 1);
@@ -7905,7 +9644,7 @@ mod tests {
         assert!(!pool.tablets[&tid].directory.contains_series(id(2)));
         assert!(pool.pending_tablets[&tid]
             .1
-            .directory
+            .directory(&pool.tablets[&tid])
             .contains_series(id(2)));
         pool.publish_wal_up_to(&addition.flush_durable().unwrap());
         assert_eq!(
@@ -7921,7 +9660,6 @@ mod tests {
 
         // Pin the seq 3 cut while an earlier origin for the same ID is in flight.
         let suffix = prepare(&mut pool, vec![frame(4, 1, 1), frame(5, 1, 1)]);
-        assert!(pool.pending_tablets[&tid].1.dirty_defs.is_empty());
         assert_eq!(Arc::strong_count(&pool.tablets[&tid].dirty_defs), 1);
         let cut = catalog::CatalogCut::capture(pool.catalog_root.clone(), &pool.tablets, &[]);
         let now = clock.now_millis();

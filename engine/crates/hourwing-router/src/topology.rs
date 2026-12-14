@@ -5,7 +5,7 @@
 use crate::error::{Result, RouterError};
 use crate::route_key::RouteKey;
 use hashbrown::HashMap;
-use hourwing_tablet_contract::ids::route_prefixed_slot;
+use hourwing_tablet_contract::ids::{route_prefixed_slot, route_prefixed_slot_with_hash};
 use hourwing_tablet_contract::{
     route_dedicated_slot, route_shared_slot, select_shared_macro_subset, CoverageManifest, Epoch,
     NodeId, ScopeGroupId, ScopeId, SlotId, SlotRange, TabletId, TabletSeq, TimeRange,
@@ -559,6 +559,33 @@ impl<'a> ScopeWriteRoutes<'a> {
         self.resolve_with(at_ts_ms, |subset| {
             route_prefixed_slot(self.scope_id, key, subset)
         })
+    }
+
+    /// Resolve a prefixed key and return a 64-bit routing hash to avoid rehashing labels during dedup.
+    #[inline]
+    pub fn resolve_prefixed_with_hash(
+        &self,
+        key: &[u8],
+        at_ts_ms: i64,
+    ) -> Result<(usize, RoutedWriteTarget<'a>, u64)> {
+        let (offset, group, subset) = match self.promotion {
+            Some((cut, promoted)) if at_ts_ms >= cut => {
+                (self.initial.tablets.len(), promoted, None)
+            }
+            _ => (0, self.initial, self.shared_subset),
+        };
+        let (slot, hash) = route_prefixed_slot_with_hash(self.scope_id, key, subset)?;
+        let tablet = group.tablet_for_slot(slot)?;
+        let index = usize::from(group.slot_to_tablet_idx[usize::from(slot.0)]);
+        Ok((
+            offset + index,
+            RoutedWriteTarget {
+                scope_group: group.scope_group(),
+                slot,
+                tablet,
+            },
+            hash,
+        ))
     }
 
     #[inline]

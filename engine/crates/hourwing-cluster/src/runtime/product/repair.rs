@@ -1107,7 +1107,7 @@ impl ClusterRuntime {
             }
         }
         if !promoted.is_empty() {
-            let mut card = product.cardinality.lock();
+            let mut card = product.cardinality.write();
             card.recover_selected(&pool, |tablet| promoted.contains(&tablet));
             product
                 .maintenance_backlog
@@ -1658,7 +1658,7 @@ impl ClusterRuntime {
             return;
         }
         if let Some(product) = &self.product {
-            let mut card = product.cardinality.lock();
+            let mut card = product.cardinality.write();
             card.forget_tablets(&tablets.into_iter().collect());
             product
                 .maintenance_backlog

@@ -2242,6 +2242,66 @@ impl PrimarySeriesAllocator {
             .map(|hit| hit.series_id)
     }
 
+    /// Read-only fast write-path lookup using packed canonical label bytes.
+    ///
+    /// Returns `Ok(Some((series_id, first_origin, maybe_def)))` if the series already exists
+    /// (and can be resolved without mutating `self`), or `Ok(None)` if it must be allocated
+    /// under an exclusive pool lock.
+    pub fn find_existing_packed_shared(
+        &self,
+        scope_id: ScopeId,
+        slot: SlotId,
+        packed_labels: &[u8],
+        omit_def_if_committed_le: Option<TabletSeq>,
+        directory: &ReplicaSeriesDirectory,
+    ) -> Result<Option<(SeriesId, OriginSeq, Option<SeriesDef>)>> {
+        if !self.slot_range.contains(slot) {
+            return Err(ContractError::SlotOutOfRange {
+                slot,
+                expected: self.slot_range,
+            });
+        }
+        PackedArena::check_key_size(packed_labels.len())?;
+        let fingerprint = fingerprint_packed_labels(scope_id, packed_labels);
+        let Some(hit) = self.lookup_packed_entry(fingerprint, scope_id, packed_labels) else {
+            return Ok(None);
+        };
+        if hit.durable {
+            let need_def = hit.first_origin == OriginSeq::ZERO
+                || omit_def_if_committed_le
+                    .is_none_or(|committed| hit.first_origin.tablet_seq > committed.0);
+            let def = if need_def {
+                Some(
+                    directory
+                        .get(hit.series_id)
+                        .or_else(|| self.get(hit.series_id))
+                        .ok_or(ContractError::UnknownSeriesId {
+                            tablet_id: self.tablet_id,
+                            scope_id,
+                            series_id: hit.series_id,
+                        })?,
+                )
+            } else {
+                None
+            };
+            return Ok(Some((hit.series_id, hit.first_origin, def)));
+        }
+        let Some(durable) = directory.get(hit.series_id) else {
+            let reserved = self.get(hit.series_id).ok_or(ContractError::UnknownSeriesId {
+                tablet_id: self.tablet_id,
+                scope_id,
+                series_id: hit.series_id,
+            })?;
+            return Ok(Some((hit.series_id, reserved.first_origin, Some(reserved))));
+        };
+        let need_def = durable.first_origin == OriginSeq::ZERO
+            || omit_def_if_committed_le
+                .is_none_or(|committed| durable.first_origin.tablet_seq > committed.0);
+        let series_id = durable.series_id;
+        let first_origin = durable.first_origin;
+        Ok(Some((series_id, first_origin, need_def.then_some(durable))))
+    }
+
     /// Fast write-path lookup/allocation using packed canonical label bytes (`name \xFF value \xFF ...`).
     ///
     /// On a durable warm hit whose origin is already covered by `omit_def_if_committed_le`,

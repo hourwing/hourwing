@@ -828,7 +828,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             state.fence.checkpoint_cut_seq = rejoin.cut;
         }
         let mut kept_bounds: Option<TimeRange> = None;
-        for (&seq, &tr) in &state.uncommitted_seq_bounds {
+        for (seq, tr) in state.uncommitted_seq_bounds.iter() {
             if seq <= keep {
                 kept_bounds = Some(kept_bounds.map_or(tr, |b| TimeRange {
                     min_ts: b.min_ts.min(tr.min_ts),

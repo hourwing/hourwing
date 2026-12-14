@@ -1282,6 +1282,34 @@ impl ReplicaSeriesDirectory {
         None
     }
 
+    /// Live filter payload and its shared subset, counted once per backing
+    /// allocation. Only inspect pointers and sizes of bounded run lists.
+    pub fn identity_filter_bytes(
+        &self,
+        primary: Option<&PrimarySeriesAllocator>,
+    ) -> (usize, usize) {
+        let directory = self
+            .fast_identities
+            .cold
+            .as_ref()
+            .map_or(&[][..], |index| index.runs.as_slice());
+        let mut unique = directory.iter().map(Run::filter_bytes).sum::<usize>();
+        let mut shared = 0;
+        if let Some(index) = primary.and_then(|allocator| allocator.flat.cold.as_ref()) {
+            for run in &index.runs {
+                if directory
+                    .iter()
+                    .any(|other| Arc::ptr_eq(&other.absent_filter.words, &run.absent_filter.words))
+                {
+                    shared += run.filter_bytes();
+                } else {
+                    unique += run.filter_bytes();
+                }
+            }
+        }
+        (unique, shared)
+    }
+
     /// Live label payload and slot corrections not counted in `identity_buffers`.
     /// Excludes B-tree nodes and older versions held by readers.
     pub fn identity_mutation_bytes(&self) -> (usize, usize) {
@@ -1471,6 +1499,33 @@ impl Base {
 }
 
 impl PreparedIdentityPages {
+    /// Adjacent seals on a primary often describe the same labels. Only the
+    /// sealed bitmap may be shared. Reservations, IDs, origins and the normal
+    /// per-index filter allowance remain independent. Run before publication.
+    pub fn reuse_directory_filter(&mut self, prior: &Self) {
+        let (Base::Allocator(target), Base::Directory(source)) = (&mut self.paged, &prior.paged)
+        else {
+            return;
+        };
+        let Some(index) = source.aliases.cold.as_ref() else {
+            return;
+        };
+        let source = &index.sealed().absent_filter;
+        let Some(run) = Arc::get_mut(target)
+            .and_then(|base| base.cold.as_mut())
+            .and_then(|index| index.runs.last_mut())
+        else {
+            return;
+        };
+        let target = &mut run.absent_filter;
+        if !source.words.is_empty()
+            && target.probes == source.probes
+            && target.words == source.words
+        {
+            target.words = Arc::clone(&source.words);
+        }
+    }
+
     /// Logical file lengths for a seal. Return the new file, previous
     /// inputs it replaces and previous files it keeps without rewriting.
     pub fn seal_bytes(&self) -> (u64, u64, u64) {
@@ -2021,6 +2076,67 @@ mod paging_tests {
                 }
                 assert!(directory.all_defs().eq(expected.iter().cloned()));
                 assert!(before.all_defs().eq(expected[..128].iter().cloned()));
+            }
+        }
+    }
+
+    #[test]
+    fn adjacent_identity_seals_share_only_identical_bitmaps() {
+        let seal = |plan: Option<IdentityPagePlan>, budget| {
+            let writer = RealFs::default()
+                .page_writer(&std::env::temp_dir())
+                .unwrap()
+                .unwrap();
+            plan.unwrap()
+                .with_filter_budget(budget)
+                .prepare(writer)
+                .unwrap()
+        };
+        for (same_keys, budget, expected) in [
+            (true, 4096, (512, 512)),
+            (false, 4096, (1024, 0)),
+            (true, 16, (520, 0)),
+            (true, 0, (512, 0)),
+        ] {
+            let (mut directory, mut allocator) = indexes();
+            let allocated = |local| {
+                let mut def = label_row(local, false);
+                if !same_keys {
+                    def.canonical_labels = label_row(256 + local, false).canonical_labels;
+                }
+                // The bitmap must never supply an ID or origin.
+                def.first_origin = OriginSeq::new(Epoch(4), TabletSeq(local + 1), 0);
+                def
+            };
+            for local in 1..=256 {
+                Arc::make_mut(&mut directory)
+                    .apply_series_def(label_row(local, false))
+                    .unwrap();
+                Arc::make_mut(&mut allocator)
+                    .restore_existing(allocated(local))
+                    .unwrap();
+            }
+            let old = directory.definitions_snapshot();
+            let left = seal(directory.page_plan(1), 4096);
+            let mut right = seal(allocator.page_plan(1), budget);
+            let charge = right.seal_bytes();
+            right.reuse_directory_filter(&left);
+            assert_eq!(right.seal_bytes(), charge);
+            assert!(left.install(&mut directory, Some(&mut allocator)));
+            assert!(right.install(&mut directory, Some(&mut allocator)));
+            assert_eq!(directory.identity_filter_bytes(Some(&allocator)), expected);
+            assert_eq!(directory.identity_filter_bytes(None), (512, 0));
+            for local in 1..=256 {
+                let key = label_row(local, false);
+                assert_eq!(old.get(key.series_id).as_ref(), Some(&key));
+                assert!(directory.has_exact_definition_at_or_earlier(&key));
+                let def = allocated(local);
+                assert_eq!(
+                    allocator
+                        .find_existing(def.scope_id, SlotId(1), &def.canonical_labels)
+                        .unwrap(),
+                    Some(def)
+                );
             }
         }
     }

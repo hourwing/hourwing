@@ -58,11 +58,98 @@ impl EpochSeqSpan {
     }
 }
 
+const ZERO_EPOCH_SPAN: EpochSeqSpan = EpochSeqSpan {
+    epoch: Epoch::ZERO,
+    start_seq: TabletSeq::ZERO,
+    end_seq: TabletSeq::ZERO,
+};
+
+#[derive(Clone, Debug)]
+enum LineageSpans {
+    Inline([EpochSeqSpan; 2], u8),
+    Heap(Vec<EpochSeqSpan>),
+}
+
+impl Default for LineageSpans {
+    fn default() -> Self {
+        Self::Inline([ZERO_EPOCH_SPAN; 2], 0)
+    }
+}
+
+impl PartialEq for LineageSpans {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for LineageSpans {}
+
+impl LineageSpans {
+    const fn empty() -> Self {
+        Self::Inline([ZERO_EPOCH_SPAN; 2], 0)
+    }
+
+    fn from_vec(spans: Vec<EpochSeqSpan>) -> Self {
+        match spans.as_slice() {
+            [] => Self::empty(),
+            [a] => Self::Inline([*a, ZERO_EPOCH_SPAN], 1),
+            [a, b] => Self::Inline([*a, *b], 2),
+            _ => Self::Heap(spans),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[EpochSeqSpan] {
+        match self {
+            Self::Inline(arr, len) => &arr[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn last(&self) -> Option<&EpochSeqSpan> {
+        self.as_slice().last()
+    }
+
+    #[inline]
+    fn last_mut(&mut self) -> Option<&mut EpochSeqSpan> {
+        match self {
+            Self::Inline(arr, len) => {
+                let n = usize::from(*len);
+                if n == 0 {
+                    None
+                } else {
+                    Some(&mut arr[n - 1])
+                }
+            }
+            Self::Heap(v) => v.last_mut(),
+        }
+    }
+
+    fn push(&mut self, span: EpochSeqSpan) {
+        match self {
+            Self::Inline(arr, len) => {
+                let n = usize::from(*len);
+                if n < 2 {
+                    arr[n] = span;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(4);
+                    v.extend_from_slice(&arr[..2]);
+                    v.push(span);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(span),
+        }
+    }
+}
+
 /// Contiguous `(tablet_seq -> originating epoch)` lineage of `(base_seq + 1)..=durable_seq` persisted in Manifest.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LineageHistory {
     base_seq: TabletSeq,
-    spans: Vec<EpochSeqSpan>,
+    spans: LineageSpans,
     /// Optional cumulative cryptographic digest at `durable_seq` for extra defense-in-depth.
     pub prefix_digest: Option<[u8; 32]>,
 }
@@ -76,7 +163,7 @@ impl LineageHistory {
     pub const fn starting_after(backfill_cut_seq: TabletSeq) -> Self {
         Self {
             base_seq: backfill_cut_seq,
-            spans: Vec::new(),
+            spans: LineageSpans::empty(),
             prefix_digest: None,
         }
     }
@@ -103,7 +190,7 @@ impl LineageHistory {
         }
         Ok(Self {
             base_seq,
-            spans,
+            spans: LineageSpans::from_vec(spans),
             prefix_digest: None,
         })
     }
@@ -115,7 +202,7 @@ impl LineageHistory {
 
     #[inline]
     pub fn spans(&self) -> &[EpochSeqSpan] {
-        &self.spans
+        self.spans.as_slice()
     }
 
     pub fn durable_seq(&self) -> TabletSeq {
@@ -161,8 +248,9 @@ impl LineageHistory {
         if seq <= self.base_seq {
             return None;
         }
-        let index = self.spans.partition_point(|span| span.end_seq < seq);
-        self.spans.get(index).map(|span| span.epoch)
+        let spans = self.spans.as_slice();
+        let index = spans.partition_point(|span| span.end_seq < seq);
+        spans.get(index).map(|span| span.epoch)
     }
 }
 
@@ -200,12 +288,13 @@ pub fn evaluate_lineage(local: &LineageHistory, authoritative: &LineageHistory) 
 
     // Compare span-by-span first so an epoch mismatch inside `1..=min(local_end, auth_end)`
     // reports the exact `first_divergent_seq` even when `local_end > auth_end`.
-    for l_span in &local.spans {
+    for l_span in local.spans.as_slice() {
         let mut cursor = l_span.start_seq.0;
         loop {
             let probe = TabletSeq(cursor);
             let Some(a_span) = authoritative
                 .spans
+                .as_slice()
                 .iter()
                 .find(|s| s.start_seq <= probe && probe <= s.end_seq)
             else {
@@ -288,12 +377,13 @@ pub fn longest_common_prefix_watermark(
         None
     };
 
-    'outer: for l_span in &local.spans {
+    'outer: for l_span in local.spans.as_slice() {
         let mut cursor = l_span.start_seq.0;
         loop {
             let probe = TabletSeq(cursor);
             let Some(a_span) = authoritative
                 .spans
+                .as_slice()
                 .iter()
                 .find(|s| s.start_seq <= probe && probe <= s.end_seq)
             else {
@@ -452,6 +542,26 @@ impl TabletFenceState {
             max_local_by_slot: primary_max_local_by_slot,
             lineage: LineageHistory::starting_after(backfill_cut_seq),
         })
+    }
+
+    /// Clones scalar fence fields and lineage while leaving `max_local_by_slot` empty.
+    /// Used by WAL staging to accumulate only new slot high-water deltas without cloning
+    /// thousands of per-slot entries under the storage pool lock.
+    #[inline]
+    pub fn clone_without_slot_maxima(&self) -> Self {
+        Self {
+            tablet_id: self.tablet_id,
+            slot_range: self.slot_range,
+            fenced_epoch: self.fenced_epoch,
+            installed_epoch: self.installed_epoch,
+            role: self.role,
+            durable_seq: self.durable_seq,
+            committed_seq: self.committed_seq,
+            checkpoint_cut_seq: self.checkpoint_cut_seq,
+            donor_clamp: self.donor_clamp,
+            max_local_by_slot: BTreeMap::new(),
+            lineage: self.lineage.clone(),
+        }
     }
 
     /// Transitions an outgoing migration source, clean old replica (`donor_clamp = None`), or DEF-1

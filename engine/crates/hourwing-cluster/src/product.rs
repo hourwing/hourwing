@@ -23,7 +23,7 @@ use hourwing_faultfs::{Fs, RealFs};
 use hourwing_router::{RouteKey, ScopePlacement};
 use hourwing_tablet_contract::{Clock, NodeId};
 use hourwing_tablet_store::{parse_retention_duration_ms, OnlineMaintenance};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -327,7 +327,7 @@ impl ProductNode {
                 generation: format!("{}-{generation}", std::process::id()),
                 writes: Default::default(),
                 fanout: Default::default(),
-                cardinality: Mutex::new(cardinality),
+                cardinality: RwLock::new(cardinality),
                 maintenance: Mutex::default(),
                 maintenance_backlog: Default::default(),
                 repair: Default::default(),
@@ -676,7 +676,7 @@ impl GatewayNode {
                 generation: format!("gw-{}-{generation}", std::process::id()),
                 writes: Default::default(),
                 fanout: Default::default(),
-                cardinality: Mutex::new(cardinality),
+                cardinality: RwLock::new(cardinality),
                 maintenance: Mutex::default(),
                 maintenance_backlog: Default::default(),
                 repair: Default::default(),

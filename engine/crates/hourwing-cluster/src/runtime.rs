@@ -1044,6 +1044,36 @@ fn active_primary<'a>(
 }
 
 impl StorageNode {
+    fn check_primary_ticket_snapshot(
+        &self,
+        ticket: &ReadExecutionTicket,
+        clock: &dyn Clock,
+    ) -> Result<hourwing_tablet_store::TabletFenceSnapshotEntry, ClusterHttpError> {
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(ClusterHttpError::unavailable(
+                "local primary storage poisoned",
+            ));
+        }
+        let fence = self
+            .fences
+            .get(ticket.tablet_id)
+            .ok_or_else(|| ClusterHttpError::unavailable("tablet fence unavailable"))?;
+        if fence.tablet_id != ticket.tablet_id
+            || fence.role != TabletRole::Primary
+            || fence.installed_epoch != ticket.watermark.epoch
+            || fence.fenced_epoch != ticket.watermark.epoch
+        {
+            return Err(ClusterHttpError::unavailable("local primary fence changed"));
+        }
+        self.leases
+            .read()
+            .get(&ticket.tablet_id)
+            .ok_or_else(|| ClusterHttpError::unavailable("primary lease missing"))?
+            .check_before_return(ticket, clock)
+            .map_err(|_| ClusterHttpError::unavailable("primary lease unavailable"))?;
+        Ok(fence)
+    }
+
     fn check_primary_ticket<'a>(
         &self,
         pool: &'a PersistentTabletPool<RealFs, SystemMonoClock>,
@@ -2747,7 +2777,7 @@ impl ClusterRuntime {
             };
             let mut metadata_updates = MetadataUpdates::default();
             let decode_timer = crate::latency::DECODE.timer();
-            let decoded = decode_and_route_write(
+            let decoded = decode_and_route_write_with_fanout(
                 protocol,
                 decompressed_pb,
                 request_body,
@@ -2757,6 +2787,7 @@ impl ClusterRuntime {
                 Some(WriteExtras {
                     metadata: &mut |rec| metadata_updates.push(rec),
                 }),
+                self.product.as_ref().map(|p| &p.fanout),
             )?;
             drop(decode_timer);
 
@@ -3022,22 +3053,254 @@ impl ClusterRuntime {
         let gate_wait = crate::latency::WAL_GATE.timer();
         let _wal = primary_node.wal_gate.read();
         drop(gate_wait);
+
+        // Pre-resolve existing durable series under a shared pool read lock and flatten
+        // sample batches off-lock so `pool.write()` only touches staging and WAL reservation.
+        struct PreBuiltSamples {
+            flat_samples: Vec<(hourwing_tablet_contract::SeriesId, i64, SampleValue)>,
+            flat_starts: Vec<i64>,
+            max_ts: i64,
+        }
+        struct PreResolvedSub {
+            epoch: Epoch,
+            directory_len: usize,
+            ids: Vec<Option<hourwing_tablet_contract::SeriesId>>,
+            all_resolved: bool,
+            prebuilt: Option<PreBuiltSamples>,
+        }
+        #[inline]
+        fn for_each_series_max_ts(
+            flat_samples: &[(hourwing_tablet_contract::SeriesId, i64, SampleValue)],
+            mut f: impl FnMut(hourwing_tablet_contract::SeriesId, i64),
+        ) {
+            let mut iter = flat_samples.iter();
+            let Some(&(mut cur_id, mut max_ts, _)) = iter.next() else {
+                return;
+            };
+            for &(sid, ts, _) in iter {
+                if sid == cur_id {
+                    max_ts = max_ts.max(ts);
+                } else {
+                    f(cur_id, max_ts);
+                    cur_id = sid;
+                    max_ts = ts;
+                }
+            }
+            f(cur_id, max_ts);
+        }
+        #[inline]
+        fn any_series_max_ts(
+            flat_samples: &[(hourwing_tablet_contract::SeriesId, i64, SampleValue)],
+            mut pred: impl FnMut(hourwing_tablet_contract::SeriesId, i64) -> bool,
+        ) -> bool {
+            let mut iter = flat_samples.iter();
+            let Some(&(mut cur_id, mut max_ts, _)) = iter.next() else {
+                return false;
+            };
+            for &(sid, ts, _) in iter {
+                if sid == cur_id {
+                    max_ts = max_ts.max(ts);
+                } else {
+                    if pred(cur_id, max_ts) {
+                        return true;
+                    }
+                    cur_id = sid;
+                    max_ts = ts;
+                }
+            }
+            pred(cur_id, max_ts)
+        }
+        let is_product = self.product.is_some();
+        let is_single = self.single_replica();
+        let mut planned_subs = planned_subs;
+        let (preresolved, pre_clean_card_gen): (Vec<PreResolvedSub>, Option<u64>) = {
+            let pre_timer = crate::latency::PRIMARY_RESOLVE.timer();
+            let mut resolved_meta = Vec::with_capacity(planned_subs.len());
+            {
+                let pool_r = primary_node.pool.read();
+                for input in &planned_subs {
+                    let frame_size = if is_product && !is_single {
+                        input.replica_frame
+                    } else {
+                        ReplicaFrameSize::Fits
+                    };
+                    let sub = &input.sub;
+                    let mut pre = PreResolvedSub {
+                        epoch: Epoch::ZERO,
+                        directory_len: 0,
+                        ids: Vec::new(),
+                        all_resolved: false,
+                        prebuilt: None,
+                    };
+                    if frame_size != ReplicaFrameSize::Fits || sub.series.is_empty() {
+                        resolved_meta.push(pre);
+                        continue;
+                    }
+                    let Ok(fence) = pool_r.tablet_fence_state(sub.tablet_id) else {
+                        resolved_meta.push(pre);
+                        continue;
+                    };
+                    if fence.role != TabletRole::Primary
+                        || fence.installed_epoch != sub.epoch
+                        || fence.fenced_epoch != sub.epoch
+                        || fence.durable_seq > fence.committed_seq
+                    {
+                        resolved_meta.push(pre);
+                        continue;
+                    }
+                    let omit_def_if_committed_le = if !is_product {
+                        Some(TabletSeq(u64::MAX))
+                    } else if caught_up_tablets.contains(&sub.tablet_id) {
+                        Some(fence.committed_seq)
+                    } else {
+                        None
+                    };
+                    if omit_def_if_committed_le.is_none() {
+                        resolved_meta.push(pre);
+                        continue;
+                    }
+                    let Ok((alloc, directory)) =
+                        pool_r.primary_allocator_and_directory(sub.tablet_id)
+                    else {
+                        resolved_meta.push(pre);
+                        continue;
+                    };
+                    let mut ids = Vec::with_capacity(sub.series.len());
+                    let mut all_resolved = true;
+                    let mut failed = false;
+                    for series in &sub.series {
+                        let start = series.label_start as usize;
+                        let end = start + series.label_len as usize;
+                        let Some(packed_labels) = sub.label_arena.get(start..end) else {
+                            failed = true;
+                            break;
+                        };
+                        match alloc.find_existing_packed_shared(
+                            sub.scope_id,
+                            series.slot,
+                            packed_labels,
+                            omit_def_if_committed_le,
+                            directory,
+                        ) {
+                            Ok(Some((series_id, first_origin, None)))
+                                if first_origin != OriginSeq::ZERO =>
+                            {
+                                ids.push(Some(series_id));
+                            }
+                            Ok(_) => {
+                                all_resolved = false;
+                                ids.push(None);
+                            }
+                            Err(_) => {
+                                failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !failed {
+                        let directory_len = if all_resolved { directory.len() } else { 0 };
+                        pre = PreResolvedSub {
+                            epoch: fence.installed_epoch,
+                            directory_len,
+                            ids,
+                            all_resolved,
+                            prebuilt: None,
+                        };
+                    }
+                    resolved_meta.push(pre);
+                }
+            }
+            // Flatten completely resolved sample batches off-lock and concurrently pre-check
+            // active cardinality under a shared read lock so steady-state writes skip cardinality
+            // HashMap probes under `pool.write()`.
+            let mut all_prebuilt = !planned_subs.is_empty();
+            for (input, pre) in planned_subs.iter_mut().zip(resolved_meta.iter_mut()) {
+                if pre.all_resolved && pre.epoch.is_nonzero() && input.sub.exemplars.is_empty() {
+                    let expected_samples = input.sample_count;
+                    let mut flat_samples = Vec::with_capacity(expected_samples);
+                    let mut flat_starts: Vec<i64> = Vec::new();
+                    let mut max_ts = i64::MIN;
+                    for (idx, series) in std::mem::take(&mut input.sub.series)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        if let Some(series_id) = pre.ids.get(idx).copied().flatten() {
+                            series.samples.for_each_owned(|smp| {
+                                if !flat_starts.is_empty() {
+                                    flat_starts.push(smp.start_timestamp_ms);
+                                } else if smp.start_timestamp_ms != 0 {
+                                    flat_starts = Vec::with_capacity(expected_samples);
+                                    flat_starts.resize(flat_samples.len(), 0);
+                                    flat_starts.push(smp.start_timestamp_ms);
+                                }
+                                max_ts = max_ts.max(smp.timestamp_ms);
+                                flat_samples.push((series_id, smp.timestamp_ms, smp.value));
+                            });
+                        }
+                    }
+                    pre.prebuilt = Some(PreBuiltSamples {
+                        flat_samples,
+                        flat_starts,
+                        max_ts,
+                    });
+                } else {
+                    all_prebuilt = false;
+                }
+            }
+            let pre_clean_card_gen = if all_prebuilt {
+                cardinality_group.as_ref().and_then(|(product, ..)| {
+                    let card_r = product.cardinality.read();
+                    let (card_gen, wall_ms) = card_r.unexpired_generation_and_wall()?;
+                    for (input, pre) in planned_subs.iter().zip(resolved_meta.iter()) {
+                        let prebuilt = pre.prebuilt.as_ref()?;
+                        let view = card_r.for_tablet_at(input.sub.tablet_id, wall_ms);
+                        if view.all_directory_series_covered(pre.directory_len, prebuilt.max_ts) {
+                            continue;
+                        }
+                        if any_series_max_ts(&prebuilt.flat_samples, |sid, latest| {
+                            view.change(sid, false, latest).is_some()
+                        }) {
+                            return None;
+                        }
+                    }
+                    Some(card_gen)
+                })
+            } else {
+                None
+            };
+            drop(pre_timer);
+            (resolved_meta, pre_clean_card_gen)
+        };
+
         let (prepared_write, collect_until) = {
             let wait = crate::latency::PRIMARY_LOCK_WAIT.timer();
             let mut pool = primary_node.pool.write();
             drop(wait);
             let _prepare = crate::latency::PRIMARY_PREPARE.timer();
             let local_pressure = product_snapshot.is_some() && pool.check_identity_pressure();
-            let mut cardinality_guard =
+            let cardinality_fast_clean = pre_clean_card_gen.is_some_and(|card_gen| {
+                cardinality_group
+                    .as_ref()
+                    .is_some_and(|(product, ..)| product.cardinality.read().is_clean_at(card_gen))
+                    && planned_subs.iter().zip(&preresolved).all(|(input, pre)| {
+                        pool.tablet_fence_state(input.sub.tablet_id)
+                            .is_ok_and(|f| f.installed_epoch == pre.epoch)
+                    })
+            });
+            let mut cardinality_guard = if cardinality_fast_clean {
+                None
+            } else {
                 cardinality_group
                     .as_mut()
                     .map(|(product, snapshot, group, now)| {
-                        let mut state = product.cardinality.lock();
+                        let mut state = product.cardinality.write();
                         state.expire();
                         (state, *snapshot, group, *now)
-                    });
+                    })
+            };
             let mut prepare = |pool: &mut PersistentTabletPool<RealFs, SystemMonoClock>,
-                               input: PrimaryWriteInput| {
+                               input: PrimaryWriteInput,
+                               pre: PreResolvedSub| {
                 let frame_size = if self.product.is_some() && !self.single_replica() {
                     input.replica_frame
                 } else {
@@ -3056,6 +3319,8 @@ impl ClusterRuntime {
                 let ticket = &write_tickets[&(primary_nid, sub.tablet_id)];
                 let fence = primary_node.check_primary_ticket(pool, ticket, self.clock.as_ref())?;
                 let committed = fence.committed_seq;
+                let pre_epoch_matches =
+                    pre.epoch == fence.installed_epoch && frame_size == ReplicaFrameSize::Fits;
                 if fence.durable_seq > committed {
                     return Err(ClusterHttpError::unavailable(
                         "primary has an uncommitted WAL tail; refusing to advance sequence",
@@ -3132,7 +3397,59 @@ impl ClusterRuntime {
                     }
                     latest
                 };
-                {
+                if pre_epoch_matches && pre.all_resolved {
+                    let cardinality = cardinality_guard
+                        .as_ref()
+                        .map(|(state, ..)| state.for_tablet(sub.tablet_id));
+                    if let Some(prebuilt) = pre.prebuilt {
+                        flat_samples = prebuilt.flat_samples;
+                        flat_starts = prebuilt.flat_starts;
+                        if let Some(view) = &cardinality {
+                            if !view
+                                .all_directory_series_covered(pre.directory_len, prebuilt.max_ts)
+                            {
+                                for_each_series_max_ts(&flat_samples, |series_id, latest| {
+                                    if let Some(change) = view.change(series_id, false, latest) {
+                                        changes.push(change);
+                                    }
+                                });
+                            }
+                        }
+                    } else {
+                        for (idx, series) in std::mem::take(&mut sub.series).into_iter().enumerate()
+                        {
+                            let Some(series_id) = pre.ids.get(idx).copied().flatten() else {
+                                return Err(ClusterHttpError::internal(
+                                    "missing pre-resolved series id",
+                                ));
+                            };
+                            if !raw_exemplars.is_empty() {
+                                series_ids.push(series_id);
+                            }
+                            let mut latest = if ex_latest.is_empty() {
+                                i64::MIN
+                            } else {
+                                ex_latest[idx]
+                            };
+                            series.samples.for_each_owned(|smp| {
+                                if !flat_starts.is_empty() {
+                                    flat_starts.push(smp.start_timestamp_ms);
+                                } else if smp.start_timestamp_ms != 0 {
+                                    flat_starts = Vec::with_capacity(expected_samples);
+                                    flat_starts.resize(flat_samples.len(), 0);
+                                    flat_starts.push(smp.start_timestamp_ms);
+                                }
+                                latest = latest.max(smp.timestamp_ms);
+                                flat_samples.push((series_id, smp.timestamp_ms, smp.value));
+                            });
+                            if let Some(view) = &cardinality {
+                                if let Some(change) = view.change(series_id, false, latest) {
+                                    changes.push(change);
+                                }
+                            }
+                        }
+                    }
+                } else {
                     let (alloc, directory) = pool
                         .primary_allocator_and_directory_mut(sub.tablet_id)
                         .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
@@ -3140,22 +3457,37 @@ impl ClusterRuntime {
                         .as_ref()
                         .map(|(state, ..)| state.for_tablet(sub.tablet_id));
                     for (idx, series) in std::mem::take(&mut sub.series).into_iter().enumerate() {
-                        let start = series.label_start as usize;
-                        let end = start + series.label_len as usize;
-                        let packed_labels = label_arena.get(start..end).ok_or_else(|| {
-                            ClusterHttpError::bad_data("packed label span out of bounds")
-                        })?;
                         let (series_id, first_origin, maybe_def, newly_allocated) =
-                            PrimarySeriesAllocator::resolve_or_allocate_packed_shared(
-                                alloc,
-                                sub.scope_id,
-                                series.slot,
-                                packed_labels,
-                                OriginSeq::ZERO,
-                                resolve_limit,
-                                directory,
-                            )
-                            .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+                            if let Some(series_id) = pre_epoch_matches
+                                .then(|| pre.ids.get(idx).copied().flatten())
+                                .flatten()
+                            {
+                                (
+                                    series_id,
+                                    OriginSeq::new(pre.epoch, TabletSeq::FIRST, 0),
+                                    None,
+                                    false,
+                                )
+                            } else {
+                                let start = series.label_start as usize;
+                                let end = start + series.label_len as usize;
+                                let packed_labels =
+                                    label_arena.get(start..end).ok_or_else(|| {
+                                        ClusterHttpError::bad_data(
+                                            "packed label span out of bounds",
+                                        )
+                                    })?;
+                                PrimarySeriesAllocator::resolve_or_allocate_packed_shared(
+                                    alloc,
+                                    sub.scope_id,
+                                    series.slot,
+                                    packed_labels,
+                                    OriginSeq::ZERO,
+                                    resolve_limit,
+                                    directory,
+                                )
+                                .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?
+                            };
                         if !raw_exemplars.is_empty() {
                             series_ids.push(series_id);
                         }
@@ -3279,15 +3611,16 @@ impl ClusterRuntime {
                 };
                 Ok((write, flat_starts, (sub, committed, known_defs, changes)))
             };
-            let resolve = crate::latency::PRIMARY_RESOLVE.timer();
-            for input in planned_subs {
-                prepared.push(if product_snapshot.is_some() {
-                    pool.with_series_reservations(input.sub.tablet_id, |pool| prepare(pool, input))
+            for (input, pre) in planned_subs.into_iter().zip(preresolved) {
+                let all_resolved = pre.all_resolved;
+                prepared.push(if product_snapshot.is_some() && !all_resolved {
+                    pool.with_series_reservations(input.sub.tablet_id, |pool| {
+                        prepare(pool, input, pre)
+                    })
                 } else {
-                    prepare(&mut pool, input)
+                    prepare(&mut pool, input, pre)
                 });
             }
-            drop(resolve);
             drop(cardinality_guard);
             for entry in prepared.drain(..) {
                 let ready = entry.and_then(|(write, starts, meta)| {
@@ -3349,8 +3682,10 @@ impl ClusterRuntime {
         // WAL group. No receipt can escape a poisoned pool.
         if self.product.is_some() && poisoned {
             if let Some((product, _, mut group, _)) = cardinality_group {
-                let mut state = product.cardinality.lock();
-                group.release_reservations(&mut state);
+                if !group.is_empty() {
+                    let mut state = product.cardinality.write();
+                    group.release_reservations(&mut state);
+                }
             }
             return Err(ClusterHttpError::unavailable(
                 "local primary storage failed during WAL append",
@@ -3360,32 +3695,39 @@ impl ClusterRuntime {
             product.writes.record_wal_group(outcome.wal_sync_ops);
         }
         if let Some((product, snapshot, mut group, now)) = cardinality_group {
-            let mut state = product.cardinality.lock();
-            let accepted = sub_metas.iter_mut().filter_map(|meta| meta.as_mut().ok());
-            for ((sub, _, _, changes), ack) in accepted.zip(&outcome.results) {
-                // An empty settlement neither marks identities nor charges new series.
-                // Keep the zip aligned and always release group reservations below.
-                if !changes.is_empty()
-                    && ack.as_ref().is_ok_and(|ack| !ack.deduplicated_from_ledger)
-                    && primary_node.fences.get(sub.tablet_id).is_some_and(|f| {
-                        f.role == TabletRole::Primary
-                            && f.installed_epoch == sub.epoch
-                            && f.fenced_epoch == sub.epoch
-                    })
-                {
-                    group.settle(
-                        &mut state,
-                        snapshot,
-                        sub.scope_id,
-                        std::mem::take(changes),
-                        now,
-                    );
+            let needs_settle = !group.is_empty()
+                || sub_metas.iter().any(|meta| {
+                    meta.as_ref()
+                        .is_ok_and(|(_, _, _, changes)| !changes.is_empty())
+                });
+            if needs_settle {
+                let mut state = product.cardinality.write();
+                let accepted = sub_metas.iter_mut().filter_map(|meta| meta.as_mut().ok());
+                for ((sub, _, _, changes), ack) in accepted.zip(&outcome.results) {
+                    // An empty settlement neither marks identities nor charges new series.
+                    // Keep the zip aligned and always release group reservations below.
+                    if !changes.is_empty()
+                        && ack.as_ref().is_ok_and(|ack| !ack.deduplicated_from_ledger)
+                        && primary_node.fences.get(sub.tablet_id).is_some_and(|f| {
+                            f.role == TabletRole::Primary
+                                && f.installed_epoch == sub.epoch
+                                && f.fenced_epoch == sub.epoch
+                        })
+                    {
+                        group.settle(
+                            &mut state,
+                            snapshot,
+                            sub.scope_id,
+                            std::mem::take(changes),
+                            now,
+                        );
+                    }
                 }
+                group.release_reservations(&mut state);
+                product
+                    .maintenance_backlog
+                    .update_active_series(state.active_series_total());
             }
-            group.release_reservations(&mut state);
-            product
-                .maintenance_backlog
-                .update_active_series(state.active_series_total());
         }
 
         let mut results = outcome.results.into_iter().zip(replicate_payloads);
@@ -3459,7 +3801,7 @@ impl ClusterRuntime {
                         payload_sha256: item.payload_sha256,
                         piggybacked_committed_seq: TabletSeq::ZERO,
                         inline_series_defs: item.inline_defs.clone(),
-                        samples: item.replicate_samples.clone(),
+                        samples: item.replicate_samples.to_timed_samples(),
                         exemplars: item.replicate_exemplars.clone(),
                     });
             }
@@ -4970,7 +5312,7 @@ struct PrimaryDurableSub {
     deduplicated: bool,
     staged_duplicate: bool,
     inline_defs: Vec<SeriesDef>,
-    replicate_samples: Vec<TimedSample>,
+    replicate_samples: hourwing_tablet_store::ReplicateSamples,
     replicate_exemplars: Vec<TimedExemplar>,
 }
 
@@ -5144,6 +5486,35 @@ struct DecodedWritePlan {
 
 /// Empty values have already been dropped. Sort the decoder's reusable labels in place
 /// and append `name 0xFF value 0xFF ...` after any routing prefix.
+#[inline]
+fn validate_and_append_label(
+    n_bytes: &[u8],
+    v_bytes: &[u8],
+    out: &mut Vec<u8>,
+    utf8_verified: bool,
+) -> Result<(), String> {
+    if n_bytes.is_empty() || n_bytes.len() > MAX_NAME_LEN {
+        return Err(format!(
+            "invalid label name {:?}",
+            String::from_utf8_lossy(&n_bytes[..n_bytes.len().min(64)])
+        ));
+    }
+    if v_bytes.len() > MAX_VALUE_LEN {
+        return Err(format!("label value longer than {MAX_VALUE_LEN} bytes"));
+    }
+    if !utf8_verified
+        && ((!n_bytes.is_ascii() && std::str::from_utf8(n_bytes).is_err())
+            || (!v_bytes.is_ascii() && std::str::from_utf8(v_bytes).is_err()))
+    {
+        return Err("label names and values must be valid UTF-8".to_owned());
+    }
+    out.extend_from_slice(n_bytes);
+    out.push(0xff);
+    out.extend_from_slice(v_bytes);
+    out.push(0xff);
+    Ok(())
+}
+
 fn append_canonical_labels(
     labels: &mut [hourwing_remote::Label<'_>],
     out: &mut Vec<u8>,
@@ -5157,43 +5528,92 @@ fn append_canonical_labels(
             labels.len()
         ));
     }
-    if !labels.windows(2).all(|w| w[0].name < w[1].name) {
-        labels.sort_unstable_by(|a, b| a.name.cmp(b.name));
-        if let Some(w) = labels.windows(2).find(|w| w[0].name == w[1].name) {
-            return Err(format!(
-                "duplicate label name {:?}",
-                String::from_utf8_lossy(w[0].name)
-            ));
+    let start = out.len();
+    let mut prev_name: Option<&[u8]> = None;
+    let mut sorted = true;
+    for l in labels.iter() {
+        if let Some(prev) = prev_name {
+            if prev >= l.name {
+                sorted = false;
+                break;
+            }
         }
+        prev_name = Some(l.name);
+        validate_and_append_label(l.name, l.value, out, false)?;
     }
-
-    let total_bytes: usize = labels
-        .iter()
-        .map(|l| l.name.len() + l.value.len() + 2)
-        .sum();
-    out.reserve(total_bytes);
-    for l in labels {
-        let (n_bytes, v_bytes) = (l.name, l.value);
-        if n_bytes.is_empty() || n_bytes.len() > MAX_NAME_LEN {
-            return Err(format!(
-                "invalid label name {:?}",
-                String::from_utf8_lossy(&n_bytes[..n_bytes.len().min(64)])
-            ));
-        }
-        if v_bytes.len() > MAX_VALUE_LEN {
-            return Err(format!("label value longer than {MAX_VALUE_LEN} bytes"));
-        }
-        if (!n_bytes.is_ascii() && std::str::from_utf8(n_bytes).is_err())
-            || (!v_bytes.is_ascii() && std::str::from_utf8(v_bytes).is_err())
-        {
-            return Err("label names and values must be valid UTF-8".to_owned());
-        }
-        out.extend_from_slice(n_bytes);
-        out.push(0xff);
-        out.extend_from_slice(v_bytes);
-        out.push(0xff);
+    if sorted {
+        return Ok(());
+    }
+    out.truncate(start);
+    labels.sort_unstable_by(|a, b| a.name.cmp(b.name));
+    if let Some(w) = labels.windows(2).find(|w| w[0].name == w[1].name) {
+        return Err(format!(
+            "duplicate label name {:?}",
+            String::from_utf8_lossy(w[0].name)
+        ));
+    }
+    for l in labels.iter() {
+        validate_and_append_label(l.name, l.value, out, false)?;
     }
     Ok(())
+}
+
+/// Fast single-pass canonical packing that handles empty-value filtering inline and skips per-label
+/// UTF-8 checks when the wire prefix was already proven ASCII (or validated UTF-8 in RW2).
+/// Returns `Ok(true)` when packed, `Ok(false)` when all labels had empty values.
+#[inline]
+fn append_canonical_labels_fast(
+    labels: &mut Vec<hourwing_remote::Label<'_>>,
+    out: &mut Vec<u8>,
+    utf8_verified: bool,
+) -> Result<bool, String> {
+    if labels.is_empty() {
+        return Ok(false);
+    }
+    let start = out.len();
+    if labels.len() <= MAX_LABELS {
+        let mut prev_name: Option<&[u8]> = None;
+        let mut fast_ok = true;
+        for l in labels.iter() {
+            if l.value.is_empty() {
+                fast_ok = false;
+                break;
+            }
+            if let Some(prev) = prev_name {
+                if prev >= l.name {
+                    fast_ok = false;
+                    break;
+                }
+            }
+            prev_name = Some(l.name);
+            validate_and_append_label(l.name, l.value, out, utf8_verified)?;
+        }
+        if fast_ok {
+            return Ok(true);
+        }
+        out.truncate(start);
+    }
+    labels.retain(|l| !l.value.is_empty());
+    if labels.is_empty() {
+        return Ok(false);
+    }
+    if labels.len() > MAX_LABELS {
+        return Err(format!(
+            "series has {} labels, limit {MAX_LABELS}",
+            labels.len()
+        ));
+    }
+    labels.sort_unstable_by(|a, b| a.name.cmp(b.name));
+    if let Some(w) = labels.windows(2).find(|w| w[0].name == w[1].name) {
+        return Err(format!(
+            "duplicate label name {:?}",
+            String::from_utf8_lossy(w[0].name)
+        ));
+    }
+    for l in labels.iter() {
+        validate_and_append_label(l.name, l.value, out, utf8_verified)?;
+    }
+    Ok(true)
 }
 
 fn validate_write_payload_before_route_alloc(
@@ -5283,8 +5703,62 @@ fn visit_write_series_with_limit<'a>(
     Ok((counts, limited))
 }
 
+/// Fast streaming visitor for `decode_and_route_write_with_fanout` that defers empty-value label
+/// filtering to `append_canonical_labels_fast` and proves UTF-8 via one SIMD ASCII check per series.
+fn visit_write_series_fast<'a>(
+    protocol: WriteProtocol,
+    raw: &'a [u8],
+    metadata: Option<&mut dyn FnMut(MetricMetadata<'a>)>,
+    collect_exemplars: bool,
+    mut visit: impl FnMut(&mut SeriesBuf<'a>, bool),
+) -> Result<(WriteCounts, usize), ClusterHttpError> {
+    let mut counts = WriteCounts::default();
+    let reserve = exemplars::scratch_budget(collect_exemplars, exemplars::MAX_SCRATCH_BYTES);
+    let mut check = |s: &mut SeriesBuf<'a>, utf8_verified: bool| -> Result<(), ProtoError> {
+        if protocol == WriteProtocol::V1
+            && s.histograms.iter().any(|(_, h)| h.uses_custom_buckets())
+        {
+            return Err(ProtoError("custom native buckets require remote write 2.0"));
+        }
+        let series_rows = s.samples.len() + s.histograms.len();
+        counts.floats += s.samples.len();
+        counts.histograms += s.histograms.len();
+        if counts.floats + counts.histograms > MAX_SAMPLES_PER_REQUEST {
+            return Err(ProtoError("too many samples in one request"));
+        }
+        if protocol == WriteProtocol::V2
+            && !s.start_timestamps.is_empty()
+            && s.start_timestamps.len() != series_rows
+        {
+            return Err(ProtoError(
+                "start timestamp count does not match sample count",
+            ));
+        }
+        visit(s, utf8_verified);
+        Ok(())
+    };
+    let limited = match protocol {
+        WriteProtocol::V1 => hourwing_remote::visit_series_with_exemplar_budget_and_prefix(
+            raw,
+            |s, through_last_label| check(s, through_last_label.is_ascii()),
+            metadata,
+            reserve,
+        ),
+        WriteProtocol::V2 => hourwing_remote::v2::visit_series_with_exemplar_budget(
+            raw,
+            // RW2 symbols are already validated UTF-8 `&str` slices in `read_symbols`.
+            |s| check(s, true),
+            metadata,
+            reserve,
+        ),
+    }
+    .map_err(|e| ClusterHttpError::bad_data(e.to_string()))?;
+    Ok((counts, limited))
+}
+
 /// The snapshot gives each tablet a contiguous slot range. Partition large
 /// batches in place so only series in the same slot need a comparison sort.
+/// Tie-breaking by `label_start` preserves arrival order across duplicate series.
 fn sort_routed_series(
     series: &mut [RoutedSeriesBatch],
     arena: &[u8],
@@ -5293,6 +5767,7 @@ fn sort_routed_series(
 ) {
     let by_labels = |a: &RoutedSeriesBatch, b: &RoutedSeriesBatch| {
         cmp_packed_canonical_labels(&arena[a.label_range()], &arena[b.label_range()])
+            .then_with(|| a.label_start.cmp(&b.label_start))
     };
     let width = usize::from(range.len());
     if series.len() < 256 || series.len() < width {
@@ -5332,10 +5807,75 @@ fn sort_routed_series(
     }
 }
 
+fn compact_label_arena_in_arrival_order(
+    series: &mut [RoutedSeriesBatch],
+    label_arena: &mut Vec<u8>,
+) {
+    let mut by_arrival: Vec<usize> = (0..series.len()).collect();
+    by_arrival.sort_unstable_by_key(|&idx| series[idx].label_start);
+    let mut compacted = Vec::with_capacity(label_arena.len());
+    for idx in by_arrival {
+        let s = &mut series[idx];
+        let start = compacted.len() as u32;
+        compacted.extend_from_slice(&label_arena[s.label_range()]);
+        s.label_start = start;
+    }
+    *label_arena = compacted;
+}
+
+/// Deduplicates adjacent identical `(slot, packed_labels)` entries after `sort_routed_series`,
+/// preserving sample arrival order and original `label_arena` order. Zero allocations when no
+/// duplicate series appear in the batch.
+fn dedup_sorted_routed_series(series: &mut Vec<RoutedSeriesBatch>, label_arena: &mut Vec<u8>) {
+    if series.len() < 2 {
+        return;
+    }
+    let mut first_dup = None;
+    for i in 1..series.len() {
+        let prev = &series[i - 1];
+        let cur = &series[i];
+        if prev.slot == cur.slot
+            && prev.label_len == cur.label_len
+            && label_arena[prev.label_range()] == label_arena[cur.label_range()]
+        {
+            first_dup = Some(i);
+            break;
+        }
+    }
+    let Some(first_dup) = first_dup else {
+        return;
+    };
+    let mut kept = first_dup;
+    let mut read = first_dup;
+    while read < series.len() {
+        let cur = &series[read];
+        let prev = &series[kept - 1];
+        if prev.slot == cur.slot
+            && prev.label_len == cur.label_len
+            && label_arena[prev.label_range()] == label_arena[cur.label_range()]
+        {
+            let cur_samples =
+                std::mem::replace(&mut series[read].samples, RoutedSamples::Many(Vec::new()));
+            if !cur_samples.as_slice().is_empty() {
+                series[kept - 1].samples.extend_from(cur_samples);
+            }
+        } else {
+            if kept != read {
+                series.swap(kept, read);
+            }
+            kept += 1;
+        }
+        read += 1;
+    }
+    series.truncate(kept);
+    compact_label_arena_in_arrival_order(series, label_arena);
+}
+
 struct WriteExtras<'a, 'b> {
     metadata: &'b mut dyn FnMut(MetricMetadata<'a>),
 }
 
+#[cfg(test)]
 fn decode_and_route_write<'a>(
     protocol: WriteProtocol,
     raw: &'a [u8],
@@ -5345,13 +5885,34 @@ fn decode_and_route_write<'a>(
     snapshot: &RoutingTableSnapshot,
     extras: Option<WriteExtras<'a, '_>>,
 ) -> Result<DecodedWritePlan, ClusterHttpError> {
+    decode_and_route_write_with_fanout(
+        protocol,
+        raw,
+        request_body,
+        scope_id,
+        is_platform_admin,
+        snapshot,
+        extras,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_and_route_write_with_fanout<'a>(
+    protocol: WriteProtocol,
+    raw: &'a [u8],
+    request_body: &[u8],
+    scope_id: ScopeId,
+    is_platform_admin: bool,
+    snapshot: &RoutingTableSnapshot,
+    extras: Option<WriteExtras<'a, '_>>,
+    fanout: Option<&product::FanoutPool>,
+) -> Result<DecodedWritePlan, ClusterHttpError> {
     struct TabletAcc {
         epoch: Epoch,
         slot_range: SlotRange,
         primary_node: NodeId,
         secondary_node: Option<NodeId>,
-        // Fast open-addressed dedup table indexing into `series` + `label_arena`.
-        by_key: hashbrown::HashTable<(u64, usize)>,
         label_arena: Vec<u8>,
         series: Vec<RoutedSeriesBatch>,
         exemplars: Vec<RoutedExemplar>,
@@ -5372,15 +5933,14 @@ fn decode_and_route_write<'a>(
     let switch = routes.as_ref().ok().and_then(|plan| plan.switch_ts_ms());
     // The series count is unknown while streaming. Cap the size hint before taking
     // slot shares so the first few tablets don't consume the whole reserve on large writes.
-    const MAX_RESERVE_PER_REQUEST: usize = 4096;
-    const MAX_RESERVE_PER_TABLET: usize = 512;
+    const MAX_RESERVE_PER_REQUEST: usize = 32_768;
+    const MAX_RESERVE_PER_TABLET: usize = 1024;
     let series_hint = (raw.len() / 160).clamp(1, MAX_RESERVE_PER_REQUEST);
     let mut reserve_budget = MAX_RESERVE_PER_REQUEST;
     // At most 2 * 4096 dense positions. Allocate heavy accumulators only
     // for touched tablets, then restore the canonical group/tablet order once.
     let mut positions = vec![u16::MAX; routes.as_ref().map_or(0, |plan| plan.tablet_count())];
     let mut by_tablet: Vec<((ScopeGroupId, TabletId), TabletAcc)> = Vec::new();
-    let dedup_hasher = hashbrown::DefaultHashBuilder::default();
     let scope_prefix = scope_id.0.to_le_bytes();
     let plan = || {
         routes
@@ -5450,7 +6010,6 @@ fn decode_and_route_write<'a>(
                     slot_range: target.tablet.slot_range,
                     primary_node: target.tablet.primary.node_id,
                     secondary_node: target.tablet.secondary.as_ref().map(|s| s.node_id),
-                    by_key: hashbrown::HashTable::with_capacity(capacity),
                     label_arena: Vec::with_capacity(capacity.saturating_mul(160)),
                     series: Vec::with_capacity(capacity),
                     exemplars: Vec::new(),
@@ -5459,47 +6018,19 @@ fn decode_and_route_write<'a>(
         }
         let tablet_pos = usize::from(*position);
         let acc = &mut by_tablet[tablet_pos].1;
-        use hashbrown::hash_table::Entry;
-        use std::hash::BuildHasher as _;
-        let key_hash = dedup_hasher.hash_one((target.slot.0, packed_labels));
-        // Reuse the vacant position on a miss instead of probing again to insert.
-        let entry = acc.by_key.entry(
-            key_hash,
-            |&(h, idx)| {
-                if h != key_hash {
-                    return false;
-                }
-                let entry = &acc.series[idx];
-                entry.slot == target.slot && &acc.label_arena[entry.label_range()] == packed_labels
-            },
-            |&(h, _)| h,
-        );
-        let series_idx = match entry {
-            Entry::Occupied(found) => {
-                let idx = found.get().1;
-                if !part_samples.as_slice().is_empty() {
-                    acc.series[idx].samples.extend_from(part_samples);
-                }
-                idx
-            }
-            Entry::Vacant(vacant) => {
-                let label_start = u32::try_from(acc.label_arena.len())
-                    .map_err(|_| ClusterHttpError::bad_data("label arena overflow"))?;
-                let label_len = u32::try_from(packed_labels.len())
-                    .map_err(|_| ClusterHttpError::bad_data("packed label length overflow"))?;
-                acc.label_arena.extend_from_slice(packed_labels);
-                let idx = acc.series.len();
-                acc.series.push(RoutedSeriesBatch {
-                    slot: target.slot,
-                    label_start,
-                    label_len,
-                    samples: part_samples,
-                });
-                vacant.insert((key_hash, idx));
-                idx
-            }
-        };
-        let series_idx = u32::try_from(series_idx)
+        let label_start = u32::try_from(acc.label_arena.len())
+            .map_err(|_| ClusterHttpError::bad_data("label arena overflow"))?;
+        let label_len = u32::try_from(packed_labels.len())
+            .map_err(|_| ClusterHttpError::bad_data("packed label length overflow"))?;
+        acc.label_arena.extend_from_slice(packed_labels);
+        let idx = acc.series.len();
+        acc.series.push(RoutedSeriesBatch {
+            slot: target.slot,
+            label_start,
+            label_len,
+            samples: part_samples,
+        });
+        let series_idx = u32::try_from(idx)
             .map_err(|_| ClusterHttpError::bad_data("routed series index overflow"))?;
         Ok((tablet_pos, series_idx))
     };
@@ -5511,142 +6042,143 @@ fn decode_and_route_write<'a>(
     let mut accepted_exemplars = 0usize;
     let mut invalid_exemplars = 0usize;
     let mut limited_exemplars = 0usize;
-    let mut route_series = |s: &mut SeriesBuf<'a>| -> Result<(), ClusterHttpError> {
-        scratch_key.truncate(scope_prefix.len());
-        append_canonical_labels(&mut s.labels, &mut scratch_key)
-            .map_err(ClusterHttpError::bad_data)?;
-        let count = s.samples.len() + s.histograms.len();
-        let fast_target = {
-            let starts = &s.start_timestamps;
-            let mut items = s
-                .samples
-                .iter()
-                .map(|smp| (smp.timestamp, SampleValue::Float(smp.value)))
-                .chain(
-                    s.histograms
-                        .drain(..)
-                        .map(|(ts, h)| (ts, SampleValue::Histogram(Arc::new(h)))),
-                )
-                .enumerate()
-                .map(|(i, (timestamp_ms, value))| RoutedSampleItem {
-                    timestamp_ms,
-                    start_timestamp_ms: starts.get(i).copied().unwrap_or(0),
-                    value,
-                });
-            if let Some(first) = items.next() {
-                let first_ts = first.timestamp_ms;
-                if count == 1 {
-                    let target = stage_part(
-                        &mut by_tablet,
-                        first_ts,
-                        &scratch_key,
-                        RoutedSamples::One(first),
-                    )?;
-                    switch.is_none().then_some(target)
-                } else {
-                    let mut vec = Vec::with_capacity(count);
-                    vec.push(first);
-                    vec.extend(items);
-                    if let Some(cut) = switch {
-                        let first_is_before = first_ts < cut;
-                        if vec[1..]
-                            .iter()
-                            .any(|s| (s.timestamp_ms < cut) != first_is_before)
-                        {
-                            let mut before = Vec::new();
-                            let mut after = Vec::new();
-                            for item in vec {
-                                if item.timestamp_ms < cut {
-                                    before.push(item);
-                                } else {
-                                    after.push(item);
+    let mut route_series =
+        |s: &mut SeriesBuf<'a>, utf8_verified: bool| -> Result<bool, ClusterHttpError> {
+            scratch_key.truncate(scope_prefix.len());
+            if !append_canonical_labels_fast(&mut s.labels, &mut scratch_key, utf8_verified)
+                .map_err(ClusterHttpError::bad_data)?
+            {
+                return Ok(false);
+            }
+            let fast_target = if s.samples.len() == 1 && s.histograms.is_empty() {
+                let smp = s.samples[0];
+                let first = RoutedSampleItem {
+                    timestamp_ms: smp.timestamp,
+                    start_timestamp_ms: s.start_timestamps.first().copied().unwrap_or(0),
+                    value: SampleValue::Float(smp.value),
+                };
+                let target = stage_part(
+                    &mut by_tablet,
+                    smp.timestamp,
+                    &scratch_key,
+                    RoutedSamples::One(first),
+                )?;
+                switch.is_none().then_some(target)
+            } else {
+                let count = s.samples.len() + s.histograms.len();
+                let starts = &s.start_timestamps;
+                let mut items = s
+                    .samples
+                    .iter()
+                    .map(|smp| (smp.timestamp, SampleValue::Float(smp.value)))
+                    .chain(
+                        s.histograms
+                            .drain(..)
+                            .map(|(ts, h)| (ts, SampleValue::Histogram(Arc::new(h)))),
+                    )
+                    .enumerate()
+                    .map(|(i, (timestamp_ms, value))| RoutedSampleItem {
+                        timestamp_ms,
+                        start_timestamp_ms: starts.get(i).copied().unwrap_or(0),
+                        value,
+                    });
+                if let Some(first) = items.next() {
+                    let first_ts = first.timestamp_ms;
+                    if count == 1 {
+                        let target = stage_part(
+                            &mut by_tablet,
+                            first_ts,
+                            &scratch_key,
+                            RoutedSamples::One(first),
+                        )?;
+                        switch.is_none().then_some(target)
+                    } else {
+                        let mut vec = Vec::with_capacity(count);
+                        vec.push(first);
+                        vec.extend(items);
+                        if let Some(cut) = switch {
+                            let first_is_before = first_ts < cut;
+                            if vec[1..]
+                                .iter()
+                                .any(|s| (s.timestamp_ms < cut) != first_is_before)
+                            {
+                                let mut before = Vec::new();
+                                let mut after = Vec::new();
+                                for item in vec {
+                                    if item.timestamp_ms < cut {
+                                        before.push(item);
+                                    } else {
+                                        after.push(item);
+                                    }
                                 }
+                                stage_part(
+                                    &mut by_tablet,
+                                    cut.saturating_sub(1),
+                                    &scratch_key,
+                                    RoutedSamples::from_vec(before),
+                                )?;
+                                stage_part(
+                                    &mut by_tablet,
+                                    cut,
+                                    &scratch_key,
+                                    RoutedSamples::from_vec(after),
+                                )?;
+                                None
+                            } else {
+                                stage_part(
+                                    &mut by_tablet,
+                                    first_ts,
+                                    &scratch_key,
+                                    RoutedSamples::Many(vec),
+                                )?;
+                                None
                             }
-                            stage_part(
-                                &mut by_tablet,
-                                cut.saturating_sub(1),
-                                &scratch_key,
-                                RoutedSamples::from_vec(before),
-                            )?;
-                            stage_part(
-                                &mut by_tablet,
-                                cut,
-                                &scratch_key,
-                                RoutedSamples::from_vec(after),
-                            )?;
-                            None
                         } else {
-                            stage_part(
+                            let target = stage_part(
                                 &mut by_tablet,
                                 first_ts,
                                 &scratch_key,
                                 RoutedSamples::Many(vec),
                             )?;
-                            None
+                            Some(target)
                         }
-                    } else {
-                        let target = stage_part(
-                            &mut by_tablet,
-                            first_ts,
-                            &scratch_key,
-                            RoutedSamples::Many(vec),
-                        )?;
-                        Some(target)
                     }
+                } else {
+                    None
                 }
-            } else {
-                None
+            };
+
+            if !s.exemplars.is_empty() {
+                for e in &s.exemplars {
+                    if exemplar_budget == 0 {
+                        limited_exemplars += 1;
+                        continue;
+                    }
+                    let Some(labels) = exemplars::from_wire(s.labels_of(e)) else {
+                        invalid_exemplars += 1;
+                        continue;
+                    };
+                    exemplar_budget -= 1;
+                    accepted_exemplars += 1;
+                    let (tablet_pos, series_idx) = match fast_target {
+                        Some(target) => target,
+                        None => stage_part(
+                            &mut by_tablet,
+                            e.timestamp,
+                            &scratch_key,
+                            RoutedSamples::Many(Vec::new()),
+                        )?,
+                    };
+                    by_tablet[tablet_pos].1.exemplars.push(RoutedExemplar {
+                        series_idx,
+                        timestamp_ms: e.timestamp,
+                        value: e.value,
+                        labels,
+                    });
+                }
             }
+            Ok(true)
         };
-
-        if !s.exemplars.is_empty() {
-            for e in &s.exemplars {
-                if exemplar_budget == 0 {
-                    limited_exemplars += 1;
-                    continue;
-                }
-                let Some(labels) = exemplars::from_wire(s.labels_of(e)) else {
-                    invalid_exemplars += 1;
-                    continue;
-                };
-                exemplar_budget -= 1;
-                accepted_exemplars += 1;
-                let (tablet_pos, series_idx) = match fast_target {
-                    Some(target) => target,
-                    None => stage_part(
-                        &mut by_tablet,
-                        e.timestamp,
-                        &scratch_key,
-                        RoutedSamples::Many(Vec::new()),
-                    )?,
-                };
-                by_tablet[tablet_pos].1.exemplars.push(RoutedExemplar {
-                    series_idx,
-                    timestamp_ms: e.timestamp,
-                    value: e.value,
-                    labels,
-                });
-            }
-        }
-        Ok(())
-    };
-
-    let mut missing_labels = false;
-    let route_timer = crate::latency::SERIES_ROUTE.timer();
-    let (counts, scratch_limited) = visit_write_series(protocol, raw, metadata, true, |s| {
-        missing_labels |= s.labels.is_empty();
-        if !missing_labels && route_error.is_none() {
-            route_error = route_series(s).err();
-        }
-    })?;
-    drop(route_timer);
-    limited_exemplars += scratch_limited;
-    if missing_labels {
-        return Err(ClusterHttpError::bad_data("series without labels"));
-    }
-    if let Some(error) = route_error {
-        return Err(error);
-    }
 
     // The sub-batch IDs only need to identify a retried request. Hashing the request
     // body as received (snappy) instead of the decompressed protobuf covers every
@@ -5657,85 +6189,173 @@ fn decode_and_route_write<'a>(
         WriteProtocol::V1 => b"remote-write-request-body-v1",
         WriteProtocol::V2 => b"remote-write-request-body-v2",
     };
-    let hash_timer = crate::latency::BODY_DIGEST.timer();
-    let request_sha256 = protocol_digest(domain, request_body);
-    drop(hash_timer);
+
+    let mut missing_labels = false;
+    let (counts, scratch_limited, request_sha256) =
+        if fanout.is_some() && request_body.len() >= 64 * 1024 {
+            std::thread::scope(|s| {
+                let digest_handle = s.spawn(|| {
+                    let _hash_timer = crate::latency::BODY_DIGEST.timer();
+                    protocol_digest(domain, request_body)
+                });
+                let route_timer = crate::latency::SERIES_ROUTE.timer();
+                let res = visit_write_series_fast(protocol, raw, metadata, true, |series, utf8| {
+                    if missing_labels {
+                        return;
+                    }
+                    if route_error.is_none() {
+                        match route_series(series, utf8) {
+                            Ok(true) => {}
+                            Ok(false) => missing_labels = true,
+                            Err(err) => route_error = Some(err),
+                        }
+                    } else if series.labels.iter().all(|l| l.value.is_empty()) {
+                        missing_labels = true;
+                    }
+                });
+                drop(route_timer);
+                let sha = digest_handle
+                    .join()
+                    .unwrap_or_else(|_| protocol_digest(domain, request_body));
+                res.map(|(counts, limited)| (counts, limited, sha))
+            })?
+        } else {
+            let route_timer = crate::latency::SERIES_ROUTE.timer();
+            let (counts, scratch_limited) =
+                visit_write_series_fast(protocol, raw, metadata, true, |series, utf8| {
+                    if missing_labels {
+                        return;
+                    }
+                    if route_error.is_none() {
+                        match route_series(series, utf8) {
+                            Ok(true) => {}
+                            Ok(false) => missing_labels = true,
+                            Err(err) => route_error = Some(err),
+                        }
+                    } else if series.labels.iter().all(|l| l.value.is_empty()) {
+                        missing_labels = true;
+                    }
+                })?;
+            drop(route_timer);
+            let hash_timer = crate::latency::BODY_DIGEST.timer();
+            let sha = protocol_digest(domain, request_body);
+            drop(hash_timer);
+            (counts, scratch_limited, sha)
+        };
+    limited_exemplars += scratch_limited;
+    if missing_labels {
+        return Err(ClusterHttpError::bad_data("series without labels"));
+    }
+    if let Some(error) = route_error {
+        return Err(error);
+    }
 
     // Packing is done. Reuse its allocation for all tablet digests in this request.
     let _sort = crate::latency::SORT_DIGEST.timer();
-    let mut digest_buf = scratch_key;
-    let mut buckets = Vec::new();
-    let mut tablet_batches = Vec::with_capacity(by_tablet.len());
     by_tablet.sort_unstable_by_key(|(key, _)| *key);
-    for ((scope_group, tablet_id), mut acc) in by_tablet {
-        if acc.series.is_empty() {
-            continue;
-        }
-        drop(acc.by_key);
-        if acc.exemplars.is_empty() {
-            sort_routed_series(
-                &mut acc.series,
+    let finish_tablets = |items: Vec<((ScopeGroupId, TabletId), TabletAcc)>,
+                          mut digest_buf: Vec<u8>|
+     -> Vec<RoutedTabletWrite> {
+        let mut buckets = Vec::new();
+        let mut out = Vec::with_capacity(items.len());
+        for ((scope_group, tablet_id), mut acc) in items {
+            if acc.series.is_empty() {
+                continue;
+            }
+            if acc.exemplars.is_empty() {
+                sort_routed_series(
+                    &mut acc.series,
+                    &acc.label_arena,
+                    acc.slot_range,
+                    &mut buckets,
+                );
+                dedup_sorted_routed_series(&mut acc.series, &mut acc.label_arena);
+            } else {
+                // Preserve the mapping from each RoutedExemplar's series_idx to the sorted & deduplicated series order.
+                let n = acc.series.len();
+                let mut order: Vec<usize> = (0..n).collect();
+                let arena = &acc.label_arena;
+                order.sort_unstable_by(|&a, &b| {
+                    let sa = &acc.series[a];
+                    let sb = &acc.series[b];
+                    sa.slot
+                        .cmp(&sb.slot)
+                        .then_with(|| {
+                            cmp_packed_canonical_labels(
+                                &arena[sa.label_range()],
+                                &arena[sb.label_range()],
+                            )
+                        })
+                        .then_with(|| a.cmp(&b))
+                });
+                let mut inv = vec![0u32; n];
+                let mut old_series: Vec<Option<RoutedSeriesBatch>> =
+                    acc.series.into_iter().map(Some).collect();
+                let mut deduped: Vec<RoutedSeriesBatch> = Vec::with_capacity(n);
+                let mut had_dup = false;
+                for old_idx in order {
+                    let Some(cur) = old_series[old_idx].take() else {
+                        continue;
+                    };
+                    if let Some(prev) = deduped.last_mut() {
+                        if prev.slot == cur.slot
+                            && prev.label_len == cur.label_len
+                            && acc.label_arena[prev.label_range()]
+                                == acc.label_arena[cur.label_range()]
+                        {
+                            had_dup = true;
+                            if !cur.samples.as_slice().is_empty() {
+                                prev.samples.extend_from(cur.samples);
+                            }
+                            inv[old_idx] = (deduped.len() - 1) as u32;
+                            continue;
+                        }
+                    }
+                    inv[old_idx] = deduped.len() as u32;
+                    deduped.push(cur);
+                }
+                if had_dup {
+                    compact_label_arena_in_arrival_order(&mut deduped, &mut acc.label_arena);
+                }
+                acc.series = deduped;
+                for ex in &mut acc.exemplars {
+                    ex.series_idx = inv[ex.series_idx as usize];
+                }
+                acc.exemplars.sort_unstable_by(|a, b| {
+                    a.series_idx
+                        .cmp(&b.series_idx)
+                        .then_with(|| a.timestamp_ms.cmp(&b.timestamp_ms))
+                        .then_with(|| a.value.total_cmp(&b.value))
+                        .then_with(|| a.labels.cmp(&b.labels))
+                });
+            }
+            let sub_batch_id = SubBatchId::derive(&request_sha256, scope_group, tablet_id);
+            let payload_sha256 = compute_routed_sub_batch_digest(
+                scope_id,
+                scope_group,
+                tablet_id,
                 &acc.label_arena,
-                acc.slot_range,
-                &mut buckets,
+                &acc.series,
+                &acc.exemplars,
+                &mut digest_buf,
             );
-        } else {
-            // Preserve the mapping from each RoutedExemplar's series_idx to the sorted series order.
-            let n = acc.series.len();
-            let mut order: Vec<usize> = (0..n).collect();
-            let arena = &acc.label_arena;
-            order.sort_unstable_by(|&a, &b| {
-                let sa = &acc.series[a];
-                let sb = &acc.series[b];
-                sa.slot.cmp(&sb.slot).then_with(|| {
-                    cmp_packed_canonical_labels(&arena[sa.label_range()], &arena[sb.label_range()])
-                })
-            });
-            let mut inv = vec![0u32; n];
-            for (new_idx, &old_idx) in order.iter().enumerate() {
-                inv[old_idx] = new_idx as u32;
-            }
-            let mut old_series: Vec<Option<RoutedSeriesBatch>> =
-                acc.series.into_iter().map(Some).collect();
-            acc.series = order
-                .into_iter()
-                .filter_map(|old_idx| old_series[old_idx].take())
-                .collect();
-            for ex in &mut acc.exemplars {
-                ex.series_idx = inv[ex.series_idx as usize];
-            }
-            acc.exemplars.sort_unstable_by(|a, b| {
-                a.series_idx
-                    .cmp(&b.series_idx)
-                    .then_with(|| a.timestamp_ms.cmp(&b.timestamp_ms))
-                    .then_with(|| a.value.total_cmp(&b.value))
-                    .then_with(|| a.labels.cmp(&b.labels))
+            out.push(RoutedTabletWrite {
+                scope_group,
+                tablet_id,
+                epoch: acc.epoch,
+                primary_node: acc.primary_node,
+                secondary_node: acc.secondary_node,
+                scope_id,
+                sub_batch_id,
+                payload_sha256,
+                label_arena: acc.label_arena,
+                series: acc.series,
+                exemplars: acc.exemplars,
             });
         }
-        let sub_batch_id = SubBatchId::derive(&request_sha256, scope_group, tablet_id);
-        let payload_sha256 = compute_routed_sub_batch_digest(
-            scope_id,
-            scope_group,
-            tablet_id,
-            &acc.label_arena,
-            &acc.series,
-            &acc.exemplars,
-            &mut digest_buf,
-        );
-        tablet_batches.push(RoutedTabletWrite {
-            scope_group,
-            tablet_id,
-            epoch: acc.epoch,
-            primary_node: acc.primary_node,
-            secondary_node: acc.secondary_node,
-            scope_id,
-            sub_batch_id,
-            payload_sha256,
-            label_arena: acc.label_arena,
-            series: acc.series,
-            exemplars: acc.exemplars,
-        });
-    }
+        out
+    };
+    let tablet_batches = finish_tablets(by_tablet, scratch_key);
 
     Ok(DecodedWritePlan {
         floats: counts.floats,
@@ -5809,24 +6429,41 @@ fn compute_routed_sub_batch_digest(
     buf.extend_from_slice(&(series.len() as u64).to_le_bytes());
     for s in series {
         let packed = &label_arena[s.label_range()];
-        buf.extend_from_slice(&s.slot.0.to_le_bytes());
-        buf.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+        let mut hdr = [0u8; 6];
+        hdr[..2].copy_from_slice(&s.slot.0.to_le_bytes());
+        hdr[2..6].copy_from_slice(&(packed.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&hdr);
         buf.extend_from_slice(packed);
-        buf.extend_from_slice(&(s.samples.len() as u64).to_le_bytes());
-        for smp in s.samples.iter() {
-            buf.extend_from_slice(&smp.timestamp_ms.to_le_bytes());
-            buf.extend_from_slice(&smp.start_timestamp_ms.to_le_bytes());
-            match &smp.value {
-                SampleValue::Float(v) => {
-                    buf.push(0u8);
-                    buf.extend_from_slice(&v.to_bits().to_le_bytes());
-                }
-                SampleValue::Histogram(h) => {
-                    buf.push(1u8);
-                    buf.extend_from_slice(&h.schema.to_le_bytes());
-                    buf.extend_from_slice(&h.zero_threshold.to_bits().to_le_bytes());
-                    buf.extend_from_slice(&h.sum.to_bits().to_le_bytes());
-                    buf.extend_from_slice(&h.count().to_bits().to_le_bytes());
+        if let RoutedSamples::One(RoutedSampleItem {
+            timestamp_ms,
+            start_timestamp_ms,
+            value: SampleValue::Float(v),
+        }) = &s.samples
+        {
+            let mut row = [0u8; 33];
+            row[..8].copy_from_slice(&1u64.to_le_bytes());
+            row[8..16].copy_from_slice(&timestamp_ms.to_le_bytes());
+            row[16..24].copy_from_slice(&start_timestamp_ms.to_le_bytes());
+            row[24] = 0u8;
+            row[25..33].copy_from_slice(&v.to_bits().to_le_bytes());
+            buf.extend_from_slice(&row);
+        } else {
+            buf.extend_from_slice(&(s.samples.len() as u64).to_le_bytes());
+            for smp in s.samples.iter() {
+                buf.extend_from_slice(&smp.timestamp_ms.to_le_bytes());
+                buf.extend_from_slice(&smp.start_timestamp_ms.to_le_bytes());
+                match &smp.value {
+                    SampleValue::Float(v) => {
+                        buf.push(0u8);
+                        buf.extend_from_slice(&v.to_bits().to_le_bytes());
+                    }
+                    SampleValue::Histogram(h) => {
+                        buf.push(1u8);
+                        buf.extend_from_slice(&h.schema.to_le_bytes());
+                        buf.extend_from_slice(&h.zero_threshold.to_bits().to_le_bytes());
+                        buf.extend_from_slice(&h.sum.to_bits().to_le_bytes());
+                        buf.extend_from_slice(&h.count().to_bits().to_le_bytes());
+                    }
                 }
             }
         }

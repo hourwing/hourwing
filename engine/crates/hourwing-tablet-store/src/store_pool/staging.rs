@@ -7,13 +7,13 @@ use hourwing_tablet_contract::SampleValue;
 use std::borrow::Cow;
 use std::sync::Arc;
 
-const STAGING_CHUNK_CAP: usize = 4096;
+pub(super) const STAGING_CHUNK_CAP: usize = 4096;
 // Small batches can keep filling an unshared full-row chunk. For larger
 // homogeneous writes the savings easily cover a separate header and Arc.
-const MIN_FLOAT_BATCH: usize = 64;
+pub(super) const MIN_FLOAT_BATCH: usize = 64;
 
 type FullRow = (ScopeId, TimedSample);
-type FloatRow = (SeriesId, f64);
+pub(super) type FloatRow = (SeriesId, f64);
 
 /// A verified header only applies to the immutable slice that supplied it.
 /// Readers of legacy WAL records must still check the origin against the record.
@@ -62,6 +62,21 @@ pub(super) struct FloatHeader {
 }
 
 impl FloatHeader {
+    #[inline]
+    pub(super) const fn new(
+        scope: ScopeId,
+        timestamp_ms: i64,
+        start_timestamp_ms: i64,
+        origin: OriginSeq,
+    ) -> Self {
+        Self {
+            scope,
+            timestamp_ms,
+            start_timestamp_ms,
+            origin,
+        }
+    }
+
     fn for_batch(scope: ScopeId, samples: &[TimedSample]) -> Option<Self> {
         if samples.len() < MIN_FLOAT_BATCH {
             return None;
@@ -86,6 +101,21 @@ impl FloatHeader {
     }
 
     #[inline]
+    pub(super) const fn timestamp_ms(self) -> i64 {
+        self.timestamp_ms
+    }
+
+    #[inline]
+    pub(super) const fn start_timestamp_ms(self) -> i64 {
+        self.start_timestamp_ms
+    }
+
+    #[inline]
+    pub(super) const fn origin(self) -> OriginSeq {
+        self.origin
+    }
+
+    #[inline]
     fn sample(self, (series_id, value): FloatRow) -> TimedSample {
         TimedSample {
             series_id,
@@ -104,6 +134,21 @@ pub(super) enum Chunk {
 }
 
 impl Chunk {
+    #[inline]
+    pub(super) fn as_floats(&self) -> Option<(FloatHeader, &[FloatRow])> {
+        match self {
+            Self::Floats(header, rows) => Some((*header, rows.as_slice())),
+            Self::Full(_) => None,
+        }
+    }
+
+    pub(super) fn to_timed_samples(&self) -> Vec<TimedSample> {
+        match self {
+            Self::Floats(header, rows) => rows.iter().map(|&row| header.sample(row)).collect(),
+            Self::Full(rows) => rows.iter().map(|(_, s)| s.clone()).collect(),
+        }
+    }
+
     fn len(&self) -> usize {
         match self {
             Self::Full(rows) => rows.len(),
@@ -168,10 +213,132 @@ pub(super) struct IndexedRow {
     pub(super) origin: OriginSeq,
 }
 
+/// Inline storage for 0 or 1 chunk to avoid per-tablet `Vec` heap allocations on every staged batch.
+#[derive(Clone, Debug, Default)]
+pub(super) enum ChunkList {
+    #[default]
+    Empty,
+    One([Arc<Chunk>; 1]),
+    Many(Vec<Arc<Chunk>>),
+}
+
+impl std::ops::Deref for ChunkList {
+    type Target = [Arc<Chunk>];
+
+    #[inline]
+    fn deref(&self) -> &[Arc<Chunk>] {
+        match self {
+            Self::Empty => &[],
+            Self::One(one) => one,
+            Self::Many(vec) => vec,
+        }
+    }
+}
+
+impl std::ops::DerefMut for ChunkList {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [Arc<Chunk>] {
+        match self {
+            Self::Empty => &mut [],
+            Self::One(one) => one,
+            Self::Many(vec) => vec,
+        }
+    }
+}
+
+impl ChunkList {
+    #[inline]
+    fn push(&mut self, chunk: Arc<Chunk>) {
+        match self {
+            Self::Empty => *self = Self::One([chunk]),
+            Self::One(_) => {
+                let Self::One([first]) = std::mem::take(self) else {
+                    unreachable!();
+                };
+                *self = Self::Many(vec![first, chunk]);
+            }
+            Self::Many(vec) => vec.push(chunk),
+        }
+    }
+
+    fn extend_from(&mut self, other: Self) {
+        match other {
+            Self::Empty => {}
+            Self::One([chunk]) => self.push(chunk),
+            Self::Many(mut vec) => match self {
+                Self::Empty => *self = Self::Many(vec),
+                Self::One(_) => {
+                    let Self::One([first]) = std::mem::take(self) else {
+                        unreachable!();
+                    };
+                    let mut combined = Vec::with_capacity(vec.len() + 1);
+                    combined.push(first);
+                    combined.append(&mut vec);
+                    *self = Self::Many(combined);
+                }
+                Self::Many(dst) => dst.append(&mut vec),
+            },
+        }
+    }
+
+    fn split_off_at(&mut self, idx: usize) -> Self {
+        match self {
+            Self::Empty => Self::Empty,
+            Self::One(_) => {
+                if idx == 0 {
+                    std::mem::take(self)
+                } else {
+                    Self::Empty
+                }
+            }
+            Self::Many(vec) => {
+                let mut tail = vec.split_off(idx);
+                if vec.len() == 1 {
+                    let first = vec.pop().expect("single remaining chunk");
+                    *self = Self::One([first]);
+                } else if vec.is_empty() {
+                    *self = Self::Empty;
+                }
+                if tail.is_empty() {
+                    Self::Empty
+                } else if tail.len() == 1 {
+                    Self::One([tail.pop().expect("single split chunk")])
+                } else {
+                    Self::Many(tail)
+                }
+            }
+        }
+    }
+
+    fn drain_after(&mut self, idx: usize) -> impl Iterator<Item = Arc<Chunk>> + '_ {
+        match self {
+            Self::Many(vec) => vec.drain(idx + 1..),
+            _ => unreachable!("drain_after only called when idx + 1 < len"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacity(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Many(v) => v.capacity(),
+        }
+    }
+
+    fn into_vec(self) -> Vec<Arc<Chunk>> {
+        match self {
+            Self::Empty => Vec::new(),
+            Self::One([c]) => vec![c],
+            Self::Many(v) => v,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 #[cfg_attr(not(test), derive(Clone))]
 pub(super) struct StagingRows {
-    pub(super) chunks: Vec<Arc<Chunk>>,
+    pub(super) chunks: ChunkList,
     pub(super) len: usize,
     pub(super) compact_len: usize,
 }
@@ -256,8 +423,46 @@ impl StagingRows {
         self.len += samples.len();
     }
 
+    #[inline]
+    pub(super) fn push_float_rows(
+        &mut self,
+        header: FloatHeader,
+        rows: Vec<FloatRow>,
+    ) -> Option<Arc<Chunk>> {
+        let total = rows.len();
+        let single = if total <= STAGING_CHUNK_CAP {
+            let chunk = Arc::new(Chunk::Floats(header, rows));
+            let handle = Arc::clone(&chunk);
+            self.chunks.push(chunk);
+            Some(handle)
+        } else {
+            for slice in rows.chunks(STAGING_CHUNK_CAP) {
+                self.chunks
+                    .push(Arc::new(Chunk::Floats(header, slice.to_vec())));
+            }
+            None
+        };
+        self.compact_len += total;
+        self.len += total;
+        single
+    }
+
+    pub(super) fn push_full_rows(&mut self, scope: ScopeId, samples: &[TimedSample]) {
+        let mut remaining = samples;
+        if let Some(rows) = self.writable_tail() {
+            let take = remaining.len().min(STAGING_CHUNK_CAP - rows.len());
+            rows.extend(remaining[..take].iter().cloned().map(|s| (scope, s)));
+            remaining = &remaining[take..];
+        }
+        for batch in remaining.chunks(STAGING_CHUNK_CAP) {
+            let rows = batch.iter().cloned().map(|s| (scope, s)).collect();
+            self.chunks.push(Arc::new(Chunk::Full(rows)));
+        }
+        self.len += samples.len();
+    }
+
     pub(super) fn append(&mut self, other: Self) {
-        self.chunks.extend(other.chunks);
+        self.chunks.extend_from(other.chunks);
         self.len += other.len;
         self.compact_len += other.compact_len;
     }
@@ -282,12 +487,14 @@ impl StagingRows {
                 continue;
             }
             let chunks = if remaining == 0 {
-                self.chunks.split_off(idx)
+                self.chunks.split_off_at(idx)
+            } else if idx + 1 == self.chunks.len() {
+                ChunkList::One([Chunk::split(&mut self.chunks[idx], remaining)])
             } else {
                 let mut tail = Vec::with_capacity(self.chunks.len() - idx);
                 tail.push(Chunk::split(&mut self.chunks[idx], remaining));
-                tail.extend(self.chunks.drain(idx + 1..));
-                tail
+                tail.extend(self.chunks.drain_after(idx));
+                ChunkList::Many(tail)
             };
             let suffix = Self {
                 chunks,
@@ -428,7 +635,7 @@ impl IntoIterator for StagingRows {
 
     fn into_iter(self) -> Self::IntoIter {
         StagingRowsIntoIter {
-            chunks: self.chunks.into_iter(),
+            chunks: self.chunks.into_vec().into_iter(),
             current: Drain::Full(Vec::new().into_iter()),
         }
     }

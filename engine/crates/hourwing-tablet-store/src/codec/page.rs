@@ -330,22 +330,51 @@ fn decode_ints(
     ints::decode_run(column, mode, count, base, out).map_err(|_| corrupt(what))
 }
 
-/// Decodes the run into `out` when `keep`, otherwise only consumes it. Returns its first value.
+/// Constant and constant-delta columns need only two scalars. Keep the
+/// scratch allocation for any later irregular run in the same page.
+#[derive(Default)]
+struct IntRun {
+    linear: Option<(i64, i64)>,
+    values: Vec<i64>,
+}
+
+impl IntRun {
+    #[inline]
+    fn at(&self, i: usize) -> i64 {
+        match self.linear {
+            Some((first, step)) => first.wrapping_add(step.wrapping_mul(i as i64)),
+            None => self.values[i],
+        }
+    }
+}
+
+/// Decodes a nonempty run when `keep`, otherwise only consumes it. Returns its first value.
 fn decode_or_skip(
     keep: bool,
     column: &mut Reader<'_>,
     mode: u8,
     count: usize,
     base: i64,
-    out: &mut Vec<i64>,
+    out: &mut IntRun,
     what: &'static str,
 ) -> Result<i64> {
-    if keep {
-        decode_ints(column, mode, count, base, out, what)?;
-        Ok(out[0])
-    } else {
-        ints::skip_run(column, mode, count, base).map_err(|_| corrupt(what))
+    if !keep {
+        return ints::skip_run(column, mode, count, base).map_err(|_| corrupt(what));
     }
+    if count != 0 && matches!(mode, ints::MODE_CONST | ints::MODE_DELTA_CONST) {
+        let first = base.wrapping_add(column.varint().map_err(|_| corrupt(what))?);
+        // DELTA_CONST carries a step even for a one-sample run.
+        let step = if mode == ints::MODE_DELTA_CONST {
+            column.varint().map_err(|_| corrupt(what))?
+        } else {
+            0
+        };
+        out.linear = Some((first, step));
+        return Ok(first);
+    }
+    decode_ints(column, mode, count, base, &mut out.values, what)?;
+    out.linear = None;
+    Ok(out.values[0])
 }
 
 /// Decodes a page body written by [`PageEncoder::encode`], checks it against `entry`, and appends
@@ -396,13 +425,14 @@ pub(super) fn decode_body(
         return Err(corrupt("page column lengths exceed body"));
     };
 
+    // Timestamps are decoded even for skipped runs. SAME_PREV can keep
+    // reading this buffer until a different run overwrites it.
     let mut ts = Vec::new();
-    let mut prev_ts = Vec::new();
-    let mut seqs = Vec::new();
-    let mut epochs = Vec::new();
-    let mut ordinals = Vec::new();
-    let mut starts = Vec::new();
-    let mut mantissas = Vec::new();
+    let mut seqs = IntRun::default();
+    let mut epochs = IntRun::default();
+    let mut ordinals = IntRun::default();
+    let mut starts = IntRun::default();
+    let mut mantissas = IntRun::default();
     let mut floats = Vec::new();
     let (mut ts_base, mut seq_base, mut start_base) = (0i64, 0i64, 0i64);
     let mut epoch_base = page_epoch as i64;
@@ -455,11 +485,9 @@ pub(super) fn decode_body(
 
         match ts_mode {
             ints::MODE_SAME_PREV => {
-                if prev_ts.len() != count {
+                if ts.len() != count {
                     return Err(corrupt("page same-prev timestamps length mismatch"));
                 }
-                ts.clear();
-                ts.extend_from_slice(&prev_ts);
             }
             mode if mode <= ints::MODE_DOD => {
                 decode_ints(&mut ts_col, mode, count, ts_base, &mut ts, "page ts column")?;
@@ -537,7 +565,6 @@ pub(super) fn decode_body(
             }
         }
         if !kept {
-            std::mem::swap(&mut ts, &mut prev_ts);
             continue;
         }
 
@@ -547,20 +574,20 @@ pub(super) fn decode_body(
             let value = match value_mode {
                 VALUE_XOR => SampleValue::Float(floats[i]),
                 VALUE_ROWS => decode_sample_value(&mut values)?,
-                _ => SampleValue::Float(decimal::decode(mantissas[i], exponent)),
+                _ => SampleValue::Float(decimal::decode(mantissas.at(i), exponent)),
             };
             let ordinal = if has_ordinals {
-                u32::try_from(ordinals[i]).map_err(|_| corrupt("page ordinal overflow"))?
+                u32::try_from(ordinals.at(i)).map_err(|_| corrupt("page ordinal overflow"))?
             } else {
                 0
             };
             let origin = OriginSeq {
                 epoch: if has_epochs {
-                    epochs[i] as u64
+                    epochs.at(i) as u64
                 } else {
                     page_epoch
                 },
-                tablet_seq: seqs[i] as u64,
+                tablet_seq: seqs.at(i) as u64,
                 ordinal,
             };
             if ts[i] < entry.min_ts
@@ -578,12 +605,11 @@ pub(super) fn decode_body(
             out.push(TimedSample {
                 series_id,
                 timestamp_ms: ts[i],
-                start_timestamp_ms: if has_starts { starts[i] } else { 0 },
+                start_timestamp_ms: if has_starts { starts.at(i) } else { 0 },
                 value,
                 origin,
             });
         }
-        std::mem::swap(&mut ts, &mut prev_ts);
     }
 
     if remaining != 0 || sid != entry.last_sid.0 {
@@ -758,6 +784,91 @@ mod tests {
             runs.dedup();
             prop_assert_eq!(calls, runs);
         }
+    }
+
+    #[test]
+    fn compact_runs_match_expanded_integers_at_every_cut() {
+        let mut bytes = Vec::new();
+        put_varint(&mut bytes, i64::MAX);
+        put_varint(&mut bytes, i64::MIN);
+        put_varint(&mut bytes, -3);
+        let mut run = IntRun::default();
+        let base = i64::MAX;
+        for (mode, count) in [
+            (ints::MODE_CONST, 0),
+            (ints::MODE_CONST, 1),
+            (ints::MODE_DELTA_CONST, 1),
+            (ints::MODE_DELTA_CONST, MAX_SAMPLES_PER_PAGE),
+            (ints::MODE_DELTA, 3),
+            (ints::MODE_CONST, 48),
+            (ints::MODE_DOD, 3),
+            (ints::MODE_DELTA_CONST, 48),
+        ] {
+            let capacity = run.values.capacity();
+            for end in 0..=bytes.len() {
+                let mut scalar = Reader::new(&bytes[..end]);
+                let mut compact = scalar;
+                let mut values = Vec::new();
+                let expected = decode_ints(&mut scalar, mode, count, base, &mut values, "int")
+                    .map(|_| values[0]);
+                let actual = decode_or_skip(true, &mut compact, mode, count, base, &mut run, "int");
+                assert_eq!(actual, expected);
+                assert_eq!(compact.pos(), scalar.pos());
+                if expected.is_ok() {
+                    assert!(values.iter().enumerate().all(|(i, &v)| run.at(i) == v));
+                }
+            }
+            if matches!(mode, ints::MODE_CONST | ints::MODE_DELTA_CONST) {
+                assert_eq!(run.values.capacity(), capacity);
+            }
+        }
+    }
+
+    #[test]
+    fn same_prev_survives_skips_and_timestamp_changes() {
+        let mut rows = Vec::new();
+        for id in 1..=6 {
+            let (start, count) = if id <= 3 { (0, 4) } else { (80, 3) };
+            for i in 0..count {
+                rows.push(TimedSample {
+                    series_id: SeriesId(id),
+                    timestamp_ms: start + i * 5,
+                    start_timestamp_ms: id as i64 - 12,
+                    value: match id {
+                        2 => histogram(1, i as f64),
+                        3 => SampleValue::Float(-0.0),
+                        _ => SampleValue::Float((i + 1) as f64),
+                    },
+                    origin: OriginSeq::new(Epoch(id), TabletSeq(id * 9 + i as u64), i as u32),
+                });
+            }
+        }
+        let mut raw = Vec::new();
+        let entry = entry_for(&rows, &mut raw);
+        let keep = |sid: SeriesId| matches!(sid.0, 2 | 3 | 6);
+        let mut decoded = Vec::new();
+        decode_body(&entry, &raw, keep, &mut decoded).expect("filtered page");
+        let wanted: Vec<_> = rows.into_iter().filter(|s| keep(s.series_id)).collect();
+        assert!(same_bits(&wanted, &decoded));
+
+        let mut narrow = entry;
+        narrow.max_origin = wanted[0].origin;
+        decoded.clear();
+        assert_eq!(
+            decode_body(&narrow, &raw, keep, &mut decoded),
+            Err(corrupt("page sample outside index bounds"))
+        );
+        assert!(same_bits(&wanted[..1], &decoded));
+
+        // A skipped two-row run cannot reuse a one-row timestamp column.
+        let mut bad = vec![2, 0, 10, 1, 2, 2]; // two runs, flags, column lengths
+        bad.extend_from_slice(&[0, 1, 0, 0, 0]);
+        bad.extend_from_slice(&[1, 2, ints::MODE_SAME_PREV, 0, 0]);
+        bad.extend_from_slice(&[0; 5]);
+        assert_eq!(
+            decode_body(&entry, &bad, |_| false, &mut decoded),
+            Err(corrupt("page same-prev timestamps length mismatch"))
+        );
     }
 
     #[test]

@@ -353,14 +353,17 @@ fn concurrent_reads_never_observe_unpublished_or_uncommitted_data() {
     let sid = def.series_id;
 
     let shared = Arc::new(Mutex::new(pool));
+    let started = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
     let reader_pool = Arc::clone(&shared);
+    let reader_started = Arc::clone(&started);
     let reader_done = Arc::clone(&done);
 
     let reader = std::thread::spawn(move || {
+        reader_started.store(true, Ordering::Release);
         let mut last_committed = TabletSeq::ZERO;
         let mut reads = 0usize;
-        while !reader_done.load(Ordering::Acquire) {
+        while !reader_done.load(Ordering::Acquire) || reads == 0 {
             let guard = reader_pool.lock();
             let fence = guard.tablet_fence_state(tid).expect("fence");
             assert!(fence.committed_seq <= fence.durable_seq);
@@ -388,6 +391,9 @@ fn concurrent_reads_never_observe_unpublished_or_uncommitted_data() {
         reads
     });
 
+    while !started.load(Ordering::Acquire) {
+        std::thread::yield_now();
+    }
     for seq in 1u64..=60 {
         let maybe_def = (seq == 1).then(|| def.clone());
         let prepared = shared.lock().prepare_node_write_batch_for_replicate(

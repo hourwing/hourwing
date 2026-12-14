@@ -4,8 +4,8 @@
 //! (Contract Item 1, D11, D12, H3).
 
 use crate::codec::{
-    check_stored_value, decode_timed_exemplar, decode_timed_sample, encode_timed_exemplar,
-    encode_timed_samples,
+    check_stored_value, decode_timed_exemplar, decode_timed_sample, decode_wal_compact_float_rows,
+    encode_timed_exemplar, encode_timed_samples, encode_wal_compact_float_rows,
 };
 use hourwing_encoding::varint::{put_uvarint, Reader};
 use hourwing_faultfs::latency::Histogram;
@@ -15,10 +15,11 @@ use hourwing_tablet_contract::error::{ContractError, Result};
 use hourwing_tablet_contract::fence::{NodeWalCheckpointTracker, WalSegmentSpan};
 use hourwing_tablet_contract::format::{
     TabletWalHeader, TabletWalSegmentHeader, WalFrameKind, TABLET_WAL_HEADER_LEN,
-    WAL_FLAG_HAS_EXEMPLARS, WAL_FLAG_HAS_INLINE_SERIES_DEFS, WAL_SEGMENT_HEADER_LEN,
+    WAL_FLAG_COMPACT_FLOATS, WAL_FLAG_HAS_EXEMPLARS, WAL_FLAG_HAS_INLINE_SERIES_DEFS,
+    WAL_SEGMENT_HEADER_LEN,
 };
 use hourwing_tablet_contract::ids::{
-    Epoch, ReadWatermark, ScopeId, SubBatchId, TabletId, TabletSeq,
+    Epoch, OriginSeq, ReadWatermark, ScopeId, SeriesId, SubBatchId, TabletId, TabletSeq,
 };
 use hourwing_tablet_contract::retry_ledger::{
     ExportedRetryLedgerEntry, MonoMillis, RetryLedgerKey, SubBatchReceipt,
@@ -451,10 +452,20 @@ impl WalRecordPayload {
                         "WAL PrimaryWrite ordinal_count mismatch",
                     ));
                 }
-                let mut samples = Vec::with_capacity(n_samples.min(1024));
-                for _ in 0..n_samples {
-                    samples.push(decode_timed_sample(&mut r)?);
-                }
+                let samples = if header.flags & WAL_FLAG_COMPACT_FLOATS != 0 {
+                    if n_samples == 0 {
+                        return Err(ContractError::CorruptFormat(
+                            "compact WAL PrimaryWrite requires at least one sample",
+                        ));
+                    }
+                    decode_wal_compact_float_rows(&mut r, n_samples)?
+                } else {
+                    let mut samples = Vec::with_capacity(n_samples.min(1024));
+                    for _ in 0..n_samples {
+                        samples.push(decode_timed_sample(&mut r)?);
+                    }
+                    samples
+                };
                 let exemplars = if header.flags & WAL_FLAG_HAS_EXEMPLARS != 0 {
                     let n_exemplars = usize::try_from(r.uvarint().map_err(|_| {
                         ContractError::CorruptFormat("WAL PrimaryWrite n_exemplars")
@@ -529,10 +540,20 @@ impl WalRecordPayload {
                         "WAL SecondaryReplicate ordinal_count mismatch",
                     ));
                 }
-                let mut samples = Vec::with_capacity(n_samples.min(1024));
-                for _ in 0..n_samples {
-                    samples.push(decode_timed_sample(&mut r)?);
-                }
+                let samples = if header.flags & WAL_FLAG_COMPACT_FLOATS != 0 {
+                    if n_samples == 0 {
+                        return Err(ContractError::CorruptFormat(
+                            "compact WAL SecondaryReplicate requires at least one sample",
+                        ));
+                    }
+                    decode_wal_compact_float_rows(&mut r, n_samples)?
+                } else {
+                    let mut samples = Vec::with_capacity(n_samples.min(1024));
+                    for _ in 0..n_samples {
+                        samples.push(decode_timed_sample(&mut r)?);
+                    }
+                    samples
+                };
                 let exemplars = if header.flags & WAL_FLAG_HAS_EXEMPLARS != 0 {
                     let n_exemplars = usize::try_from(r.uvarint().map_err(|_| {
                         ContractError::CorruptFormat("WAL SecondaryReplicate n_exemplars")
@@ -639,6 +660,11 @@ impl WalRecordPayload {
             _ => return Err(ContractError::CorruptFormat("unknown WAL payload subkind")),
         };
 
+        if (header.flags & WAL_FLAG_COMPACT_FLOATS != 0) && !matches!(tag, 1 | 2) {
+            return Err(ContractError::CorruptFormat(
+                "WAL_FLAG_COMPACT_FLOATS invalid for non-sample record",
+            ));
+        }
         if !r.is_empty() {
             return Err(ContractError::CorruptFormat(
                 "trailing bytes in WAL payload",
@@ -812,6 +838,11 @@ pub struct SharedWalWriter<F: Fs> {
     closed_segments: Vec<ClosedWalSegmentMeta>,
     next_node_lsn: u64,
     total_syncs: u64,
+    /// Reusable scratch buffers for coalesced multi-batch writes to avoid per-flush glibc
+    /// `mmap`/`munmap` TLB shootdowns when group commits exceed `M_MMAP_THRESHOLD` (128 KiB).
+    merge_buf: Vec<u8>,
+    late_merge_buf: Vec<u8>,
+    merge_seqs: Vec<(TabletId, TabletSeq)>,
 }
 
 impl<F: Fs> SharedWalWriter<F> {
@@ -890,6 +921,9 @@ impl<F: Fs> SharedWalWriter<F> {
             closed_segments,
             next_node_lsn: next_node_lsn.max(1),
             total_syncs: 0,
+            merge_buf: Vec::new(),
+            late_merge_buf: Vec::new(),
+            merge_seqs: Vec::new(),
         })
     }
 
@@ -1041,8 +1075,8 @@ impl<F: Fs> SharedWalWriter<F> {
         write_all_at(&self.active_file, encoded_batch, self.active_offset)
             .map_err(|e| ContractError::StorageIo(format!("write WAL batch: {e}")))?;
 
-        // Only this flusher owns the writer. A batch that became ready during
-        // the write can still share its barrier, without rotating or waiting.
+        // Only this flusher owns the writer. Any contiguous batches that became
+        // ready during the write can still share this barrier, without rotating or waiting.
         let late = coord.and_then(|c| {
             try_take_late(
                 c,
@@ -1051,11 +1085,33 @@ impl<F: Fs> SharedWalWriter<F> {
                 self.max_segment_bytes.saturating_sub(offset),
             )
         });
-        if let Some(batch) = &late {
-            write_all_at(&self.active_file, &batch.bytes, offset)
-                .map_err(|e| ContractError::StorageIo(format!("write late WAL batch: {e}")))?;
-            offset += batch.bytes.len() as u64;
-            next_lsn = batch.end_lsn + 1;
+        if let Some(late_batches) = &late {
+            if late_batches.len() == 1 {
+                let batch = &late_batches[0];
+                write_all_at(&self.active_file, &batch.bytes, offset)
+                    .map_err(|e| ContractError::StorageIo(format!("write late WAL batch: {e}")))?;
+                offset += batch.bytes.len() as u64;
+                next_lsn = batch.end_lsn + 1;
+            } else {
+                let total_late: usize = late_batches.iter().map(|b| b.bytes.len()).sum();
+                let mut late_buf = std::mem::take(&mut self.late_merge_buf);
+                late_buf.clear();
+                if late_buf.capacity() < total_late {
+                    late_buf.reserve(total_late - late_buf.len());
+                }
+                for batch in late_batches {
+                    late_buf.extend_from_slice(&batch.bytes);
+                    next_lsn = batch.end_lsn + 1;
+                }
+                let write_res = write_all_at(&self.active_file, &late_buf, offset)
+                    .map_err(|e| ContractError::StorageIo(format!("write late WAL batch: {e}")));
+                let late_len = late_buf.len() as u64;
+                if late_buf.capacity() <= 4 << 20 {
+                    self.late_merge_buf = late_buf;
+                }
+                write_res?;
+                offset += late_len;
+            }
         }
         self.active_file
             .sync_data()
@@ -1065,10 +1121,10 @@ impl<F: Fs> SharedWalWriter<F> {
         self.next_node_lsn = next_lsn;
         self.active_max_node_lsn = self.active_max_node_lsn.max(next_lsn - 1);
         self.total_syncs += 1;
-        for &(tid, seq) in seq_updates
-            .iter()
-            .chain(late.iter().flat_map(|b| &b.seq_updates))
-        {
+        for &(tid, seq) in seq_updates.iter().chain(
+            late.iter()
+                .flat_map(|batches| batches.iter().flat_map(|b| &b.seq_updates)),
+        ) {
             let entry = self
                 .active_tablet_max_seq
                 .entry(tid)
@@ -1106,6 +1162,127 @@ impl<F: Fs> SharedWalWriter<F> {
 /// Encoded contiguous WAL bytes, inclusive `end_lsn`, and per-tablet `tablet_seq` updates.
 pub type EncodedWalBatch = (Vec<u8>, u64, Vec<(TabletId, TabletSeq)>);
 
+/// Appends one `WalRecordPayload` frame (header + body) into `out` at `node_lsn`.
+#[inline]
+pub(crate) fn append_wal_frame_into(
+    out: &mut Vec<u8>,
+    node_lsn: u64,
+    tablet_id: TabletId,
+    epoch: Epoch,
+    tablet_seq: TabletSeq,
+    scope_id: ScopeId,
+    payload: &WalRecordPayload,
+) -> Result<()> {
+    let frame_start = out.len();
+    let body_start = frame_start + TABLET_WAL_HEADER_LEN;
+    out.resize(body_start, 0);
+    let hdr =
+        payload.append_body_with_lsn(node_lsn, tablet_id, epoch, tablet_seq, scope_id, out)?;
+    out[frame_start..body_start].copy_from_slice(&hdr.encode()?);
+    Ok(())
+}
+
+/// Appends one `PrimaryWrite` frame for validated homogeneous float rows (no inline defs or
+/// exemplars) using compact `WAL_FLAG_COMPACT_FLOATS` encoding (shared timestamp/origin header
+/// + `(slot: u16, local: uvarint, f64)` per row).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_compact_primary_floats_frame_into(
+    out: &mut Vec<u8>,
+    node_lsn: u64,
+    tablet_id: TabletId,
+    epoch: Epoch,
+    tablet_seq: TabletSeq,
+    scope_id: ScopeId,
+    recorded_at: MonoMillis,
+    sub_batch_id: SubBatchId,
+    payload_sha256: &[u8; 32],
+    timestamp_ms: i64,
+    start_timestamp_ms: i64,
+    origin: OriginSeq,
+    rows: &[(SeriesId, f64)],
+) -> Result<()> {
+    check_item_count(rows.len())?;
+    if rows.is_empty() {
+        return Err(ContractError::InvalidArgument(
+            "compact primary float WAL frame requires at least one row",
+        ));
+    }
+    let frame_start = out.len();
+    let body_start = frame_start + TABLET_WAL_HEADER_LEN;
+    out.resize(body_start, 0);
+    out.extend_from_slice(&node_lsn.to_le_bytes());
+    out.push(1u8);
+    put_uvarint(out, recorded_at.0);
+    out.extend_from_slice(&sub_batch_id.to_le_bytes());
+    out.extend_from_slice(payload_sha256);
+    put_uvarint(out, 0u64); // series_defs.len() == 0
+    put_uvarint(out, rows.len() as u64);
+    encode_wal_compact_float_rows(out, timestamp_ms, start_timestamp_ms, origin, rows);
+    let hdr = TabletWalHeader::for_payload(
+        tablet_id,
+        epoch,
+        tablet_seq,
+        scope_id,
+        WalFrameKind::Samples,
+        WAL_FLAG_COMPACT_FLOATS,
+        rows.len() as u32,
+        &out[body_start..],
+    )?;
+    out[frame_start..body_start].copy_from_slice(&hdr.encode()?);
+    Ok(())
+}
+
+/// Appends one `SecondaryReplicate` frame for validated homogeneous float rows (no inline defs or
+/// exemplars) using compact `WAL_FLAG_COMPACT_FLOATS` encoding.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn append_compact_secondary_floats_frame_into(
+    out: &mut Vec<u8>,
+    node_lsn: u64,
+    tablet_id: TabletId,
+    epoch: Epoch,
+    tablet_seq: TabletSeq,
+    scope_id: ScopeId,
+    recorded_at: MonoMillis,
+    sub_batch_id: SubBatchId,
+    payload_sha256: &[u8; 32],
+    piggybacked_committed_seq: TabletSeq,
+    timestamp_ms: i64,
+    start_timestamp_ms: i64,
+    origin: OriginSeq,
+    rows: &[(SeriesId, f64)],
+) -> Result<()> {
+    check_item_count(rows.len())?;
+    if rows.is_empty() {
+        return Err(ContractError::InvalidArgument(
+            "compact secondary float WAL frame requires at least one row",
+        ));
+    }
+    let frame_start = out.len();
+    let body_start = frame_start + TABLET_WAL_HEADER_LEN;
+    out.resize(body_start, 0);
+    out.extend_from_slice(&node_lsn.to_le_bytes());
+    out.push(2u8);
+    put_uvarint(out, recorded_at.0);
+    out.extend_from_slice(&sub_batch_id.to_le_bytes());
+    out.extend_from_slice(payload_sha256);
+    put_uvarint(out, piggybacked_committed_seq.0);
+    put_uvarint(out, 0u64); // inline_series_defs.len() == 0
+    put_uvarint(out, rows.len() as u64);
+    encode_wal_compact_float_rows(out, timestamp_ms, start_timestamp_ms, origin, rows);
+    let hdr = TabletWalHeader::for_payload(
+        tablet_id,
+        epoch,
+        tablet_seq,
+        scope_id,
+        WalFrameKind::Samples,
+        WAL_FLAG_COMPACT_FLOATS,
+        rows.len() as u32,
+        &out[body_start..],
+    )?;
+    out[frame_start..body_start].copy_from_slice(&hdr.encode()?);
+    Ok(())
+}
+
 /// Pure-CPU WAL frame encoding starting at `start_lsn`, suitable for execution outside the pool lock.
 pub fn encode_wal_batch(
     start_lsn: u64,
@@ -1137,20 +1314,15 @@ pub fn encode_wal_batch(
     let mut seq_updates: Vec<(TabletId, TabletSeq)> = Vec::with_capacity(records.len());
 
     for (tid, ep, seq, scope, payload) in records {
-        // The header already covers the exact bytes appended here. Backfill only
-        // its slot, dropping the entire local batch on any encoding error.
-        let frame_start = encoded_batch.len();
-        let body_start = frame_start + TABLET_WAL_HEADER_LEN;
-        encoded_batch.resize(body_start, 0);
-        let hdr = payload.append_body_with_lsn(
+        append_wal_frame_into(
+            &mut encoded_batch,
             lsn_cursor,
             *tid,
             *ep,
             *seq,
             *scope,
-            &mut encoded_batch,
+            payload,
         )?;
-        encoded_batch[frame_start..body_start].copy_from_slice(&hdr.encode()?);
         if seq.0 > 0 {
             seq_updates.push((*tid, *seq));
         }
@@ -1195,8 +1367,8 @@ fn try_take_late(
     next_lsn: u64,
     first_bytes: u64,
     segment_left: u64,
-) -> Option<ReadyWalBatch> {
-    let room = segment_left.min(MAX_LATE_GROUP_BYTES.saturating_sub(first_bytes));
+) -> Option<Vec<ReadyWalBatch>> {
+    let mut room = segment_left.min(MAX_LATE_GROUP_BYTES.saturating_sub(first_bytes));
     if room == 0 {
         return None;
     }
@@ -1205,15 +1377,28 @@ fn try_take_late(
     if coord.poisoned.is_some() || !coord.flushing {
         return None;
     }
-    let batch = coord.ready.get(&next_lsn)?;
-    if batch.bytes.is_empty()
-        || batch.bytes.len() as u64 > room
-        || batch.end_lsn < next_lsn
-        || batch.end_lsn == u64::MAX
-    {
-        return None;
+    let mut cursor = next_lsn;
+    let mut taken = Vec::new();
+    while let Some(batch) = coord.ready.get(&cursor) {
+        let len = batch.bytes.len() as u64;
+        if len == 0 || len > room || batch.end_lsn < cursor || batch.end_lsn == u64::MAX {
+            break;
+        }
+        let Some(item) = coord.ready.remove(&cursor) else {
+            break;
+        };
+        room -= len;
+        cursor = item.end_lsn + 1;
+        taken.push(item);
+        if room == 0 {
+            break;
+        }
     }
-    coord.ready.remove(&next_lsn)
+    if taken.is_empty() {
+        None
+    } else {
+        Some(taken)
+    }
 }
 
 /// One sample per call that waited for a contiguous WAL prefix, including
@@ -1437,19 +1622,37 @@ impl<F: Fs> WalIo<F> {
                         )?;
                     } else {
                         let total_len: usize = batches.iter().map(|b| b.bytes.len()).sum();
-                        let mut merged = Vec::with_capacity(total_len);
-                        let mut merged_seqs = Vec::new();
+                        let total_seqs: usize = batches.iter().map(|b| b.seq_updates.len()).sum();
+                        let mut merged = std::mem::take(&mut writer.merge_buf);
+                        let mut merged_seqs = std::mem::take(&mut writer.merge_seqs);
+                        merged.clear();
+                        merged_seqs.clear();
+                        if merged.capacity() < total_len {
+                            merged.reserve(total_len - merged.len());
+                        }
+                        if merged_seqs.capacity() < total_seqs {
+                            merged_seqs.reserve(total_seqs - merged_seqs.len());
+                        }
                         for item in batches {
                             merged.extend_from_slice(&item.bytes);
                             merged_seqs.extend(item.seq_updates);
                         }
-                        writer.append_with_late_batch(
+                        let res = writer.append_with_late_batch(
                             fs,
                             &merged,
                             batch_end,
                             &merged_seqs,
                             Some(&self.coord),
-                        )?;
+                        );
+                        // Keep scratch bounded (<= 4 MiB) so steady-state group commits avoid
+                        // repeated glibc mmap/munmap while huge spikes still release memory.
+                        if merged.capacity() <= 4 << 20 {
+                            writer.merge_buf = merged;
+                        }
+                        if merged_seqs.capacity() <= 16_384 {
+                            writer.merge_seqs = merged_seqs;
+                        }
+                        res?;
                     }
                     Ok(writer.flush_meta())
                 })();
@@ -1929,7 +2132,14 @@ mod wait_tests {
         assert!(take(2, 1).is_none()); // missing LSN
         assert!(take(3, MAX_LATE_GROUP_BYTES).is_none());
         assert!(take(3, MAX_LATE_GROUP_BYTES - len + 1).is_none());
-        assert_eq!(take(3, MAX_LATE_GROUP_BYTES - len).unwrap().end_lsn, 3);
+        assert_eq!(
+            take(3, MAX_LATE_GROUP_BYTES - len)
+                .unwrap()
+                .last()
+                .unwrap()
+                .end_lsn,
+            3
+        );
         wal.coord.lock().ready.get_mut(&4).unwrap().end_lsn = u64::MAX;
         assert!(take(4, 1).is_none()); // no representable successor LSN
         assert!(wal.coord.lock().ready.contains_key(&4));
@@ -2009,5 +2219,166 @@ mod wait_tests {
             // Other tests may use the process histogram concurrently.
             assert!(WAL_PREFIX_WAIT.cumulative()[BOUNDS_US.len()] > before);
         }
+    }
+
+    #[test]
+    fn compact_primary_floats_frame_roundtrips_losslessly_and_shrinks() {
+        let tid = TabletId(7);
+        let ep = Epoch(3);
+        let seq = TabletSeq(42);
+        let scope = ScopeId(2);
+        let now = MonoMillis(98_765);
+        let sb = SubBatchId(0x1234_5678_9abc_def0);
+        let sha = [0xABu8; 32];
+        let ts = 1_700_000_123_000i64;
+        let start_ts = 0i64;
+        let origin = OriginSeq::new(ep, seq, 0);
+        let mut rows: Vec<(SeriesId, f64)> = (1..=64u64)
+            .map(|i| {
+                (
+                    SeriesId::encode(hourwing_tablet_contract::SlotId((i % 128) as u16), i)
+                        .unwrap(),
+                    i as f64 * 0.25,
+                )
+            })
+            .collect();
+        // Verify IEEE-754 bit-losslessness including -0.0 and custom NaN payload.
+        rows[0].1 = -0.0;
+        rows[1].1 = f64::from_bits(0x7ff8_0000_0000_1234);
+        let samples: Vec<TimedSample> = rows
+            .iter()
+            .map(|&(series_id, v)| TimedSample {
+                series_id,
+                timestamp_ms: ts,
+                start_timestamp_ms: start_ts,
+                value: hourwing_tablet_contract::SampleValue::Float(v),
+                origin,
+            })
+            .collect();
+        let payload = WalRecordPayload::PrimaryWrite {
+            recorded_at: now,
+            sub_batch_id: sb,
+            payload_sha256: sha,
+            series_defs: Vec::new(),
+            samples: samples.clone(),
+            exemplars: Vec::new(),
+        };
+        let mut legacy = Vec::new();
+        append_wal_frame_into(&mut legacy, 99, tid, ep, seq, scope, &payload).unwrap();
+        let mut compact = Vec::new();
+        append_compact_primary_floats_frame_into(
+            &mut compact,
+            99,
+            tid,
+            ep,
+            seq,
+            scope,
+            now,
+            sb,
+            &sha,
+            ts,
+            start_ts,
+            origin,
+            &rows,
+        )
+        .unwrap();
+        assert!(compact.len() * 2 < legacy.len());
+        let (hdr, body, consumed) = TabletWalHeader::decode_frame(&compact).unwrap();
+        assert_eq!(consumed, compact.len());
+        assert_eq!(hdr.flags, WAL_FLAG_COMPACT_FLOATS);
+        let decoded = WalRecordPayload::decode_with_lsn(hdr, body).unwrap();
+        assert_eq!(decoded.node_lsn, 99);
+        let WalRecordPayload::PrimaryWrite {
+            samples: decoded_samples,
+            ..
+        } = decoded.payload
+        else {
+            panic!("expected PrimaryWrite");
+        };
+        assert_eq!(decoded_samples.len(), samples.len());
+        for (a, b) in decoded_samples.iter().zip(&samples) {
+            assert_eq!(a.series_id, b.series_id);
+            assert_eq!(a.timestamp_ms, b.timestamp_ms);
+            assert_eq!(a.start_timestamp_ms, b.start_timestamp_ms);
+            assert_eq!(a.origin, b.origin);
+            match (&a.value, &b.value) {
+                (
+                    hourwing_tablet_contract::SampleValue::Float(fa),
+                    hourwing_tablet_contract::SampleValue::Float(fb),
+                ) => assert_eq!(fa.to_bits(), fb.to_bits()),
+                _ => panic!("expected Float"),
+            }
+        }
+        // Reject truncated compact payload fail-closed.
+        assert!(WalRecordPayload::decode_with_lsn(hdr, &body[..body.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn compact_secondary_floats_frame_roundtrips_losslessly_and_shrinks() {
+        let tid = TabletId(9);
+        let ep = Epoch(4);
+        let seq = TabletSeq(77);
+        let scope = ScopeId(2);
+        let now = MonoMillis(123_456);
+        let sb = SubBatchId(0xfeed_face_cafe_babe);
+        let sha = [0xCDu8; 32];
+        let ts = 1_700_000_555_000i64;
+        let start_ts = 0i64;
+        let origin = OriginSeq::new(ep, seq, 0);
+        let rows: Vec<(SeriesId, f64)> = (1..=64u64)
+            .map(|i| {
+                (
+                    SeriesId::encode(hourwing_tablet_contract::SlotId((i % 128) as u16), i)
+                        .unwrap(),
+                    i as f64 * 0.5,
+                )
+            })
+            .collect();
+        let samples: Vec<TimedSample> = rows
+            .iter()
+            .map(|&(series_id, v)| TimedSample {
+                series_id,
+                timestamp_ms: ts,
+                start_timestamp_ms: start_ts,
+                value: hourwing_tablet_contract::SampleValue::Float(v),
+                origin,
+            })
+            .collect();
+        let payload = WalRecordPayload::SecondaryReplicate {
+            recorded_at: now,
+            sub_batch_id: sb,
+            payload_sha256: sha,
+            piggybacked_committed_seq: seq,
+            inline_series_defs: Vec::new(),
+            samples,
+            exemplars: Vec::new(),
+        };
+        let mut legacy = Vec::new();
+        append_wal_frame_into(&mut legacy, 105, tid, ep, seq, scope, &payload).unwrap();
+        let mut compact = Vec::new();
+        append_compact_secondary_floats_frame_into(
+            &mut compact,
+            105,
+            tid,
+            ep,
+            seq,
+            scope,
+            now,
+            sb,
+            &sha,
+            seq,
+            ts,
+            start_ts,
+            origin,
+            &rows,
+        )
+        .unwrap();
+        assert!(compact.len() * 2 < legacy.len());
+        let (hdr, body, consumed) = TabletWalHeader::decode_frame(&compact).unwrap();
+        assert_eq!(consumed, compact.len());
+        assert_eq!(hdr.flags, WAL_FLAG_COMPACT_FLOATS);
+        let decoded = WalRecordPayload::decode_with_lsn(hdr, body).unwrap();
+        assert_eq!(decoded.node_lsn, 105);
+        assert_eq!(decoded.payload, payload);
     }
 }

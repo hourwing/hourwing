@@ -85,7 +85,7 @@ impl TrackedWindow {
         &mut self,
         previous: &TabletFenceState,
         next: &TabletFenceState,
-        pending: &BTreeMap<TabletSeq, TimeRange>,
+        pending: &UncommittedSeqBounds,
     ) {
         let current = self.0.get_mut();
         let Some(entry) = current else { return };
@@ -111,7 +111,7 @@ fn unchanged(
     from: TabletSeq,
     through: TabletSeq,
     window: TimeRange,
-    pending: &BTreeMap<TabletSeq, TimeRange>,
+    pending: &UncommittedSeqBounds,
 ) -> bool {
     if through <= from {
         return through == from;
@@ -119,7 +119,7 @@ fn unchanged(
     // Only rely on the bounds of previously published durable frames.
     // An append and commit in the same delta may have none.
     let mut contiguous = from.0;
-    for (&seq, &span) in pending.range(TabletSeq(from.0 + 1)..=through) {
+    for (seq, span) in pending.range_after_le(from, through) {
         if seq.0 != contiguous + 1 || span.intersect(window).is_some() {
             return false;
         }
@@ -136,14 +136,11 @@ mod tests {
     fn every_advanced_sequence_needs_a_disjoint_durable_span() {
         let span = |lo, hi| TimeRange::inclusive(lo, hi).unwrap();
         let window = span(100, 400);
-        let mut pending = BTreeMap::from([
-            (TabletSeq(2), span(-10, 99)),
-            (TabletSeq(3), span(401, 405)),
-            (TabletSeq(4), span(600, 600)),
-        ]);
-        let valid = |map: &BTreeMap<TabletSeq, TimeRange>| {
-            unchanged(TabletSeq(1), TabletSeq(4), window, map)
-        };
+        let mut pending = UncommittedSeqBounds::new();
+        pending.insert_or_merge(TabletSeq(2), span(-10, 99));
+        pending.insert_or_merge(TabletSeq(3), span(401, 405));
+        pending.insert_or_merge(TabletSeq(4), span(600, 600));
+        let valid = |map: &UncommittedSeqBounds| unchanged(TabletSeq(1), TabletSeq(4), window, map);
         assert!(valid(&pending));
         for overlap in [
             span(100, 100),
@@ -151,10 +148,10 @@ mod tests {
             span(10, 800),
             span(201, 299),
         ] {
-            pending.insert(TabletSeq(3), overlap);
+            pending.replace_or_insert(TabletSeq(3), overlap);
             assert!(!valid(&pending));
         }
-        pending.remove(&TabletSeq(3));
+        pending.remove(TabletSeq(3));
         assert!(!valid(&pending));
         assert!(!unchanged(TabletSeq(1), TabletSeq(3), window, &pending));
         assert!(!unchanged(TabletSeq(4), TabletSeq(2), window, &pending));

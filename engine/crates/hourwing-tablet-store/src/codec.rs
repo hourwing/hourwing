@@ -5,7 +5,7 @@
 mod page;
 
 use self::page::PageEncoder;
-use hourwing_encoding::varint::{put_len_bytes, put_uvarint, put_varint, Reader};
+use hourwing_encoding::varint::{put_len_bytes, put_uvarint, put_varint, zigzag, Reader};
 use hourwing_tablet_contract::coverage::TimeRange;
 use hourwing_tablet_contract::engine::{
     validate_exemplar_labels, LogicalSliceChunk, LogicalSliceSelector, TimedExemplar, TimedSample,
@@ -13,7 +13,7 @@ use hourwing_tablet_contract::engine::{
 };
 use hourwing_tablet_contract::error::{ContractError, Result};
 use hourwing_tablet_contract::format::protocol_digest;
-use hourwing_tablet_contract::ids::{Epoch, OriginSeq, ReadWatermark, SeriesId, TabletSeq};
+use hourwing_tablet_contract::ids::{Epoch, OriginSeq, ReadWatermark, SeriesId, SlotId, TabletSeq};
 use hourwing_tablet_contract::parts::{SeriesIdBitmap, SeriesTimeBounds};
 use hourwing_tablet_contract::series::CanonicalLabel;
 use hourwing_tablet_contract::{Histogram, HistogramCounts, ResetHint, SampleValue, Span};
@@ -535,6 +535,153 @@ fn timing(sample: &TimedSample) -> SampleTiming {
     )
 }
 
+#[inline]
+fn put_uvarint_buf(buf: &mut [u8], pos: &mut usize, mut v: u64) {
+    while v >= 0x80 {
+        buf[*pos] = (v as u8) | 0x80;
+        *pos += 1;
+        v >>= 7;
+    }
+    buf[*pos] = v as u8;
+    *pos += 1;
+}
+
+#[inline]
+fn encode_compact_float_middle(
+    buf: &mut [u8; 48],
+    timestamp_ms: i64,
+    start_timestamp_ms: i64,
+    origin: OriginSeq,
+) -> usize {
+    let mut pos = 0usize;
+    put_uvarint_buf(buf, &mut pos, zigzag(timestamp_ms));
+    put_uvarint_buf(buf, &mut pos, zigzag(start_timestamp_ms));
+    put_uvarint_buf(buf, &mut pos, origin.epoch);
+    put_uvarint_buf(buf, &mut pos, origin.tablet_seq);
+    put_uvarint_buf(buf, &mut pos, u64::from(origin.ordinal));
+    buf[pos] = 0u8; // SampleValue::Float tag
+    pos + 1
+}
+
+/// Encodes homogeneous float samples sharing `(timestamp_ms, start_timestamp_ms, origin)` into
+/// the exact bit-for-bit byte layout produced by [`encode_timed_samples`].
+#[inline]
+pub fn encode_compact_float_samples(
+    out: &mut Vec<u8>,
+    timestamp_ms: i64,
+    start_timestamp_ms: i64,
+    origin: OriginSeq,
+    rows: &[(SeriesId, f64)],
+) {
+    let mut middle = [0u8; 48];
+    let mid_len =
+        encode_compact_float_middle(&mut middle, timestamp_ms, start_timestamp_ms, origin);
+    let mid = &middle[..mid_len];
+    out.reserve(rows.len().saturating_mul(18 + mid.len()));
+    let mut row_buf = [0u8; 64];
+    for &(series_id, value) in rows {
+        let mut pos = 0usize;
+        put_uvarint_buf(&mut row_buf, &mut pos, series_id.0);
+        row_buf[pos..pos + mid.len()].copy_from_slice(mid);
+        pos += mid.len();
+        row_buf[pos..pos + 8].copy_from_slice(&value.to_bits().to_le_bytes());
+        pos += 8;
+        out.extend_from_slice(&row_buf[..pos]);
+    }
+}
+
+/// Encodes homogeneous float samples sharing `(timestamp_ms, start_timestamp_ms, origin)` into
+/// the exact bit-for-bit byte layout produced by [`encode_timed_samples`], enforcing `check_size`
+/// after every row.
+#[inline]
+pub fn encode_compact_float_samples_limited<E>(
+    out: &mut Vec<u8>,
+    timestamp_ms: i64,
+    start_timestamp_ms: i64,
+    origin: OriginSeq,
+    rows: &[(SeriesId, f64)],
+    check_size: impl Fn(&[u8]) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
+    let mut middle = [0u8; 48];
+    let mid_len =
+        encode_compact_float_middle(&mut middle, timestamp_ms, start_timestamp_ms, origin);
+    let mid = &middle[..mid_len];
+    let mut row_buf = [0u8; 64];
+    for &(series_id, value) in rows {
+        let mut pos = 0usize;
+        put_uvarint_buf(&mut row_buf, &mut pos, series_id.0);
+        row_buf[pos..pos + mid.len()].copy_from_slice(mid);
+        pos += mid.len();
+        row_buf[pos..pos + 8].copy_from_slice(&value.to_bits().to_le_bytes());
+        pos += 8;
+        out.extend_from_slice(&row_buf[..pos]);
+        check_size(out)?;
+    }
+    Ok(())
+}
+
+/// Encodes homogeneous float samples into the compact WAL format (`WAL_FLAG_COMPACT_FLOATS`):
+/// one shared `(timestamp_ms, start_timestamp_ms, origin)` header followed by
+/// `(slot: u16_le, local: uvarint, value_bits: u64_le)` per row.
+#[inline]
+pub(crate) fn encode_wal_compact_float_rows(
+    out: &mut Vec<u8>,
+    timestamp_ms: i64,
+    start_timestamp_ms: i64,
+    origin: OriginSeq,
+    rows: &[(SeriesId, f64)],
+) {
+    put_varint(out, timestamp_ms);
+    put_varint(out, start_timestamp_ms);
+    encode_origin_seq(out, origin);
+    out.reserve(rows.len().saturating_mul(13));
+    let mut row_buf = [0u8; 20];
+    for &(series_id, value) in rows {
+        row_buf[0..2].copy_from_slice(&series_id.slot().0.to_le_bytes());
+        let mut pos = 2usize;
+        put_uvarint_buf(&mut row_buf, &mut pos, series_id.local());
+        row_buf[pos..pos + 8].copy_from_slice(&value.to_bits().to_le_bytes());
+        out.extend_from_slice(&row_buf[..pos + 8]);
+    }
+}
+
+/// Decodes `n_samples` compact WAL float rows (`WAL_FLAG_COMPACT_FLOATS`) back into lossless
+/// [`TimedSample`] entries.
+pub(crate) fn decode_wal_compact_float_rows(
+    r: &mut Reader<'_>,
+    n_samples: usize,
+) -> Result<Vec<TimedSample>> {
+    let timestamp_ms = r
+        .varint()
+        .map_err(|_| ContractError::CorruptFormat("compact WAL timestamp_ms"))?;
+    let start_timestamp_ms = r
+        .varint()
+        .map_err(|_| ContractError::CorruptFormat("compact WAL start_timestamp_ms"))?;
+    let origin = decode_origin_seq(r)?;
+    let mut samples = Vec::with_capacity(n_samples.min(4096));
+    for _ in 0..n_samples {
+        let slot_bytes = r
+            .bytes(2)
+            .map_err(|_| ContractError::CorruptFormat("compact WAL series slot"))?;
+        let slot = SlotId::new(u16::from_le_bytes([slot_bytes[0], slot_bytes[1]]))?;
+        let local = r
+            .uvarint()
+            .map_err(|_| ContractError::CorruptFormat("compact WAL series local"))?;
+        let series_id = SeriesId::encode(slot, local)?;
+        let bits = r
+            .u64_le()
+            .map_err(|_| ContractError::CorruptFormat("compact WAL float value"))?;
+        samples.push(TimedSample {
+            series_id,
+            timestamp_ms,
+            start_timestamp_ms,
+            value: SampleValue::Float(f64::from_bits(bits)),
+            origin,
+        });
+    }
+    Ok(samples)
+}
+
 /// Append a frame without changing its standalone sample encoding. The first
 /// two timestamps and origins select the loop. Every cache hit inside that
 /// loop must still match all five fields.
@@ -546,6 +693,7 @@ pub fn encode_timed_samples<E>(
     check_size: impl Fn(&[u8]) -> std::result::Result<(), E>,
 ) -> std::result::Result<(), E> {
     if matches!(samples, [first, second, ..] if timing(first) == timing(second)) {
+        out.reserve(samples.len().saturating_mul(32));
         let mut encoder = TimedSampleEncoder::new(out);
         for sample in samples {
             validate(&sample.value)?;
@@ -565,12 +713,19 @@ pub fn encode_timed_samples<E>(
 /// repeats the five varints between the series ID and the value across many IDs.
 struct TimedSampleEncoder<'a> {
     out: &'a mut Vec<u8>,
-    cached: Option<(SampleTiming, std::ops::Range<usize>)>,
+    cached_key: Option<SampleTiming>,
+    cached_buf: [u8; 48],
+    cached_len: usize,
 }
 
 impl<'a> TimedSampleEncoder<'a> {
     fn new(out: &'a mut Vec<u8>) -> Self {
-        Self { out, cached: None }
+        Self {
+            out,
+            cached_key: None,
+            cached_buf: [0u8; 48],
+            cached_len: 0,
+        }
     }
 
     /// Returns the entire output so callers can enforce their per-row byte limit.
@@ -578,13 +733,19 @@ impl<'a> TimedSampleEncoder<'a> {
     fn append(&mut self, sample: &TimedSample) -> &[u8] {
         put_uvarint(self.out, sample.series_id.0);
         let key = timing(sample);
-        match &self.cached {
-            // The exclusive borrow keeps these offsets valid even if the Vec grows.
-            Some((prior, bytes)) if *prior == key => self.out.extend_from_within(bytes.clone()),
-            _ => {
-                let start = self.out.len();
-                encode_time_and_origin(self.out, sample);
-                self.cached = Some((key, start..self.out.len()));
+        if self.cached_key == Some(key) {
+            self.out
+                .extend_from_slice(&self.cached_buf[..self.cached_len]);
+        } else {
+            let start = self.out.len();
+            encode_time_and_origin(self.out, sample);
+            let encoded = &self.out[start..];
+            if encoded.len() <= self.cached_buf.len() {
+                self.cached_buf[..encoded.len()].copy_from_slice(encoded);
+                self.cached_len = encoded.len();
+                self.cached_key = Some(key);
+            } else {
+                self.cached_key = None;
             }
         }
         encode_sample_value(self.out, &sample.value);
@@ -2527,7 +2688,11 @@ mod tests {
                 encode_origin_seq(&mut expected, row.origin);
                 encode_sample_value(&mut expected, &row.value);
                 assert_eq!(encoder.append(&row), expected.as_slice());
-                assert_eq!(encoder.cached.as_ref().unwrap().1.start, timing_start);
+                assert_eq!(encoder.cached_key, Some(timing(&row)));
+                assert_eq!(
+                    &encoder.cached_buf[..encoder.cached_len],
+                    &expected[timing_start..timing_start + encoder.cached_len]
+                );
             }
         }
     }

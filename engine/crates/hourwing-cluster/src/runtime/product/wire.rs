@@ -22,8 +22,10 @@ use hourwing_tablet_contract::{
 };
 use hourwing_tablet_store::codec::{
     decode_sample_value, decode_timed_exemplar, decode_timed_sample, decode_timed_samples,
-    encode_sample_value, encode_timed_exemplar, encode_timed_sample, encode_timed_samples,
+    encode_compact_float_samples_limited, encode_sample_value, encode_timed_exemplar,
+    encode_timed_sample, encode_timed_samples,
 };
+use hourwing_tablet_store::ReplicateSamples;
 use parking_lot::Mutex;
 use serde::Deserialize;
 use std::io;
@@ -557,12 +559,36 @@ pub(super) fn encode_replicate_writes_into(
             check_limit(out, start, limit)?;
         }
         put_uvarint(out, frame.rows.len() as u64);
-        encode_timed_samples(
-            out,
-            &frame.rows,
-            |_| Ok(()),
-            |body| check_limit(body, start, limit),
-        )?;
+        match &frame.rows {
+            ReplicateSamples::Full(rows) => {
+                encode_timed_samples(
+                    out,
+                    rows,
+                    |_| Ok(()),
+                    |body| check_limit(body, start, limit),
+                )?;
+            }
+            ReplicateSamples::CompactFloats(compact) => {
+                if let Some((ts, start_ts, origin, rows)) = compact.parts() {
+                    encode_compact_float_samples_limited(
+                        out,
+                        ts,
+                        start_ts,
+                        origin,
+                        rows,
+                        |body| check_limit(body, start, limit),
+                    )?;
+                } else {
+                    let rows = compact.to_timed_samples();
+                    encode_timed_samples(
+                        out,
+                        &rows,
+                        |_| Ok(()),
+                        |body| check_limit(body, start, limit),
+                    )?;
+                }
+            }
+        }
         if has_exemplars {
             put_uvarint(out, frame.exemplars.len() as u64);
             for ex in &frame.exemplars {
@@ -641,7 +667,7 @@ pub(super) fn decode_replicate_writes(bytes: &[u8]) -> Result<Vec<ReplicateWrite
             id,
             digest,
             definitions,
-            rows,
+            rows: ReplicateSamples::Full(rows),
             exemplars,
         });
     }
@@ -1225,6 +1251,19 @@ mod tests {
             value: SampleValue::Float(123.456),
             origin: OriginSeq::new(Epoch(1), TabletSeq(3), 0),
         };
+        let full_rows = vec![
+            sample.clone(),
+            TimedSample {
+                series_id: SeriesId::encode(SlotId(5), 43).unwrap(),
+                value: SampleValue::Float(-0.0),
+                ..sample
+            },
+            TimedSample {
+                timestamp_ms: -1,
+                start_timestamp_ms: -2,
+                ..sample
+            },
+        ];
         let frame = ReplicateWrite {
             group: ScopeGroupId::SHARED,
             tablet: TabletId(2),
@@ -1234,43 +1273,61 @@ mod tests {
             id: SubBatchId(99),
             digest: [0x55; 32],
             definitions: vec![def.clone()],
-            rows: vec![
-                sample.clone(),
-                TimedSample {
-                    series_id: SeriesId::encode(SlotId(5), 43).unwrap(),
-                    value: SampleValue::Float(-0.0),
-                    ..sample
-                },
-                TimedSample {
-                    timestamp_ms: -1,
-                    start_timestamp_ms: -2,
-                    ..sample
-                },
-            ],
+            rows: ReplicateSamples::Full(full_rows.clone()),
             exemplars: Vec::new(),
         };
         let bin = encode_replicate_writes(&[&frame], 1 << 20).unwrap();
         assert!(bin.starts_with(REPLICATE_MAGIC));
         assert!(is_binary_replicate(&bin));
         let mut legacy_rows = Vec::new();
-        for row in &frame.rows {
+        for row in &full_rows {
             encode_timed_sample(&mut legacy_rows, row);
         }
         assert!(bin.ends_with(&legacy_rows));
         let decoded = decode_replicate_writes(&bin).unwrap();
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].definitions, vec![def]);
-        assert_eq!(decoded[0].rows, frame.rows);
+        assert_eq!(decoded[0].rows.to_timed_samples(), full_rows);
         let mut next = decoded.into_iter().next().unwrap();
-        next.rows.truncate(2);
-        for row in &mut next.rows {
+        let mut next_rows = next.rows.into_timed_samples();
+        next_rows.truncate(2);
+        for row in &mut next_rows {
             row.start_timestamp_ms = 0;
         }
+        next.rows = ReplicateSamples::Full(next_rows.clone());
         let mut pair = encode_replicate_writes(&[&frame, &next], 1 << 20).unwrap();
         let decoded = decode_replicate_writes(&pair).unwrap();
         assert_eq!(decoded.len(), 2);
-        assert_eq!(decoded[0].rows, frame.rows);
-        assert_eq!(decoded[1].rows, next.rows);
+        assert_eq!(decoded[0].rows.to_timed_samples(), full_rows);
+        assert_eq!(decoded[1].rows.to_timed_samples(), next_rows);
+        // Zero-copy compact float representation must encode bit-for-bit identically to Full.
+        let compact_pairs = vec![
+            (next_rows[0].series_id, 123.456),
+            (next_rows[1].series_id, -0.0),
+        ];
+        let compact_next = ReplicateWrite {
+            rows: ReplicateSamples::CompactFloats(
+                hourwing_tablet_store::CompactFloatSamples::from_floats(
+                    ScopeId(2),
+                    next_rows[0].timestamp_ms,
+                    0,
+                    next_rows[0].origin,
+                    compact_pairs,
+                ),
+            ),
+            definitions: next.definitions.clone(),
+            exemplars: Vec::new(),
+            ..next
+        };
+        let full_next_bin = encode_replicate_writes(&[&next], 1 << 20).unwrap();
+        let compact_next_bin = encode_replicate_writes(&[&compact_next], 1 << 20).unwrap();
+        assert_eq!(compact_next_bin, full_next_bin);
+        assert_eq!(
+            encode_replicate_writes(&[&compact_next], compact_next_bin.len() - 1)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::FileTooLarge
+        );
         for end in 0..pair.len() {
             assert!(decode_replicate_writes(&pair[..end]).is_err());
         }
@@ -1281,7 +1338,7 @@ mod tests {
         assert_eq!(&out[1..], bin.as_slice());
         // A hit that exceeds the limit must stop before the following row.
         let mut last = Vec::new();
-        encode_timed_sample(&mut last, &frame.rows[2]);
+        encode_timed_sample(&mut last, &full_rows[2]);
         let after_hit = bin.len() - last.len();
         out.truncate(1);
         assert_eq!(

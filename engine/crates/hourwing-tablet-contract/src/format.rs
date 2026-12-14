@@ -30,8 +30,11 @@ pub const MAX_WAL_FRAME_PAYLOAD_BYTES: u32 = 16 << 20;
 pub const WAL_FLAG_HAS_INLINE_SERIES_DEFS: u8 = 1 << 0;
 /// Flag bit 1 in [`TabletWalHeader::flags`]: payload carries trailing durable exemplars.
 pub const WAL_FLAG_HAS_EXEMPLARS: u8 = 1 << 1;
+/// Flag bit 2 in [`TabletWalHeader::flags`]: homogeneous float samples share one `(timestamp_ms, start_timestamp_ms, origin)` header followed by `(slot: u16, local: uvarint, value: f64)` pairs.
+pub const WAL_FLAG_COMPACT_FLOATS: u8 = 1 << 2;
 /// Bitmask of all currently defined [`TabletWalHeader::flags`] bits.
-pub const WAL_DEFINED_FLAGS_MASK: u8 = WAL_FLAG_HAS_INLINE_SERIES_DEFS | WAL_FLAG_HAS_EXEMPLARS;
+pub const WAL_DEFINED_FLAGS_MASK: u8 =
+    WAL_FLAG_HAS_INLINE_SERIES_DEFS | WAL_FLAG_HAS_EXEMPLARS | WAL_FLAG_COMPACT_FLOATS;
 
 /// Logical frame kind carried inside the node-wide shared WAL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

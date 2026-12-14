@@ -24,7 +24,7 @@ const _: () = assert!(
         && COLD_GROUP_REQUESTS <= GROUP_REQUESTS
 );
 const COLLECT_FOR: Duration = Duration::from_micros(800);
-const READY_BATCH_BYTES: usize = 1 << 20;
+const READY_BATCH_BYTES: usize = 256 << 10;
 const PRIMARY_WORKERS: usize = 4;
 pub(super) const QUEUE_WAIT: Duration = Duration::from_secs(8);
 
@@ -694,6 +694,38 @@ impl PrimaryWrites {
     }
 }
 
+fn check_route_snapshot(
+    id: NodeId,
+    snap: &RoutingTableSnapshot,
+    fence: &hourwing_tablet_store::TabletFenceSnapshotEntry,
+    group: ScopeGroupId,
+    epoch: Epoch,
+    secondary: Option<NodeId>,
+    single: bool,
+) -> Result<(), ClusterHttpError> {
+    let placed = active_primary_fields(
+        snap,
+        group,
+        id,
+        fence.tablet_id,
+        fence.slot_range,
+        fence.role,
+        fence.installed_epoch,
+        fence.fenced_epoch,
+    )
+    .is_some_and(|route| match (route.secondary.as_ref(), secondary) {
+        (Some(replica), Some(secondary)) => replica.node_id == secondary && replica.healthy,
+        (None, None) => single,
+        _ => false,
+    });
+    if fence.installed_epoch != epoch || !placed {
+        return Err(ClusterHttpError::unavailable(
+            "RF=2 write placement unavailable",
+        ));
+    }
+    Ok(())
+}
+
 fn check_route(
     id: NodeId,
     snap: &RoutingTableSnapshot,
@@ -803,7 +835,7 @@ impl ClusterRuntime {
             id: sub.sub_batch_id,
             digest: sub.payload_sha256,
             definitions,
-            rows,
+            rows: ReplicateSamples::Full(rows),
             exemplars,
         };
         wire::encode_replicate_writes(&[&frame], limit).map_err(|error| {
@@ -949,7 +981,7 @@ impl ClusterRuntime {
                                     id: frame.sub_batch_id,
                                     digest: frame.payload_sha256,
                                     definitions: frame.inline_series_defs,
-                                    rows: frame.samples,
+                                    rows: ReplicateSamples::Full(frame.samples),
                                     exemplars: frame.exemplars,
                                 },
                             );
@@ -1042,8 +1074,11 @@ impl ClusterRuntime {
             Some(snapshot) => snapshot,
             None => self.refresh_snapshot()?,
         };
-        let pool = node.pool.read();
-        check_product_storage_health(&pool)?;
+        if node.poisoned.load(Ordering::Acquire) {
+            return Err(ClusterHttpError::unavailable(
+                "local primary storage poisoned",
+            ));
+        }
         let lease_anchor = Instant::now();
         let mut results = results.into_iter();
         let mut replies = Vec::with_capacity(sizes.len());
@@ -1055,11 +1090,11 @@ impl ClusterRuntime {
                 for result in results.by_ref().take(size).map(|result| {
                     let item = result?;
                     let ticket = tickets[&(id, item.tablet_id)];
-                    let fence = node.check_primary_ticket(&pool, &ticket, self.clock.as_ref())?;
-                    check_route(
+                    let fence = node.check_primary_ticket_snapshot(&ticket, self.clock.as_ref())?;
+                    check_route_snapshot(
                         id,
                         &snapshot,
-                        fence,
+                        &fence,
                         item.scope_group,
                         item.epoch,
                         item.secondary_node,
@@ -1111,19 +1146,25 @@ impl ClusterRuntime {
         type DurableMap = BTreeMap<TabletId, (ScopeGroupId, Epoch, Option<NodeId>, Vec<TabletSeq>)>;
         let mut per_peer = Vec::with_capacity(batches.len());
         {
-            let pool = node.pool.read();
-            check_product_storage_health(&pool)?;
+            if node.poisoned.load(Ordering::Acquire) {
+                return Err(ClusterHttpError::unavailable(
+                    "local primary storage poisoned",
+                ));
+            }
             for (secondary, frames) in batches {
                 let batch: Vec<_> = frames.into_values().collect();
                 let mut peer_failed = TabletFailures::new();
-                let tablets: BTreeSet<_> = batch.iter().map(|frame| frame.tablet).collect();
-                for tablet in tablets {
-                    if let Err(error) = node.check_primary_ticket(
-                        &pool,
-                        &tickets[&(id, tablet)],
+                let mut last_tid = None;
+                for frame in &batch {
+                    if last_tid == Some(frame.tablet) {
+                        continue;
+                    }
+                    last_tid = Some(frame.tablet);
+                    if let Err(error) = node.check_primary_ticket_snapshot(
+                        &tickets[&(id, frame.tablet)],
                         self.clock.as_ref(),
                     ) {
-                        peer_failed.insert(tablet, error);
+                        peer_failed.insert(frame.tablet, error);
                     }
                 }
                 per_peer.push((secondary, batch, peer_failed));
@@ -1428,7 +1469,7 @@ mod tests {
                 },
                 writes: Default::default(),
                 fanout: Default::default(),
-                cardinality: Mutex::new(cardinality),
+                cardinality: RwLock::new(cardinality),
                 maintenance: Default::default(),
                 maintenance_backlog: Default::default(),
                 repair: Default::default(),
@@ -3151,7 +3192,7 @@ mod tests {
         // and old sample have empty changes, the rejected sub has no WAL result,
         // and the last receipt must still activate the existing identity.
         let product = primary.product().unwrap();
-        assert_eq!(product.cardinality.lock().active_series_total(), 0);
+        assert_eq!(product.cardinality.read().active_series_total(), 0);
         let outcomes = tokio::task::spawn_blocking({
             let primary = primary.clone();
             move || {
@@ -3186,7 +3227,7 @@ mod tests {
                 Ok(PrimaryReply::Accepted(_)),
             ] if leases.is_empty() && (rejected.floats, rejected.histograms) == (1, 0)
         ));
-        assert_eq!(product.cardinality.lock().active_series_total(), 1);
+        assert_eq!(product.cardinality.read().active_series_total(), 1);
         assert_eq!(watermarks(&primary), (TabletSeq(5), TabletSeq(5)));
         assert_eq!(watermarks(&secondary), (TabletSeq(5), TabletSeq(5)));
 

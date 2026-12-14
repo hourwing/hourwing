@@ -1591,17 +1591,17 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 // before its flush completes. Trim its private replay view
                 // too. The deltas own all unpublished appends independently.
                 if let Some((_, pending)) = self.pending_tablets.get_mut(&update.id) {
-                    if pending.staging_has_mismatched_seq {
+                    if pending.staging_has_mismatched_seq() {
                         debug_assert!(pending.staging_samples.len() >= update.staged_rows);
-                        pending.replay_frames.clone_from(&state.replay_frames);
-                        pending.staging_has_mismatched_seq = state.staging_has_mismatched_seq;
+                        let slow = pending.slow_mut();
+                        slow.replay_frames.clone_from(&state.replay_frames);
+                        slow.staging_has_mismatched_seq = state.staging_has_mismatched_seq;
                         let keep = if state.staging_has_mismatched_seq {
-                            pending.sealed_staging_count = pending
-                                .sealed_staging_count
-                                .saturating_sub(update.staged_rows);
+                            slow.sealed_staging_count =
+                                slow.sealed_staging_count.saturating_sub(update.staged_rows);
                             pending.staging_samples.split_off(update.staged_rows)
                         } else {
-                            pending.sealed_staging_count = 0;
+                            slow.sealed_staging_count = 0;
                             StagingRows::new()
                         };
                         retired_rows.push(std::mem::replace(&mut pending.staging_samples, keep));
@@ -1953,7 +1953,9 @@ mod tests {
         {
             let mut locked = pool.lock();
             let (mut staged, _) = locked.tablets[&TABLET].stage_for_wal();
-            staged.retry_ledger = Arc::new(RetryLedger::new(locked.config.ledger_config).unwrap());
+            staged.slow_mut().retry_ledger = Some(Arc::new(
+                RetryLedger::new(locked.config.ledger_config).unwrap(),
+            ));
             locked.pending_tablets.insert(TABLET, (1, staged));
         }
         worker.step(&pool).unwrap();

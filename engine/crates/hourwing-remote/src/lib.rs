@@ -490,13 +490,25 @@ pub fn visit_series_with_exemplar_budget<'a>(
     buf: &'a [u8],
     mut visit_series: impl FnMut(&mut SeriesBuf<'a>) -> Result<(), ProtoError>,
     metadata: Option<&mut dyn FnMut(MetricMetadata<'a>)>,
+    reserve: impl FnMut(usize) -> bool,
+) -> Result<usize, ProtoError> {
+    visit_series_with_exemplar_budget_and_prefix(buf, |s, _| visit_series(s), metadata, reserve)
+}
+
+/// Like [`visit_series_with_exemplar_budget`], also supplying the slice of each
+/// `TimeSeries` message through the end of its last label so callers can prove
+/// all labels are ASCII in a single pass.
+pub fn visit_series_with_exemplar_budget_and_prefix<'a>(
+    buf: &'a [u8],
+    visit_series: impl FnMut(&mut SeriesBuf<'a>, &'a [u8]) -> Result<(), ProtoError>,
+    metadata: Option<&mut dyn FnMut(MetricMetadata<'a>)>,
     mut reserve: impl FnMut(usize) -> bool,
 ) -> Result<usize, ProtoError> {
     let mut budget = ExemplarBudget::new(&mut reserve);
     visit(
         buf,
         &mut SeriesBuf::default(),
-        |s, _| visit_series(s),
+        visit_series,
         metadata,
         &mut budget,
     )?;

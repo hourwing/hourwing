@@ -777,37 +777,55 @@ impl<F: Fs> RateReadScan<F> {
         };
         let mut latest = None::<Row>;
         let mut scanned = 0usize;
-        while let Some((next, _, source)) = self.head() {
+        while let Some((next, mut timestamp, source)) = self.head() {
             if next != id {
                 break;
             }
-            scanned += 1;
-            if scanned % 256 == 0 && time_expired() {
-                return Err(RateReadError::Timeout);
-            }
+            // Only the current winner moves. Leave equal timestamps to the
+            // normal source tie-break, even if this source would win again.
+            let stop = self
+                .head_by_part
+                .peek()
+                .and_then(|Reverse((other, ts, _))| (*other == id).then_some(*ts));
+            let mut rows = self.parts.get_mut(source).map(|part| &mut part.rows);
             self.first = None;
-            let row = match self.parts.get_mut(source) {
-                Some(part) => part.rows.pop_front(),
-                None => self.staging.next(),
-            }
-            .ok_or(ContractError::CorruptFormat("missing rate scan head"))?;
-            match latest {
-                Some(previous) if previous.timestamp == row.timestamp => {
-                    if row.origin >= previous.origin {
+            let successor = loop {
+                scanned += 1;
+                if scanned % 256 == 0 && time_expired() {
+                    self.first = Some((id, timestamp, source));
+                    return Err(RateReadError::Timeout);
+                }
+                let (row, next) = match &mut rows {
+                    Some(rows) => (rows.pop_front(), rows.front()),
+                    None => (self.staging.next(), self.staging.as_slice().first()),
+                };
+                let row = row.ok_or(ContractError::CorruptFormat("missing rate scan head"))?;
+                match latest {
+                    Some(previous) if previous.timestamp == row.timestamp => {
+                        if row.origin >= previous.origin {
+                            latest = Some(row);
+                        }
+                    }
+                    _ => {
+                        if let Some(previous) = latest {
+                            if out.len() + 1 == MAX_SERIES_POINTS {
+                                return Err(RateReadError::Budget);
+                            }
+                            out.push((previous.timestamp, previous.value));
+                        }
                         latest = Some(row);
                     }
                 }
-                _ => {
-                    if let Some(previous) = latest {
-                        if out.len() + 1 == MAX_SERIES_POINTS {
-                            return Err(RateReadError::Budget);
-                        }
-                        out.push((previous.timestamp, previous.value));
-                    }
-                    latest = Some(row);
+                let Some(next) = next else {
+                    // Refill and validate the next page only after accepting this row.
+                    break self.source_head(source, time_expired)?;
+                };
+                timestamp = next.timestamp;
+                if next.id != id || stop.is_some_and(|limit| timestamp >= limit) {
+                    break Some((next.id, timestamp, source));
                 }
-            }
-            if let Some(head) = self.source_head(source, time_expired)? {
+            };
+            if let Some(head) = successor {
                 self.advance(head);
             }
         }
@@ -1382,6 +1400,130 @@ mod tests {
         let id = SeriesId::encode(SlotId(0), 1).unwrap();
         assert_eq!(scan.head(), Some((id, 1256, 0)));
         assert_eq!(scan.heap_swaps, 0);
+    }
+
+    fn buffered_scan(streams: &[Vec<Row>]) -> RateReadScan<CrashFs> {
+        let mut scan = rate_merge_scan(false);
+        let (staging, parts) = streams.split_last().unwrap();
+        scan.staging = staging.clone().into_iter();
+        scan.parts.truncate(parts.len());
+        assert_eq!(scan.parts.len(), parts.len());
+        for (part, rows) in scan.parts.iter_mut().zip(parts) {
+            part.page = part.part.pages().len();
+            part.rows = rows.iter().copied().collect();
+        }
+        scan.head_by_part.clear();
+        for source in 0..streams.len() {
+            let head = scan.source_head(source, &|| false).unwrap().unwrap();
+            scan.head_by_part.push(Reverse(head));
+        }
+        scan
+    }
+
+    fn buffered_row(id: u64, timestamp: i64, seq: u64, value: f64) -> Row {
+        Row {
+            id: SeriesId::encode(SlotId(0), id).unwrap(),
+            timestamp,
+            origin: OriginSeq::new(Epoch(1), TabletSeq(seq), 0),
+            value,
+        }
+    }
+
+    #[test]
+    fn buffered_runs_match_stable_point_sort_bit_for_bit() {
+        let row = buffered_row;
+        let streams = [
+            (0..=300)
+                .map(|ts| row(1, ts, 1, ts as f64))
+                .chain([
+                    row(1, 600, 1, 600.0),
+                    row(1, 601, 4, 601.0),
+                    row(2, i64::MIN, 1, -0.0),
+                ])
+                .collect::<Vec<_>>(),
+            (300..=601)
+                .map(|ts| row(1, ts, 1, -(ts as f64)))
+                .chain([
+                    row(1, 602, 1, 1.0),
+                    row(1, 602, 1, f64::from_bits(STALE)),
+                    row(2, i64::MAX, 1, 2.0),
+                ])
+                .collect(),
+            vec![
+                row(1, 100, 2, 1.0),
+                row(1, 300, 1, -0.0),
+                row(1, 601, 3, 5.0),
+            ],
+        ];
+        for count in 1..=streams.len() {
+            let sources = &streams[..count];
+            let mut scan = buffered_scan(sources);
+            let mut sorted: Vec<_> = sources.iter().flatten().copied().collect();
+            // Stable sorting preserves source and stream order for equal origins.
+            sorted.sort_by_key(|r| (r.key(), r.origin));
+            let mut points = Vec::new();
+            for series in sorted.chunk_by(|a, b| a.id == b.id) {
+                let id = scan.next_series(&mut points, &|| false).unwrap();
+                assert_eq!(id, Some(series[0].id));
+                let expected = series
+                    .chunk_by(|a, b| a.timestamp == b.timestamp)
+                    .map(|ties| {
+                        let last = ties.last().unwrap();
+                        (last.timestamp, last.value.to_bits())
+                    });
+                assert!(points.iter().map(|(ts, v)| (*ts, v.to_bits())).eq(expected));
+            }
+            assert_eq!(scan.next_series(&mut points, &|| false).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn timeout_inside_a_run_counts_duplicates_and_keeps_the_unconsumed_head() {
+        let mut scan = buffered_scan(&[
+            vec![buffered_row(1, -1, 1, 0.0), buffered_row(1, 500, 1, 1.0)],
+            (0..300)
+                .map(|n| buffered_row(1, n / 2, 1, n as f64))
+                .collect(),
+        ]);
+        let polled = std::cell::Cell::new(false);
+        let mut points = Vec::new();
+        assert!(matches!(
+            scan.next_series(&mut points, &|| polled.replace(true)),
+            Err(RateReadError::Timeout)
+        ));
+        assert!(points.is_empty());
+        let first = scan.staging.as_slice()[0];
+        assert_eq!(first.value.to_bits(), 254.0_f64.to_bits());
+        assert_eq!(scan.head(), Some((first.id, 127, 1)));
+    }
+
+    #[test]
+    fn point_budget_precedes_the_next_page_timeout() {
+        for total in [MAX_SERIES_POINTS, MAX_SERIES_POINTS + 1] {
+            let mut scan = buffered_scan(&[
+                vec![buffered_row(1, 0, 1, 0.0), buffered_row(1, 1, 1, 1.0)],
+                (2..total)
+                    .rev()
+                    .map(|n| buffered_row(1, -(n as i64), 1, 1.0))
+                    .collect(),
+            ]);
+            // Leave a real page pending after the final two buffered points.
+            scan.parts[0].page = 0;
+            let polls = std::cell::Cell::new(0);
+            let mut points = Vec::new();
+            let result = scan.next_series(&mut points, &|| {
+                polls.set(polls.get() + 1);
+                polls.get() > 1 + MAX_SERIES_POINTS / 256
+            });
+            assert!(points.is_empty());
+            if total == MAX_SERIES_POINTS {
+                assert!(matches!(result, Err(RateReadError::Timeout)));
+                assert_eq!(scan.parts[0].page, 1);
+            } else {
+                assert!(matches!(result, Err(RateReadError::Budget)));
+                assert_eq!(scan.parts[0].page, 0);
+            }
+        }
     }
 
     #[test]

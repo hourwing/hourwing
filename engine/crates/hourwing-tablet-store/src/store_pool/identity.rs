@@ -220,15 +220,20 @@ impl Prepared {
     fn install_pending(
         &self,
         live: &DiskTabletState,
-        staged: &mut DiskTabletState,
+        staged: &mut PendingTabletState,
         tip: &mut PendingTabletDelta,
     ) -> Option<(u64, u64, u64)> {
-        let same_allocator = match (&tip.allocator, &staged.allocator) {
+        let same_allocator = match (tip.allocator_override(), staged.allocator_override()) {
+            (Some(Some(queued)), Some(Some(seed))) => Arc::ptr_eq(queued, seed),
+            (Some(None), Some(None)) | (None, None) => true,
+            _ => false,
+        };
+        let same_directory = match (tip.directory_override(), staged.directory_override()) {
             (Some(queued), Some(seed)) => Arc::ptr_eq(queued, seed),
             (None, None) => true,
             _ => false,
         };
-        if !same_allocator || !Arc::ptr_eq(&tip.directory, &staged.directory) {
+        if !same_allocator || !same_directory {
             return None;
         }
 
@@ -236,11 +241,38 @@ impl Prepared {
         // Under the pool lock, release the queue's handles so an unpinned
         // suffix can swap its immutable base without cloning the whole delta.
         // Always reattach the seed, even when a stale seal is rejected.
-        tip.directory = live.directory.clone();
-        tip.allocator = None;
-        let installed = self.install(staged);
-        tip.directory = staged.directory.clone();
-        tip.allocator = staged.allocator.clone();
+        if let Some(tip_slow) = tip.slow.as_deref_mut() {
+            tip_slow.directory = None;
+            tip_slow.allocator = None;
+        }
+        let installed = match self {
+            Self::Seal(pages) => {
+                if let Some(slow) = staged.slow.as_deref_mut() {
+                    if let Some(dir) = slow.directory.as_mut() {
+                        pages
+                            .install(dir, slow.allocator.as_mut().and_then(Option::as_mut))
+                            .then(|| pages.seal_bytes())
+                    } else if let Some(Some(alloc)) = slow.allocator.as_mut() {
+                        let mut dummy = Arc::clone(&live.directory);
+                        pages
+                            .install(&mut dummy, Some(alloc))
+                            .then(|| pages.seal_bytes())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            Self::Fold(fold) => fold.install(staged.directory_override_mut()?),
+            Self::FoldAllocator(fold) => fold.install(staged.allocator_override_mut()?.as_mut()?),
+        };
+        if let Some(dir) = staged.directory_override().cloned() {
+            tip.slow_mut().directory = Some(dir);
+        }
+        if let Some(alloc) = staged.allocator_override().cloned() {
+            tip.slow_mut().allocator = Some(alloc);
+        }
         installed
     }
 }
@@ -260,7 +292,7 @@ impl DiskTabletState {
         &self,
         budget: PageBudget,
         early_cut: Option<(usize, usize)>,
-        pending: Option<&Self>,
+        pending: Option<&PendingTabletState>,
         drain_at: Option<usize>,
     ) -> impl Iterator<Item = Plan> {
         let recovery = early_cut.is_none();
@@ -289,8 +321,8 @@ impl DiskTabletState {
                 .map(prepare)
         };
         let allocator = pending
-            .unwrap_or(self)
-            .allocator
+            .and_then(|p| p.allocator_override())
+            .unwrap_or(&self.allocator)
             .as_ref()
             .and_then(|primary| {
                 let budget = budget.for_tail(drain_at, || primary.unpaged_work_bytes());
@@ -390,6 +422,21 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         candidates
     }
 
+    /// Filter bitmaps in the current generation, and the subset shared by
+    /// both indexes. Keep the conservative logical charges for admission.
+    pub fn identity_filter_bytes(&self) -> (u64, u64) {
+        let mut total = 0;
+        let mut shared = 0;
+        for state in self.tablets.values() {
+            let (bytes, common) = state
+                .directory
+                .identity_filter_bytes(state.allocator.as_deref());
+            total += bytes as u64;
+            shared += common as u64;
+        }
+        (total, shared)
+    }
+
     /// Selected live buffer capacity, overlay definitions and definitions since the last cut.
     pub fn identity_buffer_stats(&self) -> (u64, u64, u64) {
         let mut buffers = 0;
@@ -466,10 +513,16 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         };
         self.tablets.iter().fold(0usize, |total, (id, state)| {
             let (dir, primary) = costs(state);
-            let (pending_dir, pending_primary) = self
-                .pending_tablets
-                .get(id)
-                .map_or((0, 0), |(_, tip)| costs(tip));
+            let (pending_dir, pending_primary) =
+                self.pending_tablets.get(id).map_or((0, 0), |(_, tip)| {
+                    (
+                        tip.directory_override()
+                            .map_or(0, |d| d.unpaged_work_bytes()),
+                        tip.allocator_override()
+                            .and_then(|a| a.as_ref())
+                            .map_or(0, |p| p.unpaged_work_bytes()),
+                    )
+                });
             total
                 .saturating_add(dir.max(pending_dir))
                 .saturating_add(primary.max(pending_primary))
@@ -583,18 +636,30 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 let installed = match self.pending_tablets.get_mut(id) {
                     None => item.install(state),
                     Some((lsn, staged)) => {
-                        let live = if matches!(item, Prepared::Seal(_)) {
+                        let touches_pending = match item {
+                            Prepared::Seal(_) => {
+                                staged.directory_override().is_some()
+                                    || staged.allocator_override().is_some()
+                            }
+                            Prepared::Fold(_) => staged.directory_override().is_some(),
+                            Prepared::FoldAllocator(_) => staged.allocator_override().is_some(),
+                        };
+                        let live = if !touches_pending || matches!(item, Prepared::Seal(_)) {
                             item.install(state)
                         } else {
                             None
                         };
-                        self.pending_wal_queue
-                            .iter_mut()
-                            .rev()
-                            .find(|batch| batch.end_lsn == *lsn)
-                            .and_then(|batch| batch.deltas.get_mut(id))
-                            .and_then(|tip| item.install_pending(state, staged, tip))
-                            .or(live)
+                        if touches_pending {
+                            self.pending_wal_queue
+                                .iter_mut()
+                                .rev()
+                                .find(|batch| batch.end_lsn == *lsn)
+                                .and_then(|batch| batch.deltas.get_mut(id))
+                                .and_then(|tip| item.install_pending(state, staged, tip))
+                                .or(live)
+                        } else {
+                            live
+                        }
                     }
                 };
                 if let Some((written, replaced, reused)) = installed {
@@ -636,7 +701,18 @@ pub(super) fn prepare<F: Fs>(fs: &F, root: &Path, plans: Plans) -> (Ready, u64) 
             .map(|fold| Some(Prepared::FoldAllocator(fold))),
         };
         match result {
-            Ok(Some(pages)) => ready.push((id, pages)),
+            Ok(Some(mut pages)) => {
+                // Plans visit a tablet's directory before its allocator.
+                // Compare bitmaps here, outside the storage lock.
+                if let (Some((previous, Prepared::Seal(directory))), Prepared::Seal(allocator)) =
+                    (ready.last(), &mut pages)
+                {
+                    if *previous == id {
+                        allocator.reuse_directory_filter(directory);
+                    }
+                }
+                ready.push((id, pages));
+            }
             Ok(None) => break,
             Err(_) => errors += 1,
         }
@@ -922,8 +998,12 @@ mod tests {
         let original = state.allocator.clone().unwrap();
         pool.tablets.insert(id, state);
         let add_batch = |pool: &mut PersistentTabletPool<RealFs, SimClock>, lsn: u64| {
-            let (mut next, base) = pool.pending_or_live_tablet(id).unwrap().stage_for_wal();
-            let primary = Arc::make_mut(next.allocator.as_mut().unwrap());
+            let (mut next, base) = pool.stage_for_wal_from_pending_or_live(id);
+            let alloc_slot = next
+                .slow_mut()
+                .allocator
+                .get_or_insert_with(|| pool.tablets[&id].allocator.clone());
+            let primary = Arc::make_mut(alloc_slot.as_mut().unwrap());
             for local in (lsn - 1) * ROWS + 1..=lsn * ROWS {
                 let def = SeriesDef::new(
                     ScopeId(1),
@@ -934,12 +1014,7 @@ mod tests {
                 .unwrap();
                 primary.restore_existing_ref(&def).unwrap();
             }
-            pool.record_pending_batch(
-                lsn,
-                BTreeMap::from([(id, (next, base))]),
-                BTreeMap::new(),
-                true,
-            );
+            pool.record_pending_batch(lsn, StagedTablets::single(id, next, base), true);
         };
         let prepare_pending = |pool: &PersistentTabletPool<RealFs, SimClock>| {
             let plans = pool.plan_identity_pages(&mut None);
@@ -950,9 +1025,10 @@ mod tests {
             ready
         };
         let tip = |pool: &PersistentTabletPool<RealFs, SimClock>| {
-            pool.pending_or_live_tablet(id)
-                .unwrap()
-                .allocator
+            pool.pending_tablets
+                .get(&id)
+                .and_then(|(_, pending)| pending.allocator_override())
+                .unwrap_or(&pool.tablets[&id].allocator)
                 .clone()
                 .unwrap()
         };
@@ -1072,7 +1148,7 @@ mod tests {
         let stage = |pool: &mut PersistentTabletPool<RealFs, SimClock>,
                      lsn: u64,
                      expected: &mut Arc<ReplicaSeriesDirectory>| {
-            let (mut next, base) = pool.pending_or_live_tablet(tablet).unwrap().stage_for_wal();
+            let (mut next, base) = pool.stage_for_wal_from_pending_or_live(tablet);
             let def = SeriesDef::new(
                 ScopeId(1),
                 SeriesId::encode(SlotId(1), 1024 + lsn).unwrap(),
@@ -1080,39 +1156,40 @@ mod tests {
                 OriginSeq::new(epoch, TabletSeq(1024 + lsn), 0),
             )
             .unwrap();
-            Arc::make_mut(next.allocator.as_mut().unwrap())
+            let alloc_slot = next
+                .slow_mut()
+                .allocator
+                .get_or_insert_with(|| pool.tablets[&tablet].allocator.clone());
+            Arc::make_mut(alloc_slot.as_mut().unwrap())
                 .restore_existing_ref(&def)
                 .unwrap();
-            Arc::make_mut(&mut next.directory)
+            let dir_slot = next
+                .slow_mut()
+                .directory
+                .get_or_insert_with(|| pool.tablets[&tablet].directory.clone());
+            Arc::make_mut(dir_slot)
                 .apply_series_def(def.clone())
                 .unwrap();
             Arc::make_mut(expected).apply_series_def(def).unwrap();
-            pool.record_pending_batch(
-                lsn,
-                BTreeMap::from([(tablet, (next, base))]),
-                BTreeMap::new(),
-                true,
-            );
+            pool.record_pending_batch(lsn, StagedTablets::single(tablet, next, base), true);
         };
         stage(&mut pool, 1, &mut expected);
         stage(&mut pool, 2, &mut expected);
-        let pending_primary = pool
-            .pending_or_live_tablet(tablet)
-            .unwrap()
-            .allocator
-            .clone()
+        let pending_primary = pool.pending_tablets[&tablet]
+            .1
+            .allocator_override()
+            .and_then(|a| a.as_ref())
+            .cloned()
             .unwrap();
-        let pinned_tip = pool
-            .pending_or_live_tablet(tablet)
-            .unwrap()
-            .directory
-            .clone();
+        let pinned_tip = pool.pending_tablets[&tablet]
+            .1
+            .directory_arc(&pool.tablets[&tablet]);
         pool.install_identity_pages(&ready, errors);
         let live_primary = pool.tablets[&tablet].allocator.as_ref().unwrap();
-        let queued_primary = pool
-            .pending_or_live_tablet(tablet)
+        let queued_primary = pool.pending_tablets[&tablet]
+            .1
+            .allocator_override()
             .unwrap()
-            .allocator
             .as_ref()
             .unwrap();
         assert_eq!(primary.paged_identities(), 0);
@@ -1124,7 +1201,8 @@ mod tests {
         assert!(Arc::ptr_eq(
             queued_primary,
             pool.pending_wal_queue.back().unwrap().deltas[&tablet]
-                .allocator
+                .allocator_override()
+                .unwrap()
                 .as_ref()
                 .unwrap()
         ));
@@ -1133,10 +1211,15 @@ mod tests {
         assert_eq!(live, &recent);
         assert_eq!(live.paged_identities(), if fold { 0 } else { 1024 });
         assert!(pool.identity_seal_bytes().0 > 0);
-        let queued = &pool.pending_or_live_tablet(tablet).unwrap().directory;
+        let queued = pool.pending_tablets[&tablet]
+            .1
+            .directory_override()
+            .unwrap();
         assert!(Arc::ptr_eq(
             queued,
-            &pool.pending_wal_queue.back().unwrap().deltas[&tablet].directory
+            pool.pending_wal_queue.back().unwrap().deltas[&tablet]
+                .directory_override()
+                .unwrap()
         ));
         assert_eq!(pinned_tip.paged_identities(), 0);
         assert_eq!(queued, &pinned_tip);
@@ -1241,6 +1324,9 @@ mod tests {
         }
         assert_eq!(failures, 0);
         assert_eq!(pool.identity_page_stats(), (64, 64, 0));
+        // Each of the two sealed tablets has 32 unique entries and one
+        // 16-bit-per-entry bitmap shared by the two independent indexes.
+        assert_eq!(pool.identity_filter_bytes(), (128, 128));
         assert!(pool.identity_unpaged_bytes() < 4096);
         for state in pool.tablets.values() {
             let primary = state.allocator.as_ref().unwrap();
@@ -1331,6 +1417,7 @@ mod tests {
         let (tip, _) = pool.tablets[&tablet].stage_for_wal();
         pool.pending_tablets.insert(tablet, (1, tip));
         assert_eq!(pool.identity_unpaged_bytes(), bytes);
+        let live_dir = Arc::clone(&pool.tablets[&tablet].directory);
         let tip = &mut pool.pending_tablets.get_mut(&tablet).unwrap().1;
         let extra = SeriesDef::new(
             ScopeId(1),
@@ -1339,9 +1426,8 @@ mod tests {
             OriginSeq::new(epoch, TabletSeq(225), 0),
         )
         .unwrap();
-        Arc::make_mut(&mut tip.directory)
-            .apply_series_def(extra)
-            .unwrap();
+        let dir_slot = tip.slow_mut().directory.get_or_insert(live_dir);
+        Arc::make_mut(dir_slot).apply_series_def(extra).unwrap();
         assert!((bytes + 8_000..bytes + 10_000).contains(&pool.identity_unpaged_bytes()));
         pool.pending_tablets.remove(&tablet);
         assert_eq!(pool.identity_unpaged_bytes(), bytes);

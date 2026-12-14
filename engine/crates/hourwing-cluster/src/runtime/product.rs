@@ -5,12 +5,12 @@ use crate::peer_rpc::{self, PeerRpc};
 use hourwing_encoding::varint::Reader;
 use hourwing_tablet_contract::SeriesId;
 use hourwing_tablet_store::codec::{
-    decode_sample_value, decode_timed_exemplar, decode_timed_sample, encode_sample_value,
-    encode_timed_exemplar, encode_timed_sample,
+    decode_sample_value, decode_timed_exemplar, decode_timed_sample, encode_compact_float_samples,
+    encode_sample_value, encode_timed_exemplar, encode_timed_sample,
 };
 use hourwing_tablet_store::store_pool::InspectionRead;
 use hourwing_tablet_store::{
-    store_pool::SelectedReadView, DiskCommittedReadView, OnlineMaintenance,
+    store_pool::SelectedReadView, DiskCommittedReadView, OnlineMaintenance, ReplicateSamples,
 };
 use std::fmt::Write as _;
 
@@ -30,7 +30,7 @@ pub(crate) struct ProductRuntime {
     pub generation: String,
     pub writes: PrimaryWrites,
     pub fanout: FanoutPool,
-    pub cardinality: Mutex<cardinality::PrimaryCardinality>,
+    pub cardinality: RwLock<cardinality::PrimaryCardinality>,
     pub maintenance: Mutex<MaintenanceStatus>,
     pub maintenance_backlog: MaintenanceBacklog,
     pub repair: repair::RepairStats,
@@ -331,8 +331,8 @@ struct ReplicateWrite {
     id: SubBatchId,
     digest: [u8; 32],
     definitions: Vec<SeriesDef>,
-    #[serde(with = "sample_rows")]
-    rows: Vec<TimedSample>,
+    #[serde(with = "replicate_sample_rows")]
+    rows: ReplicateSamples,
     #[serde(default, with = "exemplar_rows")]
     exemplars: Vec<TimedExemplar>,
 }
@@ -588,6 +588,40 @@ pub(crate) mod sample_value {
             return Err(serde::de::Error::custom("trailing sample bytes"));
         }
         Ok(value)
+    }
+}
+
+mod replicate_sample_rows {
+    use super::*;
+
+    pub(super) fn serialize<S: serde::Serializer>(
+        rows: &ReplicateSamples,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut bytes = Vec::new();
+        match rows {
+            ReplicateSamples::Full(samples) => {
+                for sample in samples {
+                    encode_timed_sample(&mut bytes, sample);
+                }
+            }
+            ReplicateSamples::CompactFloats(compact) => {
+                if let Some((ts, start_ts, origin, pairs)) = compact.parts() {
+                    encode_compact_float_samples(&mut bytes, ts, start_ts, origin, pairs);
+                } else {
+                    for sample in compact.to_timed_samples() {
+                        encode_timed_sample(&mut bytes, &sample);
+                    }
+                }
+            }
+        }
+        serializer.serialize_bytes(&bytes)
+    }
+
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<ReplicateSamples, D::Error> {
+        sample_rows::deserialize(deserializer).map(ReplicateSamples::Full)
     }
 }
 
@@ -870,7 +904,7 @@ impl ClusterRuntime {
         // Refresh outside all storage locks, including while no writes arrive.
         drop(product.writes.pressure.schedule(&product.rpc));
         let started = Instant::now();
-        if let Some(mut cardinality) = product.cardinality.try_lock() {
+        if let Some(mut cardinality) = product.cardinality.try_write() {
             cardinality.expire();
             product
                 .maintenance_backlog
@@ -981,6 +1015,7 @@ impl ClusterRuntime {
                 (directory_paged, allocator_paged, page_failures),
                 (identity_paused, unpaged_bytes),
                 (heap_buffers, overlay, dirty),
+                (filter_bytes, shared_filter_bytes),
                 (overlay_payload, slot_patches),
                 (seal_written, seal_replaced, seal_reused),
                 bounds,
@@ -1003,6 +1038,7 @@ impl ClusterRuntime {
                     pool.identity_page_stats(),
                     (pool.identity_paused(), pool.identity_unpaged_bytes() as u64),
                     pool.identity_buffer_stats(),
+                    pool.identity_filter_bytes(),
                     pool.identity_mutation_bytes(),
                     pool.identity_seal_bytes(),
                     pool.series_time_bounds_stats(),
@@ -1047,6 +1083,12 @@ impl ClusterRuntime {
                     allocator_paged,
                 ),
                 ("hourwing_identity_heap_buffer_bytes", "gauge", heap_buffers),
+                ("hourwing_identity_filter_bytes", "gauge", filter_bytes),
+                (
+                    "hourwing_identity_shared_filter_bytes",
+                    "gauge",
+                    shared_filter_bytes,
+                ),
                 ("hourwing_identity_unpaged_bytes", "gauge", unpaged_bytes),
                 (
                     "hourwing_identity_admission_paused",
@@ -1304,7 +1346,7 @@ impl ClusterRuntime {
             .product()
             .map_err(|error| error.message)?
             .cardinality
-            .lock();
+            .write();
         card.expire();
         Ok(card.tablet_loads())
     }
@@ -1347,7 +1389,7 @@ impl ClusterRuntime {
             .collect();
         let maintenance = *product.maintenance.lock();
         let (active_series, active_series_by_scope) = {
-            let mut card = product.cardinality.lock();
+            let mut card = product.cardinality.write();
             card.expire();
             let total = card.active_series_total();
             product.maintenance_backlog.update_active_series(total);
@@ -1509,7 +1551,7 @@ impl ClusterRuntime {
                         // The primary sent this only after its own durable WAL receipt.
                         piggybacked_committed_seq: item.seq,
                         inline_series_defs: item.definitions,
-                        samples: item.rows,
+                        samples: item.rows.into_timed_samples(),
                         exemplars: item.exemplars,
                     });
                 }
@@ -2000,6 +2042,51 @@ impl ClusterRuntime {
         let route = crate::latency::VERIFY_ROUTING.timer();
         let snapshot = self.refresh_snapshot()?;
         drop(route);
+        if tickets.iter().all(|t| t.rate_scope.is_none()) {
+            if node.poisoned.load(Ordering::Acquire) {
+                return Err(ClusterHttpError::unavailable(
+                    "local storage is fail-stop poisoned",
+                ));
+            }
+            let wait = crate::latency::VERIFY_LOCK_WAIT.timer();
+            let leases = node.leases.read();
+            drop(wait);
+            for ticket in tickets {
+                let fence = node
+                    .fences
+                    .get(ticket.ticket.tablet_id)
+                    .ok_or_else(|| ClusterHttpError::unavailable("tablet fence unavailable"))?;
+                if fence.tablet_id != ticket.ticket.tablet_id
+                    || fence.role != TabletRole::Primary
+                    || fence.installed_epoch != ticket.ticket.watermark.epoch
+                    || fence.fenced_epoch != ticket.ticket.watermark.epoch
+                {
+                    return Err(ClusterHttpError::unavailable("local primary fence changed"));
+                }
+                leases
+                    .get(&ticket.ticket.tablet_id)
+                    .ok_or_else(|| ClusterHttpError::unavailable("primary lease missing"))?
+                    .check_before_return(&ticket.ticket, self.clock.as_ref())
+                    .map_err(|_| ClusterHttpError::unavailable("primary lease unavailable"))?;
+                if active_primary_fields(
+                    &snapshot,
+                    ticket.group,
+                    id,
+                    fence.tablet_id,
+                    fence.slot_range,
+                    fence.role,
+                    fence.installed_epoch,
+                    fence.fenced_epoch,
+                )
+                .is_none()
+                {
+                    return Err(ClusterHttpError::unavailable(
+                        "read primary placement changed",
+                    ));
+                }
+            }
+            return Ok(());
+        }
         let wait = crate::latency::VERIFY_LOCK_WAIT.timer();
         let pool = node.pool.read();
         drop(wait);

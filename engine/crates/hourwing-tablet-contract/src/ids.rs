@@ -537,13 +537,42 @@ pub fn route_prefixed_slot(
     key: &[u8],
     shared_subset: Option<&[u16]>,
 ) -> Result<SlotId> {
+    route_prefixed_slot_with_hash(scope_id, key, shared_subset).map(|(slot, _)| slot)
+}
+
+/// Same as [`route_prefixed_slot`], also returning a 64-bit hash derived from the already-computed
+/// XXH3 digest so callers can deduplicate keys without hashing the label bytes again.
+#[inline]
+pub fn route_prefixed_slot_with_hash(
+    scope_id: ScopeId,
+    key: &[u8],
+    shared_subset: Option<&[u16]>,
+) -> Result<(SlotId, u64)> {
     let prefix = scope_id.0.to_le_bytes();
     if key.len() <= prefix.len() || !key.starts_with(&prefix) {
         return Err(ContractError::InvalidArgument("invalid scoped routing key"));
     }
     match shared_subset {
-        Some(set) => shared_key_slot(set, SLOTS_PER_MACRO_SEGMENT, || shared_hashes(key)),
-        None => Ok(dedicated_key_slot(key)),
+        Some(set) => {
+            if set.is_empty() {
+                return Err(ContractError::InvalidArgument(
+                    "macro_subset and slots_per_macro must be non-empty",
+                ));
+            }
+            let (h1, h2) = shared_hashes(key);
+            let macro_id = set[(h1 as usize) % set.len()];
+            let offset = (h2 % u64::from(SLOTS_PER_MACRO_SEGMENT)) as u16;
+            let raw_slot = macro_id
+                .checked_mul(SLOTS_PER_MACRO_SEGMENT)
+                .and_then(|base| base.checked_add(offset))
+                .ok_or(ContractError::InvalidArgument("computed slot overflow"))?;
+            Ok((SlotId::new(raw_slot)?, h1 ^ h2.rotate_left(17)))
+        }
+        None => {
+            let h128 = xxh3_128(key);
+            let slot = SlotId((h128 % u128::from(SLOTS_PER_GROUP)) as u16);
+            Ok((slot, (h128 as u64) ^ ((h128 >> 64) as u64)))
+        }
     }
 }
 
