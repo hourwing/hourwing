@@ -19,8 +19,8 @@ use hourwing_tablet_contract::{
     TabletId, TabletSeq, TimeRange,
 };
 use hourwing_tablet_store::codec::{
-    decode_sample_value, decode_timed_sample, encode_sample_value, encode_timed_sample,
-    encode_timed_samples,
+    decode_sample_value, decode_timed_sample, decode_timed_samples, encode_sample_value,
+    encode_timed_sample, encode_timed_samples,
 };
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -529,9 +529,7 @@ pub(super) fn decode_replicate_writes(bytes: &[u8]) -> Result<Vec<ReplicateWrite
         }
         let row_count = read_count(&mut reader, "sample row count")?;
         let mut rows = Vec::with_capacity(row_count.min(4096));
-        for _ in 0..row_count {
-            rows.push(decode_timed_sample(&mut reader).map_err(|e| e.to_string())?);
-        }
+        decode_timed_samples(&mut reader, row_count, &mut rows).map_err(|e| e.to_string())?;
         frames.push(ReplicateWrite {
             group,
             tablet,
@@ -1120,6 +1118,21 @@ mod tests {
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].definitions, vec![def]);
         assert_eq!(decoded[0].rows, frame.rows);
+        let mut next = decoded.into_iter().next().unwrap();
+        next.rows.truncate(2);
+        for row in &mut next.rows {
+            row.start_timestamp_ms = 0;
+        }
+        let mut pair = encode_replicate_writes(&[&frame, &next], 1 << 20).unwrap();
+        let decoded = decode_replicate_writes(&pair).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].rows, frame.rows);
+        assert_eq!(decoded[1].rows, next.rows);
+        for end in 0..pair.len() {
+            assert!(decode_replicate_writes(&pair[..end]).is_err());
+        }
+        pair.push(0);
+        assert!(decode_replicate_writes(&pair).is_err());
         let mut out = vec![0xab];
         encode_replicate_writes_into(&[&frame], &mut out, bin.len()).unwrap();
         assert_eq!(&out[1..], bin.as_slice());
