@@ -244,20 +244,38 @@ impl PrimaryCardinality {
         shard.expiry.entry(expiry).or_default().insert(id);
     }
 
+    pub(in crate::runtime) fn for_tablet(&self, tablet: TabletId) -> TabletCardinality<'_> {
+        TabletCardinality {
+            tablet,
+            active: self.tablets.get(&tablet),
+            wall_ms: self.wall_ms,
+        }
+    }
+}
+
+/// Borrow the active index once for all series in a primary sub-batch.
+pub(in crate::runtime) struct TabletCardinality<'a> {
+    tablet: TabletId,
+    active: Option<&'a ActiveTablet>,
+    wall_ms: i64,
+}
+
+impl TabletCardinality<'_> {
     pub(in crate::runtime) fn change(
         &self,
-        id: Identity,
+        id: SeriesId,
         new: bool,
         ts: i64,
     ) -> Option<SeriesChange> {
         let expiry = expiry_of(ts);
         let active_until = (expiry > self.wall_ms
             && self
-                .active_entry(id)
+                .active
+                .and_then(|shard| shard.identities.get(&id))
                 .is_none_or(|&(_, current)| expiry > current))
         .then_some(expiry);
         (new || active_until.is_some()).then_some(SeriesChange {
-            id,
+            id: (self.tablet, id),
             new,
             active_until,
         })
@@ -447,6 +465,88 @@ impl CardinalityGroup {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tablet_view_matches_per_identity_lookup() {
+        let mut state = PrimaryCardinality::new(QuotaLimits::default(), Default::default(), None);
+        state.wall_ms = ACTIVE_WINDOW_MS;
+        let minute = EXPIRY_BUCKET_MS;
+        for (tablet, ts) in [(TabletId(1), 1), (TabletId(2), minute + 1)] {
+            state.mark_active((tablet, SeriesId(1)), ScopeId::DEFAULT, expiry_of(ts));
+        }
+
+        for tablet in [TabletId(1), TabletId(2), TabletId(3)] {
+            let view = state.for_tablet(tablet);
+            for id in [SeriesId(1), SeriesId(2), SeriesId(1)] {
+                let key = (tablet, id);
+                let current = state.active_entry(key).map_or(state.wall_ms, |&(_, e)| e);
+                for ts in [i64::MIN, 0, 1, minute, minute + 1, i64::MAX] {
+                    let expiry = expiry_of(ts);
+                    let until = (expiry > current).then_some(expiry);
+                    for new in [false, true] {
+                        let change = view.change(id, new, ts);
+                        assert_eq!(
+                            change.map(|c| (c.id, c.new, c.active_until)),
+                            (new || until.is_some()).then_some((key, new, until)),
+                            "{key:?} at {ts}, new={new}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tablet_views_keep_reservations_distinct_across_retries_and_expiry() {
+        let limits = QuotaLimits {
+            max_active_series: 2,
+            new_series_burst: 1,
+            ..QuotaLimits::default()
+        };
+        let mut state = PrimaryCardinality::new(limits, Default::default(), None);
+        let snapshot = write_test_snapshot();
+        let scope = ScopeId::DEFAULT;
+        let now = MonoMillis(1);
+        let id = SeriesId(1);
+        let ts = i64::MAX - ACTIVE_WINDOW_MS - 2 * EXPIRY_BUCKET_MS;
+        state.mark_active((TabletId(1), id), scope, expiry_of(ts));
+        let reserve =
+            |state: &mut PrimaryCardinality, group: &mut CardinalityGroup, tablet, new, ts| {
+                let view = state.for_tablet(TabletId(tablet));
+                let changes = vec![view.change(id, new, ts).unwrap()];
+                group
+                    .reserve(state, &snapshot, scope, &changes, now)
+                    .map(|()| changes)
+            };
+
+        // The second tablet takes the last slot. Its retry needs no second reservation.
+        let mut group = CardinalityGroup::default();
+        let fresh = reserve(&mut state, &mut group, 2, true, ts).unwrap();
+        assert!(reserve(&mut state, &mut group, 2, true, ts).is_ok());
+        let other = reserve(&mut state, &mut group, 3, false, ts);
+        assert!(matches!(other, Err(e) if e.status_code == 429));
+        let later = ts + EXPIRY_BUCKET_MS;
+        let extension = reserve(&mut state, &mut group, 1, false, later).unwrap();
+        let pending = state.in_flight_by_scope[&scope];
+        assert_eq!((pending.active, pending.new), (1, 1));
+        group.settle(&mut state, &snapshot, scope, fresh, now);
+        group.settle(&mut state, &snapshot, scope, extension, now);
+        group.release_reservations(&mut state);
+        assert!(state.in_flight_by_scope.is_empty());
+        assert_eq!(state.tablet_loads(), BTreeMap::from([(1, 1), (2, 1)]));
+
+        // Only tablet 2 expires. Its known ID can return despite the spent new-series token.
+        state.wall_ms = expiry_of(ts);
+        state.expire();
+        assert_eq!(state.tablet_loads(), BTreeMap::from([(1, 1)]));
+        let mut next = CardinalityGroup::default();
+        let new = reserve(&mut state, &mut next, 3, true, later);
+        assert!(matches!(new, Err(e) if e.status_code == 429));
+        let returning = reserve(&mut state, &mut next, 2, false, later).unwrap();
+        next.settle(&mut state, &snapshot, scope, returning, now);
+        next.release_reservations(&mut state);
+        assert_eq!(state.active_series_total(), 2);
+    }
 
     #[test]
     fn cooling_one_tablet_releases_its_index_and_preserves_late_extensions() {

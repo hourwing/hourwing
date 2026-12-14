@@ -48,11 +48,76 @@ pub struct LabelCacheStats {
     pub scans: u64,
 }
 
-/// A version is shared by all snapshots of exactly the same ID set.
+/// A version owns keys in the bounded LRU. It never owns the postings themselves.
 #[derive(Debug)]
 pub(crate) struct PostingVersion {
     id: u64,
     cache: Weak<LabelCache>,
+}
+
+type Version = Arc<OnceLock<PostingVersion>>;
+
+/// A new ID forks the directory version. Keep only two recent exact keys'
+/// versions across unrelated additions. Each branch invalidates its own hints.
+/// Even when the hash collides, the LRU compares the full scope, name and value.
+#[derive(Debug, Default)]
+pub(crate) struct PostingVersions {
+    pub(crate) current: Version,
+    recent: Mutex<[Option<(u64, Version)>; 2]>,
+}
+
+impl Clone for PostingVersions {
+    fn clone(&self) -> Self {
+        // A writer never waits for a query. Losing a hint just costs a miss.
+        let recent = self
+            .recent
+            .try_lock()
+            .map(|r| r.clone())
+            .unwrap_or_default();
+        Self {
+            current: Arc::clone(&self.current),
+            recent: Mutex::new(recent),
+        }
+    }
+}
+
+impl PostingVersions {
+    pub(crate) fn advance(&mut self) {
+        if let Some(version) = Arc::get_mut(&mut self.current) {
+            version.take();
+        } else {
+            self.current = Arc::default();
+        }
+    }
+
+    fn invalidate(&mut self, hash: u64) {
+        if let Ok([newest, older]) = self.recent.get_mut() {
+            if matches!(newest, Some((tag, _)) if *tag == hash) {
+                *newest = older.take();
+            } else if matches!(older, Some((tag, _)) if *tag == hash) {
+                *older = None;
+            }
+        }
+    }
+
+    fn previous(&self, hash: u64) -> Option<Version> {
+        let mut recent = self.recent.lock().ok()?;
+        if matches!(&recent[1], Some((tag, _)) if *tag == hash) {
+            recent.swap(0, 1);
+        }
+        let (tag, version) = recent[0].as_ref()?;
+        (*tag == hash).then(|| Arc::clone(version))
+    }
+
+    fn remember(&self, hash: u64, version: &Version) {
+        if let Ok(mut recent) = self.recent.lock() {
+            if matches!(&recent[0], Some((tag, _)) if *tag == hash) {
+                return;
+            }
+            recent[1] = recent[0].take();
+            recent[0] = Some((hash, Arc::clone(version)));
+        }
+    }
 }
 
 impl Drop for PostingVersion {
@@ -295,17 +360,16 @@ impl LabelCache {
         )
     }
 
-    fn label_word(
+    // Query and publication must use the same eligibility rule and full hash.
+    fn label_hash(
         &self,
         tablet: TabletId,
         scope: ScopeId,
         name: &[u8],
         value: &[u8],
-    ) -> (&AtomicU64, u64) {
-        Self::filter_word(
-            &self.label_words,
-            self.filter_hasher.hash_one((tablet, scope, name, value)),
-        )
+    ) -> Option<u64> {
+        (!self.label_words.is_empty() && name != b"__name__" && !value.is_empty())
+            .then(|| self.filter_hasher.hash_one((tablet, scope, name, value)))
     }
 
     // All directory branches record before publication. Never clear a bit
@@ -315,17 +379,21 @@ impl LabelCache {
         tablet: TabletId,
         scope: ScopeId,
         labels: &[CanonicalLabel],
+        versions: &mut PostingVersions,
     ) {
         self.record_metric(scope, labels);
         if self.label_words.is_empty() {
             return;
         }
         for label in labels {
-            if label.name == "__name__" || label.value.is_empty() {
+            let Some(hash) =
+                self.label_hash(tablet, scope, label.name.as_bytes(), label.value.as_bytes())
+            else {
                 continue;
-            }
-            let (word, bits) =
-                self.label_word(tablet, scope, label.name.as_bytes(), label.value.as_bytes());
+            };
+            // Repeated values (including aliases) normally set no new filter bits.
+            versions.invalidate(hash);
+            let (word, bits) = Self::filter_word(&self.label_words, hash);
             if word.load(Ordering::Relaxed) & bits != bits {
                 word.fetch_or(bits, Ordering::Relaxed);
             }
@@ -344,10 +412,10 @@ impl LabelCache {
             return false;
         }
         let rejected = rejects_all(clauses, |name, value| {
-            if name == b"__name__" {
+            let Some(hash) = self.label_hash(tablet, scope, name, value) else {
                 return false;
-            }
-            let (word, bits) = self.label_word(tablet, scope, name, value);
+            };
+            let (word, bits) = Self::filter_word(&self.label_words, hash);
             word.load(Ordering::Relaxed) & bits != bits
         });
         if rejected {
@@ -393,7 +461,8 @@ impl LabelCache {
 
     pub(crate) fn candidates(
         self: &Arc<Self>,
-        version: &OnceLock<PostingVersion>,
+        versions: &PostingVersions,
+        tablet: TabletId,
         scope: ScopeId,
         clauses: &[Vec<LabelTerm<'_>>],
         limit: usize,
@@ -403,7 +472,7 @@ impl LabelCache {
             self.metric_rejects.fetch_add(1, Ordering::Relaxed);
             return Some(Vec::new());
         }
-        let result = self.hot_candidates(version, scope, clauses, limit, collect);
+        let result = self.hot_candidates(versions, tablet, scope, clauses, limit, collect);
         if result.is_none() {
             self.scans.fetch_add(1, Ordering::Relaxed);
         }
@@ -412,7 +481,8 @@ impl LabelCache {
 
     fn hot_candidates(
         self: &Arc<Self>,
-        version: &OnceLock<PostingVersion>,
+        versions: &PostingVersions,
+        tablet: TabletId,
         scope: ScopeId,
         clauses: &[Vec<LabelTerm<'_>>],
         limit: usize,
@@ -436,6 +506,10 @@ impl LabelCache {
         if name.len() + value.len() + 256 > budget {
             return None;
         }
+        // Only carry terms covered by record_labels on every new definition.
+        let hash = self.label_hash(tablet, scope, name, value);
+        let previous = hash.and_then(|hash| versions.previous(hash));
+        let version = previous.as_ref().unwrap_or(&versions.current);
         let key = Key {
             version: version.get_or_init(|| self.new_version()).id,
             scope,
@@ -449,15 +523,19 @@ impl LabelCache {
                 ids => ids.cloned(),
             }
         };
-        if let Some(ids) = cached {
-            return Some(ids.to_vec());
+        let ids = if let Some(ids) = cached {
+            ids.to_vec()
+        } else {
+            // Never hold the shared lock across a scan or cache a truncated result.
+            let max_ids = (budget - key.charge(&[])) / size_of::<SeriesId>();
+            let ids = collect(name, value, max_ids.min(limit))?;
+            let posting = Arc::from(ids.as_slice());
+            self.hot.lock().ok()?.put(key, posting, budget);
+            ids
+        };
+        if let (Some(hash), None) = (hash, &previous) {
+            versions.remember(hash, version);
         }
-        // Do not hold a shared lock during a scan. Stop collecting oversized postings
-        // and let the caller merge its time indexes and uncheckpointed rows instead.
-        let max_ids = (budget - key.charge(&[])) / size_of::<SeriesId>();
-        let ids = collect(name, value, max_ids.min(limit))?;
-        let posting = Arc::from(ids.as_slice());
-        self.hot.lock().ok()?.put(key, posting, budget);
         Some(ids)
     }
 }
@@ -522,6 +600,7 @@ mod tests {
             tablet,
             scope,
             &[CanonicalLabel::new("host", "深圳").unwrap()],
+            &mut PostingVersions::default(),
         );
         assert!(!misses(&[vec![require(ValueSelector::AnyOf(&choices))]]));
         assert!(!misses(&[vec![absent()], vec![present()]]));
@@ -533,9 +612,42 @@ mod tests {
     }
 
     #[test]
+    fn a_carried_version_does_not_pin_an_evicted_posting() {
+        let cache = Arc::new(LabelCache::new(1 << 20));
+        let mut versions = PostingVersions::default();
+        let read = |versions: &PostingVersions, value: &[u8], count: usize| {
+            let terms = [vec![LabelTerm::Require {
+                name: b"host",
+                values: ValueSelector::Exact(value),
+            }]];
+            cache.candidates(
+                versions,
+                TabletId(1),
+                ScopeId(2),
+                &terms,
+                usize::MAX,
+                |_, _, max| {
+                    (count > 0).then(|| (1..=max.min(count) as u64).map(SeriesId).collect())
+                },
+            )
+        };
+        assert_eq!(read(&versions, b"a", 1), Some(vec![SeriesId(1)]));
+        let posting = {
+            let hot = cache.hot.lock().unwrap();
+            Arc::downgrade(&hot.entries.values().next().unwrap().1)
+        };
+        versions.advance();
+        assert_eq!(read(&versions, b"a", 0), Some(vec![SeriesId(1)]));
+        assert!(read(&versions, b"b", usize::MAX).is_some());
+        assert_eq!(cache.stats().evictions, 1);
+        assert!(posting.upgrade().is_none());
+        assert_eq!(read(&versions, b"a", 0), None);
+    }
+
+    #[test]
     fn version_retirement_is_bounded_and_never_waits_for_a_cache_reader() {
         let cache = Arc::new(LabelCache::new(1 << 16));
-        let fill = |version: &OnceLock<PostingVersion>, count| {
+        let fill = |version: &PostingVersions, count| {
             for value in 0..count {
                 let bytes = [value];
                 let terms = [vec![LabelTerm::Require {
@@ -543,20 +655,25 @@ mod tests {
                     values: ValueSelector::Exact(&bytes),
                 }]];
                 assert_eq!(
-                    cache.candidates(version, ScopeId(1), &terms, usize::MAX, |_, _, _| Some(
-                        Vec::new()
-                    )),
+                    cache.candidates(
+                        version,
+                        TabletId(1),
+                        ScopeId(1),
+                        &terms,
+                        usize::MAX,
+                        |_, _, _| Some(Vec::new())
+                    ),
                     Some(Vec::new()),
                 );
             }
         };
-        let first = OnceLock::new();
-        let second = OnceLock::new();
+        let first = PostingVersions::default();
+        let second = PostingVersions::default();
         fill(&first, 18);
         fill(&second, 1);
         drop(first);
         assert_eq!(cache.stats().evictions, 16);
-        let second_id = second.get().unwrap().id;
+        let second_id = second.current.get().unwrap().id;
         let held = cache.hot.lock().unwrap();
         drop(second);
         assert_eq!(held.entries.len(), 3);

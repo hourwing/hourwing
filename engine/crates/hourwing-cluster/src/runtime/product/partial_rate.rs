@@ -669,21 +669,40 @@ fn map_rate_read_error(error: RateReadError) -> ClusterHttpError {
     }
 }
 
+const RATE_TYPE_LABEL: &str = "__type__";
+const RATE_UNIT_LABEL: &str = "__unit__";
+
 struct GroupSymbols<'a> {
     label: Option<&'a str>,
+    last_label: &'a str,
     values: RefCell<(Vec<&'a str>, BTreeMap<&'a str, SymbolId>)>,
     budget: &'a QueryMemoryBudget,
 }
 
 impl<'a> GroupSymbols<'a> {
     fn new(budget: &'a QueryMemoryBudget, label: Option<&'a str>) -> Self {
+        let last_metadata = RATE_TYPE_LABEL.max(RATE_UNIT_LABEL);
         Self {
             label,
+            last_label: label.unwrap_or_default().max(last_metadata),
             values: RefCell::new(label.map_or_else(Default::default, |name| {
                 (vec![name], BTreeMap::from([(name, SymbolId(0))]))
             })),
             budget,
         }
+    }
+
+    fn visit_rate_labels(
+        &self,
+        directory: &'a ReplicaSeriesDirectory,
+        id: SeriesId,
+        mut visit: impl FnMut(&'a str, &'a str) -> bool,
+    ) -> bool {
+        // Canonical names are strictly increasing. Process the boundary itself
+        // before stopping: it can be the group key or a reason to fall back.
+        directory.visit_labels(id, |name, value| {
+            visit(name, value) && name < self.last_label
+        })
     }
 
     fn intern(&self, text: &'a str) -> Result<SymbolId, PushdownError> {
@@ -722,6 +741,34 @@ struct RateCursor<'a, T> {
     refusal: Option<RateReadError>,
 }
 
+fn rate_sample(&(timestamp, value): &(i64, f64)) -> PromSample {
+    PromSample {
+        timestamp,
+        start_timestamp: 0,
+        value: SampleValue::Float(value),
+    }
+}
+
+// Adjacent series often have the same number of scrapes. In that case
+// overwrite the private scratch while checking the origin winners. Otherwise
+// defer rebuilding the vector until after label validation, as before.
+fn validate_and_reuse(points: &[(i64, f64)], samples: &mut [PromSample]) -> bool {
+    // Keep stale markers for the executor's matrix-window filtering.
+    let eligible = |&(_, value): &(i64, f64)| {
+        (value.is_finite() && value >= 0.0) || value.to_bits() == hourwing_promql::STALE_NAN
+    };
+    if samples.len() != points.len() {
+        return points.iter().all(eligible);
+    }
+    for (point, sample) in points.iter().zip(samples) {
+        if !eligible(point) {
+            return false;
+        }
+        *sample = rate_sample(point);
+    }
+    true
+}
+
 impl<'a, T: Fn() -> bool> InternedSeriesCursor for RateCursor<'a, T> {
     fn next_series(&mut self) -> Result<Option<InternedSeries<'_>>, PushdownError> {
         let id = match self.scan.next_series(&mut self.points, &self.expired) {
@@ -737,11 +784,7 @@ impl<'a, T: Fn() -> bool> InternedSeriesCursor for RateCursor<'a, T> {
             return Err(PushdownError::Eval(EvalError::new("rate range work limit")));
         }
         self.series_left -= 1;
-        // Preserve a winning stale marker through origin arbitration so the
-        // ordinary rate executor discards it at the matrix window boundary.
-        if self.points.iter().any(|&(_, value)| {
-            (!value.is_finite() || value < 0.0) && value.to_bits() != hourwing_promql::STALE_NAN
-        }) {
+        if !validate_and_reuse(&self.points, &mut self.samples) {
             self.refusal = Some(RateReadError::Ineligible);
             return Err(PushdownError::Eval(EvalError::new(
                 "counter float requires raw evaluation",
@@ -751,8 +794,9 @@ impl<'a, T: Fn() -> bool> InternedSeriesCursor for RateCursor<'a, T> {
         self.labels.clear();
         let mut push_err: Option<PushdownError> = None;
         let mut ineligible = false;
-        let found = directory.visit_labels(id, |name, value| match name {
-            name if Some(name) == self.symbols.label => match self.symbols.intern(value) {
+        let symbols = self.symbols;
+        let found = symbols.visit_rate_labels(directory, id, |name, value| match name {
+            name if Some(name) == symbols.label => match symbols.intern(value) {
                 Ok(sym) => {
                     self.labels.push((SymbolId(0), sym));
                     true
@@ -763,7 +807,7 @@ impl<'a, T: Fn() -> bool> InternedSeriesCursor for RateCursor<'a, T> {
                 }
             },
             // Dropping these labels could collapse two inputs in rate().
-            "__type__" | "__unit__" => {
+            RATE_TYPE_LABEL | RATE_UNIT_LABEL => {
                 ineligible = true;
                 false
             }
@@ -783,13 +827,10 @@ impl<'a, T: Fn() -> bool> InternedSeriesCursor for RateCursor<'a, T> {
                 "rate metadata labels require raw evaluation",
             )));
         }
-        self.samples.clear();
-        self.samples
-            .extend(self.points.iter().map(|&(timestamp, value)| PromSample {
-                timestamp,
-                start_timestamp: 0,
-                value: SampleValue::Float(value),
-            }));
+        if self.samples.len() != self.points.len() {
+            self.samples.clear();
+            self.samples.extend(self.points.iter().map(rate_sample));
+        }
         if self
             .scratch
             .resize(vec_bytes(&self.points) + vec_bytes(&self.samples))
@@ -837,6 +878,78 @@ pub(super) fn read_test_counter(
 mod tests {
     use super::*;
     use hourwing_promql::pushdown::{ExportedGroupPartial, FloatPartial};
+
+    #[test]
+    fn rate_scratch_preserves_winning_bits_and_raw_fallback() {
+        let stale = f64::from_bits(hourwing_promql::STALE_NAN);
+        let points = [(3, 9.0), (7, -0.0), (8, stale), (12, 1.0)];
+        let mut samples = vec![rate_sample(&(0, 42.0)); points.len()];
+        let bytes = vec_bytes(&samples);
+        assert!(validate_and_reuse(&points, &mut samples));
+        for (sample, (timestamp, value)) in samples.iter().zip(points) {
+            let SampleValue::Float(actual) = &sample.value else {
+                panic!("expected a float");
+            };
+            assert_eq!((sample.timestamp, sample.start_timestamp), (timestamp, 0));
+            assert_eq!(actual.to_bits(), value.to_bits());
+        }
+        assert_eq!(vec_bytes(&samples), bytes);
+        for bad in [-1.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            let invalid = [(1, 1.0), (2, bad)];
+            assert!(!validate_and_reuse(&invalid, &mut samples[..2]));
+            assert!(!validate_and_reuse(&invalid, &mut samples));
+        }
+        let mut empty = Vec::new();
+        assert!(validate_and_reuse(&points, &mut empty));
+        assert_eq!(empty.capacity(), 0);
+    }
+
+    #[test]
+    fn rate_labels_stop_after_the_group_and_both_metadata_names() {
+        let mut directory =
+            ReplicaSeriesDirectory::new(TabletId(1), SlotRange::new(0, 127).unwrap());
+        let definition = |local, names: &[&str]| {
+            SeriesDef::new(
+                ScopeId::DEFAULT,
+                SeriesId::encode(SlotId(0), local).unwrap(),
+                names
+                    .iter()
+                    .map(|&name| CanonicalLabel::new(name, "v").unwrap())
+                    .collect(),
+                OriginSeq::new(Epoch(1), TabletSeq(1), 0),
+            )
+            .unwrap()
+        };
+        let hot = ["__name__", "id", "instance", "namespace"];
+        directory.apply_series_def(definition(1, &hot)).unwrap();
+        // Pin the base so the metadata cases also exercise the packed overlay.
+        let pinned = directory.clone();
+        for (local, metadata) in [(2, "__type__"), (3, "__unit__")] {
+            directory
+                .apply_series_def(definition(local, &["A", "__name__", metadata, "job"]))
+                .unwrap();
+        }
+        let budget = QueryMemoryBudget::new(1024);
+        let check = |local, group, expected: &[&str]| {
+            let symbols = GroupSymbols::new(&budget, group);
+            let id = SeriesId::encode(SlotId(0), local).unwrap();
+            let mut visited = Vec::new();
+            assert!(symbols.visit_rate_labels(&directory, id, |name, _| {
+                visited.push(name);
+                !matches!(name, "__type__" | "__unit__")
+            }));
+            assert_eq!(visited, expected);
+        };
+        check(1, None, &hot[..2]);
+        check(1, Some("absent"), &hot[..2]);
+        check(1, Some("instance"), &hot[..3]);
+        check(1, Some("namespace"), &hot);
+        check(2, Some("A"), &["A", "__name__", "__type__"]);
+        check(3, Some("A"), &["A", "__name__", "__unit__"]);
+        let symbols = GroupSymbols::new(&budget, None);
+        let missing = SeriesId::encode(SlotId(0), 2).unwrap();
+        assert!(!symbols.visit_rate_labels(&pinned, missing, |_, _| unreachable!()));
+    }
 
     #[test]
     fn accepts_only_plain_rate_summed_globally_or_by_one_business_label() {

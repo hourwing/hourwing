@@ -588,27 +588,83 @@ impl<'a> TimedSampleEncoder<'a> {
     }
 }
 
-/// Decodes one standalone [`TimedSample`].
-pub fn decode_timed_sample(r: &mut Reader<'_>) -> Result<TimedSample> {
+#[inline]
+fn decode_sample_id(r: &mut Reader<'_>) -> Result<SeriesId> {
     let sid_raw = r
         .uvarint()
         .map_err(|_| ContractError::CorruptFormat("TimedSample series_id"))?;
-    let series_id = SeriesId::try_from_raw(sid_raw)?;
+    SeriesId::try_from_raw(sid_raw)
+}
+
+#[inline]
+fn decode_time_and_origin(r: &mut Reader<'_>) -> Result<SampleTiming> {
     let timestamp_ms = r
         .varint()
         .map_err(|_| ContractError::CorruptFormat("TimedSample timestamp_ms"))?;
     let start_timestamp_ms = r
         .varint()
         .map_err(|_| ContractError::CorruptFormat("TimedSample start_timestamp_ms"))?;
-    let origin = decode_origin_seq(r)?;
-    let value = decode_sample_value(r)?;
+    Ok((timestamp_ms, start_timestamp_ms, decode_origin_seq(r)?))
+}
+
+#[inline]
+fn finish_timed_sample(
+    r: &mut Reader<'_>,
+    series_id: SeriesId,
+    (timestamp_ms, start_timestamp_ms, origin): SampleTiming,
+) -> Result<TimedSample> {
     Ok(TimedSample {
         series_id,
         timestamp_ms,
         start_timestamp_ms,
-        value,
+        value: decode_sample_value(r)?,
         origin,
     })
+}
+
+/// Decodes one standalone [`TimedSample`].
+pub fn decode_timed_sample(r: &mut Reader<'_>) -> Result<TimedSample> {
+    let id = decode_sample_id(r)?;
+    let timing = decode_time_and_origin(r)?;
+    finish_timed_sample(r, id, timing)
+}
+
+/// Append one frame's rows. Only the initial run of identical headers uses
+/// the shortcut, so varying timestamps pay for at most one failed comparison.
+pub fn decode_timed_samples(
+    r: &mut Reader<'_>,
+    mut count: usize,
+    out: &mut Vec<TimedSample>,
+) -> Result<()> {
+    if count > 1 {
+        let id = decode_sample_id(r)?;
+        let mut start = *r;
+        let timing = decode_time_and_origin(r)?;
+        let len = r.pos() - start.pos();
+        let header = start
+            .bytes(len)
+            .map_err(|_| ContractError::CorruptFormat("TimedSample timing span"))?;
+        out.push(finish_timed_sample(r, id, timing)?);
+        count -= 1;
+        while count > 0 {
+            let id = decode_sample_id(r)?;
+            count -= 1;
+            // Probe a copy so a short or different header takes the original
+            // field-by-field error path from exactly the same byte offset.
+            let mut probe = *r;
+            if probe.bytes(len) != Ok(header) {
+                let changed = decode_time_and_origin(r)?;
+                out.push(finish_timed_sample(r, id, changed)?);
+                break;
+            }
+            *r = probe;
+            out.push(finish_timed_sample(r, id, timing)?);
+        }
+    }
+    for _ in 0..count {
+        out.push(decode_timed_sample(r)?);
+    }
+    Ok(())
 }
 
 struct HistogramPageBytes {
@@ -2086,6 +2142,100 @@ mod tests {
         let mut actual = Vec::new();
         encode_timed_samples(&mut actual, &rows, check_stored_value, |_| Ok(())).unwrap();
         assert_eq!(actual.as_slice(), expected);
+        compare_frame_decode(expected, rows.len()).unwrap();
+    }
+
+    // Compare the consumed prefix as well as the error. Re-encoding checks
+    // float bits, including stale markers and signed zero, even on failure.
+    fn compare_frame_decode(bytes: &[u8], count: usize) -> Result<()> {
+        let mut scalar = Reader::new(bytes);
+        let mut frame = scalar;
+        let mut expected = Vec::new();
+        let reference: Result<()> = (0..count).try_for_each(|_| {
+            encode_timed_sample(&mut expected, &decode_timed_sample(&mut scalar)?);
+            Ok(())
+        });
+        let mut rows = Vec::new();
+        let result = decode_timed_samples(&mut frame, count, &mut rows);
+        let mut actual = Vec::new();
+        for row in &rows {
+            encode_timed_sample(&mut actual, row);
+        }
+        assert_eq!(result, reference);
+        assert_eq!(frame.pos(), scalar.pos());
+        assert_eq!(actual, expected);
+        result
+    }
+
+    #[test]
+    fn frame_decode_matches_scalar_at_every_cut_and_timing_change() {
+        let first = TimedSample {
+            series_id: SeriesId(1),
+            timestamp_ms: i64::MAX,
+            start_timestamp_ms: i64::MIN,
+            origin: OriginSeq::new(Epoch(u64::MAX), TabletSeq(u64::MAX), u32::MAX),
+            value: SampleValue::Float(-0.0),
+        };
+        let second = TimedSample {
+            series_id: SeriesId::encode(SlotId(4095), SeriesId::MAX_LOCAL_ID).unwrap(),
+            value: custom_histogram_rows(3, 1).pop().unwrap().value,
+            ..first.clone()
+        };
+        let mut run = Vec::new();
+        encode_timed_sample(&mut run, &first);
+        encode_timed_sample(&mut run, &second);
+        encode_timed_sample(&mut run, &first);
+        for field in 0..5 {
+            let mut changed = first.clone();
+            match field {
+                0 => changed.timestamp_ms -= 1,
+                1 => changed.start_timestamp_ms += 1,
+                2 => changed.origin.epoch -= 1,
+                3 => changed.origin.tablet_seq -= 1,
+                _ => changed.origin.ordinal -= 1,
+            }
+            let mut bytes = run.clone();
+            encode_timed_sample(&mut bytes, &changed);
+            encode_timed_sample(&mut bytes, &second);
+            compare_frame_decode(&bytes, 5).unwrap();
+            for end in 0..bytes.len() {
+                assert!(compare_frame_decode(&bytes[..end], 5).is_err());
+            }
+        }
+        // The remaining input can be shorter than the cached header and
+        // still contain a complete row.
+        let mut short = first;
+        short.timestamp_ms = 0;
+        short.start_timestamp_ms = 0;
+        short.origin = OriginSeq::ZERO;
+        encode_timed_sample(&mut run, &short);
+        compare_frame_decode(&run, 4).unwrap();
+    }
+
+    #[test]
+    fn frame_decode_checks_ids_overlong_varints_and_values_after_a_hit() {
+        // A non-minimal zero is accepted by the scalar reader.
+        let mut row = vec![1, 0x80, 0, 0, 1, 1, 0, 0];
+        row.extend_from_slice(&0.0f64.to_le_bytes());
+        let mut bytes = row.repeat(2);
+        for count in 0..=2 {
+            compare_frame_decode(&bytes, count).unwrap();
+        }
+        let malformed: &[&[u8]] = &[
+            &[0, 0x80, 0, 0, 1, 1, 0, 0],                         // invalid ID
+            &[2, 0x80, 0, 0, 1, 1, 0, 2],                         // invalid value tag
+            &[2, 0x80, 0, 0, 1, 1, 0, 1, 0x80],                   // truncated histogram
+            &[2, 0x80, 0, 0, 1, 1, 0x80, 0x80, 0x80, 0x80, 0x10], // ordinal overflow
+        ];
+        for suffix in malformed {
+            bytes.truncate(2 * row.len());
+            bytes.extend_from_slice(suffix);
+            assert!(compare_frame_decode(&bytes, 3).is_err());
+        }
+        bytes.truncate(2 * row.len());
+        bytes.push(2);
+        bytes.extend_from_slice(&[0xff; 10]);
+        assert!(compare_frame_decode(&bytes, 3).is_err());
     }
 
     #[test]
