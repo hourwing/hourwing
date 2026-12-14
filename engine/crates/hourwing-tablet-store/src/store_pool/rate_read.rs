@@ -37,6 +37,7 @@ impl From<ContractError> for RateReadError {
 type ReadResult<T> = std::result::Result<T, RateReadError>;
 
 pub struct RateReadView<F: Fs> {
+    window: Option<std::sync::Weak<RateWindow>>,
     directory: Arc<ReplicaSeriesDirectory>,
     staging: StagingRows,
     scope: ScopeId,
@@ -52,6 +53,22 @@ pub struct RateReadView<F: Fs> {
 }
 
 impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
+    /// Only an instant query may replace the tracked instant window.
+    pub fn pin_instant_rate_read(
+        &self,
+        tablet: TabletId,
+        scope: ScopeId,
+        watermark: ReadWatermark,
+        range: TimeRange,
+    ) -> ReadResult<RateReadView<F>> {
+        let mut view = self.pin_rate_read(tablet, scope, watermark, range)?;
+        let state = &self.tablets[&tablet];
+        view.window = state
+            .rate_window
+            .pin(state, scope, range, watermark, &self.part_pages);
+        Ok(view)
+    }
+
     pub fn pin_rate_read(
         &self,
         tablet: TabletId,
@@ -106,6 +123,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             }
         }
         Ok(RateReadView {
+            window: None,
             directory: Arc::clone(&state.directory),
             staging: state.committed_staging(),
             scope,
@@ -528,6 +546,12 @@ impl<F: Fs> RateReadView<F> {
         Arc::clone(&self.directory)
     }
 
+    /// Identical tokens certify identical visible input for this tablet,
+    /// scope and time window. Each call still requires a fresh read ticket.
+    pub fn window(&self) -> Option<std::sync::Weak<RateWindow>> {
+        self.window.clone()
+    }
+
     pub fn prepare(
         self,
         metric: String,
@@ -918,6 +942,7 @@ mod tests {
         let mut directory = selected_read::test_snapshot(base, Some(&cache));
         let scan = |snapshot: &Arc<ReplicaSeriesDirectory>, warm: bool| {
             let view = RateReadView::<CrashFs> {
+                window: None,
                 directory: snapshot.clone(),
                 staging: StagingRows::from_iter((1..=60).flat_map(|tick| {
                     [1, 2].map(|local| {
@@ -1058,6 +1083,7 @@ mod tests {
         .unwrap();
         let section = &hot.sections[0];
         let make_view = || RateReadView::<CrashFs> {
+            window: None,
             directory: directory.clone(),
             staging: StagingRows::from_iter([
                 (scope, row(active(2), 1)),
@@ -1231,6 +1257,7 @@ mod tests {
         .unwrap();
         let section = l0.sections.iter().find(|s| s.scope_id == scope).unwrap();
         let rate = RateReadView::<CrashFs> {
+            window: None,
             directory: selected_read::test_snapshot(directory, cache.as_deref()),
             staging: StagingRows::from_iter([
                 (scope, row(1, 2000, 3, 90.0)),

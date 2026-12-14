@@ -9,6 +9,9 @@ use hourwing_tablet_contract::ReplicaSeriesDirectory;
 use hourwing_tablet_store::store_pool::{RateReadError, RateReadScan};
 use std::mem::size_of;
 
+mod replies;
+pub(in crate::runtime) use replies::RateReplies;
+
 const RATE_WINDOW_MS: i64 = 300_000;
 const MAX_PLAN_BYTES: usize = 16 << 10;
 const MAX_PARTIAL_BYTES: usize = 1 << 20;
@@ -529,8 +532,17 @@ impl ClusterRuntime {
                             self.clock.as_ref(),
                         )
                         .map_err(rate_storage_error)?;
-                    match pool.pin_rate_read(request.tablet, request.scope, ticket.watermark, range)
-                    {
+                    let pinned = if request.grid.is_none() {
+                        pool.pin_instant_rate_read(
+                            request.tablet,
+                            request.scope,
+                            ticket.watermark,
+                            range,
+                        )
+                    } else {
+                        pool.pin_rate_read(request.tablet, request.scope, ticket.watermark, range)
+                    };
+                    match pinned {
                         Ok(disk) => RatePinOutcome::Ready((ticket, disk)),
                         Err(RateReadError::Ineligible) => RatePinOutcome::Ineligible,
                         Err(error) => return Err(map_rate_read_error(error)),
@@ -560,6 +572,24 @@ impl ClusterRuntime {
             }
         };
 
+        let finish = |batch, held| -> Result<RateReply, ClusterHttpError> {
+            let mut lease = self.ticket_lease(request.group, ticket, self.product()?);
+            lease.ticket.rate_scope = Some((request.scope, range));
+            self.receive_verify(&lease.ticket)?;
+            check_deadline(deadline)?;
+            Ok(RateReply::Partial {
+                lease,
+                batch,
+                _held: Some(held),
+            })
+        };
+        let mut held = self.query_memory.reservation();
+        let window = disk.window();
+        if let Some(window) = &window {
+            if let Some(batch) = node.rate_replies.read(window, &request, &mut held)? {
+                return finish(batch, held);
+            }
+        }
         let expired = || Instant::now() >= deadline || self.clock.now() >= ticket.deadline;
         let directory = disk.directory();
         let scan = match disk.prepare(metric, request.use_start_timestamps, &expired) {
@@ -616,17 +646,11 @@ impl ClusterRuntime {
                 "rate partial wire budget exceeded",
             ));
         }
-        let mut lease = self.ticket_lease(request.group, ticket, self.product()?);
-        lease.ticket.rate_scope = Some((request.scope, range));
-        self.receive_verify(&lease.ticket)?;
-        check_deadline(deadline)?;
-        let mut held = self.query_memory.reservation();
         held.add(batch.capacity())?;
-        Ok(RateReply::Partial {
-            lease,
-            batch,
-            _held: Some(held),
-        })
+        if let Some(window) = &window {
+            node.rate_replies.save(window, &request, &batch);
+        }
+        finish(batch, held)
     }
 }
 

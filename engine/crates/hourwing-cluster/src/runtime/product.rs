@@ -20,7 +20,7 @@ pub(crate) mod repair;
 mod wire;
 mod write;
 pub(crate) use fanout::FanoutPool;
-pub(super) use partial_rate::ProductRateOutcome;
+pub(super) use partial_rate::{ProductRateOutcome, RateReplies};
 pub(crate) use write::PrimaryWrites;
 
 pub(crate) struct ProductRuntime {
@@ -724,6 +724,7 @@ impl ClusterRuntime {
         let fences = pool.fence_snapshot();
         let poisoned = pool.poisoned_handle();
         let node = StorageNode {
+            rate_replies: Default::default(),
             pool: RwLock::new(pool),
             fences,
             poisoned,
@@ -1145,6 +1146,8 @@ impl ClusterRuntime {
                 ("misses_total", "counter", pages.misses),
                 ("lookup_bytes", "gauge", pages.lookup_bytes as u64),
                 ("lookup_misses_total", "counter", pages.lookup_misses),
+                ("partial_bytes", "gauge", pages.partial_bytes as u64),
+                ("partial_hits_total", "counter", node.rate_replies.hits()),
             ] {
                 let _ = writeln!(out, "# TYPE hourwing_part_pages_cache_{name} {kind}");
                 let _ = writeln!(out, "hourwing_part_pages_cache_{name} {value}");

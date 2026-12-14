@@ -67,12 +67,14 @@ mod online;
 #[cfg(test)]
 mod orphan_tests;
 mod rate_read;
+mod rate_window;
 mod repair;
 mod selected_read;
 mod staging;
 pub use bounds::SeriesTimeBoundsStats;
 pub use online::{OnlineMaintenance, OnlineMaintenanceStep, SharedPoolLock};
 pub use rate_read::{RateReadError, RateReadScan, RateReadView};
+pub use rate_window::RateWindow;
 pub use repair::{
     decode_logical_slice, encode_logical_slice, rejoin_keep, CatalogChange, Enrollment,
     PreparedPromotion, PromotionSeed, Rejoin, RoleChange, SliceExport,
@@ -196,6 +198,7 @@ struct ReplayFrames {
 
 #[derive(Clone, Debug)]
 struct DiskTabletState {
+    rate_window: rate_window::TrackedWindow,
     scope_group: ScopeGroupId,
     fence: TabletFenceState,
     coverage: Arc<CoverageManifest>,
@@ -241,6 +244,7 @@ impl DiskTabletState {
         // Construct directly: cloning then clearing would still walk every
         // chunk and increment/decrement its reference count under the lock.
         let staged = Self {
+            rate_window: Default::default(),
             scope_group: self.scope_group,
             fence: self.fence.clone(),
             coverage: Arc::clone(&self.coverage),
@@ -1374,6 +1378,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             tablets.insert(
                 tid,
                 DiskTabletState {
+                    rate_window: Default::default(),
                     scope_group: entry.scope_group,
                     fence: entry.fence,
                     coverage: Arc::new(entry.coverage),
@@ -2216,6 +2221,11 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             for (tid, delta) in batch.deltas {
                 if let Some(live) = self.tablets.get_mut(&tid) {
                     let saved_cut = live.fence.checkpoint_cut_seq;
+                    live.rate_window.publish(
+                        &live.fence,
+                        &delta.fence,
+                        &live.uncommitted_seq_bounds,
+                    );
                     live.fence = delta.fence;
                     if saved_cut > live.fence.checkpoint_cut_seq {
                         live.fence.checkpoint_cut_seq = saved_cut;
@@ -4675,6 +4685,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         };
 
         Ok(DiskTabletState {
+            rate_window: Default::default(),
             scope_group,
             fence,
             coverage: Arc::new(coverage),
@@ -6355,6 +6366,97 @@ mod tests {
         assert_eq!(ack.receipt.tablet_seq, TabletSeq(seq));
         assert_eq!(ack.deduplicated_from_ledger, flush.records.is_empty());
         flush
+    }
+
+    #[test]
+    fn range_proof_tracks_wal_visibility_checkpoints_and_expiry() {
+        let config = TabletPoolConfig {
+            retention_period_ms: Some(10_000),
+            ..TabletPoolConfig::default()
+        };
+        let mut pool = PersistentTabletPool::open(
+            CrashFs::new(),
+            "/proof",
+            Arc::new(SimClock::new(0)),
+            config,
+        )
+        .unwrap();
+        pool.enable_catalog_v2();
+        let [series, _] = seed_commit_batch(&mut pool);
+        pool.advance_committed_batch(&COMMIT_BATCH).unwrap();
+        let (tablet, epoch, _) = COMMIT_BATCH[0];
+        let pin = |pool: &PersistentTabletPool<CrashFs, SimClock>, seq, end| {
+            pool.pin_instant_rate_read(
+                tablet,
+                ScopeId(2),
+                ReadWatermark::new(epoch, TabletSeq(seq)),
+                TimeRange::inclusive(0, end).unwrap(),
+            )
+            .unwrap()
+            .window()
+        };
+        let initial = pin(&pool, 1, 1_999).unwrap();
+        let append = prepare_existing_row(&mut pool, series, 2);
+        pool.publish_wal_up_to(&append.flush_durable().unwrap());
+        assert!(std::sync::Weak::ptr_eq(
+            &initial,
+            &pin(&pool, 1, 1_999).unwrap()
+        ));
+        pool.advance_committed_batch(&[(tablet, epoch, TabletSeq(2))])
+            .unwrap();
+        assert!(pin(&pool, 1, 1_999).is_none());
+        assert!(std::sync::Weak::ptr_eq(
+            &initial,
+            &pin(&pool, 2, 1_999).unwrap()
+        ));
+
+        let range_query = pool
+            .pin_rate_read(
+                tablet,
+                ScopeId(2),
+                ReadWatermark::new(epoch, TabletSeq(2)),
+                TimeRange::inclusive(-100, 4_000).unwrap(),
+            )
+            .unwrap();
+        assert!(range_query.window().is_none());
+        assert!(initial.upgrade().is_some());
+        let changed = pin(&pool, 2, 3_000).unwrap();
+        assert!(initial.upgrade().is_none());
+        let append = prepare_existing_row(&mut pool, series, 3);
+        pool.publish_wal_up_to(&append.flush_durable().unwrap());
+        assert!(std::sync::Weak::ptr_eq(
+            &changed,
+            &pin(&pool, 2, 3_000).unwrap()
+        ));
+        pool.advance_committed_batch(&[(tablet, epoch, TabletSeq(3))])
+            .unwrap();
+        let visible = pin(&pool, 3, 3_000).unwrap();
+        assert!(changed.upgrade().is_none());
+        assert!(!std::sync::Weak::ptr_eq(&changed, &visible));
+
+        let snapshot = pool.tablets[&tablet].clone();
+        let scope = ScopeId(2);
+        let range = TimeRange::inclusive(0, 3_000).unwrap();
+        let cut = ReadWatermark::new(epoch, TabletSeq(3));
+        let copy = snapshot
+            .rate_window
+            .pin(&snapshot, scope, range, cut, &pool.part_pages)
+            .unwrap();
+        assert!(!std::sync::Weak::ptr_eq(&visible, &copy));
+        let shared = parking_lot::Mutex::new(pool);
+        let mut worker = OnlineMaintenance::default();
+        let first = worker.step_at_wall_ms(&shared, 4_000).unwrap();
+        assert!(first.checkpoint_parts > 0);
+        assert!(std::sync::Weak::ptr_eq(
+            &visible,
+            &pin(&shared.lock(), 3, 3_000).unwrap()
+        ));
+        let expired = worker.step_at_wall_ms(&shared, 20_000).unwrap();
+        assert!(expired.expired_l0_parts > 0);
+        assert!(!std::sync::Weak::ptr_eq(
+            &visible,
+            &pin(&shared.lock(), 3, 3_000).unwrap()
+        ));
     }
 
     #[test]

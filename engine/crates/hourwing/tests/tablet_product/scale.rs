@@ -288,6 +288,83 @@ fn cold_time_index_reads_survive_restart_and_late_writes_without_label_cache() {
 }
 
 #[test]
+fn instant_rate_reuse_respects_late_samples_scope_and_current_tickets() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut nodes, _, _) = start_nodes(root.path(), json!({"cluster":"rate-reuse"}));
+    wait_for_ready_ingresses(&nodes);
+    let seconds = TIME_MS / 1000;
+    let write = |scope, time, value| {
+        let (code, body) = push(&nodes[0], scope, &[("jobs_total", "a", time, value)]).unwrap();
+        assert_eq!(code, 204, "{}", String::from_utf8_lossy(&body));
+    };
+    let hits = || {
+        nodes
+            .iter()
+            .map(|node| metric_count(node, "hourwing_part_pages_cache_partial_hits_total"))
+            .sum::<usize>()
+    };
+    let rate = |ingress: usize, scope| {
+        let result = values(&nodes[ingress], scope, "sum(rate(jobs_total[5m]))", seconds);
+        let reference = values(
+            &nodes[ingress],
+            scope,
+            r#"sum(rate(jobs_total{id="a"}[5m]))"#,
+            seconds,
+        );
+        assert_eq!(result, reference);
+        result
+    };
+    write(ROUTE, TIME_MS - 60_000, 20.);
+    write(ROUTE, TIME_MS - 30_000, 40.);
+    let first = rate(0, ROUTE);
+    assert_eq!(first.len(), 1);
+    let before = hits();
+    assert_eq!(rate(1, ROUTE), first);
+    let repeated = hits() - before;
+    assert!(repeated > 0);
+    write(ROUTE, TIME_MS + 10_000, 105.);
+    let before = hits();
+    assert_eq!(rate(2, ROUTE), first);
+    assert_eq!(hits() - before, repeated);
+
+    // A late reset lands inside a previously computed window.
+    write(ROUTE, TIME_MS - 45_000, 1.);
+    let before = hits();
+    let revised = rate(1, ROUTE);
+    assert_ne!(first, revised);
+    assert!(hits() - before < repeated);
+    assert_eq!(rate(0, ROUTE), revised);
+    assert!(values(&nodes[0], ROUTE, "sum(rate(other_total[5m]))", seconds).is_empty());
+    let other = "/r/another";
+    write(other, TIME_MS - 60_000, 2.);
+    write(other, TIME_MS, 800.);
+    assert_ne!(rate(0, other), revised);
+    assert_eq!(rate(1, ROUTE), revised);
+    for node in &nodes {
+        let (code, body) = node.http("GET", "/metrics", &[]).unwrap();
+        assert_eq!(code, 200);
+        let metrics = std::str::from_utf8(&body).unwrap();
+        let pages = parse_count(metrics, "hourwing_part_pages_cache_budget_bytes");
+        let replies = parse_count(metrics, "hourwing_part_pages_cache_partial_bytes");
+        assert!(replies <= (pages / 32).min(2 << 20));
+        assert!(parse_count(metrics, "hourwing_part_pages_cache_bytes") <= pages);
+    }
+
+    // A cache hit may reuse data, never a prior routing or lease decision.
+    let before = hits();
+    assert_eq!(rate(0, ROUTE), revised);
+    assert!(hits() > before);
+    nodes[1].kill();
+    nodes[2].kill();
+    eventually("ingress lost its quorum", || {
+        let (code, _) = nodes[0].http("GET", "/-/ready", &[]).ok()?;
+        (code == 503).then_some(())
+    });
+    let (status, body) = query(&nodes[0], ROUTE, "sum(rate(jobs_total[5m]))", seconds).unwrap();
+    assert_eq!(status, 503, "{}", String::from_utf8_lossy(&body));
+}
+
+#[test]
 fn storage_rate_matches_full_selection_with_resets_and_missing_groups() {
     let root = tempfile::tempdir().unwrap();
     let (nodes, _, _) = start_nodes(

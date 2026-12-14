@@ -200,6 +200,7 @@ pub struct PartPagesCache {
 #[derive(Debug, Default)]
 struct CacheState {
     entries: BTreeMap<Key, (Arc<PartPages>, u64)>,
+    partials: usize,
     lookups: usize,
     lookup_misses: u64,
     /// `(tick, key)` in use order. A use that a later use replaced is skipped on eviction.
@@ -214,13 +215,26 @@ struct CacheState {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PartPagesCacheStats {
     pub entries: usize,
-    /// Total occupied bytes, including the scan-local lookup tables.
+    /// Includes scan-local lookups and small reusable partials.
     pub bytes: usize,
     pub budget: usize,
     pub hits: u64,
     pub misses: u64,
     pub lookup_bytes: usize,
     pub lookup_misses: u64,
+    pub partial_bytes: usize,
+}
+
+/// A stored result must release its buffers before returning this credit.
+pub struct PartialCharge {
+    cache: Arc<PartPagesCache>,
+    bytes: usize,
+}
+
+impl Drop for PartialCharge {
+    fn drop(&mut self) {
+        self.cache.state.lock().partials -= self.bytes;
+    }
 }
 
 /// Temporary rate lookups share the page cache, never the memory needed
@@ -259,6 +273,21 @@ impl Drop for PageLookups {
 }
 
 impl PartPagesCache {
+    pub(crate) fn charge_partial(self: &Arc<Self>, bytes: usize) -> Option<PartialCharge> {
+        let mut state = self.state.lock();
+        let limit = (self.budget / 32).min(2 << 20);
+        if bytes == 0 || bytes > limit - state.partials {
+            return None;
+        }
+        state.partials += bytes;
+        state.evict(self.budget);
+        state.compact_order();
+        Some(PartialCharge {
+            cache: Arc::clone(self),
+            bytes,
+        })
+    }
+
     pub(crate) fn lookups(self: &Arc<Self>) -> PageLookups {
         PageLookups {
             cache: Arc::clone(self),
@@ -378,7 +407,7 @@ impl PartPagesCache {
     fn insert(&self, key: Key, pages: Arc<PartPages>) {
         let bytes = pages.heap_bytes();
         let mut state = self.state.lock();
-        if bytes > self.budget - state.lookups {
+        if bytes > self.budget - state.lookups - state.partials {
             return;
         }
         state.tick += 1;
@@ -414,7 +443,8 @@ impl PartPagesCache {
         let state = self.state.lock();
         PartPagesCacheStats {
             entries: state.entries.len(),
-            bytes: state.bytes + state.lookups,
+            bytes: state.bytes + state.lookups + state.partials,
+            partial_bytes: state.partials,
             budget: self.budget,
             hits: state.hits,
             misses: state.misses,
@@ -426,7 +456,7 @@ impl PartPagesCache {
 
 impl CacheState {
     fn evict(&mut self, budget: usize) {
-        while self.bytes > budget - self.lookups {
+        while self.bytes > budget - self.lookups - self.partials {
             let Some((used, victim)) = self.order.pop_front() else {
                 break;
             };
