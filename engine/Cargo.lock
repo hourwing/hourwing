@@ -658,6 +658,7 @@ dependencies = [
  "roaring",
  "serde",
  "sha2",
+ "smallvec",
  "xxhash-rust",
 ]
 

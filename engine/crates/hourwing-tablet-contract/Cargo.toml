@@ -15,6 +15,7 @@ foldhash = "0.1.5"
 hashbrown = { workspace = true }
 ring = "0.17.14"
 roaring = { workspace = true }
+smallvec = "1.16.4"
 xxhash-rust = { workspace = true }
 serde = { workspace = true }
 

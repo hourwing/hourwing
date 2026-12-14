@@ -3,7 +3,7 @@
 //! a metrics scrape or a maintenance admission check must not walk label
 //! strings under the pool lock.
 
-use super::{DeltaIdentityEntry, PendingDefinition};
+use super::{DeltaIdentityBucket, DeltaIdentityEntry, PendingDefinition};
 use std::collections::{btree_map, BTreeMap};
 use std::ops::Deref;
 
@@ -18,7 +18,7 @@ impl Payload for PendingDefinition {
     }
 }
 
-impl Payload for Vec<DeltaIdentityEntry> {
+impl Payload for DeltaIdentityBucket {
     fn payload_bytes(&self) -> usize {
         self.iter()
             .map(|entry| size_of::<DeltaIdentityEntry>() + entry.packed.len())
@@ -26,7 +26,7 @@ impl Payload for Vec<DeltaIdentityEntry> {
     }
 }
 
-impl OverlayMap<u64, Vec<DeltaIdentityEntry>> {
+impl OverlayMap<u64, DeltaIdentityBucket> {
     /// A full-key miss can still share a fingerprint with other labels.
     pub(super) fn append_new(&mut self, key: u64, value: DeltaIdentityEntry) {
         self.bytes += size_of::<DeltaIdentityEntry>() + value.packed.len();

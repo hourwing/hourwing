@@ -78,7 +78,7 @@ impl AllocatorOverlay {
         if !self.identities.is_empty() {
             let delta = std::mem::take(&mut self.identities);
             for (fp, entries) in delta {
-                let mut retained = Vec::new();
+                let mut retained = DeltaIdentityBucket::new();
                 for mut entry in entries {
                     let by_id = self.by_id.occupied(entry.series_id);
                     let in_delta_by_id = by_id.is_some();
