@@ -5,7 +5,7 @@ use crate::error::{ContractError, Result};
 use crate::ids::{
     Epoch, OriginSeq, ReadWatermark, ScopeId, SeriesId, SlotId, SlotRange, TabletId, TabletSeq,
 };
-use crate::label_cache::{LabelCache, PostingVersion};
+use crate::label_cache::{LabelCache, PostingVersions};
 use crate::label_index::{LabelIndex, LabelIndexStats, LabelTerm};
 use hourwing_encoding::varint::{put_len_bytes, put_uvarint, Reader};
 use std::collections::BTreeMap;
@@ -2537,9 +2537,8 @@ pub struct ReplicaSeriesDirectory {
     max_local_by_slot: Arc<BTreeMap<SlotId, u64>>,
     /// Shared by every clone, so it may hold series a clone never published.
     label_index: Arc<LabelIndex>,
-    /// A clone initially sees the same identities. Its first new ID forks the cache key,
-    /// including when a staged batch is discarded and the ID is subsequently reused.
-    posting_version: Arc<std::sync::OnceLock<PostingVersion>>,
+    /// Branch-local invalidation also covers backfills and ID reuse after an aborted batch.
+    posting_version: PostingVersions,
 }
 
 impl PartialEq for ReplicaSeriesDirectory {
@@ -2582,7 +2581,7 @@ impl ReplicaSeriesDirectory {
             definition_seq_ceiling: 0,
             max_local_by_slot: Arc::new(BTreeMap::new()),
             label_index: Arc::new(LabelIndex::with_cache(cache)),
-            posting_version: Arc::new(std::sync::OnceLock::new()),
+            posting_version: PostingVersions::default(),
         }
     }
 
@@ -2956,13 +2955,14 @@ impl ReplicaSeriesDirectory {
             );
             self.record_identity_with_fingerprint(fingerprint, def);
         }
-        if let Some(version) = Arc::get_mut(&mut self.posting_version) {
-            version.take();
-        } else {
-            self.posting_version = Arc::default();
-        }
+        self.posting_version.advance();
         if let Some(cache) = &self.label_index.cache {
-            cache.record_labels(self.tablet_id, def.scope_id, &def.canonical_labels);
+            cache.record_labels(
+                self.tablet_id,
+                def.scope_id,
+                &def.canonical_labels,
+                &mut self.posting_version,
+            );
         }
         self.label_index
             .insert(def.scope_id, def.series_id, &def.canonical_labels);
@@ -3199,6 +3199,7 @@ impl ReplicaSeriesDirectory {
         }
         cache.candidates(
             &self.posting_version,
+            self.tablet_id,
             scope_id,
             clauses,
             limit.unwrap_or(usize::MAX),
@@ -3850,6 +3851,73 @@ mod tests {
     }
 
     #[test]
+    fn evicted_posting_refills_across_snapshots_then_forks_on_a_lower_alias() {
+        let budget = 1 << 20;
+        let cache = Arc::new(LabelCache::new(budget));
+        let mut dir = ReplicaSeriesDirectory::with_label_cache(
+            TabletId(1),
+            SlotRange::new(0, 127).unwrap(),
+            Some(cache.clone()),
+        );
+        // Each key fits alone. B evicts A, but two versions of A fit together.
+        let stats = cache.stats();
+        let limit = budget / 4 - stats.metric_filter_bytes - stats.label_filter_bytes;
+        let a = "a".repeat(8192);
+        let b = "b".repeat(limit - a.len() / 2);
+        let first = cold_definition(2, 2, &a);
+        let other = cold_definition(12000, 2, &b);
+        // Demote the eager index, then release the reservation before any lookup.
+        assert!(cache.resize(0, budget * 3 / 4));
+        dir.apply_series_def_ref(&first).unwrap();
+        assert!(cache.resize(budget * 3 / 4, 0));
+
+        let read = |view: &ReplicaSeriesDirectory, host: &str, scan| {
+            let ids = view.label_candidates_with_scan_check(
+                first.scope_id,
+                &[vec![exact_label(b"host", host.as_bytes())]],
+                || scan,
+            );
+            assert!(cache.stats().hot_bytes <= limit);
+            ids
+        };
+        let check_a = |view: &ReplicaSeriesDirectory, scan| {
+            let expected: Vec<_> = view
+                .all_defs()
+                .filter(|def| def.scope_id == first.scope_id)
+                .filter(|def| {
+                    def.canonical_labels
+                        .iter()
+                        .any(|label| label.name == "host" && label.value == a)
+                })
+                .map(|def| def.series_id)
+                .collect();
+            assert_eq!(read(view, &a, scan), Some(expected));
+        };
+        check_a(&dir, true);
+        let old = dir.clone();
+        dir.apply_series_def_ref(&other).unwrap();
+        check_a(&dir, false);
+        assert_eq!(read(&dir, &b, true), Some(vec![other.series_id]));
+        assert_eq!(cache.stats().evictions, 1);
+        assert_eq!(read(&old, &a, false), None);
+        assert_eq!(read(&dir, &a, false), None);
+
+        // Only the new branch may scan. The pinned snapshot must hit its refill.
+        check_a(&dir, true);
+        check_a(&old, false);
+        let alias = cold_definition(1, 2, &a);
+        dir.apply_series_def_ref(&alias).unwrap();
+        assert!(dir.has_label_aliases());
+        assert_eq!(read(&dir, &a, false), None);
+        check_a(&dir, true);
+        check_a(&old, false);
+        assert_eq!(
+            read(&dir, &a, false),
+            Some(vec![alias.series_id, first.series_id])
+        );
+    }
+
+    #[test]
     fn cold_postings_isolate_aborted_branches_sparse_ids_and_old_snapshots() {
         let cache = Arc::new(LabelCache::new(4096));
         let mut dir = ReplicaSeriesDirectory::with_label_cache(
@@ -3916,6 +3984,79 @@ mod tests {
         }
         drop(dir);
         assert_eq!(cache.stats().hot_bytes, 0);
+    }
+
+    #[test]
+    fn unrelated_appends_preserve_exact_postings_but_aliases_fork_only_their_branch() {
+        let budget = 1 << 20;
+        let cache = Arc::new(LabelCache::new(budget));
+        let mut dir = ReplicaSeriesDirectory::with_label_cache(
+            TabletId(1),
+            SlotRange::new(0, 127).unwrap(),
+            Some(cache.clone()),
+        );
+        // Force demotion before the first read, without depending on index sizes.
+        assert!(cache.resize(0, budget * 3 / 4));
+        let left = cold_definition(1, 2, "left");
+        let right = cold_definition(2, 2, "right");
+        dir.apply_series_def(left.clone()).unwrap();
+        assert!(cache.resize(budget * 3 / 4, 0));
+        dir.apply_series_def(right.clone()).unwrap();
+        let read = |view: &ReplicaSeriesDirectory, value: &[u8], scan| {
+            view.label_candidates_with_scan_check(
+                ScopeId(2),
+                &[vec![exact_label(b"host", value)]],
+                || scan,
+            )
+        };
+        let a = Some(vec![left.series_id]);
+        let b = Some(vec![right.series_id]);
+        assert_eq!(read(&dir, b"left", true), a);
+        assert_eq!(read(&dir, b"right", true), b);
+        let warm = cache.stats();
+        assert!(warm.hot_bytes > 0);
+        let pinned = dir.clone();
+        dir.apply_series_def(cold_definition(3, 3, "left")).unwrap();
+        for local in 4..=1024 {
+            dir.apply_series_def(cold_definition(local, 2, &format!("other-{local}")))
+                .unwrap();
+            if local % 128 == 0 {
+                // Even the time-pruned path can still use a complete hot posting.
+                assert_eq!(read(&dir, b"left", false), a);
+                assert_eq!(read(&dir, b"right", true), b);
+            }
+        }
+        assert_eq!(
+            cache.stats().inspected_definitions,
+            warm.inspected_definitions
+        );
+        assert_eq!(cache.stats().hot_bytes, warm.hot_bytes);
+
+        // A discarded branch and the live one assign the same sparse ID differently.
+        let mut discarded = dir.clone();
+        let high = cold_definition(12000, 2, "left");
+        discarded.apply_series_def(high.clone()).unwrap();
+        assert_eq!(read(&discarded, b"left", false), None);
+        assert_eq!(
+            read(&discarded, b"left", true),
+            Some(vec![left.series_id, high.series_id])
+        );
+        dir.apply_series_def(cold_definition(12000, 2, "right"))
+            .unwrap();
+        assert_eq!(
+            read(&dir, b"right", true),
+            Some(vec![right.series_id, high.series_id])
+        );
+        // Refilling the invalidated most recent key must not evict the surviving one.
+        assert_eq!(read(&dir, b"left", false), a);
+        let low = cold_definition(1025, 2, "left");
+        dir.apply_series_def(low.clone()).unwrap();
+        assert_eq!(
+            read(&dir, b"left", true),
+            Some(vec![left.series_id, low.series_id])
+        );
+        assert_eq!(read(&pinned, b"left", false), a);
+        assert_eq!(read(&pinned, b"right", false), b);
     }
 
     #[test]

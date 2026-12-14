@@ -1808,6 +1808,7 @@ mod paging_tests {
             let cache = Arc::new(crate::label_cache::LabelCache::new(1 << 16));
             let version = in_progress
                 .posting_version
+                .current
                 .get_or_init(|| cache.new_version());
             if round % 2 == 1 {
                 Arc::make_mut(&mut dir)
@@ -1818,11 +1819,14 @@ mod paging_tests {
             let held_at_install = dir.clone();
             assert!(fold.install(&mut dir).is_some());
             if round % 2 == 0 {
-                assert!(std::ptr::eq(dir.posting_version.get().unwrap(), version));
-            } else {
-                assert!(dir.posting_version.get().is_none());
                 assert!(std::ptr::eq(
-                    in_progress.posting_version.get().unwrap(),
+                    dir.posting_version.current.get().unwrap(),
+                    version
+                ));
+            } else {
+                assert!(dir.posting_version.current.get().is_none());
+                assert!(std::ptr::eq(
+                    in_progress.posting_version.current.get().unwrap(),
                     version
                 ));
             }
