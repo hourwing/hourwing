@@ -149,7 +149,7 @@ impl Chunk {
         }
     }
 
-    fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         match self {
             Self::Full(rows) => rows.len(),
             Self::Floats(_, rows) => rows.len(),
@@ -462,6 +462,30 @@ impl StagingRows {
             self.chunks.push(Arc::new(Chunk::Full(rows)));
         }
         self.len += samples.len();
+    }
+
+    #[inline]
+    pub(super) fn push_chunk(&mut self, chunk: Arc<Chunk>) {
+        let n = chunk.len();
+        if chunk.as_floats().is_some() {
+            self.compact_len += n;
+        }
+        self.len += n;
+        self.chunks.push(chunk);
+    }
+
+    #[inline]
+    pub(super) fn take_single_chunk(&mut self) -> Option<Arc<Chunk>> {
+        if let ChunkList::One(_) = &self.chunks {
+            let ChunkList::One([chunk]) = std::mem::take(&mut self.chunks) else {
+                unreachable!();
+            };
+            self.len = 0;
+            self.compact_len = 0;
+            Some(chunk)
+        } else {
+            None
+        }
     }
 
     pub(super) fn append(&mut self, other: Self) {

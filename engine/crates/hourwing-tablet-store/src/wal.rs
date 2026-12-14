@@ -833,7 +833,7 @@ pub struct SharedWalWriter<F: Fs> {
     active_segment_seq: u64,
     active_file: F::File,
     active_offset: u64,
-    active_tablet_max_seq: BTreeMap<TabletId, TabletSeq>,
+    active_tablet_max_seq: hashbrown::HashMap<TabletId, TabletSeq>,
     active_max_node_lsn: u64,
     closed_segments: Vec<ClosedWalSegmentMeta>,
     next_node_lsn: u64,
@@ -915,7 +915,7 @@ impl<F: Fs> SharedWalWriter<F> {
             active_segment_seq,
             active_file,
             active_offset,
-            active_tablet_max_seq,
+            active_tablet_max_seq: active_tablet_max_seq.into_iter().collect(),
             active_max_node_lsn,
             closed_segments,
             next_node_lsn: next_node_lsn.max(1),
@@ -972,7 +972,10 @@ impl<F: Fs> SharedWalWriter<F> {
         fs.sync_dir(&self.dir)
             .map_err(|e| ContractError::StorageIo(format!("sync_dir rotated WAL: {e}")))?;
 
-        let closed_map = std::mem::take(&mut self.active_tablet_max_seq);
+        let closed_map: BTreeMap<TabletId, TabletSeq> =
+            std::mem::take(&mut self.active_tablet_max_seq)
+                .into_iter()
+                .collect();
         let closed_max_lsn = self.active_max_node_lsn.max(self.last_durable_node_lsn());
         self.closed_segments.push(ClosedWalSegmentMeta {
             span: WalSegmentSpan {
@@ -1721,7 +1724,12 @@ impl<F: Fs> WalIo<F> {
                     "checkpoint and WAL disagree on the published node LSN",
                 ));
             }
-            Ok(cuts.covers_tablet_sequences(&writer.active_tablet_max_seq))
+            let active_map: BTreeMap<TabletId, TabletSeq> = writer
+                .active_tablet_max_seq
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect();
+            Ok(cuts.covers_tablet_sequences(&active_map))
         })
     }
 

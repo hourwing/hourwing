@@ -592,22 +592,12 @@ impl<T> Default for TinyList<T> {
 
 impl<T> TinyList<T> {
     #[inline]
-    fn is_empty(&self) -> bool {
-        self.first.is_none()
-    }
-
-    #[inline]
     fn push(&mut self, item: T) {
         if self.first.is_none() {
             self.first = Some(item);
         } else {
             self.rest.push(item);
         }
-    }
-
-    #[inline]
-    fn into_iter(self) -> impl Iterator<Item = T> {
-        self.first.into_iter().chain(self.rest)
     }
 }
 
@@ -904,6 +894,55 @@ impl PendingTabletState {
     #[inline]
     fn allocator_override_mut(&mut self) -> Option<&mut Option<Arc<PrimarySeriesAllocator>>> {
         self.slow.as_deref_mut().and_then(|s| s.allocator.as_mut())
+    }
+
+    #[inline]
+    fn reseed_from_live(&mut self, live: &DiskTabletState) -> usize {
+        if live.staging_has_mismatched_seq {
+            let (fresh, base) = live.stage_for_wal();
+            *self = fresh;
+            return base;
+        }
+        self.durable_seq = live.fence.durable_seq;
+        self.committed_seq = live.fence.committed_seq;
+        self.primary_seq_epoch = None;
+        0
+    }
+
+    #[inline]
+    fn reset_or_drop_slow(&mut self) {
+        self.pending_retry_ops.clear();
+        self.pending_uncommitted_bounds.clear();
+        self.bounds_unsorted = false;
+        self.batch_added_bounds = TinyList::default();
+        self.staging_samples = StagingRows::new();
+        self.primary_seq_epoch = None;
+        if self.slow.is_some() {
+            self.slow = None;
+        }
+    }
+
+    #[inline]
+    fn trim_published(&mut self, durable_seq: TabletSeq) {
+        let has_override = self
+            .slow
+            .as_deref()
+            .is_some_and(|s| s.retry_ledger.is_some());
+        if !has_override && !self.pending_retry_ops.is_empty() {
+            self.pending_retry_ops
+                .pop_front_while(|op| op.receipt().tablet_seq <= durable_seq);
+        }
+        if !self.pending_uncommitted_bounds.is_empty() {
+            self.pending_uncommitted_bounds
+                .pop_front_while(|(seq, _)| *seq <= durable_seq);
+            if self.bounds_unsorted && !self.pending_uncommitted_bounds.is_empty() {
+                self.pending_uncommitted_bounds
+                    .retain(|(seq, _)| *seq > durable_seq);
+            }
+            if self.pending_uncommitted_bounds.is_empty() {
+                self.bounds_unsorted = false;
+            }
+        }
     }
 
     #[inline]
@@ -1705,34 +1744,31 @@ struct StagedDefinitions {
 
 /// Delta captured during `prepare_*` and merged into `PersistentTabletPool::tablets` by
 /// `publish_wal_up_to` after `sync_data`, preserving maintenance-owned `checkpoint_cut_seq`,
-enum PendingFenceUpdate {
-    /// Fence metadata unchanged (e.g., tests staging directory/allocator mutations directly).
-    Unchanged,
-    /// Steady-state primary sample write with no new definitions or role/epoch/commit changes.
-    PrimaryDurableSeq {
-        epoch: Epoch,
-        durable_seq: TabletSeq,
-    },
-    /// Full fence replacement (definitions, secondary commit advance, or control transition).
-    Full(Box<TabletFenceState>),
-}
-
 #[derive(Default)]
 struct PendingSlowDelta {
+    full_fence: Option<Box<TabletFenceState>>,
     coverage: Option<Arc<CoverageManifest>>,
     allocator: Option<Option<Arc<PrimarySeriesAllocator>>>,
     directory: Option<Arc<ReplicaSeriesDirectory>>,
     retry_ledger_override: Option<Arc<RetryLedger>>,
+    extra_retry_ops: Vec<PendingRetryOp>,
+    extra_uncommitted_bounds: Vec<(TabletSeq, TimeRange)>,
+    extra_staging: StagingRows,
     appended_exemplars: Vec<(ScopeId, TimedExemplar)>,
     added_dirty_defs: Vec<StagedDefinitions>,
 }
 
-/// `l0_parts`, `l1_parts`, and prefix-trimmed `staging_samples` / `dirty_defs`.
+/// Compact per-tablet WAL delta (`slow` is `None` on steady-state primary writes).
+/// Preserves concurrent maintenance updates (`l0_parts`, `l1_parts`, prefix-trimmed staging/defs).
 struct PendingTabletDelta {
-    fence: PendingFenceUpdate,
-    added_retry_ops: TinyList<PendingRetryOp>,
-    added_uncommitted_bounds: TinyList<(TabletSeq, TimeRange)>,
-    appended_staging: StagingRows,
+    /// Non-zero on steady-state primary writes unless `slow.full_fence` is set.
+    fast_epoch: Epoch,
+    fast_durable_seq: TabletSeq,
+    first_retry_op: Option<PendingRetryOp>,
+    /// `TabletSeq::ZERO` when no bound was recorded in this delta.
+    first_bound_seq: TabletSeq,
+    first_bound_range: TimeRange,
+    first_staging_chunk: Option<Arc<staging::Chunk>>,
     slow: Option<Box<PendingSlowDelta>>,
 }
 
@@ -1740,10 +1776,15 @@ impl Default for PendingTabletDelta {
     #[inline]
     fn default() -> Self {
         Self {
-            fence: PendingFenceUpdate::Unchanged,
-            added_retry_ops: TinyList::default(),
-            added_uncommitted_bounds: TinyList::default(),
-            appended_staging: StagingRows::new(),
+            fast_epoch: Epoch::ZERO,
+            fast_durable_seq: TabletSeq::ZERO,
+            first_retry_op: None,
+            first_bound_seq: TabletSeq::ZERO,
+            first_bound_range: TimeRange {
+                min_ts: 0,
+                max_ts: 0,
+            },
+            first_staging_chunk: None,
             slow: None,
         }
     }
@@ -1766,70 +1807,414 @@ impl PendingTabletDelta {
         self.slow.as_deref().and_then(|s| s.allocator.as_ref())
     }
 
-    fn merge_from(&mut self, next: Self) {
-        match next.fence {
-            PendingFenceUpdate::Unchanged => {}
-            PendingFenceUpdate::PrimaryDurableSeq { epoch, durable_seq } => match &mut self.fence {
-                PendingFenceUpdate::Full(prev) => {
-                    let _ = prev.advance_primary_durable_seq_fast(epoch, durable_seq);
-                }
-                _ => {
-                    self.fence = PendingFenceUpdate::PrimaryDurableSeq { epoch, durable_seq };
-                }
-            },
-            PendingFenceUpdate::Full(mut next_f) => {
-                if let PendingFenceUpdate::Full(prev_f) = &mut self.fence {
-                    for (slot, max_local) in std::mem::take(&mut prev_f.max_local_by_slot) {
-                        let cur = next_f.max_local_by_slot.entry(slot).or_insert(0);
-                        if max_local > *cur {
-                            *cur = max_local;
-                        }
+    #[inline]
+    fn push_retry_op(&mut self, op: PendingRetryOp) {
+        if self.first_retry_op.is_none() {
+            self.first_retry_op = Some(op);
+        } else {
+            self.slow_mut().extra_retry_ops.push(op);
+        }
+    }
+
+    #[inline]
+    fn push_bound(&mut self, seq: TabletSeq, tr: TimeRange) {
+        if self.first_bound_seq == TabletSeq::ZERO {
+            self.first_bound_seq = seq;
+            self.first_bound_range = tr;
+        } else {
+            self.slow_mut().extra_uncommitted_bounds.push((seq, tr));
+        }
+    }
+
+    #[inline]
+    fn push_staging_chunk(&mut self, chunk: Arc<staging::Chunk>) {
+        if self.first_staging_chunk.is_none()
+            && self
+                .slow
+                .as_deref()
+                .is_none_or(|s| s.extra_staging.is_empty())
+        {
+            self.first_staging_chunk = Some(chunk);
+        } else {
+            self.slow_mut().extra_staging.push_chunk(chunk);
+        }
+    }
+
+    #[cfg(test)]
+    fn staging_len(&self) -> usize {
+        self.first_staging_chunk.as_ref().map_or(0, |c| c.len())
+            + self.slow.as_deref().map_or(0, |s| s.extra_staging.len())
+    }
+
+    #[cfg(test)]
+    fn staging_is_empty(&self) -> bool {
+        self.staging_len() == 0
+    }
+
+    fn merge_from(&mut self, mut next: Self) {
+        let next_full_fence = next.slow.as_deref_mut().and_then(|s| s.full_fence.take());
+        if let Some(mut next_f) = next_full_fence {
+            if let Some(prev_f) = self.slow.as_deref_mut().and_then(|s| s.full_fence.as_mut()) {
+                for (slot, max_local) in std::mem::take(&mut prev_f.max_local_by_slot) {
+                    let cur = next_f.max_local_by_slot.entry(slot).or_insert(0);
+                    if max_local > *cur {
+                        *cur = max_local;
                     }
                 }
-                self.fence = PendingFenceUpdate::Full(next_f);
+            }
+            self.fast_epoch = Epoch::ZERO;
+            self.fast_durable_seq = TabletSeq::ZERO;
+            self.slow_mut().full_fence = Some(next_f);
+        } else if next.fast_epoch.is_nonzero() {
+            if let Some(prev_f) = self.slow.as_deref_mut().and_then(|s| s.full_fence.as_mut()) {
+                let _ =
+                    prev_f.advance_primary_durable_seq_fast(next.fast_epoch, next.fast_durable_seq);
+            } else {
+                self.fast_epoch = next.fast_epoch;
+                self.fast_durable_seq = next.fast_durable_seq;
             }
         }
+
+        let mut next_extra_retry = Vec::new();
+        let mut next_extra_bounds = Vec::new();
+        let mut next_extra_staging = StagingRows::new();
         let mut clear_added_retry_ops = false;
         if let Some(next_slow) = next.slow {
-            let slow = self.slow_mut();
-            if let Some(cov) = next_slow.coverage {
-                slow.coverage = Some(cov);
-            }
-            if let Some(alloc) = next_slow.allocator {
-                slow.allocator = Some(alloc);
-            }
-            if let Some(dir) = next_slow.directory {
-                slow.directory = Some(dir);
-            }
-            if let Some(ledger) = next_slow.retry_ledger_override {
-                slow.retry_ledger_override = Some(ledger);
-                clear_added_retry_ops = true;
-            }
-            if !next_slow.appended_exemplars.is_empty() {
-                slow.appended_exemplars.extend(next_slow.appended_exemplars);
-            }
-            if !next_slow.added_dirty_defs.is_empty() {
-                slow.added_dirty_defs.extend(next_slow.added_dirty_defs);
+            next_extra_retry = next_slow.extra_retry_ops;
+            next_extra_bounds = next_slow.extra_uncommitted_bounds;
+            next_extra_staging = next_slow.extra_staging;
+            if next_slow.coverage.is_some()
+                || next_slow.allocator.is_some()
+                || next_slow.directory.is_some()
+                || next_slow.retry_ledger_override.is_some()
+                || !next_slow.appended_exemplars.is_empty()
+                || !next_slow.added_dirty_defs.is_empty()
+            {
+                let slow = self.slow_mut();
+                if let Some(cov) = next_slow.coverage {
+                    slow.coverage = Some(cov);
+                }
+                if let Some(alloc) = next_slow.allocator {
+                    slow.allocator = Some(alloc);
+                }
+                if let Some(dir) = next_slow.directory {
+                    slow.directory = Some(dir);
+                }
+                if let Some(ledger) = next_slow.retry_ledger_override {
+                    slow.retry_ledger_override = Some(ledger);
+                    slow.extra_retry_ops.clear();
+                    clear_added_retry_ops = true;
+                }
+                if !next_slow.appended_exemplars.is_empty() {
+                    slow.appended_exemplars.extend(next_slow.appended_exemplars);
+                }
+                if !next_slow.added_dirty_defs.is_empty() {
+                    slow.added_dirty_defs.extend(next_slow.added_dirty_defs);
+                }
             }
         }
         if clear_added_retry_ops {
-            self.added_retry_ops = TinyList::default();
+            self.first_retry_op = None;
         }
         if self
             .slow
             .as_deref()
             .is_none_or(|s| s.retry_ledger_override.is_none())
         {
-            for op in next.added_retry_ops.into_iter() {
-                self.added_retry_ops.push(op);
+            if let Some(op) = next.first_retry_op {
+                self.push_retry_op(op);
+            }
+            for op in next_extra_retry {
+                self.push_retry_op(op);
             }
         }
-        for bound in next.added_uncommitted_bounds.into_iter() {
-            self.added_uncommitted_bounds.push(bound);
+        if next.first_bound_seq != TabletSeq::ZERO {
+            self.push_bound(next.first_bound_seq, next.first_bound_range);
         }
-        if !next.appended_staging.is_empty() {
-            self.appended_staging.append(next.appended_staging);
+        for (seq, tr) in next_extra_bounds {
+            self.push_bound(seq, tr);
         }
+        if let Some(chunk) = next.first_staging_chunk {
+            self.push_staging_chunk(chunk);
+        }
+        if !next_extra_staging.is_empty() {
+            self.slow_mut().extra_staging.append(next_extra_staging);
+        }
+    }
+}
+
+/// Contiguous sorted-by-`TabletId` store of in-flight `PendingTabletState`s.
+/// Inactive slots (`last_lsn == 0`) stay warm in place so consecutive sync waves avoid
+/// `HashMap` hashing/probing/draining and retain `VecDeque` capacities across writes.
+#[derive(Default)]
+struct PendingTablets {
+    entries: Vec<(TabletId, (u64, PendingTabletState))>,
+    active: usize,
+}
+
+impl PendingTablets {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.active == 0
+    }
+
+    #[inline]
+    fn contains_key(&self, tid: &TabletId) -> bool {
+        self.entries
+            .binary_search_by_key(tid, |e| e.0)
+            .is_ok_and(|idx| self.entries[idx].1 .0 > 0)
+    }
+
+    #[inline]
+    fn get(&self, tid: &TabletId) -> Option<&(u64, PendingTabletState)> {
+        let idx = self.entries.binary_search_by_key(tid, |e| e.0).ok()?;
+        let slot = &self.entries[idx].1;
+        (slot.0 > 0).then_some(slot)
+    }
+
+    #[inline]
+    fn get_mut(&mut self, tid: &TabletId) -> Option<&mut (u64, PendingTabletState)> {
+        let idx = self.entries.binary_search_by_key(tid, |e| e.0).ok()?;
+        let slot = &mut self.entries[idx].1;
+        (slot.0 > 0).then_some(slot)
+    }
+
+    fn insert(&mut self, tid: TabletId, val: (u64, PendingTabletState)) {
+        match self.entries.binary_search_by_key(&tid, |e| e.0) {
+            Ok(idx) => {
+                let was_active = self.entries[idx].1 .0 > 0;
+                let now_active = val.0 > 0;
+                self.entries[idx].1 = val;
+                if !was_active && now_active {
+                    self.active += 1;
+                } else if was_active && !now_active {
+                    self.active -= 1;
+                }
+            }
+            Err(idx) => {
+                if val.0 > 0 {
+                    self.active += 1;
+                }
+                self.entries.insert(idx, (tid, val));
+            }
+        }
+    }
+
+    fn remove(&mut self, tid: &TabletId) -> Option<(u64, PendingTabletState)> {
+        let idx = self.entries.binary_search_by_key(tid, |e| e.0).ok()?;
+        let slot = &mut self.entries[idx].1;
+        if slot.0 == 0 {
+            return None;
+        }
+        let lsn = slot.0;
+        slot.0 = 0;
+        self.active -= 1;
+        let state = std::mem::replace(
+            &mut slot.1,
+            PendingTabletState {
+                durable_seq: TabletSeq::ZERO,
+                committed_seq: TabletSeq::ZERO,
+                primary_seq_epoch: None,
+                pending_retry_ops: TinyQueue::default(),
+                pending_uncommitted_bounds: TinyQueue::default(),
+                bounds_unsorted: false,
+                batch_added_bounds: TinyList::default(),
+                staging_samples: StagingRows::new(),
+                slow: None,
+            },
+        );
+        Some((lsn, state))
+    }
+
+    #[inline]
+    fn clear_all(&mut self) {
+        if self.active == 0 {
+            return;
+        }
+        for (_, (lsn, pending)) in &mut self.entries {
+            if *lsn > 0 {
+                *lsn = 0;
+                pending.reset_or_drop_slow();
+            }
+        }
+        self.active = 0;
+    }
+
+    #[inline]
+    fn clear_hard(&mut self) {
+        self.entries.clear();
+        self.active = 0;
+    }
+
+    #[inline]
+    fn activate_slot_at_index(
+        &mut self,
+        idx: usize,
+        live: &DiskTabletState,
+    ) -> (bool, u64, usize, usize, &mut (u64, PendingTabletState)) {
+        let slot = &mut self.entries[idx].1;
+        if slot.0 > 0 {
+            let prev_lsn = slot.0;
+            let base_staging_len = slot.1.staging_samples.len();
+            let base_retry_len = slot.1.pending_retry_ops.len();
+            (false, prev_lsn, base_staging_len, base_retry_len, slot)
+        } else {
+            let base_staging_len = slot.1.reseed_from_live(live);
+            let base_retry_len = slot.1.pending_retry_ops.len();
+            slot.0 = u64::MAX;
+            self.active += 1;
+            (true, 0, base_staging_len, base_retry_len, slot)
+        }
+    }
+
+    #[inline]
+    fn prepare_slot_sorted(
+        &mut self,
+        cursor: &mut usize,
+        tid: TabletId,
+        live: &DiskTabletState,
+    ) -> (bool, u64, usize, usize, &mut (u64, PendingTabletState)) {
+        while self.entries.get(*cursor).is_some_and(|e| e.0 < tid) {
+            *cursor += 1;
+        }
+        if self.entries.get(*cursor).is_some_and(|e| e.0 == tid) {
+            let idx = *cursor;
+            *cursor += 1;
+            return self.activate_slot_at_index(idx, live);
+        }
+        let (staged, base_staging_len) = live.stage_for_wal();
+        let base_retry_len = staged.pending_retry_ops.len();
+        let idx = *cursor;
+        self.entries.insert(idx, (tid, (u64::MAX, staged)));
+        self.active += 1;
+        *cursor = idx + 1;
+        (
+            true,
+            0,
+            base_staging_len,
+            base_retry_len,
+            &mut self.entries[idx].1,
+        )
+    }
+
+    fn prepare_slot_unsorted(
+        &mut self,
+        tid: TabletId,
+        live: &DiskTabletState,
+    ) -> (bool, u64, usize, usize, &mut (u64, PendingTabletState)) {
+        match self.entries.binary_search_by_key(&tid, |e| e.0) {
+            Ok(idx) => self.activate_slot_at_index(idx, live),
+            Err(idx) => {
+                let (staged, base_staging_len) = live.stage_for_wal();
+                let base_retry_len = staged.pending_retry_ops.len();
+                self.entries.insert(idx, (tid, (u64::MAX, staged)));
+                self.active += 1;
+                (
+                    true,
+                    0,
+                    base_staging_len,
+                    base_retry_len,
+                    &mut self.entries[idx].1,
+                )
+            }
+        }
+    }
+
+    fn deactivate_slot(&mut self, tid: TabletId) -> Option<Arc<RetryLedger>> {
+        let idx = self.entries.binary_search_by_key(&tid, |e| e.0).ok()?;
+        let slot = &mut self.entries[idx].1;
+        if slot.0 == 0 {
+            return None;
+        }
+        slot.0 = 0;
+        self.active -= 1;
+        let ledger = slot
+            .1
+            .slow
+            .as_deref_mut()
+            .and_then(|s| s.retry_ledger.take());
+        slot.1.reset_or_drop_slow();
+        ledger
+    }
+
+    #[inline]
+    fn trim_or_clear_at(
+        &mut self,
+        cursor: &mut usize,
+        tid: TabletId,
+        durable_seq: TabletSeq,
+        flushed_lsn: u64,
+        clear_all_mode: bool,
+    ) {
+        while self.entries.get(*cursor).is_some_and(|e| e.0 < tid) {
+            *cursor += 1;
+        }
+        if self.entries.get(*cursor).is_some_and(|e| e.0 == tid) {
+            let (last_lsn, pending) = &mut self.entries[*cursor].1;
+            *cursor += 1;
+            if *last_lsn == 0 {
+                return;
+            }
+            if clear_all_mode || *last_lsn <= flushed_lsn {
+                *last_lsn = 0;
+                self.active -= 1;
+                pending.reset_or_drop_slow();
+            } else {
+                pending.trim_published(durable_seq);
+            }
+        }
+    }
+
+    #[inline]
+    fn trim_or_clear_unsorted(
+        &mut self,
+        tid: TabletId,
+        durable_seq: TabletSeq,
+        flushed_lsn: u64,
+        clear_all_mode: bool,
+    ) {
+        if let Ok(idx) = self.entries.binary_search_by_key(&tid, |e| e.0) {
+            let (last_lsn, pending) = &mut self.entries[idx].1;
+            if *last_lsn == 0 {
+                return;
+            }
+            if clear_all_mode || *last_lsn <= flushed_lsn {
+                *last_lsn = 0;
+                self.active -= 1;
+                pending.reset_or_drop_slow();
+            } else {
+                pending.trim_published(durable_seq);
+            }
+        }
+    }
+
+    fn retain_active(
+        &mut self,
+        mut keep: impl FnMut(TabletId, &mut (u64, PendingTabletState)) -> bool,
+    ) {
+        if self.active == 0 {
+            return;
+        }
+        for (tid, slot) in &mut self.entries {
+            if slot.0 == 0 {
+                continue;
+            }
+            if !keep(*tid, slot) {
+                slot.0 = 0;
+                self.active -= 1;
+                slot.1.reset_or_drop_slow();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl std::ops::Index<&TabletId> for PendingTablets {
+    type Output = (u64, PendingTabletState);
+
+    fn index(&self, tid: &TabletId) -> &Self::Output {
+        self.get(tid)
+            .expect("tablet id missing from pending_tablets")
     }
 }
 
@@ -1904,7 +2289,7 @@ impl StagedTablets {
     fn get_or_take_pending(
         &mut self,
         tid: TabletId,
-        pending_tablets: &mut hashbrown::HashMap<TabletId, (u64, PendingTabletState)>,
+        pending_tablets: &mut PendingTablets,
         live: &DiskTabletState,
     ) -> &mut StagedTabletEntry {
         if self.max_tid.is_some_and(|max| tid <= max) {
@@ -2468,9 +2853,7 @@ pub struct PersistentTabletPool<F: Fs, C: Clock> {
     pending_wal_queue: VecDeque<PendingWalBatch>,
     // Seeds subsequent WAL stages only. Except for legacy mismatches, pending
     // rows belong solely to pending_wal_queue until ordered publication.
-    pending_tablets: hashbrown::HashMap<TabletId, (u64, PendingTabletState)>,
-    // Warm recycled PendingTabletState shells (retaining VecDeque capacities across sync waves).
-    pending_state_recycle: Vec<PendingTabletState>,
+    pending_tablets: PendingTablets,
     // Reusable scratch vectors for multi-batch `publish_wal_up_to` to avoid per-wave heap churn.
     publish_ready_scratch: Vec<PendingWalBatch>,
     publish_retry_scratch: Vec<PrimaryRetryTuple>,
@@ -3297,8 +3680,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             reclaimed_closed_segments: BTreeSet::new(),
             inflight_wal_flushes: 0,
             pending_wal_queue: VecDeque::new(),
-            pending_tablets: hashbrown::HashMap::new(),
-            pending_state_recycle: Vec::new(),
+            pending_tablets: PendingTablets::default(),
             publish_ready_scratch: Vec::new(),
             publish_retry_scratch: Vec::new(),
             deltas_vec_recycle: Vec::new(),
@@ -3755,37 +4137,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
 
     #[inline]
     fn clear_pending_tablets(&mut self) {
-        const MAX_RECYCLED: usize = 64;
-        if self.pending_tablets.is_empty() {
-            return;
-        }
-        for (_, (_, mut pending)) in self.pending_tablets.drain() {
-            if self.pending_state_recycle.len() < MAX_RECYCLED && pending.slow.is_none() {
-                pending.pending_retry_ops.clear();
-                pending.pending_uncommitted_bounds.clear();
-                pending.bounds_unsorted = false;
-                pending.batch_added_bounds = TinyList::default();
-                pending.staging_samples = StagingRows::new();
-                pending.primary_seq_epoch = None;
-                self.pending_state_recycle.push(pending);
-            }
-        }
-    }
-
-    #[inline]
-    fn stage_for_wal_recycled(
-        live: &DiskTabletState,
-        recycle: &mut Vec<PendingTabletState>,
-    ) -> (PendingTabletState, usize) {
-        if !live.staging_has_mismatched_seq {
-            if let Some(mut staged) = recycle.pop() {
-                staged.durable_seq = live.fence.durable_seq;
-                staged.committed_seq = live.fence.committed_seq;
-                staged.primary_seq_epoch = None;
-                return (staged, 0);
-            }
-        }
-        live.stage_for_wal()
+        self.pending_tablets.clear_all();
     }
 
     /// Publishes all staged WAL batches whose `end_lsn <= meta.flushed_lsn` into `self.tablets`
@@ -3795,8 +4147,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         self.inflight_wal_flushes = self.inflight_wal_flushes.saturating_sub(1);
         if self.poisoned {
             self.pending_wal_queue.clear();
-            self.pending_tablets.clear();
-            self.pending_state_recycle.clear();
+            self.pending_tablets.clear_hard();
             self.reclaimed_closed_segments.clear();
             return;
         }
@@ -3819,17 +4170,16 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         let apply_delta = |live: &mut DiskTabletState,
                            fences: &TabletFenceSnapshot,
                            tid: TabletId,
-                           delta: PendingTabletDelta,
+                           mut delta: PendingTabletDelta,
                            flush_indexes_tids: &mut Vec<TabletId>| {
             let prev_committed = live.fence.committed_seq;
-            match delta.fence {
-                PendingFenceUpdate::Unchanged => {}
-                PendingFenceUpdate::PrimaryDurableSeq { epoch, durable_seq } => {
-                    let _ = live
-                        .fence
-                        .advance_primary_durable_seq_fast(epoch, durable_seq);
-                }
-                PendingFenceUpdate::Full(mut delta_fence) => {
+            let mut ledger_overridden = false;
+            let mut dir_or_alloc_changed = false;
+            let mut extra_retry_ops = Vec::new();
+            let mut extra_uncommitted_bounds = Vec::new();
+            let mut extra_staging = StagingRows::new();
+            if let Some(mut slow) = delta.slow.take() {
+                if let Some(mut delta_fence) = slow.full_fence.take() {
                     let saved_cut = live.fence.checkpoint_cut_seq;
                     let fence_visible_changed = live.fence.committed_seq
                         != delta_fence.committed_seq
@@ -3860,12 +4210,11 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     if fence_visible_changed {
                         fences.sync_tablet(live.scope_group, &live.fence);
                     }
+                } else if delta.fast_epoch.is_nonzero() {
+                    let _ = live
+                        .fence
+                        .advance_primary_durable_seq_fast(delta.fast_epoch, delta.fast_durable_seq);
                 }
-            }
-
-            let mut ledger_overridden = false;
-            let mut dir_or_alloc_changed = false;
-            if let Some(slow) = delta.slow {
                 dir_or_alloc_changed = slow.directory.is_some() || slow.allocator.is_some();
                 if let Some(cov) = slow.coverage {
                     live.coverage = cov;
@@ -3888,10 +4237,19 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 for change in slow.added_dirty_defs {
                     live.mark_dirty_definitions(change.ids, change.node_lsn);
                 }
+                extra_retry_ops = slow.extra_retry_ops;
+                extra_uncommitted_bounds = slow.extra_uncommitted_bounds;
+                extra_staging = slow.extra_staging;
+            } else if delta.fast_epoch.is_nonzero() {
+                let _ = live
+                    .fence
+                    .advance_primary_durable_seq_fast(delta.fast_epoch, delta.fast_durable_seq);
             }
-            if !ledger_overridden && !delta.added_retry_ops.is_empty() {
+
+            if !ledger_overridden && (delta.first_retry_op.is_some() || !extra_retry_ops.is_empty())
+            {
                 let ledger = Arc::make_mut(&mut live.retry_ledger);
-                for op in delta.added_retry_ops.into_iter() {
+                for op in delta.first_retry_op.into_iter().chain(extra_retry_ops) {
                     match op {
                         PendingRetryOp::PrimaryRecord {
                             key,
@@ -3908,7 +4266,10 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 }
             }
             let new_committed = live.fence.committed_seq;
-            for (seq, tr) in delta.added_uncommitted_bounds.into_iter() {
+            if delta.first_bound_seq != TabletSeq::ZERO && delta.first_bound_seq > new_committed {
+                live.record_uncommitted_bounds(delta.first_bound_seq, delta.first_bound_range);
+            }
+            for (seq, tr) in extra_uncommitted_bounds {
                 if seq > new_committed {
                     live.record_uncommitted_bounds(seq, tr);
                 }
@@ -3918,8 +4279,11 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             }
             // Only recovery can introduce mismatched frames. Never
             // restore a replay prefix retired while this WAL was pending.
-            if !delta.appended_staging.is_empty() {
-                live.staging_samples.append(delta.appended_staging);
+            if let Some(chunk) = delta.first_staging_chunk {
+                live.staging_samples.push_chunk(chunk);
+            }
+            if !extra_staging.is_empty() {
+                live.staging_samples.append(extra_staging);
             }
             if (dir_or_alloc_changed || ledger_overridden) && !flush_indexes_tids.contains(&tid) {
                 flush_indexes_tids.push(tid);
@@ -3957,46 +4321,9 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                             .all(|(a, c)| a.0 == c.0)
                 });
             if uniform {
-                let keep_pending = !self.pending_wal_queue.is_empty();
+                let clear_all_mode = self.pending_wal_queue.is_empty();
                 let sorted = width >= 4 && ready[0].deltas.0.windows(2).all(|w| w[0].0 < w[1].0);
                 let mut batch_retry_ops = std::mem::take(&mut self.publish_retry_scratch);
-                let trim_pending_entry =
-                    |pending_tablets: &mut hashbrown::HashMap<
-                        TabletId,
-                        (u64, PendingTabletState),
-                    >,
-                     tid: TabletId,
-                     durable_seq: TabletSeq,
-                     flushed_lsn: u64| {
-                        if let Some((last_lsn, pending)) = pending_tablets.get_mut(&tid) {
-                            if *last_lsn > flushed_lsn {
-                                let has_override = pending
-                                    .slow
-                                    .as_deref()
-                                    .is_some_and(|s| s.retry_ledger.is_some());
-                                if !has_override && !pending.pending_retry_ops.is_empty() {
-                                    pending.pending_retry_ops.pop_front_while(|op| {
-                                        op.receipt().tablet_seq <= durable_seq
-                                    });
-                                }
-                                if !pending.pending_uncommitted_bounds.is_empty() {
-                                    pending
-                                        .pending_uncommitted_bounds
-                                        .pop_front_while(|(seq, _)| *seq <= durable_seq);
-                                    if pending.bounds_unsorted
-                                        && !pending.pending_uncommitted_bounds.is_empty()
-                                    {
-                                        pending
-                                            .pending_uncommitted_bounds
-                                            .retain(|(seq, _)| *seq > durable_seq);
-                                    }
-                                    if pending.pending_uncommitted_bounds.is_empty() {
-                                        pending.bounds_unsorted = false;
-                                    }
-                                }
-                            }
-                        }
-                    };
                 let apply_uniform_col =
                     |live: &mut DiskTabletState,
                      fences: &TabletFenceSnapshot,
@@ -4005,33 +4332,22 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                      col: usize,
                      retry_buf: &mut Vec<PrimaryRetryTuple>,
                      flush_indexes_tids: &mut Vec<TabletId>| {
-                        let first_epoch = match ready[0].deltas.0[col].1.fence {
-                            PendingFenceUpdate::PrimaryDurableSeq { epoch, .. } => Some(epoch),
-                            _ => None,
-                        };
-                        let all_fast_primary = first_epoch.is_some()
+                        let first_epoch = ready[0].deltas.0[col].1.fast_epoch;
+                        let all_fast_primary = first_epoch.is_nonzero()
                             && ready.iter().all(|b| {
                                 let d = &b.deltas.0[col].1;
                                 d.slow.is_none()
-                                    && matches!(
-                                        d.fence,
-                                        PendingFenceUpdate::PrimaryDurableSeq { epoch, .. }
-                                            if Some(epoch) == first_epoch
-                                    )
-                                    && d.added_retry_ops.rest.is_empty()
-                                    && d.added_retry_ops.first.as_ref().is_none_or(|op| {
+                                    && d.fast_epoch == first_epoch
+                                    && d.first_retry_op.as_ref().is_none_or(|op| {
                                         matches!(op, PendingRetryOp::PrimaryRecord { .. })
                                     })
                             });
                         if all_fast_primary {
-                            let epoch = first_epoch.expect("checked Some");
-                            if let PendingFenceUpdate::PrimaryDurableSeq { durable_seq, .. } =
-                                ready[ready.len() - 1].deltas.0[col].1.fence
-                            {
-                                let _ = live
-                                    .fence
-                                    .advance_primary_durable_seq_fast(epoch, durable_seq);
-                            }
+                            let durable_seq =
+                                ready[ready.len() - 1].deltas.0[col].1.fast_durable_seq;
+                            let _ = live
+                                .fence
+                                .advance_primary_durable_seq_fast(first_epoch, durable_seq);
                             retry_buf.clear();
                             let committed = live.fence.committed_seq;
                             for batch in ready.iter_mut() {
@@ -4041,22 +4357,20 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                                     payload_sha256,
                                     receipt,
                                     now,
-                                }) = delta.added_retry_ops.first.take()
+                                }) = delta.first_retry_op.take()
                                 {
                                     retry_buf.push((key, payload_sha256, receipt, now));
                                 }
-                                if !delta.added_uncommitted_bounds.is_empty() {
-                                    let bounds =
-                                        std::mem::take(&mut delta.added_uncommitted_bounds);
-                                    for (seq, tr) in bounds.into_iter() {
-                                        if seq > committed {
-                                            live.record_uncommitted_bounds(seq, tr);
-                                        }
-                                    }
+                                if delta.first_bound_seq != TabletSeq::ZERO
+                                    && delta.first_bound_seq > committed
+                                {
+                                    live.record_uncommitted_bounds(
+                                        delta.first_bound_seq,
+                                        delta.first_bound_range,
+                                    );
                                 }
-                                if !delta.appended_staging.is_empty() {
-                                    live.staging_samples
-                                        .append(std::mem::take(&mut delta.appended_staging));
+                                if let Some(chunk) = delta.first_staging_chunk.take() {
+                                    live.staging_samples.push_chunk(chunk);
                                 }
                             }
                             if !retry_buf.is_empty() {
@@ -4072,6 +4386,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     };
                 if sorted {
                     let mut tablets_iter = self.tablets.iter_mut().peekable();
+                    let mut pending_cursor = 0usize;
                     for col in 0..width {
                         let tid = ready[0].deltas.0[col].0;
                         while tablets_iter.peek().is_some_and(|(&t, _)| t < tid) {
@@ -4088,14 +4403,13 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                                 &mut batch_retry_ops,
                                 &mut flush_indexes_tids,
                             );
-                            if keep_pending {
-                                trim_pending_entry(
-                                    &mut self.pending_tablets,
-                                    tid,
-                                    live.fence.durable_seq,
-                                    meta.flushed_lsn,
-                                );
-                            }
+                            self.pending_tablets.trim_or_clear_at(
+                                &mut pending_cursor,
+                                tid,
+                                live.fence.durable_seq,
+                                meta.flushed_lsn,
+                                clear_all_mode,
+                            );
                         }
                     }
                 } else {
@@ -4111,14 +4425,12 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                                 &mut batch_retry_ops,
                                 &mut flush_indexes_tids,
                             );
-                            if keep_pending {
-                                trim_pending_entry(
-                                    &mut self.pending_tablets,
-                                    tid,
-                                    live.fence.durable_seq,
-                                    meta.flushed_lsn,
-                                );
-                            }
+                            self.pending_tablets.trim_or_clear_unsorted(
+                                tid,
+                                live.fence.durable_seq,
+                                meta.flushed_lsn,
+                                clear_all_mode,
+                            );
                         }
                     }
                 }
@@ -4159,44 +4471,46 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 if batch.count_as_sync {
                     self.total_wal_syncs += 1;
                 }
-                let trim_inline = single_batch
-                    && !self.pending_wal_queue.is_empty()
+                let is_last_ready = single_batch
                     && self
                         .pending_wal_queue
                         .front()
                         .is_none_or(|next| next.end_lsn > meta.flushed_lsn);
-                for (tid, delta) in batch.deltas.0.drain(..) {
-                    if let Some(live) = self.tablets.get_mut(&tid) {
-                        apply_delta(live, &self.fences, tid, delta, &mut flush_indexes_tids);
-                        if trim_inline {
-                            if let Some((last_lsn, pending)) = self.pending_tablets.get_mut(&tid) {
-                                if *last_lsn > meta.flushed_lsn {
-                                    let durable_seq = live.fence.durable_seq;
-                                    let has_override = pending
-                                        .slow
-                                        .as_deref()
-                                        .is_some_and(|s| s.retry_ledger.is_some());
-                                    if !has_override && !pending.pending_retry_ops.is_empty() {
-                                        pending.pending_retry_ops.pop_front_while(|op| {
-                                            op.receipt().tablet_seq <= durable_seq
-                                        });
-                                    }
-                                    if !pending.pending_uncommitted_bounds.is_empty() {
-                                        pending
-                                            .pending_uncommitted_bounds
-                                            .pop_front_while(|(seq, _)| *seq <= durable_seq);
-                                        if pending.bounds_unsorted
-                                            && !pending.pending_uncommitted_bounds.is_empty()
-                                        {
-                                            pending
-                                                .pending_uncommitted_bounds
-                                                .retain(|(seq, _)| *seq > durable_seq);
-                                        }
-                                        if pending.pending_uncommitted_bounds.is_empty() {
-                                            pending.bounds_unsorted = false;
-                                        }
-                                    }
-                                }
+                let clear_all_mode = is_last_ready && self.pending_wal_queue.is_empty();
+                let sorted =
+                    batch.deltas.0.len() >= 4 && batch.deltas.0.windows(2).all(|w| w[0].0 < w[1].0);
+                if sorted {
+                    let mut tablets_iter = self.tablets.iter_mut().peekable();
+                    let mut pending_cursor = 0usize;
+                    for (tid, delta) in batch.deltas.0.drain(..) {
+                        while tablets_iter.peek().is_some_and(|(&t, _)| t < tid) {
+                            let _ = tablets_iter.next();
+                        }
+                        if tablets_iter.peek().is_some_and(|(&t, _)| t == tid) {
+                            let (_, live) = tablets_iter.next().expect("peeked tablet");
+                            apply_delta(live, &self.fences, tid, delta, &mut flush_indexes_tids);
+                            if is_last_ready {
+                                self.pending_tablets.trim_or_clear_at(
+                                    &mut pending_cursor,
+                                    tid,
+                                    live.fence.durable_seq,
+                                    meta.flushed_lsn,
+                                    clear_all_mode,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    for (tid, delta) in batch.deltas.0.drain(..) {
+                        if let Some(live) = self.tablets.get_mut(&tid) {
+                            apply_delta(live, &self.fences, tid, delta, &mut flush_indexes_tids);
+                            if is_last_ready {
+                                self.pending_tablets.trim_or_clear_unsorted(
+                                    tid,
+                                    live.fence.durable_seq,
+                                    meta.flushed_lsn,
+                                    clear_all_mode,
+                                );
                             }
                         }
                     }
@@ -4204,7 +4518,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 if self.deltas_vec_recycle.len() < 16 && batch.deltas.0.capacity() <= 128 {
                     self.deltas_vec_recycle.push(batch.deltas.0);
                 }
-                if trim_inline {
+                if is_last_ready {
                     trimmed_pending_inline = true;
                 }
             }
@@ -4219,46 +4533,19 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             let published = self.published_node_lsn;
             if trimmed_pending_inline {
                 self.pending_tablets
-                    .retain(|_, (last_lsn, _)| *last_lsn > published);
+                    .retain_active(|_, (last_lsn, _)| *last_lsn > published);
             } else {
                 let tablets = &self.tablets;
-                self.pending_tablets.retain(|&tid, (last_lsn, pending)| {
-                    if *last_lsn <= published {
-                        return false;
-                    }
-                    let has_override = pending
-                        .slow
-                        .as_deref()
-                        .is_some_and(|s| s.retry_ledger.is_some());
-                    let trim_retry = !has_override && !pending.pending_retry_ops.is_empty();
-                    let trim_bounds = !pending.pending_uncommitted_bounds.is_empty();
-                    if trim_retry || trim_bounds {
-                        if let Some(live) = tablets.get(&tid) {
-                            let durable_seq = live.fence.durable_seq;
-                            if trim_retry {
-                                pending
-                                    .pending_retry_ops
-                                    .pop_front_while(|op| op.receipt().tablet_seq <= durable_seq);
-                            }
-                            if trim_bounds {
-                                pending
-                                    .pending_uncommitted_bounds
-                                    .pop_front_while(|(seq, _)| *seq <= durable_seq);
-                                if pending.bounds_unsorted
-                                    && !pending.pending_uncommitted_bounds.is_empty()
-                                {
-                                    pending
-                                        .pending_uncommitted_bounds
-                                        .retain(|(seq, _)| *seq > durable_seq);
-                                }
-                                if pending.pending_uncommitted_bounds.is_empty() {
-                                    pending.bounds_unsorted = false;
-                                }
-                            }
+                self.pending_tablets
+                    .retain_active(|tid, (last_lsn, pending)| {
+                        if *last_lsn <= published {
+                            return false;
                         }
-                    }
-                    true
-                });
+                        if let Some(live) = tablets.get(&tid) {
+                            pending.trim_published(live.fence.durable_seq);
+                        }
+                        true
+                    });
             }
         }
         for tid in flush_indexes_tids {
@@ -4275,8 +4562,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         self.set_poisoned();
         self.inflight_wal_flushes = 0;
         self.pending_wal_queue.clear();
-        self.pending_tablets.clear();
-        self.pending_state_recycle.clear();
+        self.pending_tablets.clear_hard();
         self.publish_ready_scratch.clear();
         self.publish_retry_scratch.clear();
         self.deltas_vec_recycle.clear();
@@ -4348,59 +4634,85 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         base_retry_len: usize,
         added_dirty_defs: Vec<StagedDefinitions>,
     ) -> PendingTabletDelta {
-        let appended_staging = if !staged.staging_has_mismatched_seq() {
+        let (first_staging_chunk, extra_staging) = if !staged.staging_has_mismatched_seq() {
             debug_assert_eq!(base_staging_len, 0);
-            std::mem::take(&mut staged.staging_samples)
+            if let Some(single) = staged.staging_samples.take_single_chunk() {
+                (Some(single), StagingRows::new())
+            } else {
+                (None, std::mem::take(&mut staged.staging_samples))
+            }
         } else if staged.staging_samples.len() > base_staging_len {
             // Later legacy advances still need the full row-origin scan,
             // even when the original prefix was empty at this reservation.
             let mut copy = staged.staging_samples.clone();
-            copy.split_off(base_staging_len)
+            let mut tail = copy.split_off(base_staging_len);
+            if let Some(single) = tail.take_single_chunk() {
+                (Some(single), StagingRows::new())
+            } else {
+                (None, tail)
+            }
         } else {
-            StagingRows::new()
+            (None, StagingRows::new())
         };
-        let added_uncommitted_bounds = std::mem::take(&mut staged.batch_added_bounds);
+
+        let bounds = std::mem::take(&mut staged.batch_added_bounds);
+        let (first_bound_seq, first_bound_range) = bounds.first.unwrap_or((
+            TabletSeq::ZERO,
+            TimeRange {
+                min_ts: 0,
+                max_ts: 0,
+            },
+        ));
+        let extra_uncommitted_bounds = bounds.rest;
+
         let has_slow_fence = staged
             .slow
             .as_deref()
             .is_some_and(|s| s.fence_override.is_some());
-        let delta_fence = if has_slow_fence {
+        let (fast_epoch, fast_durable_seq, full_fence) = if has_slow_fence {
             let slow = staged.slow.as_deref_mut().expect("slow fence");
             let fence = slow.fence_override.as_mut().expect("fence override");
             let slot_delta = std::mem::take(&mut fence.max_local_by_slot);
             let mut copy = fence.clone_without_slot_maxima();
             copy.max_local_by_slot = slot_delta;
-            PendingFenceUpdate::Full(Box::new(copy))
+            (Epoch::ZERO, TabletSeq::ZERO, Some(Box::new(copy)))
         } else if let Some(epoch) = staged.primary_seq_epoch {
-            PendingFenceUpdate::PrimaryDurableSeq {
-                epoch,
-                durable_seq: staged.durable_seq,
-            }
+            (epoch, staged.durable_seq, None)
         } else {
-            PendingFenceUpdate::Unchanged
+            (Epoch::ZERO, TabletSeq::ZERO, None)
         };
 
         let has_retry_override = staged
             .slow
             .as_deref()
             .is_some_and(|s| s.retry_ledger.is_some());
-        let added_retry_ops = if has_retry_override {
-            TinyList::default()
+        let (first_retry_op, extra_retry_ops) = if has_retry_override {
+            (None, Vec::new())
         } else {
-            let mut ops = TinyList::default();
             let cur_len = staged.pending_retry_ops.len();
             if cur_len == base_retry_len + 1 {
-                if let Some(op) = staged.pending_retry_ops.back() {
-                    ops.first = Some(op.clone());
-                }
+                (staged.pending_retry_ops.back().cloned(), Vec::new())
             } else if cur_len > base_retry_len {
-                for op in staged.pending_retry_ops.iter().skip(base_retry_len) {
-                    ops.push(op.clone());
-                }
+                let mut iter = staged
+                    .pending_retry_ops
+                    .iter()
+                    .skip(base_retry_len)
+                    .cloned();
+                let first = iter.next();
+                let rest: Vec<_> = iter.collect();
+                (first, rest)
+            } else {
+                (None, Vec::new())
             }
-            ops
         };
-        let slow_delta = if staged.slow.is_some() || !added_dirty_defs.is_empty() {
+
+        let needs_slow = full_fence.is_some()
+            || staged.slow.is_some()
+            || !added_dirty_defs.is_empty()
+            || !extra_retry_ops.is_empty()
+            || !extra_uncommitted_bounds.is_empty()
+            || !extra_staging.is_empty();
+        let slow_delta = if needs_slow {
             let (coverage, allocator, directory, retry_ledger_override, appended_exemplars) =
                 if let Some(slow) = staged.slow.as_deref_mut() {
                     (
@@ -4413,18 +4725,26 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 } else {
                     (None, None, None, None, Vec::new())
                 };
-            if coverage.is_some()
+            if full_fence.is_some()
+                || coverage.is_some()
                 || allocator.is_some()
                 || directory.is_some()
                 || retry_ledger_override.is_some()
+                || !extra_retry_ops.is_empty()
+                || !extra_uncommitted_bounds.is_empty()
+                || !extra_staging.is_empty()
                 || !appended_exemplars.is_empty()
                 || !added_dirty_defs.is_empty()
             {
                 Some(Box::new(PendingSlowDelta {
+                    full_fence,
                     coverage,
                     allocator,
                     directory,
                     retry_ledger_override,
+                    extra_retry_ops,
+                    extra_uncommitted_bounds,
+                    extra_staging,
                     appended_exemplars,
                     added_dirty_defs,
                 }))
@@ -4436,10 +4756,12 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         };
 
         PendingTabletDelta {
-            fence: delta_fence,
-            added_retry_ops,
-            added_uncommitted_bounds,
-            appended_staging,
+            fast_epoch,
+            fast_durable_seq,
+            first_retry_op,
+            first_bound_seq,
+            first_bound_range,
+            first_staging_chunk,
             slow: slow_delta,
         }
     }
@@ -5508,7 +5830,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         &mut self,
         mut batch: NodeWriteBatch,
         start_timestamps_per_sub: &[Vec<i64>],
-        mut preverified: Vec<Option<PreVerifiedPrimaryFloats>>,
+        preverified: Vec<Option<PreVerifiedPrimaryFloats>>,
     ) -> PreparedWriteBatch<F> {
         let sub_count = batch.sub_batches.len();
         if let Err(poison_err) = self.check_not_poisoned() {
@@ -5556,21 +5878,16 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         let start_lsn = self.next_reserved_node_lsn;
         let predicted_end_lsn = start_lsn.saturating_add(sub_count.saturating_sub(1) as u64);
 
-        if preverified.len() < sub_count {
-            preverified.resize_with(sub_count, || None);
-        }
+        let mut pre_iter = preverified.into_iter();
         let sorted_tablets = sub_count >= 4
             && batch
                 .sub_batches
                 .windows(2)
                 .all(|w| w[0].tablet_id < w[1].tablet_id);
         let mut sorted_iter = sorted_tablets.then(|| self.tablets.iter().peekable());
-        for (idx, (sub, pre)) in batch
-            .sub_batches
-            .iter_mut()
-            .zip(preverified.into_iter())
-            .enumerate()
-        {
+        let mut pending_cursor = 0usize;
+        for (idx, sub) in batch.sub_batches.iter_mut().enumerate() {
+            let pre = pre_iter.next().flatten();
             let starts = start_timestamps_per_sub
                 .get(idx)
                 .map_or(&[][..], Vec::as_slice);
@@ -5600,25 +5917,13 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             };
             match live_opt {
                 Some(live) => {
-                    let (was_vacant, prev_lsn, base_staging_len, base_retry_len, slot) = match self
-                        .pending_tablets
-                        .entry(tid)
-                    {
-                        hashbrown::hash_map::Entry::Occupied(occ) => {
-                            let slot = occ.into_mut();
-                            let prev_lsn = slot.0;
-                            let base_staging_len = slot.1.staging_samples.len();
-                            let base_retry_len = slot.1.pending_retry_ops.len();
-                            (false, prev_lsn, base_staging_len, base_retry_len, slot)
-                        }
-                        hashbrown::hash_map::Entry::Vacant(vac) => {
-                            let (staged, base_staging_len) =
-                                Self::stage_for_wal_recycled(live, &mut self.pending_state_recycle);
-                            let base_retry_len = staged.pending_retry_ops.len();
-                            let slot = vac.insert((0, staged));
-                            (true, 0, base_staging_len, base_retry_len, slot)
-                        }
-                    };
+                    let (was_vacant, prev_lsn, base_staging_len, base_retry_len, slot) =
+                        if sorted_tablets {
+                            self.pending_tablets
+                                .prepare_slot_sorted(&mut pending_cursor, tid, live)
+                        } else {
+                            self.pending_tablets.prepare_slot_unsorted(tid, live)
+                        };
                     dirty_defs.clear();
                     match Self::stage_primary_sub_batch(
                         now_ms,
@@ -5655,14 +5960,8 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                         }
                         Ok((ack, None)) => {
                             if was_vacant {
-                                if let Some((_, mut staged)) = self.pending_tablets.remove(&tid) {
-                                    if let Some(ledger) = staged
-                                        .slow
-                                        .as_deref_mut()
-                                        .and_then(|s| s.retry_ledger.take())
-                                    {
-                                        immediate_ledgers.push((tid, ledger));
-                                    }
+                                if let Some(ledger) = self.pending_tablets.deactivate_slot(tid) {
+                                    immediate_ledgers.push((tid, ledger));
                                 }
                             }
                             let needs_wal = ack.receipt.tablet_seq > live.fence.durable_seq;
@@ -5673,14 +5972,8 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                         }
                         Err(e) => {
                             if was_vacant {
-                                if let Some((_, mut staged)) = self.pending_tablets.remove(&tid) {
-                                    if let Some(ledger) = staged
-                                        .slow
-                                        .as_deref_mut()
-                                        .and_then(|s| s.retry_ledger.take())
-                                    {
-                                        immediate_ledgers.push((tid, ledger));
-                                    }
+                                if let Some(ledger) = self.pending_tablets.deactivate_slot(tid) {
+                                    immediate_ledgers.push((tid, ledger));
                                 }
                             }
                             tentative_results.push((Err(e), false, None));
@@ -9453,13 +9746,18 @@ mod tests {
         let deltas = &pool.pending_wal_queue;
         let mut chunks = Vec::new();
         for (i, seq) in [2, 3].into_iter().enumerate() {
-            let rows = &deltas[i].deltas[&tid].appended_staging;
-            assert_eq!(rows.len(), 1);
-            assert_eq!(rows.back().unwrap().1.origin.tablet_seq, seq);
-            assert_eq!(Arc::strong_count(&rows.chunks[0]), 1);
-            chunks.push(Arc::as_ptr(&rows.chunks[0]));
+            let delta = &deltas[i].deltas[&tid];
+            assert_eq!(delta.staging_len(), 1);
+            let chunk = delta.first_staging_chunk.as_ref().expect("single chunk");
+            let last_seq = match chunk.as_ref() {
+                staging::Chunk::Full(rows) => rows.last().unwrap().1.origin.tablet_seq,
+                staging::Chunk::Floats(hdr, _) => hdr.origin().tablet_seq,
+            };
+            assert_eq!(last_seq, seq);
+            assert_eq!(Arc::strong_count(chunk), 1);
+            chunks.push(Arc::as_ptr(chunk));
         }
-        assert!(deltas[2].deltas[&tid].appended_staging.is_empty());
+        assert!(deltas[2].deltas[&tid].staging_is_empty());
 
         // Publish seq 2 only. Checkpoint removes seq 1 while seq 2 is
         // durable but uncommitted and seq 3 plus its commit are in flight.
@@ -9618,12 +9916,7 @@ mod tests {
         let write = prepare_existing_row(&mut pool, series, 2);
         assert!(STAGING_CLONES.get() > clones);
         assert_eq!(pool.pending_tablets[&tid].1.staging_samples.len(), 3);
-        assert_eq!(
-            pool.pending_wal_queue[0].deltas[&tid]
-                .appended_staging
-                .len(),
-            1
-        );
+        assert_eq!(pool.pending_wal_queue[0].deltas[&tid].staging_len(), 1);
         let PreparedCommitAdvance::Pending(commit) = pool
             .prepare_advance_committed_batch(&[(tid, epoch, TabletSeq(2))])
             .unwrap()
@@ -10367,12 +10660,7 @@ mod tests {
         assert_eq!(pool.next_reserved_node_lsn, next + 2);
         let pending = &pool.pending_tablets[&tid].1;
         assert!(pending.staging_samples.is_empty());
-        assert_eq!(
-            pool.pending_wal_queue[0].deltas[&tid]
-                .appended_staging
-                .len(),
-            2
-        );
+        assert_eq!(pool.pending_wal_queue[0].deltas[&tid].staging_len(), 2);
         assert!(pending
             .directory(&pool.tablets[&tid])
             .contains_series(id(3)));
@@ -10504,7 +10792,7 @@ mod tests {
             1
         );
         for pending in &pool.pending_wal_queue {
-            assert_eq!(pending.deltas[&tid].appended_staging.len(), 1);
+            assert_eq!(pending.deltas[&tid].staging_len(), 1);
         }
         pool.enable_catalog_v2();
         let shared = parking_lot::Mutex::new(pool);
