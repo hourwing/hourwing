@@ -292,7 +292,18 @@ let lastUpdated;
 let queryId = 0;
 const pageSize = 24;
 
-function pairState(tablet) {
+// Older cluster reports omit the factor. A missing secondary alone never implies RF=1.
+function replicationFactor(data) {
+  return data?.replication_factor === 1 ? 1 : 2;
+}
+
+function pairState(tablet, rf = 2) {
+  if (rf === 1) {
+    const primary = [tablet.primary_healthy, tablet.primary_lease_valid, tablet.primary_caught_up];
+    if (tablet.primary_node == null || tablet.secondary_node != null || primary.includes(false)) return "issue";
+    return primary.every(value => value === true) && Number.isSafeInteger(tablet.primary_committed_seq)
+      ? "ok" : "unknown";
+  }
   const reported = [tablet.primary_healthy, tablet.primary_lease_valid, tablet.primary_caught_up,
     tablet.secondary_healthy, tablet.secondary_caught_up];
   const positionsKnown = Number.isSafeInteger(tablet.primary_committed_seq) &&
@@ -303,35 +314,36 @@ function pairState(tablet) {
   return positionsKnown && reported.every(value => value === true) ? "ok" : "unknown";
 }
 
-function needsAttention(tablet) {
-  const state = pairState(tablet);
+function needsAttention(tablet, rf) {
+  const state = pairState(tablet, rf);
   return state === "issue" || state === "different";
 }
 
-function selectTablets(tablets, filter, alertsOnly, requestedPage) {
-  const visible = tablets.filter(tablet => (!alertsOnly || needsAttention(tablet)) &&
+function selectTablets(tablets, filter, alertsOnly, requestedPage, rf = 2) {
+  const visible = tablets.filter(tablet => (!alertsOnly || needsAttention(tablet, rf)) &&
     (!filter || String(tablet.tablet_id) === filter));
   const last = Math.max(Math.ceil(visible.length / pageSize) - 1, 0);
   const current = Math.max(0, Math.min(requestedPage, last));
   return {total: visible.length, last, current, items: visible.slice(current * pageSize, (current + 1) * pageSize)};
 }
 
-function renderOverview(nodes, tablets) {
+function renderOverview(nodes, tablets, rf) {
   const dict = I18N[activeLang];
-  const states = tablets.map(pairState);
+  const okLabel = rf === 1 ? (activeLang === "en" ? "ready" : "就绪") : dict.synced;
+  const states = tablets.map(tablet => pairState(tablet, rf));
   const errors = states.filter(state => state === "issue").length;
   const different = states.filter(state => state === "different").length;
   const ready = states.filter(state => state === "ok").length;
   const unknown = tablets.length - ready - errors - different;
   const tally = $("coverage-tally");
-  const positionsOnly = tablets.length > 0 && tablets.every(tablet =>
+  const positionsOnly = rf === 2 && tablets.length > 0 && tablets.every(tablet =>
     tablet.primary_caught_up == null && tablet.secondary_caught_up == null);
   if (positionsOnly) {
     const matching = tablets.filter(tablet => Number.isSafeInteger(tablet.primary_committed_seq) &&
       tablet.primary_committed_seq === tablet.secondary_committed_seq).length;
     tally.replaceChildren(el("strong", "", fmtInt(matching)), " / " + fmtInt(tablets.length) + " " + dict.matching);
   } else {
-    tally.replaceChildren(el("strong", "", fmtInt(ready)), " / " + fmtInt(tablets.length) + " " + dict.synced);
+    tally.replaceChildren(el("strong", "", fmtInt(ready)), " / " + fmtInt(tablets.length) + " " + okLabel);
   }
   $("alerts").hidden = !(errors + different);
   $("alerts").textContent = fmtInt(errors + different);
@@ -346,7 +358,7 @@ function renderOverview(nodes, tablets) {
       "#" + group[0].tablet_id + " – #" + group[group.length - 1].tablet_id;
     const block = el("button", state);
     block.type = "button";
-    const titles = {issue: dict.alerts, different: dict.different, unknown: dict.not_reported, ok: dict.synced};
+    const titles = {issue: dict.alerts, different: dict.different, unknown: dict.not_reported, ok: okLabel};
     block.title = label + " · " + titles[state];
     block.setAttribute("aria-label", block.title);
     block.addEventListener("click", () => {
@@ -358,7 +370,7 @@ function renderOverview(nodes, tablets) {
   }
   const legend = $("coverage-legend");
   legend.replaceChildren();
-  if (ready) legend.append(el("span", "ok-key", fmtInt(ready) + " " + dict.synced));
+  if (ready) legend.append(el("span", "ok-key", fmtInt(ready) + " " + okLabel));
   if (positionsOnly) legend.append(el("span", "unknown-key", dict.not_reported));
   else if (unknown) legend.append(el("span", "unknown-key", fmtInt(unknown) + " " + dict.not_reported));
   if (different) legend.append(el("span", "different-key", fmtInt(different) + " " + dict.different));
@@ -398,12 +410,14 @@ function showView() {
     else link.removeAttribute("aria-current");
   });
   if (view === "query" && queryId === 0) runPromql();
-  if (view === "replicas" && lastClusterData) renderTablets(lastClusterData.tablets || []);
+  if (view === "replicas" && lastClusterData) renderTablets(lastClusterData);
 }
 
-function renderTablets(tablets) {
+function renderTablets(data) {
+  const tablets = Array.isArray(data?.tablets) ? data.tablets : [];
+  const rf = replicationFactor(data);
   const dict = I18N[activeLang];
-  const selected = selectTablets(tablets, $("tablet-filter").value.trim(), $("needs-attention").checked, selectedPage);
+  const selected = selectTablets(tablets, $("tablet-filter").value.trim(), $("needs-attention").checked, selectedPage, rf);
   selectedPage = selected.current;
   $("previous").disabled = selectedPage === 0;
   $("next").disabled = selectedPage === selected.last;
@@ -412,7 +426,7 @@ function renderTablets(tablets) {
   const grid = $("tablets-grid");
   grid.replaceChildren();
   for (const tablet of selected.items) {
-    const card = el("article", "tablet-card" + (needsAttention(tablet) ? " warn" : ""));
+    const card = el("article", "tablet-card" + (needsAttention(tablet, rf) ? " warn" : ""));
     const head = el("div", "tablet-head");
     head.append(el("strong", "", "Tablet #" + tablet.tablet_id),
       el("span", "", tablet.slot_start + "–" + tablet.slot_end + " · e" + tablet.epoch));
@@ -421,11 +435,12 @@ function renderTablets(tablets) {
       tablet.primary_lease_valid === false ? dict.no_lease :
       tablet.primary_healthy === true && tablet.primary_lease_valid === true && tablet.primary_caught_up === true
         ? dict.lease_ok : dict.incomplete;
-    const state = pairState(tablet) === "different" ? "different" : secondaryState(tablet);
-    for (const [role, id, detail, seq] of [
-      ["PRI", tablet.primary_node, primary, tablet.primary_committed_seq],
-      ["SEC", tablet.secondary_node, dict[state] || state, tablet.secondary_committed_seq]
-    ]) {
+    const replicas = [["PRI", tablet.primary_node, primary, tablet.primary_committed_seq]];
+    if (rf === 2) {
+      const state = pairState(tablet) === "different" ? "different" : secondaryState(tablet);
+      replicas.push(["SEC", tablet.secondary_node, dict[state] || state, tablet.secondary_committed_seq]);
+    }
+    for (const [role, id, detail, seq] of replicas) {
       const row = el("div", "replica-row");
       row.append(el("span", "replica-tag", role), el("span", "", id == null ? "—" : "node-" + id),
         el("span", "replica-detail", detail + " · " + (seq == null ? "—" : fmtInt(seq))));
@@ -450,7 +465,8 @@ function renderCluster(data) {
   const activeKnown = nodes.length > 0 && nodes.every(node => node.reachable) && summary.total_active_series != null;
   const clusterName = data.cluster || "hourwing";
   $("console-title").textContent = clusterName;
-  const coverage = renderOverview(nodes, tablets);
+  const rf = replicationFactor(data);
+  const coverage = renderOverview(nodes, tablets, rf);
   const degraded = coverage.errors > 0 || selfInfo.healthy === false ||
     nodes.some(node => node.healthy === false || node.reachable === false || node.poisoned);
   const partial = coverage.partial || !tablets.length || !nodes.length ||
@@ -468,9 +484,10 @@ function renderCluster(data) {
   if (hostBar) {
     const en = activeLang === "en";
     const build = data.build ? ` · ${en ? "Build" : "构建"} ${data.build}` : "";
+    const deployment = rf === 1 ? (en ? "Single node" : "单机版") : (en ? "Cluster" : "集群");
     const pills = [
-      el("span", "spec-pill", `${en ? "Cluster" : "集群"} ${clusterName}${build}`),
-      el("span", "spec-pill", `RF=2 · ${tablets.length} Tablets`),
+      el("span", "spec-pill", `${deployment} ${clusterName}${build}`),
+      el("span", "spec-pill", `RF=${rf} · ${tablets.length} Tablets`),
     ];
     if (storageHost) {
       pills.push(el("span", "spec-pill spec-pill-storage", `${en ? "Storage" : "存储"} · ${fmtHostSpec(storageHost)}`));
@@ -504,8 +521,8 @@ function renderCluster(data) {
       val: activeKnown ? fmtInt(totalActiveSeries) : "—",
       sub: !activeKnown ? (en ? "Incomplete data" : "节点数据不完整") : totalActiveSeries > 0
         ? (activeLang === "en"
-            ? `RF=2 target: ${fmtInt(totalActiveSeries * 2)} copies`
-            : `双副本目标 ${fmtInt(totalActiveSeries * 2)} 份`)
+            ? `RF=${rf} target: ${fmtInt(totalActiveSeries * rf)} copies`
+            : `RF=${rf} 目标 ${fmtInt(totalActiveSeries * rf)} 份`)
         : (activeLang === "en" ? "Warming up series..." : "等待序列加载..."),
     },
     {
@@ -596,11 +613,11 @@ function renderCluster(data) {
     tbody.append(tr);
   }
 
-  // Tablets RF=2 placement grid
+  // Tablet placement
   const maxSeq = tablets.reduce((m, t) => Math.max(m, Number(t.primary_committed_seq || 0)), 0);
   const tSummary = $("tablets-summary");
   tSummary.replaceChildren(
-    el("span", "chip", `${tablets.length} Tablets (RF=2)`),
+    el("span", "chip", `${tablets.length} Tablets (RF=${rf})`),
     el("span", "chip", `Leases: ${leasesOk}/${tablets.length}`),
     el("span", "chip", `Max seq: ${fmtInt(maxSeq)}`),
   );
@@ -609,7 +626,7 @@ function renderCluster(data) {
     if (progress) tSummary.append(el("span", "chip", progress));
   }
 
-  if (location.hash === "#replicas") renderTablets(tablets);
+  if (location.hash === "#replicas") renderTablets(data);
   const selectedScope = $("query-scope").value;
   const scopes = new Set(["hourwing-internal", "default", ...routes.map(route => route.route_key)]);
   const selector = $("query-scope");
@@ -659,16 +676,16 @@ function renderCluster(data) {
   pBox.append(el("div", "", smText), el("div", "", retText));
   const byRoute = Array.isArray(summary.active_series_by_route) ? summary.active_series_by_route : [];
   if (Array.isArray(summary.active_series_by_route)) {
-    renderCardinalityByRoute(totalActiveSeries, byRoute);
+    renderCardinalityByRoute(totalActiveSeries, byRoute, rf);
   }
 }
 
-function renderCardinalityByRoute(totalActive, byRoute) {
+function renderCardinalityByRoute(totalActive, byRoute, rf) {
   const stats = $("tsdb-stats");
   stats.replaceChildren();
   const pairs = [
-    [activeLang === "en" ? "Total Active Series" : "全集群活跃序列", fmtInt(totalActive)],
-    [activeLang === "en" ? "Target copies (RF=2)" : "目标副本数 (RF=2)", fmtInt(totalActive * 2)],
+    [activeLang === "en" ? "Total Active Series" : "活跃序列总数", fmtInt(totalActive)],
+    [activeLang === "en" ? `Target copies (RF=${rf})` : `目标副本数 (RF=${rf})`, fmtInt(totalActive * rf)],
     [activeLang === "en" ? "Active RouteKeys" : "活跃租户数", fmtInt(byRoute.length)],
   ];
   for (const [label, val] of pairs) {
@@ -879,7 +896,7 @@ document.addEventListener("DOMContentLoaded", () => {
   for (const id of ["tablet-filter", "needs-attention", "previous", "next"]) {
     $(id).addEventListener(id === "tablet-filter" ? "input" : "click", () => {
       selectedPage = id === "previous" ? selectedPage - 1 : id === "next" ? selectedPage + 1 : 0;
-      renderTablets(lastClusterData?.tablets || []);
+      renderTablets(lastClusterData);
     });
   }
   function clearQuery() {

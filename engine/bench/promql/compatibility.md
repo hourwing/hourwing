@@ -445,7 +445,7 @@ From the repository root, set `CORPUS` to the corrected gzip and `BINARY` to a
 candidate executable. Use a fresh directory so each command can create its
 own receipt. Full replay returns 1 on any upstream diff or block, with the
 report saved. The named gate separately returns 1 on a diff or block within
-its frozen list. [Engine query API](../../README.md#prometheus-query-api)
+its frozen list. [Engine query API](https://github.com/hourwing/hourwing/blob/29416b9111746173f263aa857f0b48970889c520/engine/README.md#prometheus-query-api)
 · [Roadmap](../../../ROADMAP.md)
 
 ```sh
@@ -517,7 +517,7 @@ smoke is at `/tmp/hourwing-promql-first-pass.dudDbxt9/`. Distributed query assem
 coverage still need the separate cross-shard acceptance in the roadmap.
 Real sender and native histogram lifecycle evidence have their own harnesses.
 [Roadmap cluster acceptance](../../../ROADMAP.md)
-· [Native histogram lifecycle](README.md#native-histogram-lifecycle)
+· [Native histogram lifecycle](https://github.com/hourwing/hourwing/blob/29416b9111746173f263aa857f0b48970889c520/engine/bench/promql/README.md#native-histogram-lifecycle)
 
 ## Benchmark inventory
 

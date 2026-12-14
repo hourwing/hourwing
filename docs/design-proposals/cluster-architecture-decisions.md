@@ -8,7 +8,7 @@
 
 ## 0. 不能改变的约束
 
-以下来自 `CLAUDE.md` 和已确认的产品决定，任何方案都必须满足：
+以下约束适用于集群。[单机版](single-node-mode.md)使用同一存储引擎，启动时明确选择单副本，集群不能自动降级为单副本。
 
 1. 默认 2 副本。客户端收到成功之前，涉及的每个分片的两个副本都已持久化。
 2. 单个节点故障后，已确认写入零丢失，集群仍能读写。
@@ -234,15 +234,14 @@
 
 ---
 
-## 14. 当前过渡与执行规则
+## 14. 旧架构退役记录
 
-2026-11-30 双文档联合定稿后执行边界如下：
+2026-11-30 冻结的是旧引擎和固定成员协议。现行部署方式见[配置说明](../configuration.md)，进度见[路线图](../../ROADMAP.md)。
 
 - **永久冻结固定 A/B/C 集群方向与独立单机版外壳**：不再开发、验收或演练 `cluster_store`、`http/cluster`、`shards.rs` 与 `rf2-successor` 固定三成员协议，也不再安排单独的“单机对 VM 单机”云端正式压测；暂停前的 C-first 改动已归档至参考分支 `archive/c-first-epoch4`，保持不合入 `main`。
 - **M1 前置条件已全部满足**：
-  1. 本集群架构决策文档（D1–D11）与 [产品隔离、自适应块管理与高基数规格](product-partitioning-and-adaptive-compaction.md) 均已拍板定稿并同步写入 `CLAUDE.md`；
+  1. 本集群架构决策文档（D1–D11）与 [产品隔离、自适应块管理与高基数规格](product-partitioning-and-adaptive-compaction.md) 均已定稿；
   2. 早期云机 W（`<cvm-instance-id>`）HARD 重启后首次冷读退出的根因已核实归档（系初代夹具拦截合法后台 checkpoint 的 WAL 段轮转且未先打包 `store/`，v2 `cold_replay.py` 已修复并在本地 Linux VZ 完成 40/40 按位复验，见 [根因核实记录](../evidence/2026-11-25-w-hard-cold-replay-root-cause.md)）。**状态：已解释，待真机确认**——“引擎未丢数”是由夹具缺陷与本地同提交复现推断得出，当时云盘数据已不可读；本地 VZ 强制断电与云盘掉电的缓存语义也不完全相同，须在 M1 收口的云盘或物理盘真机冷读中确认。
-- **双线并行推进规则**：负责人已确认继续推进 M1；先行落地一页 **Tablet 引擎接口契约**与 TLA+ 形式化规格（覆盖 D2、D3、D5 整 tablet 迁移、D8），并按第 15 节由 **分布式骨架线** 与 **Tablet 存储与流式算子内核线** 按模块边界并行推进（日常启停仍以飞书 `control.json` 为准）。
 
 ---
 
@@ -252,14 +251,14 @@
 
 | 门禁 | 产物与通过条件 | 不通过时 |
 | --- | --- | --- |
-| M1-G0 已完成 | D1–D11 与 `RouteKey` 规格定稿，写入 `CLAUDE.md` 与 `ROADMAP.md`；复审补充 D12 | — |
+| M1-G0 已完成 | D1–D11 与 `RouteKey` 规格定稿，见[路线图](../../ROADMAP.md)；复审补充 D12 | — |
 | M1-G1 已完成（2026-11-30） | 权威契约 [tablet-engine-contract.md](tablet-engine-contract.md) 与契约核心包 [`hourwing-tablet-contract`](../../engine/crates/hourwing-tablet-contract/src/lib.rs) 已落地（完整覆盖共享 WAL 与 tablet 逻辑流、可见性 ≤ 提交水位、主分配 `SeriesID` 与入组继承 `max_local_id`/补历史定义帧、冲突版本 `(epoch, tablet_seq, ordinal)`、相对年龄账本窗口、全字段校验逻辑范围导出与安装、L0 多 scope 段、fence 与前滚、分叉/非分叉旧副本 `RetainedSource` 前缀钳制回收屏障与整副本重建、双向漂移安全双检租约与 sans-IO 仿真接口；37 项单测与全工作区离线 clippy 零警告通过） | 契约未覆盖任一项，不得开始轨道 1/2 的实现 |
 | M1-G2 已完成（2026-11-30） | TLA+ 规约与 TLC 检验套件 [specs/tla/README.md](../../specs/tla/README.md) 已完成：正向完整 BFS 状态空间穷举（`states_left_on_queue = 0`，`Inv1`–`Inv10` 零违例零死锁，全部动作非零覆盖）与负向反例突变检验全部通过（精确状态数与耗时见 [specs/tla/README.md](../../specs/tla/README.md)），并将建模与审查捕获的协议细则（`Backfilling` 入组继承 `max_local_id`、分叉/非分叉旧副本 `RetainedSource` 前缀钳制回收屏障）闭环回写 D2 与 `hourwing-tablet-contract` | 出现反例先改设计，再改规格 |
 | M1-G3 旧引擎已通过（2026-12-02 负责人确认阈值与基线），产品引擎未通过（2026-12-13） | 节点级共享 WAL [`shared_wal.rs`](https://github.com/hourwing/hourwing/blob/29416b9111746173f263aa857f0b48970889c520/engine/crates/hourwing-engine/src/shared_wal.rs) 与 16/32 tablet 微基准 [`shared_wal_bench.rs`](https://github.com/hourwing/hourwing/blob/29416b9111746173f263aa857f0b48970889c520/engine/crates/hourwing-engine/examples/shared_wal_bench.rs) 通过两轮独立复跑核查（`RealFs` / macOS `F_FULLFSYNC`，详见 [实测与验收报告](../evidence/2026-12-01-m1-g3-shared-wal-bench.md)）：`c=8` 下 32 tablet 合批 `0.250–0.254 fsync/req`、吞吐 `1.67M / 1.85M samples/s`（实现 / 独立复跑，达单 `Store` 基线的 `97.5% / 105.2%`）、`p99 = 19.18 ms / 12.06 ms`（对比 32 独立 WAL 吞吐提升 `41.7x–43.4x`、`p99` 降低 `34.7x–54.2x`）。**阈值（2026-12-02 负责人确认）**：16/32 tablet 在 `c=1`、`c=8` 下吞吐 ≥ 纯 WAL 基线 `1_wal_baseline` 的 95%，`p99` ≤ 基线 1.10 倍，每请求 `fsync` 不高于基线加每轮一次组提交，以固定 Linux 主机为准，用 [`tools/g3_gate.py`](https://github.com/hourwing/hourwing/blob/29416b9111746173f263aa857f0b48970889c520/tools/g3_gate.py) 判定。纯 WAL 基线与共享 WAL 走同一条写路径，只少 tablet 帧头；单 `Store` 基线多做标签哈希和 `Head` 写入，只作参考。复判：macOS 两份回执未通过（`c=1` 16 tablet `p99` 1.157 倍，`c=8` 吞吐 0.946 倍）；Linux 3 台 GitHub runner（[运行 46620272695](https://github.com/hourwing/hourwing/actions/runs/46620272695)，云盘 `fdatasync`）全部通过；改用纯 WAL 基线时 `c=8` `p99` 未过，详见报告第 8 节。2026-12-02 固定 Linux 主机（4 vCPU，`045ccb8`）对纯 WAL 基线 12 项全过，见报告第 9 节。物理盘复验随 M1-G7 收口。以上结果均测于已删除的旧单机引擎（`29416b9`）。2026-12-13 在同一台固定主机上用产品引擎重测（[报告](../evidence/2026-12-13-m1-g3-product-engine.md)）。产品引擎只能经存储池写 WAL，基线改为同一条写路径上只有一个 tablet 的 `1_tablet_baseline`，比纯 WAL 基线宽松。12 项只过 3 项：16 tablet 吞吐为基线的 0.82–0.91 倍，32 tablet 为 0.55–0.73 倍，`p99` 最高 2.3 倍。每多一个子批次，存储池锁内多花 11–15 µs CPU，`c=8` 时每次 `fsync` 合并的请求变少。共享 WAL 仍比每 tablet 独立 WAL 快 4–17 倍，D12 的选择成立 | 吞吐或 p99 明显劣化时，先重新评估资源指标目标与节点存储模型 |
 | M1-G4 已完成（2026-12-01） | [`hourwing-pacifica`](../../engine/crates/hourwing-pacifica/src/lib.rs) sans-IO 复制与控制面状态机及事件驱动种子仿真器通过两轮独立终审（详见 [验收摘要](../evidence/2026-12-01-m1-g4-pacifica-sim-acceptance.md)）：13 项定向故障单测、官方 `0..1_000` 千种子（`4.33s`）、分布外 `10_000..11_000` 千种子与极端混沌 `20_000..20_100` 百种子在逐物理子步实时核账下 `Inv1`–`Inv10` 零违例 | 输出可复现种子，修复后重跑 |
 | M1-G5 已完成（2026-12-01） | [`hourwing-tablet-store`](../../engine/crates/hourwing-tablet-store/src/lib.rs) 单节点多 tablet 持久化池（`HWTBWAL1` 共享 WAL、`HWTBMAN1` 清单、`HWTBL0P1` L0 多 scope 分段块、`HWPART01` L1+ 时间索引块、并集 `U`/放大率 `a` 自适应合并与 `2^k` 拆分、只见已提交及 `FaultFs`/`CrashFs` 覆盖）通过两轮独立终审（详见 [验收摘要](../evidence/2026-12-01-m1-g5-tablet-store-acceptance.md)） | — |
 | M1-G6 已通过（2026-12-03） | 三节点仿真与控制面（[`hourwing-cluster`](../../engine/crates/hourwing-cluster/src/lib.rs)）：G6-1 分布式入口 Prometheus 3.16.0 全量回放 `2,434/2,434`（承诺 `121/121`，Linux CI 持续复跑）；G6-2 经六轮独立对抗复验在 `c6bf93e`（代码 `cdd0ddd`）判定 PASS（0 P0 / 0 P1，`g6_review_regressions` 34/34、全仓 732/732，详见 [R2 复验与修复记录](../evidence/2026-12-03-m1-g6-r2-triage-and-fixes.md)）；G6-3 官方千种子与 Linux CI（run `47060645119`）0/0 通过，另完成 `d3fc80b` 23,000 种子 / 820,000 步规模矩阵封存与离线复核（0 违例 / 0 夹具错误，详见 [规模矩阵报告](../evidence/2026-12-02-m1-g6-scale.md)） | — |
-| **M1-G7 物理机与规模（下一道门禁，未开始）** | 三台独立物理机坏一台零确认丢失、RTO 实测、真机 HARD 冷读；1000 万序列 V1–V5 与 VM 集群资源对照（须负责人另行批准购机与正式压测） | 按 CLAUDE.md 如实披露差距 |
+| **M1-G7 物理机与规模（下一道门禁，未开始）** | 三台独立物理机坏一台零确认丢失、RTO 实测、真机 HARD 冷读；1000 万序列 V1–V5 与 VM 集群资源对照（须负责人另行批准购机与正式压测） | 按[验收记录](../gates.json)如实披露差距 |
 | M1-G8 在线扩容（`v1.0` 发布门禁，未开始；2026-12-12 负责人确认阈值） | 在独立主机上、持续写入负载下逐台加入存储节点，从 3 台扩到 6 台：任何一次变更都不拒写；每次加入完成后（含 3→4），各节点的主副本数与活跃序列数都在均值 ±10% 以内，加入前已有的序列与加入后新写入的序列分别核对；6 台的可持续写入吞吐不低于 3 台的 1.7 倍（同等延迟与错误界限）；写入负载下的节点加入、下线与移除纳入 G6 仿真矩阵且零违例；公布从加入到交接完成的时长与每节点保留数据量。以整 tablet 搬迁实现，每个存储节点至少 10 个 tablet 才能保证主副本数在 ±10% 以内。单机 4–6 进程的功能与故障测试可先于 M1-G7 进行；吞吐测试须负责人另行批准六台独立主机 | 交接时长或倾斜租户使整 tablet 搬迁无法达标时，再把按时间分区放置提回 M1 |
 | M1-P1 规模探针（并行，不阻塞任何门禁） | 单节点 RF=1，100 万到 1000 万活跃序列、每小时 10% churn，记录 RSS/活跃序列与写入吞吐曲线；在 100 万序列上测 `sum by (namespace) (rate(x[5m]))` 的 p99 与峰值内存。本机可先做，上云须先取得费用授权 | 只记录曲线与拐点，用于提前发现轨道 2（分代 `Head`、流式查询）的风险 |
 

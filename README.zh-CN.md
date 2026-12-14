@@ -1,14 +1,14 @@
 # <img src="deploy/docker-compose/console/brand/hourwing-mark.svg" width="36" alt=""> Hourwing
 
-**开源的分布式时序数据库，用 Rust 编写。** 接收 Prometheus 写入，用 PromQL 查询。主备副本都将日志同步到磁盘后，Hourwing 才确认写入。
+**面向 Prometheus 的开源时序数据库，用 Rust 编写。** 同一个程序可以运行单机版或集群版。通过 Prometheus Remote Write 或 OpenTelemetry 写入指标，用 PromQL 查询。
 
 [English](README.md) | 简体中文
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-0b6856.svg)](LICENSE)
 [![CI](https://github.com/hourwing/hourwing/actions/workflows/ci.yml/badge.svg)](https://github.com/hourwing/hourwing/actions/workflows/ci.yml)
 [![Rust 1.88.0](https://img.shields.io/badge/Rust-1.88.0-0b6856.svg)](engine/rust-toolchain.toml)
-[![PromQL 3.16.0](https://img.shields.io/badge/PromQL%203.16.0%20Eval-2%2C434%2F2%2C434%20(100%25)-0b6856.svg)](engine/bench/promql/compatibility.md)
-[![Durability](https://img.shields.io/badge/Durability-RF%3D2%20Dual--Disk%20fdatasync-0b6856.svg)](specs/tla/README.md)
+[![PromQL 3.16.0](https://img.shields.io/badge/PromQL%203.16.0%20Eval-2%2C434%2F2%2C434%20(100%25)-0b6856.svg)](engine/bench/promql/README.md)
+[![Deployment](https://img.shields.io/badge/Deployment-Single%20node%20%7C%20Cluster-0b6856.svg)](docs/configuration.md)
 
 [**试用 PromQL**](https://hourwing.com/console/?lang=zh#query) · [本地启动](#快速开始) · [压测报告](https://hourwing.com/bench/?lang=zh) · [文档](docs/README.md) · [路线图](ROADMAP.md)
 
@@ -16,9 +16,9 @@
 
 ## 快速开始
 
-想先看看界面，可以打开[线上控制台](https://hourwing.com/console/?lang=zh)。本机可以直接运行二进制，也可以用 Docker Compose 一起启动控制台和 Grafana。
+想先看看界面，可以打开[线上控制台](https://hourwing.com/console/?lang=zh)。本机可以直接运行二进制，也可以用 Docker Compose 一起启动控制台和 Grafana。只需一份数据可选[单机版](#单机版单进程一份数据)。需要双副本或将来要加节点，请从集群版开始。
 
-### 单机起步，在线扩容
+### 集群版：在一台机器上启动，在线扩容
 
 用[从源码构建的二进制](#安装与从源码构建)在前台启动集群。如果后续要**加其他机器**，请在**首次启动**时用 `--peer 内网IP:端口` 指定新机器能访问的地址。默认回环地址只支持在本机加节点。
 
@@ -37,7 +37,7 @@ hourwing join --cluster ./hourwing-data --node 4
 
 迁移本地集群前，先停掉所有进程，再按[离线备份与恢复指南](docs/offline-backup.md)操作。备份里含有私钥，请妥善保管。
 
-### 单进程、一份数据
+### 单机版：单进程，一份数据
 
 做评估或小规模部署、能接受数据只存一份时，可以只跑一个进程：
 
@@ -73,17 +73,27 @@ hourwing start --single-node --dir ./hourwing-single
 
 ## 为什么选择 Hourwing？
 
-保留现有的 Prometheus 采集方式，把数据写入 Hourwing，用 PromQL 查询。OpenTelemetry SDK 和 Collector 可以[直接发送 OTLP 指标](docs/configuration.md#8-otlp-metrics--exemplars)，指标名和 Prometheus 的取法一致；Grafana 可以通过 exemplar 从指标跳到对应的链路。从三个存储节点起步，容量不够时可以[逐台加入新节点](docs/configuration.md#online-storage-expansion)。活跃序列和历史数据一起迁移。在控制台点开任意分片，就能看到它存在哪两台机器上，以及两边分别确认到了哪条记录。
+保留现有的 Prometheus 采集方式，把数据写入 Hourwing，用 PromQL 查询。OpenTelemetry SDK 和 Collector 可以[直接发送 OTLP 指标](docs/configuration.md#8-otlp-metrics--exemplars)，指标名和 Prometheus 的取法一致；Grafana 可以通过 exemplar 从指标跳到对应的链路。集群版从三个存储节点起步，容量不够时可以[逐台加入新节点](docs/configuration.md#online-storage-expansion)。活跃序列和历史数据一起迁移。在控制台点开任意分片，就能看到它存在哪两个存储节点上，以及两边分别确认到了哪条记录。
 
 ### 持久化契约与验证边界
 
-[![主备两份写入日志都同步到磁盘后，Hourwing 才返回 HTTP 204](deploy/docker-compose/console/brand/hourwing-og.png)](specs/tla/README.md)
+| 部署方式 | 什么时候确认写入 | 故障边界 |
+| --- | --- | --- |
+| [单机版](docs/configuration.md#single-node-mode) | 本地日志同步到磁盘后 | 只有一份数据，磁盘损坏会丢失已确认写入。 |
+| [集群版](docs/configuration.md#5-durability--fail-closed-contract) | 每个相关分片的两个副本都同步日志后 | 同一主机上的两个副本无法抵御整机故障。 |
 
-- 如果某个分片找不到第二个能落盘的副本，写入这个分片会收到 `HTTP 503`。在[首页示意图](https://hourwing.com/?lang=zh)上切换副本状态，就能看到确认条件的变化，不会影响真实集群。
+- 集群中如果某个分片找不到第二个能落盘的副本，写入这个分片会收到 `HTTP 503`。在[首页示意图](https://hourwing.com/?lang=zh)上切换副本状态，就能看到确认条件的变化，不会影响真实集群。
 - [有界模型检查](specs/tla/README.md)覆盖特定故障场景。到目前为止，所有故障实测（包括下表里的时间）都来自同一台主机上的三个进程（[故障切换探针](bench/product-path/failover-probe.py)），说明不了整台机器、一块磁盘或机器之间的网络出故障时会怎样。
-- Hourwing 目前是**开发预览版**。[兼容策略](docs/compatibility.md)说明了节点如何协商协议版本、通过 Raft 维护集群版本。节点重启回来后，现在会[把副本迁回去](docs/evidence/2026-12-13-planned-return.md)；每次发版都要先通过从上一版开始的[滚动升级门槛](docs/evidence/2026-12-13-rolling-upgrade.md)：在一台主机上逐台重启，每台停 1 秒或 10 秒，都没有拒绝任何写入。两个正式版本之间的升级，要等 `v0.1` 发布后才能实测。在一台 Linux 主机上做的[断电、网络分区和慢盘测试](docs/evidence/2026-12-13-single-host-failure-gate.md)没有丢失任何已确认的写入；共享 WAL 微基准（[`M1-G3`](docs/evidence/2026-12-13-m1-g3-product-engine.md)）发现，一个请求写 16 或 32 个 tablet，吞吐比只写一个 tablet 低 9% 到 45%。之前在 [Kubernetes 上逐台重启](docs/evidence/2026-12-12-helm-elasticity-on-kind.md)后大部分主副本集中到一个节点，那是副本迁回功能合入之前测的，之后还没有在 Kubernetes 上复测。评估和小规模部署可以用[单节点模式](docs/configuration.md#single-node-mode)：一个进程，数据只存一份。同样的 [OTLP 请求](docs/evidence/2026-12-13-otlp-and-exemplars.md)，Hourwing 存下的序列和 exemplar 与 Prometheus 3.17 一致；exemplar 由两个副本各存一份在内存里，和 Prometheus 一样是尽力而为。节点或网关的密钥泄露后，可以在不重启集群的情况下[吊销其证书](docs/evidence/2026-12-13-certificate-revocation.md)。用四小时的真实采集数据对比，同样存两份，Hourwing 占用的磁盘空间是 VictoriaMetrics 集群的 [2.4 倍](docs/evidence/2026-12-13-product-path-disk-bytes.md)：样本数据本身接近，差距主要在序列目录。按[路线图](ROADMAP.md)，`v0.1` 之后会优先控制内存用量，并验证持续负载下的恢复。发布 `v1.0` 前，还要在独立主机上完成千万序列测试（G7）和三台扩至六台的在线扩容测试（G8）。
 
-#### 故障时客户端会看到什么
+Hourwing 目前是**开发预览版**。以下结果来自不同测试，适用范围见各自报告。
+
+- **升级与恢复**。参见[兼容策略](docs/compatibility.md)。节点回来后可以[迁回副本](docs/evidence/2026-12-13-planned-return.md)。单主机[滚动升级演练](docs/evidence/2026-12-13-rolling-upgrade.md)中，逐台停机 1 秒或 10 秒均未拒写。两个正式版本间的升级要等 `v0.1` 发布后才能验证。[Kubernetes 早期测试](docs/evidence/2026-12-12-helm-elasticity-on-kind.md)观察到的主副本集中问题，还需在迁回功能合入后复测。
+- **故障与运维**。单台 Linux 主机上的[断电、分区和慢盘测试](docs/evidence/2026-12-13-single-host-failure-gate.md)未丢失已确认写入。支持不停机[吊销节点或网关证书](docs/evidence/2026-12-13-certificate-revocation.md)。
+- **指标与链路**。[OTLP 对照测试](docs/evidence/2026-12-13-otlp-and-exemplars.md)在相同输入下对比了 Hourwing 与 Prometheus 3.17 的结果。当前版本把[有效的 exemplar](docs/configuration.md#8-otlp-metrics--exemplars)随样本写入 WAL 和数据文件，重启后仍可查询。完整链路由外部系统保存。
+- **资源与性能**。[共享 WAL 微基准](docs/evidence/2026-12-13-m1-g3-product-engine.md)中，每请求写 16 或 32 个分片的吞吐比写一个低 9% 至 45%。四小时真实采集数据、同为双副本时，磁盘用量是 VictoriaMetrics 集群的 [2.4 倍](docs/evidence/2026-12-13-product-path-disk-bytes.md)，差距主要在序列目录。
+- **待验证**。[路线图](ROADMAP.md)优先处理内存与持续负载下的恢复。`v1.0` 前仍需在独立主机上完成千万序列（G7）和从 3 台扩至 6 台（G8）的测试。
+
+#### 集群故障时客户端会看到什么
 
 | 返回 | 原因 | 怎么处理 |
 | --- | --- | --- |
@@ -118,10 +128,10 @@ hourwing start --single-node --dir ./hourwing-single
 
 ## 核心特性
 
-- **RF=2 双盘同步持久化**：写入必须在主备双副本完成共享 WAL 组提交与 `fdatasync` 后才返回 HTTP 204；经 [TLA+/TLC 形式化验证](specs/tla/README.md) 与 23,000 种子确定性故障矩阵验证，分布式存储与集群核心 crate 全量执行 `#![forbid(unsafe_code)]`。
 - **Prometheus 3.16.0 官方求值语料 2,434/2,434 全通 + 原生直方图**。通过上游求值语料（23,312 次逐点比对、0 跳过），支持指数桶、自定义桶原生直方图（RW1 + RW2）。存储节点可以为 `sum(rate(requests_total[5m]))` 和 `sum by (instance) (rate(requests_total[5m]))` 先算小计，详见[适用条件和限制](docs/evidence/2026-12-12-mixed-scale.md)。
 - **`RouteKey` 多租户物理隔离与严格鉴权**：支持 `/r/<tenant>/api/v1/...`、`X-Hourwing-Route-Key` 和 `X-Scope-OrgID`，可选严格 Bearer 鉴权（`require_route_key: true`）与按租户/范围基数限额（`HTTP 429`）；各租户拥有独立 L0 分段与单租户 L1 块。
-- **原子 Retention TTL**：通过 `--retention-period 30d` 或 `cluster.json` 中的 `retention_period`（支持重启热改），由后台维护协程通过原子 manifest 发布自动回收过期 L0/L1 分片，零写放大。
+- **集群版双副本持久化**。主备副本都完成 WAL 同步后才返回 HTTP 204。经 [TLA+/TLC 形式化验证](specs/tla/README.md) 与 23,000 种子确定性故障矩阵验证，分布式存储与集群核心 crate 全量执行 `#![forbid(unsafe_code)]`。
+- **原子 Retention TTL**：通过 `--retention-period 30d` 或 `cluster.json` 中的 `retention_period`（重启后生效），由后台维护协程通过原子 manifest 发布自动回收过期 L0/L1 分片，零写放大。
 - **单二进制，按需存算分离（`--role`）**：默认 `--role all` 极简部署；生产扩容时可使用同一二进制拆分为无状态计算/查询网关（`--role gateway`，零本地盘、零 Raft 投票）与专用存储节点（`--role storage`）。
 - **引擎自监控与命令行状态巡检**：开启 `--self-monitoring`（或 `"self_monitoring": true`）即可将节点与集群指标写入独立隔离的 `hourwing-internal` 租户；配合 `GET /api/v1/status/cluster`、`hourwing status` 与外部独立 Prometheus 抓取 `/metrics`，彻底解除循环依赖。
 - **开箱即用可观测性**：内置 `/-/healthy`、`/-/ready`、`/health`、Prometheus `/metrics` 与优雅 `SIGTERM` 排空（退出前把 Raft leader 交给其他投票成员），无外部运行时依赖。

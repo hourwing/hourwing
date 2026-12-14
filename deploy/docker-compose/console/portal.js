@@ -62,7 +62,7 @@ const simulation = byId("simulate");
 function render() {
   const offline = simulation.getAttribute("aria-pressed") === "true";
   const zh = lang === "zh";
-  document.title = zh ? "Hourwing · 分布式时序数据库" : "Hourwing · Distributed time series database";
+  document.title = zh ? "Hourwing · 开源时序数据库" : "Hourwing · Open source time series database";
   byId("architecture").classList.toggle("offline", offline);
   byId("ack-code").textContent = offline ? "HTTP 503" : "HTTP 204";
   byId("ack-status").textContent = offline

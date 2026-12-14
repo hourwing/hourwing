@@ -1,14 +1,14 @@
 # <img src="deploy/docker-compose/console/brand/hourwing-mark.svg" width="36" alt=""> Hourwing
 
-**An open source time series database for Prometheus, written in Rust.** Query with PromQL. Each write waits for both replicas to sync their logs to disk before Hourwing acknowledges it.
+**An open source time series database for Prometheus, written in Rust.** Run one binary as a single node or a cluster. Ingest metrics via Prometheus Remote Write or OpenTelemetry and query them with PromQL.
 
 English | [简体中文](README.zh-CN.md)
 
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-0b6856.svg)](LICENSE)
 [![CI](https://github.com/hourwing/hourwing/actions/workflows/ci.yml/badge.svg)](https://github.com/hourwing/hourwing/actions/workflows/ci.yml)
 [![Rust 1.88.0](https://img.shields.io/badge/Rust-1.88.0-0b6856.svg)](engine/rust-toolchain.toml)
-[![PromQL 3.16.0](https://img.shields.io/badge/PromQL%203.16.0%20Eval-2%2C434%2F2%2C434%20(100%25)-0b6856.svg)](engine/bench/promql/compatibility.md)
-[![Durability](https://img.shields.io/badge/Durability-RF%3D2%20Dual--Disk%20fdatasync-0b6856.svg)](specs/tla/README.md)
+[![PromQL 3.16.0](https://img.shields.io/badge/PromQL%203.16.0%20Eval-2%2C434%2F2%2C434%20(100%25)-0b6856.svg)](engine/bench/promql/README.md)
+[![Deployment](https://img.shields.io/badge/Deployment-Single%20node%20%7C%20Cluster-0b6856.svg)](docs/configuration.md)
 
 [**Try PromQL**](https://hourwing.com/console/#query) · [Run locally](#quickstart) · [Benchmarks](https://hourwing.com/bench/) · [Documentation](docs/README.md) · [Roadmap](ROADMAP.md)
 
@@ -16,9 +16,9 @@ English | [简体中文](README.zh-CN.md)
 
 ## Quickstart
 
-Try the [hosted console](https://hourwing.com/console/), start the cluster with the native binary, or use Docker Compose for a local console and Grafana.
+Try the [hosted console](https://hourwing.com/console/), start the cluster with the native binary, or use Docker Compose for a local console and Grafana. Choose [single-node mode](#single-node-one-process-with-one-copy) for one local copy. Start a cluster if you need replication or plan to add nodes.
 
-### One host with room to grow
+### Cluster: start on one host and add nodes
 
 Run the [binary built from source](#building-from-source) in the foreground. If you plan to add **other machines**, set a reachable private `--peer IP:PORT` on the **first** start. The default peer addresses stay on loopback.
 
@@ -37,7 +37,7 @@ This starts three storage processes, one gateway and 64 tablets. Use `http://127
 
 To move a local cluster, follow the [offline backup and restore guide](docs/offline-backup.md). Stop all processes before copying. Store the backup securely because it includes private keys. See [memory targets](docs/configuration.md#process-memory-targets) for query limits and how to measure temporary index pages.
 
-### One process with one copy
+### Single node: one process with one copy
 
 For an evaluation or a small installation that accepts a single copy of the data, run one process instead:
 
@@ -73,17 +73,27 @@ Run `docker compose stop` when you're done. See the [Docker Compose guide](deplo
 
 ## Why Hourwing?
 
-Use your existing Prometheus remote write configuration and query the data with PromQL. OpenTelemetry SDKs and Collectors can [send OTLP metrics](docs/configuration.md#8-otlp-metrics--exemplars) directly, with the names Prometheus gives them, and Grafana can follow exemplars from a metric to its trace. Start with three storage nodes, then [add one node at a time](docs/configuration.md#online-storage-expansion). Hourwing moves active series and their history together. In the console, select a tablet to check which two nodes hold it and how far each has committed.
+Use your existing Prometheus remote write configuration and query the data with PromQL. OpenTelemetry SDKs and Collectors can [send OTLP metrics](docs/configuration.md#8-otlp-metrics--exemplars) directly, with the names Prometheus gives them, and Grafana can follow exemplars from a metric to its trace. In cluster mode, start with three storage nodes, then [add one node at a time](docs/configuration.md#online-storage-expansion). Hourwing moves active series and their history together. In the console, select a tablet to check which two nodes hold it and how far each has committed.
 
 ### Durability & Verification Boundary
 
-[![The primary and secondary each sync their write-ahead log before Hourwing returns HTTP 204](deploy/docker-compose/console/brand/hourwing-og.png)](specs/tla/README.md)
+| Deployment | Write acknowledgement | Failure boundary |
+| --- | --- | --- |
+| [Single node](docs/configuration.md#single-node-mode) | One local WAL sync | Losing that disk loses acknowledged writes. |
+| [Cluster](docs/configuration.md#5-durability--fail-closed-contract) | Both replicas of each affected tablet sync their WALs | Two replicas on one host cannot protect against host loss. |
 
-- A successful write requires both copies of the write-ahead log to reach disk. If a tablet has no second durable copy available, writes to it return `HTTP 503`. Test this behavior in the [interactive illustration](https://hourwing.com/) without taking a node offline.
+- In a cluster, if a tablet has no second durable copy available, writes to it return `HTTP 503`. Test this behavior in the [interactive illustration](https://hourwing.com/) without taking a node offline.
 - [Bounded model checking](specs/tla/README.md) covers specific failure scenarios. Every failure measurement so far, including the timings in the table below, comes from three processes on one host ([failover probe](bench/product-path/failover-probe.py)). One host cannot show what happens when a machine, a disk or the network between machines fails.
-- Hourwing is a **developer preview**. The [compatibility policy](docs/compatibility.md) describes protocol negotiation and the replicated cluster version. Returning nodes now [take their replicas back](docs/evidence/2026-12-13-planned-return.md), and every release must pass a [rolling-upgrade gate](docs/evidence/2026-12-13-rolling-upgrade.md) from the previous one: on one host, rolling restarts with one- and ten-second outages refuse no write. The first upgrade between two releases can only be measured after `v0.1`. On one Linux host, [power cuts, network partitions and a slow disk](docs/evidence/2026-12-13-single-host-failure-gate.md) lost no acknowledged write, while the shared WAL benchmark ([`M1-G3`](docs/evidence/2026-12-13-m1-g3-product-engine.md)) found that writing 16 or 32 tablets per request costs 9 to 45% of the throughput of writing one. The [rolling restart on Kubernetes](docs/evidence/2026-12-12-helm-elasticity-on-kind.md) that left most primaries on one node was measured before replicas moved back and has not been repeated. [Single-node mode](docs/configuration.md#single-node-mode) runs one process with one copy for evaluations and small installations. For the same [OTLP requests](docs/evidence/2026-12-13-otlp-and-exemplars.md), Hourwing stores the series and exemplars Prometheus 3.17 stores; exemplars are kept in memory by both replicas, best effort as in Prometheus. A leaked node or gateway key can be [revoked](docs/evidence/2026-12-13-certificate-revocation.md) without restarting the cluster. On four hours of real scrape data, Hourwing used [2.4 times the disk space](docs/evidence/2026-12-13-product-path-disk-bytes.md) of a VictoriaMetrics cluster with the same two copies: the sample data is close, the series catalog is not yet. After `v0.1`, the [roadmap](ROADMAP.md) prioritizes memory limits and recovery under sustained load. The 10 million series test (G7) and three-to-six-host expansion (G8) still require independent machines before `v1.0`.
 
-#### What clients see during failures
+Hourwing is a **developer preview**. Each report covers a specific build and workload.
+
+- **Upgrades and recovery**. See the [compatibility policy](docs/compatibility.md). Returning nodes now [take their replicas back](docs/evidence/2026-12-13-planned-return.md). A [single-host upgrade rehearsal](docs/evidence/2026-12-13-rolling-upgrade.md) refused no writes during rolling restarts with one- and ten-second outages. Upgrades between published releases can only be tested after `v0.1`. The [Kubernetes run](docs/evidence/2026-12-12-helm-elasticity-on-kind.md) that left most primaries on one node predates replica return and still needs a rerun.
+- **Failures and operations**. On one Linux host, [power cuts, network partitions and a slow disk](docs/evidence/2026-12-13-single-host-failure-gate.md) lost no acknowledged writes. Operators can [revoke a node or gateway certificate](docs/evidence/2026-12-13-certificate-revocation.md) without restarting the cluster.
+- **Metrics and traces**. An [OTLP comparison](docs/evidence/2026-12-13-otlp-and-exemplars.md) checked the same inputs against Prometheus 3.17. The current engine persists [accepted exemplars](docs/configuration.md#8-otlp-metrics--exemplars) alongside samples in the WAL and data files. The links survive restart. Full traces live in an external backend.
+- **Resource use**. In the [shared WAL benchmark](docs/evidence/2026-12-13-m1-g3-product-engine.md), writing 16 or 32 tablets per request reduced throughput by 9–45% compared with one. On four hours of real scrape data with two copies in each system, Hourwing used [2.4 times the disk space](docs/evidence/2026-12-13-product-path-disk-bytes.md) of VictoriaMetrics Cluster, mostly due to the series catalog.
+- **Open work**. The [roadmap](ROADMAP.md) prioritizes memory limits and recovery under sustained load. The 10 million series test (G7) and three-to-six-host expansion (G8) still require independent machines before `v1.0`.
+
+#### What clients see during cluster failures
 
 | Response | Cause | What to do |
 | --- | --- | --- |
@@ -118,9 +128,9 @@ Offered load was fixed at 40,000 samples/s. Each stage had fewer than 100 reques
 
 ## Core Capabilities
 
-- **Synchronous RF=2 Dual-Disk Durability**: Every Remote Write returns HTTP 204 only after both primary and secondary replicas durably `fdatasync` their shared group-commit WAL. Verified via [TLA+/TLC model checking](specs/tla/README.md) and a 23,000-seed deterministic fault matrix (`M1-G6`), with `#![forbid(unsafe_code)]` across all distributed storage and cluster crates.
 - **Prometheus 3.16.0 PromQL Eval Corpus (2,434/2,434) + Native Histograms**. Passes the upstream PromQL compliance tests (23,312 checks, 0 diffs, 0 skipped) with both exponential and custom-bucket native histograms (Remote Write 1.0 & 2.0). Storage nodes can compute subtotals for `sum(rate(requests_total[5m]))` and `sum by (instance) (rate(requests_total[5m]))`. See [eligibility and limits](docs/evidence/2026-12-12-mixed-scale.md).
 - **First-Class Multi-Tenant Isolation (`RouteKey`)**: Route tenants via `/r/<tenant>/api/v1/...`, `X-Hourwing-Route-Key`, or `X-Scope-OrgID`, with optional strict Bearer-token RBAC (`require_route_key: true`) and per-scope/per-tenant cardinality quotas (`HTTP 429`). Each tenant has isolated L0 sections and single-scope L1 parts.
+- **Cluster durability (RF=2)**. A cluster returns HTTP 204 after both replicas sync their write-ahead logs. Verified via [TLA+/TLC model checking](specs/tla/README.md) and a 23,000-seed deterministic fault matrix (`M1-G6`), with `#![forbid(unsafe_code)]` across all distributed storage and cluster crates.
 - **Manifest-Atomic Retention TTL**: Configure `--retention-period 30d` or `retention_period` in `cluster.json` (mutable across restarts) to atomically expire and unlink old L0/L1 parts without write amplification.
 - **Single Binary, Optional Compute/Storage Separation (`--role`)**: Start simple with `--role all` (default), or split stateless compute/query gateways (`--role gateway`, zero disk, zero Raft voter) from dedicated storage nodes (`--role storage`) using the exact same executable.
 - **Built-In Self-Monitoring & Operator CLI**: Enable `--self-monitoring` (or `"self_monitoring": true`) to store telemetry in Hourwing's isolated `hourwing-internal` scope with zero external dependencies, inspect live Raft/tablet topology via `GET /api/v1/status/cluster` or `hourwing status`, and scrape `/metrics` from an independent external Prometheus.

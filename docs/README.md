@@ -10,7 +10,7 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 - **[Configuration Reference](configuration.md)** — Complete CLI flags, `cluster.json` manifest schema (immutable disk identity vs restart-mutable policies), strict Bearer RBAC (`tokens.json`), cardinality quotas, `RouteKey` routing, and Docker environment variables.
 - **[3-Node Docker Compose Quickstart](../deploy/docker-compose/README.md)** — Local RF=2 cluster + stateless gateway + Prometheus + Grafana walkthrough and failover test.
 - **[Helm Chart](../deploy/helm/hourwing/README.md)** — Storage StatefulSet, optional gateways, peer DNS names, online storage additions and upgrades on Kubernetes. The [kind test](../deploy/helm/test/README.md) runs the chart on one machine.
-- **[Product Roadmap](../ROADMAP.md)** & **[Changelog](../CHANGELOG.md)** — Milestone gates (`M1-G0` through `M1-G8`), upcoming backlog, and shipped features.
+- **[Product Roadmap](../ROADMAP.md)** · **[Product Design (中文)](product-design.md)** · **[Changelog](../CHANGELOG.md)** — Deployment modes, current M1 gates, long-term direction and shipped features.
 
 ## Architecture & Formal Verification
 
@@ -18,14 +18,14 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 - **[Engine Developer Guide (`engine/README.md`)](../engine/README.md)** — Crate map, build and test commands, local three-process cluster, and PromQL conformance replay.
 - **[Fuzz Targets](../engine/fuzz/README.md)** — Coverage-guided fuzzing of the inputs clients control (Remote Write 1.0 and 2.0, remote read, PromQL) with cargo-fuzz, how to reproduce a failing input, and the scheduled workflow.
 - **[Tablet Engine Contract](design-proposals/tablet-engine-contract.md)** and **[Cluster Architecture Decisions (D1–D12)](design-proposals/cluster-architecture-decisions.md)** — Storage contract, replication protocol, and architecture rationale (Chinese).
-- **[Temporal Entity Correlation & Open-Collector Design Proposal](design-proposals/entity-correlation-and-open-collectors.md)** — Post-M1 (`M3–M4`, design-only) architecture for open-source collector ingestion, temporal alias resolution, COS/Parquet cold tiering, and bounded AI-ready context queries.
+- **[Temporal Entity Correlation & Open-Collector Design Proposal](design-proposals/entity-correlation-and-open-collectors.md)** — Post-M1 proposal for historical relationships across software and physical assets, time-based joins, native events, logs and traces, and profile research.
 - **[Interim WAL Replicas & Streaming Backfill](design-proposals/interim-wal-replicas.md)** — M1 availability design, implemented: writes stay on two disks while a node is down, a returning node catches up without copying history, and backfill streams without freezing writes.
 - **[Rolling Upgrades](design-proposals/rolling-upgrades.md)** — Per-connection peer protocol negotiation and the replicated cluster version: when the leader may raise it, what each build refuses, and the TLA+ model `ClusterVersion.tla`.
 - **[Single-Node Mode](design-proposals/single-node-mode.md)** — One storage process with one replica on the same engine: what selects it, how the write path counts one local `fdatasync` as durable, and the guards that keep a cluster at two replicas.
-- **[OTLP Metrics and Exemplars](design-proposals/otlp-and-exemplars.md)** — How OTLP metrics get Prometheus 3's names and take the remote write path, which points come back as a partial success, and how both replicas keep exemplars in a bounded in-memory buffer.
+- **[OTLP Metrics and Exemplars](design-proposals/otlp-and-exemplars.md)** — How OTLP metrics get Prometheus 3's names and take the remote write path, which points come back as a partial success, and how accepted exemplars persist alongside samples in the tablet WAL and on-disk parts.
 - **[Compatibility and Upgrade Policy](compatibility.md)** — What each release promises about the next and previous ones: wire protocol, on-disk formats, HTTP API, configuration and downgrades.
 - **[TLA+ Formal Specification & TLC Model Checking](../specs/tla/README.md)** — `PacificATablet.tla` with 10 core safety invariants (`Inv1`–`Inv10`), `ClusterVersion.tla` for rolling upgrades, exhaustive BFS state counts, 18 anti-vacuity mutation checks and reachability probes.
-- **[PromQL 3.16.0 Compatibility Report](../engine/bench/promql/compatibility.md)** — Upstream evaluation corpus methodology and reproduction instructions (`2,434/2,434`, 0 skipped).
+- **[PromQL 3.16.0 conformance](../engine/bench/promql/README.md)** — Distributed replay instructions for all 2,434 directives. The [standalone report](../engine/bench/promql/compatibility.md) covers the retired engine.
 
 ## Benchmarks & Machine-Readable Evidence
 
@@ -84,6 +84,6 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 
 ## Historical Engineering Archive
 
-Earlier internal design proposals (`docs/design-proposals/`), glossary (`docs/GLOSSARY.md`), independent review logs (`docs/reviews/`), and milestone build receipts (`docs/evidence/2026-11-*` through `2026-12-07-*`) are preserved in their original Chinese alongside machine-readable English JSON summaries in [`docs/gates.json`](gates.json) for full audit traceability.
+Use the [glossary](GLOSSARY.md) for terminology and [gate records](gates.json) for current status. The [November 21 validation snapshot](validation-snapshot.json), [reviews](reviews/) and [evidence](evidence/) describe specific revisions and test environments.
 
 The removed single-node engine (`hourwing-engine`), its design notes (`engine/DESIGN.md`, `engine/DESIGN-REVIEW.md`), benchmark harnesses and results (`engine/bench/`), and history replay tooling (`tools/history/`, `tools/powerloss/`) remain available at commit [`29416b9`](https://github.com/hourwing/hourwing/tree/29416b9111746173f263aa857f0b48970889c520). Evidence reports that link to those paths resolve at that commit.

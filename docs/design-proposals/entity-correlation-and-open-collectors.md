@@ -8,12 +8,19 @@
 
 ## 1. Motivation & Hard Constraints
 
-In AI-assisted operations and Agentic SRE workflows, root-cause investigation fails less from model reasoning limits and more from **fragmented observability context**. Metrics live in Prometheus, logs in Loki/Elasticsearch, traces in Tempo/Jaeger, and service/infrastructure topology in Kubernetes or CMDB—forcing agents to issue slow, brittle, multi-system queries and stitch mismatched identifiers by hand.
+Hourwing should let a user start with an entity and a time window, reconstruct its relationships during that window, and inspect the evidence behind each association. The model applies to both software and physical systems.
 
-Hourwing's long-term goal (`M2–M4`) is to push **COS/S3 cold tiering** (`M2`), **time-bounded entity correlation** (`M3`), and **one record engine for events, logs, and traces** (`M3–M4`) down into the same durable storage and query substrate—while strictly preserving the invariants that define Hourwing's core engine:
+| Question | Entities and relationship | Evidence |
+| --- | --- | --- |
+| Which host served checkout during a latency spike? | Service instance `RUNS_ON` host | Deployment events, latency samples, logs, spans and CPU profiles |
+| Which pack held a cell when it overheated? | Cell `INSTALLED_IN` battery pack | Temperature samples, pack attributes, maintenance events and controller logs |
 
-1. **Zero Proprietary Agent Lock-In**: Hourwing stays a storage and query engine. All telemetry and topology inputs must come from standard open-source collectors rather than requiring users to deploy a monolithic, closed-source OneAgent.
-2. **Zero Hot-Path Metric Regression**: Entity ingestion, alias resolution, and multi-hop graph traversal must remain isolated from hot metric ingestion and PromQL evaluation (`≤ 5%` p99 impact on concurrent metric workloads). `SeriesID` must never embed `trace_id` or unbounded graph edges.
+Both examples use the same temporal join. A tenant defines entity kinds, identity fields, relationship types and signal bindings. Domain-specific collectors supply facts through open interfaces. A metrics-only installation requires no topology feed or separate graph service.
+
+The [roadmap](../../ROADMAP.md#entity-acceptance-scenarios) puts the cold tier in M2, entity history and events in M3, and native logs and traces in M4. Profile storage is a research question. All stages share these constraints:
+
+1. **Open ingestion**. Accept standard open-source collectors and documented adapters for domain records such as equipment inventories. No proprietary agent is required.
+2. **Bounded metric overhead**: Entity ingestion, alias resolution, and multi-hop graph traversal must remain isolated from hot metric ingestion and PromQL evaluation (`≤ 5%` p99 impact on concurrent metric workloads). `SeriesID` must never embed `trace_id` or unbounded graph edges.
 3. **Strict `RouteKey` Multi-Tenant Isolation**: Every entity, alias, edge, and multi-hop expansion must enforce `RouteKey` scope boundaries—cross-tenant alias hijacking or topology leakage is forbidden.
 4. **Deterministic, Auditable Evidence**: The storage engine returns exact, time-bounded, reproducible graph and telemetry slices with explicit truncation metadata. It does **not** bake opaque black-box root-cause claims into the storage layer.
 
@@ -63,7 +70,7 @@ Open-source collectors already capture **85%+ of the raw observations**, so buil
   │                         Hourwing Unified Storage & Query Engine                      │
   │  ┌───────────────────────────────┐   ┌────────────────────────────────────────────┐  │
   │  │ Temporal Entity & Edge Store  │   │ Multi-Signal Store (Shared WAL + COS/S3)   │  │
-  │  │  • Canonical Entities         │◄─►│  • Hot NVMe RF=2 Metrics (PromQL)          │  │
+  │  │  • Canonical Entities         │◄─►│  • Local metrics (RF=1 or RF=2)           │  │
   │  │  • Temporal Alias Index       │   │  • Change Events (M3), Logs/Traces (M4)    │  │
   │  │  • Owned-By & Traffic Edges   │   │  • Cold Immutable Parquet Parts on COS/S3  │  │
   │  └───────────────┬───────────────┘   └─────────────────────┬──────────────────────┘  │
@@ -84,7 +91,9 @@ Open-source collectors already capture **85%+ of the raw observations**, so buil
 All topology state is strictly scoped by `RouteKey` and modeled with **half-open validity intervals `[valid_from, valid_until)`** (`valid_until = ∞` while active), enabling exact point-in-time historical graph reconstruction for postmortems.
 
 ### 4.1 Canonical Entity Record
-Represents a durable logical or physical resource (`cluster`, `node`, `namespace`, `deployment`, `replicaset`, `pod`, `container`, `service`, `host`, `database`, `external_endpoint`).
+An entity represents one logical or physical resource over its lifetime. Use a canonical key scoped to its issuer, such as a Kubernetes cluster and Pod UID or a manufacturer and cell serial number. Renaming an object keeps its identity. Replacing it under the same name produces a new identity. Verify the full key on hash collisions.
+
+Each record describes one version. A change to an attribute or display name closes the previous interval and opens the next under the same `entity_id`. Deletion closes the lifetime. Preserve earlier versions for the retention window. A relationship can match only while both endpoints exist.
 
 ```text
 EntityRecord {
@@ -98,7 +107,7 @@ EntityRecord {
   valid_until:        Option<TimestampMs>, // None == currently active
   last_observed_ms:   TimestampMs,       // updated by heartbeats / telemetry / watches
   keep_alive_seconds: Option<u32>,       // None for authoritative DELETE watches; TTL for dynamic entities
-  source:             SourceKind,        // k8s_watch | otel_resource | ebpf | cloud_api
+  source:             SourceKind,        // k8s_watch | otel_resource | asset_registry
 }
 ```
 
@@ -120,16 +129,16 @@ TemporalAlias {
 Example: If IP `10.0.1.5` belongs to `pod-A` during `[14:00, 14:25)` and is reassigned to `pod-B` at `14:26`, a Prometheus sample or eBPF flow carrying `10.0.1.5` at `14:18` resolves deterministically to `pod-A`, while one at `14:27` resolves to `pod-B`.
 
 ### 4.3 Temporal Edge Record
-Explicitly separates **control-plane structural truth** from **observed traffic dependencies**:
+Record the distinction between declared relationships (a scheduler placement or equipment installation), observed activity (a request) and an inference from other evidence. Define cardinality per relationship kind. A cell may be installed in at most one pack at a time, while a service can call many databases.
 
 ```text
 TemporalEdge {
   route_key:     RouteKey,
   src_entity_id: EntityId,
   dst_entity_id: EntityId,
-  edge_type:     EdgeType,          // OWNED_BY | RUNS_ON | EXPOSES | CALLS | CONNECTS_TO | PRODUCES_TO | CONSUMES_FROM
+  edge_type:     EdgeType,          // OWNED_BY | RUNS_ON | INSTALLED_IN | CALLS | CONNECTS_TO
   protocol:      Option<String>,    // tcp | http | grpc | dns | mysql | redis | kafka
-  source:        SourceKind,        // k8s_watch | ebpf_flow | trace_servicegraph
+  source:        SourceKind,        // k8s_watch | ebpf_flow | trace_servicegraph | asset_registry
   attrs:              Map<String, String>,
   valid_from:         TimestampMs,       // == first_observed_ms
   valid_until:        Option<TimestampMs>,
@@ -145,7 +154,7 @@ To prevent UI views and AI/SRE agents from guessing raw metric names or log filt
 DataLinkBinding {
   route_key:   RouteKey,
   entity_kind: EntityKind,              // e.g., "k8s.pod" | "service" | "database"
-  signal_kind: SignalKind,              // metric | log | trace | event
+  signal_kind: SignalKind,              // metric | log | trace | event | profile (research)
   link_name:   String,                  // e.g., "golden_signals" | "oom_events" | "error_logs"
   selector:    TemplateExpr,            // binds entity attrs/aliases -> PromQL / log / trace filter
 }
@@ -158,12 +167,35 @@ For example, a built-in `k8s.pod` `DataLink` binds `golden_signals` directly to 
 - Neither `entity_id` chains nor `Pod <-> Pod` peer edges are injected into Prometheus metric labels.
 - Instead, metrics link to entities via **label-to-alias lookup** (e.g., `(namespace, pod)` or `(instance, t)` → `TemporalAlias` → `entity_id`) and optional lightweight entity anchor metadata on OTLP `Resource` batches.
 
+### 4.6 Joining records across time
+
+Use **valid time** for attributes, aliases and relationships, **event time** for observations and **ingestion time** to describe when evidence arrived. Normalize timestamps to a common clock for comparisons and preserve source precision. Do not infer order within a timestamp that the source cannot distinguish.
+
+1. Resolve the anchor within the caller's `RouteKey` over the requested half-open window. Split the window wherever identity, attribute or relationship versions change.
+2. Carry the intersection of the remaining window, each edge interval and both endpoint lifetimes through every hop. Drop empty intersections. This prevents a historical path from connecting edges that never existed together.
+3. Bind metrics, events and log records at their observation timestamps. For spans and profiles, return the original record identity and its overlap with each segment. Count a record only once in a whole-window result. An aggregate profile spanning a move cannot be split into per-host CPU totals without timed samples.
+4. Return the evidence source, matched interval and coverage. Report gaps and equally authoritative conflicts on exclusive relationships as unresolved. Apply late corrections to the affected valid interval, preserving provenance and invalidating stale derived associations. Reproducing what an operator knew at an earlier ingestion time would require a separate revision history and is outside this proposal.
+
+#### Worked example
+
+All times below are UTC on the same day. Cell C was installed in pack A before noon and in pack B from noon onward. At 12:00 its inspection status also changed from pending to cleared. The query asks for C's pack, status and temperature over `[11:55, 12:05)`.
+
+| Input | Expected association |
+| --- | --- |
+| Sample at 11:59, received at 12:03 | A and pending, even though B is current at ingestion |
+| Maintenance event and sample at 12:00 | B and cleared only |
+| Controller log at 12:05 | Outside the query window |
+| Alternative input with no assignment from 11:58 to 12:00 | The 11:59 sample remains visible for C with unknown pack |
+| Alternative input with two equally authoritative assignments at 12:00 | Report a conflict. Do not duplicate the sample across packs. |
+
+Run the same fixture with a service instance moving between hosts. A profile covering `[11:59, 12:01)` overlaps both hosts and retains one profile ID. An equipment inventory or scheduler feed can supply the change independently of metric ingestion.
+
 ---
 
 ## 5. Entity Resolution Rules & Edge Cases
 
 ### 5.1 Deterministic Resolution Precedence
-When an incoming signal or flow edge carries multiple identifying fields, Hourwing resolves its `EntityId` in strict descending authority order:
+Each domain registers the authority order for its identifiers. For infrastructure telemetry, use this order within the tenant and valid interval:
 1. **Immutable Platform UID**: `k8s.pod.uid`, `host.id`, `cloud.resource_id`.
 2. **Scoped Logical Identity + Time**: `(k8s.cluster.name, k8s.namespace.name, k8s.pod.name, t)` or `(host.name, process.pid, start_time)`.
 3. **Ephemeral Network Address + Time**: `(net_zone/cluster, ip, port, t)` or `(node, cgroup_id, t)` looked up against `TemporalAlias` intervals.
@@ -184,7 +216,7 @@ When an incoming signal or flow edge carries multiple identifying fields, Hourwi
 
 ## 6. Bounded Context Query & AI / Agentic SRE Interface (`M3`)
 
-To serve both UI topology views and AI/SRE agents safely without triggering unbounded graph explosions, Hourwing exposes a single bounded context primitive:
+The proposed endpoint serves both operators and read-only AI tools. In M3 the logs and traces in this example come from configured external stores. Native ingestion follows in M4.
 
 ```http
 POST /r/<route_key>/api/v1/context/query
@@ -213,7 +245,7 @@ POST /r/<route_key>/api/v1/context/query
 ### Mandatory Execution Guardrails
 - **Hard Budgets**: Enforced `max_hops` (default `2`, hard cap `4`), `max_entities`, `max_edges`, per-hop fanout limits, cycle detection, and strict query timeout.
 - **Declarative `DataLink` Signal Expansion**: Signal summaries (such as `golden_signals`) resolve strictly through registered `DataLink` bindings per `EntityKind` rather than arbitrary wildcard fanout across all metrics or log streams.
-- **Explicit Completeness Metadata**: Responses include `truncated: bool`, `truncation_reason`, and `resolution_coverage` (e.g., percentage of edges resolved from observed flows vs control-plane watches) so AI agents never hallucinate completeness over a truncated neighborhood.
+- **Explicit completeness**. A complete query fails explicitly if required data cannot be read. In an explicitly requested exploratory view, report `truncated`, `truncation_reason`, `resolution_coverage` and missing intervals per authorized source. Distinguish a successful empty result from missing history, unresolved identity or an unavailable source. Never substitute a partial result for a complete PromQL answer.
 - **Zero Cross-Tenant Leakage**: Every traversed hop re-checks `route_key` membership; shared infrastructure entities (e.g., cluster nodes) are exposed only if explicitly authorized by the tenant policy.
 - **Native MCP Read-Only Surface**: An optional read-only MCP adapter sits directly over `/api/v1/context/query`, `/api/v1/query_range`, and `/api/v1/status/cluster`, allowing SRE agents to retrieve bounded entity-correlated evidence in 1–2 tool calls instead of dozens of ad-hoc queries.
 
@@ -221,21 +253,24 @@ POST /r/<route_key>/api/v1/context/query
 
 ## 7. Storage, Replication & COS Tiering Alignment
 
-The topology subsystem reuses Hourwing's existing storage and replication primitives rather than introducing an external graph database (no Neo4j, no separate metadata cluster):
+Native data types can share a local disk and the same tablet, WAL, compaction and recovery machinery. Each type selects its own physical layout, codec, indexes, retention policy and resource budgets. For example, stack samples need different indexing from numeric samples. Cap disk, memory and background I/O per workload so that log bursts cannot consume the resources reserved for metrics. A context query must report when a shorter retention period has removed part of the evidence.
 
-- **Control Plane vs Data Plane**: High-frequency entity/alias/edge mutations **never** go through the OpenRaft control plane (`D1`). They are replicated through dedicated per-`RouteKey` topology partitions/tablets using the same PacificA RF=2 WAL and immutable columnar part pipeline.
+- **Deployment modes**. A single node acknowledges after a local WAL sync (RF=1). A cluster requires WAL sync on both replicas (RF=2). Records on the same disk share its failure risk. No cross-tablet atomic write is implied. Object storage and entity resolution stay off the synchronous metric write path.
+- **Control Plane vs Data Plane**: High-frequency entity/alias/edge mutations **never** go through the OpenRaft control plane (`D1`). They use dedicated per-`RouteKey` topology tablets and immutable parts, with PacificA replication in cluster mode.
 - **Hot Tier (Local NVMe + Compact Memory Index)**: Active entities (`valid_until == None`), active alias intervals, and active adjacency lists remain compact in memory/L0 for sub-10ms neighborhood lookups.
-- **Cold Tier (COS / S3 + Parquet in `M2–M3`)**: Closed historical entity, alias, and edge intervals compact into immutable Parquet segments offloaded asynchronously to Tencent COS / S3-compatible storage alongside cold metric/log/trace parts—supporting low-cost historical postmortems and direct SQL/Arrow lakehouse analytics.
+- **Cold tier**. M3 uses the M2 cold tier for closed entity, alias and edge intervals. Compact them into immutable Parquet segments and offload them asynchronously to COS or S3-compatible storage. Native log and trace parts follow in M4.
 
 ---
 
 ## 8. Phased Implementation & Verification Gates
 
-This proposal remains **design-only until M1 closes and the M2 cold-tier format is fixed**. When execution starts, progress is governed by four verifiable gates:
+This proposal remains **design-only until M1 closes and the M2 cold-tier format is fixed**. The four proposed gates below apply to both deployment modes where applicable. Cluster fault tests remain specific to RF=2. No gate has been marked passed.
 
 | Gate | Target Phase | Verifiable Pass Criteria |
 | :--- | :--- | :--- |
-| **EC-G1 (Ingest & Temporal Resolution)** | `M3` | Unit & property tests proving deterministic resolution across `k8s_watch`, `prometheus`, `otel_trace`, and `ebpf_flow` inputs—including Pod IP reuse with zero misattribution and late-arriving watch fallback. |
+| **EC-G1 (Ingest & Temporal Resolution)** | `M3` | Unit & property tests proving deterministic resolution across `k8s_watch`, `prometheus`, `otel_trace`, and `ebpf_flow` inputs—including Pod IP reuse with zero misattribution and late-arriving watch fallback. Replay the [two-domain fixture](#worked-example) before and after restart in both modes. Require exact identities, attribute versions and interval boundaries, with gaps and conflicts preserved. |
 | **EC-G2 (NAT & Multi-Source Fidelity)** | `M3` | Real K8s cluster test (Kind/3-node) combining OTel Collector (`k8sobjects` + `servicegraph`) and an open-source eBPF collector (Beyla/Hubble), verifying accurate `Pod -> Deployment -> Node` and `Pod -> Service -> Pod` graphs. |
-| **EC-G3 (Isolation & Overhead Budget)** | `M3–M4` | Concurrent benchmark proving topology ingestion + bounded 2-hop `/api/v1/context/query` causes `≤ 5%` metric write/query p99 regression, with `0` cross-`RouteKey` entity or alias leaks under adversarial fuzzing. |
+| **EC-G3 (Isolation & Overhead Budget)** | `M3–M4` | Concurrent benchmark proving topology ingestion + bounded 2-hop `/api/v1/context/query` causes `≤ 5%` metric write/query p99 regression, with `0` cross-`RouteKey` entity or alias leaks under adversarial fuzzing. Compare against metrics alone on identical hardware with the same load and replica count. Repeat under native log and trace ingestion in M4. |
 | **EC-G4 (COS Cold Replay & AI Context)** | `M3` | Historical context reconstruction across local NVMe hot data + COS/S3 Parquet cold segments returning byte-identical bounded neighborhoods with explicit truncation flags and sub-second p99 latency. |
+
+For M4, replay a fixed request across hot and cold native logs and spans. Compare record IDs, timestamps and entity associations with the input, then expire one source and verify explicit missing coverage. For profile research, replay a CPU profile across the host move above and a memory profile with different units. Check stack identity, units, window overlap and absence of double counting. Publish storage and latency costs before assigning a release.

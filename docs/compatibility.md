@@ -53,7 +53,7 @@ Each peer connection negotiates its protocol version: the client offers the rang
 
 The peer protocol is internal. Only Hourwing processes may use it, and its frames may change between releases within these rules.
 
-A release may add peer RPC methods within one protocol version when their caller copes with a peer that answers `unknown peer RPC method`. The exemplar methods (`EXEMPLAR_WRITE`, `EXEMPLAR_READ`) are such methods: until every storage node runs a release with them, exemplars sent to older nodes are dropped and counted, and exemplar queries name the older nodes in their warnings. Samples are never affected.
+A release may add peer RPC methods within one protocol version when their caller copes with a peer that answers `unknown peer RPC method`. [Exemplars](design-proposals/otlp-and-exemplars.md) travel in the primary and replica write frames and use `EXEMPLAR_READ` for queries. Pre-release builds that used a separate best-effort write RPC cannot be mixed with the durable format. Use the same development revision across the cluster.
 
 [Certificate revocation](configuration.md#revoking-a-certificate) leaves the protocol unchanged: each process checks the CA's `crl.pem`, a standard X.509 v2 CRL (RFC 5280), during the TLS handshake and rereads it while it runs. `hourwing cert` now also writes `crl.pem` into the CA and identity directories. A build without revocation ignores the file, so it keeps accepting a revoked certificate until it is upgraded.
 

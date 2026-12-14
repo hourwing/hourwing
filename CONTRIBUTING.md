@@ -4,9 +4,9 @@ Thank you for your interest in contributing to **Hourwing**!
 
 ## Core Engineering Principles
 
-Hourwing is a distributed Prometheus-compatible time series database built around strict durability, isolation, and compatibility invariants:
+Hourwing is a Prometheus-compatible time series database with single-node and cluster modes built around strict durability, isolation, and compatibility invariants:
 
-1. **Zero Acknowledged Data Loss (`RF=2` Dual-Disk `fdatasync`)**: Never weaken `fdatasync`, PacificA primary/backup replication, fencing epochs, or read watermarks to trade correctness for benchmark numbers.
+1. **Durability by mode**. Preserve one local WAL sync before acknowledgement in [single-node mode](docs/configuration.md#single-node-mode) and both replica syncs in [cluster mode](docs/configuration.md#5-durability--fail-closed-contract). Never downgrade a cluster to one replica or weaken PacificA replication, fencing epochs or read watermarks for performance.
 2. **100% Prometheus 3.16.0 PromQL Compatibility**: Every query-engine optimization must preserve all 2,434/2,434 Prometheus 3.16.0 compliance replay tests (0 diffs, 0 blocked).
 3. **Tenant Isolation (`RouteKey`)**: Per-tenant data, compaction, and query execution must remain strictly isolated so a 10× noisy-neighbor surge stays within the `≤ 1.10×` latency gate.
 4. **Strict Safety in M1 Distributed Crates**: Core distributed storage and cluster crates (`hourwing-cluster`, `hourwing-pacifica`, `hourwing-router`, `hourwing-tablet-contract`, `hourwing-tablet-store`) enforce `#![forbid(unsafe_code)]` and `#![cfg_attr(not(test), deny(clippy::unwrap_used))]`. Do not introduce new `unsafe` blocks or unchecked panics on untrusted request paths in other workspace crates (`hourwing-promql`, `hourwing-remote`, `hourwing-encoding`, `hourwing`).
@@ -21,7 +21,7 @@ Hourwing is a distributed Prometheus-compatible time series database built aroun
 
 ### Running Checks Locally
 
-Run the full repository verification script (formatting, clippy with `-D warnings`, and the entire 12-crate workspace test suite):
+Run the full repository verification script (formatting, clippy with `-D warnings`, and the full workspace test suite):
 
 ```bash
 ./tools/check.sh

@@ -1,6 +1,6 @@
 # Hourwing Engine
 
-Rust workspace for the Hourwing distributed tablet cluster. User-facing setup is in the
+Rust workspace for the single-node and cluster modes of Hourwing. User-facing setup is in the
 [project README](../README.md) and the [configuration reference](../docs/configuration.md);
 this page is for contributors.
 
@@ -8,14 +8,14 @@ this page is for contributors.
 
 | Crate | Contents |
 |---|---|
-| `hourwing` | Server binary (`hourwing`: cluster node, stateless gateway, single-process development cluster, `status` CLI) and the `hourwing-tablet-cluster` replay binary |
+| `hourwing` | Server binary (`hourwing`: single node, cluster node, stateless gateway, single-process development cluster, `start` / `join` / `status` CLI) and the `hourwing-tablet-cluster` replay binary |
 | `hourwing-cluster` | Embedded OpenRaft control plane, PacificA runtime, peer RPC, Prometheus HTTP server, PromQL pushdown, metadata quorum, self-monitoring, deterministic multi-node simulation |
 | `hourwing-tablet-store` | Shared group-commit WAL, L0 multi-scope parts, L1+ per-scope parts with columnar sample pages, part page-index cache, adaptive compaction, manifest, retention, committed-only read views; `examples/codec_report.rs` |
 | `hourwing-tablet-contract` | Tablet engine contract types and invariants (`OriginSeq`, `ReadWatermark`, fences, series directory, label inverted index), sans-IO traits |
 | `hourwing-pacifica` | Sans-IO PacificA replication state machine and seeded fault simulator |
 | `hourwing-router` | `RouteKey` parsing, auth policy, macro-segment shuffle sharding, node batch splitting, quotas |
 | `hourwing-promql` | PromQL parser, read planner, evaluator, and pushdown partials |
-| `hourwing-remote` | Remote Write 1.0/2.0 protobuf, Remote Read, Snappy |
+| `hourwing-remote` | Remote Write 1.0/2.0 protobuf, Remote Read, Snappy, OTLP metrics and exemplar decoding |
 | `hourwing-encoding` | Varints, lossless decimal, integer run codecs (delta-of-delta), byte-aligned XOR |
 | `hourwing-faultfs` | Filesystem boundary: `RealFs`, `FaultFs` (error injection), `CrashFs` (crash images) |
 | `hourwing-loadgen` | Benchmark generator, ordered replayer, fixed-rate query driver, null sink, verifier |
@@ -32,6 +32,10 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
 Some tests bind `127.0.0.1`; run them outside sandboxes that block loopback networking.
+
+## Choosing a local mode
+
+Use [`hourwing start --single-node`](../docs/configuration.md#single-node-mode) for one process with one copy. Use [`hourwing start`](../docs/configuration.md) for a managed cluster on one host. The manual cluster below and the in-process development cluster both exercise replication. Use a separate directory for each mode.
 
 ## Local three-process cluster
 

@@ -80,7 +80,7 @@ The `--cluster` argument names a local private **directory**. There is no public
 For evaluation and small installations that accept a single copy of the data, run one storage process that keeps the only replica of every tablet:
 
 ```bash
-hourwing start --single-node --dir ./hourwing-data
+hourwing start --single-node --dir ./hourwing-single
 ```
 
 **A write is acknowledged after one local `fdatasync`, and losing this disk loses acknowledged writes.** The process serves the HTTP API itself; there is no gateway. Startup logs a warning, `hourwing status` prints `RF=1 | WARNING`, and `/api/v1/status/cluster` reports `"replication_factor": 1` and a `durability` sentence (clusters report `2`). The first start decides the mode for the life of the directory.
@@ -232,7 +232,7 @@ Each independent process calculates its own target. For three processes sharing 
 | Accounted query bytes | 1/4 | Shared by local query coordination and storage readers. Reject an over-budget operation with HTTP 503 and `errorType=query_memory`. |
 | HTTP PromQL | Slots derived from the same 1/4 | Run 1–32 queries. Waiting counts against the query deadline. |
 | HTTP reads and peer reads | 1/8 in 64 MiB slots per lane | Each lane has 1–16 slots. Keep separate replication and control capacity. |
-| [Exemplars](#8-otlp-metrics--exemplars) | 1/128, between 1 and 64 MiB | Storage uses three quarters. Concurrent decoders and the send queue share the remaining quarter. When full, storage evicts the oldest exemplar and the ingress drops excess exemplars. |
+| [Exemplars](#8-otlp-metrics--exemplars) | Per-request limits | Protobuf decoding allows 16 MiB of exemplar scratch space. Each request can add up to 100,000 exemplars. Excess exemplars are dropped and counted. Reads use the shared query budget. |
 
 The byte pool tracks decoded series, selected merge and evaluation buffers, peer payloads and pending HTTP bodies. A buffer remains charged while a response owns it. Read slots still enforce separate concurrency limits. On a memory rejection, lower concurrency or narrow the selector and time range. Monitor `hourwing_memory_query_limit_bytes`, `hourwing_memory_query_retained_bytes`, `hourwing_memory_query_peak_bytes` and `hourwing_memory_query_rejections_total`. Some library scratch space, allocator overhead and transient allocations before measurement remain outside this pool.
 
@@ -548,10 +548,10 @@ Exceeding a cardinality limit returns HTTP `429 Too Many Requests`. Tablets comm
 
 ## 5. Durability & Fail-Closed Contract
 
-- **Synchronous RF=2 Write ACK**: Every Remote Write returns HTTP `204 No Content` only after both the tablet primary and secondary durably append and `fdatasync` their shared group-commit WAL.
-- **Under-Replicated Fail-Closed Behavior**: If a tablet lacks a second durable replica (for example, two nodes are down or a replacement replica is unreachable), writes touching that tablet fail closed (HTTP `503`) rather than silently downgrading to RF=1.
+- **Cluster writes (RF=2)**. A Remote Write returns HTTP `204 No Content` only after both the tablet primary and secondary durably append and `fdatasync` their shared group-commit WAL.
+- **Under-replicated cluster**. If a tablet lacks a second durable replica (for example, two nodes are down or a replacement replica is unreachable), writes touching that tablet fail closed (HTTP `503`) rather than silently downgrading to RF=1.
 - **Single-Node Mode** is the only one-replica configuration. It is chosen by a one-peer genesis manifest and never entered by a cluster. Its writes are acknowledged after one local `fdatasync`, and a lost disk loses acknowledged writes.
-- **Replica Repair**: When a storage node stops sending heartbeats for 8 seconds, or announces a planned shutdown, the control-plane leader gives each tablet with a replica on it an interim replica on another live node. The interim replica holds no history but accepts new writes at once, so every acknowledgement still lands on two disks; the absent node keeps its data as a read-only donor. A node that returns within `dead_node_delay` copies only the writes it missed and takes its tablets back. After `dead_node_delay` the interim replica copies the history in bounded, resumable slices at up to 32 MiB/s per node and becomes a full replica. Reads of older data never use an interim replica; while the only full replica is unavailable they fail closed with a coverage error.
+- **Cluster replica repair**. When a storage node stops sending heartbeats for 8 seconds, or announces a planned shutdown, the control-plane leader gives each tablet with a replica on it an interim replica on another live node. The interim replica holds no history but accepts new writes at once, so every acknowledgement still lands on two disks; the absent node keeps its data as a read-only donor. A node that returns within `dead_node_delay` copies only the writes it missed and takes its tablets back. After `dead_node_delay` the interim replica copies the history in bounded, resumable slices at up to 32 MiB/s per node and becomes a full replica. Reads of older data never use an interim replica; while the only full replica is unavailable they fail closed with a coverage error.
 - **Backfill progress** is saved with each page. A reply is limited to 96 MiB even when all samples have the same timestamp. The limit applies to the encoded reply, not the process's memory. The cluster status API reports `primary_caught_up`, `secondary_caught_up` and `secondary_backfill_started` per tablet. Matching committed sequence numbers alone do not prove historical coverage.
 - **Repair diagnostics** in `nodes[].repair` include rows, bytes and pages copied since process start, the last successful page time (`last_backfill_success_ms`, Unix milliseconds, zero before the first success), and the most recent failed attempt (`last_backfill_failure`). The failure records the tablet and the failed stage per source. An empty source map means no donor was available. A later success does not erase this history. Use the per-tablet coverage flags for current readiness and node logs for full error details.
 - **Development builds** should run the same revision on every node. Peer messages and the on-disk progress record for unfinished backfills can change between builds. Mixed-version operation and downgrade are untested.

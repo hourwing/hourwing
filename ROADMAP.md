@@ -1,6 +1,10 @@
 # Hourwing Product Roadmap
 
-Hourwing is developed in milestone phases governed by verifiable engineering gates rather than calendar estimates. Each gate has explicit pass/fail criteria and machine-readable verification records tracked in [`docs/gates.json`](docs/gates.json) and [`docs/evidence/`](docs/evidence/).
+Hourwing is an open source time series database for Prometheus. One binary runs in [single-node or cluster mode](#deployment-modes). Both accept Prometheus Remote Write and OTLP metrics and serve PromQL.
+
+**Our long-term goal is an entity-centric time series database.** Start with a service, machine or battery cell and a time window. Find its attributes and relationships at that time, then inspect the metrics, events, logs, traces and profiles that belong to it. A deployment and a maintenance visit should be equally easy to place on a timeline. The [entity model](docs/design-proposals/entity-correlation-and-open-collectors.md) is a proposal. Metrics-only users will need no entity catalog.
+
+Milestones advance on evidence. See [current gates](docs/gates.json), [verification reports](docs/evidence/) and the [product design in Chinese](docs/product-design.md).
 
 ## Product Promise
 
@@ -110,12 +114,12 @@ Series hash to tablets, label indexes live inside tablets, and the control plane
 
 ### Release, Ecosystem & Security (Parallel)
 
-These run alongside the gates. Only the compatibility policy is required for `v1.0`; OTLP is larger than the other items and can ship after `v1.0`.
+These run alongside the gates. Only the compatibility policy in this section is required for `v1.0`. OTLP metrics and exemplars are available in the developer preview.
 
 - [x] **Helm Chart**: Package the storage and gateway roles for Kubernetes. The [chart](deploy/helm/hourwing/README.md) names peers by pod DNS names and adds storage nodes online. A [kind run on one host](docs/evidence/2026-12-12-helm-elasticity-on-kind.md) deleted, killed and froze storage pods, grew the cluster from three to six nodes and restarted every pod without losing an acknowledged write. Each release publishes the chart.
 - [x] **Single-Node Mode** ([report](docs/evidence/2026-12-13-single-node-mode.md)): `hourwing start --single-node` runs one storage process with a single replica on the same engine (local `fdatasync` before acknowledgement) for small installations and evaluation, without restoring the removed engine. The startup log, `hourwing status`, `/api/v1/status/cluster` and the [documentation](docs/configuration.md#single-node-mode) state that losing the disk loses acknowledged writes. The directory never joins a cluster, and a cluster never drops to one replica.
-- [x] **OTLP Metrics & Exemplars** ([report](docs/evidence/2026-12-13-otlp-and-exemplars.md)): `/api/v1/otlp/v1/metrics` accepts OTLP metrics over HTTP in protobuf or JSON and converts them with Prometheus 3's default names, `job`, `instance` and `target_info`, so OpenTelemetry Collector pipelines, including `spanmetrics` and `servicegraph` output, connect directly. Unconvertible points, such as delta temporality, come back as a partial success. Exemplars from Remote Write 1.0, 2.0 and OTLP are kept outside `SeriesID`, in memory on both replicas of their series, and `/api/v1/query_exemplars` serves them, so Grafana can jump from a metric to its trace. A differential probe found the same series, samples and exemplars as Prometheus 3.17 for every case both accept, and the same samples for the 1,158 series an OpenTelemetry Collector exported to both.
-- [ ] Keep exemplars across restarts of both replicas (a WAL record and a part section behind a cluster version), and accept delta temporality where a stateful converter can run.
+- [x] **OTLP Metrics & Exemplars** ([report](docs/evidence/2026-12-13-otlp-and-exemplars.md)): `/api/v1/otlp/v1/metrics` accepts OTLP metrics over HTTP in protobuf or JSON and converts them with Prometheus 3's default names, `job`, `instance` and `target_info`, so OpenTelemetry Collector pipelines, including `spanmetrics` and `servicegraph` output, connect directly. Unconvertible points, such as delta temporality, come back as a partial success. Exemplars from Remote Write 1.0, 2.0 and OTLP stay outside `SeriesID`. [Accepted exemplars](docs/configuration.md#8-otlp-metrics--exemplars) now follow samples through the tablet WAL and on-disk parts. Grafana can use `/api/v1/query_exemplars` to link a metric to a trace held elsewhere. Native trace storage is planned for M4. A differential probe found the same series, samples and exemplars as Prometheus 3.17 for every case both accept, and the same samples for the 1,158 series an OpenTelemetry Collector exported to both.
+- [ ] Verify that cluster version negotiation protects exemplar formats during rolling upgrades and rollback, including restart of both replicas. Accept delta temporality where a stateful converter can run.
 - [ ] **Alerting & Compatibility Guide**: Document rule evaluation with vmalert or Grafana-managed alerts. The API, wire and on-disk [compatibility policy](docs/compatibility.md) that `v1.0` requires is published and binds releases from `v0.1` on.
 - [x] **Structured Logging & Fuzzing**: Servers log `tracing` events from Hourwing and the embedded OpenRaft to stderr as text or JSON lines (`--log-format`, `--log-level`, [Logs](docs/configuration.md#logs)), so elections, vote changes, leadership handoffs, departures and placement changes now appear with their fields ([report](docs/evidence/2026-12-13-structured-logs-and-fuzzing.md)). [Fuzz targets](engine/fuzz/README.md) cover Remote Write 1.0 and 2.0 bodies with Snappy, including re-encoding and native histogram checks, remote read requests and PromQL; a workflow runs each for five minutes twice a week and keeps the corpus.
 - [ ] Add spans that follow one write and one query across processes, log lease grants and denials on the leader at `debug`, and fold the per-tablet repair failures a leader change causes on followers into one line per repair pass.
@@ -146,7 +150,12 @@ See [`CHANGELOG.md`](CHANGELOG.md) for the full details of completed work.
 
 ---
 
-## Deployment Topology: 3-Node Starter → Elastic N-Node Cluster
+## Deployment Modes
+
+- **[Single node](docs/configuration.md#single-node-mode)**. One process serves reads and writes with one local copy. Losing that disk loses acknowledged data. A single-node directory cannot convert in place to a cluster.
+- **[Cluster](docs/configuration.md#online-storage-expansion)**. Start in cluster mode if you expect to add nodes. A local cluster on one host runs multiple processes but shares one failure domain. [Plan peer addresses at first start](docs/configuration.md#add-a-storage-process-on-another-host) to add storage on other machines.
+
+### Deployment Topology: 3-Node Starter → Elastic N-Node Cluster
 
 - **Stage 1 (today)**. Three to six storage nodes with experimental one-at-a-time additions, three voters, RF=2 and optional stateless gateways (`--role=gateway`). The three-node deployment has the failure evidence above. Larger layouts and online additions still need independent-host failure and throughput tests.
 - **Stage 2 (`v1.0`)**: storage nodes up to the limit set by the bootstrap tablet count, behind three or five control-plane voters. Nodes join one at a time or several at once, drain and leave under load, whole-tablet moves spread primaries and active series over added nodes, and RF=2 repair runs on interim replicas and streaming backfill with no acknowledged data loss. Time-partitioned placement, which avoids copying history and grows past the bootstrap tablet count, follows in the Scale Track.
@@ -155,23 +164,27 @@ See [`CHANGELOG.md`](CHANGELOG.md) for the full details of completed work.
 
 ## Post-M1 Phases (Design-Only Until M1 Closes)
 
-### Long-Term Direction: From a Durable TSDB to a Provable Observability Backend
+### Long-term direction
 
-Hourwing wins its first users as a focused, single-binary, strong-durability Prometheus TSDB, then grows into a backend for every observability signal without giving up the product promise:
+**Reconstruct relationships at the time of the observation.** Which database served checkout during a latency spike? Which battery pack held a cell when its temperature rose? Both questions need stable identities, historical attributes and relationships with validity intervals. Changing a name, reusing an address or moving a component must preserve earlier answers.
 
-1. **Self-contained hot path**: ingestion and alerting stay on local disks with the RF=2 WAL. Kafka and object storage never sit on the acknowledgement path.
-2. **Object storage for cold data**: sealed parts move to S3-compatible or Tencent COS storage, so local disks hold only the WAL and hot data, and repair and migration move only hot data.
-3. **One record engine for events, logs, traces and entities**: a columnar engine for timestamped records with resource attributes runs on the same tablets, WAL and cold tier as metrics. Change events and entities come first; logs and traces follow once the cold tier exists, because their volume needs it.
-4. **Correlation in storage**: signals are anchored on a temporal entity graph, and context queries return bounded, auditable evidence with explicit completeness, so operators and AI agents get cross-signal context in one call.
-5. **Open collection**: data arrives through OpenTelemetry, Prometheus and existing open-source collectors. Hourwing ships no proprietary agent.
+**Keep deployment simple.** Different data types can share local disks, tablets, WAL and recovery in either mode. Give each type its own encoding, indexes, retention and resource limits. Keep the existing acknowledgement rule for each mode. Keep ingestion and alerting local. No write acknowledgement should require Kafka, object storage or a graph lookup.
 
-The README describes shipped capabilities only, so each phase reaches it when it ships.
+**Adopt incrementally.** Use open collectors and existing PromQL dashboards. Add change events and entity history first, then correlate external signals through `DataLink` bindings before adopting native storage. A bounded context query gives operators and AI tools time ranges, sources and coverage for each result. It cannot establish causality.
+
+The phases below preserve the existing `v0.1`, `v0.2` and `v1.0` release criteria. The README documents shipped capabilities.
 
 | Phase | Entry Condition | Scope | Out of Scope / Guardrails |
 | --- | --- | --- | --- |
 | **M2 — Object Storage Cold Tier** | M1 closed (`v1.0`) | Asynchronous offload of sealed parts to S3-compatible or Tencent COS storage with a local read cache and retention policies, so repair and migration move only hot data and old placement layouts move to object storage instead of between nodes. Parts below a settled sequence cut keep only last-write-wins winners and drop per-sample `OriginSeq`, because any later write carries a higher sequence and still wins. The cold format follows the Prometheus community Parquet schema where practical. | Object storage on the synchronous write path. |
 | **Scale Track** | `M1-G8` passed; the 10M mixed-load measurement stays in M1 | Time-partitioned placement (see P1), a tiered cold series index that keeps inactive series off the heap, splitting hot tablets if time-partitioned placement proves insufficient, and sustained mixed-load stages at 30M and 100M active series against VictoriaMetrics Cluster on independent hosts. | Cross-region active-active replication. |
-| **M3 — Record Engine, Events & Entity Context** | M2 cold-tier format fixed | A columnar record engine on the same tablets, WAL and cold tier as metrics. First native record types: change events (deployments, configuration changes, Kubernetes events, alerts) and audit logs, under the same two-disk acknowledgement as metrics. A temporal entity, alias and edge store aligned with the OpenTelemetry entity data model; a bounded context API and a read-only MCP surface. Logs and traces held in existing stores (Loki, Tempo, VictoriaLogs, ClickHouse) join context queries through declarative `DataLink`s with per-source completeness flags. | Black-box causal claims in storage; unbounded graph traversal; cross-signal load above `5%` metric p99 impact. |
-| **M4 — Native Logs & Traces** | M3 record engine and M2 cold tier in production use | OTLP logs and traces and Loki push ingest on the record engine. Object storage first: local disks keep the WAL and hot parts, and sealed data moves to the cold tier, releasing its local copies, under the same two-disk acknowledgement as metrics. Grafana-compatible query APIs for logs and traces plus SQL/Arrow; trace-to-metric and log-to-entity links; context queries over native signals report provable completeness, while `DataLink` federation remains for existing stores. | Unbounded full scans; cross-signal load above `5%` metric p99 impact; weaker tenant isolation for metrics. |
+| **M3 — Record Engine, Events & Entity Context** | M2 cold-tier format fixed | Build a columnar record engine on the shared tablets for versioned entities, attributes, aliases, relationships, change events and audit logs. Map OpenTelemetry resources and domain-specific IDs to tenant-scoped entities. Reconstruct past topology and query related metrics and events. Use declarative `DataLink` bindings for external logs and traces, with per-source coverage, a bounded context API and read-only MCP access. | No unbounded graph walks, inferred causes or changes to Prometheus series identity. |
+| **M4 — Native Logs & Traces** | M3 record engine and M2 cold tier in production use | Ingest OTLP logs and traces and accept Loki push. Store hot records locally, offload sealed parts asynchronously and release their local copies. Support Grafana-compatible queries, SQL/Arrow, trace-to-metric and log-to-entity links. Keep external bindings available. | No unbounded scans or weaker tenant isolation. Require explicit coverage across hot, cold and external sources. |
+
+### Entity acceptance scenarios
+
+- **M3** — Replay both a service moving between hosts and a cell moving between battery packs. Verify identities, historical attributes and related samples before, at and after each change, including delayed input. Run the same cases in single-node and cluster mode.
+- **M4** — Repeat the timeline queries with native logs and traces. Compare with known source records and report gaps and truncation within the caller’s authorized scope. Across M3 and M4, keep metric write and query p99 regression within 5% and cross-tenant leaks at zero under the [proposed verification gates](docs/design-proposals/entity-correlation-and-open-collectors.md#8-phased-implementation--verification-gates).
+- **Profiles (research, release unassigned)** — Test CPU and memory profiles against changing entity membership. Preserve stack identity, units and sampling windows. Measure storage cost and query overhead before scheduling native ingestion.
 
 See the [Tablet engine contract](docs/design-proposals/tablet-engine-contract.md), the [cluster architecture decisions](docs/design-proposals/cluster-architecture-decisions.md), the [entity correlation & open-collector design proposal](docs/design-proposals/entity-correlation-and-open-collectors.md), and [`engine/README.md`](engine/README.md) for the storage and long-term architecture, and [`CHANGELOG.md`](CHANGELOG.md) for shipped capabilities.

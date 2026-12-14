@@ -1,6 +1,6 @@
 # R-03 写路径拆锁方案
 
-**状态：提案（2026-12-07），待负责人确认。** 本文针对 [产品写路径基线](../evidence/2026-12-04-m1-product-path-baseline.md) R-22 中“全宽度档的锁等待与租约异常需要在 R-03 拆分写路径串行点时定位”一项，给出改造步骤、涉及文件和验收条件。本文未改代码，也未编译或压测。文中函数位置基于 2026-12-07 的工作区，其中写路径 CPU 优化尚未提交，行号以函数名为准。
+**历史提案（2026-12-07）。** 后续实验见[并发读与隔离报告](../evidence/2026-12-07-m1-g7-v6-rwlock-and-isolation.md)，当前验收状态见[路线图](../../ROADMAP.md)。 本文针对 [产品写路径基线](../evidence/2026-12-04-m1-product-path-baseline.md) R-22 中“全宽度档的锁等待与租约异常需要在 R-03 拆分写路径串行点时定位”一项，给出改造步骤、涉及文件和验收条件。本文未改代码，也未编译或压测。文中函数位置基于 2026-12-07 的工作区，其中写路径 CPU 优化尚未提交，行号以函数名为准。
 
 相关材料：[集群架构决策 D1–D12](cluster-architecture-decisions.md) · [Tablet 引擎接口契约](tablet-engine-contract.md) · [TLA+ 规约](../../specs/tla/README.md) · [产品路径夹具](../../bench/product-path/README.md) · [固定机写入上限复跑](../evidence/2026-12-04-m1-g7-fixed-host-write-saturation.md)
 
@@ -8,7 +8,7 @@
 
 ## 0. 不能改变的约束
 
-1. RF=2，主备两份都持久化后才返回 HTTP 204（`CLAUDE.md`、决策 D2）。
+1. RF=2，主备两份都持久化后才返回 HTTP 204（[集群架构决策 D2](cluster-architecture-decisions.md)）。
 2. 已落盘但未提交的尾部，即 `(committed_seq, durable_seq]`，对所有读路径不可见（决策第 12 节不变量 5，契约“禁止本地落盘即公开”）。
 3. 任一 `sync_data`、`sync_all`、`sync_dir` 或短写错误立即毒化存储会话，后续写入一律失败，绝不推进任何 `durable_seq`（契约 Fail-Stop 持久会话）。
 4. 一个节点一路组提交，主备帧共用节点级共享 WAL（决策 D12）。
