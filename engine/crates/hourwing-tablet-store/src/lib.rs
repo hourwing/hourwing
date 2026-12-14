@@ -25,12 +25,14 @@ pub use compaction::{
     CompactionPlannerConfig, CompactionTask, ScopeTierClassifier, ScopeTierConfig,
 };
 pub use l0_part::{
-    encode_l0_part_bytes, write_l0_part_file, L0DecodedSectionIndex, L0PartReader,
+    encode_l0_part_bytes, encode_l0_part_bytes_with_exemplars, write_l0_part_file,
+    write_l0_part_file_with_exemplars, L0DecodedSectionIndex, L0PartReader, L0ScopeInput,
     L0SectionSummary, WindowQueryError, WindowQueryOutcome, L0_FOOTER_LEN,
 };
 pub use l1_part::{
-    encode_l1_part_bytes, hash_shard_for_series, write_l1_part_file, L1PartBuildParams,
-    L1PartReader, L1_FOOTER_LEN,
+    encode_l1_part_bytes, encode_l1_part_bytes_with_exemplars, hash_shard_for_series,
+    write_l1_part_file, write_l1_part_file_with_exemplars, L1PartBuildParams, L1PartReader,
+    L1_FOOTER_LEN,
 };
 pub use manifest::{
     publish_manifest_ordered, read_manifest_if_present, NodeManifestSnapshot,
@@ -39,10 +41,11 @@ pub use manifest::{
 };
 pub use store_pool::{
     decode_logical_slice, encode_logical_slice, parse_retention_duration_ms, rejoin_keep,
-    CatalogChange, DiskCommittedReadView, Enrollment, OnlineMaintenance, OnlineMaintenanceStep,
-    PersistentTabletPool, PreparedCommitAdvance, PreparedReplicateBatch, PreparedWalFlush,
-    PreparedWriteBatch, Rejoin, RoleChange, SharedPoolLock, SliceExport, SlicePartWriter,
-    StagedSliceParts, TabletFenceSnapshot, TabletFenceSnapshotEntry, TabletPoolConfig,
+    CatalogChange, DiskCommittedReadView, Enrollment, ExemplarReadView, OnlineMaintenance,
+    OnlineMaintenanceStep, PersistentTabletPool, PreparedCommitAdvance, PreparedReplicateBatch,
+    PreparedWalFlush, PreparedWriteBatch, Rejoin, RoleChange, SharedPoolLock, SliceExport,
+    SlicePartWriter, StagedSliceParts, TabletFenceSnapshot, TabletFenceSnapshotEntry,
+    TabletPoolConfig,
 };
 pub use wal::{
     encode_wal_batch, scan_wal_segment, wal_segment_filename, ClosedWalSegmentMeta,

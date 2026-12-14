@@ -28,8 +28,10 @@ pub const MAX_WAL_FRAME_PAYLOAD_BYTES: u32 = 16 << 20;
 
 /// Flag bit 0 in [`TabletWalHeader::flags`]: payload starts with inline `SeriesDef` records (M1).
 pub const WAL_FLAG_HAS_INLINE_SERIES_DEFS: u8 = 1 << 0;
+/// Flag bit 1 in [`TabletWalHeader::flags`]: payload carries trailing durable exemplars.
+pub const WAL_FLAG_HAS_EXEMPLARS: u8 = 1 << 1;
 /// Bitmask of all currently defined [`TabletWalHeader::flags`] bits.
-pub const WAL_DEFINED_FLAGS_MASK: u8 = WAL_FLAG_HAS_INLINE_SERIES_DEFS;
+pub const WAL_DEFINED_FLAGS_MASK: u8 = WAL_FLAG_HAS_INLINE_SERIES_DEFS | WAL_FLAG_HAS_EXEMPLARS;
 
 /// Logical frame kind carried inside the node-wide shared WAL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

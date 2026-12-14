@@ -168,6 +168,7 @@ fn main() -> Result<()> {
                     payload_sha256: Sha256::digest(format!("{id}/{series}").as_bytes()).into(),
                     series_defs,
                     samples,
+                    exemplars: Vec::new(),
                 });
             }
             let mut pool = disk.lock();

@@ -307,6 +307,12 @@ impl CompiledReadSelection {
             .collect()
     }
 
+    pub(super) fn matches_any(&self, labels: &[CanonicalLabel]) -> bool {
+        self.clauses
+            .iter()
+            .any(|(matchers, _, _)| matchers_match_canonical(matchers, labels))
+    }
+
     /// Populates `out` with the windows matched by `labels` and returns `true` when EVERY matched
     /// clause only requires the single latest visible sample per window.
     pub(super) fn matching_windows(

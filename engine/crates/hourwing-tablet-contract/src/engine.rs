@@ -120,6 +120,71 @@ impl TabletRegistration {
     }
 }
 
+/// Maximum total Unicode scalar values across all exemplar label names and values (Prometheus rule).
+pub const MAX_EXEMPLAR_LABEL_RUNES: usize = 128;
+
+/// Validates canonical exemplar labels: non-empty names/values, strictly ascending unique names,
+/// and total character count across all names and values `<= MAX_EXEMPLAR_LABEL_RUNES`.
+pub fn validate_exemplar_labels(labels: &[CanonicalLabel]) -> Result<()> {
+    let mut runes = 0usize;
+    for (idx, label) in labels.iter().enumerate() {
+        if label.name.is_empty() || label.value.is_empty() {
+            return Err(ContractError::InvalidArgument(
+                "exemplar label name and value must be non-empty",
+            ));
+        }
+        if idx > 0 && labels[idx - 1].name >= label.name {
+            return Err(ContractError::InvalidArgument(
+                "exemplar labels must be strictly sorted by unique name",
+            ));
+        }
+        runes = runes.saturating_add(label.name.chars().count() + label.value.chars().count());
+        if runes > MAX_EXEMPLAR_LABEL_RUNES {
+            return Err(ContractError::InvalidArgument(
+                "exemplar labels exceed 128 runes",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// One validated exemplar attached to a series in a primary write sub-batch.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WriteExemplar {
+    pub series_id: SeriesId,
+    pub timestamp_ms: i64,
+    pub value: f64,
+    pub labels: Vec<CanonicalLabel>,
+}
+
+/// One durable exemplar row carrying its cross-replica deterministic `OriginSeq`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TimedExemplar {
+    pub series_id: SeriesId,
+    pub timestamp_ms: i64,
+    pub value: f64,
+    pub labels: Vec<CanonicalLabel>,
+    pub origin: OriginSeq,
+}
+
+impl TimedExemplar {
+    /// Prometheus deterministic order within a series: timestamp, numeric value, labels.
+    pub fn cmp_order(&self, other: &Self) -> std::cmp::Ordering {
+        self.timestamp_ms
+            .cmp(&other.timestamp_ms)
+            .then_with(|| self.value.total_cmp(&other.value))
+            .then_with(|| self.labels.cmp(&other.labels))
+    }
+
+    /// True when two exemplars represent the exact same point (ignoring `origin`).
+    pub fn same_point(&self, other: &Self) -> bool {
+        self.series_id == other.series_id
+            && self.timestamp_ms == other.timestamp_ms
+            && self.value.to_bits() == other.value.to_bits()
+            && self.labels == other.labels
+    }
+}
+
 /// One typed sample row carrying its cross-replica deterministic `OriginSeq` (Contract Item 4).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TimedSample {
@@ -143,6 +208,8 @@ pub struct TabletWriteSubBatch {
     /// Samples to persist; repeated `(SeriesId, timestamp_ms)` points are ordered by
     /// `origin.ordinal` ([`SubBatchOrdinals`]).
     pub samples: Vec<(SeriesId, i64, SampleValue)>,
+    /// Durable exemplars to persist in the same WAL frame and parts (empty on non-exemplar writes).
+    pub exemplars: Vec<WriteExemplar>,
 }
 
 /// Node-coalesced write request covering multiple tablets hosted on the same node in one group commit (D12 / H3).
@@ -179,6 +246,7 @@ pub struct TabletReplicateFrame {
     /// Inline `SeriesDef`s attached for new series OR potentially unknown series while target is backfilling (M1).
     pub inline_series_defs: Vec<SeriesDef>,
     pub samples: Vec<TimedSample>,
+    pub exemplars: Vec<TimedExemplar>,
     /// Piggybacked primary `committed_seq` watermark advancing secondary read visibility (D2 rule 5).
     pub piggybacked_committed_seq: TabletSeq,
 }
@@ -235,6 +303,7 @@ pub struct LogicalSliceChunk {
     pub scope_id: ScopeId,
     pub series_defs: Vec<SeriesDef>,
     pub samples: Vec<TimedSample>,
+    pub exemplars: Vec<TimedExemplar>,
 }
 
 /// Read-only view fixed at a [`ReadWatermark`] (`visibility <= committed_seq`, Contract Item 2).
@@ -250,6 +319,14 @@ pub trait CommittedReadView {
         series_id: SeriesId,
         range: TimeRange,
     ) -> Result<Vec<TimedSample>>;
+    /// Deduplicated visible exemplars in `[range.min_ts, range.max_ts]` sorted by Prometheus order.
+    fn query_series_exemplars(
+        &self,
+        _series_id: SeriesId,
+        _range: TimeRange,
+    ) -> Result<Vec<TimedExemplar>> {
+        Ok(Vec::new())
+    }
 }
 
 /// Statistics emitted by one synchronous `sim_step_group_commit` tick.
@@ -368,6 +445,9 @@ pub trait TabletStorageEngine: SimStepEngine + Send {
 // Deterministic In-Memory Reference Implementation (`MemTabletEngine`)
 // ---------------------------------------------------------------------------
 
+type MemL0ScopeData = (Vec<TimedSample>, Vec<TimedExemplar>);
+type MemL0Part = (L0PartMeta, BTreeMap<ScopeId, MemL0ScopeData>);
+
 #[derive(Clone, Debug)]
 struct MemTabletState {
     fence: TabletFenceState,
@@ -377,11 +457,13 @@ struct MemTabletState {
     retry_ledger: RetryLedger,
     /// Uncheckpointed staging samples (`tablet_seq > checkpoint_cut_seq`).
     staging_samples: Vec<(ScopeId, TimedSample)>,
+    /// Uncheckpointed staging exemplars (`tablet_seq > checkpoint_cut_seq`).
+    staging_exemplars: Vec<(ScopeId, TimedExemplar)>,
     sealed_staging_count: usize,
     /// Installed L0 multi-scope parts for this tablet.
-    l0_parts: BTreeMap<u64, (L0PartMeta, BTreeMap<ScopeId, Vec<TimedSample>>)>,
+    l0_parts: BTreeMap<u64, MemL0Part>,
     /// Installed L1+ single-scope parts for this tablet.
-    l1_parts: BTreeMap<u64, (SingleScopePartMeta, Vec<TimedSample>)>,
+    l1_parts: BTreeMap<u64, (SingleScopePartMeta, Vec<TimedSample>, Vec<TimedExemplar>)>,
 }
 
 impl MemTabletState {
@@ -397,26 +479,35 @@ impl MemTabletState {
         }
         let mut min_ts = i64::MAX;
         let mut max_ts = i64::MIN;
-        let mut observe = |s: &TimedSample| {
-            if s.origin.tablet_seq > prev_committed.0 && s.origin.tablet_seq <= new_committed.0 {
-                min_ts = min_ts.min(s.timestamp_ms);
-                max_ts = max_ts.max(s.timestamp_ms);
+        let mut observe = |origin: OriginSeq, timestamp_ms: i64| {
+            if origin.tablet_seq > prev_committed.0 && origin.tablet_seq <= new_committed.0 {
+                min_ts = min_ts.min(timestamp_ms);
+                max_ts = max_ts.max(timestamp_ms);
             }
         };
 
         for (_, s) in &self.staging_samples {
-            observe(s);
+            observe(s.origin, s.timestamp_ms);
+        }
+        for (_, e) in &self.staging_exemplars {
+            observe(e.origin, e.timestamp_ms);
         }
         for (_, by_scope) in self.l0_parts.values() {
-            for rows in by_scope.values() {
+            for (rows, exemplars) in by_scope.values() {
                 for s in rows {
-                    observe(s);
+                    observe(s.origin, s.timestamp_ms);
+                }
+                for e in exemplars {
+                    observe(e.origin, e.timestamp_ms);
                 }
             }
         }
-        for (_, rows) in self.l1_parts.values() {
+        for (_, rows, exemplars) in self.l1_parts.values() {
             for s in rows {
-                observe(s);
+                observe(s.origin, s.timestamp_ms);
+            }
+            for e in exemplars {
+                observe(e.origin, e.timestamp_ms);
             }
         }
 
@@ -439,6 +530,7 @@ pub struct MemCommittedReadView {
     watermark: ReadWatermark,
     series: Vec<SeriesDef>,
     by_series: BTreeMap<SeriesId, Vec<TimedSample>>,
+    exemplars_by_series: BTreeMap<SeriesId, Vec<TimedExemplar>>,
 }
 
 impl CommittedReadView for MemCommittedReadView {
@@ -465,6 +557,21 @@ impl CommittedReadView for MemCommittedReadView {
         Ok(rows
             .iter()
             .filter(|s| s.timestamp_ms >= range.min_ts && s.timestamp_ms <= range.max_ts)
+            .cloned()
+            .collect())
+    }
+
+    fn query_series_exemplars(
+        &self,
+        series_id: SeriesId,
+        range: TimeRange,
+    ) -> Result<Vec<TimedExemplar>> {
+        let Some(rows) = self.exemplars_by_series.get(&series_id) else {
+            return Ok(Vec::new());
+        };
+        Ok(rows
+            .iter()
+            .filter(|e| e.timestamp_ms >= range.min_ts && e.timestamp_ms <= range.max_ts)
             .cloned()
             .collect())
     }
@@ -533,7 +640,7 @@ impl<C: Clock> MemTabletEngine<C> {
             .tablets
             .get(&tablet_id)
             .ok_or(ContractError::UnknownTablet(tablet_id))?;
-        Ok(t.l1_parts.values().map(|(m, _)| m.clone()).collect())
+        Ok(t.l1_parts.values().map(|(m, _, _)| m.clone()).collect())
     }
 
     /// Allocates or reuses a primary-assigned `SeriesId` via the active primary's [`PrimarySeriesAllocator`] (DEF-3).
@@ -638,6 +745,24 @@ impl<C: Clock> MemTabletEngine<C> {
             ));
         }
 
+        let mut staged_exemplars = Vec::with_capacity(sub.exemplars.len());
+        for (idx, ex) in sub.exemplars.into_iter().enumerate() {
+            candidate_dir.require_known_series(sub.scope_id, ex.series_id)?;
+            validate_exemplar_labels(&ex.labels)?;
+            let ordinal = u32::try_from(idx)
+                .map_err(|_| ContractError::InvalidArgument("exemplar ordinal overflow"))?;
+            staged_exemplars.push((
+                sub.scope_id,
+                TimedExemplar {
+                    series_id: ex.series_id,
+                    timestamp_ms: ex.timestamp_ms,
+                    value: ex.value,
+                    labels: ex.labels,
+                    origin: OriginSeq::new(sub.epoch, next_seq, ordinal),
+                },
+            ));
+        }
+
         state
             .fence
             .record_durable_write(sub.epoch, next_seq, &slot_updates)?;
@@ -651,6 +776,7 @@ impl<C: Clock> MemTabletEngine<C> {
             .retry_ledger
             .record(ledger_key, sub.payload_sha256, receipt, now_ms)?;
         state.staging_samples.extend(staged);
+        state.staging_exemplars.extend(staged_exemplars);
 
         Ok((
             TabletWriteDurableAck {
@@ -727,8 +853,12 @@ impl<C: Clock> MemTabletEngine<C> {
         // M1-G4: Allow `1 <= sample.origin.epoch <= frame.epoch.0` (uniform across the frame and
         // non-decreasing wrt local `lineage`) so an incumbent Primary advancing to `new_epoch`
         // can replicate its uncommitted old-epoch tail without rewriting `OriginSeq` or diverging!
-        let origin_epoch = if let Some(first) = frame.samples.first() {
-            let ep_raw = first.origin.epoch;
+        let origin_epoch = if let Some(ep_raw) = frame
+            .samples
+            .first()
+            .map(|s| s.origin.epoch)
+            .or_else(|| frame.exemplars.first().map(|e| e.origin.epoch))
+        {
             if ep_raw == 0 || ep_raw > frame.epoch.0 {
                 return Err(ContractError::CorruptFormat(
                     "sample OriginSeq.epoch must satisfy 1 <= origin.epoch <= frame.epoch",
@@ -748,6 +878,17 @@ impl<C: Clock> MemTabletEngine<C> {
                 if sample.origin.epoch != ep_raw || sample.origin.tablet_seq != frame.tablet_seq.0 {
                     return Err(ContractError::CorruptFormat(
                         "sample OriginSeq mismatches replication frame (origin_epoch, tablet_seq)",
+                    ));
+                }
+            }
+            for ex in &frame.exemplars {
+                state
+                    .directory
+                    .require_known_series(frame.scope_id, ex.series_id)?;
+                validate_exemplar_labels(&ex.labels)?;
+                if ex.origin.epoch != ep_raw || ex.origin.tablet_seq != frame.tablet_seq.0 {
+                    return Err(ContractError::CorruptFormat(
+                        "exemplar OriginSeq mismatches replication frame (origin_epoch, tablet_seq)",
                     ));
                 }
             }
@@ -773,6 +914,9 @@ impl<C: Clock> MemTabletEngine<C> {
         )?;
         for s in frame.samples {
             state.staging_samples.push((frame.scope_id, s));
+        }
+        for e in frame.exemplars {
+            state.staging_exemplars.push((frame.scope_id, e));
         }
 
         let prev_committed = state.fence.committed_seq;
@@ -911,6 +1055,27 @@ impl<C: Clock> MemTabletEngine<C> {
                 Self::hash_sample_value(&mut bytes, &s.value);
             }
         }
+        if chunks.iter().any(|c| !c.exemplars.is_empty()) {
+            bytes.extend_from_slice(b"exemplars");
+            for c in chunks {
+                bytes.extend_from_slice(&(c.exemplars.len() as u64).to_le_bytes());
+                for e in &c.exemplars {
+                    bytes.extend_from_slice(&e.series_id.0.to_le_bytes());
+                    bytes.extend_from_slice(&e.timestamp_ms.to_le_bytes());
+                    bytes.extend_from_slice(&e.value.to_bits().to_le_bytes());
+                    bytes.extend_from_slice(&e.origin.epoch.to_le_bytes());
+                    bytes.extend_from_slice(&e.origin.tablet_seq.to_le_bytes());
+                    bytes.extend_from_slice(&e.origin.ordinal.to_le_bytes());
+                    bytes.extend_from_slice(&(e.labels.len() as u64).to_le_bytes());
+                    for lbl in &e.labels {
+                        bytes.extend_from_slice(&(lbl.name.len() as u64).to_le_bytes());
+                        bytes.extend_from_slice(lbl.name.as_bytes());
+                        bytes.extend_from_slice(&(lbl.value.len() as u64).to_le_bytes());
+                        bytes.extend_from_slice(lbl.value.as_bytes());
+                    }
+                }
+            }
+        }
         protocol_digest(b"logical-slice", &bytes)
     }
 }
@@ -946,7 +1111,7 @@ impl<C: Clock> SimStepEngine for MemTabletEngine<C> {
     fn sim_step_checkpoint_l0(&mut self) -> Result<Vec<L0PartMeta>> {
         let mut created = Vec::new();
         for (&tid, state) in &mut self.tablets {
-            if state.staging_samples.is_empty() {
+            if state.staging_samples.is_empty() && state.staging_exemplars.is_empty() {
                 state
                     .fence
                     .advance_checkpoint_cut(state.fence.durable_seq)?;
@@ -955,33 +1120,45 @@ impl<C: Clock> SimStepEngine for MemTabletEngine<C> {
                 continue;
             }
 
-            let mut by_scope: BTreeMap<ScopeId, Vec<TimedSample>> = BTreeMap::new();
+            let mut by_scope: BTreeMap<ScopeId, (Vec<TimedSample>, Vec<TimedExemplar>)> =
+                BTreeMap::new();
             for (scope, sample) in state.staging_samples.drain(..) {
-                by_scope.entry(scope).or_default().push(sample);
+                by_scope.entry(scope).or_default().0.push(sample);
+            }
+            for (scope, exemplar) in state.staging_exemplars.drain(..) {
+                by_scope.entry(scope).or_default().1.push(exemplar);
             }
             state.sealed_staging_count = 0;
 
             let mut sections = Vec::with_capacity(by_scope.len());
             let mut offset_cursor = 0u64;
-            for (&scope_id, rows) in &by_scope {
+            for (&scope_id, (rows, exemplars)) in &by_scope {
                 let mut bm = SeriesIdBitmap::new();
                 let mut per_series_bounds: BTreeMap<SeriesId, (i64, i64)> = BTreeMap::new();
                 let mut sec_min_ts = i64::MAX;
                 let mut sec_max_ts = i64::MIN;
-                let mut min_origin = rows[0].origin;
-                let mut max_origin = rows[0].origin;
+                let mut min_origin: Option<OriginSeq> = None;
+                let mut max_origin: Option<OriginSeq> = None;
+                let mut track_origin = |o: OriginSeq| {
+                    min_origin = Some(min_origin.map_or(o, |cur| cur.min(o)));
+                    max_origin = Some(max_origin.map_or(o, |cur| cur.max(o)));
+                };
 
                 for r in rows {
                     bm.insert(r.series_id);
                     sec_min_ts = sec_min_ts.min(r.timestamp_ms);
                     sec_max_ts = sec_max_ts.max(r.timestamp_ms);
-                    min_origin = min_origin.min(r.origin);
-                    max_origin = max_origin.max(r.origin);
+                    track_origin(r.origin);
                     let entry = per_series_bounds
                         .entry(r.series_id)
                         .or_insert((r.timestamp_ms, r.timestamp_ms));
                     entry.0 = entry.0.min(r.timestamp_ms);
                     entry.1 = entry.1.max(r.timestamp_ms);
+                }
+                for e in exemplars {
+                    sec_min_ts = sec_min_ts.min(e.timestamp_ms);
+                    sec_max_ts = sec_max_ts.max(e.timestamp_ms);
+                    track_origin(e.origin);
                 }
 
                 let mut bounds = Vec::with_capacity(per_series_bounds.len());
@@ -994,20 +1171,25 @@ impl<C: Clock> SimStepEngine for MemTabletEngine<C> {
 
                 let page_len = (rows.len() as u64) * 32;
                 let index_len = (bounds.len() as u64) * 24;
+                let exemplar_offset = offset_cursor + page_len + index_len;
+                let exemplar_len = (exemplars.len() as u64) * 64;
                 sections.push(L0ScopeSection {
                     scope_id,
                     page_offset: offset_cursor,
                     page_len,
                     index_offset: offset_cursor + page_len,
                     index_len,
+                    exemplar_offset: if exemplar_len > 0 { exemplar_offset } else { 0 },
+                    exemplar_len,
+                    exemplar_count: exemplars.len() as u64,
                     series_bitmap: bm,
                     series_time_bounds: bounds.into(),
                     section_time_range: TimeRange::inclusive(sec_min_ts, sec_max_ts)?,
                     sample_count: rows.len() as u64,
-                    min_origin,
-                    max_origin,
+                    min_origin: min_origin.unwrap_or(OriginSeq::ZERO),
+                    max_origin: max_origin.unwrap_or(OriginSeq::ZERO),
                 });
-                offset_cursor += page_len + index_len;
+                offset_cursor += page_len + index_len + exemplar_len;
             }
 
             let part_id = self.next_part_id;
@@ -1044,7 +1226,7 @@ impl<C: Clock> SimStepEngine for MemTabletEngine<C> {
 
         let mut out = Vec::with_capacity(l0_meta.sections.len());
         for sec in l0_meta.sections {
-            let rows = by_scope.remove(&sec.scope_id).unwrap_or_default();
+            let (rows, exemplars) = by_scope.remove(&sec.scope_id).unwrap_or_default();
             let part_id = self.next_part_id;
             self.next_part_id += 1;
             let single = SingleScopePartMeta {
@@ -1058,11 +1240,14 @@ impl<C: Clock> SimStepEngine for MemTabletEngine<C> {
                 series_bitmap: sec.series_bitmap,
                 series_time_bounds: sec.series_time_bounds,
                 sample_count: sec.sample_count,
+                exemplar_count: sec.exemplar_count,
                 min_origin: sec.min_origin,
                 max_origin: sec.max_origin,
             };
             single.validate()?;
-            state.l1_parts.insert(part_id, (single.clone(), rows));
+            state
+                .l1_parts
+                .insert(part_id, (single.clone(), rows, exemplars));
             out.push(single);
         }
         Ok(out)
@@ -1148,6 +1333,7 @@ impl<C: Clock> TabletStorageEngine for MemTabletEngine<C> {
                 ledger
             },
             staging_samples: Vec::new(),
+            staging_exemplars: Vec::new(),
             sealed_staging_count: 0,
             l0_parts: BTreeMap::new(),
             l1_parts: BTreeMap::new(),
@@ -1432,6 +1618,7 @@ impl<C: Clock> TabletStorageEngine for MemTabletEngine<C> {
                 watermark: effective_wm,
                 series: Vec::new(),
                 by_series: BTreeMap::new(),
+                exemplars_by_series: BTreeMap::new(),
             });
         }
 
@@ -1453,8 +1640,15 @@ impl<C: Clock> TabletStorageEngine for MemTabletEngine<C> {
                 }
             }
         };
+        let mut exemplars_by_series: BTreeMap<SeriesId, Vec<TimedExemplar>> = BTreeMap::new();
+        let mut ingest_exemplar = |ex: &TimedExemplar| {
+            exemplars_by_series
+                .entry(ex.series_id)
+                .or_default()
+                .push(ex.clone());
+        };
 
-        for (meta, rows) in state.l1_parts.values() {
+        for (meta, rows, exemplars) in state.l1_parts.values() {
             if meta.scope_id != scope_id {
                 continue;
             }
@@ -1462,10 +1656,18 @@ impl<C: Clock> TabletStorageEngine for MemTabletEngine<C> {
                 for r in rows {
                     ingest_sample(r);
                 }
+                for e in exemplars {
+                    ingest_exemplar(e);
+                }
             } else {
                 for r in rows {
                     if r.origin.is_visible_at(effective_wm) {
                         ingest_sample(r);
+                    }
+                }
+                for e in exemplars {
+                    if e.origin.is_visible_at(effective_wm) {
+                        ingest_exemplar(e);
                     }
                 }
             }
@@ -1475,15 +1677,23 @@ impl<C: Clock> TabletStorageEngine for MemTabletEngine<C> {
             let Some(sec) = l0_meta.section_for_scope(scope_id) else {
                 continue;
             };
-            if let Some(rows) = by_scope.get(&scope_id) {
+            if let Some((rows, exemplars)) = by_scope.get(&scope_id) {
                 if sec.is_fully_visible_at(effective_wm) {
                     for r in rows {
                         ingest_sample(r);
+                    }
+                    for e in exemplars {
+                        ingest_exemplar(e);
                     }
                 } else {
                     for r in rows {
                         if r.origin.is_visible_at(effective_wm) {
                             ingest_sample(r);
+                        }
+                    }
+                    for e in exemplars {
+                        if e.origin.is_visible_at(effective_wm) {
+                            ingest_exemplar(e);
                         }
                     }
                 }
@@ -1495,10 +1705,19 @@ impl<C: Clock> TabletStorageEngine for MemTabletEngine<C> {
                 ingest_sample(r);
             }
         }
+        for (e_scope, e) in &state.staging_exemplars {
+            if *e_scope == scope_id && e.origin.is_visible_at(effective_wm) {
+                ingest_exemplar(e);
+            }
+        }
 
         let mut by_series: BTreeMap<SeriesId, Vec<TimedSample>> = BTreeMap::new();
         for ((sid, _), sample) in lww_map {
             by_series.entry(sid).or_default().push(sample);
+        }
+        for list in exemplars_by_series.values_mut() {
+            list.sort_by(|a, b| a.cmp_order(b).then_with(|| a.origin.cmp(&b.origin)));
+            list.dedup_by(|later, kept| later.same_point(kept));
         }
 
         Ok(MemCommittedReadView {
@@ -1506,6 +1725,7 @@ impl<C: Clock> TabletStorageEngine for MemTabletEngine<C> {
             watermark: effective_wm,
             series,
             by_series,
+            exemplars_by_series,
         })
     }
 
@@ -1563,23 +1783,28 @@ impl<C: Clock> TabletStorageEngine for MemTabletEngine<C> {
                 .min(effective_wm.committed_seq),
         );
         type Versions = BTreeMap<(SeriesId, i64, u64, u64), TimedSample>;
-        let mut by_scope = BTreeMap::<ScopeId, Versions>::new();
+        type ExemplarVersions =
+            BTreeMap<(SeriesId, i64, u64, Vec<CanonicalLabel>, u64, u64), TimedExemplar>;
+        let mut by_scope = BTreeMap::<ScopeId, (Versions, ExemplarVersions)>::new();
 
-        let accept = |scope: ScopeId, s: &TimedSample| -> bool {
-            selector.scope_filter.is_none_or(|f| f == scope)
-                && selector.slot_range.contains(s.series_id.slot())
-                && s.origin.is_visible_at(slice_wm)
-                && s.origin.tablet_seq >= selector.seq_range.start.0
-                && s.origin.tablet_seq <= selector.seq_range.end_inclusive.0
-                && s.timestamp_ms >= selector.time_range.min_ts
-                && s.timestamp_ms <= selector.time_range.max_ts
-        };
+        let accept_meta =
+            |scope: ScopeId, series_id: SeriesId, origin: OriginSeq, ts: i64| -> bool {
+                selector.scope_filter.is_none_or(|f| f == scope)
+                    && selector.slot_range.contains(series_id.slot())
+                    && origin.is_visible_at(slice_wm)
+                    && origin.tablet_seq >= selector.seq_range.start.0
+                    && origin.tablet_seq <= selector.seq_range.end_inclusive.0
+                    && ts >= selector.time_range.min_ts
+                    && ts <= selector.time_range.max_ts
+            };
 
-        let mut record = |scope: ScopeId, s: &TimedSample| {
-            if !accept(scope, s) {
+        let record = |by_scope: &mut BTreeMap<ScopeId, (Versions, ExemplarVersions)>,
+                      scope: ScopeId,
+                      s: &TimedSample| {
+            if !accept_meta(scope, s.series_id, s.origin, s.timestamp_ms) {
                 return;
             }
-            let m = by_scope.entry(scope).or_default();
+            let (m, _) = by_scope.entry(scope).or_default();
             let k = (
                 s.series_id,
                 s.timestamp_ms,
@@ -1594,28 +1819,61 @@ impl<C: Clock> TabletStorageEngine for MemTabletEngine<C> {
                 _ => {}
             }
         };
+        let record_exemplar = |by_scope: &mut BTreeMap<ScopeId, (Versions, ExemplarVersions)>,
+                               scope: ScopeId,
+                               e: &TimedExemplar| {
+            if !accept_meta(scope, e.series_id, e.origin, e.timestamp_ms) {
+                return;
+            }
+            let (_, m) = by_scope.entry(scope).or_default();
+            let k = (
+                e.series_id,
+                e.timestamp_ms,
+                e.value.to_bits(),
+                e.labels.clone(),
+                e.origin.epoch,
+                e.origin.tablet_seq,
+            );
+            match m.get_mut(&k) {
+                Some(cur) if e.origin >= cur.origin => *cur = e.clone(),
+                None => {
+                    m.insert(k, e.clone());
+                }
+                _ => {}
+            }
+        };
 
-        for (meta, rows) in state.l1_parts.values() {
+        for (meta, rows, exemplars) in state.l1_parts.values() {
             for r in rows {
-                record(meta.scope_id, r);
+                record(&mut by_scope, meta.scope_id, r);
+            }
+            for e in exemplars {
+                record_exemplar(&mut by_scope, meta.scope_id, e);
             }
         }
         for (_, scope_map) in state.l0_parts.values() {
-            for (&scope, rows) in scope_map {
+            for (&scope, (rows, exemplars)) in scope_map {
                 for r in rows {
-                    record(scope, r);
+                    record(&mut by_scope, scope, r);
+                }
+                for e in exemplars {
+                    record_exemplar(&mut by_scope, scope, e);
                 }
             }
         }
         for (scope, r) in &state.staging_samples {
-            record(*scope, r);
+            record(&mut by_scope, *scope, r);
+        }
+        for (scope, e) in &state.staging_exemplars {
+            record_exemplar(&mut by_scope, *scope, e);
         }
 
         let mut chunks = Vec::with_capacity(by_scope.len());
-        for (scope_id, sample_map) in by_scope {
+        for (scope_id, (sample_map, exemplar_map)) in by_scope {
             let mut defs_map = BTreeMap::new();
             let mut samples = Vec::with_capacity(sample_map.len());
-            for ((sid, ..), sample) in sample_map {
+            let mut exemplars = Vec::with_capacity(exemplar_map.len());
+            let mut note_def = |sid: SeriesId| {
                 if let std::collections::btree_map::Entry::Vacant(e) = defs_map.entry(sid) {
                     if let Some(def) = state.directory.get(sid) {
                         if def.first_origin.is_visible_at(slice_wm) {
@@ -1623,12 +1881,20 @@ impl<C: Clock> TabletStorageEngine for MemTabletEngine<C> {
                         }
                     }
                 }
+            };
+            for ((sid, ..), sample) in sample_map {
+                note_def(sid);
                 samples.push(sample);
+            }
+            for ((sid, ..), exemplar) in exemplar_map {
+                note_def(sid);
+                exemplars.push(exemplar);
             }
             chunks.push(LogicalSliceChunk {
                 scope_id,
                 series_defs: defs_map.into_values().collect(),
                 samples,
+                exemplars,
             });
         }
 
@@ -1748,15 +2014,19 @@ impl<C: Clock> TabletStorageEngine for MemTabletEngine<C> {
                     alloc.restore_existing(def.clone())?;
                 }
             }
-            if chunk.samples.is_empty() {
+            if chunk.samples.is_empty() && chunk.exemplars.is_empty() {
                 continue;
             }
             let mut bm = SeriesIdBitmap::new();
             let mut per_series_bounds: BTreeMap<SeriesId, (i64, i64)> = BTreeMap::new();
             let mut min_ts = i64::MAX;
             let mut max_ts = i64::MIN;
-            let mut min_origin = chunk.samples[0].origin;
-            let mut max_origin = chunk.samples[0].origin;
+            let mut min_origin: Option<OriginSeq> = None;
+            let mut max_origin: Option<OriginSeq> = None;
+            let mut track_origin = |o: OriginSeq| {
+                min_origin = Some(min_origin.map_or(o, |cur| cur.min(o)));
+                max_origin = Some(max_origin.map_or(o, |cur| cur.max(o)));
+            };
 
             for s in &chunk.samples {
                 state
@@ -1765,13 +2035,21 @@ impl<C: Clock> TabletStorageEngine for MemTabletEngine<C> {
                 bm.insert(s.series_id);
                 min_ts = min_ts.min(s.timestamp_ms);
                 max_ts = max_ts.max(s.timestamp_ms);
-                min_origin = min_origin.min(s.origin);
-                max_origin = max_origin.max(s.origin);
+                track_origin(s.origin);
                 let b = per_series_bounds
                     .entry(s.series_id)
                     .or_insert((s.timestamp_ms, s.timestamp_ms));
                 b.0 = b.0.min(s.timestamp_ms);
                 b.1 = b.1.max(s.timestamp_ms);
+            }
+            for e in &chunk.exemplars {
+                state
+                    .directory
+                    .require_known_series(chunk.scope_id, e.series_id)?;
+                validate_exemplar_labels(&e.labels)?;
+                min_ts = min_ts.min(e.timestamp_ms);
+                max_ts = max_ts.max(e.timestamp_ms);
+                track_origin(e.origin);
             }
             let mut bounds = Vec::with_capacity(per_series_bounds.len());
             for (sid, (lo, hi)) in per_series_bounds {
@@ -1794,13 +2072,15 @@ impl<C: Clock> TabletStorageEngine for MemTabletEngine<C> {
                 series_bitmap: bm,
                 series_time_bounds: bounds.into(),
                 sample_count: chunk.samples.len() as u64,
-                min_origin,
-                max_origin,
+                exemplar_count: chunk.exemplars.len() as u64,
+                min_origin: min_origin.unwrap_or(OriginSeq::ZERO),
+                max_origin: max_origin.unwrap_or(OriginSeq::ZERO),
             };
             meta.validate()?;
-            state
-                .l1_parts
-                .insert(part_id, (meta, chunk.samples.clone()));
+            state.l1_parts.insert(
+                part_id,
+                (meta, chunk.samples.clone(), chunk.exemplars.clone()),
+            );
         }
 
         if state.fence.durable_seq < end {
@@ -1888,6 +2168,7 @@ mod tests {
                         (def_s2.series_id, 1_000, SampleValue::Float(10.0)),
                         (def_s2.series_id, 1_000, SampleValue::Float(42.5)),
                     ],
+                    exemplars: Vec::new(),
                 },
                 TabletWriteSubBatch {
                     tablet_id: TabletId(1),
@@ -1897,6 +2178,7 @@ mod tests {
                     payload_sha256: [0x22; 32],
                     series_defs: vec![def_s3.clone()],
                     samples: vec![(def_s3.series_id, 1_000, SampleValue::Float(99.0))],
+                    exemplars: Vec::new(),
                 },
                 TabletWriteSubBatch {
                     tablet_id: TabletId(2),
@@ -1906,6 +2188,7 @@ mod tests {
                     payload_sha256: [0x33; 32],
                     series_defs: vec![def_t2.clone()],
                     samples: vec![(def_t2.series_id, 1_500, SampleValue::Float(7.0))],
+                    exemplars: Vec::new(),
                 },
             ],
         });
@@ -2078,6 +2361,7 @@ mod tests {
                 inline_series_defs: Vec::new(),
                 samples: vec![sample.clone()],
                 piggybacked_committed_seq: TabletSeq(10),
+                exemplars: Vec::new(),
             }],
         });
         assert_eq!(
@@ -2103,6 +2387,7 @@ mod tests {
                         inline_series_defs: vec![legacy_series],
                         samples: vec![sample],
                         piggybacked_committed_seq: TabletSeq(11),
+                        exemplars: Vec::new(),
                     }],
                 },
             )
@@ -2161,6 +2446,7 @@ mod tests {
                 payload_sha256: [0x01; 32],
                 series_defs: vec![def_cpu.clone()],
                 samples: vec![(def_cpu.series_id, 1_000, SampleValue::Float(100.0))],
+                exemplars: Vec::new(),
             }],
         });
         assert!(w1.results[0].is_ok());
@@ -2182,6 +2468,7 @@ mod tests {
                     origin: OriginSeq::new(Epoch(1), TabletSeq(1), 0),
                 }],
                 piggybacked_committed_seq: TabletSeq(1),
+                exemplars: Vec::new(),
             }],
         });
         assert!(rep1.results[0].is_ok());
@@ -2210,6 +2497,7 @@ mod tests {
                     (def_cpu.series_id, 1_000, SampleValue::Float(999.0)),
                     (def_div.series_id, 1_500, SampleValue::Float(1.0)),
                 ],
+                exemplars: Vec::new(),
             }],
         });
         assert!(w2_div.results[0].is_ok());
@@ -2413,6 +2701,7 @@ mod tests {
                     origin: OriginSeq::new(Epoch(2), TabletSeq(21), 0),
                 }],
                 piggybacked_committed_seq: TabletSeq(21),
+                exemplars: Vec::new(),
             }],
         });
         assert!(rep.results[0].is_ok());
@@ -2563,6 +2852,7 @@ mod tests {
                             SampleValue::Histogram(Arc::clone(&hist)),
                         ),
                     ],
+                    exemplars: Vec::new(),
                 },
                 TabletWriteSubBatch {
                     tablet_id: TabletId(20),
@@ -2572,6 +2862,7 @@ mod tests {
                     payload_sha256: [0xa2; 32],
                     series_defs: Vec::new(),
                     samples: vec![(def_zero.series_id, 2_000, SampleValue::Float(777.0))],
+                    exemplars: Vec::new(),
                 },
             ],
         });
@@ -2720,6 +3011,7 @@ mod tests {
                         origin: OriginSeq::new(Epoch(2), TabletSeq(51), 0),
                     }],
                     piggybacked_committed_seq: TabletSeq(51),
+                    exemplars: Vec::new(),
                 },
                 TabletReplicateFrame {
                     tablet_id: TabletId(30),
@@ -2737,6 +3029,7 @@ mod tests {
                         origin: OriginSeq::new(Epoch(2), TabletSeq(52), 0),
                     }],
                     piggybacked_committed_seq: TabletSeq(52),
+                    exemplars: Vec::new(),
                 },
             ],
         });
@@ -2820,6 +3113,7 @@ mod tests {
                 value: SampleValue::Float(1.0),
                 origin: OriginSeq::new(Epoch(1), TabletSeq(1), 0),
             }],
+            exemplars: Vec::new(),
         }];
         let hist_hdr = LogicalSliceHeader {
             selector: hist_sel.clone(),
@@ -2903,6 +3197,7 @@ mod tests {
                     payload_sha256: [0x01; 32],
                     series_defs: vec![def.clone()],
                     samples: vec![(def.series_id, 1_000, SampleValue::Float(10.0))],
+                    exemplars: Vec::new(),
                 },
                 TabletWriteSubBatch {
                     tablet_id: TabletId(40),
@@ -2912,6 +3207,7 @@ mod tests {
                     payload_sha256: [0x02; 32],
                     series_defs: Vec::new(),
                     samples: vec![(def.series_id, 2_000, SampleValue::Float(20.0))],
+                    exemplars: Vec::new(),
                 },
                 TabletWriteSubBatch {
                     tablet_id: TabletId(40),
@@ -2921,6 +3217,7 @@ mod tests {
                     payload_sha256: [0x03; 32],
                     series_defs: Vec::new(),
                     samples: vec![(def.series_id, 3_000, SampleValue::Float(999.0))],
+                    exemplars: Vec::new(),
                 },
             ],
         });
@@ -2994,7 +3291,8 @@ mod tests {
                 value: SampleValue::Float(10.0),
                 origin: OriginSeq::new(Epoch(1), TabletSeq(1), 0),
             }],
-            piggybacked_committed_seq: TabletSeq::ZERO, // initially uncommitted on 1st RTT
+            piggybacked_committed_seq: TabletSeq::ZERO, // initially uncommitted on 1st RTT,
+            exemplars: Vec::new(),
         };
         sec_dup.apply_node_replicate_batch(NodeReplicateBatch {
             frames: vec![frame1.clone()],
@@ -3049,6 +3347,7 @@ mod tests {
                     origin: OriginSeq::new(Epoch(1), TabletSeq(2), 0),
                 }],
                 piggybacked_committed_seq: TabletSeq(1),
+                exemplars: Vec::new(),
             }],
         });
         sec_dup
@@ -3114,6 +3413,7 @@ mod tests {
                         (seq as i64) * 1_000,
                         SampleValue::Float(seq as f64),
                     )],
+                    exemplars: Vec::new(),
                 }],
             });
             assert!(out.results[0].is_ok());
@@ -3194,6 +3494,7 @@ mod tests {
                         origin: OriginSeq::new(Epoch(1), TabletSeq(51), 0),
                     }],
                     piggybacked_committed_seq: TabletSeq(51),
+                    exemplars: Vec::new(),
                 },
                 TabletReplicateFrame {
                     tablet_id: TabletId(50),
@@ -3211,6 +3512,7 @@ mod tests {
                         origin: OriginSeq::new(Epoch(1), TabletSeq(52), 0),
                     }],
                     piggybacked_committed_seq: TabletSeq(52),
+                    exemplars: Vec::new(),
                 },
             ],
         });
@@ -3246,6 +3548,7 @@ mod tests {
                 payload_sha256: [53u8; 32],
                 series_defs: Vec::new(),
                 samples: vec![(def.series_id, 53_000, SampleValue::Float(53.0))],
+                exemplars: Vec::new(),
             }],
         });
         assert!(w53.results[0].is_ok());
@@ -3310,6 +3613,7 @@ mod tests {
                     payload_sha256: [0x01; 32],
                     series_defs: vec![def.clone()],
                     samples: vec![(def.series_id, 1_000, SampleValue::Float(1.0))],
+                    exemplars: Vec::new(),
                 },
                 TabletWriteSubBatch {
                     tablet_id: TabletId(60),
@@ -3319,6 +3623,7 @@ mod tests {
                     payload_sha256: [0x02; 32],
                     series_defs: Vec::new(),
                     samples: vec![(def.series_id, 2_000, SampleValue::Float(2.0))],
+                    exemplars: Vec::new(),
                 },
                 TabletWriteSubBatch {
                     tablet_id: TabletId(60),
@@ -3328,6 +3633,7 @@ mod tests {
                     payload_sha256: [0x03; 32],
                     series_defs: Vec::new(),
                     samples: vec![(def.series_id, 3_000, SampleValue::Float(3.0))],
+                    exemplars: Vec::new(),
                 },
             ],
         });
@@ -3401,6 +3707,7 @@ mod tests {
                 payload_sha256: [0x04; 32],
                 series_defs: Vec::new(),
                 samples: vec![(def.series_id, 4_000, SampleValue::Float(4.0))],
+                exemplars: Vec::new(),
             }],
         });
 
@@ -3422,6 +3729,7 @@ mod tests {
                         origin: OriginSeq::new(Epoch(1), TabletSeq(3), 0),
                     }],
                     piggybacked_committed_seq: TabletSeq(2),
+                    exemplars: Vec::new(),
                 },
                 TabletReplicateFrame {
                     tablet_id: TabletId(60),
@@ -3439,6 +3747,7 @@ mod tests {
                         origin: OriginSeq::new(Epoch(2), TabletSeq(4), 0),
                     }],
                     piggybacked_committed_seq: TabletSeq(4),
+                    exemplars: Vec::new(),
                 },
             ],
         });
@@ -3476,6 +3785,7 @@ mod tests {
                     origin: OriginSeq::new(Epoch(1), TabletSeq(5), 0),
                 }],
                 piggybacked_committed_seq: TabletSeq(4),
+                exemplars: Vec::new(),
             }],
         });
         assert!(matches!(
@@ -3513,6 +3823,7 @@ mod tests {
                 payload_sha256: [0x88; 32],
                 series_defs: vec![def.clone()],
                 samples: vec![(def.series_id, 1_000, SampleValue::Float(10.0))],
+                exemplars: Vec::new(),
             }],
         });
         primary
@@ -3568,6 +3879,7 @@ mod tests {
                 payload_sha256: [0x88; 32],
                 series_defs: Vec::new(),
                 samples: Vec::new(),
+                exemplars: Vec::new(),
             }],
         });
         assert_eq!(
@@ -3596,6 +3908,7 @@ mod tests {
                 payload_sha256: [0x99; 32],
                 series_defs: Vec::new(),
                 samples: Vec::new(),
+                exemplars: Vec::new(),
             }],
         });
         assert!(matches!(

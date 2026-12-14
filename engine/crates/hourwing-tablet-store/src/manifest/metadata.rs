@@ -21,8 +21,8 @@ const MAX_RECORD_FRAME: usize = 256 << 10;
 pub(super) const MAX_TABLETS: usize = 1 << 16;
 const MAX_WAL_TABLETS: usize = MAX_TABLETS;
 const MAX_WAL_FRAME: usize = 30 + MAX_WAL_TABLETS * 20;
-// Each section takes at most 125 bytes with all of its varints at full width.
-const MAX_L0_DIR_BYTES: usize = 34 + MAX_L0_SECTIONS * 125;
+// Each section takes at most 155 bytes with all of its varints (including exemplar span/count) at full width.
+const MAX_L0_DIR_BYTES: usize = 34 + MAX_L0_SECTIONS * 155;
 
 fn varint(r: &mut Reader<'_>, field: &'static str) -> Result<u64> {
     r.uvarint().map_err(|_| corrupt(field))

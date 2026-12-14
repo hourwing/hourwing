@@ -88,6 +88,7 @@ fn append(pool: &mut Pool, epoch: Epoch, seq: u64) -> SeriesId {
                 (other, TS, SampleValue::Float(value + 1.0)),
                 (id, TS, SampleValue::Float(value)),
             ],
+            exemplars: Vec::new(),
         }],
     });
     assert_eq!(

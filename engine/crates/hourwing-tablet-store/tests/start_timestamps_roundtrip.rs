@@ -186,6 +186,7 @@ fn dual_backend_mixed_start_timestamps_on_floats_and_custom_histograms_with_lww_
                         sample_custom_bucket_histogram(18.5, 2.0, 3.0, 1.5),
                     ),
                 ],
+                exemplars: Vec::new(),
             },
             TabletWriteSubBatch {
                 tablet_id: TabletId(1),
@@ -198,6 +199,7 @@ fn dual_backend_mixed_start_timestamps_on_floats_and_custom_histograms_with_lww_
                     (z_def.series_id, 1_000, SampleValue::Float(55.5)),
                     (z_def.series_id, 2_000, SampleValue::Float(-0.0)),
                 ],
+                exemplars: Vec::new(),
             },
         ],
     };
@@ -284,6 +286,7 @@ fn dual_backend_mixed_start_timestamps_on_floats_and_custom_histograms_with_lww_
                     sample_custom_bucket_histogram(30.0, 5.0, 6.0, 2.0),
                 ),
             ],
+            exemplars: Vec::new(),
         }],
     };
     let starts2 = vec![vec![40, 0, 40]];
@@ -479,6 +482,7 @@ fn primary_to_secondary_replication_crashfs_compaction_and_learner_slice_transfe
                 sample_exponential_histogram(99.0, 10, 5),
             ),
         ],
+        exemplars: Vec::new(),
     };
     let starts1 = vec![vec![-11, 0, 40, 1_700_000_000_000]];
     let ack1 = disk_pri
@@ -540,6 +544,7 @@ fn primary_to_secondary_replication_crashfs_compaction_and_learner_slice_transfe
         piggybacked_committed_seq: TabletSeq(1),
         inline_series_defs: stamped_defs,
         samples: rep_samples_1,
+        exemplars: Vec::new(),
     };
     mem_sec
         .apply_node_replicate_batch(NodeReplicateBatch {
@@ -595,6 +600,7 @@ fn primary_to_secondary_replication_crashfs_compaction_and_learner_slice_transfe
             (f_def.series_id, 20_000, SampleValue::Float(250.0)),
             (f_def.series_id, 30_000, SampleValue::Float(300.0)),
         ],
+        exemplars: Vec::new(),
     };
     let starts2 = vec![vec![123_456, -500]];
     disk_pri
@@ -650,6 +656,7 @@ fn primary_to_secondary_replication_crashfs_compaction_and_learner_slice_transfe
         piggybacked_committed_seq: TabletSeq(2),
         inline_series_defs: Vec::new(),
         samples: rep_samples_2,
+        exemplars: Vec::new(),
     };
     mem_sec
         .apply_node_replicate_batch(NodeReplicateBatch {
@@ -866,6 +873,7 @@ fn mismatched_start_timestamps_rejected_with_zero_partial_tablet_mutation() {
             payload_sha256: [1; 32],
             series_defs: vec![s1.clone()],
             samples: vec![(s1.series_id, 1_000, SampleValue::Float(1.0))],
+            exemplars: Vec::new(),
         }],
     };
     let bad_outer_starts = vec![vec![100], vec![200]];
@@ -897,6 +905,7 @@ fn mismatched_start_timestamps_rejected_with_zero_partial_tablet_mutation() {
                 (s1.series_id, 1_000, SampleValue::Float(1.0)),
                 (s1.series_id, 2_000, SampleValue::Float(2.0)),
             ],
+            exemplars: Vec::new(),
         };
         let mo = mem.submit_node_write_batch_with_starts(
             NodeWriteBatch {
@@ -937,6 +946,7 @@ fn mismatched_start_timestamps_rejected_with_zero_partial_tablet_mutation() {
         payload_sha256: [0xbb; 32],
         series_defs: Vec::new(),
         samples: vec![(s1.series_id, 1_000, SampleValue::Float(1.0))],
+        exemplars: Vec::new(),
     };
     assert!(matches!(
         mem.submit_node_write_batch(NodeWriteBatch {
@@ -968,6 +978,7 @@ fn mismatched_start_timestamps_rejected_with_zero_partial_tablet_mutation() {
                     (s1.series_id, 1_000, SampleValue::Float(1.0)),
                     (s1.series_id, 2_000, SampleValue::Float(2.0)),
                 ],
+                exemplars: Vec::new(),
             },
             TabletWriteSubBatch {
                 tablet_id: TabletId(1),
@@ -980,6 +991,7 @@ fn mismatched_start_timestamps_rejected_with_zero_partial_tablet_mutation() {
                     (s2.series_id, 1_000, SampleValue::Float(10.0)),
                     (s2.series_id, 2_000, SampleValue::Float(20.0)),
                 ],
+                exemplars: Vec::new(),
             },
         ],
     };
@@ -1038,6 +1050,7 @@ fn mismatched_start_timestamps_rejected_with_zero_partial_tablet_mutation() {
                 (s1.series_id, 1_000, SampleValue::Float(1.0)),
                 (s1.series_id, 2_000, SampleValue::Float(2.0)),
             ],
+            exemplars: Vec::new(),
         }],
     };
     let bad_retry_starts = vec![vec![-500]]; // 1 start_ts for 2 samples!

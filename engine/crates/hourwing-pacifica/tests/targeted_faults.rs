@@ -483,6 +483,7 @@ fn test_m1_backfilling_inline_series_defs_and_m3_out_of_order_reorder_buffer() {
             value: SampleValue::Float(val),
             origin: OriginSeq::new(Epoch(1), TabletSeq(seq), 0),
         }],
+        exemplars: Vec::new(),
         piggybacked_committed_seq: TabletSeq(3),
     };
 

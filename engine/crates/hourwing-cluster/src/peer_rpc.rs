@@ -79,11 +79,8 @@ pub(crate) const EXPANSION_PROBE: u8 = 22;
 
 pub(crate) const METADATA_WRITE: u8 = 28;
 pub(crate) const METADATA_READ: u8 = 29;
-/// An ingress hands the exemplars of an acknowledged write to a replica of their series. A node
-/// that does not know the method answers with an error and the exemplars are dropped.
-pub(crate) const EXEMPLAR_WRITE: u8 = 30;
-/// A coordinator asks a storage node for its exemplars. A node that does not know the method
-/// is reported in the response's warnings.
+// 30 carried the removed best-effort EXEMPLAR_WRITE RPC and stays unassigned.
+/// A coordinator asks a tablet's serving primary for committed disk-backed exemplars.
 pub(crate) const EXEMPLAR_READ: u8 = 31;
 /// Optional storage-only membership check for a paused backfilling peer.
 pub(crate) const KNOWN_SERIES: u8 = 32;
@@ -213,7 +210,10 @@ fn is_known_method(method: u8) -> bool {
         method,
         VOTE..=VERIFY_BATCH
             | TRANSFER_LEADER..=EXPANSION_PROBE
-            | METADATA_WRITE..=KNOWN_SERIES
+            | METADATA_WRITE
+            | METADATA_READ
+            | EXEMPLAR_READ
+            | KNOWN_SERIES
     )
 }
 
@@ -251,7 +251,6 @@ pub(crate) fn is_gateway_method(method: u8) -> bool {
             | VERIFY_BATCH
             | METADATA_READ
             | METADATA_WRITE
-            | EXEMPLAR_WRITE
             | EXEMPLAR_READ
             | STATUS
     )
@@ -2873,7 +2872,6 @@ mod tests {
             VERIFY_BATCH,
             METADATA_WRITE,
             METADATA_READ,
-            EXEMPLAR_WRITE,
             EXEMPLAR_READ,
             STATUS,
         ] {

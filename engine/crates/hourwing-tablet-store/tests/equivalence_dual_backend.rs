@@ -166,6 +166,7 @@ fn dual_backend_end_to_end_lifecycle_replication_backfill_clamped_donor_and_cold
                     (def_s2_a.series_id, 1_000, SampleValue::Float(-0.0)), // ordinal 1 wins!
                     (def_s2_h.series_id, 1_000, hist_val(6, 12.5)),
                 ],
+                exemplars: Vec::new(),
             },
             TabletWriteSubBatch {
                 tablet_id: TabletId(1),
@@ -175,6 +176,7 @@ fn dual_backend_end_to_end_lifecycle_replication_backfill_clamped_donor_and_cold
                 payload_sha256: [0x22; 32],
                 series_defs: vec![def_s5_a.clone()],
                 samples: vec![(def_s5_a.series_id, 1_500, SampleValue::Float(77.0))],
+                exemplars: Vec::new(),
             },
             TabletWriteSubBatch {
                 tablet_id: TabletId(2),
@@ -184,6 +186,7 @@ fn dual_backend_end_to_end_lifecycle_replication_backfill_clamped_donor_and_cold
                 payload_sha256: [0x33; 32],
                 series_defs: vec![def_t2.clone()],
                 samples: vec![(def_t2.series_id, 2_000, SampleValue::Float(512.0))],
+                exemplars: Vec::new(),
             },
         ],
     };
@@ -289,6 +292,7 @@ fn dual_backend_end_to_end_lifecycle_replication_backfill_clamped_donor_and_cold
                 (def_s2_a.series_id, 1_000, SampleValue::Float(42.25)),
                 (def_s2_h.series_id, 1_000, hist_val(10, 30.0)),
             ],
+            exemplars: Vec::new(),
         }],
     };
     assert_eq!(
@@ -443,6 +447,7 @@ fn dual_backend_end_to_end_lifecycle_replication_backfill_clamped_donor_and_cold
             origin: OriginSeq::new(Epoch(2), TabletSeq(4), 0),
         }],
         piggybacked_committed_seq: TabletSeq(3),
+        exemplars: Vec::new(),
     };
     assert_eq!(
         mem_learner.apply_node_replicate_batch(NodeReplicateBatch {
@@ -486,6 +491,7 @@ fn dual_backend_end_to_end_lifecycle_replication_backfill_clamped_donor_and_cold
             payload_sha256: [0x77; 32],
             series_defs: Vec::new(),
             samples: vec![(def_s2_a.series_id, 9_999, SampleValue::Float(666.0))],
+            exemplars: Vec::new(),
         }],
     };
     mem_primary.submit_node_write_batch(div_batch.clone());
@@ -571,6 +577,7 @@ fn incumbent_epoch_advance_portable_retry_ledger_auto_compaction_and_realfs_roun
             payload_sha256: [0xa1; 32],
             series_defs: vec![def1.clone()],
             samples: vec![(def1.series_id, 1_000, SampleValue::Float(11.0))],
+            exemplars: Vec::new(),
         }],
     };
     let b2_uncommitted = NodeWriteBatch {
@@ -582,6 +589,7 @@ fn incumbent_epoch_advance_portable_retry_ledger_auto_compaction_and_realfs_roun
             payload_sha256: [0xa2; 32],
             series_defs: Vec::new(),
             samples: vec![(def1.series_id, 2_000, SampleValue::Float(22.0))],
+            exemplars: Vec::new(),
         }],
     };
     mem_p.submit_node_write_batch(b1.clone());
@@ -672,6 +680,7 @@ fn incumbent_epoch_advance_portable_retry_ledger_auto_compaction_and_realfs_roun
             origin: OriginSeq::new(Epoch(1), TabletSeq(2), 0),
         }],
         piggybacked_committed_seq: TabletSeq(2),
+        exemplars: Vec::new(),
     };
     assert_eq!(
         mem_s.apply_node_replicate_batch(NodeReplicateBatch {
@@ -835,6 +844,7 @@ proptest! {
                             payload_sha256: dig,
                             series_defs: if m_new { vec![m_def.clone()] } else { Vec::new() },
                             samples: vec![(m_def.series_id, ts, sample_val)],
+                            exemplars: Vec::new(),
                         }],
                     };
                     next_sb += 1;

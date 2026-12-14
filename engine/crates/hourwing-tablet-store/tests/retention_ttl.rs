@@ -52,6 +52,7 @@ fn replicate_frame(
         piggybacked_committed_seq: committed,
         inline_series_defs: defs,
         samples,
+        exemplars: Vec::new(),
     }
 }
 

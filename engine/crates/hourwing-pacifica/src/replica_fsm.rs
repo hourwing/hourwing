@@ -1481,6 +1481,7 @@ impl<C: Clock> ReplicaNodeFsm<C> {
                         payload_sha256: sub.payload_sha256,
                         series_defs: Vec::new(),
                         samples: Vec::new(),
+                        exemplars: Vec::new(),
                     },
                     wal_record: Some(PersistentWalRecord {
                         tablet_id: tid,
@@ -1596,6 +1597,7 @@ impl<C: Clock> ReplicaNodeFsm<C> {
                 payload_sha256: sub.payload_sha256,
                 series_defs: newly_allocated_defs.clone(),
                 samples: raw_samples,
+                exemplars: Vec::new(),
             },
             wal_record: Some(PersistentWalRecord {
                 tablet_id: tid,
@@ -1651,6 +1653,7 @@ impl<C: Clock> ReplicaNodeFsm<C> {
                     payload_sha256: rec.payload_sha256,
                     inline_series_defs,
                     samples: rec.samples.clone(),
+                    exemplars: Vec::new(),
                     piggybacked_committed_seq: fence.committed_seq,
                 });
             }
@@ -1717,6 +1720,7 @@ impl<C: Clock> ReplicaNodeFsm<C> {
                             payload_sha256: rec.payload_sha256,
                             inline_series_defs: rec.all_batch_defs.clone(),
                             samples: rec.samples.clone(),
+                            exemplars: Vec::new(),
                             piggybacked_committed_seq: fence.committed_seq,
                         });
                     }

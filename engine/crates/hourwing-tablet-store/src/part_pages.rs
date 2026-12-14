@@ -51,6 +51,8 @@ enum Layout {
         page_len: u64,
         index_offset: u64,
         index_len: u64,
+        exemplar_offset: u64,
+        exemplar_len: u64,
     },
     L1 {
         level: u8,
@@ -65,6 +67,7 @@ struct Stamp {
     layout: Layout,
     time_range: TimeRange,
     sample_count: u64,
+    exemplar_count: u64,
     min_origin: OriginSeq,
     max_origin: OriginSeq,
     index: SeriesIndexStamp,
@@ -80,9 +83,12 @@ impl Stamp {
                 page_len: section.page_len,
                 index_offset: section.index_offset,
                 index_len: section.index_len,
+                exemplar_offset: section.exemplar_offset,
+                exemplar_len: section.exemplar_len,
             },
             time_range: section.section_time_range,
             sample_count: section.sample_count,
+            exemplar_count: section.exemplar_count,
             min_origin: section.min_origin,
             max_origin: section.max_origin,
             index: section
@@ -101,6 +107,7 @@ impl Stamp {
             },
             time_range: meta.time_window,
             sample_count: meta.sample_count,
+            exemplar_count: meta.exemplar_count,
             min_origin: meta.min_origin,
             max_origin: meta.max_origin,
             index: meta.series_bitmap.index_stamp(&meta.series_time_bounds),
@@ -326,6 +333,9 @@ impl PartPagesCache {
             || summary.page_len != section.page_len
             || summary.index_offset != section.index_offset
             || summary.index_len != section.index_len
+            || summary.exemplar_offset != section.exemplar_offset
+            || summary.exemplar_len != section.exemplar_len
+            || summary.exemplar_count != section.exemplar_count
             || summary.section_time_range != section.section_time_range
             || summary.sample_count != section.sample_count
             || summary.min_origin != section.min_origin

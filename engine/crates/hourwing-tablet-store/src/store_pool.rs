@@ -8,8 +8,15 @@ use crate::compaction::{
     split_l0_parts_to_l1, CompactionExecution, CompactionPlannerConfig, CompactionTask,
     ScopeTierClassifier, ScopeTierConfig,
 };
-use crate::l0_part::{write_l0_part_file, L0PartReader, WindowQueryError, WindowQueryOutcome};
-use crate::l1_part::{write_l1_part_file, L1PartBuildParams, L1PartReader};
+#[cfg(test)]
+use crate::l0_part::write_l0_part_file;
+use crate::l0_part::{
+    write_l0_part_file_with_exemplars, L0PartReader, L0ScopeInput, WindowQueryError,
+    WindowQueryOutcome,
+};
+#[cfg(test)]
+use crate::l1_part::write_l1_part_file;
+use crate::l1_part::{write_l1_part_file_with_exemplars, L1PartBuildParams, L1PartReader};
 use crate::manifest::{
     is_catalog_file_name, publish_manifest_ordered, read_manifest_with_bounds,
     remove_obsolete_files, restore_retry_ledger, snapshot_retry_ledger, CatalogRoot,
@@ -28,11 +35,11 @@ use hourwing_tablet_contract::coverage::{
     CoverageManifest, CoverageMilestone, SeqRange, TimeRange,
 };
 use hourwing_tablet_contract::engine::{
-    CommittedReadView, LogicalSliceChunk, LogicalSliceHeader, LogicalSliceSelector,
-    NodeReplicateBatch, NodeReplicateOutcome, NodeWriteBatch, NodeWriteOutcome,
-    SimGroupCommitStats, SimStepEngine, TabletEnrollment, TabletRegistration, TabletReplicateAck,
-    TabletReplicateFrame, TabletStorageEngine, TabletWriteDurableAck, TabletWriteSubBatch,
-    TimedSample,
+    validate_exemplar_labels, CommittedReadView, LogicalSliceChunk, LogicalSliceHeader,
+    LogicalSliceSelector, NodeReplicateBatch, NodeReplicateOutcome, NodeWriteBatch,
+    NodeWriteOutcome, SimGroupCommitStats, SimStepEngine, TabletEnrollment, TabletRegistration,
+    TabletReplicateAck, TabletReplicateFrame, TabletStorageEngine, TabletWriteDurableAck,
+    TabletWriteSubBatch, TimedExemplar, TimedSample,
 };
 use hourwing_tablet_contract::error::{ContractError, Result, SliceIntegrityMismatchError};
 use hourwing_tablet_contract::fence::{
@@ -79,11 +86,11 @@ pub use repair::{
     decode_logical_slice, encode_logical_slice, rejoin_keep, CatalogChange, Enrollment,
     PreparedPromotion, PromotionSeed, Rejoin, RoleChange, SliceExport,
 };
-pub use selected_read::{InspectionRead, SelectedReadView};
+pub use selected_read::{ExemplarReadView, InspectionRead, SelectedReadView};
 use staging::StagingRows;
 
-/// Series definitions and timed samples moved out of a primary WAL write for secondary replication.
-pub type ReplicateSubBatchPayload = (Vec<SeriesDef>, Vec<TimedSample>);
+/// Series definitions, timed samples, and timed exemplars moved out of a primary WAL write for secondary replication.
+pub type ReplicateSubBatchPayload = (Vec<SeriesDef>, Vec<TimedSample>, Vec<TimedExemplar>);
 
 /// Configuration for [`PersistentTabletPool`].
 #[derive(Clone, Copy, Debug)]
@@ -210,6 +217,8 @@ struct DiskTabletState {
     retry_ledger: Arc<RetryLedger>,
     /// All uncheckpointed rows on live tablets. See `stage_for_wal` for private WAL stages.
     staging_samples: StagingRows,
+    /// Uncheckpointed exemplars on live tablets (empty shared Arc on non-exemplar writes).
+    staging_exemplars: Arc<Vec<(ScopeId, TimedExemplar)>>,
     sealed_staging_count: usize,
     /// Cached per-`tablet_seq` `[min_ts, max_ts]` for uncommitted writes (`tablet_seq > committed_seq`).
     uncommitted_seq_bounds: BTreeMap<TabletSeq, TimeRange>,
@@ -235,6 +244,8 @@ impl DiskTabletState {
         static EMPTY_L1: LazyLock<Arc<BTreeMap<u64, SingleScopePartMeta>>> =
             LazyLock::new(Arc::default);
         static EMPTY_JOURNAL: LazyLock<Arc<BTreeMap<SeriesId, u64>>> = LazyLock::new(Arc::default);
+        static EMPTY_EXEMPLARS: LazyLock<Arc<Vec<(ScopeId, TimedExemplar)>>> =
+            LazyLock::new(Arc::default);
         let (staging_samples, sealed_staging_count) = if self.staging_has_mismatched_seq {
             (self.staging_samples.clone(), self.sealed_staging_count)
         } else {
@@ -254,6 +265,7 @@ impl DiskTabletState {
             track_dirty_defs: self.track_dirty_defs,
             retry_ledger: Arc::clone(&self.retry_ledger),
             staging_samples,
+            staging_exemplars: Arc::clone(&EMPTY_EXEMPLARS),
             sealed_staging_count,
             uncommitted_seq_bounds: self.uncommitted_seq_bounds.clone(),
             l0_parts: Arc::clone(&EMPTY_L0),
@@ -296,6 +308,32 @@ impl DiskTabletState {
             self.staging_has_mismatched_seq = true;
         }
         self.staging_samples.extend_verified(batch);
+        Ok(())
+    }
+
+    fn append_staging_exemplars(
+        &mut self,
+        scope: ScopeId,
+        seq: TabletSeq,
+        exemplars: &[TimedExemplar],
+    ) -> Result<()> {
+        if exemplars.is_empty() {
+            return Ok(());
+        }
+        let mut lo = i64::MAX;
+        let mut hi = i64::MIN;
+        for ex in exemplars {
+            lo = lo.min(ex.timestamp_ms);
+            hi = hi.max(ex.timestamp_ms);
+        }
+        if seq > self.fence.committed_seq {
+            self.record_uncommitted_bounds(seq, TimeRange::inclusive(lo, hi)?);
+        }
+        let dst = Arc::make_mut(&mut self.staging_exemplars);
+        dst.reserve(exemplars.len());
+        for ex in exemplars {
+            dst.push((scope, ex.clone()));
+        }
         Ok(())
     }
 
@@ -373,6 +411,14 @@ impl DiskTabletState {
                     max_ts = max_ts.max(s.timestamp_ms);
                 }
             }
+            for (_, ex) in self.staging_exemplars.iter() {
+                if ex.origin.tablet_seq > prev_committed.0
+                    && ex.origin.tablet_seq <= new_committed.0
+                {
+                    min_ts = min_ts.min(ex.timestamp_ms);
+                    max_ts = max_ts.max(ex.timestamp_ms);
+                }
+            }
         }
 
         let sample_tr = if min_ts <= max_ts {
@@ -398,6 +444,7 @@ pub struct DiskCommittedReadView<F: Fs> {
     l0_readers: Vec<Arc<L0PartReader<F::File>>>,
     l1_readers: Vec<Arc<L1PartReader<F::File>>>,
     staging_by_series: BTreeMap<SeriesId, Vec<TimedSample>>,
+    staging_exemplars_by_series: BTreeMap<SeriesId, Vec<TimedExemplar>>,
 }
 
 impl<F: Fs> CommittedReadView for DiskCommittedReadView<F> {
@@ -440,6 +487,62 @@ impl<F: Fs> CommittedReadView for DiskCommittedReadView<F> {
 
         Ok(lww.into_values().collect())
     }
+
+    fn query_series_exemplars(
+        &self,
+        series_id: SeriesId,
+        range: TimeRange,
+    ) -> Result<Vec<TimedExemplar>> {
+        let mut out = Vec::new();
+        for l1 in &self.l1_readers {
+            if l1.meta().exemplar_count == 0
+                || !l1.may_contain_series_shard(series_id)
+                || l1.meta().time_window.intersect(range).is_none()
+            {
+                continue;
+            }
+            let whole_visible = l1.meta().is_fully_visible_at(self.watermark);
+            l1.visit_exemplars(|ex| {
+                if ex.series_id == series_id
+                    && ex.timestamp_ms >= range.min_ts
+                    && ex.timestamp_ms <= range.max_ts
+                    && (whole_visible || ex.origin.is_visible_at(self.watermark))
+                {
+                    out.push(ex);
+                }
+                Ok(())
+            })?;
+        }
+        for l0 in &self.l0_readers {
+            let Some(sec) = l0.summary_for_scope(self.scope_id) else {
+                continue;
+            };
+            if sec.exemplar_count == 0 || sec.section_time_range.intersect(range).is_none() {
+                continue;
+            }
+            let whole_visible = sec.is_fully_visible_at(self.watermark);
+            l0.visit_scope_exemplars(self.scope_id, |ex| {
+                if ex.series_id == series_id
+                    && ex.timestamp_ms >= range.min_ts
+                    && ex.timestamp_ms <= range.max_ts
+                    && (whole_visible || ex.origin.is_visible_at(self.watermark))
+                {
+                    out.push(ex);
+                }
+                Ok(())
+            })?;
+        }
+        if let Some(staged) = self.staging_exemplars_by_series.get(&series_id) {
+            for ex in staged {
+                if ex.timestamp_ms >= range.min_ts && ex.timestamp_ms <= range.max_ts {
+                    out.push(ex.clone());
+                }
+            }
+        }
+        out.sort_by(TimedExemplar::cmp_order);
+        out.dedup_by(|a, b| a.same_point(b));
+        Ok(out)
+    }
 }
 
 fn ensure_root_dir_durable<F: Fs>(fs: &F, root: &Path) -> Result<()> {
@@ -473,6 +576,7 @@ struct PendingTabletDelta {
     retry_ledger: Arc<RetryLedger>,
     uncommitted_seq_bounds: BTreeMap<TabletSeq, TimeRange>,
     appended_staging: StagingRows,
+    appended_exemplars: Vec<(ScopeId, TimedExemplar)>,
     added_dirty_defs: Vec<StagedDefinitions>,
 }
 
@@ -595,8 +699,9 @@ impl<F: Fs> PreparedWalFlush<F> {
                 WalRecordPayload::PrimaryWrite {
                     series_defs,
                     samples,
+                    exemplars,
                     ..
-                } => Some((series_defs, samples)),
+                } => Some((series_defs, samples, exemplars)),
                 _ => None,
             })
             .collect();
@@ -908,26 +1013,31 @@ impl OrphanCheck {
                 if record.node_lsn <= manifest_node_lsn {
                     continue;
                 }
-                let (definitions, references): (&[SeriesDef], &[TimedSample]) =
-                    match &record.payload {
-                        WalRecordPayload::PrimaryWrite { series_defs, .. } => (series_defs, &[]),
-                        WalRecordPayload::SecondaryReplicate {
-                            inline_series_defs,
-                            samples,
-                            ..
-                        } => (inline_series_defs, samples),
-                        WalRecordPayload::Fence { .. }
-                        | WalRecordPayload::AdvanceCommitted { .. }
-                        | WalRecordPayload::MarkRetainedSource { .. }
-                        | WalRecordPayload::PromoteLearnerToSecondary { .. }
-                        | WalRecordPayload::PromoteToPrimary { .. }
-                        | WalRecordPayload::AdvanceIncumbentEpoch { .. }
-                        | WalRecordPayload::InstallPortableRetryLedger { .. } => continue,
-                    };
+                let (definitions, sample_refs, exemplar_refs): (
+                    &[SeriesDef],
+                    &[TimedSample],
+                    &[TimedExemplar],
+                ) = match &record.payload {
+                    WalRecordPayload::PrimaryWrite { series_defs, .. } => (series_defs, &[], &[]),
+                    WalRecordPayload::SecondaryReplicate {
+                        inline_series_defs,
+                        samples,
+                        exemplars,
+                        ..
+                    } => (inline_series_defs, samples, exemplars),
+                    WalRecordPayload::Fence { .. }
+                    | WalRecordPayload::AdvanceCommitted { .. }
+                    | WalRecordPayload::MarkRetainedSource { .. }
+                    | WalRecordPayload::PromoteLearnerToSecondary { .. }
+                    | WalRecordPayload::PromoteToPrimary { .. }
+                    | WalRecordPayload::AdvanceIncumbentEpoch { .. }
+                    | WalRecordPayload::InstallPortableRetryLedger { .. } => continue,
+                };
                 for id in definitions
                     .iter()
                     .map(|d| d.series_id)
-                    .chain(references.iter().map(|s| s.series_id))
+                    .chain(sample_refs.iter().map(|s| s.series_id))
+                    .chain(exemplar_refs.iter().map(|e| e.series_id))
                 {
                     keys.insert((record.header.tablet_id, id));
                     if keys.len() > MAX_KEYS {
@@ -1332,6 +1442,23 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                                         .or_insert(tr);
                                 }
                             }
+                            if sec.exemplar_count > 0 {
+                                reader.visit_scope_exemplars(sec.scope_id, |ex| {
+                                    let seq = TabletSeq(ex.origin.tablet_seq);
+                                    if seq > entry.fence.committed_seq {
+                                        let tr =
+                                            TimeRange::inclusive(ex.timestamp_ms, ex.timestamp_ms)?;
+                                        uncommitted_seq_bounds
+                                            .entry(seq)
+                                            .and_modify(|cur| {
+                                                cur.min_ts = cur.min_ts.min(tr.min_ts);
+                                                cur.max_ts = cur.max_ts.max(tr.max_ts);
+                                            })
+                                            .or_insert(tr);
+                                    }
+                                    Ok(())
+                                })?;
+                            }
                         }
                     }
                 }
@@ -1370,6 +1497,22 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                                 .or_insert(tr);
                         }
                     }
+                    if l1_meta.exemplar_count > 0 {
+                        reader.visit_exemplars(|ex| {
+                            let seq = TabletSeq(ex.origin.tablet_seq);
+                            if seq > entry.fence.committed_seq {
+                                let tr = TimeRange::inclusive(ex.timestamp_ms, ex.timestamp_ms)?;
+                                uncommitted_seq_bounds
+                                    .entry(seq)
+                                    .and_modify(|cur| {
+                                        cur.min_ts = cur.min_ts.min(tr.min_ts);
+                                        cur.max_ts = cur.max_ts.max(tr.max_ts);
+                                    })
+                                    .or_insert(tr);
+                            }
+                            Ok(())
+                        })?;
+                    }
                 }
                 l1_parts.insert(l1_meta.part_id, l1_meta);
             }
@@ -1388,6 +1531,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     track_dirty_defs: catalog_root.is_some(),
                     retry_ledger: Arc::new(retry_ledger),
                     staging_samples: StagingRows::new(),
+                    staging_exemplars: Arc::default(),
                     sealed_staging_count: 0,
                     uncommitted_seq_bounds,
                     l0_parts: Arc::new(l0_parts),
@@ -1558,12 +1702,20 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                                     .get(&tid)
                                     .and_then(|st| st.fence.lineage.epoch_of(seq));
                                 let origin_ep = match &rec.payload {
-                                    WalRecordPayload::PrimaryWrite { samples, .. }
-                                    | WalRecordPayload::SecondaryReplicate { samples, .. } => {
-                                        samples
-                                            .first()
-                                            .map_or(rec.header.epoch, |s| Epoch(s.origin.epoch))
+                                    WalRecordPayload::PrimaryWrite {
+                                        samples, exemplars, ..
                                     }
+                                    | WalRecordPayload::SecondaryReplicate {
+                                        samples,
+                                        exemplars,
+                                        ..
+                                    } => samples
+                                        .first()
+                                        .map(|s| Epoch(s.origin.epoch))
+                                        .or_else(|| {
+                                            exemplars.first().map(|e| Epoch(e.origin.epoch))
+                                        })
+                                        .unwrap_or(rec.header.epoch),
                                     _ => rec.header.epoch,
                                 };
                                 if expected_ep.is_none_or(|ep| ep == origin_ep) {
@@ -1806,6 +1958,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             payload_sha256,
             piggybacked_committed_seq,
             samples,
+            exemplars,
             ..
         } = &rec.payload
         else {
@@ -1837,10 +1990,13 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         };
         if !epoch.is_nonzero()
             || epoch > rec.header.epoch
-            || samples.is_empty()
+            || (samples.is_empty() && exemplars.is_empty())
             || samples
                 .iter()
                 .any(|s| s.origin.epoch != epoch.0 || s.origin.tablet_seq != seq.0)
+            || exemplars
+                .iter()
+                .any(|e| e.origin.epoch != epoch.0 || e.origin.tablet_seq != seq.0)
         {
             return Ok(());
         }
@@ -1871,16 +2027,23 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             Self::restore_retained_replica_proof(state, rec)?;
             // Manifest already includes all other metadata. Restore only uncheckpointed samples.
             match &rec.payload {
-                WalRecordPayload::PrimaryWrite { samples, .. }
-                | WalRecordPayload::SecondaryReplicate { samples, .. } => {
+                WalRecordPayload::PrimaryWrite {
+                    samples, exemplars, ..
+                }
+                | WalRecordPayload::SecondaryReplicate {
+                    samples, exemplars, ..
+                } => {
                     let seq = rec.header.tablet_seq;
                     if seq > state.fence.checkpoint_cut_seq && seq <= state.fence.durable_seq {
                         let expected_ep = state.fence.lineage.epoch_of(seq);
                         let origin_ep = samples
                             .first()
-                            .map_or(rec.header.epoch, |s| Epoch(s.origin.epoch));
+                            .map(|s| Epoch(s.origin.epoch))
+                            .or_else(|| exemplars.first().map(|e| Epoch(e.origin.epoch)))
+                            .unwrap_or(rec.header.epoch);
                         if expected_ep.is_none_or(|ep| ep == origin_ep) {
                             state.append_staging_samples(rec.header.scope_id, seq, samples)?;
+                            state.append_staging_exemplars(rec.header.scope_id, seq, exemplars)?;
                         }
                     }
                 }
@@ -1897,6 +2060,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 payload_sha256,
                 series_defs,
                 samples,
+                exemplars,
             } => {
                 let seq = rec.header.tablet_seq;
                 if seq <= state.fence.durable_seq {
@@ -1929,6 +2093,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     reopen_now,
                 )?;
                 state.append_staging_samples(rec.header.scope_id, seq, samples)?;
+                state.append_staging_exemplars(rec.header.scope_id, seq, exemplars)?;
             }
             WalRecordPayload::SecondaryReplicate {
                 recorded_at,
@@ -1937,6 +2102,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 piggybacked_committed_seq,
                 inline_series_defs,
                 samples,
+                exemplars,
             } => {
                 let seq = rec.header.tablet_seq;
                 if seq > state.fence.durable_seq {
@@ -1952,8 +2118,17 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                             .directory
                             .verify_known_series(rec.header.scope_id, sample.series_id)?;
                     }
-                    let origin_epoch = match samples.first() {
-                        Some(s) => Epoch(s.origin.epoch),
+                    for ex in exemplars {
+                        state
+                            .directory
+                            .verify_known_series(rec.header.scope_id, ex.series_id)?;
+                    }
+                    let origin_epoch = match samples
+                        .first()
+                        .map(|s| Epoch(s.origin.epoch))
+                        .or_else(|| exemplars.first().map(|e| Epoch(e.origin.epoch)))
+                    {
+                        Some(ep) => ep,
                         None => {
                             // An empty legacy frame has only an upper bound
                             // (sender epoch). Require a matching lower bound.
@@ -1994,6 +2169,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     Arc::make_mut(&mut state.retry_ledger)
                         .install_replication(entry, reopen_now)?;
                     state.append_staging_samples(rec.header.scope_id, seq, samples)?;
+                    state.append_staging_exemplars(rec.header.scope_id, seq, exemplars)?;
                 }
                 let prev_committed = state.fence.committed_seq;
                 let vis = state
@@ -2240,6 +2416,9 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     if !delta.appended_staging.is_empty() {
                         live.staging_samples.append(delta.appended_staging);
                     }
+                    if !delta.appended_exemplars.is_empty() {
+                        Arc::make_mut(&mut live.staging_exemplars).extend(delta.appended_exemplars);
+                    }
                     // Use the current catalog mode and journal. A cut may have been
                     // acknowledged or V2 enabled while these records were in flight.
                     for change in delta.added_dirty_defs {
@@ -2323,6 +2502,11 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             } else {
                 StagingRows::new()
             };
+            let appended_exemplars = if staged.staging_exemplars.is_empty() {
+                Vec::new()
+            } else {
+                std::mem::take(Arc::make_mut(&mut staged.staging_exemplars))
+            };
             let added_dirty_defs = staged_dirty.remove(&tid).unwrap_or_default();
             debug_assert!(staged.dirty_defs.is_empty());
             debug_assert!(staged.l0_parts.is_empty() && staged.l1_parts.is_empty());
@@ -2336,6 +2520,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     retry_ledger: Arc::clone(&staged.retry_ledger),
                     uncommitted_seq_bounds: staged.uncommitted_seq_bounds.clone(),
                     appended_staging,
+                    appended_exemplars,
                     added_dirty_defs,
                 },
             );
@@ -2934,14 +3119,21 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 // frame and strictly older than its origin can be superseded. The
                 // installed epoch alone would also discard a valid incumbent tail.
                 let superseded = previous == fence.committed_seq && h.epoch < first_epoch;
-                if let WalRecordPayload::SecondaryReplicate { samples, .. } = &record.payload {
+                if let WalRecordPayload::SecondaryReplicate {
+                    samples, exemplars, ..
+                } = &record.payload
+                {
                     // A secondary's sender epoch bounds its (possibly retagged) origin.
+                    let first_origin = samples
+                        .first()
+                        .map(|s| s.origin.epoch)
+                        .or_else(|| exemplars.first().map(|e| e.origin.epoch));
                     if superseded
-                        && samples.first().is_some_and(|first| {
-                            let origin = first.origin.epoch;
+                        && first_origin.is_some_and(|origin| {
                             origin != 0
                                 && origin <= h.epoch.0
                                 && samples.iter().all(|row| row.origin.epoch == origin)
+                                && exemplars.iter().all(|ex| ex.origin.epoch == origin)
                         })
                     {
                         continue;
@@ -2952,6 +3144,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     payload_sha256,
                     series_defs,
                     samples,
+                    exemplars,
                     ..
                 } = record.payload
                 else {
@@ -2959,7 +3152,10 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                         "non-primary record in pending WAL prefix",
                     ));
                 };
-                if samples.is_empty() || samples.iter().any(|row| row.origin.epoch != h.epoch.0) {
+                if (samples.is_empty() && exemplars.is_empty())
+                    || samples.iter().any(|row| row.origin.epoch != h.epoch.0)
+                    || exemplars.iter().any(|ex| ex.origin.epoch != h.epoch.0)
+                {
                     return Err(ContractError::CorruptFormat(
                         "missing or mismatched pending primary WAL origin",
                     ));
@@ -2983,6 +3179,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     .iter()
                     .map(|def| def.series_id)
                     .chain(samples.iter().map(|sample| sample.series_id))
+                    .chain(exemplars.iter().map(|ex| ex.series_id))
                     .collect();
                 let inline_series_defs = ids
                     .into_iter()
@@ -3010,6 +3207,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     piggybacked_committed_seq: h.tablet_seq,
                     inline_series_defs,
                     samples,
+                    exemplars,
                 });
             }
         }
@@ -3534,7 +3732,9 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
 
         // 1) Scan L1+ single-scope parts belonging to `scope_id` that overlap `query_window`.
         for l1_meta in state.l1_parts.values() {
-            if l1_meta.scope_id != scope_id || l1_meta.time_window.intersect(query_window).is_none()
+            if l1_meta.scope_id != scope_id
+                || l1_meta.sample_count == 0
+                || l1_meta.time_window.intersect(query_window).is_none()
             {
                 continue;
             }
@@ -3568,6 +3768,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             // Avoid loading a section index just to discard a time miss.
             if meta
                 .section_for_scope(scope_id)
+                .filter(|section| section.sample_count > 0)
                 .and_then(|section| section.section_time_range.intersect(query_window))
                 .is_none()
             {
@@ -3773,7 +3974,9 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             &mut staged_next_part_id,
             Some(&state.l1_parts),
             self.config.zstd_level,
-            |path, params, rows| write_l1_part_file(self.fs.as_ref(), path, params, rows),
+            |path, params, rows, exemplars| {
+                write_l1_part_file_with_exemplars(self.fs.as_ref(), path, params, rows, exemplars)
+            },
         ) {
             Ok(res) => res,
             Err(e) => {
@@ -3969,11 +4172,12 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
 
         crate::wal::check_item_count(sub.series_defs.len())?;
         crate::wal::check_item_count(sub.samples.len())?;
+        crate::wal::check_item_count(sub.exemplars.len())?;
         // A receipt lookup may omit the payload. A new sequence must remain
         // replicable even if the primary changes epoch before the first ACK.
-        if sub.samples.is_empty() {
+        if sub.samples.is_empty() && sub.exemplars.is_empty() {
             return Err(ContractError::InvalidArgument(
-                "a new primary write requires at least one sample",
+                "a new primary write requires at least one sample or exemplar",
             ));
         }
         let next_seq = state.fence.durable_seq.checked_next()?;
@@ -4025,6 +4229,21 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             });
         }
 
+        let mut timed_exemplars = Vec::with_capacity(sub.exemplars.len());
+        for (idx, ex) in sub.exemplars.into_iter().enumerate() {
+            verify_dir.verify_known_series(sub.scope_id, ex.series_id)?;
+            validate_exemplar_labels(&ex.labels)?;
+            let ordinal = u32::try_from(idx)
+                .map_err(|_| ContractError::InvalidArgument("exemplar ordinal overflow"))?;
+            timed_exemplars.push(TimedExemplar {
+                series_id: ex.series_id,
+                timestamp_ms: ex.timestamp_ms,
+                value: ex.value,
+                labels: ex.labels,
+                origin: OriginSeq::new(sub.epoch, next_seq, ordinal),
+            });
+        }
+
         state
             .fence
             .record_durable_write(sub.epoch, next_seq, &slot_updates)?;
@@ -4039,6 +4258,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             now_ms,
         )?;
         state.append_staging_samples(sub.scope_id, next_seq, &timed_samples)?;
+        state.append_staging_exemplars(sub.scope_id, next_seq, &timed_exemplars)?;
         if let Some(dir) = candidate_dir {
             state.directory = dir;
         }
@@ -4058,6 +4278,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             payload_sha256: sub.payload_sha256,
             series_defs: updated_defs,
             samples: timed_samples,
+            exemplars: timed_exemplars,
         };
 
         Ok((
@@ -4093,36 +4314,51 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         }
 
         // The frame epoch fences the sender. A replacement secondary can
-        // receive an older write, whose origin survives only in the samples.
-        let first = frame.samples.first().ok_or(ContractError::InvalidArgument(
-            "replication requires at least one sample origin",
-        ))?;
-        let origin_epoch = Epoch(first.origin.epoch);
+        // receive an older write, whose origin survives only in the samples or exemplars.
+        let origin_epoch_raw = frame
+            .samples
+            .first()
+            .map(|s| s.origin.epoch)
+            .or_else(|| frame.exemplars.first().map(|e| e.origin.epoch))
+            .ok_or(ContractError::InvalidArgument(
+                "replication requires at least one sample or exemplar origin",
+            ))?;
+        let origin_epoch = Epoch(origin_epoch_raw);
         if !origin_epoch.is_nonzero() || origin_epoch > frame.epoch {
             return Err(ContractError::CorruptFormat(
                 "sample OriginSeq.epoch must satisfy 1 <= origin.epoch <= frame.epoch",
             ));
         }
-        let verify_samples =
-            |directory: &ReplicaSeriesDirectory, mut installed: &[SeriesDef]| -> Result<()> {
-                for sample in &frame.samples {
-                    Self::verify_sample_id(
-                        directory,
-                        frame.scope_id,
-                        sample.series_id,
-                        &mut installed,
-                    )?;
-                    crate::codec::check_stored_value(&sample.value)?;
-                    if sample.origin.epoch != origin_epoch.0
-                        || sample.origin.tablet_seq != frame.tablet_seq.0
-                    {
-                        return Err(ContractError::CorruptFormat(
+        let verify_samples = |directory: &ReplicaSeriesDirectory,
+                              mut installed: &[SeriesDef]|
+         -> Result<()> {
+            for sample in &frame.samples {
+                Self::verify_sample_id(
+                    directory,
+                    frame.scope_id,
+                    sample.series_id,
+                    &mut installed,
+                )?;
+                crate::codec::check_stored_value(&sample.value)?;
+                if sample.origin.epoch != origin_epoch.0
+                    || sample.origin.tablet_seq != frame.tablet_seq.0
+                {
+                    return Err(ContractError::CorruptFormat(
                         "sample OriginSeq mismatches replication frame (origin_epoch, tablet_seq)",
                     ));
-                    }
                 }
-                Ok(())
-            };
+            }
+            for ex in &frame.exemplars {
+                directory.verify_known_series(frame.scope_id, ex.series_id)?;
+                validate_exemplar_labels(&ex.labels)?;
+                if ex.origin.epoch != origin_epoch.0 || ex.origin.tablet_seq != frame.tablet_seq.0 {
+                    return Err(ContractError::CorruptFormat(
+                            "exemplar OriginSeq mismatches replication frame (origin_epoch, tablet_seq)",
+                        ));
+                }
+            }
+            Ok(())
+        };
         let ledger_key = RetryLedgerKey::new(frame.scope_id, frame.sub_batch_id);
         let prior = if primary_replay
             && frame.piggybacked_committed_seq == frame.tablet_seq
@@ -4229,6 +4465,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
 
         crate::wal::check_item_count(frame.inline_series_defs.len())?;
         crate::wal::check_item_count(frame.samples.len())?;
+        crate::wal::check_item_count(frame.exemplars.len())?;
         let mut slot_updates = Vec::new();
         let mut candidate_dir: Option<Arc<ReplicaSeriesDirectory>> = None;
         let mut dirty_ids = Vec::new();
@@ -4290,6 +4527,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             now_ms,
         )?;
         state.append_staging_samples(frame.scope_id, frame.tablet_seq, &frame.samples)?;
+        state.append_staging_exemplars(frame.scope_id, frame.tablet_seq, &frame.exemplars)?;
 
         let prev_committed = state.fence.committed_seq;
         let vis = state
@@ -4313,6 +4551,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             piggybacked_committed_seq: frame.piggybacked_committed_seq,
             inline_series_defs: wal_defs,
             samples: frame.samples,
+            exemplars: frame.exemplars,
         };
 
         Ok((
@@ -4376,7 +4615,7 @@ impl<F: Fs, C: Clock> SimStepEngine for PersistentTabletPool<F, C> {
             if state.committed_staging_len() < state.staging_samples.len() {
                 continue;
             }
-            if state.staging_samples.is_empty() {
+            if state.staging_samples.is_empty() && state.staging_exemplars.is_empty() {
                 state
                     .fence
                     .advance_checkpoint_cut(state.fence.durable_seq)?;
@@ -4384,9 +4623,12 @@ impl<F: Fs, C: Clock> SimStepEngine for PersistentTabletPool<F, C> {
                 continue;
             }
 
-            let mut by_scope: BTreeMap<ScopeId, Vec<TimedSample>> = BTreeMap::new();
+            let mut by_scope: BTreeMap<ScopeId, L0ScopeInput> = BTreeMap::new();
             for (scope, sample) in std::mem::take(&mut state.staging_samples) {
-                by_scope.entry(scope).or_default().push(sample);
+                by_scope.entry(scope).or_default().samples.push(sample);
+            }
+            for (scope, ex) in std::mem::take(Arc::make_mut(&mut state.staging_exemplars)) {
+                by_scope.entry(scope).or_default().exemplars.push(ex);
             }
             state.sealed_staging_count = 0;
             state.replay_frames = None;
@@ -4397,7 +4639,7 @@ impl<F: Fs, C: Clock> SimStepEngine for PersistentTabletPool<F, C> {
                 .checked_add(1)
                 .ok_or(ContractError::InvalidArgument("part_id overflow"))?;
             let path = self.root.join(l0_part_filename(part_id));
-            let meta = match write_l0_part_file(
+            let meta = match write_l0_part_file_with_exemplars(
                 self.fs.as_ref(),
                 &path,
                 part_id,
@@ -4703,6 +4945,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 ledger
             }),
             staging_samples: StagingRows::new(),
+            staging_exemplars: Arc::default(),
             sealed_staging_count: 0,
             uncommitted_seq_bounds: BTreeMap::new(),
             l0_parts: Arc::default(),
@@ -5010,6 +5253,7 @@ impl<F: Fs, C: Clock> TabletStorageEngine for PersistentTabletPool<F, C> {
                 l0_readers: Vec::new(),
                 l1_readers: Vec::new(),
                 staging_by_series: BTreeMap::new(),
+                staging_exemplars_by_series: BTreeMap::new(),
             });
         }
 
@@ -5052,6 +5296,16 @@ impl<F: Fs, C: Clock> TabletStorageEngine for PersistentTabletPool<F, C> {
         for ((sid, _), sample) in staging_lww {
             staging_by_series.entry(sid).or_default().push(sample);
         }
+        let mut staging_exemplars_by_series: BTreeMap<SeriesId, Vec<TimedExemplar>> =
+            BTreeMap::new();
+        for (e_scope, ex) in state.staging_exemplars.iter() {
+            if *e_scope == scope_id && ex.origin.is_visible_at(effective_wm) {
+                staging_exemplars_by_series
+                    .entry(ex.series_id)
+                    .or_default()
+                    .push(ex.clone());
+            }
+        }
 
         Ok(DiskCommittedReadView {
             scope_id,
@@ -5060,6 +5314,7 @@ impl<F: Fs, C: Clock> TabletStorageEngine for PersistentTabletPool<F, C> {
             l0_readers,
             l1_readers,
             staging_by_series,
+            staging_exemplars_by_series,
         })
     }
 
@@ -5288,7 +5543,14 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     let first = state
                         .directory
                         .known_series_origin(chunk.scope_id, s.series_id)?;
-                    verify_definition_origin(first, s)?;
+                    verify_definition_origin(first, s.origin)?;
+                }
+                for ex in &chunk.exemplars {
+                    verify_slice_exemplar(header, ex)?;
+                    let first = state
+                        .directory
+                        .known_series_origin(chunk.scope_id, ex.series_id)?;
+                    verify_definition_origin(first, ex.origin)?;
                 }
             }
         }
@@ -5296,7 +5558,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         let mut staged_next_part_id = self.next_part_id;
         let mut new_part_paths = Vec::new();
         for chunk in chunks {
-            if chunk.samples.is_empty() || prewritten {
+            if (chunk.samples.is_empty() && chunk.exemplars.is_empty()) || prewritten {
                 continue;
             }
             let part_id = staged_next_part_id;
@@ -5304,7 +5566,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 .checked_add(1)
                 .ok_or(ContractError::InvalidArgument("part_id overflow"))?;
             let path = self.root.join(l1_part_filename(part_id));
-            let meta = match write_l1_part_file(
+            let meta = match write_l1_part_file_with_exemplars(
                 self.fs.as_ref(),
                 &path,
                 L1PartBuildParams {
@@ -5316,6 +5578,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     zstd_level: self.config.zstd_level,
                 },
                 chunk.samples.clone(),
+                chunk.exemplars.clone(),
             ) {
                 Ok(m) => m,
                 Err(e) => {
@@ -5333,17 +5596,20 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             // The incoming range may begin *after* the live WAL suffix.
             // Materialize that suffix in the same manifest before advancing
             // the cut, so recovery never skips rows found only in the WAL.
-            if !state.staging_samples.is_empty() {
+            if !state.staging_samples.is_empty() || !state.staging_exemplars.is_empty() {
                 let part_id = staged_next_part_id;
                 staged_next_part_id = part_id
                     .checked_add(1)
                     .ok_or(ContractError::InvalidArgument("part_id overflow"))?;
                 let path = self.root.join(l0_part_filename(part_id));
-                let mut by_scope = BTreeMap::<_, Vec<_>>::new();
+                let mut by_scope = BTreeMap::<_, L0ScopeInput>::new();
                 for (scope, sample) in std::mem::take(&mut state.staging_samples) {
-                    by_scope.entry(scope).or_default().push(sample);
+                    by_scope.entry(scope).or_default().samples.push(sample);
                 }
-                let meta = write_l0_part_file(
+                for (scope, ex) in std::mem::take(Arc::make_mut(&mut state.staging_exemplars)) {
+                    by_scope.entry(scope).or_default().exemplars.push(ex);
+                }
+                let meta = write_l0_part_file_with_exemplars(
                     self.fs.as_ref(),
                     &path,
                     part_id,
@@ -5376,13 +5642,23 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             let chunk = chunks
                 .last()
                 .ok_or(ContractError::InvalidArgument("empty backfill page"))?;
-            let last = chunk
-                .samples
-                .last()
-                .ok_or(ContractError::InvalidArgument("empty backfill chunk"))?;
+            let last_key = [
+                chunk
+                    .samples
+                    .last()
+                    .map(|s| repair::page_key(chunk.scope_id, s)),
+                chunk
+                    .exemplars
+                    .last()
+                    .map(|e| repair::exemplar_page_key(chunk.scope_id, e)),
+            ]
+            .into_iter()
+            .flatten()
+            .max()
+            .ok_or(ContractError::InvalidArgument("empty backfill chunk"))?;
             coverage.record_backfill_page(BackfillCursor {
                 window,
-                after: repair::page_key(chunk.scope_id, last),
+                after: last_key,
             })?
         } else if !covers_pending {
             // A full-time sequence subset fills only those sequences. Keep
@@ -5459,6 +5735,7 @@ fn verify_slice(
     }
     if more || previous.is_some() {
         let mut last = after;
+        let mut last_chunk_key = after;
         for chunk in chunks {
             for sample in &chunk.samples {
                 let key = repair::page_key(chunk.scope_id, sample);
@@ -5466,11 +5743,25 @@ fn verify_slice(
                     return Err(ContractError::InvalidArgument("unordered backfill page"));
                 }
                 last = Some(key);
+                last_chunk_key = Some(last_chunk_key.map_or(key, |cur| cur.max(key)));
+            }
+            let mut last_ex = after;
+            for ex in &chunk.exemplars {
+                let key = repair::exemplar_page_key(chunk.scope_id, ex);
+                if after.is_some_and(|prior| key <= prior)
+                    || last_ex.is_some_and(|prior| key < prior)
+                {
+                    return Err(ContractError::InvalidArgument(
+                        "unordered backfill exemplar page",
+                    ));
+                }
+                last_ex = Some(key);
+                last_chunk_key = Some(last_chunk_key.map_or(key, |cur| cur.max(key)));
             }
         }
         // Retention may have removed the remaining rows since the previous page.
         // Only a terminal reply bound to this exact cursor may be empty.
-        if (last == after && (more || !chunks.is_empty()))
+        if (last_chunk_key == after && (more || !chunks.is_empty()))
             || previous.is_some_and(|cursor| cursor.window != header.selector.time_range)
         {
             return Err(ContractError::InvalidArgument(
@@ -5481,11 +5772,8 @@ fn verify_slice(
     Ok(())
 }
 
-fn verify_definition_origin(first: OriginSeq, sample: &TimedSample) -> Result<()> {
-    let cut = ReadWatermark::new(
-        Epoch(sample.origin.epoch),
-        TabletSeq(sample.origin.tablet_seq),
-    );
+fn verify_definition_origin(first: OriginSeq, origin: OriginSeq) -> Result<()> {
+    let cut = ReadWatermark::new(Epoch(origin.epoch), TabletSeq(origin.tablet_seq));
     if !first.is_visible_at(cut) {
         return Err(ContractError::InvalidArgument(
             "slice sample precedes its series definition",
@@ -5507,6 +5795,25 @@ fn verify_slice_sample(header: &LogicalSliceHeader, sample: &TimedSample) -> Res
     {
         return Err(ContractError::InvalidArgument(
             "sample outside slice selector",
+        ));
+    }
+    Ok(())
+}
+
+fn verify_slice_exemplar(header: &LogicalSliceHeader, ex: &TimedExemplar) -> Result<()> {
+    validate_exemplar_labels(&ex.labels)?;
+    let selector = &header.selector;
+    let range = selector.seq_range;
+    if ex.origin.epoch == 0
+        || ex.origin.tablet_seq < range.start.0
+        || !selector.slot_range.contains(ex.series_id.slot())
+        || !ex
+            .origin
+            .is_visible_at(ReadWatermark::new(header.source_epoch, range.end_inclusive))
+        || !(selector.time_range.min_ts..=selector.time_range.max_ts).contains(&ex.timestamp_ms)
+    {
+        return Err(ContractError::InvalidArgument(
+            "exemplar outside slice selector",
         ));
     }
     Ok(())
@@ -5606,7 +5913,11 @@ impl<F: Fs> SlicePartWriter<F> {
             "slice part reservation mismatch",
         ))?;
         if header.selector.tablet_id != self.tablet_id
-            || chunks.iter().filter(|c| !c.samples.is_empty()).count() as u64 != self.reserved
+            || chunks
+                .iter()
+                .filter(|c| !c.samples.is_empty() || !c.exemplars.is_empty())
+                .count() as u64
+                != self.reserved
         {
             return Err(ContractError::InvalidArgument(
                 "slice part reservation mismatch",
@@ -5623,12 +5934,12 @@ impl<F: Fs> SlicePartWriter<F> {
             for sample in &chunk.samples {
                 verify_slice_sample(header, sample)?;
                 if let Some(&first) = known.get(&sample.series_id) {
-                    verify_definition_origin(first, sample)?;
+                    verify_definition_origin(first, sample.origin)?;
                 } else {
                     let first = self
                         .directory
                         .known_series_origin(chunk.scope_id, sample.series_id)?;
-                    verify_definition_origin(first, sample)?;
+                    verify_definition_origin(first, sample.origin)?;
                     if let std::collections::btree_map::Entry::Vacant(entry) =
                         dependencies.entry(sample.series_id)
                     {
@@ -5637,6 +5948,28 @@ impl<F: Fs> SlicePartWriter<F> {
                                 tablet_id: self.tablet_id,
                                 scope_id: chunk.scope_id,
                                 series_id: sample.series_id,
+                            },
+                        )?);
+                    }
+                }
+            }
+            for ex in &chunk.exemplars {
+                verify_slice_exemplar(header, ex)?;
+                if let Some(&first) = known.get(&ex.series_id) {
+                    verify_definition_origin(first, ex.origin)?;
+                } else {
+                    let first = self
+                        .directory
+                        .known_series_origin(chunk.scope_id, ex.series_id)?;
+                    verify_definition_origin(first, ex.origin)?;
+                    if let std::collections::btree_map::Entry::Vacant(entry) =
+                        dependencies.entry(ex.series_id)
+                    {
+                        entry.insert(self.directory.get(ex.series_id).ok_or(
+                            ContractError::UnknownSeriesId {
+                                tablet_id: self.tablet_id,
+                                scope_id: chunk.scope_id,
+                                series_id: ex.series_id,
                             },
                         )?);
                     }
@@ -5655,9 +5988,12 @@ impl<F: Fs> SlicePartWriter<F> {
             parts: Vec::new(),
         };
         let mut part_id = self.first_part_id;
-        for chunk in chunks.iter().filter(|chunk| !chunk.samples.is_empty()) {
+        for chunk in chunks
+            .iter()
+            .filter(|chunk| !chunk.samples.is_empty() || !chunk.exemplars.is_empty())
+        {
             let path = self.root.join(l1_part_filename(part_id));
-            let (bytes, meta) = crate::l1_part::encode_l1_part_bytes(
+            let (bytes, meta) = crate::l1_part::encode_l1_part_bytes_with_exemplars(
                 L1PartBuildParams {
                     part_id,
                     level: 1,
@@ -5667,6 +6003,7 @@ impl<F: Fs> SlicePartWriter<F> {
                     zstd_level: self.zstd_level,
                 },
                 chunk.samples.clone(),
+                chunk.exemplars.clone(),
             )?;
             // Capture identity from our exclusive-create handle, never by
             // reopening a path that might already belong to another writer.
@@ -5725,7 +6062,10 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 fenced_epoch: state.fence.fenced_epoch,
             });
         }
-        let reserved = chunks.iter().filter(|c| !c.samples.is_empty()).count() as u64;
+        let reserved = chunks
+            .iter()
+            .filter(|c| !c.samples.is_empty() || !c.exemplars.is_empty())
+            .count() as u64;
         let first_part_id = self.next_part_id;
         self.next_part_id = first_part_id
             .checked_add(reserved)
@@ -5854,6 +6194,7 @@ mod tests {
                     payload_sha256: [1; 32],
                     series_defs: vec![],
                     samples: vec![],
+                    exemplars: Vec::new(),
                 }
             } else {
                 WalRecordPayload::SecondaryReplicate {
@@ -5863,6 +6204,7 @@ mod tests {
                     inline_series_defs: vec![],
                     samples: vec![],
                     piggybacked_committed_seq: TabletSeq::ZERO,
+                    exemplars: Vec::new(),
                 }
             };
             pool.append_wal_or_poison(&[(tid, epoch, TabletSeq(1), ScopeId(2), payload)])
@@ -5932,6 +6274,7 @@ mod tests {
                         SampleValue::Float(f64::from(first_slot)),
                     )],
                     series_defs: vec![def],
+                    exemplars: Vec::new(),
                 }
             },
         );
@@ -5982,6 +6325,7 @@ mod tests {
                         value: SampleValue::Float(2.0),
                         origin: OriginSeq::new(Epoch(origin), TabletSeq(seq), 0),
                     }],
+                    exemplars: Vec::new(),
                 };
                 (tid, Epoch(epoch), TabletSeq(seq), ScopeId(2), payload)
             };
@@ -6055,6 +6399,7 @@ mod tests {
                 payload_sha256: [2; 32],
                 series_defs: vec![def],
                 samples: vec![(added, 2000, SampleValue::Float(2.0))],
+                exemplars: Vec::new(),
             }],
         };
         let PreparedWriteBatch::Pending { flush, .. } =
@@ -6146,6 +6491,7 @@ mod tests {
                 .map(|def| (def.series_id, 101, SampleValue::Float(1.0)))
                 .collect(),
             series_defs: definitions,
+            exemplars: Vec::new(),
         };
         let submit = |sub| NodeWriteBatch {
             sub_batches: vec![sub],
@@ -6166,7 +6512,7 @@ mod tests {
             accepted.results[0].as_ref().unwrap().receipt.tablet_seq,
             TabletSeq(1)
         );
-        let (inline_series_defs, samples) = payloads.pop().unwrap().unwrap();
+        let (inline_series_defs, samples, exemplars) = payloads.pop().unwrap().unwrap();
         let frame = TabletReplicateFrame {
             tablet_id: tablet,
             epoch,
@@ -6177,6 +6523,7 @@ mod tests {
             inline_series_defs,
             samples,
             piggybacked_committed_seq: TabletSeq(1),
+            exemplars,
         };
         let mut wrong_origin = frame.clone();
         wrong_origin.samples[127].origin = OriginSeq::new(epoch, TabletSeq(2), 0);
@@ -6225,6 +6572,7 @@ mod tests {
                 (first, 102, SampleValue::Float(4.0)),
             ],
             series_defs: vec![fresh],
+            exemplars: Vec::new(),
         };
         let mut crossed = mixed.clone();
         crossed.scope_id = ScopeId(3);
@@ -6241,7 +6589,7 @@ mod tests {
             accepted.results[0].as_ref().unwrap().receipt.tablet_seq,
             TabletSeq(2)
         );
-        let (defs, rows) = payloads.pop().unwrap().unwrap();
+        let (defs, rows, exemplars) = payloads.pop().unwrap().unwrap();
         assert_eq!(rows[2].origin.ordinal, 1);
         let next = TabletReplicateFrame {
             tablet_id: tablet,
@@ -6253,6 +6601,7 @@ mod tests {
             inline_series_defs: defs,
             samples: rows,
             piggybacked_committed_seq: TabletSeq(2),
+            exemplars,
         };
         let mut crossed = next.clone();
         crossed.scope_id = ScopeId(3);
@@ -6317,6 +6666,7 @@ mod tests {
                         .enumerate()
                         .map(|(i, &(sid, ts))| (sid, ts, SampleValue::Float(i as f64)))
                         .collect(),
+                    exemplars: Vec::new(),
                 }],
             };
             let (outcome, payloads) = pool.submit_node_write_batch_for_replicate(batch, &[]);
@@ -6352,6 +6702,7 @@ mod tests {
                 payload_sha256: [seq as u8; 32],
                 series_defs: Vec::new(),
                 samples: vec![(series, seq as i64 * 1_000, SampleValue::Float(seq as f64))],
+                exemplars: Vec::new(),
             }],
         };
         let PreparedWriteBatch::Pending {
@@ -6717,6 +7068,7 @@ mod tests {
                 payload_sha256: [seq as u8; 32],
                 series_defs: vec![],
                 samples: timestamps.into_iter().map(|ts| point(ts, seq)).collect(),
+                exemplars: Vec::new(),
             };
             pool.append_wal_or_poison(&[(tablet, epoch, TabletSeq(seq), scope, frame)])
                 .unwrap();
@@ -6855,6 +7207,7 @@ mod tests {
                         value: SampleValue::Float(seq as f64),
                         origin: OriginSeq::new(epoch, TabletSeq(origin), 0),
                     }],
+                    exemplars: Vec::new(),
                 },
             )
         };
@@ -6951,6 +7304,7 @@ mod tests {
                     payload_sha256: [seq as u8; 32],
                     series_defs: vec![],
                     samples,
+                    exemplars: Vec::new(),
                 },
             )
         };
@@ -7366,6 +7720,7 @@ mod tests {
             )
             .unwrap()],
             samples: vec![(sample, 2_000, SampleValue::Float(2.0))],
+            exemplars: Vec::new(),
         };
         let before = &pool.tablets[&tid].dirty_defs;
         let first_lsn = before[&first];
@@ -7487,6 +7842,7 @@ mod tests {
                 value: SampleValue::Float(seq as f64),
                 origin: OriginSeq::new(epoch, TabletSeq(seq), 0),
             }],
+            exemplars: Vec::new(),
         };
         let prepare = |pool: &mut PersistentTabletPool<CrashFs, SimClock>, frames| {
             let PreparedReplicateBatch::Pending {
@@ -7655,6 +8011,7 @@ mod tests {
                 i64::from(seq) * 1_000,
                 SampleValue::Float(f64::from(seq - 1)),
             )],
+            exemplars: Vec::new(),
         };
         let PreparedWriteBatch::Pending {
             flush,
@@ -7906,6 +8263,7 @@ mod tests {
             payload_sha256: [1; 32],
             series_defs: vec![],
             samples: vec![(series_id, 2000, SampleValue::Float(25.0))],
+            exemplars: Vec::new(),
         };
         let prior = TabletWriteSubBatch {
             sub_batch_id: SubBatchId(1),
@@ -8092,6 +8450,7 @@ mod tests {
                 payload_sha256: [id as u8; 32],
                 series_defs: defs,
                 samples: vec![(sample_id, id as i64, SampleValue::Float(id as f64))],
+                exemplars: Vec::new(),
             }],
         };
         let first =
@@ -8203,6 +8562,7 @@ mod tests {
                         value: SampleValue::Float(seq as f64),
                         origin: OriginSeq::new(epoch, TabletSeq(seq), 0),
                     }],
+                    exemplars: Vec::new(),
                 }],
             };
             assert!(pool.apply_node_replicate_batch(batch).results[0].is_ok());
@@ -8329,6 +8689,7 @@ mod tests {
                     payload_sha256: [1; 32],
                     series_defs: vec![def1.clone()],
                     samples: vec![(def1.series_id, 1_000, SampleValue::Float(7.0))],
+                    exemplars: Vec::new(),
                 },
                 TabletWriteSubBatch {
                     tablet_id: TabletId(2),
@@ -8338,6 +8699,7 @@ mod tests {
                     payload_sha256: [2; 32],
                     series_defs: vec![def2.clone()],
                     samples: vec![(def2.series_id, 1_000, SampleValue::Float(9.0))],
+                    exemplars: Vec::new(),
                 },
             ],
         });
@@ -8386,6 +8748,7 @@ mod tests {
                 payload_sha256: [3; 32],
                 series_defs: Vec::new(),
                 samples: vec![(def1.series_id, 2_000, SampleValue::Float(15.0))],
+                exemplars: Vec::new(),
             }],
         });
         for step in fs.steps() {
@@ -8455,6 +8818,7 @@ mod tests {
                 .enumerate()
                 .map(|(n, &id)| (id, 2_000, SampleValue::Float(value(n))))
                 .collect(),
+            exemplars: Vec::new(),
         };
         let before = STAGING_CLONES.get();
         let outcome = pool.submit_node_write_batch_with_starts(
@@ -8533,6 +8897,7 @@ mod tests {
                     (first, 3_000, SampleValue::Float(30.0)),
                     (first, 3_000, SampleValue::Float(31.0)),
                 ],
+                exemplars: Vec::new(),
             }],
         });
         assert_eq!(

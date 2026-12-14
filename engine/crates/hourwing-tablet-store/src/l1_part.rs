@@ -4,9 +4,10 @@
 //!
 //! Binary file layout:
 //! ```text
-//! [Data Pages]               0            .. meta_offset
-//! [Zstd Part Meta & Index]   meta_offset  .. meta_offset + meta_len
-//! [32B Footer]               file_size-32 .. file_size
+//! [Data Pages]               0               .. pages_end
+//! [Exemplar Block]           exemplar_offset .. meta_offset
+//! [Zstd Part Meta & Index]   meta_offset     .. meta_offset + meta_len
+//! [32B Footer]               file_size-32    .. file_size
 //!   0..8:   meta_offset: u64 LE
 //!   8..12:  meta_len: u32 LE
 //!   12..16: meta_crc32c: u32 LE
@@ -16,8 +17,9 @@
 //! ```
 
 use crate::codec::{
-    append_framed_block, build_encoded_sample_section_slice, decode_origin_seq, decode_page_index,
-    decode_part_series_index, decode_samples_page, decompress_framed_block, encode_origin_seq,
+    append_framed_block, build_encoded_sample_section_slice, compact_exemplar_versions,
+    decode_exemplar_block_visit, decode_origin_seq, decode_page_index, decode_part_series_index,
+    decode_samples_page, decompress_framed_block, encode_exemplar_block, encode_origin_seq,
     encode_series_bitmap, encode_series_time_bounds_iter, part_metadata_buffer, sample_buffer,
     upsert_lww, PageIndexEntry, SamplePageScratch,
 };
@@ -25,19 +27,23 @@ use crate::l0_part::{WindowQueryError, WindowQueryOutcome};
 use hourwing_encoding::varint::{put_uvarint, put_varint, Reader};
 use hourwing_faultfs::{read_exact_at, write_all_at, File, Fs, Open};
 use hourwing_tablet_contract::coverage::TimeRange;
-use hourwing_tablet_contract::engine::TimedSample;
+use hourwing_tablet_contract::engine::{TimedExemplar, TimedSample};
 use hourwing_tablet_contract::error::{ContractError, Result};
 use hourwing_tablet_contract::format::PART_MAGIC;
 use hourwing_tablet_contract::ids::{ReadWatermark, ScopeId, SeriesId, TabletId};
-use hourwing_tablet_contract::parts::{origin_bounds_fully_visible, SingleScopePartMeta};
+use hourwing_tablet_contract::parts::{
+    origin_bounds_fully_visible, SeriesIdBitmap, SingleScopePartMeta,
+};
 use std::collections::BTreeMap;
 use std::path::Path;
 use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 /// Fixed byte length of the `HWPART01` trailing footer.
 pub const L1_FOOTER_LEN: usize = 32;
-/// Version 2: columnar sample pages.
-const L1_FORMAT_VERSION: u32 = 2;
+/// Version 3: columnar sample pages + optional exemplar block.
+const L1_FORMAT_VERSION: u32 = 3;
+/// Legacy Version 2: columnar sample pages without exemplar fields.
+const L1_FORMAT_VERSION_V2: u32 = 2;
 const HASH_SPLIT_SEED: u64 = 0x4857_5350_4c49_5431; // "HWSPLIT1"
 
 /// Deterministic `SeriesId -> shard_idx` mapping in `0..(1 << fanout_pow2)` for oversized `2^k` hash splits (§5.3).
@@ -67,7 +73,16 @@ pub fn encode_l1_part_bytes(
     params: L1PartBuildParams,
     samples: Vec<TimedSample>,
 ) -> Result<(Vec<u8>, SingleScopePartMeta)> {
-    encode_l1_rows(params, L1Rows::Owned(samples))
+    encode_l1_rows_with_exemplars(params, L1Rows::Owned(samples), Vec::new())
+}
+
+/// Encodes a single-scope `HWPART01` part carrying samples and/or exemplars.
+pub fn encode_l1_part_bytes_with_exemplars(
+    params: L1PartBuildParams,
+    samples: Vec<TimedSample>,
+    exemplars: Vec<TimedExemplar>,
+) -> Result<(Vec<u8>, SingleScopePartMeta)> {
+    encode_l1_rows_with_exemplars(params, L1Rows::Owned(samples), exemplars)
 }
 
 /// Keep the ordinary encoder's early release of the input vector. Only a
@@ -83,9 +98,18 @@ impl From<Vec<TimedSample>> for L1Rows<'_> {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn encode_l1_rows(
     params: L1PartBuildParams,
+    rows: L1Rows<'_>,
+) -> Result<(Vec<u8>, SingleScopePartMeta)> {
+    encode_l1_rows_with_exemplars(params, rows, Vec::new())
+}
+
+pub(crate) fn encode_l1_rows_with_exemplars(
+    params: L1PartBuildParams,
     mut rows: L1Rows<'_>,
+    exemplars: Vec<TimedExemplar>,
 ) -> Result<(Vec<u8>, SingleScopePartMeta)> {
     let samples: &mut [TimedSample] = match &mut rows {
         L1Rows::Owned(v) => v,
@@ -103,9 +127,10 @@ pub(crate) fn encode_l1_rows(
     if fanout_pow2 >= 16 || shard_idx >= (1u16 << fanout_pow2) {
         return Err(ContractError::InvalidArgument("invalid hash_shard tuple"));
     }
-    if samples.is_empty() {
+    let exemplars = compact_exemplar_versions(exemplars);
+    if samples.is_empty() && exemplars.is_empty() {
         return Err(ContractError::InvalidArgument(
-            "HWPART01 part requires at least one sample",
+            "HWPART01 part requires at least one sample or exemplar",
         ));
     }
     if fanout_pow2 > 0 {
@@ -116,30 +141,88 @@ pub(crate) fn encode_l1_rows(
                 ));
             }
         }
+        for ex in &exemplars {
+            if hash_shard_for_series(ex.series_id, fanout_pow2) != shard_idx {
+                return Err(ContractError::InvalidArgument(
+                    "exemplar SeriesId does not belong to target hash_shard",
+                ));
+            }
+        }
     }
 
-    let encoded = build_encoded_sample_section_slice(samples, params.zstd_level, Vec::new())?;
-    drop(rows);
-    let mut meta = SingleScopePartMeta {
-        part_id: params.part_id,
-        level: params.level,
-        tablet_id: params.tablet_id,
-        scope_id: params.scope_id,
-        magic: *PART_MAGIC,
-        time_window: encoded.time_range,
-        hash_shard: params.hash_shard,
-        series_bitmap: encoded.series_bitmap,
-        series_time_bounds: encoded.series_time_bounds.into(),
-        sample_count: encoded.sample_count,
-        min_origin: encoded.min_origin,
-        max_origin: encoded.max_origin,
+    let exemplar_count = exemplars.len() as u64;
+    let (mut file_bytes, page_entries, mut meta) = if !samples.is_empty() {
+        let encoded = build_encoded_sample_section_slice(samples, params.zstd_level, Vec::new())?;
+        drop(rows);
+        let mut min_ts = encoded.time_range.min_ts;
+        let mut max_ts = encoded.time_range.max_ts;
+        let mut min_origin = encoded.min_origin;
+        let mut max_origin = encoded.max_origin;
+        for ex in &exemplars {
+            min_ts = min_ts.min(ex.timestamp_ms);
+            max_ts = max_ts.max(ex.timestamp_ms);
+            min_origin = min_origin.min(ex.origin);
+            max_origin = max_origin.max(ex.origin);
+        }
+        let time_window = TimeRange::inclusive(min_ts, max_ts)?;
+        let meta = SingleScopePartMeta {
+            part_id: params.part_id,
+            level: params.level,
+            tablet_id: params.tablet_id,
+            scope_id: params.scope_id,
+            magic: *PART_MAGIC,
+            time_window,
+            hash_shard: params.hash_shard,
+            series_bitmap: encoded.series_bitmap,
+            series_time_bounds: encoded.series_time_bounds.into(),
+            sample_count: encoded.sample_count,
+            exemplar_count,
+            min_origin,
+            max_origin,
+        };
+        (encoded.page_bytes, encoded.page_entries, meta)
+    } else {
+        drop(rows);
+        let mut min_ts = i64::MAX;
+        let mut max_ts = i64::MIN;
+        let mut min_origin = exemplars[0].origin;
+        let mut max_origin = exemplars[0].origin;
+        for ex in &exemplars {
+            min_ts = min_ts.min(ex.timestamp_ms);
+            max_ts = max_ts.max(ex.timestamp_ms);
+            min_origin = min_origin.min(ex.origin);
+            max_origin = max_origin.max(ex.origin);
+        }
+        let time_window = TimeRange::inclusive(min_ts, max_ts)?;
+        let meta = SingleScopePartMeta {
+            part_id: params.part_id,
+            level: params.level,
+            tablet_id: params.tablet_id,
+            scope_id: params.scope_id,
+            magic: *PART_MAGIC,
+            time_window,
+            hash_shard: params.hash_shard,
+            series_bitmap: SeriesIdBitmap::new(),
+            series_time_bounds: Vec::new().into(),
+            sample_count: 0,
+            exemplar_count,
+            min_origin,
+            max_origin,
+        };
+        (Vec::new(), Vec::new(), meta)
     };
     meta.validate()?;
-    let mut file_bytes = encoded.page_bytes;
+    let exemplar_offset = file_bytes.len() as u64;
+    if !exemplars.is_empty() {
+        encode_exemplar_block(&mut file_bytes, &exemplars, params.zstd_level)?;
+    }
+    let exemplar_len = file_bytes.len() as u64 - exemplar_offset;
     append_l1_index(
         &mut file_bytes,
         &mut meta,
-        &encoded.page_entries,
+        &page_entries,
+        exemplar_offset,
+        exemplar_len,
         params.zstd_level,
     )?;
     Ok((file_bytes, meta))
@@ -149,6 +232,8 @@ fn append_l1_index(
     file_bytes: &mut Vec<u8>,
     meta: &mut SingleScopePartMeta,
     pages: &[PageIndexEntry],
+    exemplar_offset: u64,
+    exemplar_len: u64,
     zstd_level: i32,
 ) -> Result<()> {
     let mut raw_meta = Vec::new();
@@ -162,6 +247,9 @@ fn append_l1_index(
     put_varint(&mut raw_meta, meta.time_window.min_ts);
     put_varint(&mut raw_meta, meta.time_window.max_ts);
     put_uvarint(&mut raw_meta, meta.sample_count);
+    put_uvarint(&mut raw_meta, exemplar_offset);
+    put_uvarint(&mut raw_meta, exemplar_len);
+    put_uvarint(&mut raw_meta, meta.exemplar_count);
     encode_origin_seq(&mut raw_meta, meta.min_origin);
     encode_origin_seq(&mut raw_meta, meta.max_origin);
     encode_series_bitmap(&mut raw_meta, &meta.series_bitmap)?;
@@ -201,16 +289,38 @@ pub fn write_l1_part_file<F: Fs>(
     params: L1PartBuildParams,
     samples: Vec<TimedSample>,
 ) -> Result<SingleScopePartMeta> {
-    write_l1_rows(fs, path, params, L1Rows::Owned(samples))
+    write_l1_rows_with_exemplars(fs, path, params, L1Rows::Owned(samples), Vec::new())
 }
 
+/// Writes and durably `sync_all`s a new `HWPART01` L1+ single-scope part file carrying samples and/or exemplars.
+pub fn write_l1_part_file_with_exemplars<F: Fs>(
+    fs: &F,
+    path: &Path,
+    params: L1PartBuildParams,
+    samples: Vec<TimedSample>,
+    exemplars: Vec<TimedExemplar>,
+) -> Result<SingleScopePartMeta> {
+    write_l1_rows_with_exemplars(fs, path, params, L1Rows::Owned(samples), exemplars)
+}
+
+#[allow(dead_code)]
 pub(crate) fn write_l1_rows<F: Fs>(
     fs: &F,
     path: &Path,
     params: L1PartBuildParams,
     rows: L1Rows<'_>,
 ) -> Result<SingleScopePartMeta> {
-    let (bytes, meta) = encode_l1_rows(params, rows)?;
+    write_l1_rows_with_exemplars(fs, path, params, rows, Vec::new())
+}
+
+pub(crate) fn write_l1_rows_with_exemplars<F: Fs>(
+    fs: &F,
+    path: &Path,
+    params: L1PartBuildParams,
+    rows: L1Rows<'_>,
+    exemplars: Vec<TimedExemplar>,
+) -> Result<SingleScopePartMeta> {
+    let (bytes, meta) = encode_l1_rows_with_exemplars(params, rows, exemplars)?;
     let file = fs
         .open(path, Open::NEW)
         .map_err(|e| ContractError::StorageIo(format!("open L1 part {}: {e}", path.display())))?;
@@ -226,6 +336,8 @@ pub struct L1PartReader<Fl: File> {
     file: Fl,
     file_size: u64,
     pages_end: u64,
+    exemplar_offset: u64,
+    exemplar_len: u64,
     meta: SingleScopePartMeta,
     pages: Vec<PageIndexEntry>,
 }
@@ -287,7 +399,7 @@ impl<Fl: File> L1PartReader<Fl> {
         let version = r
             .u32_le()
             .map_err(|_| ContractError::CorruptFormat("L1 meta version"))?;
-        if version != L1_FORMAT_VERSION {
+        if version != L1_FORMAT_VERSION && version != L1_FORMAT_VERSION_V2 {
             return Err(ContractError::CorruptFormat(
                 "unsupported L1 format version",
             ));
@@ -324,13 +436,49 @@ impl<Fl: File> L1PartReader<Fl> {
         let sample_count = r
             .uvarint()
             .map_err(|_| ContractError::CorruptFormat("L1 sample_count"))?;
-        if sample_count == 0 {
-            return Err(ContractError::CorruptFormat("L1 sample_count is 0"));
+        let (exemplar_offset, exemplar_len, exemplar_count) = if version >= L1_FORMAT_VERSION {
+            let eo = r
+                .uvarint()
+                .map_err(|_| ContractError::CorruptFormat("L1 exemplar_offset"))?;
+            let el = r
+                .uvarint()
+                .map_err(|_| ContractError::CorruptFormat("L1 exemplar_len"))?;
+            let ec = r
+                .uvarint()
+                .map_err(|_| ContractError::CorruptFormat("L1 exemplar_count"))?;
+            (eo, el, ec)
+        } else {
+            (meta_offset, 0, 0)
+        };
+        if sample_count == 0 && exemplar_count == 0 {
+            return Err(ContractError::CorruptFormat(
+                "L1 sample_count and exemplar_count are both 0",
+            ));
+        }
+        if (exemplar_count == 0) != (exemplar_len == 0) {
+            return Err(ContractError::CorruptFormat(
+                "L1 exemplar_count and exemplar_len disagree",
+            ));
+        }
+        if exemplar_offset.checked_add(exemplar_len) != Some(meta_offset) {
+            return Err(ContractError::CorruptFormat(
+                "L1 exemplar span must end at meta_offset",
+            ));
+        }
+        let pages_end = exemplar_offset;
+        if sample_count == 0 && pages_end != 0 {
+            return Err(ContractError::CorruptFormat(
+                "exemplar-only L1 part has non-empty sample page region",
+            ));
         }
         let min_origin = decode_origin_seq(&mut r)?;
         let max_origin = decode_origin_seq(&mut r)?;
-        let (series_bitmap, series_time_bounds) =
-            decode_part_series_index(&mut r, time_window.min_ts)?;
+        let has_exemplars = exemplar_count > 0;
+        let (series_bitmap, series_time_bounds) = decode_part_series_index(
+            &mut r,
+            time_window.min_ts,
+            sample_count == 0 && has_exemplars,
+        )?;
         if fanout_pow2 >= 16
             || (fanout_pow2 != 0
                 && series_time_bounds
@@ -342,12 +490,13 @@ impl<Fl: File> L1PartReader<Fl> {
 
         let pages = decode_page_index(
             &mut r,
-            meta_offset,
+            pages_end,
             &series_time_bounds,
             time_window,
             sample_count,
             min_origin,
             max_origin,
+            has_exemplars,
         )?;
         if !r.is_empty() {
             return Err(ContractError::CorruptFormat("trailing bytes in L1 meta"));
@@ -364,6 +513,7 @@ impl<Fl: File> L1PartReader<Fl> {
             series_bitmap,
             series_time_bounds: series_time_bounds.into(),
             sample_count,
+            exemplar_count,
             min_origin,
             max_origin,
         };
@@ -372,7 +522,9 @@ impl<Fl: File> L1PartReader<Fl> {
         Ok(Self {
             file,
             file_size,
-            pages_end: meta_offset,
+            pages_end,
+            exemplar_offset,
+            exemplar_len,
             meta,
             pages,
         })
@@ -455,6 +607,9 @@ impl<Fl: File> L1PartReader<Fl> {
         out: &mut Vec<TimedSample>,
         scratch: &mut SamplePageScratch,
     ) -> Result<()> {
+        if self.meta.sample_count == 0 {
+            return Ok(());
+        }
         scratch.append_pages(
             &self.pages,
             self.meta.sample_count,
@@ -462,6 +617,49 @@ impl<Fl: File> L1PartReader<Fl> {
             out,
             |page, frame| self.read_page_frame(page, frame),
         )
+    }
+
+    /// Reads and verifies ALL exemplars stored in this L1+ part.
+    pub fn read_all_exemplars(&self) -> Result<Vec<TimedExemplar>> {
+        let mut out = Vec::new();
+        self.visit_exemplars(|ex| {
+            out.push(ex);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// Visits every [`TimedExemplar`] stored in this L1+ part, validating time, origin, and shard bounds.
+    pub fn visit_exemplars(
+        &self,
+        mut on_exemplar: impl FnMut(TimedExemplar) -> Result<()>,
+    ) -> Result<()> {
+        if self.meta.exemplar_count == 0 {
+            return Ok(());
+        }
+        let len = usize::try_from(self.exemplar_len)
+            .map_err(|_| ContractError::CorruptFormat("L1 exemplar_len overflow"))?;
+        let mut buf = part_metadata_buffer(len)?;
+        read_exact_at(&self.file, &mut buf, self.exemplar_offset)
+            .map_err(|e| ContractError::StorageIo(format!("read L1 exemplar block: {e}")))?;
+        let (shard_idx, fanout_pow2) = self.meta.hash_shard;
+        decode_exemplar_block_visit(&buf, self.meta.exemplar_count, |ex| {
+            if ex.timestamp_ms < self.meta.time_window.min_ts
+                || ex.timestamp_ms > self.meta.time_window.max_ts
+                || ex.origin < self.meta.min_origin
+                || ex.origin > self.meta.max_origin
+            {
+                return Err(ContractError::CorruptFormat(
+                    "L1 exemplar outside part bounds",
+                ));
+            }
+            if fanout_pow2 > 0 && hash_shard_for_series(ex.series_id, fanout_pow2) != shard_idx {
+                return Err(ContractError::CorruptFormat(
+                    "L1 exemplar outside hash shard",
+                ));
+            }
+            on_exemplar(ex)
+        })
     }
 
     /// Queries a single `(series_id, range)` at `watermark`, using O(1) hash-shard + bitmap + `[min_ts, max_ts]`
@@ -635,7 +833,8 @@ mod tests {
             let fs = CrashFs::new();
             let path = Path::new("/header.part");
             let mut bytes = section.page_bytes.clone();
-            append_l1_index(&mut bytes, &mut header, &section.page_entries, 1).unwrap();
+            let ex_off = bytes.len() as u64;
+            append_l1_index(&mut bytes, &mut header, &section.page_entries, ex_off, 0, 1).unwrap();
             write_all_at(&fs.open(path, Open::NEW).unwrap(), &bytes, 0).unwrap();
             L1PartReader::open(fs.open(path, Open::READ).unwrap())
         };

@@ -24,11 +24,12 @@ pub use coverage::{
     GapDisposition, SeqRange, TimeRange,
 };
 pub use engine::{
-    CommittedReadView, LogicalSliceChunk, LogicalSliceHeader, LogicalSliceSelector,
-    MemCommittedReadView, MemTabletEngine, NodeReplicateBatch, NodeReplicateOutcome,
-    NodeWriteBatch, NodeWriteOutcome, SimGroupCommitStats, SimStepEngine, TabletEnrollment,
-    TabletRegistration, TabletReplicateAck, TabletReplicateFrame, TabletStorageEngine,
-    TabletWriteDurableAck, TabletWriteSubBatch, TimedSample, Transport, WireEnvelope,
+    validate_exemplar_labels, CommittedReadView, LogicalSliceChunk, LogicalSliceHeader,
+    LogicalSliceSelector, MemCommittedReadView, MemTabletEngine, NodeReplicateBatch,
+    NodeReplicateOutcome, NodeWriteBatch, NodeWriteOutcome, SimGroupCommitStats, SimStepEngine,
+    TabletEnrollment, TabletRegistration, TabletReplicateAck, TabletReplicateFrame,
+    TabletStorageEngine, TabletWriteDurableAck, TabletWriteSubBatch, TimedExemplar, TimedSample,
+    Transport, WireEnvelope, WriteExemplar, MAX_EXEMPLAR_LABEL_RUNES,
 };
 pub use error::{ContractError, PayloadDigestMismatchError, Result, SliceIntegrityMismatchError};
 pub use fence::{
@@ -39,7 +40,7 @@ pub use fence::{
 pub use format::{
     protocol_digest, ProtocolDigest, TabletWalHeader, TabletWalSegmentHeader, WalFrameKind,
     L0_PART_MAGIC, LEGACY_PART_MAGIC, MANIFEST_MAGIC, MAX_WAL_FRAME_PAYLOAD_BYTES, PART_MAGIC,
-    PROTOCOL_DOMAIN, TABLET_WAL_HEADER_LEN, WAL_DEFINED_FLAGS_MASK,
+    PROTOCOL_DOMAIN, TABLET_WAL_HEADER_LEN, WAL_DEFINED_FLAGS_MASK, WAL_FLAG_HAS_EXEMPLARS,
     WAL_FLAG_HAS_INLINE_SERIES_DEFS, WAL_MAGIC, WAL_SEGMENT_HEADER_LEN,
 };
 pub use hourwing_remote;

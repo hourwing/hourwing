@@ -386,6 +386,7 @@ mod tests {
                 series_bitmap: Default::default(),
                 series_time_bounds: Default::default(),
                 sample_count: 2,
+                exemplar_count: 0,
                 min_origin: OriginSeq::ZERO,
                 max_origin: OriginSeq::ZERO,
             };

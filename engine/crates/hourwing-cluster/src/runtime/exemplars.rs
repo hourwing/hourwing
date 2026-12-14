@@ -1,37 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Exemplars are best effort, as in Prometheus. Once a write's samples are durable on both
-//! replicas, the ingress hands its exemplars to the primary and the secondary of each series'
-//! tablet, which keep them in a bounded buffer in memory. A query asks every storage node and
-//! merges the answers. A restarted node starts empty while the other copy still answers; when
-//! both copies are gone, so are the exemplars. Nothing here touches the WAL or the parts.
+//! Durable disk-backed exemplars.
+//!
+//! Exemplars travel through the same WAL, RF=2 replication, L0/L1 checkpointing,
+//! compaction/HashSplit, retention TTL, and streaming backfill path as samples.
+//! Queries fan out via `plan_query_fanout` to each tablet's serving primary, pin
+//! snapshot `ExemplarReadView`s under the pool lock, decode outside it with
+//! `QueryMemory` accounting, and verify every primary read lease before returning.
 
 use super::*;
-use crate::peer_rpc::{self, PeerRpc, EXEMPLAR_READ, EXEMPLAR_WRITE};
+use crate::peer_rpc::{self, EXEMPLAR_READ};
+use hourwing_tablet_contract::MAX_EXEMPLAR_LABEL_RUNES;
+use hourwing_tablet_store::ExemplarReadView;
 use std::cmp::Ordering as CmpOrdering;
-use std::collections::VecDeque;
-use std::sync::atomic::AtomicUsize;
-use std::sync::mpsc;
 
 /// Prometheus' limit on the characters of an exemplar's label names and values together.
-pub(crate) const MAX_LABEL_RUNES: usize = 128;
+pub(crate) const MAX_LABEL_RUNES: usize = MAX_EXEMPLAR_LABEL_RUNES;
 /// Exemplars that one write request may add; the rest are dropped and counted.
 pub(super) const MAX_PER_REQUEST: usize = 100_000;
-const SEND_TIMEOUT: Duration = Duration::from_secs(2);
-/// Estimated JSON bytes of one `EXEMPLAR_WRITE` body.
-const MAX_SEND_BODY: usize = 1 << 20;
-/// One storage node's reply to a query.
+/// Maximum scratch bytes allocated by the protobuf decoder per write request for exemplars.
+pub(super) const MAX_SCRATCH_BYTES: usize = 16 << 20;
+/// One tablet's reply to an exemplar query.
 const MAX_NODE_REPLY: usize = 8 << 20;
-/// All replies of one query before duplicates are merged. Each exemplar has two copies.
+/// All replies of one query before merging across tablets.
 const MAX_MERGED_BYTES: usize = 32 << 20;
-/// Batches waiting for the sender thread.
-const QUEUE_JOBS: usize = 1024;
-/// Heap bytes of one stored exemplar, series, tenant and label besides their text.
+/// Estimated heap bytes of one decoded exemplar and label pair for reply capping.
 const EXEMPLAR_OVERHEAD: usize = 96;
-const SERIES_OVERHEAD: usize = 192;
-const SCOPE_OVERHEAD: usize = 96;
 const LABEL_OVERHEAD: usize = 48;
-/// Bytes of the buffer per exemplar it may hold at most.
-const BYTES_PER_EXEMPLAR: usize = 200;
 
 pub(crate) type Labels = Vec<(String, String)>;
 
@@ -59,40 +53,39 @@ impl Exemplar {
         f64::from_bits(self.value)
     }
 
-    /// Prometheus refuses an exemplar that sorts before the newest of its series by time, then
-    /// value, then labels.
-    fn precedes(&self, newest: &Self) -> bool {
-        self.timestamp < newest.timestamp
-            || self.timestamp == newest.timestamp
-                && (self.value() < newest.value()
-                    || self.value == newest.value && self.labels < newest.labels)
-    }
-
     fn order(&self, other: &Self) -> CmpOrdering {
         self.timestamp
             .cmp(&other.timestamp)
             .then_with(|| self.value().total_cmp(&other.value()))
             .then_with(|| self.labels.cmp(&other.labels))
     }
+
+    fn from_timed(ex: &TimedExemplar) -> Self {
+        Self {
+            labels: ex
+                .labels
+                .iter()
+                .map(|l| (l.name.clone(), l.value.clone()))
+                .collect(),
+            value: ex.value.to_bits(),
+            timestamp: ex.timestamp_ms,
+        }
+    }
 }
 
-/// Converts one decoded exemplar, or returns `None` where Prometheus refuses it: labels that
-/// are not UTF-8, an empty or repeated name, or more than 128 characters in all.
-pub(super) fn from_wire(
-    labels: &[hourwing_remote::Label<'_>],
-    value: f64,
-    timestamp: i64,
-) -> Option<Exemplar> {
+/// Converts one decoded exemplar's labels, or returns `None` where Prometheus refuses it:
+/// labels that are not UTF-8, an empty or repeated name, or more than 128 characters in all.
+pub(super) fn from_wire(labels: &[hourwing_remote::Label<'_>]) -> Option<Vec<CanonicalLabel>> {
     if labels.len() > MAX_LABEL_RUNES {
         return None;
     }
-    let mut out = Labels::with_capacity(
+    let mut out = Vec::with_capacity(
         labels
             .iter()
             .filter(|label| !label.value.is_empty())
             .count(),
     );
-    let mut runes = 0;
+    let mut runes = 0usize;
     for label in labels {
         let name = std::str::from_utf8(label.name).ok()?;
         let text = std::str::from_utf8(label.value).ok()?;
@@ -104,18 +97,14 @@ pub(super) fn from_wire(
             return None;
         }
         if !text.is_empty() {
-            out.push((name.to_owned(), text.to_owned()));
+            out.push(CanonicalLabel::new(name, text).ok()?);
         }
     }
     out.sort();
-    if out.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+    if out.windows(2).any(|pair| pair[0].name == pair[1].name) {
         return None;
     }
-    Some(Exemplar {
-        labels: out,
-        value: value.to_bits(),
-        timestamp,
-    })
+    Some(out)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -130,407 +119,94 @@ impl SeriesExemplars {
     }
 }
 
-/// The exemplars of one series of a write and the replicas of its tablet.
-pub(super) struct RoutedExemplars {
-    tablet: (ScopeGroupId, TabletId),
-    nodes: [Option<NodeId>; 2],
-    series: SeriesExemplars,
-}
-
-/// Concurrent decoders and the sender share this allowance. A repeated RW2
-/// symbol can expand into an owned label for every series and both replicas.
-struct Pending {
-    used: AtomicUsize,
-    limit: usize,
-}
-
-struct Reservation {
-    pending: Arc<Pending>,
-    bytes: usize,
-}
-
-impl Reservation {
-    fn reserve(&mut self, bytes: usize) -> bool {
-        let pending = &self.pending;
-        if pending
-            .used
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(bytes)
-                    .filter(|total| *total <= pending.limit)
-            })
-            .is_err()
-        {
-            return false;
-        }
-        self.bytes += bytes;
-        true
-    }
-
-    fn transfer(&mut self, bytes: usize) -> Self {
-        self.bytes -= bytes;
-        Self {
-            pending: Arc::clone(&self.pending),
-            bytes,
-        }
-    }
-}
-
-impl Drop for Reservation {
-    fn drop(&mut self) {
-        if self.bytes != 0 {
-            self.pending.used.fetch_sub(self.bytes, Ordering::Relaxed);
-        }
-    }
-}
-
-/// The decoder owns this guard only while its scratch vectors are live. Do
-/// not clone the shared counter for writes with no exemplars. Route preflight
-/// has no receiver and validates the wire without retaining any exemplars.
-pub(super) fn scratch_budget(receiver: Option<&Exemplars>) -> impl FnMut(usize) -> bool + '_ {
-    let mut held = None;
+/// Request-local scratch byte budget for protobuf exemplar decoding.
+/// Route preflight passes `collect = false` to validate framing without retaining exemplars.
+pub(super) fn scratch_budget(collect: bool, limit: usize) -> impl FnMut(usize) -> bool {
+    let mut used = 0usize;
     move |bytes| {
-        let Some(receiver) = receiver else {
+        if !collect {
             return false;
-        };
-        held.get_or_insert_with(|| Reservation {
-            pending: Arc::clone(&receiver.pending),
-            bytes: 0,
-        })
-        .reserve(bytes)
-    }
-}
-
-/// Collects the valid exemplars of a write request while it is decoded.
-pub(super) struct Collected {
-    routed: Vec<RoutedExemplars>,
-    dropped: usize,
-    pub(super) limited: usize,
-    budget: usize,
-    held: Reservation,
-}
-
-impl Default for Collected {
-    fn default() -> Self {
-        Self::new(Arc::new(Pending {
-            used: AtomicUsize::new(0),
-            limit: MAX_SEND_BODY,
-        }))
-    }
-}
-
-impl Collected {
-    pub(super) fn is_empty(&self) -> bool {
-        self.routed.is_empty()
-    }
-
-    fn new(pending: Arc<Pending>) -> Self {
-        Self {
-            routed: Vec::new(),
-            dropped: 0,
-            limited: 0,
-            budget: MAX_PER_REQUEST,
-            held: Reservation { pending, bytes: 0 },
         }
-    }
-
-    /// Route exemplars with the same scope-prefixed key as the samples.
-    pub(super) fn add(
-        &mut self,
-        routes: &hourwing_router::topology::ScopeWriteRoutes<'_>,
-        key: &[u8],
-        series: &SeriesBuf<'_>,
-    ) {
-        let probe = series
-            .samples
-            .first()
-            .map(|s| s.timestamp)
-            .or_else(|| series.histograms.first().map(|(t, _)| *t))
-            .unwrap_or_else(|| series.exemplars[0].timestamp);
-        let Ok((_, target)) = routes.resolve_prefixed(key, probe) else {
-            self.dropped += series.exemplars.len();
-            return;
-        };
-        let copies = 1 + usize::from(target.tablet.secondary.is_some());
-        let mut header = SERIES_OVERHEAD
-            + series
-                .labels
-                .iter()
-                .map(|label| LABEL_OVERHEAD + label.name.len() + label.value.len())
-                .sum::<usize>();
-        let mut exemplars = Vec::new();
-        for e in &series.exemplars {
-            let valid = (self.budget > 0)
-                .then(|| from_wire(series.labels_of(e), e.value, e.timestamp))
-                .flatten();
-            match valid {
-                Some(exemplar) => {
-                    if !self.held.reserve((header + exemplar.bytes()) * copies) {
-                        self.limited += 1;
-                        continue;
-                    }
-                    header = 0;
-                    self.budget -= 1;
-                    exemplars.push(exemplar);
-                }
-                None => self.dropped += 1,
+        match used.checked_add(bytes) {
+            Some(total) if total <= limit => {
+                used = total;
+                true
             }
+            _ => false,
         }
-        if exemplars.is_empty() {
-            return;
-        }
-        // Canonicalization has already checked that the labels are UTF-8.
-        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
-        self.routed.push(RoutedExemplars {
-            tablet: (target.scope_group, target.tablet.tablet_id),
-            nodes: [
-                Some(target.tablet.primary.node_id),
-                target.tablet.secondary.as_ref().map(|s| s.node_id),
-            ],
-            series: SeriesExemplars {
-                labels: series
-                    .labels
-                    .iter()
-                    .map(|l| (text(l.name), text(l.value)))
-                    .collect(),
-                exemplars,
-            },
-        });
     }
 }
 
 #[derive(Default)]
-pub(crate) struct Stats {
+struct Stats {
     accepted: AtomicU64,
-    rejected_tablet: AtomicU64,
     invalid: AtomicU64,
-    memory_limit: AtomicU64,
-    out_of_order: AtomicU64,
-    evicted: AtomicU64,
-    store_busy: AtomicU64,
-    queue_full: AtomicU64,
-    send_failed: AtomicU64,
+    limited: AtomicU64,
+    rejected_tablet: AtomicU64,
 }
 
 impl Stats {
     fn add(counter: &AtomicU64, n: usize) {
-        counter.fetch_add(n as u64, Ordering::Relaxed);
+        if n != 0 {
+            counter.fetch_add(n as u64, Ordering::Relaxed);
+        }
     }
 }
 
+/// Process-local durable exemplar ingestion counters.
 #[derive(Default)]
-struct Buffer {
-    scopes: HashMap<ScopeId, HashMap<Arc<Labels>, VecDeque<Exemplar>>>,
-    /// One entry per stored exemplar, oldest first.
-    order: VecDeque<(ScopeId, Arc<Labels>)>,
-    bytes: usize,
+pub(crate) struct Exemplars {
+    stats: Stats,
 }
 
-/// A storage node's exemplars, in insertion order and bounded in bytes and in number. Every
-/// series and tenant without exemplars is removed with its last exemplar.
-pub(crate) struct ExemplarStore {
-    limit_bytes: usize,
-    limit_count: usize,
-    buffer: RwLock<Buffer>,
-    stats: Arc<Stats>,
-}
-
-impl ExemplarStore {
-    fn new(limit_bytes: usize, stats: Arc<Stats>) -> Self {
-        Self {
-            limit_bytes,
-            limit_count: (limit_bytes / BYTES_PER_EXEMPLAR).max(1),
-            buffer: RwLock::new(Buffer::default()),
-            stats,
-        }
+impl Exemplars {
+    pub(super) fn new() -> Self {
+        Self::default()
     }
 
-    /// Whether this copy reached the buffer. Never wait for a query or another
-    /// writer on the sample acknowledgement path.
-    pub(crate) fn insert(&self, scope: ScopeId, series: Vec<SeriesExemplars>) -> bool {
-        let Some(mut guard) = self.buffer.try_write() else {
-            let count = series.iter().map(|s| s.exemplars.len()).sum();
-            Stats::add(&self.stats.store_busy, count);
-            return false;
-        };
-        let Buffer {
-            scopes,
-            order,
-            bytes,
-        } = &mut *guard;
-        let mut out_of_order = 0;
-        for s in series {
-            let map = scopes.entry(scope).or_insert_with(|| {
-                *bytes += SCOPE_OVERHEAD;
-                HashMap::new()
-            });
-            let key = match map.get_key_value(&s.labels) {
-                Some((key, _)) => Arc::clone(key),
-                None => {
-                    let key = Arc::new(s.labels);
-                    *bytes += SERIES_OVERHEAD + labels_bytes(&key);
-                    map.insert(Arc::clone(&key), VecDeque::new());
-                    key
-                }
-            };
-            let list = map.get_mut(&key).expect("series just found or added");
-            for e in s.exemplars {
-                if let Some(newest) = list.back() {
-                    if *newest == e {
-                        continue;
-                    }
-                    if e.precedes(newest) {
-                        out_of_order += 1;
-                        continue;
-                    }
-                }
-                *bytes += e.bytes();
-                list.push_back(e);
-                order.push_back((scope, Arc::clone(&key)));
-            }
-            if list.is_empty() {
-                map.remove(&key);
-                *bytes -= SERIES_OVERHEAD + labels_bytes(&key);
-                if map.is_empty() {
-                    scopes.remove(&scope);
-                    *bytes -= SCOPE_OVERHEAD;
-                }
-            }
-        }
-        Stats::add(&self.stats.out_of_order, out_of_order);
-        let evicted = self.evict(&mut guard);
-        Stats::add(&self.stats.evicted, evicted);
-        true
+    pub(super) fn note_accepted(&self, count: usize) {
+        Stats::add(&self.stats.accepted, count);
     }
 
-    fn evict(&self, buffer: &mut Buffer) -> usize {
-        let mut evicted = 0;
-        while buffer.bytes > self.limit_bytes || buffer.order.len() > self.limit_count {
-            let Some((scope, key)) = buffer.order.pop_front() else {
-                break;
-            };
-            let Some(map) = buffer.scopes.get_mut(&scope) else {
-                continue;
-            };
-            if let Some(list) = map.get_mut(&key) {
-                if let Some(e) = list.pop_front() {
-                    buffer.bytes -= e.bytes();
-                    evicted += 1;
-                }
-                if list.is_empty() {
-                    map.remove(&key);
-                    buffer.bytes -= SERIES_OVERHEAD + labels_bytes(&key);
-                    if !map.is_empty() && map.capacity() > map.len().saturating_mul(4).max(7) {
-                        map.shrink_to(map.len().saturating_mul(2));
-                    }
-                } else if list.capacity() > list.len().saturating_mul(4).max(4) {
-                    // A single fresh exemplar can keep an old burst's entire
-                    // allocation alive in each series. Keep room for refills.
-                    list.shrink_to(list.len().saturating_mul(2));
-                }
-            }
-            if map.is_empty() {
-                buffer.scopes.remove(&scope);
-                buffer.bytes -= SCOPE_OVERHEAD;
-            }
-        }
-        if evicted > 0 && buffer.order.capacity() > buffer.order.len().saturating_mul(4).max(4) {
-            buffer.order.shrink_to(buffer.order.len().saturating_mul(2));
-        }
-        if evicted > 0 && buffer.scopes.capacity() > buffer.scopes.len().saturating_mul(4).max(7) {
-            buffer
-                .scopes
-                .shrink_to(buffer.scopes.len().saturating_mul(2));
-        }
-        evicted
+    pub(super) fn note_invalid(&self, count: usize) {
+        Stats::add(&self.stats.invalid, count);
     }
 
-    /// Exemplars of the series in `scopes` that match one of the selectors, within `start..=end`
-    /// and at most `max_bytes` in all.
-    fn select(
-        &self,
-        scopes: &[ScopeId],
-        selectors: &[Vec<PromMatcher>],
-        (start, end): (i64, i64),
-        max_bytes: usize,
-        mut held: QueryReservation,
-    ) -> Result<RetainedReply, QueryBusy> {
-        let buffer = self.buffer.read();
-        let mut reply = ReadReply::default();
-        let mut bytes = 0;
-        for scope in scopes {
-            let Some(map) = buffer.scopes.get(scope) else {
-                continue;
-            };
-            for (labels, list) in map {
-                let (Some(oldest), Some(newest)) = (list.front(), list.back()) else {
-                    continue;
-                };
-                if oldest.timestamp > end
-                    || newest.timestamp < start
-                    || !matches_some(labels, selectors)
-                {
-                    continue;
-                }
-                // Insertion keeps timestamps ordered. Size the matching slice by
-                // reference, including when a single series exceeds the reply cap.
-                let first = list.partition_point(|e| e.timestamp < start);
-                let past = list.partition_point(|e| e.timestamp <= end);
-                if first >= past {
-                    continue;
-                }
-                let matches = list.range(first..past);
-                let cost =
-                    labels_bytes(labels) + matches.clone().map(Exemplar::bytes).sum::<usize>();
-                bytes += cost;
-                if bytes > max_bytes {
-                    reply.truncated = true;
-                    return Ok(RetainedReply { reply, held });
-                }
-                reserve_one(&mut reply.series, &mut held)?;
-                held.add(cost)?;
-                reply.series.push(SeriesExemplars {
-                    labels: Labels::clone(labels),
-                    exemplars: matches.cloned().collect(),
-                });
-            }
-        }
-        Ok(RetainedReply { reply, held })
+    pub(super) fn note_limited(&self, count: usize) {
+        Stats::add(&self.stats.limited, count);
     }
 
-    fn append_metrics(&self, out: &mut String) {
-        let buffer = self.buffer.read();
-        let series: usize = buffer.scopes.values().map(HashMap::len).sum();
-        for (name, value) in [
-            ("stored", buffer.order.len()),
-            ("series", series),
-            ("tenants", buffer.scopes.len()),
-            ("stored_bytes", buffer.bytes),
-            ("limit_bytes", self.limit_bytes),
-            ("limit", self.limit_count),
+    pub(super) fn note_rejected_tablet(&self, count: usize) {
+        Stats::add(&self.stats.rejected_tablet, count);
+    }
+
+    pub(super) fn append_metrics(&self, out: &mut String) {
+        let _ = writeln!(
+            out,
+            "# TYPE hourwing_exemplars_accepted_total counter\nhourwing_exemplars_accepted_total {}",
+            self.stats.accepted.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE hourwing_exemplars_dropped_total counter");
+        for (reason, counter) in [
+            ("invalid", &self.stats.invalid),
+            ("request_limit", &self.stats.limited),
+            ("rejected_tablet", &self.stats.rejected_tablet),
         ] {
             let _ = writeln!(
                 out,
-                "# TYPE hourwing_exemplars_{name} gauge\nhourwing_exemplars_{name} {value}"
+                "hourwing_exemplars_dropped_total{{reason=\"{reason}\"}} {}",
+                counter.load(Ordering::Relaxed)
             );
         }
     }
 }
 
-fn matches_some(labels: &Labels, selectors: &[Vec<PromMatcher>]) -> bool {
-    selectors.iter().any(|matchers| {
-        matchers.iter().all(|m| {
-            let value = labels
-                .iter()
-                .find(|(name, _)| *name == m.name)
-                .map_or("", |(_, value)| value.as_str());
-            m.matches(value)
-        })
-    })
-}
-
-/// `EXEMPLAR_READ`: label matchers as `(name, operator, value)`, with Prometheus' operators.
+/// `EXEMPLAR_READ`: tablet-scoped committed exemplar read request.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct ReadRequest {
+    group: ScopeGroupId,
+    tablet: TabletId,
+    minimum: ReadWatermark,
     scopes: Vec<ScopeId>,
     selectors: Vec<Vec<(String, String, String)>>,
     start: i64,
@@ -540,6 +216,8 @@ pub(crate) struct ReadRequest {
 
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct ReadReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lease: Option<product::TicketLease>,
     series: Vec<SeriesExemplars>,
     truncated: bool,
 }
@@ -555,7 +233,7 @@ struct RetainedReply {
 // badly underestimates short label pairs and many one-point series.
 mod reply_size {
     use super::*;
-    use serde::de::{Deserializer, SeqAccess, Visitor};
+    use serde::de::{Deserializer, IgnoredAny, SeqAccess, Visitor};
     use std::fmt;
     use std::marker::PhantomData;
     use std::mem::size_of;
@@ -593,6 +271,8 @@ mod reply_size {
 
     #[derive(Deserialize)]
     pub(super) struct Reply {
+        #[serde(default, rename = "lease")]
+        _lease: Option<IgnoredAny>,
         #[serde(deserialize_with = "series")]
         pub(super) series: usize,
         #[serde(rename = "truncated")]
@@ -701,37 +381,17 @@ mod reply_size {
     }
 }
 
-// A peer's Err envelope is still a missing-node warning, even when that
-// node ran out of memory. An admission failure here belongs to this query.
-#[derive(Debug)]
-enum PeerReadError {
-    Missing(io::Error),
-    Busy(QueryBusy),
-}
-
-impl PeerReadError {
-    fn transport(error: io::Error) -> Self {
-        if error.to_string() == QUERY_BUSY {
-            Self::Busy(QueryBusy)
-        } else {
-            Self::Missing(error)
-        }
-    }
-}
-
 impl RetainedReply {
-    fn decode(raw: &[u8], mut held: QueryReservation) -> Result<Self, PeerReadError> {
+    fn decode(raw: &[u8], mut held: QueryReservation) -> Result<Self, ClusterHttpError> {
         let mut scratch = held.temporary();
-        scratch
-            .add(reply_size::scratch_bytes(raw))
-            .map_err(PeerReadError::Busy)?;
-        let size =
-            peer_rpc::decode_reply::<reply_size::Reply>(raw).map_err(PeerReadError::Missing)?;
-        held.add(size.series).map_err(PeerReadError::Busy)?;
-        let reply = peer_rpc::decode_reply::<ReadReply>(raw).map_err(PeerReadError::Missing)?;
+        scratch.add(reply_size::scratch_bytes(raw))?;
+        let size = peer_rpc::decode_reply::<reply_size::Reply>(raw)
+            .map_err(|e| query_rpc_error("exemplar read RPC", e))?;
+        held.add(size.series)?;
+        let reply = peer_rpc::decode_reply::<ReadReply>(raw)
+            .map_err(|e| query_rpc_error("exemplar read RPC", e))?;
         // Reconcile actual capacities even if a future decoder grows Vec differently.
-        held.resize(reply_size::retained(&reply))
-            .map_err(PeerReadError::Busy)?;
+        held.resize(reply_size::retained(&reply))?;
         Ok(Self { reply, held })
     }
 
@@ -770,25 +430,40 @@ impl io::Write for PeerReplyWriter {
     }
 }
 
-fn compile(selectors: &[Vec<(String, String, String)>]) -> Result<Vec<Vec<PromMatcher>>, String> {
-    selectors
-        .iter()
-        .map(|matchers| {
-            matchers
-                .iter()
-                .map(|(name, op, value)| {
-                    let op = match op.as_str() {
-                        "=" => MatchOp::Eq,
-                        "!=" => MatchOp::Ne,
-                        "=~" => MatchOp::Re,
-                        "!~" => MatchOp::Nre,
-                        _ => return Err(format!("unknown matcher operator {op:?}")),
-                    };
-                    PromMatcher::new(name.clone(), op, value.clone()).map_err(|e| e.message)
-                })
-                .collect()
-        })
-        .collect()
+fn compile_selection(
+    selectors: &[Vec<(String, String, String)>],
+    range: TimeRange,
+) -> Result<read_selection::CompiledReadSelection, ClusterHttpError> {
+    let mut clauses = Vec::with_capacity(selectors.len());
+    for matchers in selectors {
+        let mut compiled = Vec::with_capacity(matchers.len());
+        for (name, op, value) in matchers {
+            let op = match op.as_str() {
+                "=" => Op::Eq,
+                "!=" => Op::Ne,
+                "=~" => Op::Re,
+                "!~" => Op::Nre,
+                _ => {
+                    return Err(ClusterHttpError::bad_data(format!(
+                        "unknown matcher operator {op:?}"
+                    )))
+                }
+            };
+            compiled.push(
+                SeriesMatcher::remote_read(name.as_bytes(), op, value.as_bytes(), REGEX_DFA_BYTES)
+                    .map_err(ClusterHttpError::from_request_error)?,
+            );
+        }
+        clauses.push(compiled);
+    }
+    ReadSelection::engine(
+        MatcherEngine::PromqlStorage,
+        &clauses,
+        range.min_ts,
+        range.max_ts,
+    )
+    .compile(range)?
+    .ok_or_else(|| ClusterHttpError::internal("compiled exemplar selection missing"))
 }
 
 fn wire_selectors(expr: &parser::Expr) -> Vec<Vec<(String, String, String)>> {
@@ -825,288 +500,185 @@ fn wire_selectors(expr: &parser::Expr) -> Vec<Vec<(String, String, String)>> {
     selectors
 }
 
-struct Job {
-    node: u64,
-    scope: ScopeId,
-    series: Vec<SeriesExemplars>,
-    held: Reservation,
-    count: usize,
+enum CollectStop {
+    Truncated,
+    Error(ClusterHttpError),
 }
 
-struct Sender {
-    local: u64,
-    queue: mpsc::SyncSender<Job>,
-}
-
-/// The node's exemplar buffer and, in a cluster, the thread that hands the exemplars of
-/// acknowledged writes to the replicas without delaying the writes.
-pub(crate) struct Exemplars {
-    pub(crate) store: ExemplarStore,
-    sender: Option<Sender>,
-    pending: Arc<Pending>,
-    stats: Arc<Stats>,
-}
-
-impl Exemplars {
-    /// Three quarters of `budget` hold exemplars and one quarter those waiting to be sent.
-    pub(super) fn new(budget: usize, rpc: Option<PeerRpc>) -> Self {
-        let stats = Arc::new(Stats::default());
-        let sender = rpc.map(|rpc| {
-            let (queue, jobs) = mpsc::sync_channel(QUEUE_JOBS);
-            let local = rpc.id;
-            let thread_stats = Arc::clone(&stats);
-            let spawned = std::thread::Builder::new()
-                .name("hw-exemplars".into())
-                .spawn(move || send_loop(&rpc, &jobs, &thread_stats));
-            if let Err(error) = spawned {
-                tracing::warn!(%error, "exemplar sender did not start; exemplars stay local");
-            }
-            Sender { local, queue }
-        });
-        Self {
-            store: ExemplarStore::new(budget - budget / 4, Arc::clone(&stats)),
-            pending: Arc::new(Pending {
-                used: AtomicUsize::new(0),
-                limit: budget / 4,
-            }),
-            sender,
-            stats,
+fn collect_exemplar_views(
+    views: Vec<ExemplarReadView<RealFs>>,
+    compiled: &read_selection::CompiledReadSelection,
+    max_bytes: usize,
+    mut held: QueryReservation,
+) -> Result<RetainedReply, ClusterHttpError> {
+    let label_terms = compiled.label_terms();
+    let mut reply = ReadReply::default();
+    let mut bytes = 0usize;
+    for view in views {
+        if view.is_empty_hint() {
+            continue;
         }
-    }
-
-    pub(super) fn collect(&self) -> Collected {
-        Collected::new(Arc::clone(&self.pending))
-    }
-
-    pub(super) fn retain_accepted(
-        &self,
-        collected: &mut Collected,
-        accepted: &BTreeSet<(ScopeGroupId, TabletId)>,
-    ) {
-        let mut rejected = 0;
-        collected.routed.retain(|routed| {
-            let keep = accepted.contains(&routed.tablet);
-            if !keep {
-                rejected += routed.series.exemplars.len();
-            }
-            keep
-        });
-        Stats::add(&self.stats.rejected_tablet, rejected);
-    }
-
-    /// Count only after the coordinator's last lease check.
-    pub(super) fn note_accepted(&self, count: usize) {
-        if count != 0 {
-            Stats::add(&self.stats.accepted, count);
-        }
-    }
-
-    /// Hand off exemplars of a verified write without waiting for a buffer or queue.
-    pub(super) fn submit(&self, scope: ScopeId, collected: Collected) -> usize {
-        let Collected {
-            routed,
-            mut held,
-            dropped,
-            limited,
-            ..
-        } = collected;
-        if dropped > 0 {
-            Stats::add(&self.stats.invalid, dropped);
-        }
-        if limited > 0 {
-            Stats::add(&self.stats.memory_limit, limited);
-        }
-        if routed.is_empty() {
-            return 0;
-        }
-        let Some(sender) = &self.sender else {
-            // One process serves every node: keep one copy.
-            let accepted = routed.iter().map(|r| r.series.exemplars.len()).sum();
-            let series = routed.into_iter().map(|r| r.series).collect();
-            return if self.store.insert(scope, series) {
-                accepted
-            } else {
-                0
-            };
-        };
-        let mut by_node: BTreeMap<u64, Vec<SeriesExemplars>> = BTreeMap::new();
-        let mut by_pair = BTreeMap::<_, usize>::new();
-        for r in routed {
-            *by_pair.entry(r.nodes).or_default() += r.series.exemplars.len();
-            let [primary, secondary] = r.nodes;
-            match (primary, secondary.filter(|s| Some(*s) != primary)) {
-                (Some(first), Some(second)) => {
-                    by_node.entry(first.0).or_default().push(r.series.clone());
-                    by_node.entry(second.0).or_default().push(r.series);
-                }
-                (Some(only), None) | (None, Some(only)) => {
-                    by_node.entry(only.0).or_default().push(r.series)
-                }
-                (None, None) => {}
-            }
-        }
-        let mut admitted = BTreeSet::new();
-        for (node, series) in by_node {
-            if node == sender.local {
-                if self.store.insert(scope, series) {
-                    admitted.insert(node);
-                }
-                continue;
-            }
-            let bytes = series
-                .iter()
-                .map(|item| SERIES_OVERHEAD + item.bytes())
-                .sum::<usize>();
-            let count = series.iter().map(|s| s.exemplars.len()).sum::<usize>();
-            let queued = sender
-                .queue
-                .try_send(Job {
-                    node,
-                    scope,
-                    series,
-                    held: held.transfer(bytes),
-                    count,
-                })
-                .is_ok();
-            if queued {
-                admitted.insert(node);
-            } else {
-                Stats::add(&self.stats.queue_full, count);
-            }
-        }
-        // A logical exemplar counts once if at least one replica received it
-        // locally or was admitted to the bounded send queue.
-        by_pair
-            .into_iter()
-            .filter(|(nodes, _)| {
-                nodes
+        let candidates = view.label_candidates(&label_terms);
+        let outcome = view.visit_exemplars(
+            candidates.as_deref(),
+            |def| compiled.matches_any(&def.canonical_labels),
+            |e| CollectStop::Error(ClusterHttpError::unavailable(e.to_string())),
+            |def, list| {
+                let series_labels: Labels = def
+                    .canonical_labels
                     .iter()
-                    .flatten()
-                    .any(|node| admitted.contains(&node.0))
-            })
-            .map(|(_, count)| count)
-            .sum()
-    }
-
-    pub(super) fn append_metrics(&self, out: &mut String) {
-        self.store.append_metrics(out);
-        let pending = self.pending.used.load(Ordering::Relaxed);
-        let _ = writeln!(
-            out,
-            "# TYPE hourwing_exemplars_pending_bytes gauge\nhourwing_exemplars_pending_bytes {pending}"
+                    .map(|l| (l.name.clone(), l.value.clone()))
+                    .collect();
+                let exemplars: Vec<Exemplar> = list.iter().map(Exemplar::from_timed).collect();
+                let cost = labels_bytes(&series_labels)
+                    + exemplars.iter().map(Exemplar::bytes).sum::<usize>();
+                bytes = bytes.saturating_add(cost);
+                if bytes > max_bytes {
+                    return Err(CollectStop::Truncated);
+                }
+                reserve_one(&mut reply.series, &mut held)
+                    .map_err(|e| CollectStop::Error(e.into()))?;
+                held.add(cost).map_err(|e| CollectStop::Error(e.into()))?;
+                reply.series.push(SeriesExemplars {
+                    labels: series_labels,
+                    exemplars,
+                });
+                Ok(())
+            },
         );
-        let _ = writeln!(
-            out,
-            "# TYPE hourwing_exemplars_accepted_total counter\nhourwing_exemplars_accepted_total {}",
-            self.stats.accepted.load(Ordering::Relaxed)
-        );
-        let _ = writeln!(out, "# TYPE hourwing_exemplars_dropped_total counter");
-        for (reason, counter) in [
-            ("invalid", &self.stats.invalid),
-            ("memory_limit", &self.stats.memory_limit),
-            ("rejected_tablet", &self.stats.rejected_tablet),
-            ("out_of_order", &self.stats.out_of_order),
-            ("store_busy", &self.stats.store_busy),
-            ("queue_full", &self.stats.queue_full),
-            ("send_failed", &self.stats.send_failed),
-        ] {
-            let _ = writeln!(
-                out,
-                "hourwing_exemplars_dropped_total{{reason=\"{reason}\"}} {}",
-                counter.load(Ordering::Relaxed)
-            );
-        }
-        let _ = writeln!(
-            out,
-            "# TYPE hourwing_exemplars_evicted_total counter\nhourwing_exemplars_evicted_total {}",
-            self.stats.evicted.load(Ordering::Relaxed)
-        );
-    }
-}
-
-/// Sends waiting batches to their nodes, one request per node at a time, so that a slow node
-/// delays only its own exemplars by at most the send timeout per round.
-fn send_loop(rpc: &PeerRpc, jobs: &mpsc::Receiver<Job>, stats: &Stats) {
-    while let Ok(first) = jobs.recv() {
-        let mut round: BTreeMap<u64, Vec<Job>> = BTreeMap::new();
-        round.entry(first.node).or_default().push(first);
-        while let Ok(job) = jobs.try_recv() {
-            round.entry(job.node).or_default().push(job);
-            if round.values().map(Vec::len).sum::<usize>() >= QUEUE_JOBS {
+        match outcome {
+            Ok(()) => {}
+            Err(CollectStop::Truncated) => {
+                reply.truncated = true;
                 break;
             }
+            Err(CollectStop::Error(err)) => return Err(err),
         }
-        std::thread::scope(|scope| {
-            for (node, list) in round {
-                scope.spawn(move || {
-                    let mut body: Vec<(ScopeId, &[SeriesExemplars])> = Vec::new();
-                    let (mut count, mut body_bytes) = (0, 0);
-                    let flush = |body: &mut Vec<_>, count: &mut usize| {
-                        if body.is_empty() {
-                            return;
-                        }
-                        let sent = rpc.call_with_timeout::<_, ()>(
-                            node,
-                            EXEMPLAR_WRITE,
-                            &*body,
-                            SEND_TIMEOUT,
-                        );
-                        if sent.is_err() {
-                            Stats::add(&stats.send_failed, *count);
-                        }
-                        body.clear();
-                        *count = 0;
-                    };
-                    for job in &list {
-                        if body_bytes + job.held.bytes > MAX_SEND_BODY {
-                            flush(&mut body, &mut count);
-                            body_bytes = 0;
-                        }
-                        body_bytes += job.held.bytes;
-                        count += job.count;
-                        body.push((job.scope, &job.series));
-                    }
-                    flush(&mut body, &mut count);
-                });
-            }
-        });
     }
+    Ok(RetainedReply { reply, held })
 }
 
 impl ClusterRuntime {
-    /// `EXEMPLAR_WRITE` from an ingress.
-    pub(super) fn receive_exemplars(
-        &self,
-        batches: Vec<(ScopeId, Vec<SeriesExemplars>)>,
-    ) -> Result<(), String> {
-        for (scope, series) in batches {
-            self.exemplars.store.insert(scope, series);
-        }
-        Ok(())
-    }
-
     /// `EXEMPLAR_READ` from a coordinator. The reply holds query memory until it is sent.
     pub(super) fn reply_exemplars(&self, request: ReadRequest) -> Result<bytes::Bytes, String> {
-        let selectors = compile(&request.selectors)?;
-        let reply = self.exemplars.store.select(
-            &request.scopes,
-            &selectors,
-            (request.start, request.end),
-            request.max_bytes.min(MAX_NODE_REPLY),
-            self.query_memory.reservation(),
-        )?;
+        let reply = self
+            .read_local_tablet_exemplars(&request)
+            .map_err(|e| e.message)?;
         reply.encode()
     }
 
-    /// `GET|POST /api/v1/query_exemplars`, as in Prometheus. Storage nodes that do not answer
-    /// and replies cut at their size limit are reported as warnings.
+    fn read_local_tablet_exemplars(
+        &self,
+        request: &ReadRequest,
+    ) -> Result<RetainedReply, ClusterHttpError> {
+        let (id, node) = self.product_node()?;
+        let snapshot = self.refresh_snapshot()?;
+        let range = TimeRange::inclusive(request.start, request.end)
+            .map_err(|e| ClusterHttpError::bad_data(e.to_string()))?;
+        let compiled = compile_selection(&request.selectors, range)?;
+        const IN_FLIGHT_COMMIT_WAIT: Duration = Duration::from_millis(250);
+        enum ReadPinOutcome<T> {
+            Ready(T),
+            WaitInFlightCommit,
+        }
+
+        let commit_wait_deadline = Instant::now() + IN_FLIGHT_COMMIT_WAIT;
+        let (ticket, views) = loop {
+            let commit_gen = node.commit_notify.current();
+            let outcome = {
+                let pool = node.pool.read();
+                product::check_product_storage_health(&pool)?;
+                let fence = pool
+                    .tablet_fence_state(request.tablet)
+                    .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+                let Some(route) = active_primary(&snapshot, request.group, id, fence) else {
+                    return Err(ClusterHttpError::unavailable(
+                        "read primary placement unavailable",
+                    ));
+                };
+                let required = route
+                    .secondary
+                    .as_ref()
+                    .map_or(request.minimum.committed_seq, |secondary| {
+                        secondary.committed_seq.max(request.minimum.committed_seq)
+                    });
+                let cov = pool
+                    .tablet_coverage(request.tablet)
+                    .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+                if fence.installed_epoch != request.minimum.epoch
+                    || fence.committed_seq < required
+                    || cov.evaluate_query(fence.committed_seq, range) != CoverageCheck::Complete
+                {
+                    if fence.installed_epoch == request.minimum.epoch
+                        && fence.committed_seq < required
+                        && fence.durable_seq >= required
+                        && Instant::now() < commit_wait_deadline
+                    {
+                        ReadPinOutcome::WaitInFlightCommit
+                    } else {
+                        return Err(ClusterHttpError::unavailable(
+                            "read committed coverage unavailable",
+                        ));
+                    }
+                } else {
+                    let leases = node.leases.read();
+                    let ticket = leases
+                        .get(&request.tablet)
+                        .ok_or_else(|| ClusterHttpError::unavailable("read lease missing"))?
+                        .check_before_read(
+                            request.minimum.epoch,
+                            fence.committed_seq,
+                            Some(required),
+                            self.clock.as_ref(),
+                        )
+                        .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+                    let views = request
+                        .scopes
+                        .iter()
+                        .copied()
+                        .map(|scope| {
+                            pool.open_exemplar_read_view(
+                                request.tablet,
+                                scope,
+                                ticket.watermark,
+                                range,
+                            )
+                            .map_err(|e| ClusterHttpError::unavailable(e.to_string()))
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    ReadPinOutcome::Ready((ticket, views))
+                }
+            };
+            match outcome {
+                ReadPinOutcome::Ready(pinned) => break pinned,
+                ReadPinOutcome::WaitInFlightCommit => {
+                    let _ = node
+                        .commit_notify
+                        .wait_until(commit_gen, commit_wait_deadline);
+                }
+            }
+        };
+
+        let mut retained = collect_exemplar_views(
+            views,
+            &compiled,
+            request.max_bytes.min(MAX_NODE_REPLY),
+            self.query_memory.reservation(),
+        )?;
+        let lease = self.ticket_lease(request.group, ticket, self.product()?);
+        self.receive_verify(&lease.ticket)?;
+        retained.reply.lease = Some(lease);
+        Ok(retained)
+    }
+
+    /// `GET|POST /api/v1/query_exemplars`, as in Prometheus, backed by durable tablet storage.
     pub(crate) fn query_exemplars_response(
         &self,
         raw_uri: &str,
         headers: &[(&[u8], &[u8])],
         params: &[(String, String)],
     ) -> Result<QueryOutput, ClusterHttpError> {
-        let (auth, _snapshot) = self.authorize_read_request(raw_uri, headers)?;
+        let (auth, initial_snapshot) = self.authorize_read_request(raw_uri, headers)?;
         let start =
             parse_prom_timestamp_param(params, "start", Some(i64::MIN), parse_timestamp_ms)?;
         let end = parse_prom_timestamp_param(params, "end", Some(i64::MAX), parse_timestamp_ms)?;
@@ -1122,74 +694,307 @@ impl ClusterRuntime {
         let expr =
             parser::parse(query).map_err(|e| ClusterHttpError::bad_data(format_parse_error(&e)))?;
         let selectors = wire_selectors(&expr);
-        let held = self.query_memory.reservation();
         if selectors.is_empty() {
             let body = br#"{"status":"success","data":null}"#.to_vec();
-            return Ok(QueryOutput::new(body, held)?);
+            return Ok(QueryOutput::new(body, self.query_memory.reservation())?);
         }
-        let request = Arc::new(ReadRequest {
-            scopes: auth.authorized_scopes.clone(),
-            selectors,
-            start,
-            end,
-            max_bytes: MAX_NODE_REPLY,
-        });
-        let mut replies = Vec::new();
-        let mut warnings = Vec::new();
-        let local = || {
-            let selectors = compile(&request.selectors).map_err(ClusterHttpError::bad_data)?;
-            self.exemplars
-                .store
-                .select(
-                    &request.scopes,
-                    &selectors,
-                    (start, end),
-                    MAX_NODE_REPLY,
-                    self.query_memory.reservation(),
-                )
-                .map_err(ClusterHttpError::from)
-        };
-        match &self.product {
-            None => replies.push(local()?),
-            Some(product) => {
-                let local_id = product.rpc.id;
-                let mut tasks = Vec::new();
-                for node in product
-                    .rpc
-                    .addresses()
-                    .into_keys()
-                    .filter(|n| *n != local_id)
-                {
-                    let (rpc, request) = (product.rpc.clone(), Arc::clone(&request));
-                    let memory = Arc::clone(&self.query_memory);
-                    tasks.push(move || {
-                        let reply = rpc
-                            .call_query(node, EXEMPLAR_READ, &*request, &memory)
-                            .map_err(PeerReadError::transport)
-                            .and_then(|bytes| RetainedReply::decode(&bytes, memory.reservation()));
-                        (node, reply)
-                    });
-                }
-                let is_storage = product.rpc.addresses().contains_key(&local_id);
-                let (inline, remote) = product
-                    .fanout
-                    .execute(|| is_storage.then(local), tasks)
-                    .map_err(|_| ClusterHttpError::internal("exemplar read worker panicked"))?;
-                if let Some(reply) = inline {
-                    replies.push(reply?);
-                }
-                for (node, reply) in remote {
-                    match reply {
-                        Ok(reply) => replies.push(reply),
-                        Err(PeerReadError::Busy(error)) => return Err(error.into()),
-                        Err(PeerReadError::Missing(error)) => warnings.push(format!(
-                            "exemplars of storage node {node} are missing: {error}"
-                        )),
+        // Validate selector regexes/matchers upfront so invalid syntax fails with 400 immediately.
+        let full_range = TimeRange::inclusive(start, end)
+            .map_err(|e| ClusterHttpError::bad_data(e.to_string()))?;
+        let compiled_local = compile_selection(&selectors, full_range)?;
+        if auth.authorized_scopes.is_empty() {
+            let body = br#"{"status":"success","data":[]}"#.to_vec();
+            return Ok(QueryOutput::new(body, self.query_memory.reservation())?);
+        }
+
+        let mut first = Some(initial_snapshot);
+        self.retry_during_handoff(None, || {
+            let snapshot = match first.take() {
+                Some(snap) => snap,
+                None => self.refresh_snapshot()?,
+            };
+            let viewer = auth.viewer_privilege();
+            let fanout = hourwing_router::plan_query_fanout(
+                &auth,
+                start,
+                end,
+                0,
+                None,
+                &QueryAstSummary::raw_selector(),
+                PROMQL_PUSHDOWN_BUDGET_BYTES,
+                &snapshot,
+            )
+            .map_err(|e| ClusterHttpError::from_client_error(e.to_client_response(viewer)))?;
+
+            match &self.product {
+                Some(product) => {
+                    let mut by_node: BTreeMap<NodeId, Vec<(PlannedTabletRead, ReadRequest)>> =
+                        BTreeMap::new();
+                    for planned in fanout.tablet_reads {
+                        let route = product::product_route(
+                            &snapshot,
+                            planned.scope_group,
+                            planned.tablet_id,
+                            planned.watermark.epoch,
+                        )?;
+                        let seq = route
+                            .secondary
+                            .as_ref()
+                            .map_or(planned.watermark.committed_seq, |s| {
+                                s.committed_seq.max(planned.watermark.committed_seq)
+                            });
+                        let request = ReadRequest {
+                            group: planned.scope_group,
+                            tablet: planned.tablet_id,
+                            minimum: ReadWatermark::new(planned.watermark.epoch, seq),
+                            scopes: planned.target_scopes.clone(),
+                            selectors: selectors.clone(),
+                            start: planned.effective_time_range.min_ts,
+                            end: planned.effective_time_range.max_ts,
+                            max_bytes: MAX_NODE_REPLY,
+                        };
+                        by_node
+                            .entry(planned.target_node)
+                            .or_default()
+                            .push((planned, request));
                     }
+
+                    let call_peer = |rpc: &crate::peer_rpc::PeerRpc,
+                                     memory: &Arc<QueryMemory>,
+                                     target: NodeId,
+                                     request: &ReadRequest|
+                     -> Result<RetainedReply, ClusterHttpError> {
+                        let raw = rpc
+                            .call_query(target.0, EXEMPLAR_READ, request, memory)
+                            .map_err(|e| query_rpc_error("exemplar read RPC", e))?;
+                        RetainedReply::decode(&raw, memory.reservation())
+                    };
+
+                    let run_node = |target: NodeId,
+                                    items: Vec<(PlannedTabletRead, ReadRequest)>|
+                     -> Result<
+                        Vec<(NodeId, Instant, RetainedReply)>,
+                        ClusterHttpError,
+                    > {
+                        let mut out = Vec::with_capacity(items.len());
+                        for (_planned, request) in items {
+                            let sent = Instant::now();
+                            let reply = if target.0 == product.rpc.id {
+                                self.read_local_tablet_exemplars(&request)?
+                            } else {
+                                call_peer(&product.rpc, &self.query_memory, target, &request)?
+                            };
+                            out.push((target, sent, reply));
+                        }
+                        Ok(out)
+                    };
+
+                    let mut collected = Vec::new();
+                    if by_node.len() <= 1 {
+                        for (target, items) in by_node {
+                            collected.extend(run_node(target, items)?);
+                        }
+                    } else {
+                        let mut local_bucket = by_node.remove(&NodeId(product.rpc.id));
+                        let mut remote_iter = by_node.into_iter();
+                        let first_remote = if local_bucket.is_none() {
+                            remote_iter.next()
+                        } else {
+                            None
+                        };
+                        let remote_tasks: Vec<_> = remote_iter
+                            .map(|(target, items)| {
+                                let rpc = product.rpc.clone();
+                                let memory = self.query_memory.clone();
+                                move || -> Result<
+                                    Vec<(NodeId, Instant, RetainedReply)>,
+                                    ClusterHttpError,
+                                > {
+                                    let mut out = Vec::with_capacity(items.len());
+                                    for (_planned, request) in items {
+                                        let sent = Instant::now();
+                                        let reply = call_peer(&rpc, &memory, target, &request)?;
+                                        out.push((target, sent, reply));
+                                    }
+                                    Ok(out)
+                                }
+                            })
+                            .collect();
+                        let (first_res, rest_res) = product
+                            .fanout
+                            .execute(
+                                || {
+                                    if let Some(items) = local_bucket.take() {
+                                        run_node(NodeId(product.rpc.id), items)
+                                    } else if let Some((target, items)) = first_remote {
+                                        run_node(target, items)
+                                    } else {
+                                        Ok(Vec::new())
+                                    }
+                                },
+                                remote_tasks,
+                            )
+                            .map_err(|_| {
+                                ClusterHttpError::internal("exemplar read worker panicked")
+                            })?;
+                        collected.extend(first_res?);
+                        for chunk in rest_res {
+                            collected.extend(chunk?);
+                        }
+                    }
+
+                    let mut tickets = Vec::with_capacity(collected.len());
+                    let mut replies = Vec::with_capacity(collected.len());
+                    for (target, sent, mut retained) in collected {
+                        let lease = retained.reply.lease.take().ok_or_else(|| {
+                            ClusterHttpError::unavailable("exemplar read missing primary lease")
+                        })?;
+                        tickets.push(lease.at_coordinator(target, sent));
+                        replies.push(retained);
+                    }
+                    self.verify_tickets_before_return(&tickets)?;
+                    merge_replies(replies, Vec::new(), self.query_memory.reservation())
+                }
+                None => {
+                    let mut replies = Vec::new();
+                    let mut tickets = Vec::new();
+                    let mut raw_storage_gaps: Vec<CoverageGap> = Vec::new();
+
+                    for planned in &fanout.tablet_reads {
+                        let node = self.nodes.get(&planned.target_node).ok_or_else(|| {
+                            ClusterHttpError::unavailable("target read node missing")
+                        })?;
+                        if planned.role == SelectedReadRole::PrimaryLease {
+                            let ticket = {
+                                let leases = node.leases.read();
+                                let lease = leases.get(&planned.tablet_id).ok_or_else(|| {
+                                    ClusterHttpError::unavailable(
+                                        "primary monotonic read lease missing",
+                                    )
+                                })?;
+                                lease
+                                    .check_before_read(
+                                        planned.watermark.epoch,
+                                        planned.watermark.committed_seq,
+                                        None,
+                                        self.clock.as_ref(),
+                                    )
+                                    .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?
+                            };
+                            tickets.push(PinnedReadTicket::Local(planned.target_node, ticket));
+                        }
+                        let required_seq = snapshot
+                            .group_topology(planned.scope_group)
+                            .ok()
+                            .and_then(|g| {
+                                g.tablets()
+                                    .iter()
+                                    .find(|t| t.tablet_id == planned.tablet_id)
+                            })
+                            .and_then(|t| t.secondary.as_ref().map(|s| s.committed_seq))
+                            .map_or(planned.watermark.committed_seq, |sec_seq| {
+                                planned.watermark.committed_seq.max(sec_seq)
+                            });
+                        let effective_watermark =
+                            ReadWatermark::new(planned.watermark.epoch, required_seq);
+                        let mut views = Vec::new();
+                        let fallback_gap = {
+                            let pool = node.pool.read();
+                            let cov = pool
+                                .tablet_coverage(planned.tablet_id)
+                                .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+                            let gap =
+                                match cov.evaluate_query(required_seq, planned.effective_time_range)
+                                {
+                                    CoverageCheck::Complete => None,
+                                    CoverageCheck::WatermarkLagging { .. } => {
+                                        return Err(ClusterHttpError::unavailable(
+                                            "storage replica committed_seq lags behind required watermark",
+                                        ));
+                                    }
+                                    CoverageCheck::Gap(gap) => {
+                                        if planned.historical_fallback.is_none() {
+                                            raw_storage_gaps.push(gap);
+                                            continue;
+                                        }
+                                        Some(gap)
+                                    }
+                                };
+                            for &scope_id in &planned.target_scopes {
+                                views.push(
+                                    pool.open_exemplar_read_view(
+                                        planned.tablet_id,
+                                        scope_id,
+                                        effective_watermark,
+                                        planned.effective_time_range,
+                                    )
+                                    .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?,
+                                );
+                            }
+                            gap
+                        };
+                        if let (Some(gap), Some(fb)) = (fallback_gap, &planned.historical_fallback) {
+                            let donor_ok = self.nodes.get(&fb.donor_node).and_then(|donor| {
+                                let pool = donor.pool.read();
+                                let fence = pool.tablet_fence_state(planned.tablet_id).ok()?;
+                                let cov = pool.tablet_coverage(planned.tablet_id).ok()?;
+                                if !matches!(
+                                    fence.role,
+                                    TabletRole::Primary | TabletRole::Secondary
+                                ) || fence.committed_seq < effective_watermark.committed_seq
+                                    || cov.evaluate_query(
+                                        effective_watermark.committed_seq,
+                                        planned.effective_time_range,
+                                    ) != CoverageCheck::Complete
+                                {
+                                    return None;
+                                }
+                                let mut donor_views = Vec::with_capacity(planned.target_scopes.len());
+                                for &scope_id in &planned.target_scopes {
+                                    donor_views.push(
+                                        pool.open_exemplar_read_view(
+                                            planned.tablet_id,
+                                            scope_id,
+                                            effective_watermark,
+                                            planned.effective_time_range,
+                                        )
+                                        .ok()?,
+                                    );
+                                }
+                                Some(donor_views)
+                            });
+                            match donor_ok {
+                                Some(donor_views) => views.extend(donor_views),
+                                None => raw_storage_gaps.push(gap),
+                            }
+                        }
+                        if !views.is_empty() {
+                            replies.push(collect_exemplar_views(
+                                views,
+                                &compiled_local,
+                                MAX_NODE_REPLY,
+                                self.query_memory.reservation(),
+                            )?);
+                        }
+                    }
+
+                    if !raw_storage_gaps.is_empty() {
+                        let sanitized = hourwing_router::DiagnosticFilter::sanitize_coverage_gaps(
+                            &auth,
+                            &snapshot,
+                            fanout.effective_time_range,
+                            &raw_storage_gaps,
+                        );
+                        let err = hourwing_router::RouterError::CoverageGap { gaps: sanitized };
+                        return Err(ClusterHttpError::from_client_error(
+                            err.to_client_response(viewer),
+                        ));
+                    }
+                    self.verify_tickets_before_return(&tickets)?;
+                    merge_replies(replies, Vec::new(), self.query_memory.reservation())
                 }
             }
-        }
-        merge_replies(replies, warnings, held)
+        })
     }
 }
 
@@ -1210,13 +1015,13 @@ fn merge_replies(
         merged_bytes += bytes;
         if merged_bytes > MAX_MERGED_BYTES {
             return Err(ClusterHttpError::cost_limit(format!(
-                "exemplars exceed {} MiB before merging replicas; narrow the selectors or the time range",
+                "exemplars exceed {} MiB before merging tablets; narrow the selectors or the time range",
                 MAX_MERGED_BYTES >> 20
             )));
         }
         if reply.truncated {
             warnings.push(format!(
-                "a storage node returned only part of its exemplars: its reply is limited to {} MiB",
+                "a tablet returned only part of its exemplars: its reply is limited to {} MiB",
                 MAX_NODE_REPLY >> 20
             ));
         }
@@ -1335,66 +1140,6 @@ mod tests {
         }
     }
 
-    fn select_all(store: &ExemplarStore, scope: ScopeId) -> Vec<SeriesExemplars> {
-        let all = compile(&[vec![("job".into(), "=".into(), "api".into())]]).unwrap();
-        let mut series = store
-            .select(
-                &[scope],
-                &all,
-                (i64::MIN, i64::MAX),
-                usize::MAX,
-                QueryMemory::new(1 << 20).reservation(),
-            )
-            .unwrap()
-            .reply
-            .series;
-        series.sort_by(|a, b| a.labels.cmp(&b.labels));
-        series
-    }
-
-    #[test]
-    fn scratch_capacity_is_charged_before_visiting_and_shared_across_decoders() {
-        use std::mem::size_of;
-        let slot = size_of::<hourwing_remote::Exemplar>() + size_of::<hourwing_remote::Label<'_>>();
-        for protocol in [WriteProtocol::V1, WriteProtocol::V2] {
-            let raw = three_exemplars(protocol);
-            let (counts, limited) = visit_write_series(protocol, &raw, None, None, |s| {
-                assert_eq!(s.exemplars.capacity(), 0);
-                assert_eq!(s.exemplar_labels.capacity(), 0);
-            })
-            .unwrap();
-            assert_eq!((counts.floats, limited), (1, 3));
-            for (limit, kept) in [(2 * slot, 2), (2 * slot - 1, 1)] {
-                let receiver = Exemplars::new(4 * limit, None);
-                let pending = || receiver.pending.used.load(Ordering::Relaxed);
-                let (counts, limited) =
-                    visit_write_series(protocol, &raw, None, Some(&receiver), |s| {
-                        assert_eq!((s.exemplars.len(), s.exemplar_labels.len()), (kept, kept));
-                        assert_eq!(s.labels_of(&s.exemplars[0])[0].value, b"v");
-                        let charged = s.exemplars.capacity()
-                            * size_of::<hourwing_remote::Exemplar>()
-                            + s.exemplar_labels.capacity()
-                                * size_of::<hourwing_remote::Label<'_>>();
-                        assert_eq!(pending(), charged);
-                        assert!(charged <= limit);
-                        // Keep the first visitor live while a second decode competes.
-                        std::thread::scope(|scope| {
-                            scope.spawn(|| {
-                                let plan = decode_exemplars(protocol, &raw, &receiver).unwrap();
-                                assert_eq!((plan.floats, plan.exemplars.limited), (1, 3));
-                                assert_eq!(receiver.submit(ScopeId::DEFAULT, plan.exemplars), 0);
-                            });
-                        });
-                        assert_eq!(pending(), charged);
-                    })
-                    .unwrap();
-                assert_eq!((counts.floats, limited), (1, 3 - kept));
-                assert_eq!(receiver.stats.memory_limit.load(Ordering::Relaxed), 3);
-                assert_eq!(pending(), 0);
-            }
-        }
-    }
-
     // One sample and three k=v exemplars. Put the sample last so even a
     // decoder with no scratch allowance must continue past rejected fields.
     fn three_exemplars(protocol: WriteProtocol) -> Vec<u8> {
@@ -1417,475 +1162,88 @@ mod tests {
         raw
     }
 
-    fn decode_exemplars(
-        protocol: WriteProtocol,
-        raw: &[u8],
-        receiver: &Exemplars,
-    ) -> Result<DecodedWritePlan, ClusterHttpError> {
-        decode_and_route_write(
-            protocol,
-            raw,
-            raw,
-            ScopeId::DEFAULT,
-            false,
-            &write_test_snapshot(),
-            Some(WriteExtras {
-                metadata: &mut |_| {},
-                exemplars: receiver,
-            }),
-        )
-    }
-
     #[test]
-    fn malformed_tail_releases_scratch_and_owned_copies_before_retry() {
-        let receiver = Exemplars::new(1 << 20, None);
+    fn scratch_capacity_is_bounded_per_request_and_zero_on_preflight() {
+        use std::mem::size_of;
+        let slot = size_of::<hourwing_remote::Exemplar>() + size_of::<hourwing_remote::Label<'_>>();
         for protocol in [WriteProtocol::V1, WriteProtocol::V2] {
             let raw = three_exemplars(protocol);
-            let mut bad = raw.clone();
-            // Invalid nested key in a second series, after RW2 symbol validation.
-            bad.extend(match protocol {
-                WriteProtocol::V1 => [0x0a, 3, 0x1a, 1, 0],
-                WriteProtocol::V2 => [0x2a, 3, 0x22, 1, 0],
-            });
-            assert!(validate_write_payload_before_route_alloc(protocol, &bad).is_err());
-            let full = Exemplars::new(0, None);
-            assert!(decode_exemplars(protocol, &bad, &full).is_err());
-            assert_eq!(full.stats.memory_limit.load(Ordering::Relaxed), 0);
-            assert!(decode_exemplars(protocol, &bad, &receiver).is_err());
-            assert_eq!(receiver.pending.used.load(Ordering::Relaxed), 0);
-            let plan = decode_exemplars(protocol, &raw, &receiver).unwrap();
-            assert_eq!(
-                receiver.pending.used.load(Ordering::Relaxed),
-                plan.exemplars.held.bytes
-            );
-            assert_eq!(receiver.submit(ScopeId::DEFAULT, plan.exemplars), 3);
-            assert_eq!(receiver.pending.used.load(Ordering::Relaxed), 0);
+            let (counts, limited) = visit_write_series(protocol, &raw, None, false, |s| {
+                assert_eq!(s.exemplars.capacity(), 0);
+                assert_eq!(s.exemplar_labels.capacity(), 0);
+            })
+            .unwrap();
+            assert_eq!((counts.floats, limited), (1, 3));
+            for (limit, kept) in [(2 * slot, 2), (2 * slot - 1, 1)] {
+                let (counts, limited) =
+                    visit_write_series_with_limit(protocol, &raw, None, true, limit, |s| {
+                        assert_eq!((s.exemplars.len(), s.exemplar_labels.len()), (kept, kept));
+                        assert_eq!(s.labels_of(&s.exemplars[0])[0].value, b"v");
+                    })
+                    .unwrap();
+                assert_eq!((counts.floats, limited), (1, 3 - kept));
+            }
         }
     }
 
     #[test]
-    fn expanded_rw2_symbols_share_a_budget_across_decoders_and_queued_replicas() {
-        let scope = ScopeId::DEFAULT;
-        let snapshot = write_test_snapshot();
-        let mut receiver = Exemplars::new(1 << 20, None);
-        let (queue, jobs) = mpsc::sync_channel(2);
-        receiver.sender = Some(Sender { local: 9, queue });
-        let mut raw = b"\x22\x00\x22\x08__name__\x22\x01m\x22\x03job\x22\x80\x08".to_vec();
-        raw.extend([b'z'; 1024]);
-        for _ in 0..512 {
-            // Each record references the same 1 KiB symbol and has one float and one exemplar.
-            raw.extend([
-                0x2a, 14, 0x0a, 4, 1, 2, 3, 4, 0x12, 2, 0x10, 7, 0x22, 2, 0x18, 7,
-            ]);
-        }
-        let decode = |data: &[u8]| {
-            decode_and_route_write(
-                WriteProtocol::V2,
-                data,
-                data,
-                scope,
-                false,
-                &snapshot,
-                Some(WriteExtras {
-                    metadata: &mut |_| {},
-                    exemplars: &receiver,
-                }),
-            )
-        };
-        let plan = decode(&raw).unwrap();
-        assert_eq!(plan.floats, 512);
-        let accepted = plan.exemplars.routed.len();
-        assert!(accepted > 0 && accepted < 512);
-        assert_eq!(plan.exemplars.limited, 512 - accepted);
-        let pending = || receiver.pending.used.load(Ordering::Relaxed);
-        let reserved = pending();
-        assert!(reserved <= receiver.pending.limit);
-        let other = decode(&raw).unwrap();
-        assert_eq!((other.floats, other.exemplars.limited), (512, 512));
-        assert_eq!(pending(), reserved);
-        assert_eq!(receiver.submit(scope, plan.exemplars), accepted);
-        assert_eq!(pending(), reserved);
-        assert_eq!(
-            receiver.stats.memory_limit.load(Ordering::Relaxed),
-            (512 - accepted) as u64
-        );
-        drop(jobs.try_recv().unwrap());
-        assert_eq!(pending(), reserved / 2);
-        drop(jobs);
-        assert_eq!(pending(), 0);
-        let retry = decode(&raw).unwrap();
-        assert_eq!(retry.exemplars.routed.len(), accepted);
-        assert_eq!(receiver.submit(scope, retry.exemplars), 0);
-        assert_eq!(pending(), 0);
-        raw.push(0);
-        assert!(decode(&raw).is_err());
-        assert_eq!(pending(), 0);
-    }
-
-    #[test]
-    fn one_admission_per_exemplar_even_when_replica_queues_disagree() {
-        let scope = ScopeId(7);
-        let routed = |tablet, primary, secondary| RoutedExemplars {
-            tablet: (ScopeGroupId(1), TabletId(tablet)),
-            nodes: [Some(NodeId(primary)), Some(NodeId(secondary))],
-            series: series("a", vec![exemplar("1", 1.0, 10)]),
-        };
-        for (local, slots, expected) in [(9, 0, 0), (9, 1, 1), (9, 2, 1), (1, 0, 1)] {
-            let mut receiver = Exemplars::new(1 << 20, None);
-            let (queue, jobs) = mpsc::sync_channel(slots);
-            receiver.sender = Some(Sender { local, queue });
-            let mut collected = Collected {
-                routed: vec![routed(1, 1, 2), routed(2, 1, 2)],
-                ..receiver.collect()
-            };
-            let bytes = collected
-                .routed
-                .iter()
-                .map(|item| 2 * (SERIES_OVERHEAD + item.series.bytes()))
-                .sum();
-            assert!(collected.held.reserve(bytes));
-            receiver.retain_accepted(
-                &mut collected,
-                &BTreeSet::from([(ScopeGroupId(1), TabletId(1))]),
-            );
-            assert_eq!(receiver.stats.rejected_tablet.load(Ordering::Relaxed), 1);
-            let admitted = receiver.submit(scope, collected);
-            assert_eq!(admitted, expected);
-            receiver.note_accepted(admitted);
-            assert_eq!(
-                receiver.stats.accepted.load(Ordering::Relaxed),
-                expected as u64
-            );
-            assert_eq!(jobs.try_iter().count(), slots);
-            assert_eq!(receiver.pending.used.load(Ordering::Relaxed), 0);
-            assert_eq!(
-                select_all(&receiver.store, scope).len(),
-                usize::from(local == 1)
-            );
-        }
-    }
-
-    #[test]
-    fn busy_local_buffer_drops_only_its_copy_without_waiting_for_a_reader() {
-        let raw = three_exemplars(WriteProtocol::V2);
-        for (remote_slots, expected) in [(None, 0), (Some(0), 0), (Some(1), 3)] {
-            let mut receiver = Exemplars::new(1 << 20, None);
-            let jobs = remote_slots.map(|slots| {
-                let (queue, jobs) = mpsc::sync_channel(slots);
-                receiver.sender = Some(Sender { local: 1, queue });
-                jobs
-            });
-            let plan = decode_exemplars(WriteProtocol::V2, &raw, &receiver).unwrap();
-            let (done, answer) = mpsc::channel();
-            std::thread::scope(|threads| {
-                let reader = receiver.store.buffer.read();
-                threads.spawn(|| {
-                    done.send(receiver.submit(ScopeId::DEFAULT, plan.exemplars))
-                        .unwrap();
-                });
-                let result = answer.recv_timeout(Duration::from_secs(2));
-                drop(reader);
-                assert_eq!(result.unwrap(), expected);
-            });
-            assert_eq!(receiver.stats.store_busy.load(Ordering::Relaxed), 3);
-            assert_eq!(
-                receiver.stats.queue_full.load(Ordering::Relaxed),
-                if remote_slots == Some(0) { 3 } else { 0 }
-            );
-            assert!(receiver.store.buffer.read().order.is_empty());
-            drop(jobs);
-            assert_eq!(receiver.pending.used.load(Ordering::Relaxed), 0);
-            let mut metrics = String::new();
-            receiver.append_metrics(&mut metrics);
-            let metric = "hourwing_exemplars_dropped_total{reason=\"store_busy\"} 3\n";
-            assert!(metrics.contains(metric));
-        }
-    }
-
-    #[test]
-    fn local_write_rechecks_the_original_lease_after_exemplar_admission() {
+    fn durable_exemplars_survive_cluster_reopen_and_enforce_tenant_isolation() {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = ClusterRuntimeConfig::new(dir.path());
-        config.node_count = 2;
-        config.tablet_count = 1;
-        let runtime = ClusterRuntime::open(config).unwrap();
-        let raw = three_exemplars(WriteProtocol::V2);
-        let plan = decode_exemplars(WriteProtocol::V2, &raw, &runtime.exemplars).unwrap();
-        let (durable, tickets) = runtime
-            .execute_local_write(BTreeMap::from([(NodeId(1), plan.tablet_batches)]))
-            .unwrap();
-        let counts = WriteCounts {
-            floats: plan.floats,
-            histograms: plan.histograms,
+        let make_cfg = || {
+            let mut config = ClusterRuntimeConfig::new(dir.path());
+            config.node_count = 2;
+            config.tablet_count = 2;
+            config
         };
-        let checks = std::cell::Cell::new(0);
-        let result = runtime.confirm_write(ScopeId::DEFAULT, counts, plan.exemplars, None, || {
-            checks.set(checks.get() + 1);
-            if checks.get() == 2 {
-                assert!(!runtime.exemplars.store.buffer.read().order.is_empty());
-                let deadline = tickets.values().next().unwrap().deadline;
-                runtime
-                    .clock
-                    .floor_ns
-                    .fetch_max(deadline.0, Ordering::SeqCst);
-            }
-            runtime.verify_local_write_completion(&durable, &tickets)
-        });
-        assert_eq!(checks.get(), 2);
-        let error = result.unwrap_err();
-        assert_eq!(error.status_code, 503);
-        assert_eq!(error.written, WriteSummary::default());
-        assert_eq!(runtime.metrics_snapshot().samples_ingested, 0);
-        assert_eq!(runtime.exemplars.stats.accepted.load(Ordering::Relaxed), 0);
-        assert_eq!(runtime.exemplars.pending.used.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
-    fn duplicates_and_older_exemplars_are_refused_as_in_prometheus() {
-        let store = ExemplarStore::new(1 << 20, Arc::default());
-        let scope = ScopeId(7);
-        store.insert(
-            scope,
-            vec![series(
-                "a",
-                vec![
-                    exemplar("1", 1.0, 10),
-                    exemplar("1", 1.0, 10),
-                    exemplar("2", 0.5, 10),
-                    exemplar("3", 2.0, 10),
-                    exemplar("4", 9.0, 5),
-                    exemplar("5", f64::NAN, 11),
-                ],
-            )],
-        );
-        let stored = select_all(&store, scope);
-        let kept: Vec<_> = stored[0]
-            .exemplars
-            .iter()
-            .map(|e| e.labels[0].1.as_str())
-            .collect();
-        assert_eq!(kept, ["1", "3", "5"]);
-        assert_eq!(store.stats.out_of_order.load(Ordering::Relaxed), 2);
-        assert!(select_all(&store, ScopeId(8)).is_empty());
-    }
-
-    #[test]
-    fn eviction_is_oldest_first_and_removes_empty_series_and_tenants() {
-        let one = exemplar("x", 1.0, 1).bytes();
-        let series_cost = SERIES_OVERHEAD + labels_bytes(&series("a", vec![]).labels);
-        // Room for two series of one exemplar each in one tenant.
-        let store = ExemplarStore::new(SCOPE_OVERHEAD + 2 * (series_cost + one), Arc::default());
-        let tenant = ScopeId(1);
-        store.insert(tenant, vec![series("a", vec![exemplar("x", 1.0, 1)])]);
-        store.insert(tenant, vec![series("b", vec![exemplar("x", 1.0, 2)])]);
-        store.insert(tenant, vec![series("c", vec![exemplar("x", 1.0, 3)])]);
-        let names: Vec<_> = select_all(&store, tenant)
-            .iter()
-            .map(|s| s.labels[0].1.clone())
-            .collect();
-        assert_eq!(names, ["b", "c"]);
-        assert_eq!(store.stats.evicted.load(Ordering::Relaxed), 1);
-
-        // A second tenant pushes the first one out entirely; nothing of it remains.
-        let other = ScopeId(2);
-        store.insert(other, vec![series("d", vec![exemplar("x", 1.0, 4)])]);
-        store.insert(other, vec![series("e", vec![exemplar("x", 1.0, 5)])]);
-        let buffer = store.buffer.read();
-        assert!(!buffer.scopes.contains_key(&tenant));
-        assert_eq!(buffer.order.len(), 2);
-        assert_eq!(buffer.bytes, SCOPE_OVERHEAD + 2 * (series_cost + one));
-    }
-
-    #[test]
-    fn rotating_exemplar_bursts_release_peak_storage_for_every_series_and_scope() {
-        let store = ExemplarStore::new(256 * BYTES_PER_EXEMPLAR, Arc::default());
-        let scope = ScopeId(1);
-        for round in 1..=24 {
-            let burst = (0..256)
-                .map(|index| exemplar("x", 1.0, round * 1000 + index))
-                .collect();
-            let mut entries = vec![series(&format!("metric_{round}"), burst)];
-            for previous in 1..round {
-                entries.push(series(
-                    &format!("metric_{previous}"),
-                    vec![exemplar("x", 1.0, round * 1000)],
-                ));
-            }
-            store.insert(scope, entries);
-        }
+        let raw = three_exemplars(WriteProtocol::V2);
         {
-            let buffer = store.buffer.read();
-            let series = &buffer.scopes[&scope];
-            assert_eq!(series.len(), 24);
-            assert_eq!(
-                series.values().filter(|values| values.len() == 1).count(),
-                23
-            );
-            assert_eq!(
-                series.values().map(VecDeque::len).sum::<usize>(),
-                buffer.order.len()
-            );
-            assert!(
-                series.values().map(VecDeque::capacity).sum::<usize>() <= 4 * buffer.order.len()
-            );
-            assert!(buffer.bytes <= store.limit_bytes);
+            let rt = ClusterRuntime::open(make_cfg()).unwrap();
+            let written = rt
+                .ingest_remote_write("/api/v1/write", &[], WriteProtocol::V2, &raw, &raw)
+                .unwrap();
+            assert_eq!(written.floats, 1);
+            assert_eq!(written.exemplars, 3);
+            let output = rt
+                .query_exemplars_response(
+                    "/api/v1/query_exemplars",
+                    &[],
+                    &[
+                        ("query".into(), "m".into()),
+                        ("start".into(), "0".into()),
+                        ("end".into(), "1".into()),
+                    ],
+                )
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&output.bytes).unwrap();
+            assert_eq!(body["status"], "success");
+            assert_eq!(body["data"].as_array().unwrap().len(), 1);
+            assert_eq!(body["data"][0]["exemplars"].as_array().unwrap().len(), 1);
+            assert_eq!(body["data"][0]["exemplars"][0]["labels"]["k"], "v");
         }
-        let selected = select_all(&store, scope);
-        assert_eq!(selected.len(), 24);
-        for entry in selected {
-            let latest = entry.exemplars.last().unwrap();
-            let expected = if entry.labels[0].1 == "metric_24" {
-                24_255
-            } else {
-                24_000
-            };
-            assert_eq!(latest.timestamp, expected);
+        // Reopen from disk only: committed exemplars must survive restart.
+        {
+            let rt = ClusterRuntime::open(make_cfg()).unwrap();
+            let output = rt
+                .query_exemplars_response(
+                    "/api/v1/query_exemplars",
+                    &[],
+                    &[
+                        ("query".into(), "m".into()),
+                        ("start".into(), "0".into()),
+                        ("end".into(), "1".into()),
+                    ],
+                )
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&output.bytes).unwrap();
+            assert_eq!(body["status"], "success");
+            assert_eq!(body["data"].as_array().unwrap().len(), 1);
+            assert_eq!(body["data"][0]["exemplars"][0]["labels"]["k"], "v");
         }
-
-        // Scopes can have the same pattern one level higher. Preserve one
-        // recent metric in each while evicting all earlier labels.
-        for active in 2..=20 {
-            store.insert(
-                ScopeId(active),
-                (0..96)
-                    .map(|i| series(&format!("old_{i}"), vec![exemplar("y", 2.0, 0)]))
-                    .collect(),
-            );
-            for id in 2..=active {
-                store.insert(
-                    ScopeId(id),
-                    vec![series("alive", vec![exemplar("z", 3.0, i64::from(active))])],
-                );
-            }
-        }
-        let buffer = store.buffer.read();
-        assert_eq!(buffer.scopes.len(), 19);
-        assert!(buffer.bytes <= store.limit_bytes);
-        for id in 2..20 {
-            let metrics = &buffer.scopes[&ScopeId(id)];
-            assert_eq!(metrics.len(), 1);
-            assert!(metrics.capacity() <= 8);
-            assert_eq!(
-                metrics.values().next().unwrap().back().unwrap().timestamp,
-                20
-            );
-        }
-    }
-
-    #[test]
-    fn the_count_limit_follows_the_byte_limit() {
-        let store = ExemplarStore::new(10 * BYTES_PER_EXEMPLAR, Arc::default());
-        assert_eq!(store.limit_count, 10);
-        let many = (0..20).map(|i| exemplar("t", 1.0, i)).collect();
-        store.insert(ScopeId(1), vec![series("a", many)]);
-        let buffer = store.buffer.read();
-        assert!(buffer.order.len() <= 10);
-        assert!(buffer.bytes <= store.limit_bytes);
-    }
-
-    #[test]
-    fn selection_honours_matchers_time_and_the_reply_limit() {
-        let store = ExemplarStore::new(1 << 20, Arc::default());
-        let scope = ScopeId(3);
-        store.insert(
-            scope,
-            vec![
-                series("a", vec![exemplar("1", 1.0, 10), exemplar("2", 1.0, 20)]),
-                series("b", vec![exemplar("3", 1.0, 30)]),
-            ],
-        );
-        let only_a = compile(&[vec![("__name__".into(), "=~".into(), "a|z".into())]]).unwrap();
-        let pool = QueryMemory::new(1 << 20);
-        let reply = store
-            .select(&[scope], &only_a, (15, 40), usize::MAX, pool.reservation())
-            .unwrap()
-            .reply;
-        assert_eq!(reply.series.len(), 1);
-        assert_eq!(reply.series[0].exemplars, [exemplar("2", 1.0, 20)]);
-        let missing = compile(&[vec![("env".into(), "=".into(), "".into())]]).unwrap();
-        assert_eq!(
-            store
-                .select(&[scope], &missing, (0, 99), usize::MAX, pool.reservation())
-                .unwrap()
-                .reply
-                .series
-                .len(),
-            2
-        );
-        let tiny = store
-            .select(&[scope], &missing, (0, 99), 10, pool.reservation())
-            .unwrap()
-            .reply;
-        assert!(tiny.truncated && tiny.series.is_empty());
-        assert!(compile(&[vec![("a".into(), "~".into(), "b".into())]]).is_err());
-    }
-
-    #[test]
-    fn local_selection_charges_only_matching_series_before_copying() {
-        let store = ExemplarStore::new(1 << 20, Arc::default());
-        let scope = ScopeId(5);
-        let first = series("a", vec![exemplar("1", 1.0, 10)]);
-        let cost = std::mem::size_of::<SeriesExemplars>() + first.bytes();
-        store.insert(
-            scope,
-            vec![first, series("b", vec![exemplar("2", 1.0, 20)])],
-        );
-        let pool = QueryMemory::new(cost);
-        let select =
-            |times, limit| store.select(&[scope], &[vec![]], times, limit, pool.reservation());
-        let one = select((10, 10), MAX_NODE_REPLY).unwrap();
-        assert_eq!(pool.used(), cost);
-        assert!(select((11, 19), MAX_NODE_REPLY)
-            .unwrap()
-            .reply
-            .series
-            .is_empty());
-        assert!(select((10, 20), 1).unwrap().reply.truncated);
-        assert!(matches!(select((20, 20), MAX_NODE_REPLY), Err(QueryBusy)));
-        assert_eq!(pool.used(), cost);
-        drop(one);
-        // Failure while adding the second series also unwinds the first.
-        assert!(matches!(select((10, 20), MAX_NODE_REPLY), Err(QueryBusy)));
-        assert_eq!(pool.used(), 0);
-    }
-
-    #[test]
-    fn peer_output_keeps_only_encoded_bytes_until_the_last_slice() {
-        let store = ExemplarStore::new(1 << 20, Arc::default());
-        store.insert(ScopeId(5), vec![series("a", vec![exemplar("1", 1.0, 10)])]);
-        let pool = QueryMemory::new(4096);
-        let selected = store
-            .select(
-                &[ScopeId(5)],
-                &[vec![]],
-                (0, 10),
-                MAX_NODE_REPLY,
-                pool.reservation(),
-            )
-            .unwrap();
-        let decoded = pool.used();
-        let mut other = pool.reservation();
-        other.add(4096 - decoded).unwrap();
-        assert_eq!(selected.encode().unwrap_err(), QUERY_BUSY);
-        drop(other);
-        assert_eq!(pool.used(), decoded);
-        let body = selected.encode().unwrap();
-        assert_eq!(
-            body.as_ref(),
-            peer_rpc::reply(Ok(&selected.reply)).unwrap().as_slice()
-        );
-        let encoded = pool.used() - decoded;
-        assert!(encoded >= body.len());
-        let last = body.slice(1..);
-        drop(selected);
-        drop(body);
-        assert_eq!(pool.used(), encoded);
-        drop(last);
-        assert_eq!(pool.used(), 0);
     }
 
     fn reply_wire(count: usize) -> Vec<u8> {
         peer_rpc::reply(Ok(ReadReply {
+            lease: None,
             series: (0..count)
                 .map(|i| {
                     series(
@@ -1933,10 +1291,10 @@ mod tests {
             .unwrap()
             .series;
         let tight = QueryMemory::new(size + scratch - 1);
-        assert!(matches!(
-            RetainedReply::decode(&raw, tight.reservation()),
-            Err(PeerReadError::Busy(_))
-        ));
+        let err = RetainedReply::decode(&raw, tight.reservation())
+            .err()
+            .unwrap();
+        assert_eq!(err.error_type, "query_memory");
         assert_eq!(tight.used(), 0);
         let exact = QueryMemory::new(size + scratch);
         let reply = RetainedReply::decode(&raw, exact.reservation()).unwrap();
@@ -1954,13 +1312,11 @@ mod tests {
         // Enough for both replies and one map entry, but not the HTTP body.
         let pool = QueryMemory::new(2 * size + std::mem::size_of::<SeriesExemplars>());
         let first = RetainedReply::decode(&raw, pool.reservation()).unwrap();
-        // The mux has already reserved the second frame. It must coexist
-        // with the first result and any decoded copy of the second.
         let wire = pool.reservation().bind(raw.clone()).unwrap();
-        assert!(matches!(
-            RetainedReply::decode(&wire, pool.reservation()),
-            Err(PeerReadError::Busy(QueryBusy))
-        ));
+        let err = RetainedReply::decode(&wire, pool.reservation())
+            .err()
+            .unwrap();
+        assert_eq!(err.error_type, "query_memory");
         drop(wire);
         assert_eq!(pool.used(), size);
         let second = RetainedReply::decode(&raw, pool.reservation()).unwrap();
@@ -1970,27 +1326,6 @@ mod tests {
         assert_eq!(error.status_code, 503);
         assert_eq!(error.error_type, "query_memory");
         assert_eq!(error.message, QUERY_BUSY);
-        assert_eq!(pool.used(), 0);
-    }
-
-    #[test]
-    fn remote_errors_are_warnings_but_local_mux_rejections_are_busy() {
-        let pool = QueryMemory::new(128);
-        for message in ["peer unavailable", QUERY_BUSY] {
-            let raw = peer_rpc::reply::<ReadReply>(Err(message.to_owned())).unwrap();
-            assert!(matches!(
-                RetainedReply::decode(&raw, pool.reservation()),
-                Err(PeerReadError::Missing(error)) if error.to_string() == message
-            ));
-        }
-        assert!(matches!(
-            PeerReadError::transport(QueryBusy.into()),
-            PeerReadError::Busy(_)
-        ));
-        assert!(matches!(
-            PeerReadError::transport(io::Error::other("timeout")),
-            PeerReadError::Missing(_)
-        ));
         assert_eq!(pool.used(), 0);
     }
 
@@ -2012,11 +1347,11 @@ mod tests {
                 reply
             })
             .collect();
-        let output = merge_replies(replies, vec!["missing".into()], pool.reservation()).unwrap();
+        let output = merge_replies(replies, vec!["warn".into()], pool.reservation()).unwrap();
         let body: serde_json::Value = serde_json::from_slice(&output.bytes).unwrap();
         assert_eq!(body["data"][0]["exemplars"].as_array().unwrap().len(), 1);
         assert_eq!(body["warnings"].as_array().unwrap().len(), 2);
-        assert_eq!(body["warnings"][0], "missing");
+        assert_eq!(body["warnings"][0], "warn");
         assert!(body["warnings"][1].as_str().unwrap().contains("8 MiB"));
         let encoded = output.bytes.capacity();
         assert_eq!(pool.used(), encoded);
@@ -2032,32 +1367,30 @@ mod tests {
             name: name.as_bytes(),
             value: value.as_bytes(),
         };
-        let e = from_wire(&[label("z", "1"), label("a", ""), label("b", "2")], 1.5, 9).unwrap();
-        assert_eq!(e.labels, labels(&[("b", "2"), ("z", "1")]));
-        assert!(from_wire(&[label("", "x")], 1.0, 1).is_none());
-        assert!(from_wire(&[label("a", "1"), label("a", "2")], 1.0, 1).is_none());
+        let e = from_wire(&[label("z", "1"), label("a", ""), label("b", "2")]).unwrap();
+        assert_eq!(
+            e,
+            vec![
+                CanonicalLabel::new("b", "2").unwrap(),
+                CanonicalLabel::new("z", "1").unwrap(),
+            ]
+        );
+        assert!(from_wire(&[label("", "x")]).is_none());
+        assert!(from_wire(&[label("a", "1"), label("a", "2")]).is_none());
         let long = "v".repeat(MAX_LABEL_RUNES);
         let at_limit = hourwing_remote::Label {
             name: b"",
             value: long.as_bytes(),
         };
-        assert!(from_wire(
-            &[hourwing_remote::Label {
-                name: b"k",
-                ..at_limit
-            }],
-            1.0,
-            1
-        )
+        assert!(from_wire(&[hourwing_remote::Label {
+            name: b"k",
+            ..at_limit
+        }])
         .is_none());
-        assert!(from_wire(
-            &[hourwing_remote::Label {
-                name: b"k",
-                value: &long.as_bytes()[1..]
-            }],
-            1.0,
-            1
-        )
+        assert!(from_wire(&[hourwing_remote::Label {
+            name: b"k",
+            value: &long.as_bytes()[1..]
+        }])
         .is_some());
     }
 

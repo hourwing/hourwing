@@ -359,6 +359,9 @@ pub struct L0ScopeSection {
     pub page_len: u64,
     pub index_offset: u64,
     pub index_len: u64,
+    pub exemplar_offset: u64,
+    pub exemplar_len: u64,
+    pub exemplar_count: u64,
     pub series_bitmap: SeriesIdBitmap,
     pub series_time_bounds: SeriesTimeIndex,
     pub section_time_range: TimeRange,
@@ -415,16 +418,31 @@ impl L0PartMeta {
                 "L0 part requires valid tablet_id and at least one scope section",
             ));
         }
-        let mut byte_spans: Vec<(u64, u64)> = Vec::with_capacity(self.sections.len() * 2);
+        let mut byte_spans: Vec<(u64, u64)> = Vec::with_capacity(self.sections.len() * 3);
         for (idx, sec) in self.sections.iter().enumerate() {
             if idx > 0 && self.sections[idx - 1].scope_id >= sec.scope_id {
                 return Err(ContractError::CrossScopePartViolation(
                     "L0ScopeSections must be sorted by strictly ascending scope_id without duplicates",
                 ));
             }
-            if sec.series_bitmap.is_empty() || sec.sample_count == 0 {
+            if sec.sample_count == 0 && sec.exemplar_count == 0 {
                 return Err(ContractError::CrossScopePartViolation(
-                    "L0ScopeSection must contain at least one series and sample",
+                    "L0ScopeSection must contain at least one sample or exemplar",
+                ));
+            }
+            if sec.sample_count > 0 && sec.series_bitmap.is_empty() {
+                return Err(ContractError::CrossScopePartViolation(
+                    "L0ScopeSection with samples must contain at least one series",
+                ));
+            }
+            if sec.sample_count == 0 && (!sec.series_bitmap.is_empty() || sec.page_len != 0) {
+                return Err(ContractError::CrossScopePartViolation(
+                    "exemplar-only L0ScopeSection must have empty series_bitmap and zero page_len",
+                ));
+            }
+            if (sec.exemplar_count == 0) != (sec.exemplar_len == 0) {
+                return Err(ContractError::CorruptFormat(
+                    "L0ScopeSection exemplar_count and exemplar_len disagree",
                 ));
             }
             if sec.min_origin > sec.max_origin {
@@ -445,6 +463,13 @@ impl L0PartMeta {
                     .checked_add(sec.index_len)
                     .ok_or(ContractError::CorruptFormat("L0 index range overflow"))?;
                 byte_spans.push((sec.index_offset, end));
+            }
+            if sec.exemplar_len > 0 {
+                let end = sec
+                    .exemplar_offset
+                    .checked_add(sec.exemplar_len)
+                    .ok_or(ContractError::CorruptFormat("L0 exemplar range overflow"))?;
+                byte_spans.push((sec.exemplar_offset, end));
             }
         }
         byte_spans.sort_unstable_by_key(|&(s, _)| s);
@@ -482,6 +507,7 @@ pub struct SingleScopePartMeta {
     pub series_bitmap: SeriesIdBitmap,
     pub series_time_bounds: SeriesTimeIndex,
     pub sample_count: u64,
+    pub exemplar_count: u64,
     pub min_origin: OriginSeq,
     pub max_origin: OriginSeq,
 }
@@ -504,6 +530,16 @@ impl SingleScopePartMeta {
         let (idx, pow2) = self.hash_shard;
         if pow2 >= 16 || idx >= (1u16 << pow2) {
             return Err(ContractError::InvalidArgument("invalid hash_shard tuple"));
+        }
+        if self.sample_count == 0 && self.exemplar_count == 0 {
+            return Err(ContractError::CorruptFormat(
+                "SingleScopePartMeta requires at least one sample or exemplar",
+            ));
+        }
+        if self.sample_count == 0 && !self.series_bitmap.is_empty() {
+            return Err(ContractError::CorruptFormat(
+                "exemplar-only SingleScopePartMeta must have empty series_bitmap",
+            ));
         }
         if self.min_origin > self.max_origin {
             return Err(ContractError::CorruptFormat(
@@ -810,6 +846,9 @@ mod tests {
             page_len: 128,
             index_offset: offset + 128,
             index_len: 64,
+            exemplar_offset: 0,
+            exemplar_len: 0,
+            exemplar_count: 0,
             series_bitmap: bm,
             series_time_bounds: vec![SeriesTimeBounds {
                 series_id: sid,
@@ -979,6 +1018,7 @@ mod tests {
                 series_bitmap: bm,
                 series_time_bounds: bounds.into(),
                 sample_count: 500,
+                exemplar_count: 0,
                 min_origin: OriginSeq::new(Epoch(1), TabletSeq(1), 0),
                 max_origin: OriginSeq::new(Epoch(1), TabletSeq(10), 0),
             }

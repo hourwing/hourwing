@@ -3,16 +3,19 @@
 //! segment rotation, `WalSegmentSpan` tracking, and torn-tail-safe crash recovery
 //! (Contract Item 1, D11, D12, H3).
 
-use crate::codec::{check_stored_value, decode_timed_sample, encode_timed_samples};
+use crate::codec::{
+    check_stored_value, decode_timed_exemplar, decode_timed_sample, encode_timed_exemplar,
+    encode_timed_samples,
+};
 use hourwing_encoding::varint::{put_uvarint, Reader};
 use hourwing_faultfs::latency::Histogram;
 use hourwing_faultfs::{read_exact_at, write_all_at, File, Fs, Open};
-use hourwing_tablet_contract::engine::TimedSample;
+use hourwing_tablet_contract::engine::{TimedExemplar, TimedSample};
 use hourwing_tablet_contract::error::{ContractError, Result};
 use hourwing_tablet_contract::fence::{NodeWalCheckpointTracker, WalSegmentSpan};
 use hourwing_tablet_contract::format::{
     TabletWalHeader, TabletWalSegmentHeader, WalFrameKind, TABLET_WAL_HEADER_LEN,
-    WAL_FLAG_HAS_INLINE_SERIES_DEFS, WAL_SEGMENT_HEADER_LEN,
+    WAL_FLAG_HAS_EXEMPLARS, WAL_FLAG_HAS_INLINE_SERIES_DEFS, WAL_SEGMENT_HEADER_LEN,
 };
 use hourwing_tablet_contract::ids::{
     Epoch, ReadWatermark, ScopeId, SubBatchId, TabletId, TabletSeq,
@@ -50,6 +53,7 @@ pub enum WalRecordPayload {
         payload_sha256: [u8; 32],
         series_defs: Vec<SeriesDef>,
         samples: Vec<TimedSample>,
+        exemplars: Vec<TimedExemplar>,
     },
     SecondaryReplicate {
         recorded_at: MonoMillis,
@@ -58,6 +62,7 @@ pub enum WalRecordPayload {
         piggybacked_committed_seq: TabletSeq,
         inline_series_defs: Vec<SeriesDef>,
         samples: Vec<TimedSample>,
+        exemplars: Vec<TimedExemplar>,
     },
     Fence {
         min_epoch: Epoch,
@@ -176,9 +181,13 @@ pub struct DecodedWalRecord {
 
 impl DecodedWalRecord {
     pub(crate) fn verify_frame_sequence(&self) -> Result<()> {
-        let samples = match &self.payload {
-            WalRecordPayload::PrimaryWrite { samples, .. }
-            | WalRecordPayload::SecondaryReplicate { samples, .. } => samples,
+        let (samples, exemplars) = match &self.payload {
+            WalRecordPayload::PrimaryWrite {
+                samples, exemplars, ..
+            }
+            | WalRecordPayload::SecondaryReplicate {
+                samples, exemplars, ..
+            } => (samples, exemplars),
             _ => return Ok(()),
         };
         // Retagged replication can legitimately carry an earlier epoch.
@@ -186,6 +195,9 @@ impl DecodedWalRecord {
         if samples
             .iter()
             .any(|row| row.origin.tablet_seq != self.header.tablet_seq.0)
+            || exemplars
+                .iter()
+                .any(|row| row.origin.tablet_seq != self.header.tablet_seq.0)
         {
             return Err(ContractError::CorruptFormat(
                 "sample sequence disagrees with WAL frame",
@@ -242,9 +254,11 @@ impl WalRecordPayload {
                 payload_sha256,
                 series_defs,
                 samples,
+                exemplars,
             } => {
                 check_item_count(series_defs.len())?;
                 check_item_count(samples.len())?;
+                check_item_count(exemplars.len())?;
                 body.push(1u8);
                 put_uvarint(body, recorded_at.0);
                 body.extend_from_slice(&sub_batch_id.to_le_bytes());
@@ -254,18 +268,25 @@ impl WalRecordPayload {
                     d.encode(body);
                 }
                 append_samples(body, samples)?;
+                let mut flags = 0u8;
                 let has_defs = !series_defs.is_empty();
+                if has_defs {
+                    flags |= WAL_FLAG_HAS_INLINE_SERIES_DEFS;
+                }
+                if !exemplars.is_empty() {
+                    flags |= WAL_FLAG_HAS_EXEMPLARS;
+                    put_uvarint(body, exemplars.len() as u64);
+                    for ex in exemplars {
+                        encode_timed_exemplar(body, ex);
+                    }
+                }
                 (
                     if has_defs {
                         WalFrameKind::SamplesWithDefs
                     } else {
                         WalFrameKind::Samples
                     },
-                    if has_defs {
-                        WAL_FLAG_HAS_INLINE_SERIES_DEFS
-                    } else {
-                        0
-                    },
+                    flags,
                     samples.len() as u32,
                 )
             }
@@ -276,9 +297,11 @@ impl WalRecordPayload {
                 piggybacked_committed_seq,
                 inline_series_defs,
                 samples,
+                exemplars,
             } => {
                 check_item_count(inline_series_defs.len())?;
                 check_item_count(samples.len())?;
+                check_item_count(exemplars.len())?;
                 body.push(2u8);
                 put_uvarint(body, recorded_at.0);
                 body.extend_from_slice(&sub_batch_id.to_le_bytes());
@@ -289,18 +312,25 @@ impl WalRecordPayload {
                     d.encode(body);
                 }
                 append_samples(body, samples)?;
+                let mut flags = 0u8;
                 let has_defs = !inline_series_defs.is_empty();
+                if has_defs {
+                    flags |= WAL_FLAG_HAS_INLINE_SERIES_DEFS;
+                }
+                if !exemplars.is_empty() {
+                    flags |= WAL_FLAG_HAS_EXEMPLARS;
+                    put_uvarint(body, exemplars.len() as u64);
+                    for ex in exemplars {
+                        encode_timed_exemplar(body, ex);
+                    }
+                }
                 (
                     if has_defs {
                         WalFrameKind::SamplesWithDefs
                     } else {
                         WalFrameKind::Samples
                     },
-                    if has_defs {
-                        WAL_FLAG_HAS_INLINE_SERIES_DEFS
-                    } else {
-                        0
-                    },
+                    flags,
                     samples.len() as u32,
                 )
             }
@@ -425,12 +455,33 @@ impl WalRecordPayload {
                 for _ in 0..n_samples {
                     samples.push(decode_timed_sample(&mut r)?);
                 }
+                let exemplars = if header.flags & WAL_FLAG_HAS_EXEMPLARS != 0 {
+                    let n_exemplars = usize::try_from(r.uvarint().map_err(|_| {
+                        ContractError::CorruptFormat("WAL PrimaryWrite n_exemplars")
+                    })?)
+                    .map_err(|_| {
+                        ContractError::CorruptFormat("WAL PrimaryWrite n_exemplars overflow")
+                    })?;
+                    if n_exemplars == 0 || n_exemplars > MAX_WAL_ITEMS {
+                        return Err(ContractError::CorruptFormat(
+                            "WAL PrimaryWrite n_exemplars out of bounds",
+                        ));
+                    }
+                    let mut out = Vec::with_capacity(n_exemplars.min(256));
+                    for _ in 0..n_exemplars {
+                        out.push(decode_timed_exemplar(&mut r)?);
+                    }
+                    out
+                } else {
+                    Vec::new()
+                };
                 WalRecordPayload::PrimaryWrite {
                     recorded_at,
                     sub_batch_id: SubBatchId::from_le_bytes(sb),
                     payload_sha256,
                     series_defs,
                     samples,
+                    exemplars,
                 }
             }
             2 => {
@@ -482,6 +533,26 @@ impl WalRecordPayload {
                 for _ in 0..n_samples {
                     samples.push(decode_timed_sample(&mut r)?);
                 }
+                let exemplars = if header.flags & WAL_FLAG_HAS_EXEMPLARS != 0 {
+                    let n_exemplars = usize::try_from(r.uvarint().map_err(|_| {
+                        ContractError::CorruptFormat("WAL SecondaryReplicate n_exemplars")
+                    })?)
+                    .map_err(|_| {
+                        ContractError::CorruptFormat("WAL SecondaryReplicate n_exemplars overflow")
+                    })?;
+                    if n_exemplars == 0 || n_exemplars > MAX_WAL_ITEMS {
+                        return Err(ContractError::CorruptFormat(
+                            "WAL SecondaryReplicate n_exemplars out of bounds",
+                        ));
+                    }
+                    let mut out = Vec::with_capacity(n_exemplars.min(256));
+                    for _ in 0..n_exemplars {
+                        out.push(decode_timed_exemplar(&mut r)?);
+                    }
+                    out
+                } else {
+                    Vec::new()
+                };
                 WalRecordPayload::SecondaryReplicate {
                     recorded_at,
                     sub_batch_id: SubBatchId::from_le_bytes(sb),
@@ -489,6 +560,7 @@ impl WalRecordPayload {
                     piggybacked_committed_seq,
                     inline_series_defs,
                     samples,
+                    exemplars,
                 }
             }
             3 => {
@@ -1048,13 +1120,15 @@ pub fn encode_wal_batch(
             WalRecordPayload::PrimaryWrite {
                 series_defs,
                 samples,
+                exemplars,
                 ..
-            } => 128 + series_defs.len() * 256 + samples.len() * 36,
+            } => 128 + series_defs.len() * 256 + samples.len() * 36 + exemplars.len() * 96,
             WalRecordPayload::SecondaryReplicate {
                 inline_series_defs,
                 samples,
+                exemplars,
                 ..
-            } => 128 + inline_series_defs.len() * 256 + samples.len() * 36,
+            } => 128 + inline_series_defs.len() * 256 + samples.len() * 36 + exemplars.len() * 96,
             _ => 96,
         })
         .sum();
@@ -1572,6 +1646,7 @@ mod encoding_tests {
             payload_sha256: [1; 32],
             series_defs: vec![def.clone()],
             samples: samples.clone(),
+            exemplars: Vec::new(),
         };
         let secondary = WalRecordPayload::SecondaryReplicate {
             recorded_at: MonoMillis(5001),
@@ -1580,6 +1655,7 @@ mod encoding_tests {
             piggybacked_committed_seq: TabletSeq(149),
             inline_series_defs: vec![def],
             samples,
+            exemplars: Vec::new(),
         };
         let fence = WalRecordPayload::Fence { min_epoch: epoch };
         let records = [
@@ -1662,6 +1738,7 @@ mod wait_tests {
                         payload_sha256: [0; 32],
                         series_defs: vec![],
                         samples: vec![],
+                        exemplars: vec![],
                     },
                 )
             })

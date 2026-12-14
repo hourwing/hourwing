@@ -424,6 +424,7 @@ mod tests {
             payload_sha256: [1; 32],
             series_defs: (1..=half).map(|n| def(1, n, epoch)).collect(),
             samples: vec![(last.series_id, 100, SampleValue::Float(1.0))],
+            exemplars: Vec::new(),
         };
         assert!(pool
             .submit_node_write_batch(NodeWriteBatch {
@@ -458,6 +459,7 @@ mod tests {
                     value: SampleValue::Float(seq as f64),
                     origin: OriginSeq::new(epoch, TabletSeq(seq), 0),
                 }],
+                exemplars: Vec::new(),
             };
             assert!(pool
                 .apply_node_replicate_batch(NodeReplicateBatch {
@@ -528,6 +530,7 @@ mod tests {
             payload_sha256: [2; 32],
             series_defs: vec![conflict],
             samples: vec![],
+            exemplars: Vec::new(),
         };
         pool.append_wal_or_poison(&[(primary, epoch, TabletSeq(2), scope, payload)])
             .unwrap();

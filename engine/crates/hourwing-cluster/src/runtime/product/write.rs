@@ -218,6 +218,19 @@ impl PrimaryWriteInput {
                 base = base.saturating_add(64usize.saturating_mul(sample_weight(&sample.value)));
             }
         }
+        for ex in &sub.exemplars {
+            let ex_bytes = 64usize.saturating_add(
+                ex.labels
+                    .iter()
+                    .map(|l| {
+                        16usize
+                            .saturating_add(l.name.len())
+                            .saturating_add(l.value.len())
+                    })
+                    .sum::<usize>(),
+            );
+            base = base.saturating_add(ex_bytes);
+        }
         // One HWRP frame fits in 512 bytes of headers plus 64 bytes per
         // definition (excluding labels) and per float row, even with maximum
         // varints. Histogram weight covers its header and >= 32 bytes per
@@ -721,6 +734,7 @@ fn remember_frame(batches: &mut ReplicaBatches, secondary: Option<NodeId>, frame
 }
 
 impl ClusterRuntime {
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn check_large_primary_frame(
         &self,
         sub: &RoutedTabletWrite,
@@ -728,6 +742,7 @@ impl ClusterRuntime {
         known: &[SeriesDef],
         rows: &[(SeriesId, i64, SampleValue)],
         starts: &[i64],
+        exemplars: &[WriteExemplar],
         limit: usize,
     ) -> Result<(), ClusterHttpError> {
         if sub.secondary_node.is_none() && self.single_replica() {
@@ -763,6 +778,21 @@ impl ClusterRuntime {
                 })
             })
             .collect::<Result<_, ClusterHttpError>>()?;
+        let exemplars = exemplars
+            .iter()
+            .enumerate()
+            .map(|(i, ex)| {
+                let ordinal = u32::try_from(i)
+                    .map_err(|_| ClusterHttpError::bad_data("exemplar ordinal overflow"))?;
+                Ok(TimedExemplar {
+                    series_id: ex.series_id,
+                    timestamp_ms: ex.timestamp_ms,
+                    value: ex.value,
+                    labels: ex.labels.clone(),
+                    origin: OriginSeq::new(sub.epoch, seq, ordinal),
+                })
+            })
+            .collect::<Result<_, ClusterHttpError>>()?;
         let frame = ReplicateWrite {
             group: sub.scope_group,
             tablet: sub.tablet_id,
@@ -774,6 +804,7 @@ impl ClusterRuntime {
             digest: sub.payload_sha256,
             definitions,
             rows,
+            exemplars,
         };
         wire::encode_replicate_writes(&[&frame], limit).map_err(|error| {
             ClusterHttpError::unavailable(format!("single secondary frame: {error}"))
@@ -919,6 +950,7 @@ impl ClusterRuntime {
                                     digest: frame.payload_sha256,
                                     definitions: frame.inline_series_defs,
                                     rows: frame.samples,
+                                    exemplars: frame.exemplars,
                                 },
                             );
                         }
@@ -1000,6 +1032,7 @@ impl ClusterRuntime {
                     digest: item.payload_sha256,
                     definitions: std::mem::take(&mut item.inline_defs),
                     rows: std::mem::take(&mut item.replicate_samples),
+                    exemplars: std::mem::take(&mut item.replicate_exemplars),
                 },
             );
         }
@@ -1424,6 +1457,7 @@ mod tests {
             payload_sha256: [digest; 32],
             label_arena: Vec::new(),
             series: Vec::new(),
+            exemplars: Vec::new(),
         };
         batch.push_canonical_series(
             SlotId(0),
@@ -1786,6 +1820,7 @@ mod tests {
                     value: SampleValue::Float(1.0),
                     origin,
                 }],
+                exemplars: Vec::new(),
             }
         };
         let batch = NodeReplicateBatch {
@@ -1868,6 +1903,7 @@ mod tests {
             payload_sha256: request.payload_sha256,
             samples: vec![(definition.series_id, 1, SampleValue::Float(1.0))],
             series_defs: vec![definition],
+            exemplars: Vec::new(),
         };
         let first = pool.submit_node_write_batch(NodeWriteBatch {
             sub_batches: vec![original],
@@ -3160,7 +3196,7 @@ mod tests {
         let server_a = tokio::spawn(primary_rpc.serve(listener_a, {
             let primary = primary.clone();
             let mixed_checks = mixed_checks.clone();
-            move |peer, method, body| {
+            move |_peer, method, body| {
                 let primary = primary.clone();
                 let mixed_checks = mixed_checks.clone();
                 async move {
@@ -3174,17 +3210,11 @@ mod tests {
                         assert_eq!(reply["leases"].as_array().unwrap().len(), 1);
                         return Ok(response);
                     }
-                    if method == peer_rpc::EXEMPLAR_WRITE {
-                        return primary.receive_product_rpc(peer, method, &body);
-                    }
                     assert_eq!(method, peer_rpc::VERIFY_BATCH);
                     let batch: Vec<ProductReadTicket> = serde_json::from_slice(&body).unwrap();
                     assert_eq!(batch.len(), 1);
                     assert_eq!(batch[0].ticket.tablet_id, TabletId(1));
-                    if mixed_checks.fetch_add(1, Ordering::Relaxed) == 1 {
-                        // Only the first check of the exemplar-bearing retry succeeds.
-                        return primary.receive_product_rpc(peer, method, &body);
-                    }
+                    mixed_checks.fetch_add(1, Ordering::Relaxed);
                     Err("simulated mixed write lease loss".into())
                 }
             }
@@ -3209,31 +3239,28 @@ mod tests {
                     passthrough_scope_org_id: None,
                     is_platform_admin: false,
                 };
-                let mut plan = DecodedWritePlan {
-                    floats: 2,
-                    histograms: 0,
-                    tablet_batches: mixed(),
-                    exemplars: Default::default(),
-                };
+                let mut batches = mixed();
+                let mut exemplars = 0;
                 if with_exemplar {
                     // The exemplar belongs to the accepted series on shared tablet 1.
-                    let raw = b"\x0a\x1d\x0a\x13\x0a\x08__name__\x12\x07grouped\
-                                \x12\x02\x10\x07\x1a\x02\x18\x07";
-                    plan.exemplars = decode_and_route_write(
-                        WriteProtocol::V1,
-                        raw,
-                        raw,
-                        ScopeId::DEFAULT,
-                        false,
-                        &write_test_snapshot(),
-                        Some(WriteExtras {
-                            metadata: &mut |_| {},
-                            exemplars: &runtime.exemplars,
-                        }),
-                    )
-                    .unwrap()
-                    .exemplars;
+                    batches[0].sub_batch_id = SubBatchId(70);
+                    batches[0].payload_sha256 = [70; 32];
+                    batches[0].exemplars.push(RoutedExemplar {
+                        series_idx: 0,
+                        timestamp_ms: 7,
+                        value: 1.0,
+                        labels: vec![CanonicalLabel::new("trace_id", "t7").unwrap()],
+                    });
+                    exemplars = 1;
                 }
+                let plan = DecodedWritePlan {
+                    floats: 2,
+                    histograms: 0,
+                    exemplars,
+                    invalid_exemplars: 0,
+                    limited_exemplars: 0,
+                    tablet_batches: batches,
+                };
                 runtime
                     .dispatch_authorized_write(&auth, plan, &MetadataUpdates::default())
                     .unwrap_err()
@@ -3249,7 +3276,7 @@ mod tests {
             let retry = dispatch(&secondary, true);
             assert_eq!(retry.status_code, 503);
             assert!(retry.message.contains("simulated mixed write lease loss"));
-            assert_eq!(mixed_checks.load(Ordering::Relaxed), 3);
+            assert_eq!(mixed_checks.load(Ordering::Relaxed), 2);
             assert_eq!(retry.written, WriteSummary::default());
             assert_eq!(secondary.metrics_snapshot().samples_ingested, 0);
             for (runtime, accepted) in [(&primary, 1), (&secondary, 0)] {

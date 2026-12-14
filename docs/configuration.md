@@ -615,18 +615,14 @@ Metrics get the names Prometheus 3 gives them by default: `http.server.duration`
 
 A request succeeds with HTTP 200 once all of its samples are on two disks. Data points that cannot be converted are rejected without failing the rest: the response's `partial_success` counts them in `rejected_data_points` and names the first problem in `error_message`, and the Collector logs it. Any other error returns a `google.rpc.Status` in the request's format with the status codes of remote write (400, 413, 415, 429, 503). After a 503 the client retries the whole request; points already written are rewritten with the same values.
 
-**Exemplars.** Remote Write 1.0, Remote Write 2.0 and OTLP exemplars are accepted, and `GET` or `POST /api/v1/query_exemplars?query=…&start=…&end=…` returns them as Prometheus does, so Grafana can link a metric to its trace. As in Prometheus, they are best effort and kept in memory only:
+**Exemplars.** Remote Write 1.0, Remote Write 2.0 and OTLP exemplars are accepted, and `GET` or `POST /api/v1/query_exemplars?query=…&start=…&end=…` returns them as Prometheus does, so Grafana can link a metric to its trace. Exemplars are durably persisted on disk through the same tablet storage path as samples:
 
-- Each available replica can keep its own copy. Restarting both replicas loses both in-memory copies.
-- Each storage node keeps exemplars within 1/128 of its memory target (1–64 MiB) and evicts the oldest first. An exemplar older than the newest of its series, a duplicate of it, an exemplar whose labels exceed 128 characters or repeat a name is dropped.
-- The ingress charges the estimated size of the expanded series labels and each replica copy before buffering a series. This includes repeated references to the same Remote Write 2.0 symbol. A full allowance drops excess exemplars without rejecting valid metric samples. Forwarding starts only after the samples pass the usual durable write checks. The sample response does not wait for exemplar delivery.
-- Local selection, decoded peer results, merging and the response body use the query memory allowance. If the coordinator runs out of query memory, narrow the selector or time range. A query response names in `warnings` any storage node that did not answer or returned only part of its exemplars.
+- Valid exemplars travel inline with their series' tablet write through the shared WAL (`WAL_FLAG_HAS_EXEMPLARS`), RF=2 replication (or local disk in single-node mode), L0/L1 part files (format v3), compaction and HashSplit, streaming backfill, and retention TTL. Committed exemplars survive replica failover and full cluster restarts.
+- Non-exemplar writes incur zero extra WAL, wire, or disk bytes, and PromQL sample/rate queries skip exemplar blocks completely.
+- Exemplar labels follow Prometheus' rules: valid UTF-8, non-empty unique names, and at most 128 characters total across names and values; invalid exemplars or exemplars exceeding the per-request limit (100,000 exemplars / 16 MiB decoder scratch) are dropped without rejecting valid metric samples.
+- `GET|POST /api/v1/query_exemplars` routes through `plan_query_fanout` to each tablet's serving primary (`EXEMPLAR_READ`), uses the tablet's inverted label index to prune candidates without touching other tenants' L0 sections, verifies every primary read lease before returning, and enforces the query memory allowance (8 MiB per tablet reply, 32 MiB before merge, 16 MiB HTTP response).
 
 | Metric | Meaning |
 | --- | --- |
-| `hourwing_exemplars_stored`, `hourwing_exemplars_series`, `hourwing_exemplars_tenants` | Exemplars, series and tenants this node holds |
-| `hourwing_exemplars_stored_bytes`, `hourwing_exemplars_limit_bytes`, `hourwing_exemplars_limit` | Estimated bytes held and the byte and count limits |
-| `hourwing_exemplars_pending_bytes` | Estimated bytes reserved during collection, queueing and delivery to replicas |
-| `hourwing_exemplars_accepted_total` | Exemplars of acknowledged writes handed to the replicas |
-| `hourwing_exemplars_dropped_total{reason}` | `invalid` labels or request count limit, `memory_limit` at collection, `rejected_tablet` on partial ingestion, `out_of_order`, `queue_full` on the ingress, `send_failed` to a replica |
-| `hourwing_exemplars_evicted_total` | Exemplars evicted by newer ones |
+| `hourwing_exemplars_accepted_total` | Exemplars durably committed on acknowledged writes |
+| `hourwing_exemplars_dropped_total{reason}` | `invalid` labels, `request_limit` per-request count/scratch cap, or `rejected_tablet` on partial quota rejection |

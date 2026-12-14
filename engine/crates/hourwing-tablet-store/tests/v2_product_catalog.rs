@@ -46,6 +46,7 @@ fn frame(
         piggybacked_committed_seq: seq,
         inline_series_defs: definitions,
         samples,
+        exemplars: Vec::new(),
     }
 }
 

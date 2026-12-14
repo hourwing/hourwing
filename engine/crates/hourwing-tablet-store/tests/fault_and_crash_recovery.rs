@@ -119,6 +119,7 @@ fn seed_baseline_cluster() -> (
                     payload_sha256: [round as u8; 32],
                     series_defs: s2_defs,
                     samples: s2_pts,
+                    exemplars: Vec::new(),
                 },
                 TabletWriteSubBatch {
                     tablet_id: TabletId(1),
@@ -128,6 +129,7 @@ fn seed_baseline_cluster() -> (
                     payload_sha256: [round as u8 + 50; 32],
                     series_defs: s3_defs,
                     samples: s3_pts,
+                    exemplars: Vec::new(),
                 },
             ],
         };
@@ -234,6 +236,7 @@ fn faultfs_wal_write_eio_enospc_sync_failure_and_torn_write_never_advance_durabl
                 payload_sha256: [0xee; 32],
                 series_defs: vec![new_def.clone()],
                 samples: vec![(new_def.series_id, 50_000, SampleValue::Float(1.0))],
+                exemplars: Vec::new(),
             }],
         });
 
@@ -261,6 +264,7 @@ fn faultfs_wal_write_eio_enospc_sync_failure_and_torn_write_never_advance_durabl
                 payload_sha256: [0xef; 32],
                 series_defs: Vec::new(),
                 samples: Vec::new(),
+                exemplars: Vec::new(),
             }],
         });
         assert!(second.results[0].is_err());
@@ -384,6 +388,7 @@ fn faultfs_sweeps_every_io_step_across_l0_checkpoint_l0_split_union_merge_and_2k
             payload_sha256: [0x55; 32],
             series_defs: vec![extra_def.clone()],
             samples: vec![(extra_def.series_id, 9_000, SampleValue::Float(77.0))],
+            exemplars: Vec::new(),
         }],
     };
     oracle.submit_node_write_batch(extra_batch.clone());
@@ -820,6 +825,7 @@ fn exercise_concurrent_online_publication(case: PublicationCase) {
                 payload_sha256: [value; 32],
                 series_defs: definitions,
                 samples,
+                exemplars: Vec::new(),
             }],
         });
         let seq = outcome.results[0].as_ref().unwrap().receipt.tablet_seq;
@@ -1099,6 +1105,7 @@ fn online_l1_merges_while_every_visit_produces_a_new_l0() {
                         value as i64,
                         SampleValue::Float(value as f64),
                     )],
+                    exemplars: Vec::new(),
                 }],
             });
             let seq = outcome.results[0].as_ref().unwrap().receipt.tablet_seq;
@@ -1217,6 +1224,7 @@ fn check_small_checkpoints(scope_count: u32) {
                 payload_sha256: [round as u8; 32],
                 series_defs: (round == 1).then(|| def.clone()).into_iter().collect(),
                 samples: vec![(def.series_id, now_ms, SampleValue::Float(round as f64))],
+                exemplars: Vec::new(),
             })
             .collect();
         {

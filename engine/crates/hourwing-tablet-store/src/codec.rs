@@ -7,11 +7,15 @@ mod page;
 use self::page::PageEncoder;
 use hourwing_encoding::varint::{put_len_bytes, put_uvarint, put_varint, Reader};
 use hourwing_tablet_contract::coverage::TimeRange;
-use hourwing_tablet_contract::engine::{LogicalSliceChunk, LogicalSliceSelector, TimedSample};
+use hourwing_tablet_contract::engine::{
+    validate_exemplar_labels, LogicalSliceChunk, LogicalSliceSelector, TimedExemplar, TimedSample,
+    MAX_EXEMPLAR_LABEL_RUNES,
+};
 use hourwing_tablet_contract::error::{ContractError, Result};
 use hourwing_tablet_contract::format::protocol_digest;
 use hourwing_tablet_contract::ids::{Epoch, OriginSeq, ReadWatermark, SeriesId, TabletSeq};
 use hourwing_tablet_contract::parts::{SeriesIdBitmap, SeriesTimeBounds};
+use hourwing_tablet_contract::series::CanonicalLabel;
 use hourwing_tablet_contract::{Histogram, HistogramCounts, ResetHint, SampleValue, Span};
 use roaring::RoaringTreemap;
 use std::cell::RefCell;
@@ -622,6 +626,216 @@ fn finish_timed_sample(
     })
 }
 
+/// Target uncompressed size per framed zstd chunk inside an L0/L1 exemplar block (`256 KiB`).
+const TARGET_EXEMPLAR_CHUNK_RAW_BYTES: usize = 256 * 1024;
+const MAX_EXEMPLAR_CHUNKS: usize = 1 << 16;
+
+/// Encodes one standalone [`TimedExemplar`] into `out`.
+pub fn encode_timed_exemplar(out: &mut Vec<u8>, ex: &TimedExemplar) {
+    put_uvarint(out, ex.series_id.0);
+    put_varint(out, ex.timestamp_ms);
+    out.extend_from_slice(&ex.value.to_bits().to_le_bytes());
+    encode_origin_seq(out, ex.origin);
+    put_uvarint(out, ex.labels.len() as u64);
+    for lbl in &ex.labels {
+        put_len_bytes(out, lbl.name.as_bytes());
+        put_len_bytes(out, lbl.value.as_bytes());
+    }
+}
+
+/// Decodes and validates one standalone [`TimedExemplar`].
+pub fn decode_timed_exemplar(r: &mut Reader<'_>) -> Result<TimedExemplar> {
+    let raw_id = r
+        .uvarint()
+        .map_err(|_| ContractError::CorruptFormat("TimedExemplar series_id"))?;
+    let series_id = SeriesId::try_from_raw(raw_id)?;
+    let timestamp_ms = r
+        .varint()
+        .map_err(|_| ContractError::CorruptFormat("TimedExemplar timestamp_ms"))?;
+    let v_bytes = r
+        .bytes(8)
+        .map_err(|_| ContractError::CorruptFormat("TimedExemplar value"))?;
+    let value = f64::from_bits(u64::from_le_bytes([
+        v_bytes[0], v_bytes[1], v_bytes[2], v_bytes[3], v_bytes[4], v_bytes[5], v_bytes[6],
+        v_bytes[7],
+    ]));
+    let origin = decode_origin_seq(r)?;
+    let n_labels = usize::try_from(
+        r.uvarint()
+            .map_err(|_| ContractError::CorruptFormat("TimedExemplar label count"))?,
+    )
+    .map_err(|_| ContractError::CorruptFormat("TimedExemplar label count overflow"))?;
+    if n_labels > MAX_EXEMPLAR_LABEL_RUNES {
+        return Err(ContractError::CorruptFormat(
+            "TimedExemplar label count exceeds limit",
+        ));
+    }
+    let mut labels = Vec::with_capacity(n_labels);
+    for _ in 0..n_labels {
+        let name_raw = r
+            .len_bytes()
+            .map_err(|_| ContractError::CorruptFormat("TimedExemplar label name"))?;
+        let val_raw = r
+            .len_bytes()
+            .map_err(|_| ContractError::CorruptFormat("TimedExemplar label value"))?;
+        let name = std::str::from_utf8(name_raw)
+            .map_err(|_| ContractError::CorruptFormat("TimedExemplar label name UTF-8"))?;
+        let val = std::str::from_utf8(val_raw)
+            .map_err(|_| ContractError::CorruptFormat("TimedExemplar label value UTF-8"))?;
+        labels.push(CanonicalLabel::new(name, val)?);
+    }
+    validate_exemplar_labels(&labels)?;
+    Ok(TimedExemplar {
+        series_id,
+        timestamp_ms,
+        value,
+        labels,
+        origin,
+    })
+}
+
+/// Sorts exemplars deterministically and deduplicates exact duplicates within the same
+/// `(epoch, tablet_seq)` while preserving distinct sequence versions for historical cuts.
+pub fn compact_exemplar_versions(mut exemplars: Vec<TimedExemplar>) -> Vec<TimedExemplar> {
+    if exemplars.len() <= 1 {
+        return exemplars;
+    }
+    exemplars.sort_by(|a, b| {
+        a.series_id
+            .cmp(&b.series_id)
+            .then_with(|| a.cmp_order(b))
+            .then_with(|| a.origin.epoch.cmp(&b.origin.epoch))
+            .then_with(|| a.origin.tablet_seq.cmp(&b.origin.tablet_seq))
+            .then_with(|| a.origin.ordinal.cmp(&b.origin.ordinal))
+    });
+    exemplars.dedup_by(|later, kept| {
+        if later.same_point(kept)
+            && later.origin.epoch == kept.origin.epoch
+            && later.origin.tablet_seq == kept.origin.tablet_seq
+        {
+            std::mem::swap(kept, later);
+            true
+        } else {
+            false
+        }
+    });
+    exemplars
+}
+
+/// Encodes a non-empty slice of exemplars as chunked zstd framed blocks directly into `out`.
+pub(crate) fn encode_exemplar_block(
+    out: &mut Vec<u8>,
+    exemplars: &[TimedExemplar],
+    zstd_level: i32,
+) -> Result<()> {
+    if exemplars.is_empty() {
+        return Ok(());
+    }
+    let mut chunks: Vec<Vec<u8>> = Vec::new();
+    let mut cur_rows: Vec<&TimedExemplar> = Vec::new();
+    let mut cur_est = 0usize;
+    let flush_chunk = |rows: &mut Vec<&TimedExemplar>, chunks: &mut Vec<Vec<u8>>| {
+        if rows.is_empty() {
+            return;
+        }
+        let mut raw = Vec::with_capacity(rows.len() * 64);
+        put_uvarint(&mut raw, rows.len() as u64);
+        for ex in rows.drain(..) {
+            encode_timed_exemplar(&mut raw, ex);
+        }
+        chunks.push(raw);
+    };
+    for ex in exemplars {
+        let est = 40
+            + ex.labels
+                .iter()
+                .map(|l| l.name.len() + l.value.len() + 4)
+                .sum::<usize>();
+        if !cur_rows.is_empty() && cur_est + est > TARGET_EXEMPLAR_CHUNK_RAW_BYTES {
+            flush_chunk(&mut cur_rows, &mut chunks);
+            cur_est = 0;
+        }
+        cur_rows.push(ex);
+        cur_est += est;
+    }
+    flush_chunk(&mut cur_rows, &mut chunks);
+    if chunks.len() > MAX_EXEMPLAR_CHUNKS {
+        return Err(ContractError::InvalidArgument(
+            "exemplar block chunk count exceeds limit",
+        ));
+    }
+    put_uvarint(out, chunks.len() as u64);
+    for raw in chunks {
+        let mut framed = Vec::new();
+        append_framed_block(&mut framed, &raw, zstd_level, 0)?;
+        put_uvarint(out, framed.len() as u64);
+        out.extend_from_slice(&framed);
+    }
+    Ok(())
+}
+
+/// Decodes chunked zstd framed exemplar blocks from `bytes`, verifying exact count and feeding
+/// matching exemplars to `on_exemplar`.
+pub(crate) fn decode_exemplar_block_visit(
+    bytes: &[u8],
+    expected_count: u64,
+    mut on_exemplar: impl FnMut(TimedExemplar) -> Result<()>,
+) -> Result<()> {
+    if bytes.is_empty() && expected_count == 0 {
+        return Ok(());
+    }
+    let mut r = Reader::new(bytes);
+    let n_chunks = usize::try_from(
+        r.uvarint()
+            .map_err(|_| ContractError::CorruptFormat("exemplar block chunk count"))?,
+    )
+    .map_err(|_| ContractError::CorruptFormat("exemplar block chunk count overflow"))?;
+    if n_chunks == 0 || n_chunks > MAX_EXEMPLAR_CHUNKS {
+        return Err(ContractError::CorruptFormat(
+            "exemplar block chunk count out of bounds",
+        ));
+    }
+    let mut decoded_total = 0u64;
+    for _ in 0..n_chunks {
+        let framed_len = usize::try_from(
+            r.uvarint()
+                .map_err(|_| ContractError::CorruptFormat("exemplar chunk length"))?,
+        )
+        .map_err(|_| ContractError::CorruptFormat("exemplar chunk length overflow"))?;
+        let framed = r
+            .bytes(framed_len)
+            .map_err(|_| ContractError::CorruptFormat("exemplar chunk truncated"))?;
+        let raw = decompress_framed_block(framed)?;
+        let mut cr = Reader::new(&raw);
+        let count = usize::try_from(
+            cr.uvarint()
+                .map_err(|_| ContractError::CorruptFormat("exemplar chunk row count"))?,
+        )
+        .map_err(|_| ContractError::CorruptFormat("exemplar chunk row count overflow"))?;
+        for _ in 0..count {
+            let ex = decode_timed_exemplar(&mut cr)?;
+            decoded_total += 1;
+            on_exemplar(ex)?;
+        }
+        if !cr.is_empty() {
+            return Err(ContractError::CorruptFormat(
+                "trailing bytes in exemplar chunk",
+            ));
+        }
+    }
+    if !r.is_empty() {
+        return Err(ContractError::CorruptFormat(
+            "trailing bytes in exemplar block",
+        ));
+    }
+    if decoded_total != expected_count {
+        return Err(ContractError::CorruptFormat(
+            "exemplar block count disagrees with metadata",
+        ));
+    }
+    Ok(())
+}
+
 /// Decodes one standalone [`TimedSample`].
 pub fn decode_timed_sample(r: &mut Reader<'_>) -> Result<TimedSample> {
     let id = decode_sample_id(r)?;
@@ -1184,10 +1398,11 @@ fn read_treemap(r: &mut Reader<'_>) -> Result<RoaringTreemap> {
 pub(crate) fn decode_part_series_index(
     r: &mut Reader<'_>,
     base_ts: i64,
+    allow_empty: bool,
 ) -> Result<(SeriesIdBitmap, Vec<SeriesTimeBounds>)> {
     let tree = read_treemap(r)?;
     let rows = decode_series_time_bounds(r, base_ts)?;
-    if tree.is_empty()
+    if (!allow_empty && tree.is_empty())
         || tree.len() != rows.len() as u64
         || !tree.iter().eq(rows.iter().map(|row| row.series_id.0))
     {
@@ -1201,6 +1416,7 @@ pub(crate) fn decode_part_series_index(
 /// Validate the index against its enclosing L0 section or L1 part before
 /// allowing whole-part visibility, time pruning or a binary search on IDs.
 /// This only visits metadata. Page bodies are verified on demand.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_page_index(
     r: &mut Reader<'_>,
     page_bytes: u64,
@@ -1209,10 +1425,19 @@ pub(crate) fn decode_page_index(
     samples: u64,
     min_origin: OriginSeq,
     max_origin: OriginSeq,
+    has_exemplars: bool,
 ) -> Result<Vec<PageIndexEntry>> {
     let count = r
         .uvarint()
         .map_err(|_| ContractError::CorruptFormat("part page count"))?;
+    if samples == 0 && has_exemplars {
+        if count != 0 || page_bytes != 0 || !bounds.is_empty() {
+            return Err(ContractError::CorruptFormat(
+                "exemplar-only part has non-empty sample page index",
+            ));
+        }
+        return Ok(Vec::new());
+    }
     if !(1..=MAX_PART_PAGES as u64).contains(&count) {
         return Err(ContractError::CorruptFormat(
             "part page count out of bounds",
@@ -1310,10 +1535,12 @@ pub(crate) fn decode_page_index(
         remaining = &remaining[n - usize::from(continues)..];
         continued = continues;
     }
-    if !remaining.is_empty()
-        || (lo, hi) != (min_origin, max_origin)
-        || (min_ts, max_ts) != (time.min_ts, time.max_ts)
-    {
+    let extrema_ok = if has_exemplars {
+        lo >= min_origin && hi <= max_origin && min_ts >= time.min_ts && max_ts <= time.max_ts
+    } else {
+        (lo, hi) == (min_origin, max_origin) && (min_ts, max_ts) == (time.min_ts, time.max_ts)
+    };
+    if !remaining.is_empty() || !extrema_ok {
         return Err(ContractError::CorruptFormat("part page extrema mismatch"));
     }
     Ok(pages)
@@ -1619,6 +1846,27 @@ pub fn compute_logical_slice_digest(
             hash_sample_value_for_slice_digest(&mut bytes, &s.value);
         }
     }
+    if chunks.iter().any(|c| !c.exemplars.is_empty()) {
+        bytes.extend_from_slice(b"exemplars");
+        for c in chunks {
+            bytes.extend_from_slice(&(c.exemplars.len() as u64).to_le_bytes());
+            for e in &c.exemplars {
+                bytes.extend_from_slice(&e.series_id.0.to_le_bytes());
+                bytes.extend_from_slice(&e.timestamp_ms.to_le_bytes());
+                bytes.extend_from_slice(&e.value.to_bits().to_le_bytes());
+                bytes.extend_from_slice(&e.origin.epoch.to_le_bytes());
+                bytes.extend_from_slice(&e.origin.tablet_seq.to_le_bytes());
+                bytes.extend_from_slice(&e.origin.ordinal.to_le_bytes());
+                bytes.extend_from_slice(&(e.labels.len() as u64).to_le_bytes());
+                for lbl in &e.labels {
+                    bytes.extend_from_slice(&(lbl.name.len() as u64).to_le_bytes());
+                    bytes.extend_from_slice(lbl.name.as_bytes());
+                    bytes.extend_from_slice(&(lbl.value.len() as u64).to_le_bytes());
+                    bytes.extend_from_slice(lbl.value.as_bytes());
+                }
+            }
+        }
+    }
     protocol_digest(b"logical-slice", &bytes)
 }
 
@@ -1731,6 +1979,7 @@ mod tests {
                 0,
                 OriginSeq::ZERO,
                 OriginSeq::ZERO,
+                false,
             ),
             Err(ContractError::CorruptFormat(
                 "part page count out of bounds"
@@ -1782,6 +2031,7 @@ mod tests {
             section.sample_count,
             section.min_origin,
             section.max_origin,
+            false,
         )
     }
 
@@ -1962,7 +2212,7 @@ mod tests {
         encode_series_bitmap(&mut encoded, &bitmap).unwrap();
         encode_series_time_bounds(&mut encoded, 0, &rows).unwrap();
         assert!(matches!(
-            decode_part_series_index(&mut Reader::new(&encoded), 0),
+            decode_part_series_index(&mut Reader::new(&encoded), 0, false),
             Err(ContractError::CorruptFormat(_))
         ));
     }
@@ -2296,6 +2546,7 @@ mod tests {
                 payload_sha256: [0; 32],
                 series_defs: vec![],
                 samples,
+                exemplars: Vec::new(),
             }
             .encode_with_lsn_into(
                 1,

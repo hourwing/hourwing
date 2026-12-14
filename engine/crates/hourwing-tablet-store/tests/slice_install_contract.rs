@@ -76,6 +76,7 @@ fn write(pool: &mut Pool, scope: ScopeId, n: u64) {
             payload_sha256: [n as u8; 32],
             series_defs: if fresh { vec![def] } else { Vec::new() },
             samples: vec![(id, 100 * n as i64, SampleValue::Float(n as f64))],
+            exemplars: Vec::new(),
         }],
     });
     assert!(matches!(out.results.as_slice(), [Ok(_)]), "{out:?}");

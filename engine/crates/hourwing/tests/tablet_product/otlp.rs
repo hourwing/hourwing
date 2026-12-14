@@ -174,12 +174,13 @@ fn otlp_json() -> String {
 }
 
 /// OTLP over HTTP in JSON and protobuf lands in the same series as remote write, with
-/// Prometheus' names; exemplars from OTLP and remote write are kept by both replicas of their
-/// series, stay within their tenant and survive the crash of one replica.
+/// Prometheus' names; exemplars from OTLP and remote write are durably persisted on both
+/// replicas, stay within their tenant, survive the crash of one replica without warnings,
+/// and survive a full three-node cluster restart.
 #[test]
 fn tablet_product_otlp_and_exemplars_survive_a_replica_crash() {
     let temp = tempfile::tempdir().unwrap();
-    let (mut nodes, _, _) = start_nodes(temp.path(), json!({"cluster": "otlp"}));
+    let (mut nodes, _, config) = start_nodes(temp.path(), json!({"cluster": "otlp"}));
     wait_for_ready_ingresses(&nodes);
     wait_for_query_readiness(&nodes[1], "", "orders_total", &[]);
     let path = "/api/v1/otlp/v1/metrics";
@@ -291,21 +292,38 @@ fn tablet_product_otlp_and_exemplars_survive_a_replica_crash() {
         .then_some(())
     });
 
-    // Without the series' primary, an ingress without a copy still finds the secondary's.
+    // Without the series' primary, PacificA promotes the secondary with every committed
+    // exemplar on disk, so an ingress without a local copy answers cleanly with no warnings.
     let (primary, secondary) = pair(tablet(ScopeId::DEFAULT, "exemplar_probe", "x"));
     let third = 6 - primary - secondary;
     nodes[primary as usize - 1].kill();
-    let reply = eventually("the secondary's exemplar after the primary crashed", || {
-        let reply = exemplars(&nodes[third as usize - 1], "", "exemplar_probe");
-        reply.get("warnings").is_some().then_some(reply)
-    });
+    let reply = exemplars(&nodes[third as usize - 1], "", "exemplar_probe");
     assert_eq!(
         reply["data"][0]["exemplars"][0]["labels"]["trace_id"], "tenant-default",
         "{reply}"
     );
-    let warning = reply["warnings"][0].as_str().unwrap();
     assert!(
-        warning.contains(&format!("storage node {primary}")),
-        "{warning}"
+        reply.get("warnings").is_none(),
+        "durable promoted replica should serve exemplars without warnings: {reply}"
     );
+
+    // Full three-node restart: all OTLP and Remote Write exemplars survive on disk across tenants.
+    for node in &mut nodes {
+        if node.child.is_some() {
+            node.kill();
+        }
+    }
+    for node in &mut nodes {
+        node.start(&config, false);
+    }
+    wait_for_ready_ingresses(&nodes);
+    wait_for_dual_coverage(&nodes[0], "recovered cluster with durable exemplars");
+    let after_otlp = exemplars(&nodes[1], "", "orders_total");
+    assert_eq!(
+        after_otlp["data"][0]["exemplars"][0]["labels"]["trace_id"],
+        "0af7651916cd43dd8448eb211c80319c",
+        "{after_otlp}"
+    );
+    assert_eq!(traces(&nodes[2], ""), ["tenant-default"]);
+    assert_eq!(traces(&nodes[2], "/r/other"), ["tenant-other"]);
 }

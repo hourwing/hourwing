@@ -80,6 +80,7 @@ fn write(pool: &mut Pool, epoch: Epoch, round: u64, series: u64, ts: i64, commit
             payload_sha256: [round as u8; 32],
             series_defs: defs,
             samples,
+            exemplars: Vec::new(),
         }],
     });
     assert!(outcome.results.iter().all(Result::is_ok), "{outcome:?}");
@@ -1607,6 +1608,7 @@ fn empty_writes_cannot_reserve_a_sequence_or_supply_a_replication_origin() {
         payload_sha256: [1; 32],
         series_defs: vec![def.clone()],
         samples: Vec::new(),
+        exemplars: Vec::new(),
     };
     let mut valid = empty.clone();
     valid

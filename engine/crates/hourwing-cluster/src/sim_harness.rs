@@ -903,6 +903,7 @@ impl DiskClusterSimHarness {
                     payload_sha256: rec.payload_sha256,
                     inline_series_defs: inline_defs,
                     samples: rec.samples.clone(),
+                    exemplars: Vec::new(),
                     piggybacked_committed_seq: prev_committed,
                 });
                 if learner_opt.is_some() {
@@ -915,6 +916,7 @@ impl DiskClusterSimHarness {
                         payload_sha256: rec.payload_sha256,
                         inline_series_defs: rec.all_batch_defs.clone(),
                         samples: rec.samples.clone(),
+                        exemplars: Vec::new(),
                         piggybacked_committed_seq: prev_committed,
                     });
                 }
@@ -1147,6 +1149,7 @@ impl DiskClusterSimHarness {
                     payload_sha256: sb.payload_sha256,
                     series_defs: newly_allocated_defs.clone(),
                     samples: raw_samples,
+                    exemplars: Vec::new(),
                 });
                 submit_meta.push((
                     sb.scope_group,
@@ -1270,6 +1273,7 @@ impl DiskClusterSimHarness {
                         payload_sha256: rec.payload_sha256,
                         inline_series_defs: inline_defs,
                         samples: rec.samples.clone(),
+                        exemplars: Vec::new(),
                         piggybacked_committed_seq: cur_comm,
                     });
             }
@@ -1287,6 +1291,7 @@ impl DiskClusterSimHarness {
                         payload_sha256: rec.payload_sha256,
                         inline_series_defs: rec.all_batch_defs.clone(),
                         samples: rec.samples.clone(),
+                        exemplars: Vec::new(),
                         piggybacked_committed_seq: cur_comm,
                     });
             }
@@ -2048,6 +2053,7 @@ impl DiskClusterSimHarness {
                         payload_sha256: rec.payload_sha256,
                         inline_series_defs: rec.all_batch_defs.clone(),
                         samples: rec.samples.clone(),
+                        exemplars: Vec::new(),
                         piggybacked_committed_seq: p_comm,
                     });
                 }

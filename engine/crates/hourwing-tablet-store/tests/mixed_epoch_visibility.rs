@@ -92,6 +92,7 @@ fn install(fs: &CrashFs, rows: Vec<TimedSample>) {
         scope_id: SCOPE,
         series_defs: vec![def],
         samples: rows,
+        exemplars: Vec::new(),
     }];
     let header = LogicalSliceHeader {
         content_sha256: compute_logical_slice_digest(&selector, &chunks),

@@ -57,7 +57,7 @@ use hourwing_tablet_contract::{
     OriginSeq, PrimarySeriesAllocator, ReadExecutionTicket, ReadWatermark, ScopeGroupId, ScopeId,
     SeriesDef, SimStepEngine, SlotId, SlotRange, SubBatchId, TabletFenceState, TabletId,
     TabletRegistration, TabletReplicateFrame, TabletRole, TabletSeq, TabletStorageEngine,
-    TabletWriteSubBatch, TimeRange, TimedSample, SLOTS_PER_GROUP,
+    TabletWriteSubBatch, TimeRange, TimedExemplar, TimedSample, WriteExemplar, SLOTS_PER_GROUP,
 };
 use hourwing_tablet_store::{
     PersistentTabletPool, PreparedCommitAdvance, PreparedReplicateBatch, PreparedWriteBatch,
@@ -133,14 +133,20 @@ pub enum DiscoveryEndpoint {
     LabelValues(String),
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct WriteCounts {
     pub floats: usize,
     pub histograms: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub exemplars: usize,
 }
 
-/// What an acknowledged write stored: samples durable on both replicas, and exemplars handed
-/// to the best-effort in-memory buffers.
+/// What an acknowledged write stored: samples and exemplars durable on both replicas
+/// (or on the local disk in single-node mode).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WriteSummary {
     pub floats: usize,
@@ -217,6 +223,7 @@ impl ClusterHttpError {
             Some(previous) if previous.status_code == 429 && error.status_code == 429 => {
                 previous.rejected.floats += error.rejected.floats;
                 previous.rejected.histograms += error.rejected.histograms;
+                previous.rejected.exemplars += error.rejected.exemplars;
             }
             Some(previous) if previous.status_code == 429 => *previous = error,
             Some(previous) if previous.status_code >= 500 || error.status_code < 500 => {}
@@ -1501,10 +1508,7 @@ impl ClusterRuntime {
 
         Arc::new(Self {
             query_memory: QueryMemory::new(config.memory.query_bytes()),
-            exemplars: exemplars::Exemplars::new(
-                config.memory.exemplar_bytes(),
-                product.as_ref().map(|p| p.rpc.clone()),
-            ),
+            exemplars: exemplars::Exemplars::new(),
             config,
             node_role,
             started_at: Instant::now(),
@@ -2752,7 +2756,6 @@ impl ClusterRuntime {
                 &snapshot,
                 Some(WriteExtras {
                     metadata: &mut |rec| metadata_updates.push(rec),
-                    exemplars: &self.exemplars,
                 }),
             )?;
             drop(decode_timer);
@@ -2852,20 +2855,24 @@ impl ClusterRuntime {
                     let rejected = error.rejected;
                     if rejected.floats > decoded.floats
                         || rejected.histograms > decoded.histograms
-                        || (rejected.floats == 0 && rejected.histograms == 0)
+                        || rejected.exemplars > decoded.exemplars
+                        || (rejected.floats == 0
+                            && rejected.histograms == 0
+                            && rejected.exemplars == 0)
                     {
                         return Err(ClusterHttpError::unavailable(
                             "invalid quota rejection counts",
                         ));
                     }
                     error.written = self.confirm_write(
-                        auth.scope_id,
                         WriteCounts {
                             floats: decoded.floats - rejected.floats,
                             histograms: decoded.histograms - rejected.histograms,
+                            exemplars: decoded.exemplars - rejected.exemplars,
                         },
-                        decoded.exemplars,
-                        Some(&final_tickets),
+                        decoded.invalid_exemplars,
+                        decoded.limited_exemplars,
+                        rejected.exemplars,
                         || verify_write(&final_tickets),
                     )?;
                 }
@@ -2880,13 +2887,14 @@ impl ClusterRuntime {
         }
 
         self.confirm_write(
-            auth.scope_id,
             WriteCounts {
                 floats: decoded.floats,
                 histograms: decoded.histograms,
+                exemplars: decoded.exemplars,
             },
-            decoded.exemplars,
-            None,
+            decoded.invalid_exemplars,
+            decoded.limited_exemplars,
+            0,
             || match &local_completion {
                 Some((durable, tickets)) => self.verify_local_write_completion(durable, tickets),
                 None => verify_write(&final_tickets),
@@ -2896,31 +2904,17 @@ impl ClusterRuntime {
 
     fn confirm_write(
         &self,
-        scope: ScopeId,
         counts: WriteCounts,
-        mut exemplars: exemplars::Collected,
-        partial_tickets: Option<&[PinnedReadTicket]>,
+        invalid_exemplars: usize,
+        limited_exemplars: usize,
+        rejected_exemplars: usize,
         verify: impl Fn() -> Result<(), ClusterHttpError>,
     ) -> Result<WriteSummary, ClusterHttpError> {
-        // Never publish exemplars for an unverified receipt. Filtering, copying
-        // and evicting them can outlast a ticket even with nonblocking admission.
         verify()?;
-        let had_exemplars = !exemplars.is_empty();
-        if let Some(tickets) = partial_tickets.filter(|_| had_exemplars) {
-            let accepted = tickets
-                .iter()
-                .filter_map(|ticket| match ticket {
-                    PinnedReadTicket::Product(_, ticket, _) => Some(ticket.tablet_key()),
-                    PinnedReadTicket::Local(..) => None,
-                })
-                .collect();
-            self.exemplars.retain_accepted(&mut exemplars, &accepted);
-        }
-        let admitted = self.exemplars.submit(scope, exemplars);
-        if had_exemplars {
-            verify()?;
-        }
-        self.exemplars.note_accepted(admitted);
+        self.exemplars.note_accepted(counts.exemplars);
+        self.exemplars.note_invalid(invalid_exemplars);
+        self.exemplars.note_limited(limited_exemplars);
+        self.exemplars.note_rejected_tablet(rejected_exemplars);
         self.metrics.samples_ingested.fetch_add(
             (counts.floats + counts.histograms) as u64,
             Ordering::Relaxed,
@@ -2928,7 +2922,7 @@ impl ClusterRuntime {
         Ok(WriteSummary {
             floats: counts.floats,
             histograms: counts.histograms,
-            exemplars: admitted,
+            exemplars: counts.exemplars,
         })
     }
 
@@ -3118,6 +3112,26 @@ impl ClusterRuntime {
                     });
 
                 let label_arena = std::mem::take(&mut sub.label_arena);
+                let raw_exemplars = std::mem::take(&mut sub.exemplars);
+                let mut series_ids = if raw_exemplars.is_empty() {
+                    Vec::new()
+                } else {
+                    Vec::with_capacity(sub.series.len())
+                };
+                let ex_latest = if raw_exemplars.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut latest = vec![i64::MIN; sub.series.len()];
+                    for ex in &raw_exemplars {
+                        let Some(slot) = latest.get_mut(ex.series_idx as usize) else {
+                            return Err(ClusterHttpError::bad_data(
+                                "exemplar series_idx out of bounds",
+                            ));
+                        };
+                        *slot = (*slot).max(ex.timestamp_ms);
+                    }
+                    latest
+                };
                 {
                     let (alloc, directory) = pool
                         .primary_allocator_and_directory_mut(sub.tablet_id)
@@ -3125,7 +3139,7 @@ impl ClusterRuntime {
                     let cardinality = cardinality_guard
                         .as_ref()
                         .map(|(state, ..)| state.for_tablet(sub.tablet_id));
-                    for series in std::mem::take(&mut sub.series) {
+                    for (idx, series) in std::mem::take(&mut sub.series).into_iter().enumerate() {
                         let start = series.label_start as usize;
                         let end = start + series.label_len as usize;
                         let packed_labels = label_arena.get(start..end).ok_or_else(|| {
@@ -3142,6 +3156,9 @@ impl ClusterRuntime {
                                 directory,
                             )
                             .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+                        if !raw_exemplars.is_empty() {
+                            series_ids.push(series_id);
+                        }
                         let is_new = newly_allocated || first_origin == OriginSeq::ZERO;
                         // A reservation can exist without its durable definition.
                         // Conversely, a known ID can need a label resend.
@@ -3157,7 +3174,11 @@ impl ClusterRuntime {
                                     }
                                 };
                         }
-                        let mut latest = i64::MIN;
+                        let mut latest = if ex_latest.is_empty() {
+                            i64::MIN
+                        } else {
+                            ex_latest[idx]
+                        };
                         series.samples.for_each_owned(|smp| {
                             if !flat_starts.is_empty() {
                                 flat_starts.push(smp.start_timestamp_ms);
@@ -3183,6 +3204,16 @@ impl ClusterRuntime {
                         }
                     }
                 }
+                let mut flat_exemplars = Vec::with_capacity(raw_exemplars.len());
+                for ex in raw_exemplars {
+                    let series_id = series_ids[ex.series_idx as usize];
+                    flat_exemplars.push(WriteExemplar {
+                        series_id,
+                        timestamp_ms: ex.timestamp_ms,
+                        value: ex.value,
+                        labels: ex.labels,
+                    });
+                }
 
                 if !changes.is_empty() && is_retry(pool) {
                     return Ok(receipt_only(sub));
@@ -3194,6 +3225,7 @@ impl ClusterRuntime {
                         &known_defs,
                         &flat_samples,
                         &flat_starts,
+                        &flat_exemplars,
                         limit,
                     )?;
                 }
@@ -3211,6 +3243,7 @@ impl ClusterRuntime {
                         error.rejected = WriteCounts {
                             floats: flat_samples.len() - histograms,
                             histograms,
+                            exemplars: flat_exemplars.len(),
                         };
                     }
                     error
@@ -3242,6 +3275,7 @@ impl ClusterRuntime {
                     payload_sha256: sub.payload_sha256,
                     series_defs: new_defs,
                     samples: flat_samples,
+                    exemplars: flat_exemplars,
                 };
                 Ok((write, flat_starts, (sub, committed, known_defs, changes)))
             };
@@ -3369,7 +3403,8 @@ impl ClusterRuntime {
                         "retried batch has not reached the committed prefix",
                     ));
                 }
-                let (mut inline_defs, replicate_samples) = extracted.unwrap_or_default();
+                let (mut inline_defs, replicate_samples, replicate_exemplars) =
+                    extracted.unwrap_or_default();
                 inline_defs.extend(known_defs);
                 Ok(PrimaryDurableSub {
                     scope_group: sub.scope_group,
@@ -3385,6 +3420,7 @@ impl ClusterRuntime {
                     staged_duplicate: ack.deduplicated_from_ledger && seq > committed,
                     inline_defs,
                     replicate_samples,
+                    replicate_exemplars,
                 })
             }));
         }
@@ -3424,6 +3460,7 @@ impl ClusterRuntime {
                         piggybacked_committed_seq: TabletSeq::ZERO,
                         inline_series_defs: item.inline_defs.clone(),
                         samples: item.replicate_samples.clone(),
+                        exemplars: item.replicate_exemplars.clone(),
                     });
             }
         }
@@ -4934,6 +4971,7 @@ struct PrimaryDurableSub {
     staged_duplicate: bool,
     inline_defs: Vec<SeriesDef>,
     replicate_samples: Vec<TimedSample>,
+    replicate_exemplars: Vec<TimedExemplar>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -5026,6 +5064,13 @@ impl RoutedSeriesBatch {
     }
 }
 
+pub(super) struct RoutedExemplar {
+    pub(super) series_idx: u32,
+    pub(super) timestamp_ms: i64,
+    pub(super) value: f64,
+    pub(super) labels: Vec<CanonicalLabel>,
+}
+
 struct RoutedTabletWrite {
     scope_group: ScopeGroupId,
     tablet_id: TabletId,
@@ -5038,12 +5083,14 @@ struct RoutedTabletWrite {
     /// Contiguous packed canonical label bytes (`name \xFF value \xFF ...`) shared by all entries in `series`.
     label_arena: Vec<u8>,
     series: Vec<RoutedSeriesBatch>,
+    exemplars: Vec<RoutedExemplar>,
 }
 
 impl RoutedTabletWrite {
     fn take_receipt_lookup(&mut self) -> TabletWriteSubBatch {
         self.label_arena = Vec::new();
         self.series = Vec::new();
+        self.exemplars = Vec::new();
         TabletWriteSubBatch {
             tablet_id: self.tablet_id,
             epoch: self.epoch,
@@ -5052,6 +5099,7 @@ impl RoutedTabletWrite {
             payload_sha256: self.payload_sha256,
             series_defs: Vec::new(),
             samples: Vec::new(),
+            exemplars: Vec::new(),
         }
     }
 
@@ -5088,8 +5136,10 @@ impl RoutedTabletWrite {
 struct DecodedWritePlan {
     floats: usize,
     histograms: usize,
+    exemplars: usize,
+    invalid_exemplars: usize,
+    limited_exemplars: usize,
     tablet_batches: Vec<RoutedTabletWrite>,
-    exemplars: exemplars::Collected,
 }
 
 /// Empty values have already been dropped. Sort the decoder's reusable labels in place
@@ -5156,7 +5206,7 @@ fn validate_write_payload_before_route_alloc(
     let mut packed_buf = Vec::with_capacity(256);
     let mut semantic_err = None;
     let mut on_meta = |_rec: MetricMetadata<'_>| {};
-    visit_write_series(protocol, raw, Some(&mut on_meta), None, |s| {
+    visit_write_series(protocol, raw, Some(&mut on_meta), false, |s| {
         if semantic_err.is_none() {
             packed_buf.clear();
             semantic_err = append_canonical_labels(&mut s.labels, &mut packed_buf).err();
@@ -5174,11 +5224,29 @@ fn visit_write_series<'a>(
     protocol: WriteProtocol,
     raw: &'a [u8],
     metadata: Option<&mut dyn FnMut(MetricMetadata<'a>)>,
-    receiver: Option<&exemplars::Exemplars>,
+    collect_exemplars: bool,
+    visit: impl FnMut(&mut SeriesBuf<'a>),
+) -> Result<(WriteCounts, usize), ClusterHttpError> {
+    visit_write_series_with_limit(
+        protocol,
+        raw,
+        metadata,
+        collect_exemplars,
+        exemplars::MAX_SCRATCH_BYTES,
+        visit,
+    )
+}
+
+fn visit_write_series_with_limit<'a>(
+    protocol: WriteProtocol,
+    raw: &'a [u8],
+    metadata: Option<&mut dyn FnMut(MetricMetadata<'a>)>,
+    collect_exemplars: bool,
+    scratch_limit: usize,
     mut visit: impl FnMut(&mut SeriesBuf<'a>),
 ) -> Result<(WriteCounts, usize), ClusterHttpError> {
     let mut counts = WriteCounts::default();
-    let reserve = exemplars::scratch_budget(receiver);
+    let reserve = exemplars::scratch_budget(collect_exemplars, scratch_limit);
     let check = |s: &mut SeriesBuf<'a>| -> Result<(), ProtoError> {
         if protocol == WriteProtocol::V1
             && s.histograms.iter().any(|(_, h)| h.uses_custom_buckets())
@@ -5266,7 +5334,6 @@ fn sort_routed_series(
 
 struct WriteExtras<'a, 'b> {
     metadata: &'b mut dyn FnMut(MetricMetadata<'a>),
-    exemplars: &'b exemplars::Exemplars,
 }
 
 fn decode_and_route_write<'a>(
@@ -5287,6 +5354,7 @@ fn decode_and_route_write<'a>(
         by_key: hashbrown::HashTable<(u64, usize)>,
         label_arena: Vec<u8>,
         series: Vec<RoutedSeriesBatch>,
+        exemplars: Vec<RoutedExemplar>,
     }
 
     // Defer placement and per-series errors until the wire checks and the request-wide
@@ -5320,10 +5388,11 @@ fn decode_and_route_write<'a>(
             .map_err(|error| ClusterHttpError::unavailable(error.to_string()))
     };
 
-    let mut stage_part = |probe_ts: i64,
+    let mut stage_part = |by_tablet: &mut Vec<((ScopeGroupId, TabletId), TabletAcc)>,
+                          probe_ts: i64,
                           key: &[u8],
                           part_samples: RoutedSamples|
-     -> Result<(), ClusterHttpError> {
+     -> Result<(usize, u32), ClusterHttpError> {
         let (index, target) = plan()?
             .resolve_prefixed(key, probe_ts)
             .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
@@ -5384,10 +5453,12 @@ fn decode_and_route_write<'a>(
                     by_key: hashbrown::HashTable::with_capacity(capacity),
                     label_arena: Vec::with_capacity(capacity.saturating_mul(160)),
                     series: Vec::with_capacity(capacity),
+                    exemplars: Vec::new(),
                 },
             ));
         }
-        let acc = &mut by_tablet[usize::from(*position)].1;
+        let tablet_pos = usize::from(*position);
+        let acc = &mut by_tablet[tablet_pos].1;
         use hashbrown::hash_table::Entry;
         use std::hash::BuildHasher as _;
         let key_hash = dedup_hasher.hash_one((target.slot.0, packed_labels));
@@ -5403,8 +5474,14 @@ fn decode_and_route_write<'a>(
             },
             |&(h, _)| h,
         );
-        match entry {
-            Entry::Occupied(found) => acc.series[found.get().1].samples.extend_from(part_samples),
+        let series_idx = match entry {
+            Entry::Occupied(found) => {
+                let idx = found.get().1;
+                if !part_samples.as_slice().is_empty() {
+                    acc.series[idx].samples.extend_from(part_samples);
+                }
+                idx
+            }
             Entry::Vacant(vacant) => {
                 let label_start = u32::try_from(acc.label_arena.len())
                     .map_err(|_| ClusterHttpError::bad_data("label arena overflow"))?;
@@ -5419,90 +5496,151 @@ fn decode_and_route_write<'a>(
                     samples: part_samples,
                 });
                 vacant.insert((key_hash, idx));
+                idx
+            }
+        };
+        let series_idx = u32::try_from(series_idx)
+            .map_err(|_| ClusterHttpError::bad_data("routed series index overflow"))?;
+        Ok((tablet_pos, series_idx))
+    };
+
+    let mut scratch_key = Vec::with_capacity(512);
+    scratch_key.extend_from_slice(&scope_prefix);
+    let metadata = extras.map(|extra| extra.metadata);
+    let mut exemplar_budget = exemplars::MAX_PER_REQUEST;
+    let mut accepted_exemplars = 0usize;
+    let mut invalid_exemplars = 0usize;
+    let mut limited_exemplars = 0usize;
+    let mut route_series = |s: &mut SeriesBuf<'a>| -> Result<(), ClusterHttpError> {
+        scratch_key.truncate(scope_prefix.len());
+        append_canonical_labels(&mut s.labels, &mut scratch_key)
+            .map_err(ClusterHttpError::bad_data)?;
+        let count = s.samples.len() + s.histograms.len();
+        let fast_target = {
+            let starts = &s.start_timestamps;
+            let mut items = s
+                .samples
+                .iter()
+                .map(|smp| (smp.timestamp, SampleValue::Float(smp.value)))
+                .chain(
+                    s.histograms
+                        .drain(..)
+                        .map(|(ts, h)| (ts, SampleValue::Histogram(Arc::new(h)))),
+                )
+                .enumerate()
+                .map(|(i, (timestamp_ms, value))| RoutedSampleItem {
+                    timestamp_ms,
+                    start_timestamp_ms: starts.get(i).copied().unwrap_or(0),
+                    value,
+                });
+            if let Some(first) = items.next() {
+                let first_ts = first.timestamp_ms;
+                if count == 1 {
+                    let target = stage_part(
+                        &mut by_tablet,
+                        first_ts,
+                        &scratch_key,
+                        RoutedSamples::One(first),
+                    )?;
+                    switch.is_none().then_some(target)
+                } else {
+                    let mut vec = Vec::with_capacity(count);
+                    vec.push(first);
+                    vec.extend(items);
+                    if let Some(cut) = switch {
+                        let first_is_before = first_ts < cut;
+                        if vec[1..]
+                            .iter()
+                            .any(|s| (s.timestamp_ms < cut) != first_is_before)
+                        {
+                            let mut before = Vec::new();
+                            let mut after = Vec::new();
+                            for item in vec {
+                                if item.timestamp_ms < cut {
+                                    before.push(item);
+                                } else {
+                                    after.push(item);
+                                }
+                            }
+                            stage_part(
+                                &mut by_tablet,
+                                cut.saturating_sub(1),
+                                &scratch_key,
+                                RoutedSamples::from_vec(before),
+                            )?;
+                            stage_part(
+                                &mut by_tablet,
+                                cut,
+                                &scratch_key,
+                                RoutedSamples::from_vec(after),
+                            )?;
+                            None
+                        } else {
+                            stage_part(
+                                &mut by_tablet,
+                                first_ts,
+                                &scratch_key,
+                                RoutedSamples::Many(vec),
+                            )?;
+                            None
+                        }
+                    } else {
+                        let target = stage_part(
+                            &mut by_tablet,
+                            first_ts,
+                            &scratch_key,
+                            RoutedSamples::Many(vec),
+                        )?;
+                        Some(target)
+                    }
+                }
+            } else {
+                None
+            }
+        };
+
+        if !s.exemplars.is_empty() {
+            for e in &s.exemplars {
+                if exemplar_budget == 0 {
+                    limited_exemplars += 1;
+                    continue;
+                }
+                let Some(labels) = exemplars::from_wire(s.labels_of(e)) else {
+                    invalid_exemplars += 1;
+                    continue;
+                };
+                exemplar_budget -= 1;
+                accepted_exemplars += 1;
+                let (tablet_pos, series_idx) = match fast_target {
+                    Some(target) => target,
+                    None => stage_part(
+                        &mut by_tablet,
+                        e.timestamp,
+                        &scratch_key,
+                        RoutedSamples::Many(Vec::new()),
+                    )?,
+                };
+                by_tablet[tablet_pos].1.exemplars.push(RoutedExemplar {
+                    series_idx,
+                    timestamp_ms: e.timestamp,
+                    value: e.value,
+                    labels,
+                });
             }
         }
         Ok(())
     };
 
-    let mut scratch_key = Vec::with_capacity(512);
-    scratch_key.extend_from_slice(&scope_prefix);
-    let (metadata, receiver) = match extras {
-        Some(extra) => (Some(extra.metadata), Some(extra.exemplars)),
-        None => (None, None),
-    };
-    let mut exemplars = receiver
-        .map(exemplars::Exemplars::collect)
-        .unwrap_or_default();
-    let mut route_series = |s: &mut SeriesBuf<'a>| -> Result<(), ClusterHttpError> {
-        scratch_key.truncate(scope_prefix.len());
-        append_canonical_labels(&mut s.labels, &mut scratch_key)
-            .map_err(ClusterHttpError::bad_data)?;
-        if !s.exemplars.is_empty() {
-            exemplars.add(plan()?, &scratch_key, s);
-        }
-        let count = s.samples.len() + s.histograms.len();
-        let starts = &s.start_timestamps;
-        let mut items = s
-            .samples
-            .iter()
-            .map(|smp| (smp.timestamp, SampleValue::Float(smp.value)))
-            .chain(
-                s.histograms
-                    .drain(..)
-                    .map(|(ts, h)| (ts, SampleValue::Histogram(Arc::new(h)))),
-            )
-            .enumerate()
-            .map(|(i, (timestamp_ms, value))| RoutedSampleItem {
-                timestamp_ms,
-                start_timestamp_ms: starts.get(i).copied().unwrap_or(0),
-                value,
-            });
-        let Some(first) = items.next() else {
-            return Ok(());
-        };
-        let first_ts = first.timestamp_ms;
-        if count == 1 {
-            return stage_part(first_ts, &scratch_key, RoutedSamples::One(first));
-        }
-        let mut vec = Vec::with_capacity(count);
-        vec.push(first);
-        vec.extend(items);
-        if let Some(cut) = switch {
-            let first_is_before = first_ts < cut;
-            if vec[1..]
-                .iter()
-                .any(|s| (s.timestamp_ms < cut) != first_is_before)
-            {
-                let mut before = Vec::new();
-                let mut after = Vec::new();
-                for item in vec {
-                    if item.timestamp_ms < cut {
-                        before.push(item);
-                    } else {
-                        after.push(item);
-                    }
-                }
-                stage_part(
-                    cut.saturating_sub(1),
-                    &scratch_key,
-                    RoutedSamples::from_vec(before),
-                )?;
-                return stage_part(cut, &scratch_key, RoutedSamples::from_vec(after));
-            }
-        }
-        stage_part(first_ts, &scratch_key, RoutedSamples::Many(vec))
-    };
-
     let mut missing_labels = false;
     let route_timer = crate::latency::SERIES_ROUTE.timer();
-    let (counts, limited) = visit_write_series(protocol, raw, metadata, receiver, |s| {
+    let (counts, scratch_limited) = visit_write_series(protocol, raw, metadata, true, |s| {
         missing_labels |= s.labels.is_empty();
         if !missing_labels && route_error.is_none() {
             route_error = route_series(s).err();
         }
     })?;
     drop(route_timer);
-    exemplars.limited += limited;
+    limited_exemplars += scratch_limited;
     if missing_labels {
         return Err(ClusterHttpError::bad_data("series without labels"));
     }
@@ -5534,12 +5672,46 @@ fn decode_and_route_write<'a>(
             continue;
         }
         drop(acc.by_key);
-        sort_routed_series(
-            &mut acc.series,
-            &acc.label_arena,
-            acc.slot_range,
-            &mut buckets,
-        );
+        if acc.exemplars.is_empty() {
+            sort_routed_series(
+                &mut acc.series,
+                &acc.label_arena,
+                acc.slot_range,
+                &mut buckets,
+            );
+        } else {
+            // Preserve the mapping from each RoutedExemplar's series_idx to the sorted series order.
+            let n = acc.series.len();
+            let mut order: Vec<usize> = (0..n).collect();
+            let arena = &acc.label_arena;
+            order.sort_unstable_by(|&a, &b| {
+                let sa = &acc.series[a];
+                let sb = &acc.series[b];
+                sa.slot.cmp(&sb.slot).then_with(|| {
+                    cmp_packed_canonical_labels(&arena[sa.label_range()], &arena[sb.label_range()])
+                })
+            });
+            let mut inv = vec![0u32; n];
+            for (new_idx, &old_idx) in order.iter().enumerate() {
+                inv[old_idx] = new_idx as u32;
+            }
+            let mut old_series: Vec<Option<RoutedSeriesBatch>> =
+                acc.series.into_iter().map(Some).collect();
+            acc.series = order
+                .into_iter()
+                .filter_map(|old_idx| old_series[old_idx].take())
+                .collect();
+            for ex in &mut acc.exemplars {
+                ex.series_idx = inv[ex.series_idx as usize];
+            }
+            acc.exemplars.sort_unstable_by(|a, b| {
+                a.series_idx
+                    .cmp(&b.series_idx)
+                    .then_with(|| a.timestamp_ms.cmp(&b.timestamp_ms))
+                    .then_with(|| a.value.total_cmp(&b.value))
+                    .then_with(|| a.labels.cmp(&b.labels))
+            });
+        }
         let sub_batch_id = SubBatchId::derive(&request_sha256, scope_group, tablet_id);
         let payload_sha256 = compute_routed_sub_batch_digest(
             scope_id,
@@ -5547,6 +5719,7 @@ fn decode_and_route_write<'a>(
             tablet_id,
             &acc.label_arena,
             &acc.series,
+            &acc.exemplars,
             &mut digest_buf,
         );
         tablet_batches.push(RoutedTabletWrite {
@@ -5560,14 +5733,17 @@ fn decode_and_route_write<'a>(
             payload_sha256,
             label_arena: acc.label_arena,
             series: acc.series,
+            exemplars: acc.exemplars,
         });
     }
 
     Ok(DecodedWritePlan {
         floats: counts.floats,
         histograms: counts.histograms,
+        exemplars: accepted_exemplars,
+        invalid_exemplars,
+        limited_exemplars,
         tablet_batches,
-        exemplars,
     })
 }
 
@@ -5614,6 +5790,7 @@ fn compute_routed_sub_batch_digest(
     tablet_id: TabletId,
     label_arena: &[u8],
     series: &[RoutedSeriesBatch],
+    exemplars: &[RoutedExemplar],
     buf: &mut Vec<u8>,
 ) -> [u8; 32] {
     const FLUSH_AT: usize = 16 << 10;
@@ -5654,6 +5831,23 @@ fn compute_routed_sub_batch_digest(
             }
         }
         flush(buf, false);
+    }
+    if !exemplars.is_empty() {
+        buf.push(0xEEu8);
+        buf.extend_from_slice(&(exemplars.len() as u64).to_le_bytes());
+        for ex in exemplars {
+            buf.extend_from_slice(&ex.series_idx.to_le_bytes());
+            buf.extend_from_slice(&ex.timestamp_ms.to_le_bytes());
+            buf.extend_from_slice(&ex.value.to_bits().to_le_bytes());
+            buf.extend_from_slice(&(ex.labels.len() as u32).to_le_bytes());
+            for lbl in &ex.labels {
+                buf.extend_from_slice(&(lbl.name.len() as u32).to_le_bytes());
+                buf.extend_from_slice(lbl.name.as_bytes());
+                buf.extend_from_slice(&(lbl.value.len() as u32).to_le_bytes());
+                buf.extend_from_slice(lbl.value.as_bytes());
+            }
+            flush(buf, false);
+        }
     }
     flush(buf, true);
     hasher.finalize()
@@ -5742,6 +5936,7 @@ fn streamed_sub_batch_digest_matches_the_materialized_encoding() {
                 TabletId(3),
                 &arena,
                 &series,
+                &[],
                 &mut scratch,
             ),
             reference(ScopeId(9), ScopeGroupId(1), TabletId(3), &arena, &series),

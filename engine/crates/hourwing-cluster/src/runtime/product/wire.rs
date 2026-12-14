@@ -9,18 +9,20 @@ use crate::memory::{QueryBusy, QueryMemory, QueryReservation};
 use crate::runtime::{
     histogram_bytes, label_bytes, reserve_one, ClusterHttpError, InspectionStats, StreamReadBudget,
 };
-use crate::runtime::{RoutedSampleItem, RoutedSamples, RoutedSeriesBatch, RoutedTabletWrite};
+use crate::runtime::{
+    RoutedExemplar, RoutedSampleItem, RoutedSamples, RoutedSeriesBatch, RoutedTabletWrite,
+};
 use hourwing_encoding::varint::{put_len_bytes, put_uvarint, put_varint, Reader};
 #[cfg(test)]
-use hourwing_tablet_contract::decode_packed_canonical_labels;
+use hourwing_tablet_contract::{decode_packed_canonical_labels, TimedExemplar};
 use hourwing_tablet_contract::{
-    encode_canonical_label_bytes_into, CanonicalLabel, Epoch, MonoInstant, NodeId,
-    ReadExecutionTicket, ReadWatermark, ScopeGroupId, ScopeId, SeriesDef, SlotId, SubBatchId,
-    TabletId, TabletSeq, TimeRange,
+    encode_canonical_label_bytes_into, validate_exemplar_labels, CanonicalLabel, Epoch,
+    MonoInstant, NodeId, ReadExecutionTicket, ReadWatermark, ScopeGroupId, ScopeId, SeriesDef,
+    SlotId, SubBatchId, TabletId, TabletSeq, TimeRange,
 };
 use hourwing_tablet_store::codec::{
-    decode_sample_value, decode_timed_sample, decode_timed_samples, encode_sample_value,
-    encode_timed_sample, encode_timed_samples,
+    decode_sample_value, decode_timed_exemplar, decode_timed_sample, decode_timed_samples,
+    encode_sample_value, encode_timed_exemplar, encode_timed_sample, encode_timed_samples,
 };
 use parking_lot::Mutex;
 use serde::Deserialize;
@@ -29,7 +31,9 @@ use std::sync::Arc;
 
 const PRIMARY_WRITE_MAGIC_V1: &[u8; 5] = b"HWPW\x01";
 const PRIMARY_WRITE_MAGIC_V2: &[u8; 5] = b"HWPW\x02";
+const PRIMARY_WRITE_MAGIC_V3: &[u8; 5] = b"HWPW\x03";
 const REPLICATE_MAGIC: &[u8; 5] = b"HWRP\x01";
+const REPLICATE_MAGIC_V2: &[u8; 5] = b"HWRP\x02";
 const READ_REPLY_MAGIC: &[u8; 5] = b"HWRD\x01";
 const INSPECTION_REPLY_MAGIC: &[u8; 5] = b"HWRD\x02";
 const MAX_LABELS_PER_SERIES: usize = 512;
@@ -49,11 +53,13 @@ fn check_limit(buf: &[u8], start: usize, limit: usize) -> io::Result<()> {
 }
 
 pub(super) fn is_binary_primary_write(bytes: &[u8]) -> bool {
-    bytes.starts_with(PRIMARY_WRITE_MAGIC_V2) || bytes.starts_with(PRIMARY_WRITE_MAGIC_V1)
+    bytes.starts_with(PRIMARY_WRITE_MAGIC_V3)
+        || bytes.starts_with(PRIMARY_WRITE_MAGIC_V2)
+        || bytes.starts_with(PRIMARY_WRITE_MAGIC_V1)
 }
 
 pub(super) fn is_binary_replicate(bytes: &[u8]) -> bool {
-    bytes.starts_with(REPLICATE_MAGIC)
+    bytes.starts_with(REPLICATE_MAGIC_V2) || bytes.starts_with(REPLICATE_MAGIC)
 }
 
 pub(super) fn is_binary_read_reply(bytes: &[u8]) -> bool {
@@ -84,6 +90,7 @@ pub(super) fn estimate_primary_writes_len(subs: &[RoutedTabletWrite]) -> usize {
                 128 + sub.label_arena.len()
                     + series.len().saturating_mul(12)
                     + samples.saturating_mul(24)
+                    + sub.exemplars.len().saturating_mul(128)
             })
             .sum::<usize>()
 }
@@ -94,7 +101,12 @@ pub(super) fn encode_primary_writes_into(
     limit: usize,
 ) -> io::Result<()> {
     let start = out.len();
-    out.extend_from_slice(PRIMARY_WRITE_MAGIC_V2);
+    let has_exemplars = subs.iter().any(|sub| !sub.exemplars.is_empty());
+    out.extend_from_slice(if has_exemplars {
+        PRIMARY_WRITE_MAGIC_V3
+    } else {
+        PRIMARY_WRITE_MAGIC_V2
+    });
     put_uvarint(out, subs.len() as u64);
     for sub in subs {
         put_uvarint(out, u64::from(sub.scope_group.0));
@@ -126,6 +138,20 @@ pub(super) fn encode_primary_writes_into(
             }
             check_limit(out, start, limit)?;
         }
+        if has_exemplars {
+            put_uvarint(out, sub.exemplars.len() as u64);
+            for ex in &sub.exemplars {
+                put_uvarint(out, u64::from(ex.series_idx));
+                put_varint(out, ex.timestamp_ms);
+                out.extend_from_slice(&ex.value.to_bits().to_le_bytes());
+                put_uvarint(out, ex.labels.len() as u64);
+                for lbl in &ex.labels {
+                    put_len_bytes(out, lbl.name.as_bytes());
+                    put_len_bytes(out, lbl.value.as_bytes());
+                }
+                check_limit(out, start, limit)?;
+            }
+        }
         check_limit(out, start, limit)?;
     }
     check_limit(out, start, limit)?;
@@ -144,8 +170,11 @@ pub(super) fn encode_primary_writes(
 }
 
 pub(super) fn decode_primary_writes(bytes: &[u8]) -> Result<Vec<RoutedTabletWrite>, String> {
+    if let Some(body) = bytes.strip_prefix(PRIMARY_WRITE_MAGIC_V3) {
+        return decode_primary_writes_v2_or_v3(body, true);
+    }
     if let Some(body) = bytes.strip_prefix(PRIMARY_WRITE_MAGIC_V2) {
-        return decode_primary_writes_v2(body);
+        return decode_primary_writes_v2_or_v3(body, false);
     }
     if let Some(body) = bytes.strip_prefix(PRIMARY_WRITE_MAGIC_V1) {
         return decode_primary_writes_v1(body);
@@ -153,7 +182,10 @@ pub(super) fn decode_primary_writes(bytes: &[u8]) -> Result<Vec<RoutedTabletWrit
     Err("invalid binary primary write magic".to_owned())
 }
 
-fn decode_primary_writes_v2(body: &[u8]) -> Result<Vec<RoutedTabletWrite>, String> {
+fn decode_primary_writes_v2_or_v3(
+    body: &[u8],
+    with_exemplars: bool,
+) -> Result<Vec<RoutedTabletWrite>, String> {
     let mut reader = Reader::new(body);
     let sub_count = read_count(&mut reader, "primary write count")?;
     let mut subs = Vec::with_capacity(sub_count.min(256));
@@ -237,6 +269,45 @@ fn decode_primary_writes_v2(body: &[u8]) -> Result<Vec<RoutedTabletWrite>, Strin
                 samples,
             });
         }
+        let exemplars = if with_exemplars {
+            let ex_count = read_count(&mut reader, "exemplar count")?;
+            let mut exs = Vec::with_capacity(ex_count.min(1024));
+            for _ in 0..ex_count {
+                let series_idx = read_u32_varint(&mut reader, "exemplar series_idx")?;
+                if (series_idx as usize) >= series.len() {
+                    return Err("exemplar series_idx out of bounds".to_owned());
+                }
+                let timestamp_ms = reader
+                    .varint()
+                    .map_err(|e| format!("exemplar timestamp_ms: {e}"))?;
+                let val_bytes: [u8; 8] = reader
+                    .bytes(8)
+                    .map_err(|e| format!("exemplar value: {e}"))?
+                    .try_into()
+                    .map_err(|_| "exemplar value length".to_owned())?;
+                let value = f64::from_le_bytes(val_bytes);
+                let lbl_count = read_count(&mut reader, "exemplar label count")?;
+                if lbl_count > hourwing_tablet_contract::MAX_EXEMPLAR_LABEL_RUNES {
+                    return Err("exemplar label count out of bounds".to_owned());
+                }
+                let mut labels = Vec::with_capacity(lbl_count);
+                for _ in 0..lbl_count {
+                    let name = read_utf8(&mut reader, "exemplar label name")?;
+                    let val = read_utf8(&mut reader, "exemplar label value")?;
+                    labels.push(CanonicalLabel::new(name, val).map_err(|e| e.to_string())?);
+                }
+                validate_exemplar_labels(&labels).map_err(|e| e.to_string())?;
+                exs.push(RoutedExemplar {
+                    series_idx,
+                    timestamp_ms,
+                    value,
+                    labels,
+                });
+            }
+            exs
+        } else {
+            Vec::new()
+        };
         subs.push(RoutedTabletWrite {
             scope_group,
             tablet_id,
@@ -248,6 +319,7 @@ fn decode_primary_writes_v2(body: &[u8]) -> Result<Vec<RoutedTabletWrite>, Strin
             payload_sha256,
             label_arena,
             series,
+            exemplars,
         });
     }
     if reader.remaining() != 0 {
@@ -345,6 +417,7 @@ fn decode_primary_writes_v1(body: &[u8]) -> Result<Vec<RoutedTabletWrite>, Strin
             payload_sha256,
             label_arena,
             series,
+            exemplars: Vec::new(),
         });
     }
     if reader.remaining() != 0 {
@@ -438,18 +511,21 @@ pub(super) fn decode_legacy_primary_writes_json(
             payload_sha256: sub.payload_sha256,
             label_arena,
             series,
+            exemplars: Vec::new(),
         });
     }
     Ok(out)
 }
 
 pub(super) fn estimate_replicate_writes_len(frames: &[&ReplicateWrite]) -> usize {
-    REPLICATE_MAGIC.len()
+    REPLICATE_MAGIC_V2.len()
         + 16
         + frames
             .iter()
             .map(|f| {
-                128 + f.definitions.len().saturating_mul(256) + f.rows.len().saturating_mul(36)
+                128 + f.definitions.len().saturating_mul(256)
+                    + f.rows.len().saturating_mul(36)
+                    + f.exemplars.len().saturating_mul(160)
             })
             .sum::<usize>()
 }
@@ -460,7 +536,12 @@ pub(super) fn encode_replicate_writes_into(
     limit: usize,
 ) -> io::Result<()> {
     let start = out.len();
-    out.extend_from_slice(REPLICATE_MAGIC);
+    let has_exemplars = frames.iter().any(|f| !f.exemplars.is_empty());
+    out.extend_from_slice(if has_exemplars {
+        REPLICATE_MAGIC_V2
+    } else {
+        REPLICATE_MAGIC
+    });
     put_uvarint(out, frames.len() as u64);
     for frame in frames {
         put_uvarint(out, u64::from(frame.group.0));
@@ -482,6 +563,13 @@ pub(super) fn encode_replicate_writes_into(
             |_| Ok(()),
             |body| check_limit(body, start, limit),
         )?;
+        if has_exemplars {
+            put_uvarint(out, frame.exemplars.len() as u64);
+            for ex in &frame.exemplars {
+                encode_timed_exemplar(out, ex);
+                check_limit(out, start, limit)?;
+            }
+        }
         check_limit(out, start, limit)?;
     }
     check_limit(out, start, limit)?;
@@ -499,9 +587,13 @@ pub(super) fn encode_replicate_writes(
 }
 
 pub(super) fn decode_replicate_writes(bytes: &[u8]) -> Result<Vec<ReplicateWrite>, String> {
-    let body = bytes
-        .strip_prefix(REPLICATE_MAGIC)
-        .ok_or_else(|| "invalid binary replicate magic".to_owned())?;
+    let (body, with_exemplars) = if let Some(body) = bytes.strip_prefix(REPLICATE_MAGIC_V2) {
+        (body, true)
+    } else if let Some(body) = bytes.strip_prefix(REPLICATE_MAGIC) {
+        (body, false)
+    } else {
+        return Err("invalid binary replicate magic".to_owned());
+    };
     let mut reader = Reader::new(body);
     let frame_count = read_count(&mut reader, "replicate frame count")?;
     let mut frames = Vec::with_capacity(frame_count.min(256));
@@ -530,6 +622,16 @@ pub(super) fn decode_replicate_writes(bytes: &[u8]) -> Result<Vec<ReplicateWrite
         let row_count = read_count(&mut reader, "sample row count")?;
         let mut rows = Vec::with_capacity(row_count.min(4096));
         decode_timed_samples(&mut reader, row_count, &mut rows).map_err(|e| e.to_string())?;
+        let exemplars = if with_exemplars {
+            let ex_count = read_count(&mut reader, "exemplar row count")?;
+            let mut exs = Vec::with_capacity(ex_count.min(1024));
+            for _ in 0..ex_count {
+                exs.push(decode_timed_exemplar(&mut reader).map_err(|e| e.to_string())?);
+            }
+            exs
+        } else {
+            Vec::new()
+        };
         frames.push(ReplicateWrite {
             group,
             tablet,
@@ -540,6 +642,7 @@ pub(super) fn decode_replicate_writes(bytes: &[u8]) -> Result<Vec<ReplicateWrite
             digest,
             definitions,
             rows,
+            exemplars,
         });
     }
     if reader.remaining() != 0 {
@@ -906,6 +1009,7 @@ mod tests {
             payload_sha256: [0; 32],
             label_arena: Vec::new(),
             series: Vec::new(),
+            exemplars: Vec::new(),
         };
         // Build the reference in first-seen order, then apply the old comparator.
         for i in (0..20_000).rev() {
@@ -972,6 +1076,7 @@ mod tests {
             tablet,
             arena,
             &expected.series,
+            &[],
             &mut Vec::new(),
         );
         let subs =
@@ -1024,6 +1129,7 @@ mod tests {
             payload_sha256: [0xab; 32],
             label_arena: Vec::new(),
             series: Vec::new(),
+            exemplars: Vec::new(),
         };
         sub.push_canonical_series(
             SlotId(12),
@@ -1046,14 +1152,16 @@ mod tests {
         );
 
         let bin = encode_primary_writes(&[sub], 1 << 20).unwrap();
+        assert!(bin.starts_with(PRIMARY_WRITE_MAGIC_V2));
         assert!(is_binary_primary_write(&bin));
-        let decoded = decode_primary_writes(&bin).unwrap();
+        let mut decoded = decode_primary_writes(&bin).unwrap();
         assert_eq!(decoded.len(), 1);
         let item = &decoded[0];
         assert_eq!(item.tablet_id, TabletId(7));
         assert_eq!(item.secondary_node, Some(NodeId(2)));
         assert_eq!(item.series.len(), 1);
         assert_eq!(item.series[0].samples.len(), 2);
+        assert!(item.exemplars.is_empty());
         match &item.series[0].samples.as_slice()[0].value {
             SampleValue::Float(v) => assert_eq!(v.to_bits(), (-0.0f64).to_bits()),
             other => panic!("expected float, got {other:?}"),
@@ -1066,6 +1174,39 @@ mod tests {
             io::ErrorKind::FileTooLarge
         );
         assert!(decode_primary_writes(&bin[..bin.len() - 1]).is_err());
+
+        // Adding exemplars switches to V3 and roundtrips cleanly.
+        decoded[0].exemplars.push(RoutedExemplar {
+            series_idx: 0,
+            timestamp_ms: 1_700_000_005_000,
+            value: -0.0,
+            labels: vec![
+                CanonicalLabel::new("span_id", "abcd").unwrap(),
+                CanonicalLabel::new("trace_id", "0123456789abcdef").unwrap(),
+            ],
+        });
+        let bin_v3 = encode_primary_writes(&decoded, 1 << 20).unwrap();
+        assert!(bin_v3.starts_with(PRIMARY_WRITE_MAGIC_V3));
+        assert!(is_binary_primary_write(&bin_v3));
+        let decoded_v3 = decode_primary_writes(&bin_v3).unwrap();
+        assert_eq!(decoded_v3[0].exemplars.len(), 1);
+        assert_eq!(decoded_v3[0].exemplars[0].series_idx, 0);
+        assert_eq!(decoded_v3[0].exemplars[0].timestamp_ms, 1_700_000_005_000);
+        assert_eq!(
+            decoded_v3[0].exemplars[0].value.to_bits(),
+            (-0.0f64).to_bits()
+        );
+        assert_eq!(
+            decoded_v3[0].exemplars[0].labels,
+            decoded[0].exemplars[0].labels
+        );
+        assert_eq!(
+            encode_primary_writes(&decoded, bin_v3.len() - 1)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::FileTooLarge
+        );
+        assert!(decode_primary_writes(&bin_v3[..bin_v3.len() - 1]).is_err());
     }
 
     #[test]
@@ -1106,8 +1247,10 @@ mod tests {
                     ..sample
                 },
             ],
+            exemplars: Vec::new(),
         };
         let bin = encode_replicate_writes(&[&frame], 1 << 20).unwrap();
+        assert!(bin.starts_with(REPLICATE_MAGIC));
         assert!(is_binary_replicate(&bin));
         let mut legacy_rows = Vec::new();
         for row in &frame.rows {
@@ -1154,6 +1297,27 @@ mod tests {
                 .kind(),
             io::ErrorKind::FileTooLarge
         );
+
+        let mut with_ex = frame;
+        with_ex.exemplars.push(TimedExemplar {
+            series_id: with_ex.definitions[0].series_id,
+            timestamp_ms: 1_700_000_000_000,
+            value: 0.42,
+            labels: vec![CanonicalLabel::new("trace_id", "deadbeef").unwrap()],
+            origin: OriginSeq::new(Epoch(1), TabletSeq(3), 0),
+        });
+        let bin_v2 = encode_replicate_writes(&[&with_ex], 1 << 20).unwrap();
+        assert!(bin_v2.starts_with(REPLICATE_MAGIC_V2));
+        assert!(is_binary_replicate(&bin_v2));
+        let decoded_v2 = decode_replicate_writes(&bin_v2).unwrap();
+        assert_eq!(decoded_v2[0].exemplars, with_ex.exemplars);
+        assert_eq!(
+            encode_replicate_writes(&[&with_ex], bin_v2.len() - 1)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::FileTooLarge
+        );
+        assert!(decode_replicate_writes(&bin_v2[..bin_v2.len() - 1]).is_err());
     }
 
     #[test]

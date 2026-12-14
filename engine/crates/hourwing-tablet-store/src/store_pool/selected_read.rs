@@ -83,7 +83,8 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         if read {
             for part in state.l0_parts.values() {
                 if part.section_for_scope(scope).is_some_and(|s| {
-                    overlaps(windows, s.section_time_range)
+                    s.sample_count > 0
+                        && overlaps(windows, s.section_time_range)
                         && !index_suffices(
                             s.section_time_range,
                             s.min_origin,
@@ -96,6 +97,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             }
             for part in state.l1_parts.values() {
                 if part.scope_id == scope
+                    && part.sample_count > 0
                     && overlaps(windows, part.time_window)
                     && !index_suffices(
                         part.time_window,
@@ -841,6 +843,193 @@ fn contains(windows: &[TimeRange], timestamp: i64) -> bool {
     windows
         .iter()
         .any(|window| window.min_ts <= timestamp && timestamp <= window.max_ts)
+}
+
+/// Snapshot committed exemplar read view pinned under the pool lock and decoded outside it.
+///
+/// Opens **zero** part files when no overlapping L0/L1 part contains exemplars for `scope`,
+/// and touches **zero** bytes of any other scope's section in multi-scope L0 parts.
+pub struct ExemplarReadView<F: Fs> {
+    scope: ScopeId,
+    watermark: ReadWatermark,
+    range: TimeRange,
+    directory: Arc<ReplicaSeriesDirectory>,
+    staging_exemplars: Arc<Vec<(ScopeId, TimedExemplar)>>,
+    l0_files: Vec<F::File>,
+    l1_files: Vec<F::File>,
+}
+
+impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
+    /// Pins open handles for all L0/L1 parts of `(tablet, scope)` that contain exemplars
+    /// overlapping `range`, plus the live committed staging exemplars snapshot.
+    pub fn open_exemplar_read_view(
+        &self,
+        tablet: TabletId,
+        scope: ScopeId,
+        watermark: ReadWatermark,
+        range: TimeRange,
+    ) -> Result<ExemplarReadView<F>> {
+        let state = self
+            .tablets
+            .get(&tablet)
+            .ok_or(ContractError::UnknownTablet(tablet))?;
+        let watermark = ReadWatermark::new(
+            watermark.epoch,
+            watermark.committed_seq.min(state.fence.committed_seq),
+        );
+        let read = matches!(
+            state.fence.role,
+            TabletRole::Primary | TabletRole::Secondary
+        );
+        let open = |name| {
+            self.fs
+                .open(&self.root.join(name), Open::READ)
+                .map_err(|e| ContractError::StorageIo(format!("open exemplar read part: {e}")))
+        };
+        let mut l0_files = Vec::new();
+        let mut l1_files = Vec::new();
+        if read {
+            for part in state.l0_parts.values() {
+                if part.section_for_scope(scope).is_some_and(|s| {
+                    s.exemplar_count > 0 && s.section_time_range.intersect(range).is_some()
+                }) {
+                    l0_files.push(open(l0_part_filename(part.part_id))?);
+                }
+            }
+            for part in state.l1_parts.values() {
+                if part.scope_id == scope
+                    && part.exemplar_count > 0
+                    && part.time_window.intersect(range).is_some()
+                {
+                    l1_files.push(open(l1_part_filename(part.part_id))?);
+                }
+            }
+        }
+        Ok(ExemplarReadView {
+            scope,
+            watermark,
+            range,
+            directory: Arc::clone(&state.directory),
+            staging_exemplars: if read {
+                Arc::clone(&state.staging_exemplars)
+            } else {
+                Arc::default()
+            },
+            l0_files,
+            l1_files,
+        })
+    }
+}
+
+impl<F: Fs> ExemplarReadView<F> {
+    pub fn has_label_aliases(&self) -> bool {
+        self.directory.has_label_aliases()
+    }
+
+    pub fn label_candidates(&self, clauses: &[Vec<LabelTerm<'_>>]) -> Option<Vec<SeriesId>> {
+        self.directory.label_candidates(self.scope, clauses)
+    }
+
+    pub fn is_empty_hint(&self) -> bool {
+        self.l0_files.is_empty() && self.l1_files.is_empty() && self.staging_exemplars.is_empty()
+    }
+
+    /// Visits matching series with their visible, deduplicated, timestamp-sorted exemplars in `range`.
+    pub fn visit_exemplars<E>(
+        self,
+        candidates: Option<&[SeriesId]>,
+        matches_series: impl Fn(&SeriesDef) -> bool,
+        storage_error: impl Fn(ContractError) -> E,
+        mut visit: impl FnMut(&SeriesDef, Vec<TimedExemplar>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        if matches!(candidates, Some([])) || self.is_empty_hint() {
+            return Ok(());
+        }
+        let Self {
+            scope,
+            watermark,
+            range,
+            directory,
+            staging_exemplars,
+            l0_files,
+            l1_files,
+        } = self;
+
+        let mut by_series: BTreeMap<SeriesId, Vec<TimedExemplar>> = BTreeMap::new();
+        let mut accept = |ex: TimedExemplar, whole_visible: bool| {
+            if ex.timestamp_ms < range.min_ts
+                || ex.timestamp_ms > range.max_ts
+                || (!whole_visible && !ex.origin.is_visible_at(watermark))
+                || candidates.is_some_and(|ids| ids.binary_search(&ex.series_id).is_err())
+            {
+                return;
+            }
+            by_series.entry(ex.series_id).or_default().push(ex);
+        };
+
+        for file in l1_files {
+            let reader = L1PartReader::open(file).map_err(&storage_error)?;
+            let meta = reader.meta();
+            if meta.exemplar_count == 0 || meta.time_window.intersect(range).is_none() {
+                continue;
+            }
+            if let Some(ids) = candidates {
+                let (shard, fanout) = meta.hash_shard;
+                if fanout > 0
+                    && !ids
+                        .iter()
+                        .any(|&id| hash_shard_for_series(id, fanout) == shard)
+                {
+                    continue;
+                }
+            }
+            let whole_visible = meta.is_fully_visible_at(watermark);
+            reader
+                .visit_exemplars(|ex| {
+                    accept(ex, whole_visible);
+                    Ok(())
+                })
+                .map_err(&storage_error)?;
+        }
+
+        for file in l0_files {
+            let reader = L0PartReader::open(file).map_err(&storage_error)?;
+            let Some(sec) = reader.summary_for_scope(scope) else {
+                continue;
+            };
+            if sec.exemplar_count == 0 || sec.section_time_range.intersect(range).is_none() {
+                continue;
+            }
+            let whole_visible = sec.is_fully_visible_at(watermark);
+            reader
+                .visit_scope_exemplars(scope, |ex| {
+                    accept(ex, whole_visible);
+                    Ok(())
+                })
+                .map_err(&storage_error)?;
+        }
+
+        for (e_scope, ex) in staging_exemplars.iter() {
+            if *e_scope == scope {
+                accept(ex.clone(), false);
+            }
+        }
+
+        for (series_id, mut list) in by_series {
+            let Some(def) = visible_def(&directory, scope, watermark, series_id) else {
+                continue;
+            };
+            if !matches_series(&def) {
+                continue;
+            }
+            list.sort_by(TimedExemplar::cmp_order);
+            list.dedup_by(|a, b| a.same_point(b));
+            if !list.is_empty() {
+                visit(&def, list)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

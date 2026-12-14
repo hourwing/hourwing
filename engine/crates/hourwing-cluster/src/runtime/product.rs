@@ -5,7 +5,8 @@ use crate::peer_rpc::{self, PeerRpc};
 use hourwing_encoding::varint::Reader;
 use hourwing_tablet_contract::SeriesId;
 use hourwing_tablet_store::codec::{
-    decode_sample_value, decode_timed_sample, encode_sample_value, encode_timed_sample,
+    decode_sample_value, decode_timed_exemplar, decode_timed_sample, encode_sample_value,
+    encode_timed_exemplar, encode_timed_sample,
 };
 use hourwing_tablet_store::store_pool::InspectionRead;
 use hourwing_tablet_store::{
@@ -90,7 +91,7 @@ impl PrimaryReply {
             Self::Quota {
                 rejected, leases, ..
             } => {
-                if rejected.floats == 0 && rejected.histograms == 0 {
+                if rejected.floats == 0 && rejected.histograms == 0 && rejected.exemplars == 0 {
                     return Err(invalid());
                 }
                 (leases, *rejected)
@@ -118,10 +119,12 @@ impl PrimaryReply {
                     missing.floats += 1;
                 }
             }
+            missing.exemplars += sub.exemplars.len();
         }
         if accepted.next().is_some()
             || missing.floats != rejected.floats
             || missing.histograms != rejected.histograms
+            || missing.exemplars != rejected.exemplars
         {
             return Err(invalid());
         }
@@ -330,6 +333,8 @@ struct ReplicateWrite {
     definitions: Vec<SeriesDef>,
     #[serde(with = "sample_rows")]
     rows: Vec<TimedSample>,
+    #[serde(default, with = "exemplar_rows")]
+    exemplars: Vec<TimedExemplar>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -372,12 +377,6 @@ pub(super) struct ProductReadTicket {
     rate_scope: Option<(ScopeId, TimeRange)>,
 }
 
-impl ProductReadTicket {
-    pub(super) fn tablet_key(&self) -> (ScopeGroupId, TabletId) {
-        (self.group, self.ticket.tablet_id)
-    }
-}
-
 #[derive(Serialize, Deserialize)]
 struct ReadReply {
     lease: TicketLease,
@@ -387,15 +386,15 @@ struct ReadReply {
 }
 
 #[derive(Serialize, Deserialize)]
-struct TicketLease {
-    ticket: ProductReadTicket,
+pub(super) struct TicketLease {
+    pub(super) ticket: ProductReadTicket,
     remaining_ns: u64,
     #[serde(default)]
     queued_ns: u64,
 }
 
 impl TicketLease {
-    fn at_coordinator(self, primary: NodeId, sent: Instant) -> PinnedReadTicket {
+    pub(super) fn at_coordinator(self, primary: NodeId, sent: Instant) -> PinnedReadTicket {
         // Time spent queued and executing at the primary already elapsed before
         // its ticket remaining_ns was measured. Both durations use the primary's clock.
         let remaining = self
@@ -619,6 +618,33 @@ mod sample_rows {
     }
 }
 
+mod exemplar_rows {
+    use super::*;
+
+    pub(super) fn serialize<S: serde::Serializer>(
+        rows: &[TimedExemplar],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut bytes = Vec::new();
+        for ex in rows {
+            encode_timed_exemplar(&mut bytes, ex);
+        }
+        serializer.serialize_bytes(&bytes)
+    }
+
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<TimedExemplar>, D::Error> {
+        let bytes = Vec::<u8>::deserialize(deserializer)?;
+        let mut reader = Reader::new(&bytes);
+        let mut rows = Vec::new();
+        while reader.remaining() != 0 {
+            rows.push(decode_timed_exemplar(&mut reader).map_err(serde::de::Error::custom)?);
+        }
+        Ok(rows)
+    }
+}
+
 impl ClusterRuntime {
     pub(crate) fn open_product(
         config: ClusterRuntimeConfig,
@@ -790,13 +816,13 @@ impl ClusterRuntime {
         ))
     }
 
-    fn product(&self) -> Result<&ProductRuntime, ClusterHttpError> {
+    pub(super) fn product(&self) -> Result<&ProductRuntime, ClusterHttpError> {
         self.product
             .as_ref()
             .ok_or_else(|| ClusterHttpError::internal("product runtime missing"))
     }
 
-    fn product_node(&self) -> Result<(NodeId, &StorageNode), ClusterHttpError> {
+    pub(super) fn product_node(&self) -> Result<(NodeId, &StorageNode), ClusterHttpError> {
         let id = NodeId(self.product()?.rpc.id);
         let node = self
             .nodes
@@ -1397,7 +1423,7 @@ impl ClusterRuntime {
         }
     }
 
-    fn ticket_lease(
+    pub(super) fn ticket_lease(
         &self,
         group: ScopeGroupId,
         ticket: ReadExecutionTicket,
@@ -1484,6 +1510,7 @@ impl ClusterRuntime {
                         piggybacked_committed_seq: item.seq,
                         inline_series_defs: item.definitions,
                         samples: item.rows,
+                        exemplars: item.exemplars,
                     });
                 }
             }
@@ -1952,7 +1979,10 @@ impl ClusterRuntime {
         })
     }
 
-    fn receive_verify(&self, ticket: &ProductReadTicket) -> Result<(), ClusterHttpError> {
+    pub(super) fn receive_verify(
+        &self,
+        ticket: &ProductReadTicket,
+    ) -> Result<(), ClusterHttpError> {
         self.receive_verify_batch(std::slice::from_ref(ticket))
     }
 
@@ -2126,7 +2156,6 @@ impl ClusterRuntime {
                 let (scope, updates) = parse(body)?;
                 peer_rpc::reply(self.apply_local_metadata(scope, &updates))
             }
-            peer_rpc::EXEMPLAR_WRITE => peer_rpc::reply(self.receive_exemplars(parse(body)?)),
             peer_rpc::EXEMPLAR_READ => return self.reply_exemplars(parse(body)?),
             peer_rpc::READ_PARTIAL_RATE => {
                 return self
@@ -2179,7 +2208,7 @@ impl ClusterRuntime {
     }
 }
 
-fn product_route(
+pub(super) fn product_route(
     snap: &RoutingTableSnapshot,
     group: ScopeGroupId,
     tablet: TabletId,
@@ -2195,7 +2224,7 @@ fn product_route(
         .ok_or_else(|| ClusterHttpError::unavailable("tablet placement unavailable"))
 }
 
-fn check_product_storage_health(
+pub(super) fn check_product_storage_health(
     pool: &PersistentTabletPool<RealFs, SystemMonoClock>,
 ) -> Result<(), ClusterHttpError> {
     if pool.is_poisoned() {
@@ -2336,6 +2365,7 @@ mod inspection_tests {
                     payload_sha256: [seq; 32],
                     series_defs,
                     samples,
+                    exemplars: Vec::new(),
                 }],
             });
             out.results[0].as_ref().expect("submit inspection fixture");

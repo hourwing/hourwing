@@ -68,6 +68,7 @@ fn make_large_sub_batch(
         payload_sha256: [sub_batch_id as u8; 32],
         series_defs: defs,
         samples,
+        exemplars: Vec::new(),
     }
 }
 
@@ -255,6 +256,7 @@ fn s2_store_1_fence_and_all_zero_seq_control_frames_survive_double_power_loss_an
                     value: SampleValue::Float(22.0),
                     origin: OriginSeq::new(Epoch(1), TabletSeq(1), 0),
                 }],
+                exemplars: Vec::new(),
             }],
         })
         .results[0]
@@ -271,6 +273,7 @@ fn s2_store_1_fence_and_all_zero_seq_control_frames_survive_double_power_loss_an
                     payload_sha256: [0x31; 32],
                     series_defs: vec![def3.clone()],
                     samples: vec![(def3.series_id, 1_000, SampleValue::Float(33.0))],
+                    exemplars: Vec::new(),
                 },
                 TabletWriteSubBatch {
                     tablet_id: TabletId(4),
@@ -280,6 +283,7 @@ fn s2_store_1_fence_and_all_zero_seq_control_frames_survive_double_power_loss_an
                     payload_sha256: [0x41; 32],
                     series_defs: vec![def4.clone()],
                     samples: vec![(def4.series_id, 1_000, SampleValue::Float(44.0))],
+                    exemplars: Vec::new(),
                 },
             ],
         });
@@ -395,6 +399,7 @@ fn s2_store_1_fence_and_all_zero_seq_control_frames_survive_double_power_loss_an
                 payload_sha256: [0x55; 32],
                 series_defs: Vec::new(),
                 samples: Vec::new(),
+                exemplars: Vec::new(),
             }],
         });
         let dup_ack = dup_out.results[0].as_ref().expect("dup ack");
@@ -462,6 +467,7 @@ fn s2_store_2_mid_rotation_torn_header_never_duplicates_active_segment_or_unlink
                     payload_sha256: [1; 32],
                     series_defs: vec![def1.clone()],
                     samples: vec![(def1.series_id, 1_000, SampleValue::Float(10.0))],
+                    exemplars: Vec::new(),
                 }],
             })
             .results[0]
@@ -514,6 +520,7 @@ fn s2_store_2_mid_rotation_torn_header_never_duplicates_active_segment_or_unlink
                         (def2.series_id, 2_000, SampleValue::Float(42.0)),
                         (def2.series_id, 3_000, SampleValue::Float(84.0)),
                     ],
+                    exemplars: Vec::new(),
                 }],
             })
             .results[0]
@@ -541,6 +548,7 @@ fn s2_store_2_mid_rotation_torn_header_never_duplicates_active_segment_or_unlink
                     payload_sha256: [3; 32],
                     series_defs: Vec::new(),
                     samples: vec![(def2.series_id, 4_000, SampleValue::Float(126.0))],
+                    exemplars: Vec::new(),
                 }],
             })
             .results[0]
@@ -693,6 +701,7 @@ fn committed_coverage_after_reopen_preserves_legacy_row_origin_fallback() {
                     value: SampleValue::Float(1.0),
                     origin: OriginSeq::new(epoch, TabletSeq(row_seq), 0),
                 }],
+                exemplars: Vec::new(),
             };
             let (header, body) = payload
                 .encode_with_lsn(seq, tablet, epoch, TabletSeq(seq), scope)
@@ -938,6 +947,7 @@ fn s1_store_3_non_tail_and_confirmed_wal_corruption_or_gaps_fail_closed_while_un
                             (seq_i * 1_000) as i64,
                             SampleValue::Float(seq_i as f64),
                         )],
+                        exemplars: Vec::new(),
                     }],
                 })
                 .results[0]
@@ -977,6 +987,7 @@ fn s1_store_3_non_tail_and_confirmed_wal_corruption_or_gaps_fail_closed_while_un
                     payload_sha256: [3; 32],
                     series_defs: Vec::new(),
                     samples: vec![(def1.series_id, 3_000, SampleValue::Float(3.0))],
+                    exemplars: Vec::new(),
                 }],
             })
             .results[0]
@@ -1142,6 +1153,7 @@ fn s1_store_3_non_tail_and_confirmed_wal_corruption_or_gaps_fail_closed_while_un
             payload_sha256: [0x77; 32],
             series_defs: Vec::new(),
             samples: Vec::new(),
+            exemplars: Vec::new(),
         };
         let (hdr, body) = payload
             .encode_with_lsn(1, TabletId(1), Epoch(1), TabletSeq(2), ScopeId(2))

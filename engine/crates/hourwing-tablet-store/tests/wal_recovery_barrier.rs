@@ -82,6 +82,7 @@ fn batch(seq: u64) -> NodeReplicateBatch {
                 value: SampleValue::Float(42.0),
                 origin,
             }],
+            exemplars: Vec::new(),
         }],
     }
 }
@@ -237,6 +238,7 @@ fn histogram_decoder_limit_is_enforced_before_either_replica_reserves_a_wal_slot
                     payload_sha256: frame.payload_sha256,
                     series_defs: std::mem::take(&mut frame.inline_series_defs),
                     samples: vec![(sample.series_id, sample.timestamp_ms, sample.value.clone())],
+                    exemplars: Vec::new(),
                 };
                 pool.submit_node_write_batch(NodeWriteBatch {
                     sub_batches: vec![sub],

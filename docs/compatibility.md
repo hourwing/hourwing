@@ -83,7 +83,7 @@ A release refuses data it cannot read with an error that names the format and th
 | Endpoints | Stability |
 | --- | --- |
 | Prometheus-compatible: `/api/v1/write`, `/api/v1/push`, `/api/v1/query`, `/api/v1/query_range`, `/api/v1/series`, `/api/v1/labels`, `/api/v1/label/<name>/values`, `/api/v1/metadata`, `/api/v1/read`, `/api/v1/export`, `/api/v1/status/tsdb` | Follow the Prometheus HTTP API and Remote Write specifications. A change of behaviour is a breaking change and comes only in a minor release, after one release with a deprecation warning in the changelog |
-| OpenTelemetry and exemplars: `/api/v1/otlp/v1/metrics`, `/api/v1/query_exemplars` | OTLP/HTTP metrics, converted with the names Prometheus 3 uses by default, and Prometheus' exemplar API. Same rules as the Prometheus-compatible endpoints. Exemplars are best effort and held in memory, as in Prometheus: they survive one replica restarting, not both |
+| OpenTelemetry and exemplars: `/api/v1/otlp/v1/metrics`, `/api/v1/query_exemplars` | OTLP/HTTP metrics, converted with the names Prometheus 3 uses by default, and Prometheus' exemplar API. Same rules as the Prometheus-compatible endpoints. Exemplars are durably persisted in the tablet WAL and L0/L1 parts on both replicas (or local disk in single-node mode), follow retention TTL, and survive full restarts |
 | Health and telemetry: `/-/healthy`, `/-/ready`, `/metrics` | Status codes are stable. Metrics may be added in any release; a metric is renamed or removed only in a minor release |
 | Operator: `/api/v1/status/cluster`, `/api/v1/series/count`, `/api/v1/notifications` | Fields may be added in any release; a field is renamed or removed only in a minor release |
 | Internal: `/internal/*` | No promise; for tests and operations tooling |

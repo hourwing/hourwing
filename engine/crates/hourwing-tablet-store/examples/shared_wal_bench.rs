@@ -237,6 +237,7 @@ impl Layout {
                         Vec::new()
                     },
                     samples,
+                    exemplars: Vec::new(),
                 });
         }
         (batches, digest)

@@ -72,6 +72,7 @@ fn make_sub_batch(
             payload_sha256: [id as u8; 32],
             series_defs: def.into_iter().collect(),
             samples: vec![(series_id, ts, SampleValue::Float(value))],
+            exemplars: Vec::new(),
         }],
     }
 }

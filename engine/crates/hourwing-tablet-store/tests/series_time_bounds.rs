@@ -206,6 +206,7 @@ fn latest_matches_full_read_for_exact_replica_ties_through_compaction() {
                     piggybacked_committed_seq: seq,
                     inline_series_defs: std::mem::take(&mut defs),
                     samples,
+                    exemplars: Vec::new(),
                 }],
             });
             assert!(matches!(ack.results.as_slice(), [Ok(_)]), "{ack:?}");
@@ -292,6 +293,7 @@ fn seed<F: Fs>(pool: &mut Pool<F>, tablet: TabletId, slot: SlotId) {
             payload_sha256: [1; 32],
             series_defs,
             samples,
+            exemplars: Vec::new(),
         }],
     });
     assert!(matches!(result.results.as_slice(), [Ok(_)]), "{result:?}");

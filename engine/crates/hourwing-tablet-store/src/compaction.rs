@@ -3,14 +3,14 @@
 //! oversized `2^k` deterministic hash splitting, and `1.2x` / `0.5x` hysteresis `ScopeTierClassifier`
 //! (Spec §5.1–§5.5, H4, M3).
 
-use crate::codec::{sample_buffer, sort_sample_rows, SamplePageScratch};
+use crate::codec::{compact_exemplar_versions, sample_buffer, sort_sample_rows, SamplePageScratch};
 use crate::l0_part::L0PartReader;
 use crate::l1_part::{
-    hash_shard_for_series, write_l1_part_file, write_l1_rows, L1PartBuildParams, L1PartReader,
-    L1Rows,
+    hash_shard_for_series, write_l1_part_file_with_exemplars, write_l1_rows_with_exemplars,
+    L1PartBuildParams, L1PartReader, L1Rows,
 };
 use hourwing_faultfs::{Fs, Open};
-use hourwing_tablet_contract::engine::TimedSample;
+use hourwing_tablet_contract::engine::{TimedExemplar, TimedSample};
 use hourwing_tablet_contract::error::{ContractError, Result};
 use hourwing_tablet_contract::ids::{ReadWatermark, ScopeId, SeriesId, TabletId};
 use hourwing_tablet_contract::parts::{
@@ -330,11 +330,13 @@ pub(crate) fn fold_l0_checkpoint<F: Fs>(
     parts: &BTreeMap<u64, L0PartMeta>,
     scope: ScopeId,
     checkpoint: Vec<TimedSample>,
-) -> Result<Vec<TimedSample>> {
+    checkpoint_exemplars: Vec<TimedExemplar>,
+) -> Result<(Vec<TimedSample>, Vec<TimedExemplar>)> {
     let counts = parts
         .values()
         .flat_map(|p| p.sections.iter().map(|s| s.sample_count));
     let mut rows = sample_buffer(counts.chain([checkpoint.len() as u64]))?;
+    let mut exemplars = Vec::new();
     let mut scratch = SamplePageScratch::default();
     for (&id, part) in parts {
         let path = dir.join(l0_part_filename(id));
@@ -347,16 +349,24 @@ pub(crate) fn fold_l0_checkpoint<F: Fs>(
                     && actual.scope_id == scope
                     && planned.scope_id == scope
                     && actual.sample_count == planned.sample_count
+                    && actual.exemplar_count == planned.exemplar_count
                     && actual.section_time_range == planned.section_time_range
                     && actual.min_origin == planned.min_origin
                     && actual.max_origin == planned.max_origin => {}
             _ => return Err(ContractError::CorruptFormat("L0 checkpoint input changed")),
         }
         reader.read_all_scope_samples_into(scope, &mut rows, &mut scratch)?;
+        if part.sections[0].exemplar_count > 0 {
+            reader.visit_scope_exemplars(scope, |ex| {
+                exemplars.push(ex);
+                Ok(())
+            })?;
+        }
     }
     drop(scratch);
     rows.extend(checkpoint);
-    Ok(compact_versions(rows))
+    exemplars.extend(checkpoint_exemplars);
+    Ok((compact_versions(rows), compact_exemplar_versions(exemplars)))
 }
 
 /// Sort once, grouping the newest window last, and return its start after
@@ -405,11 +415,12 @@ const MAX_EXTRA_WINDOWS_PER_SPLIT: usize = 16;
 /// per sample. Return ranges in part ID order after ordinal deduplication.
 fn compact_mixed_windows(
     samples: &mut Vec<TimedSample>,
+    exemplars: Vec<TimedExemplar>,
     earliest: i64,
     recent_start: i64,
     span: i64,
     extra: &mut usize,
-) -> Vec<std::ops::Range<usize>> {
+) -> Vec<(std::ops::Range<usize>, Vec<TimedExemplar>)> {
     let limit = (MAX_WINDOWS_PER_SCOPE - 2).min(*extra);
     let mut starts = Vec::with_capacity(1 + limit);
     starts.push(recent_start);
@@ -422,6 +433,7 @@ fn compact_mixed_windows(
         let latest = samples
             .iter()
             .map(|s| s.timestamp_ms)
+            .chain(exemplars.iter().map(|e| e.timestamp_ms))
             .filter(|&ts| ts < start)
             .max();
         let Some(latest) = latest else {
@@ -434,29 +446,39 @@ fn compact_mixed_windows(
         starts.push(start);
     }
 
-    let mut ranges = Vec::with_capacity(starts.len() + 1);
+    let num_buckets = starts.len() + 1;
+    let mut sample_ranges = Vec::with_capacity(num_buckets);
     if starts.len() == 1 {
         let split = compact_versions_in_windows(samples, Some(recent_start));
-        ranges.push(0..split);
-        ranges.push(split..samples.len());
+        sample_ranges.push(0..split);
+        sample_ranges.push(split..samples.len());
     } else {
         starts.reverse();
         // Bucket zero includes the oldest remainder. Every comparison uses
         // at most seven boundaries, even for timestamps at opposite i64 ends.
         compact_by_window(samples, |ts| starts.partition_point(|&lower| lower <= ts));
         let mut offset = 0;
-        for lower in starts {
+        for &lower in &starts {
             let end = offset + samples[offset..].partition_point(|s| s.timestamp_ms < lower);
-            ranges.push(offset..end);
+            sample_ranges.push(offset..end);
             offset = end;
         }
-        ranges.push(offset..samples.len());
+        sample_ranges.push(offset..samples.len());
     }
-    ranges.retain(|r| !r.is_empty());
-    *extra -= ranges.len().saturating_sub(2);
+    let mut ex_buckets: Vec<Vec<TimedExemplar>> = vec![Vec::new(); num_buckets];
+    for ex in exemplars {
+        let idx = starts.partition_point(|&lower| lower <= ex.timestamp_ms);
+        ex_buckets[idx].push(ex);
+    }
+    let mut buckets: Vec<(std::ops::Range<usize>, Vec<TimedExemplar>)> = sample_ranges
+        .into_iter()
+        .zip(ex_buckets)
+        .filter(|(r, ex)| !r.is_empty() || !ex.is_empty())
+        .collect();
+    *extra -= buckets.len().saturating_sub(2);
     // Largest first, newest first on ties, including the original two-window case.
-    ranges.sort_unstable_by_key(|r| std::cmp::Reverse((r.len(), r.start)));
-    ranges
+    buckets.sort_unstable_by_key(|(r, ex)| std::cmp::Reverse((r.len() + ex.len(), r.start)));
+    buckets
 }
 
 /// Splits and merges 1..N `HWTBL0P1` L0 multi-scope files of the same `TabletId` into isolated
@@ -482,7 +504,9 @@ pub fn split_l0_parts_to_l1<F: Fs>(
         next_part_id,
         |_| None,
         zstd_level,
-        |path, params, samples| write_l1_rows(fs, path, params, samples),
+        |path, params, samples, exemplars| {
+            write_l1_rows_with_exemplars(fs, path, params, samples, exemplars)
+        },
     )
 }
 
@@ -508,7 +532,12 @@ pub(crate) fn split_l0_parts_to_l1_with_writer<F: Fs>(
     next_part_id: &mut u64,
     merge_span: impl Fn(ScopeId) -> Option<i64>,
     zstd_level: i32,
-    mut write_part: impl FnMut(&Path, L1PartBuildParams, L1Rows<'_>) -> Result<SingleScopePartMeta>,
+    mut write_part: impl FnMut(
+        &Path,
+        L1PartBuildParams,
+        L1Rows<'_>,
+        Vec<TimedExemplar>,
+    ) -> Result<SingleScopePartMeta>,
 ) -> Result<Vec<(PathBuf, SingleScopePartMeta)>> {
     if !tablet_id.is_valid() || l0_paths.is_empty() {
         return Err(ContractError::InvalidArgument(
@@ -536,12 +565,22 @@ pub(crate) fn split_l0_parts_to_l1_with_writer<F: Fs>(
                 .iter()
                 .filter_map(|r| r.summary_for_scope(scope_id).map(|s| s.sample_count)),
         )?;
+        let mut combined_exemplars = Vec::new();
         let mut scratch = SamplePageScratch::default();
         for reader in &readers {
             reader.read_all_scope_samples_into(scope_id, &mut combined, &mut scratch)?;
+            if reader
+                .summary_for_scope(scope_id)
+                .is_some_and(|s| s.exemplar_count > 0)
+            {
+                reader.visit_scope_exemplars(scope_id, |ex| {
+                    combined_exemplars.push(ex);
+                    Ok(())
+                })?;
+            }
         }
         drop(scratch);
-        if combined.is_empty() {
+        if combined.is_empty() && combined_exemplars.is_empty() {
             continue;
         }
         // A mixed hot/backfill part wider than T_max cannot participate in
@@ -558,7 +597,7 @@ pub(crate) fn split_l0_parts_to_l1_with_writer<F: Fs>(
             let recent_start = latest.saturating_sub(span - 1);
             (earliest < recent_start).then_some((earliest, recent_start, span))
         });
-        let mut emit = |rows: L1Rows<'_>| -> Result<()> {
+        let mut emit = |rows: L1Rows<'_>, exemplars: Vec<TimedExemplar>| -> Result<()> {
             let part_id = *next_part_id;
             *next_part_id = next_part_id
                 .checked_add(1)
@@ -575,18 +614,28 @@ pub(crate) fn split_l0_parts_to_l1_with_writer<F: Fs>(
                     zstd_level,
                 },
                 rows,
+                exemplars,
             )?;
             outputs.push((out_path, meta));
             Ok(())
         };
         if let Some((earliest, recent_start, span)) = mixed {
-            let ranges =
-                compact_mixed_windows(&mut combined, earliest, recent_start, span, &mut extra);
-            for range in ranges {
-                emit(L1Rows::Window(&mut combined[range]))?;
+            let buckets = compact_mixed_windows(
+                &mut combined,
+                combined_exemplars,
+                earliest,
+                recent_start,
+                span,
+                &mut extra,
+            );
+            for (range, exemplars) in buckets {
+                emit(L1Rows::Window(&mut combined[range]), exemplars)?;
             }
         } else {
-            emit(L1Rows::Owned(compact_versions(combined)))?;
+            emit(
+                L1Rows::Owned(compact_versions(combined)),
+                compact_exemplar_versions(combined_exemplars),
+            )?;
         }
     }
 
@@ -631,6 +680,9 @@ pub(crate) fn l0_may_tie(older: &L0PartMeta, later: &L0PartMeta) -> bool {
         {
             return false;
         }
+        if left.exemplar_count > 0 && right.exemplar_count > 0 {
+            return true;
+        }
         let (short, long) = if left.series_bitmap.len() < right.series_bitmap.len() {
             (&left.series_bitmap, &right.series_bitmap)
         } else {
@@ -672,7 +724,9 @@ pub fn execute_l1_compaction<F: Fs>(
         next_part_id,
         None,
         zstd_level,
-        |path, params, samples| write_l1_part_file(fs, path, params, samples),
+        |path, params, samples, exemplars| {
+            write_l1_part_file_with_exemplars(fs, path, params, samples, exemplars)
+        },
     )
 }
 
@@ -760,6 +814,7 @@ pub(crate) fn execute_l1_compaction_with_writer<F: Fs>(
         &Path,
         L1PartBuildParams,
         Vec<TimedSample>,
+        Vec<TimedExemplar>,
     ) -> Result<SingleScopePartMeta>,
 ) -> Result<CompactionExecution> {
     let Some(((_, first), rest)) = candidates.split_first() else {
@@ -787,8 +842,9 @@ pub(crate) fn execute_l1_compaction_with_writer<F: Fs>(
 
     // Both rewrite paths append directly to one vector. Keep the readers
     // short-lived and release page scratch before sorting and encoding.
-    let read_inputs = |kind: &str| -> Result<Vec<TimedSample>> {
+    let read_inputs = |kind: &str| -> Result<(Vec<TimedSample>, Vec<TimedExemplar>)> {
         let mut all_samples = sample_buffer(candidates.iter().map(|(_, m)| m.sample_count))?;
+        let mut all_exemplars = Vec::new();
         let mut scratch = SamplePageScratch::default();
         // The planner ranks time windows. Decode in the same order as a
         // full read so a later part still wins an exact origin tie.
@@ -811,6 +867,12 @@ pub(crate) fn execute_l1_compaction_with_writer<F: Fs>(
             }
             let first_row = all_samples.len();
             reader.read_all_samples_into(&mut all_samples, &mut scratch)?;
+            if reader.meta().exemplar_count > 0 {
+                reader.visit_exemplars(|ex| {
+                    all_exemplars.push(ex);
+                    Ok(())
+                })?;
+            }
             drop(reader);
             if let Some(parts) = live {
                 preserve_later_ties(
@@ -823,7 +885,7 @@ pub(crate) fn execute_l1_compaction_with_writer<F: Fs>(
                 )?;
             }
         }
-        Ok(all_samples)
+        Ok((all_samples, all_exemplars))
     };
 
     match decision {
@@ -836,7 +898,9 @@ pub(crate) fn execute_l1_compaction_with_writer<F: Fs>(
         }),
         CompactionDecision::Merge { .. } => {
             let next_level = max_level.saturating_add(1);
-            let merged = compact_versions(read_inputs("input")?);
+            let (raw_samples, raw_exemplars) = read_inputs("input")?;
+            let merged = compact_versions(raw_samples);
+            let merged_exemplars = compact_exemplar_versions(raw_exemplars);
             let part_id = *next_part_id;
             *next_part_id = next_part_id
                 .checked_add(1)
@@ -853,6 +917,7 @@ pub(crate) fn execute_l1_compaction_with_writer<F: Fs>(
                     zstd_level,
                 },
                 merged,
+                merged_exemplars,
             )?;
 
             Ok(CompactionExecution::Merged {
@@ -865,17 +930,24 @@ pub(crate) fn execute_l1_compaction_with_writer<F: Fs>(
             fanout_pow2,
         } => {
             let out_level = max_level.max(1);
-            let merged = compact_versions(read_inputs("split input")?);
+            let (raw_samples, raw_exemplars) = read_inputs("split input")?;
+            let merged = compact_versions(raw_samples);
+            let merged_exemplars = compact_exemplar_versions(raw_exemplars);
             let shard_count = 1usize << fanout_pow2;
             let mut buckets: Vec<Vec<TimedSample>> = vec![Vec::new(); shard_count];
             for sample in merged {
                 let idx = usize::from(hash_shard_for_series(sample.series_id, fanout_pow2));
                 buckets[idx].push(sample);
             }
+            let mut ex_buckets: Vec<Vec<TimedExemplar>> = vec![Vec::new(); shard_count];
+            for ex in merged_exemplars {
+                let idx = usize::from(hash_shard_for_series(ex.series_id, fanout_pow2));
+                ex_buckets[idx].push(ex);
+            }
 
             let mut outputs = Vec::with_capacity(shard_count);
-            for (idx, bucket) in buckets.into_iter().enumerate() {
-                if bucket.is_empty() {
+            for (idx, (bucket, ex_bucket)) in buckets.into_iter().zip(ex_buckets).enumerate() {
+                if bucket.is_empty() && ex_bucket.is_empty() {
                     continue;
                 }
                 let part_id = *next_part_id;
@@ -894,6 +966,7 @@ pub(crate) fn execute_l1_compaction_with_writer<F: Fs>(
                         zstd_level,
                     },
                     bucket,
+                    ex_bucket,
                 )?;
                 outputs.push((out_path, out_meta));
             }
@@ -1348,6 +1421,7 @@ mod tests {
             series_bitmap: bm,
             series_time_bounds: bounds.into(),
             sample_count: count,
+            exemplar_count: 0,
             min_origin: OriginSeq::new(Epoch(1), TabletSeq(1), 0),
             max_origin: OriginSeq::new(Epoch(1), TabletSeq(2), 0),
         }
@@ -1664,6 +1738,9 @@ mod tests {
                 page_len: 32,
                 index_offset: 32,
                 index_len: 32,
+                exemplar_offset: 64,
+                exemplar_len: 0,
+                exemplar_count: 0,
                 series_bitmap: bm,
                 series_time_bounds: vec![SeriesTimeBounds {
                     series_id: sid,
@@ -1843,11 +1920,11 @@ mod tests {
         ];
         let base = rows.as_ptr();
         let mut extra = MAX_EXTRA_WINDOWS_PER_SPLIT;
-        let ranges = compact_mixed_windows(&mut rows, lo, hi - 2, 3, &mut extra);
+        let ranges = compact_mixed_windows(&mut rows, Vec::new(), lo, hi - 2, 3, &mut extra);
         assert_eq!(rows.as_ptr(), base);
         assert_eq!(ranges.len(), 4);
         assert_eq!(extra, MAX_EXTRA_WINDOWS_PER_SPLIT - 2);
-        for (range, (a, b)) in
+        for ((range, _), (a, b)) in
             ranges
                 .into_iter()
                 .zip([(hi - 2, hi), (hi - 5, hi - 3), (-2, 0), (lo, lo + 1)])
@@ -1879,12 +1956,12 @@ mod tests {
             &mut next,
             |_| Some(1),
             1,
-            |path, params, rows| {
+            |path, params, rows, exemplars| {
                 assert_eq!(
                     matches!(&rows, L1Rows::Owned(_)),
                     params.scope_id == ScopeId(6)
                 );
-                write_l1_rows(&fs, path, params, rows)
+                write_l1_rows_with_exemplars(&fs, path, params, rows, exemplars)
             },
         )
         .unwrap();
@@ -1950,9 +2027,9 @@ mod tests {
             &mut next,
             |_| Some(span),
             1,
-            |path, params, rows| {
+            |path, params, rows, exemplars| {
                 assert!(matches!(&rows, L1Rows::Window(_)));
-                write_l1_rows(&fs, path, params, rows)
+                write_l1_rows_with_exemplars(&fs, path, params, rows, exemplars)
             },
         )
         .unwrap();
@@ -2027,9 +2104,9 @@ mod tests {
             &mut next,
             |_| Some(WIDTH),
             1,
-            |path, params, rows| {
+            |path, params, rows, exemplars| {
                 assert!(matches!(&rows, L1Rows::Window(_)));
-                write_l1_rows(&fs, path, params, rows)
+                write_l1_rows_with_exemplars(&fs, path, params, rows, exemplars)
             },
         )
         .unwrap();
@@ -2093,7 +2170,7 @@ mod tests {
         }
         // The last exact tie wins across disk and memory, including its
         // start time. A lower ordinal arriving later cannot replace it.
-        let folded = fold_l0_checkpoint(
+        let (folded, folded_ex) = fold_l0_checkpoint(
             &fs,
             dir,
             tablet,
@@ -2104,8 +2181,10 @@ mod tests {
                 row(1, 1, 1, 1, 13),
                 row(1, 1, 1, 0, 14),
             ],
+            Vec::new(),
         )
         .unwrap();
+        assert!(folded_ex.is_empty());
         assert_eq!(
             folded,
             [
@@ -2142,7 +2221,7 @@ mod tests {
         };
         next += 1;
         let rows = vec![row(1, 1, 2, 3, 23), row(2, 1, 2, 0, 40)];
-        let meta = write_l1_part_file(&fs, &path, params, rows).unwrap();
+        let meta = crate::l1_part::write_l1_part_file(&fs, &path, params, rows).unwrap();
         parts.push((path, meta));
         let expected = [
             row(1, 1, 1, 1, 11),

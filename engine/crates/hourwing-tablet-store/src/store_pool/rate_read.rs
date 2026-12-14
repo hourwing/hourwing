@@ -98,11 +98,11 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         let mut l0 = Vec::new();
         let mut l1 = Vec::new();
         for part in state.l0_parts.values() {
-            if let Some(section) = part
-                .sections
-                .iter()
-                .find(|s| s.scope_id == scope && s.section_time_range.intersect(range).is_some())
-            {
+            if let Some(section) = part.sections.iter().find(|s| {
+                s.scope_id == scope
+                    && s.sample_count > 0
+                    && s.section_time_range.intersect(range).is_some()
+            }) {
                 if l0.len() == MAX_PARTS {
                     return Err(RateReadError::Budget);
                 }
@@ -115,7 +115,10 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             }
         }
         for part in state.l1_parts.values() {
-            if part.scope_id == scope && part.time_window.intersect(range).is_some() {
+            if part.scope_id == scope
+                && part.sample_count > 0
+                && part.time_window.intersect(range).is_some()
+            {
                 if l0.len() + l1.len() == MAX_PARTS {
                     return Err(RateReadError::Budget);
                 }

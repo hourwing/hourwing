@@ -525,6 +525,7 @@ fn a_recovered_replica_reports_pressure_before_the_next_write() {
                     value: SampleValue::Float(seq as f64),
                     origin,
                 }],
+                exemplars: Vec::new(),
             }],
         });
         outcome.results[0].as_ref().unwrap();
@@ -632,6 +633,7 @@ fn inspection_counts_definitions_and_reads_only_ambiguous_sample_pages() {
                     .iter()
                     .map(|&ts| (sid, ts, SampleValue::Float(1.0)))
                     .collect(),
+                exemplars: Vec::new(),
             }],
         });
         assert!(out.results[0].is_ok());
@@ -849,6 +851,7 @@ fn v2_churn_compaction_narrow_window_quota_pruning_and_v3_bounded_parts_touched(
                     payload_sha256: [win as u8 + 1; 32],
                     series_defs: s2_defs,
                     samples: s2_samples,
+                    exemplars: Vec::new(),
                 },
                 TabletWriteSubBatch {
                     tablet_id: TabletId(1),
@@ -858,6 +861,7 @@ fn v2_churn_compaction_narrow_window_quota_pruning_and_v3_bounded_parts_touched(
                     payload_sha256: [win as u8 + 101; 32],
                     series_defs: s3_defs,
                     samples: s3_samples,
+                    exemplars: Vec::new(),
                 },
             ],
         });

@@ -742,6 +742,7 @@ mod tests {
                 value: SampleValue::Float(1.0),
                 origin,
             }],
+            exemplars: Vec::new(),
         }];
         let selector = LogicalSliceSelector {
             scope_group: group,

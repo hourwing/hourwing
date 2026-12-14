@@ -265,6 +265,7 @@ mod tests {
                 value: hourwing_tablet_contract::SampleValue::Float(1.0),
                 origin: OriginSeq::new(epoch, TabletSeq(2), 0),
             }],
+            exemplars: Vec::new(),
         };
         let expected_lsn = pool.wal.next_node_lsn();
         let bad = pool.apply_node_replicate_batch(NodeReplicateBatch {

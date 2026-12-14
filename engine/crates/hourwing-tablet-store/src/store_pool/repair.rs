@@ -4,7 +4,9 @@
 //! history it already holds.
 
 use super::*;
-use crate::codec::{decode_timed_sample, encode_timed_sample};
+use crate::codec::{
+    decode_timed_exemplar, decode_timed_sample, encode_timed_exemplar, encode_timed_sample,
+};
 use hourwing_encoding::varint::{put_uvarint, put_varint, Reader};
 use hourwing_tablet_contract::coverage::BackfillKey;
 use hourwing_tablet_contract::fence::EpochSeqSpan;
@@ -19,6 +21,7 @@ pub struct SliceExport<F: Fs> {
     l1_files: Vec<(ScopeId, F::File)>,
     l0_files: Vec<F::File>,
     staging: StagingRows,
+    staging_exemplars: Arc<Vec<(ScopeId, TimedExemplar)>>,
     directory: Arc<ReplicaSeriesDirectory>,
     max_local_by_slot: BTreeMap<SlotId, u64>,
     retry_ledger_entries: Vec<ExportedRetryLedgerEntry>,
@@ -135,6 +138,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             l1_files,
             l0_files,
             staging: state.committed_staging(),
+            staging_exemplars: Arc::clone(&state.staging_exemplars),
             directory: Arc::clone(&state.directory),
             max_local_by_slot,
             retry_ledger_entries,
@@ -163,7 +167,10 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             if meta.time_window.intersect(window).is_some()
                 && origin_overlaps(meta.min_origin, meta.max_origin, seqs)
             {
-                spans.push((meta.time_window, meta.sample_count));
+                spans.push((
+                    meta.time_window,
+                    meta.sample_count.saturating_add(meta.exemplar_count),
+                ));
             }
         }
         for meta in state.l0_parts.values() {
@@ -171,7 +178,10 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 if sec.section_time_range.intersect(window).is_some()
                     && origin_overlaps(sec.min_origin, sec.max_origin, seqs)
                 {
-                    spans.push((sec.section_time_range, sec.sample_count));
+                    spans.push((
+                        sec.section_time_range,
+                        sec.sample_count.saturating_add(sec.exemplar_count),
+                    ));
                 }
             }
         }
@@ -185,6 +195,18 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     && row.timestamp_ms <= window.max_ts
             })
             .map(|(_, row)| row.timestamp_ms)
+            .chain(
+                state
+                    .staging_exemplars
+                    .iter()
+                    .filter(|(_, ex)| {
+                        ex.origin.tablet_seq >= seqs.start.0
+                            && ex.origin.tablet_seq <= seqs.end_inclusive.0
+                            && ex.timestamp_ms >= window.min_ts
+                            && ex.timestamp_ms <= window.max_ts
+                    })
+                    .map(|(_, ex)| ex.timestamp_ms),
+            )
             .collect();
         staged.sort_unstable();
         let rows_through = |end: i64| -> f64 {
@@ -248,50 +270,141 @@ impl<F: Fs> SliceExport<F> {
         max_bytes: usize,
         after: Option<BackfillKey>,
     ) -> Result<(LogicalSliceHeader, Vec<LogicalSliceChunk>, bool)> {
+        #[derive(Default)]
+        struct PageEntry {
+            sample: Option<(TimedSample, usize)>,
+            exemplars: Vec<(TimedExemplar, usize)>,
+        }
+        impl PageEntry {
+            fn item_count(&self) -> usize {
+                usize::from(self.sample.is_some()) + self.exemplars.len()
+            }
+            fn byte_len(&self) -> usize {
+                self.sample.as_ref().map_or(0, |(_, s)| *s)
+                    + self.exemplars.iter().map(|(_, s)| *s).sum::<usize>()
+            }
+        }
+
+        struct PageAcc<'a> {
+            selector: &'a LogicalSliceSelector,
+            slice_wm: ReadWatermark,
+            after: Option<BackfillKey>,
+            max_samples: usize,
+            max_bytes: usize,
+            rows: BTreeMap<BackfillKey, PageEntry>,
+            scratch: Vec<u8>,
+            total_items: usize,
+            sample_bytes: usize,
+            first_omitted: Option<BackfillKey>,
+        }
+        impl PageAcc<'_> {
+            fn evict_excess(&mut self) {
+                while self.rows.len() > 1
+                    && (self.total_items > self.max_samples || self.sample_bytes > self.max_bytes)
+                {
+                    let Some((omitted, entry)) = self.rows.pop_last() else {
+                        break;
+                    };
+                    self.total_items -= entry.item_count();
+                    self.sample_bytes -= entry.byte_len();
+                    self.first_omitted = Some(omitted);
+                }
+            }
+
+            fn record_sample(&mut self, scope: ScopeId, sample: TimedSample) {
+                let key = page_key(scope, &sample);
+                if self.after.is_some_and(|previous| key <= previous)
+                    || self.first_omitted.is_some_and(|limit| key >= limit)
+                    || self
+                        .selector
+                        .scope_filter
+                        .is_some_and(|filter| filter != scope)
+                    || !self.selector.slot_range.contains(sample.series_id.slot())
+                    || !sample.origin.is_visible_at(self.slice_wm)
+                    || sample.origin.tablet_seq < self.selector.seq_range.start.0
+                    || sample.timestamp_ms < self.selector.time_range.min_ts
+                    || sample.timestamp_ms > self.selector.time_range.max_ts
+                    || self
+                        .rows
+                        .get(&key)
+                        .and_then(|e| e.sample.as_ref())
+                        .is_some_and(|(old, _)| old.origin > sample.origin)
+                {
+                    return;
+                }
+                self.scratch.clear();
+                encode_timed_sample(&mut self.scratch, &sample);
+                let size = self.scratch.len();
+                let entry = self.rows.entry(key).or_default();
+                if let Some((_, previous)) = entry.sample.replace((sample, size)) {
+                    self.sample_bytes = self.sample_bytes - previous + size;
+                } else {
+                    self.total_items += 1;
+                    self.sample_bytes += size;
+                }
+                self.evict_excess();
+            }
+
+            fn record_exemplar(&mut self, scope: ScopeId, ex: TimedExemplar) {
+                let key = exemplar_page_key(scope, &ex);
+                if self.after.is_some_and(|previous| key <= previous)
+                    || self.first_omitted.is_some_and(|limit| key >= limit)
+                    || self
+                        .selector
+                        .scope_filter
+                        .is_some_and(|filter| filter != scope)
+                    || !self.selector.slot_range.contains(ex.series_id.slot())
+                    || !ex.origin.is_visible_at(self.slice_wm)
+                    || ex.origin.tablet_seq < self.selector.seq_range.start.0
+                    || ex.timestamp_ms < self.selector.time_range.min_ts
+                    || ex.timestamp_ms > self.selector.time_range.max_ts
+                {
+                    return;
+                }
+                let entry = self.rows.entry(key).or_default();
+                if entry.exemplars.iter().any(|(old, _)| old.same_point(&ex)) {
+                    return;
+                }
+                self.scratch.clear();
+                encode_timed_exemplar(&mut self.scratch, &ex);
+                let size = self.scratch.len();
+                entry.exemplars.push((ex, size));
+                self.total_items += 1;
+                self.sample_bytes += size;
+                self.evict_excess();
+            }
+        }
+
         let selector = &self.selector;
         let slice_wm = self.slice_wm;
-        let mut rows = BTreeMap::<_, (TimedSample, usize)>::new();
-        let mut scratch = Vec::new();
-        let mut sample_bytes = 0usize;
-        let mut first_omitted = None;
-        let mut record = |scope: ScopeId, sample: TimedSample| {
-            let key = page_key(scope, &sample);
-            if after.is_some_and(|previous| key <= previous)
-                || first_omitted.is_some_and(|limit| key >= limit)
-                || selector.scope_filter.is_some_and(|filter| filter != scope)
-                || !selector.slot_range.contains(sample.series_id.slot())
-                || !sample.origin.is_visible_at(slice_wm)
-                || sample.origin.tablet_seq < selector.seq_range.start.0
-                || sample.timestamp_ms < selector.time_range.min_ts
-                || sample.timestamp_ms > selector.time_range.max_ts
-                || rows
-                    .get(&key)
-                    .is_some_and(|(old, _)| old.origin > sample.origin)
-            {
-                return;
-            }
-            scratch.clear();
-            encode_timed_sample(&mut scratch, &sample);
-            sample_bytes += scratch.len();
-            if let Some((_, previous)) = rows.insert(key, (sample, scratch.len())) {
-                sample_bytes -= previous;
-            }
-            while rows.len() > max_samples || sample_bytes > max_bytes {
-                let Some((omitted, (_, size))) = rows.pop_last() else {
-                    break;
-                };
-                sample_bytes -= size;
-                first_omitted = Some(omitted);
-            }
+        let mut acc = PageAcc {
+            selector,
+            slice_wm,
+            after,
+            max_samples,
+            max_bytes,
+            rows: BTreeMap::new(),
+            scratch: Vec::new(),
+            total_items: 0,
+            sample_bytes: 0,
+            first_omitted: None,
         };
+
         for (scope, file) in self.l1_files {
-            for s in L1PartReader::open(file)?.read_all_samples()? {
-                record(scope, s);
+            let reader = L1PartReader::open(file)?;
+            for s in reader.read_all_samples()? {
+                acc.record_sample(scope, s);
+            }
+            if reader.meta().exemplar_count > 0 {
+                reader.visit_exemplars(|ex| {
+                    acc.record_exemplar(scope, ex);
+                    Ok(())
+                })?;
             }
         }
         for file in self.l0_files {
             let reader = L0PartReader::open(file)?;
-            let scopes: Vec<ScopeId> = reader
+            let scopes: Vec<(ScopeId, bool)> = reader
                 .section_summaries()
                 .iter()
                 .filter(|sec| {
@@ -300,17 +413,32 @@ impl<F: Fs> SliceExport<F> {
                         .is_some()
                         && origin_overlaps(sec.min_origin, sec.max_origin, selector.seq_range)
                 })
-                .map(|sec| sec.scope_id)
+                .map(|sec| (sec.scope_id, sec.exemplar_count > 0))
                 .collect();
-            for scope in scopes {
+            for (scope, has_exemplars) in scopes {
                 for s in reader.read_all_scope_samples(scope)? {
-                    record(scope, s);
+                    acc.record_sample(scope, s);
+                }
+                if has_exemplars {
+                    reader.visit_scope_exemplars(scope, |ex| {
+                        acc.record_exemplar(scope, ex);
+                        Ok(())
+                    })?;
                 }
             }
         }
         for (scope, s) in self.staging.iter() {
-            record(*scope, s.into_owned());
+            acc.record_sample(*scope, s.into_owned());
         }
+        for (scope, ex) in self.staging_exemplars.iter() {
+            acc.record_exemplar(*scope, ex.clone());
+        }
+        let PageAcc {
+            rows,
+            mut scratch,
+            first_omitted,
+            ..
+        } = acc;
         let mut header = LogicalSliceHeader {
             selector: selector.clone(),
             source_epoch: self.source_epoch,
@@ -322,14 +450,11 @@ impl<F: Fs> SliceExport<F> {
         const MAX_VARINT: usize = 10;
         let mut used = encode_logical_slice(&header, &[]).len() + MAX_VARINT - 1;
         let mut chunks = Vec::<LogicalSliceChunk>::new();
+        let mut last_series_in_chunk: Option<SeriesId> = None;
         let mut more = first_omitted.is_some();
-        for ((scope_id, series_id, ..), (sample, size)) in rows {
+        for ((scope_id, series_id, ..), entry) in rows {
             let new_scope = chunks.last().is_none_or(|chunk| chunk.scope_id != scope_id);
-            let new_series = new_scope
-                || chunks
-                    .last()
-                    .and_then(|chunk| chunk.samples.last())
-                    .is_none_or(|previous| previous.series_id != series_id);
+            let new_series = new_scope || last_series_in_chunk != Some(series_id);
             let definition = new_series
                 .then(|| self.directory.get(series_id))
                 .flatten()
@@ -338,7 +463,8 @@ impl<F: Fs> SliceExport<F> {
             if let Some(def) = &definition {
                 def.encode(&mut scratch);
             }
-            used += size + scratch.len() + if new_scope { 3 * MAX_VARINT } else { 0 };
+            let entry_bytes = entry.byte_len();
+            used += entry_bytes + scratch.len() + if new_scope { 4 * MAX_VARINT } else { 0 };
             if used > max_bytes {
                 more = true;
                 break;
@@ -348,6 +474,7 @@ impl<F: Fs> SliceExport<F> {
                     scope_id,
                     series_defs: Vec::new(),
                     samples: Vec::new(),
+                    exemplars: Vec::new(),
                 });
             }
             let chunk = chunks
@@ -356,7 +483,13 @@ impl<F: Fs> SliceExport<F> {
             if let Some(def) = definition {
                 chunk.series_defs.push(def);
             }
-            chunk.samples.push(sample);
+            if let Some((sample, _)) = entry.sample {
+                chunk.samples.push(sample);
+            }
+            for (ex, _) in entry.exemplars {
+                chunk.exemplars.push(ex);
+            }
+            last_series_in_chunk = Some(series_id);
         }
         if max_bytes != usize::MAX && chunks.is_empty() && (more || used > max_bytes) {
             return Err(ContractError::InvalidArgument(
@@ -376,6 +509,16 @@ pub(super) fn page_key(scope: ScopeId, sample: &TimedSample) -> BackfillKey {
         sample.timestamp_ms,
         sample.origin.epoch,
         sample.origin.tablet_seq,
+    )
+}
+
+pub(super) fn exemplar_page_key(scope: ScopeId, ex: &TimedExemplar) -> BackfillKey {
+    (
+        scope,
+        ex.series_id,
+        ex.timestamp_ms,
+        ex.origin.epoch,
+        ex.origin.tablet_seq,
     )
 }
 
@@ -653,7 +796,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             state.dirty_defs = Arc::new(BTreeMap::new());
             replacement = Some(charge);
         }
-        let mut by_scope: BTreeMap<ScopeId, Vec<TimedSample>> = BTreeMap::new();
+        let mut by_scope: BTreeMap<ScopeId, L0ScopeInput> = BTreeMap::new();
         if !keep_wal {
             for (scope, row) in state
                 .staging_samples
@@ -661,10 +804,24 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 .take(state.staging_frame_prefix(keep))
             {
                 if row.origin.tablet_seq <= keep.0 {
-                    by_scope.entry(*scope).or_default().push(row.into_owned());
+                    by_scope
+                        .entry(*scope)
+                        .or_default()
+                        .samples
+                        .push(row.into_owned());
+                }
+            }
+            for (scope, ex) in state.staging_exemplars.iter() {
+                if ex.origin.tablet_seq <= keep.0 {
+                    by_scope
+                        .entry(*scope)
+                        .or_default()
+                        .exemplars
+                        .push(ex.clone());
                 }
             }
             state.staging_samples = StagingRows::new();
+            state.staging_exemplars = Arc::default();
             state.sealed_staging_count = 0;
             state.staging_has_mismatched_seq = false;
             state.replay_frames = None;
@@ -741,7 +898,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 .checked_add(1)
                 .ok_or(ContractError::InvalidArgument("part_id overflow"))?;
             let path = self.root.join(l0_part_filename(part_id));
-            let meta = write_l0_part_file(
+            let meta = write_l0_part_file_with_exemplars(
                 self.fs.as_ref(),
                 &path,
                 part_id,
@@ -1300,6 +1457,7 @@ pub struct Enrollment {
 
 const ENROLLMENT_MAGIC: &[u8; 8] = b"HWENRL01";
 const SLICE_MAGIC: &[u8; 8] = b"HWSLCE01";
+const SLICE_MAGIC_V2: &[u8; 8] = b"HWSLCE02";
 
 fn corrupt(what: &'static str) -> ContractError {
     ContractError::CorruptFormat(what)
@@ -1445,6 +1603,12 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 max_ts: row.timestamp_ms,
             });
         }
+        for (_, ex) in state.staging_exemplars.iter() {
+            widen(TimeRange {
+                min_ts: ex.timestamp_ms,
+                max_ts: ex.timestamp_ms,
+            });
+        }
         Ok(bounds)
     }
 }
@@ -1499,9 +1663,17 @@ fn decode_selector(r: &mut Reader<'_>) -> Result<LogicalSliceSelector> {
 
 /// Encodes a logical slice for transfer. The receiver verifies the header digest on install.
 pub fn encode_logical_slice(header: &LogicalSliceHeader, chunks: &[LogicalSliceChunk]) -> Vec<u8> {
-    let rows: usize = chunks.iter().map(|c| c.samples.len()).sum();
+    let has_exemplars = chunks.iter().any(|c| !c.exemplars.is_empty());
+    let rows: usize = chunks
+        .iter()
+        .map(|c| c.samples.len() + c.exemplars.len())
+        .sum();
     let mut out = Vec::with_capacity(64 + rows * 24);
-    out.extend_from_slice(SLICE_MAGIC);
+    out.extend_from_slice(if has_exemplars {
+        SLICE_MAGIC_V2
+    } else {
+        SLICE_MAGIC
+    });
     encode_selector(&mut out, &header.selector);
     put_uvarint(&mut out, header.source_epoch.0);
     encode_slots(&mut out, &header.max_local_by_slot);
@@ -1518,6 +1690,12 @@ pub fn encode_logical_slice(header: &LogicalSliceHeader, chunks: &[LogicalSliceC
         for sample in &chunk.samples {
             encode_timed_sample(&mut out, sample);
         }
+        if has_exemplars {
+            put_uvarint(&mut out, chunk.exemplars.len() as u64);
+            for ex in &chunk.exemplars {
+                encode_timed_exemplar(&mut out, ex);
+            }
+        }
     }
     out
 }
@@ -1530,9 +1708,13 @@ fn decode_observed(
     bytes: &[u8],
     mut observe: impl FnMut(OriginSeq, usize),
 ) -> Result<(LogicalSliceHeader, Vec<LogicalSliceChunk>)> {
-    let body = bytes
-        .strip_prefix(SLICE_MAGIC)
-        .ok_or(corrupt("slice magic"))?;
+    let (body, has_exemplars) = if let Some(b) = bytes.strip_prefix(SLICE_MAGIC_V2) {
+        (b, true)
+    } else if let Some(b) = bytes.strip_prefix(SLICE_MAGIC) {
+        (b, false)
+    } else {
+        return Err(corrupt("slice magic"));
+    };
     let mut r = Reader::new(body);
     let selector = decode_selector(&mut r)?;
     let source_epoch = Epoch(read_u64(&mut r, "slice epoch")?);
@@ -1560,10 +1742,24 @@ fn decode_observed(
             observe(sample.origin, before - r.remaining());
             samples.push(sample);
         }
+        let exemplars = if has_exemplars {
+            let ex_count = read_count(&mut r, "chunk exemplar count")?;
+            let mut out = Vec::with_capacity(ex_count.min(1 << 14));
+            for _ in 0..ex_count {
+                let before = r.remaining();
+                let ex = decode_timed_exemplar(&mut r)?;
+                observe(ex.origin, before - r.remaining());
+                out.push(ex);
+            }
+            out
+        } else {
+            Vec::new()
+        };
         chunks.push(LogicalSliceChunk {
             scope_id,
             series_defs,
             samples,
+            exemplars,
         });
     }
     if r.remaining() != 0 {
@@ -1697,6 +1893,7 @@ mod promotion_tests {
                 value: SampleValue::Float(1.0),
                 origin,
             }],
+            exemplars: Vec::new(),
         };
         pool.apply_node_replicate_batch(NodeReplicateBatch {
             frames: vec![frame],
@@ -1934,6 +2131,7 @@ mod promotion_tests {
                     origin: OriginSeq::new(epoch, TabletSeq(seq), 0),
                 }],
                 inline_series_defs: defs,
+                exemplars: Vec::new(),
             };
             let batch = NodeReplicateBatch {
                 frames: vec![frame],
@@ -2112,6 +2310,7 @@ mod prefix_tests {
             scope_id: ScopeId(1),
             series_defs: Vec::new(),
             samples: Vec::new(),
+            exemplars: Vec::new(),
         };
         let framing = encode_logical_slice(&header, std::slice::from_ref(&chunk)).len();
         for seq in [127, 128] {

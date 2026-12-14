@@ -157,6 +157,7 @@ fn rtr_def_1_cross_t_switch_instant_aggs_force_raw_fallback_and_prevent_double_c
                 payload_sha256: sb.payload_sha256,
                 series_defs: defs,
                 samples,
+                exemplars: Vec::new(),
             });
         }
         let out = engine.submit_node_write_batch(NodeWriteBatch { sub_batches: subs });

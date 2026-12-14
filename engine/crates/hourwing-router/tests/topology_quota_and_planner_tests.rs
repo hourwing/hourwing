@@ -777,6 +777,7 @@ fn thirty_two_tablet_write_coalesces_to_three_node_rpcs_and_commits_in_one_wal_s
                     payload_sha256: sb.payload_sha256,
                     series_defs: defs,
                     samples,
+                    exemplars: Vec::new(),
                 });
             }
             let outcome = engine.submit_node_write_batch(NodeWriteBatch {

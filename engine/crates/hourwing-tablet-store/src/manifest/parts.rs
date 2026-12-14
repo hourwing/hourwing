@@ -2,10 +2,10 @@
 
 use super::*;
 use crate::compaction::{l0_part_filename, l1_part_filename};
-use crate::l0_part::encode_l0_part_bytes;
-use crate::l1_part::{encode_l1_rows, L1PartBuildParams, L1Rows};
+use crate::l0_part::{encode_l0_part_bytes, encode_l0_part_bytes_with_exemplars, L0ScopeInput};
+use crate::l1_part::{encode_l1_rows_with_exemplars, L1PartBuildParams, L1Rows};
 use hourwing_faultfs::{write_all_at, Metadata};
-use hourwing_tablet_contract::TimedSample;
+use hourwing_tablet_contract::engine::{TimedExemplar, TimedSample};
 
 /// Owned by one online maintenance step. Only the complete part encoders below
 /// can add an entry. No writable handle escapes, and publication consumes the set.
@@ -39,6 +39,7 @@ impl<'a, F: Fs> SyncedParts<'a, F> {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn write_l0(
         &mut self,
         part_id: u64,
@@ -52,18 +53,43 @@ impl<'a, F: Fs> SyncedParts<'a, F> {
         Ok(meta)
     }
 
+    pub(crate) fn write_l0_with_exemplars(
+        &mut self,
+        part_id: u64,
+        tablet_id: TabletId,
+        scopes: BTreeMap<ScopeId, L0ScopeInput>,
+        zstd_level: i32,
+    ) -> Result<L0PartMeta> {
+        self.yield_before_sync();
+        let (bytes, meta) =
+            encode_l0_part_bytes_with_exemplars(part_id, tablet_id, scopes, zstd_level)?;
+        self.write(self.root.join(l0_part_filename(part_id)), &bytes, "L0")?;
+        Ok(meta)
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn write_l1<'r>(
         &mut self,
         path: &Path,
         params: L1PartBuildParams,
         samples: impl Into<L1Rows<'r>>,
     ) -> Result<SingleScopePartMeta> {
+        self.write_l1_with_exemplars(path, params, samples, Vec::new())
+    }
+
+    pub(crate) fn write_l1_with_exemplars<'r>(
+        &mut self,
+        path: &Path,
+        params: L1PartBuildParams,
+        samples: impl Into<L1Rows<'r>>,
+        exemplars: Vec<TimedExemplar>,
+    ) -> Result<SingleScopePartMeta> {
         let expected = self.root.join(l1_part_filename(params.part_id));
         if path != expected {
             return Err(ContractError::InvalidArgument("unexpected L1 output path"));
         }
         self.yield_before_sync();
-        let (bytes, meta) = encode_l1_rows(params, samples.into())?;
+        let (bytes, meta) = encode_l1_rows_with_exemplars(params, samples.into(), exemplars)?;
         self.write(expected, &bytes, "L1")?;
         Ok(meta)
     }
@@ -206,7 +232,9 @@ mod tests {
                 &mut next,
                 |_| None,
                 1,
-                |path, params, rows| parts.write_l1(path, params, rows),
+                |path, params, rows, exemplars| {
+                    parts.write_l1_with_exemplars(path, params, rows, exemplars)
+                },
             );
             if nth == 1 {
                 assert!(split.is_err());

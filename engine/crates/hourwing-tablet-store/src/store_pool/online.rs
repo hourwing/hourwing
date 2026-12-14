@@ -180,7 +180,7 @@ enum CompactionKind {
 
 type L0Catalog = Arc<BTreeMap<u64, L0PartMeta>>;
 type L1Catalog = Arc<BTreeMap<u64, SingleScopePartMeta>>;
-type ScopeRows = BTreeMap<ScopeId, Vec<TimedSample>>;
+type ScopeRows = BTreeMap<ScopeId, L0ScopeInput>;
 
 // A large, fully visible, single-scope checkpoint already has the shape
 // of an L1 part. Wide windows still need the regular time-splitting pass.
@@ -194,8 +194,13 @@ fn prepare_single_l1(
     if by_scope.len() != 1 {
         return false;
     }
-    let (&scope, rows) = by_scope.iter_mut().next().expect("one scope");
-    if rows.len() as u64 <= SMALL_MERGE_ROWS || rows.len() > CHECKPOINT_ROWS_PER_TABLET {
+    let (&scope, input) = by_scope.iter_mut().next().expect("one scope");
+    let rows = &mut input.samples;
+    let exemplars = &input.exemplars;
+    if rows.is_empty()
+        || rows.len() as u64 <= SMALL_MERGE_ROWS
+        || rows.len() > CHECKPOINT_ROWS_PER_TABLET
+    {
         return false;
     }
     let policy = classifier.policy_for_scope(scope);
@@ -221,6 +226,17 @@ fn prepare_single_l1(
             max_origin = max_origin.max(row.origin);
         }
     }
+    for ex in exemplars {
+        if !ex.origin.is_visible_at(watermark) {
+            return false;
+        }
+        earliest = earliest.min(ex.timestamp_ms);
+        latest = latest.max(ex.timestamp_ms);
+        if !remaining_l0.is_empty() {
+            min_origin = min_origin.min(ex.origin);
+            max_origin = max_origin.max(ex.origin);
+        }
+    }
     if latest.saturating_sub(earliest) >= max_span {
         return false;
     }
@@ -238,6 +254,9 @@ fn prepare_single_l1(
             || earliest > time.max_ts
         {
             continue;
+        }
+        if !exemplars.is_empty() && section.exemplar_count > 0 {
+            return false;
         }
         if rows.iter().any(|row| {
             section.min_origin <= row.origin
@@ -292,6 +311,7 @@ struct Work {
     watermark: ReadWatermark,
     replay_frames: Option<ReplayFrames>,
     staging: StagingRows,
+    staging_exemplars: Arc<Vec<(ScopeId, TimedExemplar)>>,
     l0: L0Catalog,
     l1: L1Catalog,
 }
@@ -301,6 +321,7 @@ struct Update {
     expired: bool,
     cut: TabletSeq,
     staged_rows: usize,
+    staged_exemplars: usize,
     l0: L0Catalog,
     l1: L1Catalog,
 }
@@ -368,8 +389,8 @@ impl OnlineMaintenance {
             }
             // Scheduling hint only. checkpoint_prefix still validates replay
             // frames and cuts only at committed sequence boundaries.
-            let dirty =
-                fence.committed_seq > fence.checkpoint_cut_seq && !state.staging_samples.is_empty();
+            let dirty = fence.committed_seq > fence.checkpoint_cut_seq
+                && (!state.staging_samples.is_empty() || !state.staging_exemplars.is_empty());
             let priority = candidates.len() < TABLETS_PER_STEP / 2 || dirty;
             candidates.push((id, state, priority));
             if priority {
@@ -526,6 +547,7 @@ impl OnlineMaintenance {
                         .clone()
                         .filter(|_| state.staging_has_mismatched_seq),
                     staging: state.staging_samples.clone(),
+                    staging_exemplars: Arc::clone(&state.staging_exemplars),
                     l0: state.l0_parts.clone(),
                     l1: state.l1_parts.clone(),
                 })
@@ -623,6 +645,7 @@ impl OnlineMaintenance {
                 expired: false,
                 cut: work.cut,
                 staged_rows: 0,
+                staged_exemplars: 0,
                 l0: work.l0.clone(),
                 l1: work.l1.clone(),
             };
@@ -691,9 +714,14 @@ impl OnlineMaintenance {
                     CompactionKind::L1Split => {}
                 }
             }
-            let (cut, count, mut by_scope) = work.checkpoint_prefix();
+            let (cut, count, exemplar_count, mut by_scope) = work.checkpoint_prefix();
             let checkpointed = cut > work.cut;
-            if fold_l0 && (!checkpointed || count != work.staging.len() || by_scope.len() != 1) {
+            if fold_l0
+                && (!checkpointed
+                    || count != work.staging.len()
+                    || exemplar_count != work.staging_exemplars.len()
+                    || by_scope.len() != 1)
+            {
                 return Err(ContractError::CorruptFormat(
                     "fold requires the complete single-scope checkpoint",
                 ));
@@ -701,6 +729,7 @@ impl OnlineMaintenance {
             if checkpointed {
                 update.cut = cut;
                 update.staged_rows = count;
+                update.staged_exemplars = exemplar_count;
                 if fold_l0
                     || (split_windows
                         && prepare_single_l1(
@@ -712,22 +741,25 @@ impl OnlineMaintenance {
                         ))
                 {
                     // The same part, directory and manifest barriers guard this cut.
-                    let (scope_id, mut rows) =
+                    let (scope_id, mut input) =
                         by_scope.pop_first().expect("single-scope checkpoint");
                     if fold_l0 {
-                        rows = crate::compaction::fold_l0_checkpoint(
+                        let (folded_rows, folded_ex) = crate::compaction::fold_l0_checkpoint(
                             fs.as_ref(),
                             &root,
                             work.id,
                             &work.l0,
                             scope_id,
-                            rows,
+                            input.samples,
+                            input.exemplars,
                         )?;
+                        input.samples = folded_rows;
+                        input.exemplars = folded_ex;
                         old_parts.extend(work.l0.keys().map(|&id| root.join(l0_part_filename(id))));
                         update.l0 = Arc::default();
                     }
                     let part_id = take_part_id(&mut next_part_id)?;
-                    let meta = outputs.write_l1(
+                    let meta = outputs.write_l1_with_exemplars(
                         &root.join(l1_part_filename(part_id)),
                         L1PartBuildParams {
                             part_id,
@@ -737,7 +769,8 @@ impl OnlineMaintenance {
                             hash_shard: (0, 0),
                             zstd_level: config.zstd_level,
                         },
-                        rows,
+                        input.samples,
+                        input.exemplars,
                     )?;
                     Arc::make_mut(&mut update.l1).insert(part_id, meta);
                     stats.checkpoint_parts += 1;
@@ -748,7 +781,12 @@ impl OnlineMaintenance {
                     let l0 = Arc::make_mut(&mut update.l0);
                     for group in l0_scope_groups(by_scope, section_limit) {
                         let part_id = take_part_id(&mut next_part_id)?;
-                        let meta = outputs.write_l0(part_id, work.id, group, L0_FAST_ZSTD_LEVEL)?;
+                        let meta = outputs.write_l0_with_exemplars(
+                            part_id,
+                            work.id,
+                            group,
+                            L0_FAST_ZSTD_LEVEL,
+                        )?;
                         l0.insert(part_id, meta);
                         stats.checkpoint_parts += 1;
                     }
@@ -1064,7 +1102,9 @@ impl OnlineMaintenance {
                     next_part_id,
                     |scope| split_windows.then(|| policy_for(scope).t_max_ms),
                     config.zstd_level,
-                    |path, params, rows| outputs.write_l1(path, params, rows),
+                    |path, params, rows, exemplars| {
+                        outputs.write_l1_with_exemplars(path, params, rows, exemplars)
+                    },
                 )?;
                 for id in l0_part_ids {
                     Arc::make_mut(&mut update.l0).remove(&id);
@@ -1093,7 +1133,9 @@ impl OnlineMaintenance {
                     next_part_id,
                     Some(&work.l1),
                     config.zstd_level,
-                    |path, params, rows| outputs.write_l1(path, params, rows),
+                    |path, params, rows, exemplars| {
+                        outputs.write_l1_with_exemplars(path, params, rows, exemplars)
+                    },
                 )?;
                 let kind = parts.online_kind();
                 (inputs, parts.into_online_outputs(), kind)
@@ -1131,7 +1173,9 @@ impl OnlineMaintenance {
                     next_part_id,
                     Some(&work.l1),
                     config.zstd_level,
-                    |path, params, rows| outputs.write_l1(path, params, rows),
+                    |path, params, rows, exemplars| {
+                        outputs.write_l1_with_exemplars(path, params, rows, exemplars)
+                    },
                 )?;
                 let kind = parts.online_kind();
                 if matches!(kind, CompactionKind::L1Merge) {
@@ -1172,7 +1216,7 @@ impl Work {
         };
         let scope = first.scope_id;
         let policy = policy_for(scope);
-        let mut rows = self.staging.len() as u64;
+        let mut rows = self.staging.len() as u64 + self.staging_exemplars.len() as u64;
         let mut earliest = i64::MAX;
         let mut latest = i64::MIN;
         for part in l0 {
@@ -1182,7 +1226,9 @@ impl Work {
             if section.scope_id != scope || !section.is_fully_visible_at(self.watermark) {
                 return false;
             }
-            rows = rows.saturating_add(section.sample_count);
+            rows = rows
+                .saturating_add(section.sample_count)
+                .saturating_add(section.exemplar_count);
             earliest = earliest.min(section.section_time_range.min_ts);
             latest = latest.max(section.section_time_range.max_ts);
         }
@@ -1199,21 +1245,37 @@ impl Work {
             earliest = earliest.min(row.timestamp_ms);
             latest = latest.max(row.timestamp_ms);
         }
+        for (ex_scope, ex) in self.staging_exemplars.iter() {
+            if *ex_scope != scope
+                || ex.origin.tablet_seq <= self.cut.0
+                || !ex.origin.is_visible_at(self.watermark)
+            {
+                return false;
+            }
+            earliest = earliest.min(ex.timestamp_ms);
+            latest = latest.max(ex.timestamp_ms);
+        }
         latest.saturating_sub(earliest) < policy.t_max_ms.max(1)
     }
 
     fn can_batch_small_l0(&self, l0: &[&L0PartMeta], max_batch: usize) -> bool {
+        let has_staged = self.staging.indexed_iter().next().is_some_and(|row| {
+            row.origin.tablet_seq > self.cut.0 && row.origin.is_visible_at(self.watermark)
+        }) || self.staging_exemplars.first().is_some_and(|(_, ex)| {
+            ex.origin.tablet_seq > self.cut.0 && ex.origin.is_visible_at(self.watermark)
+        });
         l0.len() < max_batch
             && self.watermark.committed_seq > self.cut
             && self.replay_frames.is_none()
-            && self.staging.indexed_iter().next().is_some_and(|row| {
-                row.origin.tablet_seq > self.cut.0 && row.origin.is_visible_at(self.watermark)
-            })
-            && self.staging.len() as u64 <= SMALL_MERGE_ROWS
+            && has_staged
+            && (self.staging.len() as u64 + self.staging_exemplars.len() as u64) <= SMALL_MERGE_ROWS
             && l0
                 .iter()
                 .flat_map(|part| &part.sections)
-                .fold(0u64, |rows, sec| rows.saturating_add(sec.sample_count))
+                .fold(0u64, |rows, sec| {
+                    rows.saturating_add(sec.sample_count)
+                        .saturating_add(sec.exemplar_count)
+                })
                 <= SMALL_MERGE_ROWS
     }
 
@@ -1264,20 +1326,39 @@ impl Work {
         (self.watermark.committed_seq, self.staging.len())
     }
 
-    fn checkpoint_prefix(&self) -> (TabletSeq, usize, ScopeRows) {
+    fn checkpoint_prefix(&self) -> (TabletSeq, usize, usize, ScopeRows) {
         let mut by_scope = ScopeRows::new();
         let mut count = 0;
+        let mut exemplar_count = 0;
         let mut last_seq = self.cut;
         let mut cut = self.watermark.committed_seq;
         if cut <= self.cut {
-            return (self.cut, count, by_scope);
+            return (self.cut, count, exemplar_count, by_scope);
         }
         if let Some(frames) = &self.replay_frames {
             let (cut, count) = self.replay_prefix(frames);
             for (scope, row) in self.staging.iter().take(count) {
-                by_scope.entry(*scope).or_default().push(row.into_owned());
+                by_scope
+                    .entry(*scope)
+                    .or_default()
+                    .samples
+                    .push(row.into_owned());
             }
-            return (cut, count, by_scope);
+            for (scope, ex) in self.staging_exemplars.iter() {
+                let seq = TabletSeq(ex.origin.tablet_seq);
+                if seq > cut || !ex.origin.is_visible_at(self.watermark) {
+                    break;
+                }
+                if seq > self.cut {
+                    by_scope
+                        .entry(*scope)
+                        .or_default()
+                        .exemplars
+                        .push(ex.clone());
+                }
+                exemplar_count += 1;
+            }
+            return (cut, count, exemplar_count, by_scope);
         }
         let mut active_scope: Option<ScopeId> = None;
         let mut active_rows: Vec<TimedSample> = Vec::new();
@@ -1295,15 +1376,10 @@ impl Work {
                 if active_scope != Some(*scope) {
                     if let Some(prev) = active_scope.replace(*scope) {
                         let flushed = std::mem::take(&mut active_rows);
-                        match by_scope.get_mut(&prev) {
-                            Some(existing) => existing.extend(flushed),
-                            None => {
-                                by_scope.insert(prev, flushed);
-                            }
-                        }
+                        by_scope.entry(prev).or_default().samples.extend(flushed);
                     }
-                    if let Some(existing) = by_scope.remove(scope) {
-                        active_rows = existing;
+                    if let Some(existing) = by_scope.get_mut(scope) {
+                        active_rows = std::mem::take(&mut existing.samples);
                     }
                 }
                 active_rows.push(row.into_owned());
@@ -1313,10 +1389,34 @@ impl Work {
         }
         if let Some(scope) = active_scope {
             if !active_rows.is_empty() {
-                by_scope.insert(scope, active_rows);
+                by_scope
+                    .entry(scope)
+                    .or_default()
+                    .samples
+                    .extend(active_rows);
             }
         }
-        (cut.max(self.cut), count, by_scope)
+        let mut ex_last_seq = self.cut;
+        for (scope, ex) in self.staging_exemplars.iter() {
+            let seq = TabletSeq(ex.origin.tablet_seq);
+            if seq > cut {
+                break;
+            }
+            if count == 0 && exemplar_count >= CHECKPOINT_ROWS_PER_TABLET && seq != ex_last_seq {
+                cut = ex_last_seq;
+                break;
+            }
+            if seq > self.cut {
+                by_scope
+                    .entry(*scope)
+                    .or_default()
+                    .exemplars
+                    .push(ex.clone());
+            }
+            exemplar_count += 1;
+            ex_last_seq = seq;
+        }
+        (cut.max(self.cut), count, exemplar_count, by_scope)
     }
 }
 
@@ -1508,6 +1608,14 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     }
                 }
             }
+            if update.staged_exemplars > 0 {
+                let ex = Arc::make_mut(&mut state.staging_exemplars);
+                if update.staged_exemplars >= ex.len() {
+                    ex.clear();
+                } else {
+                    ex.drain(..update.staged_exemplars);
+                }
+            }
             self.bounds_stats
                 .published(&update.l0, &update.l1, self.next_part_id);
             retired_catalogs.push((
@@ -1605,7 +1713,11 @@ mod tests {
             (5, vec![2, 2, 1]),
         ] {
             let keys: Vec<_> = (0..count).map(|i| ScopeId(2 + 7 * i)).collect();
-            let rows = keys.iter().rev().map(|&key| (key, Vec::new())).collect();
+            let rows = keys
+                .iter()
+                .rev()
+                .map(|&key| (key, L0ScopeInput::default()))
+                .collect();
             let groups: Vec<_> = l0_scope_groups(rows, 2).collect();
             assert_eq!(groups.iter().map(BTreeMap::len).collect::<Vec<_>>(), sizes);
             assert_eq!(
@@ -1800,6 +1912,7 @@ mod tests {
                     value: SampleValue::Float(n as f64),
                     origin,
                 }],
+                exemplars: Vec::new(),
             });
         }
         let result = pool.apply_node_replicate_batch(NodeReplicateBatch { frames });
@@ -1891,6 +2004,7 @@ mod tests {
                         piggybacked_committed_seq: seq,
                         inline_series_defs: defs,
                         samples: rows(seq.0 as i64 * 1000, seq),
+                        exemplars: Vec::new(),
                     }],
                 });
                 outcome.results[0].as_ref().unwrap();
@@ -1935,6 +2049,7 @@ mod tests {
                     piggybacked_committed_seq: TabletSeq(2),
                     inline_series_defs: vec![],
                     samples: samples.clone(),
+                    exemplars: Vec::new(),
                 },
             )])
             .unwrap();
@@ -2068,6 +2183,7 @@ mod tests {
                     piggybacked_committed_seq: TabletSeq(seq),
                     inline_series_defs: defs,
                     samples: vec![sample],
+                    exemplars: Vec::new(),
                 }],
             });
             result.results[0].as_ref().unwrap();
@@ -2093,6 +2209,7 @@ mod tests {
                 piggybacked_committed_seq: TabletSeq(seq),
                 inline_series_defs: Vec::new(),
                 samples,
+                exemplars: Vec::new(),
             },
         )
     }
@@ -2304,6 +2421,7 @@ mod tests {
             piggybacked_committed_seq: seq,
             inline_series_defs,
             samples,
+            exemplars: Vec::new(),
         };
         let receipts = pool.apply_node_replicate_batch(NodeReplicateBatch {
             frames: vec![
@@ -2405,10 +2523,19 @@ mod tests {
         let fits = |rows: &mut ScopeRows, watermark| {
             prepare_single_l1(rows, watermark, &classifier, Some(1000), &l0)
         };
-        let mut by_scope =
-            ScopeRows::from([(ScopeId(1), vec![sample.clone(); SMALL_MERGE_ROWS as usize])]);
+        let mut by_scope = ScopeRows::from([(
+            ScopeId(1),
+            L0ScopeInput {
+                samples: vec![sample.clone(); SMALL_MERGE_ROWS as usize],
+                exemplars: Vec::new(),
+            },
+        )]);
         assert!(!fits(&mut by_scope, last));
-        by_scope.get_mut(&ScopeId(1)).unwrap().push(sample.clone());
+        by_scope
+            .get_mut(&ScopeId(1))
+            .unwrap()
+            .samples
+            .push(sample.clone());
         assert!(fits(&mut by_scope, last));
         let small = ScopeTierClassifier::new(crate::compaction::ScopeTierConfig {
             small_to_medium_series: SMALL_MERGE_ROWS / 2,
@@ -2417,11 +2544,17 @@ mod tests {
         .unwrap();
         assert!(prepare_single_l1(&mut by_scope, last, &small, None, &l0));
         assert!(!fits(&mut by_scope, first));
-        by_scope.get_mut(&ScopeId(1)).unwrap()[0].timestamp_ms = 1000;
+        by_scope.get_mut(&ScopeId(1)).unwrap().samples[0].timestamp_ms = 1000;
         assert!(!fits(&mut by_scope, last));
-        by_scope.get_mut(&ScopeId(1)).unwrap()[0].timestamp_ms = 999;
+        by_scope.get_mut(&ScopeId(1)).unwrap().samples[0].timestamp_ms = 999;
         assert!(fits(&mut by_scope, last));
-        by_scope.insert(ScopeId(2), vec![sample]);
+        by_scope.insert(
+            ScopeId(2),
+            L0ScopeInput {
+                samples: vec![sample],
+                exemplars: Vec::new(),
+            },
+        );
         assert!(!fits(&mut by_scope, last));
     }
 
@@ -2431,7 +2564,13 @@ mod tests {
         let scope = ScopeId(3);
         let mark = ReadWatermark::new(EPOCH, TabletSeq(4));
         let sample = replay_sample(4, 0, 40.0);
-        let mut rows = ScopeRows::from([(scope, vec![sample; SMALL_MERGE_ROWS as usize + 1])]);
+        let mut rows = ScopeRows::from([(
+            scope,
+            L0ScopeInput {
+                samples: vec![sample; SMALL_MERGE_ROWS as usize + 1],
+                exemplars: Vec::new(),
+            },
+        )]);
         let mut fits = |old_scope, old_row| {
             let (_, part) = crate::l0_part::encode_l0_part_bytes(
                 1,
@@ -2474,7 +2613,13 @@ mod tests {
         };
         let mut samples = vec![row(3, 0.0); SMALL_MERGE_ROWS as usize];
         samples.extend([row(2, 1.0), row(1, 2.0), row(2, 3.0)]);
-        let mut by_scope = ScopeRows::from([(scope, samples)]);
+        let mut by_scope = ScopeRows::from([(
+            scope,
+            L0ScopeInput {
+                samples,
+                exemplars: Vec::new(),
+            },
+        )]);
         let l0 = BTreeMap::new();
         assert!(prepare_single_l1(
             &mut by_scope,
@@ -2483,7 +2628,7 @@ mod tests {
             None,
             &l0
         ));
-        let sorted = by_scope.get_mut(&scope).unwrap();
+        let sorted = &mut by_scope.get_mut(&scope).unwrap().samples;
         assert_eq!(&sorted[..3], &[row(1, 2.0), row(2, 1.0), row(2, 3.0)]);
         assert_eq!(sorted.len(), SMALL_MERGE_ROWS as usize + 3);
         sorted.insert(0, row(4, 4.0));
@@ -2494,7 +2639,7 @@ mod tests {
             None,
             &l0
         ));
-        assert_eq!(by_scope[&scope].last().unwrap(), &row(4, 4.0));
+        assert_eq!(by_scope[&scope].samples.last().unwrap(), &row(4, 4.0));
     }
 
     #[test]
@@ -2625,6 +2770,7 @@ mod tests {
             piggybacked_committed_seq: TabletSeq(seq),
             inline_series_defs: (seq == tenant).then_some(definition).into_iter().collect(),
             samples,
+            exemplars: Vec::new(),
         };
         let result = pool.lock().apply_node_replicate_batch(NodeReplicateBatch {
             frames: vec![frame],
@@ -2816,6 +2962,7 @@ mod tests {
                         piggybacked_committed_seq: TabletSeq(seq),
                         inline_series_defs: (seq == 1).then_some(def).into_iter().collect(),
                         samples: vec![point(tablet, seq, true), point(tablet, seq, false)],
+                        exemplars: Vec::new(),
                     }
                 })
                 .collect();
@@ -3119,6 +3266,7 @@ mod tests {
                     piggybacked_committed_seq: seq,
                     inline_series_defs: Vec::new(),
                     samples,
+                    exemplars: Vec::new(),
                 }],
             };
             let result = pool.lock().apply_node_replicate_batch(batch);
@@ -3321,6 +3469,7 @@ mod tests {
             watermark: ReadWatermark::new(EPOCH, TabletSeq(1)),
             replay_frames: None,
             staging: [(scope, row)].into_iter().collect(),
+            staging_exemplars: Arc::default(),
             l0: Arc::default(),
             l1: Arc::default(),
         };
@@ -3428,23 +3577,27 @@ mod tests {
             watermark: ReadWatermark::new(epoch, TabletSeq(3)),
             replay_frames: None,
             staging,
+            staging_exemplars: Arc::default(),
             l0: Arc::default(),
             l1: Arc::default(),
         };
-        let (cut, count, by_scope) = work.checkpoint_prefix();
+        let (cut, count, _ex_count, by_scope) = work.checkpoint_prefix();
         assert_eq!(cut, TabletSeq(2));
         assert_eq!(count, CHECKPOINT_ROWS_PER_TABLET + 1);
-        assert_eq!(by_scope[&scope].len(), count);
-        assert_eq!(by_scope[&scope].last().unwrap().origin.tablet_seq, 2);
+        assert_eq!(by_scope[&scope].samples.len(), count);
+        assert_eq!(
+            by_scope[&scope].samples.last().unwrap().origin.tablet_seq,
+            2
+        );
         drop(by_scope);
 
         work.cut = cut;
         let suffix = work.staging.split_off(count);
         work.staging = suffix;
-        let (cut, count, by_scope) = work.checkpoint_prefix();
+        let (cut, count, _ex_count, by_scope) = work.checkpoint_prefix();
         assert_eq!(cut, TabletSeq(3));
         assert_eq!(count, 1);
-        assert_eq!(by_scope[&scope][0].origin.tablet_seq, 3);
+        assert_eq!(by_scope[&scope].samples[0].origin.tablet_seq, 3);
         assert_eq!(work.staging.back().unwrap().1.origin.tablet_seq, 4);
     }
 }

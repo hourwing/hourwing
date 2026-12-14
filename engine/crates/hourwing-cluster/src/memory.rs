@@ -91,10 +91,6 @@ impl MemoryBudget {
     pub(crate) fn read_slots(self) -> usize {
         (self.target / 8 / (64 * MIB)).clamp(1, 16)
     }
-    /// In-memory exemplars and those waiting to reach their replicas, 1/128 of the target.
-    pub(crate) fn exemplar_bytes(self) -> usize {
-        (self.target / 128).clamp(MIB, 64 * MIB)
-    }
 
     pub(crate) fn append_metrics(self, out: &mut String) {
         for (field, value) in [
@@ -106,7 +102,6 @@ impl MemoryBudget {
             ("primary_write_credits_bytes", self.primary_bytes() as u64),
             ("http_query_slots", self.query_slots() as u64),
             ("http_read_slots", self.read_slots() as u64),
-            ("exemplar_bytes", self.exemplar_bytes() as u64),
         ] {
             let _ = writeln!(
                 out,

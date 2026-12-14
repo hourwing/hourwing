@@ -74,6 +74,7 @@ fn first_batch(count: u64) -> NodeReplicateBatch {
         piggybacked_committed_seq: TabletSeq(1),
         inline_series_defs: (1..=count).map(def).collect(),
         samples: vec![sample(1, 1)],
+        exemplars: Vec::new(),
     };
     NodeReplicateBatch {
         frames: vec![frame],
@@ -110,6 +111,7 @@ fn tail(fs: &CrashFs, id: u64, inline_series_defs: Vec<SeriesDef>) {
         piggybacked_committed_seq: TabletSeq(2),
         inline_series_defs,
         samples: vec![sample(id, 2)],
+        exemplars: Vec::new(),
     };
     let (header, body) = record
         .encode_with_lsn(2, TABLET, Epoch(1), TabletSeq(2), ScopeId(1))

@@ -37,7 +37,8 @@ use std::path::{Path, PathBuf};
 pub const MANIFEST_HEADER_LEN: usize = 32;
 pub const MANIFEST_FILENAME: &str = "MANIFEST";
 pub const MANIFEST_TEMP_FILENAME: &str = "MANIFEST.tmp";
-const MANIFEST_FORMAT_VERSION: u32 = 1;
+const MANIFEST_FORMAT_VERSION: u32 = 2;
+const MANIFEST_FORMAT_VERSION_V1: u32 = 1;
 
 mod parts;
 pub(crate) use parts::{PartOutputs, SyncedParts};
@@ -215,7 +216,7 @@ impl NodeManifestSnapshot {
             ));
         }
         let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-        if version != MANIFEST_FORMAT_VERSION {
+        if version != MANIFEST_FORMAT_VERSION && version != MANIFEST_FORMAT_VERSION_V1 {
             return Err(ContractError::CorruptFormat(
                 "unsupported HWTBMAN1 format version",
             ));
@@ -316,7 +317,7 @@ impl NodeManifestSnapshot {
         }
         let mut tablets = Vec::with_capacity(tablet_count.min(256));
         for _ in 0..tablet_count {
-            tablets.push(decode_tablet_entry(&mut r, visit)?);
+            tablets.push(decode_tablet_entry(&mut r, version, visit)?);
         }
         if !r.is_empty() {
             return Err(ContractError::CorruptFormat("trailing bytes in HWTBMAN1"));
@@ -1081,6 +1082,9 @@ fn encode_l0_part_meta(out: &mut Vec<u8>, m: &L0PartMeta) -> Result<()> {
         put_uvarint(out, sec.page_len);
         put_uvarint(out, sec.index_offset);
         put_uvarint(out, sec.index_len);
+        put_uvarint(out, sec.exemplar_offset);
+        put_uvarint(out, sec.exemplar_len);
+        put_uvarint(out, sec.exemplar_count);
         put_varint(out, sec.section_time_range.min_ts);
         put_varint(out, sec.section_time_range.max_ts);
         put_uvarint(out, sec.sample_count);
@@ -1096,7 +1100,7 @@ fn encode_l0_part_meta(out: &mut Vec<u8>, m: &L0PartMeta) -> Result<()> {
     Ok(())
 }
 
-fn decode_l0_part_meta(r: &mut Reader<'_>) -> Result<L0PartMeta> {
+fn decode_l0_part_meta(r: &mut Reader<'_>, version: u32) -> Result<L0PartMeta> {
     let part_id = r
         .uvarint()
         .map_err(|_| ContractError::CorruptFormat("manifest L0 part_id"))?;
@@ -1135,6 +1139,26 @@ fn decode_l0_part_meta(r: &mut Reader<'_>) -> Result<L0PartMeta> {
         let index_len = r
             .uvarint()
             .map_err(|_| ContractError::CorruptFormat("manifest L0 index_len"))?;
+        let (exemplar_offset, exemplar_len, exemplar_count) = if version >= MANIFEST_FORMAT_VERSION
+        {
+            let eo = r
+                .uvarint()
+                .map_err(|_| ContractError::CorruptFormat("manifest L0 exemplar_offset"))?;
+            let el = r
+                .uvarint()
+                .map_err(|_| ContractError::CorruptFormat("manifest L0 exemplar_len"))?;
+            let ec = r
+                .uvarint()
+                .map_err(|_| ContractError::CorruptFormat("manifest L0 exemplar_count"))?;
+            (eo, el, ec)
+        } else {
+            let end = index_offset
+                .checked_add(index_len)
+                .ok_or(ContractError::CorruptFormat(
+                    "manifest L0 index_end overflow",
+                ))?;
+            (end, 0, 0)
+        };
         let min_ts = r
             .varint()
             .map_err(|_| ContractError::CorruptFormat("manifest L0 min_ts"))?;
@@ -1156,6 +1180,9 @@ fn decode_l0_part_meta(r: &mut Reader<'_>) -> Result<L0PartMeta> {
             page_len,
             index_offset,
             index_len,
+            exemplar_offset,
+            exemplar_len,
+            exemplar_count,
             series_bitmap,
             series_time_bounds,
             section_time_range,
@@ -1185,6 +1212,7 @@ fn encode_l1_part_meta(out: &mut Vec<u8>, m: &SingleScopePartMeta) -> Result<()>
     put_varint(out, m.time_window.min_ts);
     put_varint(out, m.time_window.max_ts);
     put_uvarint(out, m.sample_count);
+    put_uvarint(out, m.exemplar_count);
     encode_origin_seq(out, m.min_origin);
     encode_origin_seq(out, m.max_origin);
     encode_v1_index(
@@ -1196,7 +1224,7 @@ fn encode_l1_part_meta(out: &mut Vec<u8>, m: &SingleScopePartMeta) -> Result<()>
     Ok(())
 }
 
-fn decode_l1_part_meta(r: &mut Reader<'_>) -> Result<SingleScopePartMeta> {
+fn decode_l1_part_meta(r: &mut Reader<'_>, version: u32) -> Result<SingleScopePartMeta> {
     let part_id = r
         .uvarint()
         .map_err(|_| ContractError::CorruptFormat("manifest L1 part_id"))?;
@@ -1231,6 +1259,12 @@ fn decode_l1_part_meta(r: &mut Reader<'_>) -> Result<SingleScopePartMeta> {
     let sample_count = r
         .uvarint()
         .map_err(|_| ContractError::CorruptFormat("manifest L1 sample_count"))?;
+    let exemplar_count = if version >= MANIFEST_FORMAT_VERSION {
+        r.uvarint()
+            .map_err(|_| ContractError::CorruptFormat("manifest L1 exemplar_count"))?
+    } else {
+        0
+    };
     let min_origin = decode_origin_seq(r)?;
     let max_origin = decode_origin_seq(r)?;
     let mut series_bitmap = decode_series_bitmap(r)?;
@@ -1247,6 +1281,7 @@ fn decode_l1_part_meta(r: &mut Reader<'_>) -> Result<SingleScopePartMeta> {
         series_bitmap,
         series_time_bounds,
         sample_count,
+        exemplar_count,
         min_origin,
         max_origin,
     };
@@ -1323,6 +1358,7 @@ where
 
 fn decode_tablet_entry(
     r: &mut Reader<'_>,
+    version: u32,
     visit: &mut dyn FnMut(&SeriesTimeIndex),
 ) -> Result<TabletManifestEntry> {
     let scope_group = ScopeGroupId(
@@ -1413,7 +1449,7 @@ fn decode_tablet_entry(
     }
     let mut l0_parts = Vec::with_capacity(l0_count.min(256));
     for _ in 0..l0_count {
-        let part = decode_l0_part_meta(r)?;
+        let part = decode_l0_part_meta(r, version)?;
         for section in &part.sections {
             visit(&section.series_time_bounds);
         }
@@ -1430,7 +1466,7 @@ fn decode_tablet_entry(
     }
     let mut l1_parts = Vec::with_capacity(l1_count.min(256));
     for _ in 0..l1_count {
-        let part = decode_l1_part_meta(r)?;
+        let part = decode_l1_part_meta(r, version)?;
         visit(&part.series_time_bounds);
         l1_parts.push(part);
     }
