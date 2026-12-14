@@ -72,6 +72,7 @@ impl<F: Fs, C: Clock, L: SharedPoolLock<F, C>> SharedPoolLock<F, C> for Arc<L> {
 }
 
 const TABLETS_PER_STEP: usize = 8;
+const TABLET_PROBES_PER_STEP: usize = 2 * TABLETS_PER_STEP;
 const RETRY_TRIM_PER_TABLET: usize = 32;
 const TRIM_TABLETS_PER_LOCK: usize = 8;
 const MAX_TRIM_BATCHES: usize = 4;
@@ -101,6 +102,9 @@ const WAL_RECLAIMS_PER_STEP: usize = 32;
 #[derive(Default)]
 pub struct OnlineMaintenanceStep {
     pub busy: bool,
+    /// Cheap fence and staging inspections, including skipped tablets.
+    pub tablet_probes: usize,
+    /// Eligible tablets captured for maintenance, excluding metadata-only probes.
     pub tablets_examined: usize,
     pub checkpoint_parts: usize,
     pub checkpoint_rows: usize,
@@ -337,6 +341,70 @@ impl<F: Fs, C: Clock, L: SharedPoolLock<F, C>> Drop for MaintenanceGuard<'_, F, 
 }
 
 impl OnlineMaintenance {
+    // Guarantee half the visits in ring order for retention, compaction and
+    // retry expiry. Use spare slots for committed staging within a bounded
+    // lookahead. No catalog or staging snapshots until the selection is final.
+    fn visits<'a>(
+        &mut self,
+        tablets: &'a BTreeMap<TabletId, DiskTabletState>,
+    ) -> (usize, impl Iterator<Item = (TabletId, &'a DiskTabletState)>) {
+        let start = self.after.map_or(Unbounded, Excluded);
+        let mut probes = 0;
+        let mut last = self.after;
+        let mut candidates = Vec::with_capacity(TABLET_PROBES_PER_STEP);
+        let mut spare = TABLETS_PER_STEP;
+        for (&id, state) in tablets
+            .range((start, Unbounded))
+            .chain(tablets.range(..=self.after.unwrap_or(TabletId::INVALID)))
+            .take(TABLET_PROBES_PER_STEP)
+        {
+            probes += 1;
+            last = Some(id);
+            let fence = &state.fence;
+            if !matches!(fence.role, TabletRole::Primary | TabletRole::Secondary)
+                || fence.fenced_epoch != fence.installed_epoch
+            {
+                continue;
+            }
+            // Scheduling hint only. checkpoint_prefix still validates replay
+            // frames and cuts only at committed sequence boundaries.
+            let dirty =
+                fence.committed_seq > fence.checkpoint_cut_seq && !state.staging_samples.is_empty();
+            let priority = candidates.len() < TABLETS_PER_STEP / 2 || dirty;
+            candidates.push((id, state, priority));
+            if priority {
+                spare -= 1;
+                if spare == 0 {
+                    break;
+                }
+            }
+        }
+
+        // Fill unused slots in order. Never advance past a deferred tablet,
+        // even if a later hot tablet wins a slot on every pass.
+        let mut deferred = false;
+        candidates.retain(|&(id, _, priority)| {
+            if !priority {
+                if spare == 0 {
+                    deferred = true;
+                    return false;
+                }
+                spare -= 1;
+            }
+            if !deferred {
+                self.after = Some(id);
+            }
+            true
+        });
+        if !deferred {
+            self.after = last;
+        }
+        (
+            probes,
+            candidates.into_iter().map(|(id, state, _)| (id, state)),
+        )
+    }
+
     /// Release clean read views in small batches between checkpoints. A busy
     /// pool, pinned snapshot or failed remap can always wait for another pass.
     pub fn trim_clean_pages<F: Fs, C: Clock, L: SharedPoolLock<F, C>>(&mut self, shared_pool: &L) {
@@ -441,23 +509,9 @@ impl OnlineMaintenance {
                 stats.busy = true;
                 return Ok(stats);
             }
-            let start = self.after.map_or(Unbounded, Excluded);
-            let work: Vec<_> = pool
-                .tablets
-                .range((start, Unbounded))
-                .chain(pool.tablets.range(..=self.after.unwrap_or(TabletId(0))))
-                .take(TABLETS_PER_STEP)
-                .map(|(&id, state)| {
-                    self.after = Some(id);
-                    stats.tablets_examined += 1;
-                    (id, state)
-                })
-                .filter(|(_, state)| {
-                    matches!(
-                        state.fence.role,
-                        TabletRole::Primary | TabletRole::Secondary
-                    ) && state.fence.fenced_epoch == state.fence.installed_epoch
-                })
+            let (probes, visits) = self.visits(&pool.tablets);
+            stats.tablet_probes = probes;
+            let work: Vec<_> = visits
                 .map(|(id, state)| Work {
                     id,
                     cut: state.fence.checkpoint_cut_seq,
@@ -476,6 +530,7 @@ impl OnlineMaintenance {
                     l1: state.l1_parts.clone(),
                 })
                 .collect();
+            stats.tablets_examined = work.len();
             // Reuse the bounded round-robin visit even when no checkpoint is due.
             // Leave unpublished WAL stages and uncommitted RF tails alone.
             let now = pool.clock.now_millis();
@@ -2607,6 +2662,87 @@ mod tests {
             )
             .unwrap();
         assert!(rows.into_iter().eq(expected), "wrong at cut {cut}");
+    }
+
+    #[test]
+    fn learners_do_not_exhaust_checkpoint_visits_before_wraparound() {
+        let (_, pool) = paced_seed();
+        for offset in 0..TABLETS_PER_STEP {
+            let id = TabletId(2 + offset as u64);
+            let slot = 64 + offset as u16;
+            let slots = SlotRange::new(slot, slot).unwrap();
+            let group = ScopeGroupId::SHARED;
+            pool.lock()
+                .register_tablet(TabletRegistration::standard(
+                    group,
+                    id,
+                    slots,
+                    EPOCH,
+                    TabletRole::Learner,
+                    CoverageManifest::new_full(group, id, slots, EPOCH),
+                ))
+                .unwrap();
+        }
+        let count = stage_paced(&pool, 1, 1, [10, 11]);
+        let mut worker = OnlineMaintenance {
+            after: Some(TABLET),
+            ..OnlineMaintenance::default()
+        };
+        assert_eq!(pool.lock().maintenance_backlog().0, count as u64);
+        let step = worker.step(&pool).unwrap();
+        assert_eq!(step.tablet_probes, TABLETS_PER_STEP + 1);
+        assert_eq!(step.tablets_examined, 1);
+        assert_eq!(step.checkpoint_rows, count);
+        assert_eq!(pool.lock().maintenance_backlog().0, 0);
+        check_paced_cut(
+            &pool.lock(),
+            1,
+            [10, 11].into_iter().map(|t| paced_row(1, t)),
+        );
+    }
+
+    #[test]
+    fn committed_staging_gets_spare_visits_without_starving_the_ring() {
+        let (_, pool) = paced_seed();
+        let template = pool.lock().tablets[&TABLET].clone();
+        let mut tablets = BTreeMap::new();
+        for id in 1..=17 {
+            let mut state = template.clone();
+            state.fence.tablet_id = TabletId(id);
+            // 5..=8 have only an uncommitted tail. Keep 9..=17 dirty
+            // throughout the simulation, even after they have been visited.
+            if id >= 5 {
+                state
+                    .staging_samples
+                    .extend_batch(ScopeId(3), &[paced_row(1, 10)]);
+                state.fence.durable_seq = TabletSeq(1);
+            }
+            if id >= 9 {
+                state.fence.committed_seq = TabletSeq(1);
+            }
+            tablets.insert(TabletId(id), state);
+        }
+        let mut worker = OnlineMaintenance::default();
+        let mut visit = || {
+            let (probes, selected) = worker.visits(&tablets);
+            assert!(probes <= TABLET_PROBES_PER_STEP);
+            selected.map(|(id, _)| id.0).collect::<Vec<_>>()
+        };
+        assert_eq!(visit(), [1, 2, 3, 4, 9, 10, 11, 12]);
+        assert_eq!(visit(), [5, 6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(visit(), [13, 14, 15, 16, 17, 9, 10, 11]);
+
+        // Even a run of entirely ineligible probes must advance the cursor.
+        for state in tablets.values_mut().take(TABLET_PROBES_PER_STEP) {
+            state.fence.fenced_epoch = Epoch(2);
+        }
+        let mut worker = OnlineMaintenance::default();
+        let (probes, selected) = worker.visits(&tablets);
+        assert_eq!(probes, TABLET_PROBES_PER_STEP);
+        assert_eq!(selected.count(), 0);
+        assert_eq!(worker.after, Some(TabletId(16)));
+        let (_, mut selected) = worker.visits(&tablets);
+        assert_eq!(selected.next().unwrap().0, TabletId(17));
     }
 
     #[test]

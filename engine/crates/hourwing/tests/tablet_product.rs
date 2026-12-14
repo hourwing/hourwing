@@ -1621,6 +1621,8 @@ fn tablet_product_three_processes() {
         assert_eq!(ready_body, b"OK");
         let examined = done["max_tablets_examined"].as_u64().unwrap();
         assert!((1..=8).contains(&examined), "{done}");
+        let probes = done["max_tablet_probes"].as_u64().unwrap();
+        assert!((examined..=16).contains(&probes), "{done}");
         eprintln!(
             "node {} inspect_pool_lock_us={inspect_us} automatic maintenance {done}",
             node.id

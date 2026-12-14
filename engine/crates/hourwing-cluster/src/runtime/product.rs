@@ -246,6 +246,7 @@ pub(crate) struct MaintenanceStatus {
     pub(crate) wal_segments_unlinked: u64,
     pub(crate) manifest_publications: u64,
     pub(crate) max_tablets_examined: usize,
+    pub(crate) max_tablet_probes: usize,
     pub(crate) max_checkpoint_rows_per_step: usize,
     pub(crate) max_pool_lock_us: u128,
     pub(crate) max_manifest_us: u128,
@@ -906,6 +907,7 @@ impl ClusterRuntime {
         status.wal_segments_unlinked += step.wal_segments_unlinked as u64;
         status.manifest_publications += u64::from(step.manifest_published);
         status.max_tablets_examined = status.max_tablets_examined.max(step.tablets_examined);
+        status.max_tablet_probes = status.max_tablet_probes.max(step.tablet_probes);
         status.max_checkpoint_rows_per_step = status
             .max_checkpoint_rows_per_step
             .max(step.checkpoint_rows);
