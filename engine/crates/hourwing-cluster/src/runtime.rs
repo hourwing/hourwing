@@ -3122,6 +3122,9 @@ impl ClusterRuntime {
                     let (alloc, directory) = pool
                         .primary_allocator_and_directory_mut(sub.tablet_id)
                         .map_err(|e| ClusterHttpError::unavailable(e.to_string()))?;
+                    let cardinality = cardinality_guard
+                        .as_ref()
+                        .map(|(state, ..)| state.for_tablet(sub.tablet_id));
                     for series in std::mem::take(&mut sub.series) {
                         let start = series.label_start as usize;
                         let end = start + series.label_len as usize;
@@ -3166,10 +3169,8 @@ impl ClusterRuntime {
                             latest = latest.max(smp.timestamp_ms);
                             flat_samples.push((series_id, smp.timestamp_ms, smp.value));
                         });
-                        if let Some((state, _, _, _)) = &cardinality_guard {
-                            if let Some(change) =
-                                state.change((sub.tablet_id, series_id), is_new, latest)
-                            {
+                        if let Some(view) = &cardinality {
+                            if let Some(change) = view.change(series_id, is_new, latest) {
                                 changes.push(change);
                             }
                         }
