@@ -16,9 +16,9 @@ pub mod store_pool;
 pub mod wal;
 
 pub use codec::{
-    build_encoded_sample_section, compute_logical_slice_digest, decode_samples_page,
-    encode_compact_float_samples, encode_compact_float_samples_limited, encode_samples_page,
-    PageIndexEntry, MAX_SAMPLES_PER_PAGE,
+    build_encoded_sample_section, compute_logical_slice_digest, decode_replicate_samples,
+    decode_samples_page, encode_compact_float_samples, encode_compact_float_samples_limited,
+    encode_samples_page, PageIndexEntry, MAX_SAMPLES_PER_PAGE,
 };
 pub use compaction::{
     active_series_across_parts, dedup_samples_lww, execute_l1_compaction, l0_part_filename,
@@ -43,10 +43,11 @@ pub use manifest::{
 pub use store_pool::{
     decode_logical_slice, encode_logical_slice, parse_retention_duration_ms, rejoin_keep,
     CatalogChange, CompactFloatSamples, DiskCommittedReadView, Enrollment, ExemplarReadView,
-    OnlineMaintenance, OnlineMaintenanceStep, PersistentTabletPool, PreparedCommitAdvance,
-    PreparedReplicateBatch, PreparedWalFlush, PreparedWriteBatch, Rejoin, ReplicateSamples,
-    RoleChange, SharedPoolLock, SliceExport, SlicePartWriter, StagedSliceParts,
-    TabletFenceSnapshot, TabletFenceSnapshotEntry, TabletPoolConfig,
+    OnlineMaintenance, OnlineMaintenanceStep, PersistentTabletPool, PreVerifiedPrimaryFloats,
+    PreVerifiedSecondaryFrame, PreparedCommitAdvance, PreparedReplicateBatch, PreparedWalFlush,
+    PreparedWriteBatch, Rejoin, ReplicateSamples, RoleChange, SharedPoolLock, SliceExport,
+    SlicePartWriter, StagedSliceParts, TabletFenceSnapshot, TabletFenceSnapshotEntry,
+    TabletPoolConfig, COMPACT_FLOAT_MAX_BATCH, COMPACT_FLOAT_MIN_BATCH,
 };
 pub use wal::{
     encode_wal_batch, scan_wal_segment, wal_segment_filename, ClosedWalSegmentMeta,

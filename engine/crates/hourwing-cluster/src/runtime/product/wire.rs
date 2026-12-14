@@ -21,11 +21,11 @@ use hourwing_tablet_contract::{
     SlotId, SubBatchId, TabletId, TabletSeq, TimeRange,
 };
 use hourwing_tablet_store::codec::{
-    decode_sample_value, decode_timed_exemplar, decode_timed_sample, decode_timed_samples,
+    decode_replicate_samples, decode_sample_value, decode_timed_exemplar, decode_timed_sample,
     encode_compact_float_samples_limited, encode_sample_value, encode_timed_exemplar,
     encode_timed_sample, encode_timed_samples,
 };
-use hourwing_tablet_store::ReplicateSamples;
+use hourwing_tablet_store::{ReplicateSamples, COMPACT_FLOAT_MAX_BATCH, COMPACT_FLOAT_MIN_BATCH};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use std::io;
@@ -559,27 +559,22 @@ pub(super) fn encode_replicate_writes_into(
             check_limit(out, start, limit)?;
         }
         put_uvarint(out, frame.rows.len() as u64);
-        match &frame.rows {
-            ReplicateSamples::Full(rows) => {
-                encode_timed_samples(
-                    out,
-                    rows,
-                    |_| Ok(()),
-                    |body| check_limit(body, start, limit),
-                )?;
-            }
-            ReplicateSamples::CompactFloats(compact) => {
-                if let Some((ts, start_ts, origin, rows)) = compact.parts() {
-                    encode_compact_float_samples_limited(
+        if let Some((ts, start_ts, origin, rows)) = frame.rows.compact_parts() {
+            encode_compact_float_samples_limited(out, ts, start_ts, origin, rows, |body| {
+                check_limit(body, start, limit)
+            })?;
+        } else {
+            match &frame.rows {
+                ReplicateSamples::Full(rows) => {
+                    encode_timed_samples(
                         out,
-                        ts,
-                        start_ts,
-                        origin,
                         rows,
+                        |_| Ok(()),
                         |body| check_limit(body, start, limit),
                     )?;
-                } else {
-                    let rows = compact.to_timed_samples();
+                }
+                other => {
+                    let rows = other.to_timed_samples();
                     encode_timed_samples(
                         out,
                         &rows,
@@ -646,8 +641,13 @@ pub(super) fn decode_replicate_writes(bytes: &[u8]) -> Result<Vec<ReplicateWrite
             definitions.push(SeriesDef::decode(&mut reader).map_err(|e| e.to_string())?);
         }
         let row_count = read_count(&mut reader, "sample row count")?;
-        let mut rows = Vec::with_capacity(row_count.min(4096));
-        decode_timed_samples(&mut reader, row_count, &mut rows).map_err(|e| e.to_string())?;
+        let rows = decode_replicate_samples(
+            &mut reader,
+            row_count,
+            COMPACT_FLOAT_MIN_BATCH,
+            COMPACT_FLOAT_MAX_BATCH,
+        )
+        .map_err(|e| e.to_string())?;
         let exemplars = if with_exemplars {
             let ex_count = read_count(&mut reader, "exemplar row count")?;
             let mut exs = Vec::with_capacity(ex_count.min(1024));
@@ -667,7 +667,7 @@ pub(super) fn decode_replicate_writes(bytes: &[u8]) -> Result<Vec<ReplicateWrite
             id,
             digest,
             definitions,
-            rows: ReplicateSamples::Full(rows),
+            rows,
             exemplars,
         });
     }

@@ -274,7 +274,13 @@ fn live(fs: &impl Fs, dir: &Path, root: &CatalogRoot) -> BTreeSet<PathBuf> {
 #[test]
 fn v1_migration_reuses_packs_and_retires_only_unreferenced_packs() {
     let (fs, dir) = directory();
-    let original = [def(0, 1, 10), def(1, 1, 10)];
+    let mut padded_slot1 = def(1, 1, 10);
+    // Exceed the 64 KiB adaptive leaf threshold across slots 0 and 1 so slot 1
+    // remains in its own reusable leaf pack while slot 0 is updated.
+    padded_slot1
+        .canonical_labels
+        .push(CanonicalLabel::new("pad", "p".repeat(66 << 10)).unwrap());
+    let original = [def(0, 1, 10), padded_slot1];
     let mut v1 = snapshot(1);
     v1.tablets[0].series_defs = original.to_vec();
     publish_manifest_ordered(&fs, dir, &v1, &[], &[], 1).expect("publish v1");
@@ -387,11 +393,17 @@ fn repack_production_threshold_retires_small_packs_and_preserves_history() {
         max_total_bytes: 256 << 20,
         max_nodes: 4 * threshold + 256,
     });
+    let padded = |generation: u64| {
+        let mut row = def(0, generation * 256, 1);
+        row.canonical_labels
+            .push(CanonicalLabel::new("pad", "x".repeat(66 << 10)).unwrap());
+        row
+    };
     let mut prior = None;
     let mut peak = 0;
     let mut merged = 0;
     for generation in 1..=generations {
-        let rows = Box::new(std::iter::once(def(0, generation * 256, 1)));
+        let rows = Box::new(std::iter::once(padded(generation)));
         let edit = if generation == 1 {
             CatalogEdit::Replace(rows)
         } else {
@@ -434,7 +446,7 @@ fn repack_production_threshold_retires_small_packs_and_preserves_history() {
     assert!(remaining < threshold);
     assert!(definitions(&recovered, dir, &root)
         .into_iter()
-        .eq((1..=generations).map(|generation| def(0, generation * 256, 1))));
+        .eq((1..=generations).map(padded)));
 }
 
 #[test]
@@ -848,15 +860,19 @@ fn repack_charges_all_raw_frames_of_compressible_leaves() {
             0,
             cut.catalog.roots[&TABLET],
             0,
-            &mut |readers, bucket, leaf| {
-                if bucket < 4 && leaf.pack != old {
-                    rewritten.push(bucket);
+            &mut |readers, leaf| {
+                if leaf.bucket < 4 && leaf.file.pack != old {
+                    rewritten.push(leaf.bucket);
                     let key = files::FileKey {
-                        kind: 0,
+                        kind: if leaf.depth == 0 {
+                            0
+                        } else {
+                            files::ADAPTIVE_LEAF_KIND_BASE + leaf.depth
+                        },
                         tablet: TABLET,
-                        key: bucket,
+                        key: leaf.prefix,
                     };
-                    let mut input = readers.open(leaf, key)?;
+                    let mut input = readers.open(leaf.file, key)?;
                     while let Some(raw) = input.frame(MAX_DECOMPRESSED_META_BYTES)? {
                         raw_bytes += raw.len() as u64;
                     }
@@ -887,9 +903,12 @@ fn repack_charges_all_raw_frames_of_compressible_leaves() {
 #[test]
 fn repack_full_scan_step_still_allows_small_packs_to_merge() {
     let (fs, dir) = directory();
-    let first = publish_manifest_v2(
-        &fs,
-        dir,
+    let fixed_depth = repack::Limits {
+        adaptive_leaf_bytes: 0,
+        ..repack::LIMITS
+    };
+    let first = publish_with_limits(
+        (&fs, dir),
         &snapshot(1),
         None,
         [(
@@ -898,6 +917,7 @@ fn repack_full_scan_step_still_allows_small_packs_to_merge() {
         )],
         &[],
         1,
+        fixed_depth,
     )
     .unwrap();
     let append = |generation| {
@@ -910,20 +930,20 @@ fn repack_full_scan_step_still_allows_small_packs_to_merge() {
             )))),
         )]
     };
-    let mut root = publish_manifest_v2(
-        &fs,
-        dir,
+    let mut root = publish_with_limits(
+        (&fs, dir),
         &snapshot(2),
         Some(&first.catalog),
         append(2),
         &[],
         1,
+        fixed_depth,
     )
     .unwrap()
     .catalog;
     let limits = repack::Limits {
         soft: 2,
-        ..repack::LIMITS
+        ..fixed_depth
     };
     for generation in 3..=9 {
         let cut = publish_with_limits(
@@ -989,6 +1009,7 @@ fn repack_groups_new_packs_when_appends_keep_pace_with_the_sweep() {
                 soft: 2,
                 full: 5,
                 leaves: 1,
+                adaptive_leaf_bytes: 0,
                 ..repack::LIMITS
             },
         )
@@ -1057,6 +1078,7 @@ fn repack_rebuilds_after_repeated_cursor_loss() {
                 soft: 2,
                 full: 5,
                 leaves: 1,
+                adaptive_leaf_bytes: 0,
                 ..repack::LIMITS
             },
         )
@@ -1282,7 +1304,14 @@ fn an_immutable_pack_is_synced_once_for_many_objects() {
         }],
     )
     .expect("reject second pack sync");
-    let defs: Vec<_> = (0..40).map(|slot| def(slot, 1, 1)).collect();
+    let defs: Vec<_> = (0..40)
+        .map(|slot| {
+            let mut row = def(slot, 1, 1);
+            row.canonical_labels
+                .push(CanonicalLabel::new("pad", "k".repeat(4 << 10)).unwrap());
+            row
+        })
+        .collect();
     let published = publish_manifest_v2(
         &fault,
         dir,
@@ -1646,4 +1675,304 @@ fn packed_definition_frames_cross_the_v1_raw_limit_and_check_crc() {
         read_manifest_generation(&fs, dir),
         Err(ContractError::CorruptFormat("catalog pack length mismatch"))
     ));
+}
+
+#[test]
+fn adaptive_leaf_shrinks_6443_series_catalog_far_below_1_mib() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let fs = RealFs::default();
+    let dir = tmp.path();
+    let tablet_count = 32u64;
+    let slots_per_tablet = 128u16;
+    let mut snap = NodeManifestSnapshot::empty();
+    snap.manifest_seq = 1;
+    snap.manifest_node_lsn = 10;
+    for t in 0..tablet_count {
+        let tid = TabletId(t + 1);
+        let slots = SlotRange::new(
+            (t as u16) * slots_per_tablet,
+            (t as u16 + 1) * slots_per_tablet - 1,
+        )
+        .unwrap();
+        snap.tablets.push(TabletManifestEntry {
+            scope_group: ScopeGroupId::SHARED,
+            fence: TabletFenceState::new(tid, slots, Epoch(1), TabletRole::Primary).unwrap(),
+            coverage: CoverageManifest::new_full(ScopeGroupId::SHARED, tid, slots, Epoch(1)),
+            series_defs: Vec::new(),
+            retry_ledger_entries: Vec::new(),
+            l0_parts: Vec::new(),
+            l1_parts: Vec::new(),
+        });
+    }
+
+    // 6,443 realistic Prometheus series spread across all 4,096 slots (32 tablets).
+    let mut by_tablet: BTreeMap<TabletId, Vec<SeriesDef>> = BTreeMap::new();
+    let mut next_local = [1u64; 4096];
+    for idx in 0..6443usize {
+        let slot = (idx * 37) % 4096;
+        let tid = TabletId((slot / slots_per_tablet as usize) as u64 + 1);
+        let local = next_local[slot];
+        next_local[slot] += 1;
+        let row = SeriesDef::new(
+            ScopeId(1),
+            SeriesId::encode(SlotId(slot as u16), local).unwrap(),
+            vec![
+                CanonicalLabel::new("__name__", format!("node_cpu_seconds_total_{}", idx % 120))
+                    .unwrap(),
+                CanonicalLabel::new("instance", format!("127.0.0.1:{}", 9100 + (idx % 12)))
+                    .unwrap(),
+                CanonicalLabel::new("job", "hourwing_scrape").unwrap(),
+                CanonicalLabel::new("mode", format!("mode_{}", idx % 8)).unwrap(),
+            ],
+            OriginSeq::new(Epoch(1), TabletSeq(1), idx as u32),
+        )
+        .unwrap();
+        by_tablet.entry(tid).or_default().push(row);
+    }
+    for defs in by_tablet.values_mut() {
+        defs.sort_by_key(|d| d.series_id);
+    }
+
+    let edits = by_tablet
+        .iter()
+        .map(|(&tid, defs)| (tid, CatalogEdit::Replace(Box::new(defs.iter().cloned()))));
+    let published = publish_manifest_v2(&fs, dir, &snap, None, edits, &[], 1).unwrap();
+
+    // Every tablet (~201 series, ~20 KiB raw) collapses into a single adaptive root leaf.
+    let data_pack = published.catalog.roots[&TabletId(1)].pack;
+    assert_eq!(published.catalog.packs[&data_pack].count, tablet_count);
+    let total_pack_bytes: u64 = published.catalog.packs.values().map(|p| p.len).sum();
+    assert!(
+        total_pack_bytes < 256 << 10,
+        "expected 6,443-series catalog pack < 256 KiB, got {total_pack_bytes} bytes"
+    );
+
+    let reopened = read_manifest_generation(&fs, dir)
+        .unwrap()
+        .unwrap()
+        .catalog
+        .unwrap();
+    live(&fs, dir, &reopened);
+    for (&tid, expected) in &by_tablet {
+        assert_eq!(&tablet_definitions(&fs, dir, &reopened, tid), expected);
+    }
+}
+
+#[test]
+fn adaptive_leaf_splits_smoothly_across_threshold_and_reads_legacy_trees() {
+    let (fs, dir) = directory();
+    // 1. Start as a legacy fixed-depth tree (adaptive_leaf_bytes = 0).
+    let legacy_rows = [def(0, 1, 10), def(1, 1, 10)];
+    let legacy = publish_with_limits(
+        (&fs, dir),
+        &snapshot(1),
+        None,
+        [(
+            TABLET,
+            CatalogEdit::Replace(Box::new(legacy_rows.iter().cloned())),
+        )],
+        &[],
+        1,
+        repack::Limits {
+            adaptive_leaf_bytes: 0,
+            ..repack::LIMITS
+        },
+    )
+    .unwrap();
+    assert_eq!(definitions(&fs, dir, &legacy.catalog), legacy_rows);
+
+    // 2. Incrementally update the legacy tree with adaptive leaves enabled.
+    let added = [def(0, 1, 5), def(2, 1, 11)];
+    let updated = publish_manifest_v2(
+        &fs,
+        dir,
+        &snapshot(2),
+        Some(&legacy.catalog),
+        [(TABLET, CatalogEdit::Upsert(Box::new(added.iter().cloned())))],
+        &[],
+        1,
+    )
+    .unwrap();
+    assert_eq!(
+        definitions(&fs, dir, &updated.catalog),
+        [def(0, 1, 5), def(1, 1, 10), def(2, 1, 11)]
+    );
+
+    // 3. Start fresh as a single adaptive root leaf and grow across the split
+    //    threshold while recording CrashFs namespace images.
+    let (fs2, dir2) = directory();
+    let initial = [def(0, 1, 1), def(1, 1, 1)];
+    let small = publish_manifest_v2(
+        &fs2,
+        dir2,
+        &snapshot(1),
+        None,
+        [(
+            TABLET,
+            CatalogEdit::Replace(Box::new(initial.iter().cloned())),
+        )],
+        &[],
+        1,
+    )
+    .unwrap();
+    let small_pack = small.catalog.roots[&TABLET].pack;
+    assert_eq!(small.catalog.packs[&small_pack].count, 1);
+
+    let mut big_rows = Vec::new();
+    for slot in 0..8u16 {
+        let mut row = def(slot, 2, 2);
+        row.canonical_labels
+            .push(CanonicalLabel::new("pad", "v".repeat(12 << 10)).unwrap());
+        big_rows.push(row);
+    }
+    big_rows.sort_by_key(|d| d.series_id);
+
+    fs2.start_recording(128).unwrap();
+    let split = publish_manifest_v2(
+        &fs2,
+        dir2,
+        &snapshot(2),
+        Some(&small.catalog),
+        [(
+            TABLET,
+            CatalogEdit::Upsert(Box::new(big_rows.iter().cloned())),
+        )],
+        &[],
+        1,
+    )
+    .unwrap();
+    let split_pack = split.catalog.roots[&TABLET].pack;
+    // Root split into branches + 8 slot adaptive leaves (far fewer than 7*8 fixed nodes).
+    assert!(split.catalog.packs[&split_pack].count >= 10);
+    assert!(split.catalog.packs[&split_pack].count < 20);
+
+    let mut expected: Vec<_> = initial.into_iter().chain(big_rows).collect();
+    expected.sort_by_key(|d| d.series_id);
+    for step in fs2.steps() {
+        for state in step.namespace_images(128).unwrap() {
+            let fresh = state.recover();
+            let opened = read_manifest_generation(&fresh, dir2).unwrap().unwrap();
+            let root = opened.catalog.unwrap();
+            live(&fresh, dir2, &root);
+            let actual = definitions(&fresh, dir2, &root);
+            if opened.snapshot.manifest_seq == 1 {
+                assert_eq!(actual, [def(0, 1, 1), def(1, 1, 1)]);
+            } else {
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn adaptive_leaf_repack_handles_split_with_nonzero_high_slot() {
+    let (fs, dir) = directory();
+    let high_slots = SlotRange::new(256, 383).unwrap();
+    let snap = |generation: u64| {
+        let mut s = NodeManifestSnapshot::empty();
+        s.manifest_seq = generation;
+        s.manifest_node_lsn = generation * 10;
+        for (tid, slots) in [
+            (TabletId(1), SlotRange::new(0, 127).unwrap()),
+            (TabletId(2), high_slots),
+        ] {
+            s.tablets.push(TabletManifestEntry {
+                scope_group: ScopeGroupId::SHARED,
+                fence: TabletFenceState::new(tid, slots, Epoch(1), TabletRole::Primary).unwrap(),
+                coverage: CoverageManifest::new_full(ScopeGroupId::SHARED, tid, slots, Epoch(1)),
+                series_defs: Vec::new(),
+                retry_ledger_entries: Vec::new(),
+                l0_parts: Vec::new(),
+                l1_parts: Vec::new(),
+            });
+        }
+        s
+    };
+    let limits = repack::Limits {
+        soft: 2,
+        full: 3,
+        ..repack::LIMITS
+    };
+    let t1_base = [def(0, 1, 1)];
+    let t2_base = [def(256, 1, 1)];
+    let first = publish_with_limits(
+        (&fs, dir),
+        &snap(1),
+        None,
+        [
+            (
+                TabletId(1),
+                CatalogEdit::Replace(Box::new(t1_base.iter().cloned())),
+            ),
+            (
+                TabletId(2),
+                CatalogEdit::Replace(Box::new(t2_base.iter().cloned())),
+            ),
+        ],
+        &[],
+        1,
+        limits,
+    )
+    .unwrap();
+
+    // Update TabletId(2) while still a depth-7 adaptive leaf so `recent` records
+    // `(TabletId(2), 0)` even though every series lives in slot >= 256 (digit 1).
+    let t2_mid = [def(257, 1, 2)];
+    let second = publish_with_limits(
+        (&fs, dir),
+        &snap(2),
+        Some(&first.catalog),
+        [(
+            TabletId(2),
+            CatalogEdit::Upsert(Box::new(t2_mid.iter().cloned())),
+        )],
+        &[],
+        1,
+        limits,
+    )
+    .unwrap();
+    assert!(second.catalog.recent.is_some());
+
+    // Push TabletId(2) over 64 KiB so its depth-7 leaf splits into a branch with
+    // only digit=1 (no digit=0), then trigger repack with the pending `recent` batch.
+    let mut t2_big = def(258, 1, 3);
+    t2_big
+        .canonical_labels
+        .push(CanonicalLabel::new("pad", "q".repeat(70 << 10)).unwrap());
+    let third = publish_with_limits(
+        (&fs, dir),
+        &snap(3),
+        Some(&second.catalog),
+        [(
+            TabletId(2),
+            CatalogEdit::Upsert(Box::new(std::iter::once(t2_big.clone()))),
+        )],
+        &[],
+        1,
+        limits,
+    )
+    .unwrap();
+
+    let fourth = publish_with_limits(
+        (&fs, dir),
+        &snap(4),
+        Some(&third.catalog),
+        [(
+            TabletId(1),
+            CatalogEdit::Upsert(Box::new(std::iter::once(def(1, 1, 4)))),
+        )],
+        &[],
+        1,
+        limits,
+    )
+    .unwrap();
+    live(&fs, dir, &fourth.catalog);
+    assert_eq!(
+        tablet_definitions(&fs, dir, &fourth.catalog, TabletId(1)),
+        [def(0, 1, 1), def(1, 1, 4)]
+    );
+    assert_eq!(
+        tablet_definitions(&fs, dir, &fourth.catalog, TabletId(2)),
+        [def(256, 1, 1), def(257, 1, 2), t2_big]
+    );
 }

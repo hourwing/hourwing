@@ -47,8 +47,8 @@ pub struct RateReadView<F: Fs> {
     l0_parts: Arc<BTreeMap<u64, L0PartMeta>>,
     l1_parts: Arc<BTreeMap<u64, SingleScopePartMeta>>,
     /// `(part ID, file, section index offset, section index length)`.
-    l0: Vec<(u64, F::File, u64, u64)>,
-    l1: Vec<(u64, F::File)>,
+    l0: Vec<(u64, PartHandle<F>, u64, u64)>,
+    l1: Vec<(u64, PartHandle<F>)>,
     part_pages: Arc<PartPagesCache>,
 }
 
@@ -90,11 +90,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 ContractError::InvalidArgument("local rate read watermark unavailable").into(),
             );
         }
-        let open = |name| {
-            self.fs
-                .open(&self.root.join(name), Open::READ)
-                .map_err(|error| storage_io("open rate scan part", error))
-        };
+        let pin = |name| self.part_pins.pin(self.root.join(name));
         let mut l0 = Vec::new();
         let mut l1 = Vec::new();
         for part in state.l0_parts.values() {
@@ -108,7 +104,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 }
                 l0.push((
                     part.part_id,
-                    open(l0_part_filename(part.part_id))?,
+                    pin(l0_part_filename(part.part_id)),
                     section.index_offset,
                     section.index_len,
                 ));
@@ -122,7 +118,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 if l0.len() + l1.len() == MAX_PARTS {
                     return Err(RateReadError::Budget);
                 }
-                l1.push((part.part_id, open(l1_part_filename(part.part_id))?));
+                l1.push((part.part_id, pin(l1_part_filename(part.part_id))));
             }
         }
         Ok(RateReadView {
@@ -485,7 +481,7 @@ type Head = (SeriesId, i64, usize);
 pub struct RateReadScan<F: Fs> {
     filter: RateFilter,
     failed: Option<RateReadError>,
-    parts: Vec<PartScan<F::File>>,
+    parts: Vec<PartScan<PartHandle<F>>>,
     staging: std::vec::IntoIter<Row>,
     first: Option<Head>,
     head_by_part: BinaryHeap<Reverse<Head>>,
@@ -1115,11 +1111,11 @@ mod tests {
             range: TimeRange::inclusive(0, 300_000).unwrap(),
             l0: vec![(
                 2,
-                fs.open(&recent, Open::READ).unwrap(),
+                PartHandle::Eager(fs.open(&recent, Open::READ).unwrap()),
                 section.index_offset,
                 section.index_len,
             )],
-            l1: vec![(1, fs.open(&first, Open::READ).unwrap())],
+            l1: vec![(1, PartHandle::Eager(fs.open(&first, Open::READ).unwrap()))],
             l0_parts: Arc::new(BTreeMap::from([(2, hot.clone())])),
             l1_parts: Arc::new(BTreeMap::from([(1, history.clone())])),
             part_pages: Arc::new(PartPagesCache::new(1 << 20)),
@@ -1292,11 +1288,14 @@ mod tests {
             range,
             l0: vec![(
                 l0.part_id,
-                fs.open(&l0_name, Open::READ).unwrap(),
+                PartHandle::Eager(fs.open(&l0_name, Open::READ).unwrap()),
                 section.index_offset,
                 section.index_len,
             )],
-            l1: vec![(l1.part_id, fs.open(&l1_name, Open::READ).unwrap())],
+            l1: vec![(
+                l1.part_id,
+                PartHandle::Eager(fs.open(&l1_name, Open::READ).unwrap()),
+            )],
             l0_parts: Arc::new(BTreeMap::from([(l0.part_id, l0.clone())])),
             l1_parts: Arc::new(BTreeMap::from([(l1.part_id, l1.clone())])),
             part_pages,

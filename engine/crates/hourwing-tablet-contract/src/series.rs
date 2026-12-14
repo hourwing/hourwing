@@ -1022,11 +1022,24 @@ struct IdentityHit {
 // across all slots, including the frozen prefixes, even for repeated strides.
 const MAX_DENSE_HOLES: usize = (32 << 10) / std::mem::size_of::<CompactSeriesSlot>();
 
+/// L1-resident per-slot fast metadata for O(1) verified-series checks without chasing
+/// heap `Column` pointers or faulting paged sections.
+///
+/// Invariant: every `1 <= local <= dense_len` is present in `by_slot[slot_idx]` and
+/// belongs to `ScopeId(uniform_scope)`. When `dense_len == 0` (empty, initial gap, or
+/// mixed scopes overwritten in the prefix), lookups fall back to exact `Column` inspection.
+#[derive(Clone, Copy, Debug, Default)]
+struct SlotQuickMeta {
+    dense_len: u32,
+    uniform_scope: u32,
+}
+
 /// Dense per-slot `SeriesId -> CompactSeriesSlot` table with sparse `BTreeMap` overflow.
 #[derive(Clone, Debug)]
 struct DenseSlotTable {
     slot_start: u16,
     by_slot: Vec<Column>,
+    quick: Vec<SlotQuickMeta>,
     overflow: pages::SparseRows,
     dense_holes: usize,
     /// Bound extra copying by exact reservations for gaps to one slot per row.
@@ -1036,9 +1049,11 @@ struct DenseSlotTable {
 
 impl DenseSlotTable {
     fn new(slot_range: SlotRange) -> Self {
+        let slots = usize::from(slot_range.len());
         Self {
             slot_start: slot_range.start,
-            by_slot: vec![Column::default(); usize::from(slot_range.len())],
+            by_slot: vec![Column::default(); slots],
+            quick: vec![SlotQuickMeta::default(); slots],
             overflow: pages::SparseRows::default(),
             dense_holes: 0,
             gap_copies: 0,
@@ -1090,21 +1105,33 @@ impl DenseSlotTable {
     }
 
     fn insert(&mut self, series_id: SeriesId, entry: CompactSeriesSlot) {
+        let slot_idx = usize::from(series_id.slot().0.wrapping_sub(self.slot_start));
+        let local = series_id.local();
         if let Some(existing) = self.get_mut(series_id) {
             *existing = entry;
+            if let Some(q) = self.quick.get_mut(slot_idx) {
+                if local <= u64::from(q.dense_len)
+                    && (!entry.is_present() || entry.scope_id.0 != q.uniform_scope)
+                {
+                    q.dense_len = 0;
+                }
+            }
             return;
         }
-        let slot_idx = usize::from(series_id.slot().0.wrapping_sub(self.slot_start));
-        let local_idx = series_id
-            .local()
-            .checked_sub(1)
-            .and_then(|v| usize::try_from(v).ok());
+        let local_idx = local.checked_sub(1).and_then(|v| usize::try_from(v).ok());
         if let (Some(slot_vec), Some(local_idx)) = (self.by_slot.get_mut(slot_idx), local_idx) {
             let end = slot_vec.len();
             if local_idx < end {
                 // get_mut already handled replacements, including sparse rows
                 // underneath holes in a subsequently extended dense column.
                 *slot_vec.existing_mut(local_idx) = entry;
+                if let Some(q) = self.quick.get_mut(slot_idx) {
+                    if local <= u64::from(q.dense_len)
+                        && (!entry.is_present() || entry.scope_id.0 != q.uniform_scope)
+                    {
+                        q.dense_len = 0;
+                    }
+                }
                 self.dense_holes -= 1;
                 self.len += 1;
                 return;
@@ -1116,6 +1143,20 @@ impl DenseSlotTable {
                     && slot_vec.pad_gap(gap, &mut self.gap_copies, self.len))
             {
                 slot_vec.push(entry);
+                if gap == 0 && entry.is_present() {
+                    if let Some(q) = self.quick.get_mut(slot_idx) {
+                        if end == 0 {
+                            q.dense_len = 1;
+                            q.uniform_scope = entry.scope_id.0;
+                        } else if q.dense_len > 0
+                            && local_idx == q.dense_len as usize
+                            && q.uniform_scope == entry.scope_id.0
+                            && q.dense_len < u32::MAX
+                        {
+                            q.dense_len += 1;
+                        }
+                    }
+                }
                 self.dense_holes += gap;
                 self.len += 1;
                 return;
@@ -2287,11 +2328,13 @@ impl PrimarySeriesAllocator {
             return Ok(Some((hit.series_id, hit.first_origin, def)));
         }
         let Some(durable) = directory.get(hit.series_id) else {
-            let reserved = self.get(hit.series_id).ok_or(ContractError::UnknownSeriesId {
-                tablet_id: self.tablet_id,
-                scope_id,
-                series_id: hit.series_id,
-            })?;
+            let reserved = self
+                .get(hit.series_id)
+                .ok_or(ContractError::UnknownSeriesId {
+                    tablet_id: self.tablet_id,
+                    scope_id,
+                    series_id: hit.series_id,
+                })?;
             return Ok(Some((hit.series_id, reserved.first_origin, Some(reserved))));
         };
         let need_def = durable.first_origin == OriginSeq::ZERO
@@ -3035,6 +3078,27 @@ impl ReplicaSeriesDirectory {
         self.known_series_origin(scope_id, series_id).map(|_| ())
     }
 
+    /// Returns a slot-caching cursor for verifying sorted batches of `SeriesId`s
+    /// under one `scope_id` with minimal repeated per-slot bounds/prefix checks.
+    #[inline]
+    pub fn known_series_verifier(&self, scope_id: ScopeId) -> KnownSeriesVerifier<'_> {
+        KnownSeriesVerifier {
+            dir: self,
+            scope_id,
+            slot_start: self.slot_range.start,
+            quick: if self.delta.is_empty() {
+                &self.store.slots.quick
+            } else {
+                &[]
+            },
+            slot_len: self.store.slots.by_slot.len(),
+            has_delta: !self.delta.is_empty(),
+            cached_slot_idx: usize::MAX,
+            cached_prefix: 0,
+            cached_tail: &[],
+        }
+    }
+
     /// A resend that introduces an earlier origin would create a directory
     /// correction, even if both peers already have this physical ID.
     pub fn covers_series_origin(&self, scope: ScopeId, id: SeriesId, proposed: OriginSeq) -> bool {
@@ -3361,6 +3425,65 @@ impl ReplicaSeriesDirectory {
 }
 
 /// Immutable O(1) CoW snapshot of a [`ReplicaSeriesDirectory`]'s `SeriesId -> SeriesDef` map.
+/// Slot-caching cursor for verifying sorted batches of `SeriesId`s under a single `ScopeId`.
+pub struct KnownSeriesVerifier<'a> {
+    dir: &'a ReplicaSeriesDirectory,
+    scope_id: ScopeId,
+    slot_start: u16,
+    quick: &'a [SlotQuickMeta],
+    slot_len: usize,
+    has_delta: bool,
+    cached_slot_idx: usize,
+    cached_prefix: usize,
+    cached_tail: &'a [CompactSeriesSlot],
+}
+
+impl KnownSeriesVerifier<'_> {
+    #[inline]
+    pub fn verify(&mut self, series_id: SeriesId) -> Result<()> {
+        let slot_idx = usize::from(series_id.slot().0.wrapping_sub(self.slot_start));
+        let local = series_id.local();
+        if let Some(&q) = self.quick.get(slot_idx) {
+            if local != 0 && local <= u64::from(q.dense_len) && q.uniform_scope == self.scope_id.0 {
+                #[cfg(test)]
+                SLOT_CHECKS.with(|calls| calls.set(calls.get() + 1));
+                return Ok(());
+            }
+        }
+        if !self.has_delta
+            && local != 0
+            && local <= SeriesId::MAX_LOCAL_ID
+            && slot_idx < self.slot_len
+        {
+            if slot_idx != self.cached_slot_idx {
+                let (prefix, tail) = self.dir.store.slots.by_slot[slot_idx].tail_slice();
+                self.cached_slot_idx = slot_idx;
+                self.cached_prefix = prefix;
+                self.cached_tail = tail;
+            }
+            if let Ok(local_idx) = usize::try_from(local - 1) {
+                if local_idx >= self.cached_prefix {
+                    if let Some(slot) = self.cached_tail.get(local_idx - self.cached_prefix) {
+                        if slot.is_present() {
+                            #[cfg(test)]
+                            SLOT_CHECKS.with(|calls| calls.set(calls.get() + 1));
+                            return if slot.scope_id == self.scope_id {
+                                Ok(())
+                            } else {
+                                Err(ContractError::SeriesDefinitionConflict {
+                                    series_id,
+                                    reason: "sample scope_id does not match registered SeriesDef.scope_id",
+                                })
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        self.dir.verify_known_series(self.scope_id, series_id)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SeriesDefinitionsSnapshot {
     store: Arc<CompactSeriesStore>,

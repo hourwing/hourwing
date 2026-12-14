@@ -94,9 +94,20 @@ const L1_FILES_PER_TURN: u8 = 6;
 // Limit an opportunistic rewrite to a small fraction of a checkpoint.
 const SMALL_MERGE_ROWS: u64 = (CHECKPOINT_ROWS_PER_TABLET / 16) as u64;
 // Ephemeral L0 checkpoints are split into durable L1 parts shortly after creation; use standard
-// fast Zstd negative level (-3) for L0 while preserving `config.zstd_level` for durable L1+ parts.
+// fast Zstd negative level (-3) for L0 while preserving `config.zstd_level` for initial L1 parts
+// and upgrading background L1+ merge/split compaction to at least level 3 for tighter disk density.
 const L0_FAST_ZSTD_LEVEL: i32 = -3;
+const L1_MERGE_MIN_ZSTD_LEVEL: i32 = 3;
 const WAL_RECLAIMS_PER_STEP: usize = 32;
+
+#[inline]
+fn l1_merge_zstd_level(configured: i32) -> i32 {
+    if configured > 0 {
+        configured.max(L1_MERGE_MIN_ZSTD_LEVEL)
+    } else {
+        configured
+    }
+}
 
 /// Per-step measurements. A step may publish one manifest for several tablet updates.
 #[derive(Default)]
@@ -519,7 +530,18 @@ impl OnlineMaintenance {
     ) -> Result<OnlineMaintenanceStep> {
         let mut stats = OnlineMaintenanceStep::default();
         let split_windows;
-        let (mut guard, fs, root, mut config, classifier, mut next_part_id, work, pages, mut scan) = {
+        let (
+            mut guard,
+            fs,
+            root,
+            part_pins,
+            mut config,
+            classifier,
+            mut next_part_id,
+            work,
+            pages,
+            mut scan,
+        ) = {
             let Some(mut pool) = shared_pool.try_lock_exclusive() else {
                 stats.busy = true;
                 return Ok(stats);
@@ -572,6 +594,7 @@ impl OnlineMaintenance {
             }
             let fs = pool.fs.clone();
             let root = pool.root.clone();
+            let part_pins = Arc::clone(&pool.part_pins);
             let config = pool.config;
             let classifier = pool.tier_classifier.clone();
             let next_part_id = pool.next_part_id;
@@ -603,6 +626,7 @@ impl OnlineMaintenance {
                 guard,
                 fs,
                 root,
+                part_pins,
                 config,
                 classifier,
                 next_part_id,
@@ -872,11 +896,12 @@ impl OnlineMaintenance {
         };
         drop(retired);
         drop(manifest);
+        let unpinned_parts = part_pins.partition_obsolete_parts(&old_parts);
         stats.wal_segments_unlinked = remove_obsolete_files(
             fs.as_ref(),
             &root,
             publication.as_ref(),
-            &old_parts,
+            &unpinned_parts,
             &old_wals,
         )?;
         guard.completed = true;
@@ -1132,7 +1157,7 @@ impl OnlineMaintenance {
                     policy,
                     next_part_id,
                     Some(&work.l1),
-                    config.zstd_level,
+                    l1_merge_zstd_level(config.zstd_level),
                     |path, params, rows, exemplars| {
                         outputs.write_l1_with_exemplars(path, params, rows, exemplars)
                     },
@@ -1172,7 +1197,7 @@ impl OnlineMaintenance {
                     policy,
                     next_part_id,
                     Some(&work.l1),
-                    config.zstd_level,
+                    l1_merge_zstd_level(config.zstd_level),
                     |path, params, rows, exemplars| {
                         outputs.write_l1_with_exemplars(path, params, rows, exemplars)
                     },

@@ -52,6 +52,12 @@ impl Batch {
         }
     }
 
+    pub fn retire_key(batch: &mut Option<Self>, key: Key) {
+        if let Some(group) = batch {
+            group.members.remove(&key);
+        }
+    }
+
     fn keep_cut(&mut self, generation: u64) {
         self.members.retain(|_, leaf| leaf.generation == generation);
     }
@@ -102,14 +108,19 @@ pub(super) struct Limits {
     pub leaves: usize,
     pub bytes: u64,
     pub raw_bytes: u64,
+    // Subtrees at depth > 0 whose raw serialized definitions fit within this
+    // byte cap collapse into a single adaptive leaf instead of a 7-level chain.
+    // Set to 0 to disable adaptive leaves (forcing depth-0 leaves only).
+    pub adaptive_leaf_bytes: usize,
 }
 
 pub(super) const LIMITS: Limits = Limits {
-    soft: 2048,
+    soft: 32,
     full: MAX_PACKS - 1024,
     leaves: MAX_BATCH_LEAVES,
     bytes: 2 << 20,
     raw_bytes: 2 << 20,
+    adaptive_leaf_bytes: 24 << 10,
 };
 
 fn replaced(edits: &Edits<'_>, tablet: TabletId) -> bool {
@@ -260,25 +271,25 @@ fn sweep<F: Fs>(
             0,
             reference,
             if tablet == first { start } else { 0 },
-            &mut |readers, bucket, leaf| {
-                let key = (tablet, bucket);
+            &mut |readers, leaf| {
+                let key = (tablet, leaf.bucket);
                 if key > last {
                     return Ok(false);
                 }
                 // One oversized leaf can always advance the cursor. Stop at
                 // the first excluded key so it is first in the next batch.
                 if budget.leaves == 0
-                    || (selected && (leaf.len > budget.bytes || budget.raw_bytes == 0))
+                    || (selected && (leaf.file.len > budget.bytes || budget.raw_bytes == 0))
                     || !budget.charge(
-                        leaf.len,
-                        catalog::leaf_raw_bytes(readers, tablet, bucket, leaf)?,
+                        leaf.file.len,
+                        catalog::leaf_raw_bytes(readers, tablet, leaf)?,
                         !selected,
                     )
                 {
                     next = Some((key, last));
                     return Ok(false);
                 }
-                target(edits, tablet).buckets.push_back(bucket);
+                target(edits, tablet).buckets.push_back(leaf.bucket);
                 selected = true;
                 budget.leaves -= 1;
                 Ok(key != last)

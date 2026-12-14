@@ -1,16 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::super::*;
+use crate::codec::FramedBlockCompressor;
 use hourwing_faultfs::write_all_at;
 use std::cell::RefCell;
 use std::rc::Rc;
 
 const MAGIC: &[u8; 8] = b"HWMCAT02";
 const HEADER_LEN: u64 = 53;
+const HEADER_KIND_OFFSET: usize = 48;
 const TARGET_PACK_BYTES: u64 = 32 << 20;
+pub(super) const ADAPTIVE_LEAF_KIND_BASE: u8 = 16;
 pub(super) const MAX_FRAME_BYTES: usize = MAX_DECOMPRESSED_META_BYTES + (1 << 20);
 pub(super) const MAX_PACKS: usize = 1 << 16;
 pub(super) const TARGET_RAW_BYTES: usize = 256 << 10;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum NodeKind {
+    Leaf,
+    Branch,
+}
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct PackId {
@@ -180,13 +189,14 @@ pub(super) struct OutputFiles<'a, F: Fs> {
     pub fs: &'a F,
     pub dir: &'a Path,
     pub generation: u64,
-    pub zstd_level: i32,
     ordinal: u64,
     current: Option<OpenPack<F::File>>,
     packs: Packs,
     retiring: Option<Packs>,
     pub recent: Option<super::repack::Batch>,
     before_sync: &'a mut dyn FnMut(),
+    compressor: FramedBlockCompressor,
+    frame_buf: Vec<u8>,
 }
 
 impl<'a, F: Fs> OutputFiles<'a, F> {
@@ -202,13 +212,14 @@ impl<'a, F: Fs> OutputFiles<'a, F> {
             fs,
             dir,
             generation,
-            zstd_level,
             ordinal: 0,
             current: None,
             packs,
             retiring: None,
             recent: None,
             before_sync,
+            compressor: FramedBlockCompressor::new(zstd_level),
+            frame_buf: Vec::new(),
         }
     }
 
@@ -317,7 +328,8 @@ impl<'a, F: Fs> OutputFiles<'a, F> {
         Ok(BlockWriter {
             pack,
             reference,
-            zstd_level: self.zstd_level,
+            compressor: &mut self.compressor,
+            frame_buf: &mut self.frame_buf,
         })
     }
 }
@@ -325,7 +337,8 @@ impl<'a, F: Fs> OutputFiles<'a, F> {
 pub(super) struct BlockWriter<'a, F> {
     pack: &'a mut OpenPack<F>,
     reference: FileRef,
-    zstd_level: i32,
+    compressor: &'a mut FramedBlockCompressor,
+    frame_buf: &'a mut Vec<u8>,
 }
 
 impl<F: File> BlockWriter<'_, F> {
@@ -333,10 +346,10 @@ impl<F: File> BlockWriter<'_, F> {
         if raw.is_empty() {
             return Err(ContractError::InvalidArgument("empty catalog frame"));
         }
-        let frame = compress_framed_block(raw, self.zstd_level)?;
-        let length =
-            u32::try_from(frame.len()).map_err(|_| corrupt("catalog frame length overflow"))?;
-        if frame.len() > MAX_FRAME_BYTES {
+        self.compressor.compress_into(raw, self.frame_buf)?;
+        let length = u32::try_from(self.frame_buf.len())
+            .map_err(|_| corrupt("catalog frame length overflow"))?;
+        if self.frame_buf.len() > MAX_FRAME_BYTES {
             return Err(ContractError::InvalidArgument("catalog frame too large"));
         }
         let at = self.reference.end()?;
@@ -347,7 +360,7 @@ impl<F: File> BlockWriter<'_, F> {
             .checked_add(u64::from(length))
             .ok_or(corrupt("catalog file offset overflow"))?;
         self.pack.append(at, &length.to_le_bytes())?;
-        self.pack.append(body_at, &frame)?;
+        self.pack.append(body_at, self.frame_buf)?;
         self.reference.len = end - self.reference.offset;
         Ok(())
     }
@@ -405,8 +418,7 @@ impl<'a, F: Fs> PackReaders<'a, F> {
         }
     }
 
-    pub fn open(&mut self, reference: FileRef, key: FileKey) -> Result<BlockReader<F::File>> {
-        let id = reference.pack;
+    fn pack(&mut self, id: PackId) -> Result<Rc<ReadPack<F::File>>> {
         let pack = if let Some(index) = self.handles.iter().position(|(known, _)| *known == id) {
             self.handles.remove(index).1
         } else {
@@ -428,7 +440,23 @@ impl<'a, F: Fs> PackReaders<'a, F> {
             })
         };
         self.handles.push((id, pack.clone()));
+        Ok(pack)
+    }
+
+    pub fn open(&mut self, reference: FileRef, key: FileKey) -> Result<BlockReader<F::File>> {
+        let pack = self.pack(reference.pack)?;
         BlockReader::from_pack(pack, reference, key)
+    }
+
+    pub fn open_catalog_node(
+        &mut self,
+        reference: FileRef,
+        tablet: TabletId,
+        depth: u8,
+        prefix: u64,
+    ) -> Result<(NodeKind, BlockReader<F::File>)> {
+        let pack = self.pack(reference.pack)?;
+        BlockReader::from_pack_node(pack, reference, tablet, depth, prefix)
     }
 }
 
@@ -455,6 +483,51 @@ impl<F: File> BlockReader<F> {
             end,
             offset: reference.offset + HEADER_LEN,
         })
+    }
+
+    fn from_pack_node(
+        pack: Rc<ReadPack<F>>,
+        reference: FileRef,
+        tablet: TabletId,
+        depth: u8,
+        prefix: u64,
+    ) -> Result<(NodeKind, Self)> {
+        let end = reference.end()?;
+        if pack.len < end {
+            return Err(corrupt("catalog object exceeds pack length"));
+        }
+        let mut actual = [0; HEADER_LEN as usize];
+        pack.read(&mut actual, reference.offset)
+            .map_err(|e| storage("read catalog header", e))?;
+        let actual_kind = actual[HEADER_KIND_OFFSET];
+        let (node_kind, expected_kind) = if depth == 0 {
+            if actual_kind != 0 {
+                return Err(corrupt("catalog file header mismatch"));
+            }
+            (NodeKind::Leaf, 0)
+        } else if actual_kind == depth {
+            (NodeKind::Branch, depth)
+        } else if actual_kind == ADAPTIVE_LEAF_KIND_BASE + depth {
+            (NodeKind::Leaf, actual_kind)
+        } else {
+            return Err(corrupt("catalog file header mismatch"));
+        };
+        let key = FileKey {
+            kind: expected_kind,
+            tablet,
+            key: prefix,
+        };
+        if actual.as_slice() != header(reference, key).as_slice() {
+            return Err(corrupt("catalog file header mismatch"));
+        }
+        Ok((
+            node_kind,
+            Self {
+                pack,
+                end,
+                offset: reference.offset + HEADER_LEN,
+            },
+        ))
     }
 
     // Share the framing checks with the repack cost probe. Only the normal

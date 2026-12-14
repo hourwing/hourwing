@@ -793,6 +793,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         if state.directory.has_definition_after(keep) {
             let mut charge = self.repair_charge(identities.remaining(self));
             state.directory = self.retained_directory(&state, keep, &mut charge)?;
+            state.directory_reset_gen = next_directory_reset_gen();
             state.dirty_defs = Arc::new(BTreeMap::new());
             replacement = Some(charge);
         }

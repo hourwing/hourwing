@@ -700,6 +700,35 @@ impl TabletFenceState {
         Ok(())
     }
 
+    /// Fast path for publishing a contiguous primary durable sequence range
+    /// `(self.durable_seq + 1)..=durable_seq` under `epoch` with no slot maxima updates.
+    #[inline]
+    pub fn advance_primary_durable_seq_fast(
+        &mut self,
+        epoch: Epoch,
+        durable_seq: TabletSeq,
+    ) -> Result<()> {
+        if self.role == TabletRole::Primary
+            && epoch.is_nonzero()
+            && epoch == self.installed_epoch
+            && epoch == self.fenced_epoch
+            && durable_seq > self.durable_seq
+        {
+            if let Some(last) = self.lineage.spans.last_mut() {
+                if last.epoch == epoch && last.end_seq == self.durable_seq {
+                    last.end_seq = durable_seq;
+                    self.durable_seq = durable_seq;
+                    return Ok(());
+                }
+            }
+        }
+        while self.durable_seq < durable_seq {
+            let next = self.durable_seq.checked_next()?;
+            self.record_durable_write(epoch, next, &[])?;
+        }
+        Ok(())
+    }
+
     /// Advances `committed_seq` monotonically up to `min(new_committed_seq, durable_seq)`.
     pub fn advance_committed_seq(&mut self, new_committed_seq: TabletSeq) -> TabletSeq {
         let clamped = new_committed_seq.min(self.durable_seq);

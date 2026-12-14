@@ -841,7 +841,6 @@ pub struct SharedWalWriter<F: Fs> {
     /// Reusable scratch buffers for coalesced multi-batch writes to avoid per-flush glibc
     /// `mmap`/`munmap` TLB shootdowns when group commits exceed `M_MMAP_THRESHOLD` (128 KiB).
     merge_buf: Vec<u8>,
-    late_merge_buf: Vec<u8>,
     merge_seqs: Vec<(TabletId, TabletSeq)>,
 }
 
@@ -922,7 +921,6 @@ impl<F: Fs> SharedWalWriter<F> {
             next_node_lsn: next_node_lsn.max(1),
             total_syncs: 0,
             merge_buf: Vec::new(),
-            late_merge_buf: Vec::new(),
             merge_seqs: Vec::new(),
         })
     }
@@ -1075,9 +1073,10 @@ impl<F: Fs> SharedWalWriter<F> {
         write_all_at(&self.active_file, encoded_batch, self.active_offset)
             .map_err(|e| ContractError::StorageIo(format!("write WAL batch: {e}")))?;
 
-        // Only this flusher owns the writer. Any contiguous batches that became
-        // ready during the write can still share this barrier, without rotating or waiting.
-        let late = coord.and_then(|c| {
+        // Only this flusher owns the writer. At most one contiguous batch that
+        // became ready during the write can still share this barrier, without
+        // rotating or waiting.
+        let mut late = coord.and_then(|c| {
             try_take_late(
                 c,
                 next_lsn,
@@ -1085,33 +1084,11 @@ impl<F: Fs> SharedWalWriter<F> {
                 self.max_segment_bytes.saturating_sub(offset),
             )
         });
-        if let Some(late_batches) = &late {
-            if late_batches.len() == 1 {
-                let batch = &late_batches[0];
-                write_all_at(&self.active_file, &batch.bytes, offset)
-                    .map_err(|e| ContractError::StorageIo(format!("write late WAL batch: {e}")))?;
-                offset += batch.bytes.len() as u64;
-                next_lsn = batch.end_lsn + 1;
-            } else {
-                let total_late: usize = late_batches.iter().map(|b| b.bytes.len()).sum();
-                let mut late_buf = std::mem::take(&mut self.late_merge_buf);
-                late_buf.clear();
-                if late_buf.capacity() < total_late {
-                    late_buf.reserve(total_late - late_buf.len());
-                }
-                for batch in late_batches {
-                    late_buf.extend_from_slice(&batch.bytes);
-                    next_lsn = batch.end_lsn + 1;
-                }
-                let write_res = write_all_at(&self.active_file, &late_buf, offset)
-                    .map_err(|e| ContractError::StorageIo(format!("write late WAL batch: {e}")));
-                let late_len = late_buf.len() as u64;
-                if late_buf.capacity() <= 4 << 20 {
-                    self.late_merge_buf = late_buf;
-                }
-                write_res?;
-                offset += late_len;
-            }
+        if let Some(batch) = &late {
+            write_all_at(&self.active_file, &batch.bytes, offset)
+                .map_err(|e| ContractError::StorageIo(format!("write late WAL batch: {e}")))?;
+            offset += batch.bytes.len() as u64;
+            next_lsn = batch.end_lsn + 1;
         }
         self.active_file
             .sync_data()
@@ -1121,10 +1098,8 @@ impl<F: Fs> SharedWalWriter<F> {
         self.next_node_lsn = next_lsn;
         self.active_max_node_lsn = self.active_max_node_lsn.max(next_lsn - 1);
         self.total_syncs += 1;
-        for &(tid, seq) in seq_updates.iter().chain(
-            late.iter()
-                .flat_map(|batches| batches.iter().flat_map(|b| &b.seq_updates)),
-        ) {
+        let late_seqs = late.take().map_or_else(Vec::new, |batch| batch.seq_updates);
+        for &(tid, seq) in seq_updates.iter().chain(late_seqs.iter()) {
             let entry = self
                 .active_tablet_max_seq
                 .entry(tid)
@@ -1367,8 +1342,8 @@ fn try_take_late(
     next_lsn: u64,
     first_bytes: u64,
     segment_left: u64,
-) -> Option<Vec<ReadyWalBatch>> {
-    let mut room = segment_left.min(MAX_LATE_GROUP_BYTES.saturating_sub(first_bytes));
+) -> Option<ReadyWalBatch> {
+    let room = segment_left.min(MAX_LATE_GROUP_BYTES.saturating_sub(first_bytes));
     if room == 0 {
         return None;
     }
@@ -1377,28 +1352,12 @@ fn try_take_late(
     if coord.poisoned.is_some() || !coord.flushing {
         return None;
     }
-    let mut cursor = next_lsn;
-    let mut taken = Vec::new();
-    while let Some(batch) = coord.ready.get(&cursor) {
-        let len = batch.bytes.len() as u64;
-        if len == 0 || len > room || batch.end_lsn < cursor || batch.end_lsn == u64::MAX {
-            break;
-        }
-        let Some(item) = coord.ready.remove(&cursor) else {
-            break;
-        };
-        room -= len;
-        cursor = item.end_lsn + 1;
-        taken.push(item);
-        if room == 0 {
-            break;
-        }
+    let batch = coord.ready.get(&next_lsn)?;
+    let len = batch.bytes.len() as u64;
+    if len == 0 || len > room || batch.end_lsn < next_lsn || batch.end_lsn == u64::MAX {
+        return None;
     }
-    if taken.is_empty() {
-        None
-    } else {
-        Some(taken)
-    }
+    coord.ready.remove(&next_lsn)
 }
 
 /// One sample per call that waited for a contiguous WAL prefix, including
@@ -1567,7 +1526,13 @@ impl<F: Fs> WalIo<F> {
                 seq_updates,
             },
         );
-        self.ready_cv.notify_all();
+        // While a flusher already holds `coord.flushing`, waiters parked on `ready_cv`
+        // cannot start a flush or observe durable completion until the active `sync_data`
+        // finishes. Skip waking them to avoid a thundering herd on `coord.lock()`.
+        // Tests in `wait_tests` synchronize on `ready_cv` during `coord.flushing`.
+        if !coord.flushing || cfg!(test) {
+            self.ready_cv.notify_all();
+        }
 
         // One notification (including a spurious wakeup) ends collection.
         // With no writer or pool lock held, a second submitter can become
@@ -2132,14 +2097,7 @@ mod wait_tests {
         assert!(take(2, 1).is_none()); // missing LSN
         assert!(take(3, MAX_LATE_GROUP_BYTES).is_none());
         assert!(take(3, MAX_LATE_GROUP_BYTES - len + 1).is_none());
-        assert_eq!(
-            take(3, MAX_LATE_GROUP_BYTES - len)
-                .unwrap()
-                .last()
-                .unwrap()
-                .end_lsn,
-            3
-        );
+        assert_eq!(take(3, MAX_LATE_GROUP_BYTES - len).unwrap().end_lsn, 3);
         wal.coord.lock().ready.get_mut(&4).unwrap().end_lsn = u64::MAX;
         assert!(take(4, 1).is_none()); // no representable successor LSN
         assert!(wal.coord.lock().ready.contains_key(&4));

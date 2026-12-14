@@ -237,6 +237,11 @@ impl ExpiryOrder {
     }
 
     #[inline]
+    fn reserve(&mut self, additional: usize) {
+        self.ordered.reserve(additional);
+    }
+
+    #[inline]
     fn insert(&mut self, item: ExpiryKey) {
         match self.ordered.back() {
             None => self.ordered.push_back(item),
@@ -825,6 +830,15 @@ impl RetryLedger {
             && self.used_bytes() + RETRY_LEDGER_ENTRY_BYTES <= self.config.max_bytes
         {
             if let Some(base) = Arc::get_mut(&mut self.base) {
+                if base.by_key.is_empty() {
+                    let initial = 256
+                        .min(self.config.max_entries)
+                        .min(self.config.max_bytes / RETRY_LEDGER_ENTRY_BYTES.max(1));
+                    if initial > 0 {
+                        base.by_key.reserve(initial);
+                        base.chronological.reserve(initial);
+                    }
+                }
                 match base.by_key.entry(compact) {
                     hashbrown::hash_map::Entry::Occupied(existing) => {
                         if existing.get().payload_sha256 != payload_sha256 {
@@ -931,6 +945,91 @@ impl RetryLedger {
     ) -> Result<()> {
         let expires_at = MonoMillis(now.0.saturating_add(self.config.ttl_ms));
         self.insert_with_expiry(key, payload_sha256, receipt, now, expires_at, now)
+    }
+
+    /// Records a batch of primary receipts for the same tablet in one fast pass when
+    /// the base ledger is uniquely owned, has no staged overlay, and has headroom.
+    pub fn record_primary_batch(
+        &mut self,
+        entries: &[(RetryLedgerKey, [u8; 32], SubBatchReceipt, MonoMillis)],
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let ttl_ms = self.config.ttl_ms;
+        let count = entries.len();
+        if ttl_ms > 0
+            && self.added_by_key.is_empty()
+            && self.removed_base.is_empty()
+            && self.live_len.saturating_add(count) <= self.config.max_entries
+            && self
+                .live_len
+                .saturating_add(count)
+                .saturating_mul(RETRY_LEDGER_ENTRY_BYTES)
+                <= self.config.max_bytes
+            && self
+                .min_expires_at
+                .is_none_or(|min_exp| entries.iter().all(|e| e.3 < min_exp))
+        {
+            if let Some(base) = Arc::get_mut(&mut self.base) {
+                if base.by_key.is_empty() {
+                    let initial = 256
+                        .max(count)
+                        .min(self.config.max_entries)
+                        .min(self.config.max_bytes / RETRY_LEDGER_ENTRY_BYTES.max(1));
+                    if initial > 0 {
+                        base.by_key.reserve(initial);
+                        base.chronological.reserve(initial);
+                    }
+                }
+                for &(key, payload_sha256, receipt, now) in entries {
+                    let expires_at = MonoMillis(now.0.saturating_add(ttl_ms));
+                    if now >= expires_at {
+                        continue;
+                    }
+                    let compact = IndexKey::from(key);
+                    match base.by_key.entry(compact) {
+                        hashbrown::hash_map::Entry::Occupied(existing) => {
+                            let expected_sha256 = existing.get().payload_sha256;
+                            if expected_sha256 != payload_sha256 {
+                                self.live_len = base.by_key.len();
+                                return Err(ContractError::PayloadDigestMismatch(Box::new(
+                                    PayloadDigestMismatchError {
+                                        scope_id: key.scope_id,
+                                        sub_batch_id: key.sub_batch_id,
+                                        expected_sha256,
+                                        actual_sha256: payload_sha256,
+                                    },
+                                )));
+                            }
+                        }
+                        hashbrown::hash_map::Entry::Vacant(vacant) => {
+                            let seq = self.next_insert_seq;
+                            self.next_insert_seq = self.next_insert_seq.saturating_add(1);
+                            let indexed = IndexedEntry {
+                                expires_at,
+                                insert_seq: seq,
+                                payload_sha256,
+                                receipt,
+                                recorded_at: now,
+                            };
+                            self.min_expires_at = Some(
+                                self.min_expires_at
+                                    .map_or(expires_at, |min_exp| min_exp.min(expires_at)),
+                            );
+                            base.chronological.insert((expires_at, seq, compact));
+                            vacant.insert(indexed);
+                        }
+                    }
+                }
+                self.live_len = base.by_key.len();
+                return Ok(());
+            }
+        }
+        for &(key, payload_sha256, receipt, now) in entries {
+            self.record(key, payload_sha256, receipt, now)?;
+        }
+        Ok(())
     }
 
     fn for_each_live_in_order(&self, mut visit: impl FnMut(IndexKey, &IndexedEntry)) {

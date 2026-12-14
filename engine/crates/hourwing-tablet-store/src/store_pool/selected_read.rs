@@ -36,8 +36,8 @@ pub struct SelectedReadView<F: Fs> {
     /// The pinned catalogs, which describe every pinned part below.
     l0_parts: L0Catalog,
     l1_parts: L1Catalog,
-    l0: Vec<(u64, F::File)>,
-    l1: Vec<(u64, F::File)>,
+    l0: Vec<(u64, PartHandle<F>)>,
+    l1: Vec<(u64, PartHandle<F>)>,
     part_pages: Arc<PartPagesCache>,
 }
 
@@ -73,11 +73,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             state.fence.role,
             TabletRole::Primary | TabletRole::Secondary
         ) && !windows.is_empty();
-        let open = |name| {
-            self.fs
-                .open(&self.root.join(name), Open::READ)
-                .map_err(|e| ContractError::StorageIo(format!("open selected read part: {e}")))
-        };
+        let pin = |name| self.part_pins.pin(self.root.join(name));
         let mut l0 = Vec::new();
         let mut l1 = Vec::new();
         if read {
@@ -92,7 +88,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                             watermark,
                         )
                 }) {
-                    l0.push((part.part_id, open(l0_part_filename(part.part_id))?));
+                    l0.push((part.part_id, pin(l0_part_filename(part.part_id))));
                 }
             }
             for part in state.l1_parts.values() {
@@ -106,7 +102,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                         watermark,
                     )
                 {
-                    l1.push((part.part_id, open(l1_part_filename(part.part_id))?));
+                    l1.push((part.part_id, pin(l1_part_filename(part.part_id))));
                 }
             }
         }
@@ -855,8 +851,8 @@ pub struct ExemplarReadView<F: Fs> {
     range: TimeRange,
     directory: Arc<ReplicaSeriesDirectory>,
     staging_exemplars: Arc<Vec<(ScopeId, TimedExemplar)>>,
-    l0_files: Vec<F::File>,
-    l1_files: Vec<F::File>,
+    l0_files: Vec<PartHandle<F>>,
+    l1_files: Vec<PartHandle<F>>,
 }
 
 impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
@@ -881,11 +877,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             state.fence.role,
             TabletRole::Primary | TabletRole::Secondary
         );
-        let open = |name| {
-            self.fs
-                .open(&self.root.join(name), Open::READ)
-                .map_err(|e| ContractError::StorageIo(format!("open exemplar read part: {e}")))
-        };
+        let pin = |name| self.part_pins.pin(self.root.join(name));
         let mut l0_files = Vec::new();
         let mut l1_files = Vec::new();
         if read {
@@ -893,7 +885,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 if part.section_for_scope(scope).is_some_and(|s| {
                     s.exemplar_count > 0 && s.section_time_range.intersect(range).is_some()
                 }) {
-                    l0_files.push(open(l0_part_filename(part.part_id))?);
+                    l0_files.push(pin(l0_part_filename(part.part_id)));
                 }
             }
             for part in state.l1_parts.values() {
@@ -901,7 +893,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                     && part.exemplar_count > 0
                     && part.time_window.intersect(range).is_some()
                 {
-                    l1_files.push(open(l1_part_filename(part.part_id))?);
+                    l1_files.push(pin(l1_part_filename(part.part_id)));
                 }
             }
         }
@@ -1270,7 +1262,7 @@ mod tests {
         l1: &[(&Path, &SingleScopePartMeta)],
         part_pages: &Arc<PartPagesCache>,
     ) -> SelectedReadView<CrashFs> {
-        let pin = |path: &Path| fs.open(path, Open::READ).expect("pin part");
+        let pin = |path: &Path| PartHandle::Eager(fs.open(path, Open::READ).expect("pin part"));
         SelectedReadView {
             scope,
             watermark,

@@ -255,7 +255,10 @@ impl ChunkList {
                 let Self::One([first]) = std::mem::take(self) else {
                     unreachable!();
                 };
-                *self = Self::Many(vec![first, chunk]);
+                let mut vec = Vec::with_capacity(16);
+                vec.push(first);
+                vec.push(chunk);
+                *self = Self::Many(vec);
             }
             Self::Many(vec) => vec.push(chunk),
         }

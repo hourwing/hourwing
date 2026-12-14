@@ -273,6 +273,10 @@ impl Column {
         CompactSeriesSlot::read_from(&sections[pos].bytes[(index - start) * SLOT..])
     }
     #[inline]
+    pub(super) fn tail_slice(&self) -> (usize, &[CompactSeriesSlot]) {
+        (self.prefix_len(), &self.tail)
+    }
+    #[inline]
     pub(super) fn get(&self, index: usize) -> Option<CompactSeriesSlot> {
         let prefix = self.prefix_len();
         if index < prefix {
@@ -1033,6 +1037,7 @@ fn build_image<T>(
         slots: DenseSlotTable {
             slot_start: slots.slot_start,
             by_slot,
+            quick: slots.quick.clone(),
             overflow: SparseRows {
                 runs: sparse,
                 ..SparseRows::default()

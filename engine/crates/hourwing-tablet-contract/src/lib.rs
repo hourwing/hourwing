@@ -71,6 +71,6 @@ pub use retry_ledger::{
 pub use series::{
     cmp_packed_canonical_labels, decode_packed_canonical_labels, encode_canonical_label_bytes,
     encode_canonical_label_bytes_into, fingerprint_packed_labels, validate_canonical_labels,
-    CanonicalLabel, PrimarySeriesAllocator, ReplicaSeriesDirectory, SeriesDef,
+    CanonicalLabel, KnownSeriesVerifier, PrimarySeriesAllocator, ReplicaSeriesDirectory, SeriesDef,
     SeriesDefinitionsSnapshot,
 };

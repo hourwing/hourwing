@@ -1042,6 +1042,87 @@ pub fn decode_timed_samples(
     Ok(())
 }
 
+/// Decodes `count` wire-encoded [`TimedSample`] rows, returning a compact
+/// `ReplicateSamples::CompactFloatVec` directly (without allocating transient
+/// `TimedSample`s) when `count` is in `[min_compact, max_compact]` and every
+/// row is a `Float` sharing identical `(timestamp_ms, start_timestamp_ms, origin)`.
+pub fn decode_replicate_samples(
+    r: &mut Reader<'_>,
+    count: usize,
+    min_compact: usize,
+    max_compact: usize,
+) -> Result<crate::store_pool::ReplicateSamples> {
+    if count >= min_compact && count <= max_compact {
+        let first_id = decode_sample_id(r)?;
+        let mut start = *r;
+        let timing = decode_time_and_origin(r)?;
+        let header_len = r.pos() - start.pos();
+        let header = start
+            .bytes(header_len)
+            .map_err(|_| ContractError::CorruptFormat("TimedSample timing span"))?;
+        let first_sample = finish_timed_sample(r, first_id, timing)?;
+        if let SampleValue::Float(first_val) = first_sample.value {
+            let mut rows = Vec::with_capacity(count);
+            rows.push((first_id, first_val));
+            let mut remaining = count - 1;
+            let mut fallback: Option<TimedSample> = None;
+            while remaining > 0 {
+                let id = decode_sample_id(r)?;
+                remaining -= 1;
+                let mut probe = *r;
+                if probe.bytes(header_len) == Ok(header) {
+                    let mut tag_probe = probe;
+                    if tag_probe.u8() == Ok(0) {
+                        if let Ok(bits) = tag_probe.u64_le() {
+                            *r = tag_probe;
+                            rows.push((id, f64::from_bits(bits)));
+                            continue;
+                        }
+                    }
+                    *r = probe;
+                    fallback = Some(finish_timed_sample(r, id, timing)?);
+                    break;
+                }
+                let changed = decode_time_and_origin(r)?;
+                fallback = Some(finish_timed_sample(r, id, changed)?);
+                break;
+            }
+            if let Some(diverged) = fallback {
+                let mut out = Vec::with_capacity(count);
+                for (sid, val) in rows {
+                    out.push(TimedSample {
+                        series_id: sid,
+                        timestamp_ms: timing.0,
+                        start_timestamp_ms: timing.1,
+                        value: SampleValue::Float(val),
+                        origin: timing.2,
+                    });
+                }
+                out.push(diverged);
+                for _ in 0..remaining {
+                    out.push(decode_timed_sample(r)?);
+                }
+                return Ok(crate::store_pool::ReplicateSamples::Full(out));
+            }
+            return Ok(crate::store_pool::ReplicateSamples::CompactFloatVec {
+                timestamp_ms: timing.0,
+                start_timestamp_ms: timing.1,
+                origin: timing.2,
+                rows,
+            });
+        }
+        let mut out = Vec::with_capacity(count);
+        out.push(first_sample);
+        if count > 1 {
+            decode_timed_samples(r, count - 1, &mut out)?;
+        }
+        return Ok(crate::store_pool::ReplicateSamples::Full(out));
+    }
+    let mut out = Vec::with_capacity(count.min(4096));
+    decode_timed_samples(r, count, &mut out)?;
+    Ok(crate::store_pool::ReplicateSamples::Full(out))
+}
+
 struct HistogramPageBytes {
     estimate: usize,
     minimum: usize,
@@ -1803,6 +1884,52 @@ pub fn decode_series_time_bounds(
         });
     }
     Ok(out)
+}
+
+/// Reusable zstd framed-block compressor avoiding per-object `ZSTD_CCtx` allocation
+/// across many small catalog/index frames written in a single publication.
+pub(crate) struct FramedBlockCompressor {
+    level: i32,
+    compressor: Option<zstd::bulk::Compressor<'static>>,
+    scratch: Vec<u8>,
+}
+
+impl FramedBlockCompressor {
+    pub(crate) fn new(zstd_level: i32) -> Self {
+        Self {
+            level: normalize_zstd_level(zstd_level),
+            compressor: None,
+            scratch: Vec::new(),
+        }
+    }
+
+    pub(crate) fn compress_into(&mut self, raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
+        if raw.len() > MAX_DECOMPRESSED_META_BYTES {
+            return Err(ContractError::InvalidArgument(
+                "framed block raw_len exceeds limit",
+            ));
+        }
+        let raw_len = u32::try_from(raw.len())
+            .map_err(|_| ContractError::InvalidArgument("framed block exceeds u32"))?;
+        let compressor = match self.compressor.as_mut() {
+            Some(c) => c,
+            None => {
+                let c = zstd::bulk::Compressor::new(self.level)
+                    .map_err(|_| ContractError::CorruptFormat("zstd compressor init failed"))?;
+                self.compressor.insert(c)
+            }
+        };
+        let n = zstd_compress_with(compressor, raw, &mut self.scratch)?;
+        out.clear();
+        let frame_len = 8 + n;
+        out.try_reserve(frame_len)
+            .map_err(|_| ContractError::StorageIo("reserve framed metadata".into()))?;
+        out.extend_from_slice(&raw_len.to_le_bytes());
+        out.extend_from_slice(&self.scratch[..n]);
+        let crc = crc32c::crc32c(out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        Ok(())
+    }
 }
 
 /// Compresses a metadata/index block with zstd and wraps it as `raw_len: u32 LE | zstd_bytes | crc32c: u32 LE`.

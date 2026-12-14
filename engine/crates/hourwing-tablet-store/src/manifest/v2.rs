@@ -408,14 +408,30 @@ fn publish_with_limits<'a, 'p, F: Fs + 'p>(
                     ));
                 }
                 let range = slot_range.ok_or(corrupt("V2 upsert missing slots"))?;
-                catalog::edit(&mut files, tablet, range, old, definitions, rewrite)?
+                catalog::edit(
+                    &mut files,
+                    tablet,
+                    range,
+                    old,
+                    definitions,
+                    rewrite,
+                    limits.adaptive_leaf_bytes,
+                )?
             }
             CatalogEdit::Replace(definitions) => {
                 let range = slot_range.ok_or(ContractError::InvalidArgument(
                     "V2 replace requires current tablet",
                 ))?;
                 retire_tree(fs, dir, &mut files, tablet, old)?;
-                catalog::edit(&mut files, tablet, range, None, definitions, rewrite)?
+                catalog::edit(
+                    &mut files,
+                    tablet,
+                    range,
+                    None,
+                    definitions,
+                    rewrite,
+                    limits.adaptive_leaf_bytes,
+                )?
             }
             CatalogEdit::Remove => {
                 if slot_range.is_some()

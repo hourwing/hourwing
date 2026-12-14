@@ -614,6 +614,20 @@ mod replicate_sample_rows {
                     }
                 }
             }
+            ReplicateSamples::CompactFloatVec {
+                timestamp_ms,
+                start_timestamp_ms,
+                origin,
+                rows,
+            } => {
+                encode_compact_float_samples(
+                    &mut bytes,
+                    *timestamp_ms,
+                    *start_timestamp_ms,
+                    *origin,
+                    rows,
+                );
+            }
         }
         serializer.serialize_bytes(&bytes)
     }
@@ -1514,34 +1528,77 @@ impl ClusterRuntime {
         let gate_wait = crate::latency::WAL_GATE.timer();
         let _wal = node.wal_gate.read();
         drop(gate_wait);
-        let (prepared, reservation, identity_paused) = {
-            let wait = crate::latency::REPLICA_LOCK_WAIT.timer();
-            let mut pool = node.pool.write();
-            drop(wait);
-            let _prepare = crate::latency::REPLICA_PREPARE.timer();
-            check_product_storage_health(&pool)?;
-            let mut frames = Vec::new();
-            for item in batch {
-                let placement_valid = placed(&snap, &item)
-                    && pool.tablet_fence_state(item.tablet).is_ok_and(|fence| {
-                        fence.role == TabletRole::Secondary
-                            && fence.installed_epoch == item.epoch
-                            && fence.fenced_epoch == item.epoch
-                    });
-                // Zero is a negative receipt for a positive tablet sequence. Keep
-                // the existing reply shape and the original position of every frame.
-                receipts.push((
-                    placement_valid,
-                    DurableReplica {
-                        tablet: item.tablet,
-                        epoch: item.epoch,
-                        durable: TabletSeq::ZERO,
-                        committed: TabletSeq::ZERO,
-                        identity_paused: false,
-                    },
-                ));
-                if placement_valid {
-                    frames.push(TabletReplicateFrame {
+        // Check placement and verify steady-state compact float series IDs under a shared
+        // pool read lock so `node.pool.write()` only touches staging and WAL reservation.
+        let placed_flags: Vec<bool> = batch.iter().map(|item| placed(&snap, item)).collect();
+        let preverified_gens: Vec<Option<u64>> = {
+            let pool_r = node.pool.read();
+            batch
+                .iter()
+                .zip(&placed_flags)
+                .map(|(item, &is_placed)| {
+                    if !is_placed || !item.definitions.is_empty() || !item.exemplars.is_empty() {
+                        return None;
+                    }
+                    let ReplicateSamples::CompactFloatVec { origin, rows, .. } = &item.rows else {
+                        return None;
+                    };
+                    if origin.epoch == 0
+                        || origin.epoch > item.epoch.0
+                        || origin.tablet_seq != item.seq.0
+                    {
+                        return None;
+                    }
+                    let fence = pool_r.tablet_fence_state(item.tablet).ok()?;
+                    if fence.role != TabletRole::Secondary
+                        || fence.installed_epoch != item.epoch
+                        || fence.fenced_epoch != item.epoch
+                    {
+                        return None;
+                    }
+                    let (dir, dir_gen) = pool_r.tablet_directory_with_gen(item.tablet).ok()?;
+                    let mut verifier = dir.known_series_verifier(item.scope);
+                    if rows.iter().all(|&(sid, _)| verifier.verify(sid).is_ok()) {
+                        Some(dir_gen)
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        let mut staged_inputs = Vec::with_capacity(batch.len());
+        for ((item, is_placed), verified_dir_gen) in
+            batch.into_iter().zip(placed_flags).zip(preverified_gens)
+        {
+            if !is_placed {
+                staged_inputs.push((false, item.tablet, item.epoch, None));
+                continue;
+            }
+            let (samples, compact) = match item.rows {
+                ReplicateSamples::CompactFloatVec {
+                    timestamp_ms,
+                    start_timestamp_ms,
+                    origin,
+                    rows,
+                } if item.definitions.is_empty()
+                    && item.exemplars.is_empty()
+                    && (hourwing_tablet_store::COMPACT_FLOAT_MIN_BATCH
+                        ..=hourwing_tablet_store::COMPACT_FLOAT_MAX_BATCH)
+                        .contains(&rows.len()) =>
+                {
+                    (
+                        Vec::new(),
+                        Some((timestamp_ms, start_timestamp_ms, origin, rows)),
+                    )
+                }
+                other => (other.into_timed_samples(), None),
+            };
+            staged_inputs.push((
+                true,
+                item.tablet,
+                item.epoch,
+                Some(hourwing_tablet_store::PreVerifiedSecondaryFrame {
+                    frame: TabletReplicateFrame {
                         tablet_id: item.tablet,
                         epoch: item.epoch,
                         scope_id: item.scope,
@@ -1551,12 +1608,47 @@ impl ClusterRuntime {
                         // The primary sent this only after its own durable WAL receipt.
                         piggybacked_committed_seq: item.seq,
                         inline_series_defs: item.definitions,
-                        samples: item.rows.into_timed_samples(),
+                        samples,
                         exemplars: item.exemplars,
+                    },
+                    compact,
+                    verified_dir_gen,
+                }),
+            ));
+        }
+        let (prepared, reservation, identity_paused) = {
+            let wait = crate::latency::REPLICA_LOCK_WAIT.timer();
+            let mut pool = node.pool.write();
+            drop(wait);
+            let _prepare = crate::latency::REPLICA_PREPARE.timer();
+            check_product_storage_health(&pool)?;
+            let mut frames = Vec::with_capacity(staged_inputs.len());
+            for (is_placed, tablet, epoch, frame_opt) in staged_inputs {
+                let placement_valid = is_placed
+                    && pool.tablet_fence_state(tablet).is_ok_and(|fence| {
+                        fence.role == TabletRole::Secondary
+                            && fence.installed_epoch == epoch
+                            && fence.fenced_epoch == epoch
                     });
+                // Zero is a negative receipt for a positive tablet sequence. Keep
+                // the existing reply shape and the original position of every frame.
+                receipts.push((
+                    placement_valid,
+                    DurableReplica {
+                        tablet,
+                        epoch,
+                        durable: TabletSeq::ZERO,
+                        committed: TabletSeq::ZERO,
+                        identity_paused: false,
+                    },
+                ));
+                if placement_valid {
+                    if let Some(frame) = frame_opt {
+                        frames.push(frame);
+                    }
                 }
             }
-            let prepared = pool.prepare_verified_primary_batch(NodeReplicateBatch { frames });
+            let prepared = pool.prepare_verified_primary_batch_preverified(frames);
             // Record the WAL reservation before another group can acquire the pool.
             // Only a successful flush below can train the next prediction.
             let reservation = self
