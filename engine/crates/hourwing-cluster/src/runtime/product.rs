@@ -20,7 +20,7 @@ pub(crate) mod repair;
 mod wire;
 mod write;
 pub(crate) use fanout::FanoutPool;
-pub(super) use partial_rate::ProductRateOutcome;
+pub(super) use partial_rate::{ProductRateOutcome, RateReplies};
 pub(crate) use write::PrimaryWrites;
 
 pub(crate) struct ProductRuntime {
@@ -162,12 +162,15 @@ pub(crate) struct MaintenanceBacklog {
 }
 
 impl MaintenanceBacklog {
+    fn needs_drain(&self, target: usize) -> bool {
+        self.closed_wals.load(Ordering::Relaxed) >= 24
+            || self.staging_weight.load(Ordering::Relaxed) >= (target / 16) as u64
+    }
+
     fn yield_budget(&self, target: usize) -> Duration {
         // WAL reclamation and staging drainage take priority on a busy
         // node. Never let an unbounded stream of writers starve a cut.
-        if self.closed_wals.load(Ordering::Relaxed) >= 24
-            || self.staging_weight.load(Ordering::Relaxed) >= (target / 16) as u64
-        {
+        if self.needs_drain(target) {
             Duration::ZERO
         } else {
             Duration::from_millis(240)
@@ -190,8 +193,8 @@ impl MaintenanceBacklog {
         }
     }
 
-    /// Only the maintenance cadence uses this estimate. Keep the row limits
-    /// for admission, expansion deferral, and checkpoint size unchanged.
+    /// The estimate only affects scheduling. Keep the independent row limits
+    /// for expansion deferral and checkpoint size.
     fn update(&self, (staging_rows, closed_wals): (u64, u64), compact: u64) {
         let compact = compact.min(staging_rows);
         // A compact batch shares one header over at least 64 samples.
@@ -282,25 +285,35 @@ impl MaintenanceStatus {
     fn record_visit(&mut self, busy: bool) {
         self.steps += 1;
         self.busy_steps += u64::from(busy);
-        // Lock contention does not pay back a deferred checkpoint.
+        // A busy visit cannot renew either deferral, even if the hint that
+        // tablets are moving briefly lapses while we wait for the pool.
         if !busy {
             self.skipped_bulk_pass = false;
+            self.deferred_since = None;
         }
     }
 
     /// Checkpoint publication excludes role changes. Allow a short, bounded delay
     /// for small WAL-backed queues while the new replica is being installed.
-    fn defer_checkpoint(&mut self, moving: bool, backlog: (u64, u64), now: Instant) -> bool {
-        let (rows, closed_segments) = backlog;
-        if moving && rows < 250_000 && closed_segments < 24 {
-            let since = *self.deferred_since.get_or_insert(now);
-            if now.duration_since(since) < Duration::from_secs(12) {
-                self.expansion_deferrals += 1;
-                return true;
-            }
+    fn defer_checkpoint(
+        &mut self,
+        moving: bool,
+        backlog: &MaintenanceBacklog,
+        target: usize,
+        now: Instant,
+    ) -> bool {
+        if !moving {
+            return false;
         }
-        self.deferred_since = None;
-        false
+        let since = *self.deferred_since.get_or_insert(now);
+        if now.duration_since(since) >= Duration::from_secs(12)
+            || backlog.staging_rows.load(Ordering::Relaxed) >= 250_000
+            || backlog.needs_drain(target)
+        {
+            return false;
+        }
+        self.expansion_deferrals += 1;
+        true
     }
 }
 
@@ -711,6 +724,7 @@ impl ClusterRuntime {
         let fences = pool.fence_snapshot();
         let poisoned = pool.poisoned_handle();
         let node = StorageNode {
+            rate_replies: Default::default(),
             pool: RwLock::new(pool),
             fences,
             poisoned,
@@ -849,16 +863,16 @@ impl ClusterRuntime {
                 if compact != pending.0 {
                     hot_flushes = None;
                 }
-            } else if moving {
-                return;
             } else {
+                // Keep the move timer running on the last sample. The worker
+                // uses a nonblocking lock to start a visit when it's due.
                 hot_flushes = None;
             }
         }
         {
             let mut status = product.maintenance.lock();
             if status.defer_bulk_checkpoint(hot_flushes, backlog, self.config.memory.target)
-                || status.defer_checkpoint(moving, backlog.snapshot(), started)
+                || status.defer_checkpoint(moving, backlog, self.config.memory.target, started)
             {
                 return;
             }
@@ -1132,6 +1146,8 @@ impl ClusterRuntime {
                 ("misses_total", "counter", pages.misses),
                 ("lookup_bytes", "gauge", pages.lookup_bytes as u64),
                 ("lookup_misses_total", "counter", pages.lookup_misses),
+                ("partial_bytes", "gauge", pages.partial_bytes as u64),
+                ("partial_hits_total", "counter", node.rate_replies.hits()),
             ] {
                 let _ = writeln!(out, "# TYPE hourwing_part_pages_cache_{name} {kind}");
                 let _ = writeln!(out, "hourwing_part_pages_cache_{name} {value}");
@@ -2523,17 +2539,61 @@ mod maintenance_tests {
     }
 
     #[test]
-    fn online_deferral_ends_on_pressure_timeout_or_completed_expansion() {
+    fn online_deferral_ends_on_row_or_wal_pressure_or_completed_expansion() {
         let now = Instant::now();
         let mut status = MaintenanceStatus::default();
-        assert!(status.defer_checkpoint(true, (249_999, 23), now));
-        assert!(!status.defer_checkpoint(true, (0, 0), now + Duration::from_secs(12)));
-        assert!(status.defer_checkpoint(true, (1, 1), now));
-        assert!(!status.defer_checkpoint(true, (250_000, 1), now));
-        assert!(!status.defer_checkpoint(true, (1, 24), now));
-        assert!(status.defer_checkpoint(true, (1, 1), now));
-        assert!(!status.defer_checkpoint(false, (1, 1), now));
+        let backlog = MaintenanceBacklog::default();
+        let target = 256 * 1024 * 1024;
+        for (rows, segments, moving) in [(250_000, 1, true), (1, 24, true), (1, 1, false)] {
+            backlog.update((249_999, 23), 249_999);
+            assert!(status.defer_checkpoint(true, &backlog, target, now));
+            backlog.update((rows, segments), rows);
+            assert!(!status.defer_checkpoint(moving, &backlog, target, now));
+            status.record_visit(false);
+        }
         assert!(status.deferred_since.is_none());
         assert_eq!(status.expansion_deferrals, 3);
+    }
+
+    #[test]
+    fn moving_tablets_cannot_defer_staging_at_the_wal_yield_limit() {
+        let now = Instant::now();
+        let mut status = MaintenanceStatus::default();
+        let backlog = MaintenanceBacklog::default();
+        let target = 64 * 1024 * 1024usize;
+        let compact_bytes = size_of::<(SeriesId, f64)>() + size_of::<usize>();
+        let rows = (target / 16).div_ceil(compact_bytes) as u64;
+        backlog.update((rows - 1, 0), rows - 1);
+        assert!(status.defer_checkpoint(true, &backlog, target, now));
+        backlog.update((rows, 0), rows);
+        assert!(status.defer_checkpoint(true, &backlog, 2 * target, now));
+        assert!(backlog.yield_budget(target).is_zero());
+        assert!(!status.defer_checkpoint(true, &backlog, target, now));
+        status.record_visit(false);
+
+        // The same row count needs an earlier visit with ordinary staging.
+        backlog.update((rows, 0), 0);
+        assert!(!status.defer_checkpoint(true, &backlog, 2 * target, now));
+    }
+
+    #[test]
+    fn busy_visits_cannot_restart_the_move_timer() {
+        let start = Instant::now();
+        let mut status = MaintenanceStatus::default();
+        let backlog = MaintenanceBacklog::default();
+        let target = 256 * 1024 * 1024;
+        let at = |seconds| start + Duration::from_secs(seconds);
+        // A missed initial sample still starts the timer.
+        assert!(status.defer_checkpoint(true, &backlog, target, start));
+        backlog.update((1, 0), 1);
+        assert!(status.defer_checkpoint(true, &backlog, target, at(11)));
+        for (second, moving) in [(12, true), (13, true), (14, false), (15, true)] {
+            assert!(!status.defer_checkpoint(moving, &backlog, target, at(second)));
+            status.record_visit(true);
+        }
+        assert_eq!(status.expansion_deferrals, 2);
+        assert!(!status.defer_checkpoint(true, &backlog, target, at(16)));
+        status.record_visit(false);
+        assert!(status.defer_checkpoint(true, &backlog, target, at(17)));
     }
 }

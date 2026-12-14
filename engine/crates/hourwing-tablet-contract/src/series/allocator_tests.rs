@@ -529,6 +529,68 @@ fn draining_an_identity_preserves_independent_by_id_corrections() {
 }
 
 #[test]
+fn singleton_identity_buckets_preserve_snapshot_charges_and_fingerprint_order() {
+    let slots = SlotRange::new(1, 1).unwrap();
+    let mut allocator =
+        PrimarySeriesAllocator::from_max_local_ids(TabletId(1), slots, &BTreeMap::new()).unwrap();
+    let pin = Arc::clone(&allocator.flat);
+    let add = |target: &mut PrimarySeriesAllocator, fp, local| {
+        let def = run_row(local);
+        let bytes = encode_canonical_label_bytes(&def.canonical_labels);
+        target.upsert_identity_and_def(fp, bytes.as_slice(), &def, true);
+        size_of::<DeltaIdentityEntry>() + size_of::<PendingDefinition>() + 2 * bytes.len()
+    };
+    let mut charge = 0;
+    for id in (1..=64).rev() {
+        charge += add(&mut allocator, id, id);
+    }
+    let mut fork = allocator.clone();
+    let extra = add(&mut fork, 17, 65) + add(&mut fork, 17, 66);
+    let mut conflict = run_row(65);
+    conflict.canonical_labels = labels("other");
+    assert!(matches!(
+        fork.restore_existing_ref(&conflict),
+        Err(ContractError::SeriesDefinitionConflict { .. })
+    ));
+    assert_eq!(fork.identity_mutation_bytes(), (charge + extra, 0));
+
+    // Check the live buckets before cloning can discard spare capacity.
+    let buckets = &fork.pending.identities;
+    assert_eq!(buckets.len(), 64);
+    for (expected, (&fp, bucket)) in (1..=64).zip(buckets.iter()) {
+        assert_eq!(fp, expected);
+        assert_eq!(bucket.spilled(), fp == 17);
+        let ids: Vec<_> = bucket.iter().map(|e| e.series_id.local()).collect();
+        if fp == 17 {
+            assert_eq!(ids, [17, 65, 66]);
+        } else {
+            assert_eq!(ids, [fp]);
+        }
+    }
+    // Model one survivor returned by a partial drain.
+    let mut retry = fork.pending.identities.clone();
+    let mut retained = DeltaIdentityBucket::new();
+    retained.push(retry[&17][0].clone());
+    retry.insert(17, retained);
+    assert!(!retry[&17].spilled());
+    assert_eq!(
+        retry.payload_bytes(),
+        allocator.pending.identities.payload_bytes()
+    );
+    drop(fork);
+    assert!(allocator.pending.identities.values().all(|b| !b.spilled()));
+    assert_eq!(allocator.identity_mutation_bytes(), (charge, 0));
+    assert!(allocator.get(run_row(65).series_id).is_none());
+    drop(pin);
+    allocator.flush_fast_index_if_unique();
+    assert_eq!(allocator.identity_mutation_bytes(), (0, 0));
+    for id in 1..=64 {
+        let def = run_row(id);
+        assert_eq!(allocator.get(def.series_id), Some(def));
+    }
+}
+
+#[test]
 fn pending_aliases_share_packed_labels_without_sharing_origins() {
     let slots = SlotRange::new(1, 8).unwrap();
     let mut allocator =

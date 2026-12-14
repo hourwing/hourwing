@@ -975,6 +975,7 @@ impl CommitNotify {
 /// `renewal` -> `pool` (`RwLock`) -> `leases` (`RwLock`) -> `fences` (leaf snapshot).
 /// Lease renewal reads `fences` and updates `leases` without ever acquiring `pool`.
 struct StorageNode {
+    rate_replies: product::RateReplies,
     pool: RwLock<PersistentTabletPool<RealFs, SystemMonoClock>>,
     fences: Arc<TabletFenceSnapshot>,
     poisoned: Arc<AtomicBool>,
@@ -1404,6 +1405,7 @@ impl ClusterRuntime {
                     let fences = pool.fence_snapshot();
                     let poisoned = pool.poisoned_handle();
                     let node = Arc::new(StorageNode {
+                        rate_replies: Default::default(),
                         pool: RwLock::new(pool),
                         fences,
                         poisoned,

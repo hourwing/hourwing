@@ -294,6 +294,7 @@ struct Work {
 
 struct Update {
     id: TabletId,
+    expired: bool,
     cut: TabletSeq,
     staged_rows: usize,
     l0: L0Catalog,
@@ -564,6 +565,7 @@ impl OnlineMaintenance {
             let orig_l1 = work.l1.clone();
             let mut update = Update {
                 id: work.id,
+                expired: false,
                 cut: work.cut,
                 staged_rows: 0,
                 l0: work.l0.clone(),
@@ -603,6 +605,7 @@ impl OnlineMaintenance {
                 stats.expired_l0_parts += expired_l0_ids.len();
 
                 if !expired_l1_ids.is_empty() || !expired_l0_ids.is_empty() {
+                    update.expired = true;
                     self.clean_catalogs.remove(&work.id);
                     work.l0 = update.l0.clone();
                     work.l1 = update.l1.clone();
@@ -1402,6 +1405,9 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
                 .get_mut(&update.id)
                 .ok_or(ContractError::UnknownTablet(update.id))?;
             state.fence.advance_checkpoint_cut(update.cut)?;
+            if update.expired {
+                state.rate_window = Default::default();
+            }
             if update.staged_rows > 0 {
                 state.sealed_staging_count = state
                     .sealed_staging_count

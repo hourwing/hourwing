@@ -1832,7 +1832,9 @@ struct DeltaIdentityEntry {
     packed: Arc<[u8]>,
 }
 
-type DeltaIdentityMap = overlay_map::OverlayMap<u64, Vec<DeltaIdentityEntry>>;
+// Keep the common singleton inline. Spill only when distinct keys share a fingerprint.
+type DeltaIdentityBucket = smallvec::SmallVec<[DeltaIdentityEntry; 1]>;
+type DeltaIdentityMap = overlay_map::OverlayMap<u64, DeltaIdentityBucket>;
 type DeltaDefinitionsMap = overlay_map::OverlayMap<SeriesId, PendingDefinition>;
 
 /// Compact fingerprint and ID index tracking registered `(scope, canonical_labels)` identities

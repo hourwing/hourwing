@@ -37,6 +37,7 @@ impl From<ContractError> for RateReadError {
 type ReadResult<T> = std::result::Result<T, RateReadError>;
 
 pub struct RateReadView<F: Fs> {
+    window: Option<std::sync::Weak<RateWindow>>,
     directory: Arc<ReplicaSeriesDirectory>,
     staging: StagingRows,
     scope: ScopeId,
@@ -52,6 +53,22 @@ pub struct RateReadView<F: Fs> {
 }
 
 impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
+    /// Only an instant query may replace the tracked instant window.
+    pub fn pin_instant_rate_read(
+        &self,
+        tablet: TabletId,
+        scope: ScopeId,
+        watermark: ReadWatermark,
+        range: TimeRange,
+    ) -> ReadResult<RateReadView<F>> {
+        let mut view = self.pin_rate_read(tablet, scope, watermark, range)?;
+        let state = &self.tablets[&tablet];
+        view.window = state
+            .rate_window
+            .pin(state, scope, range, watermark, &self.part_pages);
+        Ok(view)
+    }
+
     pub fn pin_rate_read(
         &self,
         tablet: TabletId,
@@ -106,6 +123,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             }
         }
         Ok(RateReadView {
+            window: None,
             directory: Arc::clone(&state.directory),
             staging: state.committed_staging(),
             scope,
@@ -254,6 +272,18 @@ struct DiskMatches {
     slots: Vec<Option<(SeriesId, bool)>>,
     #[cfg(test)]
     hits: usize,
+    #[cfg(test)]
+    budget_on_drop: Option<Arc<PartPagesCache>>,
+}
+
+#[cfg(test)]
+impl Drop for DiskMatches {
+    fn drop(&mut self) {
+        if let Some(cache) = &self.budget_on_drop {
+            // The slots are still allocated when this destructor runs.
+            assert!(cache.stats().lookup_bytes >= self.slots.capacity() * Self::ENTRY);
+        }
+    }
 }
 
 impl DiskMatches {
@@ -285,6 +315,8 @@ impl DiskMatches {
             slots,
             #[cfg(test)]
             hits: 0,
+            #[cfg(test)]
+            budget_on_drop: None,
         }
     }
 
@@ -454,10 +486,12 @@ pub struct RateReadScan<F: Fs> {
     staging: std::vec::IntoIter<Row>,
     first: Option<Head>,
     head_by_part: BinaryHeap<Reverse<Head>>,
-    _lookups: PageLookups,
     #[cfg(test)]
     heap_swaps: usize,
     scratch: ScanBuffers,
+    // Fields drop in declaration order, including on a failed first page read.
+    // Keep the charge until both filter.candidates and scratch.matches are gone.
+    _lookups: PageLookups,
 }
 
 fn storage_io(action: &str, error: std::io::Error) -> ContractError {
@@ -510,6 +544,12 @@ fn reserve_frame(file: &impl File, offset: u64, len: u64, left: &mut usize) -> R
 impl<F: Fs> RateReadView<F> {
     pub fn directory(&self) -> Arc<ReplicaSeriesDirectory> {
         Arc::clone(&self.directory)
+    }
+
+    /// Identical tokens certify identical visible input for this tablet,
+    /// scope and time window. Each call still requires a fresh read ticket.
+    pub fn window(&self) -> Option<std::sync::Weak<RateWindow>> {
+        self.window.clone()
     }
 
     pub fn prepare(
@@ -632,6 +672,10 @@ impl<F: Fs> RateReadView<F> {
             let bytes = DiskMatches::slots_for(max_ids) * DiskMatches::ENTRY;
             if bytes > 0 && bytes <= left && lookups.resize(retained + bytes) {
                 scratch.matches = DiskMatches::new(&mut left, max_ids);
+                #[cfg(test)]
+                {
+                    scratch.matches.budget_on_drop = Some(Arc::clone(&self.part_pages));
+                }
                 if scratch.matches.slots.is_empty() {
                     lookups.resize(retained);
                 }
@@ -642,12 +686,12 @@ impl<F: Fs> RateReadView<F> {
             failed: None,
             parts,
             staging: staging.into_iter(),
-            scratch,
             first: None,
             head_by_part: BinaryHeap::new(),
-            _lookups: lookups,
             #[cfg(test)]
             heap_swaps: 0,
+            scratch,
+            _lookups: lookups,
         };
         for source in 0..=scan.parts.len() {
             if let Some(head) = scan.source_head(source, time_expired)? {
@@ -898,6 +942,7 @@ mod tests {
         let mut directory = selected_read::test_snapshot(base, Some(&cache));
         let scan = |snapshot: &Arc<ReplicaSeriesDirectory>, warm: bool| {
             let view = RateReadView::<CrashFs> {
+                window: None,
                 directory: snapshot.clone(),
                 staging: StagingRows::from_iter((1..=60).flat_map(|tick| {
                     [1, 2].map(|local| {
@@ -1038,6 +1083,7 @@ mod tests {
         .unwrap();
         let section = &hot.sections[0];
         let make_view = || RateReadView::<CrashFs> {
+            window: None,
             directory: directory.clone(),
             staging: StagingRows::from_iter([
                 (scope, row(active(2), 1)),
@@ -1057,7 +1103,9 @@ mod tests {
             l1_parts: Arc::new(BTreeMap::from([(1, history.clone())])),
             part_pages: Arc::new(PartPagesCache::new(1 << 20)),
         };
-        let mut read = make_view()
+        let view = make_view();
+        let budget = Arc::clone(&view.part_pages);
+        let mut read = view
             .prepare("requests_total".into(), true, &|| false)
             .unwrap();
         let mut points = Vec::new();
@@ -1087,6 +1135,19 @@ mod tests {
                 .disk_candidates(&indexes, MAX_SCAN_BYTES, &|| true),
             Err(RateReadError::Timeout)
         ));
+        // Fail the same scan while priming its first page, after charging both tables.
+        assert!(!read.scratch.matches.slots.is_empty());
+        let live = budget.stats().lookup_bytes;
+        drop(read);
+        assert_eq!(budget.stats().lookup_bytes, 0);
+        let view = make_view();
+        let budget = Arc::clone(&view.part_pages);
+        let expired = || budget.stats().lookup_bytes == live;
+        assert!(matches!(
+            view.prepare("requests_total".into(), true, &expired),
+            Err(RateReadError::Timeout)
+        ));
+        assert_eq!(budget.stats().lookup_bytes, 0);
         assert_eq!(cache.stats().hot_bytes, 0);
         let mut read = make_view()
             .prepare("historical".into(), true, &|| false)
@@ -1196,6 +1257,7 @@ mod tests {
         .unwrap();
         let section = l0.sections.iter().find(|s| s.scope_id == scope).unwrap();
         let rate = RateReadView::<CrashFs> {
+            window: None,
             directory: selected_read::test_snapshot(directory, cache.as_deref()),
             staging: StagingRows::from_iter([
                 (scope, row(1, 2000, 3, 90.0)),
