@@ -1,0 +1,115 @@
+# M1 proposal for high availability and workload isolation
+
+**Status — P0 design, 2026-12-14.** This proposal covers two related failures. A slow replica can stall a whole write batch. A large query can consume the resources that replication needs to recover. Address both before increasing the target series count. See the [roadmap](../../ROADMAP.md#upcoming-m1-engineering-backlog) and [中文产品设计](../product-design.md).
+
+The implementation baseline is `616fc775`. The measurements below come from earlier builds named in their reports. Proposed roles, scheduling changes and acceptance experiments have not shipped. The [replication contract](cluster-architecture-decisions.md), [tablet invariants](tablet-engine-contract.md) and [formal gates](../gates.json) remain in force.
+
+## What breaks today
+
+| Observation | Design consequence |
+| --- | --- |
+| [Leader crash, one sample per request](../evidence/2026-12-12-m1-leader-crash-failover.md). Affected writes failed for up to 7.9 s in the candidate runs. No half-second bucket lost every write. | Measure affected and unrelated tablets separately. Aggregate throughput can hide an unavailable tenant. |
+| [Single-host fault runs](../evidence/2026-12-13-single-host-failure-gate.md). With ten samples per request, one disk offline for 15 s produced 7.9–8.5 s without an ACK. With a slow disk, p99 reached 3.7–4.4 s and only 52–63 requests finished in 20 s, despite zero refusals. | Measure completed client batches and deadline misses. A live process with a blocked WAL can be as disruptive as a crash. |
+| [Query credit probe](../evidence/2026-12-13-local-pressure.md). Oversized reads failed explicitly, released their budget and subsequent writes succeeded. | The probe establishes recovery after rejection. Simultaneous CPU and disk contention still need a controlled experiment. |
+
+## High availability
+
+### Failure domains and guarantees
+
+One binary continues to support a single process with one replica and a cluster with two replicas per tablet. A single-node acknowledgement requires one local WAL sync. Disk loss can lose acknowledged data. An RF=2 cluster requires both members of the current tablet pair to sync before success. A control-plane majority authorizes placement changes. It cannot stand in for a missing data copy.
+
+For host failure tolerance, spread three voters across independent hosts, place each pair on distinct hosts and disks, and provision a replacement on a third eligible host. Keep enough spare CPU, disk space, sync throughput and network capacity for the surviving nodes to carry the offered workload and repair. Provide at least two reachable instances per client-facing function behind health-aware routing. The two combined gateways may serve both functions. Starting all voters on one machine and adding storage later leaves that machine a single point of failure.
+
+### Recovery decisions
+
+| Event | Writes | Reads and return to service |
+| --- | --- | --- |
+| Planned stop | Stop new placement on the node. Check replacement capacity and historical coverage first. Transfer leadership if needed, revoke primary leases with acknowledgement and install the replacement through the existing control plane. Postpone the stop if the checks fail. | Drain in-flight work. Verify leases, pair health and coverage before stopping the next node. |
+| Secondary disappears | Keep unrelated tablets moving. After safe reconfiguration, the primary and a new interim replica can acknowledge new writes while history catches up. | The healthy primary can still serve covered reads with a valid lease during detection. |
+| Primary disappears or loses contact | Promote only an eligible survivor after the old lease is revoked or expires and the election safety window allows the change. Establish the second writer before acknowledging. | Strong reads wait or fail explicitly until a valid owner covers the requested range. |
+| No quorum, no eligible second copy or insufficient disk | Refuse writes when authority or placement cannot be established. Never silently switch to RF=1. | Enforce the existing routing, lease, watermark and coverage checks even when a request is retried. |
+| An interim member lacks history | The current pair can commit new writes. Keep the previous donor until both members have verified coverage. | Never fill an old gap with an empty result. A second failure before repair can make older data unavailable or permanently lost if the only complete copies are destroyed. |
+
+**Slow disks need their own detection path.** Measure per-node WAL queue age, sync latency, replication delay and progress independently of heartbeats. Compare several windows against healthy peers under the same workload. Require a minimum sample count, sustained deviation and a healthy destination with spare capacity. A single spike triggers observation only. If all peers slow together, shed expensive reads and throttle background work before attempting moves.
+
+1. Mark a suspect node ineligible for new placement. Keep its committed ownership in force. Distinguish network delay, a saturated worker pool and local sync stalls in diagnostics.
+2. Trial a bounded set of moves using the [existing interim-replica transition](interim-wal-replicas.md). Recheck the epoch, lease, viable donor and destination capacity before each move. A timeout cannot revoke a lease. If a handoff cannot complete, stop new moves and report the blocking condition.
+3. Stop expanding the move set if healthy-node queues grow or the write deadline worsens. Keep repair progressing. Re-admit after a longer healthy interval, verify the retained prefix, copy missing history, then rebalance gradually. Measure a flapping disk before choosing thresholds or enabling automatic moves.
+
+**Bound retries at the ingress.** Keep one deadline per client request, cap queued bytes and attempts per tenant, refresh stale routes and back off with jitter. Retry only where the existing retry ledger preserves the original identity, payload, tenant and timestamps. Never replay a timed-out batch under a new identity or report success for a subset. Some writes can be visible after a timeout or 503. Expose an uncertain result, retain existing status semantics and verify exact retries. Do not retry malformed requests or turn quota rejection into a retry storm.
+
+### Replication alternatives
+
+Start with the existing RF=2 pair and on-demand interim replica. If a secondary disappears, its primary cannot acknowledge another write until a replacement joins. Queuing can hide this pause only for clients whose deadlines exceed the handoff time. For uninterrupted writes through a secondary loss, evaluate a third durable member already on the write path. Primary loss still requires safe leadership transfer.
+
+Compare all three configurations under the same load, client deadlines and failure schedule. Report the fraction of batches completed on time, worst ACK gap, repair time, bytes stored and replicated per point, and steady-state write p99. Distinguish an unavailable member from a slow one.
+
+| Candidate | Benefit to test | Cost or counterexample |
+| --- | --- | --- |
+| Two complete copies plus on-demand interim WAL | Preserve the current storage cost and confirmation rule. | Detection and reconfiguration remain visible. The interim member cannot serve missing history. |
+| Three complete copies, two durable acknowledgements | A slow follower could leave the fastest safe pair able to commit. | A third full copy costs disk and network. A newly elected primary must contain every committed prefix. Simply waiting for any two replies is unsafe. |
+| Two complete copies plus a standing WAL-only member | Keep a third durable copy of recent writes without maintaining a third full index. | A vote or checksum cannot recover data. Prove log retention, replay, safe truncation, recovery of series definitions and retry state, and behavior when the log fills or the surviving full member fails. |
+
+For either new protocol, model stale leaders, partitions, conflicting tails, interrupted recovery and rollback first. Require independent review of the proof, format compatibility and failure replays before adoption. No automatic one-copy fallback, new quorum setting or changed lease duration is proposed here.
+
+## Separate ingest, query and storage
+
+The [current CLI](../configuration.md#complete-cli-flag-reference) exposes `all`, `gateway` and `storage`. A gateway coordinates both reads and writes. Today operators can route those requests to different gateway pools at a proxy. Each gateway still accepts both kinds of traffic. The proposed `ingest` and `query` roles enforce the split inside the process.
+
+```text
+Remote Write / OTLP metrics        PromQL / metadata / exemplars
+            |                                  |
+     Ingest pool                         Query pool
+     decode, admit, route                plan, merge, evaluate
+            |                                  |
+            +---------------+------------------+
+                            |
+                  Storage tablet owners
+            WAL + replication | indexed scans
+             checkpoint/merge | repair/backfill
+                            |
+                  Local disk and indexes
+
+Embedded control plane -> placement, epochs and leases
+```
+
+| Proposed role | Client traffic and responsibilities | Scaling signal |
+| --- | --- | --- |
+| `ingest` | Accept writes, push and OTLP metrics. Authenticate, limit decoded bytes, route batches and aggregate outcomes. Storage retains final quota, ordering and commit authority. | Admission delay, oldest queued batch, decoded bytes and completed samples/s |
+| `query` | Accept instant and range queries, Remote Read, labels, series, metadata, exemplars and exports. Plan bounded fanout, merge and evaluate. Charge export and large scans separately. | Time in queue, concurrent scans, bytes retained, deadline misses and p99 by query class |
+| `storage` | Continue to reject direct client data traffic. Own WAL, indexes, read views, bounded pushdown, local maintenance and replication. | WAL sync p99, I/O backlog, scan bytes, free space and uncovered history |
+
+Classify by API operation after resolving tenant paths and aliases. A POST can be a query. Reject wrong-role data requests with 403 before reading a large body or contacting storage. Preserve authentication and tenant authorization at each hop. Keep health and operational endpoints under their existing access policy. Role-specific readiness checks routing and serving capacity independently. A failed query pool must not remove healthy ingestion targets.
+
+Keep `gateway` as the combined stateless role and `all` as the combined storage and client entry. New frontends carry no local durable state or votes. Deploy them alongside existing gateways, shift one traffic class at a time and route it back on regression. Do not forward between pools as an implicit fallback. Single-node mode retains one process and uses the same internal budgets without requiring new services.
+
+### Contention inside storage
+
+The existing [peer transport](../../engine/crates/hourwing-cluster/src/peer_rpc.rs) separates control and data connections. The [memory budgets](../configuration.md#process-memory-targets) already limit write credits and query buffers. Splitting frontend processes leaves the same CPU, cache, peer bandwidth and disk at storage.
+
+| Work | Proposed scheduling policy | Overload response |
+| --- | --- | --- |
+| Control, leases and replication | Reserve workers and bounded RPC capacity. Keep bulk reads and history transfer out of the replication queue. | Stop accepting discretionary work before it exhausts control capacity. |
+| Ingest and WAL | Reserve admission bytes, CPU time and sync opportunities. Bound outstanding work by tenant and tablet. | Backpressure early. Preserve existing 429 quota and 503 availability semantics. |
+| Queries | Charge fanout, decoded bytes, evaluation scratch, output and pinned generations against node and tenant limits. Schedule bounded scan chunks fairly. | Cancel remote work on disconnect or timeout, release credits and fail explicitly. Preserve capacity for small queries during exports. |
+| Checkpoint and compaction | Reserve minimum progress, cap concurrent I/O and account for temporary disk use. | When WAL or part debt grows, slow new admissions before space runs out. |
+| Repair and balancing | Guarantee repair bandwidth. Limit bytes in flight per source and destination. Give missing coverage priority over optional moves. | Pause balancing first. Resume repair from verified progress after interruption. |
+
+Size reservations within one node budget. Unused capacity can be borrowed until the next bounded work unit. A scheduler cannot preempt a blocking disk sync. Measure queue age and in-flight I/O separately, and isolate devices where software limits are insufficient. Pushdown stays subject to the same read budget as raw scans. Keep [strong-read selection](../../engine/crates/hourwing-router/src/planner.rs) intact. A secondary needs the required watermark and coverage to be eligible.
+
+## Experiments and decision rules
+
+Run these as development comparisons. They do not close a formal gate.
+
+1. **Fix the comparison.** Record commit and binary hash, topology and failure domains, CPU/RAM/I/O limits, series count, churn, batch width, deadlines and offered load. Compare combined gateways, separately routed gateways and dedicated roles under the same total budget. Repeat with and without storage scheduling. Keep RF, acknowledgement and query semantics identical. Run each case three times, preserve raw receipts, medians and failing runs.
+2. **Measure interference both ways.** Replay writes alone, queries alone, then both together. Add a large range scan, a 10× noisy tenant, compaction and backfill one at a time, then together. Include fixed and rotating labels. Compare write p99 and acknowledged throughput against writes alone, query p99 and correct responses against reads alone. Report RSS, CPU, disk queue age, rejections, timeouts, deadline misses and time to drain each backlog. A lower p99 bought by dropping requests is a regression.
+3. **Inject one fault at a time.** Use [failover](../../bench/product-path/failover-probe.py), [failure](../../bench/product-path/failure-gate.py), [mixed-load](../../bench/product-path/mixed-scale.py) and [query-budget](../../bench/product-path/query-budget.py) probes as starting points. Add planned stops, primary and secondary crashes, leader isolation, slow and flapping disks, loss of each frontend, failed handoff and interruption during repair. Include both narrow and multi-tablet writes. Repeat during sustained query load.
+4. **Count service and safety separately.** Use fixed-rate arrivals so stalls remain visible. Record the longest interval without a successful ACK and the time to restore two full copies. From fault injection, time the first successful write and first complete read separately. Also report sustained recovery for each as the start of the first five consecutive one-second windows in which every scheduled probe of that kind succeeds within its deadline. Schedule at least one probe per window per class. Mark unfinished runs as unrecovered. This reporting convention sets no RTO threshold. Break out affected tablets, unrelated tablets and whole client batches. Reconcile every acknowledged point after failover and restart. Check missing, duplicate and wrong values, uncertain writes, exact retries, stale-owner rejection and both replicas' coverage. Exercise a second failure before backfill and require explicit errors for missing history.
+
+| Decision | Evidence required |
+| --- | --- |
+| Continue the RF=2 recovery work | Preserve the existing local failover bounds for planned stops (under 1 s of refusals) and crashes (about 10 s). Aim for zero planned refusals. In the same slow-disk test, require more completed writes and lower p99 than baseline, without new timeouts, lost ACKs or stalled repairs. |
+| Enable separate roles | Verify role routing, tenant isolation, cancellation, overload, independent scaling and rollback. With spare capacity and no shared storage fault, saturating or stopping one frontend pool must cause no failures in the other. |
+| Rehearse before increasing load | Apply the [G7-7](../gates.json) shared-group comparison locally. Check tenant A write and query p99 separately against 1.10× A alone under 10× tenant B load. Repeat on independent hosts for formal acceptance. Report same-tenant interference separately. Show bounded backlogs and recovery to baseline after pressure ends. |
+
+Single-host results only qualify a candidate for further testing. Formal G7 requires independent hosts, zero acknowledged loss under its single-host failure model and **separate measured read and write recovery times**. G7-2 has no approved numeric RTO yet. G8 retains its own expansion criteria. Independent review is required for formal decisions and changes to replication, fencing, leases, commit watermarks or storage formats.

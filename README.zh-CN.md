@@ -91,7 +91,7 @@ Hourwing 目前是**开发预览版**。以下结果来自不同测试，适用�
 - **故障与运维**。单台 Linux 主机上的[断电、分区和慢盘测试](docs/evidence/2026-12-13-single-host-failure-gate.md)未丢失已确认写入。支持不停机[吊销节点或网关证书](docs/evidence/2026-12-13-certificate-revocation.md)。
 - **指标与链路**。[OTLP 对照测试](docs/evidence/2026-12-13-otlp-and-exemplars.md)在相同输入下对比了 Hourwing 与 Prometheus 3.17 的结果。当前版本把[有效的 exemplar](docs/configuration.md#8-otlp-metrics--exemplars)随样本写入 WAL 和数据文件，重启后仍可查询。完整链路由外部系统保存。
 - **资源与性能**。[共享 WAL 微基准](docs/evidence/2026-12-13-m1-g3-product-engine.md)中，每请求写 16 或 32 个分片的吞吐比写一个低 9% 至 45%。四小时真实采集数据、同为双副本时，磁盘用量是 VictoriaMetrics 集群的 [2.4 倍](docs/evidence/2026-12-13-product-path-disk-bytes.md)，差距主要在序列目录。
-- **待验证**。[路线图](ROADMAP.md)优先处理内存与持续负载下的恢复。`v1.0` 前仍需在独立主机上完成千万序列（G7）和从 3 台扩至 6 台（G8）的测试。
+- **待验证**。[路线图](ROADMAP.md)优先处理[高可用和读写存分离](docs/product-design.md#近期优先级)，验证持续负载下的故障恢复和资源隔离。`v1.0` 前仍需在独立主机上完成千万序列（G7）和从 3 台扩至 6 台（G8）的测试。
 
 #### 集群故障时客户端会看到什么
 

@@ -91,7 +91,7 @@ Hourwing is a **developer preview**. Each report covers a specific build and wor
 - **Failures and operations**. On one Linux host, [power cuts, network partitions and a slow disk](docs/evidence/2026-12-13-single-host-failure-gate.md) lost no acknowledged writes. Operators can [revoke a node or gateway certificate](docs/evidence/2026-12-13-certificate-revocation.md) without restarting the cluster.
 - **Metrics and traces**. An [OTLP comparison](docs/evidence/2026-12-13-otlp-and-exemplars.md) checked the same inputs against Prometheus 3.17. The current engine persists [accepted exemplars](docs/configuration.md#8-otlp-metrics--exemplars) alongside samples in the WAL and data files. The links survive restart. Full traces live in an external backend.
 - **Resource use**. In the [shared WAL benchmark](docs/evidence/2026-12-13-m1-g3-product-engine.md), writing 16 or 32 tablets per request reduced throughput by 9–45% compared with one. On four hours of real scrape data with two copies in each system, Hourwing used [2.4 times the disk space](docs/evidence/2026-12-13-product-path-disk-bytes.md) of VictoriaMetrics Cluster, mostly due to the series catalog.
-- **Open work**. The [roadmap](ROADMAP.md) prioritizes memory limits and recovery under sustained load. The 10 million series test (G7) and three-to-six-host expansion (G8) still require independent machines before `v1.0`.
+- **Open work**. The [roadmap](ROADMAP.md) prioritizes [failure recovery and isolation of writes, queries and storage work](docs/design-proposals/availability-and-workload-isolation.md) under sustained load. The 10 million series test (G7) and three-to-six-host expansion (G8) still require independent machines before `v1.0`.
 
 #### What clients see during cluster failures
 

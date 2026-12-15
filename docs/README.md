@@ -14,6 +14,8 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 
 ## Architecture & Formal Verification
 
+- **[High availability and workload isolation](design-proposals/availability-and-workload-isolation.md)** — M1 P0 proposal for failure recovery, slow disks, separate ingest and query roles, resource scheduling inside storage and mixed-load experiments.
+
 - **[High cardinality under a memory budget](design-proposals/high-cardinality.md)** — How tablets, time ranges, cache residency and local aggregation divide work. Includes the next steps for paging series identities and checking memory growth under churn.
 - **[Engine Developer Guide (`engine/README.md`)](../engine/README.md)** — Crate map, build and test commands, local three-process cluster, and PromQL conformance replay.
 - **[Fuzz Targets](../engine/fuzz/README.md)** — Coverage-guided fuzzing of the inputs clients control (Remote Write 1.0 and 2.0, remote read, PromQL) with cargo-fuzz, how to reproduce a failing input, and the scheduled workflow.

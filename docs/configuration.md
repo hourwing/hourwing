@@ -73,7 +73,7 @@ Use the same build on both machines. In this example the first machine has priva
    hourwing status --json
    ```
 
-The `--cluster` argument names a local private **directory**. There is no public join endpoint. The regression uses separate processes, certificates and data directories on loopback. Independent-machine throughput and resilience remain [M1-G8 work](../ROADMAP.md#current-milestone-m1--distributed-tablet-core-10m-series-and-scale-out).
+The `--cluster` argument names a local private **directory**. There is no public join endpoint. The regression uses separate processes, certificates and data directories on loopback. Independent-machine throughput and resilience remain [M1-G8 work](../ROADMAP.md#p1--scale-out-add-storage-nodes-under-load-v10-gate).
 
 ### Single-node mode
 
