@@ -90,7 +90,7 @@ Hourwing 目前是**开发预览版**。以下结果来自不同测试，适用�
 - **升级与恢复**。参见[兼容策略](docs/compatibility.md)。节点回来后可以[迁回副本](docs/evidence/2026-12-13-planned-return.md)。单主机[滚动升级演练](docs/evidence/2026-12-13-rolling-upgrade.md)中，逐台停机 1 秒或 10 秒均未拒写。两个正式版本间的升级要等 `v0.1` 发布后才能验证。[Kubernetes 早期测试](docs/evidence/2026-12-12-helm-elasticity-on-kind.md)观察到的主副本集中问题，还需在迁回功能合入后复测。
 - **故障与运维**。单台 Linux 主机上的[断电、分区和慢盘测试](docs/evidence/2026-12-13-single-host-failure-gate.md)未丢失已确认写入。支持不停机[吊销节点或网关证书](docs/evidence/2026-12-13-certificate-revocation.md)。
 - **指标与链路**。[OTLP 对照测试](docs/evidence/2026-12-13-otlp-and-exemplars.md)在相同输入下对比了 Hourwing 与 Prometheus 3.17 的结果。当前版本把[有效的 exemplar](docs/configuration.md#8-otlp-metrics--exemplars)随样本写入 WAL 和数据文件，重启后仍可查询。完整链路由外部系统保存。
-- **资源与性能**。[共享 WAL 微基准](docs/evidence/2026-12-13-m1-g3-product-engine.md)中，每请求写 16 或 32 个分片的吞吐比写一个低 9% 至 45%。四小时真实采集数据、同为双副本时，磁盘用量是 VictoriaMetrics 集群的 [2.4 倍](docs/evidence/2026-12-13-product-path-disk-bytes.md)，差距主要在序列目录。
+- **资源与性能**。[最新共享 WAL 微基准](docs/evidence/2026-12-15-engine-performance-and-catalog.md)通过 12 项中的 11 项。单并发写 32 个分片的吞吐为单分片的 94.8%，低于 95% 的目标。200 万序列的两轮定时写入均超时。此前的[四小时磁盘对比](docs/evidence/2026-12-13-product-path-disk-bytes.md)早于目录优化，仍需重测。
 - **待验证**。[路线图](ROADMAP.md)优先处理[高可用和读写存分离](docs/product-design.md#近期优先级)，验证持续负载下的故障恢复和资源隔离。`v1.0` 前仍需在独立主机上完成千万序列（G7）和从 3 台扩至 6 台（G8）的测试。
 
 #### 集群故障时客户端会看到什么
@@ -229,7 +229,7 @@ hourwing status --url http://127.0.0.1:9200
 
 ### 3. 设置单进程内存预算
 
-高基数场景采用[分治与冷热分层](docs/design-proposals/high-cardinality.md)。按分片分摊读写，按时间筛选数据，把常用的匹配结果留在内存里，让存储节点先算可安全合并的小计。目标是活跃序列数和负载稳定时，新增历史序列主要占用磁盘，常驻内存逐渐趋稳。完整序列目录仍驻留内存，这个目标尚未达成。
+高基数场景采用[分治与冷热分层](docs/design-proposals/high-cardinality.md)。按分片分摊读写，按时间筛选数据，把常用的匹配结果留在内存里，让存储节点先算可安全合并的小计。目标是活跃序列数和负载稳定时，新增历史序列主要占用磁盘，常驻内存逐渐趋稳。较大的序列目录已支持分页，序列长期更替时的内存稳定性仍待验证。
 
 默认用可见内存的 60% 计算缓存和读写并发额度，Linux 下会考虑可见的容器内存限制。多进程共用一台机器时要分别分配。例如 16 GiB 的主机上运行三个存储进程，可以给每个进程设置 `--memory-percent 20 --memory-budget-mib 3072`。参数调整后重启生效。
 

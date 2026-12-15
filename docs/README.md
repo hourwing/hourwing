@@ -31,6 +31,8 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 
 ## Benchmarks & Machine-Readable Evidence
 
+- [Shared WAL, catalog and fixed-host capacity](evidence/2026-12-15-engine-performance-and-catalog.md) and [receipts](evidence/2026-12-15-engine-performance-and-catalog.json). The product engine passed 11 of 12 M1-G3 checks. Both timed waves at two million series missed their deadlines.
+
 - [Twelve-minute history baseline](evidence/2026-12-13-long-history.md) and [receipts](evidence/2026-12-13-long-history.json). Both 144-round runs hit the host pressure guard during verification. New cold IDs exceeded the RSS band.
 
 - [Replica handoff, fixed and growing history](evidence/2026-12-13-handoff-and-memory.md) and [receipts](evidence/2026-12-13-handoff-and-memory.json). Includes the five passing short memory checks, two missed capacity deadlines, crash recovery and one missed wave during expansion.
@@ -52,7 +54,7 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 
 - [Single-host failure gate](evidence/2026-12-13-single-host-failure-gate.md) and [receipts](evidence/2026-12-13-single-host-failure-gate.json). Power cuts of every disk and of one disk with cold replay, network partitions and a slow disk on a Linux host, checked against an external ledger; includes the election after a healed partition and the cluster-wide slowdown from one slow disk.
 
-- [M1-G3 on the product engine](evidence/2026-12-13-m1-g3-product-engine.md) and [receipts](evidence/2026-12-13-m1-g3-product-engine.json). The shared WAL microbenchmark through the storage pool's write path: 16 and 32 tablets miss the gate against one tablet, with the CPU cost per tablet under the pool lock.
+- [Initial M1-G3 measurement on the product engine](evidence/2026-12-13-m1-g3-product-engine.md) and [receipts](evidence/2026-12-13-m1-g3-product-engine.json). The shared WAL microbenchmark through the storage pool's write path: 16 and 32 tablets miss the gate against one tablet, with the CPU cost per tablet under the pool lock.
 
 - [Single-node mode](evidence/2026-12-13-single-node-mode.md) and [receipts](evidence/2026-12-13-single-node-mode.json). Crashes and a planned restart under continuous writes, the acknowledgement ledger and the refusal of a lost disk.
 - [OTLP metrics and exemplars](evidence/2026-12-13-otlp-and-exemplars.md) and [receipts](evidence/2026-12-13-otlp-and-exemplars.json). The same OTLP and Remote Write requests sent to Prometheus 3.17 and Hourwing, the series, samples and exemplars each stored, the samples of an OpenTelemetry Collector exporting to both, two converter crashes the fuzz target found, and exemplars that survive a replica crash.

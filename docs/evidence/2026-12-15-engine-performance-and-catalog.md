@@ -1,4 +1,4 @@
-# Product-Engine Shared WAL, Compact V2 Catalog, Part FD Bounds, and Fixed-Host Baselines
+# Product-Engine Shared WAL, Compact V2 Catalog, Part File Cache, and Fixed-Host Baselines
 
 - **Date**: 2026-12-15
 - **Code**: `c649f37ce406e9136417419a510930033e4a505b` (`c649f37c`), building on durable exemplars (`d914220e`), compact float WAL & zero-copy write path (`d1e062c4`), and adaptive-leaf V2 catalog / FD pinning / lock-hold reductions (`ba9e6e24`, `c649f37c`). Release build on the fixed Linux host with `rustc 1.88.0`.
@@ -9,17 +9,17 @@
 - **Receipts**: [`2026-12-15-engine-performance-and-catalog.json`](2026-12-15-engine-performance-and-catalog.json)
 - **Environment**: fixed Linux build host (4 vCPU — 2 physical cores × 2 threads, 32 KiB L1d/core, 8 MiB L2/core, 32 MiB L3 — 16 GiB RAM, Ubuntu 24.04, kernel 6.8, ext4 on cloud SSD). The unrelated demonstration feeder was paused during peak benchmarks and restored afterwards.
 - **Summary**:
-  1. **Product-engine `M1-G3` (`shared_wal_bench`)**: At `c=8`, throughput tripled for 32 tablets (`1.06M -> 3.21M` samples/s, **1.078×** of `1_tablet_baseline`), p99 dropped **4.2×** (`33.8 ms -> 7.97 ms`, **0.888×** of baseline), and `fsync/req` halved (`0.445 -> 0.227`, **0.000** excess). Across 5 consecutive real-disk receipts on `c649f37c`, **11/12** checks pass (all 6 `c=8` checks and 5/6 `c=1` checks pass; `c=1 shared_wal_32_coalesced` throughput median is `0.948` vs `0.95` threshold, within ±3% cloud-disk jitter; an earlier 3-run on identical code passed 12/12 with `0.972`). Formal `M1-G3` gate certification remains pending independent-session review.
-  2. **Adaptive-leaf V2 catalog & `PartPinRegistry`**: On a 3-process RF=2 32-tablet cluster with 6,443 series, catalog disk usage dropped **14.8×** from `13.7 MB` (`~2,100 B/series`, 350 files on `445a0ba`) to **`925,696 B` (`0.88 MiB`, `143.7 B/series` RF=2, 9 files)** — 2.2× smaller than the previously measured VictoriaMetrics `v1.158.0-cluster` `indexdb` (`2.0 MB`, `~310 B/series`, 218 files). Open part file descriptors across all four read views are bounded pool-wide to 64 FDs with deferred unlink.
+  1. **Product-engine `M1-G3` failed one of 12 checks.** The independent replay of all five disk receipts found single-writer throughput on 32 tablets at 0.948× the one-tablet baseline, below the 0.95× minimum. All six checks at concurrency eight passed. With 32 tablets and eight writers the median was 3.21M samples/s with a p99 of 7.97 ms.
+  2. **Adaptive-leaf V2 catalog and part reads.** After 20 scrapes of 6,443 series, the three-process RF=2 cluster used 925,696 allocated catalog bytes in nine files (143.7 bytes per series across both copies). A matched four-hour comparison is outstanding. The file cache retains up to 64 part handles per pool.
   3. **Mixed dashboard + churn (`sweep-dash`)**: **PASS** (`100/100` concurrent 2 QPS dashboard queries, `0` errors, hot p99 `54.9 ms`, rate p99 `161.1 ms`, cold p99 `43.2 ms`, tail RSS span `18.6 MiB`, peak total RSS `223.5 MiB` across 3 RF=2 nodes).
-  4. **2M active series (`capacity.py`)**: Write p50 halved (`115.2 ms -> 58.59 ms`) and p99 improved (`259.6 ms -> 201.56 ms`) at `399,330` ack samples/s with `8,000,000/8,000,000` verified points and `519.1 MiB` total restarted RSS across 3 RF=2 processes (`~260 B/series`), though the final batch of waves 2 and 3 (scheduled 50 ms before the 5 s boundary) missed the strict 5.000 s cutoff by `52.5 ms` and `16.8 ms` on 4 shared vCPUs.
+  4. **2M active series failed the write deadline.** The fixed Linux host acknowledged 399,330 samples/s. Both timed waves missed the five-second deadline, by 52.48 ms and 16.78 ms. The probe verified all eight million points before and after restart. The earlier macOS run used different hardware, so the two runs cannot isolate the effect of the engine changes.
   5. **Single-node vs RF=2 cluster (`single-node.py --compare`)**: **PASS** (`issues: []`) on Linux with `/proc` CPU and RSS — RF=1 used `2.06 s` CPU and `35.4 MiB` peak RSS (`p50/p99 = 5.65 / 11.80 ms`, `SIGKILL` recovery `32–37 ms`) vs RF=2's `7.51 s` CPU and `117.7 MiB` peak RSS (`p50/p99 = 8.65 / 20.65 ms`).
 
 ---
 
-## 1. Backward-Compatible Storage Format Extensions (For Independent Verification)
+## 1. Storage format compatibility
 
-Two backward-compatible on-disk extensions landed in this campaign (both readable alongside legacy frames/trees, requiring independent-session verification per workspace policy):
+Compatibility is one-way. This build reads legacy frames and trees. Earlier snapshots such as `616fc775` reject the new WAL flag and catalog headers. Follow the [preview upgrade guidance](../compatibility.md) and retain a backup for rollback.
 
 1. **`WAL_FLAG_COMPACT_FLOATS` (`HWTBWAL1`, `d1e062c4`)**: Compact WAL encoding for homogeneous float sub-batches without inline definitions or exemplars (shared timestamp/origin header plus `(slot: u16, local: uvarint, f64)` per row). Cuts WAL size from `28.5–30.1 B/sample` to **`11.06–12.85 B/sample`** (`2.3–2.6×` reduction). Legacy full-row `PrimaryWrite`/`SecondaryReplicate` frames remain readable.
 2. **Adaptive-leaf V2 catalog nodes (`HWMCAT02`, `ba9e6e24`)**: Node kinds `ADAPTIVE_LEAF_KIND_BASE + depth` (`17..=23` for depths `1..=7`) allow subtrees under `24 KiB` raw to stay collapsed as a single leaf (with a `depth <= 5` single-bucket cap and `repack::LIMITS.soft = 32`), plus a pooled Zstd `FramedBlockCompressor`. Legacy fixed-depth V2 trees remain readable and updatable.
@@ -39,7 +39,24 @@ Five consecutive real-disk runs on `c649f37c` (no receipt omitted), each running
 | 8 | **`shared_wal_16_coalesced`** | **3,255k** (3,153k–3,381k) | 5.13 | 7.29 | 0.227 | 11.93 | **2.24×** smp/s, **3.1×** lower p99 |
 | 8 | **`shared_wal_32_coalesced`** | **3,212k** (3,011k–3,293k) | 5.31 | 7.97 | 0.227 | 12.85 | **3.04×** smp/s, **4.2×** lower p99 |
 
-`tools/g3_gate.py` over the 5 consecutive `c649f37c` receipts (median ratio across receipts):
+**Independent receipt review.** The five disk receipts contain 150 measured rounds across ten scenarios including reference cases. Each round records a cold reopen and 540,672 samples including initial series registration. Recomputing the per-receipt medians from those rounds and running [`tools/g3_gate.py`](../../tools/g3_gate.py) reproduced the failure (exit 1). The judge uses the median of per-receipt ratios, so dividing two throughput medians in the table above can give a different value. The review used the recorded Linux runs. It did not repeat the host measurements or verify the installed binaries.
+
+Run this offline from the repository root to replay the decision without starting a benchmark.
+
+```bash
+python3 -B - <<'PYTHON'
+import json, pathlib, subprocess, tempfile
+source = pathlib.Path("docs/evidence/2026-12-15-engine-performance-and-catalog.json")
+runs = json.loads(source.read_text())["m1_g3_real_disk_5runs"]
+with tempfile.TemporaryDirectory() as directory:
+    files = []
+    for index, run in enumerate(runs):
+        path = pathlib.Path(directory) / f"run-{index}.json"
+        path.write_text(json.dumps(run))
+        files.append(path)
+    raise SystemExit(subprocess.call(["python3", "-B", "tools/g3_gate.py", *files]))
+PYTHON
+```
 
 | `c` | Scenario | Throughput (≥ 0.95) | p99 (≤ 1.10) | Fsync excess (≤ 0) |
 | ---: | --- | ---: | ---: | ---: |
@@ -49,11 +66,11 @@ Five consecutive real-disk runs on `c649f37c` (no receipt omitted), each running
 | 8 | `shared_wal_32_coalesced` | `1.078` **PASS** | `0.888` **PASS** | `0.000` **PASS** |
 
 - **Pure-CPU diagnostic (`tmpfs`)**: `c=1` reached `38.97M` (`1_tablet`), `30.72M` (`16_wal`), and `27.65M` (`32_wal`) samples/s (`p99 = 67 / 73 / 102 µs`), down from `473 / 704 / 812 µs` on `a02073d`.
-- **Remaining `c=1` 32-tablet edge**: With `WAL_FLAG_COMPACT_FLOATS`, 32 sub-batch headers add `3.66 KiB/req` (`12.85` vs `11.06 B/sample`, +16.2% bytes per single-threaded sync) plus ~`22 µs` CPU, placing `c=1 shared_wal_32_coalesced` right at `~0.95–0.97` (`0.972` in the 3-run pre-commit verification on identical code; `0.948` across these 5 runs). At `c=8`, shared group commits beat `1_tablet_baseline` in both throughput (`1.078×`) and p99 (`0.852×` / `0.888×`) with zero excess syncs (`0.000`).
+- **Remaining single-writer gap.** With 32 tablets the WAL stores 12.85 bytes per sample against 11.06 for one tablet. Three of the five throughput ratios fall below the threshold. The receipts do not establish how much of the difference is due to CPU time, additional bytes or disk latency.
 
 ---
 
-## 3. Adaptive-Leaf V2 Catalog, `small_parts`, and Pool-Wide 64-FD Bounds
+## 3. Adaptive-leaf V2 catalog, `small_parts` and file caching
 
 ### 3.1 6,443-Series 32-Tablet RF=2 Cluster Disk Footprint
 
@@ -76,9 +93,9 @@ Three Hourwing storage processes (`32` tablets, `RF=2`, `--memory-budget-mib 102
 | **`c649f37c`** | **write (visit 300)** | **4** | **15** | **61,440** (−48%) | **98,304** (−31%) | **4,800** |
 | **`c649f37c`** | **reopened (visit 305)** | **0** | **9** | **36,864** | **57,344** | **4,800** |
 
-### 3.3 Pool-Wide 64-FD `PartPinRegistry`
+### 3.3 Pool-wide part file cache
 
-All four read views (`DiskCommittedReadView`, `SelectedReadView`, `RateReadView`, and online export) now pin part files lazily through a pool-wide 64-FD `PartPinRegistry` (`store_pool/part_pins.rs`) with deferred unlink for obsolete pinned parts, eliminating `EMFILE` (`Too many open files`) on deployments with default 1,024-FD limits.
+Committed, selected, rate and exemplar read views pin part paths through [`PartPinRegistry`](../../engine/crates/hourwing-tablet-store/src/store_pool/part_pins.rs). Unlinking an obsolete pinned part waits for its last reader. The cache retains up to 64 handles per pool. Concurrent cache misses open files before insertion, and a read can hold an evicted handle until it finishes. The process may therefore have more than 64 open files. Peak descriptor use under concurrent load still needs measurement.
 
 ---
 
@@ -111,19 +128,19 @@ All four read views (`DiskCommittedReadView`, `SelectedReadView`, `RateReadView`
 
 Paced workload (`6` writers × `10` samples every `20 ms`, `8` tablets, `4` threads, `20 s` steady phase, `3` `SIGKILL` crashes + `1` `SIGTERM` planned restart):
 
-| Mode | Ack reqs / 20 s | Samples/s | p50 / p99 / max (ms) | CPU (s) | Peak RSS (MiB) | Data (MiB) | `SIGTERM` exit |
+| Mode | Acknowledged requests | Samples/s | p50 / p99 / max (ms) | CPU (s) | Peak RSS (MiB) | Data (MiB) | `SIGTERM` exit |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Single-node (`RF=1`)** | 4,645 (`0` refused) | 2,290.0 | **5.65 / 11.80 / 19.64** | **2.06** | **35.4** | **1.08** | **8 ms** |
-| **3-process cluster (`RF=2`)** | 4,136 (`0` refused) | 2,028.5 | **8.65 / 20.65 / 26.80** | **7.51** | **117.7** | **4.10** | **114 ms** |
+| **Single-node (`RF=1`)** | 4,645 in 20.28 s (`0` refused) | 2,290.0 | **5.65 / 11.80 / 19.64** | **2.06** | **35.4** | **1.08** | **8 ms** |
+| **3-process cluster (`RF=2`)** | 4,136 in 20.39 s (`0` refused) | 2,028.5 | **8.65 / 20.65 / 26.80** | **7.51** | **117.7** | **4.10** | **114 ms** |
 
 - Single-node recovery across 3 `SIGKILL`s: `exit` `3–4 ms`, `restart_to_ready` `32–33 ms`, `signal_to_first_ack` **`32–37 ms`** (`1–9` refused requests). Planned `SIGTERM`: `exit` `8 ms`, `signal_to_first_ack` `63 ms`.
-- Ledger audit: **`67,450/67,450`** acknowledged samples verified (`missing: 0`, `issues: []`).
+- Ledger audit: **`67,450/67,450`** acknowledged single-node samples verified. Three requests without an acknowledgement were visible on readback. The cluster column covers steady load and final shutdown only.
 
 ---
 
 ## 6. Durable Exemplars & OTLP Differential Check (`otlp-compat.py`)
 
-Against the installed Prometheus 3.16.0 binary on the fixed host:
+The following observations were reported for Prometheus 3.16.0 on the fixed host. The attached JSON contains no OTLP differential receipt, so the independent review could not verify this section.
 - `explicit_histogram_with_exemplars`: **0 differences** across all 6 series and exemplars.
 - Remote Write 1.0 exemplar (`rw_exemplar_probe`, `trace_id = 5b8efff798038103d269b633813fc60c`, `value = 2.5`): **exact match** with Prometheus.
 - Metadata (`EXPECTED_METADATA`): **exact match**.

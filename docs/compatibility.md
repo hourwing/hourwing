@@ -24,6 +24,8 @@ and back up the whole cluster before changing binaries. Test recovery on a
 copy first. After the first release, new commands require a cluster version
 gate.
 
+The preview builds in the [December 15 report](evidence/2026-12-15-engine-performance-and-catalog.md) can read earlier full-row WAL frames and fixed-depth V2 catalogs. Once the engine writes compact float frames or adaptive catalog leaves, older snapshots such as `616fc775` cannot read those records. Keep the pre-upgrade backup for rollback.
+
 ### Rust callers using development snapshots
 
 The storage crates have two source changes before the first release.
