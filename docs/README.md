@@ -14,6 +14,7 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 
 ## Architecture & Formal Verification
 
+- **[PromQL range execution](design-proposals/promql-execution.md)** — M1 P0 design for aggregation inside larger expressions, overlapping windows, query budgets and differential tests. Includes the P1 storage and cache plan.
 - **[High availability and workload isolation](design-proposals/availability-and-workload-isolation.md)** — M1 P0 proposal for failure recovery, slow disks, separate ingest and query roles, resource scheduling inside storage and mixed-load experiments.
 
 - **[High cardinality under a memory budget](design-proposals/high-cardinality.md)** — How tablets, time ranges, cache residency and local aggregation divide work. Includes the next steps for paging series identities and checking memory growth under churn.
@@ -31,6 +32,7 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 
 ## Benchmarks & Machine-Readable Evidence
 
+- [PromQL compatibility and paired range queries](evidence/2026-12-15-promql-compat.md) and [case IDs and counters](evidence/2026-12-15-promql-compat.json). Separate single-node and local cluster comparisons against Prometheus 3.15 with `promql-compat`. The 3.16.0 conformance replay remains the G6-1 requirement.
 - [Shared WAL, catalog and fixed-host capacity](evidence/2026-12-15-engine-performance-and-catalog.md) and [receipts](evidence/2026-12-15-engine-performance-and-catalog.json). The product engine passed 11 of 12 M1-G3 checks. Both timed waves at two million series missed their deadlines.
 
 - [Twelve-minute history baseline](evidence/2026-12-13-long-history.md) and [receipts](evidence/2026-12-13-long-history.json). Both 144-round runs hit the host pressure guard during verification. New cold IDs exceeded the RSS band.

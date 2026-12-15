@@ -1,0 +1,192 @@
+{
+  "measurement_date": "2026-12-15",
+  "scope": "single-host development comparison",
+  "hourwing": "c47c29b254ee3e7758ba65c8e748cf36ec72e494",
+  "harness": "GreptimeTeam/promql-compat with local HTTP adapter",
+  "reference": "Prometheus 3.15.0",
+  "excluded_tags": [
+    "delayed_name_removal",
+    "experimental",
+    "native_histogram",
+    "nondeterministic",
+    "start_timestamp"
+  ],
+  "modes": {
+    "single": {
+      "results_sha256": "46d3788010455f1f251fbe4d946c9ea7146bb4dd2db9bc172c1c0d5c2086d4fc",
+      "harness_exit": 0,
+      "server_exit": 0,
+      "inner": {
+        "outcomes": [
+          "pass",
+          "pass"
+        ],
+        "harness_exit": 0,
+        "server_exit": 0,
+        "metrics": {
+          "hourwing_query_requests": 4,
+          "hourwing_query_errors": 0,
+          "hourwing_pushdown_queries_executed": 4,
+          "hourwing_fallback_queries_executed": 0,
+          "hourwing_storage_rate_queries_total": 0,
+          "hourwing_memory_capacity_bytes": 51539607552,
+          "hourwing_memory_capacity_detected": 1,
+          "hourwing_memory_query_limit_bytes": 7730941132,
+          "hourwing_memory_query_retained_bytes": 0,
+          "hourwing_memory_query_peak_bytes": 38525385,
+          "hourwing_memory_query_rejections_total": 0
+        }
+      },
+      "outer": {
+        "outcomes": [
+          "fail_error",
+          "fail_error"
+        ],
+        "harness_exit": 0,
+        "server_exit": 0,
+        "metrics": {
+          "hourwing_query_requests": 4,
+          "hourwing_query_errors": 0,
+          "hourwing_pushdown_queries_executed": 0,
+          "hourwing_fallback_queries_executed": 0,
+          "hourwing_storage_rate_queries_total": 0,
+          "hourwing_memory_capacity_bytes": 51539607552,
+          "hourwing_memory_capacity_detected": 1,
+          "hourwing_memory_query_limit_bytes": 7730941132,
+          "hourwing_memory_query_retained_bytes": 0,
+          "hourwing_memory_query_peak_bytes": 76792512,
+          "hourwing_memory_query_rejections_total": 0
+        }
+      }
+    },
+    "cluster": {
+      "results_sha256": "6ef771c7d26e11d365879a9e17d7e6173c13a87d0bc4e87866a212f1de577e57",
+      "harness_exit": 0,
+      "server_exit": 0,
+      "inner": {
+        "outcomes": [
+          "pass",
+          "pass"
+        ],
+        "harness_exit": 0,
+        "server_exit": 0,
+        "metrics": {
+          "hourwing_query_requests": 4,
+          "hourwing_query_errors": 0,
+          "hourwing_pushdown_queries_executed": 4,
+          "hourwing_fallback_queries_executed": 0,
+          "hourwing_storage_rate_queries_total": 0,
+          "hourwing_memory_capacity_bytes": 51539607552,
+          "hourwing_memory_capacity_detected": 1,
+          "hourwing_memory_query_limit_bytes": 1104412672,
+          "hourwing_memory_query_retained_bytes": 0,
+          "hourwing_memory_query_peak_bytes": 41011205,
+          "hourwing_memory_query_rejections_total": 0
+        }
+      },
+      "outer": {
+        "outcomes": [
+          "fail_error",
+          "fail_error"
+        ],
+        "harness_exit": 0,
+        "server_exit": 0,
+        "metrics": {
+          "hourwing_query_requests": 4,
+          "hourwing_query_errors": 0,
+          "hourwing_pushdown_queries_executed": 0,
+          "hourwing_fallback_queries_executed": 0,
+          "hourwing_storage_rate_queries_total": 0,
+          "hourwing_memory_capacity_bytes": 51539607552,
+          "hourwing_memory_capacity_detected": 1,
+          "hourwing_memory_query_limit_bytes": 1104412672,
+          "hourwing_memory_query_retained_bytes": 0,
+          "hourwing_memory_query_peak_bytes": 76757312,
+          "hourwing_memory_query_rejections_total": 0
+        }
+      }
+    }
+  },
+  "both_modes_per_run": {
+    "build": {
+      "promql_compat_revision": "ef444b4403045200f64fd28d90c32c170c3d211b",
+      "prometheus_module": "v0.315.0",
+      "fuzz_count": 2000,
+      "fuzz_seed": 1,
+      "product_sha256": "447cc5988850ff725f0e8a05939f8630c75046ab7f479ae001e33b3dab64d796",
+      "adapter_build_sha256": "e7fba4e6dfdd261eba699fe3922b31c87c46bb8f490ef8c37ce5ec4a92cba138"
+    },
+    "scores": {
+      "corpus": {
+        "scored": 852,
+        "excluded": 1391,
+        "passed": 851,
+        "passed_with_error_message_difference": 0,
+        "failed": 1
+      },
+      "compliance": {
+        "scored": 539,
+        "excluded": 0,
+        "passed": 506,
+        "passed_with_error_message_difference": 1,
+        "failed": 33
+      },
+      "fuzz": {
+        "scored": 1999,
+        "excluded": 1,
+        "passed": 1767,
+        "passed_with_error_message_difference": 14,
+        "failed": 232
+      }
+    },
+    "failures": {
+      "result_only": 10,
+      "budget_only": 255,
+      "mixed": 1
+    },
+    "budget_reasons": {
+      "query sample budget exceeded": 245,
+      "evaluation work budget exceeded": 9,
+      "pushdown memory budget exceeded": 1,
+      "generated label exceeds query budget": 1
+    },
+    "case_ids": {
+      "compliance_histogram_other": [523, 524, 525, 526, 527, 528, 529, 530, 531],
+      "compliance_other": [292, 298, 304, 310, 316, 322, 328, 334, 340, 346, 352, 358, 364, 370, 376, 382, 388, 394, 423, 429, 435, 496, 502, 514],
+      "fuzz_histogram_sum_rate_nested": [2, 56, 118, 120, 154, 176, 178, 187, 195, 199, 207, 227, 260, 287, 300, 316, 330, 339, 351, 408, 410, 423, 475, 604, 605, 610, 714, 723, 734, 738, 775, 784, 792, 798, 825, 836, 952, 1085, 1119, 1137, 1164, 1171, 1174, 1209, 1214, 1221, 1241, 1257, 1273, 1286, 1295, 1335, 1397, 1433, 1563, 1567, 1580, 1587, 1599, 1624, 1692, 1702, 1714, 1725, 1733, 1748, 1749, 1781, 1827, 1916, 1944, 1970],
+      "fuzz_histogram_sum_rate_root": [15, 23, 66, 72, 76, 88, 102, 156, 170, 188, 205, 221, 237, 253, 297, 312, 354, 363, 446, 469, 482, 508, 515, 558, 565, 575, 577, 579, 586, 596, 603, 631, 646, 653, 657, 680, 696, 716, 727, 728, 748, 769, 773, 799, 810, 815, 818, 821, 842, 851, 855, 916, 934, 966, 1001, 1017, 1039, 1054, 1125, 1135, 1139, 1142, 1155, 1208, 1289, 1301, 1308, 1337, 1339, 1384, 1396, 1428, 1443, 1472, 1491, 1501, 1504, 1518, 1591, 1596, 1607, 1619, 1652, 1658, 1660, 1696, 1740, 1751, 1798, 1808, 1820, 1875, 1912, 1918, 1935, 1956, 1969],
+      "fuzz_other": [8, 13, 93, 126, 167, 169, 215, 293, 302, 310, 379, 438, 485, 493, 530, 581, 676, 695, 711, 807, 856, 890, 901, 954, 967, 1025, 1045, 1056, 1059, 1098, 1193, 1305, 1318, 1319, 1336, 1346, 1351, 1370, 1403, 1404, 1432, 1451, 1500, 1510, 1512, 1600, 1684, 1687, 1741, 1803, 1819, 1838, 1951, 1966],
+      "result_difference_including_mixed": [
+        "fuzz:1:1274",
+        "fuzz:1:1346",
+        "fuzz:1:1497",
+        "fuzz:1:1800",
+        "fuzz:1:1941",
+        "fuzz:1:474",
+        "fuzz:1:533",
+        "fuzz:1:548",
+        "fuzz:1:927",
+        "fuzz:1:929",
+        "type_and_unit.test:265"
+      ]
+    }
+  },
+  "paired_probes": {
+    "probe_time": "40m..110m/10s",
+    "case_order": [
+      "fuzz:1:88",
+      "fuzz:1:1384"
+    ],
+    "queries": {
+      "inner": [
+        "sum by (le) (rate(demo_api_request_duration_seconds_bucket[5m]))",
+        "sum by (le, instance) (rate(demo_api_request_duration_seconds_bucket{method=\"GET\"}[10m]))"
+      ],
+      "outer": [
+        "histogram_quantile(0.9, sum by (le) (rate(demo_api_request_duration_seconds_bucket[5m])))",
+        "histogram_quantile(0.9, sum by (le, instance) (rate(demo_api_request_duration_seconds_bucket{method=\"GET\"}[10m])))"
+      ]
+    },
+    "outer_error": "query sample budget exceeded"
+  }
+}

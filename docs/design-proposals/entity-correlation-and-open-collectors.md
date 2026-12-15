@@ -260,6 +260,20 @@ Native data types can share a local disk and the same tablet, WAL, compaction an
 - **Hot Tier (Local NVMe + Compact Memory Index)**: Active entities (`valid_until == None`), active alias intervals, and active adjacency lists remain compact in memory/L0 for sub-10ms neighborhood lookups.
 - **Cold tier**. M3 uses the M2 cold tier for closed entity, alias and edge intervals. Compact them into immutable Parquet segments and offload them asynchronously to COS or S3-compatible storage. Native log and trace parts follow in M4.
 
+### Logical datasets on shared storage
+
+In M3, compare separate placement with grouping small logical datasets on compatible physical tablets within the same `RouteKey`. The [GreptimeDB Metric Engine](https://github.com/GreptimeTeam/greptimedb/blob/4398648f0af2ce3cc2960014c860d06266adc942/src/metric-engine/src/lib.rs#L15-L28) illustrates how multiple logical tables can share physical storage. For Hourwing, keep three identities distinct.
+
+| Identity | Purpose | What must survive a change |
+| --- | --- | --- |
+| Tenant-scoped dataset ID | Select schema, record type, retention and indexing rules | A dataset rename preserves earlier records. A reused name cannot expose a retired dataset |
+| Prometheus series identity | Select one label set under the existing scope and metric rules | An entity link never rewrites the original series or adds historical attributes to metric labels |
+| Stable entity ID | Bind records through time-bounded aliases and edges | A renamed service or reassigned cell keeps its history even when its labels change |
+
+Resolve a logical dataset only after authorization. Include its identity in record lookup, indexes and retention decisions. Share placement only when isolation and recovery contracts match. Keep the existing topology tablets and metric identity rules. This experiment adds no synchronous graph lookup or cross-tablet atomicity requirement.
+
+Replay the service and battery examples in both modes. Expire events in one dataset, write a late sample to another, restart and rebuild indexes. Verify tenant isolation, historical ownership and unaffected retention. Compare metadata memory, small-file counts, disk bytes, recovery time and metric write p99 under equal load. Keep separate placement when sharing interferes with recovery or resource limits.
+
 ---
 
 ## 8. Phased Implementation & Verification Gates

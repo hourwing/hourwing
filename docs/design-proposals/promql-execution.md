@@ -1,0 +1,81 @@
+# PromQL range execution under bounded resources
+
+**M1 proposal, 2026-12-15.** The [first P0 tasks](../../ROADMAP.md#p0--promql-range-queries-and-aggregation) cover local aggregation inside larger expressions and overlapping range windows in both single-node and cluster mode. Extending remote execution, caching and automating the external comparison follow at P1. The [Prometheus 3.16.0 replay](../../engine/bench/promql/README.md) remains the semantic requirement.
+
+## Where queries run today
+
+The [baseline on c47c29b2](../evidence/2026-12-15-promql-compat.md) found the same 266 scored failures in each mode under a separate Prometheus 3.15 comparison. Of 256 cases that reached a budget, 169 contained this pattern. The 169 are candidates for investigation. Only two were probed as pairs.
+
+```promql
+histogram_quantile(0.9,
+  sum by (le, instance) (
+    rate(demo_api_request_duration_seconds_bucket{method="GET"}[10m])
+  )
+)
+```
+
+| Existing path | What it can do | What stops this query |
+| --- | --- | --- |
+| [Storage-side rate](../../engine/crates/hourwing-cluster/src/runtime/product/partial_rate.rs) | A narrow five-minute sum of rates over an exact `_total` name with at most one grouping label | The example uses a classic `_bucket` metric, a filter, two labels and a longer window |
+| [General tablet aggregation](../../engine/crates/hourwing-promql/src/pushdown/plan.rs) | Compute partials over pinned tablet views and merge them | The planner expects an aggregate at the root. The outer call hides an eligible sum |
+| [Full evaluator](../../engine/crates/hourwing-promql/src/eval.rs) | Evaluate the complete expression over selected series | A range selector can collect, copy and charge the same samples at successive steps |
+
+With the outer call removed, both probed sums matched the reference and incremented the general pushdown counter. The dedicated storage-rate counter stayed at zero. With the call present, both reached the sample limit. Track these paths separately so a local optimization cannot be mistaken for lower network traffic.
+
+## P0 — Split a safe inner aggregate
+
+Start with classic cumulative buckets, a constant quantile, one authorized scope and `sum by` retaining `le`. Reuse the existing [tablet evaluator](../../engine/crates/hourwing-promql/src/pushdown/tablet.rs) and [merge state](../../engine/crates/hourwing-promql/src/pushdown/accum.rs). The first implementation needs no new peer message.
+
+1. **Plan the entire expression.** Walk from the root to a supported inner aggregate. Keep the surrounding expression, source positions, evaluation grid, lookback, label semantics and output type. Require a single unambiguous split. Start with a direct histogram call. Add enclosing functions and scalar operators individually after comparing their labels, annotations and errors.
+2. **Read each logical series once per step.** Pin the authorized read views, check ownership and history coverage, and resolve duplicate points in source order. Pick one eligible copy of each contribution. Compute `rate` on each complete counter history before summing so a reset in one series cannot be hidden by another.
+3. **Merge equal buckets.** Emit partial sums keyed by step and the full grouping labels, including `le`. Merge all contributions for each key. For the example above, sums for identical `(step, instance, le)` meet first.
+4. **Reconstruct each distribution.** Gather all bucket bounds for `(step, instance)`, preserving the bounds as inputs. Run the existing classic histogram function once per complete group and evaluate the remaining expression. Averaging per-tablet quantiles would give the wrong answer. A missing bucket in the source follows Prometheus semantics. A missing tablet is a coverage failure.
+5. **Return one complete answer.** Revalidate required read tickets and preserve timestamps, metric names, warnings and ordering. Discard uncommitted output and release reservations on cancellation or failed validation.
+
+Use the full plan for cross-scope reads, a query spanning a promotion cut, changes to routing labels, dynamic parameters, mixed native and classic histograms, or any shape without a proven equivalent split. Plan the fallback before emitting results. An unsupported optimization may fall back within the original deadline and remaining budget. A failed admission, lost coverage or expired deadline must never trigger an unbounded second attempt.
+
+## P0 — Reuse overlapping windows
+
+With a ten-second query step, consecutive one-hour windows share 3,590 seconds of input. The [tablet path](../../engine/crates/hourwing-promql/src/pushdown/tablet.rs) already advances a lower bound. Extend that approach to ordinary float range selectors in the full evaluator.
+
+- Read ordered samples in bounded chunks. Keep the live suffix and advance two cursors over `(T - range, T]`. Pass borrowed slices or spans to a bounded batch of evaluation steps. Release old chunks once no pending step needs them. Retain enough information for resets across chunk boundaries.
+- Preserve stale markers, duplicate resolution, start timestamps, lookback and any predecessor required by the operator. Reuse a reset index for counter functions only after comparison with per-window evaluation. Keep the original accumulation order and compensated sum for `sum_over_time`. Sharing storage can still require visiting every value in every window.
+- Use the full evaluator for unsupported modifiers, subqueries, histogram inputs or non-monotonic time access until their boundary rules are tested. Keep a test switch to force the original path.
+
+### Resource accounting
+
+Keep the current configured limits for before-and-after tests. The [current runtime](../../engine/crates/hourwing-cluster/src/runtime.rs) limits the full evaluator to 2,000,000 sample points and 10,000,000 units of work. First report the existing counters alongside the proposed ones. Charge a sample when it enters a retained block. Borrowing that same sample for another step adds no input point, but any repeated arithmetic still consumes work. Rereading an evicted block charges its input again. Keep output and intermediate allocations bounded independently. Report changes in admission decisions even when a query now succeeds.
+
+| Resource | Charge and release rule |
+| --- | --- |
+| Scan | Charge decoded input and upstream work at each actual read, including rereads. Limit concurrent tablet requests and bytes in flight |
+| Live memory | Reserve before retaining chunks, labels, spans, reset indexes, aggregate state and output buffers. Count shared backing storage once while live. Release on last use, error or cancellation |
+| Evaluation | Charge actual visits, merges, sorting and generated labels even when a window borrows samples. Check cancellation inside long loops |
+| Output | Bound grid size, result points, histogram weight and encoded bytes before publishing a complete response |
+| Time | Carry one request deadline through admission, remote reads, computation, fallback and serialization |
+
+Enforce node and tenant limits inside the [storage scheduler](availability-and-workload-isolation.md#contention-inside-storage). Make sample, work, label, pushdown-memory, node-memory and deadline failures distinguishable. Record the selected plan and fallback reason with bounded labels. Keep raw expressions and tenant IDs out of metric labels.
+
+## P1 — Remote execution and repeated dashboards
+
+**Storage execution.** Extend the [storage-side plan](../../engine/crates/hourwing-cluster/src/runtime/product/partial_rate.rs) one capability at a time. Compare classic bucket selection, label filters, additional grouping labels and different windows. Require a complete series history, matching scope, authorized route, valid lease and epoch, coverage and read-ticket checks. Reject duplicate or missing contributions. Use the existing compatible path when a peer lacks an optimization. Any new wire state follows the [upgrade policy](../compatibility.md). Measure bytes transferred per query, storage CPU, query latency, write acknowledgements and repair progress.
+
+**Time-slice cache.** Start with mergeable partial states at aligned evaluation steps. A slice owns each output point exactly once. Include all input dependencies, even samples before the slice needed for lookback or counter resets. Key entries by authorized scope, expression semantics, grid alignment, relevant options and source visibility. Extend the existing [rate-window proof](../../engine/crates/hourwing-tablet-store/src/store_pool/rate_window.rs) only when every contributing tablet can prove unchanged input. Validate against the current read before reuse, including warnings. Recompute uncovered steps.
+
+A late write inside the dependency window, retention cut, repair, promotion, changed ownership or missing proof invalidates the affected entry. Bypass caching if an entry cannot be validated or reserved. Bound resident bytes and per-tenant use. A cache miss, eviction or restart always has a complete read path. Age alone cannot establish freshness.
+
+## Acceptance and rollout
+
+| Stage | Comparison | Evidence to retain |
+| --- | --- | --- |
+| P0 paired probes | Reproduce cases 88 and 1384 with and without the outer call in both modes. Require both full queries to match the reference at 10 s steps under the baseline settings | Path counts, values, labels, annotations, limits and refusals. Then report the 97 direct and 72 wrapped cases separately |
+| P0 windows | Recheck the one-hour sum at 10 s and 30 s steps, and rerun all 33 Compliance budget cases, including the nine histogram queries without a sum | Both step sizes must produce the expected complete answer for the sum. Explain remaining refusals. Verify deliberately excessive scans, output, labels and work still stop |
+| P0 correctness | Compare optimized and forced full execution within their common budget. Use reference results when the original path refuses. Replay random chunk boundaries, resets, stale samples, missing buckets, infinities, mixed inputs, interrupted reads and cancellations | Preserve the 2,434 directives with zero differences or blocked cases. Check result equality, explicit errors and release of reservations |
+| P0 interference | Run matched short and multi-hour queries during ingestion, compaction, backfill and failover. Include vector matching and native histograms even when they use the full path | Report correct completions, latency, RSS, CPU, scanned samples, peak reservations, write p99 and backlog recovery under fixed resources. Follow the [isolation experiments](availability-and-workload-isolation.md#experiments-and-decision-rules) |
+| P1 deployment | Compare local vs remote, cold vs warm, and cached vs uncached after mutations. Disable each optimization independently | Report remote bytes, cache bytes, invalidations, memory pressure, fallback reasons and any result differences |
+
+Run the pinned [external comparison](../evidence/2026-12-15-promql-compat.md) after each P0 change. At P1, automate both modes, record tool and reference revisions, adapter, seeds, exclusions, per-suite denominators and all failed case IDs. Reduce new differences to fixtures. Keep version-specific expectations separate from resource refusals. The external suite does not replace [G6-1](../gates.json).
+
+## Source notes
+
+The [GreptimeDB beta](https://github.com/GreptimeTeam/greptimedb/releases/tag/v1.4.0-beta.1) has a separate experimental native PromQL path. Its [aggregate split](https://github.com/GreptimeTeam/greptimedb/blob/4398648f0af2ce3cc2960014c860d06266adc942/src/promql/src/native/split.rs#L61-L171), [bucket routing](https://github.com/GreptimeTeam/greptimedb/blob/4398648f0af2ce3cc2960014c860d06266adc942/src/promql/src/histogram_eval.rs#L48-L54), [window spans](https://github.com/GreptimeTeam/greptimedb/blob/4398648f0af2ce3cc2960014c860d06266adc942/src/promql/src/range_eval.rs#L104-L155) and [randomized comparisons](https://github.com/GreptimeTeam/greptimedb/blob/4398648f0af2ce3cc2960014c860d06266adc942/src/promql/src/range_eval/tests.rs#L906-L957) inform this proposal. The [frontend range cache](https://github.com/GreptimeTeam/greptimedb/blob/4398648f0af2ce3cc2960014c860d06266adc942/src/frontend/src/instance/promql_rollup_cache.rs#L382-L405) and [fingerprinted physical aggregation cache](https://github.com/GreptimeTeam/greptimedb/blob/4398648f0af2ce3cc2960014c860d06266adc942/src/query/src/optimizer/slice_agg_cache.rs#L15-L25) are distinct mechanisms. Hourwing needs a visibility proof for its own storage and read contract.

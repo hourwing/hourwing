@@ -18,13 +18,13 @@ Releases follow the milestones. `v0.1` is the first tagged release of the curren
 
 ---
 
-## Current Milestone: M1 — Availability, Workload Isolation and Scale
+## Current Milestone: M1 — PromQL, Availability, Workload Isolation and Scale
 
-**First engineering priorities** — Keep reads and writes available during failure and separate ingestion, query execution and storage work. Start both P0 tracks at today's load. Memory and I/O headroom are prerequisites for recovery. Increase the active set toward 10M after the mixed-load and fault comparisons. See the [design and experiments](docs/design-proposals/availability-and-workload-isolation.md).
+**Start three P0 efforts together.** Make [PromQL range queries](docs/design-proposals/promql-execution.md) complete within bounded resources, [recover reads and writes](docs/design-proposals/availability-and-workload-isolation.md#high-availability) during failures and [isolate ingest, query and storage work](docs/design-proposals/availability-and-workload-isolation.md#separate-ingest-query-and-storage). Run long queries during recovery at today's load. Reserve memory and I/O for all three before raising the active set toward 10M.
 
 M1 delivers the unified single-binary distributed tablet architecture (embedded OpenRaft control plane + PacificA RF=2 dual-disk `fdatasync` replication + `RouteKey` multi-tenant isolation + Prometheus 3.16.0 PromQL compatibility) and grows it by adding storage nodes under load.
 
-The **[high-cardinality design](docs/design-proposals/high-cardinality.md)** divides work by tablet, time range, access frequency and query operation. At steady active load, growth in historical identities should primarily cost disk space. Verify that resident memory levels off under churn while reads stay complete and writes retain both durable copies. Paging the series directory is the next storage step.
+The **[high-cardinality design](docs/design-proposals/high-cardinality.md)** divides work by tablet, time range, access frequency and query operation. At steady active load, growth in historical identities should primarily cost disk space. With directory paging in place, verify that resident memory levels off under churn while reads stay complete and cluster writes retain both durable copies.
 
 | Gate | Scope | Status | Evidence |
 | --- | --- | --- | --- |
@@ -44,7 +44,16 @@ The **[high-cardinality design](docs/design-proposals/high-cardinality.md)** div
 
 ## Upcoming M1 Engineering Backlog
 
-Begin both P0 tracks below alongside preparation for `v0.1`. First reproduce failures and contention at a fixed load. Then isolate frontend and storage work and retest recovery under pressure. Continue the memory work needed by these tracks. Follow with the 10M capacity runs, membership operations and G8 rehearsals, then formal G7 and G8 on independent hosts. The release criteria above and the [gate ledger](docs/gates.json) are unchanged.
+Run the first three P0 efforts alongside preparation for `v0.1`. Use the same fixed workload for query, isolation and recovery comparisons. The memory work below supports all three. Follow with the 10M capacity runs, membership operations and G8 rehearsals, then formal G7 and G8 on independent hosts. The release criteria above and the [gate ledger](docs/gates.json) are unchanged.
+
+### P0 — PromQL Range Queries and Aggregation
+
+In the [compatibility baseline](docs/evidence/2026-12-15-promql-compat.md), 169 of 256 cases that hit a budget shared a histogram expression. All 338 instant checks for these cases passed in each mode. Every range check hit the sample limit. Start with the [execution design](docs/design-proposals/promql-execution.md) in both modes, keeping the current limits for the comparison.
+
+- [ ] **Preserve local aggregation inside a larger expression.** Start with the 97 cases rooted at `histogram_quantile`. Compute rates per series, combine partial sums by bucket and group, then compute the quantile once the buckets meet. Test the other 72 cases with enclosing expressions separately. Fall back when the split cannot preserve semantics or coverage.
+- [ ] **Reuse overlapping windows.** Move cursors over shared sample blocks. Bound scans, live memory, evaluation work, output and deadlines separately. Recheck the one-hour window at 10 s and 30 s steps and all 33 Compliance budget failures. Keep explicit refusals for excessive work.
+- [ ] **Verify both paths.** Compare optimized and full execution across chunk boundaries, resets, stale samples, partial history and cancellations. Preserve all 2,434 Prometheus 3.16.0 directives. Rerun the pinned 3.15 comparison separately, including all failures and exclusions.
+- [ ] **Expanded PromQL Range & Operator Benchmark Suite**: Publish matched single-host and 3-host benchmarks covering `query_range`, `rate()` over multi-hour windows, vector matching, and native histogram aggregations alongside the existing 5k-series instant `sum()` isolation benchmark.
 
 ### P0 — Recover Reads and Writes During Failures and Upgrades
 
@@ -53,6 +62,7 @@ Begin both P0 tracks below alongside preparation for `v0.1`. First reproduce fai
 - [ ] **Instrument the recovery path.** Separate detection, safe handoff, first sustained write, first complete read and full replica repair. Compare narrow and multi-tablet requests, affected and unrelated tablets, planned and unplanned failures.
 - [ ] **Protect healthy traffic.** Drain before planned stops. Bound retries and queue bytes per tenant. Exercise loss of either gateway pool and a failed handoff without relaxing quorum, lease or coverage checks.
 - [ ] **Detect a slow replica while it still answers heartbeats.** Correlate queue age, sync delay and replication progress. Test controlled removal through the existing interim-replica path, including false alarms, capacity limits, flapping and safe return.
+- [ ] **Separate suspicion from authority.** Compare heartbeat history with the current detector in observation mode. Test simultaneous maintenance and failover, duplicate moves and interrupted handoffs. Keep lease, epoch and durable-copy checks authoritative.
 - [ ] **Compare replication options.** Keep two synchronous copies as the cluster default. Compare two alternatives against it. Model three full copies with two durable acknowledgements, then two full copies plus a standing WAL-only member. Require independent safety and cost review before choosing a new protocol.
 
 **Implemented foundation and remaining recovery work.** The [original failover probe](docs/evidence/2026-12-11-m1-leader-change-availability.md) found global election pauses and long stalls during whole-tablet rebuilds. The reports below describe the fixes and their scope.
@@ -78,7 +88,7 @@ Begin both P0 tracks below alongside preparation for `v0.1`. First reproduce fai
 
 - [ ] **Measure a baseline now.** Replay writes alone, queries alone and mixed traffic at fixed resources. Repeat under wide scans, label churn, compaction, repair and one failed storage node. Track deadlines and completed work alongside p99.
 - [ ] **Separate stateless roles.** Compare proxy-routed gateway pools with dedicated `ingest` and `query` roles. Test API boundaries, tenant authorization, independent readiness, horizontal scaling, loss of one pool and rollback to `gateway`. Keep `all`, `storage` and single-process operation.
-- [ ] **Isolate work inside storage.** Reserve CPU, RPC and I/O capacity for control, replication and WAL progress. Bound scan, pushdown and export work. Enforce cancellation and fair tenant queues. Give checkpoints and repair minimum progress even under saturation.
+- [ ] **Isolate work inside storage.** Compare separate workers with weighted queues under the same CPU and I/O limits. Reserve capacity for heartbeats, replication and WAL progress. Bound scans, pushdown and exports, enforce cancellation and fair tenant queues, and give checkpoints and repair minimum progress under saturation.
 - [ ] **Run the [decision experiments](docs/design-proposals/availability-and-workload-isolation.md#experiments-and-decision-rules).** Test both directions of interference. Check the existing G7-7 tenant p99 ratios and separately report contention within one tenant. Require backlog recovery and verify acknowledged data after restart.
 
 ### P0 — Memory: Headroom for 10M Series
@@ -107,6 +117,12 @@ No release has been tagged, and the unreleased changes include six that require 
 - [x] **Peer Protocol Version Negotiation** ([design](docs/design-proposals/rolling-upgrades.md), [compatibility policy](docs/compatibility.md), [report](docs/evidence/2026-12-12-m1-version-negotiation.md)): After a preface that never changes, each peer connection exchanges the protocol versions both ends speak and uses the highest common one; a server refuses a peer it cannot serve and logs why, and the client's error names both ranges. The control-plane catalog records a cluster version that the leader raises only once every storage node, Raft learners included, runs a build that supports it; until then nodes write only what the previous release reads and can roll back, and builds that cannot run the version in force stop instead of forking the state machine. Verified in TLA+ first (`ClusterVersion.tla`, mutations `MutV1`–`MutV8`) and on three processes, including a rollback before the raise.
 - [x] **Test online joins across a version change.** A joining process can speak the peer protocol yet lack support for the active cluster version. The leader checks the joiner's announced build before Raft records the learner, only after applying its whole log, and proposes no raise until the membership change returns; TLA+ mutations `MutV7` and `MutV8` cover a join after a raise and a join checked by a leader that has not applied one. On four processes, a joiner of the previous release after a raise left membership and placement unchanged, and the same disk on the next release joined, with every historical sample readable and both copies of every tablet verified ([report](docs/evidence/2026-12-12-m1-version-negotiation.md)).
 - [ ] **Cut `v0.1.0`**: Commit the in-flight work, pass CI on GitHub Actions, and publish binaries and `ghcr.io/hourwing/hourwing` images through the existing release workflow. The README states what an acknowledgement guarantees, which errors clients see during failures, and that the failure evidence so far comes from one host running three processes.
+
+### P1 — PromQL Storage Execution, Caching and Regression Tests
+
+- [ ] **Expand storage execution.** Extend the narrow storage-side rate plan to eligible classic buckets, filters, time windows and grouping keys. Measure remote bytes, storage CPU and write latency separately from local aggregation. Preserve scope, coverage and read-ticket validation.
+- [ ] **Reuse verified time slices.** Cache mergeable states under a byte limit. Revalidate the entire input window, including lookback. Exercise late writes, retention, ownership changes, eviction and cold restart against an uncached read.
+- [ ] **Automate differential testing.** Version the Hourwing adapter and pin [promql-compat](https://github.com/GreptimeTeam/promql-compat/tree/ef444b4403045200f64fd28d90c32c170c3d211b), the reference engine and seeds. Publish per-suite results for both modes and reduce new failures to regression tests. Track reference-version changes independently of G6-1.
 
 ### P1 — Scale-Out: Add Storage Nodes Under Load (`v1.0` Gate)
 
@@ -150,7 +166,6 @@ These run alongside the gates. Only the compatibility policy in this section is 
 - [ ] **Dedicated-Group Tenant Promotion (`Shared` → `Dedicated`)**: The control plane and router already implement `promote_scope_to_dedicated` and seamless `T_switch` cutover without blocking writes or migrating historical blocks. Remaining work:
   1. Add an explicit operator entry point (`hourwing scope promote <route_key>` CLI and admin HTTP endpoint) to allocate a dedicated tablet group for high-volume tenants on demand.
   2. Add an optional automated promotion controller on the control-plane leader (configurable active-series threshold, hysteresis window, cluster headroom checks, or recommend-and-confirm mode).
-- [ ] **Expanded PromQL Range & Operator Benchmark Suite**: Publish matched single-host and 3-host benchmarks covering `query_range`, `rate()` over multi-hour windows, vector matching, and native histogram aggregations alongside the existing 5k-series instant `sum()` isolation benchmark.
 - [x] **Offline backup for a locally managed cluster.** Follow the [runbook](docs/offline-backup.md) and verify a restored cluster against the acknowledgement ledger after further writes and another restart.
 - [ ] Add online and independent-host backup and restore, including a consistent cross-node cut and key handling.
 - [ ] **Formal 3-Host `M1-G7` Validation (`v1.0` release gate)**: Needs approved hardware: three independent hosts, and six for the `M1-G8` throughput run, with memory sized from the 10M product-engine measurement. Run the full product-path 10M-series ingest, long-running churn RSS, disk bytes/sample, and tenant isolation comparison against VictoriaMetrics Cluster, plus hard power-loss cold-read reconciliation against an external ACK ledger and independent-host failover timings.
@@ -189,6 +204,8 @@ See [`CHANGELOG.md`](CHANGELOG.md) for the full details of completed work.
 **Reconstruct relationships at the time of the observation.** Which database served checkout during a latency spike? Which battery pack held a cell when its temperature rose? Both questions need stable identities, historical attributes and relationships with validity intervals. Changing a name, reusing an address or moving a component must preserve earlier answers.
 
 **Keep deployment simple.** Different data types can share local disks, tablets, WAL and recovery in either mode. Give each type its own encoding, indexes, retention and resource limits. Keep the existing acknowledgement rule for each mode. Keep ingestion and alerting local. No write acknowledgement should require Kafka, object storage or a graph lookup.
+
+**M3 storage experiment.** Compare [shared physical storage for logical datasets](docs/design-proposals/entity-correlation-and-open-collectors.md#logical-datasets-on-shared-storage) with separate placement. Check per-dataset retention, tenant isolation and recovery. Renaming a service or moving a device must preserve its identity and historical relationships.
 
 **Adopt incrementally.** Use open collectors and existing PromQL dashboards. Add change events and entity history first, then correlate external signals through `DataLink` bindings before adopting native storage. A bounded context query gives operators and AI tools time ranges, sources and coverage for each result. It cannot establish causality.
 

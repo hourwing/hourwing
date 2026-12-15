@@ -1,6 +1,6 @@
 # M1 proposal for high availability and workload isolation
 
-**Status — P0 design, 2026-12-14.** This proposal covers two related failures. A slow replica can stall a whole write batch. A large query can consume the resources that replication needs to recover. Address both before increasing the target series count. See the [roadmap](../../ROADMAP.md#upcoming-m1-engineering-backlog) and [中文产品设计](../product-design.md).
+**Status — P0 design, updated 2026-12-15.** A slow replica can stall a whole write batch. A large query can consume the resources that replication needs to recover. Test recovery and isolation alongside the [PromQL range execution work](promql-execution.md) before increasing the target series count. See the [roadmap](../../ROADMAP.md#upcoming-m1-engineering-backlog) and [中文产品设计](../product-design.md).
 
 The implementation baseline is `616fc775`. The measurements below come from earlier builds named in their reports. Proposed roles, scheduling changes and acceptance experiments have not shipped. The [replication contract](cluster-architecture-decisions.md), [tablet invariants](tablet-engine-contract.md) and [formal gates](../gates.json) remain in force.
 
@@ -37,6 +37,14 @@ For host failure tolerance, spread three voters across independent hosts, place 
 3. Stop expanding the move set if healthy-node queues grow or the write deadline worsens. Keep repair progressing. Re-admit after a longer healthy interval, verify the retained prefix, copy missing history, then rebalance gradually. Measure a flapping disk before choosing thresholds or enabling automatic moves.
 
 **Bound retries at the ingress.** Keep one deadline per client request, cap queued bytes and attempts per tenant, refresh stale routes and back off with jitter. Retry only where the existing retry ledger preserves the original identity, payload, tenant and timestamps. Never replay a timed-out batch under a new identity or report success for a subset. Some writes can be visible after a timeout or 503. Expose an uncertain result, retain existing status semantics and verify exact retries. Do not retry malformed requests or turn quota rejection into a retry storm.
+
+### Detection and handoff
+
+Compare the current timeout with a detector that scores silence against recent heartbeat intervals. Run the new detector in observation mode first. Record both decisions, detection delay, false alarms, missed slow disks and time to clear suspicion under network jitter, worker saturation and restarts. Treat sparse history conservatively. Keep WAL queue age and replication progress visible even when heartbeats arrive on time.
+
+Use a single active handoff per tablet. Check maintenance intent, current ownership and any in-progress move before scheduling a replacement. Coalesce duplicate triggers. After a timeout or leader change, read the committed epoch and transfer progress before retrying. Cancel a pending move only after verifying the original ownership, durable copies and coverage. After a committed change, resume from the current owner and preserve the donor until coverage is verified. A suspicion score cannot revoke a lease, authorize a promotion or reduce the required durable copies.
+
+GreptimeDB's [heartbeat detector](https://github.com/GreptimeTeam/greptimedb/blob/4398648f0af2ce3cc2960014c860d06266adc942/src/meta-srv/src/failure_detector.rs#L104-L149) and [checks for maintenance and existing migrations](https://github.com/GreptimeTeam/greptimedb/blob/4398648f0af2ce3cc2960014c860d06266adc942/src/meta-srv/src/region/supervisor.rs#L587-L623) inform this experiment. Its [region recovery prerequisites](https://docs.greptime.com/user-guide/deployments-administration/manage-data/region-failover/) differ from Hourwing's local WAL and replica contract.
 
 ### Replication alternatives
 
@@ -96,6 +104,16 @@ The existing [peer transport](../../engine/crates/hourwing-cluster/src/peer_rpc.
 | Repair and balancing | Guarantee repair bandwidth. Limit bytes in flight per source and destination. Give missing coverage priority over optional moves. | Pause balancing first. Resume repair from verified progress after interruption. |
 
 Size reservations within one node budget. Unused capacity can be borrowed until the next bounded work unit. A scheduler cannot preempt a blocking disk sync. Measure queue age and in-flight I/O separately, and isolate devices where software limits are insufficient. Pushdown stays subject to the same read budget as raw scans. Keep [strong-read selection](../../engine/crates/hourwing-router/src/planner.rs) intact. A secondary needs the required watermark and coverage to be eligible.
+
+### Comparing schedulers
+
+GreptimeDB [separates query and ingest runtimes on data nodes](https://github.com/GreptimeTeam/greptimedb/blob/4398648f0af2ce3cc2960014c860d06266adc942/src/common/runtime/src/global.rs#L299-L361) and offers an [optional weighted scheduler](https://github.com/GreptimeTeam/greptimedb/blob/4398648f0af2ce3cc2960014c860d06266adc942/src/common/runtime/src/global.rs#L41-L65). Compare three configurations on Hourwing under identical total CPU, memory, disk and network limits.
+
+1. Keep the current workers and record queue age, in-flight bytes and completions by workload.
+2. Give queries, writes and background compaction separate worker pools with bounded queues. Preserve independent capacity for heartbeats and replication.
+3. Test weighted queues for bounded query and write tasks, allowing idle capacity to be borrowed while preserving the same control and repair reservations. Measure starvation and idle time before choosing weights.
+
+Run the [paired histogram queries and one-hour window](../evidence/2026-12-15-promql-compat.md#paired-probes-outside-the-score) with and without local aggregation while writes continue. Repeat with a stalled disk and backfill. Check both process-local contention in single-node mode and the cost of moving work from gateways to storage in cluster mode. Additional frontend capacity cannot remove a device queue.
 
 ## Experiments and decision rules
 
