@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Exact two-hour activity tracking. Adjacent IDs frequently share the
+//! same tenant and expiry. A bitmap holds up to 64 of them. All lookups
+//! retain the full slot and scope and the original minute deadline.
+use super::{FastEntry, FastHashMap, FastHashSet, ScopeId, SeriesId};
+
+type Stamp = (ScopeId, i64);
+
+struct Group {
+    stamp: Stamp,
+    mask: u64,
+}
+
+fn split(id: SeriesId) -> (u64, u64) {
+    (id.0 >> 6, 1 << (id.0 & 63))
+}
+
+#[derive(Default)]
+pub(super) struct ActiveBlocks {
+    blocks: FastHashMap<u64, Vec<Group>>,
+    len: usize,
+    group_bytes: usize,
+}
+
+pub(super) enum Update {
+    Unchanged,
+    Added,
+    Extended { remove_deadline: Option<i64> },
+}
+
+impl ActiveBlocks {
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacity(&self) -> usize {
+        self.blocks.capacity()
+    }
+
+    pub(super) fn buffer_bytes(&self) -> usize {
+        self.blocks.allocation_size() + self.group_bytes
+    }
+
+    pub(super) fn get(&self, id: &SeriesId) -> Option<&Stamp> {
+        let (key, bit) = split(*id);
+        self.blocks
+            .get(&key)?
+            .iter()
+            .find(|group| group.mask & bit != 0)
+            .map(|group| &group.stamp)
+    }
+
+    // Groups in a block have disjoint masks. Even adversarial scopes or
+    // arbitrary future timestamps require at most 64 stamps per block.
+    pub(super) fn mark(&mut self, id: SeriesId, stamp: Stamp) -> (u64, Update) {
+        let (key, bit) = split(id);
+        let groups = self.blocks.entry(key).or_default();
+        let previous = groups.iter().position(|g| g.mask & bit != 0);
+        let update = if let Some(i) = previous {
+            let old = groups[i].stamp;
+            debug_assert_eq!(old.0, stamp.0);
+            if old.1 >= stamp.1 {
+                return (key, Update::Unchanged);
+            }
+            groups[i].mask &= !bit;
+            let remove_deadline = if groups[i].mask == 0 {
+                groups.swap_remove(i);
+                // Other scopes can share the same minute in this block.
+                (!groups.iter().any(|g| g.stamp.1 == old.1)).then_some(old.1)
+            } else {
+                None
+            };
+            Update::Extended { remove_deadline }
+        } else {
+            self.len += 1;
+            Update::Added
+        };
+        if let Some(group) = groups.iter_mut().find(|g| g.stamp == stamp) {
+            group.mask |= bit;
+            // Refreshing staggered IDs can coalesce every old stamp without
+            // running an expiry sweep. Do not pin that peak indefinitely.
+            let old = groups.capacity();
+            if old > (groups.len() * 4).max(4) {
+                groups.shrink_to(groups.len() * 2);
+                self.group_bytes -= (old - groups.capacity()) * size_of::<Group>();
+            }
+        } else {
+            let old = groups.capacity();
+            if old == 0 {
+                groups.reserve_exact(1);
+            }
+            groups.push(Group { stamp, mask: bit });
+            self.group_bytes += (groups.capacity() - old) * size_of::<Group>();
+        }
+        (key, update)
+    }
+
+    pub(super) fn expire(&mut self, key: u64, deadline: i64, mut remove: impl FnMut(ScopeId, u64)) {
+        let FastEntry::Occupied(mut entry) = self.blocks.entry(key) else {
+            debug_assert!(false, "expiry points to an absent block");
+            return;
+        };
+        let groups = entry.get_mut();
+        let old = groups.capacity();
+        groups.retain(|g| {
+            if g.stamp.1 != deadline {
+                return true;
+            }
+            let count = g.mask.count_ones();
+            self.len -= count as usize;
+            remove(g.stamp.0, u64::from(count));
+            false
+        });
+        if groups.is_empty() {
+            entry.remove();
+            self.group_bytes -= old * size_of::<Group>();
+        } else if old > 4 * groups.len() {
+            groups.shrink_to_fit();
+            self.group_bytes -= (old - groups.capacity()) * size_of::<Group>();
+        }
+    }
+
+    pub(super) fn shrink(&mut self) {
+        let len = self.blocks.len();
+        if len > 0
+            && self.blocks.allocation_size() > (len * 4).max(8) * size_of::<(u64, Vec<Group>)>()
+        {
+            self.blocks.shrink_to(len.saturating_mul(2));
+        }
+    }
+}
+
+/// One block appears once per live deadline, regardless of its series
+/// count. Keep a lone cooling block inline instead of pinning a peak set.
+#[derive(Default)]
+pub(super) struct DueBlocks {
+    first: Option<u64>,
+    others: FastHashSet<u64>,
+}
+
+impl DueBlocks {
+    pub(super) fn allocation_size(&self) -> usize {
+        self.others.allocation_size()
+    }
+
+    pub(super) fn insert(&mut self, key: u64) {
+        if self.first == Some(key) {
+            return;
+        }
+        if self.first.is_none() && self.others.is_empty() {
+            self.first = Some(key);
+        } else {
+            self.others.insert(key);
+        }
+    }
+
+    /// Return true when the deadline has no members left.
+    pub(super) fn remove(&mut self, key: u64) -> bool {
+        if self.first == Some(key) {
+            self.first = None;
+        } else {
+            let removed = self.others.remove(&key);
+            debug_assert!(removed);
+        }
+        let len = self.others.len();
+        if len == 0 || (len == 1 && self.first.is_none()) {
+            self.first = self.first.or_else(|| self.others.iter().next().copied());
+            self.others = FastHashSet::default();
+        } else if len.is_power_of_two() && self.others.allocation_size() > (len * 64).max(128) {
+            self.others.shrink_to(len * 2);
+        }
+        self.first.is_none() && self.others.is_empty()
+    }
+
+    pub(super) fn keys(self) -> impl Iterator<Item = u64> {
+        self.first.into_iter().chain(self.others)
+    }
+}

@@ -1,6 +1,6 @@
 # <img src="deploy/docker-compose/console/brand/hourwing-mark.svg" width="36" alt=""> Hourwing
 
-**面向 Prometheus 的开源时序数据库，用 Rust 编写。** 同一个程序可以运行单机版或集群版。通过 Prometheus Remote Write 或 OpenTelemetry 写入指标，用 PromQL 查询。
+**Hourwing 是为高基数、序列频繁更替的 Prometheus 工作负载设计的开源时序数据库。** 用 Rust 编写，同一个程序提供单机版和集群版。通过 Prometheus Remote Write 或 OpenTelemetry 写入指标，用 PromQL 查询。
 
 [English](README.md) | 简体中文
 
@@ -73,7 +73,15 @@ hourwing start --single-node --dir ./hourwing-single
 
 ## 为什么选择 Hourwing？
 
-保留现有的 Prometheus 采集方式，把数据写入 Hourwing，用 PromQL 查询。OpenTelemetry SDK 和 Collector 可以[直接发送 OTLP 指标](docs/configuration.md#8-otlp-metrics--exemplars)，指标名和 Prometheus 的取法一致；Grafana 可以通过 exemplar 从指标跳到对应的链路。集群版从三个存储节点起步，容量不够时可以[逐台加入新节点](docs/configuration.md#online-storage-expansion)。活跃序列和历史数据一起迁移。在控制台点开任意分片，就能看到它存在哪两个存储节点上，以及两边分别确认到了哪条记录。
+每次发布都会产生新的 Pod 和标签组合。即使保留了一年的历史，看最近五分钟的看板也应只为这次查询需要的数据付出成本。
+
+我们的[高基数与 Churn 设计目标](docs/product-design.md#高基数和-churn-的核心目标)是让历史序列持续增长，内存主要取决于活跃工作集，局部编号空间可以循环使用，查询成本主要取决于查询范围。标签索引已支持[分代复用编号](docs/evidence/2026-12-15-index-generations.md)，后台可以[逐代释放堆内存](docs/evidence/2026-12-15-label-pages.md)。窄窗口查询可以跳过过大的候选列表。进程内存能否长期稳定仍需[持续更替测试](docs/evidence/2026-12-13-long-history.md)验证。
+
+在[连续回填实测](docs/evidence/2026-12-16-replica-memory.md)中，活跃业务序列固定为 2,048 条。同机三进程双副本集群累计保留 788,480 条业务序列，写入时总 RSS 中位数从 **194.61 降至 156.81 MiB**，采样峰值下降 20.8%。单机累计保留 3,147,776 条，中位数从 **83.86 降至 76.09 MiB**，采样峰值下降 17.0%。集群写入临时文件的数据量增加，单机写入吞吐下降 1.3%。
+
+- **沿用现有看板。** 通过 Prometheus Remote Write 或 [OTLP 指标](docs/configuration.md#8-otlp-metrics--exemplars)接入。分别查看 [PromQL 语义验证](engine/bench/promql/README.md)和[持续写入时的范围查询实测](docs/evidence/2026-12-15-promql-p0.md)。
+- **多个产品共用集群。** 通过 [RouteKey](docs/configuration.md#routekey-extraction-precedence) 区分租户和产品，设置基数限额。集群版从三个存储节点起步，可[逐台加入新节点](docs/configuration.md#online-storage-expansion)，活跃序列和历史数据一起迁移。
+- **按实体追溯历史。** 今天可以通过 exemplar 从指标跳转到外部链路。[长期设计](docs/product-design.md#以实体为中心的时序数据)将按观测发生时的实体关系关联不同领域的数据。只存指标的用户无需建立实体目录。
 
 ### 持久化契约与验证边界
 
@@ -91,7 +99,7 @@ Hourwing 目前是**开发预览版**。以下结果来自不同测试，适用�
 - **故障与运维**。单台 Linux 主机上的[断电、分区和慢盘测试](docs/evidence/2026-12-13-single-host-failure-gate.md)未丢失已确认写入。支持不停机[吊销节点或网关证书](docs/evidence/2026-12-13-certificate-revocation.md)。
 - **指标与链路**。[OTLP 对照测试](docs/evidence/2026-12-13-otlp-and-exemplars.md)在相同输入下对比了 Hourwing 与 Prometheus 3.17 的结果。当前版本把[有效的 exemplar](docs/configuration.md#8-otlp-metrics--exemplars)随样本写入 WAL 和数据文件，重启后仍可查询。完整链路由外部系统保存。
 - **资源与性能**。[最新共享 WAL 微基准](docs/evidence/2026-12-15-engine-performance-and-catalog.md)通过 12 项中的 11 项。单并发写 32 个分片的吞吐为单分片的 94.8%，低于 95% 的目标。200 万序列的两轮定时写入均超时。此前的[四小时磁盘对比](docs/evidence/2026-12-13-product-path-disk-bytes.md)早于目录优化，仍需重测。
-- **待验证**。[路线图](ROADMAP.md)优先处理[PromQL 范围查询、高可用和读写存分离](docs/product-design.md#近期优先级)，验证长窗口查询与持续写入并行时的故障恢复和资源隔离。`v1.0` 前仍需在独立主机上完成千万序列（G7）和从 3 台扩至 6 台（G8）的测试。
+- **近期重点。** [路线图](ROADMAP.md)优先解决序列频繁更替下的内存增长、持续写入、压缩、PromQL 查询延迟和资源隔离。保留现有集群的故障恢复要求。[集群副本数可选](docs/product-design.md#集群副本数如何选择)还在设计阶段。`v1.0` 前仍需在独立主机上完成千万序列（G7）和从 3 台扩至 6 台（G8）的测试。
 
 #### 集群故障时客户端会看到什么
 
@@ -128,11 +136,12 @@ Hourwing 目前是**开发预览版**。以下结果来自不同测试，适用�
 
 ## 核心特性
 
+- **高基数序列目录**。分片把序列标识和标签整理成[只读分页文件](docs/design-proposals/high-cardinality.md#temporary-pages-in-the-product-engine)，新序列先写入可更新的尾部。匹配时核对租户、产品和完整标签。持续更换标签时的内存上限仍在验证。
 - **Prometheus 3.16.0 官方求值语料 2,434/2,434 全通 + 原生直方图**。通过上游求值语料（23,312 次逐点比对、0 跳过），支持指数桶、自定义桶原生直方图（RW1 + RW2）。存储节点可以为 `sum(rate(requests_total[5m]))` 和 `sum by (instance) (rate(requests_total[5m]))` 先算小计，详见[适用条件和限制](docs/evidence/2026-12-12-mixed-scale.md)。
-- **`RouteKey` 多租户物理隔离与严格鉴权**：支持 `/r/<tenant>/api/v1/...`、`X-Hourwing-Route-Key` 和 `X-Scope-OrgID`，可选严格 Bearer 鉴权（`require_route_key: true`）与按租户/范围基数限额（`HTTP 429`）；各租户拥有独立 L0 分段与单租户 L1 块。
+- **租户与产品隔离**。通过 `/r/<route_key>/api/v1/...`、`X-Hourwing-Route-Key` 或 `X-Scope-OrgID` 指定范围，如 `acme:checkout`。可启用严格 Bearer 鉴权（`require_route_key: true`），按租户和产品设置基数限额（`HTTP 429`）。各范围有独立的 L0 分段和 L1 数据块。共享节点上的[读写性能隔离](docs/product-design.md#读写存分离)仍在验证。
 - **集群版双副本持久化**。主备副本都完成 WAL 同步后才返回 HTTP 204。经 [TLA+/TLC 形式化验证](specs/tla/README.md) 与 23,000 种子确定性故障矩阵验证，分布式存储与集群核心 crate 全量执行 `#![forbid(unsafe_code)]`。
 - **原子 Retention TTL**：通过 `--retention-period 30d` 或 `cluster.json` 中的 `retention_period`（重启后生效），由后台维护协程通过原子 manifest 发布自动回收过期 L0/L1 分片，零写放大。
-- **单二进制，按需存算分离（`--role`）**：默认 `--role all` 极简部署；生产扩容时可使用同一二进制拆分为无状态计算/查询网关（`--role gateway`，零本地盘、零 Raft 投票）与专用存储节点（`--role storage`）。
+- **单个程序，按需拆分角色**。默认 `--role all`。集群可独立部署无状态网关（`--role gateway`）和存储节点（`--role storage`）。网关同时接收读写，存储节点也承担部分查询计算。
 - **引擎自监控与命令行状态巡检**：开启 `--self-monitoring`（或 `"self_monitoring": true`）即可将节点与集群指标写入独立隔离的 `hourwing-internal` 租户；配合 `GET /api/v1/status/cluster`、`hourwing status` 与外部独立 Prometheus 抓取 `/metrics`，彻底解除循环依赖。
 - **开箱即用可观测性**：内置 `/-/healthy`、`/-/ready`、`/health`、Prometheus `/metrics` 与优雅 `SIGTERM` 排空（退出前把 Raft leader 交给其他投票成员），无外部运行时依赖。
 

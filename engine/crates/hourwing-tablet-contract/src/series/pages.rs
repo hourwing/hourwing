@@ -5,6 +5,7 @@
 mod overlay;
 pub use overlay::{PreparedAllocatorFold, PreparedDirectoryFold};
 mod runs;
+mod window;
 use super::*;
 use hourwing_faultfs::{PageFile, PageWriter};
 use runs::{Cut, Run};
@@ -156,11 +157,17 @@ impl LabelSlabs {
             + self.tail.iter().map(Slab::capacity).sum::<usize>()
     }
 
-    fn append_suffix(&self, file: &mut PageWriter, cut: Cut<'_>) -> io::Result<usize> {
+    fn append_suffix(
+        &self,
+        file: &mut PageWriter,
+        cut: Cut<'_>,
+        scratch: &mut Vec<u8>,
+    ) -> io::Result<usize> {
         let merged = &self.runs[cut.kept.len()..];
         debug_assert_eq!(merged.len(), cut.merged.len());
         for run in merged {
-            file.append(run.parts().0)?;
+            run.bytes
+                .append_range(file, 0..run.ids.len() * size_of::<u64>(), scratch)?;
         }
         let mut end = cut
             .merged
@@ -174,9 +181,11 @@ impl LabelSlabs {
         }
         let start = file.position();
         for run in merged {
-            for chunk in run.parts().1.chunks(1 << 20) {
-                file.append(chunk)?;
-            }
+            run.bytes.append_range(
+                file,
+                run.ids.len() * size_of::<u64>()..run.bytes.len(),
+                scratch,
+            )?;
         }
         for slab in &self.tail {
             file.append(slab)?;
@@ -267,10 +276,18 @@ impl Column {
     pub(super) fn len(&self) -> usize {
         self.prefix_len() + self.tail.len()
     }
-    fn frozen(sections: &[Section], index: usize) -> CompactSeriesSlot {
+    fn frozen(sections: &[Section], index: usize, point: bool) -> CompactSeriesSlot {
         let pos = sections.partition_point(|section| section.end <= index);
         let start = sections[..pos].last().map_or(0, |section| section.end);
-        CompactSeriesSlot::read_from(&sections[pos].bytes[(index - start) * SLOT..])
+        let offset = (index - start) * SLOT;
+        let data = &sections[pos].bytes;
+        if point {
+            let mut record = [0; SLOT];
+            data.copy_at(offset, &mut record);
+            CompactSeriesSlot::read_from(&record)
+        } else {
+            CompactSeriesSlot::read_from(&data[offset..])
+        }
     }
     #[inline]
     pub(super) fn tail_slice(&self) -> (usize, &[CompactSeriesSlot]) {
@@ -278,12 +295,22 @@ impl Column {
     }
     #[inline]
     pub(super) fn get(&self, index: usize) -> Option<CompactSeriesSlot> {
+        self.read(index, false)
+    }
+    // A catalog cut visits only recently changed IDs. The last record of
+    // each slot can be a page apart once the historical prefix grows.
+    #[inline]
+    pub(super) fn point(&self, index: usize) -> Option<CompactSeriesSlot> {
+        self.read(index, true)
+    }
+    #[inline]
+    fn read(&self, index: usize, point: bool) -> Option<CompactSeriesSlot> {
         let prefix = self.prefix_len();
         if index < prefix {
             if let Some(change) = self.changes.get(&index) {
                 return Some(*change);
             }
-            Some(Self::frozen(&self.sections, index))
+            Some(Self::frozen(&self.sections, index, point))
         } else {
             self.tail.get(index - prefix).copied()
         }
@@ -294,11 +321,16 @@ impl Column {
             return self
                 .changes
                 .entry(index)
-                .or_insert_with(|| Self::frozen(&self.sections, index));
+                .or_insert_with(|| Self::frozen(&self.sections, index, true));
         }
         &mut self.tail[index - prefix]
     }
-    fn append_suffix(&self, file: &mut PageWriter, kept: usize) -> io::Result<()> {
+    fn append_suffix(
+        &self,
+        file: &mut PageWriter,
+        kept: usize,
+        scratch: &mut Vec<u8>,
+    ) -> io::Result<()> {
         let mut start = self.before(kept);
         for section in &self.sections[kept..] {
             if start == section.end {
@@ -307,11 +339,15 @@ impl Column {
             let mut offset = 0;
             for (&index, slot) in self.changes.range(start..section.end) {
                 let position = (index - start) * SLOT;
-                file.append(&section.bytes[offset..position])?;
+                section
+                    .bytes
+                    .append_range(file, offset..position, scratch)?;
                 slot.store_in(file)?;
                 offset = position + SLOT;
             }
-            file.append(&section.bytes[offset..])?;
+            section
+                .bytes
+                .append_range(file, offset..section.bytes.len(), scratch)?;
             start = section.end;
         }
         for slot in &self.tail {
@@ -341,11 +377,20 @@ impl Column {
 
 const SPARSE: usize = 8 + SLOT;
 
+// At most one fence per occupied slot in an immutable run. A fresh ID
+// above this slot's last sparse ID can still lie inside the run's ID range.
+#[derive(Clone, Debug)]
+struct SparseFence {
+    last: SeriesId,
+    end: usize,
+}
+
 #[derive(Clone, Debug)]
 struct SparseRun {
     // Backfills can interleave runs. Skip disjoint ranges without pinning
     // any old page when appending beyond the previous high water.
     ids: std::ops::RangeInclusive<SeriesId>,
+    fences: Arc<[SparseFence]>,
     bytes: Slab,
 }
 
@@ -367,20 +412,24 @@ impl SparseRows {
             .rev()
             .flatten()
             .filter(|run| run.ids.contains(&id))
-            .find_map(|run| Self::search(&run.bytes, id))
+            .find_map(|run| Self::search(run, id))
     }
-    fn search(data: &[u8], id: SeriesId) -> Option<CompactSeriesSlot> {
-        let mut left = 0;
-        let mut right = data.len() / SPARSE;
+    fn search(run: &SparseRun, id: SeriesId) -> Option<CompactSeriesSlot> {
+        let pos = run.fences.partition_point(|fence| fence.last < id);
+        let fence = run.fences.get(pos)?;
+        if fence.last.slot() != id.slot() {
+            return None;
+        }
+        let mut left = run.fences[..pos].last().map_or(0, |f| f.end);
+        let mut right = fence.end;
+        let mut row = [0; SPARSE];
         while left < right {
             let middle = left + (right - left) / 2;
-            let offset = middle * SPARSE;
-            match word(data, offset).cmp(&id.0) {
+            run.bytes.copy_at(middle * SPARSE, &mut row);
+            match word(&row, 0).cmp(&id.0) {
                 std::cmp::Ordering::Less => left = middle + 1,
                 std::cmp::Ordering::Greater => right = middle,
-                std::cmp::Ordering::Equal => {
-                    return Some(CompactSeriesSlot::read_from(&data[offset + 8..]))
-                }
+                std::cmp::Ordering::Equal => return Some(CompactSeriesSlot::read_from(&row[8..])),
             }
         }
         None
@@ -415,7 +464,7 @@ impl SparseRows {
             cold: self.runs[kept..]
                 .iter()
                 .flatten()
-                .map(|run| &*run.bytes)
+                .map(|run| run.bytes.stream())
                 .collect(),
         }
     }
@@ -424,7 +473,7 @@ impl SparseRows {
 pub(super) struct SparseIter<'a> {
     hot: std::iter::Peekable<std::collections::btree_map::Iter<'a, SeriesId, CompactSeriesSlot>>,
     // Nonempty, sorted streams. A sealed ID belongs to exactly one run.
-    cold: Vec<&'a [u8]>,
+    cold: Vec<window::Window<'a, Vec<u8>>>,
 }
 
 impl Iterator for SparseIter<'_> {
@@ -433,20 +482,20 @@ impl Iterator for SparseIter<'_> {
         let first = self.hot.peek().map(|(&id, _)| id);
         let next = self
             .cold
-            .iter()
+            .iter_mut()
             .enumerate()
-            .map(|(i, bytes)| (SeriesId(word(bytes, 0)), i))
+            .map(|(i, stream)| (SeriesId(word(stream.head(), 0)), i))
             .min();
         if let Some((id, i)) = next {
             if first.is_none_or(|entry| entry >= id) {
-                let (row, rest) = self.cold[i].split_at(SPARSE);
-                if rest.is_empty() {
+                let stream = &mut self.cold[i];
+                let slot = CompactSeriesSlot::read_from(&stream.head()[8..SPARSE]);
+                stream.advance(SPARSE);
+                if stream.is_empty() {
                     self.cold.swap_remove(i);
-                } else {
-                    self.cold[i] = rest;
                 }
                 if first != Some(id) {
-                    return Some((id, CompactSeriesSlot::read_from(&row[8..])));
+                    return Some((id, slot));
                 }
             }
         }
@@ -467,13 +516,13 @@ pub(super) struct BucketPages {
 /// A positive result still goes through the full scope and label comparison.
 /// No space (or a saturated filter) simply means more cold page reads.
 #[derive(Clone, Debug)]
-struct FingerprintFilter {
+pub(crate) struct FingerprintFilter {
     words: Arc<[u64]>,
     probes: u8,
 }
 
 impl FingerprintFilter {
-    fn new(entries: usize, budget: usize) -> Self {
+    pub(crate) fn new(entries: usize, budget: usize) -> Self {
         let words = entries.div_ceil(4).min(budget / size_of::<u64>());
         // A fixed probe count sets nearly every bit on a long cold run.
         // Use (bits per entry) * ln(2), rounded and capped at seven probes.
@@ -499,7 +548,7 @@ impl FingerprintFilter {
         })
     }
 
-    fn inserter(&mut self) -> impl FnMut(u64) + '_ {
+    pub(crate) fn inserter(&mut self) -> impl FnMut(u64) + '_ {
         // Only the completed filter can be shared. Acquire the private
         // slice once for the entire ordered stream, including old runs.
         let words = Arc::get_mut(&mut self.words).expect("private filter under construction");
@@ -511,7 +560,7 @@ impl FingerprintFilter {
         }
     }
 
-    fn may_contain(&self, fingerprint: u64) -> bool {
+    pub(crate) fn may_contain(&self, fingerprint: u64) -> bool {
         Self::positions(fingerprint, self.words.len(), self.probes)
             .all(|(word, bit)| self.words[word] & bit != 0)
     }
@@ -537,6 +586,13 @@ fn slot_payload_bytes(slots: &DenseSlotTable, include_tail: bool) -> usize {
 fn page_buffers(index: &Option<BucketPages>, slots: &DenseSlotTable) -> usize {
     index.as_ref().map_or(0, BucketPages::buffer_bytes)
         + slots.overflow.runs.capacity() * size_of::<Option<SparseRun>>()
+        + slots
+            .overflow
+            .runs
+            .iter()
+            .flatten()
+            .map(|run| size_of_val(&*run.fences))
+            .sum::<usize>()
         + slots
             .by_slot
             .iter()
@@ -590,20 +646,32 @@ impl BucketOffsets {
 }
 
 impl Run {
-    #[inline]
+    #[cfg(test)]
     fn bucket(&self, fingerprint: u64) -> &[u8] {
+        let range = self.bucket_range(fingerprint);
+        if range.is_empty() {
+            &[]
+        } else {
+            &self.data[range]
+        }
+    }
+
+    #[inline]
+    fn bucket_range(&self, fingerprint: u64) -> Range<usize> {
         #[cfg(test)]
         paging_tests::BUCKET_VISITS.set(paging_tests::BUCKET_VISITS.get() + 1);
         if self.data.is_empty() || !self.absent_filter.may_contain(fingerprint) {
-            return &[];
+            return 0..0;
         }
         let pos = ((fingerprint >> self.shift) as usize) * 8;
-        let first = word(&self.offsets, pos);
+        let mut offsets = [0; 16];
+        self.offsets.copy_at(pos, &mut offsets);
+        let first = word(&offsets, 0);
         let narrow = self.data.len() <= u32::MAX as usize;
         if narrow {
             let required = bucket_mask(fingerprint);
             if first & required != required {
-                return &[];
+                return 0..0;
             }
         }
         let offset_mask = if narrow {
@@ -612,8 +680,8 @@ impl Run {
             u64::MAX
         };
         let start = (first & offset_mask) as usize;
-        let end = (word(&self.offsets, pos + 8) & offset_mask) as usize;
-        &self.data[start..end]
+        let end = (word(&offsets, 8) & offset_mask) as usize;
+        start..end
     }
 }
 
@@ -642,10 +710,14 @@ impl BucketPages {
         fingerprint: u64,
         matches: impl Fn(&SeriesId) -> bool,
     ) -> bool {
-        self.runs
-            .iter()
-            .flat_map(|run| run.bucket(fingerprint).chunks_exact(ALIAS))
-            .any(|row| word(row, 0) == fingerprint && matches(&SeriesId(word(row, 8))))
+        self.runs.iter().any(|run| {
+            run.find(
+                fingerprint,
+                |_| ALIAS,
+                |row| matches(&SeriesId(word(row, 8))).then_some(()),
+            )
+            .is_some()
+        })
     }
 }
 
@@ -657,17 +729,22 @@ const MEDIUM: u64 = 2 << 62;
 const WIDTH_TAG: u64 = SHORT | MEDIUM;
 const _: () = assert!(crate::ids::SLOTS_PER_GROUP <= 1 << 14);
 
+fn frozen_width(data: &[u8]) -> usize {
+    match word(data, 8) & WIDTH_TAG {
+        SHORT => 32,
+        MEDIUM => 40,
+        0 => MAX_ENTRY,
+        _ => unreachable!("invalid allocator scratch width"),
+    }
+}
+
+#[cfg(test)]
 fn frozen_rows(mut data: &[u8]) -> impl Iterator<Item = &[u8]> {
     std::iter::from_fn(move || {
         if data.is_empty() {
             return None;
         }
-        let width = match word(data, 8) & WIDTH_TAG {
-            SHORT => 32,
-            MEDIUM => 40,
-            0 => MAX_ENTRY,
-            _ => unreachable!("invalid allocator scratch width"),
-        };
+        let width = frozen_width(data);
         let (row, rest) = data.split_at(width);
         data = rest;
         Some(row)
@@ -793,19 +870,16 @@ impl FlatAllocatorStore {
         scope: ScopeId,
         packed: &[u8],
     ) -> Option<FlatIdentityEntry> {
-        self.cold
-            .as_ref()?
-            .runs
-            .iter()
-            .flat_map(|run| frozen_rows(run.bucket(fp)))
-            .filter(|row| word(row, 0) == fp)
-            .map(FlatIdentityEntry::read_from)
-            .find(|e| {
-                e.scope_id == scope
+        self.cold.as_ref()?.runs.iter().find_map(|run| {
+            run.find(fp, frozen_width, |row| {
+                let e = FlatIdentityEntry::read_from(row);
+                (e.scope_id == scope
                     && self
                         .arena
-                        .matches(e.slab_idx(), e.offset(), e.len(), packed)
+                        .matches(e.slab_idx(), e.offset(), e.len(), packed))
+                .then_some(e)
             })
+        })
     }
 }
 
@@ -933,18 +1007,28 @@ fn build_image<T>(
         .try_reserve_exact(cut.kept.len() + 1)
         .map_err(io::Error::other)?;
     let slab_start = file.position();
-    let sealed_slab_bytes = slabs.append_suffix(&mut file, cut)?;
+    let mut copy_buffer = Vec::new();
+    let sealed_slab_bytes = slabs.append_suffix(&mut file, cut, &mut copy_buffer)?;
     let slab_end = file.position();
     let mut columns = scratch(slots.by_slot.len())?;
     for column in &slots.by_slot {
         let start = file.position();
-        column.append_suffix(&mut file, cut.kept.len())?;
+        column.append_suffix(&mut file, cut.kept.len(), &mut copy_buffer)?;
         columns.push(start..file.position());
     }
     let sparse_start = file.position();
     let mut bounds = None;
-    for (id, slot) in slots.overflow.suffix(cut.kept.len()) {
+    let mut fences = Vec::<SparseFence>::new();
+    for (i, (id, slot)) in slots.overflow.suffix(cut.kept.len()).enumerate() {
         bounds.get_or_insert((id, id)).1 = id;
+        let fence = SparseFence {
+            last: id,
+            end: i + 1,
+        };
+        match fences.last_mut() {
+            Some(last) if last.last.slot() == id.slot() => *last = fence,
+            _ => fences.push(fence),
+        }
         file.append(&id.0.to_le_bytes())?;
         slot.store_in(&mut file)?;
     }
@@ -988,7 +1072,7 @@ fn build_image<T>(
     offsets.advance(buckets, (end - start) as u64);
     write_words(&mut file, &offsets.words)?;
     let length = file.position();
-    let pages = file.seal()?;
+    let pages = file.seal_for_reads()?;
     // Retained runs share immutable mappings. Clone the handles, not
     // their read pins, so old snapshots can release their views independently.
     let slice = |range| Slab::File(pages.clone(), range);
@@ -996,6 +1080,7 @@ fn build_image<T>(
     sparse.extend_from_slice(&slots.overflow.runs[..cut.kept.len()]);
     sparse.push(bounds.map(|(first, last)| SparseRun {
         ids: first..=last,
+        fences: fences.into(),
         bytes: slice(sparse_start..start),
     }));
     let by_slot = slots
@@ -1067,8 +1152,8 @@ impl DirectoryBase {
         let cold = runs::ordered(
             cut.merged.iter().map(|run| {
                 run.data
-                    .chunks_exact(ALIAS)
-                    .map(|row| (word(row, 0), word(row, 8)))
+                    .stream()
+                    .rows(|_| ALIAS, |row| (word(row, 0), word(row, 8)))
             }),
             |row| row.0,
         );
@@ -1112,9 +1197,11 @@ impl FlatAllocatorStore {
         let cut = Cut::plan(&self.by_id, &self.cold, filter_budget);
         let shadowed = self.cold.as_ref().is_some_and(|index| index.shadowed);
         let cold = runs::ordered(
-            cut.merged
-                .iter()
-                .map(|run| frozen_rows(&run.data).map(FlatIdentityEntry::read_from)),
+            cut.merged.iter().map(|run| {
+                run.data
+                    .stream()
+                    .rows(frozen_width, FlatIdentityEntry::read_from)
+            }),
             |row| row.fingerprint,
         )
         .filter(|row| !shadowed || !self.hot_shadows(row));
@@ -1682,6 +1769,52 @@ mod paging_tests {
             scope_id: ScopeId(1),
             canonical_labels: vec![CanonicalLabel::new("host", host).unwrap()],
             first_origin: OriginSeq::new(Epoch(2), TabletSeq(local), 0),
+        }
+    }
+
+    #[test]
+    fn catalog_membership_checks_do_not_pin_old_slot_columns_or_sparse_rows() {
+        let slots = SlotRange::new(1, 3).unwrap();
+        let mut dir = Arc::new(ReplicaSeriesDirectory::new(TabletId(1), slots));
+        let mut alloc = Arc::new(
+            PrimarySeriesAllocator::from_max_local_ids(TabletId(1), slots, &BTreeMap::new())
+                .unwrap(),
+        );
+        let mut defs = Vec::new();
+        for (slot, locals) in [
+            (1, vec![1, 2, 5000, 9000]),
+            (2, vec![1]),
+            (3, vec![1, 8000]),
+        ] {
+            for local in locals {
+                let mut def = label_row(u64::from(slot) * 10000 + local, false);
+                def.series_id = SeriesId::encode(SlotId(slot), local).unwrap();
+                Arc::make_mut(&mut dir).apply_series_def_ref(&def).unwrap();
+                Arc::make_mut(&mut alloc)
+                    .restore_existing_ref(&def)
+                    .unwrap();
+                defs.push(def);
+            }
+        }
+        seal_indexes(&mut dir, &mut alloc, 1);
+        let snapshot = dir.definitions_snapshot();
+        let slots = &snapshot.store.slots;
+        let sparse = slots.overflow.runs[0].as_ref().unwrap();
+        assert_eq!(sparse.fences.len(), 2);
+        let Slab::File(file, _) = &sparse.bytes else {
+            panic!("expected page file")
+        };
+        for def in &defs {
+            assert!(snapshot.contains_series(def.series_id));
+        }
+        for (slot, local) in [(1, 3), (1, 7000), (1, 9001), (2, 5000), (3, 7999)] {
+            let id = SeriesId::encode(SlotId(slot), local).unwrap();
+            assert!(!snapshot.contains_series(id));
+            assert!(snapshot.get(id).is_none());
+        }
+        assert_eq!(file.try_is_touched(), Some(false));
+        for def in defs {
+            assert_eq!(snapshot.get(def.series_id), Some(def));
         }
     }
 

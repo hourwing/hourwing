@@ -1,6 +1,6 @@
 # <img src="deploy/docker-compose/console/brand/hourwing-mark.svg" width="36" alt=""> Hourwing
 
-**An open source time series database for Prometheus, written in Rust.** Run one binary as a single node or a cluster. Ingest metrics via Prometheus Remote Write or OpenTelemetry and query them with PromQL.
+**Hourwing is an open source time series database for high-cardinality Prometheus workloads with frequent series churn.** Written in Rust, it runs as a single node or a cluster using the same binary. Write metrics with Prometheus Remote Write or OpenTelemetry and query them with PromQL.
 
 English | [简体中文](README.zh-CN.md)
 
@@ -73,7 +73,15 @@ Run `docker compose stop` when you're done. See the [Docker Compose guide](deplo
 
 ## Why Hourwing?
 
-Use your existing Prometheus remote write configuration and query the data with PromQL. OpenTelemetry SDKs and Collectors can [send OTLP metrics](docs/configuration.md#8-otlp-metrics--exemplars) directly, with the names Prometheus gives them, and Grafana can follow exemplars from a metric to its trace. In cluster mode, start with three storage nodes, then [add one node at a time](docs/configuration.md#online-storage-expansion). Hourwing moves active series and their history together. In the console, select a tablet to check which two nodes hold it and how far each has committed.
+Every rollout brings new pods and label sets. Keeping a year of history should have little effect on the cost of a dashboard showing the last five minutes.
+
+Our [design goals for churn](docs/design-proposals/high-cardinality.md#four-design-goals) are to grow history on disk, size memory to the active working set, reuse local index numbers and keep query work tied to the requested range. The label index [reuses local numbers](docs/evidence/2026-12-15-index-generations.md) and can [move sealed generations out of the heap](docs/evidence/2026-12-15-label-pages.md). Narrow reads can skip large candidate lists. Sustained memory use still needs [longer churn runs](docs/evidence/2026-12-13-long-history.md).
+
+In a [continuous backfill test](docs/evidence/2026-12-16-replica-memory.md) with 2,048 active series, median RSS during writes fell from **194.61 to 156.81 MiB** across three RF=2 processes on one host. They retained 788,480 business series. On a single node with 3,147,776 series, the median fell from **83.86 to 76.09 MiB**. Sampled peaks fell 20.8% and 17.0% respectively. The cluster wrote more scratch data and the single node lost 1.3% of write throughput.
+
+- **Keep your dashboards.** Use Prometheus Remote Write or [OTLP metrics](docs/configuration.md#8-otlp-metrics--exemplars). Check [PromQL conformance](engine/bench/promql/README.md) and [range queries during ingestion](docs/evidence/2026-12-15-promql-p0.md) separately.
+- **Share a cluster across products.** Use [tenant and product scopes](docs/configuration.md#routekey-extraction-precedence) and cardinality limits. Start with three storage nodes and [add one at a time](docs/configuration.md#online-storage-expansion). Active series move with their history.
+- **Follow an entity through time.** Today, exemplars link metrics to external traces. The [long-term design](docs/design-proposals/entity-correlation-and-open-collectors.md) connects observations across domains through the relationships that held at the time. A metrics deployment needs no entity catalog.
 
 ### Durability & Verification Boundary
 
@@ -91,7 +99,7 @@ Hourwing is a **developer preview**. Each report covers a specific build and wor
 - **Failures and operations**. On one Linux host, [power cuts, network partitions and a slow disk](docs/evidence/2026-12-13-single-host-failure-gate.md) lost no acknowledged writes. Operators can [revoke a node or gateway certificate](docs/evidence/2026-12-13-certificate-revocation.md) without restarting the cluster.
 - **Metrics and traces**. An [OTLP comparison](docs/evidence/2026-12-13-otlp-and-exemplars.md) checked the same inputs against Prometheus 3.17. The current engine persists [accepted exemplars](docs/configuration.md#8-otlp-metrics--exemplars) alongside samples in the WAL and data files. The links survive restart. Full traces live in an external backend.
 - **Resource use**. The [latest shared WAL benchmark](docs/evidence/2026-12-15-engine-performance-and-catalog.md) passed 11 of 12 checks. With one writer, 32 tablets reached 94.8% of single-tablet throughput, below the 95% target. Both timed waves at two million series finished late. The earlier [four-hour disk comparison](docs/evidence/2026-12-13-product-path-disk-bytes.md) predates the catalog changes and needs a rerun.
-- **Open work**. The [roadmap](ROADMAP.md) prioritizes [PromQL range queries and aggregation](docs/design-proposals/promql-execution.md) alongside [failure recovery and isolation of writes, queries and storage work](docs/design-proposals/availability-and-workload-isolation.md) under sustained load. The 10 million series test (G7) and three-to-six-host expansion (G8) still require independent machines before `v1.0`.
+- **Open work.** The [roadmap](ROADMAP.md) prioritizes bounded memory under churn, sustained ingest, compression, PromQL latency and resource isolation. Recovery remains a requirement for the existing cluster. The [proposed choice of replica count](docs/design-proposals/ingestion-and-durability.md#proposed-local-wal-policy) is not available today. Independent-host tests for 10 million series (G7) and three-to-six-host expansion (G8) remain open for `v1.0`.
 
 #### What clients see during cluster failures
 
@@ -128,11 +136,12 @@ Offered load was fixed at 40,000 samples/s. Each stage had fewer than 100 reques
 
 ## Core Capabilities
 
+- **High-cardinality series directory**. Tablets pack series IDs and labels into [read-only pages](docs/design-proposals/high-cardinality.md#temporary-pages-in-the-product-engine) with a writable tail for new series. Lookups verify the full scope and labels. Sustained memory use under churn is still being measured.
 - **Prometheus 3.16.0 PromQL Eval Corpus (2,434/2,434) + Native Histograms**. Passes the upstream PromQL compliance tests (23,312 checks, 0 diffs, 0 skipped) with both exponential and custom-bucket native histograms (Remote Write 1.0 & 2.0). Storage nodes can compute subtotals for `sum(rate(requests_total[5m]))` and `sum by (instance) (rate(requests_total[5m]))`. See [eligibility and limits](docs/evidence/2026-12-12-mixed-scale.md).
-- **First-Class Multi-Tenant Isolation (`RouteKey`)**: Route tenants via `/r/<tenant>/api/v1/...`, `X-Hourwing-Route-Key`, or `X-Scope-OrgID`, with optional strict Bearer-token RBAC (`require_route_key: true`) and per-scope/per-tenant cardinality quotas (`HTTP 429`). Each tenant has isolated L0 sections and single-scope L1 parts.
+- **Tenant and product isolation**. Select a scope such as `acme:checkout` via `/r/<route_key>/api/v1/...`, `X-Hourwing-Route-Key` or `X-Scope-OrgID`. Enable strict Bearer authorization (`require_route_key: true`) and per-tenant and per-scope cardinality quotas (`HTTP 429`). Each scope has its own L0 sections and L1 parts. [Read and write isolation](docs/design-proposals/availability-and-workload-isolation.md#experiments-and-decision-rules) on shared nodes is still under evaluation.
 - **Cluster durability (RF=2)**. A cluster returns HTTP 204 after both replicas sync their write-ahead logs. Verified via [TLA+/TLC model checking](specs/tla/README.md) and a 23,000-seed deterministic fault matrix (`M1-G6`), with `#![forbid(unsafe_code)]` across all distributed storage and cluster crates.
 - **Manifest-Atomic Retention TTL**: Configure `--retention-period 30d` or `retention_period` in `cluster.json` (mutable across restarts) to atomically expire and unlink old L0/L1 parts without write amplification.
-- **Single Binary, Optional Compute/Storage Separation (`--role`)**: Start simple with `--role all` (default), or split stateless compute/query gateways (`--role gateway`, zero disk, zero Raft voter) from dedicated storage nodes (`--role storage`) using the exact same executable.
+- **One binary with optional roles**. Start with the default `--role all`. Clusters can run stateless gateways (`--role gateway`) separately from storage nodes (`--role storage`). Gateways accept both reads and writes. Storage nodes also execute parts of eligible queries.
 - **Built-In Self-Monitoring & Operator CLI**: Enable `--self-monitoring` (or `"self_monitoring": true`) to store telemetry in Hourwing's isolated `hourwing-internal` scope with zero external dependencies, inspect live Raft/tablet topology via `GET /api/v1/status/cluster` or `hourwing status`, and scrape `/metrics` from an independent external Prometheus.
 - **Production Operations Built In**: `/-/healthy`, `/-/ready`, `/health`, Prometheus `/metrics`, graceful `SIGTERM` HTTP drain that hands Raft leadership to another voter, and zero external runtime dependencies.
 

@@ -5,7 +5,10 @@ use crate::{errno, Session};
 use memmap2::{Mmap, MmapOptions};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
-use std::os::unix::{fs::MetadataExt, io::AsRawFd};
+use std::os::unix::{
+    fs::{FileExt, MetadataExt},
+    io::AsRawFd,
+};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -16,7 +19,6 @@ static RELEASED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug)]
 struct Mapping {
-    #[cfg(target_os = "macos")]
     backing: Option<ReopenFile>,
     len: usize,
     state: Mutex<PageState>,
@@ -74,7 +76,7 @@ impl PageFile {
         MAPPED_BYTES.load(Ordering::Relaxed)
     }
 
-    /// Conservative working-set charge. A single read charges the entire
+    /// Conservative working-set charge. A mapped read charges the entire
     /// image once, irrespective of how many slabs and snapshots reference it.
     pub fn touched_bytes() -> u64 {
         TOUCHED_BYTES.load(Ordering::Relaxed)
@@ -113,6 +115,33 @@ impl PageFile {
         self.view.take();
     }
 
+    /// Read a bounded range without pinning the mapping. On descriptor
+    /// pressure or a failed positional read, copy the *entire* requested
+    /// range from the original immutable view. A short read is never a miss.
+    pub fn copy_at(&self, offset: usize, out: &mut [u8]) {
+        let end = offset
+            .checked_add(out.len())
+            .expect("scratch range overflow");
+        assert!(end <= self.mapping.len);
+        if let Some(file) = &self.mapping.backing {
+            if file.0.read_exact_at(out, offset as u64).is_ok() {
+                return;
+            }
+        }
+        // A fallback must not leave a long-lived view on a directory
+        // snapshot. Pin only until the copy completes, like a short reader.
+        out.copy_from_slice(&self.pin()[offset..end]);
+    }
+
+    fn pin(&self) -> Arc<Mmap> {
+        let mut state = self.mapping.state.lock().expect("scratch mapping poisoned");
+        if state.usage == PageUse::Cold {
+            TOUCHED_BYTES.fetch_add(self.mapping.len as u64, Ordering::Relaxed);
+        }
+        state.usage = PageUse::Touched;
+        state.pages.clone()
+    }
+
     fn retire(&mut self, release: impl FnOnce(&Mapping, &mut Mmap) -> PageUse) -> bool {
         self.forget_view();
         let mut state = self.mapping.state.lock().expect("scratch mapping poisoned");
@@ -134,30 +163,20 @@ impl PageFile {
 
 impl AsRef<[u8]> for PageFile {
     fn as_ref(&self) -> &[u8] {
-        self.view.get_or_init(|| {
-            let mut state = self.mapping.state.lock().expect("scratch mapping poisoned");
-            if state.usage == PageUse::Cold {
-                TOUCHED_BYTES.fetch_add(self.mapping.len as u64, Ordering::Relaxed);
-            }
-            state.usage = PageUse::Touched;
-            state.pages.clone()
-        })
+        self.view.get_or_init(|| self.pin())
     }
 }
 
-// Darwin's MADV_DONTNEED only lowers reclamation priority. Keep a bounded
-// number of private descriptors so a fresh read-only view can be created
-// before the old one is dropped. Never reopen by name or change protection.
-#[cfg(target_os = "macos")]
+// A bounded pool of private descriptors supports positional reads. Darwin
+// also needs these to retire a view because MADV_DONTNEED only lowers
+// reclamation priority. Never reopen by name or change protection.
 #[derive(Debug)]
 struct ReopenFile(File);
 
-#[cfg(target_os = "macos")]
 static DESCRIPTORS: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(target_os = "macos")]
 impl ReopenFile {
-    fn capture(file: &File) -> Option<Self> {
+    fn capture(file: File) -> Option<Self> {
         static LIMIT: OnceLock<u64> = OnceLock::new();
         let limit = *LIMIT.get_or_init(|| {
             let mut limit = libc::rlimit {
@@ -175,17 +194,12 @@ impl ReopenFile {
                 (n < limit).then_some(n + 1)
             })
             .ok()?;
-        match file.try_clone() {
-            Ok(copy) => Some(Self(copy)),
-            Err(_) => {
-                DESCRIPTORS.fetch_sub(1, Ordering::Relaxed);
-                None
-            }
-        }
+        // Transfer the flushed writer's descriptor. Duplicating it could
+        // fail precisely when the process reaches its open-file limit.
+        Some(Self(file))
     }
 }
 
-#[cfg(target_os = "macos")]
 impl Drop for ReopenFile {
     fn drop(&mut self) {
         DESCRIPTORS.fetch_sub(1, Ordering::Relaxed);
@@ -328,9 +342,20 @@ impl PageWriter {
         self.seal_with(File::sync_data)
     }
 
-    fn seal_with(
+    /// Request positional access for cold scans and sparse index probes.
+    /// Failure to reserve a descriptor retains ordinary mapped access.
+    pub fn seal_for_reads(self) -> io::Result<PageFile> {
+        self.finish(File::sync_data, true)
+    }
+
+    fn seal_with(self, writeback: impl FnOnce(&File) -> io::Result<()>) -> io::Result<PageFile> {
+        self.finish(writeback, cfg!(target_os = "macos"))
+    }
+
+    fn finish(
         mut self,
         writeback: impl FnOnce(&File) -> io::Result<()>,
+        retain_file: bool,
     ) -> io::Result<PageFile> {
         let _session = self.session.mutation()?;
         let writer = self.file.as_mut().ok_or_else(|| errno(libc::EIO))?;
@@ -338,10 +363,14 @@ impl PageWriter {
             return Err(io::Error::other("empty identity page file"));
         }
         writer.flush()?;
-        let file = writer.get_ref();
+        let (file, _) = self
+            .file
+            .take()
+            .ok_or_else(|| errno(libc::EIO))?
+            .into_parts();
         // A successful write and matching length can still hide delayed ENOSPC
         // or EIO. Check once per file, outside the durable Session::sync path.
-        writeback(file)?;
+        writeback(&file)?;
         let metadata = file.metadata()?;
         if metadata.nlink() != 0 || metadata.len() != self.length as u64 {
             return Err(io::Error::other("incomplete identity page file"));
@@ -352,14 +381,17 @@ impl PageWriter {
         let pages = unsafe {
             MmapOptions::new()
                 .len(self.length)
-                .map_copy_read_only(file)?
+                .map_copy_read_only(&file)?
         };
         MAPPED_BYTES.fetch_add(pages.len() as u64, Ordering::Relaxed);
         Ok(PageFile {
             view: OnceLock::new(),
             mapping: Arc::new(Mapping {
-                #[cfg(target_os = "macos")]
-                backing: ReopenFile::capture(file),
+                backing: if retain_file {
+                    ReopenFile::capture(file)
+                } else {
+                    None
+                },
                 len: pages.len(),
                 state: Mutex::new(PageState {
                     pages: Arc::new(pages),
@@ -395,6 +427,38 @@ mod tests {
 
     // Tests that seal mappings share process-wide byte counters.
     static MAPPING_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn positional_copy_does_not_pin_and_can_fall_back_to_the_original_view() {
+        let _guard = MAPPING_TEST.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut w = writer(&RealFs::default(), root.path());
+        w.append(b"prefix-middle-suffix").unwrap();
+        let mut image = w.seal_for_reads().unwrap();
+        let mut dst = [0; 6];
+        image.copy_at(7, &mut dst);
+        assert_eq!(&dst, b"middle");
+        assert_eq!(image.try_is_touched(), Some(false));
+        // Force a short positional read without modifying the sealed file.
+        let backing = Arc::get_mut(&mut image.mapping)
+            .unwrap()
+            .backing
+            .as_mut()
+            .unwrap();
+        let mut short = tempfile::tempfile().unwrap();
+        short.write_all(b"bad").unwrap();
+        backing.0 = short;
+        image.copy_at(0, &mut dst);
+        assert_eq!(&dst, b"prefix");
+        assert_eq!(image.try_is_touched(), Some(true));
+        assert!(image.view.get().is_none());
+        Arc::get_mut(&mut image.mapping).unwrap().backing = None;
+        image.copy_at(14, &mut dst);
+        assert_eq!(&dst, b"suffix");
+        assert!(image.view.get().is_none());
+        let state = image.mapping.state.lock().unwrap();
+        assert_eq!(Arc::strong_count(&state.pages), 1);
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

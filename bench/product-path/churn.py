@@ -48,32 +48,37 @@ def late_waves(series, oldest, cold=None):
     yield Wave("late_cold", series, cold or series, oldest - 1)
 
 
-def labels(index, groups):
-    return {"__name__": METRIC, "id": str(index), "instance": str(index % groups),
-            "namespace": str(index % 4)}
+def labels(index, groups, series_per_pod=None):
+    row = {"__name__": METRIC, "id": str(index), "instance": str(index % groups),
+           "namespace": str(index % 4)}
+    if series_per_pod:
+        row["pod"] = str(index // series_per_pod)
+    return row
 
 
-def write_batch(port, indices, groups, seconds, base):
+def write_batch(port, indices, groups, seconds, base, series_per_pod, scheduled):
     payload = mixed.wire.write_payload(
-        (labels(index, groups), seconds, base + index) for index in indices)
+        (labels(index, groups, series_per_pod), seconds, base + index) for index in indices)
+    begin = time.monotonic()
     code, body = latency.post(port, mixed.API + "/write", payload, timeout=30)
+    end = time.monotonic()
     if code != 204:
         raise RuntimeError(f"write HTTP {code}: {body[:160]!r}")
-    return len(indices)
+    return len(indices), (end - scheduled) * 1000, (end - begin) * 1000
 
 
 def history_block(index, series, cold):
     return 0 if index < series else 1 + (index - series) // (cold or series)
 
 
-def verify_group(body, group, groups, series, total, histories, cold=None):
+def verify_group(body, group, groups, series, total, histories, cold=None, series_per_pod=None):
     seen = set()
     points = 0
     for line in body.splitlines():
         row = json.loads(line)
         index = int(row["metric"]["id"])
         if (not 0 <= index < total or index % groups != group or index in seen
-                or row["metric"] != labels(index, groups)):
+                or row["metric"] != labels(index, groups, series_per_pod)):
             raise RuntimeError(f"unexpected labels or duplicate ID {index} in group {group}")
         history = histories.get(history_block(index, series, cold))
         if (not history or row["timestamps"] != [stamp for stamp, _ in history]
@@ -118,7 +123,8 @@ def verify_history(ports, report):
         code, body = latency.get(ports[group % len(ports)], path, timeout=60)
         if code != 200:
             raise RuntimeError(f"export HTTP {code}: {body[:160]!r}")
-        checked += verify_group(body, group, groups, series, total, histories, cold)
+        checked += verify_group(body, group, groups, series, total, histories, cold,
+                                report.get("series_per_pod"))
     if checked != report["acknowledged_points"]:
         raise RuntimeError(f"checked {checked} points, expected {report['acknowledged_points']}")
     return checked
@@ -204,7 +210,7 @@ class Guard(capacity.Guard):
                 raise self.error
 
 
-def write_wave(args, report, guard, writers, wave, due=None, span=None, deadline=None):
+def write_wave(args, report, guard, writers, wave, due=None, span=None, deadline=None, timings=None):
     ports = list(guard.cluster.http.values())
     number = len(report["waves"])
     base = number * report["unique_ids"]
@@ -221,7 +227,9 @@ def write_wave(args, report, guard, writers, wave, due=None, span=None, deadline
     pending = deque()
 
     def collect():
-        count = pending.popleft().result()
+        count, total_ms, http_ms = pending.popleft().result()
+        if timings is not None:
+            timings.append((total_ms, http_ms))
         entry["acknowledged"] += count
         report["acknowledged_points"] += count
 
@@ -234,7 +242,7 @@ def write_wave(args, report, guard, writers, wave, due=None, span=None, deadline
         guard.pause(target - time.monotonic())
         indices = range(start, min(start + args.batch, end))
         pending.append(writers.submit(write_batch, ports[number % len(ports)], indices,
-                                      report["groups"], wave.seconds, base))
+                                      report["groups"], wave.seconds, base, args.series_per_pod, target))
     while pending:
         collect()
     finish = time.monotonic()
@@ -292,10 +300,11 @@ def dashboard_panels(report):
     else:
         rate = n * waves[2]["value_base"] / mixed.STEP
     return (
-        ("hot", f'{METRIC}{{id="{index}"}}', hot["seconds"], labels(index, groups),
+        ("hot", f'{METRIC}{{id="{index}"}}', hot["seconds"], labels(index, groups, report.get("series_per_pod")),
          hot["value_base"] + index),
         ("rate", f"sum(rate({METRIC}[5m]))", hot["seconds"], {}, rate),
-        ("cold", f'{METRIC}{{id="{n}"}}', cold["seconds"], labels(n, groups), cold["value_base"] + n),
+        ("cold", f'{METRIC}{{id="{n}"}}', cold["seconds"], labels(n, groups, report.get("series_per_pod")),
+         cold["value_base"] + n),
     )
 
 
@@ -365,6 +374,7 @@ def write_periods(args, report, guard, writers, schedule=None):
     cold = args.cold_per_period
     periods = args.rounds if cold else 2 * args.rounds
     waves = churn_waves(args.series, args.rounds, anchor, cold, args.reuse_cold_ids)
+    timings = []
     for number, wave in enumerate(waves):
         start = epoch + (number // 2 if cold else number) * args.period
         deadline = start + args.period
@@ -376,11 +386,14 @@ def write_periods(args, report, guard, writers, schedule=None):
         if schedule and wave.kind == "hot" and number >= 4:
             schedule(start)
         guard.pause(due - time.monotonic())
-        write_wave(args, report, guard, writers, wave, due, end - due, deadline)
+        write_wave(args, report, guard, writers, wave, due, end - due, deadline, timings)
         if schedule and report["waves"][-1]["acknowledged"] != wave.count:
             raise RuntimeError("incomplete wave before dashboard read")
     guard.pause(epoch + periods * args.period - time.monotonic())
     report["ack_samples_s"] = round(report["acknowledged_points"] / (time.monotonic() - epoch), 2)
+    report["timed_writes"] = dict(count=len(timings),
+                                   scheduled_to_ack=mixed.percentiles([t for t, _ in timings]),
+                                   http=mixed.percentiles([t for _, t in timings]))
     report["within_deadlines"] = not any(w["missed_deadline"] for w in report["waves"])
     report["memory"] = memory_summary(report["waves"], args.plateau_mib, args.reuse_cold_ids)
     return anchor - args.rounds * GAP
@@ -528,6 +541,8 @@ def parse_args(argv=None):
     parser.add_argument("--period", type=float, default=5,
                         help="seconds per wave, shared by both waves with --cold-per-period")
     parser.add_argument("--batch", type=int, default=10_000)
+    parser.add_argument("--series-per-pod", type=int,
+                        help="add a pod label shared by this many consecutive IDs before routing")
     parser.add_argument("--writers", type=int, default=2)
     parser.add_argument("--plateau-mib", type=float, default=64, help="aggregate tail RSS span limit")
     parser.add_argument("--node-target-mib", type=int, default=1024)
@@ -535,6 +550,8 @@ def parse_args(argv=None):
     parser.add_argument("--reserve-disk-mib", type=int, default=12288)
     parser.add_argument("--swap-growth-mib", type=int, default=128)
     args = parser.parse_args(argv)
+    if args.series_per_pod is not None and args.series_per_pod < 1:
+        parser.error("--series-per-pod must be positive")
     if not 1 <= args.batch <= 20_000 or not 1 <= args.writers <= 8:
         parser.error("batch must be 1..20000 and writers 1..8")
     if args.cold_per_period is not None and not 1 <= args.cold_per_period <= args.series:
@@ -594,6 +611,8 @@ def new_report(args):
     settings = {k: v for k, v in vars(args).items() if k not in ("binary", "out")}
     if not args.dashboard_qps:
         settings.pop("dashboard_qps")
+    if args.series_per_pod is None:
+        settings.pop("series_per_pod")
     return dict(**settings, probe_ids=probe, unique_ids=total, planned_points=points,
                 groups=groups, tenant_cap_per_primary=max(2_000_000, fresh_total),
                 acknowledged_points=0, stages={}, waves=[], memory=None, **capacity.result_fields())

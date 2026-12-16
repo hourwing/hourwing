@@ -301,6 +301,12 @@ pub fn prom_regex(pattern: &str) -> Result<Regex> {
 /// Select logical (already replica-arbitrated) series, with ordered, unique samples.
 /// Storage implementations can seek and decode only the requested inclusive bounds.
 pub trait SeriesSource {
+    /// Resize the query's reservation for range cursors and temporary windows.
+    /// Sources with a shared memory pool can reject growth. Zero releases it.
+    fn reserve_window_bytes(&self, _bytes: usize) -> Result<()> {
+        Ok(())
+    }
+
     /// Check the inclusive input actually used at this evaluation step. A
     /// histogram statistics selector can also inspect its preceding raw sample
     /// within the prefetched series. Complete sources need no coverage check.

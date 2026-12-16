@@ -988,6 +988,114 @@ async fn distributed_pushdown_bit_equivalence_across_32_tablets_and_automatic_m4
 }
 
 #[tokio::test]
+async fn histogram_range_merges_buckets_before_quantiles_and_preserves_sparse_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = ClusterRuntimeConfig::new(dir.path());
+    cfg.node_count = 3;
+    cfg.tablet_count = 32;
+    let runtime = ClusterRuntime::open(cfg).unwrap();
+    let app = ClusterHttpApp::new(Arc::clone(&runtime));
+    let mut write = Vec::new();
+    let mut source = MemorySource::default();
+    for zone in ["east", "west"] {
+        for pod in ["a", "b", "c"] {
+            for (le, factor) in [
+                ("1", 2),
+                ("2", if zone == "east" { 1 } else { 3 }),
+                ("+Inf", 4),
+            ] {
+                let labels = [
+                    ("__name__", "time_bucket"),
+                    ("le", le),
+                    ("pod", pod),
+                    ("zone", zone),
+                ];
+                let points: Vec<_> = (1..=7)
+                    .filter(|t| !(le == "+Inf" && *t == 4))
+                    .map(|t| RemoteSample {
+                        timestamp: t * 1000,
+                        value: ((if pod == "a" { t % 5 } else { t }) * factor) as f64,
+                    })
+                    .collect();
+                push_rw1_series(&mut write, &labels, &points);
+                source.series.push(PromSeries {
+                    labels: labels
+                        .into_iter()
+                        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                        .collect(),
+                    samples: points
+                        .iter()
+                        .map(|s| PromSample {
+                            timestamp: s.timestamp,
+                            start_timestamp: 0,
+                            value: SampleValue::Float(s.value),
+                        })
+                        .collect(),
+                });
+            }
+        }
+    }
+    let (status, _, _) = send_http1(
+        &app,
+        Request::post("/api/v1/write")
+            .header("host", "hourwing")
+            .header("content-type", "application/x-protobuf")
+            .header("content-encoding", "snappy")
+            .body(Full::new(Bytes::from(snappy_compress(&write))))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let histogram = "histogram_quantile(0.5, sum by(le,zone) (rate(time_bucket{pod!=\"d\"}[2s])))";
+    for (expr, pushes) in [
+        (histogram.to_owned(), 1),
+        (format!("abs({histogram}) * 2"), 1),
+        (histogram.replace("0.5", "1.5"), 1),
+        (histogram.replace("0.5", "time()"), 0),
+    ] {
+        let query = parse_query(&expr).unwrap();
+        let mut reference = Evaluator::new(&source).with_query_positions(&query);
+        reference.reuse_windows = false;
+        let expected = reference.range(query.expr(), 2000, 7000, 1000).unwrap();
+        let (warnings, infos) = reference.annotations(&expr);
+        let before = runtime.metrics_snapshot().pushdown_queries_executed;
+        let params = form_urlencoded::Serializer::new(String::new())
+            .append_pair("query", &expr)
+            .append_pair("start", "2")
+            .append_pair("end", "7")
+            .append_pair("step", "1")
+            .finish();
+        let (status, _, body) = send_http1(
+            &app,
+            Request::get(format!("/api/v1/query_range?{params}"))
+                .header("host", "hourwing")
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{expr}: {body:?}");
+        let got: JsonValue = serde_json::from_slice(&body).unwrap();
+        let result = &got["data"]["result"];
+        assert_prom_matrix_matches_json(&expected, result, &expr);
+        assert_eq!(result[0]["metric"], json!({"zone":"east"}));
+        assert_eq!(result[1]["metric"], json!({"zone":"west"}));
+        for (field, expected) in [("warnings", warnings), ("infos", infos)] {
+            assert_eq!(
+                got.get(field).cloned().unwrap_or_else(|| json!([])),
+                json!(expected),
+                "{expr} {field}"
+            );
+        }
+        assert_eq!(
+            runtime.metrics_snapshot().pushdown_queries_executed - before,
+            pushes
+        );
+        assert_eq!(runtime.metrics_snapshot().storage_rate_queries, 0);
+    }
+    runtime.close().unwrap();
+}
+
+#[tokio::test]
 async fn fail_closed_503_on_unrecovered_coverage_gap_with_tenant_redaction() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut cfg = ClusterRuntimeConfig::new(dir.path());

@@ -412,6 +412,7 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
             let Some(state) = self.tablets.get_mut(&id) else {
                 continue;
             };
+            candidates.extend(state.directory.label_page_to_trim());
             if let Some(directory) = Arc::get_mut(&mut state.directory) {
                 candidates.extend(directory.unpin_identity_pages());
             }
@@ -563,12 +564,27 @@ impl<F: Fs, C: Clock> PersistentTabletPool<F, C> {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn plan_identity_pages(&self, cursor: &mut Option<TabletId>) -> Plans {
+        self.plan_identity_pages_for(cursor, &self.config)
+    }
+
+    pub(super) fn plan_identity_pages_for(
+        &self,
+        cursor: &mut Option<TabletId>,
+        residency: &TabletPoolConfig,
+    ) -> Plans {
         const PASS_BYTES: usize = 16 << 20;
         const PASS_PLANS: usize = 8;
         let Some(mut budget) = threshold(&self.config, self.tablets.len()) else {
             return Vec::new();
         };
+        // Narrow only the writable tails. Filters must keep rejecting cold
+        // misses and the admission / recovery limits stay on the node budget.
+        if let Some(resident) = threshold(residency, self.tablets.len()) {
+            budget.minimum = budget.minimum.min(resident.minimum);
+            budget.tail_bytes = budget.tail_bytes.min(resident.tail_bytes);
+        }
         // At high fan-out every index can sit below its row gate while
         // their sum exceeds the node budget. Drain the larger tails even
         // on an idle cluster. Use half a fair share for each of at most

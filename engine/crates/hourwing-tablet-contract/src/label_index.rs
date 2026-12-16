@@ -2,10 +2,12 @@
 //! Inverted label index of one tablet's [`ReplicaSeriesDirectory`](crate::ReplicaSeriesDirectory).
 //!
 //! The index maps `(scope, label name, label value)` to the series carrying that label. Series
-//! are numbered in insertion order, so series created together, such as the series of one scrape
-//! target, share compressed bitmap containers. A value carried by a single series costs its
-//! bytes and about 14 more. Two to four ordinals share an inline slot. The fifth
-//! promotes that slot to a Roaring bitmap.
+//! are numbered in insertion order inside each generation. The mapping and postings
+//! are published under one lock. Only durable IDs can escape a generation, even
+//! when a queued insert, another scope or a retry gets the same ordinal.
+//! A value carried by a single series costs its
+//! bytes and about 14 more. Two to four ordinals share an inline slot. Short lists
+//! of nearby ordinals use 16-bit offsets before growing into a Roaring bitmap.
 //!
 //! Every clone of a directory shares the eager index. It can therefore hold series
 //! that one clone never published, or the labels a discarded staged write gave to a series ID.
@@ -28,10 +30,16 @@ use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, TryLockError};
 
+mod pages;
+pub use pages::LabelPagePlan;
+
 /// Queued inserts beyond this count wait for the readers instead of growing the queue.
 const MAX_QUEUED: usize = 1 << 16;
 /// A posting holds one ordinal or, with this bit set, a repeated posting's slot.
 const MANY: u32 = 1 << 31;
+/// One Roaring container per posting. Any two ordinals in a generation
+/// also fit the distance encoding of a short posting.
+const GENERATION_ROWS: usize = 1 << 16;
 /// Candidate sets below this size are not narrowed further by testing every value of a label.
 const PREDICATE_FLOOR: u64 = 64;
 /// Keep small dictionaries (including most grouping labels) fully searchable.
@@ -71,12 +79,16 @@ impl LabelTerm<'_> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LabelIndexStats {
     pub series: u64,
-    /// Distinct posting lists. Compacted values can share a list on a collision.
+    /// Physical lists summed across generations. Compacted values can share a list.
     pub postings: u64,
     /// `(series, label)` entries.
     pub entries: u64,
     /// Estimated heap footprint.
     pub heap_bytes: u64,
+    /// Subset of series served from immutable scratch pages.
+    pub paged_series: u64,
+    /// Logical file lengths, independent of OS page residency.
+    pub page_bytes: u64,
 }
 
 impl std::ops::AddAssign for LabelIndexStats {
@@ -85,12 +97,14 @@ impl std::ops::AddAssign for LabelIndexStats {
         self.postings += other.postings;
         self.entries += other.entries;
         self.heap_bytes += other.heap_bytes;
+        self.paged_series += other.paged_series;
+        self.page_bytes += other.page_bytes;
     }
 }
 
 #[derive(Default)]
 pub struct LabelIndex {
-    state: RwLock<IndexState>,
+    state: RwLock<Generations>,
     queued: Mutex<Vec<QueuedSeries>>,
     // Permanent once set. Readers still use the state lock for publication.
     demoted: AtomicBool,
@@ -105,6 +119,14 @@ struct IndexCharge {
 }
 
 impl IndexCharge {
+    fn empty(cache: Arc<LabelCache>) -> Self {
+        Self {
+            cache,
+            bytes: 0,
+            measured: 0,
+        }
+    }
+
     fn queued(cache: &Arc<LabelCache>, labels: &[CanonicalLabel], slots: usize) -> Option<Self> {
         let bytes = labels
             .iter()
@@ -278,6 +300,114 @@ impl SeriesIds {
     }
 }
 
+/// A read guard pins all the mappings until the last ordinal has been
+/// translated. A directory snapshot needs no pin after it has stable IDs.
+#[derive(Default)]
+struct Generations {
+    active: IndexState,
+    sealed: Vec<Arc<IndexState>>,
+    pages: Option<Arc<pages::Pages>>,
+    headers: Option<IndexCharge>,
+    /// A sealed dictionary may have been built before shared pressure rose.
+    next_compaction: usize,
+    rollover_rows: Option<usize>,
+}
+
+impl Generations {
+    fn iter(&self) -> impl Iterator<Item = &IndexState> + Clone {
+        self.sealed
+            .iter()
+            .map(Arc::as_ref)
+            .chain(std::iter::once(&self.active))
+    }
+
+    fn seal(&mut self) -> Option<()> {
+        // Reconcile the last row's reservation before admitting the next
+        // generation. Old postings and their ID tables stay charged.
+        // The immutable source may outlive publication. Its charge travels
+        // with the Arc until the last builder or snapshot releases it.
+        self.active.nested_bytes += (size_of::<IndexState>() + 2 * size_of::<usize>()) as u64;
+        self.active.settle(true).then_some(())?;
+        let next = self
+            .active
+            .charge
+            .as_ref()
+            .map(|charge| IndexCharge::empty(charge.cache.clone()));
+        if self.sealed.len() == self.sealed.capacity() {
+            let old = self.sealed.capacity();
+            let extra = old.max(1);
+            if let Some(next) = &next {
+                let headers = self
+                    .headers
+                    .get_or_insert_with(|| IndexCharge::empty(next.cache.clone()));
+                // A realloc can hold both arrays at once.
+                let peak = (old.checked_mul(2)?.checked_add(extra)?)
+                    .checked_mul(size_of::<Arc<IndexState>>())?;
+                headers.resize(peak, headers.measured).then_some(())?;
+            }
+            self.sealed.try_reserve_exact(extra).ok()?;
+            if let Some(headers) = &mut self.headers {
+                let bytes = self.sealed.capacity() * size_of::<Arc<IndexState>>();
+                headers.resize(bytes, bytes).then_some(())?;
+            }
+        }
+        self.sealed.push(Arc::new(std::mem::take(&mut self.active)));
+        self.active.charge = next;
+        Some(())
+    }
+
+    fn insert_series(
+        &mut self,
+        scope: ScopeId,
+        series: SeriesId,
+        labels: &[CanonicalLabel],
+    ) -> bool {
+        let rows = self.rollover_rows.unwrap_or(GENERATION_ROWS);
+        if self.active.series.len() >= rows && self.seal().is_none() {
+            self.active.demote();
+        }
+        // As with the active generation, check pressure at block boundaries.
+        // Repack at most one older generation per check. Its ordinal mapping
+        // is immutable, and no reader can see an intermediate dictionary.
+        if self.next_compaction < self.sealed.len()
+            && self.active.series.len() % IDS_PER_BLOCK == 0
+            && self
+                .active
+                .charge
+                .as_ref()
+                .is_some_and(|c| c.cache.under_pressure())
+        {
+            if let Some(generation) = Arc::get_mut(&mut self.sealed[self.next_compaction]) {
+                if generation.compact_to_fit(0).is_none() {
+                    self.active.demote();
+                }
+                self.next_compaction += 1;
+            }
+        }
+        if self.active.insert_series(scope, series, labels) {
+            return true;
+        }
+        // An eager index is only usable if it covers every generation.
+        self.sealed = Vec::new();
+        self.pages = None;
+        self.headers = None;
+        false
+    }
+
+    fn stats(&self) -> LabelIndexStats {
+        let mut stats = self.active.stats();
+        stats.heap_bytes += (self.sealed.capacity() * size_of::<Arc<IndexState>>()) as u64;
+        if let Some(pages) = &self.pages {
+            stats += pages.stats();
+        }
+        for generation in &self.sealed {
+            stats += generation.stats();
+        }
+        stats
+    }
+}
+
+/// All ordinal-bearing structures belong to this one generation.
 #[derive(Default)]
 struct IndexState {
     charge: Option<IndexCharge>,
@@ -405,7 +535,28 @@ fn fingerprint(hasher: &impl BuildHasher, value: &[u8]) -> u32 {
 /// MANY cannot be an ordinal, so unused positions need no separate length field.
 enum RepeatedPosting {
     Inline([u32; 4]),
-    Bitmap(BitmapPosting),
+    Packed {
+        base: u32,
+        offsets: Vec<u16>,
+    },
+    Bitmap {
+        bits: RoaringBitmap,
+        capacity: BitmapCapacity,
+    },
+}
+
+// A pod often contributes only a handful of series on one tablet. Avoid
+// allocating Roaring's initial four container headers for each such value.
+// Bound the replay work of a promotion, even for very dense labels.
+const FIRST_PACKED: usize = 8;
+const MAX_PACKED: usize = 128;
+
+fn packed_ordinals(base: u32, offsets: &[u16]) -> impl Iterator<Item = u32> + '_ {
+    offsets.iter().map(move |&offset| base + u32::from(offset))
+}
+
+fn fits_packed(base: u32, len: usize, ordinal: u32) -> bool {
+    len < MAX_PACKED && ordinal - base <= u32::from(u16::MAX)
 }
 
 #[derive(Default)]
@@ -425,61 +576,103 @@ fn inline_ordinals(ids: &[u32; 4]) -> &[u32] {
 
 impl RepeatedPosting {
     fn promotion_cost(&self, ordinal: u32) -> Option<usize> {
-        let ids = match self {
-            Self::Inline(ids) => ids,
-            Self::Bitmap(bitmap) => {
+        match self {
+            Self::Inline(ids) => {
+                if ids[3] == MANY || ids[3] == ordinal {
+                    return None;
+                }
+                if fits_packed(ids[0], ids.len(), ordinal) {
+                    return Some(FIRST_PACKED * size_of::<u16>());
+                }
+                Some(BitmapCapacity::cost(ids.iter().copied().chain([ordinal])))
+            }
+            Self::Packed { base, offsets } => {
+                if offsets
+                    .last()
+                    .is_some_and(|&last| *base + u32::from(last) == ordinal)
+                {
+                    return None;
+                }
+                if fits_packed(*base, offsets.len(), ordinal) {
+                    return (offsets.len() == offsets.capacity())
+                        .then_some(offsets.len() * size_of::<u16>());
+                }
+                // The old offsets stay live while building the bitmap. Reserve
+                // the entire new allocation, then settle against net growth.
+                Some(BitmapCapacity::cost(
+                    packed_ordinals(*base, offsets).chain([ordinal]),
+                ))
+            }
+            Self::Bitmap { capacity, .. } => {
                 // Copy only the three counters. The same accounting code
                 // predicts a new container or an array capacity jump.
-                let mut estimate = bitmap.capacity;
+                let mut estimate = *capacity;
                 let bytes = estimate.account_insert(ordinal) as usize;
-                return (bytes != 0).then_some(bytes);
+                (bytes != 0).then_some(bytes)
             }
-        };
-        if ids[3] == MANY || ids[3] == ordinal {
-            return None;
         }
-        let mut estimate = BitmapCapacity::default();
-        let mut bytes = 0;
-        for id in ids.iter().copied().chain([ordinal]) {
-            bytes += estimate.account_insert(id) as usize;
-        }
-        Some(bytes)
     }
 
     /// Return only the growth outside the slot vector. Ordinals are nondecreasing.
     fn insert(&mut self, ordinal: u32) -> u64 {
-        let ids = match self {
-            Self::Bitmap(bitmap) => return bitmap.insert(ordinal),
-            Self::Inline(ids) => ids,
+        let (next, growth) = match self {
+            Self::Inline(ids) => {
+                let len = inline_ordinals(ids).len();
+                if ids[len - 1] == ordinal {
+                    return 0;
+                }
+                if len < ids.len() {
+                    ids[len] = ordinal;
+                    return 0;
+                }
+                let base = ids[0];
+                if fits_packed(base, len, ordinal) {
+                    let mut offsets = Vec::with_capacity(FIRST_PACKED);
+                    offsets.extend(
+                        ids.iter()
+                            .copied()
+                            .chain([ordinal])
+                            .map(|id| (id - base) as u16),
+                    );
+                    let bytes = offsets.capacity() * size_of::<u16>();
+                    (Self::Packed { base, offsets }, bytes as u64)
+                } else {
+                    Self::bitmap(ids.iter().copied().chain([ordinal]))
+                }
+            }
+            Self::Packed { base, offsets } => {
+                let delta = ordinal - *base;
+                if offsets.last().copied().map(u32::from) == Some(delta) {
+                    return 0;
+                }
+                let old = offsets.capacity();
+                if fits_packed(*base, offsets.len(), ordinal) {
+                    if offsets.len() == old {
+                        offsets.reserve_exact(old);
+                    }
+                    offsets.push(delta as u16);
+                    return ((offsets.capacity() - old) * size_of::<u16>()) as u64;
+                }
+                let (bitmap, bytes) =
+                    Self::bitmap(packed_ordinals(*base, offsets).chain([ordinal]));
+                (bitmap, bytes - (old * size_of::<u16>()) as u64)
+            }
+            Self::Bitmap { bits, capacity } => return capacity.insert(bits, ordinal),
         };
-        let len = inline_ordinals(ids).len();
-        if ids[len - 1] == ordinal {
-            return 0;
-        }
-        if len < ids.len() {
-            ids[len] = ordinal;
-            return 0;
-        }
-        // Replay in order so even ordinals in different containers are charged.
-        let mut bitmap = BitmapPosting::default();
-        let mut bytes = 0;
-        for &id in ids.iter() {
-            bytes += bitmap.insert(id);
-        }
-        bytes += bitmap.insert(ordinal);
-        *self = Self::Bitmap(bitmap);
-        bytes
+        *self = next;
+        growth
+    }
+
+    fn bitmap(ids: impl Iterator<Item = u32>) -> (Self, u64) {
+        let mut bits = RoaringBitmap::new();
+        let mut capacity = BitmapCapacity::default();
+        let bytes = ids.map(|id| capacity.insert(&mut bits, id)).sum();
+        (Self::Bitmap { bits, capacity }, bytes)
     }
 }
 
 /// Ordinals arrive in increasing order. Only the last 16-bit Roaring
 /// container can grow, so accounting never has to walk earlier containers.
-#[derive(Default)]
-struct BitmapPosting {
-    bits: RoaringBitmap,
-    capacity: BitmapCapacity,
-}
-
 #[derive(Clone, Copy, Default)]
 struct BitmapCapacity {
     containers: u16,
@@ -487,16 +680,19 @@ struct BitmapCapacity {
     last_len: u16,
 }
 
-impl BitmapPosting {
-    fn insert(&mut self, ordinal: u32) -> u64 {
-        if !self.bits.insert(ordinal) {
+impl BitmapCapacity {
+    fn cost(ids: impl Iterator<Item = u32>) -> usize {
+        let mut estimate = Self::default();
+        ids.map(|id| estimate.account_insert(id) as usize).sum()
+    }
+
+    fn insert(&mut self, bits: &mut RoaringBitmap, ordinal: u32) -> u64 {
+        if !bits.insert(ordinal) {
             return 0;
         }
-        self.capacity.account_insert(ordinal)
+        self.account_insert(ordinal)
     }
-}
 
-impl BitmapCapacity {
     // Also used to size a promotion before allocating any Roaring containers.
     fn account_insert(&mut self, ordinal: u32) -> u64 {
         let key = (ordinal >> 16) as u16;
@@ -641,14 +837,37 @@ impl LabelValues {
 enum Posting<'a> {
     One(u32),
     Few(&'a [u32; 4]),
+    Packed(u32, &'a [u16]),
     Many(&'a RoaringBitmap),
 }
 
 impl Posting<'_> {
+    fn visit(self, mut add: impl FnMut(u32)) {
+        match self {
+            Self::One(ordinal) => add(ordinal),
+            Self::Few(ids) => inline_ordinals(ids).iter().copied().for_each(add),
+            Self::Packed(base, offsets) => packed_ordinals(base, offsets).for_each(add),
+            Self::Many(bits) => bits.iter().for_each(add),
+        }
+    }
+
+    fn contains(self, ordinal: u32) -> bool {
+        match self {
+            Self::One(single) => single == ordinal,
+            Self::Few(ids) => inline_ordinals(ids).contains(&ordinal),
+            Self::Packed(base, offsets) => ordinal
+                .checked_sub(base)
+                .and_then(|delta| u16::try_from(delta).ok())
+                .is_some_and(|delta| offsets.binary_search(&delta).is_ok()),
+            Self::Many(bits) => bits.contains(ordinal),
+        }
+    }
+
     fn len(self) -> u64 {
         match self {
             Self::One(_) => 1,
             Self::Few(ids) => inline_ordinals(ids).len() as u64,
+            Self::Packed(_, offsets) => offsets.len() as u64,
             Self::Many(bitmap) => bitmap.len(),
         }
     }
@@ -663,6 +882,7 @@ impl Posting<'_> {
                     out.insert(ordinal);
                 }
             }
+            Self::Packed(base, offsets) => out.extend(packed_ordinals(base, offsets)),
             Self::Many(bitmap) => *out |= bitmap,
         }
     }
@@ -675,6 +895,11 @@ impl Posting<'_> {
             Self::Few(ids) => {
                 for &ordinal in inline_ordinals(ids) {
                     out.remove(ordinal);
+                }
+            }
+            Self::Packed(base, offsets) => {
+                for id in packed_ordinals(base, offsets) {
+                    out.remove(id);
                 }
             }
             Self::Many(bitmap) => *out -= bitmap,
@@ -943,7 +1168,8 @@ impl IndexState {
         } else {
             match &self.repeated[(raw & !MANY) as usize] {
                 RepeatedPosting::Inline(ids) => Posting::Few(ids),
-                RepeatedPosting::Bitmap(bitmap) => Posting::Many(&bitmap.bits),
+                RepeatedPosting::Packed { base, offsets } => Posting::Packed(*base, offsets),
+                RepeatedPosting::Bitmap { bits, .. } => Posting::Many(bits),
             }
         }
     }
@@ -991,6 +1217,115 @@ impl IndexState {
         let mut count = 0;
         self.for_each_posting(values, value, |posting| count += posting.len());
         count
+    }
+
+    // For exact filters, start with the shortest posting and check those
+    // ordinals directly. Keep the bitmap planner for broad intersections,
+    // predicates, disjunctions and compact dictionaries with possible collisions.
+    #[inline]
+    fn exact_postings<'a>(
+        &'a self,
+        index: &'a ScopeIndex,
+        terms: &[LabelTerm<'_>],
+    ) -> Option<smallvec::SmallVec<[Posting<'a>; 4]>> {
+        let mut postings = smallvec::SmallVec::<[Posting<'_>; 4]>::new();
+        for term in terms {
+            let LabelTerm::Require {
+                name,
+                values: ValueSelector::Exact(value),
+            } = term
+            else {
+                return None;
+            };
+            let Some(column) = index.values(&self.hasher, name) else {
+                return Some(smallvec::SmallVec::new());
+            };
+            let LabelValues::Exact(dict) = column else {
+                return None;
+            };
+            let Some(at) = dict.find(self.hasher.hash_one(*value), value) else {
+                return Some(smallvec::SmallVec::new());
+            };
+            let posting = self.posting(dict.postings[at as usize]);
+            postings.push(posting);
+        }
+        let (at, shortest) = postings.iter().enumerate().min_by_key(|(_, p)| p.len())?;
+        if postings.len() > 1 && shortest.len() > MAX_PACKED as u64 {
+            return None;
+        }
+        let first = postings.swap_remove(at);
+        // Each posting is a set of ordinals drawn from this index. A
+        // posting as large as the entire index cannot narrow the result.
+        postings.retain(|p| p.len() != self.series.len() as u64);
+        postings.push(first);
+        Some(postings)
+    }
+
+    fn append_posting(
+        &self,
+        posting: Posting<'_>,
+        filters: &[Posting<'_>],
+        ids: &mut Vec<SeriesId>,
+        admit: &mut impl FnMut(usize) -> bool,
+    ) -> Option<()> {
+        let count = posting.len() as usize;
+        admit(ids.len().checked_add(count)?).then_some(())?;
+        ids.reserve(count);
+        posting.visit(|ordinal| {
+            if filters.iter().all(|filter| filter.contains(ordinal)) {
+                if let Some(id) = self.series.get(ordinal as usize) {
+                    ids.push(id);
+                }
+            }
+        });
+        Some(())
+    }
+
+    fn append_candidates(
+        &self,
+        index: &ScopeIndex,
+        clauses: &[Vec<LabelTerm<'_>>],
+        ids: &mut Vec<SeriesId>,
+        admit: &mut impl FnMut(usize) -> bool,
+    ) -> Option<()> {
+        if let [terms] = clauses {
+            // No intersection or ordering work for the common single term.
+            // Compact columns still need every colliding fingerprint.
+            if let [LabelTerm::Require {
+                name,
+                values: ValueSelector::Exact(value),
+            }] = terms.as_slice()
+            {
+                let Some(column) = index.values(&self.hasher, name) else {
+                    return Some(());
+                };
+                let mut result = Some(());
+                self.for_each_posting(column, value, |posting| {
+                    if result.is_some() {
+                        result = self.append_posting(posting, &[], ids, admit);
+                    }
+                });
+                return result;
+            }
+            if let Some(mut postings) = self.exact_postings(index, terms) {
+                let Some(first) = postings.pop() else {
+                    return Some(());
+                };
+                return self.append_posting(first, &postings, ids, admit);
+            }
+        }
+        let mut ordinals = RoaringBitmap::new();
+        for terms in clauses {
+            // Dropping an unrestricted branch would narrow the disjunction.
+            ordinals |= self.clause(index, terms)?;
+            admit(ids.len().checked_add(ordinals.len() as usize)?).then_some(())?;
+        }
+        ids.extend(
+            ordinals
+                .iter()
+                .filter_map(|ordinal| self.series.get(ordinal as usize)),
+        );
+        Some(())
     }
 
     /// A conjunction needs at least one usable positive term. A compacted
@@ -1080,21 +1415,21 @@ impl IndexState {
             postings: self.postings,
             entries: self.entries,
             heap_bytes: self.heap_bytes() as u64,
+            ..LabelIndexStats::default()
         }
     }
 }
 
 impl LabelIndex {
     pub(crate) fn with_cache(cache: Option<Arc<LabelCache>>) -> Self {
-        let charge = cache.clone().map(|cache| IndexCharge {
-            cache,
-            bytes: 0,
-            measured: 0,
-        });
+        let charge = cache.clone().map(IndexCharge::empty);
         Self {
-            state: RwLock::new(IndexState {
-                charge,
-                ..IndexState::default()
+            state: RwLock::new(Generations {
+                active: IndexState {
+                    charge,
+                    ..IndexState::default()
+                },
+                ..Generations::default()
             }),
             queued: Mutex::default(),
             demoted: AtomicBool::new(false),
@@ -1104,6 +1439,28 @@ impl LabelIndex {
 
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_generation_rows(&self, rows: usize) {
+        assert!((1..=GENERATION_ROWS).contains(&rows));
+        let mut state = self.state.write().unwrap();
+        assert_eq!(state.stats().series, 0);
+        state.rollover_rows = Some(rows);
+    }
+
+    /// A cold tablet should not hold a nearly full dictionary just
+    /// because other tablets use little memory. Retain at least 8K rows
+    /// to bound page fan-out. Never block on concurrent readers here.
+    pub(crate) fn tune_generation(&self, share: usize) {
+        if self.cache.is_some() {
+            if let Ok(mut state) = self.state.try_write() {
+                // Allow an open generation to coexist with the previous
+                // sealed one. Actual allocations still use the shared cache.
+                let rows = (share / (2 * 128)).clamp(8192, GENERATION_ROWS);
+                state.rollover_rows = Some(1usize << rows.ilog2());
+            }
+        }
     }
 
     /// Indexes a series. Inserting the same series again only adds a duplicate candidate.
@@ -1165,7 +1522,7 @@ impl LabelIndex {
 
     fn insert_after_drain(
         &self,
-        state: &mut IndexState,
+        state: &mut Generations,
         scope: ScopeId,
         series: SeriesId,
         labels: &[CanonicalLabel],
@@ -1183,9 +1540,9 @@ impl LabelIndex {
         drop(discarded);
     }
 
-    /// Count all matching postings (including compact fingerprint collisions)
-    /// before expanding any ordinals. An oversized eager result must not trigger
-    /// a second, directory-wide lookup.
+    /// Count all resident postings, including compact fingerprint collisions,
+    /// before expanding them. Each page checks the remaining room before
+    /// translation. An oversized result must not trigger a directory scan.
     pub(crate) fn bounded_metric_candidates(
         &self,
         scope: ScopeId,
@@ -1194,16 +1551,19 @@ impl LabelIndex {
         on_demoted: impl FnOnce() -> Option<Vec<SeriesId>>,
     ) -> Option<Vec<SeriesId>> {
         let state = self.state.read().ok()?;
-        if state.overflowed {
+        if state.active.overflowed {
             drop(state);
             return on_demoted();
         }
-        let values = state
-            .scopes
-            .get(&scope)
-            .and_then(|index| index.values(&state.hasher, b"__name__"));
-        let count = usize::try_from(values.map_or(0, |values| state.count(values, metric))).ok()?;
-        let room = max_ids.checked_sub(count)?;
+        let values = state.iter().filter_map(|generation| {
+            let index = generation.scopes.get(&scope)?;
+            Some((generation, index.values(&generation.hasher, b"__name__")?))
+        });
+        let room = values
+            .clone()
+            .try_fold(max_ids, |room, (generation, column)| {
+                room.checked_sub(usize::try_from(generation.count(column, metric)).ok()?)
+            })?;
 
         // Keep the state lock through the queue snapshot, as in candidates().
         // Charge duplicates too, before sorting and deduplicating in place.
@@ -1213,29 +1573,27 @@ impl LabelIndex {
         if pending_count > room {
             return None;
         }
-        let total = count + pending_count;
+        let total = max_ids - room + pending_count;
+        let pages = state.pages.clone();
         let mut ids = Vec::with_capacity(total);
         if pending_count != 0 {
             ids.extend(pending.map(|entry| entry.series));
         }
         drop(queued);
-        if let Some(values) = values {
+        for (generation, column) in values {
             let mut add = |ordinal: u32| {
-                if let Some(id) = state.series.get(ordinal as usize) {
+                if let Some(id) = generation.series.get(ordinal as usize) {
                     ids.push(id);
                 }
             };
-            state.for_each_posting(values, metric, |posting| match posting {
-                Posting::One(ordinal) => add(ordinal),
-                Posting::Few(ordinals) => {
-                    inline_ordinals(ordinals).iter().copied().for_each(&mut add)
-                }
-                Posting::Many(bits) => bits.iter().for_each(&mut add),
-            });
+            generation.for_each_posting(column, metric, |posting| posting.visit(&mut add));
         }
         drop(state);
         if ids.len() != total {
             return None;
+        }
+        if let Some(pages) = pages {
+            pages.append_metric(scope, metric, max_ids, &mut ids)?;
         }
         ids.sort_unstable();
         ids.dedup();
@@ -1249,34 +1607,47 @@ impl LabelIndex {
         scope: ScopeId,
         clauses: &[Vec<LabelTerm<'_>>],
     ) -> Option<Vec<SeriesId>> {
+        self.candidates_if(scope, clauses, |_| true)
+    }
+
+    /// Check the cumulative expansion before allocating or translating the
+    /// next posting. Rejecting any generation or the queue discards the prefix.
+    pub(crate) fn candidates_if(
+        &self,
+        scope: ScopeId,
+        clauses: &[Vec<LabelTerm<'_>>],
+        mut admit: impl FnMut(usize) -> bool,
+    ) -> Option<Vec<SeriesId>> {
         if clauses
             .iter()
             .any(|terms| !terms.iter().any(LabelTerm::restricts))
         {
             return None;
         }
-        let state = self.state.read().ok().filter(|state| !state.overflowed)?;
-        let mut ordinals = RoaringBitmap::new();
-        if let Some(index) = state.scopes.get(&scope) {
-            for terms in clauses {
-                // Dropping an unrestricted branch would narrow the disjunction.
-                ordinals |= state.clause(index, terms)?;
+        let state = self
+            .state
+            .read()
+            .ok()
+            .filter(|state| !state.active.overflowed)?;
+        let mut out = Vec::new();
+        let pages = state.pages.clone();
+        for generation in state.iter() {
+            if let Some(index) = generation.scopes.get(&scope) {
+                generation.append_candidates(index, clauses, &mut out, &mut admit)?;
             }
         }
-        let mut out: Vec<SeriesId> = ordinals
-            .iter()
-            .filter_map(|ordinal| state.series.get(ordinal as usize))
-            .collect();
         // Hold the read lock so no insert can fold the queue between the two reads.
         let queued = self.queued.lock().ok()?;
-        out.extend(
-            queued
-                .iter()
-                .filter(|entry| entry.scope == scope)
-                .map(|entry| entry.series),
-        );
+        for entry in queued.iter().filter(|entry| entry.scope == scope) {
+            admit(out.len().checked_add(1)?).then_some(())?;
+            out.push(entry.series);
+        }
         drop(queued);
         drop(state);
+        // Never fault in a scratch page while holding the insert lock.
+        if let Some(pages) = pages {
+            pages.append_candidates(scope, clauses, &mut out, &mut admit)?;
+        }
         out.sort_unstable();
         out.dedup();
         Some(out)
@@ -1306,7 +1677,7 @@ fn remember(last: &mut Vec<(u32, u32)>, position: usize, entry: (u32, u32)) {
 
 impl fmt::Debug for LabelIndex {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let series = self.state.read().map_or(0, |s| s.series.len());
+        let series = self.state.read().map_or(0, |s| s.stats().series);
         f.debug_struct("LabelIndex")
             .field("series", &series)
             .finish_non_exhaustive()
@@ -1441,7 +1812,7 @@ mod tests {
         let wide = id(1, SeriesId::MAX_LOCAL_ID);
         index.insert(scope, first, &row);
         {
-            let state = index.state.read().unwrap();
+            let state = &index.state.read().unwrap().active;
             assert_eq!(series_allocations(&state.series), 4 * size_of::<u32>());
             assert_eq!(cache.measured_bytes(), state.heap_bytes());
             assert_eq!(cache.stats().eager_bytes, state.heap_bytes());
@@ -1481,7 +1852,8 @@ mod tests {
                 index.insert(scope, id(1, n as u64), &row);
             }
             let before = {
-                let mut state = index.state.write().unwrap();
+                let mut guard = index.state.write().unwrap();
+                let state = &mut guard.active;
                 assert!(state.settle(true));
                 assert_eq!(state.series.append_cost(wide).0, replacement);
                 state.heap_bytes()
@@ -1650,7 +2022,10 @@ mod tests {
 
     #[test]
     fn bounded_metric_counts_all_compact_collisions_before_expanding_a_bitmap() {
-        let index = LabelIndex::new();
+        let index = Arc::new(LabelIndex::with_cache(Some(Arc::new(LabelCache::new(
+            1 << 20,
+        )))));
+        index.set_generation_rows(6);
         let scope = ScopeId(1);
         for n in 1..=6 {
             let metric = if n == 1 { "other" } else { "up" };
@@ -1664,8 +2039,9 @@ mod tests {
         assert!(ids.capacity() <= 5);
         {
             // Force both original postings to have the same fingerprint.
-            let mut state = index.state.write().unwrap();
-            let IndexState { scopes, hasher, .. } = &mut *state;
+            let mut guard = index.state.write().unwrap();
+            let state = &mut guard.active;
+            let IndexState { scopes, hasher, .. } = state;
             let values = &mut scopes.get_mut(&scope).unwrap().names[0].1;
             let LabelValues::Exact(dict) = values else {
                 panic!("exact dictionary")
@@ -1681,6 +2057,164 @@ mod tests {
         }
         assert_eq!(read(5), None);
         assert_eq!(read(6), Some((1..=6).map(|n| id(1, n)).collect::<Vec<_>>()));
+        index.insert(scope, id(1, 7), &labels(&[("__name__", "new")]));
+        assert!(index.page_plan().unwrap().publish(page_writer()).unwrap());
+        assert_eq!(read(5), None);
+        assert_eq!(read(6), Some((1..=6).map(|n| id(1, n)).collect::<Vec<_>>()));
+        assert_eq!(
+            index.candidates(scope, &[vec![exact("__name__", "up")]]),
+            read(6)
+        );
+    }
+
+    fn page_writer() -> hourwing_faultfs::PageWriter {
+        use hourwing_faultfs::{Fs, RealFs};
+        RealFs::default()
+            .page_writer(&std::env::temp_dir())
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn smaller_tablet_share_rolls_over_on_the_next_insert_without_renumbering() {
+        let index = Arc::new(LabelIndex::with_cache(Some(Arc::new(LabelCache::new(
+            8 << 20,
+        )))));
+        let scope = ScopeId(1);
+        let row = labels(&[("__name__", "requests")]);
+        for i in 1..=8200 {
+            index.insert(scope, id(1, i), &row);
+        }
+        {
+            let reader = index.state.read().unwrap();
+            index.tune_generation(1);
+            assert_eq!(reader.rollover_rows, None);
+        }
+        index.tune_generation(1);
+        assert!(index.page_plan().is_none());
+        index.insert(scope, id(1, 8201), &row);
+        assert!(index.page_plan().unwrap().publish(page_writer()).unwrap());
+        index.tune_generation(usize::MAX);
+        assert_eq!(
+            index.state.read().unwrap().rollover_rows,
+            Some(GENERATION_ROWS)
+        );
+        let got = index
+            .bounded_metric_candidates(scope, b"requests", 8201, || panic!("demoted"))
+            .unwrap();
+        assert_eq!(got, (1..=8201).map(|i| id(1, i)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn page_publication_preserves_queued_rows_scopes_and_reader_charges() {
+        let cache = Arc::new(LabelCache::new(4 << 20));
+        let index = Arc::new(LabelIndex::with_cache(Some(cache.clone())));
+        index.set_generation_rows(2);
+        let scope = ScopeId(1);
+        let other = ScopeId(2);
+        let a = id(4, 1);
+        let b = id(2, SeriesId::MAX_LOCAL_ID);
+        let c = id(0, 5);
+        let row = |v| labels(&[("__name__", "requests"), ("pod", v)]);
+        let all = [vec![exact("__name__", "requests")]];
+        let metric =
+            |max| index.bounded_metric_candidates(scope, b"requests", max, || panic!("demoted"));
+        index.insert(scope, a, &row("a"));
+        index.insert(other, id(1, 42), &row("a"));
+        index.insert(scope, b, &row("b"));
+        let slow = index.page_plan().unwrap();
+        let first = index.page_plan().unwrap();
+        let pin = index.state.read().unwrap();
+        index.insert(scope, a, &row("a"));
+        index.insert(scope, c, &row("c"));
+        assert_eq!(pin.sealed[0].series.get(0), Some(a));
+        drop(pin);
+        assert!(first.publish(page_writer()).unwrap());
+        assert_eq!(index.stats().paged_series, 2);
+        assert_eq!(metric(3), None);
+        assert_eq!(metric(4), Some(vec![c, b, a]));
+        index.insert(other, id(1, 43), &row("b"));
+        let reader = index.state.read().unwrap().pages.clone().unwrap();
+        assert!(index.page_plan().unwrap().publish(page_writer()).unwrap());
+        assert!(!slow.publish(page_writer()).unwrap());
+        assert!(index.page_plan().is_none());
+        assert_eq!(index.stats().paged_series, 4);
+        let mut pinned_ids = Vec::new();
+        reader
+            .append_candidates(scope, &all, &mut pinned_ids, &mut |_| true)
+            .unwrap();
+        assert_eq!(pinned_ids, [a]);
+        assert!(cache.measured_bytes() > index.stats().heap_bytes as usize);
+        drop(reader);
+        assert_eq!(cache.measured_bytes(), index.stats().heap_bytes as usize);
+        assert_eq!(metric(3), None);
+        assert_eq!(metric(4), Some(vec![c, b, a]));
+        assert!(metric(4).unwrap().capacity() <= 4);
+        assert_eq!(index.candidates_if(scope, &all, |n| n <= 3), None);
+        assert_eq!(
+            index.candidates_if(scope, &all, |n| n <= 4),
+            Some(vec![c, b, a])
+        );
+        assert_eq!(
+            index.candidates(scope, &[vec![exact("pod", "a")]]),
+            Some(vec![a])
+        );
+        assert_eq!(
+            index.candidates(other, &[vec![exact("pod", "a")]]),
+            Some(vec![id(1, 42)])
+        );
+        let alternatives = [vec![exact("pod", "b")], vec![exact("pod", "c")]];
+        assert_eq!(index.candidates(scope, &alternatives), Some(vec![c, b]));
+        let predicate = LabelTerm::Require {
+            name: b"pod",
+            values: ValueSelector::Matching(&Prefix(b"a")),
+        };
+        assert_eq!(
+            index.candidates(scope, &[vec![exact("pod", "b")], vec![predicate]]),
+            None
+        );
+        for _ in 0..2 {
+            let mut image = index.page_to_trim().unwrap();
+            image.unpin();
+        }
+        assert_eq!(index.candidates(scope, &all), Some(vec![c, b, a]));
+        drop(index);
+        assert_eq!((cache.stats().eager_bytes, cache.measured_bytes()), (0, 0));
+    }
+
+    #[test]
+    fn failed_page_build_keeps_the_complete_source_and_releases_reservations() {
+        let budget = 1 << 20;
+        let cache = Arc::new(LabelCache::new(budget));
+        let index = Arc::new(LabelIndex::with_cache(Some(cache.clone())));
+        index.set_generation_rows(1);
+        for n in 1..=3 {
+            index.insert(ScopeId(1), id(1, n), &labels(&[("job", "a")]));
+        }
+        let before = index.stats();
+        let held = budget * 3 / 4 - cache.stats().eager_bytes - 4096;
+        assert!(cache.resize(0, held));
+        let charged = cache.stats().eager_bytes;
+        assert!(index.page_plan().unwrap().publish(page_writer()).is_err());
+        assert_eq!(cache.stats().eager_bytes, charged);
+        assert!(cache.resize(held, 0));
+        let mut invalid = page_writer();
+        invalid.append(b"occupied").unwrap();
+        assert!(index.page_plan().unwrap().publish(invalid).is_err());
+        assert_eq!(index.stats(), before);
+        let query = || index.candidates(ScopeId(1), &[vec![exact("job", "a")]]);
+        assert_eq!(query(), Some(vec![id(1, 1), id(1, 2), id(1, 3)]));
+        assert!(index.page_plan().unwrap().publish(page_writer()).unwrap());
+        assert_eq!(query(), Some(vec![id(1, 1), id(1, 2), id(1, 3)]));
+        let stale = index.page_plan().unwrap();
+        let held = budget * 3 / 4 - cache.stats().eager_bytes;
+        assert!(cache.resize(0, held));
+        index.insert(ScopeId(1), id(1, 4), &labels(&[("job", "b")]));
+        assert!(cache.resize(held, 0));
+        assert!(!stale.publish(page_writer()).unwrap());
+        assert_eq!(index.stats(), LabelIndexStats::default());
+        assert_eq!(query(), None);
+        assert_eq!((cache.stats().eager_bytes, cache.measured_bytes()), (0, 0));
     }
 
     #[test]
@@ -1693,11 +2227,11 @@ mod tests {
             let before = cache.measured_bytes();
             let next = id(1, u64::from(n));
             let allowance = {
-                let state = index.state.read().unwrap();
+                let state = &index.state.read().unwrap().active;
                 state.first_row_cost(&row) + state.series.append_cost(next).0
             };
             index.insert(ScopeId(n), next, &row);
-            let state = index.state.read().unwrap();
+            let state = &index.state.read().unwrap().active;
             if n <= 32 {
                 assert_eq!(state.scopes.len(), n as usize);
             }
@@ -1735,14 +2269,23 @@ mod tests {
         pinned.insert(scope, id(2, 1), &row);
         let retained = cache.measured_bytes();
         let index = LabelIndex::with_cache(Some(cache.clone()));
-        for n in 1..=4 {
+        for n in 1..=MAX_PACKED as u64 {
             index.insert(scope, id(1, n), &row);
         }
-        assert!(index.state.write().unwrap().settle(true));
+        assert!(index.state.write().unwrap().active.settle(true));
         // Leave room for the payload and ID growth, but not the first bitmap.
-        let other = budget * 3 / 4 - cache.stats().eager_bytes - 160;
+        let next = id(1, MAX_PACKED as u64 + 1);
+        let id_cost = index
+            .state
+            .read()
+            .unwrap()
+            .active
+            .series
+            .append_cost(next)
+            .0;
+        let other = budget * 3 / 4 - cache.stats().eager_bytes - id_cost - 160;
         assert!(cache.resize(0, other));
-        index.insert(scope, id(1, 5), &row);
+        index.insert(scope, next, &row);
         assert_eq!(cache.stats().demotions, 1);
         assert!(cache.resize(other, 0));
         assert_eq!(cache.measured_bytes(), retained);
@@ -1762,45 +2305,48 @@ mod tests {
         let row: Vec<_> = (0..512)
             .map(|n| CanonicalLabel::new(format!("k{n:03}"), "v").unwrap())
             .collect();
-        // Each new bitmap holds five ordinals in a single container.
-        let bitmap_bytes = row.len() * (4 * 40 + 8 * 2);
-        for fits in [false, true] {
-            let cache = Arc::new(LabelCache::new(budget));
-            let index = LabelIndex::with_cache(Some(cache.clone()));
-            for n in 1..=4 {
-                index.insert(scope, id(1, n), &row);
-            }
-            let mut state = index.state.write().unwrap();
-            assert!(state.settle(true));
-            assert_eq!(state.repeated.len(), row.len());
-            let next = id(1, 5);
-            let id_cost = state.series.append_cost(next).0;
-            let room = if fits {
-                bitmap_bytes + id_cost
-            } else {
-                40 << 10
-            };
-            let other = budget * 3 / 4 - cache.stats().eager_bytes - room;
-            assert!(cache.resize(0, other));
-            // Inspect the write-locked state before settle or demotion can
-            // hide an allocation made without a reservation.
-            assert!(state.reserve(40 << 10).is_some());
-            state.insert(scope, next, pairs(&row));
-            assert_eq!(state.overflowed, !fits);
-            assert!(state
-                .repeated
-                .iter()
-                .all(|slot| matches!(slot, RepeatedPosting::Bitmap(_)) == fits));
-            if fits {
-                assert_eq!(cache.stats().eager_bytes, other + state.heap_bytes());
+        // First allocation, offset vector growth, then conversion. At the
+        // last boundary all old offset buffers are still charged at admission.
+        for (count, bytes) in [(4, 16), (8, 16), (128, 4 * 40 + 256 * 2)] {
+            for fits in [false, true] {
+                let cache = Arc::new(LabelCache::new(budget));
+                let index = LabelIndex::with_cache(Some(cache.clone()));
+                for n in 1..=count {
+                    index.insert(scope, id(1, n), &row);
+                }
+                let mut guard = index.state.write().unwrap();
+                let state = &mut guard.active;
                 assert!(state.settle(true));
-                assert_eq!(cache.measured_bytes(), other + state.heap_bytes());
+                assert_eq!(state.repeated.len(), row.len());
+                let next = id(1, count + 1);
+                let id_cost = state.series.append_cost(next).0;
+                let room = bytes * row.len() + id_cost - usize::from(!fits);
+                let other = budget * 3 / 4 - cache.stats().eager_bytes - room;
+                assert!(cache.resize(0, other));
+                // Inspect the write-locked state before settle or demotion can
+                // hide an allocation made without a reservation.
+                assert!(state.reserve(id_cost + 64).is_some());
+                state.insert(scope, next, pairs(&row));
+                assert_eq!(state.overflowed, !fits);
+                assert!(state.repeated.iter().all(|slot| match slot {
+                    RepeatedPosting::Inline(_) => count == 4 && !fits,
+                    RepeatedPosting::Packed { offsets, .. } =>
+                        offsets.len() == count as usize + usize::from(fits),
+                    RepeatedPosting::Bitmap { bits, .. } =>
+                        count == 128 && fits && bits.len() == 129,
+                }));
+                if fits {
+                    assert_eq!(cache.stats().eager_bytes, budget * 3 / 4);
+                    assert!(state.settle(true));
+                    assert_eq!(cache.stats().eager_bytes, other + state.heap_bytes());
+                    assert_eq!(cache.measured_bytes(), other + state.heap_bytes());
+                }
+                drop(guard);
+                drop(index);
+                assert!(cache.resize(other, 0));
+                assert_eq!(cache.stats().eager_bytes, 0);
+                assert_eq!(cache.measured_bytes(), 0);
             }
-            drop(state);
-            drop(index);
-            assert!(cache.resize(other, 0));
-            assert_eq!(cache.stats().eager_bytes, 0);
-            assert_eq!(cache.measured_bytes(), 0);
         }
     }
 
@@ -1815,7 +2361,8 @@ mod tests {
             for n in 1..=2048 {
                 index.insert(scope, id(1, n), &row);
             }
-            let mut state = index.state.write().unwrap();
+            let mut guard = index.state.write().unwrap();
+            let state = &mut guard.active;
             assert!(state.settle(true));
             let next = id(1, 2049);
             let id_cost = state.series.append_cost(next).0;
@@ -1830,10 +2377,10 @@ mod tests {
             assert_eq!(state.overflowed, !fits);
             assert_eq!(state.repeated.len(), row.len());
             for posting in &state.repeated {
-                let RepeatedPosting::Bitmap(bitmap) = posting else {
+                let RepeatedPosting::Bitmap { bits, .. } = posting else {
                     panic!("expected an existing bitmap");
                 };
-                assert_eq!(bitmap.bits.len(), if fits { 2049 } else { 2048 });
+                assert_eq!(bits.len(), if fits { 2049 } else { 2048 });
             }
             if fits {
                 assert_eq!(cache.stats().eager_bytes, other + state.heap_bytes());
@@ -1868,7 +2415,8 @@ mod tests {
             let index = LabelIndex::with_cache(Some(cache.clone()));
             index.insert(scope, id(1, 1), &row);
             index.insert(scope, id(1, 2), &row[..8]);
-            let mut state = index.state.write().unwrap();
+            let mut guard = index.state.write().unwrap();
+            let state = &mut guard.active;
             assert!(state.settle(true));
             assert_eq!(state.repeated.capacity(), 8);
             let room = 8 * size_of::<RepeatedPosting>() - usize::from(!fits);
@@ -1882,7 +2430,7 @@ mod tests {
             if fits {
                 assert_eq!(cache.stats().eager_bytes, other + state.heap_bytes());
                 assert!(state.settle(true));
-                drop(state);
+                drop(guard);
                 for name in ["k8", "k9"] {
                     assert_eq!(
                         index.candidates(scope, &[vec![exact(name, "v")]]),
@@ -1901,29 +2449,32 @@ mod tests {
         let index = LabelIndex::with_cache(Some(cache.clone()));
         let scope = ScopeId(1);
         let row = labels(&[("job", "m")]);
-        for n in 1..=4 {
+        let next = MAX_PACKED as u64 + 1;
+        for n in 1..next {
             index.insert(scope, id(1, n), &row);
         }
-        // Pause writer 5 after its empty drain. Writer 6 must queue while
-        // the state lock is held, before writer 5 fails its promotion.
-        let mut state = index.state.write().unwrap();
+        // Pause the promoting writer after its empty drain. The next
+        // writer must queue while the state lock is held.
+        let mut guard = index.state.write().unwrap();
+        let state = &mut guard.active;
         assert!(state.settle(true));
-        index.insert(scope, id(1, 6), &row);
+        index.insert(scope, id(1, next + 1), &row);
         assert_eq!(index.queued.lock().unwrap().len(), 1);
-        let other = budget * 3 / 4 - cache.stats().eager_bytes - 160;
+        let id_cost = state.series.append_cost(id(1, next)).0;
+        let other = budget * 3 / 4 - cache.stats().eager_bytes - id_cost - 160;
         assert!(cache.resize(0, other));
-        index.insert_after_drain(&mut state, scope, id(1, 5), &row);
-        assert!(state.overflowed);
+        index.insert_after_drain(&mut guard, scope, id(1, next), &row);
+        assert!(guard.active.overflowed);
         assert_eq!(cache.stats().demotions, 1);
         assert_eq!(cache.stats().eager_bytes, other);
         assert_eq!(cache.measured_bytes(), other);
         assert!(cache.resize(other, 0));
         // Even with the budget restored, a retired queue may never reopen.
-        index.insert(scope, id(1, 7), &row);
+        index.insert(scope, id(1, next + 2), &row);
         assert_eq!(index.queued.lock().unwrap().capacity(), 0);
         assert_eq!(cache.stats().eager_bytes, 0);
         assert_eq!(cache.measured_bytes(), 0);
-        drop(state);
+        drop(guard);
         let terms = [vec![exact("job", "m")]];
         assert!(index.candidates(scope, &terms).is_none());
     }
@@ -1956,7 +2507,7 @@ mod tests {
 
         // A low-cardinality column must not pay for a second array after promotion.
         #[cfg(target_pointer_width = "64")]
-        assert_eq!(size_of::<RepeatedPosting>(), size_of::<BitmapPosting>());
+        assert_eq!(size_of::<RepeatedPosting>(), 32);
 
         let cache = Arc::new(LabelCache::new(4 << 20));
         let index = LabelIndex::with_cache(Some(cache.clone()));
@@ -1966,18 +2517,18 @@ mod tests {
                 let n = (round * VALUES_PER_ROUND + key + 1) as u64;
                 index.insert(scope, id(1, n), &labels(&[("pod", &key.to_string())]));
             }
-            let state = index.state.read().unwrap();
+            let state = &index.state.read().unwrap().active;
             let slots = &state.repeated;
             assert_eq!(slots.len(), if round == 0 { 0 } else { VALUES_PER_ROUND });
             for slot in slots {
-                assert_eq!(matches!(slot, RepeatedPosting::Bitmap(_)), round == 4);
+                assert_eq!(matches!(slot, RepeatedPosting::Packed { .. }), round == 4);
             }
             let column = &state.scopes[&scope];
             let (name, values) = &column.names[0];
             assert_eq!(state.count(values, b"17"), (round + 1) as u64);
-            // Five ordinals in one container: four headers and eight u16 slots.
-            let bitmap_bytes = if round == 4 {
-                VALUES_PER_ROUND * (4 * 40 + 8 * 2)
+            // The fifth ordinal needs only eight u16 slots.
+            let offset_bytes = if round == 4 {
+                VALUES_PER_ROUND * FIRST_PACKED * size_of::<u16>()
             } else {
                 0
             };
@@ -1987,7 +2538,7 @@ mod tests {
                 + name.len()
                 + values.heap_bytes() as usize
                 + slots.capacity() * size_of::<RepeatedPosting>()
-                + bitmap_bytes;
+                + offset_bytes;
             assert_eq!(state.heap_bytes(), expected);
             assert_eq!(cache.measured_bytes(), expected);
         }
@@ -1999,7 +2550,7 @@ mod tests {
     #[test]
     fn short_postings_intersect_and_exclude_through_promotion() {
         let scope = ScopeId(1);
-        for count in 2..=5 {
+        for count in [2, 3, 4, 5, 8, 9, 128, 129] {
             let index = LabelIndex::new();
             for n in 1..=2 * count {
                 let group = if n <= count { "a" } else { "b" };
@@ -2023,6 +2574,108 @@ mod tests {
     }
 
     #[test]
+    fn exact_intersections_agree_with_bitmap_evaluation_across_posting_sizes() {
+        let index = LabelIndex::new();
+        let scope = ScopeId(3);
+        for n in 1..=400 {
+            let pod = if (100..=200).contains(&n) {
+                "blue"
+            } else {
+                "red"
+            };
+            let zone = if n % 2 == 0 { "east" } else { "west" };
+            let rack = if n % 4 == 0 { "r1" } else { "r2" };
+            let row = labels(&[("pod", pod), ("rack", rack), ("zone", zone)]);
+            index.insert(scope, id(1, n), &row);
+        }
+        let state = &index.state.read().unwrap().active;
+        let column = &state.scopes[&scope];
+        // The smaller posting includes ordinals both below and above the
+        // packed "blue" list. The zone posting is a non-universal bitmap.
+        let mut terms = vec![
+            exact("pod", "blue"),
+            exact("rack", "r1"),
+            exact("zone", "east"),
+        ];
+        for _ in 0..terms.len() {
+            assert!(state.exact_postings(column, &terms).is_some());
+            let mut direct = Vec::new();
+            state
+                .append_candidates(
+                    column,
+                    std::slice::from_ref(&terms),
+                    &mut direct,
+                    &mut |_| true,
+                )
+                .unwrap();
+            let reference = state.clause(column, &terms).unwrap();
+            assert!(direct
+                .iter()
+                .copied()
+                .eq(reference.iter().map(|n| id(1, u64::from(n) + 1))));
+            assert!(direct
+                .iter()
+                .copied()
+                .eq((100..=200).step_by(4).map(|n| id(1, n))));
+            terms.rotate_left(1);
+        }
+        let broad = [exact("pod", "red"), exact("zone", "west")];
+        assert!(state.exact_postings(column, &broad).is_none());
+    }
+
+    #[test]
+    fn packed_offsets_cross_container_boundaries_then_promote_without_truncation() {
+        let base = (1 << 16) - 2;
+        let mut posting = RepeatedPosting::Inline([base, base + 1, base + 2, base + 3]);
+        let last = base + u32::from(u16::MAX);
+        assert_eq!(posting.promotion_cost(last), Some(16));
+        assert_eq!(posting.insert(last), 16);
+        assert_eq!(posting.promotion_cost(last), None);
+        assert_eq!(posting.insert(last), 0);
+        let RepeatedPosting::Packed { offsets, .. } = &posting else {
+            panic!("the final u16 offset should fit");
+        };
+        assert_eq!(offsets, &[0, 1, 2, 3, u16::MAX]);
+        // Two containers, each with the minimum capacity of four u16s.
+        let bitmap_bytes = 4 * 40 + 2 * 4 * 2;
+        assert_eq!(posting.promotion_cost(last + 1), Some(bitmap_bytes));
+        assert_eq!(posting.insert(last + 1), (bitmap_bytes - 16) as u64);
+        let RepeatedPosting::Bitmap { bits, .. } = posting else {
+            panic!("an offset above u16::MAX must promote");
+        };
+        assert!(bits
+            .iter()
+            .eq([base, base + 1, base + 2, base + 3, last, last + 1]));
+    }
+
+    #[test]
+    fn packed_lookup_preserves_scope_queued_candidates_and_sorted_unique_ids() {
+        let index = LabelIndex::new();
+        let scope = ScopeId(7);
+        let other = ScopeId(8);
+        let row = labels(&[("pod", "blue")]);
+        let read = || {
+            index
+                .candidates(scope, &[vec![exact("pod", "blue")]])
+                .unwrap()
+        };
+        for n in [6, 3, 1, 4, 2, 2, 5, 7] {
+            index.insert(scope, id(1, n), &row);
+        }
+        let held = index.state.read().unwrap();
+        index.insert(other, id(2, 1), &row);
+        index.insert(scope, id(1, 9), &labels(&[("pod", "green")]));
+        drop(held);
+        assert!(read().into_iter().eq((1..=7).chain([9]).map(|n| id(1, n))));
+        index.insert(scope, id(1, 8), &row);
+        assert!(read().into_iter().eq((1..=8).map(|n| id(1, n))));
+        assert_eq!(
+            index.candidates(other, &[vec![exact("pod", "blue")]]),
+            Some(vec![id(2, 1)])
+        );
+    }
+
+    #[test]
     fn promotion_replays_sparse_ordinals_and_ignores_duplicates() {
         let ids = [0, 1 << 16, 2 << 16, 3 << 16, MANY - 1];
         let mut posting = RepeatedPosting::Inline([ids[0], ids[1], MANY, MANY]);
@@ -2031,22 +2684,20 @@ mod tests {
             assert_eq!(posting.insert(ordinal), 0);
         }
         assert!(matches!(posting, RepeatedPosting::Inline(_)));
-        let mut reference = BitmapPosting::default();
-        let bytes: u64 = ids.into_iter().map(|id| reference.insert(id)).sum();
+        let bytes = 8 * 40 + 5 * 4 * 2;
         assert_eq!(posting.promotion_cost(ids[3]), None);
         assert_eq!(posting.promotion_cost(ids[4]), Some(bytes as usize));
         assert_eq!(posting.insert(ids[4]), bytes);
         assert_eq!(posting.insert(ids[4]), 0);
-        let RepeatedPosting::Bitmap(bitmap) = posting else {
+        let RepeatedPosting::Bitmap { bits, .. } = posting else {
             panic!("fifth ordinal did not promote");
         };
-        assert_eq!(bitmap.bits, reference.bits);
+        assert!(bits.iter().eq(ids));
     }
 
     #[test]
     fn bitmap_accounting_stops_at_bitset_size_and_tracks_new_containers() {
-        let mut posting = BitmapPosting::default();
-        let bytes: u64 = (0..4096).map(|n| posting.insert(n)).sum();
+        let (mut posting, bytes) = RepeatedPosting::bitmap(0..4096);
         assert!(bytes >= 8192);
         assert_eq!(posting.insert(4096), 0);
         assert_eq!(posting.insert(4096), 0);
@@ -2056,7 +2707,114 @@ mod tests {
             assert_eq!(posting.insert(group << 16), next);
         }
         assert!(posting.insert(4 << 16) > next);
-        assert_eq!(posting.bits.len(), 4101);
+        let RepeatedPosting::Bitmap { bits, .. } = posting else {
+            panic!("expected bitmap")
+        };
+        assert_eq!(bits.len(), 4101);
+    }
+
+    #[test]
+    fn queued_rows_cross_generations_without_leaking_ordinals_or_partial_results() {
+        let cache = Arc::new(LabelCache::new(256 << 10));
+        let index = LabelIndex::with_cache(Some(cache.clone()));
+        index.set_generation_rows(2);
+        let scope = ScopeId(1);
+        let other = ScopeId(2);
+        let row = |pod| labels(&[("__name__", "up"), ("pod", pod)]);
+        let a = id(3, 10);
+        let b = id(1, SeriesId::MAX_LOCAL_ID);
+        let c = id(2, 4);
+        index.insert(scope, a, &row("old"));
+        index.insert(other, c, &row("old"));
+        let old = index.state.read().unwrap();
+        index.insert(scope, b, &row("new"));
+        index.insert(scope, a, &row("old")); // retry
+        index.insert(scope, c, &row("third"));
+        assert_eq!(old.active.series.get(0), Some(a));
+        assert_eq!(index.queued.lock().unwrap().len(), 3);
+        drop(old);
+        let metric = |max| index.bounded_metric_candidates(scope, b"up", max, || panic!("demoted"));
+        let all = [vec![exact("__name__", "up")]];
+        assert_eq!(metric(3), None);
+        assert_eq!(metric(4), Some(vec![b, c, a]));
+        assert_eq!(index.candidates_if(scope, &all, |n| n <= 3), None);
+        index.insert(other, id(0, 42), &row("new"));
+        let guard = index.state.read().unwrap();
+        assert_eq!(
+            guard
+                .iter()
+                .map(|g| g.series.get(0).unwrap())
+                .collect::<Vec<_>>(),
+            [a, b, c]
+        );
+        assert_eq!(guard.stats().heap_bytes as usize, cache.measured_bytes());
+        assert!(cache.stats().eager_bytes >= cache.measured_bytes());
+        drop(guard);
+        assert_eq!(metric(3), None);
+        assert_eq!(metric(4), Some(vec![b, c, a]));
+        assert_eq!(index.candidates_if(scope, &all, |n| n <= 3), None);
+        assert_eq!(
+            index.candidates_if(scope, &all, |n| n <= 4),
+            Some(vec![b, c, a])
+        );
+        assert_eq!(
+            index.candidates(scope, &[vec![exact("pod", "old")]]),
+            Some(vec![a])
+        );
+        assert_eq!(
+            index.candidates(other, &[vec![exact("pod", "old")]]),
+            Some(vec![c])
+        );
+        let either = [
+            vec![
+                exact("__name__", "up"),
+                LabelTerm::Exclude {
+                    name: b"pod",
+                    value: b"third",
+                },
+            ],
+            vec![LabelTerm::Require {
+                name: b"pod",
+                values: ValueSelector::Matching(&Prefix(b"th")),
+            }],
+        ];
+        assert_eq!(index.candidates(scope, &either), Some(vec![b, c, a]));
+        assert_eq!(index.candidates_if(scope, &either, |n| n <= 3), None);
+        drop(index);
+        assert_eq!((cache.stats().eager_bytes, cache.measured_bytes()), (0, 0));
+    }
+
+    #[test]
+    fn a_failed_rollover_retires_all_generations_and_releases_their_charges() {
+        for completed in [1, 2, 3] {
+            let budget = 128 << 10;
+            let cache = Arc::new(LabelCache::new(budget));
+            let index = LabelIndex::with_cache(Some(cache.clone()));
+            index.set_generation_rows(1);
+            let row = labels(&[("__name__", "up")]);
+            for n in 1..=completed {
+                index.insert(ScopeId(1), id(1, n), &row);
+            }
+            assert_eq!(index.stats().series, completed);
+            let other = budget * 3 / 4 - cache.stats().eager_bytes;
+            assert!(cache.resize(0, other));
+            index.insert(ScopeId(1), id(1, completed + 1), &row);
+            assert_eq!(index.stats(), LabelIndexStats::default());
+            assert_eq!(cache.stats().demotions, 1);
+            assert_eq!(
+                (cache.stats().eager_bytes, cache.measured_bytes()),
+                (other, other)
+            );
+            assert!(cache.resize(other, 0));
+            assert_eq!(
+                index.candidates(ScopeId(1), &[vec![exact("__name__", "up")]]),
+                None
+            );
+            assert_eq!(
+                index.bounded_metric_candidates(ScopeId(1), b"up", 10, || Some(vec![id(1, 9)])),
+                Some(vec![id(1, 9)])
+            );
+        }
     }
 
     #[test]
@@ -2072,7 +2830,17 @@ mod tests {
             index.insert(ScopeId(1), id((n % 128) as u16, 1 + n / 128), &labels);
         }
         let stats = index.stats();
-        assert_eq!((stats.series, stats.postings), (series, series + 2));
+        let generations = series.div_ceil(GENERATION_ROWS as u64);
+        assert_eq!(
+            (stats.series, stats.postings),
+            (series, series + 2 * generations)
+        );
+        assert_eq!(stats.entries, 3 * series);
+        let state = index.state.read().unwrap();
+        assert_eq!(state.sealed.len(), 1);
+        assert_eq!(state.sealed[0].series.get(0), Some(id(0, 1)));
+        assert_eq!(state.active.series.get(0), Some(id(0, 513)));
+        drop(state);
         // 12 value bytes, 4 for a narrow ID, and about 14 for the posting and its hash slot.
         let per_series = stats.heap_bytes / series;
         assert!(per_series < 64, "{per_series} heap bytes per series");
@@ -2102,7 +2870,7 @@ mod tests {
     }
 
     fn compacted(index: &LabelIndex, scope: ScopeId, name: &[u8]) -> bool {
-        let state = index.state.read().unwrap();
+        let state = &index.state.read().unwrap().active;
         matches!(
             state.scopes[&scope].values(&state.hasher, name),
             Some(LabelValues::Compact(_))
@@ -2200,7 +2968,7 @@ mod tests {
                 (0, budget * 3 / 4 - before + 1)
             };
             assert!(cache.resize(0, other));
-            index.state.write().unwrap().reserve(cost).unwrap();
+            index.state.write().unwrap().active.reserve(cost).unwrap();
             assert!(compacted(&index, ScopeId(1), b"id"));
             let after = index.stats().heap_bytes as usize;
             assert!(after < before);
@@ -2212,6 +2980,45 @@ mod tests {
             assert_eq!(cache.stats().eager_bytes, 0);
             assert_eq!(cache.measured_bytes(), 0);
         }
+    }
+
+    #[test]
+    fn pressure_after_sealing_can_compact_a_prior_dictionary_without_losing_a_branch() {
+        let cache = Arc::new(LabelCache::new(256 << 10));
+        let index = LabelIndex::with_cache(Some(cache.clone()));
+        index.set_generation_rows(512);
+        let scope = ScopeId(1);
+        for n in 1..=513 {
+            index.insert(scope, id(1, n), &task(n));
+        }
+        assert_eq!(index.state.read().unwrap().next_compaction, 0);
+        let held = 64 << 10;
+        assert!(cache.resize(0, held));
+        for n in 514..=1025 {
+            index.insert(scope, id(1, n), &task(n));
+        }
+        assert_eq!(index.state.read().unwrap().next_compaction, 1);
+        assert_eq!(
+            index.stats().heap_bytes as usize + held,
+            cache.measured_bytes()
+        );
+        let term = exact("id", "task-0000000000000001");
+        assert!(index
+            .candidates(scope, &[vec![term]])
+            .unwrap()
+            .contains(&id(1, 1)));
+        let prefix = Prefix(b"task-");
+        let terms = [
+            vec![exact("job", "api")],
+            vec![LabelTerm::Require {
+                name: b"id",
+                values: ValueSelector::Matching(&prefix),
+            }],
+        ];
+        assert!(index.candidates(scope, &terms).is_none());
+        assert!(cache.resize(held, 0));
+        drop(index);
+        assert_eq!(cache.stats().eager_bytes, 0);
     }
 
     #[test]
@@ -2245,7 +3052,7 @@ mod tests {
                 .candidates(scope, &[vec![exact("id", "task-0000000000000512")]])
                 .unwrap();
             let expected = {
-                let state = index.state.read().unwrap();
+                let state = &index.state.read().unwrap().active;
                 let tag = |n| fingerprint(&state.hasher, format!("task-{n:016}").as_bytes());
                 let target = tag(512u64);
                 (1..=513)
@@ -2277,8 +3084,9 @@ mod tests {
         // Preserve both postings while one grows inline and then promotes.
         let value = "task-0000000000000001";
         {
-            let mut state = index.state.write().unwrap();
-            let IndexState { scopes, hasher, .. } = &mut *state;
+            let mut guard = index.state.write().unwrap();
+            let state = &mut guard.active;
+            let IndexState { scopes, hasher, .. } = state;
             let names = scopes.get_mut(&scope).unwrap();
             let at = names.find_name(hasher, b"id").unwrap();
             let LabelValues::Compact(table) = &mut names.names[at as usize].1 else {
@@ -2515,8 +3323,10 @@ mod tests {
             ),
             clauses in prop::collection::vec(prop::collection::vec(term(), 1..4), 1..3),
             reinsert in any::<bool>(),
+            rows in prop_oneof![Just(GENERATION_ROWS), 1usize..=16],
         ) {
             let index = LabelIndex::new();
+            index.set_generation_rows(rows);
             let mut defs = Vec::new();
             for (n, (scope, values)) in series.iter().enumerate() {
                 let labels: Vec<CanonicalLabel> = NAMES

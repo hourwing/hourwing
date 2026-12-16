@@ -26,10 +26,10 @@ use hourwing_promql::eval::{Evaluator, QueryRange};
 use hourwing_promql::parser::{self, Type as PromType};
 use hourwing_promql::plan::{plan_reads, StoragePlan};
 use hourwing_promql::pushdown::{
-    analyze_pushdown, execute_tablet_partial, try_merge_tablet_partials, InternedSeries,
-    InternedSeriesCursor, PushdownError, PushdownPlan as AstPushdownPlan, PushdownSpec, QueryGrid,
-    QueryMemoryBudget, SeriesLocalOperand, SeriesLocalRangeFn, SymbolDictionary, SymbolId,
-    TabletPartialBatch,
+    analyze_pushdown, execute_tablet_partial, try_merge_tablet_partials, HistogramSplit,
+    InternedSeries, InternedSeriesCursor, PushdownError, PushdownPlan as AstPushdownPlan,
+    PushdownSpec, QueryGrid, QueryMemoryBudget, SeriesLocalOperand, SeriesLocalRangeFn,
+    SymbolDictionary, SymbolId, TabletPartialBatch,
 };
 use hourwing_promql::{
     sample_weight, Error as EvalError, Labels as PromLabels, MatchOp, Matcher as PromMatcher,
@@ -4498,10 +4498,15 @@ impl ClusterRuntime {
 
         // Attempt Track-2 `u32` `SymbolId` streaming tablet partial-aggregation pushdown first!
         let eval_started = Instant::now();
+        let split = match bounds {
+            PromBounds::Range(timing) => HistogramSplit::find(expr).map(|plan| (plan, timing)),
+            PromBounds::Instant(_) => None,
+        };
         let pinned_pushdown = if force_raw_evaluator {
             None
         } else {
-            analyze_pushdown(expr, grid, pinned.spans_promotion_switch).ok()
+            let inner = split.map_or(expr, |(plan, _)| plan.aggregate());
+            analyze_pushdown(inner, grid, pinned.spans_promotion_switch).ok()
         };
         if let Some(AstPushdownPlan::PartialAgg(spec)) = pinned_pushdown {
             // Only single-scope queries preserve global group-key disjointness without scope tags;
@@ -4511,6 +4516,25 @@ impl ClusterRuntime {
                     self.try_execute_pushdown(&spec, &pinned.views, deadline)?
                 {
                     check_deadline(deadline)?;
+                    let memory = SeriesMemory::new(self.query_memory.reservation());
+                    let (result, annotations) = if let Some((plan, timing)) = split {
+                        let _held = memory.reserve_result(&pushdown_val)?;
+                        // The only storage input has already been read. Evaluate
+                        // the original suffix on exact grid points, preserving
+                        // diagnostic positions and this request's deadline.
+                        let empty = MemorySource::default();
+                        let mut evaluator = Evaluator::new(&empty).with_query_positions(&query);
+                        evaluator.max_points = PROMQL_MAX_POINTS;
+                        evaluator.max_steps = PROMQL_MAX_STEPS;
+                        evaluator.max_eval_steps = PROMQL_MAX_EVAL_WORK;
+                        evaluator.deadline = Some(deadline);
+                        let value = evaluator
+                            .range_with_histogram_sum(plan, timing, pushdown_val)
+                            .map_err(ClusterHttpError::execution)?;
+                        (value, evaluator.annotations(expression))
+                    } else {
+                        (pushdown_val, (Vec::new(), Vec::new()))
+                    };
                     self.metrics
                         .pushdown_queries_executed
                         .fetch_add(1, Ordering::Relaxed);
@@ -4520,12 +4544,12 @@ impl ClusterRuntime {
                         evaluation: eval_started.elapsed(),
                     });
                     let bytes = encode_promql_success(
-                        &SeriesMemory::new(self.query_memory.reservation()),
-                        pushdown_val,
+                        &memory,
+                        result,
                         start,
                         limit,
                         stats,
-                        (Vec::new(), Vec::new()),
+                        annotations,
                         deadline,
                     )?;
                     self.verify_tickets_before_return(&pinned.tickets)?;
@@ -7417,6 +7441,7 @@ struct LazyClusterInfoReads {
 struct ClusterSeriesSource<'a> {
     selections: Vec<ClusterSelection<'a>>,
     info: RefCell<LazyClusterInfoReads>,
+    window_memory: RefCell<QueryReservation>,
     retained: SeriesMemory,
     deadline: Instant,
 }
@@ -7486,6 +7511,7 @@ fn load_cluster_series_source<'a>(
 
     Ok(ClusterSeriesSource {
         selections,
+        window_memory: RefCell::new(retained.held.temporary()),
         retained,
         info: RefCell::new(LazyClusterInfoReads {
             views: if plan.info.is_empty() {
@@ -7616,6 +7642,16 @@ fn read_matching_series_from_views(
 }
 
 impl SeriesSource for ClusterSeriesSource<'_> {
+    fn reserve_window_bytes(&self, bytes: usize) -> hourwing_promql::Result<()> {
+        self.window_memory
+            .borrow_mut()
+            .resize(bytes)
+            .map_err(|err| {
+                self.info.borrow_mut().error = Some(err.into());
+                EvalError::new(QUERY_BUSY)
+            })
+    }
+
     fn select<'a>(
         &'a self,
         matchers: &[PromMatcher],

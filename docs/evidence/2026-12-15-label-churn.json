@@ -1,0 +1,2011 @@
+{
+  "date": "2026-12-15",
+  "platform": "Apple M4 Pro, macOS aarch64, 48 GiB, one process at a time",
+  "profile": "rustc 1.88.0, cargo --release --locked --offline -j 1",
+  "revision": "a7f35f6adae4bc80a080bb2dfb2e47d62009f3bd",
+  "harness_sha256": "83e3fed47edbda0fac21d48e6f03cadd332f3dc1c8726978651902c9450d78e2",
+  "rounds": 16,
+  "cohort": 2048,
+  "batch_definitions": 128,
+  "cache_bytes": 16777216,
+  "order": "Odd repeats fixed then rotate, baseline before candidate. Even repeats reverse both orders. Widths increase within one process.",
+  "sources": {
+    "baseline": {
+      "label_index_rs_sha256": "84b8fbaaf4da29f283c77248cf3c203c4f5774b0c9dfe2094eff4b41a593fade",
+      "binary_sha256": "22e481d7eef306fe854481ca4a8073ab124fcd41e6f34e389ac3ed7db400739e"
+    },
+    "candidate": {
+      "label_index_rs_sha256": "88751e7ea655a5a2e7a2be1444ef7459a5f70799fe3d9bdcef661181e0ada4fb",
+      "binary_sha256": "065bffac670c928b65d0e1bfccb6629f84cbd429e38f520296e1e49bd90bfa9a"
+    }
+  },
+  "runs": [
+    {
+      "repeat": 1,
+      "mode": "fixed",
+      "version": "baseline",
+      "peak_rss_bytes": 5324800,
+      "rows": [
+        {
+          "rotate": false,
+          "width": 4,
+          "unique": 4096,
+          "index_bytes": 204201,
+          "definitions": 65536,
+          "batch_ns": 10653420,
+          "batch_p99_ns": 88250,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 292,
+          "intersection_p99_ns": 1458
+        },
+        {
+          "rotate": false,
+          "width": 5,
+          "unique": 4096,
+          "index_bytes": 310457,
+          "definitions": 65536,
+          "batch_ns": 10046132,
+          "batch_p99_ns": 68209,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 292,
+          "intersection_p99_ns": 1458
+        },
+        {
+          "rotate": false,
+          "width": 8,
+          "unique": 4096,
+          "index_bytes": 250281,
+          "definitions": 65536,
+          "batch_ns": 10158867,
+          "batch_p99_ns": 69209,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 292,
+          "intersection_p99_ns": 1417
+        },
+        {
+          "rotate": false,
+          "width": 16,
+          "unique": 4096,
+          "index_bytes": 187305,
+          "definitions": 65536,
+          "batch_ns": 9582871,
+          "batch_p99_ns": 62166,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 334,
+          "intersection_p99_ns": 1459
+        },
+        {
+          "rotate": false,
+          "width": 32,
+          "unique": 4096,
+          "index_bytes": 155817,
+          "definitions": 65536,
+          "batch_ns": 10172545,
+          "batch_p99_ns": 66416,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 459,
+          "intersection_p99_ns": 1709
+        },
+        {
+          "rotate": false,
+          "width": 128,
+          "unique": 4096,
+          "index_bytes": 132137,
+          "definitions": 65536,
+          "batch_ns": 9604665,
+          "batch_p99_ns": 55750,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 917,
+          "intersection_p99_ns": 2250
+        },
+        {
+          "rotate": false,
+          "width": 256,
+          "unique": 4096,
+          "index_bytes": 128233,
+          "definitions": 65536,
+          "batch_ns": 9650695,
+          "batch_p99_ns": 56250,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 1584,
+          "intersection_p99_ns": 3125
+        }
+      ]
+    },
+    {
+      "repeat": 1,
+      "mode": "fixed",
+      "version": "candidate",
+      "peak_rss_bytes": 5095424,
+      "rows": [
+        {
+          "rotate": false,
+          "width": 4,
+          "unique": 4096,
+          "index_bytes": 204201,
+          "definitions": 65536,
+          "batch_ns": 13619420,
+          "batch_p99_ns": 115125,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 166,
+          "intersection_p99_ns": 125
+        },
+        {
+          "rotate": false,
+          "width": 5,
+          "unique": 4096,
+          "index_bytes": 179417,
+          "definitions": 65536,
+          "batch_ns": 10390749,
+          "batch_p99_ns": 81625,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 125,
+          "intersection_p99_ns": 167
+        },
+        {
+          "rotate": false,
+          "width": 8,
+          "unique": 4096,
+          "index_bytes": 168361,
+          "definitions": 65536,
+          "batch_ns": 10178707,
+          "batch_p99_ns": 71084,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 167,
+          "intersection_p99_ns": 208
+        },
+        {
+          "rotate": false,
+          "width": 16,
+          "unique": 4096,
+          "index_bytes": 146345,
+          "definitions": 65536,
+          "batch_ns": 10564719,
+          "batch_p99_ns": 70625,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 209,
+          "intersection_p99_ns": 250
+        },
+        {
+          "rotate": false,
+          "width": 32,
+          "unique": 4096,
+          "index_bytes": 135337,
+          "definitions": 65536,
+          "batch_ns": 9706194,
+          "batch_p99_ns": 55750,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 291,
+          "intersection_p99_ns": 292
+        },
+        {
+          "rotate": false,
+          "width": 128,
+          "unique": 4096,
+          "index_bytes": 127017,
+          "definitions": 65536,
+          "batch_ns": 9919462,
+          "batch_p99_ns": 66292,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 750,
+          "intersection_p99_ns": 750
+        },
+        {
+          "rotate": false,
+          "width": 256,
+          "unique": 4096,
+          "index_bytes": 128233,
+          "definitions": 65536,
+          "batch_ns": 9700457,
+          "batch_p99_ns": 71042,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 958,
+          "intersection_p99_ns": 3250
+        }
+      ]
+    },
+    {
+      "repeat": 1,
+      "mode": "rotate",
+      "version": "baseline",
+      "peak_rss_bytes": 14942208,
+      "rows": [
+        {
+          "rotate": true,
+          "width": 4,
+          "unique": 34816,
+          "index_bytes": 2069673,
+          "definitions": 65536,
+          "batch_ns": 20667017,
+          "batch_p99_ns": 114875,
+          "queries_per_kind": 8704,
+          "query_p99_ns": 333,
+          "intersection_p99_ns": 500
+        },
+        {
+          "rotate": true,
+          "width": 5,
+          "unique": 34816,
+          "index_bytes": 2893753,
+          "definitions": 65536,
+          "batch_ns": 21647801,
+          "batch_p99_ns": 101333,
+          "queries_per_kind": 6964,
+          "query_p99_ns": 292,
+          "intersection_p99_ns": 459
+        },
+        {
+          "rotate": true,
+          "width": 8,
+          "unique": 34816,
+          "index_bytes": 2417833,
+          "definitions": 65536,
+          "batch_ns": 19958840,
+          "batch_p99_ns": 104334,
+          "queries_per_kind": 4352,
+          "query_p99_ns": 333,
+          "intersection_p99_ns": 459
+        },
+        {
+          "rotate": true,
+          "width": 16,
+          "unique": 34816,
+          "index_bytes": 1877161,
+          "definitions": 65536,
+          "batch_ns": 19062927,
+          "batch_p99_ns": 77166,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 459,
+          "intersection_p99_ns": 542
+        },
+        {
+          "rotate": true,
+          "width": 32,
+          "unique": 34816,
+          "index_bytes": 1606825,
+          "definitions": 65536,
+          "batch_ns": 18511864,
+          "batch_p99_ns": 74459,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 583,
+          "intersection_p99_ns": 667
+        },
+        {
+          "rotate": true,
+          "width": 128,
+          "unique": 34816,
+          "index_bytes": 1404073,
+          "definitions": 65536,
+          "batch_ns": 18848920,
+          "batch_p99_ns": 78208,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 1000,
+          "intersection_p99_ns": 1292
+        },
+        {
+          "rotate": true,
+          "width": 256,
+          "unique": 34816,
+          "index_bytes": 1370281,
+          "definitions": 65536,
+          "batch_ns": 19367413,
+          "batch_p99_ns": 89500,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 1666,
+          "intersection_p99_ns": 1958
+        }
+      ]
+    },
+    {
+      "repeat": 1,
+      "mode": "rotate",
+      "version": "candidate",
+      "peak_rss_bytes": 16711680,
+      "rows": [
+        {
+          "rotate": true,
+          "width": 4,
+          "unique": 34816,
+          "index_bytes": 2069673,
+          "definitions": 65536,
+          "batch_ns": 19926450,
+          "batch_p99_ns": 113959,
+          "queries_per_kind": 8704,
+          "query_p99_ns": 166,
+          "intersection_p99_ns": 167
+        },
+        {
+          "rotate": true,
+          "width": 5,
+          "unique": 34816,
+          "index_bytes": 1779673,
+          "definitions": 65536,
+          "batch_ns": 20915414,
+          "batch_p99_ns": 98167,
+          "queries_per_kind": 6964,
+          "query_p99_ns": 208,
+          "intersection_p99_ns": 167
+        },
+        {
+          "rotate": true,
+          "width": 8,
+          "unique": 34816,
+          "index_bytes": 1721513,
+          "definitions": 65536,
+          "batch_ns": 21393212,
+          "batch_p99_ns": 95958,
+          "queries_per_kind": 4352,
+          "query_p99_ns": 208,
+          "intersection_p99_ns": 167
+        },
+        {
+          "rotate": true,
+          "width": 16,
+          "unique": 34816,
+          "index_bytes": 1529001,
+          "definitions": 65536,
+          "batch_ns": 21041461,
+          "batch_p99_ns": 108959,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 208,
+          "intersection_p99_ns": 208
+        },
+        {
+          "rotate": true,
+          "width": 32,
+          "unique": 34816,
+          "index_bytes": 1432745,
+          "definitions": 65536,
+          "batch_ns": 21517505,
+          "batch_p99_ns": 104250,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 291,
+          "intersection_p99_ns": 291
+        },
+        {
+          "rotate": true,
+          "width": 128,
+          "unique": 34816,
+          "index_bytes": 1360553,
+          "definitions": 65536,
+          "batch_ns": 18194075,
+          "batch_p99_ns": 96250,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 750,
+          "intersection_p99_ns": 750
+        },
+        {
+          "rotate": true,
+          "width": 256,
+          "unique": 34816,
+          "index_bytes": 1370281,
+          "definitions": 65536,
+          "batch_ns": 19650213,
+          "batch_p99_ns": 94459,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 875,
+          "intersection_p99_ns": 1917
+        }
+      ]
+    },
+    {
+      "repeat": 2,
+      "mode": "rotate",
+      "version": "candidate",
+      "peak_rss_bytes": 15466496,
+      "rows": [
+        {
+          "rotate": true,
+          "width": 4,
+          "unique": 34816,
+          "index_bytes": 2069673,
+          "definitions": 65536,
+          "batch_ns": 21088090,
+          "batch_p99_ns": 112291,
+          "queries_per_kind": 8704,
+          "query_p99_ns": 208,
+          "intersection_p99_ns": 167
+        },
+        {
+          "rotate": true,
+          "width": 5,
+          "unique": 34816,
+          "index_bytes": 1779673,
+          "definitions": 65536,
+          "batch_ns": 21259458,
+          "batch_p99_ns": 102959,
+          "queries_per_kind": 6964,
+          "query_p99_ns": 167,
+          "intersection_p99_ns": 208
+        },
+        {
+          "rotate": true,
+          "width": 8,
+          "unique": 34816,
+          "index_bytes": 1721513,
+          "definitions": 65536,
+          "batch_ns": 19386121,
+          "batch_p99_ns": 91959,
+          "queries_per_kind": 4352,
+          "query_p99_ns": 166,
+          "intersection_p99_ns": 167
+        },
+        {
+          "rotate": true,
+          "width": 16,
+          "unique": 34816,
+          "index_bytes": 1529001,
+          "definitions": 65536,
+          "batch_ns": 19549281,
+          "batch_p99_ns": 100166,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 208,
+          "intersection_p99_ns": 209
+        },
+        {
+          "rotate": true,
+          "width": 32,
+          "unique": 34816,
+          "index_bytes": 1432745,
+          "definitions": 65536,
+          "batch_ns": 18970201,
+          "batch_p99_ns": 95000,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 292,
+          "intersection_p99_ns": 333
+        },
+        {
+          "rotate": true,
+          "width": 128,
+          "unique": 34816,
+          "index_bytes": 1360553,
+          "definitions": 65536,
+          "batch_ns": 18642967,
+          "batch_p99_ns": 94834,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 708,
+          "intersection_p99_ns": 750
+        },
+        {
+          "rotate": true,
+          "width": 256,
+          "unique": 34816,
+          "index_bytes": 1370281,
+          "definitions": 65536,
+          "batch_ns": 19860110,
+          "batch_p99_ns": 104625,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 875,
+          "intersection_p99_ns": 1667
+        }
+      ]
+    },
+    {
+      "repeat": 2,
+      "mode": "rotate",
+      "version": "baseline",
+      "peak_rss_bytes": 15155200,
+      "rows": [
+        {
+          "rotate": true,
+          "width": 4,
+          "unique": 34816,
+          "index_bytes": 2069673,
+          "definitions": 65536,
+          "batch_ns": 20635407,
+          "batch_p99_ns": 116042,
+          "queries_per_kind": 8704,
+          "query_p99_ns": 250,
+          "intersection_p99_ns": 417
+        },
+        {
+          "rotate": true,
+          "width": 5,
+          "unique": 34816,
+          "index_bytes": 2893753,
+          "definitions": 65536,
+          "batch_ns": 20735760,
+          "batch_p99_ns": 103709,
+          "queries_per_kind": 6964,
+          "query_p99_ns": 292,
+          "intersection_p99_ns": 458
+        },
+        {
+          "rotate": true,
+          "width": 8,
+          "unique": 34816,
+          "index_bytes": 2417833,
+          "definitions": 65536,
+          "batch_ns": 20676213,
+          "batch_p99_ns": 96584,
+          "queries_per_kind": 4352,
+          "query_p99_ns": 375,
+          "intersection_p99_ns": 458
+        },
+        {
+          "rotate": true,
+          "width": 16,
+          "unique": 34816,
+          "index_bytes": 1877161,
+          "definitions": 65536,
+          "batch_ns": 20408285,
+          "batch_p99_ns": 94916,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 542,
+          "intersection_p99_ns": 542
+        },
+        {
+          "rotate": true,
+          "width": 32,
+          "unique": 34816,
+          "index_bytes": 1606825,
+          "definitions": 65536,
+          "batch_ns": 20807123,
+          "batch_p99_ns": 110959,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 667,
+          "intersection_p99_ns": 625
+        },
+        {
+          "rotate": true,
+          "width": 128,
+          "unique": 34816,
+          "index_bytes": 1404073,
+          "definitions": 65536,
+          "batch_ns": 19597783,
+          "batch_p99_ns": 100875,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 1000,
+          "intersection_p99_ns": 1250
+        },
+        {
+          "rotate": true,
+          "width": 256,
+          "unique": 34816,
+          "index_bytes": 1370281,
+          "definitions": 65536,
+          "batch_ns": 18455163,
+          "batch_p99_ns": 92375,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 1583,
+          "intersection_p99_ns": 1875
+        }
+      ]
+    },
+    {
+      "repeat": 2,
+      "mode": "fixed",
+      "version": "candidate",
+      "peak_rss_bytes": 4145152,
+      "rows": [
+        {
+          "rotate": false,
+          "width": 4,
+          "unique": 4096,
+          "index_bytes": 204201,
+          "definitions": 65536,
+          "batch_ns": 10917208,
+          "batch_p99_ns": 75541,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 125,
+          "intersection_p99_ns": 125
+        },
+        {
+          "rotate": false,
+          "width": 5,
+          "unique": 4096,
+          "index_bytes": 179417,
+          "definitions": 65536,
+          "batch_ns": 10203463,
+          "batch_p99_ns": 63791,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 166,
+          "intersection_p99_ns": 167
+        },
+        {
+          "rotate": false,
+          "width": 8,
+          "unique": 4096,
+          "index_bytes": 168361,
+          "definitions": 65536,
+          "batch_ns": 10153045,
+          "batch_p99_ns": 65625,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 167,
+          "intersection_p99_ns": 167
+        },
+        {
+          "rotate": false,
+          "width": 16,
+          "unique": 4096,
+          "index_bytes": 146345,
+          "definitions": 65536,
+          "batch_ns": 10584905,
+          "batch_p99_ns": 71542,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 208,
+          "intersection_p99_ns": 209
+        },
+        {
+          "rotate": false,
+          "width": 32,
+          "unique": 4096,
+          "index_bytes": 135337,
+          "definitions": 65536,
+          "batch_ns": 9809155,
+          "batch_p99_ns": 59791,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 250,
+          "intersection_p99_ns": 250
+        },
+        {
+          "rotate": false,
+          "width": 128,
+          "unique": 4096,
+          "index_bytes": 127017,
+          "definitions": 65536,
+          "batch_ns": 9748166,
+          "batch_p99_ns": 56667,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 709,
+          "intersection_p99_ns": 750
+        },
+        {
+          "rotate": false,
+          "width": 256,
+          "unique": 4096,
+          "index_bytes": 128233,
+          "definitions": 65536,
+          "batch_ns": 9917172,
+          "batch_p99_ns": 64541,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 1000,
+          "intersection_p99_ns": 2875
+        }
+      ]
+    },
+    {
+      "repeat": 2,
+      "mode": "fixed",
+      "version": "baseline",
+      "peak_rss_bytes": 4227072,
+      "rows": [
+        {
+          "rotate": false,
+          "width": 4,
+          "unique": 4096,
+          "index_bytes": 204201,
+          "definitions": 65536,
+          "batch_ns": 10985630,
+          "batch_p99_ns": 80333,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 292,
+          "intersection_p99_ns": 1458
+        },
+        {
+          "rotate": false,
+          "width": 5,
+          "unique": 4096,
+          "index_bytes": 310457,
+          "definitions": 65536,
+          "batch_ns": 10107035,
+          "batch_p99_ns": 65125,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 292,
+          "intersection_p99_ns": 1459
+        },
+        {
+          "rotate": false,
+          "width": 8,
+          "unique": 4096,
+          "index_bytes": 250281,
+          "definitions": 65536,
+          "batch_ns": 9999872,
+          "batch_p99_ns": 60833,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 291,
+          "intersection_p99_ns": 1459
+        },
+        {
+          "rotate": false,
+          "width": 16,
+          "unique": 4096,
+          "index_bytes": 187305,
+          "definitions": 65536,
+          "batch_ns": 10202959,
+          "batch_p99_ns": 63750,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 334,
+          "intersection_p99_ns": 1542
+        },
+        {
+          "rotate": false,
+          "width": 32,
+          "unique": 4096,
+          "index_bytes": 155817,
+          "definitions": 65536,
+          "batch_ns": 10399248,
+          "batch_p99_ns": 60000,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 417,
+          "intersection_p99_ns": 1625
+        },
+        {
+          "rotate": false,
+          "width": 128,
+          "unique": 4096,
+          "index_bytes": 132137,
+          "definitions": 65536,
+          "batch_ns": 9720300,
+          "batch_p99_ns": 60625,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 875,
+          "intersection_p99_ns": 2167
+        },
+        {
+          "rotate": false,
+          "width": 256,
+          "unique": 4096,
+          "index_bytes": 128233,
+          "definitions": 65536,
+          "batch_ns": 9842620,
+          "batch_p99_ns": 55500,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 1417,
+          "intersection_p99_ns": 2833
+        }
+      ]
+    },
+    {
+      "repeat": 3,
+      "mode": "fixed",
+      "version": "baseline",
+      "peak_rss_bytes": 4227072,
+      "rows": [
+        {
+          "rotate": false,
+          "width": 4,
+          "unique": 4096,
+          "index_bytes": 204201,
+          "definitions": 65536,
+          "batch_ns": 10709918,
+          "batch_p99_ns": 73125,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 292,
+          "intersection_p99_ns": 1458
+        },
+        {
+          "rotate": false,
+          "width": 5,
+          "unique": 4096,
+          "index_bytes": 310457,
+          "definitions": 65536,
+          "batch_ns": 10301412,
+          "batch_p99_ns": 69375,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 292,
+          "intersection_p99_ns": 1500
+        },
+        {
+          "rotate": false,
+          "width": 8,
+          "unique": 4096,
+          "index_bytes": 250281,
+          "definitions": 65536,
+          "batch_ns": 10001739,
+          "batch_p99_ns": 60375,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 292,
+          "intersection_p99_ns": 1458
+        },
+        {
+          "rotate": false,
+          "width": 16,
+          "unique": 4096,
+          "index_bytes": 187305,
+          "definitions": 65536,
+          "batch_ns": 12449052,
+          "batch_p99_ns": 70750,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 375,
+          "intersection_p99_ns": 1584
+        },
+        {
+          "rotate": false,
+          "width": 32,
+          "unique": 4096,
+          "index_bytes": 155817,
+          "definitions": 65536,
+          "batch_ns": 9933706,
+          "batch_p99_ns": 57625,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 417,
+          "intersection_p99_ns": 1666
+        },
+        {
+          "rotate": false,
+          "width": 128,
+          "unique": 4096,
+          "index_bytes": 132137,
+          "definitions": 65536,
+          "batch_ns": 9513545,
+          "batch_p99_ns": 63042,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 958,
+          "intersection_p99_ns": 2208
+        },
+        {
+          "rotate": false,
+          "width": 256,
+          "unique": 4096,
+          "index_bytes": 128233,
+          "definitions": 65536,
+          "batch_ns": 9916708,
+          "batch_p99_ns": 59000,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 1500,
+          "intersection_p99_ns": 2834
+        }
+      ]
+    },
+    {
+      "repeat": 3,
+      "mode": "fixed",
+      "version": "candidate",
+      "peak_rss_bytes": 4374528,
+      "rows": [
+        {
+          "rotate": false,
+          "width": 4,
+          "unique": 4096,
+          "index_bytes": 204201,
+          "definitions": 65536,
+          "batch_ns": 10633205,
+          "batch_p99_ns": 72333,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 167,
+          "intersection_p99_ns": 167
+        },
+        {
+          "rotate": false,
+          "width": 5,
+          "unique": 4096,
+          "index_bytes": 179417,
+          "definitions": 65536,
+          "batch_ns": 9859730,
+          "batch_p99_ns": 61667,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 125,
+          "intersection_p99_ns": 167
+        },
+        {
+          "rotate": false,
+          "width": 8,
+          "unique": 4096,
+          "index_bytes": 168361,
+          "definitions": 65536,
+          "batch_ns": 9998872,
+          "batch_p99_ns": 59583,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 167,
+          "intersection_p99_ns": 167
+        },
+        {
+          "rotate": false,
+          "width": 16,
+          "unique": 4096,
+          "index_bytes": 146345,
+          "definitions": 65536,
+          "batch_ns": 9833494,
+          "batch_p99_ns": 58833,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 208,
+          "intersection_p99_ns": 209
+        },
+        {
+          "rotate": false,
+          "width": 32,
+          "unique": 4096,
+          "index_bytes": 135337,
+          "definitions": 65536,
+          "batch_ns": 9753404,
+          "batch_p99_ns": 62458,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 250,
+          "intersection_p99_ns": 292
+        },
+        {
+          "rotate": false,
+          "width": 128,
+          "unique": 4096,
+          "index_bytes": 127017,
+          "definitions": 65536,
+          "batch_ns": 9506321,
+          "batch_p99_ns": 58291,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 708,
+          "intersection_p99_ns": 750
+        },
+        {
+          "rotate": false,
+          "width": 256,
+          "unique": 4096,
+          "index_bytes": 128233,
+          "definitions": 65536,
+          "batch_ns": 9874420,
+          "batch_p99_ns": 65458,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 875,
+          "intersection_p99_ns": 2958
+        }
+      ]
+    },
+    {
+      "repeat": 3,
+      "mode": "rotate",
+      "version": "baseline",
+      "peak_rss_bytes": 13860864,
+      "rows": [
+        {
+          "rotate": true,
+          "width": 4,
+          "unique": 34816,
+          "index_bytes": 2069673,
+          "definitions": 65536,
+          "batch_ns": 20038823,
+          "batch_p99_ns": 114875,
+          "queries_per_kind": 8704,
+          "query_p99_ns": 292,
+          "intersection_p99_ns": 458
+        },
+        {
+          "rotate": true,
+          "width": 5,
+          "unique": 34816,
+          "index_bytes": 2893753,
+          "definitions": 65536,
+          "batch_ns": 21456785,
+          "batch_p99_ns": 105541,
+          "queries_per_kind": 6964,
+          "query_p99_ns": 250,
+          "intersection_p99_ns": 417
+        },
+        {
+          "rotate": true,
+          "width": 8,
+          "unique": 34816,
+          "index_bytes": 2417833,
+          "definitions": 65536,
+          "batch_ns": 20218453,
+          "batch_p99_ns": 97334,
+          "queries_per_kind": 4352,
+          "query_p99_ns": 292,
+          "intersection_p99_ns": 417
+        },
+        {
+          "rotate": true,
+          "width": 16,
+          "unique": 34816,
+          "index_bytes": 1877161,
+          "definitions": 65536,
+          "batch_ns": 19009072,
+          "batch_p99_ns": 80833,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 375,
+          "intersection_p99_ns": 500
+        },
+        {
+          "rotate": true,
+          "width": 32,
+          "unique": 34816,
+          "index_bytes": 1606825,
+          "definitions": 65536,
+          "batch_ns": 19731292,
+          "batch_p99_ns": 91500,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 458,
+          "intersection_p99_ns": 625
+        },
+        {
+          "rotate": true,
+          "width": 128,
+          "unique": 34816,
+          "index_bytes": 1404073,
+          "definitions": 65536,
+          "batch_ns": 19010783,
+          "batch_p99_ns": 98666,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 958,
+          "intersection_p99_ns": 1208
+        },
+        {
+          "rotate": true,
+          "width": 256,
+          "unique": 34816,
+          "index_bytes": 1370281,
+          "definitions": 65536,
+          "batch_ns": 19299782,
+          "batch_p99_ns": 81958,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 1375,
+          "intersection_p99_ns": 1625
+        }
+      ]
+    },
+    {
+      "repeat": 3,
+      "mode": "rotate",
+      "version": "candidate",
+      "peak_rss_bytes": 11681792,
+      "rows": [
+        {
+          "rotate": true,
+          "width": 4,
+          "unique": 34816,
+          "index_bytes": 2069673,
+          "definitions": 65536,
+          "batch_ns": 21276613,
+          "batch_p99_ns": 136458,
+          "queries_per_kind": 8704,
+          "query_p99_ns": 167,
+          "intersection_p99_ns": 166
+        },
+        {
+          "rotate": true,
+          "width": 5,
+          "unique": 34816,
+          "index_bytes": 1779673,
+          "definitions": 65536,
+          "batch_ns": 19971375,
+          "batch_p99_ns": 103667,
+          "queries_per_kind": 6964,
+          "query_p99_ns": 166,
+          "intersection_p99_ns": 167
+        },
+        {
+          "rotate": true,
+          "width": 8,
+          "unique": 34816,
+          "index_bytes": 1721513,
+          "definitions": 65536,
+          "batch_ns": 20386796,
+          "batch_p99_ns": 96125,
+          "queries_per_kind": 4352,
+          "query_p99_ns": 125,
+          "intersection_p99_ns": 167
+        },
+        {
+          "rotate": true,
+          "width": 16,
+          "unique": 34816,
+          "index_bytes": 1529001,
+          "definitions": 65536,
+          "batch_ns": 18117488,
+          "batch_p99_ns": 94208,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 167,
+          "intersection_p99_ns": 209
+        },
+        {
+          "rotate": true,
+          "width": 32,
+          "unique": 34816,
+          "index_bytes": 1432745,
+          "definitions": 65536,
+          "batch_ns": 18654211,
+          "batch_p99_ns": 96084,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 250,
+          "intersection_p99_ns": 292
+        },
+        {
+          "rotate": true,
+          "width": 128,
+          "unique": 34816,
+          "index_bytes": 1360553,
+          "definitions": 65536,
+          "batch_ns": 18614943,
+          "batch_p99_ns": 85375,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 708,
+          "intersection_p99_ns": 750
+        },
+        {
+          "rotate": true,
+          "width": 256,
+          "unique": 34816,
+          "index_bytes": 1370281,
+          "definitions": 65536,
+          "batch_ns": 19661253,
+          "batch_p99_ns": 86583,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 917,
+          "intersection_p99_ns": 1750
+        }
+      ]
+    },
+    {
+      "repeat": 4,
+      "mode": "rotate",
+      "version": "candidate",
+      "peak_rss_bytes": 16515072,
+      "rows": [
+        {
+          "rotate": true,
+          "width": 4,
+          "unique": 34816,
+          "index_bytes": 2069673,
+          "definitions": 65536,
+          "batch_ns": 21169337,
+          "batch_p99_ns": 121958,
+          "queries_per_kind": 8704,
+          "query_p99_ns": 167,
+          "intersection_p99_ns": 167
+        },
+        {
+          "rotate": true,
+          "width": 5,
+          "unique": 34816,
+          "index_bytes": 1779673,
+          "definitions": 65536,
+          "batch_ns": 19466514,
+          "batch_p99_ns": 105125,
+          "queries_per_kind": 6964,
+          "query_p99_ns": 166,
+          "intersection_p99_ns": 167
+        },
+        {
+          "rotate": true,
+          "width": 8,
+          "unique": 34816,
+          "index_bytes": 1721513,
+          "definitions": 65536,
+          "batch_ns": 19149720,
+          "batch_p99_ns": 112459,
+          "queries_per_kind": 4352,
+          "query_p99_ns": 125,
+          "intersection_p99_ns": 167
+        },
+        {
+          "rotate": true,
+          "width": 16,
+          "unique": 34816,
+          "index_bytes": 1529001,
+          "definitions": 65536,
+          "batch_ns": 18607868,
+          "batch_p99_ns": 90834,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 208,
+          "intersection_p99_ns": 209
+        },
+        {
+          "rotate": true,
+          "width": 32,
+          "unique": 34816,
+          "index_bytes": 1432745,
+          "definitions": 65536,
+          "batch_ns": 17079131,
+          "batch_p99_ns": 73125,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 250,
+          "intersection_p99_ns": 292
+        },
+        {
+          "rotate": true,
+          "width": 128,
+          "unique": 34816,
+          "index_bytes": 1360553,
+          "definitions": 65536,
+          "batch_ns": 18108741,
+          "batch_p99_ns": 87209,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 708,
+          "intersection_p99_ns": 750
+        },
+        {
+          "rotate": true,
+          "width": 256,
+          "unique": 34816,
+          "index_bytes": 1370281,
+          "definitions": 65536,
+          "batch_ns": 19410957,
+          "batch_p99_ns": 93042,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 1125,
+          "intersection_p99_ns": 3250
+        }
+      ]
+    },
+    {
+      "repeat": 4,
+      "mode": "rotate",
+      "version": "baseline",
+      "peak_rss_bytes": 13647872,
+      "rows": [
+        {
+          "rotate": true,
+          "width": 4,
+          "unique": 34816,
+          "index_bytes": 2069673,
+          "definitions": 65536,
+          "batch_ns": 19848331,
+          "batch_p99_ns": 123375,
+          "queries_per_kind": 8704,
+          "query_p99_ns": 292,
+          "intersection_p99_ns": 458
+        },
+        {
+          "rotate": true,
+          "width": 5,
+          "unique": 34816,
+          "index_bytes": 2893753,
+          "definitions": 65536,
+          "batch_ns": 22027150,
+          "batch_p99_ns": 108625,
+          "queries_per_kind": 6964,
+          "query_p99_ns": 333,
+          "intersection_p99_ns": 459
+        },
+        {
+          "rotate": true,
+          "width": 8,
+          "unique": 34816,
+          "index_bytes": 2417833,
+          "definitions": 65536,
+          "batch_ns": 20640954,
+          "batch_p99_ns": 98250,
+          "queries_per_kind": 4352,
+          "query_p99_ns": 416,
+          "intersection_p99_ns": 500
+        },
+        {
+          "rotate": true,
+          "width": 16,
+          "unique": 34816,
+          "index_bytes": 1877161,
+          "definitions": 65536,
+          "batch_ns": 20852261,
+          "batch_p99_ns": 85917,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 583,
+          "intersection_p99_ns": 583
+        },
+        {
+          "rotate": true,
+          "width": 32,
+          "unique": 34816,
+          "index_bytes": 1606825,
+          "definitions": 65536,
+          "batch_ns": 20046796,
+          "batch_p99_ns": 97584,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 500,
+          "intersection_p99_ns": 667
+        },
+        {
+          "rotate": true,
+          "width": 128,
+          "unique": 34816,
+          "index_bytes": 1404073,
+          "definitions": 65536,
+          "batch_ns": 19290300,
+          "batch_p99_ns": 95292,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 917,
+          "intersection_p99_ns": 1208
+        },
+        {
+          "rotate": true,
+          "width": 256,
+          "unique": 34816,
+          "index_bytes": 1370281,
+          "definitions": 65536,
+          "batch_ns": 19175298,
+          "batch_p99_ns": 77625,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 1500,
+          "intersection_p99_ns": 1750
+        }
+      ]
+    },
+    {
+      "repeat": 4,
+      "mode": "fixed",
+      "version": "candidate",
+      "peak_rss_bytes": 4685824,
+      "rows": [
+        {
+          "rotate": false,
+          "width": 4,
+          "unique": 4096,
+          "index_bytes": 204201,
+          "definitions": 65536,
+          "batch_ns": 10249617,
+          "batch_p99_ns": 71125,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 125,
+          "intersection_p99_ns": 167
+        },
+        {
+          "rotate": false,
+          "width": 5,
+          "unique": 4096,
+          "index_bytes": 179417,
+          "definitions": 65536,
+          "batch_ns": 10021923,
+          "batch_p99_ns": 60959,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 291,
+          "intersection_p99_ns": 292
+        },
+        {
+          "rotate": false,
+          "width": 8,
+          "unique": 4096,
+          "index_bytes": 168361,
+          "definitions": 65536,
+          "batch_ns": 9817210,
+          "batch_p99_ns": 60875,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 166,
+          "intersection_p99_ns": 167
+        },
+        {
+          "rotate": false,
+          "width": 16,
+          "unique": 4096,
+          "index_bytes": 146345,
+          "definitions": 65536,
+          "batch_ns": 9976012,
+          "batch_p99_ns": 58459,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 167,
+          "intersection_p99_ns": 208
+        },
+        {
+          "rotate": false,
+          "width": 32,
+          "unique": 4096,
+          "index_bytes": 135337,
+          "definitions": 65536,
+          "batch_ns": 9588205,
+          "batch_p99_ns": 53458,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 250,
+          "intersection_p99_ns": 292
+        },
+        {
+          "rotate": false,
+          "width": 128,
+          "unique": 4096,
+          "index_bytes": 127017,
+          "definitions": 65536,
+          "batch_ns": 9803225,
+          "batch_p99_ns": 59250,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 750,
+          "intersection_p99_ns": 792
+        },
+        {
+          "rotate": false,
+          "width": 256,
+          "unique": 4096,
+          "index_bytes": 128233,
+          "definitions": 65536,
+          "batch_ns": 9585075,
+          "batch_p99_ns": 59250,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 1000,
+          "intersection_p99_ns": 2958
+        }
+      ]
+    },
+    {
+      "repeat": 4,
+      "mode": "fixed",
+      "version": "baseline",
+      "peak_rss_bytes": 5390336,
+      "rows": [
+        {
+          "rotate": false,
+          "width": 4,
+          "unique": 4096,
+          "index_bytes": 204201,
+          "definitions": 65536,
+          "batch_ns": 10131012,
+          "batch_p99_ns": 70542,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 333,
+          "intersection_p99_ns": 1709
+        },
+        {
+          "rotate": false,
+          "width": 5,
+          "unique": 4096,
+          "index_bytes": 310457,
+          "definitions": 65536,
+          "batch_ns": 9741590,
+          "batch_p99_ns": 60167,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 333,
+          "intersection_p99_ns": 1542
+        },
+        {
+          "rotate": false,
+          "width": 8,
+          "unique": 4096,
+          "index_bytes": 250281,
+          "definitions": 65536,
+          "batch_ns": 10156123,
+          "batch_p99_ns": 68875,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 291,
+          "intersection_p99_ns": 1417
+        },
+        {
+          "rotate": false,
+          "width": 16,
+          "unique": 4096,
+          "index_bytes": 187305,
+          "definitions": 65536,
+          "batch_ns": 9491116,
+          "batch_p99_ns": 66000,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 375,
+          "intersection_p99_ns": 1791
+        },
+        {
+          "rotate": false,
+          "width": 32,
+          "unique": 4096,
+          "index_bytes": 155817,
+          "definitions": 65536,
+          "batch_ns": 9534890,
+          "batch_p99_ns": 55292,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 459,
+          "intersection_p99_ns": 2417
+        },
+        {
+          "rotate": false,
+          "width": 128,
+          "unique": 4096,
+          "index_bytes": 132137,
+          "definitions": 65536,
+          "batch_ns": 9838157,
+          "batch_p99_ns": 60750,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 959,
+          "intersection_p99_ns": 2500
+        },
+        {
+          "rotate": false,
+          "width": 256,
+          "unique": 4096,
+          "index_bytes": 128233,
+          "definitions": 65536,
+          "batch_ns": 9658547,
+          "batch_p99_ns": 55208,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 1541,
+          "intersection_p99_ns": 3959
+        }
+      ]
+    },
+    {
+      "repeat": 5,
+      "mode": "fixed",
+      "version": "baseline",
+      "peak_rss_bytes": 5455872,
+      "rows": [
+        {
+          "rotate": false,
+          "width": 4,
+          "unique": 4096,
+          "index_bytes": 204201,
+          "definitions": 65536,
+          "batch_ns": 10566198,
+          "batch_p99_ns": 78084,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 292,
+          "intersection_p99_ns": 1375
+        },
+        {
+          "rotate": false,
+          "width": 5,
+          "unique": 4096,
+          "index_bytes": 310457,
+          "definitions": 65536,
+          "batch_ns": 9986332,
+          "batch_p99_ns": 62500,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 292,
+          "intersection_p99_ns": 1458
+        },
+        {
+          "rotate": false,
+          "width": 8,
+          "unique": 4096,
+          "index_bytes": 250281,
+          "definitions": 65536,
+          "batch_ns": 9646869,
+          "batch_p99_ns": 61667,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 333,
+          "intersection_p99_ns": 1459
+        },
+        {
+          "rotate": false,
+          "width": 16,
+          "unique": 4096,
+          "index_bytes": 187305,
+          "definitions": 65536,
+          "batch_ns": 9642457,
+          "batch_p99_ns": 58000,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 334,
+          "intersection_p99_ns": 1500
+        },
+        {
+          "rotate": false,
+          "width": 32,
+          "unique": 4096,
+          "index_bytes": 155817,
+          "definitions": 65536,
+          "batch_ns": 10086079,
+          "batch_p99_ns": 64167,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 458,
+          "intersection_p99_ns": 1625
+        },
+        {
+          "rotate": false,
+          "width": 128,
+          "unique": 4096,
+          "index_bytes": 132137,
+          "definitions": 65536,
+          "batch_ns": 9559808,
+          "batch_p99_ns": 57959,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 917,
+          "intersection_p99_ns": 2167
+        },
+        {
+          "rotate": false,
+          "width": 256,
+          "unique": 4096,
+          "index_bytes": 128233,
+          "definitions": 65536,
+          "batch_ns": 9886468,
+          "batch_p99_ns": 74084,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 1583,
+          "intersection_p99_ns": 4000
+        }
+      ]
+    },
+    {
+      "repeat": 5,
+      "mode": "fixed",
+      "version": "candidate",
+      "peak_rss_bytes": 5259264,
+      "rows": [
+        {
+          "rotate": false,
+          "width": 4,
+          "unique": 4096,
+          "index_bytes": 204201,
+          "definitions": 65536,
+          "batch_ns": 10280572,
+          "batch_p99_ns": 74542,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 125,
+          "intersection_p99_ns": 125
+        },
+        {
+          "rotate": false,
+          "width": 5,
+          "unique": 4096,
+          "index_bytes": 179417,
+          "definitions": 65536,
+          "batch_ns": 9724420,
+          "batch_p99_ns": 60292,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 125,
+          "intersection_p99_ns": 167
+        },
+        {
+          "rotate": false,
+          "width": 8,
+          "unique": 4096,
+          "index_bytes": 168361,
+          "definitions": 65536,
+          "batch_ns": 9615562,
+          "batch_p99_ns": 64042,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 125,
+          "intersection_p99_ns": 167
+        },
+        {
+          "rotate": false,
+          "width": 16,
+          "unique": 4096,
+          "index_bytes": 146345,
+          "definitions": 65536,
+          "batch_ns": 9892702,
+          "batch_p99_ns": 69125,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 208,
+          "intersection_p99_ns": 209
+        },
+        {
+          "rotate": false,
+          "width": 32,
+          "unique": 4096,
+          "index_bytes": 135337,
+          "definitions": 65536,
+          "batch_ns": 9867090,
+          "batch_p99_ns": 66917,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 250,
+          "intersection_p99_ns": 291
+        },
+        {
+          "rotate": false,
+          "width": 128,
+          "unique": 4096,
+          "index_bytes": 127017,
+          "definitions": 65536,
+          "batch_ns": 9609788,
+          "batch_p99_ns": 56666,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 750,
+          "intersection_p99_ns": 833
+        },
+        {
+          "rotate": false,
+          "width": 256,
+          "unique": 4096,
+          "index_bytes": 128233,
+          "definitions": 65536,
+          "batch_ns": 9116156,
+          "batch_p99_ns": 58583,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 1000,
+          "intersection_p99_ns": 3042
+        }
+      ]
+    },
+    {
+      "repeat": 5,
+      "mode": "rotate",
+      "version": "baseline",
+      "peak_rss_bytes": 15400960,
+      "rows": [
+        {
+          "rotate": true,
+          "width": 4,
+          "unique": 34816,
+          "index_bytes": 2069673,
+          "definitions": 65536,
+          "batch_ns": 19929049,
+          "batch_p99_ns": 109958,
+          "queries_per_kind": 8704,
+          "query_p99_ns": 292,
+          "intersection_p99_ns": 459
+        },
+        {
+          "rotate": true,
+          "width": 5,
+          "unique": 34816,
+          "index_bytes": 2893753,
+          "definitions": 65536,
+          "batch_ns": 21116513,
+          "batch_p99_ns": 107958,
+          "queries_per_kind": 6964,
+          "query_p99_ns": 375,
+          "intersection_p99_ns": 500
+        },
+        {
+          "rotate": true,
+          "width": 8,
+          "unique": 34816,
+          "index_bytes": 2417833,
+          "definitions": 65536,
+          "batch_ns": 22188216,
+          "batch_p99_ns": 134458,
+          "queries_per_kind": 4352,
+          "query_p99_ns": 417,
+          "intersection_p99_ns": 459
+        },
+        {
+          "rotate": true,
+          "width": 16,
+          "unique": 34816,
+          "index_bytes": 1877161,
+          "definitions": 65536,
+          "batch_ns": 19228078,
+          "batch_p99_ns": 98875,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 542,
+          "intersection_p99_ns": 542
+        },
+        {
+          "rotate": true,
+          "width": 32,
+          "unique": 34816,
+          "index_bytes": 1606825,
+          "definitions": 65536,
+          "batch_ns": 21260461,
+          "batch_p99_ns": 114416,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 458,
+          "intersection_p99_ns": 625
+        },
+        {
+          "rotate": true,
+          "width": 128,
+          "unique": 34816,
+          "index_bytes": 1404073,
+          "definitions": 65536,
+          "batch_ns": 19585830,
+          "batch_p99_ns": 100334,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 959,
+          "intersection_p99_ns": 1292
+        },
+        {
+          "rotate": true,
+          "width": 256,
+          "unique": 34816,
+          "index_bytes": 1370281,
+          "definitions": 65536,
+          "batch_ns": 18875742,
+          "batch_p99_ns": 78083,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 1542,
+          "intersection_p99_ns": 1875
+        }
+      ]
+    },
+    {
+      "repeat": 5,
+      "mode": "rotate",
+      "version": "candidate",
+      "peak_rss_bytes": 11059200,
+      "rows": [
+        {
+          "rotate": true,
+          "width": 4,
+          "unique": 34816,
+          "index_bytes": 2069673,
+          "definitions": 65536,
+          "batch_ns": 18822923,
+          "batch_p99_ns": 114000,
+          "queries_per_kind": 8704,
+          "query_p99_ns": 125,
+          "intersection_p99_ns": 125
+        },
+        {
+          "rotate": true,
+          "width": 5,
+          "unique": 34816,
+          "index_bytes": 1779673,
+          "definitions": 65536,
+          "batch_ns": 18599418,
+          "batch_p99_ns": 80417,
+          "queries_per_kind": 6964,
+          "query_p99_ns": 166,
+          "intersection_p99_ns": 167
+        },
+        {
+          "rotate": true,
+          "width": 8,
+          "unique": 34816,
+          "index_bytes": 1721513,
+          "definitions": 65536,
+          "batch_ns": 18135068,
+          "batch_p99_ns": 78500,
+          "queries_per_kind": 4352,
+          "query_p99_ns": 166,
+          "intersection_p99_ns": 167
+        },
+        {
+          "rotate": true,
+          "width": 16,
+          "unique": 34816,
+          "index_bytes": 1529001,
+          "definitions": 65536,
+          "batch_ns": 17077332,
+          "batch_p99_ns": 70208,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 167,
+          "intersection_p99_ns": 208
+        },
+        {
+          "rotate": true,
+          "width": 32,
+          "unique": 34816,
+          "index_bytes": 1432745,
+          "definitions": 65536,
+          "batch_ns": 16644325,
+          "batch_p99_ns": 66875,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 250,
+          "intersection_p99_ns": 292
+        },
+        {
+          "rotate": true,
+          "width": 128,
+          "unique": 34816,
+          "index_bytes": 1360553,
+          "definitions": 65536,
+          "batch_ns": 17573793,
+          "batch_p99_ns": 89875,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 708,
+          "intersection_p99_ns": 750
+        },
+        {
+          "rotate": true,
+          "width": 256,
+          "unique": 34816,
+          "index_bytes": 1370281,
+          "definitions": 65536,
+          "batch_ns": 17033716,
+          "batch_p99_ns": 63208,
+          "queries_per_kind": 4096,
+          "query_p99_ns": 958,
+          "intersection_p99_ns": 1917
+        }
+      ]
+    }
+  ],
+  "aborted_cluster_controls": [
+    {
+      "series": 16000,
+      "cold_per_period": 16000,
+      "series_per_pod": 512,
+      "batch": 4000,
+      "writers": 2,
+      "rounds": 16,
+      "period": 1.0,
+      "node_target_mib": 256,
+      "reserve_disk_mib": 12288,
+      "rss_mib": 4096,
+      "swap_growth_mib": 128,
+      "acknowledged_points": 0,
+      "peak_sampled_rss_mib": [
+        0,
+        0,
+        0
+      ],
+      "max_swap_growth_mib": null,
+      "binary_sha256": "36d31a4a0aec5c69cd2bee957434c440c5ebbf6b6f7a6f1cf7ae25a1aed0ab5c",
+      "completed": false,
+      "passed": false,
+      "error": "RuntimeError: resource guard: host memory pressure level 2",
+      "last_completed_measurement": null
+    },
+    {
+      "series": 16000,
+      "cold_per_period": 16000,
+      "series_per_pod": 512,
+      "batch": 4000,
+      "writers": 2,
+      "rounds": 16,
+      "period": 1.0,
+      "node_target_mib": 256,
+      "reserve_disk_mib": 12288,
+      "rss_mib": 4096,
+      "swap_growth_mib": 128,
+      "acknowledged_points": 320000,
+      "peak_sampled_rss_mib": [
+        76.3,
+        74.8,
+        74.1
+      ],
+      "max_swap_growth_mib": 0,
+      "binary_sha256": "36d31a4a0aec5c69cd2bee957434c440c5ebbf6b6f7a6f1cf7ae25a1aed0ab5c",
+      "completed": false,
+      "passed": false,
+      "error": "RuntimeError: resource guard: host memory pressure level 2",
+      "last_completed_measurement": {
+        "kind": "cold",
+        "first": 144000,
+        "count": 16000,
+        "rss_mib": [
+          75.8,
+          74.6,
+          74.1
+        ],
+        "memory_counters": {
+          "hourwing_identity_mapped_bytes": 10107174,
+          "hourwing_identity_heap_buffer_bytes": 47265112,
+          "hourwing_identity_touched_bytes": 9607997,
+          "hourwing_identity_released_bytes_total": 0,
+          "hourwing_identity_directory_paged_series": 84844,
+          "hourwing_identity_allocator_paged_series": 41109,
+          "hourwing_identity_seal_written_bytes_total": 10107174,
+          "hourwing_identity_seal_replaced_bytes_total": 0,
+          "hourwing_identity_seal_reused_bytes_total": 0,
+          "hourwing_tablet_maintenance_pending_durable_staging_rows": 239225,
+          "hourwing_storage_compact_staging_rows": 120961,
+          "hourwing_label_cache_eager_charge_bytes": 45275988,
+          "hourwing_label_cache_hot_charge_bytes": 0,
+          "hourwing_identity_overlay_series": 0,
+          "hourwing_identity_dirty_definitions": 26690,
+          "hourwing_series_bounds_packed_bytes": 3012173,
+          "hourwing_series_bounds_heap_bytes": 3012173,
+          "hourwing_series_bounds_header_bytes": 19712,
+          "hourwing_series_bounds_paged_bytes_total": 0,
+          "hourwing_series_bounds_failures_total": 0,
+          "hourwing_storage_l0_parts": 162,
+          "hourwing_storage_l1_parts": 14,
+          "hourwing_storage_retry_ledger_entries": 9216,
+          "hourwing_storage_retry_ledger_charge_bytes": 737280,
+          "hourwing_tablet_maintenance_l0_splits_total": 14,
+          "hourwing_tablet_maintenance_l1_merges_total": 0,
+          "hourwing_tablet_maintenance_checkpoint_rows_total": 336775,
+          "hourwing_tablet_maintenance_busy_steps_total": 0,
+          "hourwing_label_index_heap_bytes": 23918176,
+          "hourwing_part_pages_cache_bytes": 0,
+          "hourwing_series_bounds_indexes": 176,
+          "hourwing_series_bounds_unsupported_total": 0,
+          "hourwing_memory_target_bytes": 805306368,
+          "hourwing_identity_page_failures_total": 0,
+          "hourwing_tablet_maintenance_failed": 0
+        }
+      }
+    }
+  ],
+  "cluster_control_probe_sha256": "a90c56f937c5d8eca234f00ab13890447b4db4d0befbae047590bb1467431f13",
+  "local_verification": {
+    "workspace": {
+      "passed": 1235,
+      "failed": 0,
+      "ignored": 1
+    },
+    "contract_including_manual": {
+      "passed": 202,
+      "failed": 0,
+      "ignored": 0
+    },
+    "offline_probe_tests": 133,
+    "promql": {
+      "reference": "Prometheus 3.16.0",
+      "reference_revision": "e2e28adeee2c5883d000fc82aca6008cfbf7e96d",
+      "counts": {
+        "pass": 2434
+      },
+      "checks_generated": 23312,
+      "checks_executed": 23312,
+      "corpus_sha256": "126c74ea6bbbbf64182c7fab4b87926f6ef67f6004e2fc8eb0b0a176d7cbdba6",
+      "binary_sha256": "e30a58c1230e2bf51b545ae81c4b3953cd7b5cec60317e6ff072b8ba70daac50",
+      "binary_verified": true,
+      "replay_report_sha256": "a7d11d7fb3845b43177c445d707fcff514a8d693ffea9a25e99f15747905049f",
+      "distinct_committed_directives_passed": 121
+    },
+    "single_node": {
+      "binary_sha256": "60c1e19e64cb1bdcc1629e465fcacdf94fbe92513b014cfe26d4714703881c66",
+      "writes": 12,
+      "samples": 864,
+      "queries": 96,
+      "exports": 12,
+      "scopes": [
+        "acme:checkout",
+        "acme:search",
+        "other:checkout"
+      ],
+      "tablets": 2,
+      "threads": 1,
+      "replication_factor": 1,
+      "checked_points_by_export_stage": {
+        "live": 768,
+        "restart": 768,
+        "late_live": 864,
+        "late_restart": 864
+      }
+    }
+  }
+}

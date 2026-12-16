@@ -160,6 +160,8 @@ impl PrimaryReply {
 pub(crate) struct MaintenanceBacklog {
     staging_rows: AtomicU64,
     staging_weight: AtomicU64,
+    last_checkpoint_rows: AtomicU64,
+    missed_visit: AtomicBool,
     closed_wals: AtomicU64,
     active_series: AtomicU64,
 }
@@ -180,14 +182,31 @@ impl MaintenanceBacklog {
         }
     }
 
+    fn record_checkpoint(&self, busy: bool, rows: usize) {
+        self.missed_visit.store(busy, Ordering::Relaxed);
+        self.last_checkpoint_rows
+            .store(rows as u64, Ordering::Relaxed);
+    }
+
     /// A pass can take a significant fraction of the normal one-second
     /// interval. Under staging pressure, count that work towards the next
     /// interval, but always yield time for foreground WAL and replica work.
     fn delay(&self, target: usize, elapsed: Duration) -> Duration {
+        // A failed try-lock made no progress and may have missed the
+        // backlog sample as well. Retry after one full rest interval.
+        // Consume the hint so a later planned deferral cannot renew it.
+        if self.missed_visit.swap(false, Ordering::Relaxed) {
+            return Duration::from_millis(250);
+        }
         let segments = self.closed_wals.load(Ordering::Relaxed);
         let bytes = self.staging_weight.load(Ordering::Relaxed);
-        let interval = Duration::from_secs(1);
-        if segments >= 24 || bytes >= (target / 32) as u64 {
+        // The post-cut backlog can be nearly empty even when each new
+        // batch is large. Count the last bounded cut as a scheduling hint.
+        // Never use it for admission, WAL reclamation or replica decisions.
+        let busy = self.last_checkpoint_rows.load(Ordering::Relaxed)
+            >= (target / 8192).clamp(32_768, 262_144) as u64;
+        let interval = Duration::from_millis(if busy { 750 } else { 1000 });
+        if busy || segments >= 24 || bytes >= (target / 32) as u64 {
             interval
                 .saturating_sub(elapsed)
                 .max(Duration::from_millis(250))
@@ -923,6 +942,11 @@ impl ClusterRuntime {
             product
                 .maintenance_backlog
                 .update_active_series(cardinality.active_series_total());
+            if self.single_replica() {
+                worker.set_local_active_series(cardinality.active_series_total());
+            } else {
+                worker.track_replica_activity(cardinality.active_series_total());
+            }
         }
         let moving = product.rpc.moving_tablets();
         let mut hot_flushes = product
@@ -970,6 +994,7 @@ impl ClusterRuntime {
                 return;
             }
         };
+        backlog.record_checkpoint(step.busy, step.checkpoint_rows);
         let mut status = product.maintenance.lock();
         status.record_visit(step.busy);
         status.checkpoint_parts += step.checkpoint_parts as u64;
@@ -1016,6 +1041,14 @@ impl ClusterRuntime {
         }
 
         let _ = writeln!(out, "# TYPE hourwing_active_series gauge");
+        if let Some(card) = product.cardinality.try_read() {
+            let _ = writeln!(out, "# TYPE hourwing_cardinality_buffer_bytes gauge");
+            let _ = writeln!(
+                out,
+                "hourwing_cardinality_buffer_bytes {}",
+                card.buffer_bytes()
+            );
+        }
         let _ = writeln!(
             out,
             "hourwing_active_series {}",
@@ -1218,6 +1251,8 @@ impl ClusterRuntime {
                 ("postings", index.postings),
                 ("entries", index.entries),
                 ("heap_bytes", index.heap_bytes),
+                ("paged_series", index.paged_series),
+                ("page_bytes", index.page_bytes),
             ] {
                 let _ = writeln!(out, "# TYPE hourwing_label_index_{name} gauge");
                 let _ = writeln!(out, "hourwing_label_index_{name} {value}");
@@ -2727,6 +2762,46 @@ mod maintenance_tests {
             Duration::from_millis(250)
         );
         backlog.update((0, 23), 0);
+        assert_eq!(backlog.delay(target, elapsed), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn missed_checkpoint_retries_without_a_backlog_sample_or_a_sticky_timer() {
+        let backlog = MaintenanceBacklog::default();
+        let target = 512 << 20;
+        for elapsed in [Duration::ZERO, Duration::from_secs(1)] {
+            backlog.record_checkpoint(true, 0);
+            assert_eq!(backlog.delay(target, elapsed), Duration::from_millis(250));
+        }
+        // A deferral or an empty pass must release the faster schedule.
+        assert_eq!(
+            backlog.delay(target, Duration::ZERO),
+            Duration::from_secs(1)
+        );
+        backlog.record_checkpoint(false, 0);
+        assert_eq!(
+            backlog.delay(target, Duration::ZERO),
+            Duration::from_secs(1)
+        );
+        assert_eq!(backlog.snapshot(), (0, 0));
+        assert!(!backlog.needs_drain(target));
+    }
+
+    #[test]
+    fn a_large_completed_cut_brings_forward_only_the_next_visit() {
+        let backlog = MaintenanceBacklog::default();
+        let target = 512 << 20;
+        let elapsed = Duration::from_millis(120);
+        backlog.record_checkpoint(false, 65_536);
+        assert_eq!(backlog.delay(target, elapsed), Duration::from_millis(630));
+        assert_eq!(
+            backlog.delay(target, Duration::from_secs(2)),
+            Duration::from_millis(250)
+        );
+        assert_eq!(backlog.delay(2 << 30, elapsed), Duration::from_secs(1));
+        assert!(!backlog.needs_drain(target));
+        assert_eq!(backlog.snapshot(), (0, 0));
+        backlog.record_checkpoint(false, 0);
         assert_eq!(backlog.delay(target, elapsed), Duration::from_secs(1));
     }
 

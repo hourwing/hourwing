@@ -1,0 +1,926 @@
+{
+  "date": "2026-12-15",
+  "scope": "local development, single host, macOS arm64",
+  "base": "c47c29b254ee3e7758ba65c8e748cf36ec72e494",
+  "candidate": {
+    "binary_sha256": "9e4d0ac91b19f32833aa844a29675b4b4b593d8b5856017bf971a7cbdbf1a514",
+    "head": "a7f35f6adae4bc80a080bb2dfb2e47d62009f3bd",
+    "src/eval/windows.rs_sha256": "fd8ddc6a4a2a060aef1059dc7f810de31962b4416e838ab8aa97f80ca1cb06c5",
+    "tests/window_reuse.rs_sha256": "c436d30fc3a2bddf95734a056a36a60525497456fb4bbd821aebed88db6fcf34",
+    "engine_tracked_diff_sha256": "2a7155c55911220774de3fa38d6191e370fe3201c81011235f02e43e709a3496"
+  },
+  "reference_replay": {
+    "prometheus": "3.16.0",
+    "checks": 23312,
+    "passed_directives": 2434,
+    "unique_commitment_directives": 121,
+    "binary_sha256": "a761b96092243441f5c48573457f538e1d8a1bc9cba375809ce394c7e302d357",
+    "corpus_sha256": "126c74ea6bbbbf64182c7fab4b87926f6ef67f6004e2fc8eb0b0a176d7cbdba6",
+    "audit_sha256": "974656e91d3456392287dd43e66b26129e507813b51bd1c35fbaa6364012ef0e"
+  },
+  "external_config": {
+    "harness": "ef444b4403045200f64fd28d90c32c170c3d211b",
+    "reference": "v0.315.0",
+    "suites": [
+      "corpus",
+      "compliance",
+      "fuzz"
+    ],
+    "fuzz_count": 2000,
+    "fuzz_seed": 1,
+    "scoring": "strict",
+    "workers": 8,
+    "excluded_tags": [
+      "delayed_name_removal",
+      "experimental",
+      "native_histogram",
+      "nondeterministic",
+      "start_timestamp"
+    ]
+  },
+  "adapter_binary_sha256": "e7fba4e6dfdd261eba699fe3922b31c87c46bb8f490ef8c37ce5ec4a92cba138",
+  "baseline_binary_sha256": "447cc5988850ff725f0e8a05939f8630c75046ab7f479ae001e33b3dab64d796",
+  "modes": {
+    "single": {
+      "baseline_results_sha256": "46d3788010455f1f251fbe4d946c9ea7146bb4dd2db9bc172c1c0d5c2086d4fc",
+      "results_sha256": "4d0bcb268274eb553b7fc1512c08836dacfcc8040589d106bb3de1601c175eb1",
+      "suites": {
+        "corpus": {
+          "total": 852,
+          "before": 851,
+          "after": 851,
+          "fixed": 0,
+          "regressions": [],
+          "excluded": 1391,
+          "pass_error_message": 0,
+          "pass_unsorted": 0,
+          "percentage_point_change": 0.0
+        },
+        "compliance": {
+          "total": 539,
+          "before": 506,
+          "after": 539,
+          "fixed": 33,
+          "regressions": [],
+          "excluded": 0,
+          "pass_error_message": 1,
+          "pass_unsorted": 0,
+          "percentage_point_change": 6.1224
+        },
+        "fuzz": {
+          "total": 1999,
+          "before": 1767,
+          "after": 1981,
+          "fixed": 214,
+          "regressions": [],
+          "excluded": 1,
+          "pass_error_message": 14,
+          "pass_unsorted": 0,
+          "percentage_point_change": 10.7054
+        }
+      },
+      "previous_budget_groups": {
+        "histogram_other": {
+          "total": 9,
+          "before": 0,
+          "after": 9,
+          "fixed": 9,
+          "regressions": []
+        },
+        "histogram_sum_rate_nested": {
+          "total": 72,
+          "before": 0,
+          "after": 71,
+          "fixed": 71,
+          "regressions": []
+        },
+        "histogram_sum_rate_root": {
+          "total": 97,
+          "before": 0,
+          "after": 97,
+          "fixed": 97,
+          "regressions": []
+        },
+        "other": {
+          "total": 78,
+          "before": 0,
+          "after": 70,
+          "fixed": 70,
+          "regressions": []
+        }
+      },
+      "previous_budget_cases": {
+        "total": 256,
+        "before": 0,
+        "after": 247,
+        "fixed": 247,
+        "regressions": []
+      },
+      "previous_compliance_budget_cases": {
+        "total": 33,
+        "before": 0,
+        "after": 33,
+        "fixed": 33,
+        "regressions": []
+      },
+      "changed_categories": [
+        [
+          "fuzz:1:195",
+          "budget",
+          "result"
+        ]
+      ],
+      "new_failures": [],
+      "fixed": 247,
+      "paired_probes": {
+        "inner": {
+          "checks": [
+            "pass",
+            "pass"
+          ],
+          "metrics": {
+            "query_requests": 4,
+            "query_errors": 0,
+            "pushdown_queries_executed": 4,
+            "fallback_queries_executed": 0,
+            "storage_rate_queries_total": 0,
+            "memory_query_retained_bytes": 0,
+            "memory_query_peak_bytes": 38525385,
+            "memory_query_rejections_total": 0
+          }
+        },
+        "outer": {
+          "checks": [
+            "pass",
+            "pass"
+          ],
+          "metrics": {
+            "query_requests": 4,
+            "query_errors": 0,
+            "pushdown_queries_executed": 4,
+            "fallback_queries_executed": 0,
+            "storage_rate_queries_total": 0,
+            "memory_query_retained_bytes": 0,
+            "memory_query_peak_bytes": 38525385,
+            "memory_query_rejections_total": 0
+          }
+        }
+      },
+      "matched_inputs": 4782,
+      "failed_ids_by_group": {
+        "result": [
+          "type_and_unit.test:265",
+          "fuzz:1:195",
+          "fuzz:1:474",
+          "fuzz:1:533",
+          "fuzz:1:548",
+          "fuzz:1:927",
+          "fuzz:1:929",
+          "fuzz:1:1274",
+          "fuzz:1:1497",
+          "fuzz:1:1800",
+          "fuzz:1:1941"
+        ],
+        "evaluation work budget exceeded": [
+          "fuzz:1:169",
+          "fuzz:1:293",
+          "fuzz:1:302",
+          "fuzz:1:890",
+          "fuzz:1:1351",
+          "fuzz:1:1404",
+          "fuzz:1:1687"
+        ],
+        "pushdown memory budget exceeded and result mismatch": [
+          "fuzz:1:1346"
+        ]
+      }
+    },
+    "cluster": {
+      "baseline_results_sha256": "6ef771c7d26e11d365879a9e17d7e6173c13a87d0bc4e87866a212f1de577e57",
+      "results_sha256": "c38fcc48c4d6fd1d4a5d3959db9f9012b080843454caf899ebc5dfb4e19a277c",
+      "suites": {
+        "corpus": {
+          "total": 852,
+          "before": 851,
+          "after": 851,
+          "fixed": 0,
+          "regressions": [],
+          "excluded": 1391,
+          "pass_error_message": 0,
+          "pass_unsorted": 0,
+          "percentage_point_change": 0.0
+        },
+        "compliance": {
+          "total": 539,
+          "before": 506,
+          "after": 539,
+          "fixed": 33,
+          "regressions": [],
+          "excluded": 0,
+          "pass_error_message": 1,
+          "pass_unsorted": 0,
+          "percentage_point_change": 6.1224
+        },
+        "fuzz": {
+          "total": 1999,
+          "before": 1767,
+          "after": 1980,
+          "fixed": 213,
+          "regressions": [],
+          "excluded": 1,
+          "pass_error_message": 14,
+          "pass_unsorted": 0,
+          "percentage_point_change": 10.6553
+        }
+      },
+      "previous_budget_groups": {
+        "histogram_other": {
+          "total": 9,
+          "before": 0,
+          "after": 9,
+          "fixed": 9,
+          "regressions": []
+        },
+        "histogram_sum_rate_nested": {
+          "total": 72,
+          "before": 0,
+          "after": 71,
+          "fixed": 71,
+          "regressions": []
+        },
+        "histogram_sum_rate_root": {
+          "total": 97,
+          "before": 0,
+          "after": 97,
+          "fixed": 97,
+          "regressions": []
+        },
+        "other": {
+          "total": 78,
+          "before": 0,
+          "after": 69,
+          "fixed": 69,
+          "regressions": []
+        }
+      },
+      "previous_budget_cases": {
+        "total": 256,
+        "before": 0,
+        "after": 246,
+        "fixed": 246,
+        "regressions": []
+      },
+      "previous_compliance_budget_cases": {
+        "total": 33,
+        "before": 0,
+        "after": 33,
+        "fixed": 33,
+        "regressions": []
+      },
+      "changed_categories": [
+        [
+          "fuzz:1:195",
+          "budget",
+          "result"
+        ],
+        [
+          "fuzz:1:1025",
+          "budget",
+          "other"
+        ]
+      ],
+      "new_failures": [],
+      "fixed": 246,
+      "paired_probes": {
+        "inner": {
+          "checks": [
+            "pass",
+            "pass"
+          ],
+          "metrics": {
+            "query_requests": 4,
+            "query_errors": 0,
+            "pushdown_queries_executed": 4,
+            "fallback_queries_executed": 0,
+            "storage_rate_queries_total": 0,
+            "memory_query_retained_bytes": 0,
+            "memory_query_peak_bytes": 41011205,
+            "memory_query_rejections_total": 0
+          }
+        },
+        "outer": {
+          "checks": [
+            "pass",
+            "pass"
+          ],
+          "metrics": {
+            "query_requests": 4,
+            "query_errors": 0,
+            "pushdown_queries_executed": 4,
+            "fallback_queries_executed": 0,
+            "storage_rate_queries_total": 0,
+            "memory_query_retained_bytes": 0,
+            "memory_query_peak_bytes": 41011205,
+            "memory_query_rejections_total": 0
+          }
+        }
+      },
+      "matched_inputs": 4782,
+      "failed_ids_by_group": {
+        "result": [
+          "type_and_unit.test:265",
+          "fuzz:1:195",
+          "fuzz:1:474",
+          "fuzz:1:533",
+          "fuzz:1:548",
+          "fuzz:1:927",
+          "fuzz:1:929",
+          "fuzz:1:1274",
+          "fuzz:1:1497",
+          "fuzz:1:1800",
+          "fuzz:1:1941"
+        ],
+        "evaluation work budget exceeded": [
+          "fuzz:1:169",
+          "fuzz:1:293",
+          "fuzz:1:302",
+          "fuzz:1:890",
+          "fuzz:1:1351",
+          "fuzz:1:1404",
+          "fuzz:1:1687"
+        ],
+        "read lease verification failed": [
+          "fuzz:1:1025"
+        ],
+        "pushdown memory budget exceeded and result mismatch": [
+          "fuzz:1:1346"
+        ]
+      }
+    }
+  },
+  "single_hour_sum_steps_seconds_passed": [
+    10,
+    30
+  ],
+  "range_bench": {
+    "script_sha256": "fa3815c7274df6c0b0561c347a043bec75ed27554cfc1546e537cafc6856291e",
+    "single_baseline": {
+      "queries": {
+        "rate_30s": {
+          "completed": 5,
+          "median_ms": 18.766,
+          "warmup_status": 200,
+          "ms": [
+            19.045,
+            18.407,
+            18.591,
+            18.903,
+            18.766
+          ]
+        },
+        "rate_15s": {
+          "completed": 0,
+          "median_ms": null,
+          "warmup_status": 422,
+          "ms": [],
+          "sample_budget_refusals": 5
+        },
+        "sum": {
+          "completed": 0,
+          "median_ms": null,
+          "warmup_status": 422,
+          "ms": [],
+          "sample_budget_refusals": 5
+        },
+        "matching": {
+          "completed": 5,
+          "median_ms": 9.239,
+          "warmup_status": 200,
+          "ms": [
+            9.259,
+            9.239,
+            13.524,
+            8.558,
+            8.845
+          ]
+        },
+        "classic": {
+          "completed": 0,
+          "median_ms": null,
+          "warmup_status": 422,
+          "ms": [],
+          "sample_budget_refusals": 5
+        },
+        "native": {
+          "completed": 5,
+          "median_ms": 6.229,
+          "warmup_status": 200,
+          "ms": [
+            6.389,
+            6.229,
+            6.149,
+            6.322,
+            6.067
+          ]
+        }
+      },
+      "writes": {
+        "period_ms": 10,
+        "batch_samples": 32,
+        "acknowledged": 53,
+        "failures": [],
+        "p99_ms": 28.813
+      },
+      "server_metrics": {
+        "hourwing_memory_query_retained_bytes": 0,
+        "hourwing_memory_query_peak_bytes": 6153098,
+        "hourwing_memory_query_rejections_total": 0
+      }
+    },
+    "single_candidate": {
+      "queries": {
+        "rate_30s": {
+          "completed": 5,
+          "median_ms": 7.689,
+          "warmup_status": 200,
+          "ms": [
+            7.82,
+            7.744,
+            7.689,
+            7.668,
+            7.249
+          ]
+        },
+        "rate_15s": {
+          "completed": 5,
+          "median_ms": 10.207,
+          "warmup_status": 200,
+          "ms": [
+            10.045,
+            10.214,
+            10.207,
+            10.268,
+            9.828
+          ]
+        },
+        "sum": {
+          "completed": 5,
+          "median_ms": 17.848,
+          "warmup_status": 200,
+          "ms": [
+            17.971,
+            17.847,
+            18.272,
+            17.848,
+            17.412
+          ]
+        },
+        "matching": {
+          "completed": 5,
+          "median_ms": 8.664,
+          "warmup_status": 200,
+          "ms": [
+            9.062,
+            8.498,
+            8.664,
+            8.647,
+            8.876
+          ]
+        },
+        "classic": {
+          "completed": 5,
+          "median_ms": 49.41,
+          "warmup_status": 200,
+          "ms": [
+            49.41,
+            54.293,
+            50.554,
+            47.182,
+            48.399
+          ]
+        },
+        "native": {
+          "completed": 5,
+          "median_ms": 6.705,
+          "warmup_status": 200,
+          "ms": [
+            6.831,
+            6.705,
+            6.613,
+            6.913,
+            6.701
+          ]
+        }
+      },
+      "writes": {
+        "period_ms": 10,
+        "batch_samples": 32,
+        "acknowledged": 55,
+        "failures": [],
+        "p99_ms": 55.913
+      },
+      "server_metrics": {
+        "hourwing_memory_query_retained_bytes": 0,
+        "hourwing_memory_query_peak_bytes": 4495584,
+        "hourwing_memory_query_rejections_total": 0
+      }
+    },
+    "cluster_baseline": {
+      "queries": {
+        "rate_30s": {
+          "completed": 5,
+          "median_ms": 22.029,
+          "warmup_status": 200,
+          "ms": [
+            21.899,
+            22.499,
+            22.029,
+            21.123,
+            22.497
+          ]
+        },
+        "rate_15s": {
+          "completed": 0,
+          "median_ms": null,
+          "warmup_status": 422,
+          "ms": [],
+          "sample_budget_refusals": 5
+        },
+        "sum": {
+          "completed": 0,
+          "median_ms": null,
+          "warmup_status": 422,
+          "ms": [],
+          "sample_budget_refusals": 5
+        },
+        "matching": {
+          "completed": 5,
+          "median_ms": 12.006,
+          "warmup_status": 200,
+          "ms": [
+            12.123,
+            12.125,
+            12.006,
+            11.881,
+            11.594
+          ]
+        },
+        "classic": {
+          "completed": 0,
+          "median_ms": null,
+          "warmup_status": 422,
+          "ms": [],
+          "sample_budget_refusals": 5
+        },
+        "native": {
+          "completed": 5,
+          "median_ms": 7.263,
+          "warmup_status": 200,
+          "ms": [
+            8.211,
+            7.088,
+            7.586,
+            7.263,
+            7.255
+          ]
+        }
+      },
+      "writes": {
+        "period_ms": 10,
+        "batch_samples": 32,
+        "acknowledged": 16,
+        "failures": [],
+        "p99_ms": 81.359
+      },
+      "server_metrics": {
+        "hourwing_memory_query_retained_bytes": 0,
+        "hourwing_memory_query_peak_bytes": 6150282,
+        "hourwing_memory_query_rejections_total": 0
+      }
+    },
+    "cluster_candidate": {
+      "queries": {
+        "rate_30s": {
+          "completed": 5,
+          "median_ms": 13.544,
+          "warmup_status": 200,
+          "ms": [
+            12.4,
+            22.569,
+            13.544,
+            15.146,
+            13.477
+          ]
+        },
+        "rate_15s": {
+          "completed": 5,
+          "median_ms": 14.215,
+          "warmup_status": 200,
+          "ms": [
+            14.187,
+            14.469,
+            15.715,
+            14.215,
+            14.075
+          ]
+        },
+        "sum": {
+          "completed": 5,
+          "median_ms": 21.639,
+          "warmup_status": 200,
+          "ms": [
+            21.943,
+            21.639,
+            31.788,
+            21.581,
+            21.514
+          ]
+        },
+        "matching": {
+          "completed": 5,
+          "median_ms": 12.529,
+          "warmup_status": 200,
+          "ms": [
+            12.529,
+            12.26,
+            14.881,
+            13.244,
+            12.382
+          ]
+        },
+        "classic": {
+          "completed": 5,
+          "median_ms": 52.285,
+          "warmup_status": 200,
+          "ms": [
+            60.505,
+            52.285,
+            54.446,
+            51.976,
+            51.118
+          ]
+        },
+        "native": {
+          "completed": 5,
+          "median_ms": 8.136,
+          "warmup_status": 200,
+          "ms": [
+            8.136,
+            9.274,
+            8.186,
+            8.089,
+            8.014
+          ]
+        }
+      },
+      "writes": {
+        "period_ms": 10,
+        "batch_samples": 32,
+        "acknowledged": 18,
+        "failures": [],
+        "p99_ms": 68.847
+      },
+      "server_metrics": {
+        "hourwing_memory_query_retained_bytes": 0,
+        "hourwing_memory_query_peak_bytes": 4490602,
+        "hourwing_memory_query_rejections_total": 0
+      }
+    },
+    "fixture": {
+      "end": 1797308280,
+      "instances": 32,
+      "rounds": 5
+    },
+    "queries": {
+      "rate_30s": {
+        "expression": "rate(hw_bench_total[2h])",
+        "step_s": 30
+      },
+      "rate_15s": {
+        "expression": "rate(hw_bench_total[2h])",
+        "step_s": 15
+      },
+      "sum": {
+        "expression": "sum_over_time(hw_bench_total[1h])",
+        "step_s": 10
+      },
+      "matching": {
+        "expression": "hw_bench_total / on(instance) hw_bench_scale",
+        "step_s": 30
+      },
+      "classic": {
+        "expression": "histogram_quantile(0.9, sum by(le, instance) (rate(hw_bench_bucket[1h])))",
+        "step_s": 15
+      },
+      "native": {
+        "expression": "sum(hw_bench_native)",
+        "step_s": 30
+      }
+    }
+  },
+  "unscored_cluster_repeats": {
+    "id": "fuzz:1:1025",
+    "check": "range",
+    "fresh_cluster_each_time": true,
+    "status": [
+      "pass",
+      "pass",
+      "pass"
+    ]
+  },
+  "longer_range_bench": {
+    "fixture": {
+      "end": 1797308670,
+      "instances": 32,
+      "rounds": 50
+    },
+    "single_baseline": {
+      "writes": {
+        "period_ms": 10,
+        "batch_samples": 32,
+        "acknowledged": 414,
+        "failures": [],
+        "p99_ms": 27.918
+      },
+      "server_metrics": {
+        "hourwing_memory_query_retained_bytes": 0.0,
+        "hourwing_memory_query_peak_bytes": 6153098.0,
+        "hourwing_memory_query_rejections_total": 0.0
+      },
+      "queries": {
+        "rate_30s": {
+          "completed": 50,
+          "median_ms": 16.866
+        },
+        "rate_15s": {
+          "completed": 0,
+          "median_ms": null,
+          "failure_counts": {
+            "{\"error\":\"query sample budget exceeded\",\"errorType\":\"cost_limit\",\"status\":\"error\"}": 50
+          },
+          "warmup_status": 422
+        },
+        "sum": {
+          "completed": 0,
+          "median_ms": null,
+          "failure_counts": {
+            "{\"error\":\"query sample budget exceeded\",\"errorType\":\"cost_limit\",\"status\":\"error\"}": 50
+          },
+          "warmup_status": 422
+        },
+        "matching": {
+          "completed": 50,
+          "median_ms": 8.165
+        },
+        "classic": {
+          "completed": 0,
+          "median_ms": null,
+          "failure_counts": {
+            "{\"error\":\"query sample budget exceeded\",\"errorType\":\"cost_limit\",\"status\":\"error\"}": 50
+          },
+          "warmup_status": 422
+        },
+        "native": {
+          "completed": 50,
+          "median_ms": 5.914
+        }
+      },
+      "total_completed": 150
+    },
+    "single_candidate": {
+      "writes": {
+        "period_ms": 10,
+        "batch_samples": 32,
+        "acknowledged": 425,
+        "failures": [],
+        "p99_ms": 34.676
+      },
+      "server_metrics": {
+        "hourwing_memory_query_retained_bytes": 0.0,
+        "hourwing_memory_query_peak_bytes": 4495584.0,
+        "hourwing_memory_query_rejections_total": 0.0
+      },
+      "queries": {
+        "rate_30s": {
+          "completed": 50,
+          "median_ms": 6.455
+        },
+        "rate_15s": {
+          "completed": 50,
+          "median_ms": 8.986
+        },
+        "sum": {
+          "completed": 50,
+          "median_ms": 15.791
+        },
+        "matching": {
+          "completed": 50,
+          "median_ms": 8.104
+        },
+        "classic": {
+          "completed": 50,
+          "median_ms": 44.314
+        },
+        "native": {
+          "completed": 50,
+          "median_ms": 6.021
+        }
+      },
+      "total_completed": 300
+    },
+    "cluster_baseline": {
+      "writes": {
+        "period_ms": 10,
+        "batch_samples": 32,
+        "acknowledged": 147,
+        "failures": [],
+        "p99_ms": 86.214
+      },
+      "server_metrics": {
+        "hourwing_memory_query_retained_bytes": 0.0,
+        "hourwing_memory_query_peak_bytes": 6150282.0,
+        "hourwing_memory_query_rejections_total": 0.0
+      },
+      "queries": {
+        "rate_30s": {
+          "completed": 50,
+          "median_ms": 21.086
+        },
+        "rate_15s": {
+          "completed": 0,
+          "median_ms": null,
+          "failure_counts": {
+            "{\"error\":\"query sample budget exceeded\",\"errorType\":\"cost_limit\",\"status\":\"error\"}": 50
+          },
+          "warmup_status": 422
+        },
+        "sum": {
+          "completed": 0,
+          "median_ms": null,
+          "failure_counts": {
+            "{\"error\":\"query sample budget exceeded\",\"errorType\":\"cost_limit\",\"status\":\"error\"}": 50
+          },
+          "warmup_status": 422
+        },
+        "matching": {
+          "completed": 50,
+          "median_ms": 10.68
+        },
+        "classic": {
+          "completed": 0,
+          "median_ms": null,
+          "failure_counts": {
+            "{\"error\":\"query sample budget exceeded\",\"errorType\":\"cost_limit\",\"status\":\"error\"}": 50
+          },
+          "warmup_status": 422
+        },
+        "native": {
+          "completed": 50,
+          "median_ms": 7.804
+        }
+      },
+      "total_completed": 150
+    },
+    "cluster_candidate": {
+      "writes": {
+        "period_ms": 10,
+        "batch_samples": 32,
+        "acknowledged": 141,
+        "failures": [],
+        "p99_ms": 100.391
+      },
+      "server_metrics": {
+        "hourwing_memory_query_retained_bytes": 0.0,
+        "hourwing_memory_query_peak_bytes": 4490602.0,
+        "hourwing_memory_query_rejections_total": 0.0
+      },
+      "queries": {
+        "rate_30s": {
+          "completed": 50,
+          "median_ms": 9.428
+        },
+        "rate_15s": {
+          "completed": 50,
+          "median_ms": 12.281
+        },
+        "sum": {
+          "completed": 50,
+          "median_ms": 19.892
+        },
+        "matching": {
+          "completed": 50,
+          "median_ms": 11.261
+        },
+        "classic": {
+          "completed": 50,
+          "median_ms": 46.614
+        },
+        "native": {
+          "completed": 50,
+          "median_ms": 7.909
+        }
+      },
+      "total_completed": 300
+    }
+  }
+}

@@ -7,6 +7,28 @@ use crate::{Error, RangeSeries, Result, Sample, SampleValue, SeriesSource};
 use hourwing_remote::histogram::{Histogram, ResetHint};
 use std::sync::Arc;
 
+/// The same range kernels serve borrowed selections and materialized subqueries.
+pub(crate) struct Window<'a> {
+    pub labels: &'a crate::Labels,
+    pub samples: &'a [Sample],
+    pub window_start: i64,
+    pub window_end: i64,
+    /// Only set after checking every entering float and adjacent pair.
+    pub reset_free_floats: bool,
+}
+
+impl<'a> From<&'a RangeSeries> for Window<'a> {
+    fn from(series: &'a RangeSeries) -> Self {
+        Self {
+            labels: &series.labels,
+            samples: &series.samples,
+            window_start: series.window_start,
+            window_end: series.window_end,
+            reset_free_floats: false,
+        }
+    }
+}
+
 pub(super) struct RangeCall<'a> {
     pub(super) name: &'a str,
     pub(super) node: usize,
@@ -21,7 +43,7 @@ pub(super) struct RangeCall<'a> {
 impl<S: SeriesSource> Evaluator<'_, S> {
     pub(super) fn range_function(
         &mut self,
-        series: &RangeSeries,
+        series: &Window<'_>,
         call: &RangeCall<'_>,
     ) -> Result<Option<SampleValue>> {
         let RangeCall {
@@ -33,14 +55,15 @@ impl<S: SeriesSource> Evaluator<'_, S> {
             modifier,
             position,
         } = *call;
-        let samples = &series.samples;
+        let samples = series.samples;
         let floats = || samples.iter().filter_map(|p| histogram::float(&p.value));
         let has_histograms = || {
-            samples
-                .iter()
-                .any(|p| histogram::native(&p.value).is_some())
+            !series.reset_free_floats
+                && samples
+                    .iter()
+                    .any(|p| histogram::native(&p.value).is_some())
         };
-        let metric = metric_name(&series.labels);
+        let metric = metric_name(series.labels);
         if matches!(
             name,
             "rate"
@@ -101,7 +124,7 @@ impl<S: SeriesSource> Evaluator<'_, S> {
                     self.annotations.start_overlap(
                         node,
                         position,
-                        &series.labels,
+                        series.labels,
                         series.window_end,
                     );
                 }
@@ -337,7 +360,7 @@ fn histogram_value(hist: hourwing_remote::histogram::Histogram) -> SampleValue {
 
 pub fn extrapolated(s: &RangeSeries, counter: bool, rate: bool) -> Option<SampleValue> {
     extrapolated_annotated(
-        s,
+        &Window::from(s),
         counter,
         rate,
         &mut Annotations::default().at(0),
@@ -348,35 +371,16 @@ pub fn extrapolated(s: &RangeSeries, counter: bool, rate: bool) -> Option<Sample
 }
 
 fn extrapolated_annotated(
-    s: &RangeSeries,
+    s: &Window<'_>,
     counter: bool,
     rate: bool,
     annotations: &mut AnnotationSink<'_>,
     overlap: &mut bool,
 ) -> Result<Option<SampleValue>> {
-    extrapolated_slice(
-        &s.samples,
-        s.window_start,
-        s.window_end,
-        metric_name(&s.labels),
-        counter,
-        rate,
-        annotations,
-        overlap,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn extrapolated_slice(
-    samples: &[Sample],
-    window_start: i64,
-    window_end: i64,
-    metric: &str,
-    counter: bool,
-    rate: bool,
-    annotations: &mut AnnotationSink<'_>,
-    overlap: &mut bool,
-) -> Result<Option<SampleValue>> {
+    let metric = metric_name(s.labels);
+    let window_start = s.window_start;
+    let window_end = s.window_end;
+    let samples = s.samples;
     let Some((first, tail)) = samples.split_first() else {
         return Ok(None);
     };
@@ -422,6 +426,7 @@ fn extrapolated_slice(
                 return Ok(None);
             };
             let mut result = last_value - first_value;
+            let tail = if s.reset_free_floats { &[][..] } else { tail };
             let mut previous = first;
             let mut previous_value = *first_value;
             for point in tail {
@@ -720,20 +725,22 @@ fn instant_rate(
 
 pub(crate) fn eval_series_window(
     name: &str,
-    samples: &[Sample],
-    window_start: i64,
-    window_end: i64,
+    series: &Window<'_>,
     modifier: Option<RangeModifier>,
     lookback: i64,
     float_scratch: &mut Vec<f64>,
 ) -> Result<Option<SampleValue>> {
+    let samples = series.samples;
+    let window_start = series.window_start;
     if samples.is_empty() {
         return Ok(None);
     }
-    let has_floats = samples.iter().any(|p| histogram::float(&p.value).is_some());
-    let has_histograms = samples
-        .iter()
-        .any(|p| histogram::native(&p.value).is_some());
+    let has_floats =
+        series.reset_free_floats || samples.iter().any(|p| histogram::float(&p.value).is_some());
+    let has_histograms = !series.reset_free_floats
+        && samples
+            .iter()
+            .any(|p| histogram::native(&p.value).is_some());
     if matches!(
         name,
         "rate" | "increase" | "delta" | "sum_over_time" | "avg_over_time"
@@ -746,20 +753,10 @@ pub(crate) fn eval_series_window(
     match name {
         "rate" | "increase" | "delta" => match modifier {
             Some(modifier) => {
-                let series = RangeSeries {
-                    drop_name: false,
-                    labels: crate::Labels::new(),
-                    samples: samples.to_vec(),
-                    window_start,
-                    window_end,
-                };
-                extended::rate(&series, name, modifier, lookback, &mut annotations.at(0))
+                extended::rate(series, name, modifier, lookback, &mut annotations.at(0))
             }
-            None => extrapolated_slice(
-                samples,
-                window_start,
-                window_end,
-                "",
+            None => extrapolated_annotated(
+                series,
                 name != "delta",
                 name == "rate",
                 &mut annotations.at(0),

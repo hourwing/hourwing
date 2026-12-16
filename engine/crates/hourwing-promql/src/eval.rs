@@ -14,6 +14,7 @@ use crate::{
     RangeSeries, Result, Sample, SampleValue, SeriesSource, Value,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::Instant;
 
 mod binary;
@@ -25,9 +26,11 @@ mod sampling;
 mod sort;
 mod start_time;
 mod timing;
-pub(crate) use range::eval_series_window;
+mod windows;
 pub use range::extrapolated;
+pub(crate) use range::{eval_series_window, Window};
 pub use timing::QueryRange;
+pub(crate) use windows::Cursor as RangeCursor;
 
 pub(crate) fn check_extended_range_fn(name: &str, modifier: RangeModifier) -> Result<()> {
     extended::check_function(name, modifier)
@@ -54,8 +57,12 @@ pub struct Evaluator<'a, S: SeriesSource> {
     pub subquery_step: i64,
     /// Interpret stored start timestamps for this evaluation.
     pub use_start_timestamps: bool,
-    /// Cumulative selected, generated and collected samples across one evaluation.
+    /// Cumulative admitted input, generated and collected samples. Moving a
+    /// borrowed window within a retained block does not load that input again.
     pub max_points: usize,
+    /// Disable borrowed windows to compare against the materializing evaluator.
+    pub reuse_windows: bool,
+    windows: windows::Windows,
     /// Maximum points in any one range or subquery time grid.
     pub max_steps: usize,
     /// Cumulative work across the query, including empty steps and scanned samples.
@@ -76,6 +83,9 @@ pub struct Evaluator<'a, S: SeriesSource> {
     query_timing: Option<QueryRange>,
     scope_start: i64,
     range_scope: bool,
+    // Only installed while finishing a preplanned classic histogram. The
+    // matrix has exact evaluation timestamps, never instant lookback semantics.
+    merged_sum: Option<(usize, Arc<Vec<RangeSeries>>)>,
 }
 impl<'a, S: SeriesSource> Evaluator<'a, S> {
     pub fn new(source: &'a S) -> Self {
@@ -85,6 +95,8 @@ impl<'a, S: SeriesSource> Evaluator<'a, S> {
             subquery_step: 60_000,
             use_start_timestamps: true,
             max_points: 2_000_000,
+            reuse_windows: true,
+            windows: windows::Windows::default(),
             max_steps: 10_000,
             max_eval_steps: 10_000_000,
             deadline: None,
@@ -101,6 +113,7 @@ impl<'a, S: SeriesSource> Evaluator<'a, S> {
             query_timing: None,
             scope_start: 0,
             range_scope: false,
+            merged_sum: None,
         }
     }
     /// Attach the positions belonging to the AST returned by `query.expr()`.
@@ -115,6 +128,11 @@ impl<'a, S: SeriesSource> Evaluator<'a, S> {
     }
 
     pub fn instant(&mut self, expr: &Expr, timestamp: i64) -> Result<Value> {
+        let result = self.evaluate_instant(expr, timestamp);
+        self.release_windows()?;
+        result
+    }
+    fn evaluate_instant(&mut self, expr: &Expr, timestamp: i64) -> Result<Value> {
         self.begin(expr, timestamp, timestamp, 0)?;
         self.prepare_grid(expr, &[timestamp])?;
         let value = self.eval(expr, timestamp)?;
@@ -127,7 +145,37 @@ impl<'a, S: SeriesSource> Evaluator<'a, S> {
         self.range_with_timing(expr, QueryRange::from_millis(start, end, step)?)
     }
 
+    /// Evaluate the suffix against the same AST, without reading the input a
+    /// second time. A sparse bucket contributes only at its exact grid points.
+    pub fn range_with_histogram_sum(
+        &mut self,
+        split: crate::pushdown::HistogramSplit<'_>,
+        timing: QueryRange,
+        merged: Value,
+    ) -> Result<Value> {
+        let series = merged.matrix()?;
+        self.merged_sum = Some((expr_key(split.sum), Arc::new(series)));
+        let result = self.range_with_timing(split.root, timing);
+        self.merged_sum = None;
+        result
+    }
+
     pub fn range_with_timing(&mut self, expr: &Expr, timing: QueryRange) -> Result<Value> {
+        let result = self.evaluate_range(expr, timing);
+        self.release_windows()?;
+        result
+    }
+
+    fn release_windows(&mut self) -> Result<()> {
+        let reserved = self.windows.reserved;
+        self.windows = windows::Windows::default();
+        if reserved > 0 {
+            self.source.reserve_window_bytes(0)?;
+        }
+        Ok(())
+    }
+
+    fn evaluate_range(&mut self, expr: &Expr, timing: QueryRange) -> Result<Value> {
         let (start, end, step) = timing.grid();
         self.begin(expr, start, end, step)?;
         self.query_timing = Some(timing);
@@ -361,6 +409,24 @@ impl<'a, S: SeriesSource> Evaluator<'a, S> {
         self.charge_work(1)?;
         let node = expr_key(expr);
         let node_position = self.annotation_positions.get(&node).copied();
+        if let Some((_, buckets)) = self.merged_sum.as_ref().filter(|(key, _)| *key == node) {
+            let buckets = Arc::clone(buckets);
+            let mut values = Vec::new();
+            for chunk in buckets.chunks(1024) {
+                self.charge_work(chunk.len())?;
+                for bucket in chunk {
+                    if let Ok(i) = bucket.samples.binary_search_by_key(&t, |s| s.timestamp) {
+                        self.charge(1)?;
+                        values.push(InstantSample {
+                            labels: bucket.labels.clone(),
+                            value: bucket.samples[i].value.clone(),
+                            drop_name: false,
+                        });
+                    }
+                }
+            }
+            return Ok(Value::Vector(values));
+        }
         match expr {
             Expr::Number(n) => Ok(Value::Scalar(*n)),
             Expr::String(s) => Ok(Value::String(s.to_string_lossy().into_owned())),
@@ -415,6 +481,15 @@ impl<'a, S: SeriesSource> Evaluator<'a, S> {
                 self.scope_start = i64::try_from(scope_first * i128::from(step))
                     .map_err(|_| Error::new("timestamp overflow"))?;
                 self.range_scope = scope_first < last;
+                if self.reuse_windows
+                    && outer_range_scope
+                    && self.query_timing.is_some_and(|q| range > q.grid().2)
+                {
+                    let result = self.subquery_window(node, expr, first..=last, step, start..=end);
+                    self.scope_start = outer_scope;
+                    self.range_scope = outer_range_scope;
+                    return result;
+                }
                 for i in first..=last {
                     let ts = (i * i128::from(step)) as i64;
                     for mut s in self.eval(expr, ts)?.vector()? {
@@ -760,6 +835,11 @@ impl<'a, S: SeriesSource> Evaluator<'a, S> {
             }
             return Ok(Value::Vector(vector));
         }
+        if self.reuse_windows && self.range_scope {
+            if let Some(value) = self.try_windows(name, args, node, arg_position(0), t)? {
+                return Ok(value);
+            }
+        }
         let mut values = Vec::with_capacity(args.len());
         let mut range_modifier = None;
         for arg in args {
@@ -916,7 +996,7 @@ impl<'a, S: SeriesSource> Evaluator<'a, S> {
                 if scan_all && fixed_quantile.is_none() {
                     self.charge_work(s.samples.len())?;
                 }
-                let value = self.range_function(&s, &call)?;
+                let value = self.range_function(&range::Window::from(&s), &call)?;
                 if let Some(value) = value {
                     out.push(InstantSample {
                         drop_name: s.drop_name

@@ -7,6 +7,96 @@ checks from `online-scale.py`. All traffic stays on loopback. Each run creates
 fresh temporary data and removes it after shutdown. Both restarts reuse that
 data. This measures one host, including the Python writer's CPU cost.
 
+## Separate active churn from historical growth on a single node
+
+Run [history-memory.py](history-memory.py) with Python 3.11 or newer from the
+repository root. It starts one server at a time with a fresh directory, two
+tablets, one thread and a 512 MiB memory target. Each command needs a fresh
+output path. The client stops on a failed request, an incorrect query, low
+scratch space or elevated macOS memory pressure.
+
+```sh
+python3 -B bench/product-path/history-memory.py "$BINARY" fixed fixed.json 768
+python3 -B bench/product-path/history-memory.py "$BINARY" history history.json 768
+python3 -B bench/product-path/history-memory.py "$BINARY" recent recent.json 768
+```
+
+Each of two tenants sends 1,024 recurring recent series and 1,024 other
+series per round. In `fixed` the other IDs repeat three hours in the past.
+In `history` they rotate at the same old timestamps. In `recent` they
+rotate within the two-hour activity window. Each checkpoint checks the
+current, first and latest cohorts for both tenants. It records RSS just
+after writing, then three readings after the queries and a two-second
+pause. Throughput includes client encoding and safety checks, excluding
+these pauses. The request p99 measures the HTTP round trip.
+
+For continuous writes, use Python with `psutil` available and add
+`--continuous`. For example, run the following with a fresh output path.
+
+```sh
+python3 -B bench/product-path/history-memory.py "$BINARY" history history-live.json 1536 --continuous
+python3 -B bench/product-path/history-memory.py "$BINARY" history history-four.json 3072 --continuous --tenants 4
+```
+
+The default new-series burst is 2,000,000 per tenant. A fast run of 3,072
+rounds with two tenants can reach that limit and stop with HTTP 429. The
+second example keeps the quota and splits each round across four tenants.
+Each request carries 512 recurring and 512 rotating series. There are still
+4,096 samples and 2,048 recurring series per round. Report the four-tenant
+run separately because it changes both request size and tenant count.
+
+In this mode a thread in the client samples the server's RSS at a nominal
+10 ms interval. Actual intervals include client scheduling delays. Each
+checkpoint also takes a final reading and scrapes counters. All pod checks
+and the idle pause run after the last write. The `write_trace` pairs are
+monotonic milliseconds and RSS in KiB. Use `write_p50_kib`, `write_p99_kib`
+and `write_max_kib` for each write interval. The sampled maximum can miss
+shorter spikes. Here `rss_kib` is the immediate reading and
+`post_query_samples_kib` contains the three readings after the pause.
+
+Compare the same checkpoints across fresh processes. The
+[continuous write comparison](../../docs/evidence/2026-12-15-write-residency.md)
+also groups consecutive samples into blocks of 384 rounds. The single-node
+probe samples selected pods and records component counters. The longer
+replicated churn audit below checks complete exports and replica progress.
+
+## Measure RF=2 write residency on one host
+
+Use [replicated-history.py](replicated-history.py) with the same Python
+environment as the continuous single-node probe. It launches three local
+processes with mutual TLS, eight tablets, two copies per tablet, a 512 MiB
+target per process and one worker thread per process. Two tenants each use
+four shared routes. The default quotas and both WAL syncs remain enabled.
+
+```sh
+python3 -B bench/product-path/replicated-history.py "$BINARY" fixed rf2-fixed.json 192
+python3 -B bench/product-path/replicated-history.py "$BINARY" history rf2-history.json 384
+python3 -B bench/product-path/replicated-history.py "$BINARY" history rf2-extended.json 1536
+```
+
+Use fresh output names and repeat the first two runs three times per build.
+The third command extends the history to 3,147,776 business series. Treat
+one extended run as a diagnostic and report it separately. Each
+tenant sends 1,024 recurring and 1,024 historical samples per round. Check
+the exact combined primary count and the sum of both copies' directory sizes
+at each checkpoint. After the write phase the client reads eight-series
+pods through all three HTTP endpoints and compares the committed and durable
+watermarks on both replicas of every tablet.
+
+Each row of `trace_ms_and_node_kib` contains elapsed milliseconds and RSS
+in KiB for nodes 1, 2 and 3 in order. Sum the three readings in each row
+before computing a cluster percentile or peak. The individual peaks may
+occur at different times. The sum can count shared pages multiple times.
+Keep it separate from physical host memory and independent-host results.
+
+Inspect each node separately for a growing queue of sealed generations.
+Subtract `label_index_paged_series` from `label_index_series` on that node.
+The difference includes each tablet's open generation as well as any
+generations waiting to be paged. Compare that count with
+`label_index_heap_bytes`, the active population and the pending durable
+staging rows. Check the same values after writes stop. See the
+[measured comparison](../../docs/evidence/2026-12-16-replica-memory.md).
+
 ## Run
 
 From the repository root, set `BINARY` to an existing Hourwing executable.
@@ -27,6 +117,17 @@ python3 -B bench/product-path/churn.py "$BINARY" --out mixed.json \
   --series 90000 --cold-per-period 10000 --rounds 24 --period 5 \
   --batch 10000 --node-target-mib 256
 ```
+
+### Labels shared by several series
+
+Use `--series-per-pod 512` to add a `pod` label shared by each group of 512
+consecutive series IDs. The group size applies before routing. One tablet
+usually sees a much shorter list. The default payload stays unchanged.
+Run both fresh and fixed cold IDs with the same group size and batch schedule.
+Check the label index heap, write latency, pending staging rows and RSS
+separately. The four history audits and dashboard point checks include the pod
+label. The [single-tablet example](../../engine/crates/hourwing-tablet-contract/examples/label_churn.rs)
+can isolate index costs for known list sizes without starting a cluster.
 
 ### Fixed cold IDs
 
@@ -191,6 +292,12 @@ physical copies.
   determines the deadline result before any rounding. `ack_samples_s`
   includes scheduled idle time and overruns. Probe and late writes are
   outside this calculation. There are no write retries.
+- `timed_writes` reports the number of acknowledged hot and cold batches
+  and nearest-rank p50 and p99 in milliseconds for a completed timed phase.
+  `scheduled_to_ack` starts at each batch's original scheduled time and
+  includes queueing and encoding. `http` starts just before the HTTP call.
+  Both stop on the response. Neither includes expiry or late-write probes.
+  Use the deadline and error fields alongside these percentiles.
 - `waves` records per-node RSS in MiB after each wave, elapsed time, ID
   range, sample time in Unix seconds and ACK count. Timed entries also
   include start delay, deadline lag and a missed-deadline flag.

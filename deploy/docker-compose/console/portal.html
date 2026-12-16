@@ -4,13 +4,13 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Hourwing · Open source time series database</title>
-  <meta name="description" content="Open source time series database for Prometheus and OpenTelemetry metrics. Query with PromQL. Run one binary as a single node or a cluster.">
+  <meta name="description" content="An open source time series database for high-cardinality Prometheus and OpenTelemetry metrics. Query with PromQL on a single node or a cluster.">
   <link rel="icon" href="/brand/favicon.svg" type="image/svg+xml">
   <link rel="icon" href="/favicon.ico" sizes="32x32">
   <link rel="apple-touch-icon" href="/brand/apple-touch-icon.png">
   <meta name="theme-color" content="#f8faf6">
   <meta property="og:title" content="Hourwing · Open source time series database">
-  <meta property="og:description" content="Open source time series database for Prometheus and OpenTelemetry metrics. Query with PromQL. Run one binary as a single node or a cluster.">
+  <meta property="og:description" content="An open source time series database for high-cardinality Prometheus and OpenTelemetry metrics. Query with PromQL on a single node or a cluster.">
   <meta property="og:image" content="/brand/hourwing-og.png">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="stylesheet" href="/portal.css">
@@ -36,8 +36,8 @@
   <section class="wrap hero" aria-labelledby="hero-title">
     <div class="intro">
       <div class="eyebrow"><a href="https://github.com/hourwing/hourwing/blob/main/LICENSE">Rust · Apache 2.0</a><span data-zh="开发预览版">Developer preview</span></div>
-      <h1 id="hero-title"><span data-zh="面向 Prometheus 的">Open source time series storage</span> <em data-zh="开源时序数据库">for Prometheus</em></h1>
-      <p data-zh="接入 Prometheus 或 OpenTelemetry 指标，用 PromQL 查询，在 Grafana 中查看趋势。">Ingest metrics from Prometheus or OpenTelemetry, query with PromQL and explore in Grafana.</p>
+      <h1 id="hero-title"><span data-zh="面向高基数场景的">Open source time series storage</span> <em data-zh="开源时序数据库">for high cardinality</em></h1>
+      <p data-zh="Pod 不断更替，历史指标依然可查。接入 Prometheus 或 OpenTelemetry，在 Grafana 中用 PromQL 查询。">Keep historical metrics queryable as pods come and go. Ingest from Prometheus or OpenTelemetry and use PromQL in Grafana.</p>
       <div class="actions">
         <a class="button primary" href="#modes"><span data-zh="选择部署方式">Deployment options</span><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a>
         <a class="button" href="/console/#query"><svg class="icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4 5 7 7-7 7m9-1h7"/></svg><span data-zh="试用 PromQL">Try PromQL</span></a>
@@ -70,6 +70,89 @@
       </article>
     </div>
     <p class="mode-note" data-zh="两种模式共用一个程序。单机版的数据目录不能原地转成集群。如果将来要扩容，可以先在一台机器上启动集群。">Both modes use the same binary. A single-node directory cannot convert to a cluster. If you plan to expand, start a cluster on one host.</p>
+  </section>
+  <section id="memory" class="wrap split backfill" aria-labelledby="memory-title">
+    <div>
+      <div class="eyebrow" data-zh="高基数实测 · 历史回填">High cardinality · Backfill</div>
+      <h2 id="memory-title"><span data-zh="历史越长，">How does memory use</span> <span data-zh="内存怎么变？">change as history grows?</span></h2>
+      <p data-zh="每轮更新 2,048 条活跃序列，同时为 2,048 条新序列写入三小时前的数据。写入全程采样，观察历史增长对常驻内存的影响。">Each round updates 2,048 active series and adds 2,048 new series dated three hours earlier. We sample resident memory throughout the writes.</p>
+      <div class="memory-modes" role="group" aria-labelledby="memory-title">
+        <button type="button" data-memory="single" aria-pressed="true" data-zh="单机版">Single node</button>
+        <button type="button" data-memory="cluster" aria-pressed="false" data-zh="集群版 · RF=2">Cluster · RF=2</button>
+      </div>
+      <p id="memory-change" aria-live="polite"></p>
+      <a class="text-link" href="https://github.com/hourwing/hourwing/blob/main/docs/evidence/2026-12-16-replica-memory.md"><span data-zh="测试方法与原始记录">Method and raw measurements</span> ↗</a>
+    </div>
+    <div class="memory-samples">
+      <p id="memory-caption" aria-live="polite"></p>
+      <table aria-labelledby="memory-caption" aria-describedby="memory-note">
+        <thead><tr>
+          <th scope="col" data-zh="累计序列">Series</th>
+          <th scope="col">RSS (MiB)</th>
+          <th scope="col" class="p50">P50</th>
+          <th scope="col" class="p99">P99</th>
+        </tr></thead>
+        <tbody id="memory-rows"></tbody>
+      </table>
+      <p id="memory-note" data-zh="同一台机器，测试构建，每进程目标 512 MiB。每段先算分位数，再取三次独立运行的中位数。">One host, test builds, 512 MiB target per process. Each interval shows the median of three runs for each percentile.</p>
+    </div>
+  </section>
+  <section class="wrap split comparison" id="victoriametrics" aria-labelledby="compare-title">
+    <div>
+      <div class="eyebrow" data-zh="历史基准 · 双副本集群">Historical benchmarks · RF=2 clusters</div>
+      <h2 id="compare-title" data-zh="与 VictoriaMetrics 对比">Hourwing and VictoriaMetrics</h2>
+      <p data-zh="两边都保留两份数据。Hourwing 等两个副本把日志同步到磁盘后确认。VictoriaMetrics 的写入入口接收数据后即可确认，无需等待两个副本落盘。">Both systems kept two copies. Hourwing waited for both replicas to sync their logs. VictoriaMetrics could acknowledge ingestion before both copies reached disk.</p>
+      <div class="compare-modes" role="group" aria-labelledby="compare-title">
+        <button type="button" data-comparison="ingest" aria-pressed="true" aria-controls="compare-ingest" data-zh="写入">Ingest</button>
+        <button type="button" data-comparison="tenants" aria-pressed="false" aria-controls="compare-tenants" data-zh="租户隔离">Isolation</button>
+        <button type="button" data-comparison="disk" aria-pressed="false" aria-controls="compare-disk" data-zh="磁盘占用">Disk</button>
+      </div>
+      <p class="compare-note" data-zh="这组对照使用早期版本。上方的回填图只比较 Hourwing 改造前后。">These runs used earlier builds. The backfill chart above compares two Hourwing builds only.</p>
+    </div>
+    <div class="compare-results" aria-live="polite">
+      <div id="compare-ingest">
+        <table>
+          <caption data-zh="200 万活跃序列 · 三轮交错测试的中位数">2 million active series · Median of three interleaved runs</caption>
+          <thead><tr><th scope="col" data-zh="指标">Metric</th><th scope="col">Hourwing</th><th scope="col">VictoriaMetrics</th></tr></thead>
+          <tbody>
+            <tr><th scope="row" data-zh="全程 60 秒 · 样本/秒">Full 60 s · samples/s</th><td>529,467</td><td>429,733</td></tr>
+            <tr><th scope="row" data-zh="最后 30 秒 · 样本/秒">Last 30 s · samples/s</th><td>504,267</td><td>574,667</td></tr>
+            <tr><th scope="row" data-zh="写入 P99 · 毫秒">Write p99 · ms</th><td>301.9</td><td>3,462.9</td></tr>
+            <tr><th scope="row" data-zh="结束时总 RSS · GiB">End RSS · GiB</th><td>4.28</td><td>4.90</td></tr>
+          </tbody>
+        </table>
+        <p class="compare-note" data-zh="2026-12-08 · Hourwing cfe1161 与 VM v1.158.0。单台 Linux 主机，4 vCPU、12 GiB。预写后计时，双方均无 HTTP 错误。RSS 分别合计 3 和 5 个进程。">2026-12-08 · Hourwing cfe1161 and VM v1.158.0. One Linux host, 4 vCPUs, 12 GiB. Timing began after prefill. Both had zero HTTP errors. RSS covers three and five processes respectively.</p>
+        <a class="text-link" href="https://github.com/hourwing/hourwing/blob/main/docs/evidence/2026-12-08-m1-g7-v8-compaction-throughput-and-cvm-readiness.md#31-three-round-medians"><span data-zh="查看三轮写入记录">Inspect all three runs</span> ↗</a>
+      </div>
+      <div id="compare-tenants" hidden>
+        <table>
+          <caption data-zh="租户 B 的写入负载提高到 10 倍时，租户 A 的 P99 延迟">Tenant A’s p99 latency as tenant B reaches 10× write load</caption>
+          <thead><tr><th scope="col" data-zh="延迟 · 毫秒">Latency · ms</th><th scope="col">Hourwing</th><th scope="col">VictoriaMetrics</th></tr></thead>
+          <tbody>
+            <tr><th scope="row" data-zh="查询 · A 独享">Query · A alone</th><td>12.86</td><td>55.08</td></tr>
+            <tr><th scope="row" data-zh="查询 · B 负载 10 倍">Query · B at 10×</th><td>13.79</td><td>55.41</td></tr>
+            <tr><th scope="row" data-zh="写入 · A 独享">Write · A alone</th><td>16.08</td><td>1.30</td></tr>
+            <tr><th scope="row" data-zh="写入 · B 负载 10 倍">Write · B at 10×</th><td>20.60</td><td>2.81</td></tr>
+          </tbody>
+        </table>
+        <p class="compare-note" data-zh="2026-12-08 · Hourwing cfe1161 与 VM v1.158.0。预填 5 分钟数据，执行即时 sum 查询。两边各测 9 个窗口，按负载取 P99 的中位数。">2026-12-08 · Hourwing cfe1161 and VM v1.158.0. Instant sum queries after a five-minute prefill. Nine windows per system, with median p99 for each load.</p>
+        <a class="text-link" href="https://github.com/hourwing/hourwing/blob/main/docs/evidence/2026-12-08-m1-g7-v8-compaction-throughput-and-cvm-readiness.md"><span data-zh="查看租户隔离测试">Read the isolation test</span> ↗</a>
+      </div>
+      <div id="compare-disk" hidden>
+        <table>
+          <caption data-zh="连续采集 4 小时 · 两份副本合计占用">Four hours of scrapes · Disk allocated across both copies</caption>
+          <thead><tr><th scope="col" data-zh="字节/样本">Bytes/sample</th><th scope="col">Hourwing</th><th scope="col">VictoriaMetrics</th></tr></thead>
+          <tbody>
+            <tr><th scope="row" data-zh="样本数据">Sample data</th><td>1.57</td><td>1.24</td></tr>
+            <tr><th scope="row" data-zh="序列目录或索引">Catalog or index</th><td>2.22</td><td>0.33</td></tr>
+            <tr><th scope="row" data-zh="日志及其他">Logs and other files</th><td>0.04</td><td>0.002</td></tr>
+            <tr><th scope="row" data-zh="合计">Total</th><td>3.83</td><td>1.57</td></tr>
+          </tbody>
+        </table>
+        <p class="compare-note" data-zh="2026-12-13 · Hourwing 445a0ba 与 VM v1.158.0。两边读回相同的 6,443 条序列、6,159,264 个样本。合并完成后统计已分配空间，各项独立取整。">2026-12-13 · Hourwing 445a0ba and VM v1.158.0. Both returned the same 6,443 series and 6,159,264 samples. Allocated bytes measured after merges settled. Figures are rounded separately.</p>
+        <a class="text-link" href="https://github.com/hourwing/hourwing/blob/main/docs/evidence/2026-12-13-product-path-disk-bytes.md"><span data-zh="查看磁盘占用明细">Inspect disk usage</span> ↗</a>
+      </div>
+    </div>
   </section>
   <section class="start" id="quickstart" aria-labelledby="quick-title">
     <div class="wrap split">

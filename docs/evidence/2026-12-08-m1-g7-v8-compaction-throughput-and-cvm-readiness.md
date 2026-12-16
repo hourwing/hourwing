@@ -10,7 +10,7 @@
   - **60s Write p99 Latency**: **`301.9 ms`** (round 1: `292.9 ms`) — **`91.3%` lower** than `VM v1.158.0-cluster` (`3,462.9 ms`).
   - **CPU Efficiency (60s Window)**: **`6.80 µs/sample`** — **`11.2%`** lower than `v7` (`7.66`) and **`24.9%`** lower than `VM v1.158.0-cluster` (`9.06`).
   - **2M-Series Cold Prewrite**: **`60,221 samples/s`** (`+17.1%` over VM `51,440`), cold write p99 **`2,741.6 ms`** (vs VM `6,216.0 ms`, `55.9%` lower), `0 / 1,500` errors.
-  - **End-of-Window RSS (3 Processes)**: **`4.28 GiB`** (`2,298 B/series`, **`12.7%` / 0.62 GiB** less than VM `4.90 GiB`), cgroup peak `5.14–5.39 GiB`, `memory.max` events **`[0, 0, 0]`**.
+  - **End-of-Window RSS (whole cluster)**: **`4.28 GiB`** (`2,298 B/series`, **`12.7%` / 0.62 GiB** less than VM `4.90 GiB`), cgroup peak `5.14–5.39 GiB`, `memory.max` events **`[0, 0, 0]`**.
 - **Prefilled 5m Instant `sum()` 10× Multi-Tenant Isolation (`G7-7`, 3 vCPU / 12 GiB, `/api/v1/query`, 8 prefill slices + 9×35s, 0 errors, `exit=0`)**:
   - Query expression: `sum(hourwing_g7_v1_gauge)` via instant `GET /api/v1/query` with `latest_only` pushdown (this measures instant aggregation over 5,000 series after 5 minutes of prefilled history, not a 5-minute `query_range` scan).
   - Thread-local `ZSTD_DCtx` reuse and 48 KiB data pages lowered Tenant A median p99 from `v7` (`16.24 → 17.25 ms`) to **`12.86 → 13.79 ms`** (**`4.28×` / `4.02×`** faster than `VM v1.158.0-cluster`'s `55.08 → 55.41 ms`).
@@ -56,6 +56,10 @@
 
 Three symmetric interleaved rounds (R1 `stock → v8 → vm`, R2 `v8 → vm → stock`, R3 `vm → stock → v8`), identical corpus (2M active series, `k=32`, 4k batch size, concurrency 24, 0 automatic retries, `payloads_sha256: 75351d73...`).
 
+The [per-run measurements](2026-12-08-vm-comparison.json) include 15-second acknowledgement counts and the tenant windows from section 4. The comparison was measured on 2026-12-08. On 2026-12-16 we recomputed the rates from the recorded HTTP 204 times and corrected the process counts in the RSS labels. The measured values are unchanged.
+
+Hourwing used three combined processes. VictoriaMetrics used three `vmstorage` processes, one `vminsert` and one `vmselect`. RSS includes all five VictoriaMetrics processes. Both systems used two copies. Hourwing acknowledged after both logs synced. A VictoriaMetrics HTTP 204 indicates acceptance by `vminsert`. The two systems had different durability guarantees at acknowledgement. The 60-second averages and the last 30 seconds give different rankings. These measurements do not cover the newer [continuous backfill workload](2026-12-16-replica-memory.md).
+
 ### 3.1 Three-Round Medians
 
 | Metric | Hourwing Legacy (`78e497d`) | VictoriaMetrics `v1.158.0-cluster` | Hourwing `v7` (`a008ba2`) | **Hourwing `v8` (`cfe1161`)** | `v8` vs `v7` / vs `VM v1.158.0` |
@@ -67,7 +71,7 @@ Three symmetric interleaved rounds (R1 `stock → v8 → vm`, R2 `v8 → vm → 
 | 60s CPU per sample | 20.19 µs | 9.06 µs | 7.66 µs | **6.80 µs** | **`-11.2%` / `24.9%` less than VM** |
 | 2M cold prewrite rate / p99 | 48,378/s · 2,782.5 ms | 51,440/s · 6,216.0 ms | 54,502/s · 3,008.5 ms | **60,221/s · 2,741.6 ms** | **`+10.5%` / `+17.1%` vs VM** |
 | Cold / 60s total HTTP errors | 0 / 1,500 · 0 / 7,604 | 0 / 1,500 · 0 / 19,386 | 0 / 1,500 · 0 / 21,841 | **0 / 1,500 · 0 / 23,892** | **3/3 rounds, 0 errors** |
-| Cold-end / window-end RSS (3 procs) | 8.12 / 8.85 GiB | 4.45 / 4.90 GiB | 3.02 / 4.14 GiB | **2.98 / 4.28 GiB** | **2,298 B/series · `12.7%` less than VM** |
+| Cold-end / window-end RSS (whole cluster) | 8.12 / 8.85 GiB | 4.45 / 4.90 GiB | 3.02 / 4.14 GiB | **2.98 / 4.28 GiB** | **2,298 B/series · `12.7%` less than VM** |
 | cgroup peak & `memory.max` | 9.29–9.41 GiB · `[0,0,0]` | 6.41–6.50 GiB · `[0,0,0]` | 5.05–5.25 GiB · `[0,0,0]` | **5.14–5.39 GiB · `[0,0,0]`** | **0 OOM/throttle hits** |
 
 ### 3.2 Per-Round Breakdown (`one` / `two` / `three`)

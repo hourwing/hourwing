@@ -2,7 +2,17 @@
 
 **M1 proposal, 2026-12-15.** The [first P0 tasks](../../ROADMAP.md#p0--promql-range-queries-and-aggregation) cover local aggregation inside larger expressions and overlapping range windows in both single-node and cluster mode. Extending remote execution, caching and automating the external comparison follow at P1. The [Prometheus 3.16.0 replay](../../engine/bench/promql/README.md) remains the semantic requirement.
 
-## Where queries run today
+## Implementation status
+
+The [first matched comparison](../evidence/2026-12-15-promql-p0.md) records the baseline, both candidate modes, remaining failures and a range benchmark during writes.
+
+The [range planner](../../engine/crates/hourwing-promql/src/pushdown/plan.rs) can split a single classic bucket sum from its consumer. It requires an exact `_bucket` name, a constant quantile and an eligible `sum by` over `rate`. It can pass through selected unary functions and operations with literal parameters. The [coordinator](../../engine/crates/hourwing-cluster/src/runtime.rs) still plans all reads against the original expression. It runs the ordinary tablet eligibility and coverage checks and supplies merged sums at exact evaluation timestamps. A bucket missing at a step cannot reappear through instant lookback. The suffix retains the original AST and diagnostic positions.
+
+The [window evaluator](../../engine/crates/hourwing-promql/src/eval/windows.rs) borrows slices from ordered, immutable series that the source has already admitted. The tablet and coordinator paths share the check for ordered float windows without counter resets. A stale marker or a start time that must be suppressed requires a normalized copy. Native or mixed inputs use the existing kernels. The coordinator rechecks coverage on each selector read. It retains aligned subquery steps only within the current window and scope, charges for revisiting their rows and releases its reservations when evaluation finishes or fails. Set `Evaluator::reuse_windows` to false in [differential tests](../../engine/crates/hourwing-promql/tests/window_reuse.rs) to force materialization.
+
+This change leaves source buffering, remote execution, wire formats and query limits in place. Streaming the full input from storage in smaller blocks and measuring contention across independent hosts remain open.
+
+## Execution paths at the baseline
 
 The [baseline on c47c29b2](../evidence/2026-12-15-promql-compat.md) found the same 266 scored failures in each mode under a separate Prometheus 3.15 comparison. Of 256 cases that reached a budget, 169 contained this pattern. The 169 are candidates for investigation. Only two were probed as pairs.
 
@@ -20,7 +30,7 @@ histogram_quantile(0.9,
 | [General tablet aggregation](../../engine/crates/hourwing-promql/src/pushdown/plan.rs) | Compute partials over pinned tablet views and merge them | The planner expects an aggregate at the root. The outer call hides an eligible sum |
 | [Full evaluator](../../engine/crates/hourwing-promql/src/eval.rs) | Evaluate the complete expression over selected series | A range selector can collect, copy and charge the same samples at successive steps |
 
-With the outer call removed, both probed sums matched the reference and incremented the general pushdown counter. The dedicated storage-rate counter stayed at zero. With the call present, both reached the sample limit. Track these paths separately so a local optimization cannot be mistaken for lower network traffic.
+At the baseline, both probed sums matched the reference and incremented the general pushdown counter. The dedicated storage-rate counter stayed at zero. With the outer call present, both reached the sample limit. Track these paths separately so a local optimization cannot be mistaken for lower network traffic.
 
 ## P0 — Split a safe inner aggregate
 

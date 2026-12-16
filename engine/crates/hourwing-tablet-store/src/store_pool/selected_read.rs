@@ -181,23 +181,17 @@ fn missing_part() -> ContractError {
     ContractError::CorruptFormat("pinned part missing from its catalog")
 }
 
-/// Keep eager and hot hits. Only skip a cold posting build when the time path
-/// has at least a 4x margin for merging IDs or decoding pages. Counts are hints.
+/// Count work in pinned sections, including staging. An unavailable count
+/// disables the cost shortcut. The time scan still checks every matcher.
 pub(super) fn window_candidates(
     directory: &ReplicaSeriesDirectory,
     scope: ScopeId,
     clauses: &[Vec<LabelTerm<'_>>],
     staged: usize,
-    mut counts: impl Iterator<Item = usize>,
+    counts: impl Iterator<Item = usize>,
 ) -> Option<Vec<SeriesId>> {
-    directory.label_candidates_with_scan_check(scope, clauses, || {
-        let sealed = directory.paged_identities();
-        let limit = sealed / 4;
-        sealed == 0
-            || staged > limit
-            || counts
-                .try_fold(limit - staged, usize::checked_sub)
-                .is_none()
+    directory.label_candidates_for_window(scope, clauses, || {
+        counts.fold(staged, usize::saturating_add)
     })
 }
 
@@ -225,8 +219,8 @@ impl<F: Fs> SelectedReadView<F> {
                 .get(id)
                 .map_or(usize::MAX, |part| part.series_time_bounds.len())
         });
-        // Inspect chunk headers only on a cold miss, outside the pool lock,
-        // and only if the part counts have not already exhausted the margin.
+        // Small eager hits need no chunk header inspection. All counts use
+        // the same pinned snapshot as the eventual scan, outside the pool lock.
         let staged =
             std::iter::once_with(|| match self.staging_window {
                 Some(window) if self.staging.compact_len() != 0 => self.staging.scan_len(
@@ -1736,6 +1730,48 @@ mod tests {
                 (id(2), vec![row(2, 30, 30.0, 2)])
             ]
         );
+    }
+
+    #[test]
+    fn narrow_window_skips_a_broad_eager_posting_across_an_ordinal_rollover() {
+        let [baseline, pinned, mut current, mut reference] = selection_snapshots::<4>(None);
+        let terms = [vec![LabelTerm::Require {
+            name: b"__name__",
+            values: ValueSelector::Exact(b"selected"),
+        }]];
+        let before = read_selection(baseline, None);
+        let old_ids = pinned.window_label_candidates(&terms).unwrap();
+        assert_eq!(old_ids.len(), 2);
+        // Four definitions already exist. The next generation reuses ordinal
+        // zero for a late sample at the exact left edge of the first window.
+        let next = (1 << 16) + 1;
+        let added = selection_row(next, 5, 77.0, 5);
+        for local in 5..=next {
+            let def = SeriesDef::new(
+                current.scope,
+                SeriesId::encode(SlotId(0), local).unwrap(),
+                vec![CanonicalLabel::new("__name__", "selected").unwrap()],
+                added.origin,
+            )
+            .unwrap();
+            current.directory.apply_shared_definition(&def).unwrap();
+        }
+        current.staging.push_back((current.scope, added.clone()));
+        current.watermark = ReadWatermark::new(Epoch(1), TabletSeq(5));
+        reference.directory = current.directory.clone();
+        reference.staging = current.staging.clone();
+        reference.watermark = current.watermark;
+        let all = reference.label_candidates(&terms).unwrap();
+        assert_eq!(all.len(), next as usize - 2);
+        assert_eq!(all.last(), Some(&added.series_id));
+        let planned = current.window_label_candidates(&terms);
+        assert_eq!(planned, None);
+        assert_eq!(pinned.window_label_candidates(&terms), None);
+        assert_eq!(read_selection(pinned, Some(&old_ids)), before);
+        let expected = read_selection(reference, Some(&all));
+        assert_eq!(expected.len(), 3);
+        assert_eq!(expected[2], (added.series_id, vec![added]));
+        assert_eq!(read_selection(current, planned.as_deref()), expected);
     }
 
     #[test]

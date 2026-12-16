@@ -256,13 +256,24 @@ When overlapping readers hold an older directory, new definitions can accumulate
 - Compare `hourwing_storage_compact_staging_rows` with `hourwing_tablet_maintenance_pending_durable_staging_rows`. A batch of at least 64 floats with the same timestamp, start timestamp and origin can share a header in memory. Each such row holds a series ID and the original floating-point bits. Both gauges count rows across primary and secondary tablets. The on-disk format, checkpoint limits and admission charges stay the same.
 - Track `hourwing_storage_l0_parts` and `hourwing_storage_l1_parts` for the current manifest's file counts. A fixed series population can still produce many small files. `hourwing_storage_retry_ledger_entries` counts retained retry receipts, including expired entries awaiting eviction. `hourwing_storage_retry_ledger_charge_bytes` reports the logical 80-byte charge per entry. It excludes allocator and tree overhead. All four values are per storage node, counting primary and secondary copies.
 
-- A lookup charges the entire scratch image once to `hourwing_identity_touched_bytes`. A successful release adds its length to `hourwing_identity_released_bytes_total`. Both include temporary series time indexes. Repeated lookups can fault the same data back in. Compare the gauges with independently sampled RSS.
+- The first access through a mapped view charges the entire scratch image to `hourwing_identity_touched_bytes`. Successful positional reads bypass that view and its charge. A successful release adds the image length to `hourwing_identity_released_bytes_total`. These metrics and `hourwing_identity_mapped_bytes` include temporary series time indexes and label generations. Adding `hourwing_label_index_page_bytes` to mapped bytes would count those files twice. Repeated lookups can fault the same data back in. Compare these measurements with independently sampled RSS.
 - `hourwing_series_bounds_packed_bytes` counts packed per-series time ranges in the live catalog. `hourwing_series_bounds_heap_bytes` counts the portion still backed by heap blocks. A background worker moves blocks to scratch files when this portion exceeds a quarter of the label budget. Read snapshots can keep older blocks alive. Check `hourwing_series_bounds_paged_bytes_total` for progress and `hourwing_series_bounds_failures_total` for failed transfers.
 - At high cardinality the label index can replace individual value strings with compact fingerprints. Exact matches still check the stored labels. Pattern queries may scan more candidates. A cache miss, failed page build or fingerprint collision cannot establish that history is missing.
 
 When a tablet exhausts the shared incremental index allowance it drops that accelerator for the lifetime of the directory. Single-clause equality queries can cache a complete posting for one required label. The cache is scoped to a specific directory version and tenant. A new definition invalidates that directory's posting keys. Earlier snapshots remain usable. Other selectors and oversized postings can scan the time indexes and staging rows. All paths check the actual labels and visibility. Cold data remains subject to the same retention policy, read fences, and dual-replica write acknowledgements.
 
-Inspect `hourwing_memory_*`, `hourwing_label_cache_*`, `hourwing_part_pages_cache_*` and `hourwing_series_directory_entries` on `/metrics`. Cache charges estimate retained bytes. `hourwing_label_index_series` counts entries in the incremental indexes only. Use the directory count and the replica watermarks for storage checks. See the [mixed hot and historical probe](evidence/2026-12-12-memory-tiers.md).
+With a shared label budget and scratch storage, maintenance can [move a sealed label generation](design-proposals/high-cardinality.md#retiring-a-sealed-label-generation) out of the heap. It writes an unnamed, rebuildable file. An unsuccessful build keeps the old index in place. A query can still read the full directory or the time indexes when a page cannot restrict every branch.
+
+Inspect `hourwing_memory_*`, `hourwing_label_cache_*`, `hourwing_part_pages_cache_*` and `hourwing_series_directory_entries` on `/metrics`. The label index metrics count physical entries, including possible duplicates from staged branches.
+
+| Gauge | What it measures |
+| --- | --- |
+| `hourwing_label_index_series` | Entries in the incremental indexes, including paged generations |
+| `hourwing_label_index_paged_series` | Subset whose local numbers and postings are in scratch files |
+| `hourwing_label_index_heap_bytes` | Estimated index heap including page descriptors and filters |
+| `hourwing_label_index_page_bytes` | Logical lengths of current label index files. Touched pages can contribute to process RSS. |
+
+Use the directory count and the replica watermarks for storage checks. See the [mixed hot and historical probe](evidence/2026-12-12-memory-tiers.md).
 
 ---
 
@@ -371,10 +382,50 @@ replay the new redistribution command after it has entered the Raft log.
 
 Active-series accounting is scoped to the current primary tablets. A handoff drops
 the outgoing tablet's activity index and rebuilds only newly promoted tablets.
-Expiry releases empty indexes and shrinks sparse ones. Durable historical definitions
-and the temporary identity pages grow with distinct historical IDs. A cold
+Expiry releases empty indexes and shrinks sparse ones. Durable historical definitions,
+temporary identity pages and paged label indexes grow with distinct historical IDs. A cold
 catalog traversal uses up to eight 64 KiB read windows for immutable packs. A writer
 buffers up to 64 KiB before writing sequentially and syncing the pack.
+
+Compare `hourwing_active_series` with `hourwing_series_directory_entries`.
+The first counts identities active in the two-hour window. The second
+includes retained history and local replica copies. Both can include system
+traffic. The [activity index](design-proposals/high-cardinality.md#separating-activity-from-history)
+shares a bitmap among nearby IDs with the same scope and deadline.
+`hourwing_cardinality_buffer_bytes` measures per-tablet activity hash tables
+and group buffers. It excludes expiry tree nodes, reservations and allocator
+overhead. A busy writer can cause this optional gauge to be absent on a scrape.
+
+Online maintenance can move cold identity and time-index data to scratch
+files earlier when few IDs are active. A single node uses its exact active
+count. Cluster nodes also estimate recent IDs in the local checkpoint stream,
+including secondary copies. The estimate only affects scheduling. It can run
+low after a restart or high for part of a 15-minute interval. In both modes each tablet can seal a label generation at
+8,192 to 65,536 entries depending on its local share. One maintenance pass
+can page up to eight generations with at most 65,536 rows in total. The public active count and quota checks still cover
+primary tablets only. Compare
+`hourwing_identity_heap_buffer_bytes` and `hourwing_series_bounds_heap_bytes`
+with the rate of `hourwing_identity_seal_written_bytes_total`. Earlier cuts
+can mean more scratch writes. A large checkpoint brings the next visit
+forward to help drain staging under sustained writes. A visit that could
+not acquire the pool lock or found another maintenance pass active waits
+250 ms before retrying. A planned deferral does not trigger this retry.
+
+On both deployments the maintenance loop checks page pressure at intervals
+of 10 to 80 ms, depending on the ratio of mapped bytes to the label budget.
+Only touched bytes above one quarter of the budget trigger a sweep.
+`hourwing_identity_released_bytes_total` counts entire retired mappings,
+including untouched ranges. The same file can contribute more than once.
+Measure RSS and physical disk traffic independently.
+
+The temporary identity indexes can also read sealed records by file offset.
+Each file can hold one private descriptor, shared by all its readers. The
+process reserves at most a quarter of its open-file limit, capped at 1,024
+descriptors. On macOS this is the same pool used for remapping. A full pool
+or a failed positional read falls back to the original mapping. The reader
+holds that mapping only for the copy. This path can still bring cold pages
+into RSS. The files remain anonymous and can be
+rebuilt from durable data.
 
 ### Diagnosing storage latency
 
@@ -547,6 +598,8 @@ Exceeding a cardinality limit returns HTTP `429 Too Many Requests`. Tablets comm
 ---
 
 ## 5. Durability & Fail-Closed Contract
+
+Both deployment modes use local write-ahead logs. The deployment mode fixes the data replica count. Adding storage nodes, changing the gateway role or restarting a node does not change it. The [proposal for selectable replication on new clusters](design-proposals/ingestion-and-durability.md#proposed-local-wal-policy) has no CLI flag or manifest field today. Neither mode requires Kafka.
 
 - **Cluster writes (RF=2)**. A Remote Write returns HTTP `204 No Content` only after both the tablet primary and secondary durably append and `fdatasync` their shared group-commit WAL.
 - **Under-replicated cluster**. If a tablet lacks a second durable replica (for example, two nodes are down or a replacement replica is unreachable), writes touching that tablet fail closed (HTTP `503`) rather than silently downgrading to RF=1.

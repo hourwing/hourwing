@@ -1,5 +1,7 @@
 # 集群架构决策文档
 
+> **适用范围（2026-12-15 补充）。** 下文记录现有本地 WAL 双副本集群的决策，仍约束当前实现和验收。[新集群可选副本数](ingestion-and-durability.md#proposed-local-wal-policy)和[远端 WAL](ingestion-and-durability.md#optional-remote-wal-experiment)均为后续提案。任何新策略须单独评审其故障模型、兼容性和恢复过程，现有集群不会自动降级。
+
 **状态：已定稿（2026-11-30 负责人拍板生效）。** 本文确定的 D1–D11 与第 12 节不变量作为后续分布式与存储演进的硬约束；固定 A/B/C（`cluster_store`）方向正式冻结退役。**同日复审修订**（见 [定稿架构复审](../reviews/architecture-final-review-2026-11-30.md)）：补充 D2 第 5–7 条、D3 控制面租约规则、新增 D12 节点存储模型、不变量 8–10，并以门禁替代周次计划（第 15 节）。
 
 相关材料：[产品隔离、自适应块管理与高基数规格](product-partitioning-and-adaptive-compaction.md) · [Tablet 引擎接口契约（M1-G1）](tablet-engine-contract.md) · [M1-G2 TLA+ 规约与 TLC 报告](../../specs/tla/README.md) · [路线图 M1–M3](../../ROADMAP.md) · [存储设计](https://github.com/hourwing/hourwing/blob/29416b9111746173f263aa857f0b48970889c520/engine/DESIGN.md) · [旧 W 云机首冷退出根因核实](../evidence/2026-11-25-w-hard-cold-replay-root-cause.md)

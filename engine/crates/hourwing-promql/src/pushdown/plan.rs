@@ -308,6 +308,115 @@ pub enum PushdownPlan {
     Fallback(FallbackReason),
 }
 
+/// A single partial sum, consumed by a classic histogram on the original grid.
+/// Keep the original AST so the evaluator can report source positions and apply
+/// the normal metric-name and bucket-repair rules above the cut.
+#[derive(Clone, Copy, Debug)]
+pub struct HistogramSplit<'a> {
+    pub(crate) root: &'a Expr,
+    pub(crate) sum: &'a Expr,
+}
+
+impl<'a> HistogramSplit<'a> {
+    pub fn find(root: &'a Expr) -> Option<Self> {
+        let mut node = root;
+        let sum = loop {
+            node = node.without_parens();
+            // Only pass operations that consume one vector at the same step.
+            // No joins, subqueries, label rewrites or other data-dependent inputs.
+            node = match node {
+                Expr::Call { name, args } if name == "histogram_quantile" => {
+                    let [q, buckets] = args.as_slice() else {
+                        return None;
+                    };
+                    if !matches!(q.without_parens(), Expr::Number(_)) {
+                        return None;
+                    }
+                    break buckets.without_parens();
+                }
+                Expr::Call { name, args }
+                    if crate::functions::unary_math(name).is_some()
+                        || crate::calendar::Field::named(name).is_some()
+                        || matches!(
+                            name.as_str(),
+                            "scalar" | "round" | "clamp" | "clamp_min" | "clamp_max"
+                        ) =>
+                {
+                    let (first, rest) = args.split_first()?;
+                    if !rest
+                        .iter()
+                        .all(|v| matches!(v.without_parens(), Expr::Number(_)))
+                    {
+                        return None;
+                    }
+                    first
+                }
+                Expr::Unary { expr, .. } => expr,
+                Expr::Binary { lhs, rhs, .. }
+                    if matches!(rhs.without_parens(), Expr::Number(_)) =>
+                {
+                    lhs
+                }
+                Expr::Binary { lhs, rhs, .. }
+                    if matches!(lhs.without_parens(), Expr::Number(_)) =>
+                {
+                    rhs
+                }
+                _ => return None,
+            };
+        };
+        let Expr::Aggregate {
+            op,
+            grouping,
+            param: None,
+            expr,
+        } = sum
+        else {
+            return None;
+        };
+        if op != "sum"
+            || grouping.without
+            || !grouping.labels.iter().any(|key| key == "le")
+            || grouping
+                .labels
+                .iter()
+                .any(|key| crate::metadata_label(key.as_bytes()))
+        {
+            return None;
+        }
+        let Expr::Call { name, args } = expr.without_parens() else {
+            return None;
+        };
+        let [input] = args.as_slice() else {
+            return None;
+        };
+        let Expr::Selector {
+            matchers,
+            timing,
+            range: Some(_),
+            ..
+        } = input.without_parens()
+        else {
+            return None;
+        };
+        if name != "rate"
+            || timing.at.is_some()
+            || timing.range_modifier.is_some()
+            || !matchers.iter().any(|m| {
+                m.name == "__name__" && m.op == crate::MatchOp::Eq && m.value.ends_with("_bucket")
+            })
+        {
+            return None;
+        }
+        Some(Self { root, sum })
+    }
+
+    /// This subtree must still pass all ordinary pushdown checks.
+    pub fn aggregate(&self) -> &'a Expr {
+        self.sum
+    }
+}
+
 /// Classify a parsed PromQL AST into either a safe `PushdownPlan::PartialAgg` plan or a
 /// fail-closed `PushdownPlan::Fallback(reason)`.
 pub fn analyze_pushdown(

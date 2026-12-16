@@ -15,6 +15,8 @@ use std::ops::{
 };
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod activity;
+
 /// Exclusive lock adapter so [`OnlineMaintenance::step`] works cleanly on both
 /// `parking_lot::Mutex` and `parking_lot::RwLock` pool handles.
 pub trait SharedPoolLock<F: Fs, C: Clock> {
@@ -72,6 +74,9 @@ impl<F: Fs, C: Clock, L: SharedPoolLock<F, C>> SharedPoolLock<F, C> for Arc<L> {
 }
 
 const TABLETS_PER_STEP: usize = 8;
+// At most the rows in a full generation, even when tablets roll over early.
+const LABEL_ROWS_PER_STEP: usize = 65_536;
+const LABEL_FILES_PER_STEP: usize = 8;
 const TABLET_PROBES_PER_STEP: usize = 2 * TABLETS_PER_STEP;
 const RETRY_TRIM_PER_TABLET: usize = 32;
 const TRIM_TABLETS_PER_LOCK: usize = 8;
@@ -134,10 +139,14 @@ pub struct OnlineMaintenanceStep {
 #[derive(Default)]
 pub struct OnlineMaintenance {
     after: Option<TabletId>,
+    resident_index_limit: Option<usize>,
+    replica_activity: Option<activity::Activity>,
     bounds: bounds::Pager,
     identity_cursor: Option<TabletId>,
     trim_cursor: Option<TabletId>,
     identity_failure: Option<Instant>,
+    label_after: Option<TabletId>,
+    label_failure: Option<Instant>,
     last_wal_scan: Option<u64>,
     clean_catalogs: BTreeMap<TabletId, CatalogVersion>,
     merge_turns: BTreeMap<TabletId, MergeTurns>,
@@ -373,6 +382,38 @@ impl<F: Fs, C: Clock, L: SharedPoolLock<F, C>> Drop for MaintenanceGuard<'_, F, 
 }
 
 impl OnlineMaintenance {
+    /// Only supply a count when it covers the whole local working set.
+    /// A primary-only count must never size a node with secondary tablets.
+    /// Use the same 16 MiB floor as identity paging and 128 bytes of
+    /// scheduling allowance per active identity across both directions.
+    /// This can only lower cache targets, never expand a configured cap.
+    pub fn set_local_active_series(&mut self, active: u64) {
+        self.replica_activity = None;
+        self.set_resident_limit(active);
+    }
+
+    /// Account for secondary writes in the checkpoint worker. An exact
+    /// primary total is a lower bound while the local sketch warms up.
+    pub fn track_replica_activity(&mut self, primary: u64) {
+        self.replica_activity
+            .get_or_insert_with(Default::default)
+            .primary_floor = primary;
+    }
+
+    fn set_resident_limit(&mut self, active: u64) {
+        let n = usize::try_from(active).unwrap_or(usize::MAX);
+        self.resident_index_limit = Some(n.saturating_mul(128).max(16 << 20));
+    }
+
+    // This copy is used only to schedule online paging. Keep the original
+    // budgets for writes, replay, compaction and scratch failure admission.
+    fn residency(&self, mut config: TabletPoolConfig) -> TabletPoolConfig {
+        if let Some(limit) = self.resident_index_limit {
+            config.label_cache_bytes = config.label_cache_bytes.map(|bytes| bytes.min(limit));
+        }
+        config
+    }
+
     // Guarantee half the visits in ring order for retention, compaction and
     // retry expiry. Use spare slots for committed staging within a bounded
     // lookahead. No catalog or staging snapshots until the selection is final.
@@ -529,6 +570,9 @@ impl OnlineMaintenance {
         before_sync: &mut dyn FnMut(),
     ) -> Result<OnlineMaintenanceStep> {
         let mut stats = OnlineMaintenanceStep::default();
+        if let Some(activity) = &self.replica_activity {
+            self.set_resident_limit(activity.estimate(now_unix_ms));
+        }
         let split_windows;
         let (
             mut guard,
@@ -540,6 +584,7 @@ impl OnlineMaintenance {
             mut next_part_id,
             work,
             pages,
+            mut label_pages,
             mut scan,
         ) = {
             let Some(mut pool) = shared_pool.try_lock_exclusive() else {
@@ -603,17 +648,45 @@ impl OnlineMaintenance {
             if pool.identity_paused() {
                 pool.update_identity_pressure(false);
             }
+            let residency = self.residency(config);
             let pages = if self
                 .identity_failure
                 .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
             {
                 Vec::new()
             } else {
-                pool.plan_identity_pages(&mut self.identity_cursor)
+                pool.plan_identity_pages_for(&mut self.identity_cursor, &residency)
             };
+            // Pin just the first immutable source per visited tablet. A
+            // directory snapshot here would force copy-on-write on insert.
+            let mut label_pages = std::collections::VecDeque::new();
+            if self
+                .label_failure
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(30))
+            {
+                let after = self.label_after.unwrap_or(TabletId::INVALID);
+                let label_share = residency
+                    .label_cache_bytes
+                    .map(|bytes| bytes / pool.tablets.len().max(1));
+                let next = work
+                    .iter()
+                    .filter(|t| t.id > after)
+                    .chain(work.iter().filter(|t| t.id <= after));
+                for tablet in next {
+                    let directory = &pool.tablets[&tablet.id].directory;
+                    if self.resident_index_limit.is_some() {
+                        if let Some(share) = label_share {
+                            directory.tune_label_generation(share);
+                        }
+                    }
+                    if let Some(plan) = directory.label_page_plan() {
+                        label_pages.push_back((tablet.id, plan));
+                    }
+                }
+            }
             // Only the paged catalog can grow beyond V1's inline part limits.
             split_windows = pool.catalog_v2_enabled;
-            let scan = self.bounds.snapshot(&config, &pool.tablets);
+            let scan = self.bounds.snapshot(&residency, &pool.tablets);
             pool.online_maintenance = true;
             drop(pool);
             stats.max_pool_lock_time = locked_at.elapsed();
@@ -632,6 +705,7 @@ impl OnlineMaintenance {
                 next_part_id,
                 work,
                 pages,
+                label_pages,
                 scan,
             )
         };
@@ -650,6 +724,33 @@ impl OnlineMaintenance {
             stats.max_pool_lock_time = stats.max_pool_lock_time.max(locked_at.elapsed());
         }
         drop(ready);
+        let mut rows_left = LABEL_ROWS_PER_STEP;
+        for _ in 0..LABEL_FILES_PER_STEP {
+            let Some((id, plan)) = label_pages.pop_front() else {
+                break;
+            };
+            // Leave a larger source first in line for the next visit.
+            if plan.series_count() > rows_left {
+                break;
+            }
+            rows_left -= plan.series_count();
+            self.label_after = Some(id);
+            before_sync();
+            // Failed label paging leaves the complete in-memory index.
+            // Keep its retry backoff independent of identity admission.
+            match fs.page_writer(&root).and_then(|writer| match writer {
+                Some(file) => plan.publish_and_next(file),
+                None => Ok(None),
+            }) {
+                Ok(Some(next)) => label_pages.push_back((id, next)),
+                Ok(None) => {}
+                Err(_) => {
+                    self.label_failure = Some(Instant::now());
+                    break;
+                }
+            }
+        }
+        drop(label_pages);
         config.planner_config.max_l0_batch =
             config.planner_config.max_l0_batch.min(L0_INPUTS_PER_TABLET);
         let retention_cutoff_ms = config
@@ -740,6 +841,15 @@ impl OnlineMaintenance {
             }
             let (cut, count, exemplar_count, mut by_scope) = work.checkpoint_prefix();
             let checkpointed = cut > work.cut;
+            // Only inspect the bounded committed prefix, outside the lock.
+            // Re-observing a failed or superseded cut is idempotent.
+            if let Some(activity) = &mut self.replica_activity {
+                for input in by_scope.values() {
+                    for row in &input.samples {
+                        activity.observe(work.id, row.series_id, row.timestamp_ms, now_unix_ms);
+                    }
+                }
+            }
             if fold_l0
                 && (!checkpointed
                     || count != work.staging.len()
@@ -1785,6 +1895,235 @@ mod tests {
         }
         assert_eq!(trim_budget(0, 0), 0);
         assert_eq!(trim_budget(u64::MAX, 0), 32);
+    }
+
+    #[test]
+    fn cold_history_uses_a_smaller_online_target_without_raising_any_cap() {
+        let mut worker = OnlineMaintenance::default();
+        let config = TabletPoolConfig {
+            label_cache_bytes: Some(64 << 20),
+            ..Default::default()
+        };
+        assert_eq!(worker.residency(config).label_cache_bytes, Some(64 << 20));
+        worker.set_local_active_series(2_048);
+        assert_eq!(worker.residency(config).label_cache_bytes, Some(16 << 20));
+        for bytes in [None, Some(0), Some(7 << 20)] {
+            let tiny = TabletPoolConfig {
+                label_cache_bytes: bytes,
+                ..config
+            };
+            assert_eq!(worker.residency(tiny).label_cache_bytes, bytes);
+        }
+        worker.set_local_active_series(262_144);
+        assert_eq!(worker.residency(config).label_cache_bytes, Some(32 << 20));
+        worker.set_local_active_series(u64::MAX);
+        assert_eq!(worker.residency(config).label_cache_bytes, Some(64 << 20));
+        assert_eq!(config.label_cache_bytes, Some(64 << 20));
+    }
+
+    #[test]
+    fn cold_history_seals_the_suffix_while_preserving_the_live_directory() {
+        use hourwing_faultfs::RealFs;
+        let dir = tempfile::tempdir().unwrap();
+        let mut pool = PersistentTabletPool::open(
+            RealFs::default(),
+            dir.path(),
+            Arc::new(SimClock::default()),
+            TabletPoolConfig {
+                label_cache_bytes: Some(64 << 20),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let slots = SlotRange::new(0, 63).unwrap();
+        let mut state = pool
+            .new_registered_state(TabletRegistration::standard(
+                ScopeGroupId::SHARED,
+                TABLET,
+                slots,
+                EPOCH,
+                TabletRole::Primary,
+                CoverageManifest::new_full(ScopeGroupId::SHARED, TABLET, slots, EPOCH),
+            ))
+            .unwrap();
+        for n in 1..=32768 {
+            let def = SeriesDef::new(
+                ScopeId(2),
+                SeriesId::encode(SlotId(1), n).unwrap(),
+                vec![
+                    CanonicalLabel::new("__name__", "requests").unwrap(),
+                    CanonicalLabel::new("id", n.to_string()).unwrap(),
+                ],
+                OriginSeq::new(EPOCH, TabletSeq(1), 0),
+            )
+            .unwrap();
+            Arc::make_mut(&mut state.directory)
+                .apply_series_def(def)
+                .unwrap();
+        }
+        let pinned = state.directory.clone();
+        pool.tablets.insert(TABLET, state);
+        assert!(pool.plan_identity_pages(&mut None).is_empty());
+        let shared = RwLock::new(pool);
+        let mut worker = OnlineMaintenance::default();
+        worker.set_local_active_series(100);
+        worker
+            .step_with_pacing(&shared, || assert!(shared.try_write().is_some()))
+            .unwrap();
+        let pool = shared.read();
+        let live = &pool.tablets[&TABLET].directory;
+        assert_eq!(pinned.len(), live.len());
+        assert_eq!(pinned.paged_identities(), 0);
+        assert_eq!(live.paged_identities(), 32768);
+        assert_eq!(pool.config.label_cache_bytes, Some(64 << 20));
+        assert!(!pool.identity_paused());
+    }
+
+    #[test]
+    fn small_label_pages_share_a_row_budget_and_revisit_hot_tablets() {
+        use hourwing_faultfs::RealFs;
+        let dir = tempfile::tempdir().unwrap();
+        let mut pool = PersistentTabletPool::open(
+            RealFs::default(),
+            dir.path(),
+            Arc::new(SimClock::default()),
+            TabletPoolConfig {
+                label_cache_bytes: Some(64 << 20),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut pinned = Vec::new();
+        for (id, start, rows, generations) in [
+            (TabletId(1), 0, 32_768usize, 2),
+            (TabletId(2), 64, 8_192, 4),
+        ] {
+            let slots = SlotRange::new(start, start + 63).unwrap();
+            let mut state = pool
+                .new_registered_state(TabletRegistration::standard(
+                    ScopeGroupId::SHARED,
+                    id,
+                    slots,
+                    EPOCH,
+                    TabletRole::Secondary,
+                    CoverageManifest::new_full(ScopeGroupId::SHARED, id, slots, EPOCH),
+                ))
+                .unwrap();
+            state.directory.tune_label_generation(rows * 256);
+            for n in 1..=rows * generations + 1 {
+                let def = SeriesDef::new(
+                    ScopeId(2),
+                    SeriesId::encode(SlotId(start), n as u64).unwrap(),
+                    vec![
+                        CanonicalLabel::new("__name__", "requests").unwrap(),
+                        CanonicalLabel::new("pod", n.to_string()).unwrap(),
+                    ],
+                    OriginSeq::new(EPOCH, TabletSeq(1), 0),
+                )
+                .unwrap();
+                Arc::make_mut(&mut state.directory)
+                    .apply_series_def(def)
+                    .unwrap();
+            }
+            pinned.push(state.directory.clone());
+            pool.tablets.insert(id, state);
+        }
+        let shared = RwLock::new(pool);
+        let mut worker = OnlineMaintenance::default();
+        worker.track_replica_activity(0);
+        for expected in [[32_768, 8_192], [65_536, 32_768]] {
+            worker
+                .step_with_pacing(&shared, || assert!(shared.try_write().is_some()))
+                .unwrap();
+            for (directory, paged) in pinned.iter().zip(expected) {
+                assert_eq!(directory.label_index_stats().paged_series, paged);
+            }
+        }
+        for directory in pinned {
+            let stats = directory.label_index_stats();
+            assert_eq!(stats.series, stats.paged_series + 1);
+            assert!(directory.label_page_plan().is_none());
+        }
+    }
+
+    #[test]
+    fn idle_maintenance_pages_one_sealed_label_generation_outside_the_pool_lock() {
+        use hourwing_faultfs::RealFs;
+        use hourwing_tablet_contract::{LabelTerm, ValueSelector};
+        let dir = tempfile::tempdir().unwrap();
+        let mut pool = PersistentTabletPool::open(
+            RealFs::default(),
+            dir.path(),
+            Arc::new(SimClock::default()),
+            TabletPoolConfig {
+                label_cache_bytes: Some(32 << 20),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let slots = SlotRange::new(0, 63).unwrap();
+        let mut state = pool
+            .new_registered_state(TabletRegistration::standard(
+                ScopeGroupId::SHARED,
+                TABLET,
+                slots,
+                EPOCH,
+                TabletRole::Secondary,
+                CoverageManifest::new_full(ScopeGroupId::SHARED, TABLET, slots, EPOCH),
+            ))
+            .unwrap();
+        let scope = ScopeId(2);
+        let id = |n| SeriesId::encode(SlotId(1), n).unwrap();
+        for n in 1..=65537 {
+            let def = SeriesDef::new(
+                scope,
+                id(n),
+                vec![
+                    CanonicalLabel::new("__name__", "requests").unwrap(),
+                    CanonicalLabel::new("pod", n.to_string()).unwrap(),
+                ],
+                OriginSeq::new(EPOCH, TabletSeq(1), 0),
+            )
+            .unwrap();
+            Arc::make_mut(&mut state.directory)
+                .apply_series_def(def)
+                .unwrap();
+        }
+        let pinned = state.directory.clone();
+        let before = pinned.label_index_stats();
+        pool.tablets.insert(TABLET, state);
+        let shared = RwLock::new(pool);
+        let mut worker = OnlineMaintenance::default();
+        let mut syncs = 0;
+        worker
+            .step_with_pacing(&shared, || {
+                assert!(shared.try_write().is_some());
+                syncs += 1;
+            })
+            .unwrap();
+        assert!(syncs > 0);
+        let after = pinned.label_index_stats();
+        assert_eq!(after.series, before.series);
+        assert_eq!(after.paged_series, 65536);
+        assert!(after.page_bytes > 0 && after.heap_bytes < before.heap_bytes);
+        assert!(pinned.label_page_plan().is_none());
+        assert!(pinned
+            .bounded_metric_candidates(scope, "requests", 8192)
+            .is_none());
+        for n in [1, 65536, 65537] {
+            let pod = n.to_string();
+            let terms = [vec![LabelTerm::Require {
+                name: b"pod",
+                values: ValueSelector::Exact(pod.as_bytes()),
+            }]];
+            let ids =
+                pinned.label_candidates_with_scan_check(scope, &terms, || panic!("full scan"));
+            assert_eq!(ids, Some(vec![id(n)]));
+        }
+        let mut images = shared.write().trim_identity_pages(&mut None, 1);
+        assert_eq!(images.len(), 1);
+        images[0].unpin();
+        assert_eq!(pinned.label_index_stats(), after);
     }
 
     #[test]

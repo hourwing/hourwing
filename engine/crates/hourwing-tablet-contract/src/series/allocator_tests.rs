@@ -1859,7 +1859,7 @@ fn empty_columns_and_corrections_cross_old_section_boundaries() {
         column.existing_mut(index).origin_ordinal = index as u32 + 1;
     }
     let mut file = writer();
-    column.append_suffix(&mut file, 0).unwrap();
+    column.append_suffix(&mut file, 0, &mut Vec::new()).unwrap();
     let bytes = file.seal().unwrap();
     for (index, row) in bytes.as_ref().chunks_exact(SLOT).enumerate() {
         assert_eq!(

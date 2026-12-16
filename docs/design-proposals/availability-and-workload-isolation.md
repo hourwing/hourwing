@@ -1,8 +1,8 @@
 # M1 proposal for high availability and workload isolation
 
-**Status — P0 design, updated 2026-12-15.** A slow replica can stall a whole write batch. A large query can consume the resources that replication needs to recover. Test recovery and isolation alongside the [PromQL range execution work](promql-execution.md) before increasing the target series count. See the [roadmap](../../ROADMAP.md#upcoming-m1-engineering-backlog) and [中文产品设计](../product-design.md).
+**P0 scope, updated 2026-12-15.** Keep the current RF=2 cluster safe and responsive while improving [memory under churn](high-cardinality.md), ingestion, compression and [PromQL](promql-execution.md). Protect write progress from scans and repair, test handoff under load and measure the effects on other tenants. The [local WAL policy proposal](ingestion-and-durability.md#proposed-local-wal-policy) is a separate P1 decision. See the [roadmap](../../ROADMAP.md#upcoming-m1-engineering-backlog) and [中文产品设计](../product-design.md).
 
-The implementation baseline is `616fc775`. The measurements below come from earlier builds named in their reports. Proposed roles, scheduling changes and acceptance experiments have not shipped. The [replication contract](cluster-architecture-decisions.md), [tablet invariants](tablet-engine-contract.md) and [formal gates](../gates.json) remain in force.
+The original recovery design used `616fc775`. Measurements below identify their own builds. New roles, scheduling policies and selectable cluster replication remain proposals. The [current replication contract](cluster-architecture-decisions.md), [tablet invariants](tablet-engine-contract.md) and [formal gates](../gates.json) remain in force.
 
 ## What breaks today
 
@@ -10,7 +10,8 @@ The implementation baseline is `616fc775`. The measurements below come from earl
 | --- | --- |
 | [Leader crash, one sample per request](../evidence/2026-12-12-m1-leader-crash-failover.md). Affected writes failed for up to 7.9 s in the candidate runs. No half-second bucket lost every write. | Measure affected and unrelated tablets separately. Aggregate throughput can hide an unavailable tenant. |
 | [Single-host fault runs](../evidence/2026-12-13-single-host-failure-gate.md). With ten samples per request, one disk offline for 15 s produced 7.9–8.5 s without an ACK. With a slow disk, p99 reached 3.7–4.4 s and only 52–63 requests finished in 20 s, despite zero refusals. | Measure completed client batches and deadline misses. A live process with a blocked WAL can be as disruptive as a crash. |
-| [Query credit probe](../evidence/2026-12-13-local-pressure.md). Oversized reads failed explicitly, released their budget and subsequent writes succeeded. | The probe establishes recovery after rejection. Simultaneous CPU and disk contention still need a controlled experiment. |
+| [Query credit probe](../evidence/2026-12-13-local-pressure.md). Oversized reads failed explicitly, released their budget and subsequent writes succeeded. | Test sustained competition for CPU and I/O separately from recovery after a rejection. |
+| [50-round mixed run](../evidence/2026-12-15-promql-p0.md#longer-run). Both deployments completed 300 queries instead of 150. Write p99 rose 24% on a single node and 16% in the local cluster. | Measure the effect of finishing more work. Use fixed write arrivals and a second comparison with the same number and mix of completed queries. This same-tenant run does not measure G7-7. |
 
 ## High availability
 
@@ -48,9 +49,11 @@ GreptimeDB's [heartbeat detector](https://github.com/GreptimeTeam/greptimedb/blo
 
 ### Replication alternatives
 
-Start with the existing RF=2 pair and on-demand interim replica. If a secondary disappears, its primary cannot acknowledge another write until a replacement joins. Queuing can hide this pause only for clients whose deadlines exceed the handoff time. For uninterrupted writes through a secondary loss, evaluate a third durable member already on the write path. Primary loss still requires safe leadership transfer.
+**Keep the current RF=2 pair and on-demand interim replica for M1.** If a secondary disappears, its primary must wait for a replacement before acknowledging another write. A queue can hide this pause only when the client deadline exceeds the handoff time. Primary loss also requires safe leadership transfer. Prioritize healthy traffic, planned handoff and slow-disk isolation within this contract.
 
-Compare all three configurations under the same load, client deadlines and failure schedule. Report the fraction of batches completed on time, worst ACK gap, repair time, bytes stored and replicated per point, and steady-state write p99. Distinguish an unavailable member from a slow one.
+The [proposed local RF=1 cluster](ingestion-and-durability.md#proposed-local-wal-policy) would serve workloads that can rebuild lost data. It has no surviving peer for an unavailable tablet. Its results cannot count toward an RF=2 availability target. The [remote WAL experiment](ingestion-and-durability.md#optional-remote-wal-experiment) would change when writes are acknowledged and how reads catch up.
+
+The following alternatives are deferred research. Reopen the comparison only for a specific unmet recovery goal. Match load, deadlines and fault schedules. Measure the fraction of batches completed on time, the worst acknowledgement gap, repair time, bytes stored and replicated per point, and steady-state write p99. Distinguish slow disks from failed members.
 
 | Candidate | Benefit to test | Cost or counterexample |
 | --- | --- | --- |
@@ -117,10 +120,10 @@ Run the [paired histogram queries and one-hour window](../evidence/2026-12-15-pr
 
 ## Experiments and decision rules
 
-Run these as development comparisons. They do not close a formal gate.
+These development comparisons use the current single-node and RF=2 contracts. Run failure and repair cases on the cluster. Do not attribute a change in tail latency to an execution plan when the two plans completed different amounts of work. These experiments do not close a formal gate.
 
 1. **Fix the comparison.** Record commit and binary hash, topology and failure domains, CPU/RAM/I/O limits, series count, churn, batch width, deadlines and offered load. Compare combined gateways, separately routed gateways and dedicated roles under the same total budget. Repeat with and without storage scheduling. Keep RF, acknowledgement and query semantics identical. Run each case three times, preserve raw receipts, medians and failing runs.
-2. **Measure interference both ways.** Replay writes alone, queries alone, then both together. Add a large range scan, a 10× noisy tenant, compaction and backfill one at a time, then together. Include fixed and rotating labels. Compare write p99 and acknowledged throughput against writes alone, query p99 and correct responses against reads alone. Report RSS, CPU, disk queue age, rejections, timeouts, deadline misses and time to drain each backlog. A lower p99 bought by dropping requests is a regression.
+2. **Measure interference both ways.** Establish write-only and read-only controls. Drive writes on a fixed schedule independent of acknowledgement latency. Run identical query arrivals, then match the mix and rate of successful queries within both engines' capacity. Report refusals, timeouts, sample counts, bytes and p99 separately. Add a large scan, a 10× noisy tenant, compaction and backfill individually and together. Repeat with fixed and rotating labels, between tenants and between two products in one tenant. Track time for queues and repair to return to baseline.
 3. **Inject one fault at a time.** Use [failover](../../bench/product-path/failover-probe.py), [failure](../../bench/product-path/failure-gate.py), [mixed-load](../../bench/product-path/mixed-scale.py) and [query-budget](../../bench/product-path/query-budget.py) probes as starting points. Add planned stops, primary and secondary crashes, leader isolation, slow and flapping disks, loss of each frontend, failed handoff and interruption during repair. Include both narrow and multi-tablet writes. Repeat during sustained query load.
 4. **Count service and safety separately.** Use fixed-rate arrivals so stalls remain visible. Record the longest interval without a successful ACK and the time to restore two full copies. From fault injection, time the first successful write and first complete read separately. Also report sustained recovery for each as the start of the first five consecutive one-second windows in which every scheduled probe of that kind succeeds within its deadline. Schedule at least one probe per window per class. Mark unfinished runs as unrecovered. This reporting convention sets no RTO threshold. Break out affected tablets, unrelated tablets and whole client batches. Reconcile every acknowledged point after failover and restart. Check missing, duplicate and wrong values, uncertain writes, exact retries, stale-owner rejection and both replicas' coverage. Exercise a second failure before backfill and require explicit errors for missing history.
 

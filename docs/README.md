@@ -4,20 +4,19 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 
 ## Start Here
 
-- [Offline backup and restore](offline-backup.md) for a stopped, locally managed cluster. The archive includes private keys.
-
-- **[Project Overview & Quickstart](../README.md)** ([简体中文](../README.zh-CN.md)) — Durability contract, measured single-host highlights, 30-second Docker Compose evaluation, and HTTP API summary.
+- **[Project Overview & Quickstart](../README.md)** ([简体中文](../README.zh-CN.md)) — High-cardinality workloads, single-node and cluster setup, Prometheus integration and measured results.
 - **[Configuration Reference](configuration.md)** — Complete CLI flags, `cluster.json` manifest schema (immutable disk identity vs restart-mutable policies), strict Bearer RBAC (`tokens.json`), cardinality quotas, `RouteKey` routing, and Docker environment variables.
 - **[3-Node Docker Compose Quickstart](../deploy/docker-compose/README.md)** — Local RF=2 cluster + stateless gateway + Prometheus + Grafana walkthrough and failover test.
 - **[Helm Chart](../deploy/helm/hourwing/README.md)** — Storage StatefulSet, optional gateways, peer DNS names, online storage additions and upgrades on Kubernetes. The [kind test](../deploy/helm/test/README.md) runs the chart on one machine.
 - **[Product Roadmap](../ROADMAP.md)** · **[Product Design (中文)](product-design.md)** · **[Changelog](../CHANGELOG.md)** — Deployment modes, current M1 gates, long-term direction and shipped features.
+- [Offline backup and restore](offline-backup.md) for a stopped, locally managed cluster. The archive includes private keys.
 
 ## Architecture & Formal Verification
 
+- **[Engine architecture and durability choices](design-proposals/ingestion-and-durability.md)** — Shared engine, high cardinality, product isolation and adaptive placement. Distinguishes current local WAL guarantees from proposed cluster RF choices and remote WAL research.
+- **[High cardinality under a memory budget](design-proposals/high-cardinality.md)** — Growing history, active working sets, reuse of local index numbers and range-limited query work. Includes the current paging and identity guarantees.
 - **[PromQL range execution](design-proposals/promql-execution.md)** — M1 P0 design for aggregation inside larger expressions, overlapping windows, query budgets and differential tests. Includes the P1 storage and cache plan.
 - **[High availability and workload isolation](design-proposals/availability-and-workload-isolation.md)** — M1 P0 proposal for failure recovery, slow disks, separate ingest and query roles, resource scheduling inside storage and mixed-load experiments.
-
-- **[High cardinality under a memory budget](design-proposals/high-cardinality.md)** — How tablets, time ranges, cache residency and local aggregation divide work. Includes the next steps for paging series identities and checking memory growth under churn.
 - **[Engine Developer Guide (`engine/README.md`)](../engine/README.md)** — Crate map, build and test commands, local three-process cluster, and PromQL conformance replay.
 - **[Fuzz Targets](../engine/fuzz/README.md)** — Coverage-guided fuzzing of the inputs clients control (Remote Write 1.0 and 2.0, remote read, PromQL) with cargo-fuzz, how to reproduce a failing input, and the scheduled workflow.
 - **[Tablet Engine Contract](design-proposals/tablet-engine-contract.md)** and **[Cluster Architecture Decisions (D1–D12)](design-proposals/cluster-architecture-decisions.md)** — Storage contract, replication protocol, and architecture rationale (Chinese).
@@ -32,6 +31,14 @@ Welcome to the Hourwing documentation index. Core user-facing documentation, con
 
 ## Benchmarks & Machine-Readable Evidence
 
+- [Retiring sealed label generations](evidence/2026-12-15-label-pages.md) and [measurements](evidence/2026-12-15-label-pages.json). Compare heap use, resident memory, scratch space and lookups as history grows.
+- [Activity blocks and cold history](evidence/2026-12-15-history-memory.md) and [measurements](evidence/2026-12-15-history-memory.json). Separate backfill from recent churn and compare memory during and after writes.
+- [Resident memory during continuous writes](evidence/2026-12-15-write-residency.md) and [RSS traces](evidence/2026-12-15-write-residency.json). Measure how cold index reads affect memory, throughput and write latency as the retained history grows.
+- [Single-node and replicated backfill](evidence/2026-12-16-replica-memory.md) and [measurements](evidence/2026-12-16-replica-memory.json). Compare continuous write RSS at a fixed active count and check both copies on a local three-process cluster.
+- [Local index generations and narrow reads](evidence/2026-12-15-index-generations.md) and [measurements](evidence/2026-12-15-index-generations.json). Two ordinal rollovers, lookup costs and the decision to skip a broad candidate list.
+- [Short label postings under churn](evidence/2026-12-15-label-churn.md) and [measurements](evidence/2026-12-15-label-churn.json). Single-tablet fixed and rotating identities, exact lookups and intersections. Includes the incomplete cluster controls.
+
+- [PromQL P0 results](evidence/2026-12-15-promql-p0.md) and [measurement record](evidence/2026-12-15-promql-p0.json). The 3.16.0 replay, paired single-node and local cluster comparisons, and write latency during long queries.
 - [PromQL compatibility and paired range queries](evidence/2026-12-15-promql-compat.md) and [case IDs and counters](evidence/2026-12-15-promql-compat.json). Separate single-node and local cluster comparisons against Prometheus 3.15 with `promql-compat`. The 3.16.0 conformance replay remains the G6-1 requirement.
 - [Shared WAL, catalog and fixed-host capacity](evidence/2026-12-15-engine-performance-and-catalog.md) and [receipts](evidence/2026-12-15-engine-performance-and-catalog.json). The product engine passed 11 of 12 M1-G3 checks. Both timed waves at two million series missed their deadlines.
 

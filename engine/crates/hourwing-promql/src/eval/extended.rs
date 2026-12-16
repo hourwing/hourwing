@@ -1,9 +1,9 @@
 //! Boundary values for extended selectors, matching Prometheus v3.16.0.
-use super::start_time;
+use super::{range::Window, start_time};
 use crate::annotations::{metric_name, AnnotationSink};
 use crate::histogram;
 use crate::parser::RangeModifier;
-use crate::{Error, RangeSeries, Result, Sample, SampleValue};
+use crate::{Error, Result, Sample, SampleValue};
 use hourwing_remote::histogram::{Histogram, ResetHint};
 use std::sync::Arc;
 
@@ -181,14 +181,14 @@ fn right_float(
 }
 
 fn float_rate(
-    series: &RangeSeries,
+    series: &Window<'_>,
     first: usize,
     last: usize,
     smoothed: bool,
     counter: bool,
     lookback: i64,
 ) -> Result<Option<f64>> {
-    let samples = &series.samples;
+    let samples = series.samples;
     let start = series.window_start;
     let end = series.window_end;
     let lookback_start = start
@@ -271,7 +271,7 @@ fn interpolate_histogram(
 }
 
 fn histogram_rate(
-    series: &RangeSeries,
+    series: &Window<'_>,
     first: usize,
     last: usize,
     smoothed: bool,
@@ -283,7 +283,7 @@ fn histogram_rate(
     if smoothed && samples[0].timestamp > end {
         return Ok(None);
     }
-    let metric = metric_name(&series.labels);
+    let metric = metric_name(series.labels);
     let a = native(&samples[0]);
     let b = native(&samples[samples.len() - 1]);
     for p in samples {
@@ -354,13 +354,13 @@ fn histogram_rate(
 }
 
 pub(super) fn rate(
-    series: &RangeSeries,
+    series: &Window<'_>,
     name: &str,
     modifier: RangeModifier,
     lookback: i64,
     annotations: &mut AnnotationSink<'_>,
 ) -> Result<Option<SampleValue>> {
-    let samples = &series.samples;
+    let samples = series.samples;
     let Some(sample) = samples.first() else {
         return Ok(None);
     };
@@ -369,7 +369,7 @@ pub(super) fn rate(
         .iter()
         .any(|p| histogram::float(&p.value).is_some() != floats)
     {
-        annotations.mixed_samples(metric_name(&series.labels));
+        annotations.mixed_samples(metric_name(series.labels));
         return Ok(None);
     }
     let smoothed = modifier == RangeModifier::Smoothed;

@@ -30,8 +30,9 @@ pub use codec::{
 };
 pub use merge::{merge_tablet_partials, try_merge_tablet_partials};
 pub use plan::{
-    analyze_pushdown, FallbackReason, PartialAggOp, PushdownPlan, PushdownSpec, QueryGrid,
-    ResolvedSelector, SeriesLocalOperand, SeriesLocalRangeFn, StepWindow, DEFAULT_MAX_STEPS,
+    analyze_pushdown, FallbackReason, HistogramSplit, PartialAggOp, PushdownPlan, PushdownSpec,
+    QueryGrid, ResolvedSelector, SeriesLocalOperand, SeriesLocalRangeFn, StepWindow,
+    DEFAULT_MAX_STEPS,
 };
 pub use symbols::{
     InternedGroupKey, InternedSeries, InternedSeriesCursor, OwnedInternedSeries, SliceSeriesCursor,

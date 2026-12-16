@@ -34,6 +34,38 @@ fn native(histogram: Histogram) -> SampleValue {
     SampleValue::Histogram(Arc::new(histogram))
 }
 
+#[test]
+fn sliding_histogram_and_mixed_windows_preserve_results_and_annotations() {
+    let source = MemorySource {
+        series: vec![series(
+            "requests_total",
+            (1..=40)
+                .map(|i| match i {
+                    13..=20 => SampleValue::Float(f64::from(i)),
+                    26 => SampleValue::Float(f64::from_bits(hourwing_promql::STALE_NAN)),
+                    _ => native(hist(0, vec![], 0, &[f64::from(i % 11), 2.0], 10.0)),
+                })
+                .collect(),
+        )],
+    };
+    for expr in [
+        "sum_over_time(requests_total[6s])",
+        "rate(requests_total[6s])",
+        "resets(requests_total[6s])",
+        "quantile_over_time(0.75, requests_total[6s])",
+        "max_over_time(histogram_count(rate(requests_total[6s]))[8s:2s])",
+    ] {
+        let parsed = parse_query(expr).unwrap();
+        let run = |reuse| {
+            let mut e = Evaluator::new(&source).with_query_positions(&parsed);
+            e.reuse_windows = reuse;
+            let value = e.range(parsed.expr(), 1000, 40_000, 1000).unwrap();
+            (value, e.annotations(expr))
+        };
+        assert_eq!(run(true), run(false), "{expr}");
+    }
+}
+
 fn series(name: &str, values: Vec<SampleValue>) -> Series {
     Series {
         labels: [("__name__".to_owned(), name.to_owned())].into(),

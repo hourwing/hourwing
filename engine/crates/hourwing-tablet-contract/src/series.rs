@@ -15,6 +15,7 @@ use std::sync::{Arc, LazyLock};
 mod overlay_map;
 mod pages;
 mod pending;
+pub(crate) use pages::FingerprintFilter;
 use pages::{BucketPages, Column, LabelSlabs};
 pub use pages::{
     IdentityPagePlan, PreparedAllocatorFold, PreparedDirectoryFold, PreparedIdentityPages,
@@ -1063,13 +1064,22 @@ impl DenseSlotTable {
 
     #[inline]
     fn get(&self, series_id: SeriesId) -> Option<CompactSeriesSlot> {
+        self.lookup(series_id, Column::get)
+    }
+
+    #[inline]
+    fn lookup(
+        &self,
+        series_id: SeriesId,
+        read: impl FnOnce(&Column, usize) -> Option<CompactSeriesSlot>,
+    ) -> Option<CompactSeriesSlot> {
         let slot_idx = usize::from(series_id.slot().0.wrapping_sub(self.slot_start));
         let local_idx = series_id
             .local()
             .checked_sub(1)
             .and_then(|v| usize::try_from(v).ok());
         if let (Some(slot_vec), Some(local_idx)) = (self.by_slot.get(slot_idx), local_idx) {
-            if let Some(entry) = slot_vec.get(local_idx) {
+            if let Some(entry) = read(slot_vec, local_idx) {
                 if entry.is_present() {
                     return Some(entry);
                 }
@@ -3279,7 +3289,7 @@ impl ReplicaSeriesDirectory {
                     name: b"__name__",
                     values: crate::label_index::ValueSelector::Exact(metric.as_bytes()),
                 }]];
-                self.cached_candidates(scope, &terms, Some(max_ids), || {
+                self.cached_candidates(scope, &terms, max_ids, true, || {
                     self.paged_identities() == 0
                 })
             })
@@ -3307,14 +3317,45 @@ impl ReplicaSeriesDirectory {
         if let Some(ids) = self.label_index.candidates(scope_id, clauses) {
             return Some(ids);
         }
-        self.cached_candidates(scope_id, clauses, None, allow_scan)
+        self.cached_candidates(scope_id, clauses, usize::MAX, false, allow_scan)
+    }
+
+    /// Choose between label candidates and the caller's complete time-window
+    /// scan. Counts are cost hints only. A rejected posting is never a prefix
+    /// or an empty result. Count pinned rows without re-entering the index.
+    pub fn label_candidates_for_window(
+        &self,
+        scope: ScopeId,
+        clauses: &[Vec<LabelTerm<'_>>],
+        window_rows: impl FnOnce() -> usize,
+    ) -> Option<Vec<SeriesId>> {
+        // Keep small/selective hits cheap. Require a fourfold advantage
+        // before trading a resident posting for a merge of time indexes.
+        const FLOOR: usize = 128;
+        let rows = std::cell::LazyCell::new(window_rows);
+        let limit = || (*rows).saturating_mul(4).max(FLOOR);
+        let mut oversized = false;
+        let hit = self.label_index.candidates_if(scope, clauses, |count| {
+            oversized = count > FLOOR && count > limit();
+            !oversized
+        });
+        if hit.is_some() || oversized {
+            return hit;
+        }
+        // Also bound copies of versioned hot postings. On a cold miss keep
+        // the existing margin against the number of paged definitions.
+        self.cached_candidates(scope, clauses, limit(), false, || {
+            let sealed = self.paged_identities();
+            sealed == 0 || *rows > sealed / 4
+        })
     }
 
     fn cached_candidates(
         &self,
         scope_id: ScopeId,
         clauses: &[Vec<LabelTerm<'_>>],
-        limit: Option<usize>,
+        limit: usize,
+        reserve_exact: bool,
         allow_scan: impl FnOnce() -> bool,
     ) -> Option<Vec<SeriesId>> {
         let cache = self.label_index.cache.as_ref()?;
@@ -3326,7 +3367,7 @@ impl ReplicaSeriesDirectory {
             self.tablet_id,
             scope_id,
             clauses,
-            limit.unwrap_or(usize::MAX),
+            limit,
             |name, value, max| {
                 if allow_scan() {
                     let mut inspected = 0;
@@ -3335,7 +3376,7 @@ impl ReplicaSeriesDirectory {
                         name,
                         value,
                         max,
-                        limit.is_some(),
+                        reserve_exact,
                         &mut inspected,
                     );
                     cache.record_inspected(inspected);
@@ -3407,6 +3448,22 @@ impl ReplicaSeriesDirectory {
 
     pub fn label_index_stats(&self) -> LabelIndexStats {
         self.label_index.stats()
+    }
+
+    /// Pin a sealed generation without blocking a writer. Build its optional
+    /// acceleration page outside all storage locks.
+    pub fn label_page_plan(&self) -> Option<crate::label_index::LabelPagePlan> {
+        self.label_index.page_plan()
+    }
+
+    /// Adjust only the next rollover. Never change an assigned ordinal.
+    pub fn tune_label_generation(&self, tablet_share: usize) {
+        self.label_index.tune_generation(tablet_share);
+    }
+
+    /// Candidate for the pool's existing out-of-lock scratch page trimming.
+    pub fn label_page_to_trim(&self) -> Option<hourwing_faultfs::PageFile> {
+        self.label_index.page_to_trim()
     }
 
     /// Iterates all definitions in strictly ascending `SeriesId` order.
@@ -3496,7 +3553,7 @@ impl SeriesDefinitionsSnapshot {
         if !self.delta.is_empty() && self.delta.contains_key(&series_id) {
             return true;
         }
-        self.store.get_slot(series_id).is_some()
+        self.store.slots.lookup(series_id, Column::point).is_some()
     }
 
     pub fn get(&self, series_id: SeriesId) -> Option<SeriesDef> {
@@ -3505,7 +3562,8 @@ impl SeriesDefinitionsSnapshot {
                 return Some(d.decode(series_id));
             }
         }
-        self.store.get(series_id)
+        let slot = self.store.slots.lookup(series_id, Column::point)?;
+        Some(self.store.decode_def(series_id, slot))
     }
 
     pub fn all_defs(&self) -> impl Iterator<Item = SeriesDef> + '_ {
@@ -4098,6 +4156,139 @@ mod tests {
             read(&dir, &a, false),
             Some(vec![alias.series_id, first.series_id])
         );
+    }
+
+    #[test]
+    fn generations_keep_old_views_and_durable_ids_across_backfill_and_replay() {
+        use hourwing_faultfs::{Fs, RealFs};
+        let new_directory = |rows| {
+            let directory = ReplicaSeriesDirectory::with_label_cache(
+                TabletId(1),
+                SlotRange::new(0, 127).unwrap(),
+                Some(Arc::new(LabelCache::new(4 << 20))),
+            );
+            directory.label_index.set_generation_rows(rows);
+            Arc::new(directory)
+        };
+        let mut current = new_directory(2);
+        let a = cold_definition(8, 2, "a");
+        let another = cold_definition(9, 3, "a");
+        let b = cold_definition(10, 2, "b");
+        let alias = cold_definition(3, 2, "a");
+        for def in [&a, &another] {
+            current.apply_wal_definition(def, None).unwrap();
+        }
+        let pinned = current.clone();
+        let terms = [vec![exact_label(b"host", b"a")]];
+        let read = |dir: &ReplicaSeriesDirectory| {
+            dir.label_candidates(ScopeId(2), &terms)
+                .unwrap()
+                .into_iter()
+                .filter_map(|id| dir.get(id))
+                .filter(|def| {
+                    def.scope_id == ScopeId(2) && def.canonical_labels == a.canonical_labels
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = pinned.label_candidates(ScopeId(2), &terms).unwrap();
+        let mut discarded = current.clone();
+        discarded
+            .apply_shared_definition(&cold_definition(10, 2, "a"))
+            .unwrap();
+        drop(discarded);
+        current.apply_shared_definition(&b).unwrap();
+        assert_eq!(
+            current.apply_shared_definition(&alias).unwrap(),
+            DefinitionChange::Backfilled
+        );
+        // Retire both the original generation and the generation shared
+        // with the discarded branch before correcting the original ID.
+        while let Some(plan) = current.label_page_plan() {
+            let file = RealFs::default()
+                .page_writer(&std::env::temp_dir())
+                .unwrap()
+                .unwrap();
+            assert!(plan.publish(file).unwrap());
+        }
+        assert_eq!(pinned.label_index_stats().paged_series, 4);
+        let mut earlier = a.clone();
+        earlier.first_origin = OriginSeq::new(Epoch(1), TabletSeq(1), 0);
+        assert_eq!(
+            current.apply_shared_definition(&earlier).unwrap(),
+            DefinitionChange::EarlierOrigin
+        );
+        assert_eq!(
+            current.apply_shared_definition(&a).unwrap(),
+            DefinitionChange::Unchanged
+        );
+        assert_eq!(before, [a.series_id]);
+        assert_eq!(read(&pinned), [a.clone()]);
+        assert_eq!(pinned.get(b.series_id), None);
+        assert!(current.has_label_aliases());
+        assert_eq!(read(&current), [alias, earlier]);
+        assert_eq!(current.get(b.series_id), Some(b));
+        // Replay only committed definitions in durable ID order, with different
+        // generation boundaries. No persisted definition depends on an ordinal.
+        let mut replay = new_directory(1);
+        for def in current.all_defs() {
+            let mut bytes = Vec::new();
+            def.encode(&mut bytes);
+            let decoded = SeriesDef::decode(&mut Reader::new(&bytes)).unwrap();
+            replay.apply_wal_definition(&decoded, None).unwrap();
+        }
+        assert!(current.all_defs().eq(replay.all_defs()));
+        assert_eq!(replay.label_index_stats().paged_series, 0);
+        assert_eq!(read(&current), read(&replay));
+        assert_eq!(
+            replay.label_candidates(ScopeId(3), &terms),
+            Some(vec![another.series_id])
+        );
+    }
+
+    #[test]
+    fn window_bounds_cover_eager_and_cached_postings_without_filling_a_prefix() {
+        let scope = ScopeId(2);
+        let terms = [vec![exact_label(b"__name__", b"cpu_total")]];
+        for eager in [true, false] {
+            let cache = Arc::new(LabelCache::new(if eager { 4 << 20 } else { 32 << 10 }));
+            let mut dir = ReplicaSeriesDirectory::with_label_cache(
+                TabletId(1),
+                SlotRange::new(0, 127).unwrap(),
+                Some(cache.clone()),
+            );
+            dir.label_index.set_generation_rows(100);
+            for i in 1..=400 {
+                dir.apply_series_def(cold_definition(i, 2, &format!("host-{i:080}")))
+                    .unwrap();
+            }
+            assert_eq!(cache.stats().demotions, u64::from(!eager));
+            let narrow = || dir.label_candidates_for_window(scope, &terms, || 99);
+            assert_eq!(narrow(), None);
+            assert_eq!(cache.stats().hot_bytes, 0);
+            if eager {
+                assert_eq!(cache.stats().inspected_definitions, 0);
+                assert_eq!(
+                    dir.label_candidates_for_window(
+                        scope,
+                        &[vec![exact_label(
+                            b"host",
+                            format!("host-{:080}", 1).as_bytes()
+                        )]],
+                        || panic!("small posting counted the window")
+                    ),
+                    Some(vec![SeriesId::encode(SlotId(3), 1).unwrap()])
+                );
+            }
+            let full: Vec<_> = dir.all_defs().map(|d| d.series_id).collect();
+            assert_eq!(
+                dir.label_candidates_for_window(scope, &terms, || 100),
+                Some(full.clone())
+            );
+            let inspected = cache.stats().inspected_definitions;
+            assert_eq!(narrow(), None);
+            assert_eq!(cache.stats().inspected_definitions, inspected);
+            assert_eq!(dir.label_candidates(scope, &terms), Some(full));
+        }
     }
 
     #[test]

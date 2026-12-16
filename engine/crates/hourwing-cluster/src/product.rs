@@ -57,10 +57,19 @@ pub(crate) fn genesis_voters(peers: usize) -> &'static [u64] {
 
 const PAGE_TRIM_INTERVAL: Duration = Duration::from_millis(80);
 
+// Each sweep visits only a bounded number of immutable runs. When the
+// mappings dwarf the resident allowance, sampling at a fixed interval
+// leaves cold pages pinned through many write batches. Check pressure
+// more frequently. The worker still skips a sweep below its touch limit.
+fn trim_interval(mapped: u64, label_bytes: usize) -> Duration {
+    let factor = mapped.div_ceil(label_bytes.max(1) as u64).clamp(1, 8);
+    PAGE_TRIM_INTERVAL / factor as u32
+}
+
 // A checkpoint already occupied this worker for part or all of the interval.
 // Coalesce missed ticks into one check. A trim-only turn always waits again.
-fn next_trim_delay(checkpoint_elapsed: Option<Duration>) -> Duration {
-    PAGE_TRIM_INTERVAL.saturating_sub(checkpoint_elapsed.unwrap_or_default())
+fn next_trim_delay(interval: Duration, checkpoint_elapsed: Option<Duration>) -> Duration {
+    interval.saturating_sub(checkpoint_elapsed.unwrap_or_default())
 }
 
 /// Keep the three-node disk layout. Larger clusters rotate backups across two
@@ -528,7 +537,11 @@ impl ProductNode {
             let mut checkpoint = tokio::time::Instant::now() + Duration::from_secs(1);
             let mut checkpoint_elapsed = None;
             loop {
-                let trim_delay = next_trim_delay(checkpoint_elapsed.take());
+                let interval = trim_interval(
+                    hourwing_faultfs::PageFile::mapped_bytes(),
+                    runtime.config().memory.label_bytes(),
+                );
+                let trim_delay = next_trim_delay(interval, checkpoint_elapsed.take());
                 let run_checkpoint = tokio::select! {
                     biased;
                     _ = &mut stopped => return Ok::<(), String>(()),
@@ -870,15 +883,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn trim_checks_scale_with_mappings_but_cannot_spin() {
+        assert_eq!(trim_interval(0, 0), PAGE_TRIM_INTERVAL);
+        assert_eq!(trim_interval(1024, 1024), PAGE_TRIM_INTERVAL);
+        assert_eq!(trim_interval(1025, 1024), Duration::from_millis(40));
+        assert_eq!(trim_interval(8192, 1024), Duration::from_millis(10));
+        assert_eq!(trim_interval(u64::MAX, 0), Duration::from_millis(10));
+    }
+
+    #[test]
     fn checkpoint_time_counts_towards_only_the_next_trim() {
         let mut elapsed = Some(Duration::from_secs(3));
-        assert_eq!(next_trim_delay(elapsed.take()), Duration::ZERO);
-        assert_eq!(next_trim_delay(elapsed.take()), PAGE_TRIM_INTERVAL);
         assert_eq!(
-            next_trim_delay(Some(Duration::from_millis(30))),
+            next_trim_delay(PAGE_TRIM_INTERVAL, elapsed.take()),
+            Duration::ZERO
+        );
+        assert_eq!(
+            next_trim_delay(PAGE_TRIM_INTERVAL, elapsed.take()),
+            PAGE_TRIM_INTERVAL
+        );
+        assert_eq!(
+            next_trim_delay(PAGE_TRIM_INTERVAL, Some(Duration::from_millis(30))),
             Duration::from_millis(50)
         );
-        assert_eq!(next_trim_delay(Some(PAGE_TRIM_INTERVAL)), Duration::ZERO);
+        assert_eq!(
+            next_trim_delay(PAGE_TRIM_INTERVAL, Some(PAGE_TRIM_INTERVAL)),
+            Duration::ZERO
+        );
     }
 
     #[test]

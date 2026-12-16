@@ -9,7 +9,7 @@ use super::{
     InternedGroupKey, InternedSeriesCursor, PushdownError, QueryMemoryBudget, SymbolId,
     SymbolResolver,
 };
-use crate::eval::{eval_series_window, smooth_instant_sample};
+use crate::eval::{eval_series_window, smooth_instant_sample, RangeCursor, Window};
 use crate::histogram::{float, is_stale};
 use crate::parser::{Grouping, RangeModifier};
 use crate::{MatchOp, Matcher, Sample, SampleValue};
@@ -94,6 +94,7 @@ pub fn execute_tablet_partial(
             // then reuse `resolved_group_idx` in O(1) across all subsequent steps!
             let mut resolved_group_idx: Option<usize> = None;
             let mut lower_hint: usize = 0;
+            let mut range_cursor = RangeCursor::default();
 
             for (step_idx, step) in spec.effective_steps.iter().enumerate() {
                 if step_idx > 0
@@ -115,6 +116,7 @@ pub fn execute_tablet_partial(
                     step,
                     spec.grid.lookback,
                     spec.grid.use_start_timestamps,
+                    &mut range_cursor,
                     &mut sample_scratch,
                     &mut float_scratch,
                 )?
@@ -196,6 +198,7 @@ fn eval_series_at_step(
     step: &StepWindow,
     lookback: i64,
     use_start_timestamps: bool,
+    range_cursor: &mut RangeCursor,
     sample_scratch: &mut Vec<Sample>,
     float_scratch: &mut Vec<f64>,
 ) -> Result<Option<SampleValue>, PushdownError> {
@@ -230,16 +233,29 @@ fn eval_series_at_step(
         SeriesLocalOperand::RangeFunction { func, selector } => {
             let upper =
                 lower + samples[lower..].partition_point(|p| p.timestamp <= step.bounds_end);
-            let window =
-                slice_non_stale(&samples[lower..upper], use_start_timestamps, sample_scratch);
-            if window.is_empty() {
-                return Ok(None);
-            }
+            let reset_free_floats = if selector.range_modifier.is_none()
+                && matches!(func.name(), "rate" | "increase" | "delta")
+            {
+                range_cursor.advance(samples, lower..upper, use_start_timestamps, |_, _| Ok(()))?;
+                range_cursor.reset_free_floats()
+            } else {
+                false
+            };
+            let raw = &samples[lower..upper];
+            let window = Window {
+                labels: &crate::Labels::new(),
+                samples: if reset_free_floats {
+                    raw
+                } else {
+                    slice_non_stale(raw, use_start_timestamps, sample_scratch)
+                },
+                window_start: step.window_start,
+                window_end: step.shifted_end,
+                reset_free_floats,
+            };
             Ok(eval_series_window(
                 func.name(),
-                window,
-                step.window_start,
-                step.shifted_end,
+                &window,
                 selector.range_modifier,
                 lookback,
                 float_scratch,

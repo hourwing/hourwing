@@ -11,6 +11,9 @@ const ACTIVE_WINDOW_MS: i64 = 2 * 60 * 60 * 1000;
 const EXPIRY_BUCKET_MS: i64 = 60 * 1000;
 type Identity = (TabletId, SeriesId);
 
+mod blocks;
+use blocks::{ActiveBlocks, DueBlocks, Update};
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct CardinalityConfig {
@@ -64,8 +67,9 @@ impl CardinalityLimits {
 /// for the remaining tablets. Series IDs are unique within this shard.
 #[derive(Default)]
 struct ActiveTablet {
-    identities: FastHashMap<SeriesId, (ScopeId, i64)>,
-    expiry: BTreeMap<i64, FastHashSet<SeriesId>>,
+    identities: ActiveBlocks,
+    expiry: BTreeMap<i64, DueBlocks>,
+    expiry_buffers: usize,
     scopes: FastHashMap<ScopeId, u64>,
 }
 
@@ -159,6 +163,19 @@ impl PrimaryCardinality {
         self.total
     }
 
+    /// Exact hash and group buffer capacities. Excludes tree nodes, quota
+    /// reservations and allocator overhead. Cost is proportional to tablets.
+    pub(super) fn buffer_bytes(&self) -> usize {
+        self.tablets
+            .values()
+            .map(|shard| {
+                shard.identities.buffer_bytes()
+                    + shard.expiry_buffers
+                    + shard.scopes.allocation_size()
+            })
+            .sum()
+    }
+
     pub(super) fn tablet_loads(&self) -> BTreeMap<u64, u64> {
         self.tablets
             .iter()
@@ -228,21 +245,19 @@ impl PrimaryCardinality {
                     self.next_expiry = self.next_expiry.min(expiry);
                     break;
                 }
-                let (_, ids) = tablet.expiry.pop_first().expect("front bucket");
-                for id in ids {
-                    if let Some((scope, _)) = tablet.identities.remove(&id) {
+                let (_, due) = tablet.expiry.pop_first().expect("front bucket");
+                tablet.expiry_buffers -= due.allocation_size();
+                for key in due.keys() {
+                    tablet.identities.expire(key, expiry, |scope, count| {
                         evicted = true;
-                        subtract(&mut tablet.scopes, scope, 1);
-                        subtract(&mut self.active_by_scope, scope, 1);
-                        self.total -= 1;
-                    }
+                        subtract(&mut tablet.scopes, scope, count);
+                        subtract(&mut self.active_by_scope, scope, count);
+                        self.total -= count;
+                    });
                 }
             }
-            let len = tablet.identities.len();
-            if len > 0 && tablet.identities.capacity() > len.saturating_mul(4).max(4096) {
-                tablet.identities.shrink_to(len.saturating_mul(2));
-            }
-            len > 0
+            tablet.identities.shrink();
+            tablet.identities.len() > 0
         });
         if evicted {
             self.generation = self.generation.wrapping_add(1);
@@ -251,41 +266,35 @@ impl PrimaryCardinality {
 
     fn mark_active(&mut self, (tablet, id): Identity, scope: ScopeId, expiry: i64) {
         let shard = self.tablets.entry(tablet).or_default();
-        match shard.identities.entry(id) {
-            FastEntry::Occupied(mut entry) => {
-                let (previous_scope, previous) = *entry.get();
-                debug_assert_eq!(scope, previous_scope);
-                if expiry <= previous {
-                    return;
-                }
-                entry.insert((scope, expiry));
-                if let Some(bucket) = shard.expiry.get_mut(&previous) {
-                    bucket.remove(&id);
-                    if bucket.is_empty() {
-                        shard.expiry.remove(&previous);
-                    } else if bucket.len().is_power_of_two()
-                        && bucket.allocation_size()
-                            > bucket
-                                .len()
-                                .saturating_mul(8 * std::mem::size_of::<SeriesId>())
-                                .max(128)
-                    {
-                        // A single stopped series can keep a minute alive for
-                        // two hours. Sample geometric crossings, using allocated
-                        // bytes because tombstones reduce reported capacity.
-                        bucket.shrink_to(bucket.len().saturating_mul(2));
-                    }
-                }
-            }
-            FastEntry::Vacant(entry) => {
-                entry.insert((scope, expiry));
+        let (key, update) = shard.identities.mark(id, (scope, expiry));
+        match update {
+            Update::Unchanged => return,
+            Update::Added => {
                 *shard.scopes.entry(scope).or_default() += 1;
                 *self.active_by_scope.entry(scope).or_default() += 1;
                 self.total += 1;
             }
+            Update::Extended {
+                remove_deadline: Some(old),
+            } => {
+                if let Some(bucket) = shard.expiry.get_mut(&old) {
+                    shard.expiry_buffers -= bucket.allocation_size();
+                    let empty = bucket.remove(key);
+                    shard.expiry_buffers += bucket.allocation_size();
+                    if empty {
+                        shard.expiry.remove(&old);
+                    }
+                }
+            }
+            Update::Extended {
+                remove_deadline: None,
+            } => {}
         }
         self.next_expiry = self.next_expiry.min(expiry);
-        shard.expiry.entry(expiry).or_default().insert(id);
+        let due = shard.expiry.entry(expiry).or_default();
+        shard.expiry_buffers -= due.allocation_size();
+        due.insert(key);
+        shard.expiry_buffers += due.allocation_size();
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -309,7 +318,7 @@ impl TabletCardinality<'_> {
     /// O(1) fast check when every series registered in the tablet's directory is already tracked
     /// as active until at least `expiry_of(max_ts)` (or when `expiry_of(max_ts) <= wall_ms`),
     /// guaranteeing `change(id, false, ts)` is `None` for every known directory series with
-    /// `ts <= max_ts` without probing the per-series HashMap.
+    /// `ts <= max_ts` without probing the activity blocks.
     #[inline]
     pub(in crate::runtime) fn all_directory_series_covered(
         &self,
@@ -546,6 +555,85 @@ mod tests {
     use super::*;
 
     #[test]
+    fn activity_blocks_match_individual_expiry_across_scopes_and_tablets() {
+        let mut card = PrimaryCardinality::new(QuotaLimits::default(), Default::default(), None);
+        card.expire();
+        let start = card.wall_ms + ACTIVE_WINDOW_MS;
+        let mut reference = BTreeMap::<Identity, (ScopeId, i64)>::new();
+        let mut seed = 419_u64;
+        for step in 0..96 {
+            let now = start + step * EXPIRY_BUCKET_MS;
+            card.wall_ms = now;
+            card.expire();
+            reference.retain(|_, (_, deadline)| *deadline > now);
+            if step % 17 == 0 {
+                let lost = TabletId(2);
+                card.forget_tablets(&FastHashSet::from_iter([lost]));
+                reference.retain(|(t, _), _| *t != lost);
+            }
+            for _ in 0..512 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let key = seed >> 32;
+                let n = key % 257;
+                let tablet = TabletId(1 + ((key >> 10) % 3));
+                let slot = (key >> 15) % 2;
+                let id = SeriesId(
+                    (slot << SeriesId::LOCAL_BITS)
+                        | if n == 0 { SeriesId::MAX_LOCAL_ID } else { n },
+                );
+                let scope = ScopeId(2 + (n % 5) as u32);
+                let deadline = now + (1 + (key >> 20) as i64 % 9) * EXPIRY_BUCKET_MS;
+                let current = reference.entry((tablet, id)).or_insert((scope, deadline));
+                current.1 = current.1.max(deadline);
+                card.mark_active((tablet, id), scope, deadline);
+            }
+            let mut counts = BTreeMap::new();
+            for (&key, value) in &reference {
+                assert_eq!(card.active_entry(key), Some(value));
+                *counts.entry(value.0 .0).or_insert(0) += 1;
+            }
+            assert_eq!(card.active_series_total(), reference.len() as u64);
+            assert_eq!(card.active_series_by_scope(), counts);
+            for shard in card.tablets.values() {
+                assert_eq!(
+                    shard.expiry_buffers,
+                    shard
+                        .expiry
+                        .values()
+                        .map(DueBlocks::allocation_size)
+                        .sum::<usize>()
+                );
+            }
+        }
+        card.wall_ms = i64::MAX;
+        card.expire();
+        assert_eq!(card.buffer_bytes(), 0);
+        assert!(card.tablets.is_empty());
+    }
+
+    #[test]
+    fn dense_expiry_uses_shared_buffers_and_preserves_every_deadline() {
+        let mut card = PrimaryCardinality::new(QuotaLimits::default(), Default::default(), None);
+        card.expire();
+        let first = card.wall_ms + ACTIVE_WINDOW_MS;
+        let tablet = TabletId(8);
+        let rows = 1 << 16;
+        for id in 0..rows {
+            card.mark_active((tablet, SeriesId(id)), ScopeId(1), first);
+        }
+        assert!(card.buffer_bytes() < 4 * rows as usize);
+        for i in 0..64 {
+            card.mark_active((tablet, SeriesId(i)), ScopeId(1), first + 1 + i as i64);
+        }
+        for i in 0..=64 {
+            card.wall_ms = first + i;
+            card.expire();
+            assert_eq!(card.active_series_total(), (64 - i) as u64);
+        }
+        assert_eq!(card.buffer_bytes(), 0);
+    }
+
+    #[test]
     fn tablet_view_matches_per_identity_lookup() {
         let mut state = PrimaryCardinality::new(QuotaLimits::default(), Default::default(), None);
         state.wall_ms = ACTIVE_WINDOW_MS;
@@ -670,7 +758,8 @@ mod tests {
                 card.mark_active((tablet, SeriesId(id)), scope(id), expiry);
             }
             let sets = &card.tablets[&tablet].expiry;
-            let bytes: usize = sets.values().map(FastHashSet::allocation_size).sum();
+            let bytes: usize = sets.values().map(DueBlocks::allocation_size).sum();
+            assert_eq!(card.tablets[&tablet].expiry_buffers, bytes);
             if minute == 0 {
                 initial_bytes = bytes;
             }

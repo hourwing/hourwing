@@ -142,13 +142,28 @@ class ChurnTests(unittest.TestCase):
                 churn.capacity.write(1000, [b"prefix"], 0, b"sample", 0)
         self.assertEqual(send.call_count, 1)
 
+    def test_churn_latency_distinguishes_scheduled_time_from_http(self):
+        with (patch.object(churn, "time") as timer,
+              patch.object(churn.mixed.wire, "write_payload", list),
+              patch.object(churn.latency, "post", return_value=(204, b"")) as send):
+            timer.monotonic.side_effect = [1.125, 1.375]
+            result = churn.write_batch(1000, range(2), 1, 90, 0, 2, 1.0)
+        self.assertEqual(result, (2, 375, 250))
+        self.assertEqual(send.call_count, 1)
+        self.assertEqual([row[0]["pod"] for row in send.call_args.args[2]], ["0", "0"])
+
+    def test_pod_mismatch_fails_the_history_audit(self):
+        row = dict(metric=churn.labels(1, 2, 1), timestamps=[1000], values=[1])
+        with self.assertRaisesRegex(RuntimeError, "unexpected labels"):
+            churn.verify_group(json.dumps(row), 1, 2, 2, 2, {0: [(1000, 0)]}, series_per_pod=2)
+
     def test_new_ids_share_one_deadline_with_the_hot_ids(self):
         args = options("--series", "90", "--cold-per-period", "10", "--period", "5",
                        "--rounds", "8", "--batch", "10")
         report = churn.new_report(args)
         clock = Clock()
         writers = Mock()
-        writers.submit.return_value.result.return_value = 10
+        writers.submit.return_value.result.return_value = (10, 8, 5)
         guard = SimpleNamespace(cluster=Mock(http={1: 1}), pause=clock.pause, sample=lambda: [1])
         start = clock.monotonic()
         with (patch.object(churn, "time", clock), contextlib.redirect_stdout(io.StringIO()),
@@ -158,6 +173,9 @@ class ChurnTests(unittest.TestCase):
         self.assertEqual(report["unique_ids"], 180)
         self.assertEqual(report["planned_points"], 910)
         self.assertEqual(report["acknowledged_points"], 800)
+        self.assertEqual(report["timed_writes"], {
+            "count": 80, "scheduled_to_ack": {"p50_ms": 8, "p99_ms": 8},
+            "http": {"p50_ms": 5, "p99_ms": 5}})
         self.assertEqual(report["waves"][-1]["first"], 160)
         self.assertEqual([churn.history_block(i, 90, 10) for i in (89, 90, 99, 100, 179)],
                          [0, 1, 1, 2, 9])
@@ -179,7 +197,7 @@ class ChurnTests(unittest.TestCase):
         epoch = int(clock.now)
         guard = SimpleNamespace(cluster=Mock(http={1: 11, 2: 12, 3: 13}), pause=clock.pause, sample=lambda: [1])
         writers = Mock()
-        writers.submit.side_effect = lambda fn, port, ids, *rest: Mock(result=lambda: len(ids))
+        writers.submit.side_effect = lambda fn, port, ids, *rest: Mock(result=lambda: (len(ids), 0, 0))
         # Defer every read until collection. Later writes must not change the
         # query timestamp, expected value or origin of the latency measurement.
         readers = Mock()
@@ -233,7 +251,7 @@ class ChurnTests(unittest.TestCase):
         clock = Clock()
         guard = SimpleNamespace(cluster=Mock(http={1: 11}), pause=clock.pause, sample=lambda: [1])
         writers, readers = Mock(), Mock()
-        writers.submit.return_value.result.side_effect = [3, 2, 3, 2, 2]
+        writers.submit.return_value.result.side_effect = [(n, 0, 0) for n in (3, 2, 3, 2, 2)]
         readers.submit.side_effect = lambda fn, *args: SimpleNamespace(result=lambda: fn(*args))
         with (patch.object(churn, "time", clock), contextlib.redirect_stdout(io.StringIO()),
               patch.object(churn, "ThreadPoolExecutor", return_value=contextlib.nullcontext(readers)),
@@ -349,6 +367,21 @@ class ChurnTests(unittest.TestCase):
         for index in (0, 5):
             points = storage[tuple(churn.labels(index, 3).items())]
             self.assertLess(points[-1][0], points[0][0])
+
+    def test_pod_labels_and_batch_timings_cover_only_scheduled_writes(self):
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            options("--series-per-pod", "0")
+        self.assertNotIn("pod", churn.labels(3, 2))
+        for extra in ([], ["--reuse-cold-ids"]):
+            args = options("--series", "8", "--cold-per-period", "4", "--rounds", "8",
+                           "--series-per-pod", "4", "--batch", "3", "--writers", "1", *extra)
+            report, storage, _ = self.offline_round_trip(args)
+            self.assertEqual(report["timed_writes"]["count"], 8 * (3 + 2))
+            for key in storage:
+                row = dict(key)
+                self.assertEqual(row["pod"], str(int(row["id"]) // 4))
+            for name in ("live", "restarted", "late_live", "late_restarted"):
+                self.assertTrue(report["stages"][name]["completed"])
 
     def test_reuse_matches_fresh_schedule_values_and_four_audits(self):
         flags = ("--series", "7", "--cold-per-period", "3", "--rounds", "8",
@@ -522,7 +555,7 @@ class ChurnTests(unittest.TestCase):
 
         def result():
             clock.pause(next(durations))
-            return 1
+            return 1, 1000, 1000
 
         writers.submit.return_value.result.side_effect = result
         mapped = "hourwing_identity_mapped_bytes"
