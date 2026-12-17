@@ -220,6 +220,27 @@ Use `--rotate-archive --targets 256:4` to give each historical batch fresh IDs w
 
 ## Fixed hot set and changing history
 
+For the frozen `v0.1` single-host 10M ascending ladder and the three churn benchmarks (`B1a`/`B1b`, `B2`, `B3`) against VictoriaMetrics `v1.158.0-cluster`, use `churn-bench.py` with the Rust `hourwing` and `hourwing-loadgen` release binaries (see [the frozen specification](../../docs/design-proposals/high-cardinality.md#frozen-single-host-churn-benchmarks-2026-12-17)). It runs offline checks via `python3 -B -m unittest discover -s bench/product-path -p test_churn_bench.py`.
+
+```sh
+python3 -B bench/product-path/churn-bench.py w1 \
+  --binary engine/target/release/hourwing --loadgen engine/target/release/hourwing-loadgen \
+  --verify-all --verify-restart --jemalloc-stats --out w1a.json
+python3 -B bench/product-path/churn-bench.py b1b2 \
+  --engine hourwing --mode same-day --scale 1 --cold-b2 \
+  --binary engine/target/release/hourwing --loadgen engine/target/release/hourwing-loadgen \
+  --corpus-dir .cache/b1a-1x --out hw-b1a-1x.json
+python3 -B bench/product-path/churn-bench.py b1b2 \
+  --engine hourwing --mode same-day --scale 10 --cold-b2 --anchor-from .cache/b1a-1x \
+  --binary engine/target/release/hourwing --loadgen engine/target/release/hourwing-loadgen \
+  --corpus-dir .cache/b1a-10x --out hw-b1a-10x.json
+python3 -B bench/product-path/churn-bench.py b3 \
+  --engine vm --targets 3 --vm-bin .cache/vm-v1.158.0 \
+  --loadgen engine/target/release/hourwing-loadgen --corpus-dir .cache/b3-5k --out vm-b3-5k.json
+```
+
+Pass `--anchor-from <1x-corpus>` when generating a `10x` corpus so `1x` and `10x` share the exact `active_tip_ms` and canonical digests. Note that `vmselect-prod` is started with `-search.latencyOffset=1ms` and `VmCluster.settle()` waits until `sum(vm_rows_added_to_storage_total)` reaches `2 × written_samples` before calling `POST /internal/force_flush`. The default `hourwing` release build compiles `tikv-jemallocator` with `config.stats: false`; enable its `stats` feature only when collecting allocation counters via `--jemalloc-stats`.
+
 Run the same command twice on an idle host using a different output name and
 add `--reuse-cold-ids` on the second run. Both runs write the same number of
 samples on the same schedule. Only the first introduces 10,000 historical
